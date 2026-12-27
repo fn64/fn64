@@ -6,7 +6,7 @@ use super::hd_textures::HdTextureGpuCache;
 use super::host_replay::{HostDrawState, HostPipelines, HostReplay};
 use super::params::validate_triangle_extent;
 use super::readback::{map_and_read, CALLBACK_TIMEOUT};
-use super::submit::{FixturePipelineKind, FixtureRunTargets};
+use super::submit::{FixturePipelineKind, FixtureRunTargets, HdBindGroups};
 use super::{
     PresentationRaster, PresentationStatusCheck, PresentationStatusFailure, TriangleFixture,
     TrianglePipelineError, TrianglePipelineRenderer, TriangleTargetExtent, COLOR_FORMAT,
@@ -745,16 +745,26 @@ impl TrianglePipelineRenderer {
         texture_pack: Option<&TexturePackControl>,
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
-        // Production presentation keeps SyncDiagnostic (single-poll, removing
-        // the prior double-poll wait_for_submission + map_and_read) so every
-        // draw's TMEM failure is attributed to its exact fixtures before pixels
-        // are published.
+        // When no draw uses dynamic LOD tiles, `fs_host` cannot fail TMEM
+        // status, so the status-reduce compute pass is skipped and
+        // `AsyncDeferred` submits raster + compose with zero GPU-CPU wait
+        // stalls. When a draw uses `LOD_TILES`, read status synchronously via
+        // `SyncDiagnostic` so an unbound mip tile refuses frame N before
+        // publication or `CachedRaster` caching rather than publishing an
+        // opaque-black raster and failing frame N+1.
+        let needs_status_check = replay.needs_status_check();
+        let readback_policy = if needs_status_check {
+            ReadbackPolicy::SyncDiagnostic
+        } else {
+            ReadbackPolicy::AsyncDeferred
+        };
         self.draw_presentation(
             &replay.fixtures,
             Some(&replay.states),
+            needs_status_check,
             msaa,
             texture_pack,
-            ReadbackPolicy::SyncDiagnostic,
+            readback_policy,
             append,
         )
     }
@@ -768,13 +778,23 @@ impl TrianglePipelineRenderer {
         readback_policy: ReadbackPolicy,
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
-        self.draw_presentation(fixtures, None, msaa, texture_pack, readback_policy, append)
+        self.draw_presentation(
+            fixtures,
+            None,
+            true,
+            msaa,
+            texture_pack,
+            readback_policy,
+            append,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_presentation(
         &mut self,
         fixtures: &[TriangleFixture],
         host: Option<&[HostDrawState]>,
+        run_status_reduce: bool,
         msaa: crate::PresentationMsaa,
         texture_pack: Option<&TexturePackControl>,
         readback_policy: ReadbackPolicy,
@@ -836,26 +856,40 @@ impl TrianglePipelineRenderer {
                 .expect("presentation pipelines were just ensured")
                 .ensure_host(&self.gpu.device, want_msaa);
         }
-        let hd_bind_groups: Vec<wgpu::BindGroup> = {
+        enum OwnedHdGroups {
+            Shared(wgpu::BindGroup),
+            PerDraw(Vec<wgpu::BindGroup>),
+        }
+        let owned_hd_groups = {
             let hd_cache = &mut self
                 .presentation_pipelines
                 .as_mut()
                 .expect("presentation pipelines were just ensured")
                 .hd_textures;
-            fixtures
-                .iter()
-                .enumerate()
-                .map(|(index, fixture)| {
-                    let pool_key = self.fixture_upload.entry_key(index);
-                    hd_cache.resolve_for_draw(
-                        &self.gpu.device,
-                        &self.gpu.queue,
-                        texture_pack,
-                        pool_key,
-                        fixture,
-                    )
-                })
-                .collect()
+            if texture_pack.is_none_or(|pack| !pack.has_active_work()) {
+                OwnedHdGroups::Shared(hd_cache.default_bind_group.clone())
+            } else {
+                OwnedHdGroups::PerDraw(
+                    fixtures
+                        .iter()
+                        .enumerate()
+                        .map(|(index, fixture)| {
+                            let pool_key = self.fixture_upload.entry_key(index);
+                            hd_cache.resolve_for_draw(
+                                &self.gpu.device,
+                                &self.gpu.queue,
+                                texture_pack,
+                                pool_key,
+                                fixture,
+                            )
+                        })
+                        .collect(),
+                )
+            }
+        };
+        let hd_bind_groups = match &owned_hd_groups {
+            OwnedHdGroups::Shared(shared) => HdBindGroups::Shared(shared),
+            OwnedHdGroups::PerDraw(list) => HdBindGroups::PerDraw(list),
         };
         let resources = self
             .presentation_resources
@@ -878,18 +912,35 @@ impl TrianglePipelineRenderer {
             resources.first_failure_readback.clone(),
             resources.reduce_bind_group.clone(),
         );
-        let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let color_view = self
+            .retained_span_targets
+            .as_ref()
+            .filter(|retained| retained.extent == extent)
+            .map(|retained| retained.color_view.clone())
+            .unwrap_or_else(|| color_texture.create_view(&wgpu::TextureViewDescriptor::default()));
         let span_depth_view =
             span_depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.gpu
-            .queue
-            .write_buffer(&first_failure, 0, &PRESENTATION_STATUS_ALL_OK.to_le_bytes());
+        if run_status_reduce {
+            self.gpu
+                .queue
+                .write_buffer(&first_failure, 0, &PRESENTATION_STATUS_ALL_OK.to_le_bytes());
+        }
         let mut encoder = self
             .gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("fn64-presentation-raster"),
             });
+        // For host replay with a uniform seed clear, fold the clear directly
+        // into the single host-replay render pass instead of opening a separate
+        // MSAA seed-clear pass and round-tripping the 4x attachment through RAM.
+        let folded_host_clear = if host.is_some() && !seeded {
+            self.geometry_span
+                .as_mut()
+                .and_then(|span| span.pending_clear.take())
+        } else {
+            None
+        };
         if want_msaa {
             let msaa_color = multisample_view
                 .as_ref()
@@ -897,7 +948,7 @@ impl TrianglePipelineRenderer {
             let msaa_depth = msaa_depth_view
                 .as_ref()
                 .expect("4x MSAA presentation resources include depth view");
-            if !seeded {
+            if !seeded && folded_host_clear.is_none() {
                 self.encode_presentation_seed(&mut encoder, &color_view, msaa_color);
             }
             let targets = FixtureRunTargets {
@@ -907,15 +958,25 @@ impl TrianglePipelineRenderer {
                 depth_view: msaa_depth,
                 status_view: &status_view,
                 pipeline_kind: FixturePipelineKind::Presentation4x,
-                hd_bind_groups: Some(&hd_bind_groups),
+                hd_bind_groups: Some(hd_bind_groups),
                 snapshot: Some(&snapshot),
                 padded_bytes_per_row,
                 clear_color: false,
                 clear_depth: !retained_depth,
             };
-            self.encode_presentation_draws(&mut encoder, fixtures, host, &layout, targets);
+            self.encode_presentation_draws(
+                &mut encoder,
+                fixtures,
+                host,
+                &layout,
+                targets,
+                folded_host_clear,
+                run_status_reduce,
+            );
         } else {
-            self.encode_pending_span_clear(&mut encoder, &color_view);
+            if folded_host_clear.is_none() {
+                self.encode_pending_span_clear(&mut encoder, &color_view);
+            }
             let targets = FixtureRunTargets {
                 color_texture: &color_texture,
                 color_view: &color_view,
@@ -923,15 +984,23 @@ impl TrianglePipelineRenderer {
                 depth_view: &span_depth_view,
                 status_view: &status_view,
                 pipeline_kind: FixturePipelineKind::Presentation1x,
-                hd_bind_groups: Some(&hd_bind_groups),
+                hd_bind_groups: Some(hd_bind_groups),
                 snapshot: Some(&snapshot),
                 padded_bytes_per_row,
                 clear_color: false,
                 clear_depth: !retained_depth,
             };
-            self.encode_presentation_draws(&mut encoder, fixtures, host, &layout, targets);
+            self.encode_presentation_draws(
+                &mut encoder,
+                fixtures,
+                host,
+                &layout,
+                targets,
+                folded_host_clear,
+                run_status_reduce,
+            );
         }
-        {
+        if run_status_reduce {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("fn64-presentation-status-reduce"),
                 timestamp_writes: None,
@@ -946,7 +1015,7 @@ impl TrianglePipelineRenderer {
         }
         let poll_timeout = self.gpu.poll_timeout();
         let async_slot = match readback_policy {
-            ReadbackPolicy::AsyncDeferred => {
+            ReadbackPolicy::AsyncDeferred if run_status_reduce => {
                 let acquired = self
                     .presentation_resources
                     .as_mut()
@@ -961,13 +1030,29 @@ impl TrianglePipelineRenderer {
                     }
                 };
                 encoder.copy_buffer_to_buffer(&first_failure, 0, &slot_buf, 0, 4);
-                Some((slot_idx, drained_on_realloc.or(deferred_failure)))
+                Some((Some(slot_idx), drained_on_realloc.or(deferred_failure)))
             }
-            ReadbackPolicy::SyncDiagnostic => {
+            ReadbackPolicy::AsyncDeferred => {
+                let deferred_failure = match self
+                    .presentation_resources
+                    .as_mut()
+                    .expect("presentation resources were just ensured")
+                    .status_ring
+                    .drain_ready(&self.gpu.device)
+                {
+                    Ok(failure) => failure,
+                    Err(err) => {
+                        self.presentation_resources = None;
+                        return Err(err);
+                    }
+                };
+                Some((None, drained_on_realloc.or(deferred_failure)))
+            }
+            ReadbackPolicy::SyncDiagnostic if run_status_reduce => {
                 encoder.copy_buffer_to_buffer(&first_failure, 0, &first_failure_readback, 0, 4);
                 None
             }
-            ReadbackPolicy::ZeroReadback => None,
+            ReadbackPolicy::SyncDiagnostic | ReadbackPolicy::ZeroReadback => None,
         };
         append(&mut encoder, &color_texture);
         let _submission = self.gpu.queue.submit([encoder.finish()]);
@@ -983,17 +1068,19 @@ impl TrianglePipelineRenderer {
             },
             ReadbackPolicy::AsyncDeferred => {
                 let (slot_idx, deferred_failure) =
-                    async_slot.expect("AsyncDeferred acquired a status ring slot");
-                self.presentation_resources
-                    .as_mut()
-                    .expect("presentation resources exist")
-                    .status_ring
-                    .arm_pending(slot_idx);
+                    async_slot.expect("AsyncDeferred evaluated deferred status");
+                if let Some(slot_idx) = slot_idx {
+                    self.presentation_resources
+                        .as_mut()
+                        .expect("presentation resources exist")
+                        .status_ring
+                        .arm_pending(slot_idx);
+                }
                 // Non-blocking poll lets the GPU start work without stalling.
                 let _ = self.gpu.device.poll(wgpu::PollType::Poll);
                 PresentationStatusCheck::Checked(deferred_failure)
             }
-            ReadbackPolicy::SyncDiagnostic => {
+            ReadbackPolicy::SyncDiagnostic if run_status_reduce => {
                 self.sync_wait_count += 1;
                 let packed = match map_and_read(&self.gpu.device, &first_failure_readback, poll_timeout) {
                     Ok(bytes) => bytes,
@@ -1012,6 +1099,7 @@ impl TrianglePipelineRenderer {
                     });
                 PresentationStatusCheck::Checked(drained_on_realloc.or(sync_failure))
             }
+            ReadbackPolicy::SyncDiagnostic => PresentationStatusCheck::Checked(drained_on_realloc),
         };
         if let Some(poisoned) = self.poisoned() {
             return Err(poisoned);
@@ -1022,6 +1110,7 @@ impl TrianglePipelineRenderer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_presentation_draws(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1029,9 +1118,13 @@ impl TrianglePipelineRenderer {
         host: Option<&[HostDrawState]>,
         layout: &FixtureLayout,
         targets: FixtureRunTargets<'_>,
+        clear_color: Option<wgpu::Color>,
+        store_status: bool,
     ) {
         match host {
-            Some(states) => self.encode_host_replay(encoder, states, layout, targets),
+            Some(states) => {
+                self.encode_host_replay(encoder, states, layout, targets, clear_color, store_status)
+            }
             None => {
                 self.encode_fixture_runs(encoder, fixtures, layout, targets);
             }

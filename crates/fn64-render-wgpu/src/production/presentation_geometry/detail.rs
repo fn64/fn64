@@ -15,21 +15,98 @@ use fn64_render::{
 #[cfg(test)]
 use rayon::prelude::*;
 
+#[derive(Clone, Copy)]
+enum VerticalMapping {
+    Axis(Axis),
+    /// `osViRepeatLine`: every output row samples `source_y`.
+    RepeatLine {
+        count: u32,
+        source_y: u32,
+        scale: u32,
+    },
+    /// `osViFade`: every output row blends `source_y` and `next_y` with
+    /// `weight` in 1/2048 steps.
+    Fade {
+        count: u32,
+        source_y: u32,
+        next_y: u32,
+        scale: u32,
+        weight: u32,
+    },
+}
+
+impl VerticalMapping {
+    fn taps(self) -> Vec<Tap> {
+        match self {
+            Self::Axis(axis) => axis.taps(),
+            Self::RepeatLine {
+                count,
+                source_y,
+                scale,
+            } => (0..count)
+                .map(|i| {
+                    let row = (source_y * scale + (i % scale)) as usize;
+                    Tap {
+                        lo: row,
+                        hi: row,
+                        weight: 0,
+                    }
+                })
+                .collect(),
+            Self::Fade {
+                count,
+                source_y,
+                next_y,
+                scale,
+                weight,
+            } => (0..count)
+                .map(|i| {
+                    let sub = i % scale;
+                    Tap {
+                        lo: (source_y * scale + sub) as usize,
+                        hi: (next_y * scale + sub) as usize,
+                        weight,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn samples(self) -> Option<Vec<usize>> {
+        match self {
+            Self::Axis(axis) => Some(axis.samples()),
+            Self::RepeatLine { .. } | Self::Fade { .. } => None,
+        }
+    }
+}
+
 struct Mapping {
     x: Axis,
-    y: Axis,
+    y: VerticalMapping,
     origin: u32,
     bytes: usize,
     stride: usize,
 }
 
-pub(super) fn supports(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScanoutRejection {
+    MissingRegisters,
+    Blanked,
+    UnsupportedScaleOrMode,
+    PixelFormatMismatch,
+    WidthMismatch,
+    OriginOutOfBounds,
+    NativeMeanFiltered,
+    AxisOutOfBounds,
+}
+
+pub(super) fn check_support(
     field: &PresentedPostViField,
     key: ColorTargetKey,
     scale: u32,
     mode: PresentationComposeMode,
-) -> bool {
-    mapping(field, key, scale, mode).is_ok()
+) -> Result<(), ScanoutRejection> {
+    mapping_detailed(field, key, scale, mode).map(|_| ())
 }
 
 fn mapping(
@@ -38,9 +115,24 @@ fn mapping(
     scale: u32,
     mode: PresentationComposeMode,
 ) -> Result<Mapping, PresentationGeometryUnavailable> {
-    use PresentationGeometryUnavailable::UnsupportedScanout;
+    mapping_detailed(field, key, scale, mode)
+        .map_err(|_| PresentationGeometryUnavailable::UnsupportedScanout)
+}
+
+fn mapping_detailed(
+    field: &PresentedPostViField,
+    key: ColorTargetKey,
+    scale: u32,
+    mode: PresentationComposeMode,
+) -> Result<Mapping, ScanoutRejection> {
     let presentation = field.presentation();
-    let regs = presentation.scanout.registers().ok_or(UnsupportedScanout)?;
+    let regs = presentation
+        .scanout
+        .registers()
+        .ok_or(ScanoutRejection::MissingRegisters)?;
+    if presentation.blanked {
+        return Err(ScanoutRejection::Blanked);
+    }
     let filter = regs.filters();
     let axes = regs.resample();
     let extent = key.extent();
@@ -55,45 +147,80 @@ fn mapping(
         && !filter.gamma
         && !filter.gamma_dither
         && !filter.divot
-        && axes.field == ViScanoutField::Progressive;
-    if !mode.supports(scale)
-        || presentation.blanked
-        || presentation.fade.is_some()
-        || presentation.repeat_line
-        || width == 0
-        || height == 0
-        || !matches!(
-            (filter.pixel_type, key.format()),
-            (ViPixelType::Rgba16, ColorTargetFormat::Rgba16)
-                | (ViPixelType::Rgba32, ColorTargetFormat::Rgba32)
-        )
-        || mode == PresentationComposeMode::NativeMean && !plain
-        || regs.width() != extent.width()
-    {
-        return Err(UnsupportedScanout);
+        && axes.field == ViScanoutField::Progressive
+        && presentation.fade.is_none()
+        && !presentation.repeat_line;
+    if !mode.supports(scale) || width == 0 || height == 0 {
+        return Err(ScanoutRejection::UnsupportedScaleOrMode);
+    }
+    if !matches!(
+        (filter.pixel_type, key.format()),
+        (ViPixelType::Rgba16, ColorTargetFormat::Rgba16)
+            | (ViPixelType::Rgba32, ColorTargetFormat::Rgba32)
+    ) {
+        return Err(ScanoutRejection::PixelFormatMismatch);
+    }
+    if mode == PresentationComposeMode::NativeMean && !plain {
+        return Err(ScanoutRejection::NativeMeanFiltered);
+    }
+    if regs.width() != extent.width() {
+        return Err(ScanoutRejection::WidthMismatch);
     }
     let stride = extent.width();
     let bytes_per_pixel = key.format().bytes_per_pixel();
     let bytes_offset = regs
         .origin()
         .checked_sub(key.address().get())
-        .ok_or(UnsupportedScanout)?;
-    if bytes_offset % (stride * bytes_per_pixel) != 0 {
-        return Err(UnsupportedScanout);
+        .ok_or(ScanoutRejection::OriginOutOfBounds)?;
+    if bytes_offset % bytes_per_pixel != 0 {
+        return Err(ScanoutRejection::OriginOutOfBounds);
     }
-    let source_y = bytes_offset / (stride * bytes_per_pixel);
-    let geometry_width = stride.checked_mul(scale).ok_or(UnsupportedScanout)?;
+    let pixel_offset = bytes_offset / bytes_per_pixel;
+    let source_y = pixel_offset / stride;
+    let source_x = pixel_offset % stride;
+    if source_y >= extent.height() {
+        return Err(ScanoutRejection::OriginOutOfBounds);
+    }
+    let geometry_width = stride
+        .checked_mul(scale)
+        .ok_or(ScanoutRejection::AxisOutOfBounds)?;
     let geometry_height = extent
         .height()
         .checked_mul(scale)
-        .ok_or(UnsupportedScanout)?;
+        .ok_or(ScanoutRejection::AxisOutOfBounds)?;
     let bytes = (geometry_width as usize)
         .checked_mul(geometry_height as usize)
         .and_then(|n| n.checked_mul(4))
-        .ok_or(UnsupportedScanout)?;
-    let x = Axis::new(width, stride, 0, scale, axes.x).ok_or(UnsupportedScanout)?;
-    let y =
-        Axis::new(height, extent.height(), source_y, scale, axes.y).ok_or(UnsupportedScanout)?;
+        .ok_or(ScanoutRejection::AxisOutOfBounds)?;
+    let x = Axis::new(width, stride, source_x, scale, axes.x)
+        .ok_or(ScanoutRejection::AxisOutOfBounds)?;
+    let y = if let Some(factor) = presentation.fade {
+        let count = height
+            .checked_mul(scale)
+            .ok_or(ScanoutRejection::AxisOutOfBounds)?;
+        let next_y = (source_y + 1).min(extent.height().saturating_sub(1));
+        VerticalMapping::Fade {
+            count,
+            source_y,
+            next_y,
+            scale,
+            weight: u32::from(factor.min(1024)) * 2,
+        }
+    } else if presentation.repeat_line {
+        let count = height
+            .checked_mul(scale)
+            .ok_or(ScanoutRejection::AxisOutOfBounds)?;
+        VerticalMapping::RepeatLine {
+            count,
+            source_y,
+            scale,
+        }
+    } else {
+        VerticalMapping::Axis(
+            Axis::new(height, extent.height(), source_y, scale, axes.y)
+                .ok_or(ScanoutRejection::AxisOutOfBounds)?,
+        )
+    };
     Ok(Mapping {
         x,
         y,
@@ -101,6 +228,34 @@ fn mapping(
         bytes,
         stride: geometry_width as usize,
     })
+}
+
+/// Conservative guest-pixel range that VI resampling and upscaled compose taps
+/// touch along one axis.
+fn axis_source_range(
+    origin: u32,
+    output: u32,
+    extent: u32,
+    axis: ViScaleAxis,
+) -> std::ops::Range<u32> {
+    let offset = u64::from(axis.offset_u2_10());
+    let step = u64::from(axis.step_u2_10());
+    // When downscaling (`step > 1024`), upscaled sub-samples spread by up to
+    // +/-((scale - 1)/(2*scale)) * (step - 1024) around the native endpoints.
+    // Bounding by half of `(step - 1024)` covers every scale >= 1 while
+    // keeping exact 1:1 (`step <= 1024`, `offset & 0x3ff == 0`) tight.
+    let half_spread = step.saturating_sub(1024).div_ceil(2);
+    let first_offset = offset.saturating_sub(half_spread) >> ViScaleAxis::FRACTION_BITS;
+    let last = (offset + u64::from(output.saturating_sub(1)) * step + half_spread)
+        >> ViScaleAxis::FRACTION_BITS;
+    let extra = if (offset & 0x3ff) != 0 || (step & 0x3ff) != 0 || half_spread != 0 {
+        2
+    } else {
+        1
+    };
+    let start = (u64::from(origin) + first_offset).min(u64::from(extent)) as u32;
+    let limit = (u64::from(origin) + last + extra).min(u64::from(extent)) as u32;
+    start.min(limit)..limit
 }
 
 /// The rows of `key` the VI samples for `field`, clamped to the target.
@@ -114,13 +269,132 @@ pub(super) fn source_rows(
     };
     let stride = key.extent().width() * key.format().bytes_per_pixel();
     let first = regs.origin().saturating_sub(key.address().get()) / stride;
-    let axis = regs.resample().y;
-    let last = (u64::from(axis.offset_u2_10())
-        + u64::from(field.height().saturating_sub(1)) * u64::from(axis.step_u2_10()))
-        >> ViScaleAxis::FRACTION_BITS;
-    // One further row feeds the vertical interpolation.
-    let limit = (u64::from(first) + last + 2).min(u64::from(height)) as u32;
-    first.min(limit)..limit
+    if field.presentation().fade.is_some() {
+        let limit = (first + 2).min(height);
+        return first.min(limit)..limit;
+    }
+    if field.presentation().repeat_line {
+        let limit = (first + 1).min(height);
+        return first.min(limit)..limit;
+    }
+    axis_source_range(first, field.height(), height, regs.resample().y)
+}
+
+/// The columns of `key` the VI samples for `field`, clamped to the target.
+pub(super) fn source_cols(
+    field: &PresentedPostViField,
+    key: ColorTargetKey,
+) -> std::ops::Range<u32> {
+    let width = key.extent().width();
+    let Some(regs) = field.presentation().scanout.registers() else {
+        return 0..width;
+    };
+    let bpp = key.format().bytes_per_pixel();
+    let pixel_offset = regs.origin().saturating_sub(key.address().get()) / bpp;
+    let first = pixel_offset % width;
+    axis_source_range(first, field.width(), width, regs.resample().x)
+}
+
+/// Map a guest-framebuffer dirty-pixel bitmask (1 bit per guest pixel in
+/// `key`) onto a native-VI-pixel overlay bitmask (1 bit per native pixel in
+/// `tables`), marking any native pixel whose compose taps touch a CPU-modified
+/// guest pixel.
+pub(super) fn build_native_overlay_mask(
+    tables: &ComposeTables,
+    scale: u32,
+    guest_width: u32,
+    guest_dirty_words: &[u32],
+) -> Vec<u32> {
+    let native_pixels = tables.native_width as usize * tables.native_height as usize;
+    let mut mask = vec![0u32; native_pixels.div_ceil(32).max(1)];
+    let is_guest_dirty = |gx: u32, gy: u32| -> bool {
+        let idx = gy as usize * guest_width as usize + gx as usize;
+        guest_dirty_words
+            .get(idx >> 5)
+            .is_some_and(|word| (word & (1u32 << (idx & 31))) != 0)
+    };
+    let s = scale as usize;
+    let guest_x_range = |nx: usize| -> (u32, u32) {
+        match tables.mode {
+            PresentationComposeMode::NativeMean => {
+                let mut lo = u32::MAX;
+                let mut hi = 0u32;
+                for dx in 0..s {
+                    let gx = tables.xs[nx * s + dx] / scale;
+                    lo = lo.min(gx);
+                    hi = hi.max(gx);
+                }
+                (lo, hi)
+            }
+            PresentationComposeMode::Direct => {
+                let mut lo = u32::MAX;
+                let mut hi = 0u32;
+                for dx in 0..s {
+                    let packed = tables.xs[2 * (nx * s + dx)];
+                    let weight = tables.xs[2 * (nx * s + dx) + 1];
+                    let x0 = (packed & 0xffff) / scale;
+                    lo = lo.min(x0);
+                    hi = hi.max(x0);
+                    if weight != 0 {
+                        let x1 = (packed >> 16) / scale;
+                        lo = lo.min(x1);
+                        hi = hi.max(x1);
+                    }
+                }
+                (lo, hi)
+            }
+        }
+    };
+    let guest_y_range = |ny: usize| -> (u32, u32) {
+        match tables.mode {
+            PresentationComposeMode::NativeMean => {
+                let mut lo = u32::MAX;
+                let mut hi = 0u32;
+                for dy in 0..s {
+                    let gy = tables.ys[ny * s + dy] / scale;
+                    lo = lo.min(gy);
+                    hi = hi.max(gy);
+                }
+                (lo, hi)
+            }
+            PresentationComposeMode::Direct => {
+                let mut lo = u32::MAX;
+                let mut hi = 0u32;
+                for dy in 0..s {
+                    let packed = tables.ys[2 * (ny * s + dy)];
+                    let weight = tables.ys[2 * (ny * s + dy) + 1];
+                    let y0 = (packed & 0xffff) / scale;
+                    lo = lo.min(y0);
+                    hi = hi.max(y0);
+                    if weight != 0 {
+                        let y1 = (packed >> 16) / scale;
+                        lo = lo.min(y1);
+                        hi = hi.max(y1);
+                    }
+                }
+                (lo, hi)
+            }
+        }
+    };
+    let x_ranges: Vec<(u32, u32)> = (0..tables.native_width as usize)
+        .map(guest_x_range)
+        .collect();
+    for ny in 0..tables.native_height as usize {
+        let (y_lo, y_hi) = guest_y_range(ny);
+        let row_base = ny * tables.native_width as usize;
+        for (nx, &(x_lo, x_hi)) in x_ranges.iter().enumerate() {
+            'cell: for gy in y_lo..=y_hi {
+                for gx in x_lo..=x_hi {
+                    if is_guest_dirty(gx, gy) {
+                        let idx = row_base + nx;
+                        mask[idx >> 5] |= 1u32 << (idx & 31);
+                        break 'cell;
+                    }
+                }
+            }
+        }
+    }
+    mask
 }
 
 /// The exact sampling inputs of one compose, narrowed for device upload.
@@ -166,7 +440,10 @@ pub(super) fn tables(
         Ok(words)
     };
     let (xs, ys) = match mode {
-        PresentationComposeMode::NativeMean => (narrow(map.x.samples())?, narrow(map.y.samples())?),
+        PresentationComposeMode::NativeMean => (
+            narrow(map.x.samples())?,
+            narrow(map.y.samples().ok_or(UnsupportedScanout)?)?,
+        ),
         PresentationComposeMode::Direct => (pack(map.x.taps())?, pack(map.y.taps())?),
     };
     let geometry_width = u32::try_from(map.stride).map_err(|_| UnsupportedScanout)?;
@@ -198,7 +475,7 @@ pub(super) fn compose(
         return Err(UnsupportedScanout);
     }
     let x = map.x.samples();
-    let y = map.y.samples();
+    let y = map.y.samples().ok_or(UnsupportedScanout)?;
     let out = match scale {
         2 => raster::<2>(field.rgba8(), geometry_rgba8, map.stride, &x, &y),
         4 => raster::<4>(field.rgba8(), geometry_rgba8, map.stride, &x, &y),
@@ -295,6 +572,7 @@ fn direct_raster(
     out
 }
 
+#[derive(Clone, Copy)]
 struct Axis {
     count: u32,
     origin: i64,
@@ -1059,6 +1337,109 @@ mod tests {
                 compose(&field_at_row_one, key, scale, &geometry[1..]),
                 Err(PresentationGeometryUnavailable::UnsupportedScanout)
             );
+        }
+    }
+
+    #[test]
+    fn direct_compose_supports_subrect_horizontal_origin_repeat_line_and_fade() {
+        let key = ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalMemoryLayout::try_new(8192)
+                .unwrap()
+                .address(4096)
+                .unwrap(),
+            crate::ColorTargetExtent::try_new(6, 4).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        // Subrect scanout starting at (source_x=2, source_y=1) with output 3x2.
+        let mut words = [0u32; 14];
+        words[0] = 0x13202;
+        words[1] = 4096 + (6 + 2) * 2;
+        words[2] = 6;
+        words[9] = (12 << 16) | 15;
+        words[10] = (20 << 16) | 24;
+        words[12] = 1024;
+        words[13] = 1024;
+        let subrect = PresentedPostViField::rgba8888(
+            ViPresentation {
+                blanked: false,
+                fade: None,
+                repeat_line: false,
+                noise_seed: 1,
+                scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(words)),
+            },
+            3,
+            2,
+            vec![255; 3 * 2 * 4],
+        )
+        .unwrap();
+        assert_eq!(source_rows(&subrect, key), 1..3);
+        assert_eq!(source_cols(&subrect, key), 2..5);
+        for scale in [2u32, 4] {
+            let t = tables(&subrect, key, scale, PresentationComposeMode::Direct).unwrap();
+            assert_eq!(t.xs[0] & 0xffff, 2 * scale);
+            assert_eq!(t.ys[0] & 0xffff, scale);
+        }
+
+        // Repeat-line scanout repeats source_y in Direct mode, refuses NativeMean.
+        let mut repeat_pres = subrect.presentation();
+        repeat_pres.repeat_line = true;
+        let repeat_field =
+            PresentedPostViField::rgba8888(repeat_pres, 3, 2, vec![255; 3 * 2 * 4]).unwrap();
+        assert_eq!(source_rows(&repeat_field, key), 1..2);
+        let t = tables(&repeat_field, key, 2, PresentationComposeMode::Direct).unwrap();
+        assert_eq!(t.ys.len(), 2 * 2 * 2);
+        assert_eq!(t.ys[0] & 0xffff, 2);
+        assert_eq!(t.ys[2] & 0xffff, 3);
+        assert_eq!(t.ys[4] & 0xffff, 2);
+        assert_eq!(t.ys[6] & 0xffff, 3);
+        assert_eq!(
+            tables(&repeat_field, key, 2, PresentationComposeMode::NativeMean).err(),
+            Some(PresentationGeometryUnavailable::UnsupportedScanout)
+        );
+
+        // Fade scanout blends source_y and source_y + 1 in Direct mode.
+        let mut fade_pres = subrect.presentation();
+        fade_pres.fade = Some(512);
+        let fade_field =
+            PresentedPostViField::rgba8888(fade_pres, 3, 2, vec![255; 3 * 2 * 4]).unwrap();
+        assert_eq!(source_rows(&fade_field, key), 1..3);
+        let t = tables(&fade_field, key, 2, PresentationComposeMode::Direct).unwrap();
+        assert_eq!(t.ys[0] & 0xffff, 2);
+        assert_eq!(t.ys[0] >> 16, 4);
+        assert_eq!(t.ys[1], 1024);
+    }
+
+    #[test]
+    fn axis_source_range_covers_all_taps_for_downscaling_steps() {
+        for origin in [0u32, 3] {
+            for offset in [0u32, 256, 512, 1024, 1536] {
+                for step in [512u32, 1024, 1536, 2048, 3072, 4095] {
+                    let axis = ViScaleAxis::from_register((offset << 16) | step);
+                    let output = 12u32;
+                    let extent = 64u32;
+                    let range = axis_source_range(origin, output, extent, axis);
+                    for scale in [2u32, 4, 8] {
+                        let Some(mapped) = Axis::new(output, extent, origin, scale, axis) else {
+                            continue;
+                        };
+                        for tap in mapped.taps() {
+                            let lo = tap.lo as u32 / scale;
+                            assert!(
+                                range.contains(&lo),
+                                "origin={origin} offset={offset} step={step} scale={scale}: lo={lo} outside {range:?}"
+                            );
+                            if tap.weight != 0 {
+                                let hi = tap.hi as u32 / scale;
+                                assert!(
+                                    range.contains(&hi),
+                                    "origin={origin} offset={offset} step={step} scale={scale}: hi={hi} outside {range:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

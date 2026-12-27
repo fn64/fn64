@@ -14,9 +14,10 @@ use fn64_render::{RenderError, ResidentPresentationImage};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Ready slot, presenter staging and one image in flight; anything beyond is
-/// allocated unpooled rather than overwritten while a holder may sample it.
-const POOLED_OUTPUTS: usize = 3;
+/// Four ready slots, one presenter staging slot, and one image in flight;
+/// anything beyond is allocated unpooled rather than overwritten while a
+/// holder may sample it.
+const POOLED_OUTPUTS: usize = 6;
 
 /// One composed RGBA8 image in device memory.
 ///
@@ -143,9 +144,9 @@ impl StorageBuffer {
         }
     }
 
-    fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> wgpu::Buffer {
-        let size = bytes.len() as u64;
-        let buffer = match &self.buffer {
+    fn reserve(&mut self, device: &wgpu::Device, byte_len: usize) -> wgpu::Buffer {
+        let size = byte_len as u64;
+        match &self.buffer {
             Some(buffer) if buffer.size() >= size => buffer.clone(),
             _ => {
                 let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -157,7 +158,11 @@ impl StorageBuffer {
                 self.buffer = Some(buffer.clone());
                 buffer
             }
-        };
+        }
+    }
+
+    fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> wgpu::Buffer {
+        let buffer = self.reserve(device, bytes.len());
         #[cfg(feature = "field-costs")]
         let _upload = fn64_runtime::field_costs::upload(bytes.len());
         queue.write_buffer(&buffer, 0, bytes);
@@ -165,9 +170,21 @@ impl StorageBuffer {
     }
 }
 
+/// Source of the native post-VI RGBA8 image fed into [`GpuComposer`].
+///
+/// When VI scanout already produced a [`GpuComposedImage`] on the same device
+/// with a 256-byte-aligned row pitch (all standard N64 VI widths: 256, 320,
+/// 384, 512, 640), [`Self::ResidentTexture`] copies GPU-to-GPU inside the
+/// compose encoder with zero CPU readback and zero `device.poll(Wait)` stalls.
+pub(super) enum NativeComposeInput<'a> {
+    HostBytes(&'a [u8]),
+    ResidentTexture(&'a wgpu::Texture),
+}
+
 /// One prepared dispatch; encode it against the geometry raster it was sized for.
 pub(super) struct PreparedCompose {
-    bind_inputs: [wgpu::Buffer; 4],
+    bind_inputs: [wgpu::Buffer; 5],
+    native_copy: Option<(wgpu::Texture, u32, u32)>,
     mode: PresentationComposeMode,
     /// Invocation grid: one per native pixel or one per output texel.
     dispatch: (u32, u32),
@@ -185,6 +202,11 @@ pub(super) struct GpuComposer {
     native: StorageBuffer,
     xs: StorageBuffer,
     ys: StorageBuffer,
+    overlay_mask: StorageBuffer,
+    dummy_overlay_mask: wgpu::Buffer,
+    cached_xs: Vec<u32>,
+    cached_ys: Vec<u32>,
+    upload_scratch: Vec<u8>,
     pool: Vec<Arc<GpuComposedImage>>,
 }
 
@@ -224,6 +246,13 @@ impl GpuComposer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let dummy_overlay_mask = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-presentation-compose-overlay-mask-dummy"),
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&dummy_overlay_mask, 0, &[0u8; 4]);
         Self {
             device: device.clone(),
             queue: queue.clone(),
@@ -234,6 +263,11 @@ impl GpuComposer {
             native: StorageBuffer::new("fn64-presentation-detail-compose-native"),
             xs: StorageBuffer::new("fn64-presentation-detail-compose-axis-x"),
             ys: StorageBuffer::new("fn64-presentation-detail-compose-axis-y"),
+            overlay_mask: StorageBuffer::new("fn64-presentation-compose-overlay-mask"),
+            dummy_overlay_mask,
+            cached_xs: Vec::new(),
+            cached_ys: Vec::new(),
+            upload_scratch: Vec::new(),
             pool: Vec::new(),
         }
     }
@@ -286,23 +320,29 @@ impl GpuComposer {
         tables: &ComposeTables,
         scale: u32,
     ) -> PreparedCompose {
-        self.prepare_visible(native_rgba8, tables, scale, 0..tables.native_width)
+        self.prepare_visible(
+            NativeComposeInput::HostBytes(native_rgba8),
+            tables,
+            scale,
+            0..tables.native_width,
+            None,
+        )
     }
 
-    /// Upload the native field and axis tables and choose an output image.
-    /// Native columns outside `visible` compose to black.
+    /// Upload the native field (or schedule a zero-readback GPU-to-GPU copy
+    /// from a same-device resident VI texture) and axis tables and choose an
+    /// output image. Native columns outside `visible` compose to black. When
+    /// `cpu_overlay_mask` is `Some`, set bits select live native VI pixels
+    /// instead of upscaled geometry so partial CPU RDRAM updates stay exact.
     pub(super) fn prepare_visible(
         &mut self,
-        native_rgba8: &[u8],
+        native_input: NativeComposeInput<'_>,
         tables: &ComposeTables,
         scale: u32,
         visible: std::ops::Range<u32>,
+        cpu_overlay_mask: Option<&[u32]>,
     ) -> PreparedCompose {
-        assert_eq!(
-            native_rgba8.len(),
-            tables.native_width as usize * tables.native_height as usize * 4,
-            "native field bytes must match its extent"
-        );
+        let native_bytes = tables.native_width as usize * tables.native_height as usize * 4;
         let words = match tables.mode {
             PresentationComposeMode::NativeMean => 1,
             PresentationComposeMode::Direct => 2,
@@ -315,26 +355,89 @@ impl GpuComposer {
             tables.ys.len(),
             (tables.native_height * scale * words) as usize
         );
-        // Columns are at most 1023: bit 0 gamma, then two eleven-bit bounds.
-        let output = u32::from(tables.gamma) | visible.start << 1 | visible.end << 12;
-        let params: Vec<u8> = [tables.native_width, tables.native_height, scale, output]
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect();
+        let has_overlay = cpu_overlay_mask.is_some();
+        // Columns are at most 1023: bit 0 gamma, bits 1..12 / 12..23 visible
+        // columns, bit 23 partial CPU overlay mask active.
+        let output = u32::from(tables.gamma)
+            | visible.start << 1
+            | visible.end << 12
+            | u32::from(has_overlay) << 23;
+        let mut params = [0u8; 16];
+        params[0..4].copy_from_slice(&tables.native_width.to_le_bytes());
+        params[4..8].copy_from_slice(&tables.native_height.to_le_bytes());
+        params[8..12].copy_from_slice(&scale.to_le_bytes());
+        params[12..16].copy_from_slice(&output.to_le_bytes());
         #[cfg(feature = "field-costs")]
         let _upload = fn64_runtime::field_costs::upload(params.len());
         self.queue.write_buffer(&self.params, 0, &params);
         #[cfg(feature = "field-costs")]
         drop(_upload);
-        let words = |values: &[u32]| -> Vec<u8> {
-            values
-                .iter()
-                .flat_map(|value| value.to_le_bytes())
-                .collect()
+        let (native, native_copy) = match native_input {
+            NativeComposeInput::HostBytes(native_rgba8) => {
+                assert_eq!(
+                    native_rgba8.len(),
+                    native_bytes,
+                    "native field bytes must match its extent"
+                );
+                (
+                    self.native.write(&self.device, &self.queue, native_rgba8),
+                    None,
+                )
+            }
+            NativeComposeInput::ResidentTexture(texture) => {
+                assert_eq!(
+                    (texture.width(), texture.height()),
+                    (tables.native_width, tables.native_height),
+                    "resident native texture extent must match tables"
+                );
+                assert!(
+                    (tables.native_width * 4).is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+                    "resident native GPU copy requires 256-byte-aligned row pitch"
+                );
+                (
+                    self.native.reserve(&self.device, native_bytes),
+                    Some((texture.clone(), tables.native_width, tables.native_height)),
+                )
+            }
         };
-        let native = self.native.write(&self.device, &self.queue, native_rgba8);
-        let xs = self.xs.write(&self.device, &self.queue, &words(&tables.xs));
-        let ys = self.ys.write(&self.device, &self.queue, &words(&tables.ys));
+        let xs = if self.xs.buffer.is_some() && self.cached_xs == tables.xs {
+            self.xs.buffer.as_ref().unwrap().clone()
+        } else {
+            self.upload_scratch.clear();
+            self.upload_scratch.reserve(tables.xs.len() * 4);
+            for value in &tables.xs {
+                self.upload_scratch.extend_from_slice(&value.to_le_bytes());
+            }
+            self.cached_xs.clear();
+            self.cached_xs.extend_from_slice(&tables.xs);
+            self.xs
+                .write(&self.device, &self.queue, &self.upload_scratch)
+        };
+        let ys = if self.ys.buffer.is_some() && self.cached_ys == tables.ys {
+            self.ys.buffer.as_ref().unwrap().clone()
+        } else {
+            self.upload_scratch.clear();
+            self.upload_scratch.reserve(tables.ys.len() * 4);
+            for value in &tables.ys {
+                self.upload_scratch.extend_from_slice(&value.to_le_bytes());
+            }
+            self.cached_ys.clear();
+            self.cached_ys.extend_from_slice(&tables.ys);
+            self.ys
+                .write(&self.device, &self.queue, &self.upload_scratch)
+        };
+        let overlay_mask = match cpu_overlay_mask {
+            Some(mask) => {
+                self.upload_scratch.clear();
+                self.upload_scratch.reserve(mask.len() * 4);
+                for value in mask {
+                    self.upload_scratch.extend_from_slice(&value.to_le_bytes());
+                }
+                self.overlay_mask
+                    .write(&self.device, &self.queue, &self.upload_scratch)
+            }
+            None => self.dummy_overlay_mask.clone(),
+        };
         let output = self.acquire(tables.native_width * scale, tables.native_height * scale);
         let dispatch = match tables.mode {
             PresentationComposeMode::NativeMean => (tables.native_width, tables.native_height),
@@ -343,7 +446,8 @@ impl GpuComposer {
             }
         };
         PreparedCompose {
-            bind_inputs: [self.params.clone(), native, xs, ys],
+            bind_inputs: [self.params.clone(), native, xs, ys, overlay_mask],
+            native_copy,
             mode: tables.mode,
             dispatch,
             geometry: (tables.geometry_width, tables.geometry_height),
@@ -364,7 +468,25 @@ impl GpuComposer {
             prepared.geometry,
             "compose geometry raster extent"
         );
-        let [params, native, xs, ys] = &prepared.bind_inputs;
+        let [params, native, xs, ys, overlay_mask] = &prepared.bind_inputs;
+        if let Some((source_texture, width, height)) = &prepared.native_copy {
+            encoder.copy_texture_to_buffer(
+                source_texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: native,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: Some(*height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: *width,
+                    height: *height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         let pipeline = match prepared.mode {
             PresentationComposeMode::NativeMean => &self.native_mean,
             PresentationComposeMode::Direct => &self.direct,
@@ -401,6 +523,10 @@ impl GpuComposer {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(&output_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: overlay_mask.as_entire_binding(),
                 },
             ],
         });
@@ -1025,5 +1151,105 @@ mod tests {
             Some(fn64_render::PresentationGeometryUnavailable::UnsupportedScanout)
         );
         assert!(detail::tables(&field, key, 8, PresentationComposeMode::Direct).is_ok());
+    }
+
+    #[test]
+    fn required_host_resident_native_texture_matches_host_bytes() {
+        let (device, queue, poll_timeout) = device();
+        let mut composer = GpuComposer::new(&device, &queue, poll_timeout);
+        let (width, height) = (64u32, 16u32);
+        let native_rgba8 = image(width, height, |x, y| {
+            opaque(
+                MATERIALS[((x / 4 + y / 3 * 5) as usize) % MATERIALS.len()],
+                255,
+            )
+        });
+        let scene = Scene {
+            name: "aligned resident native",
+            native: (width, height),
+            target: (width, height),
+            origin_row: 0,
+            x_scale: 1024,
+            y_scale: 1024,
+            native_rgba8: native_rgba8.clone(),
+            geometry: Box::new(move |s| {
+                image(width * s, height * s, move |x, y| {
+                    let (nx, ny) = (x / s, y / s);
+                    opaque(
+                        MATERIALS[((nx / 4 + ny / 3 * 5 + 1) as usize) % MATERIALS.len()],
+                        0,
+                    )
+                })
+            }),
+        };
+        let (field, key) = field(&scene);
+        let resident_native = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test-resident-native"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            resident_native.as_image_copy(),
+            &native_rgba8,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            resident_native.size(),
+        );
+        // Mark a few pixels in a partial CPU overlay mask as well.
+        let mut overlay_mask = vec![0u32; (width * height).div_ceil(32) as usize];
+        overlay_mask[0] = 0b0001_0101;
+
+        for mode in [
+            PresentationComposeMode::Direct,
+            PresentationComposeMode::NativeMean,
+        ] {
+            for scale in [2u32, 4] {
+                let geometry = (scene.geometry)(scale);
+                let tables = detail::tables(&field, key, scale, mode).unwrap();
+                let raster = geometry_texture(
+                    &device,
+                    &queue,
+                    tables.geometry_width,
+                    tables.geometry_height,
+                    &geometry,
+                );
+                let visible = 0..tables.native_width;
+                let prepared_host = composer.prepare_visible(
+                    NativeComposeInput::HostBytes(field.rgba8()),
+                    &tables,
+                    scale,
+                    visible.clone(),
+                    Some(&overlay_mask),
+                );
+                composer.submit(&raster, &prepared_host);
+                let expected = prepared_host.output.read_rgba8().unwrap();
+
+                let prepared_resident = composer.prepare_visible(
+                    NativeComposeInput::ResidentTexture(&resident_native),
+                    &tables,
+                    scale,
+                    visible,
+                    Some(&overlay_mask),
+                );
+                composer.submit(&raster, &prepared_resident);
+                let actual = prepared_resident.output.read_rgba8().unwrap();
+                assert_eq!(
+                    actual, expected,
+                    "resident native texture path must match host bytes for {mode:?} at {scale}x"
+                );
+            }
+        }
     }
 }

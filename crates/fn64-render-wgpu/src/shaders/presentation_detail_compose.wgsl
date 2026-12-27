@@ -12,7 +12,7 @@ struct ComposeParams {
     height: u32,
     scale: u32,
     // Bits 1..12 and 12..23: the native columns outside the VI's horizontal
-    // guard bands, half open.
+    // guard bands, half open. Bit 23: partial CPU overlay mask active.
     output: u32,
 }
 
@@ -23,10 +23,12 @@ struct ComposeParams {
 @group(0) @binding(3) var<storage, read> axis_y: array<u32>;
 @group(0) @binding(4) var geometry: texture_2d<f32>;
 @group(0) @binding(5) var composed: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(6) var<storage, read> cpu_overlay_mask: array<u32>;
 
 const MATERIAL_TOLERANCE: i32 = 16;
 const FILTERED_MATERIAL_TOLERANCE: i32 = 32;
 const MIN_EDGE_CONTRAST: i32 = 33;
+const HAS_CPU_OVERLAY: u32 = 1u << 23u;
 
 fn unpack_rgba8(word: u32) -> vec4<i32> {
     return vec4<i32>(
@@ -106,6 +108,16 @@ fn compose_detail(@builtin(global_invocation_id) id: vec3<u32>) {
         for (var dy = 0u; dy < s; dy++) {
             for (var dx = 0u; dx < s; dx++) {
                 store_rgba8(x * s + dx, y * s + dy, vec4<i32>(0, 0, 0, base.w));
+            }
+        }
+        return;
+    }
+    let native_idx = y * w + x;
+    if (params.output & HAS_CPU_OVERLAY) != 0u
+        && (cpu_overlay_mask[native_idx >> 5u] & (1u << (native_idx & 31u))) != 0u {
+        for (var dy = 0u; dy < s; dy++) {
+            for (var dx = 0u; dx < s; dx++) {
+                store_rgba8(x * s + dx, y * s + dy, base);
             }
         }
         return;

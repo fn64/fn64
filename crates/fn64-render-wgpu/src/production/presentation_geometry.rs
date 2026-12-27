@@ -21,6 +21,140 @@ use std::{borrow::Cow, collections::HashMap};
 
 use std::sync::{atomic::Ordering, Arc};
 
+/// Granular diagnostic naming why upscaled presentation fell back to 1x native.
+///
+/// Maps 1:1 onto a [`fn64_render::PresentationGeometryUnavailable`] refusal
+/// while preserving the exact sub-cause for side-panel and trace reporting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentationFallbackDiagnostic {
+    NotRequested,
+    AwaitingPublishedTarget,
+    HistoryEmpty,
+    HistoryUnsupportedDraw,
+    HistoryPackedFill,
+    HistoryNoGuestBytes,
+    HistoryUnknownDepth,
+    HistoryTooManyDraws,
+    HistoryPacketUnprepared,
+    ScanoutMissingRegisters,
+    ScanoutBlanked,
+    ScanoutUnsupportedScaleOrMode,
+    ScanoutPixelFormatMismatch,
+    ScanoutWidthMismatch,
+    ScanoutOriginOutOfBounds,
+    ScanoutNativeMeanFiltered,
+    ScanoutAxisOutOfBounds,
+    ScanoutExtentTooLarge,
+    GuestFramebufferOverwritten {
+        dirty_pixels: u32,
+        sampled_pixels: u32,
+    },
+    SettingChanged,
+    GpuRenderFailed,
+    WorkerSuperseded,
+    WorkerTimedOut,
+    WorkerUnavailable,
+}
+
+impl PresentationFallbackDiagnostic {
+    pub const fn refusal(self) -> Refusal {
+        match self {
+            Self::NotRequested => Refusal::NotRequested,
+            Self::AwaitingPublishedTarget | Self::HistoryEmpty => Refusal::AwaitingPublishedTarget,
+            Self::HistoryUnsupportedDraw
+            | Self::HistoryPackedFill
+            | Self::HistoryNoGuestBytes
+            | Self::HistoryUnknownDepth
+            | Self::HistoryTooManyDraws
+            | Self::HistoryPacketUnprepared => Refusal::UnsupportedTask,
+            Self::ScanoutMissingRegisters
+            | Self::ScanoutBlanked
+            | Self::ScanoutUnsupportedScaleOrMode
+            | Self::ScanoutPixelFormatMismatch
+            | Self::ScanoutWidthMismatch
+            | Self::ScanoutOriginOutOfBounds
+            | Self::ScanoutNativeMeanFiltered
+            | Self::ScanoutAxisOutOfBounds
+            | Self::ScanoutExtentTooLarge => Refusal::UnsupportedScanout,
+            Self::GuestFramebufferOverwritten { .. } => Refusal::GuestFramebufferChanged,
+            Self::SettingChanged => Refusal::SettingChanged,
+            Self::GpuRenderFailed => Refusal::GpuRenderFailed,
+            Self::WorkerSuperseded => Refusal::Superseded,
+            Self::WorkerTimedOut => Refusal::TimedOut,
+            Self::WorkerUnavailable => Refusal::WorkerUnavailable,
+        }
+    }
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::NotRequested => "not-requested",
+            Self::AwaitingPublishedTarget => "awaiting-target",
+            Self::HistoryEmpty => "history-empty",
+            Self::HistoryUnsupportedDraw => "history-unsupported-draw",
+            Self::HistoryPackedFill => "history-packed-fill",
+            Self::HistoryNoGuestBytes => "history-no-guest-bytes",
+            Self::HistoryUnknownDepth => "history-unknown-depth",
+            Self::HistoryTooManyDraws => "history-too-many-draws",
+            Self::HistoryPacketUnprepared => "history-packet-unprepared",
+            Self::ScanoutMissingRegisters => "scanout-missing-registers",
+            Self::ScanoutBlanked => "scanout-blanked",
+            Self::ScanoutUnsupportedScaleOrMode => "scanout-unsupported-scale-or-mode",
+            Self::ScanoutPixelFormatMismatch => "scanout-pixel-format-mismatch",
+            Self::ScanoutWidthMismatch => "scanout-width-mismatch",
+            Self::ScanoutOriginOutOfBounds => "scanout-origin-out-of-bounds",
+            Self::ScanoutNativeMeanFiltered => "scanout-native-mean-filtered",
+            Self::ScanoutAxisOutOfBounds => "scanout-axis-out-of-bounds",
+            Self::ScanoutExtentTooLarge => "scanout-extent-too-large",
+            Self::GuestFramebufferOverwritten { .. } => "guest-fb-overwritten",
+            Self::SettingChanged => "setting-changed",
+            Self::GpuRenderFailed => "gpu-render-failed",
+            Self::WorkerSuperseded => "worker-superseded",
+            Self::WorkerTimedOut => "worker-timed-out",
+            Self::WorkerUnavailable => "worker-unavailable",
+        }
+    }
+
+    fn from_scanout(rejection: detail::ScanoutRejection) -> Self {
+        match rejection {
+            detail::ScanoutRejection::MissingRegisters => Self::ScanoutMissingRegisters,
+            detail::ScanoutRejection::Blanked => Self::ScanoutBlanked,
+            detail::ScanoutRejection::UnsupportedScaleOrMode => Self::ScanoutUnsupportedScaleOrMode,
+            detail::ScanoutRejection::PixelFormatMismatch => Self::ScanoutPixelFormatMismatch,
+            detail::ScanoutRejection::WidthMismatch => Self::ScanoutWidthMismatch,
+            detail::ScanoutRejection::OriginOutOfBounds => Self::ScanoutOriginOutOfBounds,
+            detail::ScanoutRejection::NativeMeanFiltered => Self::ScanoutNativeMeanFiltered,
+            detail::ScanoutRejection::AxisOutOfBounds => Self::ScanoutAxisOutOfBounds,
+        }
+    }
+
+    fn from_loss(loss: Option<replay::Loss>) -> Self {
+        match loss {
+            None => Self::HistoryPacketUnprepared,
+            Some(replay::Loss::UnsupportedDraw) => Self::HistoryUnsupportedDraw,
+            Some(replay::Loss::PackedFill) => Self::HistoryPackedFill,
+            Some(replay::Loss::NoGuestBytes) => Self::HistoryNoGuestBytes,
+            Some(replay::Loss::UnknownDepth) => Self::HistoryUnknownDepth,
+            Some(replay::Loss::TooManyDraws) => Self::HistoryTooManyDraws,
+            Some(replay::Loss::AlreadyLost) => Self::HistoryUnsupportedDraw,
+        }
+    }
+}
+
+impl std::fmt::Display for PresentationFallbackDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GuestFramebufferOverwritten {
+                dirty_pixels,
+                sampled_pixels,
+            } => write!(
+                f,
+                "guest-fb-overwritten ({dirty_pixels}/{sampled_pixels} sampled pixels modified)"
+            ),
+            other => f.write_str(other.code()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PresentationGeometryScale {
@@ -175,6 +309,23 @@ impl PresentationGeometryControl {
         due: &fn64_render::PresentedPostViField,
     ) -> Option<fn64_render::PresentedPostViField> {
         self.0.take(Some(due))
+    }
+
+    /// Take the completed result for `due`, waiting up to `max_wait` ONLY if
+    /// `due` is actively in flight on the presentation worker. Returns
+    /// immediately when `due` is already queued or not running.
+    pub fn take_completed_for_within(
+        &self,
+        due: &fn64_render::PresentedPostViField,
+        max_wait: std::time::Duration,
+    ) -> Option<fn64_render::PresentedPostViField> {
+        self.0.take_within(Some(due), max_wait)
+    }
+
+    /// Most recent granular fallback diagnostic recorded by the presentation
+    /// geometry offer/history/worker pipeline for side-panel inspection.
+    pub fn last_fallback_diagnostic(&self) -> Option<PresentationFallbackDiagnostic> {
+        self.0.last_fallback()
     }
 
     /// Successful GPU images published, including those still waiting for the window.
@@ -495,6 +646,7 @@ pub(super) struct CommittedGeometry {
     stamp: Option<u64>,
     histories: Histories,
     last_refusal: Refusal,
+    last_diagnostic: PresentationFallbackDiagnostic,
     worker_started: bool,
     previous_eligible: bool,
 }
@@ -526,6 +678,7 @@ impl LiveGeometry {
             stamp: None,
             histories: Histories::default(),
             last_refusal: Refusal::default(),
+            last_diagnostic: PresentationFallbackDiagnostic::AwaitingPublishedTarget,
             worker_started: false,
             previous_eligible: false,
         }
@@ -714,6 +867,7 @@ impl CommittedGeometry {
         if self.stamp != stamp {
             self.histories.clear();
             self.last_refusal = Refusal::AwaitingPublishedTarget;
+            self.last_diagnostic = PresentationFallbackDiagnostic::AwaitingPublishedTarget;
             self.stamp = stamp;
         }
         request
@@ -769,12 +923,12 @@ impl CommittedGeometry {
                 )
             })
             .collect();
-        let complete = self.histories.commit(
+        if let Err(loss) = self.histories.commit(
             packet.as_ref().map(|packet| (&packet.plan, &packet.inputs)),
             targets,
-        );
-        if !complete {
+        ) {
             self.last_refusal = Refusal::UnsupportedTask;
+            self.last_diagnostic = PresentationFallbackDiagnostic::from_loss(loss);
         }
     }
 
@@ -832,6 +986,25 @@ fn expand_seed(bank: &PublishedGeometry, scale: u32) -> Vec<u8> {
     seed
 }
 
+/// Maximum share of sampled guest pixels (numerator / denominator = 1 / 4,
+/// i.e. 25%) that a CPU/RDRAM partial overlay (e.g. HUD/text/debug banner)
+/// may modify while still compositing over the upscaled 3D geometry. Beyond
+/// this bound we fail closed to 1x native (`GuestFramebufferChanged`).
+const MAX_CPU_OVERLAY_NUMERATOR: u32 = 1;
+const MAX_CPU_OVERLAY_DENOMINATOR: u32 = 4;
+
+enum FramebufferMatch {
+    Exact,
+    PartialCpuOverlay {
+        dirty_words: Arc<Vec<u32>>,
+    },
+    Changed {
+        dirty_pixels: u32,
+        sampled_pixels: u32,
+    },
+}
+
+#[cfg(test)]
 fn physical_bytes_match(
     key: ColorTargetKey,
     rows: std::ops::Range<u32>,
@@ -856,17 +1029,131 @@ fn physical_bytes_match(
     }
 }
 
+/// Compare the VI-sampled rectangle (`rows` x `cols`) of `key` in live guest
+/// RDRAM against `bytes` (the RDP's last published target bytes).
+///
+/// - Fast path: word-by-word equality with zero allocations (`Exact`).
+/// - Bounded partial CPU edits (<= 25% of sampled pixels): records a 1-bit-per-
+///   guest-pixel dirty mask so GPU compose preserves live native VI pixels on
+///   CPU-written regions (`PartialCpuOverlay`).
+/// - Larger overwrites (> 25% of sampled pixels) or invalid bounds: fails
+///   closed (`Changed`).
+fn classify_physical_framebuffer_match(
+    key: ColorTargetKey,
+    rows: std::ops::Range<u32>,
+    cols: std::ops::Range<u32>,
+    bytes: &[u8],
+    memory: &fn64_runtime::PhysicalRdramRead<'_>,
+) -> FramebufferMatch {
+    if key.range().end() as usize > memory.len() || key.range().len() as usize != bytes.len() {
+        return FramebufferMatch::Changed {
+            dirty_pixels: 0,
+            sampled_pixels: 0,
+        };
+    }
+    let width = key.extent().width();
+    let height = key.extent().height();
+    let bpp = key.format().bytes_per_pixel();
+    let row_stride = width * bpp;
+    let base = key.address().get();
+    let sampled_rows = rows.end.saturating_sub(rows.start);
+    let sampled_cols = cols.end.saturating_sub(cols.start);
+    let sampled_pixels = sampled_rows.saturating_mul(sampled_cols);
+    if sampled_pixels == 0 {
+        return FramebufferMatch::Exact;
+    }
+
+    // Fast path: full-width 4-byte-aligned scan with zero allocations.
+    if cols.start == 0 && cols.end == width {
+        let start = base + rows.start * row_stride;
+        let slice = &bytes[(rows.start * row_stride) as usize..(rows.end * row_stride) as usize];
+        let exact = if start.is_multiple_of(4) && slice.len().is_multiple_of(4) {
+            slice.chunks_exact(4).enumerate().all(|(i, b)| {
+                memory.read_u32(fn64_runtime::RdramAddr::from_offset(start + i as u32 * 4))
+                    == u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+            })
+        } else {
+            slice.iter().enumerate().all(|(i, b)| {
+                memory.read_u8(fn64_runtime::RdramAddr::from_offset(start + i as u32)) == *b
+            })
+        };
+        if exact {
+            return FramebufferMatch::Exact;
+        }
+    }
+
+    // Slow path: pixel-exact diff over the sampled rectangle with early exit
+    // once dirty pixels exceed the partial CPU overlay budget.
+    let max_dirty = (u64::from(sampled_pixels) * u64::from(MAX_CPU_OVERLAY_NUMERATOR)
+        / u64::from(MAX_CPU_OVERLAY_DENOMINATOR)) as u32;
+    let total_pixels = (width as usize).saturating_mul(height as usize);
+    let mut dirty_words: Option<Vec<u32>> = None;
+    let mut dirty_pixels = 0u32;
+
+    for row in rows {
+        let row_byte_base = row * row_stride;
+        let row_rdram_base = base + row_byte_base;
+        let row_pixel_base = (row * width) as usize;
+        for col in cols.clone() {
+            let byte_off = (row_byte_base + col * bpp) as usize;
+            let addr = row_rdram_base + col * bpp;
+            let differs = match bpp {
+                2 => {
+                    let expected = u16::from_be_bytes([bytes[byte_off], bytes[byte_off + 1]]);
+                    memory.read_u16(fn64_runtime::RdramAddr::from_offset(addr)) != expected
+                }
+                4 => {
+                    let expected = u32::from_be_bytes([
+                        bytes[byte_off],
+                        bytes[byte_off + 1],
+                        bytes[byte_off + 2],
+                        bytes[byte_off + 3],
+                    ]);
+                    memory.read_u32(fn64_runtime::RdramAddr::from_offset(addr)) != expected
+                }
+                _ => (0..bpp).any(|i| {
+                    memory.read_u8(fn64_runtime::RdramAddr::from_offset(addr + i))
+                        != bytes[byte_off + i as usize]
+                }),
+            };
+            if differs {
+                dirty_pixels += 1;
+                if dirty_pixels > max_dirty {
+                    return FramebufferMatch::Changed {
+                        dirty_pixels,
+                        sampled_pixels,
+                    };
+                }
+                let words = dirty_words.get_or_insert_with(|| vec![0u32; total_pixels.div_ceil(32)]);
+                let idx = row_pixel_base + col as usize;
+                words[idx >> 5] |= 1u32 << (idx & 31);
+            }
+        }
+    }
+    match dirty_words {
+        None => FramebufferMatch::Exact,
+        Some(words) => FramebufferMatch::PartialCpuOverlay {
+            dirty_words: Arc::new(words),
+        },
+    }
+}
+
 impl CommittedGeometry {
     fn prepare_field(
         &mut self,
         field: &fn64_render::PresentedPostViField,
         memory: &fn64_runtime::PhysicalRdramRead<'_>,
-    ) -> Result<worker::Job, Refusal> {
-        let (stamp, scale) = self.sync().ok_or(Refusal::NotRequested)?;
+    ) -> Result<worker::Job, PresentationFallbackDiagnostic> {
+        let (stamp, scale) = self
+            .sync()
+            .ok_or(PresentationFallbackDiagnostic::NotRequested)?;
         let vi = field.presentation();
-        let regs = vi.scanout.registers().ok_or(Refusal::UnsupportedScanout)?;
-        if vi.blanked || vi.fade.is_some() || vi.repeat_line {
-            return Err(Refusal::UnsupportedScanout);
+        let regs = vi
+            .scanout
+            .registers()
+            .ok_or(PresentationFallbackDiagnostic::ScanoutMissingRegisters)?;
+        if vi.blanked {
+            return Err(PresentationFallbackDiagnostic::ScanoutBlanked);
         }
         let bank = self
             .histories
@@ -879,16 +1166,16 @@ impl CommittedGeometry {
             })
             // Declared extents can overlap; the nearest base owns the origin.
             .max_by_key(|bank| bank.key.address().get())
-            .ok_or(self.last_refusal)?;
+            .ok_or(self.last_diagnostic)?;
         bank.presented = true;
         let mode = stamp_mode(stamp);
-        extents(bank.key, scale).ok_or(Refusal::UnsupportedScanout)?;
-        if !detail::supports(field, bank.key, scale.factor(), mode) {
-            return Err(Refusal::UnsupportedScanout);
+        extents(bank.key, scale).ok_or(PresentationFallbackDiagnostic::ScanoutExtentTooLarge)?;
+        if let Err(rejection) = detail::check_support(field, bank.key, scale.factor(), mode) {
+            return Err(PresentationFallbackDiagnostic::from_scanout(rejection));
         }
         // Nothing the RDP drew is on screen: guest pixels are the image.
         if bank.ops.is_empty() {
-            return Err(Refusal::AwaitingPublishedTarget);
+            return Err(PresentationFallbackDiagnostic::HistoryEmpty);
         }
         let geometry = PublishedGeometry {
             key: bank.key,
@@ -901,20 +1188,38 @@ impl CommittedGeometry {
         let resident = self
             .histories
             .published(geometry.key)
-            .ok_or(Refusal::AwaitingPublishedTarget)?;
+            .ok_or(PresentationFallbackDiagnostic::AwaitingPublishedTarget)?;
         let rows = detail::source_rows(field, geometry.key);
-        if !physical_bytes_match(geometry.key, rows, &resident.bytes, memory) {
-            return Err(Refusal::GuestFramebufferChanged);
-        }
+        let cols = detail::source_cols(field, geometry.key);
+        let cpu_overlay_dirty = match classify_physical_framebuffer_match(
+            geometry.key,
+            rows,
+            cols,
+            &resident.bytes,
+            memory,
+        ) {
+            FramebufferMatch::Exact => None,
+            FramebufferMatch::PartialCpuOverlay { dirty_words } => Some(dirty_words),
+            FramebufferMatch::Changed {
+                dirty_pixels,
+                sampled_pixels,
+            } => {
+                return Err(PresentationFallbackDiagnostic::GuestFramebufferOverwritten {
+                    dirty_pixels,
+                    sampled_pixels,
+                });
+            }
+        };
         // Settings can change on the host while the retrace verifies guest bytes.
         let epoch = self.control().0.epoch();
         if epoch.scale != stamp {
-            return Err(Refusal::SettingChanged);
+            return Err(PresentationFallbackDiagnostic::SettingChanged);
         }
         Ok(worker::Job {
             epoch,
             native: field.share_native_field(),
             geometry,
+            cpu_overlay_dirty,
         })
     }
 
@@ -933,29 +1238,41 @@ impl CommittedGeometry {
         field: &fn64_render::PresentedPostViField,
         memory: &fn64_runtime::PhysicalRdramRead<'_>,
     ) -> Refusal {
+        let control = self.control();
         let job = match self.prepare_field(field, memory) {
             Ok(job) => job,
-            Err(reason) => {
+            Err(diagnostic) => {
+                let reason = diagnostic.refusal();
+                control.0.record_fallback(diagnostic);
                 trace::record(
                     trace::Kind::OfferRefused,
                     field.presentation().noise_seed,
                     reason as u64,
                     trace::NONE,
                 );
-                if self.previous_eligible {
-                    self.control().0.invalidate_scene();
+                // Only invalidate already-queued results on true scene/format
+                // incompatibility — never discard a valid completed frame due
+                // to a transient blank or setting race.
+                let invalidates_scene = matches!(
+                    reason,
+                    Refusal::GuestFramebufferChanged
+                        | Refusal::UnsupportedTask
+                        | Refusal::UnsupportedScanout
+                );
+                if self.previous_eligible && invalidates_scene {
+                    control.0.invalidate_scene();
                     self.previous_eligible = false;
                 }
                 return reason;
             }
         };
-        let control = self.control();
         self.previous_eligible = true;
         if let Err(reason) = control.0.submit(job) {
             return reason;
         }
         if !self.worker_started {
             if let Err(reason) = control.0.start(worker_renderer(Arc::clone(&control.0))) {
+                control.0.record_fallback(PresentationFallbackDiagnostic::WorkerUnavailable);
                 control.0.close();
                 return reason;
             }
@@ -1024,6 +1341,7 @@ fn worker_renderer(
             epoch,
             mut native,
             geometry,
+            cpu_overlay_dirty,
         } = job;
         let image = (|| {
             let pipeline = pipe
@@ -1035,6 +1353,7 @@ fn worker_renderer(
             if pipeline.geometry_span_key().is_some()
                 || !pipeline.supports_geometry_replay_extent(extent)
             {
+                shared.record_fallback(PresentationFallbackDiagnostic::GpuRenderFailed);
                 return Err(Refusal::GpuRenderFailed);
             }
             let scale = geometry.scale.factor();
@@ -1055,7 +1374,36 @@ fn worker_renderer(
                     pipeline.poll_timeout(),
                 )
             });
-            let prepared = composer.prepare_visible(native.rgba8(), &tables, scale, visible);
+            let native_overlay_mask = cpu_overlay_dirty.as_deref().map(|dirty| {
+                detail::build_native_overlay_mask(
+                    &tables,
+                    scale,
+                    geometry.key.extent().width(),
+                    dirty,
+                )
+            });
+            let resident_native = native
+                .resident_image()
+                .and_then(|img| img.as_any().downcast_ref::<GpuComposedImage>())
+                .filter(|img| {
+                    img.device() == pipeline.device()
+                        && img.texture().usage().contains(wgpu::TextureUsages::COPY_SRC)
+                        && (tables.native_width * 4)
+                            .is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+                        && (img.texture().width(), img.texture().height())
+                            == (tables.native_width, tables.native_height)
+                });
+            let native_input = match resident_native {
+                Some(img) => gpu_compose::NativeComposeInput::ResidentTexture(img.texture()),
+                None => gpu_compose::NativeComposeInput::HostBytes(native.rgba8()),
+            };
+            let prepared = composer.prepare_visible(
+                native_input,
+                &tables,
+                scale,
+                visible,
+                native_overlay_mask.as_deref(),
+            );
             let reuse = !shared.raster_reuse_disabled.load(Ordering::Acquire)
                 && cached.as_ref().is_some_and(|cached| {
                     cached.stamp == epoch.scale
@@ -1113,6 +1461,7 @@ fn worker_renderer(
                     if trace::armed() {
                         eprintln!("[fn64-geometry-trace] raster refused: {error}");
                     }
+                    shared.record_fallback(PresentationFallbackDiagnostic::GpuRenderFailed);
                     Refusal::GpuRenderFailed
                 })?;
                 cached = Some(CachedRaster {
@@ -1382,5 +1731,97 @@ mod tests {
             &bytes,
             &fn64_runtime::PhysicalRdramRead::from_storage(&storage)
         ));
+    }
+
+    #[test]
+    fn partial_cpu_overlay_classifier_admits_bounded_hud_and_rejects_full_overwrite() {
+        let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x800000).unwrap();
+        let key = ColorTargetKey::try_new(
+            layout.address(0x100).unwrap(),
+            crate::ColorTargetExtent::try_new(8, 4).unwrap(),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let bytes = vec![0x33u8; (8 * 4 * 2) as usize];
+        let mut storage = vec![0u8; layout.bytes() as usize];
+        for (i, &byte) in bytes.iter().enumerate() {
+            storage[(0x100 + i) ^ 3] = byte;
+        }
+        // Unsampled row 3 modified while VI samples rows 0..3 -> still Exact.
+        storage[(0x100 + 3 * 16) ^ 3] ^= 0xff;
+        assert!(matches!(
+            classify_physical_framebuffer_match(
+                key,
+                0..3,
+                0..8,
+                &bytes,
+                &fn64_runtime::PhysicalRdramRead::from_storage(&storage)
+            ),
+            FramebufferMatch::Exact
+        ));
+        // Unsampled column 7 modified while VI samples cols 0..7 -> still Exact.
+        storage[(0x100 + 7 * 2) ^ 3] ^= 0xff;
+        assert!(matches!(
+            classify_physical_framebuffer_match(
+                key,
+                0..3,
+                0..7,
+                &bytes,
+                &fn64_runtime::PhysicalRdramRead::from_storage(&storage)
+            ),
+            FramebufferMatch::Exact
+        ));
+        // 2 of 24 sampled pixels modified (~8% <= 25%) -> PartialCpuOverlay with exact bitmask.
+        storage[(0x100 + 2) ^ 3] ^= 0xff; // (x=1, y=0)
+        storage[(0x100 + 16 + 4) ^ 3] ^= 0xff; // (x=2, y=1) -> idx 10
+        match classify_physical_framebuffer_match(
+            key,
+            0..3,
+            0..7,
+            &bytes,
+            &fn64_runtime::PhysicalRdramRead::from_storage(&storage),
+        ) {
+            FramebufferMatch::PartialCpuOverlay { dirty_words } => {
+                let dirty_pixels: u32 = dirty_words.iter().map(|w| w.count_ones()).sum();
+                assert_eq!(dirty_pixels, 2);
+                assert_ne!(dirty_words[0] & (1 << 1), 0);
+                assert_ne!(dirty_words[0] & (1 << 10), 0);
+                assert_eq!(dirty_words[0] & (1 << 0), 0);
+            }
+            other => panic!("expected PartialCpuOverlay, got {:?}", std::mem::discriminant(&other)),
+        }
+        // Overwriting > 25% of sampled pixels fails closed to Changed.
+        for col in 0..7 {
+            storage[(0x100 + col * 2) ^ 3] ^= 0xaa;
+        }
+        assert!(matches!(
+            classify_physical_framebuffer_match(
+                key,
+                0..3,
+                0..7,
+                &bytes,
+                &fn64_runtime::PhysicalRdramRead::from_storage(&storage)
+            ),
+            FramebufferMatch::Changed { .. }
+        ));
+    }
+
+    #[test]
+    fn fallback_diagnostics_map_to_expected_refusals_and_labels() {
+        let diag = PresentationFallbackDiagnostic::GuestFramebufferOverwritten {
+            dirty_pixels: 500,
+            sampled_pixels: 1000,
+        };
+        assert_eq!(diag.refusal(), Refusal::GuestFramebufferChanged);
+        assert_eq!(diag.refusal().label(), "guest-fb-changed");
+        assert!(diag.to_string().contains("500/1000"));
+        assert_eq!(
+            PresentationFallbackDiagnostic::ScanoutBlanked.refusal(),
+            Refusal::UnsupportedScanout
+        );
+        assert_eq!(
+            PresentationFallbackDiagnostic::HistoryUnknownDepth.refusal(),
+            Refusal::UnsupportedTask
+        );
     }
 }

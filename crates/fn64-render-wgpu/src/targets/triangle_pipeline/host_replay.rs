@@ -6,13 +6,15 @@
 //! needs a snapshot of the attachment or a pass of its own.
 
 use super::fixture_upload::FixtureLayout;
-use super::submit::FixtureRunTargets;
+use super::submit::{FixtureRunTargets, HdBindGroups};
 use super::{RasterVertex, TriangleFixture, TrianglePipelineRenderer, COLOR_FORMAT, DEPTH_FORMAT};
 use crate::pipeline_timing::PipelineDevice;
 use crate::state::DepthMode;
 
 pub(crate) const HOST_WORDS: usize = 16 + 8 * 20;
 pub(super) const HOST_BLOCK_BYTES: u64 = HOST_WORDS as u64 * 4;
+/// Mirrors `LOD_TILES` in `production/presentation_geometry/host_draw.rs`.
+const HOST_FLAG_LOD_TILES: u32 = 1 << 2;
 
 /// How one replayed draw tests depth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +78,19 @@ pub(crate) struct HostDrawState {
 pub(crate) struct HostReplay {
     pub(crate) fixtures: Vec<TriangleFixture>,
     pub(crate) states: Vec<HostDrawState>,
+}
+
+impl HostReplay {
+    /// `fs_host` disables TMEM validity and format rejections, and `host_draw`
+    /// only sets `TEXEL0`/`TEXEL1` when those base tiles are bound. Only an
+    /// `LOD_TILES` draw can dynamically select an unbound mip tile at runtime;
+    /// when no draw uses `LOD_TILES`, the status attachment is guaranteed all
+    /// `TMEM_SAMPLE_STATUS_OK` and its compute reduction can be skipped.
+    pub(super) fn needs_status_check(&self) -> bool {
+        self.states
+            .iter()
+            .any(|state| (state.words[0] & HOST_FLAG_LOD_TILES) != 0)
+    }
 }
 
 pub(super) struct HostPipelines([wgpu::RenderPipeline; 8]);
@@ -160,12 +175,21 @@ impl HostPipelines {
 
 impl TrianglePipelineRenderer {
     /// Encode every draw, in order, in one render pass.
+    ///
+    /// When `clear_color` is `Some(color)`, the pass clears its color
+    /// attachment directly instead of opening a separate seed-clear pass.
+    /// When `targets.resolve_view` is `Some`, the transient 4x MSAA color
+    /// attachment uses `StoreOp::Discard` (resolved directly to `color_view`
+    /// on-chip, avoiding MSAA tile writeback on TBDR GPUs), matching the
+    /// existing `StoreOp::Discard` on `depth_view`.
     pub(super) fn encode_host_replay(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         states: &[HostDrawState],
         layout: &FixtureLayout,
         targets: FixtureRunTargets<'_>,
+        clear_color: Option<wgpu::Color>,
+        store_status: bool,
     ) {
         self.fixture_upload.upload_host(layout, &self.gpu, states);
         let groups: Vec<_> = (0..states.len())
@@ -186,6 +210,17 @@ impl TrianglePipelineRenderer {
             .as_ref()
             .expect("presentation resources build their pipelines")
             .host(targets.resolve_view.is_some());
+        let color_load = clear_color.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear);
+        let color_store = if targets.resolve_view.is_some() {
+            wgpu::StoreOp::Discard
+        } else {
+            wgpu::StoreOp::Store
+        };
+        let status_store = if store_status {
+            wgpu::StoreOp::Store
+        } else {
+            wgpu::StoreOp::Discard
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fn64-host-replay"),
             color_attachments: &[
@@ -194,8 +229,8 @@ impl TrianglePipelineRenderer {
                     resolve_target: targets.resolve_view,
                     depth_slice: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
+                        load: color_load,
+                        store: color_store,
                     },
                 }),
                 Some(wgpu::RenderPassColorAttachment {
@@ -204,7 +239,7 @@ impl TrianglePipelineRenderer {
                     depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
+                        store: status_store,
                     },
                 }),
             ],
@@ -220,6 +255,9 @@ impl TrianglePipelineRenderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if let HdBindGroups::Shared(shared) = hd_groups {
+            pass.set_bind_group(1, shared, &[]);
+        }
         let mut bound_pipeline = None;
         let mut bound_scissor = None;
         for (index, state) in states.iter().enumerate() {
@@ -234,7 +272,9 @@ impl TrianglePipelineRenderer {
                 bound_scissor = Some(state.scissor);
             }
             pass.set_bind_group(0, &groups[index], &[]);
-            pass.set_bind_group(1, &hd_groups[index], &[]);
+            if let HdBindGroups::PerDraw(per_draw) = hd_groups {
+                pass.set_bind_group(1, &per_draw[index], &[]);
+            }
             pass.set_vertex_buffer(0, self.fixture_upload.vertices(layout, index));
             pass.draw(0..3, 0..1);
         }

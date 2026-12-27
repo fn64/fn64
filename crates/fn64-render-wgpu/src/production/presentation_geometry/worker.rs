@@ -1,7 +1,7 @@
 //! One active raster, one replaceable pending field, and two finished fields.
 
 use super::trace::{self, Kind, NONE};
-use super::{PublishedGeometry, Refusal};
+use super::{PresentationFallbackDiagnostic, PublishedGeometry, Refusal};
 use fn64_render::PresentedPostViField;
 use std::collections::VecDeque;
 use std::sync::{
@@ -23,9 +23,12 @@ pub(super) struct Job {
     pub epoch: Epoch,
     pub native: PresentedPostViField,
     pub geometry: PublishedGeometry,
+    /// Optional 1-bit-per-guest-pixel dirty mask when a bounded CPU/RDRAM
+    /// overlay (e.g. HUD/text) modified part of the published framebuffer.
+    pub cpu_overlay_dirty: Option<Arc<Vec<u32>>>,
 }
 
-const READY_CAPACITY: usize = 2;
+const READY_CAPACITY: usize = 4;
 
 #[derive(Default)]
 struct Slots {
@@ -47,11 +50,27 @@ pub(super) struct Shared {
     pub raster_reuse_disabled: AtomicBool,
     pub vi_edge_blanking: AtomicBool,
     pub shared_device: Mutex<super::DeviceSlot>,
+    pub last_fallback: Mutex<Option<PresentationFallbackDiagnostic>>,
     pub texture_pack: crate::texture_pack::TexturePackControl,
     pub interpolation: crate::interpolation::PresentationInterpolationControl,
 }
 
 impl Shared {
+    pub(super) fn record_fallback(&self, diagnostic: PresentationFallbackDiagnostic) {
+        let mut slot = self
+            .last_fallback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(diagnostic);
+    }
+
+    pub(super) fn last_fallback(&self) -> Option<PresentationFallbackDiagnostic> {
+        *self
+            .last_fallback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(super) fn epoch(&self) -> Epoch {
         Epoch {
             scale: self.stamp.load(Ordering::Acquire),
@@ -76,14 +95,16 @@ impl Shared {
         let tick = tick(&job.native);
         if self.closed.load(Ordering::Acquire) {
             trace::record(Kind::SubmitRefused, tick, 2, NONE);
+            self.record_fallback(PresentationFallbackDiagnostic::WorkerUnavailable);
             return Err(Refusal::WorkerUnavailable);
         }
-        let mut slots = self.slots.try_lock().map_err(|error| {
+        // `slots` is never held across GPU work or I/O (O(1) pointer swaps only);
+        // blocking lock avoids sporadic `WouldBlock -> Superseded` drops when
+        // producer, worker, and presenter briefly overlap.
+        let mut slots = self.slots.lock().map_err(|_| {
             trace::record(Kind::SubmitRefused, tick, 1, NONE);
-            match error {
-                std::sync::TryLockError::WouldBlock => Refusal::Superseded,
-                std::sync::TryLockError::Poisoned(_) => Refusal::WorkerUnavailable,
-            }
+            self.record_fallback(PresentationFallbackDiagnostic::WorkerUnavailable);
+            Refusal::WorkerUnavailable
         })?;
         let replaced = slots.pending.replace(job);
         drop(slots);
@@ -104,26 +125,89 @@ impl Shared {
     }
 
     pub(super) fn take(&self, due: Option<&PresentedPostViField>) -> Option<PresentedPostViField> {
-        let Ok(mut slots) = self.slots.try_lock() else {
+        self.take_within(due, Duration::ZERO)
+    }
+
+    /// Take the completed result for `due`, waiting up to `max_wait` ONLY when
+    /// `due` is actively running or pending on the worker. Returns immediately
+    /// when `due` is already ready or not in flight.
+    pub(super) fn take_within(
+        &self,
+        due: Option<&PresentedPostViField>,
+        max_wait: Duration,
+    ) -> Option<PresentedPostViField> {
+        let Ok(mut slots) = self.slots.lock() else {
             trace::record(Kind::Take, NONE, 1, NONE);
             return None;
         };
-        // A late job can be queued ahead of the one due now. Retire it in
-        // this same take or every subsequent field will miss its deadline.
-        let epoch = self.epoch();
+        let deadline = (!max_wait.is_zero()).then(|| Instant::now() + max_wait);
         let mut expired = [const { None }; READY_CAPACITY];
-        for old in &mut expired {
-            let Some((stamp, field)) = slots.ready.front() else {
-                break;
-            };
-            if *stamp == epoch && due.is_none_or(|want| tick(field) >= tick(want)) {
-                break;
+        let mut expired_len = 0usize;
+        let ready = loop {
+            // A late job can be queued ahead of the one due now. Retire it in
+            // this same take or every subsequent field will miss its deadline.
+            let epoch = self.epoch();
+            while expired_len < READY_CAPACITY {
+                let Some((stamp, field)) = slots.ready.front() else {
+                    break;
+                };
+                if *stamp == epoch && due.is_none_or(|want| tick(field) >= tick(want)) {
+                    break;
+                }
+                expired[expired_len] = slots.ready.pop_front();
+                expired_len += 1;
             }
-            *old = slots.ready.pop_front();
-        }
-        let ready = slots
-            .ready
-            .pop_front_if(|(_, field)| due.is_none_or(|want| field.same_native_field(want)));
+            if let Some(item) = slots
+                .ready
+                .pop_front_if(|(_, field)| due.is_none_or(|want| field.same_native_field(want)))
+            {
+                break Some(item);
+            }
+            let Some(want) = due else {
+                break None;
+            };
+            let Some(deadline) = deadline else {
+                break None;
+            };
+            if self.closed.load(Ordering::Acquire) {
+                break None;
+            }
+            let in_flight = slots
+                .running
+                .as_ref()
+                .is_some_and(|(e, f)| *e == epoch && f.same_native_field(want))
+                || slots
+                    .pending
+                    .as_ref()
+                    .is_some_and(|j| j.epoch == epoch && j.native.same_native_field(want));
+            if !in_flight {
+                break None;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break None;
+            };
+            let Ok((next, timed)) = self.changed.wait_timeout(slots, remaining) else {
+                return None;
+            };
+            slots = next;
+            if timed.timed_out() {
+                // Check one final time in case the worker published right at expiry.
+                let final_epoch = self.epoch();
+                while expired_len < READY_CAPACITY {
+                    let Some((stamp, field)) = slots.ready.front() else {
+                        break;
+                    };
+                    if *stamp == final_epoch && tick(field) >= tick(want) {
+                        break;
+                    }
+                    expired[expired_len] = slots.ready.pop_front();
+                    expired_len += 1;
+                }
+                break slots
+                    .ready
+                    .pop_front_if(|(_, field)| field.same_native_field(want));
+            }
+        };
         drop(slots);
         for (_, old) in expired.into_iter().flatten() {
             trace::record(Kind::Take, tick(&old), 3, NONE);
@@ -342,6 +426,7 @@ mod tests {
                 seed: Default::default(),
                 draws: Default::default(),
             },
+            cpu_overlay_dirty: None,
         }
     }
 
@@ -514,8 +599,9 @@ mod tests {
     }
     #[test]
     fn overflow_retains_the_last_two_and_counts_only_the_eviction() {
-        with_burst(3, |control, frames| {
-            assert_eq!(control.finished_images(), 3);
+        let burst = READY_CAPACITY + 1;
+        with_burst(burst, |control, frames| {
+            assert_eq!(control.finished_images(), burst as u64);
             assert_eq!(control.ready_overwrites(), 1);
             assert_eq!(
                 control.wait_for_field(&frames[0], Duration::ZERO),
@@ -533,14 +619,14 @@ mod tests {
 
     #[test]
     fn evicting_already_invalidated_results_is_not_queue_loss() {
-        // Two published results and one running job become stale together.
-        run_burst(4, Some(2), |control, frames| {
-            assert_eq!(control.finished_images(), 3);
+        // Full ready queue plus one running job become stale together.
+        run_burst(READY_CAPACITY + 2, Some(READY_CAPACITY), |control, frames| {
+            assert_eq!(control.finished_images(), (READY_CAPACITY + 1) as u64);
             assert_eq!(control.ready_overwrites(), 0);
             assert!(control
                 .take_completed()
                 .unwrap()
-                .same_native_field(&frames[3]));
+                .same_native_field(&frames[READY_CAPACITY + 1]));
             assert!(control.take_completed().is_none());
         });
     }
@@ -564,5 +650,46 @@ mod tests {
             assert!(control.take_completed_for(&frames[0]).is_none());
             assert!(control.take_completed().is_none());
         });
+    }
+
+    #[test]
+    fn take_completed_for_within_catches_in_flight_job_and_skips_wait_when_absent() {
+        let control = PresentationGeometryControl::default();
+        control.set_scale(Some(PresentationGeometryScale::X2));
+        let state = &control.0;
+        let in_flight = native_at(10);
+        let unrelated = native_at(99);
+        let (entered, started) = mpsc::channel();
+        let (resume, proceed) = mpsc::channel();
+        state.submit(job(state, &in_flight)).unwrap();
+        state
+            .start(move |mut work| {
+                entered.send(()).unwrap();
+                proceed.recv().unwrap();
+                work.native.set_presentation_geometry(Ok(
+                    fn64_render::PresentationGeometry::rgba8888(0x100, 2, 4, 2, vec![8; 32])
+                        .unwrap(),
+                ));
+                work.native
+            })
+            .unwrap();
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Unrelated field returns immediately without waiting the full budget.
+        let t0 = Instant::now();
+        assert!(control
+            .take_completed_for_within(&unrelated, Duration::from_millis(200))
+            .is_none());
+        assert!(t0.elapsed() < Duration::from_millis(50));
+        // Releasing the worker lets `take_completed_for_within` catch the running job.
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
+            resume.send(()).unwrap();
+        });
+        let got = control
+            .take_completed_for_within(&in_flight, Duration::from_secs(2))
+            .expect("bounded wait catches in-flight job");
+        assert!(got.same_native_field(&in_flight));
+        releaser.join().unwrap();
+        state.close();
     }
 }

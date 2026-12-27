@@ -99,6 +99,14 @@ pub(super) enum FixturePipelineKind {
     Presentation4x,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum HdBindGroups<'a> {
+    /// Every draw binds the same default dummy HD texture group once per pass.
+    Shared(&'a wgpu::BindGroup),
+    /// Per-draw HD texture override/dump bind groups (1:1 with `fixtures`).
+    PerDraw(&'a [wgpu::BindGroup]),
+}
+
 pub(super) struct FixtureRunTargets<'a> {
     /// The single-sample color a framebuffer-reading draw snapshots.
     pub(super) color_texture: &'a wgpu::Texture,
@@ -109,9 +117,9 @@ pub(super) struct FixtureRunTargets<'a> {
     pub(super) depth_view: &'a wgpu::TextureView,
     pub(super) status_view: &'a wgpu::TextureView,
     pub(super) pipeline_kind: FixturePipelineKind,
-    /// Presentation-only `@group(1)` HD texture override bind groups (1:1 with
-    /// `fixtures`), `None` for exact single-sample guest draws.
-    pub(super) hd_bind_groups: Option<&'a [wgpu::BindGroup]>,
+    /// Presentation-only `@group(1)` HD texture override bind groups,
+    /// `None` for exact single-sample guest draws.
+    pub(super) hd_bind_groups: Option<HdBindGroups<'a>>,
     pub(super) snapshot: Option<&'a wgpu::Buffer>,
     pub(super) padded_bytes_per_row: u32,
     pub(super) clear_color: bool,
@@ -431,6 +439,9 @@ impl TrianglePipelineRenderer {
                 }
                 FixturePipelineKind::ExactSingleSample => &self.pipelines,
             };
+            if let Some(HdBindGroups::Shared(shared)) = targets.hd_bind_groups {
+                pass.set_bind_group(1, shared, &[]);
+            }
             for index in start..end {
                 let fixture = &fixtures[index];
                 let pipeline = depth_pipeline_index(
@@ -439,7 +450,7 @@ impl TrianglePipelineRenderer {
                 );
                 pass.set_pipeline(&pipelines[pipeline]);
                 pass.set_bind_group(0, &bind_groups[index], &[]);
-                if let Some(hd_groups) = targets.hd_bind_groups {
+                if let Some(HdBindGroups::PerDraw(hd_groups)) = targets.hd_bind_groups {
                     pass.set_bind_group(1, &hd_groups[index], &[]);
                 }
                 pass.set_vertex_buffer(0, self.fixture_upload.vertices(layout, index));

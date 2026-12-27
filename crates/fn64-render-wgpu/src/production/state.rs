@@ -3682,8 +3682,8 @@ impl RawDpcBackend for WgpuBackend {
                     }
                     for completed in completed_segment {
                         let submission = completed.prepared.submission();
+                        let geometry_plan = geometry_for(submission);
                         if let Some((triangles, tmem)) = completed.presentation_draws {
-                            let geometry_plan = geometry_for(submission);
                             let project_geometry =
                                 geometry_plan.as_ref().is_some_and(|plan| plan.draws());
                             if self.geometry.control().texture_dump_enabled() {
@@ -3694,14 +3694,23 @@ impl RawDpcBackend for WgpuBackend {
                                     batch.physical(),
                                 );
                             }
-                            if project_geometry {
+                            if geometry_plan.is_some() {
                                 prepared_geometry.extend(self.geometry.prepare(
                                     geometry_plan,
                                     submission,
                                     Cow::Owned(triangles),
-                                    Some(Cow::Owned(tmem)),
+                                    project_geometry.then_some(Cow::Owned(tmem)),
                                 ));
                             }
+                        } else if geometry_plan.as_ref().is_some_and(|plan| !plan.draws()) {
+                            // Fill/clear-only compute packets still advance
+                            // presentation geometry histories and depth clears.
+                            prepared_geometry.extend(self.geometry.prepare(
+                                geometry_plan,
+                                submission,
+                                Cow::Borrowed(&[]),
+                                None,
+                            ));
                         }
                         pending_publications.push_back(completed.pending);
                         // The compute checkpoint already rasterized this member.

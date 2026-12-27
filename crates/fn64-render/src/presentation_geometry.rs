@@ -19,6 +19,48 @@ pub enum PresentationGeometryUnavailable {
     TimedOut,
 }
 
+impl PresentationGeometryUnavailable {
+    /// Short machine- and UI-friendly identifier for side-panel / HUD reporting.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NotRequested => "not-requested",
+            Self::AwaitingPublishedTarget => "awaiting-target",
+            Self::UnsupportedTask => "unsupported-task",
+            Self::UnsupportedScanout => "unsupported-scanout",
+            Self::GuestFramebufferChanged => "guest-fb-changed",
+            Self::GpuRenderFailed => "gpu-render-failed",
+            Self::SettingChanged => "setting-changed",
+            Self::Pending => "pending",
+            Self::Superseded => "superseded",
+            Self::WorkerUnavailable => "worker-unavailable",
+            Self::TimedOut => "timed-out",
+        }
+    }
+
+    /// Human-readable explanation of why upscaled presentation fell back to 1x.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::NotRequested => "Native 1x resolution selected",
+            Self::AwaitingPublishedTarget => "Waiting for first RDP framebuffer publish",
+            Self::UnsupportedTask => "RDP packet contains unsupported draw or depth state",
+            Self::UnsupportedScanout => "VI scanout mode or extents cannot be mapped",
+            Self::GuestFramebufferChanged => "Guest CPU overwrote the framebuffer in RDRAM",
+            Self::GpuRenderFailed => "Host GPU upscaled rasterization failed",
+            Self::SettingChanged => "Video presentation setting changed mid-frame",
+            Self::Pending => "Upscaled presentation raster is in flight",
+            Self::Superseded => "Superseded by a newer VI field before completion",
+            Self::WorkerUnavailable => "Presentation geometry worker is unavailable",
+            Self::TimedOut => "Upscaled worker missed the VI presentation deadline",
+        }
+    }
+}
+
+impl std::fmt::Display for PresentationGeometryUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// A composed image that lives in a renderer's device memory.
 ///
 /// A presenter that shares the renderer's device downcasts through

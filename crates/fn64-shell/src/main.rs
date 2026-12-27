@@ -3538,7 +3538,7 @@ mod game {
                         self.video
                             .geometry_control
                             .as_ref()?
-                            .take_completed_for(due)
+                            .take_completed_for_within(due, std::time::Duration::from_millis(2))
                     });
                 self.geometry_playback.select(
                     presented_post_vi.as_ref(),

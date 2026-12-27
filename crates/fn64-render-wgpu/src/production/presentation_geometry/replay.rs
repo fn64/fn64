@@ -89,6 +89,38 @@ impl Rect {
             y1: self.y1.max(other.y1),
         }
     }
+    /// Returns `Some(self.union(other))` only when the union of two rectangles
+    /// forms an exact rectangle with no uncovered gaps (adjacent or overlapping
+    /// strips sharing one axis span).
+    fn exact_rect_union(self, other: Self) -> Option<Self> {
+        if self.is_empty() {
+            return Some(other);
+        }
+        if other.is_empty() {
+            return Some(self);
+        }
+        if self.contains(other) {
+            return Some(self);
+        }
+        if other.contains(self) {
+            return Some(other);
+        }
+        if self.x0 == other.x0
+            && self.x1 == other.x1
+            && self.y0 <= other.y1
+            && other.y0 <= self.y1
+        {
+            return Some(self.union(other));
+        }
+        if self.y0 == other.y0
+            && self.y1 == other.y1
+            && self.x0 <= other.x1
+            && other.x0 <= self.x1
+        {
+            return Some(self.union(other));
+        }
+        None
+    }
     const EMPTY: Self = Self {
         x0: 0,
         y0: 0,
@@ -280,7 +312,8 @@ impl MemberPlan {
                             }
                         }
                         (CycleType::OneCycle | CycleType::TwoCycle, _)
-                            if !(mode.depth_compare_enabled() || mode.depth_update_enabled())
+                            if (!(mode.depth_compare_enabled() || mode.depth_update_enabled())
+                                || mode.primitive_depth_source())
                                 && !combine.references_texels_in_first_cycle() =>
                         {
                             // Outside fill mode the lower-right edge is exclusive.
@@ -293,6 +326,14 @@ impl MemberPlan {
                             if viewport.left >= viewport.right || viewport.top >= viewport.bottom {
                                 continue;
                             }
+                            let depth = (mode.depth_compare_enabled()
+                                || mode.depth_update_enabled())
+                            .then_some(z_image)
+                            .flatten()
+                            .map(|address| DepthUse {
+                                address,
+                                updates: mode.depth_update_enabled(),
+                            });
                             let draws =
                                 rectangle_vertices().map(|vertices| RetrievedTriangleDraw {
                                     vertices,
@@ -309,7 +350,7 @@ impl MemberPlan {
                                     prim_depth,
                                     combiner_constants: Default::default(),
                                 });
-                            plan.push(key, None, clip, StepKind::Shaded(draws.to_vec()));
+                            plan.push(key, depth, clip, StepKind::Shaded(draws.to_vec()));
                         }
                         _ => plan.push(key, None, clip, StepKind::Unsupported),
                     }
@@ -643,7 +684,7 @@ impl Histories {
         &mut self,
         packet: Option<(&MemberPlan, &Arc<DrawInputs>)>,
         targets: Vec<(ColorTargetKey, u64, u64, Arc<Vec<u8>>)>,
-    ) -> bool {
+    ) -> Result<(), Option<Loss>> {
         for (key, generation, advanced, _) in &targets {
             let continues = |held: u64| held.checked_add(*advanced) == Some(*generation);
             self.banks
@@ -677,7 +718,7 @@ impl Histories {
             };
             self.overwrite(*key, rows, bytes);
         }
-        let mut complete = packet.is_some();
+        let mut last_loss: Option<Option<Loss>> = packet.is_none().then_some(None);
         match packet {
             Some((plan, inputs)) => {
                 let mut lost: Vec<ColorTargetKey> = Vec::new();
@@ -705,7 +746,9 @@ impl Histories {
                             loss as u64,
                             u64::from(step.key.address().get()),
                         );
-                        complete = false;
+                        if last_loss.is_none() || loss != Loss::AlreadyLost {
+                            last_loss = Some(Some(loss));
+                        }
                         self.drop_bank(step.key);
                         if !lost.contains(&step.key) {
                             lost.push(step.key);
@@ -748,7 +791,10 @@ impl Histories {
             self.published.remove(&oldest);
             self.drop_bank(oldest);
         }
-        complete
+        match last_loss {
+            None => Ok(()),
+            Some(loss) => Err(loss),
+        }
     }
 
     /// `rows` of `writer` now hold `bytes`. Declared extents of neighboring
@@ -859,6 +905,9 @@ impl Histories {
                 if lineage.count + op.draws() > MAX_DRAWS {
                     self.depth.remove(&address);
                     return;
+                }
+                if let Some(merged) = lineage.known.exact_rect_union(rect) {
+                    lineage.known = merged;
                 }
                 lineage.count += op.draws();
                 lineage.ops.push(op);
@@ -1141,5 +1190,28 @@ mod tests {
         }
         assert_eq!(histories.depth.len(), MAX_DEPTH_IMAGES);
         assert!(!histories.depth.contains_key(&0x2000));
+    }
+
+    #[test]
+    fn adjacent_partial_depth_clears_merge_their_known_rect() {
+        let mut histories = Histories::default();
+        let whole = Rect::of(image(0x1000));
+        let top = Rect {
+            y0: 0,
+            y1: EXTENT.1 / 2,
+            ..whole
+        };
+        let bottom = Rect {
+            y0: EXTENT.1 / 2,
+            y1: EXTENT.1,
+            ..whole
+        };
+        clear(&mut histories, 0x1000, top);
+        assert!(!histories.depth[&0x1000].known.contains(whole));
+        clear(&mut histories, 0x1000, bottom);
+        assert!(
+            histories.depth[&0x1000].known.contains(whole),
+            "contiguous partial Z clears must cover the union rect"
+        );
     }
 }

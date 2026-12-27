@@ -306,8 +306,8 @@ pub use post_process::{
 pub use production::renderer_state_shape;
 pub use production::{
     task_cpu_phase_running_totals, GeometryTraceSelect, GpuComposedImage, PresentationComposeMode,
-    PresentationGeometryControl, PresentationGeometryScale, PresentationMsaa,
-    PresentationSpriteFilter, TaskCpuPhaseRunningTotals, WgpuBackend,
+    PresentationFallbackDiagnostic, PresentationGeometryControl, PresentationGeometryScale,
+    PresentationMsaa, PresentationSpriteFilter, TaskCpuPhaseRunningTotals, WgpuBackend,
     WgpuBackendConstructionError,
 };
 #[cfg(test)]

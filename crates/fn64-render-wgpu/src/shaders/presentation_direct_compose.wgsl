@@ -12,7 +12,8 @@ struct ComposeParams {
     height: u32,
     scale: u32,
     // Bit 0: VI gamma. Bits 1..12 and 12..23: the native columns outside the
-    // VI's horizontal guard bands, half open.
+    // VI's horizontal guard bands, half open. Bit 23: partial CPU overlay mask
+    // active in `cpu_overlay_mask`.
     output: u32,
 }
 
@@ -23,8 +24,13 @@ struct ComposeParams {
 @group(0) @binding(3) var<storage, read> axis_y: array<u32>;
 @group(0) @binding(4) var geometry: texture_2d<f32>;
 @group(0) @binding(5) var composed: texture_storage_2d<rgba8unorm, write>;
+// 1 bit per native pixel (packed LSB-first per u32): when bit 23 of
+// `params.output` is set and a native pixel's bit is 1, preserve the live
+// native VI color so partial CPU RDRAM updates (HUD/text) are never stale.
+@group(0) @binding(6) var<storage, read> cpu_overlay_mask: array<u32>;
 
 const ONE: u32 = 2048u;
+const HAS_CPU_OVERLAY: u32 = 1u << 23u;
 
 fn geometry_at(x: u32, y: u32) -> vec3<u32> {
     return vec3<u32>(round(textureLoad(geometry, vec2<u32>(x, y), 0).xyz * 255.0));
@@ -36,6 +42,24 @@ fn compose_direct(@builtin(global_invocation_id) id: vec3<u32>) {
     let x = id.x;
     let y = id.y;
     if x >= params.width * s || y >= params.height * s {
+        return;
+    }
+    let column = x / s;
+    let native_idx = (y / s) * params.width + column;
+    let native_word = native_field[native_idx];
+    let alpha = native_word >> 24u;
+    if column < ((params.output >> 1u) & 0x7ffu) || column >= ((params.output >> 12u) & 0x7ffu) {
+        textureStore(composed, vec2<u32>(x, y), vec4<f32>(vec4<u32>(0u, 0u, 0u, alpha)) / 255.0);
+        return;
+    }
+    if (params.output & HAS_CPU_OVERLAY) != 0u
+        && (cpu_overlay_mask[native_idx >> 5u] & (1u << (native_idx & 31u))) != 0u {
+        let rgb = vec3<u32>(
+            native_word & 0xffu,
+            (native_word >> 8u) & 0xffu,
+            (native_word >> 16u) & 0xffu,
+        );
+        textureStore(composed, vec2<u32>(x, y), vec4<f32>(vec4<u32>(rgb, alpha)) / 255.0);
         return;
     }
     let tx = axis_x[2u * x];
@@ -54,10 +78,5 @@ fn compose_direct(@builtin(global_invocation_id) id: vec3<u32>) {
     if (params.output & 1u) != 0u {
         rgb = vec3<u32>(sqrt(vec3<f32>(rgb * 255u)));
     }
-    let column = x / s;
-    if column < ((params.output >> 1u) & 0x7ffu) || column >= ((params.output >> 12u) & 0x7ffu) {
-        rgb = vec3<u32>(0u);
-    }
-    let alpha = native_field[(y / s) * params.width + x / s] >> 24u;
     textureStore(composed, vec2<u32>(x, y), vec4<f32>(vec4<u32>(rgb, alpha)) / 255.0);
 }
