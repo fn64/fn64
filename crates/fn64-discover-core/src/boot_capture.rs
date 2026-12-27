@@ -39,12 +39,14 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod generations;
+mod reconcile;
 mod rsp_task_model;
 
 use generations::{
     captured_bank_name, check_generation_caps, Boundary, Fence, GenerationLedger, ObservedRoots,
 };
 pub use generations::{GenerationCap, MAX_GENERATIONS_PER_PAGE, MAX_TOTAL_GENERATIONS};
+pub use reconcile::{AdmittedBootCaptureBankV1, BootCaptureAdmissionV1};
 
 pub const BOOT_CAPTURE_RECEIPT_SCHEMA_V1: &str = "fn64.boot-capture-receipt.v1";
 pub const DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET: u32 = 250_000;
@@ -595,6 +597,10 @@ struct IsolatedRun {
     read: Unestablished,
     /// Captured banks whose executed bytes are gone at the end of the run.
     superseded_banks: usize,
+    /// Non-boot instruction words executed during the run (`pa -> virtual_pc`).
+    executed_va_by_pa: BTreeMap<u32, u32>,
+    /// Physical RDRAM words written by guest CPU stores, PI DMA, or SI DMA.
+    guest_written: WordBitmap,
 }
 
 impl IsolatedRun {
@@ -653,11 +659,19 @@ fn two_run_boot_capture(
     rom: &NormalizedRom,
     config: BootCaptureConfigV1,
 ) -> Result<(BootCaptureReceiptV1, usize), BootCaptureError> {
+    let (receipt, run1) = two_run_boot_capture_with_trace(rom, config)?;
+    Ok((receipt, run1.superseded_banks))
+}
+
+fn two_run_boot_capture_with_trace(
+    rom: &NormalizedRom,
+    config: BootCaptureConfigV1,
+) -> Result<(BootCaptureReceiptV1, IsolatedRun), BootCaptureError> {
     let run1 = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
     let run2 = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
     let receipt = verify_two_run_boot_capture(&run1.snapshot, &run2.snapshot)?;
     require_fill_independence(rom, config, &run1)?;
-    Ok((receipt, run1.superseded_banks))
+    Ok((receipt, run1))
 }
 
 /// Once per capture entry point, not per run: the seeded words are a property
@@ -697,11 +711,34 @@ pub fn run_boot_capture_ladder(
 /// receipt equality (geometry, bytes, digests, seed roots, retirement count)
 /// BEFORE mutating `facts`, so tampered or non-reproducible receipts fail
 /// atomically with zero partial fact publication.
+///
+/// When a captured bank overlaps one or more pre-existing proven banks in
+/// `facts`, reconciliation verifies physical backing compatibility and exact
+/// code/CFG agreement over the intersection (failing closed with
+/// [`BootCaptureError::OverlapsProvenBank`] on any disagreement) and publishes
+/// only disjoint non-overlapping captured code spans.
 pub fn admit_boot_capture_receipt(
     rom: &NormalizedRom,
     facts: &mut FactDb,
     receipt: &BootCaptureReceiptV1,
 ) -> Result<Vec<EvaluatedImageReceiptV1>, BootCaptureError> {
+    admit_boot_capture_receipt_reconciled(rom, facts, receipt).map(|admission| {
+        admission
+            .admitted_banks
+            .into_iter()
+            .map(|entry| entry.evaluated_receipt)
+            .collect()
+    })
+}
+
+/// Like [`admit_boot_capture_receipt`], returning the reconciled
+/// [`BootCaptureBankV1`]s actually published into `facts` alongside the names
+/// of existing proven banks that reconciled overlapping regions.
+pub fn admit_boot_capture_receipt_reconciled(
+    rom: &NormalizedRom,
+    facts: &mut FactDb,
+    receipt: &BootCaptureReceiptV1,
+) -> Result<BootCaptureAdmissionV1, BootCaptureError> {
     validate_boot_capture_receipt(receipt, rom)?;
     IsolatedRun::require_admissible(
         receipt
@@ -720,36 +757,31 @@ pub fn admit_boot_capture_receipt(
                 bank: bank.bank.clone(),
             });
         }
-        if let Some(overlap) = existing_images
-            .iter()
-            .find(|img| bank.va_start < img.va_end && img.va_start < bank.va_end)
-        {
-            return Err(BootCaptureError::OverlapsProvenBank {
-                bank: bank.bank.clone(),
-                va_start: bank.va_start,
-                va_end: bank.va_end,
-                existing_bank: overlap.bank.clone(),
-                existing_va_start: overlap.va_start,
-                existing_va_end: overlap.va_end,
-            });
-        }
     }
 
     // Full two-run replay & canonical receipt equality check BEFORE any FactDb mutation.
     warn_if_ipl3_stores_unmeasured(rom);
-    let (replayed, superseded_banks) = two_run_boot_capture(
+    let (replayed, replay_run) = two_run_boot_capture_with_trace(
         rom,
         BootCaptureConfigV1 {
             instruction_budget: receipt.instruction_budget,
             rsp_launch_policy: receipt.rsp_launch_policy,
         },
     )?;
-    IsolatedRun::require_admissible(superseded_banks)?;
+    IsolatedRun::require_admissible(replay_run.superseded_banks)?;
     if replayed != *receipt {
         return Err(BootCaptureError::RederivationMismatch {
             bank: receipt.banks[0].bank.clone(),
         });
     }
+
+    let plan = reconcile::plan_captured_bank_reconciliation(
+        rom,
+        facts,
+        &receipt.banks,
+        &replay_run.executed_va_by_pa,
+        &replay_run.guest_written,
+    )?;
 
     let rom_end = u32::try_from(rom.len()).map_err(|_| BootCaptureError::RederivationFailed {
         bank: receipt.banks[0].bank.clone(),
@@ -763,9 +795,9 @@ pub fn admit_boot_capture_receipt(
     };
 
     // Stage all evaluated-image receipts before publishing any facts to `facts`.
-    let mut staged: Vec<(&BootCaptureBankV1, EvaluatedImageReceiptV1)> =
-        Vec::with_capacity(receipt.banks.len());
-    for bank in &receipt.banks {
+    let mut staged: Vec<(BootCaptureBankV1, EvaluatedImageReceiptV1)> =
+        Vec::with_capacity(plan.banks_to_publish.len());
+    for bank in plan.banks_to_publish {
         let byte_len = bank.va_end - bank.va_start;
         let evaluator = MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
             instruction_budget: receipt.instruction_budget,
@@ -794,7 +826,7 @@ pub fn admit_boot_capture_receipt(
         staged.push((bank, evaluation.receipt().clone()));
     }
 
-    let mut evaluated_receipts = Vec::with_capacity(staged.len());
+    let mut admitted_banks = Vec::with_capacity(staged.len());
     for (bank, evaluated_receipt) in staged {
         let byte_len = bank.va_end - bank.va_start;
         let evaluated_fact = facts.insert(Fact::EvaluatedImage {
@@ -851,10 +883,16 @@ pub fn admit_boot_capture_receipt(
                     detail: error.to_string(),
                 })?;
         }
-        evaluated_receipts.push(evaluated_receipt);
+        admitted_banks.push(AdmittedBootCaptureBankV1 {
+            bank,
+            evaluated_receipt,
+        });
     }
 
-    Ok(evaluated_receipts)
+    Ok(BootCaptureAdmissionV1 {
+        admitted_banks,
+        reconciled_proven_banks: plan.reconciled_proven_banks,
+    })
 }
 
 pub(crate) fn rederive_boot_capture_physical_span_v1(
@@ -891,8 +929,13 @@ pub(crate) fn rederive_boot_capture_physical_span_v1(
     IsolatedRun::require_admissible(run.superseded_banks)?;
     for bank in run.snapshot.banks {
         let bank_len = bank.va_end - bank.va_start;
-        if bank.physical_start == physical_start && bank_len == byte_len {
-            return Ok(bank.bytes);
+        let Some(bank_phys_end) = bank.physical_start.checked_add(bank_len) else {
+            continue;
+        };
+        if bank.physical_start <= physical_start && physical_end <= bank_phys_end {
+            let start_off = (physical_start - bank.physical_start) as usize;
+            let end_off = start_off + byte_len as usize;
+            return Ok(bank.bytes[start_off..end_off].to_vec());
         }
     }
     Err(BootCaptureError::RederivationFailed {
@@ -2614,6 +2657,10 @@ fn execute_boot_capture_run_isolated(
             },
         )
     });
+    let executed_va_by_pa: BTreeMap<u32, u32> = executed_by_pa
+        .into_iter()
+        .map(|(pa, obs)| (pa, obs.virtual_pc))
+        .collect();
     Ok(IsolatedRun {
         snapshot: BootCaptureRunSnapshotV1 {
             normalized_rom_sha256: rom.sha256.clone(),
@@ -2625,6 +2672,8 @@ fn execute_boot_capture_run_isolated(
         },
         read,
         superseded_banks,
+        executed_va_by_pa,
+        guest_written,
     })
 }
 

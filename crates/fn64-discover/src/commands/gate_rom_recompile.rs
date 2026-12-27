@@ -58,7 +58,7 @@ use fn64_discover::block_pack::{
     MaterializedPackedBank, BLOCK_PACK_SCHEMA_V2, BLOCK_PACK_SCHEMA_V3,
 };
 use fn64_discover::boot_capture::{
-    admit_boot_capture_receipt, validate_boot_capture_receipt, BootCaptureBankV1,
+    admit_boot_capture_receipt_reconciled, validate_boot_capture_receipt, BootCaptureBankV1,
     BootCaptureReceiptV1,
 };
 use fn64_discover::catalog_transfer_fixed_point::{
@@ -595,12 +595,19 @@ fn prepare_rom_recompile(
         }
         other => (other.into_facts(), None),
     };
-    if let Some(receipt) = boot_capture_receipt {
-        validate_boot_capture_receipt(receipt, rom)
-            .map_err(|error| format!("validating boot-capture receipt: {error}"))?;
-        admit_boot_capture_receipt(rom, &mut facts, receipt)
-            .map_err(|error| format!("admitting boot-capture receipt: {error}"))?;
-    }
+    let admitted_capture_banks: Vec<BootCaptureBankV1> =
+        if let Some(receipt) = boot_capture_receipt {
+            validate_boot_capture_receipt(receipt, rom)
+                .map_err(|error| format!("validating boot-capture receipt: {error}"))?;
+            admit_boot_capture_receipt_reconciled(rom, &mut facts, receipt)
+                .map_err(|error| format!("admitting boot-capture receipt: {error}"))?
+                .admitted_banks
+                .into_iter()
+                .map(|entry| entry.bank)
+                .collect()
+        } else {
+            Vec::new()
+        };
 
     let physical = physical_banks(&facts)?;
     if physical.is_empty() {
@@ -616,7 +623,7 @@ fn prepare_rom_recompile(
         .map(|bank| bank.bank.clone())
         .unwrap_or_else(|| physical[0].bank.clone());
 
-    let captured_count = boot_capture_receipt.map_or(0, |receipt| receipt.banks.len());
+    let captured_count = admitted_capture_banks.len();
     let total_bank_count = physical.len() + captured_count;
     let mut bank_bytes = Vec::with_capacity(total_bank_count);
     let mut bank_roots = Vec::with_capacity(total_bank_count);
@@ -634,20 +641,18 @@ fn prepare_rom_recompile(
         bank_roots.push(callable_roots(&facts, bank));
     }
 
-    if let Some(receipt) = boot_capture_receipt {
-        for captured_bank in &receipt.banks {
-            let mut roots: BTreeSet<u32> = callable_roots_for_span(
-                &facts,
-                &captured_bank.bank,
-                captured_bank.va_start,
-                captured_bank.va_end,
-            )
-            .into_iter()
-            .collect();
-            roots.extend(captured_bank.seed_roots.iter().copied());
-            bank_bytes.push(captured_bank.bytes.as_slice());
-            bank_roots.push(roots.into_iter().collect());
-        }
+    for captured_bank in &admitted_capture_banks {
+        let mut roots: BTreeSet<u32> = callable_roots_for_span(
+            &facts,
+            &captured_bank.bank,
+            captured_bank.va_start,
+            captured_bank.va_end,
+        )
+        .into_iter()
+        .collect();
+        roots.extend(captured_bank.seed_roots.iter().copied());
+        bank_bytes.push(captured_bank.bytes.as_slice());
+        bank_roots.push(roots.into_iter().collect());
     }
 
     let mut inputs = Vec::with_capacity(total_bank_count);
@@ -659,16 +664,14 @@ fn prepare_rom_recompile(
             seed_roots: &bank_roots[index],
         });
     }
-    if let Some(receipt) = boot_capture_receipt {
-        let base = physical.len();
-        for (offset, captured_bank) in receipt.banks.iter().enumerate() {
-            inputs.push(MaterializedBankInput {
-                bank: &captured_bank.bank,
-                va_start: captured_bank.va_start,
-                bytes: bank_bytes[base + offset],
-                seed_roots: &bank_roots[base + offset],
-            });
-        }
+    let base = physical.len();
+    for (offset, captured_bank) in admitted_capture_banks.iter().enumerate() {
+        inputs.push(MaterializedBankInput {
+            bank: &captured_bank.bank,
+            va_start: captured_bank.va_start,
+            bytes: bank_bytes[base + offset],
+            seed_roots: &bank_roots[base + offset],
+        });
     }
 
     // Two composition paths, chosen by what discovery actually proved:
@@ -680,24 +683,22 @@ fn prepare_rom_recompile(
     // of its own, so `compose_catalog_bound_overlay_snapshots` iterates
     // composition to a fixed point over dense-AOT generations wired through a
     // generation topology and capability catalog. Captured boot banks admitted
-    // via `admit_boot_capture_receipt` carry proven `EvaluatedImageReceiptV1`
-    // backing and authoritative `DeterministicBootCaptureEntry` roots; they are
-    // not ROM-sourced generations, so on the overlay path they compose as
-    // resident banks beside the topology, which first proves no generation can
-    // write over them.
+    // via `admit_boot_capture_receipt_reconciled` carry proven
+    // `EvaluatedImageReceiptV1` backing and authoritative
+    // `DeterministicBootCaptureEntry` roots; they are not ROM-sourced
+    // generations, so on the overlay path they compose as resident banks beside
+    // the topology, which first proves no generation can write over them.
     let has_overlay_banks = physical.iter().any(|bank| bank.bank != BOOT_BANK);
     let compose_start = std::time::Instant::now();
     let (composed, overlay_text, overlay_recovery_secs, overlay_recovery_reused) =
         if let (Some(recovery), true) = (overlay_recovery.as_deref(), has_overlay_banks) {
-            let captured_banks =
-                boot_capture_receipt.map_or(&[][..], |receipt| &receipt.banks[..]);
             compose_catalog_bound_overlay_snapshots(
                 rom,
                 &facts,
                 &physical,
                 &inputs,
                 recovery,
-                captured_banks,
+                &admitted_capture_banks,
             )?
         } else {
             let composed = compose_materialized_banks_validated_v2_with_limits(
