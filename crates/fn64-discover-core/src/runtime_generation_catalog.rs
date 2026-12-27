@@ -127,6 +127,30 @@ pub fn build_backed_dense_generation_catalog_with_boot_captures_v1(
     for generation in &topology.generations {
         let (bytes, shard_bytes_all, artifact_identity_name, origin, physical_backing_start) =
             match generation.role {
+                CatalogGenerationRoleV1::EvaluatedOverlay => {
+                    let stage = topology
+                        .evaluated
+                        .iter()
+                        .find(|e| {
+                            e.bank == generation.materialized_bank
+                                && e.start == generation.image_start
+                                && e.start == generation.invalidation_start
+                                && e.start + e.image.receipt().output_len == generation.image_end
+                                && e.bss_end == generation.invalidation_end
+                        })
+                        .ok_or_else(|| {
+                            RuntimeGenerationCatalogError::RomDigestDisagreesWithTopology {
+                                generation: generation.name.clone(),
+                            }
+                        })?;
+                    (
+                        stage.image.bytes(),
+                        stage.input().bytes,
+                        stage.bank.as_str(),
+                        CodeOrigin::ProvenOverlay,
+                        None,
+                    )
+                }
                 CatalogGenerationRoleV1::BootCapture => {
                     let mut matches = captured_banks
                         .iter()
@@ -188,7 +212,8 @@ pub fn build_backed_dense_generation_catalog_with_boot_captures_v1(
                             }
                             dense
                         }
-                        CatalogGenerationRoleV1::BootCapture => unreachable!(),
+                        CatalogGenerationRoleV1::BootCapture
+                        | CatalogGenerationRoleV1::EvaluatedOverlay => unreachable!(),
                     };
                     let source_offset = generation
                         .image_start
@@ -229,7 +254,8 @@ pub fn build_backed_dense_generation_catalog_with_boot_captures_v1(
                     let artifact_identity_name = match generation.role {
                         CatalogGenerationRoleV1::ResidentTail => RESIDENT_TAIL_ARTIFACT_IDENTITY_V1,
                         CatalogGenerationRoleV1::Overlay => generation.materialized_bank.as_str(),
-                        CatalogGenerationRoleV1::BootCapture => unreachable!(),
+                        CatalogGenerationRoleV1::BootCapture
+                        | CatalogGenerationRoleV1::EvaluatedOverlay => unreachable!(),
                     };
                     // Shards tile in whole DENSE_AOT_SHARD_BYTES blocks and the LAST one
                     // may overhang `image_end` -- a generation may end mid-shard. So the
@@ -318,17 +344,29 @@ pub fn build_backed_dense_generation_catalog_with_boot_captures_v1(
         let image_end = GuestPc::new(generation.image_end);
         let invalidation_start = GuestPc::new(generation.invalidation_start);
         let invalidation_end = GuestPc::new(generation.invalidation_end);
+        let text_end = if generation.role == CatalogGenerationRoleV1::EvaluatedOverlay {
+            GuestPc::new(generation.image_start + shard_bytes_all.len() as u32)
+        } else {
+            image_end
+        };
         catalog
             .register(
                 PrecompiledGeneration::new(
                     generation_id,
                     image_start,
-                    image_end,
+                    text_end,
                     invalidation_start,
                     invalidation_end,
                     image_sha256,
                     shards,
                 )
+                .and_then(|g| {
+                    if text_end < image_end {
+                        g.with_digested_data(image_end)
+                    } else {
+                        Ok(g)
+                    }
+                })
                 .map_err(|error| RuntimeGenerationCatalogError::BuildingGeneration {
                     generation: generation.name.clone(),
                     error,

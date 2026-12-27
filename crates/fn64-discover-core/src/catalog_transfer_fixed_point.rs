@@ -58,6 +58,9 @@ pub enum CatalogTransferDispositionV1 {
     ActivationMiss {
         excluded_generations: Vec<u64>,
     },
+    Guarded {
+        generations: Vec<u64>,
+    },
     Ambiguous {
         compatible_generations: Vec<u64>,
     },
@@ -111,6 +114,7 @@ impl CatalogTransferFixedPointResultV1 {
 #[error("catalog-bound direct-transfer fixed point failed: {self:?}")]
 pub enum CatalogTransferFixedPointErrorV1 {
     InvalidLimits,
+    UnprovedEvaluatedTransfer(ExactTransferRequestV1),
     Context(CatalogBoundExactTransferErrorV1),
     Composition(SnapshotError),
     RoundLimitExceeded { limit: usize },
@@ -204,7 +208,30 @@ pub fn compose_catalog_bound_direct_transfer_fixed_point_with_boot_captures_v1(
             if findings.contains_key(&request) {
                 continue;
             }
-            match context.verify(request.clone()) {
+            let resolution = context.verify(request.clone());
+            if topology
+                .evaluated
+                .iter()
+                .any(|e| e.start <= request.target_pc && request.target_pc < e.bss_end)
+                && !matches!(
+                    resolution,
+                    Ok(CatalogBoundExactTransferResolutionV1::Guarded(_))
+                )
+            {
+                return Err(CatalogTransferFixedPointErrorV1::UnprovedEvaluatedTransfer(
+                    request,
+                ));
+            }
+            match resolution {
+                Ok(CatalogBoundExactTransferResolutionV1::Guarded(set)) => {
+                    let generations = set.0.iter().map(|c| c.target_generation()).collect();
+                    findings.insert(
+                        request,
+                        CatalogTransferDispositionV1::Guarded { generations },
+                    );
+                    admitted_this_round += set.0.len();
+                    capabilities.extend(set.0);
+                }
                 Ok(CatalogBoundExactTransferResolutionV1::Authorized(capability)) => {
                     let target_bank = capability.target_bank().to_owned();
                     let target_generation = capability.target_generation();
@@ -337,6 +364,12 @@ fn multiply_owned_authority_direct_transfers(
                     .map(|(source, target)| (source, target, ExactTransferKindV1::Jump)),
             )
         {
+            if !topology.evaluated.is_empty()
+                && bank.input.va_start <= target_pc
+                && target_pc < bank.input.va_end
+            {
+                continue;
+            }
             let prepared_owner_count = snapshots
                 .iter()
                 .flat_map(|snapshot| &snapshot.banks)
@@ -353,7 +386,12 @@ fn multiply_owned_authority_direct_transfers(
                     generation.image_start <= target_pc && target_pc < generation.image_end
                 })
                 .count();
-            if prepared_owner_count > 1 && topology_owner_count > 1 {
+            if (prepared_owner_count > 1 && topology_owner_count > 1)
+                || topology
+                    .evaluated
+                    .iter()
+                    .any(|e| e.start <= target_pc && target_pc < e.bss_end)
+            {
                 requests.insert(ExactTransferRequestV1 {
                     source_bank: bank.input.bank.clone(),
                     source_pc,

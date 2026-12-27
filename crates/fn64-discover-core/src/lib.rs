@@ -251,6 +251,7 @@ pub mod evidence;
 pub mod external_aot;
 pub mod facts;
 pub mod file_table;
+pub mod evaluated_overlay;
 pub mod generation_topology;
 pub mod gp_base;
 pub mod grade_candidates;

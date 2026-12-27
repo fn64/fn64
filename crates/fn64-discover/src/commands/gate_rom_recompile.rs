@@ -817,7 +817,19 @@ fn prepare_rom_recompile(
         bank_roots.push(roots.into_iter().collect());
     }
 
-    let mut inputs = Vec::with_capacity(total_bank_count);
+    let evaluated =
+        if physical.len() == 1 && resident == BOOT_BANK && !admitted_capture_banks.is_empty() {
+            fn64_discover::evaluated_overlay::admit_evaluated_overlays_v1(
+                rom,
+                &mut facts,
+                physical[0].va_start,
+                bank_bytes[0],
+                &admitted_capture_banks,
+            )?
+        } else {
+            vec![]
+        };
+    let mut inputs = Vec::with_capacity(total_bank_count + evaluated.len());
     for (index, bank) in physical.iter().enumerate() {
         inputs.push(MaterializedBankInput {
             bank: &bank.bank,
@@ -836,6 +848,7 @@ fn prepare_rom_recompile(
         });
     }
 
+    inputs.extend(evaluated.iter().map(|stage| stage.input()));
     // Two composition paths, chosen by what discovery actually proved:
     //
     // The single-pass composer (`compose_materialized_banks_validated_v2_with_limits`)
@@ -889,7 +902,7 @@ fn prepare_rom_recompile(
                 &admitted_capture_banks,
                 has_catalog_capture_banks,
             )?
-        } else if has_catalog_capture_banks {
+        } else if has_catalog_capture_banks || !evaluated.is_empty() {
             compose_catalog_bound_generational_capture_snapshots(
                 rom,
                 &facts,
@@ -897,6 +910,7 @@ fn prepare_rom_recompile(
                 &physical,
                 &inputs,
                 &admitted_capture_banks,
+                &evaluated,
             )?
         } else {
             let composed = compose_materialized_banks_validated_v2_with_limits(
@@ -991,6 +1005,7 @@ fn compose_catalog_bound_generational_capture_snapshots(
     physical: &[PhysicalBank],
     inputs: &[MaterializedBankInput<'_>],
     captured_banks: &[BootCaptureBankV1],
+    evaluated: &[fn64_discover::evaluated_overlay::EvaluatedOverlayV1],
 ) -> Result<(ValidatedComposedSnapshotsV2, TextExtents, f64, bool), String> {
     let resident = physical
         .iter()
@@ -1012,15 +1027,17 @@ fn compose_catalog_bound_generational_capture_snapshots(
     }];
     let dense_pack = build_dense_aot_pack_v1(rom, &dense_inputs)
         .map_err(|error| format!("building dense AOT pack for generational capture: {error:?}"))?;
-    let topology = build_generation_topology_with_boot_captures_v1(
-        rom,
-        &dense_pack,
-        resident_name,
-        ROM_RECOMPILE_RESIDENT_TAIL_IDENTITY_DOMAIN_V1,
-        &[],
-        captured_banks,
-    )
-    .map_err(|error| format!("building generational boot-capture topology: {error}"))?;
+    let topology =
+        fn64_discover::generation_topology::build_generation_topology_with_evaluated_overlays_v1(
+            rom,
+            &dense_pack,
+            resident_name,
+            ROM_RECOMPILE_RESIDENT_TAIL_IDENTITY_DOMAIN_V1,
+            &[],
+            captured_banks,
+            evaluated,
+        )
+        .map_err(|error| format!("building generational boot-capture topology: {error}"))?;
     for bank in physical.iter().filter(|bank| bank.bank != resident_name) {
         if let Some(conflict) = topology.resident_span_conflict_v1(bank.va_start, bank.va_end) {
             return Err(format!(

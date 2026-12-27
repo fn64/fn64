@@ -448,6 +448,7 @@ pub fn compose_materialized_banks_validated_v2_with_limits(
         base_facts,
         inputs,
         &[],
+        &[],
         limits,
         &mut cache,
     )
@@ -507,6 +508,7 @@ pub(crate) fn compose_materialized_banks_catalog_bound_cached_v1(
         base_facts,
         inputs,
         capabilities,
+        &topology.evaluated,
         MultiBankCompositionLimits::default(),
         materialized_cache,
     )
@@ -517,6 +519,7 @@ pub(super) fn compose_materialized_banks_catalog_bound_with_limits(
     base_facts: &FactDb,
     inputs: &[MaterializedBankInput<'_>],
     capabilities: &[CatalogBoundExactTransferV1],
+    evaluated: &[crate::evaluated_overlay::EvaluatedOverlayV1],
     limits: MultiBankCompositionLimits,
     materialized_cache: &mut MaterializedBackingSpanCacheV1,
 ) -> Result<ValidatedComposedSnapshotsV2, SnapshotError> {
@@ -619,6 +622,36 @@ pub(super) fn compose_materialized_banks_catalog_bound_with_limits(
                 }
                 let target_indices =
                     interval_index.matching_other_banks(source.bank.as_str(), target_pc);
+                // Each digest permits execution only in its own text extent. An
+                // alternative entry is reachable, never a proven function owner.
+                if evaluated
+                    .iter()
+                    .any(|e| e.start <= target_pc && target_pc < e.bss_end)
+                {
+                    if let Some(set) = capabilities_by_edge.get(&(
+                        source.bank.as_str(),
+                        source_pc,
+                        transfer_kind,
+                        target_pc,
+                    )) {
+                        for member in set {
+                            let bank = member.selected_target().0;
+                            for &idx in &target_indices {
+                                if prepared[idx].bank == bank
+                                    && !prepared[idx]
+                                        .cross_bank_reachability_roots
+                                        .contains(&target_pc)
+                                {
+                                    newly_reachable
+                                        .entry(bank.to_owned())
+                                        .or_default()
+                                        .insert(target_pc);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let target_index = match target_indices.as_slice() {
                     [target_index] => Some(*target_index),
                     [] => None,

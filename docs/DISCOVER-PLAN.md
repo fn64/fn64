@@ -2453,6 +2453,33 @@ RDRAM execution occurs only when built with `dynamic-mapped-runtime` or
 unsupported destination, and `require_strict_production` rejects any non-zero
 dynamic-mapped or interpreter entries.
 
+#### Paired evaluated overlays in Stage A
+
+The evidence comes from the normalized IPL3 copy, a reconciled deterministic
+capture, and the existing headered raw-DEFLATE evaluator. The recognizer in
+`evaluated_overlay` accepts a single called constant initializer and a single
+captured o32 descriptor path. It joins eight-byte physical interval pairs to
+44-byte descriptors by index. The caller row and empty sentinel precede the
+shared slot. Both cursor updates, both stream lengths, section adjacency,
+alignment and the bounded suffix must agree. The descriptor's source hints
+cannot substitute for the loader's physical lookup. Any incomplete row
+withholds the whole set.
+
+The evaluated receipt backs text and initialized data. Only text supplies CFG
+input and executable shards. The runtime hashes both sections on activation,
+and the physical replacement span continues through BSS. A write to BSS alone
+cannot change the digest. A write to initialized data retires the activation.
+Neither the immutable boot prefix nor the captured caller may overlap the
+slot physically.
+
+For an authoritative direct call the fixed point verifies its encoding and
+delay word against the captured generation. It admits conditional reachability
+in every matching text extent, without choosing an active index or promoting
+alternative roots to semantic function entries. The catalog requires a unique
+live digest match. This is conditional CPU coverage. The recognition does not
+prove which load ran, that tables stay unchanged throughout gameplay, or that
+the probe harness executed the guest loader.
+
 #### Transfers into memory that holds no code
 
 The cold and boot-capture Stage A gates can compile a direct jump, call or

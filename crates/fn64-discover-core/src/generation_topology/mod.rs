@@ -7,6 +7,7 @@ use crate::dense_aot_pack::{
     build_dense_aot_pack_v1, DenseAotGenerationInput, DenseAotGenerationV1, DenseAotPackV1,
     DENSE_AOT_PACK_SCHEMA_V1,
 };
+use crate::evaluated_overlay::EvaluatedOverlayV1;
 use crate::hardware_address::direct_mapped_physical_span;
 use crate::overlay_recipe::{OverlayLoadRecipeV1, OVERLAY_RECIPE_SCHEMA_V1};
 use crate::NormalizedRom;
@@ -108,6 +109,7 @@ impl CatalogBoundExactTransferV1 {
 #[derive(Debug)]
 pub enum CatalogBoundExactTransferResolutionV1 {
     Authorized(CatalogBoundExactTransferV1),
+    Guarded(GuardedTransfersV1),
     ActivationMiss {
         request: ExactTransferRequestV1,
         excluded_generations: Vec<u64>,
@@ -117,6 +119,10 @@ pub enum CatalogBoundExactTransferResolutionV1 {
         compatible_generations: Vec<u64>,
     },
 }
+
+/// Conditional reachability only. A member alone cannot select a live bank.
+#[derive(Debug)]
+pub struct GuardedTransfersV1(pub(crate) Vec<CatalogBoundExactTransferV1>);
 
 /// Validator-owned binding between immutable discovery inputs and one real
 /// runtime generation catalog.
@@ -185,6 +191,7 @@ pub enum CatalogGenerationRoleV1 {
     ResidentTail,
     Overlay,
     BootCapture,
+    EvaluatedOverlay,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -211,6 +218,8 @@ pub struct GenerationTopologyV1 {
     pub topology_sha256: String,
     pub immutable_prefix: ImmutableExecutablePrefixV1,
     pub generations: Vec<CatalogGenerationGeometryV1>,
+    #[serde(skip)]
+    pub(crate) evaluated: Vec<EvaluatedOverlayV1>,
 }
 
 /// Why an executable span outside the topology cannot be treated as resident.
@@ -243,6 +252,13 @@ pub fn admitted_overlay_span_conflict_v1(
 }
 
 impl GenerationTopologyV1 {
+    fn executable_end(&self, generation: &CatalogGenerationGeometryV1) -> u32 {
+        self.evaluated
+            .iter()
+            .find(|s| s.bank == generation.materialized_bank)
+            .map_or(generation.image_end, |s| s.text_end)
+    }
+
     /// A span the topology does not own (e.g. a boot-capture bank) composes as
     /// resident only if no generation activation can write over it: its
     /// physical bytes must be disjoint from every generation's invalidation
@@ -348,6 +364,7 @@ pub enum GenerationTopologyError {
     ResidentTailOutsideRom,
     OverlayRecipeMismatch { index: usize },
     InvalidBootCaptureBank { index: usize },
+    InvalidEvaluatedOverlay { index: usize },
     StateLimitExceeded { states: usize, limit: usize },
 }
 
@@ -439,6 +456,7 @@ fn topology_sha256(
             CatalogGenerationRoleV1::ResidentTail => 0,
             CatalogGenerationRoleV1::Overlay => 1,
             CatalogGenerationRoleV1::BootCapture => 2,
+            CatalogGenerationRoleV1::EvaluatedOverlay => 3,
         }]);
         digest.update((generation.name.len() as u64).to_be_bytes());
         digest.update(generation.name.as_bytes());
@@ -487,6 +505,26 @@ pub fn build_generation_topology_with_boot_captures_v1(
     resident_tail_identity_domain: &[u8],
     recipes: &[OverlayLoadRecipeV1],
     captured_banks: &[BootCaptureBankV1],
+) -> Result<GenerationTopologyV1, GenerationTopologyError> {
+    build_generation_topology_with_evaluated_overlays_v1(
+        rom,
+        dense_pack,
+        resident_bank,
+        resident_tail_identity_domain,
+        recipes,
+        captured_banks,
+        &[],
+    )
+}
+
+pub fn build_generation_topology_with_evaluated_overlays_v1(
+    rom: &NormalizedRom,
+    dense_pack: &DenseAotPackV1,
+    resident_bank: &str,
+    resident_tail_identity_domain: &[u8],
+    recipes: &[OverlayLoadRecipeV1],
+    captured_banks: &[BootCaptureBankV1],
+    evaluated: &[EvaluatedOverlayV1],
 ) -> Result<GenerationTopologyV1, GenerationTopologyError> {
     if dense_pack.schema != DENSE_AOT_PACK_SCHEMA_V1 {
         return Err(GenerationTopologyError::DensePackSchema);
@@ -597,6 +635,54 @@ pub fn build_generation_topology_with_boot_captures_v1(
             image_sha256: bank.bytes_sha256.clone(),
         });
     }
+    for (index, stage) in evaluated.iter().enumerate() {
+        let invalid = GenerationTopologyError::InvalidEvaluatedOverlay { index };
+        let span =
+            direct_mapped_physical_span(stage.start, stage.bss_end).ok_or(invalid.clone())?;
+        if span.start < resident_physical.end && resident_physical.start < span.end {
+            return Err(GenerationTopologyError::ResidentAliasConflict {
+                index: overlays.len() + captured_banks.len() + index,
+            });
+        }
+        let [caller] = captured_banks else {
+            return Err(invalid);
+        };
+        if caller.bank != stage.caller
+            || caller.bytes_sha256 != stage.caller_digest
+            || caller.va_end != stage.start
+            || caller.physical_start + caller.bytes.len() as u32 > span.start
+            || !overlays.is_empty()
+            || crate::materialized_image::rederive_materialized_image_v1(
+                rom,
+                &crate::FactDb::new(),
+                stage.image.receipt(),
+                Default::default(),
+            )
+            .as_ref()
+                != Ok(&stage.image)
+        {
+            return Err(invalid);
+        }
+        let receipt = stage.image.receipt();
+        let mut digest = Sha256::new();
+        digest.update(b"fn64:evaluated-overlay:v1:");
+        digest.update(rom.sha256.as_bytes());
+        digest.update(crate::facts::evaluated_image_receipt_sha256_v1(receipt));
+        for va in [stage.start, stage.text_end, stage.bss_end] {
+            digest.update(va.to_be_bytes());
+        }
+        generations.push(CatalogGenerationGeometryV1 {
+            role: CatalogGenerationRoleV1::EvaluatedOverlay,
+            name: stage.bank.clone(),
+            materialized_bank: stage.bank.clone(),
+            generation_id: u64::from_be_bytes(digest.finalize()[..8].try_into().unwrap()),
+            image_start: stage.start,
+            image_end: stage.start + receipt.output_len,
+            invalidation_start: stage.start,
+            invalidation_end: stage.bss_end,
+            image_sha256: receipt.output_sha256.clone(),
+        });
+    }
     // Only writes intersecting the resident image contribute to its tail.
     // A disjoint slot cannot extend that tail or require an empty generation.
     if split < resident.load_end {
@@ -685,11 +771,13 @@ pub fn build_generation_topology_with_boot_captures_v1(
         normalized_rom_sha256: rom.sha256.clone(),
         topology_sha256: topology_sha256(&rom.sha256, &immutable_prefix, &generations),
         immutable_prefix,
+        evaluated: evaluated.to_vec(),
         generations,
     })
 }
 
 fn activate(
+    topology: &GenerationTopologyV1,
     state: &CatalogGeometryStateV1,
     generation: &CatalogGenerationGeometryV1,
 ) -> CatalogGeometryStateV1 {
@@ -718,7 +806,7 @@ fn activate(
     }
     segments.push(CatalogActiveSegmentV1 {
         start: generation.image_start,
-        end: generation.image_end,
+        end: topology.executable_end(generation),
         generation_id: generation.generation_id,
     });
     segments.sort_unstable();
@@ -755,7 +843,7 @@ fn enumerate_geometry_states_v1(
     let mut pending = std::collections::VecDeque::from([initial]);
     while let Some(state) = pending.pop_front() {
         for generation in &topology.generations {
-            let next = activate(&state, generation);
+            let next = activate(topology, &state, generation);
             if seen.insert(next.clone()) {
                 if seen.len() > limits.max_states {
                     return Err(GenerationTopologyError::StateLimitExceeded {
@@ -879,14 +967,21 @@ fn parse_sha256(value: &str) -> Option<[u8; 32]> {
 fn generation_bytes<'a>(
     rom: &'a NormalizedRom,
     dense_pack: &DenseAotPackV1,
-    topology: &GenerationTopologyV1,
+    topology: &'a GenerationTopologyV1,
     captured_banks: &'a [BootCaptureBankV1],
     generation: &CatalogGenerationGeometryV1,
 ) -> Option<&'a [u8]> {
     if topology.normalized_rom_sha256 != rom.sha256 {
         return None;
     }
-    let bytes = if generation.role == CatalogGenerationRoleV1::BootCapture {
+    let bytes = if generation.role == CatalogGenerationRoleV1::EvaluatedOverlay {
+        topology
+            .evaluated
+            .iter()
+            .find(|e| e.bank == generation.materialized_bank)?
+            .image
+            .bytes()
+    } else if generation.role == CatalogGenerationRoleV1::BootCapture {
         let mut matches = captured_banks
             .iter()
             .filter(|bank| bank.bank == generation.materialized_bank);
@@ -990,6 +1085,42 @@ fn topology_matches_dense_and_catalog(
         else {
             return false;
         };
+        if !topology.evaluated.is_empty() {
+            let physical = match generation.role {
+                CatalogGenerationRoleV1::EvaluatedOverlay => generation.image_start & 0x1fff_ffff,
+                CatalogGenerationRoleV1::BootCapture => {
+                    let Some(bank) = captured_banks
+                        .iter()
+                        .find(|b| b.bank == generation.materialized_bank)
+                    else {
+                        return false;
+                    };
+                    if boot_capture_generation_id_v1(&rom.sha256, bank) != generation.generation_id
+                    {
+                        return false;
+                    }
+                    bank.physical_start
+                }
+                _ => return false,
+            };
+            let Some(backing) = catalog
+                .backings
+                .iter()
+                .find(|b| b.generation == runtime.generation)
+            else {
+                return false;
+            };
+            if backing.spans.len() != 1
+                || backing.spans[0].physical_start() != physical
+                || runtime
+                    .shards
+                    .last()
+                    .map(|s| s.end().get().min(generation.image_end))
+                    != Some(topology.executable_end(generation))
+            {
+                return false;
+            }
+        }
         runtime.image_start.get() == generation.image_start
             && runtime.image_end.get() == generation.image_end
             && runtime.invalidation_start.get() == generation.invalidation_start
@@ -1213,7 +1344,7 @@ fn verify_catalog_bound_exact_transfer_prevalidated_v1(
         .filter(|generation| {
             generation.materialized_bank == request.source_bank
                 && generation.image_start <= request.source_pc
-                && request.source_pc < generation.image_end
+                && request.source_pc < topology.executable_end(generation)
         })
         .collect::<Vec<_>>();
     let [source] = source_generations.as_slice() else {
@@ -1247,6 +1378,56 @@ fn verify_catalog_bound_exact_transfer_prevalidated_v1(
         }
     }
 
+    let capability = |target: &CatalogGenerationGeometryV1| CatalogBoundExactTransferV1 {
+        schema: CATALOG_BOUND_EXACT_TRANSFER_SCHEMA_V1,
+        normalized_rom_sha256: rom.sha256.clone(),
+        dense_pack_sha256: dense_aot_pack_sha256_v1(dense_pack),
+        topology_sha256: topology.topology_sha256.clone(),
+        catalog_definition_sha256,
+        source_generation: source.generation_id,
+        source_bank: request.source_bank.clone(),
+        source_pc: request.source_pc,
+        kind: request.kind,
+        target_pc: request.target_pc,
+        target_generation: target.generation_id,
+        target_bank: target.materialized_bank.clone(),
+    };
+    if topology
+        .evaluated
+        .iter()
+        .any(|e| e.start <= request.target_pc && request.target_pc < e.bss_end)
+    {
+        let mut members = Vec::new();
+        for stage in &topology.evaluated {
+            if request.target_pc < stage.start || request.target_pc >= stage.text_end {
+                continue;
+            }
+            if source.role != CatalogGenerationRoleV1::BootCapture
+                || stage.caller != source.materialized_bank
+                || stage.caller_digest != source.image_sha256
+                || request.kind != ExactTransferKindV1::Call
+            {
+                continue;
+            }
+            let target = topology
+                .generations
+                .iter()
+                .find(|g| {
+                    g.role == CatalogGenerationRoleV1::EvaluatedOverlay
+                        && g.materialized_bank == stage.bank
+                })
+                .ok_or(CatalogBoundExactTransferErrorV1::CatalogTopologyMismatch)?;
+            members.push(capability(target));
+        }
+        return Ok(if members.is_empty() {
+            CatalogBoundExactTransferResolutionV1::ActivationMiss {
+                request,
+                excluded_generations: vec![],
+            }
+        } else {
+            CatalogBoundExactTransferResolutionV1::Guarded(GuardedTransfersV1(members))
+        });
+    }
     let targets = topology
         .generations
         .iter()
@@ -1275,20 +1456,7 @@ fn verify_catalog_bound_exact_transfer_prevalidated_v1(
     compatible.sort_by_key(|generation| generation.generation_id);
     match compatible.as_slice() {
         [target] => Ok(CatalogBoundExactTransferResolutionV1::Authorized(
-            CatalogBoundExactTransferV1 {
-                schema: CATALOG_BOUND_EXACT_TRANSFER_SCHEMA_V1,
-                normalized_rom_sha256: rom.sha256.clone(),
-                dense_pack_sha256: dense_aot_pack_sha256_v1(dense_pack),
-                topology_sha256: topology.topology_sha256.clone(),
-                catalog_definition_sha256,
-                source_generation: source.generation_id,
-                source_bank: request.source_bank,
-                source_pc: request.source_pc,
-                kind: request.kind,
-                target_pc: request.target_pc,
-                target_generation: target.generation_id,
-                target_bank: target.materialized_bank.clone(),
-            },
+            capability(target),
         )),
         [] => Ok(CatalogBoundExactTransferResolutionV1::ActivationMiss {
             request,
