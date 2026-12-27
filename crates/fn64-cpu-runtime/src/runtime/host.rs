@@ -1138,12 +1138,20 @@ pub(crate) fn thread_switch_held() -> bool {
     HELD_THREAD_SWITCH.with(|slot| slot.get().is_some_and(|probe| probe()))
 }
 
+/// The live IP2 level when an RCP interrupt-line probe is installed.
+/// `None` when no host probe is active (for standalone CPU unit tests that
+/// write `cop0_cause` directly).
+#[inline]
+pub(crate) fn live_rcp_interrupt_line_level() -> Option<bool> {
+    RCP_INTERRUPT_LINE.with(|slot| slot.get().map(|probe| probe()))
+}
+
 /// The live IP2 level. Cause.IP2 in a context is a copy refreshed only at the
 /// runner's interrupt sample, so a line raised since then is visible here and
 /// not there.
 #[inline]
 pub(crate) fn rcp_interrupt_line_level() -> bool {
-    RCP_INTERRUPT_LINE.with(|slot| slot.get().is_some_and(|probe| probe()))
+    live_rcp_interrupt_line_level().unwrap_or(false)
 }
 
 /// Run one modeled register store and record an interrupt-window request if
@@ -2314,22 +2322,38 @@ impl<'a> Rdram<'a> {
         initial & !u64::from(u32::MAX >> unused) | u64::from(loaded >> unused)
     }
 
-    /// Store-word-left.
+    /// Store-word-left using the full 64-bit source GPR so SysAD repeat bursts
+    /// observe the shifted upper bits `(val >> (misalign * 8)) as u32`.
     #[inline]
-    pub fn store_wl(&mut self, vaddr: u64, val: u32) {
+    pub fn store_wl_reg(&mut self, vaddr: u64, val: u64) {
         let word_addr = vaddr & !0x3;
         let misalign = (vaddr & 0x3) as u32;
         if Self::is_rcp_mmio(word_addr) {
             if misalign != 0 {
                 Self::reject_unsupported_mmio_width(vaddr, 4 - misalign, true);
             }
-            self.store_w(word_addr, val);
+            self.store_w(word_addr, val as u32);
+            return;
+        }
+        let bus_word = (val >> (misalign * 8)) as u32;
+        if Self::is_rdram_bus(word_addr) && !self.word_backed(word_addr) {
+            if Self::write_mmio_word(word_addr, bus_word) {
+                return;
+            }
+        }
+        if self.repeat_word(vaddr, bus_word) {
             return;
         }
         let initial = self.load_w(word_addr) as u32;
         let masked = initial & !(0xFFFF_FFFFu32 >> (misalign * 8));
-        let shifted = val >> (misalign * 8);
+        let shifted = (val as u32) >> (misalign * 8);
         self.store_merged_w(word_addr, masked | shifted, WrittenBytes::left(misalign, 4));
+    }
+
+    /// Store-word-left.
+    #[inline]
+    pub fn store_wl(&mut self, vaddr: u64, val: u32) {
+        self.store_wl_reg(vaddr, u64::from(val));
     }
 
     /// Store-word-right.
@@ -2344,9 +2368,17 @@ impl<'a> Rdram<'a> {
             self.store_w(word_addr, val);
             return;
         }
+        let shifted = val << (24 - misalign * 8);
+        if Self::is_rdram_bus(word_addr) && !self.word_backed(word_addr) {
+            if Self::write_mmio_word(word_addr, shifted) {
+                return;
+            }
+        }
+        if self.repeat_word(word_addr, shifted) {
+            return;
+        }
         let initial = self.load_w(word_addr) as u32;
         let masked = initial & !(0xFFFF_FFFFu32 << (24 - misalign * 8));
-        let shifted = val << (24 - misalign * 8);
         self.store_merged_w(word_addr, masked | shifted, WrittenBytes::right(misalign));
     }
 
@@ -2479,8 +2511,41 @@ impl<'a> Rdram<'a> {
     #[inline]
     pub fn store_dl(&mut self, vaddr: u64, val: u64) {
         let dword_addr = vaddr & !0x7;
-        let initial = self.load_d(dword_addr);
         let misalign = (vaddr & 0x7) as u32;
+        if Self::is_rdram_bus(dword_addr) && !self.dword_backed(dword_addr) {
+            let consumed = match misalign {
+                0 => Self::write_mmio_dword(dword_addr, val),
+                1..=3 => {
+                    Self::write_mmio_word(dword_addr, (val >> (32 + misalign * 8)) as u32)
+                        && Self::write_mmio_word(dword_addr + 4, (val >> (misalign * 8)) as u32)
+                }
+                4 => Self::write_mmio_word(dword_addr + 4, (val >> 32) as u32),
+                _ => Self::write_mmio_word(dword_addr + 4, (val >> (misalign * 8)) as u32),
+            };
+            if consumed {
+                return;
+            }
+        }
+        // On VR4300's 32-bit SysAD bus, unaligned SDL at offsets 1..=3 splits
+        // into a partial word store on word 0 followed by a word store on word 1
+        // (so MI Repeat is consumed by word 0 and word 1 writes normally).
+        let repeated = match misalign {
+            0 => self.repeat_store(dword_addr, val),
+            1..=3 => {
+                if self.repeat_word(vaddr, (val >> (32 + misalign * 8)) as u32) {
+                    self.store_w(dword_addr + 4, (val >> (misalign * 8)) as u32);
+                    true
+                } else {
+                    false
+                }
+            }
+            4 => self.repeat_word(dword_addr + 4, (val >> 32) as u32),
+            _ => self.repeat_word(vaddr, (val >> (misalign * 8)) as u32),
+        };
+        if repeated {
+            return;
+        }
+        let initial = self.load_d(dword_addr);
         let masked = initial & !(0xFFFF_FFFF_FFFF_FFFFu64 >> (misalign * 8));
         let shifted = val >> (misalign * 8);
         self.store_merged_d(dword_addr, masked | shifted, WrittenBytes::left(misalign, 8));
@@ -2490,8 +2555,42 @@ impl<'a> Rdram<'a> {
     #[inline]
     pub fn store_dr(&mut self, vaddr: u64, val: u64) {
         let dword_addr = vaddr & !0x7;
-        let initial = self.load_d(dword_addr);
         let misalign = (vaddr & 0x7) as u32;
+        if Self::is_rdram_bus(dword_addr) && !self.dword_backed(dword_addr) {
+            let consumed = match misalign {
+                7 => Self::write_mmio_dword(dword_addr, val),
+                0..=3 => Self::write_mmio_word(dword_addr, (val as u32) << (24 - misalign * 8)),
+                _ => {
+                    Self::write_mmio_word(dword_addr, (val >> ((misalign - 3) * 8)) as u32)
+                        && Self::write_mmio_word(
+                            dword_addr + 4,
+                            (val as u32) << (24 - (misalign - 4) * 8),
+                        )
+                }
+            };
+            if consumed {
+                return;
+            }
+        }
+        // On VR4300's 32-bit SysAD bus, unaligned SDR at offsets 4..=6 splits
+        // into a word store on word 0 followed by a partial word store on word 1
+        // (so MI Repeat is consumed by word 0 and word 1 writes normally).
+        let repeated = match misalign {
+            7 => self.repeat_store(dword_addr, val),
+            0..=3 => self.repeat_word(dword_addr, (val as u32) << (24 - misalign * 8)),
+            _ => {
+                if self.repeat_word(dword_addr, (val >> ((misalign - 3) * 8)) as u32) {
+                    self.store_wr(vaddr, val as u32);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if repeated {
+            return;
+        }
+        let initial = self.load_d(dword_addr);
         let masked = initial & !(0xFFFF_FFFF_FFFF_FFFFu64 << (56 - misalign * 8));
         let shifted = val << (56 - misalign * 8);
         self.store_merged_d(dword_addr, masked | shifted, WrittenBytes::right(misalign));
@@ -3041,25 +3140,36 @@ impl<'a> Rdram<'a> {
         Ok(())
     }
 
-    /// Checked SWL (reads and writes the aligned word it straddles).
+    /// Checked SWL using the full 64-bit source register.
     #[inline]
-    pub fn try_store_wl(&mut self, vaddr: u64, val: u32) -> Result<(), u64> {
-        if self.word_backed(vaddr & !0x3) {
-            self.store_wl(vaddr, val);
+    pub fn try_store_wl_reg(&mut self, vaddr: u64, val: u64) -> Result<(), u64> {
+        let word_addr = vaddr & !0x3;
+        if self.word_backed(word_addr) {
+            self.store_wl_reg(vaddr, val);
+            Ok(())
+        } else if Self::is_rdram_bus(word_addr)
+            && Self::write_mmio_word(word_addr, (val >> (((vaddr & 0x3) as u32) * 8)) as u32)
+        {
             Ok(())
         } else {
             Err(vaddr)
         }
     }
 
+    /// Checked SWL (reads and writes the aligned word it straddles).
+    #[inline]
+    pub fn try_store_wl(&mut self, vaddr: u64, val: u32) -> Result<(), u64> {
+        self.try_store_wl_reg(vaddr, u64::from(val))
+    }
+
     pub fn try_store_wl_translated(
         &mut self,
         ctx: &RecompContext,
         vaddr: u64,
-        val: u32,
+        val: u64,
     ) -> Result<(), DataAccessError> {
         let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(7);
-        self.try_store_wl(translated, val)
+        self.try_store_wl_reg(translated, val)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
         crate::cpi::data_access(ctx, vaddr, DataAccessKind::Store);
         Ok(())
@@ -3068,8 +3178,13 @@ impl<'a> Rdram<'a> {
     /// Checked SWR.
     #[inline]
     pub fn try_store_wr(&mut self, vaddr: u64, val: u32) -> Result<(), u64> {
-        if self.word_backed(vaddr & !0x3) {
+        let word_addr = vaddr & !0x3;
+        if self.word_backed(word_addr) {
             self.store_wr(vaddr, val);
+            Ok(())
+        } else if Self::is_rdram_bus(word_addr)
+            && Self::write_mmio_word(word_addr, val << (24 - ((vaddr & 0x3) as u32) * 8))
+        {
             Ok(())
         } else {
             Err(vaddr)
@@ -3118,9 +3233,26 @@ impl<'a> Rdram<'a> {
     /// Checked SDL.
     #[inline]
     pub fn try_store_dl(&mut self, vaddr: u64, val: u64) -> Result<(), u64> {
-        if self.dword_backed(vaddr & !0x7) {
+        let dword_addr = vaddr & !0x7;
+        if self.dword_backed(dword_addr) {
             self.store_dl(vaddr, val);
             Ok(())
+        } else if Self::is_rdram_bus(dword_addr) {
+            let misalign = (vaddr & 0x7) as u32;
+            let consumed = match misalign {
+                0 => Self::write_mmio_dword(dword_addr, val),
+                1..=3 => {
+                    Self::write_mmio_word(dword_addr, (val >> (32 + misalign * 8)) as u32)
+                        && Self::write_mmio_word(dword_addr + 4, (val >> (misalign * 8)) as u32)
+                }
+                4 => Self::write_mmio_word(dword_addr + 4, (val >> 32) as u32),
+                _ => Self::write_mmio_word(dword_addr + 4, (val >> (misalign * 8)) as u32),
+            };
+            if consumed {
+                Ok(())
+            } else {
+                Err(vaddr)
+            }
         } else {
             Err(vaddr)
         }
@@ -3142,9 +3274,28 @@ impl<'a> Rdram<'a> {
     /// Checked SDR.
     #[inline]
     pub fn try_store_dr(&mut self, vaddr: u64, val: u64) -> Result<(), u64> {
-        if self.dword_backed(vaddr & !0x7) {
+        let dword_addr = vaddr & !0x7;
+        if self.dword_backed(dword_addr) {
             self.store_dr(vaddr, val);
             Ok(())
+        } else if Self::is_rdram_bus(dword_addr) {
+            let misalign = (vaddr & 0x7) as u32;
+            let consumed = match misalign {
+                7 => Self::write_mmio_dword(dword_addr, val),
+                0..=3 => Self::write_mmio_word(dword_addr, (val as u32) << (24 - misalign * 8)),
+                _ => {
+                    Self::write_mmio_word(dword_addr, (val >> ((misalign - 3) * 8)) as u32)
+                        && Self::write_mmio_word(
+                            dword_addr + 4,
+                            (val as u32) << (24 - (misalign - 4) * 8),
+                        )
+                }
+            };
+            if consumed {
+                Ok(())
+            } else {
+                Err(vaddr)
+            }
         } else {
             Err(vaddr)
         }

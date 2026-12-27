@@ -324,8 +324,19 @@ impl MiRegs {
     /// acknowledgement belongs to the integrated interrupt fabric, so bit 11
     /// is intentionally not represented in this register-only view.
     pub fn apply_mode_command(&mut self, command: u32) {
-        self.mode = (self.mode & !0x7f) | (command & 0x7f);
-        apply_clear_set_pair(&mut self.mode, command, 7, 8, 7); // INIT
+        // Real MI_MODE INIT semantics (MIT nemu64-test PR #33):
+        // - SetRepeat alone (bit 8=1, bit 7=0): arm repeat mode and latch count [6:0].
+        // - ClearRepeat alone (bit 7=1, bit 8=0): disarm repeat mode, preserving count.
+        // - Neither or both set: hardware no-op on both armed state and count.
+        match (command & (1 << 7) != 0, command & (1 << 8) != 0) {
+            (false, true) => {
+                self.mode = (self.mode & !0x7f) | (command & 0x7f) | (1 << 7);
+            }
+            (true, false) => {
+                self.mode &= !(1 << 7);
+            }
+            (false, false) | (true, true) => {}
+        }
         apply_clear_set_pair(&mut self.mode, command, 9, 10, 8); // EBUS
         apply_clear_set_pair(&mut self.mode, command, 12, 13, 9); // RDRAM
     }
@@ -440,7 +451,15 @@ impl MmioSpace {
             o if o == base::PI | 0x10 => self.pi.status,
 
             o if o == base::SI | 0x18 => self.si.status,
-            o if o == base::SI | 4 || o == base::SI | 0x10 => 0,
+            o if matches!(
+                o,
+                x if x == (base::SI | 0x04)
+                    || x == (base::SI | 0x08)
+                    || x == (base::SI | 0x0C)
+                    || x == (base::SI | 0x10)
+                    || x == (base::SI | 0x14)
+                    || x == (base::SI | 0x1C)
+            ) => 0,
 
             o if o == base::DP_CMD | 0x00 => self.dp.start,
             o if o == base::DP_CMD | 0x04 => self.dp.end,
@@ -491,6 +510,18 @@ impl MmioSpace {
             o if o == base::DP_CMD | 0x00 => self.dp.start = value,
             o if o == base::DP_CMD | 0x04 => self.dp.end = value,
             o if o == base::DP_CMD | 0x0C => self.dp.apply_status_command(value),
+            o if matches!(
+                o,
+                x if x == (base::DP_CMD | 0x08)
+                    || x == (base::DP_CMD | 0x10)
+                    || x == (base::DP_CMD | 0x14)
+                    || x == (base::DP_CMD | 0x18)
+                    || x == (base::DP_CMD | 0x1C)
+            ) => {
+                // DPC_CURRENT, DPC_CLOCK, DPC_BUFBUSY, DPC_PIPEBUSY, and
+                // DPC_TMEM are read-only hardware registers; writes are
+                // hardware no-ops (counters clear only via DPC_STATUS).
+            }
 
             o if o == base::MI | 0x00 => self.mi.apply_mode_command(value),
             o if o == base::MI | 0x0C => self.mi.apply_mask_command(value),
@@ -716,5 +747,51 @@ mod tests {
             AI_STATUS_BUSY,
             "a raw MEM_W read at the real crash address must observe the modeled busy bit"
         );
+    }
+
+    #[test]
+    fn dpc_readonly_register_writes_are_hardware_noops() {
+        let mut mmio = MmioSpace::new();
+        mmio.dp.current = 0x0010_0040;
+        for offset in [0x08u32, 0x10, 0x14, 0x18, 0x1C] {
+            mmio.write_w(base::DP_CMD | offset, 0xDEAD_BEEF);
+        }
+        assert_eq!(mmio.read_w(base::DP_CMD | 0x08), 0x0010_0040);
+    }
+
+    #[test]
+    fn si_writeonly_and_reserved_register_reads_return_zero() {
+        let mut mmio = MmioSpace::new();
+        for offset in [0x04u32, 0x08, 0x0C, 0x10, 0x14, 0x1C] {
+            assert_eq!(mmio.read_w(base::SI | offset), 0);
+        }
+    }
+
+    #[test]
+    fn mi_mode_init_count_latches_only_on_exclusive_set_repeat() {
+        let mut mi = MiRegs::default();
+        // SetRepeat arms bit 7 and latches count 0x07.
+        mi.apply_mode_command((1 << 8) | 0x07);
+        assert_eq!(mi.mode, 0x87);
+
+        // Simultaneous Set+Clear preserves both armed state and count.
+        mi.apply_mode_command((1 << 8) | (1 << 7) | 0x05);
+        assert_eq!(mi.mode, 0x87);
+
+        // Neither Set nor Clear ignores count writes while armed.
+        mi.apply_mode_command(0x05);
+        assert_eq!(mi.mode, 0x87);
+
+        // ClearRepeat disarms bit 7 while preserving count 0x07.
+        mi.apply_mode_command((1 << 7) | 0x00);
+        assert_eq!(mi.mode, 0x07);
+
+        // Neither Set nor Clear ignores count writes while disarmed.
+        mi.apply_mode_command(0x05);
+        assert_eq!(mi.mode, 0x07);
+
+        // Simultaneous Set+Clear while disarmed preserves disarmed state and count.
+        mi.apply_mode_command((1 << 8) | (1 << 7) | 0x0b);
+        assert_eq!(mi.mode, 0x07);
     }
 }

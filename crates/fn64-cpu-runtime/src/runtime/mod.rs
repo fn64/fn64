@@ -2156,6 +2156,7 @@ impl RecompContext {
                 slice_now.saturating_sub(anchor.slice_cycles)
             }
             None => u32::from(self.cop0_count_phase)
+                .wrapping_add(host::mmio_turn_base())
                 .wrapping_add(retired_since_entry)
                 .wrapping_add(host::mmio_stall_cycles()),
         };
@@ -2227,14 +2228,10 @@ impl PendingCompareWrite {
         }
     }
 
-    const fn resolve(self, with_count_write: bool) -> CompareWrite {
-        if with_count_write {
-            CompareWrite {
-                value: self.write.value,
-                cycles: self.write.cycles.wrapping_add(self.turn_base),
-            }
-        } else {
-            self.write
+    const fn resolve(self, _with_count_write: bool) -> CompareWrite {
+        CompareWrite {
+            value: self.write.value,
+            cycles: self.write.cycles.wrapping_add(self.turn_base),
         }
     }
 }

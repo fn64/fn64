@@ -630,16 +630,18 @@ impl Chained {
             if dispatcher == Dispatcher::NativeImagesAfterRequest {
                 fn64_cpu_runtime::request_native_image_lookup();
             }
-            let run = dispatch(
-                &self.program,
-                ExecutionKey::new(BANK, GuestPc::new(pc)),
-                &hosts,
-                &NoLateHostBindings,
-                &generations,
-                InstructionBudget::new(left).unwrap(),
-                &mut ctx,
-                &mut mem,
-            )
+            let run = fn64_cpu_runtime::with_mmio_turn(done, || {
+                dispatch(
+                    &self.program,
+                    ExecutionKey::new(BANK, GuestPc::new(pc)),
+                    &hosts,
+                    &NoLateHostBindings,
+                    &generations,
+                    InstructionBudget::new(left).unwrap(),
+                    &mut ctx,
+                    &mut mem,
+                )
+            })
             .unwrap();
             done += run.instructions;
             blocks += run.blocks;

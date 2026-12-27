@@ -2796,7 +2796,7 @@ fn exec_straight_on<M: DataBus>(
                 .map_err(mem_fault)?;
         }
         Swl { rt, base, off } => {
-            mem.try_store_wl_translated(ctx, eff(ctx, base, off), ctx.r_u32(rt))
+            mem.try_store_wl_translated(ctx, eff(ctx, base, off), ctx.r_u64(rt))
                 .map_err(mem_fault)?;
         }
         Swr { rt, base, off } => {

@@ -342,8 +342,8 @@ impl DataBus for CachedBus<'_, '_, '_> {
             (u64::from(value as u8) << lane(at, 1), lane_mask(at, 1));
         // From the addressed byte to the end of its word, and from the start of
         // the word to that byte.
-        try_store_wl_translated(u32), 7, |at, value| (
-            u64::from(value >> (8 * (at & 3))) << lane(at & !3, 4),
+        try_store_wl_translated(u64), 7, |at, value| (
+            u64::from((value as u32) >> (8 * (at & 3))) << lane(at & !3, 4),
             u64::from(u32::MAX >> (8 * (at & 3))) << lane(at & !3, 4)
         );
         try_store_wr_translated(u32), 7, |at, value| (

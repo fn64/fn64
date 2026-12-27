@@ -85,7 +85,18 @@ impl RecompContext {
             10 => self.cop0_entry_hi,
             11 => self.cop0_compare.into(),
             12 => self.cop0_status.into(),
-            13 => self.cop0_cause.into(),
+            13 => {
+                // CP0.Cause.IP2 (bit 10) is a live level-sensitive wire from
+                // RCP `(MI_INTR & MI_INTR_MASK) != 0` whenever a host line
+                // probe is installed (VR4300 User's Manual 6.3).
+                let ip2 = CpuInterruptLine::RCP.cause_bit();
+                let cause = match super::host::live_rcp_interrupt_line_level() {
+                    Some(true) => self.cop0_cause | ip2,
+                    Some(false) => self.cop0_cause & !ip2,
+                    None => self.cop0_cause,
+                };
+                cause.into()
+            }
             14 => self.cop0_epc,
             15 => VR4300_PRID.into(),
             16 => self.cop0_config.raw().into(),

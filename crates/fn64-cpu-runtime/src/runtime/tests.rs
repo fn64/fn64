@@ -445,15 +445,15 @@ fn cop0_timing_writes_retain_same_value_compare_acknowledgements() {
     );
     crate::take_mmio_stall_cycles();
 
-    // Behind earlier turns, Compare alone omits turn_base (matching interior
-    // Count reads without a Count write); when the same slice also writes Count
-    // (in either order), Compare adds turn_base so both share one timeline.
+    // Behind earlier turns, Compare includes turn_base so it shares the same
+    // slice-relative timeline as interior Count reads (whether or not the
+    // slice also writes Count).
     super::with_mmio_turn(40, || {
         ctx.write_cop0_64_interior(11, 105, 20);
     });
     assert_eq!(
         ctx.take_cop0_timing_writes_with_cycles(),
-        (None, compare(105, 20))
+        (None, compare(105, 60))
     );
 
     super::with_mmio_turn(40, || {
@@ -2354,4 +2354,170 @@ fn eret_into_an_enabled_context_with_a_thread_switch_held_opens_the_window() {
     assert_eq!(ctx.exception_return_pc(), 0x8000_0300);
     assert!(super::take_interrupt_window_boundary());
     super::set_held_thread_switch(previous);
+}
+
+#[test]
+fn mfc0_cause_overlays_live_rcp_interrupt_line_onto_ip2() {
+    const CAUSE_IP2: u32 = 1 << 10;
+    const OTHER_BITS: u32 = (1 << 31) | (1 << 15) | (0b11 << 8) | (5 << 2);
+
+    // Without a host probe installed, Cause returns its stored bits directly.
+    let previous = super::set_rcp_interrupt_line(None);
+    let mut ctx = RecompContext::new();
+    ctx.cop0_cause = OTHER_BITS | CAUSE_IP2;
+    assert_eq!(ctx.read_cop0(13), OTHER_BITS | CAUSE_IP2);
+    ctx.cop0_cause = OTHER_BITS;
+    assert_eq!(ctx.read_cop0(13), OTHER_BITS);
+
+    // With a live probe active, bit 10 tracks the live RCP line immediately
+    // even when ctx.cop0_cause holds the stale opposite IP2 bit.
+    IP2_LEVEL.with(|level| level.set(false));
+    super::set_rcp_interrupt_line(Some(ip2_level));
+    ctx.cop0_cause = OTHER_BITS | CAUSE_IP2;
+    assert_eq!(ctx.read_cop0(13), OTHER_BITS);
+    assert_eq!(ctx.read_cop0_64(13), u64::from(OTHER_BITS));
+
+    IP2_LEVEL.with(|level| level.set(true));
+    ctx.cop0_cause = OTHER_BITS;
+    assert_eq!(ctx.read_cop0(13), OTHER_BITS | CAUSE_IP2);
+    assert_eq!(ctx.read_cop0_64(13), u64::from(OTHER_BITS | CAUSE_IP2));
+
+    IP2_LEVEL.with(|level| level.set(false));
+    assert_eq!(ctx.read_cop0(13), OTHER_BITS);
+
+    super::set_rcp_interrupt_line(previous);
+}
+
+#[test]
+fn interior_count_reads_include_enclosing_turn_base_without_count_write() {
+    let mut ctx = RecompContext::new();
+    ctx.synchronize_cop0_timing(1_000, 0, 0);
+
+    // Inside a later turn of a slice (turn_base = 1200, retired = 10),
+    // MFC0 Count must advance by (1200 + 10) / 2 = 605 ticks, not 5.
+    let read = super::with_mmio_turn(1_200, || ctx.read_cop0_count_interior(10));
+    assert_eq!(read, 1_605);
+
+    // Writing Compare = read - 1 in the same turn records slice-relative cycle
+    // 1200 + 12 = 1212 so both Count and Compare share one timeline.
+    super::with_mmio_turn(1_200, || {
+        ctx.write_cop0_64_interior(11, u64::from(read - 1), 12);
+    });
+    assert_eq!(
+        ctx.take_cop0_timing_writes_with_cycles(),
+        (
+            None,
+            Some(super::CompareWrite {
+                value: 1_604,
+                cycles: 1_212,
+            }),
+        )
+    );
+}
+
+#[test]
+fn unaligned_stores_to_rdram_config_bus_route_to_mmio_without_fault() {
+    thread_local! {
+        static WRITES: std::cell::RefCell<Vec<(u64, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn record_rdram_reg_write(vaddr: u64, value: u32) -> bool {
+        let physical = vaddr as u32 & 0x1fff_ffff;
+        if (0x03f0_0000..=0x03ff_ffff).contains(&physical) {
+            WRITES.with(|w| w.borrow_mut().push((vaddr, value)));
+            return true;
+        }
+        false
+    }
+
+    WRITES.with(|w| w.borrow_mut().clear());
+    let previous = super::set_mmio_hooks(None, Some(record_rdram_reg_write));
+    let mut storage = [0u8; 64];
+    let mut mem = Rdram::new(&mut storage);
+
+    let base = 0xffff_ffff_a3f0_0020u64;
+    // Exact nemu64-test RDRAM register store-width offset (0x03F00025).
+    mem.try_store_wl_reg(base + 5, 0x1122_3344_5566_7788)
+        .unwrap();
+    mem.try_store_wr(base + 5, 0x5566_7788).unwrap();
+    mem.try_store_dl(base + 1, 0x1122_3344_5566_7788).unwrap();
+    mem.try_store_dr(base + 5, 0x1122_3344_5566_7788).unwrap();
+
+    let recorded = WRITES.with(|w| w.borrow().clone());
+    assert_eq!(
+        recorded,
+        vec![
+            (base + 4, 0x4455_6677),
+            (base + 4, 0x7788_0000),
+            (base, 0x0011_2233),
+            (base + 4, 0x4455_6677),
+            (base, 0x3344_5566),
+            (base + 4, 0x7788_0000),
+        ]
+    );
+
+    super::set_mmio_hooks(previous.0, previous.1);
+}
+
+#[test]
+fn mi_repeat_swl_swr_sdl_sdr_follow_vr4300_sysad_bus_transactions() {
+    thread_local! {
+        static NEXT_REPEAT: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    }
+    fn take_repeat() -> Option<u8> {
+        NEXT_REPEAT.with(|slot| slot.take())
+    }
+    fn passthrough_mmio(_: u64, _: u32) -> bool {
+        false
+    }
+
+    let previous_mmio = super::set_mmio_hooks(None, Some(passthrough_mmio));
+    super::set_mi_repeat_hook(take_repeat);
+
+    let mut storage = [0u8; 64];
+    let mut mem = Rdram::new(&mut storage);
+    let cached = crate::RDRAM_VBASE;
+    let uncached = 0xffff_ffff_a000_0000u64;
+    let init_words = |mem: &mut Rdram<'_>| {
+        for i in 0..8u64 {
+            mem.store_w(cached + i * 4, 0x1112_1314);
+        }
+    };
+
+    // SWL offset 1, repeat_count 4 (5 bytes), 64-bit source 0x1122334455667788:
+    // bus word is (val >> 8) as u32 = 0x44556677, so byte 4 repeats 0x44.
+    init_words(&mut mem);
+    NEXT_REPEAT.with(|slot| slot.set(Some(5)));
+    mem.store_wl_reg(uncached + 1, 0x1122_3344_5566_7788);
+    assert_eq!(mem.load_w(cached) as u32, 0x1155_6677);
+    assert_eq!(mem.load_w(cached + 4) as u32, 0x4412_1314);
+    assert_eq!(NEXT_REPEAT.with(|slot| slot.get()), None);
+
+    // SWR offset 1, repeat_count 5 (6 bytes): bus word 0x77880000 repeats across bytes 0..6.
+    init_words(&mut mem);
+    NEXT_REPEAT.with(|slot| slot.set(Some(6)));
+    mem.store_wr(uncached + 1, 0x5566_7788);
+    assert_eq!(mem.load_w(cached) as u32, 0x7788_0000);
+    assert_eq!(mem.load_w(cached + 4) as u32, 0x7788_1314);
+    assert_eq!(NEXT_REPEAT.with(|slot| slot.get()), None);
+
+    // SDL offset 1, repeat_count 0 (1 byte): word 0 consumes the empty repeat
+    // (start=1, end=1), and word 1 commits normally as 0x44556677.
+    init_words(&mut mem);
+    NEXT_REPEAT.with(|slot| slot.set(Some(1)));
+    mem.store_dl(uncached + 1, 0x1122_3344_5566_7788);
+    assert_eq!(mem.load_w(cached) as u32, 0x1112_1314);
+    assert_eq!(mem.load_w(cached + 4) as u32, 0x4455_6677);
+    assert_eq!(NEXT_REPEAT.with(|slot| slot.get()), None);
+
+    // SDR offset 4, repeat_count 0 (1 byte): word 0 consumes repeat (byte 0 = 0x44),
+    // and word 1 commits partial SWR normally (byte 4 = 0x88).
+    init_words(&mut mem);
+    NEXT_REPEAT.with(|slot| slot.set(Some(1)));
+    mem.store_dr(uncached + 4, 0x1122_3344_5566_7788);
+    assert_eq!(mem.load_w(cached) as u32, 0x4412_1314);
+    assert_eq!(mem.load_w(cached + 4) as u32, 0x8812_1314);
+    assert_eq!(NEXT_REPEAT.with(|slot| slot.get()), None);
+
+    super::set_mi_repeat_hook(|| None);
+    super::set_mmio_hooks(previous_mmio.0, previous_mmio.1);
 }

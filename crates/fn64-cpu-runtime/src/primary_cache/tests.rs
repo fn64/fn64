@@ -438,7 +438,7 @@ fn random_accesses_match_a_model_made_of_bytes() {
                 (0, 0)
             }
             16 => {
-                bus.try_store_wl_translated(ctx, va(at), word).unwrap();
+                bus.try_store_wl_translated(ctx, va(at), u64::from(word)).unwrap();
                 model.write(at, &bytes4[..4 - in4], cached);
                 (0, 0)
             }

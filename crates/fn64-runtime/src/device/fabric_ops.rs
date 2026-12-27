@@ -920,8 +920,15 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     retained_tail: Vec::new(),
                 });
             }
-            DPC_CURRENT_REG => {
-                return Err(DeviceFault::UnmodeledMmioWrite { addr, value });
+            DPC_CURRENT_REG
+            | DPC_CLOCK_REG
+            | DPC_BUFBUSY_REG
+            | DPC_PIPEBUSY_REG
+            | DPC_TMEM_REG => {
+                // Read-only hardware registers: writes are documented hardware
+                // no-ops (counters clear only via DPC_STATUS; CURRENT is driven
+                // exclusively by DPC command execution).
+                return Ok(DeviceMmioWriteEffect::None);
             }
             DPC_STATUS_REG => {
                 let was_frozen = self.dpc.status & DPC_STATUS_FREEZE != 0;
@@ -1924,8 +1931,8 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// Checks 3-6 above are each individually reachability-audited, not
     /// assumed unreachable as a group:
     ///
-    /// - CURRENT (3) is unreachable: `DPC_CURRENT_REG` MMIO writes always
-    ///   return `UnmodeledMmioWrite`, so nothing can move it while a
+    /// - CURRENT (3) is unreachable: `DPC_CURRENT_REG` MMIO writes are
+    ///   hardware no-ops, so nothing can move it while a
     ///   submission is pending except `commit`/`Drop` themselves, which take
     ///   `pending_dpc` to `None` in the same step.
     /// - END (4) is unreachable: `DPC_END_REG`/`DPC_START_REG` writes reject
@@ -2078,7 +2085,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             };
         // CURRENT and END are checked against the admitted submission because
         // neither is legitimately writable while a DPC submission is pending
-        // (`DPC_CURRENT_REG` writes are always `UnmodeledMmioWrite`;
+        // (`DPC_CURRENT_REG` writes are hardware no-ops;
         // `DPC_START_REG`/`DPC_END_REG` writes reject with `DpBusy` whenever
         // `pending_dpc.is_some()`) -- any live disagreement can only mean
         // stale/foreign state, not an intended guest interleaving.

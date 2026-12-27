@@ -109,7 +109,7 @@ data_bus! {
         try_store_w_translated(u32);
         try_store_h_translated(u32);
         try_store_b_translated(u32);
-        try_store_wl_translated(u32);
+        try_store_wl_translated(u64);
         try_store_wr_translated(u32);
         try_store_d_translated(u64);
         try_store_dl_translated(u64);

@@ -1051,8 +1051,8 @@ pub(super) fn emit_straight(
         ),
         Swl { rt, base, off } => mem_fault.store(
             out,
-            &format!("mem.store_wl({}, {});", mem_fault.address(base, off), ru32(rt)),
-            &format!("mem.try_store_wl_translated(ctx, {}, {})", mem_fault.address(base, off), ru32(rt)),
+            &format!("mem.store_wl_reg({}, {});", mem_fault.address(base, off), ru64(rt)),
+            &format!("mem.try_store_wl_translated(ctx, {}, {})", mem_fault.address(base, off), ru64(rt)),
         ),
         Swr { rt, base, off } => mem_fault.store(
             out,

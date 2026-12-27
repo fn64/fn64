@@ -2422,6 +2422,24 @@ fn hw2c_dma_masks_boot_and_reserved_bits() {
 }
 
 #[test]
+fn raw_dma_write_admits_terminate_boot_0x08_and_0x09() {
+    for control in [0x08u8, 0x09] {
+        reset_controller_manager();
+        load_rom(vec![0; 0x100]);
+        let mut rdram = vec![0u8; 64];
+        rdram[0..4].copy_from_slice(&[0xFF, 0x01, 0x04, 0x01]);
+        rdram[8] = 0xFE;
+        write_logical_bytes(&mut rdram, 63, &[control]);
+        raw_si_dma(&mut rdram, 1);
+        assert_eq!(
+            with_host(|host| host.device_fabric.pif_ram()[63]),
+            0,
+            "control byte {control:#04x} clears 0x08 (and 0x01 when set)"
+        );
+    }
+}
+
+#[test]
 fn pif_control_0x01_with_cic6105_like_payload_is_an_ignored_joybus_overrun() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     load_rom(vec![0; 0x100]);

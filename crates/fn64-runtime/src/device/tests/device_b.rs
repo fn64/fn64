@@ -2412,3 +2412,101 @@ fn hw2c_fabric_si_excludes_host_backing_in_both_directions() {
     assert_eq!(ram.dma_read_bytes_flat(edge, 64), [0xa0; 64]);
     assert_eq!(f.si_status(), 1 << 12);
 }
+
+#[test]
+fn hw3a_dpc_readonly_register_writes_do_not_fault_or_mutate_counters() {
+    let mut f = fabric();
+    f.advance_clock_if_idle(at(300));
+    let before = [
+        f.read_mmio(DPC_CURRENT_REG).unwrap(),
+        f.read_mmio(DPC_CLOCK_REG).unwrap(),
+        f.read_mmio(DPC_BUFBUSY_REG).unwrap(),
+        f.read_mmio(DPC_PIPEBUSY_REG).unwrap(),
+        f.read_mmio(DPC_TMEM_REG).unwrap(),
+    ];
+    for reg in [
+        DPC_CURRENT_REG,
+        DPC_CLOCK_REG,
+        DPC_BUFBUSY_REG,
+        DPC_PIPEBUSY_REG,
+        DPC_TMEM_REG,
+    ] {
+        assert_eq!(
+            f.write_mmio(reg, 0x00CB_E9EB).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+    }
+    let after = [
+        f.read_mmio(DPC_CURRENT_REG).unwrap(),
+        f.read_mmio(DPC_CLOCK_REG).unwrap(),
+        f.read_mmio(DPC_BUFBUSY_REG).unwrap(),
+        f.read_mmio(DPC_PIPEBUSY_REG).unwrap(),
+        f.read_mmio(DPC_TMEM_REG).unwrap(),
+    ];
+    assert_eq!(after, before);
+}
+
+#[test]
+fn hw3a_pi_status_writes_ignore_unused_upper_bits() {
+    let mut f = fabric();
+    let mut rdram = Rdram::new(0x1000);
+    f.write_mmio(PI_DRAM_ADDR_REG, 0).unwrap();
+    f.write_mmio(PI_CART_ADDR_REG, 0x1000_0000).unwrap();
+    f.write_mmio(PI_WR_LEN_REG, 63).unwrap();
+    assert_eq!(f.read_mmio(PI_STATUS_REG).unwrap(), PI_STATUS_DMA_BUSY);
+
+    // Unused upper bits [31:2] with command bits [1:0] == 00 are a no-op.
+    assert_eq!(
+        f.write_mmio(PI_STATUS_REG, 0xFFFF_FFFC).unwrap(),
+        DeviceMmioWriteEffect::None
+    );
+    assert_eq!(f.read_mmio(PI_STATUS_REG).unwrap(), PI_STATUS_DMA_BUSY);
+
+    // Finish the DMA to latch PI_STATUS_INTERRUPT, then clear it with upper bits set.
+    let deadline = f.next_deadline().unwrap();
+    f.advance_to(deadline, &mut rdram).unwrap();
+    assert_eq!(f.read_mmio(PI_STATUS_REG).unwrap(), PI_STATUS_INTERRUPT);
+    f.write_mmio(PI_STATUS_REG, 0xFFFF_FFFC).unwrap();
+    assert_eq!(f.read_mmio(PI_STATUS_REG).unwrap(), PI_STATUS_INTERRUPT);
+    f.write_mmio(PI_STATUS_REG, 0xFFFF_FFFE).unwrap();
+    assert_eq!(f.read_mmio(PI_STATUS_REG).unwrap(), 0);
+
+    // Start another DMA and reset/abort it with bit 0 + upper bits set.
+    f.write_mmio(PI_WR_LEN_REG, 63).unwrap();
+    assert_eq!(f.read_mmio(PI_STATUS_REG).unwrap(), PI_STATUS_DMA_BUSY);
+    f.write_mmio(PI_STATUS_REG, 0xFFFF_FFFD).unwrap();
+    assert_eq!(f.read_mmio(PI_STATUS_REG).unwrap(), 0);
+    assert!(f.pending_pi_request().is_none());
+}
+
+#[test]
+fn hw3a_pif_dma_latch_admits_terminate_boot_bit_0x08_and_clears_it() {
+    let mut latch = PifDmaLatch::default();
+    let mut pif_ram = [0u8; 64];
+    let mut frame = [0u8; 64];
+
+    // 0x09 = Joybus configure (0x01) | TerminateBoot (0x08).
+    frame[63] = 0x09;
+    latch.store(&mut pif_ram, &frame, Cycles::ZERO).unwrap();
+    assert_eq!(pif_ram[63], 0);
+    assert!(latch.runs_pif(SiDmaKind::PifToDram, &pif_ram));
+
+    // 0x08 alone preserves configured joybus state and clears bit 0x08.
+    frame[63] = 0x08;
+    latch.store(&mut pif_ram, &frame, Cycles::ZERO).unwrap();
+    assert_eq!(pif_ram[63], 0);
+    assert!(latch.runs_pif(SiDmaKind::PifToDram, &pif_ram));
+
+    // 0x0A = CIC challenge (0x02) | TerminateBoot (0x08) clears 0x08 and keeps 0x02.
+    frame[63] = 0x0A;
+    latch.store(&mut pif_ram, &frame, Cycles::ZERO).unwrap();
+    assert_eq!(pif_ram[63], 0x02);
+    assert!(latch.runs_pif(SiDmaKind::PifToDram, &pif_ram));
+
+    // Reserved/boot bits are masked cleanly per HW-2c (ambiguity §68).
+    for masked in [0x10u8, 0x20, 0x40, 0x04, 0x80] {
+        frame[63] = masked;
+        latch.store(&mut pif_ram, &frame, Cycles::ZERO).unwrap();
+        assert_eq!(pif_ram[63], 0);
+    }
+}

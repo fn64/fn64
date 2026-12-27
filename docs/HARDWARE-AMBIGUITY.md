@@ -1929,19 +1929,31 @@ that path.
 ## 53. MI repeat stores
 
 - **Decision.** `MiRegs` stores the length minus one in MI_MODE bits 0–6.
-  Bit 7 arms one uncached RDRAM write. For SB, SH, SW and SD the byte limit
-  starts at the containing doubleword, while the first changed byte is the
-  addressed byte. Even an empty write consumes the latch. The CPU store path
+  Only an exclusive `SetRepeat` write (bit 8 set, bit 7 clear) arms bit 7 and
+  latches bits 0–6; `ClearRepeat` (bit 7 set, bit 8 clear) disarms bit 7 while
+  preserving bits 0–6; writes with neither or both set leave bit 7 and bits
+  0–6 unchanged. Bit 7 arms one uncached RDRAM write. For SB, SH, SW, SD, SWL,
+  SWR, SDL and SDR the byte limit starts at the containing doubleword, while
+  the first changed byte is the addressed byte (word-aligned for SWR, and
+  split into two SysAD word transactions for SDL offsets 1–3 and SDR offsets
+  4–6 so the first transaction consumes MI Repeat and the second writes
+  normally; SWL shifts the full 64-bit source register `(rt >> (misalign * 8)) as u32`).
+  Even an empty write consumes the latch. Unaligned merge stores targeting the
+  RDRAM configuration register window (`0x03F0_0000..=0x03FF_FFFF`) route
+  through the same SysAD bus words instead of faulting. The CPU store path
   repeats the shifted bus word (the full doubleword for SD) within one 2 KiB
   row, including at the end of installed RAM.
 - **Sources.** MIT nemu64-test 3.0.0
   [repeat.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/mi/repeat.rs)
-  checks lengths 1–128 and an interior row boundary. ISC ares
+  and commit `2084333b` (PR #33: `MI Repeat: mode register and auto-clear`,
+  `Set+Clear while disarmed`, `SWL`, `SWR`, `SDL`, `SDR`, and `RDRAM register
+  store widths`) check lengths 1–128, interior row boundaries, `MI_MODE`
+  set/clear latching, and merge-store SysAD transactions. ISC ares
   [MI bus](https://github.com/ares-emulator/ares/blob/620acad1fa87ad7e04abc1994621e21932693064/ares/n64/mi/bus.hpp)
   and [MI registers](https://github.com/ares-emulator/ares/blob/620acad1fa87ad7e04abc1994621e21932693064/ares/n64/mi/io.cpp)
   give the uncached restriction and latch readback.
-- **Alternatives.** Clip at the end of installed RAM as ares does. Merge stores
-  (SWL, SWR, SDL, SDR) remain outside the measured cases.
+- **Alternatives.** Clip at the end of installed RAM as ares does. Cached
+  writeback interaction under MI Repeat remains owned by the exact-cache lane.
 - **Affected ROMs.** None known. The corpus was not searched.
 - **Capture.** Arm a 16-byte burst at the last doubleword of RAM. Dump the
   first doubleword of that row and read MI_MODE after cached, uncached,
@@ -2351,8 +2363,15 @@ that path.
   second word.
   A raw EEPROM read
   during programming sets the RX timeout flag. The pending write and the
-  EEPROM Manager's 15 ms wait are unchanged. Both PI length registers read
-  0x7f, including during short transfers. FLUSH discards unconsumed bytes
+  EEPROM Manager's 15 ms wait are unchanged. SI DMA 64-byte writes also admit
+  PIF control bit `0x08` (`TerminateBoot`, clearing bit `0x08` idempotently
+  alongside `0x01`/`0x02`), and `MmioSpace::read_w` returns zero for reads of
+  write-only/reserved SI register offsets `0xA480_0004..=0xA480_001C` (except
+  `SI_STATUS` at `0x18`). Both PI length registers read
+  0x7f, including during short transfers. `PI_STATUS` writes ignore unused
+  upper bits `[31:2]`, and writes to read-only DPC registers (`DPC_CURRENT`,
+  `DPC_CLOCK`, `DPC_BUFBUSY`, `DPC_PIPEBUSY`, `DPC_TMEM`) are hardware no-ops.
+  FLUSH discards unconsumed bytes
   through END, including a frozen or parked tail. Clearing FLUSH cannot
   replay them, even when the renderer reports an incomplete command after
   FLUSH clears. The renderer keeps ownership of already handed
