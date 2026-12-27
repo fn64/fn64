@@ -1504,7 +1504,7 @@ use super::*;
 
 
     #[test]
-    fn dpc_freeze_defers_end_until_clear_and_preserves_flush_latch() {
+    fn dpc_freeze_defers_end_until_clear_without_setting_flush() {
         let mut fabric = fabric();
         fabric
             .write_mmio(DPC_STATUS_REG, 0x02 | 0x08)
@@ -1525,7 +1525,7 @@ use super::*;
         assert_eq!(
             fabric.read_mmio(DPC_STATUS_REG).unwrap() & DPC_STATUS_FLUSH,
             0,
-            "FLUSH remains an independently controlled mode latch"
+            "FREEZE alone must not discard the pending range"
         );
 
         let submission = match fabric.write_mmio(DPC_STATUS_REG, 0x04).unwrap() {

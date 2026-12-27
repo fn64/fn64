@@ -2846,7 +2846,8 @@ mod simulation_digest {
         rollback_start,
         rollback_end,
         rollback_current,
-        rollback_status
+        rollback_status,
+        tail_flushed
     });
     structure!(DpcSubmission {
         token,

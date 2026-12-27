@@ -2184,3 +2184,26 @@ fn hw1_sp_dma_peak_clock_and_restore() {
         }
     }
 }
+
+#[test]
+fn hw1_flush_during_admission_prevents_late_tail_replay() {
+    for clear_before_park in [false, true] {
+        let mut f = fabric();
+        f.write_mmio(DPC_START_REG, 8).unwrap();
+        let DeviceMmioWriteEffect::DpcSubmissionRequested { submission, .. } =
+            f.write_mmio(DPC_END_REG, 16).unwrap() else { panic!("expected admission") };
+        f.write_mmio(DPC_STATUS_REG, 1 << 5).unwrap();
+        if clear_before_park {
+            f.write_mmio(DPC_STATUS_REG, 1 << 4).unwrap();
+        }
+        f.park_dpc_submission(submission.token, 8, 16, 32, vec![0x0800_0000, 0]).unwrap();
+        if !clear_before_park {
+            f.write_mmio(DPC_STATUS_REG, 1 << 4).unwrap();
+        }
+        assert_eq!(f.read_mmio(DPC_CURRENT_REG).unwrap(), 16);
+        let DeviceMmioWriteEffect::DpcSubmissionRequested { submission, retained_tail } =
+            f.write_mmio(DPC_END_REG, 40).unwrap() else { panic!("expected fresh range") };
+        assert_eq!((submission.start, submission.end), (16, 40));
+        assert!(retained_tail.is_empty());
+    }
+}

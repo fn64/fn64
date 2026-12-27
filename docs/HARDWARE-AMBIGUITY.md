@@ -2340,12 +2340,16 @@ that path.
 
 - **Decision.** In `fn64-runtime` a direct PIF word store takes the existing
   control transaction deadline, including a final word with command zero.
-  Busy and MI-SI follow the same owner as terminate-boot. A raw EEPROM read
+  Busy and MI-SI follow the same owner as terminate-boot. A second word
+  store while SI is busy sets DMA_ERROR and drops the word. The first
+  transfer keeps its deadline and is the only one to raise MI-SI.
+  A raw EEPROM read
   during programming sets the RX timeout flag. The pending write and the
   EEPROM Manager's 15 ms wait are unchanged. Both PI length registers read
   0x7f, including during short transfers. FLUSH discards unconsumed bytes
   through END, including a frozen or parked tail. Clearing FLUSH cannot
-  replay them. The synchronous renderer keeps ownership of already handed
+  replay them, even when the renderer reports an incomplete command after
+  FLUSH clears. The renderer keeps ownership of already handed
   off work.
 - **Sources.** N64brew Serial Interface (rev 5663), Joybus Protocol (5942,
   commands 02 and 04), Parallel Interface (5761, LEN), RDP Interface (5765,

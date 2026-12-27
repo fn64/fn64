@@ -880,6 +880,17 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 // only the admission and does not discard this later command.
                 if let Some(pending) = self.pending_dpc.as_mut() {
                     apply_dpc_status_mode_commands(&mut pending.rollback.status, value);
+                    // FLUSH may be cleared before the renderer reports a cut
+                    // command. Neither parking nor cancelling can revive its tail.
+                    if self.dpc.status & DPC_STATUS_FLUSH != 0 {
+                        pending.tail_flushed = true;
+                        pending.rollback.current = pending.rollback.end;
+                        if self.stalled_dpc.take().is_some() {
+                            pending.rollback.status &= !(DPC_STATUS_END_VALID
+                                | DPC_STATUS_DMA_BUSY
+                                | DPC_STATUS_CMD_BUSY);
+                        }
+                    }
                 }
                 if value & DPC_STATUS_CLEAR_TMEM_COUNTER_COMMAND != 0 {
                     self.dpc.tmem_busy = DpcCounter24::ZERO;
@@ -2387,6 +2398,7 @@ mod ready_dpc_fabric_commit_tests {
             },
             rollback: fabric.pending_dpc.unwrap().rollback,
             dma_completed_early: false,
+            tail_flushed: false,
         });
         let corrupted_pending = fabric.pending_dpc;
         assert!(matches!(
@@ -2416,6 +2428,7 @@ mod ready_dpc_fabric_commit_tests {
                 },
                 rollback: fabric.pending_dpc.unwrap().rollback,
                 dma_completed_early: false,
+                tail_flushed: false,
             });
             let corrupted_pending = fabric.pending_dpc;
             assert!(
@@ -2566,6 +2579,7 @@ mod ready_dpc_fabric_commit_tests {
             },
             rollback: fabric.pending_dpc.unwrap().rollback,
             dma_completed_early: false,
+            tail_flushed: false,
         });
         assert!(matches!(
             fabric.prepare_dpc_commit(submission.token),
@@ -2584,6 +2598,7 @@ mod ready_dpc_fabric_commit_tests {
             },
             rollback: fabric.pending_dpc.unwrap().rollback,
             dma_completed_early: false,
+            tail_flushed: false,
         });
         assert!(matches!(
             fabric.prepare_dpc_commit(submission.token),

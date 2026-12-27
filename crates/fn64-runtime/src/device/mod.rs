@@ -1367,6 +1367,7 @@ pub(crate) struct PendingDpc {
     submission: DpcSubmission,
     rollback: DpcRegisters,
     dma_completed_early: bool,
+    tail_flushed: bool,
 }
 
 /// Command bit 0x01 of PIF RAM byte 63: parse the written Joybus frame.
@@ -1608,6 +1609,7 @@ pub struct PendingDpcSnapshot {
     pub rollback_end: u32,
     pub rollback_current: u32,
     pub rollback_status: u32,
+    pub tail_flushed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

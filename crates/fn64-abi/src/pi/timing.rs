@@ -485,15 +485,13 @@ pub(crate) fn write_raw_mmio_word_at(vaddr: u64, value: u32, elapsed: Cycles) ->
         }
     }
     if let Some(offset) = pif_ram_window_offset(vaddr) {
-        with_host(|host| {
-            host.device_fabric
-                .pif_ram_cpu_write_w(offset, value)
-                .unwrap_or_else(|fault| {
-                    panic!(
-                        "direct PIF RAM write at {vaddr:#018x} value {value:#010x} failed: {fault}"
-                    )
-                })
-        });
+        match with_host(|host| host.device_fabric.pif_ram_cpu_write_w(offset, value)) {
+            // The fabric has already latched DMA_ERROR and kept the first owner.
+            Ok(()) | Err(fn64_runtime::DeviceFault::SiBusy) => {}
+            Err(fault) => panic!(
+                "direct PIF RAM write at {vaddr:#018x} value {value:#010x} failed: {fault}"
+            ),
+        }
         return true;
     }
     if canonical_direct_physical(vaddr).is_some_and(|at| (0x1FC0_0000..0x1FC0_07C0).contains(&at)) {

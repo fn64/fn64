@@ -519,6 +519,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 rollback_end: pending.rollback.end,
                 rollback_current: pending.rollback.current,
                 rollback_status: pending.rollback.status,
+                tail_flushed: pending.tail_flushed,
             }),
             pending_si: self.pending_si.map(|pending| match pending {
                 PendingSi::Dma {
@@ -938,6 +939,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             submission,
             rollback,
             dma_completed_early: false,
+            tail_flushed: false,
         });
     }
 
@@ -1171,6 +1173,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             retained_bytes < bytes_required,
             "parked DPC command is not incomplete"
         );
+        if pending.tail_flushed {
+            self.dpc.current = exposed_end;
+            self.dpc.status &= !(DPC_STATUS_END_VALID | DPC_STATUS_DMA_BUSY | DPC_STATUS_CMD_BUSY);
+            self.pending_dpc = None;
+            return Ok(());
+        }
         self.dpc.current = command_start;
         self.dpc.end = exposed_end;
         self.stalled_dpc = Some(StalledDpc {

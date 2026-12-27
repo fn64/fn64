@@ -3796,3 +3796,20 @@ fn rdram_boot_registers_mirror_and_gate_odd_uncached_words() {
     assert!(write_raw_mmio_word(mode, 0x1000));
     assert_eq!(read_raw_mmio_word(base + 0x24), Some(0));
 }
+
+#[test]
+fn hw1_adjacent_pif_stores_drop_the_busy_word_and_keep_one_completion() {
+    const FIRST: u64 = 0xffff_ffff_bfc0_07c8;
+    const STATUS: u64 = 0xffff_ffff_a480_0018;
+    assert!(write_raw_mmio_word(FIRST, 0x1234_5678));
+    let deadline = crate::next_device_deadline().unwrap();
+    assert!(write_raw_mmio_word(FIRST + 4, 0xdead_beef));
+    assert_eq!(crate::next_device_deadline(), Some(deadline));
+    assert_eq!(read_raw_mmio_word(FIRST), Some(0x1234_5678));
+    assert_eq!(read_raw_mmio_word(FIRST + 4), Some(0));
+    assert_eq!(read_raw_mmio_word(STATUS), Some(3 | (1 << 3)));
+    advance_virtual_time(deadline);
+    assert_eq!(read_raw_mmio_word(STATUS), Some((1 << 12) | (1 << 3)));
+    assert_eq!(read_raw_mmio_word(FIRST + 4), Some(0));
+    assert_eq!(crate::next_device_deadline(), None);
+}

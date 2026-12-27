@@ -60,6 +60,7 @@ fn device_evidence_wire_binds_every_future_state_family() {
         rollback_end: 0x100,
         rollback_current: 0x80,
         rollback_status: 0x400,
+        tail_flushed: false,
     });
     let baseline_sha = sha256_hex(&encode_test_device(
         baseline.clone(),
