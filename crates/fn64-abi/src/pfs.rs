@@ -566,6 +566,9 @@ mod tests {
                 .pif_ram_cpu_write_w(0, 0xBFE0_3BE4)
                 .unwrap()
         });
+        crate::advance_virtual_time(crate::next_device_deadline().unwrap());
+        assert!(crate::pi::write_raw_mmio_word(0xffff_ffff_a480_0018, 0));
+        let prior = crate::copy_device_trace().len();
 
         let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram.as_mut_ptr()) };
         unsafe { storage.write_u8(RdramAddr::from_gpr(RESULT_VRAM), 0xA5) };
@@ -592,6 +595,7 @@ mod tests {
         );
         let kinds = crate::copy_device_trace()
             .into_iter()
+            .skip(prior)
             .map(|event| event.kind)
             .collect::<Vec<_>>();
         assert!(matches!(

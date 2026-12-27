@@ -140,6 +140,10 @@ use super::*;
             kind: SiDmaKind::PifToDram,
             dram_addr: RdramAddr::from_offset(0),
         };
+        for device in [&mut left, &mut right] {
+            device.advance_to(device.next_deadline().unwrap(), &mut Rdram::new(0)).unwrap();
+            device.write_mmio(SI_STATUS_REG, 0).unwrap();
+        }
         left.start_si_dma(request).unwrap();
         right.start_si_dma(request).unwrap();
         let left_deadline = left.next_deadline().unwrap();
@@ -657,7 +661,6 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         fabric.set_pif_control_latency(Cycles::new(5));
         let mut rdram = Rdram::new(0);
 
-        fabric.pif_ram_cpu_write_w(60, 0).unwrap();
         assert_eq!(fabric.next_deadline(), None);
         assert!(fabric.advance_clock_if_idle(at(10)));
         fabric.pif_ram_cpu_write_w(60, 0x08).unwrap();
@@ -792,7 +795,7 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         assert_eq!(fabric.snapshot().sp_imem_generation, 0);
 
         assert!(fabric
-            .advance_to(at(9), &mut rdram)
+            .advance_to(at(14), &mut rdram)
             .unwrap()
             .is_empty());
         assert_eq!(
@@ -804,7 +807,7 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         );
 
         assert!(fabric
-            .advance_to(at(10), &mut rdram)
+            .advance_to(at(15), &mut rdram)
             .unwrap()
             .is_empty());
         assert_eq!(
@@ -841,7 +844,7 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
             Err(DeviceFault::SpDmaFull)
         );
 
-        fabric.advance_to(at(9), &mut rdram).unwrap();
+        fabric.advance_to(at(14), &mut rdram).unwrap();
         assert_eq!(fabric.read_mmio(SP_DMA_BUSY_REG).unwrap(), 1);
         assert_eq!(fabric.read_mmio(SP_DMA_FULL_REG).unwrap(), 0);
         assert_eq!(
@@ -852,7 +855,7 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
             [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
         );
 
-        fabric.advance_to(at(18), &mut rdram).unwrap();
+        fabric.advance_to(at(28), &mut rdram).unwrap();
         assert_eq!(fabric.read_mmio(SP_DMA_BUSY_REG).unwrap(), 0);
         assert_eq!(
             fabric
@@ -894,7 +897,7 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         let ended = [0x1010, 0x38, 0x0080_0ff8, 0x0080_0ff8];
         fabric.write_mmio(SP_RD_LEN_REG, 0x00f0_1003).unwrap();
         assert_eq!(sp_dma_registers(&mut fabric), started);
-        fabric.advance_to(at(10), &mut rdram).unwrap();
+        fabric.advance_to(at(15), &mut rdram).unwrap();
         assert_eq!(sp_dma_registers(&mut fabric), ended);
 
         // A length alone repeats from the last addresses written. What is
@@ -904,15 +907,15 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         fabric.write_mmio(SP_DRAM_ADDR_REG, 0x40).unwrap();
         fabric.write_mmio(SP_WR_LEN_REG, 0x000f).unwrap();
         assert_eq!(sp_dma_registers(&mut fabric), started);
-        fabric.advance_to(at(20), &mut rdram).unwrap();
-        assert_eq!(sp_dma_registers(&mut fabric), [0x0ff8, 0x40, 8, 8]);
         fabric.advance_to(at(30), &mut rdram).unwrap();
+        assert_eq!(sp_dma_registers(&mut fabric), [0x0ff8, 0x40, 8, 8]);
+        fabric.advance_to(at(45), &mut rdram).unwrap();
         assert_eq!(sp_dma_registers(&mut fabric), [0x0008, 0x50, 0xff8, 0xff8]);
 
         // The last address of RDRAM's 24 bits is followed by the first.
         fabric.write_mmio(SP_DRAM_ADDR_REG, 0x00ff_fff8).unwrap();
         fabric.write_mmio(SP_RD_LEN_REG, 7).unwrap();
-        fabric.advance_to(at(40), &mut rdram).unwrap();
+        fabric.advance_to(at(59), &mut rdram).unwrap();
         assert_eq!(sp_dma_registers(&mut fabric), [0x0000, 0, 0xff8, 0xff8]);
     }
 
@@ -923,14 +926,14 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         let sent: Vec<u8> = (1..=0x40).collect();
         rdram.dma_write_bytes(0, &sent);
         fabric.write_mmio(SP_RD_LEN_REG, 0x00f0_1007).unwrap();
-        fabric.advance_to(at(10), &mut rdram).unwrap();
+        fabric.advance_to(at(15), &mut rdram).unwrap();
         assert_eq!(
             fabric.rsp_memory().bank(RspMemoryBank::Dmem)[..16],
             [&sent[..8], &sent[16..24]].concat()
         );
         fabric.write_mmio(SP_WR_LEN_REG, 0x00f0_1007).unwrap();
         rdram.dma_write_bytes(0, &[0; 0x20]);
-        fabric.advance_to(at(20), &mut rdram).unwrap();
+        fabric.advance_to(at(30), &mut rdram).unwrap();
         let mut rows = [0; 0x20];
         rows[..8].copy_from_slice(&sent[..8]);
         rows[16..24].copy_from_slice(&sent[16..24]);
@@ -987,7 +990,7 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         fabric.write_mmio(SP_MEM_ADDR_REG, 0x40).unwrap();
         fabric.write_mmio(SP_DRAM_ADDR_REG, 0x80).unwrap();
         fabric.write_mmio(SP_WR_LEN_REG, 7).unwrap();
-        fabric.advance_to(at(9), &mut rdram).unwrap();
+        fabric.advance_to(at(14), &mut rdram).unwrap();
         assert_eq!(
             rdram.dma_read_bytes_flat(0x80, 8),
             [0xDE, 0xAD, 0xBE, 0xEF, 0, 0, 0, 0]
@@ -1042,7 +1045,7 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
             fabric.write_mmio(SP_MEM_ADDR_REG, start.get().into()).unwrap();
             fabric.write_mmio(SP_DRAM_ADDR_REG, 0x40).unwrap();
             fabric.write_mmio(SP_RD_LEN_REG, 31).unwrap();
-            fabric.advance_to(at(12), &mut rdram).unwrap();
+            fabric.advance_to(at(18), &mut rdram).unwrap();
             let memory = fabric.rsp_memory();
             assert_eq!(memory.bank(bank)[0xff0..], sent[..16]);
             assert_eq!(memory.bank(bank)[..0x12], [&sent[16..], &[0, 0]].concat());
@@ -1952,7 +1955,7 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
             (0x02, 0x01, DPC_STATUS_XBUS_DMEM_DMA, 0),
             (0x04, 0x08, DPC_STATUS_FREEZE, DPC_STATUS_FREEZE),
             (0x10, 0x20, DPC_STATUS_FLUSH, DPC_STATUS_FLUSH),
-            (0x20, 0x10, DPC_STATUS_FLUSH, 0),
+            (0x10, 0x10, DPC_STATUS_FLUSH, 0),
         ];
         for (initial, interleaved, control_mask, expected_control) in cases {
             let mut fabric = fabric();
@@ -1963,6 +1966,7 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
                 .request_dpc_submission(DpcSubmissionSource::Dmem, 0x100, 0x180)
                 .unwrap()
                 .expect("unfrozen DPC submission must publish");
+            if interleaved == 0x10 { fabric.write_mmio(DPC_STATUS_REG, 0x20).unwrap(); }
             fabric.write_mmio(DPC_STATUS_REG, interleaved).unwrap();
             fabric.cancel_dpc_submission(submission.token).unwrap();
 
@@ -2083,4 +2087,100 @@ fn boot_vi_registration_before_queue_creation_window() {
     assert!(first.get() > 18_000 && first.get() < 36_000);
     fabric.advance_to(first, &mut rdram).unwrap();
     assert!(fabric.interrupt_pending(InterruptSource::Vi));
+}
+
+#[test]
+fn hw1_mi_conflicting_pairs_preserve_each_mask_bit() {
+    let mut f = fabric();
+    for mask in 0..64 {
+        let commands = (0..6).fold(0, |v, i| v | ((1 + ((mask >> i) & 1)) << (2 * i)));
+        f.write_mmio(MI_INTR_MASK_REG, commands).unwrap();
+        f.write_mmio(MI_INTR_MASK_REG, 0xfff).unwrap();
+        assert_eq!(f.read_mmio(MI_INTR_MASK_REG).unwrap(), mask);
+    }
+}
+
+#[test]
+fn hw1_pi_lengths_ignore_reserved_bits_and_read_back() {
+    for reg in [PI_WR_LEN_REG, PI_RD_LEN_REG] {
+        let mut f = fabric();
+        f.write_mmio(PI_CART_ADDR_REG, 0x1000_0000).unwrap();
+        f.write_mmio(reg, 0xff00_0007).unwrap();
+        assert_eq!(f.evidence_snapshot().pending_pi.unwrap().request.len, 8);
+        assert_eq!(f.read_mmio(reg).unwrap(), 0x7f);
+    }
+}
+
+#[test]
+fn hw1_flush_discards_frozen_and_new_ranges() {
+    let mut f = fabric();
+    f.write_mmio(DPC_STATUS_REG, 1 << 3).unwrap();
+    f.write_mmio(DPC_START_REG, 8).unwrap();
+    f.write_mmio(DPC_END_REG, 16).unwrap();
+    assert_eq!(f.write_mmio(DPC_STATUS_REG, (1 << 5) | (1 << 2)).unwrap(), DeviceMmioWriteEffect::None);
+    assert_eq!(f.write_mmio(DPC_END_REG, 24).unwrap(), DeviceMmioWriteEffect::None);
+    f.write_mmio(DPC_STATUS_REG, 1 << 4).unwrap();
+    let DeviceMmioWriteEffect::DpcSubmissionRequested { submission, .. } =
+        f.write_mmio(DPC_END_REG, 32).unwrap() else { panic!("fresh END did not fetch") };
+    assert_eq!((submission.start, submission.end), (24, 32));
+}
+
+#[test]
+fn hw1_direct_word_owns_si_through_restore() {
+    use crate::state_codec::{decode_state, encode_state};
+    let mut f = fabric();
+
+    f.pif_ram_cpu_write_w(0, 0x1234_5678).unwrap();
+    assert_eq!(f.si_status() & 3, 3);
+    let mut loaded = fabric();
+    loaded.load_state(decode_state(&encode_state(&f.save_state())).unwrap());
+    let end = f.next_deadline().unwrap().get();
+    for t in [end - 1, end] {
+        let mut ram = Rdram::new(0);
+        assert_eq!(f.advance_to(at(t), &mut ram).unwrap(), loaded.advance_to(at(t), &mut ram).unwrap());
+        assert_eq!(f.evidence_snapshot(), loaded.evidence_snapshot());
+        assert_eq!(f.interrupt_pending(InterruptSource::Si), t == end);
+        assert_eq!(f.pif_ram_cpu_read_w(0), 0x1234_5678);
+    }
+}
+
+#[test]
+fn hw1_restore_preserves_break_policy_and_samples_live_status() {
+    use crate::state_codec::{decode_state, encode_state};
+    for plan in [RcpTaskCompletionPlan::BreakOnly, RcpTaskCompletionPlan::SpOnly] {
+        for enabled in [false, true] {
+            let mut f = fabric();
+            f.start_rcp_task(plan).unwrap();
+            let mut loaded = fabric();
+            loaded.load_state(decode_state(&encode_state(&f.save_state())).unwrap());
+            let mut ram = Rdram::new(0);
+            for device in [&mut f, &mut loaded] {
+                device.write_sp_status(if enabled { 1 << 8 } else { 1 << 7 });
+                let events = device.advance_to(at(1), &mut ram).unwrap();
+                let interrupt = enabled || plan == RcpTaskCompletionPlan::SpOnly;
+                assert_eq!(device.interrupt_pending(InterruptSource::Sp), interrupt);
+                assert_eq!(events.len(), usize::from(interrupt));
+            }
+            assert_eq!(f.evidence_snapshot(), loaded.evidence_snapshot());
+        }
+    }
+}
+
+#[test]
+fn hw1_sp_dma_peak_clock_and_restore() {
+    use crate::state_codec::{decode_state, encode_state};
+    for (bytes, ticks) in [(8, 14), (16, 15), (512, 108), (2048, 396), (4096, 780)] {
+        let mut f = fabric();
+        f.write_mmio(SP_RD_LEN_REG, bytes - 1).unwrap();
+        assert_eq!(f.next_deadline(), Some(at(ticks)));
+        let mut loaded = fabric();
+        loaded.load_state(decode_state(&encode_state(&f.save_state())).unwrap());
+        for t in [ticks - 1, ticks] {
+            for device in [&mut f, &mut loaded] {
+                device.advance_to(at(t), &mut Rdram::new(4096)).unwrap();
+                assert_eq!(device.read_mmio(SP_DMA_BUSY_REG).unwrap(), u32::from(t < ticks));
+            }
+            assert_eq!(f.evidence_snapshot(), loaded.evidence_snapshot());
+        }
+    }
 }

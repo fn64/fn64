@@ -10,11 +10,11 @@
 //!
 //! # What a row compares
 //!
-//! - `live_charge` is the delay the guest saw: the live policy's estimate, raised
-//!   to one cycle past the RSP and capped at one video field.
+//! - `live_charge` is the delay scheduled at handoff, including the SP+1
+//!   floor. Only V1–V3 cap that estimate at one configured video field.
 //! - `work` is the work-based cost ([`fn64_render::RdpWorkModel::WORK_V3`]),
-//!   and `step1_charge` is that cost under the same floor and cap. Under the
-//!   work policy it equals `live_charge`.
+//!   and `step1_charge` is that cost under the live floor and cap. Under
+//!   ReleasedV4 this isolates work without command starvation or backlog.
 //! - `queue_wait` is how long the task would wait for earlier ones if each
 //!   ran for its whole `work`, in order and without a cap.
 //!
@@ -72,7 +72,7 @@ pub(crate) struct LiveDeadline {
     pub(crate) estimate: u64,
     /// One cycle past SP completion.
     pub(crate) floor: u64,
-    /// The video field, or the floor if that is later.
+    /// The video field or floor, whichever is later. Unbounded on V4.
     pub(crate) cap: u64,
     pub(crate) charge: u64,
     /// The video field, if the guest has set a video mode.

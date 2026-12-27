@@ -314,6 +314,7 @@ pub(crate) struct CoalescedDpRun {
 pub(crate) struct CommandReadEpochBoundary {
     pub(crate) command_end_byte_offset: u32,
     pub(crate) read_epoch: fn64_audio::rsp::runtime::RspRdramReadEpoch,
+    pub(crate) release_cycle: u64,
     pub(crate) dp_end_step: Option<fn64_audio::rsp::runtime::RspDpEndStep>,
 }
 
@@ -367,6 +368,7 @@ pub(crate) fn coalesce_dp_submissions(
     while let Some(first) = pending.next() {
         let first_read_epoch = first.read_epoch();
         let first_dp_end_step = first.dp_end_step();
+        let release_cycle = first.release_cycle();
         let (start, mut end, source) = first.into_parts();
         let mut read_epoch_boundaries = vec![CommandReadEpochBoundary {
             command_end_byte_offset: end
@@ -374,6 +376,7 @@ pub(crate) fn coalesce_dp_submissions(
                 .expect("one DPC submission END precedes its START"),
             read_epoch: first_read_epoch,
             dp_end_step: first_dp_end_step,
+            release_cycle,
         }];
         let (xbus, words) = match source {
             RspDpCommandSource::XbusBytes(mut stream) => {
@@ -384,6 +387,7 @@ pub(crate) fn coalesce_dp_submissions(
                     let next = pending.next().expect("peeked XBUS submission disappeared");
                     let read_epoch = next.read_epoch();
                     let dp_end_step = next.dp_end_step();
+                    let release_cycle = next.release_cycle();
                     let (_, next_end, next_source) = next.into_parts();
                     let RspDpCommandSource::XbusBytes(bytes) = next_source else {
                         unreachable!("XBUS predicate and owned command source diverged")
@@ -396,6 +400,7 @@ pub(crate) fn coalesce_dp_submissions(
                             .expect("coalesced XBUS END precedes its START"),
                         read_epoch,
                         dp_end_step,
+                        release_cycle,
                     });
                 }
                 let words = stream
@@ -412,6 +417,7 @@ pub(crate) fn coalesce_dp_submissions(
                     let next = pending.next().expect("peeked RDRAM submission disappeared");
                     let read_epoch = next.read_epoch();
                     let dp_end_step = next.dp_end_step();
+                    let release_cycle = next.release_cycle();
                     let (_, next_end, next_source) = next.into_parts();
                     let RspDpCommandSource::RdramWords(next_words) = next_source else {
                         unreachable!("RDRAM predicate and owned command source diverged")
@@ -424,6 +430,7 @@ pub(crate) fn coalesce_dp_submissions(
                             .expect("coalesced RDRAM END precedes its START"),
                         read_epoch,
                         dp_end_step,
+                        release_cycle,
                     });
                 }
                 (false, words)
@@ -924,6 +931,7 @@ pub(crate) fn assemble_closed_dp_streams(
                                 .expect("ring-wrapped read-epoch byte offset overflow"),
                             read_epoch: boundary.read_epoch,
                             dp_end_step: boundary.dp_end_step,
+                            release_cycle: boundary.release_cycle,
                         });
                     }
                     let seg_bytes = u32::try_from(run.words.len() * size_of::<u32>())

@@ -86,6 +86,7 @@ fn context_from_evidence_for_test(
         },
         fpu_cond: snapshot.fpu_cond,
         fcsr: snapshot.fcsr,
+        diagnostic_prior_fcsr: 0,
         rn_finite_fast_selected: false,
         rn_finite_fast_active: false,
         #[cfg(feature = "cop1-fast-receipt")]

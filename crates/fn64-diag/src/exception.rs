@@ -218,7 +218,45 @@ impl WriteLog {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandlerOutcome {
+    Entered,
+    Returned(u32),
+    Reentered,
+    Panic,
+    Cutoff,
+    Exit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstFault {
+    pub pc: u32,
+    pub word: Option<u32>,
+    pub epc: u32,
+    pub bd: bool,
+    pub code: u32,
+    pub fcsr_before: u32,
+    pub fcsr_after: u32,
+}
+
+pub fn first_fault() -> Option<(FirstFault, HandlerOutcome)> {
+    state().first_fault
+}
+
+pub fn capture_first_fault(fault: FirstFault) {
+    state().first_fault.get_or_insert((fault, HandlerOutcome::Entered));
+}
+
+pub fn finish_first_fault(outcome: HandlerOutcome) {
+    if let Some((_, current)) = &mut state().first_fault {
+        if *current == HandlerOutcome::Entered {
+            *current = outcome;
+        }
+    }
+}
+
 struct State {
+    first_fault: Option<(FirstFault, HandlerOutcome)>,
     vectors: Option<WriteLog>,
     ram: Option<WriteLog>,
     guest_exceptions: u64,
@@ -228,6 +266,7 @@ struct State {
 
 impl State {
     const EMPTY: State = State {
+        first_fault: None,
         vectors: None,
         ram: None,
         guest_exceptions: 0,
@@ -448,7 +487,7 @@ fn push_log(out: &mut String, log: &WriteLog, listed: Option<fn(u32) -> bool>) {
 /// The `exception_forensics` section, or `None` when nothing is configured.
 pub(crate) fn section_json() -> Option<String> {
     let state = state();
-    if state.vectors.is_none() && state.ram.is_none() && state.storm_limit.is_none() {
+    if state.first_fault.is_none() && state.vectors.is_none() && state.ram.is_none() && state.storm_limit.is_none() {
         return None;
     }
     let mut out = String::from("{");
@@ -479,6 +518,14 @@ pub(crate) fn section_json() -> Option<String> {
             (log.watched_bytes() <= MAX_LISTED_RAM_BYTES).then_some(every),
         );
         out.push('}');
+    }
+    if let Some((f, outcome)) = state.first_fault {
+        if out.len() > 1 {
+            out.push(',');
+        }
+        let word = f.word.map_or_else(|| "null".to_owned(), |word| format!("\"{word:08x}\""));
+        let _ = write!(out, r#""first_fault":{{"pc":"{:08x}","word":{},"epc":"{:08x}","bd":{},"code":{},"fcsr_before":"{:08x}","fcsr_after":"{:08x}","outcome":"{:?}"}}"#,
+            f.pc, word, f.epc, f.bd, f.code, f.fcsr_before, f.fcsr_after, outcome);
     }
     if let Some(limit) = state.storm_limit {
         if out.len() > 1 {

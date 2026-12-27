@@ -1136,3 +1136,34 @@ fn storm_cutoff_trips_on_a_faulting_vector_and_not_on_normal_exceptions() {
     assert_eq!(marked(&off, "ENTRIES "), (2 * STORM_ENTRIES).to_string());
     assert!(!marked(&off, "RECORD ").contains("exception_forensics"));
 }
+
+#[test]
+fn hw1_first_fault_keeps_the_faulting_fcsr_and_first_handler_outcome() {
+    use fn64_diag::exception::{first_fault, finish_first_fault, HandlerOutcome};
+    let mut bytes = vec![0; RDRAM_BYTES];
+    let mut mem = Rdram::new(&mut bytes);
+    let mut ctx = fpu_context(false, &[(12, 0x3f80_0000)]);
+    let before = FCSR_ENABLE_DIVIDE_BY_ZERO | (1 << 16);
+    ctx.write_fcr(31, before);
+    fn64_diag::reset();
+    fn64_diag::arm();
+    let run = execute(&[BEQ_R0_R0_2, DIV_S_F4_F12_F14], &mut ctx, &mut mem);
+    let BlockExit::Fault(fault) = run.exit else { panic!("expected FPE") };
+    super::super::enter_guest_exception(fault, &mut ctx, &mem);
+    let (sample, outcome) = first_fault().unwrap();
+    assert_eq!(outcome, HandlerOutcome::Entered);
+    assert_eq!((sample.pc, sample.epc, sample.bd), (INSTALL_PC.get() + 4, INSTALL_PC.get(), true));
+    assert_eq!((sample.word, sample.code), (Some(DIV_S_F4_F12_F14), 15));
+    assert_eq!(sample.fcsr_before, before);
+    assert_eq!(sample.fcsr_after, FCSR_ENABLE_DIVIDE_BY_ZERO | FCSR_CAUSE_DIVIDE_BY_ZERO);
+    let target = ctx.exception_return_pc();
+    finish_first_fault(HandlerOutcome::Panic);
+    assert_eq!(first_fault(), Some((sample, HandlerOutcome::Returned(target))));
+    for stop in [HandlerOutcome::Panic, HandlerOutcome::Cutoff, HandlerOutcome::Exit] {
+        fn64_diag::exception::reset();
+        fn64_diag::exception::capture_first_fault(sample);
+        finish_first_fault(stop);
+        assert!(fn64_diag::snapshot_json().contains(&format!(r#""outcome":"{stop:?}""#)));
+    }
+    fn64_diag::reset();
+}

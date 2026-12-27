@@ -173,8 +173,8 @@ const SP_MEM_ADDR: u64 = 0xFFFF_FFFF_A404_0000;
 const SP_DRAM_ADDR: u64 = 0xFFFF_FFFF_A404_0004;
 const SP_WR_LEN: u64 = 0xFFFF_FFFF_A404_000C;
 const SP_DMA_SCRATCH: u32 = 0x9000;
-/// An SP DMA completes `sp_dma_setup_cycles` (8) plus one cycle per 8 bytes
-/// after it starts (asserted below); 2 KiB puts it past the batch's minimum
+/// An SP DMA completes after 8 RCP clocks of setup plus one per 8 bytes
+/// (asserted below); 2 KiB puts it past the batch's minimum
 /// retirement latency.
 const SP_DMA_BYTES: u32 = 0x800;
 
@@ -227,7 +227,7 @@ fn a_missing_si_read_poll_after_a_same_cycle_sp_dma_holds_before_the_dpc_retirem
     let predicted = with_host(|host| host.device_fabric.next_deadline())
         .expect("SP DMA scheduled")
         .get();
-    assert_eq!(predicted, start + 8 + u64::from(SP_DMA_BYTES) / 8);
+    assert_eq!(predicted, start + 396);
     with_host(|host| {
         host.device_fabric
             .set_si_latency(fn64_runtime::Cycles::new(predicted - start))

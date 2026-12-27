@@ -1331,9 +1331,9 @@ fn netplay_same_cycle_sp_dma_before_a_raw_pif_read_holds_at_the_si_turn() {
     assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(1)));
 }
 
-/// Cycles of a 64-byte SP DMA from device time 0 (`sp_dma_setup_cycles` 8 plus
-/// 64/8 transfer cycles); asserted against the scheduled events below.
-const SP_DMA_64_BYTE_CYCLES: u64 = 16;
+/// Cycles of a 64-byte SP DMA from device time 0 (8 RCP clocks of setup plus
+/// 64/8 transfer clocks at 3:2); asserted against the scheduled events below.
+const SP_DMA_64_BYTE_CYCLES: u64 = 24;
 
 fn shared_deadline_kinds(deadline: u64) -> Vec<fn64_runtime::ScheduledDeviceEventKind> {
     let mut events = with_host(|host| host.device_fabric.evidence_snapshot().scheduled_events);

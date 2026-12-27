@@ -2298,13 +2298,28 @@ mod sig2_order {
         assert!(!sample().1);
         crate::advance_virtual_time(deadline);
         let done = sample();
-        assert!(done.1);
+        assert_eq!(done.1, done.0 & IOB != 0);
         assert_eq!(done.0 & STOP, STOP);
         assert!(crate::pi::write_live_device_mmio(STATUS, 1 << 3));
         assert_eq!(sample(), (done.0, false));
         with_host(|h| *h = crate::HostState::default());
         with_executor(|e| *e = fn64_runtime::Executor::new());
         done
+    }
+
+    #[test]
+    fn hw1_break_samples_intbreak_at_completion() {
+        for enabled in [false, true] {
+            let mut ram = [0; 4096];
+            start(&mut ram, &[0x0000_000d]);
+            if enabled {
+                assert!(crate::pi::write_live_device_mmio(STATUS, 1 << 8));
+            }
+            crate::advance_virtual_time(crate::next_device_deadline().unwrap());
+            assert_eq!(sample(), (STOP | if enabled { IOB } else { 0 }, enabled));
+            with_host(|h| *h = crate::HostState::default());
+            with_executor(|e| *e = fn64_runtime::Executor::new());
+        }
     }
 
     fn uninterrupted(set: bool, split: usize) {
@@ -2553,7 +2568,7 @@ mod sig2_order {
                 (0, false),
                 (0, false),
                 (SIG2, false),
-                (STOP | SIG2, true)
+                (STOP | SIG2, false)
             )
         );
     }
@@ -2607,7 +2622,7 @@ mod sig2_order {
         assert_eq!(crate::next_device_deadline(), Some(21));
         crate::advance_virtual_time(21);
         assert_eq!(sample(), (0, false));
-        assert_eq!(finish(23), (STOP, true));
+        assert_eq!(finish(23), (STOP, false));
     }
 
     #[test]
@@ -2729,7 +2744,7 @@ mod sig2_order {
             fn64_runtime::device::SP_CLR_HALT,
         ));
         let done_after = crate::next_device_deadline().expect("post-halt kick scheduled");
-        assert_eq!(finish(done_after), (STOP, true));
+        assert_eq!(finish(done_after), (STOP, false));
         with_host(|h| *h = crate::HostState::default());
         with_executor(|e| *e = fn64_runtime::Executor::new());
     }
@@ -2788,7 +2803,7 @@ mod sig2_order {
         });
         assert_eq!(marker, 0x005a);
         let deadline = crate::next_device_deadline().expect("resumed task reached BREAK");
-        assert_eq!(finish(deadline), (STOP, true));
+        assert_eq!(finish(deadline), (STOP, false));
     }
 
     #[test]
@@ -2820,8 +2835,8 @@ mod sig2_order {
         ));
         assert_eq!(sample(), (0, false));
 
-        // BREAK then raises MI_INTR.SP again at completion.
-        assert_eq!(finish(break_at.get()), (STOP, true));
+        // BREAK leaves MI_INTR.SP clear because INTBREAK is off.
+        assert_eq!(finish(break_at.get()), (STOP, false));
         with_host(|h| *h = crate::HostState::default());
         with_executor(|e| *e = fn64_runtime::Executor::new());
     }
@@ -2855,7 +2870,7 @@ mod sig2_order {
             fn64_runtime::device::SP_CLR_HALT
         ));
         let break_at = crate::next_device_deadline().expect("the rest reaches BREAK");
-        assert_eq!(finish(break_at), (running | STOP, true));
+        assert_eq!(finish(break_at), (running | STOP, running & IOB != 0));
     }
 
     #[test]

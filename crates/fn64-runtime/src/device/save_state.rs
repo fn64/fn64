@@ -33,7 +33,7 @@ state_enum!(PiBytes {
     1 => Moved,
     2 => Blocks { 0 progress },
 });
-state_enum!(PifControlCommand { 0 => TerminateBoot });
+state_enum!(PifControlCommand { 0 => TerminateBoot, 1 => WordWrite });
 state_enum!(SpYieldResponse {
     0 => RunsToCompletion,
     1 => FinishEarly { delay_cycles delay_cycles },
@@ -52,7 +52,7 @@ state_enum!(DeviceEvent {
     3 => PifControl { token token },
     4 => SpDma { token token },
     5 => Vi { token token },
-    6 => Sp { token token },
+    6 => Sp { token token, raw_break raw_break },
     7 => SpSignal { token token, command command },
     8 => Dp { token token },
     9 => DpcRetire { token token },

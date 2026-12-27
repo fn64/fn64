@@ -562,6 +562,7 @@ pub struct SiDmaRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PifControlCommand {
     TerminateBoot,
+    WordWrite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -652,6 +653,8 @@ pub enum RcpTaskCompletion {
 pub enum RcpTaskCompletionPlan {
     SpOnly,
     SpThenDpFullSync,
+    BreakOnly,
+    BreakThenDpFullSync,
     /// The microcode set its own HALT: no BROKE, no SP interrupt.
     SelfHaltOnly,
     SelfHaltThenDpFullSync,
@@ -659,7 +662,7 @@ pub enum RcpTaskCompletionPlan {
 
 impl RcpTaskCompletionPlan {
     const fn reaches_dp_full_sync(self) -> bool {
-        matches!(self, Self::SpThenDpFullSync | Self::SelfHaltThenDpFullSync)
+        matches!(self, Self::SpThenDpFullSync | Self::BreakThenDpFullSync | Self::SelfHaltThenDpFullSync)
     }
 
     const fn halts_itself(self) -> bool {
@@ -1419,7 +1422,7 @@ pub(crate) enum DeviceEvent {
     PifControl { token: u64 },
     SpDma { token: u64 },
     Vi { token: u64 },
-    Sp { token: u64 },
+    Sp { token: u64, raw_break: bool },
     SpSignal { token: u64, command: u32 },
     Dp { token: u64 },
     DpcPublish { token: u64, run: u32 },
@@ -1430,14 +1433,14 @@ impl DeviceEvent {
     /// Whether this event is the RSP task `task` acting: its completion, or a
     /// status command it issued.
     pub(crate) const fn belongs_to_sp_task(&self, task: u64) -> bool {
-        matches!(*self, Self::Sp { token } | Self::SpSignal { token, .. } if token == task)
+        matches!(*self, Self::Sp { token, .. } | Self::SpSignal { token, .. } if token == task)
     }
 
     /// Whether this event halts the RSP task `task`: by BREAK, or by the
     /// SET_HALT the microcode wrote itself.
     pub(crate) const fn stops_sp_task(&self, task: u64) -> bool {
         match *self {
-            Self::Sp { token } => token == task,
+            Self::Sp { token, .. } => token == task,
             Self::SpSignal { token, command } => {
                 token == task && sp_status_command_sets_halt(command)
             }
@@ -1455,6 +1458,7 @@ pub enum ScheduledDeviceEventKind {
     SpDma,
     Vi,
     Sp,
+    RawBreak,
     SpSignal(u32),
     Dp,
     DpcPublish,

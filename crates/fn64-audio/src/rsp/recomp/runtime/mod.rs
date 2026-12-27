@@ -336,6 +336,7 @@ pub struct RspDpSubmission {
     source: RspDpCommandSource,
     read_epoch: RspRdramReadEpoch,
     dp_end_step: Option<RspDpEndStep>,
+    release_cycle: u64,
 }
 
 impl RspDpSubmission {
@@ -353,6 +354,7 @@ impl RspDpSubmission {
             source: RspDpCommandSource::RdramWords(words),
             read_epoch: RspRdramReadEpoch::INITIAL,
             dp_end_step: None,
+            release_cycle: 0,
         }
     }
 
@@ -369,6 +371,7 @@ impl RspDpSubmission {
             source: RspDpCommandSource::XbusBytes(bytes),
             read_epoch: RspRdramReadEpoch::INITIAL,
             dp_end_step: None,
+            release_cycle: 0,
         }
     }
 
@@ -384,8 +387,12 @@ impl RspDpSubmission {
         self.read_epoch
     }
 
-    /// Exact diagnostic step for interpreter/generated capture, or `None`
-    /// for a synthetic submission that never executed `DP_END`.
+    /// End of the issuing instruction relative to this dispatch, in RCP clocks.
+    pub const fn release_cycle(&self) -> u64 {
+        self.release_cycle
+    }
+
+    /// Diagnostic instruction count, absent on synthetic submissions.
     pub const fn dp_end_step(&self) -> Option<RspDpEndStep> {
         self.dp_end_step
     }
@@ -937,6 +944,8 @@ pub struct RspMachine<'a> {
     pub(crate) pipeline: crate::rsp::pipeline::RspPipeline,
     signal_writes: Option<Vec<fn64_runtime::device::SpSignalWrite>>,
     pending_signal: Option<u32>,
+    pending_release: bool,
+    loader_cycles: u64,
     /// Whether the program wrote DPC_START since the last drain. Excluded
     /// from the architectural state: it records an access, not a register.
     dp_start_written: bool,
@@ -995,6 +1004,8 @@ impl<'a> RspMachine<'a> {
             pipeline: crate::rsp::pipeline::RspPipeline::default(),
             signal_writes: None,
             pending_signal: None,
+            pending_release: false,
+            loader_cycles: 0,
             dp_start_written: false,
             sampled_sp_status: false,
             sp_interrupt_effect: None,
@@ -1102,6 +1113,7 @@ impl<'a> RspMachine<'a> {
         self.dp_busy = state.dp_busy;
         self.dp_pipe_busy = state.dp_pipe_busy;
         self.dp_tmem_busy = state.dp_tmem_busy;
+        self.pending_release = false;
         self.dp_submissions = state.dp_submissions;
         self.rdram_read_epoch = state.rdram_read_epoch;
         self.rdram_before_images = state.rdram_before_images;
@@ -1216,17 +1228,34 @@ impl<'a> RspMachine<'a> {
         self.sp_semaphore
     }
 
+    /// Loader execution before this segment, in RCP clocks.
+    pub fn set_loader_cycles(&mut self, cycles: u64) {
+        self.loader_cycles = cycles;
+    }
+
+    #[inline]
+    fn finish_release(&mut self, end: u64) {
+        if self.pending_release {
+            // Pairing with the next instruction can move the MTC0 issue end.
+            let last = self.dp_submissions.last_mut().expect("open DPC release");
+            last.release_cycle = self.loader_cycles + end;
+            self.pending_release = false;
+        }
+    }
+
     /// Drain the DPC ranges produced since the last call.
     pub fn take_dp_submissions(&mut self) -> Vec<RspDpSubmission> {
         assert!(
             self.rdram_before_images.is_empty(),
             "take_dp_submissions cannot discard temporal RDRAM before-images; use take_deferred_dpc_history"
         );
+        self.finish_release(self.pipeline.last_issue_end());
         core::mem::take(&mut self.dp_submissions)
     }
 
     /// Drain DPC ranges together with their move-only historical-read authority.
     pub fn take_deferred_dpc_history(&mut self) -> RspDeferredDpcHistory {
+        self.finish_release(self.pipeline.last_issue_end());
         let history = RspDeferredDpcHistory {
             submissions: core::mem::take(&mut self.dp_submissions),
             storage_identity: self.rdram_storage_identity,
@@ -1440,6 +1469,10 @@ impl<'a> RspMachine<'a> {
                         cycle: self.pipeline.cycles(),
                     });
                 }
+                if self.dp_status & fn64_runtime::DPC_STATUS_FLUSH != 0 {
+                    self.dp_current = self.dp_end;
+                    return None;
+                }
                 // An XBUS range longer than DMEM cannot be a DMEM command
                 // list. END keeps its DMEM offset, so an offset at or below
                 // CURRENT fetches nothing (docs/HARDWARE-AMBIGUITY.md
@@ -1464,7 +1497,7 @@ impl<'a> RspMachine<'a> {
             11 => {
                 let was_frozen = self.dp_status & fn64_runtime::DPC_STATUS_FREEZE != 0;
                 self.write_dp_status(value);
-                if was_frozen {
+                if was_frozen || self.dp_status & fn64_runtime::DPC_STATUS_FLUSH != 0 {
                     self.fetch_dpc_range(step);
                 }
             }
@@ -1474,6 +1507,10 @@ impl<'a> RspMachine<'a> {
     }
 
     fn fetch_dpc_range(&mut self, step: RspDpEndStep) {
+        if self.dp_status & fn64_runtime::DPC_STATUS_FLUSH != 0 {
+            self.dp_current = self.dp_end;
+            return;
+        }
         // END latches under FREEZE. Fetch bytes and advance CURRENT only
         // once the CPU or RSP clears FREEZE.
         if self.dp_status & fn64_runtime::DPC_STATUS_FREEZE != 0 || self.dp_current >= self.dp_end {
@@ -1527,7 +1564,9 @@ impl<'a> RspMachine<'a> {
             end,
             step: step.get(),
         });
+        self.finish_release(self.pipeline.last_issue_end());
         self.dp_submissions.push(submission);
+        self.pending_release = true;
         // No RDP execution engine lives in fn64-audio. Model the
         // command DMA as instant so polling loops observe idle.
         self.dp_current = self.dp_end;
@@ -1578,6 +1617,7 @@ impl<'a> RspMachine<'a> {
     ) {
         let end = self.pipeline.issue_resolving_previous(timing, pc, slot);
         self.finish_signal(end);
+        self.finish_release(end);
     }
 
     pub(crate) fn record_signal_write(&mut self, command: u32) {

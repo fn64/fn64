@@ -94,6 +94,8 @@ pub enum RdpRetirementPolicyId {
     CompatibilityV2,
     /// Drawing work instead of a flat triangle charge (`RdpWorkModel::WORK_V3`).
     WorkV3,
+    /// V3 prices with command availability at resolved RSP issue.
+    ReleasedV4,
 }
 
 /// The frozen costs behind a policy, and so what a batch must be measured by.
@@ -109,7 +111,12 @@ impl RdpRetirementPolicyId {
     /// Active default policy used by the runtime.
     pub const DEFAULT: Self = Self::WorkV3;
 
-    pub const ALL: [Self; 3] = [Self::CompatibilityV1, Self::CompatibilityV2, Self::WorkV3];
+    pub const ALL: [Self; 4] = [
+        Self::CompatibilityV1,
+        Self::CompatibilityV2,
+        Self::WorkV3,
+        Self::ReleasedV4,
+    ];
 
     /// Stable wire/receipt identifier for handshake and replay headers.
     pub const fn as_str(self) -> &'static str {
@@ -117,6 +124,7 @@ impl RdpRetirementPolicyId {
             Self::CompatibilityV1 => "fn64.rdp-retirement.compatibility.v1",
             Self::CompatibilityV2 => "fn64.rdp-retirement.compatibility.v2",
             Self::WorkV3 => "fn64.rdp-retirement.work.v3",
+            Self::ReleasedV4 => "fn64.rdp-retirement.released.v4",
         }
     }
 
@@ -140,7 +148,7 @@ impl RdpRetirementPolicyId {
             Self::CompatibilityV2 => {
                 RdpRetirementModel::Structural(&RdpCostModel::COMPATIBILITY_V2)
             }
-            Self::WorkV3 => RdpRetirementModel::Work(&RdpWorkModel::WORK_V3),
+            Self::WorkV3 | Self::ReleasedV4 => RdpRetirementModel::Work(&RdpWorkModel::WORK_V3),
         }
     }
 }
@@ -328,6 +336,7 @@ mod tests {
                 "fn64.rdp-retirement.compatibility.v1",
                 "fn64.rdp-retirement.compatibility.v2",
                 "fn64.rdp-retirement.work.v3",
+                "fn64.rdp-retirement.released.v4",
             ]
         );
         for policy in RdpRetirementPolicyId::ALL {

@@ -158,9 +158,15 @@ taken to be the same throughout.
 `word` and the two windows are read from memory when the exception is entered.
 If something rewrote a word after it was fetched, it is not the word that ran.
 
-Four more switches are off unless set. The first three write an
-`exception_forensics` section in the same JSON, which is otherwise absent; the
-fourth writes files of its own. They only read guest state: no exit, cycle
+The armed census keeps `exception_forensics.first_fault` across later faults.
+It excludes lazy coprocessor activation and syscalls. PC, memory word, EPC,
+BD, ExcCode and FCSR on both sides of the instruction accompany the first
+ERET target or reentry. Stage D marks a still-open handler at panic, cutoff
+or exit. A return target alone cannot establish that the original thread
+resumed. These diagnostics are outside the saved guest state.
+
+Four more switches are off unless set. The first three extend the same
+section and the fourth writes files of its own. They only read guest state: no exit, cycle
 count, device state or evidence record changes. A watch sends every guest store
 of the process down a slower path until the last thread that watches stops.
 

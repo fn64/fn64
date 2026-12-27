@@ -194,6 +194,7 @@ pub struct EepromStatus {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EepromError {
     NoDevice,
+    /// Raw reads time out on Joybus. The EEPROM Manager waits for this deadline.
     Busy { ready_at: Cycles },
 }
 

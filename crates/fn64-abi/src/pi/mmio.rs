@@ -888,6 +888,8 @@ pub(crate) fn live_device_mmio_addr(vaddr: u64, write: bool) -> Option<MmioAddr>
             addr,
             0xA460_0000
                 | 0xA460_0004
+                | 0xA460_0008
+                | 0xA460_000C
                 | 0xA460_0010
                 | 0xA460_0014
                 | 0xA460_0018

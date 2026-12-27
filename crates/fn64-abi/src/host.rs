@@ -2438,7 +2438,7 @@ mod simulation_digest {
         }
 
         let mut sha = Sha256::new();
-        hash_field(&mut sha, b"fn64-sim-state-digest-v6");
+        hash_field(&mut sha, b"fn64-sim-state-digest-v7");
         hash_field(&mut sha, &state.0);
         sha.update(wire_len(physical_len));
         with_registered_physical_rdram_read(|rdram| {
@@ -2861,7 +2861,7 @@ mod simulation_digest {
     });
     structure!(SiDmaRequest { kind, dram_addr });
     variants!(SiDmaKind { 0 => DramToPif, 1 => PifToDram, 2 => ControllerQuery, 3 => ControllerRead });
-    variants!(PifControlCommand { 0 => TerminateBoot });
+    variants!(PifControlCommand { 0 => TerminateBoot, 1 => WordWrite });
     structure!(InterruptOccurrence {
         source,
         at,
@@ -2889,7 +2889,7 @@ mod simulation_digest {
         kind
     });
     variants!(ScheduledDeviceEventKind {
-        0 => Pi, 1 => Ai, 2 => Si, 3 => PifControl, 4 => SpDma, 5 => Vi, 6 => Sp, 7 => Dp, 8 => DpcRetire, 9 => SpSignal(command), 10 => DpcPublish,
+        0 => Pi, 1 => Ai, 2 => Si, 3 => PifControl, 4 => SpDma, 5 => Vi, 6 => Sp, 7 => Dp, 8 => DpcRetire, 9 => SpSignal(command), 10 => DpcPublish, 11 => RawBreak,
     });
     structure!(PendingEepromWriteSnapshot {
         offset,

@@ -311,7 +311,12 @@ pub(super) fn cpu_stored(live: RdramView<'_>, physical: u32, len: u32) {
     with_snapshots(|snapshots| snapshots.dispatching = Some(Dispatch::read(live, thread)));
 }
 
-fn exception_returned(ctx: &RsContext, target: u32) {
+pub(super) fn exception_returned(ctx: &RsContext, target: u32) {
+    fn64_diag::exception::finish_first_fault(fn64_diag::exception::HandlerOutcome::Returned(target));
+    if !on() {
+        fn64_cpu_runtime::set_exception_return_observer(None);
+        return;
+    }
     with_snapshots(|snapshots| {
         let resumed = snapshots
             .dispatching

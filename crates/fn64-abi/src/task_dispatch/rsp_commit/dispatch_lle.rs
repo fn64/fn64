@@ -67,7 +67,7 @@ pub(crate) use polling::{load_lle_poll, save_lle_poll, SavedPollingTask};
 
 enum Segment {
     Atomic,
-    Start,
+    Start(u64),
     Resume(Box<PollingTask>),
 }
 
@@ -102,6 +102,7 @@ pub(crate) unsafe fn dispatch_lle_task(
 
 pub(crate) unsafe fn start_pollable_lle(
     rdram: *mut u8,
+    loader_cycles: u64,
     task_addr: Option<RdramAddr>,
     machine_state: Option<fn64_audio::rsp::runtime::RspMachineState>,
     microcode_data: Option<TaskMicrocodeDataIdentity>,
@@ -117,7 +118,7 @@ pub(crate) unsafe fn start_pollable_lle(
             microcode_data,
             authoritative_family,
             guest_task_observation,
-            Segment::Start,
+            Segment::Start(loader_cycles),
         )
     }
 }
@@ -242,7 +243,11 @@ unsafe fn run_segment(
             }
         }
     };
-    let first_slice = matches!(segment, Segment::Start);
+    let first_slice = matches!(segment, Segment::Start(_));
+    let loader_cycles = match &segment {
+        Segment::Start(cycles) => *cycles,
+        _ => 0,
+    };
     let (slice_origin, counted) = match &segment {
         Segment::Resume(pending) => match pending.wait {
             RspWait::Paced => (pending.next_poll, false),
@@ -277,6 +282,7 @@ unsafe fn run_segment(
     // invalidation; no full-allocation snapshot or memcmp is needed.
     let rdram_slice = unsafe { std::slice::from_raw_parts_mut(rdram, rdram_len) };
     let mut machine = fn64_audio::rsp::runtime::RspMachine::new(rdram_slice);
+    machine.set_loader_cycles(loader_cycles);
     machine.set_dma_rdram_ranges(dma_ranges);
     if has_gpu_resident_ranges() {
         machine.set_rdram_coherence_hook(Box::new(GpuResidentRspCoherenceHook));

@@ -179,7 +179,7 @@ Interleavings covered by tests in `crates/fn64-abi/src/si/netplay_tests.rs`
 Call `fn64_abi::simulation_state_digest()` after the host pump returns, at
 the same committed poll and virtual-time boundary on both peers. Its
 `SimulationStateDigest` wraps a SHA-256 under the
-`fn64-sim-state-digest-v6` domain. Fixed-width encodings, explicit enum tags,
+`fn64-sim-state-digest-v7` domain. Fixed-width encodings, explicit enum tags,
 and length-prefixed fields make the digest independent of Rust layout and map
 insertion order. Event and queue ordering is preserved. Version 2 binds what the
 SP DMA registers read as, instead of the last lengths written (#1150). Version 3 binds
@@ -515,6 +515,14 @@ AMBIGUITY 63) and floors odd active RGBA16 VI scanout origins (entry 62).
 Protocol 27 publishes earlier color-target runs of a multi-target async RDP
 batch at their `WORK_V3` prefix deadlines and orders same-cycle DPC ties behind
 earlier-queued device events (#1132).
+Protocol 28 gates raw BREAK interrupts on INTBREAK, discards flushed DPC
+ranges, fixes MI mask conflicts and PI lengths, and models direct PIF word
+completion, bad accessory address reads and EEPROM busy reads. Save format
+21 preserves raw BREAK ownership and direct word transactions. Cartridge
+file formats and device selection stay unchanged. CPU-started SP DMA uses
+RCP clocks for setup and beats. The simulation digest domain advances to v7.
+Peers selecting the experimental ReleasedV4 policy must agree on its wire
+name. WorkV3 remains the default ([HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md) #66).
 
 ### Bridge
 

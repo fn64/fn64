@@ -656,7 +656,14 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                 }
             }
             0x02 if port < EEPROM_CHANNEL => {
-                let address = accessory_address(pif_ram, cursor, command, port);
+                let (address, supplied, expected) = accessory_address_parts(pif_ram, cursor);
+                if supplied != expected && is_standard_controller(executor.pif().port_state(port)) {
+                    pif_ram[rx_off..next - 1].fill(0);
+                    pif_ram[next - 1] = 0xff;
+                    cursor = next;
+                    port += 1;
+                    continue;
+                }
                 let mut data = [0u8; ACCESSORY_BLOCK_BYTES];
                 match responding_accessory(executor.pif(), port) {
                     fn64_runtime::PortState::StandardControllerRumblePak => {
@@ -796,10 +803,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                 match pi_dma.eeprom_read_block(now, block) {
                     Ok(data) => pif_ram[rx_off..next].copy_from_slice(&data),
                     Err(fn64_runtime::EepromError::NoDevice) => mark_no_response(pif_ram, cursor),
-                    Err(fn64_runtime::EepromError::Busy { ready_at }) => panic!(
-                        "SI PIF EEPROM read command 0x04 on channel {port} arrived while a write is busy until guest cycle {} -- poll EEPROM Info status bit 0x80 before reading",
-                        ready_at.get()
-                    ),
+                    Err(fn64_runtime::EepromError::Busy { .. }) => mark_timeout(pif_ram, cursor),
                 }
             }
             0x05 if port == EEPROM_CHANNEL => {

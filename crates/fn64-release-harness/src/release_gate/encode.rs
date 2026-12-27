@@ -1404,7 +1404,7 @@ fn validate_sp_signal_writes(
         }
         previous = Some(key);
         match event.kind {
-            Sp | SELF_HALT => {
+            Sp | ScheduledDeviceEventKind::RawBreak | SELF_HALT => {
                 if completed || next != token || event.sequence != token || event.token != token {
                     return Err(invalid());
                 }
@@ -1594,6 +1594,7 @@ fn try_encode_device_component(
             push_u64(&mut out, token);
             out.push(match command {
                 fn64_runtime::PifControlCommand::TerminateBoot => 0,
+                fn64_runtime::PifControlCommand::WordWrite => 1,
             });
         }
         None => out.push(0),
@@ -1691,6 +1692,7 @@ fn try_encode_device_component(
             ScheduledDeviceEventKind::SpDma => 3,
             ScheduledDeviceEventKind::Vi => 4,
             ScheduledDeviceEventKind::Sp => 5,
+            ScheduledDeviceEventKind::RawBreak => 11,
             ScheduledDeviceEventKind::Dp => 6,
             ScheduledDeviceEventKind::DpcRetire => 8,
             ScheduledDeviceEventKind::DpcPublish => 10,

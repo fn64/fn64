@@ -680,6 +680,14 @@ fn raw_pif_records_operations_but_not_accessory_probes() {
     probe[2] = 0x02;
     probe[3..5].copy_from_slice(&encoded_probe.to_be_bytes());
     probe[38] = 0xfe;
+    let mut invalid = probe;
+    invalid[4] ^= 1;
+    invalid[5..38].fill(0xaa);
+    crate::pi::with_pi_dma("bad accessory CRC", |dma| {
+        execute_controller_pif(Cycles::new(12), &mut invalid, dma)
+    });
+    assert_eq!(invalid[5..37], [0; 32]);
+    assert_eq!(invalid[37], 0xff);
     let probe_observations = crate::pi::with_pi_dma("raw Rumble Pak probe", |pi_dma| {
         execute_controller_pif(Cycles::new(12), &mut probe, pi_dma)
     });
@@ -1388,6 +1396,14 @@ fn raw_eeprom_busy_status_rejects_overlap_and_clears_at_deadline() {
         execute_controller_pif(start, &mut busy_query, pi_dma)
     });
     assert_eq!(&busy_query[7..10], &[0x00, 0x80, 0x80]);
+
+    let mut read = [0; 64];
+    read[4..8].copy_from_slice(&[2, 8, 4, 9]);
+    read[16] = 0xfe;
+    crate::pi::with_pi_dma("busy EEPROM read", |dma| {
+        execute_controller_pif(start, &mut read, dma)
+    });
+    assert_eq!(read[5], 8 | PIF_CHANNEL_TIMEOUT);
 
     let mut overlap = write_packet(second);
     crate::pi::with_pi_dma("raw EEPROM overlapping write", |pi_dma| {
@@ -2114,7 +2130,7 @@ fn transfer_pak_removal_changes_status_and_data_access_traps_by_name() {
 }
 
 #[test]
-fn malformed_raw_accessory_address_crc_traps_with_address_context() {
+fn malformed_raw_accessory_address_crc_returns_inverted_zero_crc() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     load_rom(vec![0; 0x100]);
     set_controller_port_state(0, fn64_runtime::PortState::StandardControllerRumblePak);
@@ -2124,19 +2140,12 @@ fn malformed_raw_accessory_address_crc_traps_with_address_context() {
     packet[2] = 0x02;
     packet[3..5].copy_from_slice(&0xC000u16.to_be_bytes());
     packet[38] = 0xFE;
-    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::pi::with_pi_dma("malformed raw accessory test", |pi_dma| {
-            execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
-        });
-    }))
-    .expect_err("wrong accessory address CRC must trap");
-    let message = panic
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| panic.downcast_ref::<&str>().copied())
-        .expect("panic must carry protocol context");
-    assert!(message.contains("command 0x02 on channel 0"), "{message}");
-    assert!(message.contains("for 0xc000; expected 0x1b"), "{message}");
+    packet[5..38].fill(0xaa);
+    crate::pi::with_pi_dma("malformed raw accessory test", |pi_dma| {
+        execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
+    });
+    assert_eq!(packet[5..37], [0; 32]);
+    assert_eq!(packet[37], 0xff);
 }
 
 /// osContInit: (1) OSContStatus entries must be written SWIZZLED (^3) like

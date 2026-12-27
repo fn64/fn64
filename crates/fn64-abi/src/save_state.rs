@@ -54,7 +54,8 @@ use std::collections::HashMap;
 /// Version 18 adds the data tags used to time cached loads and stores in play.
 /// Version 19 adds the 64-byte write payload staged at SI DramToPif admission.
 /// Version 20 adds pending early DPC target-run publications to the device fabric.
-pub const FORMAT_VERSION: u32 = 20;
+/// Version 21 distinguishes raw BREAK and direct SI word transactions.
+pub const FORMAT_VERSION: u32 = 21;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
@@ -863,7 +864,7 @@ mod tests {
     /// The versions since shapes are pinned, with the first bytes of the SHA-256
     /// of each. Append to it: an entry that changes is a version with two
     /// encodings.
-    const SHAPES: [(u32, &str); 8] = [
+    const SHAPES: [(u32, &str); 9] = [
         (13, "04eefa8e3c4d748e80fd36ef2a25b448"),
         (14, "9b472917790bd23bafceb9e2a2d97237"),
         (15, "b3b32e1e1cbb99a4fd4c68b4687f9d19"),
@@ -872,6 +873,7 @@ mod tests {
         (18, "a0b84566cf5c9eb86e4c24054e11c4d8"),
         (19, "5916be1e8984f637541729f164667b97"),
         (20, "13e52f3a7c443490d774dca091a33f4f"),
+        (21, "f7ba80cc7f244716f14b0458f47f6278"),
     ];
 
     #[test]

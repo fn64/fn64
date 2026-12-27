@@ -3575,8 +3575,8 @@ Interpreted RSP work is timed in 62.5 MHz RCP cycles by the table-driven
 pipeline model in `fn64_audio::rsp::pipeline` (n64brew
 `Reality_Signal_Processor/CPU_Pipeline`: dual issue, result latencies, the
 store-after-load stall, the taken-branch bubble). `rsp_cycles_to_master` is the
-one 3/2 conversion to master cycles at the SP-completion boundary. RSP DMA is
-still instantaneous, and the HLE task route still charges one cycle for its
+one 3/2 conversion to master cycles at the SP-completion boundary. Microcode-issued DMA is
+still synchronous, and the HLE task route still charges one cycle for its
 microcode (#345).
 The shell may wait against wall time to avoid presenting emulated work early,
 but it does not advance an independent audio, video, or game clock.
@@ -4474,8 +4474,9 @@ batch counting loops.
   [`HARDWARE-AMBIGUITY.md`](HARDWARE-AMBIGUITY.md) #18. The fabric also
   owns the RSP's persistent 4 KiB DMEM/IMEM, PC, status, atomic semaphore, and
   double-buffered SP DMA. DMA forces public 64-bit alignment, decodes
-  length/count/skip rows, wraps inside its 4 KiB bank, commits at an eight-setup-cycle plus one-cycle-per-
-  64-bit-beat deterministic deadline, and increments an IMEM generation only
+  length/count/skip rows, wraps inside its 4 KiB bank, commits CPU-initiated requests after eight RCP
+  setup clocks plus one RCP clock per 64-bit beat (rounded up once to
+  master cycles, [HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md) #66), and increments an IMEM generation only
   after commit. A CPU or RSP write to `SP_MEM_ADDR` or `SP_DRAM_ADDR` changes
   only a pending latch, and every length write starts from that latch. Reads of
   the four DMA registers never return a latch. They return the transfer that is

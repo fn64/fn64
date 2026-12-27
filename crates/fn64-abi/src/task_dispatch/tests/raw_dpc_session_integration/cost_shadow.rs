@@ -152,6 +152,14 @@ fn batch_joined_early(rdram: &mut Vec<u8>) -> Vec<Step> {
     steps.push(step(rdram));
     crate::advance_virtual_time(parked.handoff_at + 1_001);
     steps.push(step(rdram));
+    if crate::task_dispatch::rdp_retirement_policy() == RdpRetirementPolicyId::ReleasedV4 {
+        assert!(!dp_pending());
+        crate::advance_virtual_time(parked.deadline - 1);
+        assert!(!dp_pending());
+        crate::advance_virtual_time(parked.deadline);
+        assert!(dp_pending());
+        steps.push(step(rdram));
+    }
     steps
 }
 
@@ -413,4 +421,28 @@ fn the_digest_binds_the_drawing_state_only_where_it_is_charged() {
             policy == CompatibilityV2
         );
     }
+}
+
+#[test]
+fn hw1_released_policy_prices_first_end_and_overlaps_second_end() {
+    if !xbus_batch_requested() {
+        return;
+    }
+    let (steps, row, _) =
+        unchanged_by_the_shadow(RdpRetirementPolicyId::ReleasedV4, batch_with_a_short_field);
+    // Two MTC0 transfer hazards delay the first END until clock 8. The second arrives while the first load
+    // is running. The 81 work clocks therefore retire at ceil(89 * 3/2).
+    assert_eq!(charge(&steps), 134);
+    assert_fields(&row, &[("work", 122), ("live_estimate", 134)]);
+}
+
+#[test]
+fn hw1_dependency_join_preserves_the_released_deadline() {
+    if !xbus_batch_requested() {
+        return;
+    }
+    let (steps, row, _) =
+        unchanged_by_the_shadow(RdpRetirementPolicyId::ReleasedV4, batch_joined_early);
+    assert_eq!(charge(&steps), SP_MASTER_CYCLES + 1);
+    assert_eq!(row["join"], "LaterGraphics");
 }

@@ -604,6 +604,7 @@ pub struct RecompContext {
     /// Host-only experiment selection combined with the current FCSR.RM.
     /// Architectural snapshots deliberately exclude this non-guest state.
     rn_finite_fast_selected: bool,
+    diagnostic_prior_fcsr: u32,
     rn_finite_fast_active: bool,
     #[cfg(feature = "cop1-fast-receipt")]
     rn_finite_fast_seen: u8,
@@ -1277,10 +1278,16 @@ impl RecompContext {
         if idx != 31 {
             return;
         }
+        self.diagnostic_prior_fcsr = self.read_fcr(31);
         const WRITABLE: u32 = (1 << 24) | (1 << 23) | 0x0003_FFFF;
         self.fpu_cond = value & (1 << 23) != 0;
         self.fcsr = value & WRITABLE & !(1 << 23);
         self.rn_finite_fast_active = self.rn_finite_fast_selected && self.fcsr & 3 == 0;
+    }
+
+    /// Diagnostic only. The fault handler reads this before another COP1 operation.
+    pub fn fcsr_before_exception(&self) -> u32 {
+        self.diagnostic_prior_fcsr
     }
 
     /// Whether the current FCSR value demands a precise floating-point

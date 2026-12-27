@@ -281,10 +281,12 @@ fn raw_pif_ram_window_round_trips_through_the_device_fabric() {
     assert!(write_raw_mmio_word(0xFFFF_FFFF_BFC0_07C8, 0xDEAD_BEEF));
     assert_eq!(read_raw_mmio_word(0xFFFF_FFFF_BFC0_07C8), Some(0xDEAD_BEEF));
     assert_eq!(read_raw_mmio_word(0xFFFF_FFFF_9FC0_07C8), Some(0xDEAD_BEEF));
+    advance_virtual_time(crate::next_device_deadline().unwrap());
     // The final-word store runs the PIF command interpreter; a zero
     // command byte must leave a readable (non-faulting) window behind.
     assert!(write_raw_mmio_word(0xFFFF_FFFF_BFC0_07FC, 0));
     assert_eq!(read_raw_mmio_word(0xFFFF_FFFF_BFC0_07FC), Some(0));
+    advance_virtual_time(crate::next_device_deadline().unwrap());
     assert!(write_raw_mmio_word(0x0000_0000_9FC0_07CC, 0x1234_5678));
     assert_eq!(read_raw_mmio_word(0x0000_0000_BFC0_07CC), Some(0x1234_5678));
     // One byte past the window is NOT PIF RAM.

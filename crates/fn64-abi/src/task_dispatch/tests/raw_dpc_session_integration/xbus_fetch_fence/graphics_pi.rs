@@ -95,7 +95,7 @@ fn hand_off_members(member_words: &[Vec<u32>; 2], len: usize, release_now: bool)
         wait_for_batch_body(&gate);
     }
     assert_eq!(device_now(), start);
-    let sp = scheduled(Event::Sp) - start;
+    let sp = scheduled(Event::RawBreak) - start;
     assert!(!dp_pending());
     (sp, gate)
 }

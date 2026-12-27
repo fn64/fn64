@@ -168,7 +168,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             sp_semaphore: false,
             active_sp_dma: None,
             queued_sp_dma: None,
-            sp_dma_setup_cycles: Cycles::new(8),
+            sp_dma_setup_cycles: Cycles::new(12),
             vi_registers: {
                 let mut registers = [0; 14];
                 // libdragon's permissively licensed public VI register
@@ -455,7 +455,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     }
                     DeviceEvent::SpDma { token } => (token, ScheduledDeviceEventKind::SpDma),
                     DeviceEvent::Vi { token } => (token, ScheduledDeviceEventKind::Vi),
-                    DeviceEvent::Sp { token } => (token, ScheduledDeviceEventKind::Sp),
+                    DeviceEvent::Sp { token, raw_break } => (token, if raw_break {
+                        ScheduledDeviceEventKind::RawBreak
+                    } else {
+                        ScheduledDeviceEventKind::Sp
+                    }),
                     DeviceEvent::SpSignal { token, command } => {
                         (token, ScheduledDeviceEventKind::SpSignal(command))
                     }
@@ -738,7 +742,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
 
     /// Direct CPU word store into PIF RAM.
     ///
-    /// A final-word terminate-boot control byte acquires the same typed SI
+    /// Every word write acquires the same typed SI
     /// owner as DMA and schedules its completion on the device event heap.
     /// Validation and deadline arithmetic precede byte mutation so a rejected
     /// overlap or overflow cannot leave a half-admitted command image.
@@ -750,8 +754,8 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         }
         let command = if offset == 60 {
             match value as u8 {
-                0 => None,
-                0x08 => Some(PifControlCommand::TerminateBoot),
+                0 => PifControlCommand::WordWrite,
+                0x08 => PifControlCommand::TerminateBoot,
                 control => {
                     crate::record_unsupported_event(
                         crate::UnsupportedSubsystem::Runtime,
@@ -764,27 +768,16 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 }
             }
         } else {
-            None
+            PifControlCommand::WordWrite
         };
-        let prepared = command
-            .map(|command| {
-                let deadline = self
-                    .now
-                    .checked_add(self.pif_control_latency)
-                    .ok_or(DeviceFault::DeadlineOverflow)?;
-                let token = self.next_event_sequence;
-                let next_sequence = token.checked_add(1).ok_or(DeviceFault::DeadlineOverflow)?;
-                Ok::<_, DeviceFault>((command, deadline, token, next_sequence))
-            })
-            .transpose()?;
+        let deadline = self.now.checked_add(self.pif_control_latency)
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        let token = self.next_event_sequence;
+        self.next_event_sequence = token.checked_add(1).ok_or(DeviceFault::DeadlineOverflow)?;
         self.pif_ram[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
-        if let Some((command, deadline, token, next_sequence)) = prepared {
-            self.next_event_sequence = next_sequence;
-            self.pending_si = Some(PendingSi::PifControl { token, command });
-            self.events
-                .insert((deadline, token), DeviceEvent::PifControl { token });
-            self.record(DeviceTraceKind::PifControlStarted(command));
-        }
+        self.pending_si = Some(PendingSi::PifControl { token, command });
+        self.events.insert((deadline, token), DeviceEvent::PifControl { token });
+        self.record(DeviceTraceKind::PifControlStarted(command));
         Ok(())
     }
 
@@ -1010,6 +1003,15 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         })
     }
 
+    pub(crate) fn discard_flushed_dpc(&mut self) -> bool {
+        if self.dpc.status & DPC_STATUS_FLUSH == 0 {
+            return false;
+        }
+        self.dpc.current = self.dpc.end;
+        self.abandon_stalled_dpc();
+        true
+    }
+
     /// Activate the next member of one ordered reservation through the same
     /// architectural register transition as [`Self::request_dpc_submission`].
     /// The reservation advances only after every fallible admission check.
@@ -1035,6 +1037,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         }
         self.dpc.status &= !DPC_STATUS_START_VALID;
         batch.next += 1;
+        if self.discard_flushed_dpc() {
+            return Ok(None);
+        }
         if self.dpc.status & DPC_STATUS_FREEZE != 0 {
             self.abandon_stalled_dpc();
             return Ok(None);
@@ -1065,6 +1070,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             DpcSubmissionSource::Dmem => self.dpc.status |= DPC_STATUS_XBUS_DMEM_DMA,
         }
         self.dpc.status &= !DPC_STATUS_START_VALID;
+        if self.discard_flushed_dpc() {
+            return Ok(None);
+        }
         if self.dpc.status & DPC_STATUS_FREEZE != 0 {
             // The range latched here opens its own stream, so CLR_FREEZE must
             // resume at `start`. Without FREEZE the commit drops the tail.
@@ -1475,6 +1483,17 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             ticket.token
         );
         self.pending_dpc_retirements[index].redeemed = true;
+        Ok(())
+    }
+
+    /// A dependency join has already committed the remaining target bytes.
+    /// Cancel only their publications, preserving the original FullSync edge.
+    pub fn finish_dpc_publications(
+        &mut self,
+        ticket: &DpcRetirementTicket,
+    ) -> Result<(), DeviceFault> {
+        self.dpc_retirement_index(ticket)?;
+        self.remove_unredeemed_dpc_publications(ticket.token);
         Ok(())
     }
 
@@ -2506,8 +2525,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     }
 
     pub(crate) fn begin_sp_dma(&mut self, request: SpDmaRequest) -> Result<(), DeviceFault> {
-        let transfer_cycles =
+        // RSP Programmer's Guide p. 96: eight bytes per RCP clock.
+        // Each aligned descriptor has one setup, including strided transfers.
+        let beats =
             u64::try_from(request.total_bytes() / 8).map_err(|_| DeviceFault::DeadlineOverflow)?;
+        let transfer_cycles = (beats * 3).div_ceil(2);
         let latency = self
             .sp_dma_setup_cycles
             .checked_add(Cycles::new(transfer_cycles))

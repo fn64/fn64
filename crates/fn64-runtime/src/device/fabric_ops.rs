@@ -445,7 +445,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 command: SP_SET_HALT,
             }
         } else {
-            DeviceEvent::Sp { token: sp_token }
+            DeviceEvent::Sp {
+                token: sp_token,
+                raw_break: matches!(plan, RcpTaskCompletionPlan::BreakOnly | RcpTaskCompletionPlan::BreakThenDpFullSync),
+            }
         };
         self.events.insert((sp_deadline, sp_token), stop);
         // A task that waited has committed its registers at BREAK, with HALT in them.
@@ -577,6 +580,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             AI_BITRATE_REG => Ok(self.ai_bitrate),
             PI_DRAM_ADDR_REG => Ok(self.pi_dram_addr.offset()),
             PI_CART_ADDR_REG => Ok(self.pi_cart_addr),
+            PI_RD_LEN_REG | PI_WR_LEN_REG => Ok(0x7f),
             PI_STATUS_REG => Ok(self.guest_pi_status_word()),
             PI_DOM1_LAT_REG => Ok(self.pi_domain1.latency as u32),
             PI_DOM1_PWD_REG => Ok(self.pi_domain1.pulse_width as u32),
@@ -782,6 +786,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 }
                 let rollback = self.dpc;
                 let end = value & DPC_ADDR_MASK;
+                if self.dpc.status & DPC_STATUS_FLUSH != 0 {
+                    self.dpc.end = end;
+                    self.dpc.status &= !DPC_STATUS_START_VALID;
+                    self.discard_flushed_dpc();
+                    return Ok(DeviceMmioWriteEffect::None);
+                }
                 let source = if self.dpc.status & DPC_STATUS_XBUS_DMEM_DMA != 0 {
                     DpcSubmissionSource::Dmem
                 } else {
@@ -882,6 +892,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 }
                 if value & DPC_STATUS_CLEAR_CLOCK_COUNTER_COMMAND != 0 {
                     self.dpc.clock = DpcCounter24::ZERO;
+                }
+                if self.pending_dpc.is_none() && self.discard_flushed_dpc() {
+                    return Ok(DeviceMmioWriteEffect::None);
                 }
                 // Resume from the PARKED command's start, not from CURRENT
                 // alone: `park_dpc_submission` sets them equal, but the tail
@@ -991,9 +1004,6 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 // MI_INTR_MASK is a command register, not a replacement
                 // value. Public N64 hardware documentation assigns one
                 // clear/set pair to each MI source, in MI_INTR bit order.
-                // Apply clear before set so a malformed command containing
-                // both leaves the source enabled, matching the paired
-                // clear-then-set register behavior.
                 for (index, source) in [
                     InterruptSource::Sp,
                     InterruptSource::Si,
@@ -1007,11 +1017,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 {
                     let clear = 1 << (index * 2);
                     let set = 1 << (index * 2 + 1);
-                    if value & clear != 0 {
-                        self.mi_mask &= !source.bit();
-                    }
-                    if value & set != 0 {
-                        self.mi_mask |= source.bit();
+                    match decode_exclusive_clear_set(value, clear, set) {
+                        Some(ExclusiveClearSetCommand::Clear) => self.mi_mask &= !source.bit(),
+                        Some(ExclusiveClearSetCommand::Set) => self.mi_mask |= source.bit(),
+                        None => {}
                     }
                 }
                 crate::rcp_trace::record(crate::rcp_trace::Event::Mask {
@@ -1069,7 +1078,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 Ok(())
             }
             PI_RD_LEN_REG | PI_WR_LEN_REG => {
-                let len = value
+                let len = (value & 0x00ff_ffff)
                     .checked_add(1)
                     .ok_or(DeviceFault::PiLengthOverflow { encoded: value })?;
                 let device = decode_raw_pi_device_address(self.pi_cart_addr)?;
@@ -1598,6 +1607,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     }
                     match command {
                         PifControlCommand::TerminateBoot => self.pif_ram[63] = 0,
+                        PifControlCommand::WordWrite => {}
                     }
                     self.record(DeviceTraceKind::PifControlComplete(command));
                     // This ordered transition closes the only allowed
@@ -1709,7 +1719,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         self.apply_sp_status_command(command);
                     }
                 }
-                DeviceEvent::Sp { token } => {
+                DeviceEvent::Sp { token, raw_break } => {
                     if self.pending_sp != Some(token) {
                         continue;
                     }
@@ -1726,6 +1736,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     }
                     let completion = RcpTaskCompletion::Sp;
                     self.record(DeviceTraceKind::RcpTaskComplete(completion));
+                    if raw_break && self.sp_status & SP_STATUS_INTERRUPT_ON_BREAK == 0 {
+                        continue;
+                    }
                     self.raise_interrupt(InterruptSource::Sp);
                     let notification = DeviceNotification::RcpTaskComplete(completion);
                     notifications.push(notification);

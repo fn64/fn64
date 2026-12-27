@@ -749,6 +749,15 @@ impl LleTaskResult {
             RspStop::SelfHalt => plan.by_self_halt(),
         }
     }
+
+    pub(crate) fn raw_completion_plan(&self, operation: &'static str) -> fn64_runtime::RcpTaskCompletionPlan {
+        use fn64_runtime::RcpTaskCompletionPlan::*;
+        match self.completion_plan(operation) {
+            SpOnly => BreakOnly,
+            SpThenDpFullSync => BreakThenDpFullSync,
+            halt => halt,
+        }
+    }
 }
 
 impl core::fmt::Debug for LleTaskResult {

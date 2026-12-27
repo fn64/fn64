@@ -1596,3 +1596,37 @@ fn only_a_status_read_counts_as_a_sample() {
     assert!(m.take_sampled_sp_status());
     assert!(!m.take_sampled_sp_status(), "a drain starts over");
 }
+
+#[test]
+fn hw1_rsp_flush_discards_until_clear() {
+    let mut ram = [0; 32];
+    let mut m = RspMachine::new(&mut ram);
+    m.write_cp0(11, 1 << 3);
+    m.write_cp0(8, 8);
+    m.write_cp0(9, 16);
+    m.write_cp0(11, (1 << 5) | (1 << 2));
+    m.write_cp0(9, 24);
+    m.write_cp0(11, 1 << 4);
+    assert!(m.take_dp_submissions().is_empty());
+    m.write_cp0(9, 32);
+    assert_eq!(m.take_dp_submissions().pop().unwrap().into_parts(),
+        RspDpSubmission::from_rdram_words(24, 32, vec![0, 0]).into_parts());
+}
+
+#[test]
+fn hw1_thaw_releases_at_issue_end_with_loader_offset() {
+    use crate::rsp::decode::Instr;
+    use crate::rsp::pipeline::{OpTiming, Slot};
+    let mut ram = [0; 32];
+    let mut machine = RspMachine::new(&mut ram);
+    machine.set_loader_cycles(37);
+    machine.write_cp0(11, 1 << 3);
+    machine.write_cp0(8, 8);
+    machine.write_cp0(9, 16);
+    machine.issue_instruction(&OpTiming::of(&Instr::Nop), 0, Slot::Sequential);
+    let thaw = OpTiming::of(&Instr::Mtc0 { rt: 2, cop0: 11 });
+    machine.issue_instruction(&thaw, 4, Slot::Sequential);
+    machine.write_cp0(11, 1 << 2);
+    machine.issue_instruction(&OpTiming::of(&Instr::Break), 8, Slot::Sequential);
+    assert_eq!(machine.take_dp_submissions()[0].release_cycle(), 39);
+}

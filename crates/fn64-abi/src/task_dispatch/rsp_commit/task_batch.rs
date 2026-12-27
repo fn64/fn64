@@ -294,6 +294,7 @@ pub(crate) struct PendingRawDpcTaskBatch {
     retirement_workload: fn64_render::RawDpcWorkloadInputs,
     /// The drawing work, while the retirement policy or the cost shadow uses it.
     pub(crate) work: Option<crate::task_dispatch::rdp_work::TaskWork>,
+    pub(crate) released_cycles: Option<fn64_render::RdpCpuCycles>,
     /// Ordered per-target-run publication schedule under `WorkV3` when the
     /// batch contains at least two write-bearing target runs.
     pub(crate) run_schedule: Option<fn64_render::BatchRunSchedule>,
@@ -428,6 +429,23 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
     let mut census_command_words = crate::task_dispatch::render_join_census::armed().then(Vec::new);
     let mut run_planner = crate::task_dispatch::rdp_work::charged_drawing_state()
         .map(fn64_render::BatchRunPlanner::new);
+    if crate::task_dispatch::rdp_retirement_policy()
+        == fn64_render::RdpRetirementPolicyId::ReleasedV4
+    {
+        let remaining = with_host(|host| {
+            let fabric = &host.device_fabric;
+            fabric
+                .pending_dpc_retirements()
+                .last()
+                .map_or(0, |previous| {
+                    previous.deadline().get().saturating_sub(fabric.now().get())
+                })
+        });
+        run_planner
+            .as_mut()
+            .expect("release-aware planner")
+            .busy_for(fn64_render::RdpCpuCycles::new(remaining));
+    }
     let mut work = crate::task_dispatch::rdp_work::TaskWork::begin();
     let mut read_epoch_boundaries = Vec::with_capacity(closed_streams.len());
     let mut timing_members = structural_workloads
@@ -464,7 +482,14 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
         }
         if let Some(work) = work.as_mut() {
             let words = capture.submission().command_words();
-            work.count_with_planner(&words, run_planner.as_mut());
+            let boundaries = &read_epoch_boundaries[member_index];
+            let mut index = 0;
+            work.count_with_planner(&words, run_planner.as_mut(), |end| {
+                while (boundaries[index].command_end_byte_offset as usize) < end {
+                    index += 1;
+                }
+                boundaries[index].release_cycle
+            });
         }
         full_sync_count = full_sync_count
             .checked_add(sites)
@@ -518,6 +543,9 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
             })
         })
     });
+    let released_cycles = run_planner
+        .as_ref()
+        .map(|planner| planner.completion_cycles());
     let run_schedule = run_planner.and_then(|mut planner| {
         for (member_index, member) in planned.iter().enumerate() {
             member.observe_run_schedule(&mut planner, member_index);
@@ -686,6 +714,7 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
         census_command_words,
         retirement_workload,
         work,
+        released_cycles,
         run_schedule,
     };
     let Some(prepared) = prepared else {

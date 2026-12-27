@@ -1891,6 +1891,7 @@ fn graphics_ostask_poll_resume_before_async_retirement_completes_without_worker_
     let suspended = unsafe {
         start_pollable_lle(
             rdram.as_mut_ptr(),
+            0,
             Some(task_addr),
             None,
             Some(data),

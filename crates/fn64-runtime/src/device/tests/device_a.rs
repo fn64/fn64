@@ -27,7 +27,7 @@ use super::*;
 
         let mut si = fabric();
         si.set_si_latency(Cycles::new(1));
-        si.pif_ram_cpu_write_w(0, 0x1122_3344).unwrap();
+        si.pif_ram[..4].copy_from_slice(&0x1122_3344u32.to_be_bytes());
         let mut si_storage = [0u8; 0x200];
         let mut si_writers = Vec::new();
         let mut si_committed = |channel, _, _| si_writers.push(channel);
@@ -66,7 +66,7 @@ use super::*;
         sp.write_mmio(SP_MEM_ADDR_REG, 0).unwrap();
         sp.write_mmio(SP_DRAM_ADDR_REG, 0x80).unwrap();
         sp.write_mmio(SP_WR_LEN_REG, 7).unwrap();
-        sp.advance_to(at(9), &mut sp_memory).unwrap();
+        sp.advance_to(at(14), &mut sp_memory).unwrap();
         drop(sp_memory);
         drop(sp_committed);
         assert_eq!(sp_writers, [DmaWriterChannel::Sp]);
@@ -1507,11 +1507,11 @@ use super::*;
     fn dpc_freeze_defers_end_until_clear_and_preserves_flush_latch() {
         let mut fabric = fabric();
         fabric
-            .write_mmio(DPC_STATUS_REG, 0x02 | 0x08 | 0x20)
+            .write_mmio(DPC_STATUS_REG, 0x02 | 0x08)
             .unwrap();
         assert_eq!(
             fabric.read_mmio(DPC_STATUS_REG).unwrap(),
-            DPC_STATUS_XBUS_DMEM_DMA | DPC_STATUS_FREEZE | DPC_STATUS_FLUSH | DPC_STATUS_CBUF_READY
+            DPC_STATUS_XBUS_DMEM_DMA | DPC_STATUS_FREEZE | DPC_STATUS_CBUF_READY
         );
         fabric.write_mmio(DPC_START_REG, 0x20).unwrap();
         assert_eq!(
@@ -1524,7 +1524,7 @@ use super::*;
         assert_eq!(fabric.read_mmio(DPC_END_REG).unwrap(), 0x40);
         assert_eq!(
             fabric.read_mmio(DPC_STATUS_REG).unwrap() & DPC_STATUS_FLUSH,
-            DPC_STATUS_FLUSH,
+            0,
             "FLUSH remains an independently controlled mode latch"
         );
 

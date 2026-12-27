@@ -76,6 +76,7 @@ impl RecompContext {
         const SIGNED_56_MIN: i64 = -(1i64 << 55);
         const SIGNED_56_MAX: i64 = (1i64 << 55) - 1;
 
+        self.diagnostic_prior_fcsr = self.read_fcr(31);
         self.fcsr &= !(0x3F << 12);
         if signed_56_source && !(SIGNED_56_MIN..=SIGNED_56_MAX).contains(&value) {
             self.fcsr |= 1 << 17;
@@ -159,6 +160,7 @@ impl RecompContext {
     /// Execute a COP1 encoding with no operation. Like the arithmetic helpers it
     /// returns `true` for a trap, and it always traps.
     pub fn fpu_reserved(&mut self) -> bool {
+        self.diagnostic_prior_fcsr = self.read_fcr(31);
         self.fpu_unimplemented();
         true
     }
@@ -173,6 +175,7 @@ impl RecompContext {
         let sign = u64::from(bits >> 31) << 63;
         let exponent = (bits >> 23) & 0xFF;
         let fraction = bits & 0x007F_FFFF;
+        self.diagnostic_prior_fcsr = self.read_fcr(31);
         self.fcsr &= !(0x3F << 12);
 
         if exponent == 0 {
@@ -211,6 +214,7 @@ impl RecompContext {
         let sign = (bits >> 32) as u32 & 0x8000_0000;
         let exponent = ((bits >> 52) & 0x7FF) as u32;
         let fraction = bits & 0x000F_FFFF_FFFF_FFFF;
+        self.diagnostic_prior_fcsr = self.read_fcr(31);
         self.fcsr &= !(0x3F << 12);
 
         if exponent == 0 {
@@ -314,6 +318,7 @@ impl RecompContext {
         unimplemented_operand: bool,
         fixed_mode: Option<u8>,
     ) -> Result<i32, FpuException> {
+        self.diagnostic_prior_fcsr = self.read_fcr(31);
         self.fcsr &= !(0x3F << 12);
         if unimplemented_operand {
             self.fcsr |= 1 << 17;
@@ -340,6 +345,7 @@ impl RecompContext {
         unimplemented_operand: bool,
         fixed_mode: Option<u8>,
     ) -> Result<i64, FpuException> {
+        self.diagnostic_prior_fcsr = self.read_fcr(31);
         self.fcsr &= !(0x3F << 12);
         if unimplemented_operand {
             self.fcsr |= 1 << 17;
@@ -497,6 +503,7 @@ impl RecompContext {
     /// Flags bits are only OR-ed in on the not-trapped path.
     #[inline]
     fn apply_fpu_flags(&mut self, flags: crate::fpu::Flags) -> bool {
+        self.diagnostic_prior_fcsr = self.read_fcr(31);
         // Assemble the Cause bits this op signalled. The five IEEE conditions
         // occupy Cause 16:12 (index 0..4); the Unimplemented Operation (E) bit
         // is Cause bit 17 (index 5). The full 6-bit Cause field is 17:12.
@@ -537,6 +544,7 @@ impl RecompContext {
     #[inline]
     fn commit_binary_s(&mut self, fd: u8, bits: u32, flags: crate::fpu::Flags) -> bool {
         let result = if flags.underflow {
+            self.diagnostic_prior_fcsr = self.read_fcr(31);
             let Ok(flushed) = self.flush_tiny_s(bits & 0x8000_0000) else {
                 return true;
             };
@@ -553,6 +561,7 @@ impl RecompContext {
     #[inline]
     fn commit_binary_d(&mut self, fd: u8, bits: u64, flags: crate::fpu::Flags) -> bool {
         let result = if flags.underflow {
+            self.diagnostic_prior_fcsr = self.read_fcr(31);
             let sign = bits & (1 << 63);
             let Ok(magnitude) = self.flush_tiny_magnitude(sign != 0, 1 << 52) else {
                 return true;
@@ -937,6 +946,7 @@ impl RecompContext {
         cond: u8,
     ) -> Result<(), FpuException> {
         assert!(cond < 16, "COP1 compare predicate exceeds four bits");
+        self.diagnostic_prior_fcsr = self.read_fcr(31);
         self.fcsr &= !(0x3F << 12);
         let unordered = lhs.is_nan() || rhs.is_nan();
         let condition = (unordered && cond & 1 != 0)

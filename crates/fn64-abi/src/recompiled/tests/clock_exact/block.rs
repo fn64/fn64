@@ -85,7 +85,7 @@ fn digest(lane: Lane) -> String {
 #[test]
 fn control_the_block_clock_keeps_its_traces() {
     let seen = [Lane::Dynamic, Lane::Dense, Lane::Sparse, Lane::Fixed].map(digest);
-    assert_eq!(seen, ["c25223cea41d3085"; 4]);
+    assert_eq!(seen, ["d510967bf5f8f44d"; 4]);
 }
 
 /// `addiu t1,t1,1 / sw t1,-0x100(sp) / b -3 / nop`: four cycles a pass, and the

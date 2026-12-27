@@ -298,7 +298,11 @@ fn resume(mut task: Box<PollingTask>) {
         )
     };
     let Some(mut result) = result else { return };
-    let plan = result.completion_plan("resumed RSP");
+    let plan = if addr.is_none() {
+        result.raw_completion_plan("resumed raw RSP")
+    } else {
+        result.completion_plan("resumed RSP")
+    };
     crate::pi::publish_live_sp_signals(result.rsp_cycles, &result.signal_writes)
         .unwrap_or_else(|error| panic!("resumed RSP signals: {error}"));
     crate::pi::finish_live_rcp_task(plan, result.rsp_cycles)

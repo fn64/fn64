@@ -659,6 +659,7 @@ fn install_panic_hook() {
             fn64_diag::hit_with(fn64_diag::Kind::Refusal, "panic", || {
                 format!("{file}: {}", fn64_diag::normalize_message(&message))
             });
+            fn64_diag::exception::finish_first_fault(fn64_diag::exception::HandlerOutcome::Panic);
             write_census(census);
         }
         let wrote = match RUN.try_lock() {
@@ -1464,6 +1465,9 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
     // every worker hit; a worker panic before this exits through the hook.
     // The census is secondary evidence: a failed write never replaces run.json.
     if let Some(census) = CENSUS.get() {
+        use fn64_diag::exception::{finish_first_fault, HandlerOutcome};
+        let bounded = with_run(|run| run.timed_out || run.exception_storm || run.stopped_at_divergence.is_some() || run.stopped_by_reader.is_some());
+        finish_first_fault(if bounded { HandlerOutcome::Cutoff } else { HandlerOutcome::Exit });
         write_census(census);
     }
     if flush_failed {

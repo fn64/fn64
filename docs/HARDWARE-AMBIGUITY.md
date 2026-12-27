@@ -2335,3 +2335,62 @@ that path.
 - **Capture.** Issue an early fill to buffer A followed by long unrelated work
   on buffer B and `FullSync`, race it against uncached CPU reads and streaming
   PI blocks into A, and sweep the fill position relative to PI block landings.
+
+## 65. Protocol 28 device responses and command termination
+
+- **Decision.** In `fn64-runtime` a direct PIF word store takes the existing
+  control transaction deadline, including a final word with command zero.
+  Busy and MI-SI follow the same owner as terminate-boot. A raw EEPROM read
+  during programming sets the RX timeout flag. The pending write and the
+  EEPROM Manager's 15 ms wait are unchanged. Both PI length registers read
+  0x7f, including during short transfers. FLUSH discards unconsumed bytes
+  through END, including a frozen or parked tail. Clearing FLUSH cannot
+  replay them. The synchronous renderer keeps ownership of already handed
+  off work.
+- **Sources.** N64brew Serial Interface (rev 5663), Joybus Protocol (5942,
+  commands 02 and 04), Parallel Interface (5761, LEN), RDP Interface (5765,
+  STATUS), RSP Interface (5376, INTBREAK) and MIPS Interface (5753, mask
+  pairs). These also ground the connected bad-address response, 24-bit
+  length, conditional BREAK interrupt and conflicting MI pair no-op.
+- **Alternatives.** The references do not settle the exact direct-store
+  latency, data during programming, short unaligned PI residue or CURRENT
+  after FLUSH. Returning old EEPROM bytes, retaining PI residue and holding
+  CURRENT at the abandoned command would be distinguishable.
+- **Affected ROMs.** No specific exposure established. These are synthetic
+  register and packet cases.
+- **Capture.** Sample Count, SI status and MI around each direct word. Read
+  a programmed block at 1, 8 and 16 ms. Probe both LEN registers after odd
+  lengths and offsets. Flush a frozen two-target list, clear and extend END
+  without another START, then inspect CURRENT and both targets.
+
+## 66. Protocol 28 SP DMA clocks and experimental RDP release timing
+
+- **Sources.** RSP Programmer's Guide, DMA p. 96 and command FIFO p. 100,
+  Programming Manual §25.2 and the Sync Full vectors in
+  [RDP-SILICON-VECTORS.md](RDP-SILICON-VECTORS.md). Peak transfer is
+  eight bytes per RCP clock with six to twelve setup clocks. Buffered
+  commands can overlap production and rendering.
+- **Decision.** Keep eight setup clocks per CPU-issued descriptor and
+  convert setup and aligned beats to master cycles at 3/2. A 512-byte
+  transfer takes 108 cycles, previously 72. Microcode-issued transfers
+  still copy synchronously. Pricing every such transfer serially would
+  discard overlap with independent instructions.
+- **Experiment.** ReleasedV4 retains §29 work prices. Each command waits
+  for the later of previous completion and the resolved RSP issue end
+  releasing its last bytes. The planner keeps quarter master cycles until
+  rounding a publication or retirement. It preserves the SP+1 floor and
+  predecessor deadline, removes the field cap and keeps FullSync at its
+  scheduled time on a dependency join. Such joins still publish remaining
+  bytes synchronously. CPU lists keep their existing timing.
+- **Alternatives.** WorkV3 remains the default. It can finish a 320×240
+  RGBA16 clear at SP+1 (100,001) even when the clear first arrives at
+  90,000 and peak fill alone needs 28,800 more cycles. ReleasedV4 closes
+  this synthetic gap. Exact DMA contention, FIFO backpressure and work
+  coefficients still need measurement.
+- **Affected ROMs.** The reported fault in 5778c9ef72ef did not occur on
+  the reconstructed baseline input. The 8,142-field source recording was
+  unavailable. The synthetic gap does not establish the fault's cause.
+- **Capture.** Sweep lengths, banks, stride and direction with a queued
+  transfer and sample BUSY, FULL and the first visible byte. Vary the
+  issuing END position of a fixed clear, split the final command across
+  writes and time target visibility and MI-DP against Count and VI.

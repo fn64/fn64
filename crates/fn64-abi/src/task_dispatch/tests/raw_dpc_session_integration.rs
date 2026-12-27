@@ -1028,7 +1028,7 @@ fn frozen_dpc_status_poll_resumes_after_cpu_release() {
     });
     let status = 0xffff_ffff_a410_000c;
     assert!(crate::pi::write_live_device_mmio(status, 0x08));
-    let result = unsafe { start_pollable_lle(rdram.as_mut_ptr(), None, None, None, None, None) };
+    let result = unsafe { start_pollable_lle(rdram.as_mut_ptr(), 0, None, None, None, None, None) };
     assert!(result.is_none());
     assert!(lle_poll_pending());
     assert!(crate::pi::write_live_device_mmio(status, 0x04));

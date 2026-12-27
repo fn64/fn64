@@ -755,6 +755,32 @@ pub(super) fn observe_entry(
         return;
     };
     let code = exception.cause_code();
+    if fn64_diag::armed() && !matches!(exception, CpuException::CoprocessorUnusable | CpuException::Syscall) {
+        use fn64_diag::exception::{self, FirstFault, HandlerOutcome};
+        match exception::first_fault() {
+            None => {
+                let mut before = ctx.clone();
+                before.cop0_status = status;
+                let after = ctx.read_fcr(31);
+                exception::capture_first_fault(FirstFault {
+                    pc: fault.at.pc.get(),
+                    word: instruction_word(fault.at.pc, &before, mem),
+                    epc: epc.get(),
+                    bd: branch_delay,
+                    code,
+                    fcsr_before: if exception == CpuException::FloatingPoint {
+                        ctx.fcsr_before_exception()
+                    } else {
+                        after
+                    },
+                    fcsr_after: after,
+                });
+                fn64_cpu_runtime::set_exception_return_observer(Some(machine_snapshot::exception_returned));
+            }
+            Some((_, HandlerOutcome::Entered)) => exception::finish_first_fault(HandlerOutcome::Reentered),
+            Some(_) => {}
+        }
+    }
     let first_at_site = fn64_diag::guest_exception(code, epc.get(), bad_vaddr, active_thread);
     let sampled = first_at_site && exception != CpuException::CoprocessorUnusable;
     // Before the sample, which names last writers.

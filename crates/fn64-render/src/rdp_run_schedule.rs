@@ -94,6 +94,7 @@ impl BatchRunSchedule {
 /// of one raw-DPC task batch to produce a [`BatchRunSchedule`].
 pub struct BatchRunPlanner {
     wire: VecDeque<WirePoint>,
+    idle_quarter_cycles: u128,
     counted: usize,
     planned: usize,
     total: RdpWork,
@@ -109,6 +110,7 @@ impl BatchRunPlanner {
     pub fn new(initial_walker: RdpWorkWalker) -> Self {
         Self {
             wire: VecDeque::new(),
+            idle_quarter_cycles: 0,
             counted: 0,
             planned: 0,
             total: RdpWork::default(),
@@ -121,6 +123,12 @@ impl BatchRunPlanner {
         }
     }
 
+    /// Earlier work on the same pipeline can overlap production of this batch.
+    pub fn busy_for(&mut self, remaining: RdpCpuCycles) {
+        assert_eq!(self.counted, 0);
+        self.idle_quarter_cycles = u128::from(remaining.get()) * 4;
+    }
+
     /// Walk member `words` with `walker`, recording exact cumulative `WORK_V3`
     /// timestamps for every draw and `FullSync` wire command.
     pub fn walk(
@@ -129,14 +137,38 @@ impl BatchRunPlanner {
         words: &[u32],
         prior: RdpWork,
     ) -> Result<RawRdpScan<RdpWork, usize>, RenderError> {
+        self.walk_released(walker, words, prior, |_| 0)
+    }
+
+    /// Price each command when its final byte is available. The callback takes
+    /// an exclusive byte offset in this member and returns an RCP cycle.
+    pub fn walk_released(
+        &mut self,
+        walker: &mut RdpWorkWalker,
+        words: &[u32],
+        prior: RdpWork,
+        mut released: impl FnMut(usize) -> u64,
+    ) -> Result<RawRdpScan<RdpWork, usize>, RenderError> {
         self.invalid |= self.total != prior;
+        let mut previous = prior;
+        let mut last_release = 0;
         let member = self.counted;
         self.counted += 1;
         let result = walker.walk_with(words, |offset, opcode, work| {
+            let end =
+                offset + raw_rdp_command_width(opcode).expect("validated wire width") as usize;
+            let release = released(end);
+            if release > last_release {
+                // One half RCP clock is three quarters of a CPU cycle.
+                let elapsed = RdpWorkModel::WORK_V3.terms(&previous).half_clocks() * 3;
+                self.idle_quarter_cycles = self
+                    .idle_quarter_cycles
+                    .max((6 * u128::from(release)).saturating_sub(elapsed));
+                last_release = release;
+            }
+            previous = prior.merge(*work);
             if matches!(opcode & 0x3f, 0x08..=0x0f | 0x24 | 0x25 | 0x29 | 0x36) {
-                let prefix_cycles = RdpWorkModel::WORK_V3
-                    .terms(&prior.merge(*work))
-                    .cpu_cycles();
+                let prefix_cycles = self.finish_cycles(&previous);
                 self.wire.push_back(WirePoint {
                     member,
                     stream: 0,
@@ -152,6 +184,16 @@ impl BatchRunPlanner {
             self.invalid = true;
         }
         result
+    }
+
+    fn finish_cycles(&self, work: &RdpWork) -> RdpCpuCycles {
+        let quarters =
+            RdpWorkModel::WORK_V3.terms(work).half_clocks() * 3 + self.idle_quarter_cycles;
+        RdpCpuCycles::new(u64::try_from(quarters.div_ceil(4)).unwrap_or(u64::MAX))
+    }
+
+    pub fn completion_cycles(&self) -> RdpCpuCycles {
+        self.finish_cycles(&self.total)
     }
 
     fn take_point(&mut self, location: RawDpcCommandLocation) -> Option<WirePoint> {
@@ -446,6 +488,59 @@ mod tests {
             before: None,
             after: crate::RdpStateIdentity::of_color_image(image),
         }
+    }
+
+    #[test]
+    fn hw1_late_clear_cannot_retire_at_the_sp_floor() {
+        let words: Vec<_> = [
+            cmd(SET_SCISSOR, 0, (320 * 4) << 12 | (240 * 4)),
+            cmd(SET_OTHER_MODES, 3 << 20, 0),
+            set_color_words(0x1000, 320),
+            cmd(SET_FILL_COLOR, 0, 0),
+            fill_words(0, 0, 319, 239),
+            cmd(FULL_SYNC, 0, 0),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let price = |release| {
+            let mut walker = RdpWorkWalker::new();
+            let mut planner = BatchRunPlanner::new(walker);
+            planner
+                .walk_released(&mut walker, &words, RdpWork::default(), |_| release)
+                .unwrap();
+            (
+                planner.wire[0].prefix_cycles.get(),
+                planner.completion_cycles().get(),
+            )
+        };
+        let (early, done) = price(0);
+        assert!(done < 100_001);
+        assert_eq!(price(60_000), (early + 90_000, done + 90_000));
+        assert!(price(60_000).0 >= 118_800);
+    }
+
+    #[test]
+    fn hw1_cut_command_waits_for_its_last_bytes_and_respects_prior_work() {
+        let mut walker = RdpWorkWalker::new();
+        let mut planner = BatchRunPlanner::new(walker);
+        planner.busy_for(RdpCpuCycles::new(300));
+        let words = [0x2400_0000, 0, 0, 0, 0x2900_0000, 0];
+        planner
+            .walk_released(&mut walker, &words, RdpWork::default(), |end| {
+                if end <= 8 {
+                    0
+                } else {
+                    1_000
+                }
+            })
+            .unwrap();
+        let charged = RdpWorkModel::WORK_V3
+            .terms(&planner.total)
+            .cpu_cycles()
+            .get();
+        assert_eq!(planner.completion_cycles().get(), 1_500 + charged);
+        assert!(planner.wire[0].prefix_cycles.get() > 1_500);
     }
 
     #[test]

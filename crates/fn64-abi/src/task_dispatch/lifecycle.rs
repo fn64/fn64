@@ -1336,17 +1336,20 @@ impl Drop for ScheduledRawDpcTaskBatch {
 ///
 /// Called right after the task's SP completion is scheduled at
 /// `now + rsp_cycles_to_master(sp_rsp_cycles)`. The batch retires at
-/// `now + clamp(estimate, sp + 1, vi_field_interval)`: the RDP cannot retire
-/// before the RSP finished producing its commands, and one batch never spans
-/// a whole VI field. Without a configured VI field there is no presentation
-/// period to bound, so the estimate stands. The handoff also completes
+/// least one cycle after SP. V1–V3 cap their estimate at a configured
+/// VI field, subject to that floor. V4 waits for the released work even
+/// when it crosses a retrace. The handoff also completes
 /// command fetch, so a following RSP boot never waits on this batch.
 pub(crate) fn schedule_raw_dpc_task_batch(mut pending: PendingRawDpcTaskBatch, sp_rsp_cycles: u64) {
     let work = pending.work.take().map(|work| work.total());
+    let released = rdp_retirement_policy() == fn64_render::RdpRetirementPolicyId::ReleasedV4;
     let estimate = match rdp_retirement_policy().model() {
         fn64_render::RdpRetirementModel::Structural(model) => {
             fn64_render::estimate_rdp_retirement_cycles(model, &pending.retirement_workload())
         }
+        fn64_render::RdpRetirementModel::Work(_) if released => pending
+            .released_cycles
+            .expect("release-aware batch needs its command timeline"),
         fn64_render::RdpRetirementModel::Work(model) => model
             .terms(&work.expect("a policy that charges for work counts every batch"))
             .cpu_cycles(),
@@ -1356,7 +1359,11 @@ pub(crate) fn schedule_raw_dpc_task_batch(mut pending: PendingRawDpcTaskBatch, s
         .expect("raw-DPC retirement floor overflow");
     let field =
         with_host(|host| host.device_fabric.vi_field_interval()).map(fn64_runtime::Cycles::get);
-    let cap = field.unwrap_or(u64::MAX).max(floor);
+    let cap = if released {
+        u64::MAX
+    } else {
+        field.unwrap_or(u64::MAX).max(floor)
+    };
     let latency = estimate.get().clamp(floor, cap);
     let scheduled_at = with_host(|host| host.device_fabric.now());
 
@@ -1602,8 +1609,13 @@ pub(crate) fn join_async_lle_render_task(cause: crate::RenderBatchJoinCause) {
         "raw-DPC batch FullSync disagrees with the retirement it reserved at handoff"
     );
     if cause == crate::RenderBatchJoinCause::LaterGraphics {
-        with_host(|host| host.device_fabric.pull_in_dpc_retirement(&mut retirement))
-            .unwrap_or_else(|error| panic!("pulling in raw-DPC retirement: {error}"));
+        if rdp_retirement_policy() == fn64_render::RdpRetirementPolicyId::ReleasedV4 {
+            with_host(|host| host.device_fabric.finish_dpc_publications(&retirement))
+                .unwrap_or_else(|error| panic!("finishing raw-DPC publications: {error}"));
+        } else {
+            with_host(|host| host.device_fabric.pull_in_dpc_retirement(&mut retirement))
+                .unwrap_or_else(|error| panic!("pulling in raw-DPC retirement: {error}"));
+        }
     }
     let deadline = retirement.deadline();
     with_host(|host| host.device_fabric.redeem_dpc_retirement(retirement))
@@ -3745,6 +3757,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
             let Some(mut lle) = (unsafe {
                 start_pollable_lle(
                     rdram,
+                    pre_ucode_rsp_cycles,
                     Some(task_addr),
                     entry.into_lle_machine_state(),
                     Some(microcode_data),
@@ -3907,6 +3920,7 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                     let Some(mut lle) = (unsafe {
                         start_pollable_lle(
                             rdram,
+                            pre_ucode_rsp_cycles,
                             Some(task_addr),
                             entry.into_lle_machine_state(),
                             Some(microcode_data),
@@ -4556,11 +4570,11 @@ pub(crate) unsafe fn dispatch_raw_rsp_start(rdram: *mut u8, pc: u32) {
         };
         (header, admission)
     });
-    let result = unsafe { start_pollable_lle(rdram, None, None, None, None, None) };
+    let result = unsafe { start_pollable_lle(rdram, 0, None, None, None, None, None) };
     // Counted only once the interpreter accepted and ran the kick.
     with_executor(|exec| exec.start_raw_kick(header, admission));
     let Some(mut lle) = result else { return };
-    let plan = lle.completion_plan("raw SP kick");
+    let plan = lle.raw_completion_plan("raw SP kick");
     let latency = fn64_runtime::Cycles::new(fn64_audio::rsp::rsp_cycles_to_master(lle.rsp_cycles));
     with_host(|host| {
         host.device_fabric

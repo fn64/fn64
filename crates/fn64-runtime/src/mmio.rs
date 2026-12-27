@@ -416,6 +416,7 @@ impl MmioSpace {
 
             o if o == base::PI | 0x00 => self.pi.dram_addr,
             o if o == base::PI | 0x04 => self.pi.cart_addr,
+            o if o == base::PI | 0x08 || o == base::PI | 0x0c => 0x7f,
             o if o == base::PI | 0x10 => self.pi.status,
 
             o if o == base::SI | 0x18 => self.si.status,

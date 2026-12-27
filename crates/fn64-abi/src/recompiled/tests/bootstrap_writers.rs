@@ -873,7 +873,7 @@ fn sp_writer_runtime_state_public_path_owns_fresh_epoch_and_completed_write_dma(
         SpWriterRuntimeStateErrorV1::PendingDeviceSpDma
     );
 
-    crate::pi::advance_device_time(9);
+    crate::pi::advance_device_time(14);
     let trace = crate::copy_device_trace();
     assert_eq!(trace.len(), 3);
     assert!(matches!(

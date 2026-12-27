@@ -807,7 +807,7 @@ fn typed_raw_sp_dma_replaces_persistent_imem_on_guest_time() {
         );
     }
 
-    crate::advance_virtual_time(8);
+    crate::advance_virtual_time(13);
     {
         let mem = Rdram::new(&mut bytes);
         assert_ne!(
@@ -815,7 +815,7 @@ fn typed_raw_sp_dma_replaces_persistent_imem_on_guest_time() {
             0
         );
     }
-    crate::advance_virtual_time(9);
+    crate::advance_virtual_time(14);
     {
         let mem = Rdram::new(&mut bytes);
         assert_eq!(mem.load_w(0xFFFF_FFFF_A404_0010) as u32 & 4, 0);
