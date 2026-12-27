@@ -51,8 +51,15 @@ fn compare(run: Capture, old: &Policy, new: &Policy, chips: &[u8]) -> String {
     {
         return "unknown".into();
     }
-    let table = accessory::Table::parse(chips).expect("invalid accessory table");
-    if table.bind(&run.rom_sha256, new).controller_pak {
+    let old_pak = accessory::Table::parse(chips)
+        .expect("invalid accessory table")
+        .bind(&run.rom_sha256, old)
+        .controller_pak;
+    let new_pak = accessory::Table::parse(chips)
+        .expect("invalid accessory table")
+        .bind(&run.rom_sha256, new)
+        .controller_pak;
+    if old_pak != new_pak {
         return "accessory".into();
     }
     let mut control = Driver::new(old.clone());
@@ -103,9 +110,31 @@ fn compare(run: Capture, old: &Policy, new: &Policy, chips: &[u8]) -> String {
 }
 
 fn main() {
-    let old = Policy::parse(include_str!("../policy/explore.toml")).unwrap();
-    let new = Policy::parse(include_str!("../policy/explore-v4.toml")).unwrap();
-    let chips = std::fs::read(std::env::args_os().nth(1).expect("supply save-chips table")).unwrap();
+    let mut old_path: Option<String> = None;
+    let mut new_path: Option<String> = None;
+    let mut chips_path: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--old" => old_path = Some(args.next().expect("missing path after --old")),
+            "--new" => new_path = Some(args.next().expect("missing path after --new")),
+            _ => {
+                assert!(chips_path.is_none(), "unexpected extra argument `{arg}`");
+                chips_path = Some(arg);
+            }
+        }
+    }
+    let old_text = old_path.map_or_else(
+        || include_str!("../policy/explore.toml").to_string(),
+        |p| std::fs::read_to_string(&p).expect("failed to read --old policy"),
+    );
+    let new_text = new_path.map_or_else(
+        || include_str!("../policy/explore-v4.toml").to_string(),
+        |p| std::fs::read_to_string(&p).expect("failed to read --new policy"),
+    );
+    let old = Policy::parse(&old_text).unwrap();
+    let new = Policy::parse(&new_text).unwrap();
+    let chips = std::fs::read(chips_path.expect("supply save-chips table")).unwrap();
     for line in io::stdin().lock().lines() {
         let file = line.unwrap();
         let bytes = std::fs::read(Path::new(&file)).unwrap();

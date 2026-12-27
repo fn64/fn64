@@ -14,6 +14,11 @@ use sha2::{Digest, Sha256};
 pub const POLICY_SCHEMA: &str = "fn64.stage-d.policy.v1";
 pub const FIELDS_PER_SECOND: u64 = 60;
 
+const A_MASK: u16 = 0x8000;
+const B_MASK: u16 = 0x4000;
+const START_MASK: u16 = 0x1000;
+const DPAD_MASK: u16 = 0x0f00;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PadState {
     pub buttons: u16,
@@ -60,6 +65,14 @@ struct RawPolicy {
     nudge_backoff: f64,
     nudge_max_s: f64,
     menu_taps: Vec<Vec<String>>,
+    #[serde(default)]
+    require_neutral_poll_after_start: bool,
+    #[serde(default)]
+    retry_unread_menu_start: bool,
+    #[serde(default)]
+    confirm_before_dpad: bool,
+    #[serde(default)]
+    confirm_before_dpad_animated: bool,
     wander: RawWander,
     recovery: Option<Rules>,
 }
@@ -94,6 +107,10 @@ pub struct Policy {
     nudge_backoff: f64,
     nudge_max_fields: u64,
     menu_taps: Vec<u16>,
+    require_neutral_poll_after_start: bool,
+    retry_unread_menu_start: bool,
+    confirm_before_dpad: bool,
+    confirm_before_dpad_animated: bool,
     wander_hold_min: u64,
     wander_hold_max: u64,
     stick_magnitude: i8,
@@ -151,6 +168,11 @@ impl Policy {
         }
         if let Some(rules) = &raw.recovery {
             rules.validate(raw.release_fields, raw.tap_fields)?;
+        }
+        if raw.confirm_before_dpad_animated && !raw.confirm_before_dpad {
+            return Err(PolicyError::Invalid(
+                "confirm_before_dpad_animated requires confirm_before_dpad",
+            ));
         }
         let menu_taps = masks(&raw.menu_taps)?;
         let waiting_taps = masks(&raw.wander.waiting_taps)?;
@@ -220,6 +242,10 @@ impl Policy {
             nudge_backoff: raw.nudge_backoff,
             nudge_max_fields,
             menu_taps,
+            require_neutral_poll_after_start: raw.require_neutral_poll_after_start,
+            retry_unread_menu_start: raw.retry_unread_menu_start,
+            confirm_before_dpad: raw.confirm_before_dpad,
+            confirm_before_dpad_animated: raw.confirm_before_dpad_animated,
             wander_hold_min,
             wander_hold_max,
             stick_magnitude: raw.wander.stick_magnitude,
@@ -262,6 +288,7 @@ pub enum Reason {
     Resume,
     AudioResume,
     Skip,
+    CutsceneSkip,
     /// A `--pad-from` reader's press.
     #[allow(dead_code)] // as below
     Recipe,
@@ -307,18 +334,31 @@ pub struct Driver {
     static_since: u64,
     last_hold_start: Option<u64>,
     nudge_interval: u64,
+    prev_nudge_interval: u64,
     menu_cursor: usize,
     waiting_cursor: usize,
     last_wander_nudge: Option<u64>,
     wander_nudge_cursor: usize,
+    current_hold_read: bool,
+    awaiting_neutral_poll: bool,
+    last_lit_hash: Option<u64>,
+    menu_static_hash: Option<u64>,
+    menu_static_run: u64,
+    pending_confirm_hash: Option<u64>,
+    pre_confirm_hash: Option<u64>,
+    confirm_check_from: u64,
+    confirm_seen_other_lit: bool,
 }
 
 impl Driver {
     pub fn new(mut policy: Policy) -> Self {
+        let poll_window = policy.poll_window_fields;
+        let nudge_initial = policy.nudge_initial_fields;
         Self {
-            recovery: policy.recovery.take().map(Recovery::new),
+            recovery: policy.recovery.take().map(|r| Recovery::new(r, poll_window)),
             rng: Rng(policy.seed),
-            nudge_interval: policy.nudge_initial_fields,
+            nudge_interval: nudge_initial,
+            prev_nudge_interval: nudge_initial,
             policy,
             current: None,
             next_free: 0,
@@ -329,6 +369,15 @@ impl Driver {
             waiting_cursor: 0,
             last_wander_nudge: None,
             wander_nudge_cursor: 0,
+            current_hold_read: false,
+            awaiting_neutral_poll: false,
+            last_lit_hash: None,
+            menu_static_hash: None,
+            menu_static_run: 0,
+            pending_confirm_hash: None,
+            pre_confirm_hash: None,
+            confirm_check_from: 0,
+            confirm_seen_other_lit: false,
         }
     }
 
@@ -340,9 +389,40 @@ impl Driver {
         }
         if obs.polled {
             self.last_poll = Some(field);
+            if self.current.is_some() {
+                self.current_hold_read = true;
+            } else {
+                self.awaiting_neutral_poll = false;
+            }
         }
         if obs.frame_changed {
             self.static_since = field + 1;
+        }
+        self.last_lit_hash = obs.lit_hash;
+        match obs.lit_hash {
+            Some(hash) if Some(hash) == self.menu_static_hash => {
+                self.menu_static_run = self.menu_static_run.saturating_add(1);
+            }
+            Some(hash) => {
+                self.menu_static_hash = Some(hash);
+                self.menu_static_run = 1;
+            }
+            None => {
+                self.menu_static_hash = None;
+                self.menu_static_run = 0;
+            }
+        }
+        if let Some(pre) = self.pre_confirm_hash {
+            if field >= self.confirm_check_from {
+                if let Some(hash) = obs.lit_hash {
+                    if hash == pre {
+                        self.pre_confirm_hash = None;
+                        self.confirm_seen_other_lit = false;
+                    } else {
+                        self.confirm_seen_other_lit = true;
+                    }
+                }
+            }
         }
     }
 
@@ -358,6 +438,10 @@ impl Driver {
     fn start(&mut self, field: u64, len: u64, pad: PadState, reason: Reason) -> Hold {
         let hold = Hold { from_field: field, to_field: field + len, pad, reason };
         self.current = Some(hold);
+        self.current_hold_read = false;
+        self.pending_confirm_hash = None;
+        self.pre_confirm_hash = None;
+        self.confirm_seen_other_lit = false;
         self.last_hold_start = Some(field);
         // A wait or wander hold restarts the static clock so the same still
         // frame does not trigger back-to-back taps.
@@ -378,8 +462,38 @@ impl Driver {
             }
             self.current = None;
             self.next_free = h.to_field + self.policy.release_fields;
+            let was_read = self.current_hold_read;
+            self.current_hold_read = false;
+            if self.policy.require_neutral_poll_after_start
+                && was_read
+                && (h.pad.buttons & START_MASK) != 0
+            {
+                self.awaiting_neutral_poll = true;
+            }
+            if self.policy.retry_unread_menu_start
+                && !was_read
+                && h.from_field < self.policy.menu_until_field
+                && matches!(h.reason, Reason::Waiting | Reason::Nudge)
+                && h.pad.buttons == START_MASK
+            {
+                self.menu_cursor = self.menu_cursor.saturating_sub(1);
+                self.nudge_interval = self.prev_nudge_interval;
+            }
+            if was_read {
+                if let Some(hash) = self.pending_confirm_hash.take() {
+                    self.pre_confirm_hash = Some(hash);
+                    self.confirm_check_from = h.to_field + self.policy.release_fields;
+                    self.confirm_seen_other_lit = false;
+                }
+            } else {
+                self.pending_confirm_hash = None;
+            }
         }
-        if field < self.next_free || field < self.policy.first_input_field || !self.polling(field) {
+        if field < self.next_free
+            || field < self.policy.first_input_field
+            || !self.polling(field)
+            || self.awaiting_neutral_poll
+        {
             return (PadState::NEUTRAL, None);
         }
         if let Some(recovery) = &mut self.recovery {
@@ -395,19 +509,43 @@ impl Driver {
         let p = &self.policy;
         let since_last = self.last_hold_start.map_or(u64::MAX, |s| field - s);
         let hold = if field < p.menu_until_field {
-            if self.waiting(field) {
-                let b = p.menu_taps[self.menu_cursor % p.menu_taps.len()];
-                self.menu_cursor += 1;
-                Some(self.tap(field, b, Reason::Waiting))
-            } else if since_last >= self.nudge_interval {
-                let b = p.menu_taps[self.menu_cursor % p.menu_taps.len()];
-                self.menu_cursor += 1;
-                // The first nudge has no predecessor; back off only between nudges.
-                if self.last_hold_start.is_some() {
-                    let grown = (self.nudge_interval as f64 * p.nudge_backoff).round() as u64;
-                    self.nudge_interval = grown.min(p.nudge_max_fields);
+            let is_waiting = self.waiting(field);
+            if is_waiting || since_last >= self.nudge_interval {
+                let mut b = p.menu_taps[self.menu_cursor % p.menu_taps.len()];
+                let withhold_dpad = p.confirm_before_dpad
+                    && (b & DPAD_MASK) != 0
+                    && self.pre_confirm_hash.is_some()
+                    && self.confirm_seen_other_lit
+                    && self.last_lit_hash.is_some()
+                    && (p.confirm_before_dpad_animated
+                        || (is_waiting && self.menu_static_run >= p.static_fields));
+                if withhold_dpad {
+                    self.menu_cursor += 1;
+                    b = p.menu_taps[self.menu_cursor % p.menu_taps.len()];
                 }
-                Some(self.tap(field, b, Reason::Nudge))
+                self.menu_cursor += 1;
+                self.prev_nudge_interval = self.nudge_interval;
+                let reason = if is_waiting {
+                    Reason::Waiting
+                } else {
+                    // The first nudge has no predecessor; back off only between nudges.
+                    if self.last_hold_start.is_some() {
+                        let grown = (self.nudge_interval as f64 * p.nudge_backoff).round() as u64;
+                        self.nudge_interval = grown.min(p.nudge_max_fields);
+                    }
+                    Reason::Nudge
+                };
+                let confirm_hash = if is_waiting
+                    && (b == A_MASK || b == START_MASK)
+                    && self.menu_static_run >= p.static_fields
+                {
+                    self.menu_static_hash
+                } else {
+                    None
+                };
+                let hold = self.tap(field, b, reason);
+                self.pending_confirm_hash = confirm_hash;
+                Some(hold)
             } else {
                 None
             }
@@ -425,7 +563,17 @@ impl Driver {
             let b = p.wander_nudge_taps[self.wander_nudge_cursor % p.wander_nudge_taps.len()];
             self.wander_nudge_cursor += 1;
             self.last_wander_nudge = Some(field);
-            Some(self.tap(field, b, Reason::Nudge))
+            if b == START_MASK
+                && self
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|r| r.suppress_wander_start(false))
+            {
+                self.next_free = field + p.tap_fields + p.release_fields;
+                None
+            } else {
+                Some(self.tap(field, b, Reason::Nudge))
+            }
         } else {
             let (dirs, mag) = (p.directions, f64::from(p.stick_magnitude));
             let angle = self.rng.below(u64::from(dirs)) as f64 * std::f64::consts::TAU / f64::from(dirs);

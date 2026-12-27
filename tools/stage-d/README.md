@@ -130,17 +130,28 @@ One capture by hand:
 
 The default and runtime guard policy stays `policy/explore.toml`. For an
 isolated policy comparison, pass `--policy tools/stage-d/policy/explore-v4.toml`
-to the probe. Pass `--save-chips PATH` on both arms and every role to supply
-declared Controller Pak hardware (see `docs/STAGE-D.md`). Keep cartridge
-`--save-manifest` usage fixed per input. The stock Python runners do not
-forward the chip table or bind it into their cache identity. Use fresh
-directories and bind the table digest separately when running this experiment.
+or `--policy tools/stage-d/policy/explore-v5.toml` to the probe. `explore-v5.toml`
+adds strictly general, opt-in driver and recovery knobs (all defaulting to `v4`
+behavior when omitted): guest-observed neutral release after a read `START`,
+budgeted multi-shot recovery with 30 Hz/brief-fade-safe audio-drop and
+motion-collapse pause detection plus feedback-gated wander-`START` suppression,
+default-first menu `DDOWN` withholding with faster repeatable `B`-first
+`MenuExit`, unread menu `START` retry, silent post-fade relight `START`, and a
+single clean centered `B` `CutsceneSkip` tap inside `[6360, 6600]`. Pass
+`--save-chips PATH` on both arms and every role to supply declared Controller
+Pak hardware (see `docs/STAGE-D.md`). Keep cartridge `--save-manifest` usage
+fixed per input. The stock Python runners do not forward the chip table or bind
+it into their cache identity. Use fresh directories and bind the table digest
+separately when running this experiment.
 
-To compare decisions offline, supply one existing v3 `run.json` path per
-line on standard input. Use only fresh, accessory-free v3 captures from a
-verified epoch. From this directory run
+To compare decisions offline, supply one existing `run.json` path per line on
+standard input. Use only fresh captures from a verified epoch. From this
+directory run
 
     cargo run --offline --locked --example compare_inputs -- "$CHIPS" < "$CAPTURE_PATHS"
+
+Pass `--old POLICY.toml --new POLICY.toml` before `"$CHIPS"` to compare any two
+policies (default: `policy/explore.toml` vs `policy/explore-v4.toml`).
 
 The example never opens an input cartridge. Each output line reports an
 accessory change, an unknown comparison, identical pad input, or the first
