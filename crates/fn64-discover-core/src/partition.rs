@@ -341,6 +341,7 @@ fn reachable_blocks(
                 }
             }
             BlockTerminator::UnconditionalBranch { target } => stack.push(*target),
+            BlockTerminator::UntakenBranch { fallthrough, .. } => stack.push(*fallthrough),
             BlockTerminator::Call { next, .. } => stack.push(*next),
             BlockTerminator::Branch {
                 target,
@@ -367,6 +368,7 @@ fn reachable_blocks(
             | BlockTerminator::Trap
             | BlockTerminator::InvalidInstruction { .. }
             | BlockTerminator::MissingDelaySlot { .. }
+            | BlockTerminator::ProhibitedDelaySlot { .. }
             | BlockTerminator::RanOffEnd
             | BlockTerminator::DataFence { .. }
             | BlockTerminator::SelfReferentialBranch { .. } => {}

@@ -291,6 +291,11 @@ fn successors(block: &BasicBlock) -> Vec<(u32, bool)> {
         BlockTerminator::Tail { target } | BlockTerminator::UnconditionalBranch { target } => {
             vec![(*target, false)]
         }
+        BlockTerminator::UntakenBranch {
+            fallthrough,
+            likely,
+            ..
+        } => vec![(*fallthrough, *likely)],
         BlockTerminator::Call { next, .. } => vec![(*next, false)],
         BlockTerminator::Branch {
             target,
@@ -318,6 +323,7 @@ fn successors(block: &BasicBlock) -> Vec<(u32, bool)> {
         | BlockTerminator::Trap
         | BlockTerminator::InvalidInstruction { .. }
         | BlockTerminator::MissingDelaySlot { .. }
+        | BlockTerminator::ProhibitedDelaySlot { .. }
         | BlockTerminator::RanOffEnd
         | BlockTerminator::DataFence { .. }
         | BlockTerminator::SelfReferentialBranch { .. } => Vec::new(),

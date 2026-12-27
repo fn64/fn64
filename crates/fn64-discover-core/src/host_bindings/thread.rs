@@ -229,6 +229,7 @@ fn is_create_thread_int_branch(word: u32, control: ControlOp) -> Option<bool> {
     if !matches!(
         control,
         ControlOp::UnconditionalBranch { .. }
+            | ControlOp::UntakenBranch { link: false, .. }
             | ControlOp::Branch { link: false, .. }
             | ControlOp::BranchLikely { link: false, .. }
     ) {

@@ -52,6 +52,13 @@ pub enum ControlOp {
     /// calls. Linking variants (`bgezal $zero`, `bgezall $zero`) stay in
     /// `Branch`/`BranchLikely` because `$ra` returns to the fallthrough site.
     UnconditionalBranch { target: u32 },
+    /// Architecturally always-false conditional branch (`bne $r, $r`,
+    /// `bnel $r, $r`, `bgtz $zero`, `bgtzl $zero`, `bltz $zero`, `bltzl $zero`,
+    /// `bltzal $zero`, `bltzall $zero`): the branch target is architecturally
+    /// unreachable. When `likely` is true, the delay slot is also annulled on
+    /// MIPS III; when `link` is true (`bltzal`/`bltzall`), `$ra` is still
+    /// written with `pc + 8`.
+    UntakenBranch { likely: bool, link: bool },
     /// Ordinary (non-likely) conditional branch to a PC-relative target.
     Branch { target: u32, link: bool },
     /// Branch-likely: the delay slot is annulled (not executed) when the
@@ -86,6 +93,30 @@ pub fn classify_control(word: u32) -> ControlOp {
         | Bgez { rs: 0, off }
         | Bgezl { rs: 0, off } => ControlOp::UnconditionalBranch {
             target: off as i32 as u32,
+        },
+        Bne { rs, rt, .. } if rs == rt => ControlOp::UntakenBranch {
+            likely: false,
+            link: false,
+        },
+        Bgtz { rs: 0, .. } | Bltz { rs: 0, .. } => ControlOp::UntakenBranch {
+            likely: false,
+            link: false,
+        },
+        Bltzal { rs: 0, .. } => ControlOp::UntakenBranch {
+            likely: false,
+            link: true,
+        },
+        Bnel { rs, rt, .. } if rs == rt => ControlOp::UntakenBranch {
+            likely: true,
+            link: false,
+        },
+        Bgtzl { rs: 0, .. } | Bltzl { rs: 0, .. } => ControlOp::UntakenBranch {
+            likely: true,
+            link: false,
+        },
+        Bltzall { rs: 0, .. } => ControlOp::UntakenBranch {
+            likely: true,
+            link: true,
         },
         Beq { off, .. }
         | Bne { off, .. }
@@ -219,6 +250,17 @@ pub enum BlockTerminator {
     /// fallthrough, preventing CFG descent from walking past a function end
     /// into padding, data, or embedded RSP microcode.
     UnconditionalBranch { target: u32 },
+    /// Architecturally always-false conditional branch (`bne $r, $r`,
+    /// `bgtz $zero`, `bltz $zero`, `bltzal $zero`, and their `-l` variants):
+    /// only `fallthrough` (`pc + 8`) is reachable; the encoded target is never
+    /// taken. `likely` records MIPS-III delay-slot annulment so dataflow
+    /// consumers do not execute an annulled delay slot; `link` records that
+    /// `$ra` is written with `fallthrough`.
+    UntakenBranch {
+        fallthrough: u32,
+        likely: bool,
+        link: bool,
+    },
     /// Conditional branch: two successors, taken and fallthrough.
     Branch {
         target: u32,
@@ -256,6 +298,15 @@ pub enum BlockTerminator {
     /// A control transfer was the final word in the materialized bank, so
     /// its architecturally required delay slot could not be decoded.
     MissingDelaySlot { control_pc: u32 },
+    /// A control transfer's architectural delay slot holds another control
+    /// transfer (`is_prohibited_in_delay_slot`, VR4300 Manual 16.3 p. 369).
+    /// No compiler emits this; descent stops here as a typed blocker instead
+    /// of marking the delay word `ProvenCode` or enqueuing bogus successors.
+    ProhibitedDelaySlot {
+        control_pc: u32,
+        delay_pc: u32,
+        word: u32,
+    },
     /// Ran off the end of the decodable/bank region without a terminator.
     RanOffEnd,
     /// Straight-line descent reached a caller-supplied data-fence VA
@@ -455,10 +506,21 @@ fn validate_delay_slot(
             BlockTerminator::MissingDelaySlot { control_pc },
         ));
     };
-    if matches!(classify_control(word), ControlOp::Invalid { .. }) {
+    let decoded = decode(word);
+    if decoded.is_unassigned_encoding() {
         return Err((
             delay_pc.wrapping_add(4),
             BlockTerminator::InvalidInstruction { pc: delay_pc, word },
+        ));
+    }
+    if decoded.is_prohibited_in_delay_slot() {
+        return Err((
+            delay_pc.wrapping_add(4),
+            BlockTerminator::ProhibitedDelaySlot {
+                control_pc,
+                delay_pc,
+                word,
+            },
         ));
     }
     Ok(delay_pc)
@@ -870,6 +932,24 @@ pub fn build_cfg_fenced(
                     });
                     break;
                 }
+                ControlOp::UntakenBranch { likely, link } => {
+                    mark(&mut word_class, pc, WordClass::ProvenCode);
+                    let delay_pc = valid_delay!();
+                    let fallthrough = delay_pc.wrapping_add(4);
+                    if in_range(fallthrough) {
+                        worklist.push_back(fallthrough);
+                    }
+                    blocks.push(BasicBlock {
+                        start_va: block_start,
+                        end_va: fallthrough,
+                        terminator: BlockTerminator::UntakenBranch {
+                            fallthrough,
+                            likely,
+                            link,
+                        },
+                    });
+                    break;
+                }
                 ControlOp::Branch { target, link } => {
                     let target = branch_target(pc, target);
                     // A branch whose own computed target is its own
@@ -1072,6 +1152,7 @@ fn is_delay_slot_control_terminator(terminator: &BlockTerminator) -> bool {
             | BlockTerminator::Indirect { .. }
             | BlockTerminator::ResolvedIndirect { .. }
             | BlockTerminator::UnconditionalBranch { .. }
+            | BlockTerminator::UntakenBranch { .. }
             | BlockTerminator::Branch { .. }
             | BlockTerminator::BranchLikely { .. }
     )
@@ -1087,7 +1168,9 @@ fn extract_plain_delay_entry_aliases(
     let mut by_start: BTreeMap<u32, BasicBlock> = BTreeMap::new();
     let mut control_by_end: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     for block in blocks.drain(..) {
-        if is_delay_slot_control_terminator(&block.terminator) {
+        if is_delay_slot_control_terminator(&block.terminator)
+            || matches!(block.terminator, BlockTerminator::ProhibitedDelaySlot { .. })
+        {
             control_by_end
                 .entry(block.end_va)
                 .or_default()
@@ -1322,7 +1405,14 @@ mod tests {
         assert!(cfg.blocks.iter().any(|block| {
             block.start_va == base
                 && block.end_va == base + 8
-                && matches!(block.terminator, BlockTerminator::Return)
+                && matches!(
+                    block.terminator,
+                    BlockTerminator::ProhibitedDelaySlot {
+                        control_pc,
+                        delay_pc,
+                        word: 0x03e0_0008,
+                    } if control_pc == base && delay_pc == base + 4
+                )
         }));
         assert!(cfg.blocks.iter().any(|block| block.start_va == base + 4));
     }
@@ -2070,5 +2160,166 @@ mod tests {
         let last = blocks.last().unwrap();
         assert_eq!(last.end_va, last.start_va + 16);
         assert_eq!(last.terminator, BlockTerminator::Return);
+    }
+
+    #[test]
+    fn always_false_branches_prune_target_and_preserve_fallthrough_and_flags() {
+        let cases = [
+            (0x1c00_0004u32, false, false), // bgtz $zero, +4
+            (0x1c1c_1c1cu32, false, false), // bgtz $zero, +0x1c1c (data-table word)
+            (0x0400_0004u32, false, false), // bltz $zero, +4
+            (0x1508_0004u32, false, false), // bne $t0, $t0, +4
+            (0x1400_0004u32, false, false), // bne $zero, $zero, +4
+            (0x0410_0004u32, false, true),  // bltzal $zero, +4
+            (0x5c00_0004u32, true, false),  // bgtzl $zero, +4
+            (0x0402_0004u32, true, false),  // bltzl $zero, +4
+            (0x5508_0004u32, true, false),  // bnel $t0, $t0, +4
+            (0x0412_0004u32, true, true),   // bltzall $zero, +4
+        ];
+        let base = 0x8000_0000u32;
+        let jr_ra = 0x03e0_0008u32;
+        let invalid_target_word = 0x7801_2345u32;
+
+        for (word, likely, link) in cases {
+            assert_eq!(
+                classify_control(word),
+                ControlOp::UntakenBranch { likely, link },
+                "word {word:#010x}"
+            );
+            // Branch at +0, nop delay slot at +4, jr $ra; nop at +8..+12,
+            // invalid word at +0x14 (the encoded +4 target).
+            let bytes = asm(&[
+                word,
+                NOP,
+                jr_ra,
+                NOP,
+                NOP,
+                invalid_target_word,
+            ]);
+            let cfg = build_cfg("boot", &bytes, base, &[base]);
+            assert_eq!(
+                cfg.blocks[0].terminator,
+                BlockTerminator::UntakenBranch {
+                    fallthrough: base + 8,
+                    likely,
+                    link,
+                },
+                "word {word:#010x}"
+            );
+            assert!(
+                cfg.direct_calls.is_empty(),
+                "untaken branch {word:#010x} must not emit direct call"
+            );
+            assert!(
+                !cfg.word_class.contains_key(&(base + 0x14)),
+                "untaken branch {word:#010x} must not visit unreachable target"
+            );
+            assert!(
+                cfg.blocks
+                    .iter()
+                    .any(|b| b.start_va == base + 8 && b.terminator == BlockTerminator::Return),
+                "untaken branch {word:#010x} must continue at fallthrough"
+            );
+            let succs = crate::closure::concrete_successors(&cfg.blocks[0]);
+            assert_eq!(succs.len(), 1, "untaken branch has only fallthrough successor");
+            assert_eq!(succs[0].destination_va, base + 8);
+            assert_eq!(
+                succs[0].kind,
+                if likely {
+                    crate::closure::ConcreteTransferKind::BranchLikelyFallthrough { link }
+                } else {
+                    crate::closure::ConcreteTransferKind::BranchFallthrough { link }
+                }
+            );
+        }
+
+        // Negative controls: non-zero register / distinct registers remain real branches.
+        let taken_possible = [
+            (0x1c40_0003u32, false, false), // bgtz $v0, +3
+            (0x0440_0003u32, false, false), // bltz $v0, +3
+            (0x1509_0003u32, false, false), // bne $t0, $t1, +3
+            (0x0450_0003u32, false, true),  // bltzal $v0, +3
+            (0x5c40_0003u32, true, false),  // bgtzl $v0, +3
+            (0x0442_0003u32, true, false),  // bltzl $v0, +3
+            (0x5509_0003u32, true, false),  // bnel $t0, $t1, +3
+            (0x0452_0003u32, true, true),   // bltzall $v0, +3
+        ];
+        for (word, likely, link) in taken_possible {
+            let bytes = asm(&[word, NOP, jr_ra, NOP, jr_ra, NOP]);
+            let cfg = build_cfg("boot", &bytes, base, &[base]);
+            assert_eq!(
+                cfg.blocks[0].terminator,
+                if likely {
+                    BlockTerminator::BranchLikely {
+                        target: base + 0x10,
+                        fallthrough: base + 8,
+                        link,
+                    }
+                } else {
+                    BlockTerminator::Branch {
+                        target: base + 0x10,
+                        fallthrough: base + 8,
+                        link,
+                    }
+                },
+                "non-trivial branch {word:#010x} must retain both edges"
+            );
+            assert!(cfg.blocks.iter().any(|b| b.start_va == base + 0x10));
+            assert!(cfg.blocks.iter().any(|b| b.start_va == base + 8));
+        }
+    }
+
+    #[test]
+    fn prohibited_delay_slot_terminates_without_enqueuing_successors() {
+        let base = 0x8000_0400u32;
+        let jr_ra = 0x03e0_0008u32;
+        let eret = 0x4200_0018u32;
+        let bnel_data = 0x544f_5441u32; // bnel $v0, $t7, +0x5441 (external target)
+        let bltz_zero = 0x0400_0004u32; // bltz $zero, +4
+        let jr_zero = 0x0004_0808u32;   // jr $zero
+        let jal_bogus = 0x0c0c_0c0cu32; // jal 0x8030_3030
+        let b_fwd = 0x1000_0002u32;     // beq $zero, $zero, +2
+
+        for (control, delay) in [
+            (bnel_data, jr_ra),
+            (bltz_zero, jal_bogus),
+            (jr_zero, jal_bogus),
+            (b_fwd, eret),
+        ] {
+            let bytes = asm(&[control, delay, NOP, jr_ra, NOP]);
+            let cfg = build_cfg("boot", &bytes, base, &[base]);
+            assert_eq!(cfg.blocks.len(), 1, "control={control:#010x} delay={delay:#010x}");
+            assert_eq!(
+                cfg.blocks[0].terminator,
+                BlockTerminator::ProhibitedDelaySlot {
+                    control_pc: base,
+                    delay_pc: base + 4,
+                    word: delay,
+                }
+            );
+            assert_eq!(cfg.word_class.get(&base), Some(&WordClass::ProvenCode));
+            assert!(!cfg.word_class.contains_key(&(base + 4)));
+            assert!(!cfg.word_class.contains_key(&(base + 8)));
+            assert!(cfg.direct_calls.is_empty());
+            assert!(cfg.indirect_sites.is_empty());
+            assert!(crate::closure::concrete_successors(&cfg.blocks[0]).is_empty());
+        }
+
+        // Negative control: valid ordinary instruction in bnel delay slot retains both edges.
+        let addiu_t0 = 0x2508_0001u32; // addiu $t0, $t0, 1
+        let bnel_valid = 0x544f_0003u32; // bnel $v0, $t7, +3 -> base + 0x10
+        let bytes = asm(&[bnel_valid, addiu_t0, jr_ra, NOP, jr_ra, NOP]);
+        let cfg = build_cfg("boot", &bytes, base, &[base]);
+        assert_eq!(
+            cfg.blocks[0].terminator,
+            BlockTerminator::BranchLikely {
+                target: base + 0x10,
+                fallthrough: base + 8,
+                link: false,
+            }
+        );
+        assert_eq!(cfg.word_class.get(&(base + 4)), Some(&WordClass::ProvenCode));
+        assert!(cfg.blocks.iter().any(|b| b.start_va == base + 8));
+        assert!(cfg.blocks.iter().any(|b| b.start_va == base + 0x10));
     }
 }

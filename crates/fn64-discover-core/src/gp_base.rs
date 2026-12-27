@@ -543,6 +543,7 @@ fn is_control_transfer(word: u32) -> bool {
             | ControlOp::Jr { .. }
             | ControlOp::Jalr { .. }
             | ControlOp::UnconditionalBranch { .. }
+            | ControlOp::UntakenBranch { .. }
             | ControlOp::Branch { .. }
             | ControlOp::BranchLikely { .. }
     )

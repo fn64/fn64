@@ -2179,6 +2179,10 @@ pub(super) fn apply_branch_edge_transfer(
     static_tracker: Option<&mut StaticMemoryTracker<'_>>,
     blocked_static_addrs: Option<&BTreeSet<u32>>,
 ) -> BranchEdgeTransfer {
+    debug_assert!(
+        !annuls_delay_slot || pre_delay.is_some() || words.is_empty(),
+        "annulling branch edge must capture pre_delay before executing the delay slot"
+    );
     let annuls_delay_slot = annuls_delay_slot && pre_delay.is_some();
     let edge_bound = bound
         .filter(|&(valid_successor, _, _)| valid_successor == successor)
@@ -2272,6 +2276,11 @@ pub(super) fn block_successor_edges(block: &BasicBlock) -> Vec<(u32, bool)> {
         BlockTerminator::Tail { target } | BlockTerminator::UnconditionalBranch { target } => {
             vec![(*target, false)]
         }
+        BlockTerminator::UntakenBranch {
+            fallthrough,
+            likely,
+            ..
+        } => vec![(*fallthrough, *likely)],
         BlockTerminator::Call { next, .. } => vec![(*next, false)],
         BlockTerminator::Branch {
             target,
@@ -2295,6 +2304,7 @@ pub(super) fn block_successor_edges(block: &BasicBlock) -> Vec<(u32, bool)> {
         | BlockTerminator::Trap
         | BlockTerminator::InvalidInstruction { .. }
         | BlockTerminator::MissingDelaySlot { .. }
+        | BlockTerminator::ProhibitedDelaySlot { .. }
         | BlockTerminator::RanOffEnd
         | BlockTerminator::DataFence { .. }
         | BlockTerminator::SelfReferentialBranch { .. } => Vec::new(),
@@ -2734,12 +2744,15 @@ pub(super) fn resolve_value_sets_from_roots_observing(
         let delay_pc = block.end_va.checked_sub(4);
         let mut before_delay = None;
         let mut pending_tlb_transfer = None;
-        // Only `Branch`/`BranchLikely` terminators consult `before_delay` (the
-        // threaded branch bound and the likely-annulment rewrite); every other
-        // terminator shape would clone the state for nothing.
+        // Only `Branch`/`BranchLikely` and annulling `UntakenBranch { likely: true, .. }`
+        // terminators consult `before_delay` (the threaded branch bound and the
+        // likely-annulment rewrite); every other terminator shape would clone
+        // the state for nothing.
         let reads_pre_delay = matches!(
             block.terminator,
-            BlockTerminator::Branch { .. } | BlockTerminator::BranchLikely { .. }
+            BlockTerminator::Branch { .. }
+                | BlockTerminator::BranchLikely { .. }
+                | BlockTerminator::UntakenBranch { likely: true, .. }
         );
         for &(pc, word) in &words {
             if reads_pre_delay && Some(pc) == delay_pc {

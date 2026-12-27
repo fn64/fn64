@@ -1,7 +1,7 @@
     use super::*;
 
     #[test]
-    fn unbacked_fetch_regions_require_direct_mapping_and_exclude_sp_mirrors() {
+    fn unbacked_fetch_regions_require_direct_mapping_and_keep_canonical_sp_memory() {
         use UnbackedFetchRegion::{AbsentDevice, NoDevice};
 
         for segment in [0x8000_0000, 0xA000_0000] {
@@ -12,7 +12,11 @@
                 (0x0080_0000, Some(NoDevice)),
                 (0x03FF_FFFF, Some(NoDevice)),
                 (0x0400_0000, None),
-                (0x0403_FFFF, None),
+                (0x0400_1000, None),
+                (0x0400_1FFF, None),
+                (0x0400_2000, Some(NoDevice)),
+                (0x0400_4338, Some(NoDevice)),
+                (0x0403_FFFF, Some(NoDevice)),
                 (0x0404_0000, Some(NoDevice)),
                 (0x04FF_FFFF, Some(NoDevice)),
                 (0x0500_0000, Some(AbsentDevice)),

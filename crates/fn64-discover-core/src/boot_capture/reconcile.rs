@@ -673,6 +673,11 @@ fn collect_incoming_cfg_entries(
                     out.insert(*next);
                 }
             }
+            BlockTerminator::UntakenBranch { fallthrough, .. } => {
+                if in_range(*fallthrough) {
+                    out.insert(*fallthrough);
+                }
+            }
             BlockTerminator::Call { target, next } => {
                 if in_range(*target) {
                     out.insert(*target);
@@ -717,6 +722,7 @@ fn collect_incoming_cfg_entries(
             | BlockTerminator::Trap
             | BlockTerminator::InvalidInstruction { .. }
             | BlockTerminator::MissingDelaySlot { .. }
+            | BlockTerminator::ProhibitedDelaySlot { .. }
             | BlockTerminator::RanOffEnd
             | BlockTerminator::DataFence { .. }
             | BlockTerminator::SelfReferentialBranch { .. } => {}

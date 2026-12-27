@@ -195,12 +195,16 @@ next lane doesn't argue it again and a capture can settle it later.
 
 **Decision.** For static KSEG0/KSEG1 jumps, calls and taken branches,
 `UnbackedFetchRegion::classify` in `fn64-cpu-runtime` treats the unpopulated
-space above 8 MiB, RDRAM configuration and RCP registers as impossible
-code targets. SP memory repeats every 8 KiB up to physical `0x0404_0000`
-(exclusive), so the entire mirror range stays eligible for code. Treat
-64DD ASIC and IPL space and the PI save domain as absent execution devices.
-This policy leaves data accesses alone. Revisit the 64DD ranges before
-supporting a mounted drive.
+space above 8 MiB, RDRAM configuration, and RCP registers as impossible code
+targets. As an fn64 unbacked-fetch modeling limit (matching live
+`try_load_physical_w` and `closure.rs`), SP DMEM/IMEM repeat mirrors
+(`0x0400_2000..=0x0403_FFFF`) also classify as `NoDevice` and compile to a loud
+fault, while canonical SP DMEM/IMEM (`0x0400_0000..=0x0400_1FFF`, matching
+libultra `rcp.h`) stay eligible for code and still refuse. Treat 64DD ASIC and
+IPL space and the PI save domain as absent execution devices. This policy
+leaves data accesses alone (SP memory data accesses still alias across
+`0x0400_0000..0x0404_0000`). Revisit the 64DD ranges before supporting a
+mounted drive.
 
 **Evidence and alternatives.** [DESIGN.md](DESIGN.md) records the SP
 mirrors, RDRAM, save and cartridge-only 64DD data-access rules.
@@ -1639,8 +1643,12 @@ that path.
   ISC `ares` (`Pipeline` in `n64/cpu/cpu.hpp`, `interpreter-ipu.cpp`, read
   2026-12-24) does the same.
 - **Alternatives.** Stop, as fn64 did.
-- **Affected ROMs.** None known; the corpus was not searched. Discovery still
-  drops guessed code blocks of this shape, because data often looks like one.
+- **Affected ROMs.** None known; the corpus was not searched. CFG discovery
+  (`cfg::validate_delay_slot`) rejects prohibited control transfers in delay
+  slots as `BlockTerminator::ProhibitedDelaySlot` across both authoritative and
+  candidate descent, because dead-path data often decodes as back-to-back
+  branches/jumps (e.g. `f354489d79d6`, `a1d5d816db7f`); live execution via
+  `step.rs` / `run_jump_chain` retains the VR4300 chain rules above.
 - **Time.** On the exact issue clock each of these instructions is a word of its
   own. An interrupt in a slot returns to the last jump, B, as a fault does, and B
   then runs with the word behind it as its slot. On the block clock the pair

@@ -392,7 +392,8 @@ fn declared_edge_count(terminator: &BlockTerminator) -> Option<usize> {
     match terminator {
         BlockTerminator::Fallthrough { .. }
         | BlockTerminator::Tail { .. }
-        | BlockTerminator::UnconditionalBranch { .. } => Some(1),
+        | BlockTerminator::UnconditionalBranch { .. }
+        | BlockTerminator::UntakenBranch { .. } => Some(1),
         BlockTerminator::Call { .. }
         | BlockTerminator::Branch { .. }
         | BlockTerminator::BranchLikely { .. } => Some(2),
@@ -411,6 +412,7 @@ fn declared_edge_count(terminator: &BlockTerminator) -> Option<usize> {
         | BlockTerminator::Trap
         | BlockTerminator::InvalidInstruction { .. }
         | BlockTerminator::MissingDelaySlot { .. }
+        | BlockTerminator::ProhibitedDelaySlot { .. }
         | BlockTerminator::RanOffEnd
         | BlockTerminator::DataFence { .. }
         | BlockTerminator::SelfReferentialBranch { .. } => Some(0),
@@ -446,6 +448,24 @@ fn describe_block(
                 false,
                 0,
                 vec![edge(EdgeKind::UnconditionalBranch, *target)],
+            ),
+            BlockTerminator::UntakenBranch {
+                fallthrough,
+                likely,
+                ..
+            } => (
+                19,
+                true,
+                *likely,
+                0,
+                vec![edge(
+                    if *likely {
+                        EdgeKind::LikelyAnnulledFallthrough
+                    } else {
+                        EdgeKind::BranchFallthrough
+                    },
+                    *fallthrough,
+                )],
             ),
             BlockTerminator::Call { target, next } => (
                 3,
@@ -530,6 +550,7 @@ fn describe_block(
             BlockTerminator::DataFence { .. } => (13, false, false, 0, Vec::new()),
             BlockTerminator::InvalidInstruction { .. } => (13, false, false, 0, Vec::new()),
             BlockTerminator::MissingDelaySlot { .. } => (14, false, false, 0, Vec::new()),
+            BlockTerminator::ProhibitedDelaySlot { .. } => (18, false, false, 0, Vec::new()),
             BlockTerminator::SelfReferentialBranch { .. } => (15, false, false, 0, Vec::new()),
         };
     edges.sort_unstable();

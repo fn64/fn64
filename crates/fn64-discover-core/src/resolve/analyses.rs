@@ -715,7 +715,8 @@ pub(super) fn dominating_linear_chain(
         let edge_is_unambiguous = match pred_block.terminator {
             BlockTerminator::Fallthrough { .. }
             | BlockTerminator::Tail { .. }
-            | BlockTerminator::UnconditionalBranch { .. } => true,
+            | BlockTerminator::UnconditionalBranch { .. }
+            | BlockTerminator::UntakenBranch { link: false, .. } => true,
             BlockTerminator::Branch {
                 target,
                 fallthrough,
@@ -772,7 +773,9 @@ pub(super) fn backslice_site_value(
         let reads_pre_delay = next_block.is_some()
             && matches!(
                 block.terminator,
-                BlockTerminator::Branch { .. } | BlockTerminator::BranchLikely { .. }
+                BlockTerminator::Branch { .. }
+                    | BlockTerminator::BranchLikely { .. }
+                    | BlockTerminator::UntakenBranch { likely: true, .. }
             );
         let mut before_delay = None;
         for &(pc, word) in &words {
@@ -804,7 +807,12 @@ pub(super) fn backslice_site_value(
             let zero_guard = branch_zero_refinement(&words, &block.terminator);
             let annuls_delay_slot = matches!(
                 block.terminator,
-                BlockTerminator::BranchLikely { fallthrough, .. } if successor == fallthrough
+                BlockTerminator::BranchLikely { fallthrough, .. }
+                    | BlockTerminator::UntakenBranch {
+                        fallthrough,
+                        likely: true,
+                        ..
+                    } if successor == fallthrough
             );
             let clobbers_callers = matches!(
                 block.terminator,

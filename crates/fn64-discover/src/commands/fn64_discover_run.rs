@@ -400,6 +400,7 @@ fn diagnose_boot_tlb_alias(mut args: impl Iterator<Item = OsString>) -> Result<S
                     block.terminator,
                     fn64_discover::cfg::BlockTerminator::InvalidInstruction { .. }
                         | fn64_discover::cfg::BlockTerminator::MissingDelaySlot { .. }
+                        | fn64_discover::cfg::BlockTerminator::ProhibitedDelaySlot { .. }
                         | fn64_discover::cfg::BlockTerminator::RanOffEnd
                 )
             })

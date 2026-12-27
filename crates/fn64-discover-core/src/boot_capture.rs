@@ -2884,12 +2884,14 @@ fn collect_cfg_external_targets(cfg: &Cfg, bank_va: VirtualSpan) -> BTreeSet<u32
                 }
             }
             BlockTerminator::Fallthrough { .. }
+            | BlockTerminator::UntakenBranch { .. }
             | BlockTerminator::Return
             | BlockTerminator::Indirect { .. }
             | BlockTerminator::Eret
             | BlockTerminator::Trap
             | BlockTerminator::InvalidInstruction { .. }
             | BlockTerminator::MissingDelaySlot { .. }
+            | BlockTerminator::ProhibitedDelaySlot { .. }
             | BlockTerminator::RanOffEnd
             | BlockTerminator::DataFence { .. }
             | BlockTerminator::SelfReferentialBranch { .. } => {}
@@ -3021,6 +3023,7 @@ fn promoted_target_has_nonzero_valid_code(
             | ControlOp::Jr { .. }
             | ControlOp::Jalr { .. }
             | ControlOp::UnconditionalBranch { .. }
+            | ControlOp::UntakenBranch { .. }
             | ControlOp::Branch { .. }
             | ControlOp::BranchLikely { .. } => {
                 let Some(delay_pc) = pc.checked_add(4) else {

@@ -178,6 +178,7 @@ pub enum OwnerBlockerKind {
     RanOffEnd,
     InvalidInstruction,
     MissingDelaySlot,
+    ProhibitedDelaySlot,
     WordNotProvenCode,
     MissingBankBacking,
     AmbiguousBankBacking,
@@ -213,6 +214,7 @@ impl From<&OwnerBlocker> for OwnerBlockerKind {
             OwnerBlocker::RanOffEnd { .. } => Self::RanOffEnd,
             OwnerBlocker::InvalidInstruction { .. } => Self::InvalidInstruction,
             OwnerBlocker::MissingDelaySlot { .. } => Self::MissingDelaySlot,
+            OwnerBlocker::ProhibitedDelaySlot { .. } => Self::ProhibitedDelaySlot,
             OwnerBlocker::WordNotProvenCode { .. } => Self::WordNotProvenCode,
             OwnerBlocker::MissingBankBacking => Self::MissingBankBacking,
             OwnerBlocker::AmbiguousBankBacking => Self::AmbiguousBankBacking,
@@ -256,6 +258,7 @@ impl OwnerBlockerKind {
             Self::RanOffEnd => "ran_off_end",
             Self::InvalidInstruction => "invalid_instruction",
             Self::MissingDelaySlot => "missing_delay_slot",
+            Self::ProhibitedDelaySlot => "prohibited_delay_slot",
             Self::WordNotProvenCode => "word_not_proven_code",
             Self::MissingBankBacking => "missing_bank_backing",
             Self::AmbiguousBankBacking => "ambiguous_bank_backing",
@@ -1173,6 +1176,7 @@ fn authority_delay_slots(
             let (delay_slot, control_pc) = match &block.terminator {
                 crate::cfg::BlockTerminator::Tail { .. }
                 | crate::cfg::BlockTerminator::UnconditionalBranch { .. }
+                | crate::cfg::BlockTerminator::UntakenBranch { .. }
                 | crate::cfg::BlockTerminator::Call { .. }
                 | crate::cfg::BlockTerminator::Branch { .. }
                 | crate::cfg::BlockTerminator::BranchLikely { .. }

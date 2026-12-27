@@ -3000,3 +3000,101 @@
             .expect("null jalr site");
         assert_eq!(null_call.state, IndirectProofState::Bounded);
     }
+
+    #[test]
+    fn always_false_branch_likely_annuls_delay_slot_in_value_tracking_and_backslice() {
+        let base = 0x8000_0000u32;
+        let bnel_self = enc_i(0x15, 8, 8, 4); // bnel $t0, $t0, +4 (always false, annuls slot)
+        let bne_self = enc_i(0x05, 8, 8, 4); // bne  $t0, $t0, +4 (always false, executes slot)
+
+        // Case 1: $t9 is initialized to 0x8000_0040 before `bnel $t0, $t0`; the
+        // annulled delay slot writes 0x0080 to $t9. Both forward value tracking
+        // and backslice must preserve 0x8000_0040 and ignore the annulled write.
+        let words = [
+            enc_u(0x0f, 0, 25, 0x8000),  // 0x00: lui   $t9, 0x8000
+            enc_i(0x09, 25, 25, 0x0040), // 0x04: addiu $t9, $t9, 0x0040
+            bnel_self,                   // 0x08: bnel  $t0, $t0, +4
+            enc_i(0x09, 0, 25, 0x0080),  // 0x0c: addiu $t9, $zero, 0x0080 (annulled)
+            enc_r(25, 0, 0, 0, 0x08),    // 0x10: jr    $t9
+            NOP,                         // 0x14: nop
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0x60, 0);
+        bytes[0x40..0x44].copy_from_slice(&0x03e0_0008u32.to_be_bytes()); // jr $ra at 0x40
+
+        let closure = build_cfg_value_set_closed("untaken_likely_preserve", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0010)
+            .expect("jr $t9 site");
+        assert_eq!(site.state, IndirectProofState::Exhaustive);
+        assert_eq!(site.targets, vec![0x8000_0040]);
+
+        let cfg = crate::cfg::build_cfg("untaken_likely_preserve", &bytes, base, &[base]);
+        let mut backslice = vec![IndirectResolution {
+            site_pc: 0x8000_0010,
+            via_call: false,
+            state: IndirectProofState::Open,
+            kind: None,
+            targets: Vec::new(),
+            memory_sources: Vec::new(),
+        }];
+        backslice_open_sites(&cfg, &bytes, base, &mut backslice);
+        assert_eq!(backslice[0].state, IndirectProofState::Exhaustive);
+        assert_eq!(backslice[0].targets, vec![0x8000_0040]);
+
+        // Case 2: $t9 is ONLY written in the annulled delay slot of `bnel $t0, $t0`.
+        // Neither value tracking nor backslice may inherit that annulled write.
+        let annulled_only = [
+            bnel_self,                   // 0x00: bnel  $t0, $t0, +4
+            enc_u(0x0f, 0, 25, 0x8000),  // 0x04: lui   $t9, 0x8000 (annulled)
+            enc_r(25, 0, 0, 0, 0x08),    // 0x08: jr    $t9
+            NOP,                         // 0x0c: nop
+        ];
+        let annulled_bytes = asm(&annulled_only);
+        let annulled_closure =
+            build_cfg_value_set_closed("untaken_likely_open", &annulled_bytes, base, &[base]);
+        let open_site = annulled_closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0008)
+            .expect("jr $t9 site");
+        assert_eq!(open_site.state, IndirectProofState::Open);
+        assert!(open_site.targets.is_empty());
+
+        let annulled_cfg =
+            crate::cfg::build_cfg("untaken_likely_open", &annulled_bytes, base, &[base]);
+        let mut open_backslice = vec![IndirectResolution {
+            site_pc: 0x8000_0008,
+            via_call: false,
+            state: IndirectProofState::Open,
+            kind: None,
+            targets: Vec::new(),
+            memory_sources: Vec::new(),
+        }];
+        backslice_open_sites(&annulled_cfg, &annulled_bytes, base, &mut open_backslice);
+        assert_eq!(open_backslice[0].state, IndirectProofState::Open);
+        assert!(open_backslice[0].targets.is_empty());
+
+        // Negative control: non-likely `bne $t0, $t0` DOES execute its delay slot.
+        let non_likely = [
+            enc_u(0x0f, 0, 25, 0x8000),  // 0x00: lui   $t9, 0x8000
+            bne_self,                    // 0x04: bne   $t0, $t0, +4
+            enc_i(0x09, 25, 25, 0x0040), // 0x08: addiu $t9, $t9, 0x0040 (executes!)
+            enc_r(25, 0, 0, 0, 0x08),    // 0x0c: jr    $t9
+            NOP,                         // 0x10: nop
+        ];
+        let mut non_likely_bytes = asm(&non_likely);
+        non_likely_bytes.resize(0x60, 0);
+        non_likely_bytes[0x40..0x44].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+        let non_likely_closure =
+            build_cfg_value_set_closed("untaken_non_likely", &non_likely_bytes, base, &[base]);
+        let executed_site = non_likely_closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_000c)
+            .expect("jr $t9 site");
+        assert_eq!(executed_site.state, IndirectProofState::Exhaustive);
+        assert_eq!(executed_site.targets, vec![0x8000_0040]);
+    }

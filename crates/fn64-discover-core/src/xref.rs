@@ -110,6 +110,7 @@ pub fn scan_global_refs(
                 | ControlOp::Jr { .. }
                 | ControlOp::Jalr { .. }
                 | ControlOp::UnconditionalBranch { .. }
+                | ControlOp::UntakenBranch { .. }
                 | ControlOp::Branch { .. }
                 | ControlOp::BranchLikely { .. }
         ) {

@@ -3327,7 +3327,10 @@ mod link_call_lowering_tests {
             (0x83F0_23F4u32, Some("NoDevice")),
             (0xA600_1000, Some("AbsentDevice")),
             (0x9000_0000, None),
-            (0x8403_FFFC, None),
+            (0x8400_0000, None),
+            (0x8400_1FFC, None),
+            (0x8400_2000, Some("NoDevice")),
+            (0x8403_FFFC, Some("NoDevice")),
         ] {
             // JAL takes its top four target bits from PC + 4.
             let vram = (target & 0xF000_0000) | 0x1000;

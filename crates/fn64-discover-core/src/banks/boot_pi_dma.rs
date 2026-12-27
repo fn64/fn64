@@ -172,6 +172,12 @@ impl<'a> DominatingChainIndex<'a> {
                 | BlockTerminator::UnconditionalBranch { target } => {
                     in_edges.entry(*target).or_default().push((block_idx, false));
                 }
+                BlockTerminator::UntakenBranch { fallthrough, .. } => {
+                    in_edges
+                        .entry(*fallthrough)
+                        .or_default()
+                        .push((block_idx, false));
+                }
                 BlockTerminator::Branch {
                     target,
                     fallthrough,
@@ -211,6 +217,7 @@ impl<'a> DominatingChainIndex<'a> {
                 | BlockTerminator::Trap
                 | BlockTerminator::InvalidInstruction { .. }
                 | BlockTerminator::MissingDelaySlot { .. }
+                | BlockTerminator::ProhibitedDelaySlot { .. }
                 | BlockTerminator::RanOffEnd
                 | BlockTerminator::DataFence { .. }
                 | BlockTerminator::SelfReferentialBranch { .. } => {}
@@ -310,11 +317,13 @@ fn bank_cfg_decodes_cleanly(cfg: &Cfg, bank_bytes: &[u8], va_start: u32) -> bool
         match block.terminator {
             BlockTerminator::InvalidInstruction { .. }
             | BlockTerminator::MissingDelaySlot { .. }
+            | BlockTerminator::ProhibitedDelaySlot { .. }
             | BlockTerminator::RanOffEnd
             | BlockTerminator::SelfReferentialBranch { .. } => return false,
             BlockTerminator::Call { .. }
             | BlockTerminator::Tail { .. }
             | BlockTerminator::UnconditionalBranch { .. }
+            | BlockTerminator::UntakenBranch { .. }
             | BlockTerminator::Branch { .. }
             | BlockTerminator::BranchLikely { .. }
             | BlockTerminator::Return

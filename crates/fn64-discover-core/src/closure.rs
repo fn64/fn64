@@ -564,6 +564,19 @@ pub fn concrete_successors(block: &BasicBlock) -> Vec<ConcreteSuccessor> {
             delayed(),
             ConcreteTransferKind::BranchTaken { link: false },
         )],
+        BlockTerminator::UntakenBranch {
+            fallthrough,
+            likely,
+            link,
+        } => vec![successor(
+            *fallthrough,
+            delayed(),
+            if *likely {
+                ConcreteTransferKind::BranchLikelyFallthrough { link: *link }
+            } else {
+                ConcreteTransferKind::BranchFallthrough { link: *link }
+            },
+        )],
         BlockTerminator::Call { target, next } => vec![
             successor(*target, delayed(), ConcreteTransferKind::Call),
             successor(*next, delayed(), ConcreteTransferKind::CallContinuation),
@@ -646,6 +659,7 @@ pub fn concrete_successors(block: &BasicBlock) -> Vec<ConcreteSuccessor> {
         | BlockTerminator::Trap
         | BlockTerminator::InvalidInstruction { .. }
         | BlockTerminator::MissingDelaySlot { .. }
+        | BlockTerminator::ProhibitedDelaySlot { .. }
         | BlockTerminator::DataFence { .. }
         | BlockTerminator::SelfReferentialBranch { .. } => Vec::new(),
     }
@@ -655,6 +669,7 @@ fn ordinary_prefix_end(block: &BasicBlock) -> u32 {
     match &block.terminator {
         BlockTerminator::Tail { .. }
         | BlockTerminator::UnconditionalBranch { .. }
+        | BlockTerminator::UntakenBranch { .. }
         | BlockTerminator::Call { .. }
         | BlockTerminator::Branch { .. }
         | BlockTerminator::BranchLikely { .. }
@@ -665,7 +680,8 @@ fn ordinary_prefix_end(block: &BasicBlock) -> u32 {
             block.end_va.saturating_sub(4)
         }
         BlockTerminator::InvalidInstruction { pc, .. }
-        | BlockTerminator::MissingDelaySlot { control_pc: pc } => *pc,
+        | BlockTerminator::MissingDelaySlot { control_pc: pc }
+        | BlockTerminator::ProhibitedDelaySlot { control_pc: pc, .. } => *pc,
         BlockTerminator::RanOffEnd
         | BlockTerminator::DataFence { .. }
         | BlockTerminator::SelfReferentialBranch { .. } => block.end_va,
@@ -1734,6 +1750,36 @@ mod tests {
             destination.incoming[0].kind = kind;
             assert_eq!(destination.trap_stub_region(), None, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn sp_mirror_static_transfer_gets_no_device_stub_while_dmem_imem_refuse() {
+        let make = |va| UnsupportedDestinationAuditV1 {
+            destination_va: va,
+            reason: DestinationReason::OutsideAllMappings,
+            incoming: vec![IncomingTransferV1 {
+                bank: "boot".to_string(),
+                block_start_va: BASE,
+                block_end_va: BASE + 8,
+                source_site_va: BASE,
+                kind: ConcreteTransferKind::Tail,
+            }],
+        };
+        assert_eq!(
+            make(0x8400_4338).trap_stub_region(),
+            Some(UnbackedFetchRegion::NoDevice)
+        );
+        assert_eq!(
+            make(0x8400_2000).trap_stub_region(),
+            Some(UnbackedFetchRegion::NoDevice)
+        );
+        assert_eq!(
+            make(0x8403_FFFC).trap_stub_region(),
+            Some(UnbackedFetchRegion::NoDevice)
+        );
+        assert_eq!(make(0x8400_0000).trap_stub_region(), None);
+        assert_eq!(make(0x8400_1000).trap_stub_region(), None);
+        assert_eq!(make(0x8400_1FFC).trap_stub_region(), None);
     }
 
     #[test]

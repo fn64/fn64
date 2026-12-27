@@ -513,6 +513,21 @@ fn add_cfg_edges(
                 *target,
                 TransferEdgeKind::BranchTaken,
             ),
+            BlockTerminator::UntakenBranch {
+                fallthrough,
+                likely,
+                link,
+            } => {
+                let site = delay_site(bank.bank, block)?;
+                let kind = if *link {
+                    TransferEdgeKind::LinkedBranchFallthrough
+                } else if *likely {
+                    TransferEdgeKind::BranchLikelyFallthrough
+                } else {
+                    TransferEdgeKind::BranchFallthrough
+                };
+                add(site, *fallthrough, kind);
+            }
             BlockTerminator::Call { target, next } => {
                 let site = delay_site(bank.bank, block)?;
                 add(site, *target, TransferEdgeKind::DirectCall);
@@ -583,6 +598,7 @@ fn add_cfg_edges(
             | BlockTerminator::Trap
             | BlockTerminator::InvalidInstruction { .. }
             | BlockTerminator::MissingDelaySlot { .. }
+            | BlockTerminator::ProhibitedDelaySlot { .. }
             | BlockTerminator::RanOffEnd
             | BlockTerminator::DataFence { .. }
             | BlockTerminator::SelfReferentialBranch { .. } => {}

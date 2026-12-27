@@ -28,6 +28,7 @@ pub enum BlockProofBlocker {
     WordNotProvenCode { pc: u32, class: Option<WordClass> },
     InvalidInstruction { pc: u32, word: u32 },
     MissingDelaySlot { control_pc: u32 },
+    ProhibitedDelaySlot { control_pc: u32, delay_pc: u32, word: u32 },
     RanOffEnd,
     MissingBankBacking,
     AmbiguousBankBacking,
@@ -47,6 +48,7 @@ impl BlockProofBlocker {
             Self::WordNotProvenCode { .. } => "word_not_proven_code",
             Self::InvalidInstruction { .. } => "invalid_instruction",
             Self::MissingDelaySlot { .. } => "missing_delay_slot",
+            Self::ProhibitedDelaySlot { .. } => "prohibited_delay_slot",
             Self::RanOffEnd => "ran_off_end",
             Self::MissingBankBacking => "missing_bank_backing",
             Self::AmbiguousBankBacking => "ambiguous_bank_backing",
@@ -203,6 +205,7 @@ fn authority_delay_slot_va(block: &BasicBlock) -> Option<u32> {
     match block.terminator {
         BlockTerminator::Tail { .. }
         | BlockTerminator::UnconditionalBranch { .. }
+        | BlockTerminator::UntakenBranch { .. }
         | BlockTerminator::Call { .. }
         | BlockTerminator::Branch { .. }
         | BlockTerminator::BranchLikely { .. }
@@ -214,6 +217,7 @@ fn authority_delay_slot_va(block: &BasicBlock) -> Option<u32> {
         | BlockTerminator::Trap
         | BlockTerminator::InvalidInstruction { .. }
         | BlockTerminator::MissingDelaySlot { .. }
+        | BlockTerminator::ProhibitedDelaySlot { .. }
         | BlockTerminator::RanOffEnd
         | BlockTerminator::DataFence { .. }
         | BlockTerminator::SelfReferentialBranch { .. } => None,
@@ -604,6 +608,17 @@ fn validate_block(block: &BasicBlock, cfg: &Cfg, blockers: &mut BTreeSet<BlockPr
         }
         BlockTerminator::MissingDelaySlot { control_pc } => {
             blockers.insert(BlockProofBlocker::MissingDelaySlot { control_pc });
+        }
+        BlockTerminator::ProhibitedDelaySlot {
+            control_pc,
+            delay_pc,
+            word,
+        } => {
+            blockers.insert(BlockProofBlocker::ProhibitedDelaySlot {
+                control_pc,
+                delay_pc,
+                word,
+            });
         }
         BlockTerminator::RanOffEnd | BlockTerminator::DataFence { .. } => {
             blockers.insert(BlockProofBlocker::RanOffEnd);

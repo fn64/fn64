@@ -1502,6 +1502,7 @@ fn has_architectural_delay_slot(terminator: &BlockTerminator) -> bool {
             | BlockTerminator::Indirect { .. }
             | BlockTerminator::ResolvedIndirect { .. }
             | BlockTerminator::UnconditionalBranch { .. }
+            | BlockTerminator::UntakenBranch { .. }
             | BlockTerminator::Branch { .. }
             | BlockTerminator::BranchLikely { .. }
     )
@@ -1510,11 +1511,10 @@ fn has_architectural_delay_slot(terminator: &BlockTerminator) -> bool {
 /// Detect an `Installed` block whose delay-slot control transfer places another
 /// control transfer in its architectural delay slot (VR4300 UNPREDICTABLE).
 ///
-/// `Installed` blocks come from broad candidate scanning over overlay images
-/// that carry no text/data split, so embedded data or texture words can decode
-/// as consecutive branches/jumps (e.g., `bnel` followed by `beql`). `Proven`
-/// reachability blocks are never filtered here so any reachable anomaly still
-/// traps loudly.
+/// `cfg::validate_delay_slot` now terminates prohibited control-in-delay-slot
+/// pairs as `BlockTerminator::ProhibitedDelaySlot` across both authoritative
+/// and candidate CFG descent; this check remains as a defense-in-depth guard
+/// for pre-constructed `Installed` blocks.
 fn installed_block_has_control_in_delay_slot(
     block: &InstalledCodeBlock,
     rom: &NormalizedRom,

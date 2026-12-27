@@ -321,6 +321,13 @@ fn scan_region(region_bytes: &[u8]) -> RegionScan {
                 }
                 clear_after_this_word = true;
             }
+            ControlOp::UntakenBranch { link, .. } => {
+                scan.branch_sites += 1;
+                clear_after_this_word = true;
+                if link {
+                    regs[31] = None;
+                }
+            }
             ControlOp::Branch { target, link } | ControlOp::BranchLikely { target, link } => {
                 scan.branch_sites += 1;
                 let target_off = off.wrapping_add(4).wrapping_add(target.wrapping_shl(2));

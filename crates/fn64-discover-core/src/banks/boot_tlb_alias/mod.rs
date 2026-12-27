@@ -1152,11 +1152,13 @@ fn alias_cfg_decodes_cleanly(cfg: &Cfg, bank_bytes: &[u8], va_start: u32, root: 
         match block.terminator {
             BlockTerminator::InvalidInstruction { .. }
             | BlockTerminator::MissingDelaySlot { .. }
+            | BlockTerminator::ProhibitedDelaySlot { .. }
             | BlockTerminator::RanOffEnd
             | BlockTerminator::SelfReferentialBranch { .. } => return false,
             BlockTerminator::Call { .. }
             | BlockTerminator::Tail { .. }
             | BlockTerminator::UnconditionalBranch { .. }
+            | BlockTerminator::UntakenBranch { .. }
             | BlockTerminator::Branch { .. }
             | BlockTerminator::BranchLikely { .. }
             | BlockTerminator::Return

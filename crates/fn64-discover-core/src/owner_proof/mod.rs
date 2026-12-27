@@ -106,6 +106,11 @@ pub enum OwnerBlocker {
     MissingDelaySlot {
         control_pc: u32,
     },
+    ProhibitedDelaySlot {
+        control_pc: u32,
+        delay_pc: u32,
+        word: u32,
+    },
     WordNotProvenCode {
         pc: u32,
         class: Option<WordClass>,
@@ -830,6 +835,7 @@ fn validate_block(
         block.terminator,
         BlockTerminator::Tail { .. }
             | BlockTerminator::UnconditionalBranch { .. }
+            | BlockTerminator::UntakenBranch { .. }
             | BlockTerminator::Call { .. }
             | BlockTerminator::Branch { .. }
             | BlockTerminator::BranchLikely { .. }
@@ -872,6 +878,9 @@ fn validate_block(
                 || internal_target_is_block(*target)
         }
         BlockTerminator::UnconditionalBranch { target } => internal_target_is_block(*target),
+        BlockTerminator::UntakenBranch { fallthrough, .. } => {
+            *fallthrough == block.end_va && internal_target_is_block(*fallthrough)
+        }
         BlockTerminator::Call { next, .. } => {
             *next == block.end_va && internal_target_is_block(*next)
         }
@@ -920,6 +929,18 @@ fn validate_block(
         BlockTerminator::MissingDelaySlot { control_pc } => {
             blockers.insert(OwnerBlocker::MissingDelaySlot {
                 control_pc: *control_pc,
+            });
+            true
+        }
+        BlockTerminator::ProhibitedDelaySlot {
+            control_pc,
+            delay_pc,
+            word,
+        } => {
+            blockers.insert(OwnerBlocker::ProhibitedDelaySlot {
+                control_pc: *control_pc,
+                delay_pc: *delay_pc,
+                word: *word,
             });
             true
         }
@@ -1011,6 +1032,9 @@ fn validate_incoming(
             BlockTerminator::UnconditionalBranch { target } => {
                 edges.push((*target, IncomingEdgeKind::Branch));
             }
+            BlockTerminator::UntakenBranch { fallthrough, .. } => {
+                edges.push((*fallthrough, IncomingEdgeKind::Fallthrough));
+            }
             BlockTerminator::Call { target, next } => {
                 edges.push((*target, IncomingEdgeKind::DirectCall));
                 edges.push((*next, IncomingEdgeKind::Fallthrough));
@@ -1048,6 +1072,7 @@ fn validate_incoming(
             | BlockTerminator::Trap
             | BlockTerminator::InvalidInstruction { .. }
             | BlockTerminator::MissingDelaySlot { .. }
+            | BlockTerminator::ProhibitedDelaySlot { .. }
             | BlockTerminator::RanOffEnd
             | BlockTerminator::DataFence { .. }
             | BlockTerminator::SelfReferentialBranch { .. } => {}

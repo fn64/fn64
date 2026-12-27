@@ -684,6 +684,7 @@ fn proven_code_runs(bank_snapshot: &fn64_discover::snapshot::BankSnapshotV1) -> 
                 block.terminator,
                 BlockTerminator::InvalidInstruction { .. }
                     | BlockTerminator::MissingDelaySlot { .. }
+                    | BlockTerminator::ProhibitedDelaySlot { .. }
                     | BlockTerminator::RanOffEnd
                     | BlockTerminator::DataFence { .. }
                     | BlockTerminator::SelfReferentialBranch { .. }

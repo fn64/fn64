@@ -1454,6 +1454,20 @@ fn build_wrapper_cfg(
                     let target_idx = target_word_index(target_va, entry_va, window.len())?;
                     Some((cursor + 2, WrapTerm::Jump(target_idx)))
                 }
+                ControlOp::UntakenBranch { likely, link } => {
+                    if likely || link {
+                        return None;
+                    }
+                    let delay = window.get(cursor + 1).copied()?;
+                    if !is_valid_delay_slot(delay) {
+                        return None;
+                    }
+                    let fallthrough_idx = cursor + 2;
+                    if fallthrough_idx >= window.len() {
+                        return None;
+                    }
+                    Some((cursor + 2, WrapTerm::Jump(fallthrough_idx)))
+                }
                 ControlOp::Branch { target, link } => {
                     if link {
                         return None;
@@ -5480,6 +5494,22 @@ fn verify_scheduler_yield_primitive(
                             target_word_index(target_va, image_va_start, words.len())?;
                         Some((cursor + 2, WrapTerm::Jump(target_idx)))
                     }
+                    ControlOp::UntakenBranch { likely, link } => {
+                        if likely || link {
+                            return None;
+                        }
+                        let &delay = words.get(cursor + 1)?;
+                        if va_in_ranges(pc.wrapping_add(4), wrapper_ranges)
+                            || !is_valid_delay_slot(delay)
+                        {
+                            return None;
+                        }
+                        let fallthrough_idx = cursor + 2;
+                        if fallthrough_idx >= words.len() {
+                            return None;
+                        }
+                        Some((cursor + 2, WrapTerm::Jump(fallthrough_idx)))
+                    }
                     ControlOp::Branch { target, link } | ControlOp::BranchLikely { target, link } => {
                         if link {
                             return None;
@@ -6056,6 +6086,22 @@ fn verify_returning_callee(
                         let target_idx =
                             target_word_index(target_va, image_va_start, words.len())?;
                         Some((cursor + 2, WrapTerm::Jump(target_idx)))
+                    }
+                    ControlOp::UntakenBranch { likely, link } => {
+                        if likely || link {
+                            return None;
+                        }
+                        let &delay = words.get(cursor + 1)?;
+                        if va_in_ranges(pc.wrapping_add(4), wrapper_ranges)
+                            || !is_valid_delay_slot(delay)
+                        {
+                            return None;
+                        }
+                        let fallthrough_idx = cursor + 2;
+                        if fallthrough_idx >= words.len() {
+                            return None;
+                        }
+                        Some((cursor + 2, WrapTerm::Jump(fallthrough_idx)))
                     }
                     ControlOp::Branch { target, link } | ControlOp::BranchLikely { target, link } => {
                         if link {

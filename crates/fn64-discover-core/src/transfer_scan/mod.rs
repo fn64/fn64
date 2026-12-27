@@ -522,6 +522,17 @@ fn scan_transfers_inner_v1(
                     DirectTransferKindV1::BranchTaken,
                     *target,
                 ),
+                BlockTerminator::UntakenBranch { fallthrough, .. } => push_direct(
+                    &mut direct,
+                    &mut blockers,
+                    bank,
+                    owners,
+                    host_targets,
+                    delay_control_site_pc(block.start_va, block.end_va)
+                        .expect("delay-slot block geometry was validated"),
+                    DirectTransferKindV1::BranchFallthrough,
+                    *fallthrough,
+                ),
                 BlockTerminator::Call { target, next } => {
                     let site_pc = delay_control_site_pc(block.start_va, block.end_va)
                         .expect("delay-slot block geometry was validated");
@@ -623,7 +634,8 @@ fn scan_transfers_inner_v1(
                             .expect("block geometry was validated"),
                     });
                 }
-                BlockTerminator::MissingDelaySlot { control_pc } => {
+                BlockTerminator::MissingDelaySlot { control_pc }
+                | BlockTerminator::ProhibitedDelaySlot { control_pc, .. } => {
                     blockers.push(TransferBlockerV1::MalformedDelaySlot {
                         bank: bank.bank.to_string(),
                         site_pc: *control_pc,
@@ -995,6 +1007,7 @@ fn validate_inputs(
                 block.terminator,
                 BlockTerminator::Tail { .. }
                     | BlockTerminator::UnconditionalBranch { .. }
+                    | BlockTerminator::UntakenBranch { .. }
                     | BlockTerminator::Call { .. }
                     | BlockTerminator::Branch { .. }
                     | BlockTerminator::BranchLikely { .. }

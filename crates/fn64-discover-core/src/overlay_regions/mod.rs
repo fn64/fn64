@@ -959,6 +959,7 @@ fn descriptor_mapping_corroborated(
                 | BlockTerminator::Indirect { .. }
                 | BlockTerminator::ResolvedIndirect { .. }
                 | BlockTerminator::UnconditionalBranch { .. }
+                | BlockTerminator::UntakenBranch { .. }
                 | BlockTerminator::Branch { .. }
                 | BlockTerminator::BranchLikely { .. }
         );
@@ -993,6 +994,15 @@ fn descriptor_mapping_corroborated(
                     control_pc: *control_pc,
                 })
             }
+            BlockTerminator::ProhibitedDelaySlot {
+                control_pc,
+                delay_pc,
+                word,
+            } => Some(DescriptorCfgFailure::ControlTransferInDelaySlot {
+                control_pc: *control_pc,
+                delay_pc: *delay_pc,
+                word: *word,
+            }),
             BlockTerminator::RanOffEnd
             | BlockTerminator::DataFence { .. }
             | BlockTerminator::SelfReferentialBranch { .. } => {
@@ -1005,6 +1015,16 @@ fn descriptor_mapping_corroborated(
                     Some(DescriptorCfgFailure::OutOfRangeTarget {
                         block_start: block.start_va,
                         target: *target,
+                    })
+                } else {
+                    None
+                }
+            }
+            BlockTerminator::UntakenBranch { fallthrough, .. } => {
+                if !in_range(*fallthrough) {
+                    Some(DescriptorCfgFailure::OutOfRangeTarget {
+                        block_start: block.start_va,
+                        target: *fallthrough,
                     })
                 } else {
                     None

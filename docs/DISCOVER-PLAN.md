@@ -2441,13 +2441,15 @@ ranges follow [the device map](DESIGN.md) and the fetch policy in
 
 | Physical range (inclusive) | Gate report counter | Fault signature |
 |---|---|---|
-| `0x0080_0000–0x03FF_FFFF`, `0x0404_0000–0x04FF_FFFF` | `impossible_target_stubs` | `stagea:impossible-target <addr>` |
+| `0x0080_0000–0x03FF_FFFF`, `0x0400_2000–0x04FF_FFFF` | `impossible_target_stubs` | `stagea:impossible-target <addr>` |
 | `0x0500_0000–0x0FFF_FFFF` | `absent_device_target_stubs` | `stagea:absent-device-target <addr>` |
 
-fn64 emulates no 64DD and never executes from save media; a branch there traps.
+fn64 emulates no 64DD and never executes from save media or SP DMEM/IMEM
+repeat mirrors (`0x0400_2000–0x0403_FFFF`); a static transfer there traps.
 Adding 64DD support requires treating its registers and IPL ROM as real paths.
-RDRAM including Expansion Pak space, SP memory and its mirrors, cartridge
-ROM, PIF and translated addresses retain the existing rules.
+RDRAM including Expansion Pak space, canonical SP DMEM/IMEM
+(`0x0400_0000–0x0400_1FFF`), cartridge ROM, PIF and translated addresses
+retain the existing rules.
 
 The scoreboard and cold receipts retain `outside_all_mappings`. The gate
 subtracts each eligible destination once from its blocking count
