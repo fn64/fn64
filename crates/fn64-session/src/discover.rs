@@ -7,7 +7,8 @@ use fn64_abi::recompiled::BootstrapImportErrorV1;
 use fn64_discover_core::banks::{BootBankDiscovery, BootBankOpenReason, BOOT_BANK};
 use fn64_discover_core::facts::{Fact, FactDb};
 use fn64_discover_core::host_bindings::{
-    discover_guest_thread_globals, guest_only_kernel_routines,
+    discover_guest_thread_globals, guest_only_kernel_routines, CartridgeSaveInference,
+    InferredCartridgeSave,
 };
 use fn64_discover_core::rom::RomRejectReason;
 use fn64_runtime::{SaveType, TvType};
@@ -69,6 +70,7 @@ pub struct PreparedRom {
     pub(crate) kernel: KernelPlan,
     pub(crate) flash_handle_vram: Option<u32>,
     pub(crate) running_thread_global: Option<u32>,
+    pub(crate) save_inference: CartridgeSaveInference,
     pub(crate) profile: fn64_abi::BootDeviceProfile,
     pub(crate) log_tag: Option<&'static str>,
 }
@@ -149,7 +151,7 @@ impl PreparedRom {
         let DiscoveredBindings {
             kernel,
             flash_handle_vram,
-            has_flash,
+            save_inference,
         } = discover_bindings(&boot_words, bank.va_start, host_kernel);
         let thread_globals = discover_guest_thread_globals(&boot_words, bank.va_start);
         let tv_type = tv_type_of(&rom);
@@ -172,6 +174,10 @@ impl PreparedRom {
                 ),
             }
             eprintln!("[{tag}] tv_type={tv_type:?}");
+            eprintln!(
+                "[{tag}] inferred_save_chip={:?} provenance={:?}",
+                save_inference.chip, save_inference.provenance
+            );
         }
         Self {
             sha256: Sha256::digest(&rom).into(),
@@ -184,7 +190,10 @@ impl PreparedRom {
             running_thread_global: thread_globals
                 .ok()
                 .map(|globals| globals.running_thread_vram),
-            profile: fn64_abi::BootDeviceProfile::neutral_v1(!has_flash),
+            save_inference,
+            profile: fn64_abi::BootDeviceProfile::for_cartridge_save(
+                save_inference.chip.save_type(),
+            ),
             log_tag,
         }
     }
@@ -202,11 +211,21 @@ impl PreparedRom {
         self.tv_type
     }
 
-    /// The save device inferred from the image: FlashRAM when the boot bank
-    /// links `osFlash*`, else banked SRAM. An EEPROM cartridge is not
-    /// recognizable this way, so this is a default, not evidence.
-    pub fn inferred_save_type(&self) -> SaveType {
+    /// The cartridge save device inferred from ROM-intrinsic static boot-bank
+    /// evidence (FlashRAM, 4K/16K EEPROM, SRAM, or `None` when no save driver
+    /// is present in the boot bank).
+    pub fn inferred_save_type(&self) -> Option<SaveType> {
         self.profile.save_type()
+    }
+
+    /// Closed cartridge save chip inferred from the boot bank.
+    pub fn inferred_save_chip(&self) -> InferredCartridgeSave {
+        self.save_inference.chip
+    }
+
+    /// Inferred cartridge save chip together with its static provenance.
+    pub fn save_inference(&self) -> CartridgeSaveInference {
+        self.save_inference
     }
 
     /// Digest of the normalized image, which keys this game's save states.
@@ -227,5 +246,190 @@ impl PreparedRom {
     /// Whether the diagnostic host-kernel arm was elected.
     pub fn uses_host_kernel(&self) -> bool {
         matches!(self.kernel, KernelPlan::Host { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fn64_discover_core::host_bindings::SaveChipInferenceProvenance;
+
+    const VA: u32 = 0x8000_0400;
+    const JR_RA: u32 = 0x03e0_0008;
+
+    fn i_op(opcode: u32, rs: u32, rt: u32, imm: u16) -> u32 {
+        (opcode << 26) | (rs << 21) | (rt << 16) | u32::from(imm)
+    }
+    fn addiu(rt: u32, rs: u32, imm: i16) -> u32 {
+        i_op(0x09, rs, rt, imm as u16)
+    }
+    fn ori(rt: u32, rs: u32, imm: u16) -> u32 {
+        i_op(0x0d, rs, rt, imm)
+    }
+    fn andi(rt: u32, rs: u32, imm: u16) -> u32 {
+        i_op(0x0c, rs, rt, imm)
+    }
+    fn lui(rt: u32, imm: u16) -> u32 {
+        i_op(0x0f, 0, rt, imm)
+    }
+    fn lhu(rt: u32, off: i16, rs: u32) -> u32 {
+        i_op(0x25, rs, rt, off as u16)
+    }
+    fn lw(rt: u32, off: i16, rs: u32) -> u32 {
+        i_op(0x23, rs, rt, off as u16)
+    }
+    fn sw(rt: u32, off: i16, rs: u32) -> u32 {
+        i_op(0x2b, rs, rt, off as u16)
+    }
+    fn sb(rt: u32, off: i16, rs: u32) -> u32 {
+        i_op(0x28, rs, rt, off as u16)
+    }
+    fn beq(rs: u32, rt: u32, off: i16) -> u32 {
+        i_op(0x04, rs, rt, off as u16)
+    }
+    fn jal(target: u32) -> u32 {
+        (0x03 << 26) | ((target & 0x0fff_ffff) >> 2)
+    }
+
+    fn prepared_from_words(words: &[u32]) -> PreparedRom {
+        let mut rom = vec![0u8; 0x1000 + words.len() * 4];
+        rom[0x3b..0x3f].copy_from_slice(b"NTSE");
+        for (idx, word) in words.iter().enumerate() {
+            rom[0x1000 + idx * 4..0x1000 + (idx + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        PreparedRom::from_boot_bank_for_test(
+            rom,
+            0x1000,
+            0x1000 + (words.len() as u32) * 4,
+            VA,
+            DiscoverOptions::default(),
+        )
+    }
+
+    #[test]
+    fn prepared_rom_infers_all_cartridge_save_types_without_sram_default() {
+        // 1. No save driver -> None (never defaults to SramBanked).
+        let none = prepared_from_words(&[0; 32]);
+        assert_eq!(none.inferred_save_type(), None);
+        assert_eq!(none.inferred_save_chip(), InferredCartridgeSave::None);
+        assert_eq!(
+            none.save_inference().provenance,
+            SaveChipInferenceProvenance::NoBootBankSaveDriver
+        );
+
+        // 2. FlashRAM via osFlashInit.
+        let flash = prepared_from_words(&[
+            addiu(29, 29, -24),
+            lui(8, 0xa800),
+            beq(8, 0, 1),
+            sw(8, 12, 4),
+            addiu(9, 0, 8),
+            sb(9, 4, 4),
+            addiu(9, 0, 5),
+            sb(9, 5, 4),
+            addiu(9, 0, 0x0f),
+            sb(9, 6, 4),
+            addiu(9, 0, 2),
+            sb(9, 7, 4),
+            addiu(9, 0, 0x0c),
+            sb(9, 8, 4),
+            addiu(9, 0, 1),
+            sb(9, 9, 4),
+            JR_RA,
+            addiu(29, 29, 24),
+        ]);
+        assert_eq!(flash.inferred_save_type(), Some(SaveType::FlashRam));
+
+        // 3. SRAM via OSPiHandle.
+        let sram = prepared_from_words(&[
+            addiu(29, 29, -24),
+            lui(8, 0xa800),
+            sw(8, 12, 4),
+            addiu(9, 0, 5),
+            sb(9, 4, 4),
+            sb(9, 5, 4),
+            addiu(10, 0, 0x0d),
+            sb(10, 6, 4),
+            addiu(11, 0, 2),
+            sb(11, 7, 4),
+            addiu(12, 0, 0x0c),
+            sb(12, 8, 4),
+            addiu(13, 0, 1),
+            sb(13, 9, 4),
+            JR_RA,
+            addiu(29, 29, 24),
+        ]);
+        assert_eq!(sram.inferred_save_type(), Some(SaveType::SramBanked));
+
+        // 4. 4K EEPROM (4K-only SDK osEepromProbe).
+        let mut eep4k_words = vec![0u32; 8];
+        let status_vram = VA + (eep4k_words.len() as u32) * 4;
+        eep4k_words.extend([
+            addiu(29, 29, -32),
+            sw(31, 20, 29),
+            addiu(8, 0, 1),
+            sb(8, 4, 4),
+            addiu(9, 0, 3),
+            sb(9, 5, 4),
+            sb(0, 6, 4),
+            ori(10, 0, 0x00fe),
+            sb(10, 10, 4),
+            jal(VA),
+            0,
+            jal(VA),
+            0,
+            lw(31, 20, 29),
+            JR_RA,
+            addiu(29, 29, 32),
+        ]);
+        eep4k_words.extend([
+            addiu(29, 29, -32),
+            sw(31, 20, 29),
+            jal(VA),
+            0,
+            jal(status_vram),
+            0,
+            lhu(8, 16, 29),
+            andi(9, 8, 0x8000),
+            beq(9, 0, 2),
+            addiu(2, 0, 0),
+            addiu(2, 0, 1),
+            jal(VA),
+            0,
+            lw(31, 20, 29),
+            JR_RA,
+            addiu(29, 29, 32),
+        ]);
+        let eep4k = prepared_from_words(&eep4k_words);
+        assert_eq!(eep4k.inferred_save_type(), Some(SaveType::Eeprom4k));
+
+        // 5. 16K EEPROM (16K-capable SDK osEepromProbe with no 4K-restricting callers).
+        let mut eep16k_words = vec![0u32; 8];
+        let status16_vram = VA + (eep16k_words.len() as u32) * 4;
+        eep16k_words.extend(&eep4k_words[8..24]);
+        eep16k_words.extend([
+            addiu(29, 29, -48),
+            sw(31, 20, 29),
+            jal(VA),
+            0,
+            jal(status16_vram),
+            0,
+            lhu(14, 36, 29),
+            andi(15, 14, 0xc000),
+            ori(1, 0, 0x8000),
+            beq(15, 1, 3),
+            ori(1, 0, 0xc000),
+            beq(15, 1, 3),
+            addiu(3, 0, 2),
+            addiu(3, 0, 0),
+            addiu(3, 0, 1),
+            jal(VA),
+            0,
+            lw(31, 20, 29),
+            JR_RA,
+            addiu(29, 29, 48),
+        ]);
+        let eep16k = prepared_from_words(&eep16k_words);
+        assert_eq!(eep16k.inferred_save_type(), Some(SaveType::Eeprom16k));
     }
 }

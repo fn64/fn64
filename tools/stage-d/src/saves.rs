@@ -43,7 +43,8 @@ impl fn64_runtime::SaveStorage for CountedFile {
     }
 }
 
-/// The store, and what the guest finds in it: opening fills a short file up to the device's size.
+/// The store, and what the guest finds in it: a fresh file is created at the device's
+/// size; an existing file of another size is refused without modifying it.
 /// The read made here to say so is not counted.
 pub fn open_cart(path: &Path, ty: fn64_runtime::SaveType, counts: Arc<SaveCounts>) -> io::Result<(CountedFile, Held)> {
     if let Some(dir) = path.parent() {
@@ -127,15 +128,18 @@ mod tests {
     }
 
     #[test]
-    fn a_short_save_is_what_the_guest_finds_and_a_pak_what_was_loaded() {
+    fn a_mismatched_short_save_is_refused_without_modifying_it() {
         let dir = scratch("short");
         let path = save_path_for_sha(&dir, SHA);
         fs::create_dir_all(&dir).unwrap();
         let counts = Arc::new(SaveCounts::default());
-        for (bytes, padded) in [(vec![1; 511], Some([vec![1; 511], vec![0xFF]].concat())), (vec![0xFF; 3], None)] {
+        for bytes in [vec![], vec![1; 511], vec![0xFF; 3]] {
             fs::write(&path, &bytes).unwrap();
-            let (_, found) = open_cart(&path, fn64_runtime::SaveType::Eeprom4k, counts.clone()).unwrap();
-            assert_eq!(found, padded.map_or(Held::Blank, |image| Held::Sha256(sha256_hex(&image))));
+            let Err(err) = open_cart(&path, fn64_runtime::SaveType::Eeprom4k, counts.clone()) else {
+                panic!("a short existing file of {} bytes must be refused", bytes.len());
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(fs::read(&path).unwrap(), bytes, "existing file must remain untouched");
         }
         assert_eq!(counts.reads.load(Ordering::Relaxed), 0);
         fs::remove_dir_all(&dir).unwrap();

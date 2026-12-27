@@ -1933,9 +1933,12 @@ struct PendingPiDma {
     direction: DmaDirection,
 }
 
-/// The V1 neutral device profile: the save device the boot bank's drivers name.
+/// The neutral device profile: the save device inferred from the boot bank's drivers.
 fn boot_device_profile(boot: &[u8], start: u32) -> BootDeviceProfile {
-    use crate::host_bindings::{discover_flash_host_bindings, discover_programmed_io_host_bindings};
+    use crate::host_bindings::{
+        discover_flash_host_bindings, discover_programmed_io_host_bindings,
+        infer_cartridge_save_chip,
+    };
 
     let words: Vec<_> = boot
         .as_chunks::<4>()
@@ -1945,7 +1948,8 @@ fn boot_device_profile(boot: &[u8], start: u32) -> BootDeviceProfile {
         .collect();
     let pio = discover_programmed_io_host_bindings(&words, start);
     let flash = discover_flash_host_bindings(&words, start, &pio);
-    BootDeviceProfile::neutral_v1(flash.is_empty())
+    let inferred = infer_cartridge_save_chip(&words, start, &flash);
+    BootDeviceProfile::for_cartridge_save(inferred.chip.save_type())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -6151,8 +6155,8 @@ mod tests {
 
     #[test]
     fn unmodeled_save_accesses_fail_closed() {
-        // A FlashRAM command under the banked-SRAM profile.
-        let command = [
+        // A FlashRAM command without any detected save driver fails closed (no phantom SRAM).
+        let bare_command = [
             0x3c08_a801, // lui $t0, 0xa801
             0x3c09_e100, // lui $t1, 0xe100
             0xad09_0000, // sw  $t1, 0($t0)
@@ -6160,7 +6164,27 @@ mod tests {
             0x0000_0000, // nop
         ];
         let err = run_deterministic_boot_capture(
-            &rom_with_boot_and_payload(&command, &[]),
+            &rom_with_boot_and_payload(&bare_command, &[]),
+            BootCaptureConfigV1::stop_at_first_launch(128),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, BootCaptureError::SaveDeviceRefused { detail } if detail.contains("no Domain-2 device for None")),
+            "got {err:?}"
+        );
+
+        // A FlashRAM command under the banked-SRAM profile also fails closed.
+        let sram_then_flash_cmd = [
+            0x3c0a_a800, // lui $t2, 0xa800 (establishes direct Domain-2 SRAM)
+            0x8d4b_0000, // lw  $t3, 0($t2)
+            0x3c08_a801, // lui $t0, 0xa801
+            0x3c09_e100, // lui $t1, 0xe100
+            0xad09_0000, // sw  $t1, 0($t0)
+            0x03e0_0008, // jr  $ra
+            0x0000_0000, // nop
+        ];
+        let err = run_deterministic_boot_capture(
+            &rom_with_boot_and_payload(&sram_then_flash_cmd, &[]),
             BootCaptureConfigV1::stop_at_first_launch(128),
         )
         .unwrap_err();
@@ -6186,6 +6210,138 @@ mod tests {
         .unwrap_err();
         assert!(
             matches!(err, BootCaptureError::ExecutionFault { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn eeprom_boot_capture_allows_controller_poll_and_refuses_channel_4_eeprom_command() {
+        // Build a synthetic ROM whose boot bank carries a 4K-only `osEepromProbe`
+        // + `__osEepStatus` (so `boot_device_profile` infers `SaveType::Eeprom4k`)
+        // and executes an SI DMA round-trip from RDRAM `0x0030_0000` -> PIF ->
+        // RDRAM `0x0030_0000` with either a controller-only Joybus frame or a
+        // channel-4 EEPROM probe frame.
+        fn build_eeprom_si_rom(pif_frame_words: &[(u16, u32)]) -> NormalizedRom {
+            let mut boot = Vec::<u32>::new();
+            // Store the 64-byte PIF request at RDRAM `0x8030_0000`.
+            boot.push(0x3c08_8030); // lui $t0, 0x8030
+            for &(offset, word) in pif_frame_words {
+                boot.push(0x3c09_0000 | (word >> 16));
+                boot.push(0x3529_0000 | (word & 0xffff));
+                boot.push(0xad09_0000 | u32::from(offset)); // sw $t1, offset($t0)
+            }
+            // Write PIF RAM via SI_PIF_ADDR_WR64B (0xa480_0010), then read back via
+            // SI_PIF_ADDR_RD64B (0xa480_0004).
+            boot.push(0x3c08_a480); // lui $t0, 0xa480
+            boot.push(0x3c09_0030); // lui $t1, 0x0030
+            boot.push(0x340a_07c0); // ori $t2, $zero, 0x07c0
+            boot.push(0xad09_0000); // sw $t1, 0x0000($t0) (SI_DRAM_ADDR)
+            boot.push(0xad0a_0010); // sw $t2, 0x0010($t0) (SI_PIF_ADDR_WR64B)
+            boot.push(0xad09_0000); // sw $t1, 0x0000($t0) (SI_DRAM_ADDR)
+            boot.push(0xad0a_0004); // sw $t2, 0x0004($t0) (SI_PIF_ADDR_RD64B)
+            // After SI completes, DMA a 4-word payload from ROM 0x2000 into RDRAM
+            // 0x0020_0000 and jump to it so boot capture records a captured bank.
+            boot.push(0x3c08_a460); // lui $t0, 0xa460
+            boot.push(0x3c09_0020); // lui $t1, 0x0020
+            boot.push(0xad09_0000); // sw $t1, 0x0000($t0) (PI_DRAM_ADDR)
+            boot.push(0x3c09_1000); // lui $t1, 0x1000
+            boot.push(0x3529_2000); // ori $t1, $t1, 0x2000
+            boot.push(0xad09_0004); // sw $t1, 0x0004($t0) (PI_CART_ADDR)
+            boot.push(0x2409_000f); // addiu $t1, $zero, 15
+            boot.push(0xad09_000c); // sw $t1, 0x000c($t0) (PI_WR_LEN)
+            boot.push(0x3c09_8020); // lui $t1, 0x8020
+            boot.push(0x0120_0008); // jr $t1
+            boot.push(0x0000_0000); // nop
+
+            // Append unexecuted synthetic `__osEepStatus` + 4K-only `osEepromProbe`
+            // so `boot_device_profile` infers `SaveType::Eeprom4k` on this ROM.
+            let rom_start = 0x8000_0400u32;
+            let helper_vram = rom_start + (boot.len() as u32) * 4;
+            boot.extend_from_slice(&[0x03e0_0008, 0x0000_0000]); // jr $ra; nop
+            let status_vram = rom_start + (boot.len() as u32) * 4;
+            let jal_helper = 0x0c00_0000 | ((helper_vram >> 2) & 0x03ff_ffff);
+            let jal_status = 0x0c00_0000 | ((status_vram >> 2) & 0x03ff_ffff);
+            boot.extend_from_slice(&[
+                0x27bd_ffe0, // addiu $sp, $sp, -32
+                0xafbf_0014, // sw $ra, 20($sp)
+                0x2408_0001, // addiu $t0, $zero, 1
+                0xa088_0004, // sb $t0, 4($a0)
+                0x2409_0003, // addiu $t1, $zero, 3
+                0xa089_0005, // sb $t1, 5($a0)
+                0xa080_0006, // sb $zero, 6($a0)
+                0x340a_00fe, // ori $t2, $zero, 0xfe
+                0xa08a_000a, // sb $t2, 10($a0)
+                jal_helper,
+                0x0000_0000,
+                jal_helper,
+                0x0000_0000,
+                0x8fbf_0014, // lw $ra, 20($sp)
+                0x03e0_0008, // jr $ra
+                0x27bd_0020, // addiu $sp, $sp, 32
+            ]);
+            boot.extend_from_slice(&[
+                0x27bd_ffe0, // addiu $sp, $sp, -32
+                0xafbf_0014, // sw $ra, 20($sp)
+                jal_helper,
+                0x0000_0000,
+                jal_status,
+                0x0000_0000,
+                0x97a8_0010, // lhu $t0, 16($sp)
+                0x3109_8000, // andi $t1, $t0, 0x8000
+                0x1120_0002, // beq $t1, $zero, +2
+                0x2402_0000, // addiu $v0, $zero, 0
+                0x2402_0001, // addiu $v0, $zero, 1
+                jal_helper,
+                0x0000_0000,
+                0x8fbf_0014, // lw $ra, 20($sp)
+                0x03e0_0008, // jr $ra
+                0x27bd_0020, // addiu $sp, $sp, 32
+            ]);
+            let payload = [
+                0x2402_0001, // addiu $v0, $zero, 1
+                0x03e0_0008, // jr $ra
+                0x0000_0000, // nop
+                0x0000_0000, // nop
+            ];
+            rom_with_boot_and_payload(&boot, &payload)
+        }
+
+        // Verify the synthetic boot bank is genuinely inferred as Eeprom4k.
+        let ctrl_rom = build_eeprom_si_rom(&[
+            (0x00, 0x0104_01ff), // port 0 read_data
+            (0x04, 0xffff_fffe), // payload + 0xFE end
+            (0x3c, 0x0000_0001), // PIF control byte 0x01
+        ]);
+        let boot_bytes = &ctrl_rom.bytes[0x1000..ctrl_rom.bytes.len().min(0x10_1000)];
+        assert_eq!(
+            boot_device_profile(boot_bytes, 0x8000_0400).save_type(),
+            Some(fn64_runtime::SaveType::Eeprom4k)
+        );
+
+        // Controller-only SI DMA poll must succeed deterministically on an EEPROM ROM.
+        let capture =
+            run_deterministic_boot_capture(&ctrl_rom, BootCaptureConfigV1::stop_at_first_launch(256))
+                .expect("controller-only Joybus poll on Eeprom4k ROM must succeed in boot capture");
+        assert!(!capture.banks.is_empty());
+
+        // Channel-4 EEPROM probe SI DMA poll must still fail closed with MissingStorage.
+        let eeprom_probe_rom = build_eeprom_si_rom(&[
+            (0x00, 0x0000_0000), // skip ports 0..3
+            (0x04, 0x0103_00ff), // channel 4 info probe (tx=1, rx=3, cmd=0x00)
+            (0x08, 0xffff_fe00), // rx bytes + 0xFE end
+            (0x3c, 0x0000_0001), // PIF control byte 0x01
+        ]);
+        let err = run_deterministic_boot_capture(
+            &eeprom_probe_rom,
+            BootCaptureConfigV1::stop_at_first_launch(256),
+        )
+        .expect_err("channel-4 EEPROM Joybus command must fail closed in boot capture");
+        assert!(
+            matches!(
+                &err,
+                BootCaptureError::ExecutionFault { detail, .. }
+                if detail.contains("PIF capture has no backing store for Eeprom4k")
+            ),
             "got {err:?}"
         );
     }

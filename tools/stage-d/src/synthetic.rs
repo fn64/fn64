@@ -310,7 +310,18 @@ impl Lab {
 
     /// The stamp of a plain run of the synthetic cartridge.
     fn stamp(&self) -> Value {
-        let power_on = PowerOn { save_type: "SramBanked".into(), save: Held::Blank, accessory: Held::None };
+        let words: Vec<u32> = self.rom[ROM_START as usize..(ROM_START + BANK_LEN) as usize]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_be_bytes(*w))
+            .collect();
+        let inferred = fn64_discover_core::host_bindings::infer_cartridge_save_chip(&words, ENTRY, &[]);
+        let save_type = match inferred.chip.save_type() {
+            Some(ty) => format!("{ty:?}"),
+            None => "None".to_owned(),
+        };
+        let power_on = PowerOn { save_type, save: Held::Blank, accessory: Held::None };
         json!(power_on.stamp(&save_manifest::sha256_hex(&self.rom), false, None))
     }
 
@@ -446,7 +457,7 @@ fn a_record_says_what_its_run_began_with_and_is_stamped_with_it() {
     };
     let began = |save_type: &str, save: Value, pak: Value| json!({"save_type": save_type, "save": save, "accessory": pak});
     let (plain, stamp) = run("plain", &[]);
-    assert_eq!(plain, began("SramBanked", json!("blank"), json!("none")));
+    assert_eq!(plain, began("None", json!("blank"), json!("none")));
     let rom = save_manifest::sha256_hex(&lab.rom);
     assert_eq!(stamp["raw_file_key"], json!(rom[..12]));
     assert_eq!(stamp["timing_revision"], fn64_boot_harness::field_replay::TIMING_REVISION);
@@ -456,11 +467,12 @@ fn a_record_says_what_its_run_began_with_and_is_stamped_with_it() {
     let kept = ["--save-dir", saves.as_str(), "--controller-pak"];
     // The files hold the same as no files do, so only the pak being there is new.
     let (blank, with_pak) = run("blank", &kept);
-    assert_eq!(blank, began("SramBanked", json!("blank"), json!("blank")));
+    assert_eq!(blank, began("None", json!("blank"), json!("blank")));
     let save = vec![1; fn64_runtime::SaveType::SramBanked.byte_len()];
     let path = save_file::save_path_for_sha(std::path::Path::new(&saves), &rom);
     std::fs::write(&path, &save).unwrap();
-    let (written, from_save) = run("written", &kept);
+    let kept_sram = ["--save-dir", saves.as_str(), "--controller-pak", "--save-type", "sram"];
+    let (written, from_save) = run("written", &kept_sram);
     assert_eq!(written, began("SramBanked", json!({"sha256": save_manifest::sha256_hex(&save)}), json!("blank")));
     let (forced, eeprom) = run("forced", &["--save-type", "eeprom4k"]);
     assert_eq!(forced["save_type"], "Eeprom4k");
@@ -584,7 +596,7 @@ fn the_guest_starts_with_the_save_and_pak_the_script_names_every_time() {
 #[test]
 fn the_boot_opens_the_save_device_the_script_names() {
     let lab = Lab::new("device");
-    for (named, booted) in [("neutral", "SramBanked"), ("eeprom4k", "Eeprom4k"), ("flash", "FlashRam")] {
+    for (named, booted) in [("neutral", "None"), ("eeprom4k", "Eeprom4k"), ("flash", "FlashRam")] {
         let table = lab.changed_table(named, &rows(2, &[]), |entry| entry["start"]["save_type"] = named.into());
         let (code, record, stderr) = lab.probe(named, 2, &["--field-scripts", &table, "--diag-unchecked-stamp"]);
         assert_eq!(code, 0, "{stderr}");
@@ -745,21 +757,19 @@ fn the_stamp_names_the_rom_file_that_booted_not_a_later_one() {
 }
 
 #[test]
-fn a_run_from_a_short_save_says_what_the_guest_found() {
+fn a_run_refuses_a_mismatched_short_save_without_modifying_it() {
     let lab = Lab::new("short-save");
     let (policy, saves) = (lab.at("policy.toml"), lab.at("saves"));
     std::fs::write(&policy, include_str!("../policy/explore.toml")).unwrap();
     let path = save_file::save_path_for_sha(std::path::Path::new(&saves), &save_manifest::sha256_hex(&lab.rom));
     std::fs::create_dir_all(&saves).unwrap();
-    std::fs::write(&path, [1; 511]).unwrap();
-    let (code, record, stderr) =
+    let original = vec![1u8; 511];
+    std::fs::write(&path, &original).unwrap();
+    let (code, _record, stderr) =
         lab.probe("out", 2, &["--policy", &policy, "--save-dir", &saves, "--save-type", "eeprom4k"]);
-    assert_eq!(code, 0, "{stderr}");
-    let record = record.unwrap();
-    let mut found = vec![1; 511];
-    found.push(0xff);
-    assert_eq!(record["power_on"]["save"], json!({"sha256": save_manifest::sha256_hex(&found)}));
-    assert_eq!((&record["save"]["reads"], std::fs::read(&path).unwrap()), (&json!(0), found));
+    assert_ne!(code, 0, "mismatched short save must be refused: {stderr}");
+    assert!(stderr.contains("preserved untouched"), "{stderr}");
+    assert_eq!(std::fs::read(&path).unwrap(), original, "existing short save must remain untouched");
 }
 
 #[test]

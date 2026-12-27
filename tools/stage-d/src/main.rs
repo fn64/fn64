@@ -373,7 +373,7 @@ struct Trace {
 /// `--save-dir` evidence. Everything here is readable from the panic hook (atomics and plain files).
 struct SaveState {
     save_type: String,
-    cart: PathBuf,
+    cart: Option<PathBuf>,
     cart_written_at_start: bool,
     counts: Arc<saves::SaveCounts>,
     pak: Option<PakState>,
@@ -422,7 +422,7 @@ impl SaveState {
         SaveRecord {
             save_type: self.save_type.clone(),
             written_at_start: self.cart_written_at_start,
-            written_at_end: written(saves::cart_held(&self.cart)),
+            written_at_end: self.cart.as_deref().and_then(|path| written(saves::cart_held(path))),
             reads: self.counts.reads.load(Ordering::Relaxed),
             writes: self.counts.writes.load(Ordering::Relaxed),
             exit_flush: if crashed { Some("skipped: the run panicked".to_string()) } else { self.exit_flush.clone() },
@@ -1120,7 +1120,7 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
         if args.save_dir.is_some() {
             run.save = Some(SaveState {
                 save_type: info.save_type.clone(),
-                cart: cart.expect("boot opened the cartridge save"),
+                cart,
                 cart_written_at_start: power_on.save != Held::Blank,
                 counts: counts.clone(),
                 pak: pak_file.as_ref().map(|(file, existed)| PakState {

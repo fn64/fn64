@@ -7,7 +7,9 @@
 
 use fn64_discover_core::banks::{discover_boot_bank, BootBankDiscovery, BOOT_BANK};
 use fn64_discover_core::facts::{Fact, FactDb};
-use fn64_discover_core::host_bindings::{discover_flash_host_bindings, discover_programmed_io_host_bindings};
+use fn64_discover_core::host_bindings::{
+    discover_flash_host_bindings, discover_programmed_io_host_bindings, infer_cartridge_save_chip,
+};
 use fn64_discover_core::rom::NormalizedRom;
 use fn64_runtime::{InMemorySaveStorage, SaveStorage as _, SaveType};
 use serde::de::value::MapAccessDeserializer;
@@ -247,12 +249,15 @@ impl SaveBinding {
         header: HeaderTuple,
         resolution: Resolution,
         input_digest: String,
-        neutral: Option<SaveType>,
+        neutral: Option<Option<SaveType>>,
     ) -> Self {
-        let name = |ty: SaveType| format!("{ty:?}");
+        let name = |ty: Option<SaveType>| match ty {
+            Some(ty) => format!("{ty:?}"),
+            None => "None".to_owned(),
+        };
         let (matched_tuple, resolution_state, effective) = match resolution {
             Resolution::Unresolved => (None, "unresolved", neutral),
-            Resolution::Declared(ty) => (Some(header), "declared", Some(ty)),
+            Resolution::Declared(ty) => (Some(header), "declared", Some(Some(ty))),
         };
         Self {
             source_digest: manifest.source_digest.clone(),
@@ -309,8 +314,10 @@ fn require_fresh(dir: &Path) -> Result<(), Rejection> {
 }
 
 /// The save device `tools/corpus-reel/src/boot.rs` picks without an override.
+/// Outer `None` means boot-bank discovery failed; inner `None` means no
+/// cartridge save chip was inferred.
 /// `SaveBinding::assert_booted` checks the two against each other on unresolved runs.
-fn neutral_save_type(rom: &NormalizedRom) -> Option<SaveType> {
+fn neutral_save_type(rom: &NormalizedRom) -> Option<Option<SaveType>> {
     let mut db = FactDb::new();
     if let BootBankDiscovery::Open { .. } = discover_boot_bank(rom, &mut db) {
         return None;
@@ -325,7 +332,8 @@ fn neutral_save_type(rom: &NormalizedRom) -> Option<SaveType> {
         rom.bytes.get(start..end)?.as_chunks::<4>().0.iter().map(|w| u32::from_be_bytes(*w)).collect();
     let pio = discover_programmed_io_host_bindings(&words, va);
     let flash = discover_flash_host_bindings(&words, va, &pio);
-    Some(fn64_abi::BootDeviceProfile::neutral_v1(flash.is_empty()).save_type())
+    let inferred = infer_cartridge_save_chip(&words, va, &flash);
+    Some(fn64_abi::BootDeviceProfile::for_cartridge_save(inferred.chip.save_type()).save_type())
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -574,9 +582,12 @@ mod tests {
     fn effective_profile_is_the_declared_one_or_else_the_neutral_one() {
         let manifest = parse(&doc(vec![])).unwrap();
         let header = (CODE, b'E', 0);
-        for neutral in [SaveType::SramBanked, SaveType::FlashRam] {
+        for neutral in [None, Some(SaveType::SramBanked), Some(SaveType::FlashRam)] {
             let bound = |resolution| SaveBinding::new(&manifest, header, resolution, "rom".into(), Some(neutral));
-            let name = format!("{neutral:?}");
+            let name = match neutral {
+                Some(ty) => format!("{ty:?}"),
+                None => "None".to_owned(),
+            };
 
             let unresolved = bound(Resolution::Unresolved);
             assert_eq!(unresolved.neutral_profile.as_deref(), Some(&*name));

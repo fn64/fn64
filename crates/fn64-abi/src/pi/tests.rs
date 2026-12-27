@@ -247,6 +247,26 @@ fn typed_cartridge_save_configuration_is_exact_release_evidence() {
         host_evidence_snapshot().cartridge_save,
         CartridgeSaveEvidenceSnapshot::NoCartridgeSave
     );
+    // With no cartridge save or an EEPROM cartridge, PI Domain 2 Address 2 is
+    // unpopulated: writes are discarded and reads do not hit phantom SRAM.
+    assert!(write_raw_mmio_word(0xFFFF_FFFF_A801_0000, 0xE100_0000));
+    assert!(
+        crate::copy_save_operations().is_empty(),
+        "unpopulated PI Domain 2 write must not record a save operation"
+    );
+
+    load_rom(vec![2; 0x100]);
+    set_cartridge_save(
+        CartridgeSaveType::Eeprom4k,
+        Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+            fn64_runtime::SaveType::Eeprom4k,
+        )),
+    );
+    assert!(write_raw_mmio_word(0xFFFF_FFFF_A800_0000, 0xDEAD_BEEF));
+    assert!(
+        crate::copy_save_operations().is_empty(),
+        "PI Domain 2 write on an EEPROM cartridge must not touch EEPROM storage"
+    );
 }
 
 #[test]

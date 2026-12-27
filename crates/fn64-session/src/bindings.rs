@@ -4,9 +4,9 @@ use fn64_abi::recompiled::{AbiHostShimBindingV1 as Binding, AbiHostShimV1 as Shi
 use fn64_discover_core::host_bindings::{
     choose_kernel_authority, discover_flash_host_bindings, discover_pi_start_dma_host_binding,
     discover_programmed_io_host_bindings, discover_stop_thread_host_binding,
-    extract_flash_handle_vram, probe_wm_block_runtime_host_bindings,
-    stop_timer_beside_host_set_timer, GuestKernelReason, HostBindingProbeOutcome,
-    HostBindingSymbol, KernelAuthorityChoice, StopTimerBesideHostSetTimer,
+    extract_flash_handle_vram, infer_cartridge_save_chip, probe_wm_block_runtime_host_bindings,
+    stop_timer_beside_host_set_timer, CartridgeSaveInference, GuestKernelReason,
+    HostBindingProbeOutcome, HostBindingSymbol, KernelAuthorityChoice, StopTimerBesideHostSetTimer,
 };
 
 /// Which kernel runs the guest's threads and queues.
@@ -20,7 +20,7 @@ pub(crate) enum KernelPlan {
 pub(crate) struct DiscoveredBindings {
     pub kernel: KernelPlan,
     pub flash_handle_vram: Option<u32>,
-    pub has_flash: bool,
+    pub save_inference: CartridgeSaveInference,
 }
 
 fn map_symbol(symbol: HostBindingSymbol) -> Option<Shim> {
@@ -154,9 +154,10 @@ pub(crate) fn discover_bindings(
         },
         None => KernelPlan::Host { bindings },
     };
+    let save_inference = infer_cartridge_save_chip(boot_words, va_start, &flash);
     DiscoveredBindings {
         kernel,
         flash_handle_vram,
-        has_flash: !flash.is_empty(),
+        save_inference,
     }
 }

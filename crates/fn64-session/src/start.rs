@@ -348,10 +348,7 @@ mod tests {
             let prepared = synthetic_kernel();
             assert_eq!(prepared.cart_id(), "NTSE");
             assert_eq!(prepared.tv_type(), fn64_runtime::TvType::Ntsc);
-            assert_eq!(
-                prepared.inferred_save_type(),
-                fn64_runtime::SaveType::SramBanked
-            );
+            assert_eq!(prepared.inferred_save_type(), None);
             assert!(!prepared.uses_host_kernel());
             let installed = prepared.install();
             configure_interactive_observation();

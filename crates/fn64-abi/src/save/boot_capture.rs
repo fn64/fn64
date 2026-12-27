@@ -7,7 +7,7 @@ use fn64_runtime::{InMemoryRom, InMemorySaveStorage, PiDma, SaveStorage, SaveTyp
 #[derive(Debug, thiserror::Error)]
 pub enum BootDom2Error {
     #[error("capture has no Domain-2 device for {0:?}")]
-    NoDevice(SaveType),
+    NoDevice(Option<SaveType>),
     #[error("FlashRAM command {command:#010x} is not modeled")]
     UnknownFlashCommand { command: u32 },
     #[error("FlashRAM command {command:#010x} written under the banked-SRAM profile")]
@@ -28,9 +28,9 @@ pub struct BootCaptureDom2 {
 impl BootCaptureDom2 {
     pub fn new(profile: BootDeviceProfile, fill: u8) -> Result<Self, BootDom2Error> {
         let save = profile.save_type();
-        let flash = match save {
-            SaveType::FlashRam => Some(FlashState::default()),
-            SaveType::SramBanked => None,
+        let (save, flash) = match save {
+            Some(SaveType::FlashRam) => (SaveType::FlashRam, Some(FlashState::default())),
+            Some(SaveType::SramBanked) => (SaveType::SramBanked, None),
             other => return Err(BootDom2Error::NoDevice(other)),
         };
         let device_len = save.byte_len();
@@ -156,7 +156,12 @@ mod tests {
     const CIR: u32 = FLASH_COMMAND_REGISTER_OFFSET;
 
     fn device(flash: bool, fill: u8) -> BootCaptureDom2 {
-        BootCaptureDom2::new(BootDeviceProfile::neutral_v1(!flash), fill).unwrap()
+        let save = if flash {
+            SaveType::FlashRam
+        } else {
+            SaveType::SramBanked
+        };
+        BootCaptureDom2::new(BootDeviceProfile::for_cartridge_save(Some(save)), fill).unwrap()
     }
 
     #[test]

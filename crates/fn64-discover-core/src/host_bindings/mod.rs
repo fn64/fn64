@@ -53,6 +53,7 @@ mod flash;
 mod io;
 mod mesg;
 mod probe;
+mod save_chip;
 mod sp_task;
 mod thread;
 mod timer;
@@ -98,6 +99,10 @@ pub use io::{
 pub use mesg::classify_os_pi_start_dma_candidate;
 pub(crate) use mesg::spills_read_arguments;
 pub use probe::{probe_wm_block_runtime_host_bindings, HostBindingProbeOutcome};
+pub use save_chip::{
+    infer_cartridge_save_chip, CartridgeSaveInference, InferredCartridgeSave,
+    SaveChipInferenceProvenance,
+};
 
 // Test-only bridge: `tests.rs` predates the concern split and reaches every
 // module's internals through `use super::*` as though it were still one

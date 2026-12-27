@@ -77,7 +77,10 @@ fn boot_cartridge_with(
     crate::configure_interactive_observation();
     fn64_abi::set_audio_task_lle_accuracy();
     fn64_abi::set_audio_backend(Box::new(OrderedAudio::default()), GUEST_RDRAM_LEN);
-    fn64_abi::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_type)));
+    match save_type {
+        Some(ty) => fn64_abi::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(ty))),
+        None => fn64_abi::configure_no_cartridge_save(),
+    }
     installed.bind_flash_handle();
     set_renderer(&fn64_render::RenderConfig::for_tv(320, 240, tv_type));
     installed.start(StartOptions { caches, ..StartOptions::default() }).expect("start");

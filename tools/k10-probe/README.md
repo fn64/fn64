@@ -56,7 +56,7 @@ Off Studio, `FN64_BUILD_SLOT=off` skips both pools.
     --timeout-secs S      wall-clock cap (default 120)
     --pace-60hz           sleep to real time between fields
     --press-a-at FIELD    hold START+A for 10 fields at FIELD and FIELD+60
-    --save-type sram|eeprom4k|eeprom16k|flash   (default: flash if osFlash* is bound, else sram)
+    --save-type sram|eeprom4k|eeprom16k|flash   (default: static boot-bank inference: Flash, 4K/16K EEPROM, SRAM, or None)
     --sample-wait-pc      execution-destination history and spin telemetry
     --only-guest-kernel   exit without running when the boot is HostKernel (only with --host-kernel)
     --diag-entry-count TICKS  override entry CP0 Count (default IPL3 estimate,

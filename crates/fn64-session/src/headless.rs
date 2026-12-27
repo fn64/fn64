@@ -28,8 +28,9 @@ pub type SaveOpener =
     Box<dyn FnOnce(fn64_runtime::SaveType, &str) -> Box<dyn fn64_runtime::SaveStorage>>;
 
 pub struct BootOptions {
-    /// `None` keeps the flash-binding inference (FlashRam when osFlash* is
-    /// bound, else SramBanked).
+    /// `None` uses ROM-intrinsic static boot-bank save-chip inference
+    /// (FlashRAM, 4K/16K EEPROM, SRAM, or no cartridge save chip).
+    /// `Some(ty)` is strictly authoritative and overrides static inference.
     pub save_type: Option<fn64_runtime::SaveType>,
     /// `None` installs no audio backend; AI DMA still runs.
     pub audio: Option<Box<dyn fn64_audio::AudioBackend>>,
@@ -110,14 +111,23 @@ pub fn boot_prepared(
     generated: Option<GeneratedProgram>,
 ) -> BootInfo {
     let tv_type = prepared.tv_type();
-    let save_type = options
-        .save_type
-        .unwrap_or_else(|| prepared.inferred_save_type());
+    let inference = prepared.save_inference();
+    let save_type = options.save_type.or_else(|| prepared.inferred_save_type());
+    let save_type_name = match save_type {
+        Some(ty) => format!("{ty:?}"),
+        None => "None".to_owned(),
+    };
+    if options.save_type.is_some() {
+        eprintln!(
+            "[{}] save_type={save_type_name} (explicit override; inferred={:?} via {:?})",
+            options.log_tag, inference.chip, inference.provenance
+        );
+    }
     let info = BootInfo {
         tv_type,
         cart_id: prepared.cart_id(),
         rom_sha256_hex: prepared.sha256_hex(),
-        save_type: format!("{save_type:?}"),
+        save_type: save_type_name,
         host_kernel: prepared.uses_host_kernel(),
     };
 
@@ -127,10 +137,32 @@ pub fn boot_prepared(
     if let Some(audio) = options.audio {
         fn64_abi::set_audio_backend(audio, GUEST_RDRAM_LEN);
     }
-    fn64_abi::set_save(match options.save_storage {
-        Some(open) => open(save_type, &info.rom_sha256_hex),
-        None => Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_type)),
-    });
+    match save_type {
+        Some(ty) => {
+            let storage = match options.save_storage {
+                Some(open) => open(ty, &info.rom_sha256_hex),
+                None => Box::new(fn64_runtime::InMemorySaveStorage::for_device(ty)),
+            };
+            match ty {
+                fn64_runtime::SaveType::Eeprom4k => {
+                    fn64_abi::set_cartridge_save(fn64_abi::CartridgeSaveType::Eeprom4k, storage)
+                }
+                fn64_runtime::SaveType::Eeprom16k => {
+                    fn64_abi::set_cartridge_save(fn64_abi::CartridgeSaveType::Eeprom16k, storage)
+                }
+                fn64_runtime::SaveType::SramBanked => {
+                    fn64_abi::set_cartridge_save(fn64_abi::CartridgeSaveType::SramBanked, storage)
+                }
+                fn64_runtime::SaveType::FlashRam => {
+                    fn64_abi::set_cartridge_save(fn64_abi::CartridgeSaveType::FlashRam, storage)
+                }
+                fn64_runtime::SaveType::ControllerPak => fn64_abi::set_save(storage),
+            }
+        }
+        None => {
+            fn64_abi::configure_no_cartridge_save();
+        }
+    }
     installed.bind_flash_handle();
     for (port, driven) in installed
         .rom()

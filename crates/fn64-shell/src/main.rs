@@ -1421,11 +1421,24 @@ mod game {
                     eprintln!("[fn64-shell] cannot boot {}: {error}", rom_path.display());
                     std::process::exit(1)
                 });
+                let explicit_save_chip = crate::title::take_save_type(&mut raw_title_settings);
+                let save_inference = prepared.save_inference();
+                let resolved_save_chip = explicit_save_chip
+                    .unwrap_or_else(|| crate::title::inferred_save_chip(&prepared));
+                match explicit_save_chip {
+                    Some(chip) => println!(
+                        "[fn64-shell] save chip: {chip:?} (explicit override; inferred {:?} via {:?})",
+                        save_inference.chip, save_inference.provenance
+                    ),
+                    None => println!(
+                        "[fn64-shell] save chip: {resolved_save_chip:?} (inferred via {:?})",
+                        save_inference.provenance
+                    ),
+                }
                 let manifest = crate::title::runtime_title_manifest(
                     &identity,
                     prepared.tv_type(),
-                    crate::title::take_save_type(&mut raw_title_settings)
-                        .unwrap_or_else(|| crate::title::inferred_save_chip(&prepared)),
+                    resolved_save_chip,
                 );
                 (prepared, Some(manifest))
             };
@@ -1623,6 +1636,21 @@ mod game {
             if offline_flight.is_none() {
                 match save_chip.save_type() {
                     None => {
+                        if !capture {
+                            let existing_save = crate::save_file::save_path_for_sha(
+                                profile_paths.saves_dir(),
+                                identity.id(),
+                            );
+                            if let Ok(meta) = std::fs::metadata(&existing_save) {
+                                eprintln!(
+                                    "[fn64-shell] NOTE: preserving existing save file {} ({} bytes) \
+                                     untouched; cartridge save chip is None (set `save-type` in \
+                                     fn64.toml to override)",
+                                    existing_save.display(),
+                                    meta.len()
+                                );
+                            }
+                        }
                         crate::title::install_save_for_chip(save_chip, None);
                     }
                     Some(save_type) if capture => {
@@ -2364,11 +2392,18 @@ mod game {
             let recording = knobs.debug.record_flight.as_ref().map(|path| {
                 let control = wgpu_control.as_ref().expect("recording needs wgpu");
                 control.set_vi_edge_blanking(false);
+                let record_save_type = save_chip.save_type().unwrap_or_else(|| {
+                    eprintln!(
+                        "[fn64-shell] --record-flight requires a cartridge save chip; \
+                         set `save-type` in fn64.toml for a save-free cartridge"
+                    );
+                    std::process::exit(2)
+                });
                 recording::Recording::start(
                     path,
                     identity.id(),
                     recorded_file.as_deref().expect("recording digest"),
-                    save_chip.save_type().expect("runtime cartridge save"),
+                    record_save_type,
                     enable_controller_pak,
                     recording::Engine::from_lane(lane),
                 )

@@ -115,14 +115,27 @@ fn classify_pi_dom2_addr2_device(host: &mut HostState) -> PiDom2Addr2Device {
     if !host.rom_installed {
         return PiDom2Addr2Device::Unpopulated;
     }
-    match host.device_fabric.pi_dma().save_len() {
-        Some(len) if len == fn64_runtime::SaveType::SramBanked.byte_len() => {
+    match host.cartridge_save {
+        CartridgeSaveEvidenceSnapshot::Configured(CartridgeSaveType::SramBanked) => {
             PiDom2Addr2Device::SramBanked
         }
-        Some(len) if len == fn64_runtime::SaveType::FlashRam.byte_len() => {
+        CartridgeSaveEvidenceSnapshot::Configured(CartridgeSaveType::FlashRam) => {
             PiDom2Addr2Device::FlashRam
         }
-        _ => PiDom2Addr2Device::Unpopulated,
+        CartridgeSaveEvidenceSnapshot::Configured(
+            CartridgeSaveType::Eeprom4k | CartridgeSaveType::Eeprom16k,
+        )
+        | CartridgeSaveEvidenceSnapshot::NoCartridgeSave => PiDom2Addr2Device::Unpopulated,
+        CartridgeSaveEvidenceSnapshot::Unidentified => match host.device_fabric.pi_dma().save_len()
+        {
+            Some(len) if len == fn64_runtime::SaveType::SramBanked.byte_len() => {
+                PiDom2Addr2Device::SramBanked
+            }
+            Some(len) if len == fn64_runtime::SaveType::FlashRam.byte_len() => {
+                PiDom2Addr2Device::FlashRam
+            }
+            _ => PiDom2Addr2Device::Unpopulated,
+        },
     }
 }
 

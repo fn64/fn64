@@ -416,13 +416,17 @@ pub fn runtime_title_manifest(
     }))
 }
 
-/// The save chip discovery assumes when `fn64.toml` names none.
+/// The save chip discovery infers from ROM-intrinsic static boot-bank evidence
+/// when `fn64.toml` names no explicit `save-type`.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 pub fn inferred_save_chip(rom: &fn64_session::PreparedRom) -> CartridgeSaveChip {
     match rom.inferred_save_type() {
-        fn64_runtime::SaveType::SramBanked => CartridgeSaveChip::SramBanked,
-        fn64_runtime::SaveType::FlashRam => CartridgeSaveChip::FlashRam,
-        other => unreachable!("discovery only infers PI-domain save devices, got {other:?}"),
+        None => CartridgeSaveChip::None,
+        Some(fn64_runtime::SaveType::Eeprom4k) => CartridgeSaveChip::Eeprom4k,
+        Some(fn64_runtime::SaveType::Eeprom16k) => CartridgeSaveChip::Eeprom16k,
+        Some(fn64_runtime::SaveType::SramBanked) => CartridgeSaveChip::SramBanked,
+        Some(fn64_runtime::SaveType::FlashRam) => CartridgeSaveChip::FlashRam,
+        Some(fn64_runtime::SaveType::ControllerPak) => CartridgeSaveChip::None,
     }
 }
 
@@ -1010,9 +1014,21 @@ mod tests {
     fn save_type_setting_is_consumed_before_title_settings_are_validated() {
         let mut raw = BTreeMap::new();
         assert_eq!(take_save_type(&mut raw), None);
-        raw.insert("save-type".to_owned(), toml::Value::String("eeprom4k".into()));
-        assert_eq!(take_save_type(&mut raw), Some(CartridgeSaveChip::Eeprom4k));
-        assert!(raw.is_empty());
+        for (name, expected) in [
+            ("none", CartridgeSaveChip::None),
+            ("eeprom4k", CartridgeSaveChip::Eeprom4k),
+            ("eeprom16k", CartridgeSaveChip::Eeprom16k),
+            ("sram", CartridgeSaveChip::SramBanked),
+            ("flash", CartridgeSaveChip::FlashRam),
+        ] {
+            raw.insert("save-type".to_owned(), toml::Value::String(name.into()));
+            let explicit = take_save_type(&mut raw);
+            assert_eq!(explicit, Some(expected));
+            // Explicit override always takes precedence over any inferred chip.
+            let resolved = explicit.unwrap_or(CartridgeSaveChip::SramBanked);
+            assert_eq!(resolved, expected);
+            assert!(raw.is_empty());
+        }
         raw.insert("save-type".to_owned(), toml::Value::String("cpak".into()));
         assert!(std::panic::catch_unwind(move || take_save_type(&mut raw)).is_err());
     }

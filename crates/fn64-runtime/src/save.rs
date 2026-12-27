@@ -333,47 +333,61 @@ pub struct FileSaveStorage {
 }
 
 impl FileSaveStorage {
-    /// Open (or create) `path` as a save file of exactly `len` bytes. If the
-    /// file is new or shorter than `len`, it is extended with the real
-    /// hardware erased-state fill (`0xFF`) -- never zero-filled, matching
-    /// `InMemorySaveStorage::new`'s same reasoning. An existing file larger
-    /// than `len` is rejected loudly so a mismatched save device (e.g. a
-    /// 32 KiB SRAM file opened as 512 B EEPROM) can never be misread silently.
+    /// Open (or create) `path` as a save file of exactly `len` bytes. A newly
+    /// created file is initialized atomically via `create_new(true)` with the
+    /// real hardware erased-state fill (`0xFF`) -- never zero-filled, matching
+    /// `InMemorySaveStorage::new`'s same reasoning. Any pre-existing file whose
+    /// length differs from `len` (including a 0-byte file, a shorter save, or a
+    /// larger save from another device) is rejected loudly without modifying it
+    /// so a mismatched or truncated save file can never be silently overwritten
+    /// or padded.
     pub fn open(path: &std::path::Path, len: usize) -> std::io::Result<Self> {
-        let existed = path.try_exists().unwrap_or(true);
-        let mut file = std::fs::OpenOptions::new()
+        match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-
-        let current_len = file.metadata()?.len() as usize;
-        if current_len > len {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "save file {} is {current_len} bytes, larger than device size {len} bytes",
-                    path.display()
-                ),
-            ));
-        }
-        if current_len < len {
-            file.seek(SeekFrom::End(0))?;
-            let pad = vec![0xFFu8; len - current_len];
-            file.write_all(&pad)?;
-            file.flush()?;
-            file.sync_data()?;
-        }
-        if !existed {
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                if let Ok(dir) = std::fs::File::open(parent) {
-                    let _ = dir.sync_all();
+            .create_new(true)
+            .open(path)
+        {
+            Ok(mut file) => {
+                let init_result = (|| -> std::io::Result<()> {
+                    let pad = vec![0xFFu8; len];
+                    file.write_all(&pad)?;
+                    file.flush()?;
+                    file.sync_data()?;
+                    Ok(())
+                })();
+                if let Err(err) = init_result {
+                    drop(file);
+                    let _ = std::fs::remove_file(path);
+                    return Err(err);
                 }
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    if let Ok(dir) = std::fs::File::open(parent) {
+                        let _ = dir.sync_all();
+                    }
+                }
+                Ok(FileSaveStorage { file, len })
             }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)?;
+                let current_len = file.metadata()?.len() as usize;
+                if current_len != len {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "save file {} is {current_len} bytes, expected device size {len} bytes \
+                             (existing file preserved untouched)",
+                            path.display()
+                        ),
+                    ));
+                }
+                Ok(FileSaveStorage { file, len })
+            }
+            Err(err) => Err(err),
         }
-
-        Ok(FileSaveStorage { file, len })
     }
 
     pub fn open_for_device(path: &std::path::Path, ty: SaveType) -> std::io::Result<Self> {
@@ -745,6 +759,73 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            vec![0xAA; SaveType::SramBanked.byte_len()],
+            "mismatched oversized save file must stay untouched"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn file_backed_storage_rejects_undersized_existing_file_without_modifying_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "fn64_undersized_save_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("eeprom4k_as_eeprom16k.sav");
+        let original = vec![0x55; SaveType::Eeprom4k.byte_len()];
+        std::fs::write(&path, &original).unwrap();
+        for mismatched in [SaveType::Eeprom16k, SaveType::SramBanked, SaveType::FlashRam] {
+            let err = match FileSaveStorage::open_for_device(&path, mismatched) {
+                Ok(_) => panic!("opening a 512 B 4K EEPROM file as {mismatched:?} must fail"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                original,
+                "opening as {mismatched:?} must preserve existing 4K EEPROM save verbatim"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn file_backed_storage_rejects_preexisting_zero_byte_file_without_modifying_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "fn64_zero_byte_save_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("empty_preexisting.sav");
+        std::fs::write(&path, []).unwrap();
+        for save_type in [
+            SaveType::Eeprom4k,
+            SaveType::Eeprom16k,
+            SaveType::SramBanked,
+            SaveType::FlashRam,
+        ] {
+            let err = match FileSaveStorage::open_for_device(&path, save_type) {
+                Ok(_) => panic!("opening a pre-existing 0-byte file as {save_type:?} must fail"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len(),
+                0,
+                "pre-existing 0-byte save file must remain 0 bytes after {save_type:?} rejection"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }
