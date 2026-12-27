@@ -853,6 +853,14 @@ environment. The behavior deltas (cycle, Memory, DeviceState, TimingTrace) were 
 attributed to individual commits: this re-certification records today's output as the baseline
 and fails closed on drift from here. Compiler or SDK drift still fails the golden by design.
 The v37 fixture is `synthetic_native_v37_aarch64_apple_darwin_fingerprint.json`.
+On 2026-12-27 the protocol 30 refresh changed the DeviceState hash,
+artifact root, unsupported instrumentation hash and report hash. The
+10,213-byte DeviceState and artifact root already matched the new values
+on protocol 29 at `e65fc5387`. Removing six obsolete trap and error sites
+changed only the instrumentation and derived report hashes between that
+build and `94412ad7e`. The guest cycle, framebuffer, audio, memory, timing
+trace and native archive identities matched the prior fixture.
+
 The v37 run on 2026-12-18 retained the 10,193-byte DeviceState length.
 This scenario has no pending signal writes at capture. Only the schema,
 DeviceState digest, artifact root and report hash changed from v36.

@@ -2389,3 +2389,26 @@ fn hw2c_mask_commands_keep_low_bits() {
     f.write_mmio(PI_STATUS_REG, 0xeb1d_2802).unwrap();
     assert!(!f.interrupt_pending(InterruptSource::Pi));
 }
+
+#[test]
+fn hw2c_fabric_si_excludes_host_backing_in_both_directions() {
+    let mut f = fabric();
+    f.set_si_latency(Cycles::new(5));
+    let edge = crate::rdram::DEFAULT_RDRAM_SIZE;
+    let mut ram = Rdram::new(edge + 64);
+    ram.dma_write_bytes(edge - 32, &[0x55; 32]);
+    ram.dma_write_bytes(edge, &[0xa0; 64]);
+    f.write_mmio(SI_DRAM_ADDR_REG, (edge - 32) as u32).unwrap();
+    f.write_mmio(SI_PIF_ADDR_WR64B_REG, 0).unwrap();
+    f.advance_to(at(5), &mut ram).unwrap();
+    assert_eq!(&f.pif_ram()[..32], &[0x55; 32]);
+    assert_eq!(&f.pif_ram()[32..], &[0; 32]);
+
+    ram.dma_write_bytes(edge - 32, &[0; 32]);
+    f.write_mmio(SI_STATUS_REG, 0).unwrap();
+    f.write_mmio(SI_PIF_ADDR_RD64B_REG, 0).unwrap();
+    f.advance_to(at(10), &mut ram).unwrap();
+    assert_eq!(ram.dma_read_bytes_flat(edge - 32, 32), [0x55; 32]);
+    assert_eq!(ram.dma_read_bytes_flat(edge, 64), [0xa0; 64]);
+    assert_eq!(f.si_status(), 1 << 12);
+}

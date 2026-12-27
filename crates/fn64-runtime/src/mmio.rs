@@ -581,6 +581,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hw2c_mirror_ignores_sp_flags_dpc_counters_and_ri_writes() {
+        let mut mmio = MmioSpace::new();
+        mmio.dp.status = DP_STATUS_FREEZE;
+        for offset in [0x40014, 0x40018, 0x100010, 0x100014, 0x100018, 0x10001c] {
+            mmio.write_w(offset, u32::MAX);
+            assert_eq!(mmio.dp.status, DP_STATUS_FREEZE);
+        }
+        for offset in (0x700000..=0x70001c).step_by(4) {
+            let before = mmio.read_w(offset);
+            mmio.write_w(offset, !before);
+            assert_eq!(mmio.read_w(offset), before);
+        }
+    }
+
+    #[test]
     fn ai_status_read_does_not_deadlock_a_polling_loop() {
         // The exact failure mode the task names: a raw AI_STATUS read must
         // return a value with AI_STATUS_BUSY/FULL both clear so `while

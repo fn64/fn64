@@ -283,8 +283,7 @@ fn with_peer<R>(
 }
 
 /// Recordings hold such digests, so the value for the same state may change only
-/// with the digest's domain. Version 8 includes paused AI progress and
-/// Rumble Pak unlock state.
+/// with the digest's domain. Version 8 includes paused AI progress and the Rumble Pak unlock latch.
 #[test]
 fn s2_a_block_clock_digest_keeps_its_value() {
     with_peer_digest(|digest| {
