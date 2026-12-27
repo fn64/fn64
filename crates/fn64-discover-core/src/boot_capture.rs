@@ -45,6 +45,7 @@ use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod contrast;
 mod generations;
 mod reconcile;
 mod rsp_task_model;
@@ -76,6 +77,9 @@ const INSTRUCTIONS_PER_VI_FIELD: u32 = 33_600;
 const CAPTURE_INSTS_PER_SEC: u64 = (INSTRUCTIONS_PER_VI_FIELD as u64) * 60;
 const AI_DACRATE_MASK: u32 = 0x0000_3fff;
 const AI_BITRATE_MASK: u32 = 0x0000_000f;
+/// `DPC_STATUS` command-buffer-ready bit, matching live `fn64-runtime`'s
+/// `DPC_STATUS_CBUF_READY` (`crates/fn64-runtime/src/device/fabric_ops.rs`).
+const DPC_STATUS_CBUF_READY: u32 = 1 << 7;
 const RDRAM_WORDS: usize = RDRAM_LEN / 4;
 const BITMAP_LEN: usize = RDRAM_WORDS / 64;
 
@@ -227,6 +231,10 @@ pub enum BootCaptureError {
     ColdSpDependentCapture { detail: String },
     #[error("boot capture depends on cartridge save contents: {detail}")]
     SaveDependentCapture { detail: String },
+    #[error("boot capture depends on DPC addresses a modeled graphics task would have set: {detail}")]
+    ModeledDpcDependentCapture { detail: String },
+    #[error("boot capture depends on SP DMA address readback a modeled task would have changed: {detail}")]
+    ModeledSpReadbackDependentCapture { detail: String },
     #[error("boot capture save device refused: {detail}")]
     SaveDeviceRefused { detail: String },
     #[error("boot capture RSP task model refused at guest PC 0x{pc:08x}: {detail}")]
@@ -565,25 +573,43 @@ pub fn verify_live_rdram_against_boot_capture_bank(
     Ok(())
 }
 
-/// Cold SP word and save byte of the canonical run, and the ones a contrast run
-/// substitutes. None is a hardware claim: a capture whose banks differ between
-/// them is refused (docs/HARDWARE-AMBIGUITY.md, 59).
+/// Cold SP word, save byte, post-graphics-task DPC address word, and post-task
+/// SP DMA readback words of the canonical run, and the ones a contrast run
+/// substitutes. None is a hardware claim: a capture whose code/CFG/roots differ
+/// between them is refused (docs/HARDWARE-AMBIGUITY.md, 59), and any
+/// fill-dependent non-code `.bss`/data words are trimmed before receipt
+/// publication. Each address contrast word is masked to its hardware
+/// width/alignment (`DPC_ADDR_MASK = 0x00ff_fff8`, `SP_MEM_ADDR` `0x1ff8`,
+/// `SP_DRAM_ADDR` `0x00ff_fff8`) and distinct so multi-input contrasts cannot
+/// cancel via equality or XOR.
 const COLD_SP_FILL: u32 = 0;
 const COLD_SP_CONTRAST_FILL: u32 = 0xa5a5_5a5a;
 const SAVE_FILL: u8 = 0xff;
 const SAVE_CONTRAST_FILL: u8 = 0x5a;
+const MODELED_DPC_ADDR_FILL: u32 = 0;
+const MODELED_DPC_ADDR_CONTRAST_FILL: u32 = 0x005a_5a58;
+const MODELED_SP_MEM_ADDR_FILL: u32 = 0;
+const MODELED_SP_MEM_ADDR_CONTRAST_FILL: u32 = 0x15a8;
+const MODELED_SP_DRAM_ADDR_FILL: u32 = 0;
+const MODELED_SP_DRAM_ADDR_CONTRAST_FILL: u32 = 0x00a5_3c98;
 
 /// Which fill each unestablished input takes in one run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RunFills {
     cold_sp: u32,
     save: u8,
+    modeled_dpc: u32,
+    modeled_sp_mem: u32,
+    modeled_sp_dram: u32,
 }
 
 impl RunFills {
     const CANONICAL: Self = Self {
         cold_sp: COLD_SP_FILL,
         save: SAVE_FILL,
+        modeled_dpc: MODELED_DPC_ADDR_FILL,
+        modeled_sp_mem: MODELED_SP_MEM_ADDR_FILL,
+        modeled_sp_dram: MODELED_SP_DRAM_ADDR_FILL,
     };
 }
 
@@ -593,27 +619,50 @@ impl RunFills {
 struct Unestablished {
     cold_sp: bool,
     save: bool,
+    modeled_dpc: bool,
+    modeled_sp_readback: bool,
 }
 
 impl Unestablished {
-    /// Each input alone, then together: two varied at once could cancel.
-    const CONTRASTS: [Self; 3] = [
+    const fn from_mask(mask: u8) -> Self {
         Self {
-            cold_sp: true,
-            save: false,
-        },
-        Self {
-            cold_sp: false,
-            save: true,
-        },
-        Self {
-            cold_sp: true,
-            save: true,
-        },
+            cold_sp: (mask & 0b0001) != 0,
+            save: (mask & 0b0010) != 0,
+            modeled_dpc: (mask & 0b0100) != 0,
+            modeled_sp_readback: (mask & 0b1000) != 0,
+        }
+    }
+
+    /// All 15 non-empty subsets ordered by subset size (singles, pairs,
+    /// triples, then all four): single-axis contrasts run first for exact
+    /// attribution, and combinations catch cancellations between inputs.
+    const CONTRASTS: [Self; 15] = [
+        // Singles
+        Self::from_mask(0b0001),
+        Self::from_mask(0b0010),
+        Self::from_mask(0b0100),
+        Self::from_mask(0b1000),
+        // Pairs
+        Self::from_mask(0b0011),
+        Self::from_mask(0b0101),
+        Self::from_mask(0b1001),
+        Self::from_mask(0b0110),
+        Self::from_mask(0b1010),
+        Self::from_mask(0b1100),
+        // Triples
+        Self::from_mask(0b0111),
+        Self::from_mask(0b1011),
+        Self::from_mask(0b1101),
+        Self::from_mask(0b1110),
+        // All four
+        Self::from_mask(0b1111),
     ];
 
     fn covers(self, other: Self) -> bool {
-        (self.cold_sp || !other.cold_sp) && (self.save || !other.save)
+        (self.cold_sp || !other.cold_sp)
+            && (self.save || !other.save)
+            && (self.modeled_dpc || !other.modeled_dpc)
+            && (self.modeled_sp_readback || !other.modeled_sp_readback)
     }
 
     fn contrast_fills(self) -> RunFills {
@@ -628,11 +677,30 @@ impl Unestablished {
             } else {
                 SAVE_FILL
             },
+            modeled_dpc: if self.modeled_dpc {
+                MODELED_DPC_ADDR_CONTRAST_FILL
+            } else {
+                MODELED_DPC_ADDR_FILL
+            },
+            modeled_sp_mem: if self.modeled_sp_readback {
+                MODELED_SP_MEM_ADDR_CONTRAST_FILL
+            } else {
+                MODELED_SP_MEM_ADDR_FILL
+            },
+            modeled_sp_dram: if self.modeled_sp_readback {
+                MODELED_SP_DRAM_ADDR_CONTRAST_FILL
+            } else {
+                MODELED_SP_DRAM_ADDR_FILL
+            },
         }
     }
 
     fn refusal(self, detail: String) -> BootCaptureError {
-        if self.save {
+        if self.modeled_sp_readback {
+            BootCaptureError::ModeledSpReadbackDependentCapture { detail }
+        } else if self.modeled_dpc {
+            BootCaptureError::ModeledDpcDependentCapture { detail }
+        } else if self.save {
             BootCaptureError::SaveDependentCapture { detail }
         } else {
             BootCaptureError::ColdSpDependentCapture { detail }
@@ -650,33 +718,49 @@ struct IsolatedRun {
 }
 
 /// Rerun a capture that read unestablished state with contrast fills, and
-/// refuse it unless every rerun captures byte-identical banks. Retirement
-/// counts may differ.
+/// refuse it unless every rerun captures byte-identical banks or proves
+/// identical code/CFGs/roots/executed-VAs with differing words strictly in
+/// guest-written non-code `.bss`/data (which is then trimmed/split out of
+/// `canonical` before receipt publication). Retirement counts may differ.
+/// Returns `Ok(true)` if any bank was trimmed/split out of `canonical`.
 fn require_fill_independence(
     rom: &NormalizedRom,
     config: BootCaptureConfigV1,
-    canonical: &IsolatedRun,
-) -> Result<(), BootCaptureError> {
+    canonical: &mut IsolatedRun,
+) -> Result<bool, BootCaptureError> {
     let mut read = canonical.read;
     let mut done = Vec::new();
-    // A contrast run can take a path that reads the other input, so look again
-    // after each one.
+    let mut accumulated_diffs: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    let mut first_diff_vary: BTreeMap<String, Unestablished> = BTreeMap::new();
+    // A contrast run can take a path that reads another unestablished input,
+    // so check again after each run. Every contrast run compares against the
+    // original untrimmed `canonical` while accumulating differing non-code
+    // words; trimming happens once after all required subsets pass.
     while let Some(vary) = Unestablished::CONTRASTS
         .into_iter()
         .find(|vary| read.covers(*vary) && !done.contains(vary))
     {
         done.push(vary);
-        let contrast = execute_on_fresh_thread(rom, config, vary.contrast_fills())
-            .map_err(|error| vary.refusal(format!("the contrast run failed: {error}")))?;
-        if contrast.snapshot.banks != canonical.snapshot.banks
-            || contrast.snapshot.superseded_banks != canonical.snapshot.superseded_banks
-        {
-            return Err(vary.refusal("the contrast run captured different banks".to_owned()));
-        }
+        let contrast = match execute_on_fresh_thread(rom, config, vary.contrast_fills()) {
+            Ok(run) => run,
+            Err(error) => {
+                contrast::emit_contrast_run_error_diagnostic(canonical, vary, &error);
+                return Err(vary.refusal(format!("the contrast run failed: {error}")));
+            }
+        };
+        contrast::verify_contrast_and_collect_diffs(
+            canonical,
+            &contrast,
+            vary,
+            &mut accumulated_diffs,
+            &mut first_diff_vary,
+        )?;
         read.cold_sp |= contrast.read.cold_sp;
         read.save |= contrast.read.save;
+        read.modeled_dpc |= contrast.read.modeled_dpc;
+        read.modeled_sp_readback |= contrast.read.modeled_sp_readback;
     }
-    Ok(())
+    contrast::trim_contrast_dependent_data(canonical, &accumulated_diffs, &first_diff_vary)
 }
 
 /// Execute the deterministic early-boot capture pass TWICE from fresh `Rdram`
@@ -700,10 +784,22 @@ fn two_run_boot_capture_with_trace(
     rom: &NormalizedRom,
     config: BootCaptureConfigV1,
 ) -> Result<(BootCaptureReceiptV1, IsolatedRun), BootCaptureError> {
-    let run1 = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
+    let mut run1 = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
     let run2 = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
     let receipt = verify_two_run_boot_capture(&run1.snapshot, &run2.snapshot)?;
-    require_fill_independence(rom, config, &run1)?;
+    if run1.executed_vas_by_bank != run2.executed_vas_by_bank
+        || run1.guest_written.words != run2.guest_written.words
+    {
+        return Err(BootCaptureError::NonDeterministicCapture {
+            reason: "executed VAs or guest-written word bitmap diverged between runs".to_owned(),
+        });
+    }
+    let trimmed = require_fill_independence(rom, config, &mut run1)?;
+    let receipt = if trimmed {
+        verify_two_run_boot_capture(&run1.snapshot, &run1.snapshot)?
+    } else {
+        receipt
+    };
     Ok((receipt, run1))
 }
 
@@ -1007,8 +1103,8 @@ pub(crate) fn run_verified_boot_capture_snapshot_v1(
     rom: &NormalizedRom,
     config: BootCaptureConfigV1,
 ) -> Result<BootCaptureRunSnapshotV1, BootCaptureError> {
-    let run = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
-    require_fill_independence(rom, config, &run)?;
+    let mut run = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
+    require_fill_independence(rom, config, &mut run)?;
     Ok(run.snapshot)
 }
 
@@ -1742,6 +1838,11 @@ struct CaptureThreadState {
     dom2: Option<BootCaptureDom2>,
     save_fill: u8,
     dom2_fault: Option<String>,
+    modeled_dpc_fill: u32,
+    modeled_dpc_read: bool,
+    modeled_sp_mem_fill: u32,
+    modeled_sp_dram_fill: u32,
+    modeled_sp_readback_read: bool,
     /// Retired instructions, the clock FlashRAM, PI write-latch, and AI deadlines run on.
     now: u64,
 }
@@ -1945,14 +2046,45 @@ impl CaptureThreadState {
             {
                 (phys == 0x0404_0010).then_some(0x0000_0001)
             }
-            0x0404_0000 => self.sp_regs.mem_addr(),
-            0x0404_0004 => self.sp_regs.dram_addr(),
+            0x0404_0000 => Some(match self.sp_regs.readback_mem_addr() {
+                Some(addr) => addr,
+                None => {
+                    self.modeled_sp_readback_read = true;
+                    self.modeled_sp_mem_fill
+                }
+            }),
+            0x0404_0004 => Some(match self.sp_regs.readback_dram_addr() {
+                Some(addr) => addr,
+                None => {
+                    self.modeled_sp_readback_read = true;
+                    self.modeled_sp_dram_fill
+                }
+            }),
             0x0404_0010 => Some(self.sp_regs.status()),
             0x0404_0014 | 0x0404_0018 | 0x0404_001c => Some(0),
             0x0408_0000 => Some(self.sp_pc),
-            // DPC status & read-only idle counters (DPC_STATUS, DPC_CLOCK,
-            // DPC_BUFBUSY, DPC_PIPEBUSY, DPC_TMEM); DPC_START/END/CURRENT fault.
-            0x0410_000c..=0x0410_001c => Some(0),
+            // Under CompleteModeledTasks, DPC_START/END/CURRENT read hardware
+            // reset 0 before any modeled graphics task runs (CPU writes to
+            // DPC_START/END still end capture). Once a modeled graphics task
+            // has run, real microcode would have written them, so reads are
+            // answered with `modeled_dpc_fill` and checked for bank
+            // independence via `require_fill_independence`. Under
+            // StopAtFirstLaunch they remain unmodeled faults.
+            0x0410_0000..=0x0410_0008
+                if !self.rsp_launch_policy.is_stop_at_first_launch() =>
+            {
+                if self.sp_regs.modeled_graphics_task_ran() {
+                    self.modeled_dpc_read = true;
+                    Some(self.modeled_dpc_fill)
+                } else {
+                    Some(0)
+                }
+            }
+            // DPC_STATUS reports command buffer ready (matching live
+            // `fabric_ops.rs`); read-only idle counters (DPC_CLOCK,
+            // DPC_BUFBUSY, DPC_PIPEBUSY, DPC_TMEM) remain 0.
+            0x0410_000c => Some(DPC_STATUS_CBUF_READY),
+            0x0410_0010..=0x0410_001c => Some(0),
             // MI registers
             0x0430_0000 => Some(0),
             0x0430_0004 => Some(0x0202_0102), // MI_VERSION_REG
@@ -2001,7 +2133,8 @@ impl CaptureThreadState {
             0x0480_0000 => Some(self.si_dram_addr),
             0x0480_0018 => Some(0), // SI_STATUS_REG: idle
             // All other registers (including SP_RD_LEN/SP_WR_LEN, PI_RD_LEN/WR_LEN,
-            // DPC_START/END) fail loudly rather than returning synthetic zeros.
+            // and DPC_START/END/CURRENT under StopAtFirstLaunch) fail loudly
+            // rather than returning synthetic zeros.
             _ => None,
         }
     }
@@ -2440,8 +2573,8 @@ pub fn execute_boot_capture_run(
     rom: &NormalizedRom,
     config: BootCaptureConfigV1,
 ) -> Result<BootCaptureRunSnapshotV1, BootCaptureError> {
-    let run = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
-    require_fill_independence(rom, config, &run)?;
+    let mut run = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
+    require_fill_independence(rom, config, &mut run)?;
     Ok(run.snapshot)
 }
 
@@ -2617,6 +2750,11 @@ fn execute_boot_capture_run_isolated(
         dom2: None,
         save_fill: fills.save,
         dom2_fault: None,
+        modeled_dpc_fill: fills.modeled_dpc,
+        modeled_dpc_read: false,
+        modeled_sp_mem_fill: fills.modeled_sp_mem,
+        modeled_sp_dram_fill: fills.modeled_sp_dram,
+        modeled_sp_readback_read: false,
         now: 0,
     });
 
@@ -2910,6 +3048,11 @@ fn execute_boot_capture_run_isolated(
                     pc,
                     detail: fault.to_string(),
                 })?;
+            ACTIVE_BOOT_CAPTURE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.sp_regs.complete_dma(sp_dma);
+                }
+            });
         }
         if let Some(si) = pending_si {
             if si.dram_phys.saturating_add(64) > MAX_BOOT_CAPTURE_RDRAM_BYTES {
@@ -3154,6 +3297,8 @@ fn execute_boot_capture_run_isolated(
                     .dom2
                     .as_ref()
                     .is_some_and(BootCaptureDom2::contents_read),
+                modeled_dpc: state.modeled_dpc_read,
+                modeled_sp_readback: state.modeled_sp_readback_read,
             },
         )
     });
@@ -5279,22 +5424,43 @@ mod tests {
             0xa1ac_0003, // sb  $t4, 3($t5)
         ]);
         patched.extend_from_slice(&ENTER_PAYLOAD);
-        // A save DMA into the span the payload is captured with.
-        let mut copied = PAYLOAD_DMA.to_vec();
-        copied.extend_from_slice(&[
+        // A save DMA that lands inside an untaken CFG-reachable arm of the payload
+        // (valid execution in both runs, but ProvenCode depends on save bytes).
+        let mut dma_into_code = vec![
             0x3c08_a460, // lui $t0, 0xa460
             0x3c09_0020, // lui $t1, 0x0020
-            0x3529_000c, // ori $t1, $t1, 0x000c
+            0xad09_0000, // sw  $t1, 0($t0)
+            0x3c09_1000, // lui $t1, 0x1000
+            0x3529_2000, // ori $t1, $t1, 0x2000
+            0xad09_0004, // sw  $t1, 4($t0)
+            0x2409_001b, // addiu $t1, $zero, 27 (28 bytes)
+            0xad09_000c, // sw  $t1, 0x0c($t0)
+            // Save DMA 4 bytes into untaken arm at 0x0020_0010:
+            0x3c09_0020, // lui $t1, 0x0020
+            0x3529_0010, // ori $t1, $t1, 0x0010
             0xad09_0000, // sw  $t1, 0($t0)
             0x3c09_0800, // lui $t1, 0x0800
             0xad09_0004, // sw  $t1, 4($t0)
-            0x2409_0007, // addiu $t1, $zero, 7
+            0x2409_0003, // addiu $t1, $zero, 3 (4 bytes)
             0xad09_000c, // sw  $t1, 0x0c($t0) (PI_WR_LEN)
-        ]);
-        copied.extend_from_slice(&ENTER_PAYLOAD);
+            0x0000_2025, // move $a0, $zero
+        ];
+        dma_into_code.extend_from_slice(&ENTER_PAYLOAD);
+        let branching_payload = [
+            0x1480_0003, // 0x00: bne   $a0, $zero, +3 (0x10)
+            0x0000_0000, // 0x04: nop
+            0x03e0_0008, // 0x08: jr    $ra
+            0x0000_0000, // 0x0c: nop
+            0x2402_0001, // 0x10: untaken arm overwritten by save DMA
+            0x03e0_0008, // 0x14: jr    $ra
+            0x0000_0000, // 0x18: nop
+        ];
         let config = BootCaptureConfigV1::stop_at_first_launch(4_096);
-        for boot in [patched, copied] {
-            let rom = rom_with_boot_and_payload(&boot, &RETURNING_PAYLOAD);
+        for (boot, payload) in [
+            (patched, RETURNING_PAYLOAD.as_slice()),
+            (dma_into_code, branching_payload.as_slice()),
+        ] {
+            let rom = rom_with_boot_and_payload(&boot, payload);
             for result in [
                 run_deterministic_boot_capture(&rom, config).map(|_| ()),
                 execute_boot_capture_run(&rom, config).map(|_| ()),
@@ -5305,6 +5471,30 @@ mod tests {
                 );
             }
         }
+        // A save DMA into non-code `.bss`/data adjacent to the payload is
+        // trimmed out before receipt publication so the published bank carries
+        // zero save-dependent bytes.
+        let mut copied_tail = PAYLOAD_DMA.to_vec();
+        copied_tail.extend_from_slice(&[
+            0x3c08_a460, // lui $t0, 0xa460
+            0x3c09_0020, // lui $t1, 0x0020
+            0x3529_000c, // ori $t1, $t1, 0x000c
+            0xad09_0000, // sw  $t1, 0($t0)
+            0x3c09_0800, // lui $t1, 0x0800
+            0xad09_0004, // sw  $t1, 4($t0)
+            0x2409_0007, // addiu $t1, $zero, 7
+            0xad09_000c, // sw  $t1, 0x0c($t0) (PI_WR_LEN)
+        ]);
+        copied_tail.extend_from_slice(&ENTER_PAYLOAD);
+        let tail_rom = rom_with_boot_and_payload(&copied_tail, &RETURNING_PAYLOAD);
+        let receipt = run_deterministic_boot_capture(&tail_rom, config)
+            .expect("save DMA into non-code tail must trim cleanly");
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].va_start, 0x8020_0000);
+        assert_eq!(receipt.banks[0].va_end, 0x8020_000c);
+        let snap = execute_boot_capture_run(&tail_rom, config)
+            .expect("single-run contrast must apply the same tail trim");
+        assert_eq!(snap.banks, receipt.banks);
     }
 
     #[test]
@@ -6849,6 +7039,632 @@ mod tests {
         assert!(
             matches!(&err, BootCaptureError::RspTaskModelRefused { pc: 0x8000_041c, detail } if detail.contains("type 4")),
             "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn dpc_status_reports_cbuf_ready_in_both_policies_and_unblocks_post_task_poll() {
+        let make_poll_rom = |launch_task: bool, poll_mask: u16| {
+            let mut boot = if launch_task {
+                rsp_task_launch_prefix(1)
+            } else {
+                Vec::new()
+            };
+            boot.extend_from_slice(&[
+                0x3c08_a410,                              // lui   $t0, 0xa410
+                0x8d09_000c,                              // lw    $t1, 0x0c($t0) (DPC_STATUS)
+                0x3129_0000 | u32::from(poll_mask),       // andi  $t1, $t1, poll_mask
+                0x1120_fffd,                              // beq   $t1, $zero, -3 (spin on lw)
+                0x0000_0000,                              // nop
+                // PI DMA ROM 0x2000..0x200c -> PA 0x0020_0000, then enter it.
+                0x3c08_a460, 0x3c09_0020, 0xad09_0000, 0x3c09_1000, 0x3529_2000, 0xad09_0004,
+                0x2409_000b, 0xad09_000c, 0x3c08_8020, 0x0100_0008, 0x0000_0000,
+            ]);
+            let payload = [0x2402_0001, 0x03e0_0008, 0x0000_0000];
+            rom_with_boot_and_payload(&boot, &payload)
+        };
+
+        // Polling DPC_STATUS_CBUF_READY (0x80) exits immediately under both policies.
+        let stop_receipt = run_deterministic_boot_capture(
+            &make_poll_rom(false, 0x0080),
+            BootCaptureConfigV1::stop_at_first_launch(256),
+        )
+        .expect("DPC_STATUS must report CBUF_READY under StopAtFirstLaunch");
+        assert_eq!(stop_receipt.banks.len(), 1);
+        assert_eq!(stop_receipt.banks[0].bank, "boot_capture_80200000");
+        assert_eq!(stop_receipt.rsp_modeled_tasks, 0);
+
+        let modeled_receipt = run_deterministic_boot_capture(
+            &make_poll_rom(true, 0x0080),
+            BootCaptureConfigV1::complete_modeled_tasks(256),
+        )
+        .expect("DPC_STATUS must report CBUF_READY after a modeled graphics task");
+        assert_eq!(modeled_receipt.banks.len(), 1);
+        assert_eq!(modeled_receipt.banks[0].bank, "boot_capture_80200000");
+        assert_eq!(modeled_receipt.rsp_modeled_tasks, 1);
+
+        // Negative controls: polling an unset bit (DPC_STATUS_CMD_BUSY = 0x40)
+        // spins until budget expiry with no captured banks in both policies.
+        assert_eq!(
+            run_deterministic_boot_capture(
+                &make_poll_rom(false, 0x0040),
+                BootCaptureConfigV1::stop_at_first_launch(256),
+            ),
+            Err(BootCaptureError::NoCapturedBanks)
+        );
+        assert_eq!(
+            run_deterministic_boot_capture(
+                &make_poll_rom(true, 0x0040),
+                BootCaptureConfigV1::complete_modeled_tasks(256),
+            ),
+            Err(BootCaptureError::NoCapturedBanks)
+        );
+    }
+
+    #[test]
+    fn modeled_policy_allows_dpc_and_sp_readback_while_strict_policy_and_writes_fail_closed() {
+        let mut boot: Vec<u32> = Vec::new();
+        let mut fail_fixups: Vec<usize> = Vec::new();
+        let emit_bne_fail = |boot: &mut Vec<u32>, fixups: &mut Vec<usize>, rs: u32, rt: u32| {
+            fixups.push(boot.len());
+            boot.push(0x1400_0000 | (rs << 21) | (rt << 16)); // bne rs, rt, fail
+            boot.push(0x0000_0000); // nop
+        };
+        // 1. Cold readback of DPC_START/END/CURRENT and SP_MEM_ADDR/SP_DRAM_ADDR == 0.
+        boot.extend_from_slice(&[
+            0x3c08_a410, // lui $t0, 0xa410
+            0x8d09_0000, // lw  $t1, 0x00($t0) (DPC_START)
+            0x8d0a_0004, // lw  $t2, 0x04($t0) (DPC_END)
+            0x012a_4825, // or  $t1, $t1, $t2
+            0x8d0a_0008, // lw  $t2, 0x08($t0) (DPC_CURRENT)
+            0x012a_4825, // or  $t1, $t1, $t2
+            0x3c0b_a404, // lui $t3, 0xa404
+            0x8d6a_0000, // lw  $t2, 0x00($t3) (SP_MEM_ADDR)
+            0x012a_4825, // or  $t1, $t1, $t2
+            0x8d6a_0004, // lw  $t2, 0x04($t3) (SP_DRAM_ADDR)
+            0x012a_4825, // or  $t1, $t1, $t2
+        ]);
+        emit_bne_fail(&mut boot, &mut fail_fixups, 9, 0); // $t1 != $zero
+
+        // 2. Write routine to DMEM 0x100, latch SP DMA addresses, confirm readback
+        //    is still 0 before DMA runs, then commit 16-byte DMEM -> RDRAM DMA.
+        boot.extend_from_slice(&[
+            0x3c0c_a400, // lui $t4, 0xa400
+            0x3c09_2402, // lui $t1, 0x2402
+            0x3529_0001, // ori $t1, $t1, 0x0001 (addiu $v0, $zero, 1)
+            0xad89_0100, // sw  $t1, 0x100($t4)
+            0x3c09_03e0, // lui $t1, 0x03e0
+            0x3529_0008, // ori $t1, $t1, 0x0008 (jr $ra)
+            0xad89_0104, // sw  $t1, 0x104($t4)
+            0xad80_0108, // sw  $zero, 0x108($t4)
+            0xad80_010c, // sw  $zero, 0x10c($t4)
+            0x3409_0100, // ori $t1, $zero, 0x100
+            0xad69_0000, // sw  $t1, 0($t3) (SP_MEM_ADDR latch)
+            0x3c09_0020, // lui $t1, 0x0020
+            0xad69_0004, // sw  $t1, 4($t3) (SP_DRAM_ADDR latch)
+            0x8d69_0000, // lw  $t1, 0($t3) (readback still 0 pre-DMA)
+            0x8d6a_0004, // lw  $t2, 4($t3) (readback still 0 pre-DMA)
+            0x012a_4825, // or  $t1, $t1, $t2
+        ]);
+        emit_bne_fail(&mut boot, &mut fail_fixups, 9, 0);
+
+        boot.extend_from_slice(&[
+            0x3409_000f, // ori $t1, $zero, 0xf (16 bytes)
+            0xad69_000c, // sw  $t1, 0xc($t3) (SP_WR_LEN)
+            0x8d69_0000, // lw  $t1, 0($t3) (SP_MEM_ADDR == 0x110)
+            0x340a_0110, // ori $t2, $zero, 0x110
+        ]);
+        emit_bne_fail(&mut boot, &mut fail_fixups, 9, 10);
+
+        boot.extend_from_slice(&[
+            0x8d69_0004, // lw  $t1, 4($t3) (SP_DRAM_ADDR == 0x0020_0010)
+            0x3c0a_0020, // lui $t2, 0x0020
+            0x354a_0010, // ori $t2, $t2, 0x0010
+        ]);
+        emit_bne_fail(&mut boot, &mut fail_fixups, 9, 10);
+
+        // 3. Launch a modeled graphics task, read SP_MEM_ADDR/SP_DRAM_ADDR in a
+        //    bank-independent telemetry sequence before the next CPU DMA, then commit
+        //    a fresh CPU SP DMA to re-establish SP DMA readback, and read
+        //    DPC_CURRENT/DPC_END in a bank-independent check (`DPC_CURRENT == DPC_END`).
+        boot.extend_from_slice(&rsp_task_launch_prefix(1));
+        boot.extend_from_slice(&[
+            0x3c0b_a404, // lui $t3, 0xa404
+            0x8d69_0000, // lw  $t1, 0($t3) (post-task SP_MEM_ADDR -> contrast fill)
+            0x8d6a_0004, // lw  $t2, 4($t3) (post-task SP_DRAM_ADDR -> contrast fill)
+            0x3c0d_8031, // lui $t5, 0x8031 (scratch telemetry slot, never executed)
+            0xada9_0000, // sw  $t1, 0($t5)
+            0xadaa_0004, // sw  $t2, 4($t5)
+            0x3409_0200, // ori $t1, $zero, 0x200
+            0xad69_0000, // sw  $t1, 0($t3) (SP_MEM_ADDR latch)
+            0x3c09_0030, // lui $t1, 0x0030
+            0xad69_0004, // sw  $t1, 4($t3) (SP_DRAM_ADDR latch)
+            0x3409_0007, // ori $t1, $zero, 7 (8 bytes RDRAM -> DMEM)
+            0xad69_0008, // sw  $t1, 8($t3) (SP_RD_LEN)
+            0x8d69_0000, // lw  $t1, 0($t3) (SP_MEM_ADDR restored to 0x208)
+            0x340a_0208, // ori $t2, $zero, 0x208
+        ]);
+        emit_bne_fail(&mut boot, &mut fail_fixups, 9, 10);
+
+        boot.extend_from_slice(&[
+            0x8d69_0004, // lw  $t1, 4($t3) (SP_DRAM_ADDR restored to 0x0030_0008)
+            0x3c0a_0030, // lui $t2, 0x0030
+            0x354a_0008, // ori $t2, $t2, 0x0008
+        ]);
+        emit_bne_fail(&mut boot, &mut fail_fixups, 9, 10);
+
+        boot.extend_from_slice(&[
+            0x3c08_a410, // lui $t0, 0xa410
+            0x8d09_0004, // lw  $t1, 0x04($t0) (DPC_END -> fill)
+            0x8d0a_0008, // lw  $t2, 0x08($t0) (DPC_CURRENT -> same fill)
+        ]);
+        emit_bne_fail(&mut boot, &mut fail_fixups, 9, 10);
+
+        boot.extend_from_slice(&[
+            0x3c08_8020, // lui $t0, 0x8020
+            0x0100_0008, // jr  $t0
+            0x0000_0000, // nop
+        ]);
+        let fail_idx = boot.len();
+        boot.extend_from_slice(&[0x03e0_0008, 0x0000_0000]); // fail: jr $ra; nop
+        for idx in fail_fixups {
+            let delta = (fail_idx as i32 - (idx as i32 + 1)) as u16;
+            boot[idx] |= u32::from(delta);
+        }
+
+        let rom = rom_with_boot_and_payload(&boot, &[]);
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::complete_modeled_tasks(4_096),
+        )
+        .expect("bank-independent post-task SP/DPC reads and post-DMA SP readback must succeed");
+        assert_eq!(receipt.rsp_modeled_tasks, 1);
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].bank, "boot_capture_80200000");
+
+        // B1 negative control: a capture whose banks depend on post-task
+        // SP_MEM_ADDR or SP_DRAM_ADDR readback before the next CPU SP DMA commits
+        // (even after rewriting latches without starting a DMA) must be refused
+        // by the contrast rerun.
+        for (task_type, reg_off) in [(1u32, 0u16), (1u32, 4u16), (2u32, 0u16), (2u32, 4u16)] {
+            let mut dep = rsp_task_launch_prefix(task_type);
+            dep.extend_from_slice(&[
+                0x3c0b_a404,                       // lui $t3, 0xa404
+                0x3409_0100,                       // ori $t1, $zero, 0x100
+                0xad69_0000,                       // sw  $t1, 0($t3) (latch only)
+                0xad69_0004,                       // sw  $t1, 4($t3) (latch only)
+                0x8d69_0000 | u32::from(reg_off),  // lw  $t1, reg_off($t3)
+                0x1520_000c,                       // bne $t1, $zero, skip_dma
+                0x0000_0000,                       // nop
+                // PI DMA ROM 0x2000..0x200c -> PA 0x0020_0000, then enter it.
+                0x3c08_a460, 0x3c09_0020, 0xad09_0000, 0x3c09_1000, 0x3529_2000, 0xad09_0004,
+                0x2409_000b, 0xad09_000c, 0x3c08_8020, 0x0100_0008, 0x0000_0000,
+                0x03e0_0008, // skip_dma: jr $ra
+                0x0000_0000, // nop
+            ]);
+            let payload = [0x2402_0001, 0x03e0_0008, 0x0000_0000];
+            let err = run_deterministic_boot_capture(
+                &rom_with_boot_and_payload(&dep, &payload),
+                BootCaptureConfigV1::complete_modeled_tasks(1_024),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, BootCaptureError::ModeledSpReadbackDependentCapture { .. }),
+                "SP-readback-dependent capture post-task (task={task_type}, off={reg_off}) must refuse, got {err:?}"
+            );
+        }
+
+        // B2 negative control: a capture whose banks depend on post-graphics-task
+        // DPC_START/END/CURRENT must be refused by the contrast rerun.
+        for reg_off in [0x0000u16, 0x0004u16, 0x0008u16] {
+            let mut dep = rsp_task_launch_prefix(1);
+            dep.extend_from_slice(&[
+                0x3c08_a410,                     // lui $t0, 0xa410
+                0x8d09_0000 | u32::from(reg_off), // lw  $t1, reg_off($t0)
+                0x1520_000c,                     // bne $t1, $zero, skip_dma (+12 -> jr $ra)
+                0x0000_0000,                     // nop
+                // PI DMA ROM 0x2000..0x200c -> PA 0x0020_0000, then enter it.
+                0x3c08_a460, 0x3c09_0020, 0xad09_0000, 0x3c09_1000, 0x3529_2000, 0xad09_0004,
+                0x2409_000b, 0xad09_000c, 0x3c08_8020, 0x0100_0008, 0x0000_0000,
+                0x03e0_0008, // skip_dma: jr $ra
+                0x0000_0000, // nop
+            ]);
+            let payload = [0x2402_0001, 0x03e0_0008, 0x0000_0000];
+            let err = run_deterministic_boot_capture(
+                &rom_with_boot_and_payload(&dep, &payload),
+                BootCaptureConfigV1::complete_modeled_tasks(1_024),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, BootCaptureError::ModeledDpcDependentCapture { .. }),
+                "DPC-dependent capture after graphics task (off={reg_off:#x}) must refuse, got {err:?}"
+            );
+        }
+
+        // Audio-only modeled tasks do not touch DPC, so branching on DPC_CURRENT == 0
+        // after M_AUDTASK remains hardware-established and admits cleanly.
+        let mut aud = rsp_task_launch_prefix(2);
+        aud.extend_from_slice(&[
+            0x3c08_a410, // lui $t0, 0xa410
+            0x8d09_0008, // lw  $t1, 0x08($t0) (DPC_CURRENT == 0)
+            0x1520_000c, // bne $t1, $zero, skip_dma
+            0x0000_0000, // nop
+            0x3c08_a460, 0x3c09_0020, 0xad09_0000, 0x3c09_1000, 0x3529_2000, 0xad09_0004,
+            0x2409_000b, 0xad09_000c, 0x3c08_8020, 0x0100_0008, 0x0000_0000,
+            0x03e0_0008, 0x0000_0000,
+        ]);
+        let aud_receipt = run_deterministic_boot_capture(
+            &rom_with_boot_and_payload(&aud, &[0x2402_0001, 0x03e0_0008, 0x0000_0000]),
+            BootCaptureConfigV1::complete_modeled_tasks(1_024),
+        )
+        .expect("DPC_CURRENT remains reset 0 after audio-only modeled task");
+        assert_eq!(aud_receipt.rsp_modeled_tasks, 1);
+        assert_eq!(aud_receipt.banks.len(), 1);
+
+        // Negative controls under StopAtFirstLaunch: reading DPC_START/END/CURRENT
+        // and SP_MEM_ADDR/SP_DRAM_ADDR still faults loudly.
+        for (hi, lo) in [
+            (0xa410u16, 0x0000u16), // DPC_START
+            (0xa410u16, 0x0004u16), // DPC_END
+            (0xa410u16, 0x0008u16), // DPC_CURRENT
+            (0xa404u16, 0x0000u16), // SP_MEM_ADDR
+            (0xa404u16, 0x0004u16), // SP_DRAM_ADDR
+        ] {
+            let probe = [
+                0x3c08_0000 | u32::from(hi), // lui $t0, hi
+                0x8d09_0000 | u32::from(lo), // lw  $t1, lo($t0)
+                0x03e0_0008,                 // jr  $ra
+                0x0000_0000,                 // nop
+            ];
+            let err = run_deterministic_boot_capture(
+                &rom_with_boot_and_payload(&probe, &[]),
+                BootCaptureConfigV1::stop_at_first_launch(128),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, BootCaptureError::ExecutionFault { .. }),
+                "StopAtFirstLaunch read of {hi:#x}:{lo:#x} must fault loudly, got {err:?}"
+            );
+        }
+
+        // Negative controls under CompleteModeledTasks: SP_RD_LEN/SP_WR_LEN reads
+        // and DPC_START/END/CURRENT writes still fail closed.
+        for (hi, lo, is_write) in [
+            (0xa404u16, 0x0008u16, false), // SP_RD_LEN read
+            (0xa404u16, 0x000cu16, false), // SP_WR_LEN read
+            (0xa410u16, 0x0000u16, true),  // DPC_START write
+            (0xa410u16, 0x0004u16, true),  // DPC_END write
+            (0xa410u16, 0x0008u16, true),  // DPC_CURRENT write
+        ] {
+            let op = if is_write { 0xad00_0000 } else { 0x8d09_0000 };
+            let probe = [
+                0x3c08_0000 | u32::from(hi), // lui $t0, hi
+                op | u32::from(lo),          // sw/lw
+                0x03e0_0008,                 // jr  $ra
+                0x0000_0000,                 // nop
+            ];
+            let err = run_deterministic_boot_capture(
+                &rom_with_boot_and_payload(&probe, &[]),
+                BootCaptureConfigV1::complete_modeled_tasks(128),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, BootCaptureError::ExecutionFault { .. }),
+                "CompleteModeledTasks {} of {hi:#x}:{lo:#x} must fault loudly, got {err:?}",
+                if is_write { "write" } else { "read" }
+            );
+        }
+    }
+
+    #[test]
+    fn w4_contrast_trims_fill_dependent_bss_tail_and_preserves_rederivation() {
+        // Case 1: Post-task SP_DRAM_ADDR + DPC_CURRENT written into a `.bss`
+        // telemetry tail inside the same contiguous guest-written span as code.
+        // Code lives at [0x8020_0000, 0x8020_0010), immutable padding at
+        // [0x8020_0010, 0x8020_0040), and fill-dependent `.bss` telemetry at
+        // [0x8020_0040, 0x8020_0050) (DPC_CURRENT at +0x40, SP_DRAM_ADDR at
+        // +0x44, SP_MEM_ADDR at +0x48, trailing zero at +0x4c).
+        let mut boot = rsp_task_launch_prefix(1);
+        boot.extend_from_slice(&[
+            // PI DMA 0x50 bytes from ROM 0x2000 -> PA 0x0020_0000 (contiguous span).
+            0x3c08_a460, // lui   $t0, 0xa460
+            0x3c09_0020, // lui   $t1, 0x0020
+            0xad09_0000, // sw    $t1, 0($t0) (PI_DRAM_ADDR)
+            0x3c09_1000, // lui   $t1, 0x1000
+            0x3529_2000, // ori   $t1, $t1, 0x2000
+            0xad09_0004, // sw    $t1, 4($t0) (PI_CART_ADDR)
+            0x2409_004f, // addiu $t1, $zero, 0x4f (80 bytes)
+            0xad09_000c, // sw    $t1, 12($t0) (PI_WR_LEN)
+            // Store post-task DPC_CURRENT, SP_DRAM_ADDR, SP_MEM_ADDR into `.bss` tail.
+            0x3c0a_8020, // lui   $t2, 0x8020
+            0x3c0b_a410, // lui   $t3, 0xa410
+            0x8d6c_0008, // lw    $t4, 8($t3) (DPC_CURRENT)
+            0xad4c_0040, // sw    $t4, 0x40($t2)
+            0x3c0b_a404, // lui   $t3, 0xa404
+            0x8d6c_0004, // lw    $t4, 4($t3) (SP_DRAM_ADDR)
+            0xad4c_0044, // sw    $t4, 0x44($t2)
+            0x8d6c_0000, // lw    $t4, 0($t3) (SP_MEM_ADDR)
+            0xad4c_0048, // sw    $t4, 0x48($t2)
+            // Enter code at 0x8020_0000.
+            0x0140_0008, // jr    $t2
+            0x0000_0000, // nop
+        ]);
+        let mut payload = vec![0u32; 20]; // 80 bytes
+        payload[0] = 0x2402_0007; // addiu $v0, $zero, 7
+        payload[1] = 0x03e0_0008; // jr    $ra
+        payload[2] = 0x0000_0000; // nop
+        let rom = rom_with_boot_and_payload(&boot, &payload);
+
+        let config = BootCaptureConfigV1::complete_modeled_tasks(4_096);
+        let receipt = run_deterministic_boot_capture(&rom, config)
+            .expect("fill-dependent .bss tail must trim cleanly and pass contrast");
+        assert_eq!(receipt.rsp_modeled_tasks, 1);
+        assert_eq!(receipt.banks.len(), 1);
+        let bank = &receipt.banks[0];
+        assert_eq!(bank.bank, "boot_capture_80200000");
+        assert_eq!(bank.va_start, 0x8020_0000);
+        assert_eq!(
+            bank.va_end, 0x8020_0040,
+            "fill-dependent .bss words [0x8020_0040..0x8020_0050) must be trimmed"
+        );
+        assert_eq!(bank.bytes.len(), 0x40);
+        verify_live_rdram_against_boot_capture_bank(bank, &bank.bytes)
+            .expect("trimmed bank SHA-256 must verify against immutable bytes");
+
+        // Admission and cold uncached re-derivation must match trimmed bytes exactly,
+        // and requesting bytes reaching into the trimmed `.bss` tail must fail closed.
+        let mut facts = FactDb::new();
+        seed_synthetic_boot_bank_facts(&mut facts);
+        admit_boot_capture_receipt(&rom, &mut facts, &receipt)
+            .expect("trimmed receipt must admit cleanly into FactDb");
+        let rederived = rederive_boot_capture_physical_span_v1(
+            &rom,
+            config,
+            bank.physical_start,
+            bank.va_end - bank.va_start,
+            bank.generation,
+        )
+        .expect("cold uncached re-derivation of trimmed span must succeed");
+        assert_eq!(rederived, bank.bytes);
+        assert!(
+            matches!(
+                rederive_boot_capture_physical_span_v1(&rom, config, 0x0020_0000, 0x50, 0),
+                Err(BootCaptureError::RederivationFailed { .. })
+            ),
+            "re-derivation must refuse spans extending into trimmed fill-dependent .bss"
+        );
+
+        // Case 2: PI Domain 2 SRAM save word copied into a `.bss` tail inside the
+        // captured span must also trim cleanly and pass save contrast.
+        let save_boot = [
+            0x3c08_a460, // lui   $t0, 0xa460
+            0x3c09_0020, // lui   $t1, 0x0020
+            0xad09_0000, // sw    $t1, 0($t0)
+            0x3c09_1000, // lui   $t1, 0x1000
+            0x3529_2000, // ori   $t1, $t1, 0x2000
+            0xad09_0004, // sw    $t1, 4($t0)
+            0x2409_004f, // addiu $t1, $zero, 0x4f (80 bytes)
+            0xad09_000c, // sw    $t1, 12($t0)
+            0x3c0b_a800, // lui   $t3, 0xa800 (PI Dom2 SRAM)
+            0x8d6c_0000, // lw    $t4, 0($t3) (erased 0xff.. vs contrast 0x5a..)
+            0x3c0a_8020, // lui   $t2, 0x8020
+            0xad4c_0040, // sw    $t4, 0x40($t2) (save buffer in .bss tail)
+            0x0140_0008, // jr    $t2
+            0x0000_0000, // nop
+        ];
+        let save_rom = rom_with_boot_and_payload(&save_boot, &payload);
+        let save_receipt = run_deterministic_boot_capture(
+            &save_rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .expect("SRAM save word in non-code .bss tail must trim cleanly");
+        assert_eq!(save_receipt.banks.len(), 1);
+        assert_eq!(save_receipt.banks[0].va_start, 0x8020_0000);
+        assert_eq!(save_receipt.banks[0].va_end, 0x8020_0040);
+    }
+
+    #[test]
+    fn w4_contrast_refuses_fill_dependent_code_word_and_jump_table_word() {
+        // Case A: Executed instruction word depends on post-task SP_DRAM_ADDR.
+        let mut exec_code_boot = rsp_task_launch_prefix(1);
+        exec_code_boot.extend_from_slice(&[
+            0x3c08_a404, // lui   $t0, 0xa404
+            0x8d09_0004, // lw    $t1, 4($t0) (SP_DRAM_ADDR)
+            0x3129_00ff, // andi  $t1, $t1, 0x00ff
+            0x3c0a_2402, // lui   $t2, 0x2402 (addiu $v0, $zero, imm)
+            0x0149_5025, // or    $t2, $t2, $t1 (instruction word depends on fill!)
+            0x3c0b_8020, // lui   $t3, 0x8020
+            0xad6a_0000, // sw    $t2, 0($t3)
+            0x3c0c_03e0, // lui   $t4, 0x03e0
+            0x358c_0008, // ori   $t4, $t4, 0x0008 (jr $ra)
+            0xad6c_0004, // sw    $t4, 4($t3)
+            0xad60_0008, // sw    $zero, 8($t3)
+            0x0160_0008, // jr    $t3
+            0x0000_0000, // nop
+        ]);
+        let err_exec = run_deterministic_boot_capture(
+            &rom_with_boot_and_payload(&exec_code_boot, &[]),
+            BootCaptureConfigV1::complete_modeled_tasks(4_096),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_exec, BootCaptureError::ModeledSpReadbackDependentCapture { .. }),
+            "fill-dependent executed instruction must fail closed, got {err_exec:?}"
+        );
+
+        // Case B: Untaken CFG-reachable branch arm instruction depends on post-task SP_DRAM_ADDR.
+        // Code at 0x8020_0000 executes `bne $a0, $zero, 0x8020_0010; nop; jr $ra; nop;` with
+        // $a0 == 0 so 0x8020_0010 is NOT executed, but IS CFG-reachable ProvenCode.
+        let mut untaken_boot = rsp_task_launch_prefix(1);
+        untaken_boot.extend_from_slice(&[
+            0x3c08_a460, 0x3c09_0020, 0xad09_0000, 0x3c09_1000, 0x3529_2000, 0xad09_0004,
+            0x2409_001f, 0xad09_000c, // PI DMA 32 bytes ROM 0x2000 -> PA 0x0020_0000
+            0x3c08_a404,              // lui   $t0, 0xa404
+            0x8d09_0004,              // lw    $t1, 4($t0) (SP_DRAM_ADDR)
+            0x3129_00ff,              // andi  $t1, $t1, 0x00ff
+            0x3c0a_2402,              // lui   $t2, 0x2402
+            0x0149_5025,              // or    $t2, $t2, $t1
+            0x3c0b_8020,              // lui   $t3, 0x8020
+            0xad6a_0010,              // sw    $t2, 0x10($t3) (untaken arm instruction!)
+            0x0000_2025,              // move  $a0, $zero
+            0x0160_0008,              // jr    $t3
+            0x0000_0000,              // nop
+        ]);
+        let untaken_payload = [
+            0x1480_0003, // 0x00: bne   $a0, $zero, +3 (0x10)
+            0x0000_0000, // 0x04: nop
+            0x03e0_0008, // 0x08: jr    $ra
+            0x0000_0000, // 0x0c: nop
+            0x2402_0000, // 0x10: addiu $v0, $zero, <overwritten>
+            0x03e0_0008, // 0x14: jr    $ra
+            0x0000_0000, // 0x18: nop
+            0x0000_0000, // 0x1c: nop
+        ];
+        let err_untaken = run_deterministic_boot_capture(
+            &rom_with_boot_and_payload(&untaken_boot, &untaken_payload),
+            BootCaptureConfigV1::complete_modeled_tasks(4_096),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_untaken,
+                BootCaptureError::ModeledSpReadbackDependentCapture { .. }
+            ),
+            "fill-dependent untaken CFG code word must fail closed, got {err_untaken:?}"
+        );
+
+        // Case C: Jump-table slot (even for an UNTAKEN switch case!) depends on post-task
+        // SP_DRAM_ADDR. Runtime enters with $a0 = 0 (executes jtbl[0] -> case0), while
+        // jtbl[1] at 0x8020_0044 holds 0x8020_0034 when SP_DRAM_ADDR == 0 and 0x8020_0028
+        // when SP_DRAM_ADDR != 0. Must fail closed rather than trimming the jump table.
+        let mut jtbl_boot = rsp_task_launch_prefix(1);
+        jtbl_boot.extend_from_slice(&[
+            0x3c08_a460, 0x3c09_0020, 0xad09_0000, 0x3c09_1000, 0x3529_2000, 0xad09_0004,
+            0x2409_0047, 0xad09_000c, // PI DMA 72 bytes ROM 0x2000 -> PA 0x0020_0000
+            0x3c08_a404,              // lui   $t0, 0xa404
+            0x8d09_0004,              // lw    $t1, 4($t0) (SP_DRAM_ADDR)
+            0x3c0b_8020,              // lui   $t3, 0x8020
+            0x1120_0003,              // beq   $t1, $zero, keep_case0 (+3)
+            0x0000_0000,              // nop
+            0x256a_0028,              // addiu $t2, $t3, 0x28 (default target)
+            0xad6a_0044,              // sw    $t2, 0x44($t3) (overwrite jtbl[1]!)
+            // keep_case0:
+            0x0000_2025,              // move  $a0, $zero (always executes case 0)
+            0x0160_0008,              // jr    $t3
+            0x0000_0000,              // nop
+        ]);
+        let jtbl_payload = [
+            0x2c88_0002, // 0x00: sltiu $t0, $a0, 2
+            0x1100_0008, // 0x04: beq   $t0, $zero, +8 (0x28)
+            0x0000_0000, // 0x08: nop
+            0x0004_4880, // 0x0c: sll   $t1, $a0, 2
+            0x3c0a_8020, // 0x10: lui   $t2, 0x8020
+            0x254a_0040, // 0x14: addiu $t2, $t2, 0x40
+            0x0149_5021, // 0x18: addu  $t2, $t2, $t1
+            0x8d4a_0000, // 0x1c: lw    $t2, 0($t2)
+            0x0140_0008, // 0x20: jr    $t2
+            0x0000_0000, // 0x24: nop
+            0x2402_0000, // 0x28: addiu $v0, $zero, 0 (default)
+            0x03e0_0008, // 0x2c: jr    $ra
+            0x0000_0000, // 0x30: nop
+            0x2402_0001, // 0x34: addiu $v0, $zero, 1 (case 0)
+            0x03e0_0008, // 0x38: jr    $ra
+            0x0000_0000, // 0x3c: nop
+            0x8020_0034, // 0x40: jtbl[0] -> case 0
+            0x8020_0034, // 0x44: jtbl[1] -> case 0 (or 0x8020_0028 in contrast!)
+        ];
+        let err_jtbl = run_deterministic_boot_capture(
+            &rom_with_boot_and_payload(&jtbl_boot, &jtbl_payload),
+            BootCaptureConfigV1::complete_modeled_tasks(4_096),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_jtbl, BootCaptureError::ModeledSpReadbackDependentCapture { .. }),
+            "fill-dependent jump-table word must fail closed, got {err_jtbl:?}"
+        );
+    }
+
+    #[test]
+    fn w4_contrast_splits_interior_fill_dependent_bss_between_two_code_segments() {
+        // Code A at [0x8020_0000, 0x8020_0024) calls executed Code B at 0x8020_0028
+        // and has an untaken branch tail-jumping to Code C at 0x8020_0034. A
+        // fill-dependent SP_DRAM_ADDR word sits in the middle at 0x8020_0024.
+        // Contrast trimming must split into two banks (`boot_capture_80200000`
+        // and `boot_capture_80200028`) excluding 0x8020_0024, preserve Code C's
+        // incoming root, admit cleanly, and re-derive both spans cold.
+        let mut boot = rsp_task_launch_prefix(1);
+        boot.extend_from_slice(&[
+            0x3c08_a460, 0x3c09_0020, 0xad09_0000, 0x3c09_1000, 0x3529_2000, 0xad09_0004,
+            0x2409_003f, 0xad09_000c, // PI DMA 64 bytes ROM 0x2000 -> PA 0x0020_0000
+            0x3c08_a404,              // lui   $t0, 0xa404
+            0x8d09_0004,              // lw    $t1, 4($t0) (SP_DRAM_ADDR)
+            0x3c0a_8020,              // lui   $t2, 0x8020
+            0xad49_0024,              // sw    $t1, 0x24($t2) (interior .bss word)
+            0x0000_2025,              // move  $a0, $zero
+            0x0140_0008,              // jr    $t2
+            0x0000_0000,              // nop
+        ]);
+        let payload = [
+            // Code A [0x8020_0000..0x8020_0024):
+            0x1480_0005, // 0x00: bne   $a0, $zero, +5 (lands at 0x18)
+            0x03e0_8025, // 0x04: move  $s0, $ra
+            0x0c08_000a, // 0x08: jal   0x8020_0028 (Code B)
+            0x0000_0000, // 0x0c: nop
+            0x0200_0008, // 0x10: jr    $s0
+            0x0000_0000, // 0x14: nop
+            0x0808_000d, // 0x18: j     0x8020_0034 (untaken tail to Code C)
+            0x0000_0000, // 0x1c: nop
+            0x0000_0000, // 0x20: padding
+            // Interior fill-dependent `.bss` word at 0x8020_0024:
+            0x0000_0000, // 0x24: overwritten with SP_DRAM_ADDR
+            // Code B [0x8020_0028..0x8020_0034):
+            0x2402_0001, // 0x28: addiu $v0, $zero, 1
+            0x03e0_0008, // 0x2c: jr    $ra
+            0x0000_0000, // 0x30: nop
+            // Code C [0x8020_0034..0x8020_0040):
+            0x2402_0002, // 0x34: addiu $v0, $zero, 2
+            0x03e0_0008, // 0x38: jr    $ra
+            0x0000_0000, // 0x3c: nop
+        ];
+        let rom = rom_with_boot_and_payload(&boot, &payload);
+        let config = BootCaptureConfigV1::complete_modeled_tasks(4_096);
+        let receipt = run_deterministic_boot_capture(&rom, config)
+            .expect("interior fill-dependent .bss word must split into two clean code banks");
+        assert_eq!(receipt.banks.len(), 2);
+        assert_eq!(receipt.banks[0].bank, "boot_capture_80200000");
+        assert_eq!(receipt.banks[0].va_start, 0x8020_0000);
+        assert_eq!(receipt.banks[0].va_end, 0x8020_0024);
+        assert_eq!(receipt.banks[1].bank, "boot_capture_80200028");
+        assert_eq!(receipt.banks[1].va_start, 0x8020_0028);
+        assert_eq!(receipt.banks[1].va_end, 0x8020_0040);
+        assert!(
+            receipt.banks[1].seed_roots.contains(&0x8020_0028)
+                && receipt.banks[1].seed_roots.contains(&0x8020_0034),
+            "second split bank must retain both executed Code B and incoming-CFG Code C roots: {:?}",
+            receipt.banks[1].seed_roots
+        );
+
+        let mut facts = FactDb::new();
+        seed_synthetic_boot_bank_facts(&mut facts);
+        admit_boot_capture_receipt(&rom, &mut facts, &receipt)
+            .expect("split receipt must admit cleanly into FactDb");
+        for bank in &receipt.banks {
+            let rederived = rederive_boot_capture_physical_span_v1(
+                &rom,
+                config,
+                bank.physical_start,
+                bank.va_end - bank.va_start,
+                bank.generation,
+            )
+            .expect("cold re-derivation of split bank must succeed");
+            assert_eq!(rederived, bank.bytes);
+        }
+        assert!(
+            matches!(
+                rederive_boot_capture_physical_span_v1(&rom, config, 0x0020_0024, 4, 0),
+                Err(BootCaptureError::RederivationFailed { .. })
+            ),
+            "excluded interior .bss word must not be re-derivable"
         );
     }
 

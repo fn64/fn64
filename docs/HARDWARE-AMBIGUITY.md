@@ -2104,26 +2104,60 @@ that path.
 
 ## 59. State the deterministic boot capture cannot establish
 
-- **Decision** (`require_fill_independence` and `RunFills` in
-  `crates/fn64-discover-core/src/boot_capture.rs`).
+- **Decision** (`require_fill_independence` / `RunFills` / `Unestablished` in
+  `crates/fn64-discover-core/src/boot_capture.rs`, `SpRegisterFile` in
+  `crates/fn64-discover-core/src/boot_capture/rsp_task_model.rs`, and
+  `crates/fn64-discover-core/src/boot_capture/contrast.rs`).
   1. SP memory is seeded with the measured IPL3 exit banks of entries 10 and
      14. A build with no measured exit leaves every word unmeasured. A read of
      such a word is answered with `0x00000000`, and the capture is rerun with
      `0xa5a55a5a`.
   2. The cartridge save starts erased to `0xff`. A result that depends on its
      contents makes the capture rerun erased to `0x5a`.
-  Either capture is refused unless every run captures byte-identical banks.
-  None of the four values is a claim about hardware.
+  3. Under `CompleteModeledTasks`, `DPC_STATUS` reports `DPC_STATUS_CBUF_READY`
+     (`0x80`, across both policies, matching live `fn64-runtime`), and
+     `DPC_START`/`DPC_END`/`DPC_CURRENT` read hardware reset `0x00000000`
+     before the first modeled graphics task. Once a modeled graphics task has
+     run, unmodeled RSP microcode would have written them, so reads are answered
+     with `0x00000000` and rerun with hardware-masked `0x005a5a58`.
+  4. Under `CompleteModeledTasks`, `SP_MEM_ADDR`/`SP_DRAM_ADDR` readback resets
+     to `0x00000000`, advances to `readback_at_end` on each CPU SP DMA commit
+     (matching live `SpDmaReadback`), and becomes unestablished after every
+     modeled task until the next CPU SP DMA commits. Post-task reads before the
+     next CPU SP DMA are answered with `0x00000000` and rerun with distinct
+     hardware-masked fills (`0x15a8` for `SP_MEM_ADDR`, `0x00a53c98` for
+     `SP_DRAM_ADDR`).
+  5. When a run reads multiple unestablished axes, capture tests every non-empty
+     subset of the observed axes (up to 15 subsets), ordered by subset size
+     (singles first for exact attribution, then pairs, triples, and all four)
+     so multi-input cancellations cannot hide dependence. None of the fill
+     values is a claim about hardware.
+  6. Raw byte-identical banks across contrast reruns keep the fast path
+     unchanged. When a bank's raw bytes differ across contrast runs, capture
+     still refuses (emitting a single-line `boot-capture-contrast-diff.v1` JSON
+     diagnostic on stderr) unless `superseded_banks`, bank set, geometry,
+     generations, `seed_roots`, `executed_vas`, and value-set-closed CFGs plus
+     indirect/jump-table resolutions (`reconcile::analyze_captured_bank`) are
+     100% identical across runs and every differing aligned word is strictly
+     non-protected and guest-written in both runs; all accumulated
+     fill-dependent non-code `.bss`/data words are then trimmed or split out
+     before computing `bytes_sha256` and sealing the receipt.
 - **Sources.** No allowed source settles SP memory after an unmeasured IPL3,
-  or what a player's cartridge holds.
+  what a player's cartridge holds, or post-task `DPC_START`/`DPC_END`/`DPC_CURRENT`
+  and `SP_MEM_ADDR`/`SP_DRAM_ADDR` values without executing RSP microcode.
+  Pre-task reset `0`, `DPC_STATUS_CBUF_READY` (`0x80`), and CPU SP DMA
+  `readback_at_end` match `fn64-runtime` (`fabric_ops.rs` / `SpDmaReadback`).
 - **Alternatives.** Fault on the first read, as capture did before. Assume one
-  fill.
-- **Limit.** Two values cannot prove independence. A branch on any third value
-  takes the same arm in both runs, so a loader keyed to a particular save
-  signature is captured as an empty save sends it.
-- **Affected ROMs.** 59875835b9a5 and f9ad43f64c3a faulted on an SP read
+  fill. Compare whole-span raw bytes including mutable `.bss` telemetry/save
+  buffers (which spuriously refuses fills that never reach code or CFGs).
+- **Limit.** Two values per axis cannot prove full value-domain independence.
+  A branch on any third value takes the same arm in both runs, so a loader
+  keyed to a particular save signature is captured as an empty save sends it.
+- **Affected ROMs.** `59875835b9a5` and `f9ad43f64c3a` faulted on an SP read
   before the measured banks were seeded (reported in FactoryOS 1023; not
-  rerun here).
+  rerun here). `ddb39ce144e3` stores post-task `SP_DRAM_ADDR` into a `.bss`
+  telemetry ring buffer inside `boot_capture_00100400`, which contrast-trims
+  cleanly to `[0x00100400, 0x0015bc88)` and passes Stage A (`u=0`).
 - **Capture.** Dump both SP banks at the entry point for each unmeasured IPL3
   build.
 

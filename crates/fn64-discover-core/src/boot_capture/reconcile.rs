@@ -36,13 +36,13 @@ use crate::banks::{
     discover_boot_bank, materialize_rom_range_bounded, BootBankDiscovery, BOOT_COPY_ROM_START,
     BOOT_COPY_SIZE,
 };
-use crate::cfg::{BlockTerminator, Cfg, WordClass};
+use crate::cfg::{classify_control, BlockTerminator, Cfg, ControlOp, WordClass};
 use crate::facts::{
     evaluated_image_receipt_sha256_v1, function_entry_subject, BankBackingV1,
     EvaluatedImageReceiptV1, Fact, FactDb, ProofState, ProvenBankImageV1, RomAddressSpace,
 };
 use crate::materialized_image::{evaluate_materialized_image_v1, MaterializedImageLimitsV1};
-use crate::resolve::build_cfg_value_set_closed;
+use crate::resolve::{build_cfg_value_set_closed, IndirectResolution};
 use crate::NormalizedRom;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -302,13 +302,18 @@ fn is_swappable_proven_bank(
         })
 }
 
-struct CapturedBankCodeAnalysis {
-    executed_vas: BTreeSet<u32>,
-    code_words: BTreeSet<u32>,
-    cfg: Cfg,
+pub(super) struct CapturedBankCodeAnalysis {
+    pub(super) executed_vas: BTreeSet<u32>,
+    pub(super) code_words: BTreeSet<u32>,
+    /// Every aligned word VA in the bank whose value participates in executable
+    /// code, CFG basic blocks, non-`Unknown` word classifications, or resolved
+    /// indirect/jump-table memory loads.
+    pub(super) protected_words: BTreeSet<u32>,
+    pub(super) cfg: Cfg,
+    pub(super) indirect: Vec<IndirectResolution>,
 }
 
-fn analyze_captured_bank(
+pub(super) fn analyze_captured_bank(
     bank: &BootCaptureBankV1,
     bank_executed_vas: &BTreeSet<u32>,
 ) -> CapturedBankCodeAnalysis {
@@ -329,10 +334,58 @@ fn analyze_captured_bank(
             code_words.insert(va);
         }
     }
+    let mut protected_words = code_words.clone();
+    for (&va, &class) in &closure.cfg.word_class {
+        if class != WordClass::Unknown && va >= bank.va_start && va < bank.va_end {
+            protected_words.insert(va);
+        }
+    }
+    for block in &closure.cfg.blocks {
+        let mut pc = block.start_va.max(bank.va_start);
+        let end = block.end_va.min(bank.va_end);
+        while pc < end {
+            protected_words.insert(pc);
+            let Some(next) = pc.checked_add(4) else {
+                break;
+            };
+            pc = next;
+        }
+    }
+    for &va in &executed_vas {
+        let off = (va - bank.va_start) as usize;
+        if let Some(word_bytes) = bank.bytes.get(off..off + 4) {
+            let word = u32::from_be_bytes([
+                word_bytes[0],
+                word_bytes[1],
+                word_bytes[2],
+                word_bytes[3],
+            ]);
+            if !matches!(
+                classify_control(word),
+                ControlOp::Plain | ControlOp::Trap | ControlOp::Eret | ControlOp::Invalid { .. }
+            ) {
+                if let Some(delay_va) = va.checked_add(4) {
+                    if delay_va < bank.va_end {
+                        protected_words.insert(delay_va);
+                    }
+                }
+            }
+        }
+    }
+    for resolution in &closure.indirect {
+        for &src in &resolution.memory_sources {
+            let aligned = src & !3;
+            if aligned >= bank.va_start && aligned < bank.va_end {
+                protected_words.insert(aligned);
+            }
+        }
+    }
     CapturedBankCodeAnalysis {
         executed_vas,
         code_words,
+        protected_words,
         cfg: closure.cfg,
+        indirect: closure.indirect,
     }
 }
 
@@ -642,7 +695,7 @@ fn collect_overlap_cfg_seeds(
     seeds.into_iter().collect()
 }
 
-fn collect_segment_roots(
+pub(super) fn collect_segment_roots(
     bank: &BootCaptureBankV1,
     analysis: &CapturedBankCodeAnalysis,
     seg_start: u32,
@@ -676,7 +729,7 @@ fn collect_segment_roots(
 
 /// Collect block start addresses inside `[range_start, range_end)` that are
 /// targeted by control transfers originating outside `[range_start, range_end)`.
-fn collect_incoming_cfg_entries(
+pub(super) fn collect_incoming_cfg_entries(
     cfg: &Cfg,
     range_start: u32,
     range_end: u32,
@@ -752,7 +805,7 @@ fn collect_incoming_cfg_entries(
 
 /// Compute `[start, end) \ ∪ intervals`, returning sorted, disjoint, non-empty
 /// half-open sub-intervals.
-fn subtract_intervals(
+pub(super) fn subtract_intervals(
     start: u32,
     end: u32,
     intervals: impl IntoIterator<Item = (u32, u32)>,

@@ -180,6 +180,21 @@ impl SpDmaRequest {
         self.direction
     }
 
+    /// Post-transfer `SP_MEM_ADDR` and `SP_DRAM_ADDR` readback values matching
+    /// `fn64_runtime::device::SpDmaRequest::readback_at_end`: each address is
+    /// one past the last byte moved (wrapping inside the selected 4 KiB SP bank
+    /// and 24-bit RDRAM window), with no trailing skip after the final row.
+    pub(super) const fn readback_at_end(self) -> (u32, u32) {
+        let bank = self.sp_mem_addr & 0x1000;
+        let mem = (self.sp_mem_addr & 0x0ff8).wrapping_add(self.rows.wrapping_mul(self.row_len));
+        let last_row = (self.rows - 1).wrapping_mul(self.row_len.wrapping_add(self.skip));
+        let dram = self
+            .dram_addr
+            .wrapping_add(last_row)
+            .wrapping_add(self.row_len);
+        (bank | (mem & 0x0ff8), dram & 0x00ff_fff8)
+    }
+
     pub(super) fn words(&self, rdram_len: u32) -> Result<Vec<SpDmaWord>, RspModelFault> {
         let bank = self.sp_mem_addr & 0x1000;
         let mut mem = self.sp_mem_addr & 0x0ff8;
@@ -212,14 +227,24 @@ pub(super) struct SpStatusWriteEffect {
     pub(super) raise_dp_interrupt: bool,
 }
 
-/// `SP_MEM_ADDR`/`SP_DRAM_ADDR` are `None` from reset until written and again
-/// after each DMA, because hardware advances them and this model does not.
+/// `mem_addr`/`dram_addr` are the latched next-transfer write registers:
+/// `None` from reset until written and again after each DMA so starting a DMA
+/// without fresh addresses still fails closed with `DmaAddressUnknown`.
+/// `readback_mem_addr`/`readback_dram_addr` match live `SpDmaReadback`:
+/// `Some(0)` on reset, updated to `Some(readback_at_end)` when each CPU SP DMA
+/// commits (a write latches for the next transfer and does not alter readback
+/// until that transfer runs), and invalidated to `None` beside
+/// `scratchpad.forget_all()` whenever a modeled task runs because unmodeled
+/// RSP microcode DMAs would overwrite them on hardware.
 pub(super) struct SpRegisterFile {
     mem_addr: Option<u32>,
     dram_addr: Option<u32>,
+    readback_mem_addr: Option<u32>,
+    readback_dram_addr: Option<u32>,
     status: u32,
     pending_dma: Option<SpDmaRequest>,
     modeled_tasks: u32,
+    modeled_graphics_task_ran: bool,
 }
 
 impl SpRegisterFile {
@@ -227,18 +252,21 @@ impl SpRegisterFile {
         Self {
             mem_addr: None,
             dram_addr: None,
+            readback_mem_addr: Some(0),
+            readback_dram_addr: Some(0),
             status: SP_STATUS_HALT,
             pending_dma: None,
             modeled_tasks: 0,
+            modeled_graphics_task_ran: false,
         }
     }
 
-    pub(super) fn mem_addr(&self) -> Option<u32> {
-        self.mem_addr
+    pub(super) fn readback_mem_addr(&self) -> Option<u32> {
+        self.readback_mem_addr
     }
 
-    pub(super) fn dram_addr(&self) -> Option<u32> {
-        self.dram_addr
+    pub(super) fn readback_dram_addr(&self) -> Option<u32> {
+        self.readback_dram_addr
     }
 
     pub(super) fn status(&self) -> u32 {
@@ -247,6 +275,10 @@ impl SpRegisterFile {
 
     pub(super) fn modeled_tasks(&self) -> u32 {
         self.modeled_tasks
+    }
+
+    pub(super) fn modeled_graphics_task_ran(&self) -> bool {
+        self.modeled_graphics_task_ran
     }
 
     pub(super) fn set_mem_addr(&mut self, value: u32) {
@@ -279,6 +311,12 @@ impl SpRegisterFile {
 
     pub(super) fn take_pending_dma(&mut self) -> Option<SpDmaRequest> {
         self.pending_dma.take()
+    }
+
+    pub(super) fn complete_dma(&mut self, request: SpDmaRequest) {
+        let (mem, dram) = request.readback_at_end();
+        self.readback_mem_addr = Some(mem);
+        self.readback_dram_addr = Some(dram);
     }
 
     /// Apply an `SP_STATUS` write. Clearing `HALT` without also setting it
@@ -326,8 +364,13 @@ impl SpRegisterFile {
             if self.status & SP_STATUS_INTR_ON_BREAK != 0 {
                 effect.raise_sp_interrupt = true;
             }
-            effect.raise_dp_interrupt = kind == ModeledRspTaskKind::Graphics;
+            if kind == ModeledRspTaskKind::Graphics {
+                effect.raise_dp_interrupt = true;
+                self.modeled_graphics_task_ran = true;
+            }
             scratchpad.forget_all();
+            self.readback_mem_addr = None;
+            self.readback_dram_addr = None;
             self.modeled_tasks += 1;
         }
         Ok(effect)
@@ -382,15 +425,18 @@ mod tests {
         let mut regs = SpRegisterFile::new();
         let mut sp = loaded(M_GFXTASK);
         sp.write(0, 0x1234_5678);
+        assert!(!regs.modeled_graphics_task_ran());
         regs.write_status(0x0100, &mut sp).unwrap();
         let effect = regs.write_status(0x0001 | 0x0004, &mut sp).unwrap();
         assert!(effect.raise_sp_interrupt && effect.raise_dp_interrupt);
+        assert!(regs.modeled_graphics_task_ran());
         assert_eq!(
             regs.status() & (SP_STATUS_HALT | SP_STATUS_BROKE | SP_STATUS_TASKDONE),
             SP_STATUS_HALT | SP_STATUS_BROKE | SP_STATUS_TASKDONE
         );
         assert_eq!(sp.state(0), SpWordState::UnknownPostTask);
         assert_eq!(sp.read(0), None);
+        assert_eq!((regs.readback_mem_addr(), regs.readback_dram_addr()), (None, None));
         assert_eq!(regs.modeled_tasks(), 1);
     }
 
@@ -400,6 +446,8 @@ mod tests {
         let mut sp = loaded(M_AUDTASK);
         let effect = regs.write_status(0x0001, &mut sp).unwrap();
         assert!(!effect.raise_dp_interrupt && !effect.raise_sp_interrupt);
+        assert!(!regs.modeled_graphics_task_ran());
+        assert_eq!((regs.readback_mem_addr(), regs.readback_dram_addr()), (None, None));
     }
 
     #[test]
@@ -469,19 +517,53 @@ mod tests {
     }
 
     #[test]
-    fn dma_without_fresh_addresses_faults_and_addresses_read_unknown_after_transfer() {
+    fn dma_without_fresh_addresses_faults_and_readback_tracks_completed_end() {
         let mut regs = SpRegisterFile::new();
+        assert_eq!(
+            (regs.readback_mem_addr(), regs.readback_dram_addr()),
+            (Some(0), Some(0))
+        );
         assert_eq!(
             regs.queue_dma(7, SpDmaDirection::RdramToSp),
             Err(RspModelFault::DmaAddressUnknown)
         );
-        regs.set_mem_addr(0x10);
-        regs.set_dram_addr(0x100);
-        regs.queue_dma(7, SpDmaDirection::RdramToSp).unwrap();
-        assert_eq!((regs.mem_addr(), regs.dram_addr()), (None, None));
+        // Writing the latches does not change readback before a transfer runs
+        // (double-buffered SP DMA registers matching live `SpDmaReadback`).
+        regs.set_mem_addr(0x1ff8);
+        regs.set_dram_addr(0x0010_0000);
+        assert_eq!(
+            (regs.readback_mem_addr(), regs.readback_dram_addr()),
+            (Some(0), Some(0))
+        );
+        // Two 8-byte rows with 0x10 skip: IMEM wraps 0x1ff8 + 16 -> 0x1008,
+        // DRAM advances by (2-1)*(8+0x10) + 8 = 0x20 (no trailing skip).
+        regs.queue_dma((0x10 << 20) | (1 << 12) | 7, SpDmaDirection::RdramToSp)
+            .unwrap();
+        let req = regs.take_pending_dma().unwrap();
+        regs.complete_dma(req);
+        assert_eq!(
+            (regs.readback_mem_addr(), regs.readback_dram_addr()),
+            (Some(0x1008), Some(0x0010_0020))
+        );
+        // Starting another DMA without fresh writes still fails closed.
         assert_eq!(
             regs.queue_dma(7, SpDmaDirection::SpToRdram),
             Err(RspModelFault::DmaAddressUnknown)
+        );
+        // A modeled task invalidates readback until the next CPU SP DMA commits.
+        let mut sp = loaded(M_GFXTASK);
+        regs.write_status(0x0001, &mut sp).unwrap();
+        assert_eq!((regs.readback_mem_addr(), regs.readback_dram_addr()), (None, None));
+        regs.set_mem_addr(0x0040);
+        regs.set_dram_addr(0x0020_0000);
+        // Latching addresses alone does not restore readback.
+        assert_eq!((regs.readback_mem_addr(), regs.readback_dram_addr()), (None, None));
+        regs.queue_dma(0x0f, SpDmaDirection::RdramToSp).unwrap();
+        let req2 = regs.take_pending_dma().unwrap();
+        regs.complete_dma(req2);
+        assert_eq!(
+            (regs.readback_mem_addr(), regs.readback_dram_addr()),
+            (Some(0x0050), Some(0x0020_0010))
         );
     }
 
