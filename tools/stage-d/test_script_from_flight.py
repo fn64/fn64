@@ -162,3 +162,39 @@ class TestFlight(unittest.TestCase):
         for changed in [dict(engine_revision="d"*40), dict(probe_sha256="")]:
             with self.assertRaisesRegex(ValueError, "menu script"):
                 flight.check_build(data, probe | changed)
+
+    def test_aot_engine_reads_converts_and_compares_identically(self):
+        aot_trace = copy.deepcopy(TRACE)
+        aot_trace[0]["engine"] = "aot"
+        dyn_data = read(TRACE)
+        aot_data = read(aot_trace)
+        self.assertEqual(aot_data.header["engine"], "aot")
+        self.assertEqual(aot_data.pads, dyn_data.pads)
+        self.assertEqual(aot_data.polls, dyn_data.polls)
+        self.assertEqual(aot_data.frame, dyn_data.frame)
+        self.assertEqual(aot_data.checks, dyn_data.checks)
+        self.assertEqual(aot_data.script(), dyn_data.script())
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)/"scripts"
+            flight.convert(aot_data, out)
+            table = field_scripts.Table((out/"table.json").read_bytes())
+            table.check_files(ROM)
+            run = dict(schema="fn64.stage-d.run.v1", rom_sha256=ROM, timing_stamp=STAMP,
+                       vi_fields=5, target_fields=5, timed_out=False, crash=None,
+                       power_on=HEADER["power_on"], field_script=flight.binding(aot_data, table),
+                       trace=dict(frame=aot_data.frame, polls=aot_data.polls))
+            flight.compare(aot_data, table, run)
+            raw = Path(tmp)/"play-aot.jsonl"
+            raw.write_text("".join(json.dumps(row)+"\n" for row in aot_trace))
+            replay = Path(tmp)/"replay"
+            replay.mkdir()
+            (replay/"run.json").write_text(json.dumps(run))
+            (replay/"play-probe.json").write_text(json.dumps(
+                dict(engine_revision=HEADER["engine_revision"], probe_sha256="b"*64)))
+            (replay/"field-checks.jsonl").write_text(
+                "".join(json.dumps(row)+"\n" for row in aot_data.checks))
+            result = subprocess.run([sys.executable, "-B", flight.__file__, str(raw), "--out", str(out),
+                                     "--compare", str(replay)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            receipt = json.loads((replay/"play-comparison.json").read_text())
+            self.assertEqual(receipt["status"], "matched")

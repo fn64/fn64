@@ -20,6 +20,7 @@ import save_manifest
 from script_from_flight import Refused, convert, need, prefix_length, read
 
 KEY = re.compile(r"[0-9a-f]{12}")
+ROM_SUFFIXES = (".z64", ".n64", ".v64")
 MAP = ".n64-pad.map"
 CLOSE = "Close the game window when you are done."
 TOOLS = ("record_play.py", "script_from_flight.py", "script_from_run.py", "field_scripts.py",
@@ -34,11 +35,12 @@ def game(root, old, key):
     need(isinstance(key, str) and KEY.fullmatch(key), "invalid game code")
     local = root/"roms"/key
     if local.exists() or local.is_symlink():
-        need(not local.parent.is_symlink() and not local.is_symlink(), "the lab folder changed")
-        files = [local/f"{key}.z64"]
+        need(not local.parent.is_symlink() and not local.is_symlink() and local.is_dir(), "the lab folder changed")
+        files = [p for p in local.iterdir() if p.suffix.lower() in ROM_SUFFIXES]
+        need(len(files) == 1, "expected one game file")
         need(not files[0].is_symlink(), "the lab file changed")
     else:
-        files = [p for p in (old/".roms"/key).iterdir() if p.suffix.lower() in (".z64", ".n64", ".v64")]
+        files = [p for p in (old/".roms"/key).iterdir() if p.suffix.lower() in ROM_SUFFIXES]
     need(len(files) == 1 and files[0].is_file(), "expected one game file")
     raw = files[0].read_bytes()
     digest = sha(save_manifest.normalize_rom(raw))
@@ -69,6 +71,34 @@ def check_tools(root):
     return sha(manifest), pins
 
 
+def check_binary(binary, expected_rom=None, sandbox_parent=None):
+    with tempfile.TemporaryDirectory(dir=sandbox_parent) as sandbox:
+        info = subprocess.run([str(binary), "--profile-dir", sandbox, "--print-build-info"],
+                              cwd=sandbox, env=environment(sandbox, ""), capture_output=True)
+        need(info.returncode == 0, "expected a lab build with play-recording")
+        payload = json.loads(info.stdout)
+        need(isinstance(payload, dict) and "play-recording" in payload.get("features", ()),
+             "expected a lab build with play-recording")
+        native_rom = payload.get("native_rom")
+        if expected_rom is not None and native_rom is not None:
+            need(native_rom == expected_rom, "native build is for another game")
+        return payload
+
+
+def find_aot_binary(aot_cache, key, rom):
+    candidates = (
+        aot_cache/rom/f"fn64-{rom}",
+        aot_cache/f"fn64-{rom}",
+        aot_cache/f"fn64-{key}",
+    )
+    found = [p for p in candidates if p.exists() or p.is_symlink()]
+    if not found:
+        return None
+    need(len(found) == 1 and not found[0].is_symlink() and found[0].is_file(),
+         "expected one native build file")
+    return found[0]
+
+
 def install(root, old, binary):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if any(p.name != "roms" for p in root.iterdir()):
@@ -77,11 +107,7 @@ def install(root, old, binary):
         (root/folder).mkdir(mode=0o700)
     tools = root/"bin"
     shutil.copy2(binary, tools/"fn64")
-    with tempfile.TemporaryDirectory(dir=root) as sandbox:
-        info = subprocess.run([str(tools/"fn64"), "--profile-dir", sandbox, "--print-build-info"],
-                              cwd=sandbox, env=environment(sandbox, ""), capture_output=True)
-        need(info.returncode == 0 and "play-recording" in json.loads(info.stdout)["features"],
-             "expected the dynamic lab build")
+    check_binary(tools/"fn64", sandbox_parent=root)
     shutil.copyfile(old/MAP, tools/MAP)
     for name in TOOLS:
         shutil.copyfile(Path(__file__).with_name(name), tools/name)
@@ -89,17 +115,20 @@ def install(root, old, binary):
         json.dump({name: sha((tools/name).read_bytes()) for name in ("fn64", MAP, *TOOLS)}, manifest)
 
 
-def stage(root, old, binary, keys, plan=None):
+def stage(root, old, binary, keys, plan=None, aot_cache=None):
     need(1 <= len(keys) <= 10 and len(set(keys)) == len(keys), "select one to ten different games")
     need(binary is not None or plan is not None, "--add requires --plan")
     need(not root.is_symlink(), "the private folder changed")
+    if aot_cache is not None:
+        need(aot_cache.is_dir() and not aot_cache.is_symlink(), "native build folder is missing")
     config = tomllib.loads((old/".profile/config/fn64.toml").read_text()) if plan is None else {}
     games = {}
     for key in keys:
         _, entry = game(root, old, key)
         pin = root/"bin"/f"{key}.json"
         command = root/f"{key}.command"
-        if any(p.exists() or p.is_symlink() for p in (pin, command)):
+        runner_dst = root/"bin"/f"fn64-{key}"
+        if any(p.exists() or p.is_symlink() for p in (pin, command, runner_dst)):
             raise FileExistsError
         if plan is None:
             settings = config.get("game", {}).get(entry["rom"], {}).get("settings", {})
@@ -109,11 +138,19 @@ def stage(root, old, binary, keys, plan=None):
         else:
             need(isinstance(plan, dict) and key in plan, "missing game in the plan")
             pak, lines = instructions(entry, plan[key])
-        games[key] = (entry | dict(pak=pak), lines, pin, command)
+        aot_src = find_aot_binary(aot_cache, key, entry["rom"]) if aot_cache is not None else None
+        if aot_src is not None:
+            check_binary(aot_src, expected_rom=entry["rom"])
+        games[key] = (entry | dict(pak=pak), lines, pin, command, aot_src)
     if binary is not None:
         install(root, old, binary)
     batch, _ = check_tools(root)
-    for key, (entry, lines, pin, command) in games.items():
+    for key, (entry, lines, pin, command, aot_src) in games.items():
+        if aot_src is not None:
+            runner_name = f"fn64-{key}"
+            runner_dst = root/"bin"/runner_name
+            shutil.copy2(aot_src, runner_dst)
+            entry = entry | dict(runner=runner_name, runner_sha256=sha(runner_dst.read_bytes()))
         manifest = json.dumps(entry | dict(batch=batch)).encode()
         with pin.open("xb") as output:
             output.write(manifest)
@@ -154,11 +191,21 @@ def play(root, old, key, batch):
         mapping = (tools/MAP).read_text().strip()
         need(mapping, "controller mapping is missing")
         need(shutil.disk_usage(root).free >= 256 << 20, "check free space")
+        runner_name = entry.get("runner")
+        if runner_name is not None:
+            need(runner_name == f"fn64-{key}", "the game settings changed")
+            runner = tools/runner_name
+            need(not runner.is_symlink() and runner.is_file(), "the lab build or controls changed")
+            runner_sha = sha(runner.read_bytes())
+            need(runner_sha == entry.get("runner_sha256"), "the lab build or controls changed")
+        else:
+            runner = tools/"fn64"
+            runner_sha = pins["fn64"]
         session = Path(tempfile.mkdtemp(prefix=key+"-", dir=root/"recordings"))
         profile = root/"profile"/session.name
         need(not profile.exists() and not profile.is_symlink(), "a fresh profile is required")
         raw = session/"play.jsonl"
-        args = [str(tools/"fn64"), "--rom", str(path), "--profile-dir", str(profile), "--record-flight", str(raw)]
+        args = [str(runner), "--rom", str(path), "--profile-dir", str(profile), "--record-flight", str(raw)]
         if entry["pak"] is not None:
             args += ["--record-controller-pak", str(entry["pak"]).lower()]
         with (root/"logs"/(session.name+".log")).open("xb") as log:
@@ -177,8 +224,8 @@ def play(root, old, key, batch):
             need((data.header["power_on"]["accessory"] == "blank") == entry["pak"], "wrong pak")
         convert(data, session/"scripts")
         with (session/"session.json").open("x") as receipt:
-            json.dump(dict(status="needs_check" if needs_check else "pending_replay", shell_sha256=pins["fn64"],
-                           recording_sha256=sha(raw.read_bytes())), receipt)
+            json.dump(dict(status="needs_check" if needs_check else "pending_replay", shell_sha256=runner_sha,
+                           engine=data.header["engine"], recording_sha256=sha(raw.read_bytes())), receipt)
         if needs_check:
             print(f"{key}  {fields} fields  saved, needs a check. The game exited with an error.")
             return 1
@@ -206,18 +253,19 @@ def main():
     mode.add_argument("--add", action="store_true", help="add keys to an existing lab")
     mode.add_argument("--play", metavar="KEY")
     parser.add_argument("--plan", type=Path, help="private JSON with one pak and instructions per key")
+    parser.add_argument("--aot-cache", type=Path, help="private directory of per-ROM Static AOT builds")
     parser.add_argument("--batch")
     parser.add_argument("keys", nargs="*")
     args = parser.parse_args()
     old = Path.home()/"fn64-stuck-games"
     if args.play:
-        need(KEY.fullmatch(args.play) and not args.keys, "choose one game code")
+        need(KEY.fullmatch(args.play) and not args.keys and args.aot_cache is None, "choose one game code")
         return play(Path(__file__).resolve().parents[1], old, args.play, args.batch)
     try:
         plan = json.loads(args.plan.read_bytes(), object_pairs_hook=field_scripts.unique) if args.plan else None
     except field_scripts.TableError:
         raise Refused("The plan repeats a key. Use each key once.") from None
-    stage(Path.home()/"fn64-lab/1067", old, args.stage, args.keys, plan)
+    stage(Path.home()/"fn64-lab/1067", old, args.stage, args.keys, plan, aot_cache=args.aot_cache)
     return 0
 
 

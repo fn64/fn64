@@ -136,3 +136,17 @@ class ProtocolReplay(unittest.TestCase):
                 self.migrate()
             self.assertEqual(self.stamps, [])
             self.assertFalse(self.target.exists())
+
+    def test_migrates_aot_recording_and_preserves_engine(self):
+        trace = copy.deepcopy(TRACE)
+        trace[0]["engine"] = "aot"
+        trace[0]["timing_stamp"]["protocol"] = EARLIER
+        self.raw = b"".join(json.dumps(r).encode()+b"\n" for r in trace)
+        self.source.write_bytes(self.raw)
+        self.old = read(trace)
+        self.stamps = []
+        self.assertEqual(self.migrate(), (5, PROTOCOL))
+        with self.target.open("rb") as stream:
+            migrated = flight.read(stream)
+        self.assertEqual(migrated.header["engine"], "aot")
+        self.assertEqual(migrated.header["timing_stamp"]["protocol"], PROTOCOL)

@@ -334,6 +334,10 @@ fn child() {
         }
         "leave, no window" => leave_unseen(knobs),
         "leave, covered window" => leave_a_covered_window(knobs),
+        #[cfg(feature = "play-recording")]
+        "record flight aot" => record_flight_scene(&dir, false),
+        #[cfg(feature = "play-recording")]
+        "record flight dynamic" => record_flight_scene(&dir, true),
         other => panic!("no scene {other}"),
     }
     // Guest threads outlive the shell; see `BootedShell`.
@@ -967,3 +971,307 @@ fn a_trial_counts_the_compiled_code_that_ran() {
         assert_eq!(trial_of(GAME, scene).compiled, compiled, "{scene}");
     }
 }
+
+#[cfg(feature = "play-recording")]
+mod flight_aot_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    const FLIGHT_BANK_LEN: u32 = 0x10_0000;
+    const PIF_BLOCK: u32 = 0x0012_0000;
+    const FLIGHT_FB: u32 = 0x0020_0000;
+    static AOT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn flight_code() -> Vec<u32> {
+        use asm::*;
+        const ZERO: u32 = 0;
+        const T3: u32 = 11;
+        let ori = |rt: u32, rs: u32, imm: u32| 13 << 26 | rs << 21 | rt << 16 | (imm & 0xffff);
+        let andi = |rt: u32, rs: u32, imm: u32| 12 << 26 | rs << 21 | rt << 16 | (imm & 0xffff);
+        let lw = |rt: u32, at: i32, rs: u32| 35 << 26 | rs << 21 | rt << 16 | (at as u32 & 0xffff);
+        let lui = |rt: u32, hi: u32| 15 << 26 | rt << 16 | (hi & 0xffff);
+        let store = |code: &mut Vec<u32>, address: u32, value: u32| {
+            code.extend(li(T0, address));
+            code.extend(li(T1, value));
+            code.push(sw(T1, 0, T0));
+        };
+        let si_dma = |code: &mut Vec<u32>, offset: u32, reg: u32| {
+            store(code, 0xa480_0000, PIF_BLOCK + offset);
+            store(code, 0xa480_0000 + reg, 0x1fc0_07c0);
+            code.extend([
+                lui(T0, 0xa480),
+                lw(T1, 0x18, T0),
+                andi(T1, T1, 3),
+                bne(T1, ZERO, -3),
+                NOP,
+                sw(ZERO, 0x18, T0),
+            ]);
+        };
+
+        let mut code = Vec::new();
+        // First instruction at ENTRY: compiled in `flight_native_build` below.
+        code.push(lui(T0, 0xa020));
+        code.push(ori(T0, T0, 0));
+        code.extend(li(T1, u32::from(RED) << 16 | u32::from(RED)));
+        code.extend(li(T2, (0xa000_0000 | FLIGHT_FB) + PIXELS * 2));
+        code.extend([addiu(T0, T0, 4), bne(T0, T2, -2), sw(T1, -4, T0)]);
+
+        // 320x240 16-bit NTSC scanout, interrupt on half-line 2.
+        for (register, value) in [
+            (0x04, FLIGHT_FB),
+            (0x08, 320),
+            (0x0c, 2),
+            (0x14, 0x03e5_2239),
+            (0x18, 0x20d),
+            (0x1c, 0xc15),
+            (0x20, 0x0c15_0c15),
+            (0x24, 0x006c_02ec),
+            (0x28, 0x0025_01ff),
+            (0x2c, 0x000e_0204),
+            (0x30, 0x200),
+            (0x34, 0x400),
+            (0x00, 0x3202),
+        ] {
+            store(&mut code, 0xa440_0000 + register, value);
+        }
+
+        // One "read controller" PIF command on channel 0; reply lands at +0x44.
+        for (index, word) in [0xff01_0401u32, 0xffff_ffff, 0xfe00_0000]
+            .into_iter()
+            .enumerate()
+        {
+            store(&mut code, 0xa000_0000 + PIF_BLOCK + 4 * index as u32, word);
+        }
+        store(&mut code, 0xa000_0000 + PIF_BLOCK + 60, 1);
+
+        // Loop: poll controller 1 via SI DMA, write the polled word into pixel 0,
+        // and acknowledge VI.
+        let loop_start = code.len();
+        si_dma(&mut code, 0, 0x10);
+        si_dma(&mut code, 0x40, 0x04);
+        code.extend([
+            lui(T0, 0xa000 + (PIF_BLOCK >> 16)),
+            lw(T3, 0x44, T0),
+            lui(T0, 0xa020),
+            sw(T3, 0, T0),
+            lui(T0, 0xa440),
+            sw(ZERO, 0x10, T0),
+        ]);
+        let back = -((code.len() - loop_start + 1) as i32);
+        code.extend([bne(T0, ZERO, back), NOP]);
+        code
+    }
+
+    fn flight_rom() -> Vec<u8> {
+        let mut rom = vec![0u8; (ROM_START + FLIGHT_BANK_LEN) as usize];
+        rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        rom[8..12].copy_from_slice(&ENTRY.to_be_bytes());
+        rom[0x3b..0x3f].copy_from_slice(b"NTSE");
+        let code = flight_code();
+        for (word, at) in code.iter().zip((ROM_START as usize..).step_by(4)) {
+            rom[at..at + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        rom
+    }
+
+    fn flight_native_build() -> GeneratedProgram {
+        let rom = flight_rom();
+        let first = &rom[ROM_START as usize..][..4];
+        let word = u32::from_be_bytes(first.try_into().unwrap());
+        GeneratedProgram {
+            timing_revision: fn64_runtime::TimingRevision::PLAY,
+            rom_digest: sha2::Sha256::digest(&rom).into(),
+            code: CodeBank::new(BankId::new(1), GuestPc::new(ENTRY), vec![word]).unwrap(),
+            runner: |entry, _, ctx, _| {
+                assert_eq!(entry.pc.get(), ENTRY);
+                AOT_CALLS.fetch_add(1, Ordering::Relaxed);
+                let high = 0xa020_0000u32;
+                ctx.set_r(asm::T0 as u8, i64::from(high as i32) as u64);
+                let next = BlockExit::ResolveTransfer {
+                    source_bank: entry.bank,
+                    target_pc: GuestPc::new(ENTRY + 4),
+                };
+                BlockRun::new(next, 1)
+            },
+            artifact: ProgramArtifactIdentity::new([7; 32]),
+        }
+    }
+
+    pub(super) fn record_flight_scene(dir: &Path, no_native: bool) {
+        let rom_path = dir.join("game.z64");
+        let rom = std::fs::read(&rom_path).unwrap();
+        let digest: [u8; 32] = sha2::Sha256::digest(&rom).into();
+        let digest_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        native_program::install(digest, NativeCode::Resident, flight_native_build);
+
+        let build_info: serde_json::Value =
+            serde_json::from_str(&crate::cli::build_info_json()).unwrap();
+        assert_eq!(build_info["native_rom"], digest_hex);
+        assert!(build_info["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "play-recording"));
+
+        let mut knobs = Knobs {
+            rom: Some(rom_path),
+            profile_dir: Some(dir.join("private")),
+            no_native,
+            ..Default::default()
+        };
+        knobs.debug.record_flight = Some(dir.join("play.jsonl"));
+        let mut knobs = super::super::recording::isolated(knobs).unwrap();
+        assert_eq!(knobs.no_native, no_native);
+        assert!(!knobs.native.automatic);
+        assert!(crate::enter_native_build(&mut knobs).is_none());
+        assert_eq!(knobs.no_native, no_native);
+        knobs.audio.enabled = false;
+
+        super::super::recording::SYNTHETIC.set(true);
+        let (mut shell, mut abi) = Shell::boot(
+            &knobs,
+            false,
+            PadLatch::default(),
+            ControllerPortMask::default(),
+            RumbleLatch::default(),
+        );
+        assert_eq!(native_program::running(), !no_native);
+
+        let pads: [(u16, i8, i8); 12] = [
+            (0, 0, 0),
+            (0, 0, 0),
+            (0x8000, 12, -34),
+            (0x8000, 12, -34),
+            (0x4000, -56, 78),
+            (0x4000, -56, 78),
+            (0x1000, 0, 0),
+            (0x0000, 0, 0),
+            (0x2000, 42, -17),
+            (0x2000, 42, -17),
+            (0x0000, 0, 0),
+            (0x0000, 0, 0),
+        ];
+        shell.port_mask.store_mask(1);
+        while let Some(r) = &shell.recording {
+            let Some(&pad) = pads.get(r.fields() as usize) else {
+                break;
+            };
+            shell.pad_latch.store(pad);
+            if fn64_abi::vi_field_interval().is_none() {
+                shell.boot_step().unwrap();
+            } else {
+                shell.pump_one_frame();
+                let _ = shell.prepare_frame();
+            }
+        }
+        assert_eq!(
+            AOT_CALLS.load(Ordering::Relaxed) > 0,
+            !no_native,
+            "Static AOT recording must execute compiled native code"
+        );
+        super::super::prepare_clean_exit(&mut shell, "synthetic", &mut abi);
+    }
+
+    #[test]
+    fn static_aot_flight_recording_runs_native_matches_dynamic_and_converts() {
+        let rom = flight_rom();
+        let run_scene = |scene: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("game.z64"), &rom).unwrap();
+            let _forks = crate::hold_test_forks();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "game::test_game::child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(SCENE, scene)
+                .env(FOLDER, dir.path())
+                .env("RUST_MIN_STACK", (64 << 20).to_string())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{scene} failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            dir
+        };
+
+        let aot_dir = run_scene("record flight aot");
+        let dyn_dir = run_scene("record flight dynamic");
+
+        let parse = |path: &Path| -> Vec<serde_json::Value> {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        };
+        let aot_rows = parse(&aot_dir.path().join("play.jsonl"));
+        let dyn_rows = parse(&dyn_dir.path().join("play.jsonl"));
+
+        assert_eq!(aot_rows[0]["engine"], "aot");
+        assert_eq!(dyn_rows[0]["engine"], "dynamic");
+        assert_eq!(aot_rows[0]["timing_stamp"], dyn_rows[0]["timing_stamp"]);
+        assert_eq!(aot_rows[0]["rom_sha256"], dyn_rows[0]["rom_sha256"]);
+        assert_eq!(aot_rows[0]["power_on"], dyn_rows[0]["power_on"]);
+
+        assert_eq!(aot_rows.len(), dyn_rows.len());
+        assert!(aot_rows.len() > 2, "expected pump rows between header and footer");
+        assert_eq!(
+            &aot_rows[1..aot_rows.len() - 1],
+            &dyn_rows[1..dyn_rows.len() - 1],
+            "Static AOT and dynamic flights must record bit-identical pump rows, frame hashes, sim_time, and RDRAM digests"
+        );
+        assert!(
+            aot_rows[1..aot_rows.len() - 1]
+                .iter()
+                .any(|row| !row["frame"].as_str().unwrap_or_default().is_empty()),
+            "expected non-empty post-VI frame hash"
+        );
+        assert!(
+            aot_rows[1..aot_rows.len() - 1]
+                .iter()
+                .any(|row| !row["reads"].as_array().unwrap().is_empty()),
+            "expected recorded controller reads"
+        );
+        assert_eq!(aot_rows.last().unwrap()["end"], "complete");
+        assert_eq!(dyn_rows.last().unwrap()["end"], "complete");
+        assert_eq!(
+            aot_rows.last().unwrap()["fields"],
+            dyn_rows.last().unwrap()["fields"]
+        );
+
+        let script_tool = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/stage-d/script_from_flight.py");
+        for (label, dir) in [("aot", &aot_dir), ("dynamic", &dyn_dir)] {
+            let out = Command::new("python3")
+                .arg("-B")
+                .arg(&script_tool)
+                .arg(dir.path().join("play.jsonl"))
+                .arg("--out")
+                .arg(dir.path().join("scripts"))
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "script_from_flight.py failed on {label}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let rom_sha = format!("{:x}", sha2::Sha256::digest(&rom));
+        let key = &rom_sha[..12];
+        assert_eq!(
+            std::fs::read(aot_dir.path().join(format!("scripts/{key}.json"))).unwrap(),
+            std::fs::read(dyn_dir.path().join(format!("scripts/{key}.json"))).unwrap(),
+            "converted field scripts must be byte-identical across Static AOT and dynamic"
+        );
+    }
+}
+
+#[cfg(feature = "play-recording")]
+use flight_aot_tests::record_flight_scene;

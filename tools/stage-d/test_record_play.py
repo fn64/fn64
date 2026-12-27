@@ -222,3 +222,139 @@ exit 1
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn("Traceback", result.stderr)
             self.assertFalse((self.lab/f"{key}.command").exists())
+
+    def make_aot_bin(self, path, native_rom=None, features='["runtime-rom","play-recording"]'):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        extra = f',"native_rom":"{native_rom}"' if native_rom is not None else ""
+        path.write_text(f"""#!/bin/sh
+if [ "$3" = --print-build-info ]; then
+    echo '{{"features":{features}{extra}}}'
+    exit 0
+fi
+exit 1
+""")
+        path.chmod(0o700)
+        return path
+
+    def test_accepts_n64_and_v64_roms_in_lab_and_source_dirs(self):
+        z64 = bytes.fromhex("80371240") + bytes(range(64))
+        v64 = bytearray(len(z64))
+        v64[0::2], v64[1::2] = z64[1::2], z64[0::2]
+        n64 = bytearray(len(z64))
+        for i in range(4):
+            n64[i::4] = z64[3 - i::4]
+        digest = lab.sha(z64)
+        key = digest[:12]
+
+        for ext, payload, in_lab in [
+            (".v64", bytes(v64), True),
+            (".n64", bytes(n64), True),
+            (".v64", bytes(v64), False),
+            (".n64", bytes(n64), False),
+        ]:
+            with self.subTest(ext=ext, in_lab=in_lab), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                root = base/"lab"
+                old = base/"old"
+                (old/".n64-pad.map").parent.mkdir(parents=True)
+                (old/".n64-pad.map").write_text("test mapping\n")
+                rom = (root/"roms"/key/f"{key}{ext}") if in_lab else (old/".roms"/key/f"cart{ext}")
+                rom.parent.mkdir(parents=True)
+                rom.write_bytes(payload)
+                plan = {key: dict(rom_sha256=digest, pak="rumble", lines=["Test byte order."])}
+                lab.stage(root, old, self.bin, [key], plan)
+                pin = json.loads((root/"bin"/f"{key}.json").read_bytes())
+                self.assertEqual(pin["rom"], digest)
+                self.assertEqual(pin["raw"], lab.sha(payload))
+
+                raw_key = pin["raw"][:12]
+                def fake_aot(args, *, cwd, env, **kwargs):
+                    self.assertEqual(Path(args[args.index("--rom")+1]), rom)
+                    Path(args[args.index("--profile-dir")+1]).mkdir()
+                    log = Path(args[args.index("--record-flight")+1])
+                    header = HEADER | dict(
+                        engine="aot", rom_sha256=digest,
+                        timing_stamp=HEADER["timing_stamp"] | dict(raw_file_key=raw_key),
+                        power_on=HEADER["power_on"] | dict(accessory="rumble"),
+                    )
+                    log.write_text("".join(json.dumps(x)+"\n" for x in [header]+TRACE[1:]))
+                    return subprocess.CompletedProcess(args, 0)
+
+                out = io.StringIO()
+                batch = lab.sha((root/"bin"/f"{key}.json").read_bytes())
+                with patch("subprocess.run", fake_aot), redirect_stdout(out):
+                    rc = lab.play(root, old, key, batch)
+                self.assertEqual(rc, 0, out.getvalue())
+                self.assertIn("saved", out.getvalue())
+                receipts = list((root/"recordings").glob("*/session.json"))
+                self.assertEqual(len(receipts), 1)
+                self.assertEqual(json.loads(receipts[0].read_text())["engine"], "aot")
+
+    def test_stages_and_verifies_per_rom_static_aot_binaries_from_cache(self):
+        key, rom, plan = self.extra()
+        digest = plan[key]["rom_sha256"]
+        cache = self.lab.parent/"aot-cache"
+        wrong_bin = self.make_aot_bin(cache/digest/f"fn64-{digest}", native_rom="0"*64)
+        with self.assertRaisesRegex(lab.Refused, "another game"):
+            lab.stage(self.lab, self.old, None, [key], plan, aot_cache=cache)
+        self.assertFalse((self.lab/"bin"/f"fn64-{key}").exists())
+
+        no_rec_bin = self.make_aot_bin(wrong_bin, native_rom=digest, features='["runtime-rom"]')
+        with self.assertRaisesRegex(lab.Refused, "play-recording"):
+            lab.stage(self.lab, self.old, None, [key], plan, aot_cache=cache)
+        self.assertFalse((self.lab/"bin"/f"fn64-{key}").exists())
+
+        aot_bin = self.make_aot_bin(no_rec_bin, native_rom=digest)
+        lab.stage(self.lab, self.old, None, [key], plan, aot_cache=cache)
+        staged_aot = self.lab/"bin"/f"fn64-{key}"
+        self.assertTrue(staged_aot.is_file())
+        pin_bytes = (self.lab/"bin"/f"{key}.json").read_bytes()
+        pin = json.loads(pin_bytes)
+        self.assertEqual(pin["runner"], f"fn64-{key}")
+        self.assertEqual(pin["runner_sha256"], lab.sha(aot_bin.read_bytes()))
+
+        self.key, self.digest, self.batch = key, digest, lab.sha(pin_bytes)
+        launched = []
+        def run_aot(args, *, cwd, env, **kwargs):
+            launched.append(Path(args[0]))
+            Path(args[args.index("--profile-dir")+1]).mkdir()
+            log = Path(args[args.index("--record-flight")+1])
+            self.sessions.append(log)
+            header = HEADER | dict(
+                engine="aot", rom_sha256=digest,
+                timing_stamp=HEADER["timing_stamp"] | dict(raw_file_key=key),
+                power_on=HEADER["power_on"] | dict(accessory="blank"),
+            )
+            log.write_text("".join(json.dumps(x)+"\n" for x in [header]+TRACE[1:]))
+            return subprocess.CompletedProcess(args, 0)
+
+        self.assertIn("saved", self.launch(run_aot))
+        self.assertEqual(launched, [staged_aot])
+        receipt = json.loads((self.sessions[-1].parent/"session.json").read_text())
+        self.assertEqual(receipt["engine"], "aot")
+        self.assertEqual(receipt["shell_sha256"], pin["runner_sha256"])
+
+        staged_aot.write_bytes(b"tampered")
+        self.assertIn("cut short", self.launch(self.fail))
+
+    def test_stage_direct_static_aot_binary(self):
+        root = self.lab.parent/"direct-aot"
+        aot_bin = self.make_aot_bin(self.lab.parent/"fn64-aot", native_rom=self.digest)
+        lab.stage(root, self.old, aot_bin, [self.key])
+        pin_bytes = (root/"bin"/f"{self.key}.json").read_bytes()
+        def run_direct(args, *, cwd, env, **kwargs):
+            self.assertEqual(Path(args[0]), root/"bin"/"fn64")
+            Path(args[args.index("--profile-dir")+1]).mkdir()
+            log = Path(args[args.index("--record-flight")+1])
+            header = HEADER | dict(
+                engine="aot", rom_sha256=self.digest,
+                timing_stamp=HEADER["timing_stamp"] | dict(raw_file_key=self.key),
+                power_on=HEADER["power_on"] | dict(accessory="blank"),
+            )
+            log.write_text("".join(json.dumps(x)+"\n" for x in [header]+TRACE[1:]))
+            return subprocess.CompletedProcess(args, 0)
+        out = io.StringIO()
+        with patch("subprocess.run", run_direct), redirect_stdout(out):
+            rc = lab.play(root, self.old, self.key, lab.sha(pin_bytes))
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("saved", out.getvalue())

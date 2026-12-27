@@ -2748,12 +2748,16 @@ pub fn build_info_json() -> String {
 
     #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
     features.push("play-recording");
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "engine_revision": engine_revision,
         "linked_title": linked_title,
         "features": features,
     });
+    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+    if let Some(rom) = crate::native_program::installed() {
+        payload["native_rom"] = serde_json::Value::String(rom);
+    }
     serde_json::to_string_pretty(&payload).expect("build info JSON serialization cannot fail")
 }
 

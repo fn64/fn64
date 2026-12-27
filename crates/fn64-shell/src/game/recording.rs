@@ -30,6 +30,7 @@ pub(crate) fn isolated(knobs: Knobs) -> Result<Knobs, &'static str> {
     let mut lab = Knobs {
         rom: knobs.rom.clone(),
         profile_dir: knobs.profile_dir.clone(),
+        no_native: knobs.no_native,
         ..Default::default()
     };
     lab.debug.record_flight = knobs.debug.record_flight.clone();
@@ -51,10 +52,29 @@ pub(crate) fn isolated(knobs: Knobs) -> Result<Knobs, &'static str> {
     }
     dir.create(root)
         .map_err(|_| "could not create a new, private --profile-dir")?;
-    lab.no_native = true;
     lab.native.automatic = false;
     lab.render.backend = crate::cli::RenderBackendKind::Wgpu;
     Ok(lab)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Engine {
+    Dynamic,
+    Aot,
+}
+
+impl Engine {
+    pub(super) fn from_lane(lane: crate::netplay::ExecutionLane) -> Self {
+        use crate::netplay::ExecutionLane;
+        match lane {
+            ExecutionLane::Dynamic => Self::Dynamic,
+            ExecutionLane::NativeResident | ExecutionLane::NativeOverlays => Self::Aot,
+            ExecutionLane::LinkedC | ExecutionLane::LinkedRust => {
+                unreachable!("play-recording is only compiled for unlinked runtime-rom builds")
+            }
+        }
+    }
 }
 
 const LIMIT: u64 = 54_000;
@@ -271,6 +291,11 @@ impl Pictures {
 }
 
 impl Recording {
+    #[cfg(test)]
+    pub(super) fn fields(&self) -> u64 {
+        self.fields
+    }
+
     pub(super) fn picture_at(
         &mut self,
         current: Option<&fn64_render::PresentedPostViField>,
@@ -286,6 +311,7 @@ impl Recording {
         file_digest: &str,
         chip: fn64_runtime::SaveType,
         pak: bool,
+        engine: Engine,
     ) -> io::Result<Self> {
         let revision = option_env!("FN64_BUILD_SHA")
             .ok_or_else(|| io::Error::other("missing build revision"))?;
@@ -307,7 +333,7 @@ impl Recording {
             file,
             "{}",
             serde_json::json!({
-                "schema":"fn64.play.v1", "engine_revision":revision, "engine":"dynamic",
+                "schema":"fn64.play.v1", "engine_revision":revision, "engine":engine,
                 "rom_sha256":rom, "timing_stamp": stamp, "field_clock":"stage-d",
                 "vi_edge_blanking":false, "until_footer":"cut_short",
                 "power_on":{"save_type":save_type,"save":"blank","accessory":if pak {"blank"} else {"rumble"}}
@@ -681,6 +707,7 @@ mod tests {
                 &digest,
                 fn64_runtime::SaveType::SramBanked,
                 false,
+                Engine::Dynamic,
             )
         };
         start().unwrap().finish(End::Error).unwrap();
@@ -724,11 +751,62 @@ mod tests {
         assert!(isolated(changed).is_err());
         assert!(!profile.exists());
         let pinned = isolated(knobs.clone()).unwrap();
-        assert!(pinned.no_native && !pinned.native.automatic);
+        assert!(!pinned.no_native && !pinned.native.automatic);
         assert_eq!(pinned.debug.record_controller_pak, Some(true));
         std::fs::write(profile.join("save"), b"unchanged").unwrap();
         assert!(isolated(knobs).is_err());
         assert_eq!(std::fs::read(profile.join("save")).unwrap(), b"unchanged");
+
+        let dynamic_profile = dir.path().join("dynamic-only");
+        let dynamic_args = crate::cli::Cli::parse_from([
+            "fn64",
+            "--rom",
+            "test.z64",
+            "--profile-dir",
+            dynamic_profile.to_str().unwrap(),
+            "--record-flight",
+            "play.jsonl",
+            "--no-native",
+        ]);
+        let dynamic_knobs = Knobs::resolve(dynamic_args, None, |_| None);
+        let pinned_dynamic = isolated(dynamic_knobs).unwrap();
+        assert!(pinned_dynamic.no_native && !pinned_dynamic.native.automatic);
+    }
+
+    #[test]
+    fn header_records_true_engine_mode_with_identical_timing_stamp() {
+        use crate::netplay::ExecutionLane;
+        assert_eq!(Engine::from_lane(ExecutionLane::Dynamic), Engine::Dynamic);
+        assert_eq!(Engine::from_lane(ExecutionLane::NativeResident), Engine::Aot);
+        assert_eq!(Engine::from_lane(ExecutionLane::NativeOverlays), Engine::Aot);
+
+        let dir = tempfile::tempdir().unwrap();
+        let digest = "a".repeat(64);
+        let mut headers = Vec::new();
+        for (name, engine, expected) in [
+            ("dynamic.jsonl", Engine::Dynamic, "dynamic"),
+            ("aot.jsonl", Engine::Aot, "aot"),
+        ] {
+            let path = dir.path().join(name);
+            Recording::start(
+                &path,
+                &digest,
+                &digest,
+                fn64_runtime::SaveType::SramBanked,
+                true,
+                engine,
+            )
+            .unwrap()
+            .finish(End::Complete)
+            .unwrap();
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let header: serde_json::Value =
+                serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+            assert_eq!(header["engine"], expected);
+            headers.push(header);
+        }
+        assert_eq!(headers[0]["timing_stamp"], headers[1]["timing_stamp"]);
+        assert_eq!(headers[0]["power_on"], headers[1]["power_on"]);
     }
 
     #[test]

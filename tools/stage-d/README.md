@@ -564,7 +564,9 @@ word or path. Recipes, words and pictures of real games stay out of git.
 ## Recording play
 
 This is an opt-in desktop lab tool. The shipping build refuses
-`--record-flight`. The lab uses the ordinary dynamic guest pump, 4× geometry
+`--record-flight`. The lab runs either a compiled Static AOT shell build
+(`fn64-shell-play`, which enables `play-recording` by default) or the dynamic
+lab build (`fn64-shell --features play-recording`), with 4× geometry
 where supported, wgpu and the probe's VI edge blanking setting (off). With an SI
 test cartridge, the shell's usual edge blanking changed the first picture
 even with identical guest frame bytes. Both defaults stay in place outside
@@ -580,6 +582,9 @@ checkout and cannot detect uncommitted changes. Use Python 3.11 or later.
 scripts/cargo-slot.sh build --locked --release -p fn64-shell --features play-recording
 scripts/cargo-slot.sh build --locked --release --manifest-path tools/stage-d/Cargo.toml --features play-checks
 python3 tools/stage-d/record_play.py --stage "$LAB_BINARY" --plan "$PLAN" "$TRIAL_KEY"
+# Optional: pin per-ROM Static AOT binaries from an aot-cache directory (or pass a
+# compiled Static AOT shell binary directly to --stage).
+python3 tools/stage-d/record_play.py --stage "$LAB_BINARY" --aot-cache "$AOT_CACHE" --plan "$PLAN" "$TRIAL_KEY"
 # After both trial replays match, add the next keys to that lab.
 python3 tools/stage-d/record_play.py --add --plan "$PLAN" "$KEY1" "$KEY2"
 ```
@@ -594,9 +599,11 @@ That uses generic text and the existing Controller Pak preference or auto.
 always asks the player to close the game window.
 
 Staging creates `~/fn64-lab/1067` or accepts that folder with only `roms/`
-already in it. It copies the lab binary, tools and pad mapping. The launcher
-reads `roms/<key>/<key>.z64` there if the key directory exists, otherwise
-it uses `~/fn64-stuck-games/.roms/<key>/`. It pins both raw and normalized
+already in it. It copies the lab binary, tools and pad mapping (and, when
+`--aot-cache` is given, any matching per-ROM Static AOT binary as
+`bin/fn64-<key>`). The launcher reads a single `.z64`, `.n64`, or `.v64` image
+from `roms/<key>/` there if the key directory exists, otherwise it uses
+`~/fn64-stuck-games/.roms/<key>/`. It pins both raw and normalized
 digests and refuses a changed file. The images stay where they are.
 `--add` checks the installed tools and creates new per-key manifests and
 commands exclusively. It refuses a batch containing an existing key.
@@ -607,9 +614,12 @@ and the copied SDL mapping. It uses in-memory blank cartridge storage and a
 new Controller Pak or Rumble Pak. Auto chooses a Controller Pak whenever the
 cartridge uses one, even if it also supports rumble. A plan choice takes
 priority over saved settings.
-No profile import, native build or automatic relaunch runs during capture.
+No profile import, background native build or automatic relaunch runs during capture.
+A compiled Static AOT binary runs its native code by default; pass `--no-native`
+to force the dynamic engine.
 For a direct lab run give the shell only `--rom FILE --profile-dir NEW_DIR
---record-flight NEW_FILE` and optionally `--record-controller-pak true|false`.
+--record-flight NEW_FILE` and optionally `--record-controller-pak true|false`
+or `--no-native`.
 
 Close the window after entering play. The launcher prints the code, field
 count and result. A saved session has a private `play.jsonl`, a local v2
@@ -632,7 +642,8 @@ with neutral input unless the keyboard supplies input. Recording stops at
 ### Private trace and replay
 
 `fn64.play.v1` is append-only JSON Lines. The header names the normalized
-ROM digest, engine revision, dynamic engine, timing stamp (including the raw
+ROM digest, engine revision, true engine mode (`"aot"` or `"dynamic"`),
+timing stamp (including the raw
 file key), field clock, VI edge mode, accessory and blank save device. Each
 pump stores the first field number, VI counters before and after, held pad,
 all port-one reads in order, post-VI picture hash, simulated time and SHA-256

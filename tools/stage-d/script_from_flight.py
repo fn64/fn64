@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import field_scripts as fs  # noqa: E402
 from script_from_run import Refused, need, whole, start_of, write_scripts, stage_d  # noqa: E402
 
+ENGINES = ("dynamic", "aot")
 REASONS = {"settings": "settings opened", "save": "a state was saved",
            "load": "a state was loaded", "rewind": "the timeline changed", "pak": "the pak changed",
            "second_controller": "a second controller joined", "restart": "the game restarted",
@@ -71,7 +72,7 @@ def read(stream):
     rows = records()
     header = next(rows, {})
     need(header.get("schema") == "fn64.play.v1" and header.get("field_clock") == fs.FIELD_CLOCK
-         and header.get("engine") == "dynamic" and header.get("vi_edge_blanking") is False,
+         and header.get("engine") in ENGINES and header.get("vi_edge_blanking") is False,
          "incompatible recording or picture settings")
     need(re.fullmatch("[a-f0-9]{40}", header.get("engine_revision", "")) and
          fs.HEX64.fullmatch(header.get("rom_sha256", "")) and fs.is_stamp(header.get("timing_stamp")),

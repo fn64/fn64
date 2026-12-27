@@ -295,10 +295,6 @@ fn launch_knobs() -> Option<cli::Knobs> {
     }
     #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
     if knobs.debug.record_flight.is_some() {
-        if native_program::running() {
-            eprintln!("Recording needs the dynamic lab build.");
-            std::process::exit(2);
-        }
         return Some(game::recording::isolated(knobs).unwrap_or_else(|err| {
             eprintln!("[fn64-shell] {err}");
             std::process::exit(2)
@@ -397,6 +393,10 @@ pub fn run_native(rom_digest: [u8; 32], code: NativeCode, program: fn() -> Gener
 fn enter_native_build(knobs: &mut cli::Knobs) -> Option<before_play::VettedRom> {
     use aot_manager::{NotNative, Start};
     use before_play::Next;
+    #[cfg(feature = "play-recording")]
+    if knobs.debug.record_flight.is_some() {
+        return None;
+    }
     let rom = knobs.rom.clone().filter(|_| !knobs.no_native)?;
     let paths = knobs.profile_paths();
     let (why, dynamic) = match aot_manager::choose_start(&paths, &rom) {
@@ -2370,6 +2370,7 @@ mod game {
                     recorded_file.as_deref().expect("recording digest"),
                     save_chip.save_type().expect("runtime cartridge save"),
                     enable_controller_pak,
+                    recording::Engine::from_lane(lane),
                 )
                 .unwrap_or_else(|err| {
                     eprintln!("Could not create a new recording ({}). Check the folder and free space.", err.kind());
