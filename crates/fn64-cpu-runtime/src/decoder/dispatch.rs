@@ -448,33 +448,41 @@ pub fn decode(w: u32) -> Instruction {
             instruction
         }
         // COP2 (opcode 0x12): move ops, sub-dispatched on the rs/format field.
-        0x12 => match rs(w) {
-            0x00 => Mfc2 {
-                rt: rt(w),
-                rd: rd(w),
-            },
-            0x01 => Dmfc2 {
-                rt: rt(w),
-                rd: rd(w),
-            },
-            0x02 => Cfc2 {
-                rt: rt(w),
-                rd: rd(w),
-            },
-            0x04 => Mtc2 {
-                rt: rt(w),
-                rd: rd(w),
-            },
-            0x05 => Dmtc2 {
-                rt: rt(w),
-                rd: rd(w),
-            },
-            0x06 => Ctc2 {
-                rt: rt(w),
-                rd: rd(w),
-            },
-            _ => Cop2Op { word: w },
-        },
+        // VR4300 Manual §16.6: MFC2/DMFC2/CFC2/MTC2/DMTC2/CTC2 require bits
+        // 10..0 to be zero; non-zero low bits are reserved COP2 encodings.
+        0x12 => {
+            if w & 0x7FF != 0 {
+                Cop2Op { word: w }
+            } else {
+                match rs(w) {
+                    0x00 => Mfc2 {
+                        rt: rt(w),
+                        rd: rd(w),
+                    },
+                    0x01 => Dmfc2 {
+                        rt: rt(w),
+                        rd: rd(w),
+                    },
+                    0x02 => Cfc2 {
+                        rt: rt(w),
+                        rd: rd(w),
+                    },
+                    0x04 => Mtc2 {
+                        rt: rt(w),
+                        rd: rd(w),
+                    },
+                    0x05 => Dmtc2 {
+                        rt: rt(w),
+                        rd: rd(w),
+                    },
+                    0x06 => Ctc2 {
+                        rt: rt(w),
+                        rd: rd(w),
+                    },
+                    _ => Cop2Op { word: w },
+                }
+            }
+        }
         // J-type.
         0x02 => J {
             target: target26(w),
@@ -493,11 +501,12 @@ pub fn decode(w: u32) -> Instruction {
             rt: rt(w),
             off: imm_s(w),
         },
-        0x06 => Blez {
+        // VR4300 Manual §16.6: BLEZ/BGTZ require rt (bits 20..16) == 0.
+        0x06 if rt(w) == 0 => Blez {
             rs: rs(w),
             off: imm_s(w),
         },
-        0x07 => Bgtz {
+        0x07 if rt(w) == 0 => Bgtz {
             rs: rs(w),
             off: imm_s(w),
         },
@@ -574,11 +583,12 @@ pub fn decode(w: u32) -> Instruction {
             rt: rt(w),
             off: imm_s(w),
         },
-        0x16 => Blezl {
+        // VR4300 Manual §16.6: BLEZL/BGTZL require rt (bits 20..16) == 0.
+        0x16 if rt(w) == 0 => Blezl {
             rs: rs(w),
             off: imm_s(w),
         },
-        0x17 => Bgtzl {
+        0x17 if rt(w) == 0 => Bgtzl {
             rs: rs(w),
             off: imm_s(w),
         },
@@ -1026,5 +1036,75 @@ fn decode_cop1_d(w: u32) -> Instruction {
             cond: (funct(w) & 0x0F) as u8,
         },
         _ => ReservedCop1 { word: w },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_compare_branches_require_rt_zero() {
+        let cases: [(u32, fn(Reg, i16) -> Instruction); 4] = [
+            (0x06, |rs, off| Instruction::Blez { rs, off }),
+            (0x07, |rs, off| Instruction::Bgtz { rs, off }),
+            (0x16, |rs, off| Instruction::Blezl { rs, off }),
+            (0x17, |rs, off| Instruction::Bgtzl { rs, off }),
+        ];
+
+        for (op, expected) in cases {
+            for (rs_val, off) in [(0u8, 4i16), (4, -3), (17, 0x2925)] {
+                let valid = (op << 26) | (u32::from(rs_val) << 21) | u32::from(off as u16);
+                assert_eq!(decode(valid), expected(rs_val, off), "valid {valid:#010x}");
+
+                for rt_val in 1u32..32 {
+                    let invalid = valid | (rt_val << 16);
+                    assert_eq!(
+                        decode(invalid),
+                        Instruction::Unknown { word: invalid },
+                        "op={op:#04x} rt={rt_val} word={invalid:#010x} must be Unknown"
+                    );
+                }
+            }
+        }
+
+        // Data words whose primary opcodes match BLEZ/BGTZ/BGTZL with rt != 0.
+        for word in [0x1a30_2925u32, 0x1c1c_1c1cu32, 0x5c5c_5c5cu32] {
+            assert_eq!(decode(word), Instruction::Unknown { word });
+        }
+    }
+
+    #[test]
+    fn cop2_move_ops_require_zero_low_bits() {
+        let cases: [(u32, fn(Reg, Reg) -> Instruction); 6] = [
+            (0x00, |rt, rd| Instruction::Mfc2 { rt, rd }),
+            (0x01, |rt, rd| Instruction::Dmfc2 { rt, rd }),
+            (0x02, |rt, rd| Instruction::Cfc2 { rt, rd }),
+            (0x04, |rt, rd| Instruction::Mtc2 { rt, rd }),
+            (0x05, |rt, rd| Instruction::Dmtc2 { rt, rd }),
+            (0x06, |rt, rd| Instruction::Ctc2 { rt, rd }),
+        ];
+
+        for (rs_val, expected) in cases {
+            let valid = (0x12u32 << 26) | (rs_val << 21) | (2 << 16) | (3 << 11);
+            assert_eq!(decode(valid), expected(2, 3), "valid {valid:#010x}");
+
+            for bit in 0..11u32 {
+                let invalid = valid | (1 << bit);
+                let decoded = decode(invalid);
+                assert_eq!(
+                    decoded,
+                    Instruction::Cop2Op { word: invalid },
+                    "rs={rs_val:#04x} bit={bit} word={invalid:#010x} must be Cop2Op"
+                );
+                assert_eq!(decoded.optional_coprocessor(), Some(2));
+            }
+        }
+
+        // RGBA5551 data word with opcode 0x12, rs=0x02 (CFC2), low bits 0x043 != 0.
+        assert_eq!(
+            decode(0x4843_4843),
+            Instruction::Cop2Op { word: 0x4843_4843 }
+        );
     }
 }

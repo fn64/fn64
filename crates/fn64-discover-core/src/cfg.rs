@@ -154,7 +154,11 @@ pub fn classify_control(word: u32) -> ControlOp {
         },
         Syscall { .. } | Break { .. } => ControlOp::Trap,
         Eret => ControlOp::Eret,
-        Unknown { word } | ReservedCop0 { word } | ReservedCop1 { word } => ControlOp::Invalid { word },
+        Unknown { word }
+        | ReservedCop0 { word }
+        | ReservedCop1 { word }
+        | Cop2Op { word } => ControlOp::Invalid { word },
+        Lwc2 { .. } | Ldc2 { .. } | Swc2 { .. } | Sdc2 { .. } => ControlOp::Invalid { word },
         _ => ControlOp::Plain,
     }
 }
@@ -452,10 +456,11 @@ fn transfer_target_is_plausible_code(
     } else if crate::sig_scan::is_reserved_vr4300_opcode(word) {
         return false;
     }
-    let has_delay_slot = !matches!(
-        classify_control(word),
-        ControlOp::Plain | ControlOp::Trap | ControlOp::Eret | ControlOp::Invalid { .. }
-    );
+    let op = classify_control(word);
+    if matches!(op, ControlOp::Invalid { .. }) {
+        return false;
+    }
+    let has_delay_slot = !matches!(op, ControlOp::Plain | ControlOp::Trap | ControlOp::Eret);
     if !has_delay_slot {
         return true;
     }
@@ -506,13 +511,13 @@ fn validate_delay_slot(
             BlockTerminator::MissingDelaySlot { control_pc },
         ));
     };
-    let decoded = decode(word);
-    if decoded.is_unassigned_encoding() {
+    if matches!(classify_control(word), ControlOp::Invalid { .. }) {
         return Err((
             delay_pc.wrapping_add(4),
             BlockTerminator::InvalidInstruction { pc: delay_pc, word },
         ));
     }
+    let decoded = decode(word);
     if decoded.is_prohibited_in_delay_slot() {
         return Err((
             delay_pc.wrapping_add(4),
@@ -2166,7 +2171,6 @@ mod tests {
     fn always_false_branches_prune_target_and_preserve_fallthrough_and_flags() {
         let cases = [
             (0x1c00_0004u32, false, false), // bgtz $zero, +4
-            (0x1c1c_1c1cu32, false, false), // bgtz $zero, +0x1c1c (data-table word)
             (0x0400_0004u32, false, false), // bltz $zero, +4
             (0x1508_0004u32, false, false), // bne $t0, $t0, +4
             (0x1400_0004u32, false, false), // bne $zero, $zero, +4
@@ -2321,5 +2325,135 @@ mod tests {
         assert_eq!(cfg.word_class.get(&(base + 4)), Some(&WordClass::ProvenCode));
         assert!(cfg.blocks.iter().any(|b| b.start_va == base + 8));
         assert!(cfg.blocks.iter().any(|b| b.start_va == base + 0x10));
+    }
+
+    #[test]
+    fn zero_compare_branches_with_nonzero_rt_classify_as_invalid() {
+        let base = 0x8000_0000u32;
+        let jr_ra = 0x03e0_0008u32;
+
+        // Valid rt == 0 encodings remain branches.
+        assert_eq!(
+            classify_control(0x1880_0002),
+            ControlOp::Branch {
+                target: 2,
+                link: false,
+            }
+        ); // blez $a0, +2
+        assert_eq!(
+            classify_control(0x1c80_0002),
+            ControlOp::Branch {
+                target: 2,
+                link: false,
+            }
+        ); // bgtz $a0, +2
+        assert_eq!(
+            classify_control(0x5880_0002),
+            ControlOp::BranchLikely {
+                target: 2,
+                link: false,
+            }
+        ); // blezl $a0, +2
+        assert_eq!(
+            classify_control(0x5c80_0002),
+            ControlOp::BranchLikely {
+                target: 2,
+                link: false,
+            }
+        ); // bgtzl $a0, +2
+
+        // Non-zero rt encodings (including 0x1a30_2925, 0x1c1c_1c1c, 0x5c5c_5c5c)
+        // must classify as Invalid and terminate CFG descent without becoming ProvenCode.
+        let invalid_words = [
+            0x1a30_2925u32, // blez with rt=16
+            0x1881_0002u32, // blez $a0, rt=1
+            0x1c81_0002u32, // bgtz $a0, rt=1
+            0x1c1c_1c1cu32, // bgtz $zero, rt=28
+            0x5881_0002u32, // blezl $a0, rt=1
+            0x5c81_0002u32, // bgtzl $a0, rt=1
+            0x5c5c_5c5cu32, // bgtzl with rt=28
+        ];
+        for word in invalid_words {
+            assert_eq!(classify_control(word), ControlOp::Invalid { word });
+            let cfg = build_cfg("boot", &asm(&[word, NOP]), base, &[base]);
+            assert!(!cfg.word_class.contains_key(&base));
+            assert_eq!(
+                cfg.blocks[0].terminator,
+                BlockTerminator::InvalidInstruction { pc: base, word }
+            );
+            let delay_cfg = build_cfg("boot", &asm(&[jr_ra, word]), base, &[base]);
+            assert!(!delay_cfg.word_class.contains_key(&(base + 4)));
+            assert_eq!(
+                delay_cfg.blocks[0].terminator,
+                BlockTerminator::InvalidInstruction {
+                    pc: base + 4,
+                    word,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn cop2_reserved_and_memory_ops_classify_as_invalid_while_valid_moves_stay_plain() {
+        let base = 0x8000_0000u32;
+        let jr_ra = 0x03e0_0008u32;
+
+        // Valid COP2 latch moves with (w & 0x7ff) == 0 stay ControlOp::Plain.
+        let valid_moves = [
+            0x4802_1800u32, // mfc2 $v0, $3
+            0x4822_1800u32, // dmfc2 $v0, $3
+            0x4842_1800u32, // cfc2 $v0, $3
+            0x4882_1800u32, // mtc2 $v0, $3
+            0x48a2_1800u32, // dmtc2 $v0, $3
+            0x48c2_1800u32, // ctc2 $v0, $3
+        ];
+        for word in valid_moves {
+            assert_eq!(
+                classify_control(word),
+                ControlOp::Plain,
+                "valid COP2 move {word:#010x} must stay Plain"
+            );
+            let cfg = build_cfg("boot", &asm(&[word, jr_ra, NOP]), base, &[base]);
+            assert_eq!(cfg.word_class.get(&base), Some(&WordClass::ProvenCode));
+            assert_eq!(cfg.blocks[0].terminator, BlockTerminator::Return);
+        }
+
+        // Non-zero low-bit COP2 moves, other Cop2Op encodings, and Lwc2/Ldc2/Swc2/Sdc2
+        // must classify as ControlOp::Invalid and terminate CFG descent.
+        let invalid_cop2 = [
+            0x4843_4843u32, // cfc2-shaped data word with low bits 0x043 != 0
+            0x4802_1801u32, // mfc2 with bit 0 set
+            0x4822_1802u32, // dmfc2 with bit 1 set
+            0x4882_1c00u32, // mtc2 with bit 10 set
+            0x48a2_1804u32, // dmtc2 with bit 2 set
+            0x48c2_1fffu32, // ctc2 with all low 11 bits set
+            0x4900_0000u32, // Cop2Op (bc2)
+            0xc888_0010u32, // lwc2
+            0xd888_0010u32, // ldc2
+            0xe888_0010u32, // swc2
+            0xf888_0010u32, // sdc2
+        ];
+        for word in invalid_cop2 {
+            assert_eq!(
+                classify_control(word),
+                ControlOp::Invalid { word },
+                "word {word:#010x} must classify as Invalid"
+            );
+            let cfg = build_cfg("boot", &asm(&[word, NOP]), base, &[base]);
+            assert!(!cfg.word_class.contains_key(&base));
+            assert_eq!(
+                cfg.blocks[0].terminator,
+                BlockTerminator::InvalidInstruction { pc: base, word }
+            );
+            let delay_cfg = build_cfg("boot", &asm(&[jr_ra, word]), base, &[base]);
+            assert!(!delay_cfg.word_class.contains_key(&(base + 4)));
+            assert_eq!(
+                delay_cfg.blocks[0].terminator,
+                BlockTerminator::InvalidInstruction {
+                    pc: base + 4,
+                    word,
+                }
+            );
+        }
     }
 }
