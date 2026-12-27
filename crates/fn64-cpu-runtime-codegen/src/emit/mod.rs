@@ -3327,8 +3327,10 @@ mod link_call_lowering_tests {
             (0x83F0_23F4u32, Some("NoDevice")),
             (0xA600_1000, Some("AbsentDevice")),
             (0x9000_0000, None),
-            (0x8400_0000, None),
-            (0x8400_1FFC, None),
+            (0xA400_0000, None),
+            (0xA400_1FFC, None),
+            (0x8400_0000, Some("NoDevice")),
+            (0x8400_1FFC, Some("NoDevice")),
             (0x8400_2000, Some("NoDevice")),
             (0x8403_FFFC, Some("NoDevice")),
         ] {
