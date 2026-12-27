@@ -49,9 +49,6 @@
   "data cache: Write back (Using CACHE with Data-Index Write Back Invalidate) #2": [
    ""
   ],
-  "data cache: Cache Index Load Tag": [
-   ""
-  ],
   "data cache: Cache Hit Write Back Invalidate)": [
    ""
   ],
@@ -74,9 +71,6 @@
    ""
   ],
   "cache: Move cache line": [
-   ""
-  ],
-  "cache: Cache write unused bits": [
    ""
   ],
   "cache: Hit Invalidate keeps dirty flag": [
@@ -122,12 +116,6 @@
    ""
   ],
   "DCACHE: hit writeback pushes dirty line to RAM": [
-   ""
-  ],
-  "CACHE dcache index writeback invalidate clears valid (TagLo via load tag)": [
-   ""
-  ],
-  "CACHE dcache create dirty exclusive (0x0D) then store/writeback": [
    ""
   ],
   "CACHE dcache hit writeback invalidate (0x15)": [
@@ -545,8 +533,10 @@
   "LL/SC: LLAddr is observational; SC gates on LLBit only",
   "SC after ERET fails and keeps LLAddr",
   "SCD after ERET fails and keeps LLAddr",
+  "data cache: Cache Index Load Tag",
   "cache: Write cache line manually (invalid)",
   "cache: Write cache line manually (illegal value 0b01)",
+  "cache: Cache write unused bits",
   "cache: IndexStoreTag-dirty line is not written back",
   "icache: Modify target of branch",
   "icache: Modify target of branch (from within delay slot)",
@@ -609,6 +599,8 @@
   "CACHE icache fill (0x14) loads line from memory",
   "DCACHE: cached LW observes word written uncached",
   "CACHE dcache store tag then load tag (TagLo)",
+  "CACHE dcache index writeback invalidate clears valid (TagLo via load tag)",
+  "CACHE dcache create dirty exclusive (0x0D) then store/writeback",
   "CFC1 / CTC1 (index 0)",
   "CFC1 / CTC1 FCSR",
   "Move To/From in Full Mode",
