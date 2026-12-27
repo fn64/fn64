@@ -169,7 +169,7 @@ class PilotTests(unittest.TestCase):
         self.prepare([0], 0)
         write(self.root / "report", self.report | dict(boot_capture_rsp_modeled_tasks=0))
         self.assertEqual(pilot.stage_a.verdict(self.run_pilot(0), self.rev, "capture"), (True, False))
-        for tag, (scores, i) in enumerate([([None]*8, None), ([3, 2, 2, 4], 1), ([3, 2, 2, 4, 2, 5], 1),
+        for tag, (scores, i) in enumerate([([None]*len(pilot.LADDER), None), ([3, 2, 2, 4], 1), ([3, 2, 2, 4, 2, 5], 1),
                                            ([3, 2, 2, 4, 2, 5, 1, 1], 6), ([None]*7 + [3], 7)]):
             self.prepare(scores, i)
             out = self.root / f"diagnostic{tag}"
@@ -231,17 +231,20 @@ class PilotTests(unittest.TestCase):
             pilot.selection(self.selection, self.raw, 0)
 
     def test_cadence_v2_selection_and_mismatched_schema_cadence_rejection(self):
-        self.assertEqual(pilot.LADDER[6:], [
+        self.assertEqual(pilot.LADDER[6:8], [
             (pilot.MODELED, 200_000_000, pilot.NEUTRAL, pilot.REALISTIC250K),
             (pilot.MODELED, 200_000_000, pilot.TITLE_ADVANCE_V1, pilot.REALISTIC250K)])
-        self.assertEqual(len(pilot.LADDER), 8)
-        self.assertTrue(pilot.PROFILE.startswith("v3-two-runs-first-zero-stop_at_first_launch@20000000-"))
+        self.assertEqual(len(pilot.LADDER), 10)
+        self.assertTrue(pilot.PROFILE.startswith("v4-two-runs-first-zero-stop_at_first_launch@20000000-"))
         self.assertIn("-complete_modeled_tasks@200000000/title_advance_v1"
                       "-complete_modeled_tasks@200000000/realistic250k"
-                      "-complete_modeled_tasks@200000000/title_advance_v1/realistic250k-bytes", pilot.PROFILE)
+                      "-complete_modeled_tasks@200000000/title_advance_v1/realistic250k"
+                      "-complete_modeled_tasks@800000000/menu_confirm_v1/realistic250k"
+                      "-complete_modeled_tasks@1200000000/menu_navigate_v1/realistic250k-bytes", pilot.PROFILE)
 
         # Rung 6 is a neutral schedule on a V2 receipt: only the cadence is named.
-        for winner, schedule in [(6, None), (7, pilot.TITLE_ADVANCE_V1)]:
+        for winner, schedule in [(6, None), (7, pilot.TITLE_ADVANCE_V1),
+                                 (8, pilot.MENU_CONFIRM_V1), (9, pilot.MENU_NAVIGATE_V1)]:
             self.prepare([None] * winner + [0], winner)
             report = self.report | dict(boot_capture_vi_cadence=pilot.REALISTIC250K)
             if schedule:
@@ -297,7 +300,7 @@ class PilotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pilot.selection(self.selection, self.raw, 0)
 
-        # The search ends on zero, before a tail, or after all eight rungs.
+        # The search ends on zero, before a tail, or after the full ladder.
         for scores, winner, ok in [([3, 2, 2, 4, 2], 1, False), ([3, 2, 2, 4, 2, 5, 1], 6, False),
                                    ([None] * 6, None, False), ([None] * 4 + [3, 3], 4, True),
                                    ([3, 2, 2, 4, 2, 5, 1, 0], 7, True), ([3, 2, 2, 4, 2, 5, 0, 0], 6, False)]:
@@ -380,7 +383,8 @@ class PilotTests(unittest.TestCase):
             pilot.admit(self.req)
 
     def test_ladder_order_exhaustion_earliest_minimum_and_exit(self):
-        for scores, winner in [([1], 0), ([0, 0], 0), ([2, 2, 3, 4], 1), ([1, 0], 0), ([None]*3, None), ([None]*5, None)]:
+        for scores, winner in [([1], 0), ([0, 0], 0), ([2, 2, 3, 4], 1), ([1, 0], 0), ([None]*3, None), ([None]*5, None),
+                               ([None]*8, None), ([None]*9, None), ([None]*8 + [1], 8)]:
             self.prepare(scores, winner)
             with self.assertRaises(ValueError):
                 pilot.selection(self.selection, self.raw, int(winner is None))

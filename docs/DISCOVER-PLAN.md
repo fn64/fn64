@@ -2509,6 +2509,21 @@ RDRAM execution occurs only when built with `dynamic-mapped-runtime` or
 unsupported destination, and `require_strict_production` rejects any non-zero
 dynamic-mapped or interpreter entries.
 
+#### Mode coverage in deterministic boot capture
+
+The [capture ladder](rfcs/deterministic-boot-capture.md) can follow guest menu
+transitions through the existing Joybus input and modeled task paths. Its last
+two attempts exercise repeated confirmation and directional navigation.
+A selector observed in a stack-copied callback table is a witness for that
+execution only. The byte index retains its unknown alternatives. A callback,
+an allocation request, a cached pointer or a flag set before DMA supplies
+no mapping authority. Capture still requires two matching runs, the full
+applicable fill contrasts and deterministic replay. Each attempt supplies
+its own banks and roots. V2 captures require guarded generation admission,
+including live backing checks after a physical overwrite. Neither a zero
+guard trace nor an unused Expansion Pak range establishes an impossible
+target. The gate keeps such unbacked calls blocking.
+
 #### Paired evaluated overlays in Stage A
 
 The evidence comes from the normalized IPL3 copy, a reconciled deterministic

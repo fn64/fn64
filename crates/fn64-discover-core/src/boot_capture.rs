@@ -74,6 +74,7 @@ const _: () = assert!(RDRAM_LEN == fn64_runtime::rdram::DEFAULT_RDRAM_SIZE);
 const N64_BUTTON_A: u16 = 0x8000;
 const N64_BUTTON_B: u16 = 0x4000;
 const N64_BUTTON_START: u16 = 0x1000;
+const N64_DPAD_DOWN: u16 = 0x0400;
 
 /// Closed, ROM-agnostic controller input schedule for deterministic boot capture.
 #[derive(
@@ -90,11 +91,25 @@ pub enum BootInputScheduleV1 {
     /// (`START`, `A`, `START`, `A`, `START`, `A`, `START`, `A`, `B`, neutral),
     /// with centered analog stick.
     TitleAdvanceV1,
+    /// Repeat START, A, A, A without backing out of a nested menu.
+    MenuConfirmV1,
+    /// Also step down once per cycle, on the D-pad and analog stick together.
+    MenuNavigateV1,
 }
 
 impl BootInputScheduleV1 {
     pub const fn is_neutral(&self) -> bool {
         matches!(self, Self::Neutral)
+    }
+
+    /// Stable identity shared by the evaluator and field probe digests.
+    pub const fn identity_tag(self) -> u8 {
+        match self {
+            Self::Neutral => 0,
+            Self::TitleAdvanceV1 => 1,
+            Self::MenuConfirmV1 => 2,
+            Self::MenuNavigateV1 => 3,
+        }
     }
 
     /// Four-byte Joybus standard-controller read-data response (`[button_hi,
@@ -103,6 +118,23 @@ impl BootInputScheduleV1 {
         match self {
             Self::Neutral => [0; 4],
             Self::TitleAdvanceV1 => title_advance_v1_port0_response(vi_field),
+            Self::MenuConfirmV1 | Self::MenuNavigateV1 => {
+                const WARMUP: u32 = 60;
+                const SLOT: u32 = 24;
+                const PULSE: u32 = 8;
+                if vi_field < WARMUP || (vi_field - WARMUP) % SLOT >= PULSE {
+                    return [0; 4];
+                }
+                let slot = (vi_field - WARMUP) / SLOT;
+                let navigate = matches!(self, Self::MenuNavigateV1);
+                let (buttons, y) = match slot % if navigate { 6 } else { 4 } {
+                    0 => (N64_BUTTON_START, 0),
+                    2 if navigate => (N64_DPAD_DOWN, -80_i8),
+                    _ => (N64_BUTTON_A, 0),
+                };
+                let [hi, lo] = buttons.to_be_bytes();
+                [hi, lo, 0, y as u8]
+            }
         }
     }
 }
@@ -306,9 +338,19 @@ pub const BOOT_CAPTURE_CADENCE_LADDER_V2: [BootCaptureConfigV1; 2] = [
         .with_vi_cadence(BootCaptureViCadenceV2::Realistic250k),
 ];
 
-/// Full V2 capture ladder: all four V1 `Neutral` rungs first, then the
-/// `TitleAdvanceV1` rungs, then the `Realistic250k` rungs at the tail.
-pub const BOOT_CAPTURE_LADDER_V2: [BootCaptureConfigV1; 8] = [
+/// Longer menu runs follow both cadence attempts. A repeating START and A
+/// sequence can stay on the default item indefinitely.
+pub const BOOT_CAPTURE_MENU_LADDER_V2: [BootCaptureConfigV1; 2] = [
+    BootCaptureConfigV1::complete_modeled_tasks(800_000_000)
+        .with_input_schedule(BootInputScheduleV1::MenuConfirmV1)
+        .with_vi_cadence(BootCaptureViCadenceV2::Realistic250k),
+    BootCaptureConfigV1::complete_modeled_tasks(1_200_000_000)
+        .with_input_schedule(BootInputScheduleV1::MenuNavigateV1)
+        .with_vi_cadence(BootCaptureViCadenceV2::Realistic250k),
+];
+
+/// All V1 rungs, followed by scripted inputs, cadence changes and menu navigation.
+pub const BOOT_CAPTURE_LADDER_V2: [BootCaptureConfigV1; 10] = [
     BOOT_CAPTURE_LADDER_V1[0],
     BOOT_CAPTURE_LADDER_V1[1],
     BOOT_CAPTURE_LADDER_V1[2],
@@ -317,6 +359,8 @@ pub const BOOT_CAPTURE_LADDER_V2: [BootCaptureConfigV1; 8] = [
     BOOT_CAPTURE_SCRIPTED_LADDER_V2[1],
     BOOT_CAPTURE_CADENCE_LADDER_V2[0],
     BOOT_CAPTURE_CADENCE_LADDER_V2[1],
+    BOOT_CAPTURE_MENU_LADDER_V2[0],
+    BOOT_CAPTURE_MENU_LADDER_V2[1],
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -9460,11 +9504,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn title_advance_v1_unlocks_synthetic_pif_title_loop_and_binds_v2_receipt_and_evaluator() {
-        // Synthetic title-loop ROM: configures a standard Joybus port-0 read-buttons
-        // frame, polls SI until it observes START (0x1000) and then A (0x8000),
-        // PI-DMAs a 12-byte bank to 0x8020_0000, and jumps to it.
+    fn two_button_rom(second: u16) -> NormalizedRom {
         let mut raw = vec![0u8; 0x3000];
         put_u32(&mut raw, 0x00, 0x8037_1240);
         put_u32(&mut raw, 0x08, 0x8000_0400);
@@ -9496,14 +9536,14 @@ mod tests {
             0x240b_0010, // addiu $t3, $zero, 0x10 (START)
             0x154b_fff8, // bne   $t2, $t3, -8
             0x0000_0000, // nop
-            // Wait loop 2: poll until button_hi == 0x80 (A)
+            // Wait loop 2: poll until the second button
             0x2409_0200, // addiu $t1, $zero, 512
             0x1520_ffff, // bne   $t1, $zero, -1
             0x2529_ffff, // addiu $t1, $t1, -1
             0xae54_0000, // sw    $s4, 0($s2)
             0xae55_0004, // sw    $s5, 4($s2)
             0x922a_0003, // lbu   $t2, 3($s1)
-            0x240b_0080, // addiu $t3, $zero, 0x80 (A)
+            0x240b_0000 | u32::from(second >> 8),
             0x154b_fff8, // bne   $t2, $t3, -8
             0x0000_0000, // nop
             // PI DMA payload from ROM 0x2000 to RDRAM 0x8020_0000 (12 bytes)
@@ -9529,7 +9569,174 @@ mod tests {
         for (i, &w) in payload_words.iter().enumerate() {
             put_u32(&mut raw, 0x2000 + i * 4, w);
         }
-        let rom = normalize(&raw).unwrap();
+        normalize(&raw).unwrap()
+    }
+
+    #[test]
+    fn menu_navigation_only_captures_the_callback_that_ran() {
+        let run = |index: u8, source: u32, clobber: bool| {
+            let mut boot = vec![
+                0x03e0_8025, // preserve return in s0
+                0x3c08_8000,
+                0x8d09_0500, // copy two callback pointers to the stack
+                0x8d0a_0504,
+                0xafa9_0010,
+                0xafaa_0014,
+                if clobber { 0xafa9_0014 } else { 0 },
+                0x240b_0000 | u32::from(index),
+                0x2d6c_0002, // sltiu t4,t3,2
+                0x1180_0006, // out of bounds returns
+                0x000b_5880,
+                0x03ab_5821,
+                0x8d79_0010,
+                0x0320_f809, // jalr t9
+                0,
+                0,
+                0x0200_0008, // 0x440: return without PI
+                0,
+            ];
+            boot.extend(load_and_call(0)); // 0x448: load and execute
+            boot.extend([0x0200_0008, 0]);
+            boot.resize(64, 0);
+            boot.extend([0x8000_0440, source]);
+            let rom = rom_with_boot_and_payload(&boot, &[returns(1), 0x03e0_0008, 0]);
+            run_deterministic_boot_capture(
+                &rom,
+                BootCaptureConfigV1::complete_modeled_tasks(128)
+                    .with_input_schedule(BootInputScheduleV1::MenuNavigateV1),
+            )
+        };
+        let loader = 0x8000_0448;
+        let receipt = run(1, loader, false).unwrap();
+        assert_eq!(receipt.banks[0].seed_roots, [SLOT]);
+        for result in [
+            run(0, loader, false),
+            run(2, loader, false),
+            run(255, loader, false),
+            run(1, loader, true),
+            run(1, 0x8000_0440, false),
+        ] {
+            assert_eq!(result, Err(BootCaptureError::NoCapturedBanks));
+        }
+    }
+
+    #[test]
+    fn menu_navigation_guard_mutation_cannot_hide_an_unbacked_call() {
+        let run = |guard: u32| {
+            let check = vec![
+                0x3c08_8030,
+                0x8d09_0000,
+                0x1120_0003, // skip the call only on zero
+                0,
+                0x0c08_0000,
+                0,
+            ];
+            let mutate = vec![0x3c08_a030, 0x2409_0000 | guard, 0xad09_0000];
+            run_deterministic_boot_capture(
+                &slot_rom(&[check.clone(), mutate, check]),
+                BootCaptureConfigV1::complete_modeled_tasks(128)
+                    .with_input_schedule(BootInputScheduleV1::MenuConfirmV1),
+            )
+        };
+        assert_eq!(run(0), Err(BootCaptureError::NoCapturedBanks));
+        for guard in [1, 2] {
+            assert!(matches!(
+                run(guard),
+                Err(BootCaptureError::ExecutedUnwrittenRdram { pc: SLOT, .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn menu_navigation_cached_pointer_cannot_supply_code() {
+        let run = |steps: &[Vec<u32>]| {
+            run_deterministic_boot_capture(
+                &slot_rom(steps),
+                BootCaptureConfigV1::complete_modeled_tasks(256)
+                    .with_input_schedule(BootInputScheduleV1::MenuConfirmV1),
+            )
+        };
+        // Cache the allocation result through KSEG1 and test it through KSEG0.
+        let cache = |high| vec![0x3c08_a030, 0x3c09_0000 | high, 0xad09_0000];
+        let use_cache = vec![
+            0x3c08_8030,
+            0x8d19_0000,
+            0x1320_0003,
+            0,
+            0x0320_f809,
+            0,
+        ];
+        assert_eq!(
+            run(&[cache(0), use_cache.clone()]),
+            Err(BootCaptureError::NoCapturedBanks)
+        );
+        assert!(matches!(
+            run(&[cache(SLOT >> 16), use_cache.clone()]),
+            Err(BootCaptureError::ExecutedUnwrittenRdram { .. })
+        ));
+        let receipt = run(&[
+            load_and_call(0),
+            cache(SLOT >> 16),
+            use_cache.clone(),
+            cache(0),
+            use_cache.clone(),
+            load_and_call(1),
+            cache(SLOT >> 16),
+            use_cache,
+        ])
+        .unwrap();
+        assert_eq!(
+            slot_images(&receipt),
+            [("boot_capture_80200000", 0, 1), ("boot_capture_80200000_g1", 1, 2)]
+        );
+    }
+
+    #[test]
+    fn menu_navigation_pulses_release_and_repeat() {
+        use BootInputScheduleV1::{MenuConfirmV1, MenuNavigateV1};
+        let start = [0x10, 0, 0, 0];
+        let a = [0x80, 0, 0, 0];
+        let down = [4, 0, 0, 0xb0];
+        for (schedule, cycle) in [
+            (MenuConfirmV1, &[start, a, a, a][..]),
+            (MenuNavigateV1, &[start, a, down, a, a, a][..]),
+        ] {
+            for field in 0..400 {
+                let expected = if field < 60 || (field - 60) % 24 >= 8 {
+                    [0; 4]
+                } else {
+                    cycle[((field - 60) / 24) as usize % cycle.len()]
+                };
+                assert_eq!(schedule.port0_read_data_response(field), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn menu_navigation_replay_requires_the_observed_button_and_complete_transfer() {
+        use BootInputScheduleV1::{MenuConfirmV1, MenuNavigateV1};
+        let rom = two_button_rom(N64_DPAD_DOWN);
+        let cfg = BootCaptureConfigV1::complete_modeled_tasks(4_000_000)
+            .with_input_schedule(MenuNavigateV1);
+        let receipt = run_deterministic_boot_capture(&rom, cfg).unwrap();
+        assert_eq!(receipt.schema, BOOT_CAPTURE_RECEIPT_SCHEMA_V2);
+        assert!(receipt.requires_guarded_catalog_admission());
+        assert_eq!(receipt.banks[0].seed_roots, [SLOT]);
+        assert_eq!(admit(&rom, &receipt), Ok(1));
+        let mut forged = receipt.clone();
+        forged.input_schedule = MenuConfirmV1;
+        assert_eq!(admit(&rom, &forged), Err(BootCaptureError::NoCapturedBanks));
+        let mut short = cfg;
+        short.instruction_budget = receipt.retired_instructions - 6;
+        assert_eq!(
+            run_deterministic_boot_capture(&rom, short),
+            Err(BootCaptureError::NoCapturedBanks)
+        );
+    }
+
+    #[test]
+    fn title_advance_v1_unlocks_synthetic_pif_title_loop_and_binds_v2_receipt_and_evaluator() {
+        let rom = two_button_rom(N64_BUTTON_A);
         let budget = 3_500_000;
 
         // 1. Neutral fails with NoCapturedBanks (never receives Start/A).

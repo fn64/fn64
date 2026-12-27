@@ -4,7 +4,8 @@ use super::gate_rom_recompile::{capture_preparation_score, CapturePreparationSco
 use fn64_discover::boot_capture::{
     run_deterministic_boot_capture, BootCaptureConfigV1, BootCaptureReceiptV1,
     BootCaptureViCadenceV2, BootInputScheduleV1, RspLaunchPolicyV1,
-    BOOT_CAPTURE_CADENCE_LADDER_V2, BOOT_CAPTURE_LADDER_V1, BOOT_CAPTURE_SCRIPTED_LADDER_V2,
+    BOOT_CAPTURE_CADENCE_LADDER_V2, BOOT_CAPTURE_LADDER_V1, BOOT_CAPTURE_MENU_LADDER_V2,
+    BOOT_CAPTURE_SCRIPTED_LADDER_V2,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -101,16 +102,14 @@ fn select(
         false
     };
 
-    // Always try all V1 Neutral rungs first. The scripted `TitleAdvanceV1`
-    // rungs and then the `Realistic250k` rungs sit strictly at the tail, and
-    // each tail is ONLY tried when every earlier rung fails or the best one
-    // leaves unresolved `OutsideAllMappings` targets.
+    // An earlier success without outside-mapping targets skips the longer searches.
     if run_rungs(&BOOT_CAPTURE_LADDER_V1, &mut best) {
         return Selection { attempts, selected };
     }
     for tail in [
         &BOOT_CAPTURE_SCRIPTED_LADDER_V2[..],
         &BOOT_CAPTURE_CADENCE_LADDER_V2[..],
+        &BOOT_CAPTURE_MENU_LADDER_V2[..],
     ] {
         let should_try_tail = best.is_none_or(|score| score.outside_all_mappings > 0);
         if !should_try_tail || run_rungs(tail, &mut best) {
@@ -290,7 +289,7 @@ mod tests {
         assert_eq!(wire[6]["vi_cadence"], "realistic250k");
         assert!(wire[6].get("input_schedule").is_none());
 
-        // Every capture refused: all eight rungs run, in ladder order.
+        // Every capture refused: all rungs run, in ladder order.
         let mut seen = Vec::new();
         let refused = select(
             |cfg| {
@@ -301,11 +300,11 @@ mod tests {
         );
         assert!(refused.selected.is_none());
         assert_eq!(seen, BOOT_CAPTURE_LADDER_V2);
-        let last = &refused.attempts[7];
+        let last = refused.attempts.last().unwrap();
         assert_eq!(
             (last.input_schedule, last.vi_cadence),
             (
-                BootInputScheduleV1::TitleAdvanceV1,
+                BootInputScheduleV1::MenuNavigateV1,
                 BootCaptureViCadenceV2::Realistic250k
             )
         );
@@ -324,6 +323,27 @@ mod tests {
         let stopped = select(receipt, |_| Ok(scores.next().unwrap()));
         assert_eq!(stopped.attempts.len(), 6);
         assert_eq!(stopped.selected.unwrap().0, 4);
+    }
+
+    #[test]
+    fn menu_navigation_only_runs_after_unresolved_cadence_attempts() {
+        for (index, &cfg) in BOOT_CAPTURE_MENU_LADDER_V2.iter().enumerate() {
+            let result = select(receipt, |r| {
+                Ok(if r.input_schedule == cfg.input_schedule {
+                    score(0, 0)
+                } else {
+                    score(1, 1)
+                })
+            });
+            assert_eq!(result.attempts.len(), 9 + index);
+            assert_eq!(result.selected, Some((8 + index, receipt(cfg).unwrap())));
+        }
+        let mut count = 0;
+        let result = select(receipt, |_| {
+            count += 1;
+            Ok(if count == 8 { score(1, 0) } else { score(2, 2) })
+        });
+        assert_eq!(result.attempts.len(), 8);
     }
 
     #[test]
@@ -362,6 +382,8 @@ mod tests {
             score(5, 5),
             score(2, 2),
             score(6, 6),
+            score(2, 2),
+            score(2, 2),
         ]
         .into_iter();
         let result = select(receipt, |_| Ok(scores.next().unwrap()));

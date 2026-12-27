@@ -376,10 +376,7 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
                 crate::boot_capture::RspLaunchPolicyV1::StopAtFirstLaunch => 0,
                 crate::boot_capture::RspLaunchPolicyV1::CompleteModeledTasks => 1,
             }]);
-            hasher.update([match input_schedule {
-                crate::boot_capture::BootInputScheduleV1::Neutral => 0,
-                crate::boot_capture::BootInputScheduleV1::TitleAdvanceV1 => 1,
-            }]);
+            hasher.update([input_schedule.identity_tag()]);
             hash_u32(&mut hasher, instruction_budget);
             hash_u32(&mut hasher, physical_start);
             hash_u32(&mut hasher, byte_len);

@@ -111,10 +111,7 @@ fn receipt_digest_hex(receipt: &BootCaptureReceiptV1) -> String {
     };
     hasher.update([policy_tag]);
     hasher.update(receipt.rsp_modeled_tasks.to_be_bytes());
-    let schedule_tag: u8 = match receipt.input_schedule {
-        fn64_discover::boot_capture::BootInputScheduleV1::Neutral => 0,
-        fn64_discover::boot_capture::BootInputScheduleV1::TitleAdvanceV1 => 1,
-    };
+    let schedule_tag = receipt.input_schedule.identity_tag();
     match receipt.vi_cadence {
         // Legacy-cadence identities are unchanged: no byte for a neutral
         // receipt, the schedule tag alone for a scripted one.
@@ -1738,6 +1735,8 @@ mod tests {
             (BootInputScheduleV1::TitleAdvanceV1, Default::default()),
             (BootInputScheduleV1::Neutral, BootCaptureViCadenceV2::Realistic250k),
             (BootInputScheduleV1::TitleAdvanceV1, BootCaptureViCadenceV2::Realistic250k),
+            (BootInputScheduleV1::MenuConfirmV1, BootCaptureViCadenceV2::Realistic250k),
+            (BootInputScheduleV1::MenuNavigateV1, BootCaptureViCadenceV2::Realistic250k),
         ]
         .into_iter()
         .map(|(input_schedule, vi_cadence)| {
@@ -1748,7 +1747,7 @@ mod tests {
             })
         })
         .collect();
-        assert_eq!(identities.len(), 4);
+        assert_eq!(identities.len(), 6);
         assert!(identities.contains(&expected_digest));
         assert_eq!(record["cold"], json!({"unsupported": 7, "composed_banks": 2}));
         assert_eq!(record["capture_report"]["receipt_sha256"], expected_digest);

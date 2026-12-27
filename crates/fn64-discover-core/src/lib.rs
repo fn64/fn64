@@ -327,7 +327,7 @@ pub use boot_capture::{
     AdmittedBootCaptureBankV1, BootCaptureAdmissionV1, BootCaptureBankV1, BootCaptureConfigV1,
     BootCaptureError, BootCaptureReceiptV1, BootCaptureRunSnapshotV1, BootCaptureViCadenceV2,
     BootInputScheduleV1, RspLaunchPolicyV1, BOOT_CAPTURE_CADENCE_LADDER_V2,
-    BOOT_CAPTURE_LADDER_V1, BOOT_CAPTURE_LADDER_V2,
+    BOOT_CAPTURE_LADDER_V1, BOOT_CAPTURE_LADDER_V2, BOOT_CAPTURE_MENU_LADDER_V2,
     BOOT_CAPTURE_RECEIPT_SCHEMA_V1, BOOT_CAPTURE_RECEIPT_SCHEMA_V2,
     BOOT_CAPTURE_SCRIPTED_LADDER_V2, DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET,
 };

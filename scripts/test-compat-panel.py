@@ -174,6 +174,10 @@ class CompatPanelTests(unittest.TestCase):
                        {"gate_input": "capture", "boot_capture_vi_cadence": None},
                        {"gate_input": "cold", **refused}):
             self.report("--gate", self.gate("alpha", **(current | change)), ok=False)
+        for schedule in ("menu_confirm_v1", "menu_navigate_v1"):
+            self.report("--gate", self.gate("alpha", **current, gate_input="capture",
+                                            boot_capture_input_schedule=schedule,
+                                            boot_capture_vi_cadence="realistic250k"), private=self.root / schedule)
         self.report("--gate", self.gate("alpha", gate_input="capture"), ok=False)
         self.report("--gate", self.gate("alpha", boot_capture_input_schedule="title_advance_v1"), ok=False)
         self.report("--gate", self.gate("alpha", boot_capture_vi_cadence="realistic250k"), ok=False)

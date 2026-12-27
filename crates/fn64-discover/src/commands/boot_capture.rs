@@ -1,7 +1,7 @@
 //! Recompile-time deterministic two-run early-boot capture CLI (`#765`).
 //!
 //! Usage:
-//!   `fn64-discover boot-capture --rom <path> --output <receipt.json> [--max-instructions <N>] [--rsp-tasks stop|model] [--input-schedule neutral|title_advance_v1] [--vi-cadence legacy33600|realistic250k]`
+//!   `fn64-discover boot-capture --rom <path> --output <receipt.json> [--max-instructions <N>] [--rsp-tasks stop|model] [--input-schedule neutral|title_advance_v1|menu_confirm_v1|menu_navigate_v1] [--vi-cadence legacy33600|realistic250k]`
 //!   `fn64-discover boot-capture --rom <path> --output <receipt.json> --ladder`
 //!
 //! `--ladder` tries `BOOT_CAPTURE_LADDER_V2` (all V1 neutral rungs first, then
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_ROM_BYTES: u64 = 128 * 1024 * 1024;
 const USAGE: &str = "usage: fn64-discover boot-capture --rom <path> --output <receipt.json> \
-     ([--max-instructions <N>] [--rsp-tasks stop|model] [--input-schedule neutral|title_advance_v1] \
+     ([--max-instructions <N>] [--rsp-tasks stop|model] [--input-schedule neutral|title_advance_v1|menu_confirm_v1|menu_navigate_v1] \
      [--vi-cadence legacy33600|realistic250k] | --ladder)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,9 +180,15 @@ fn parse_args(args: Vec<OsString>) -> Result<BootCaptureCliArgs, String> {
                     Some("title_advance_v1" | "title-advance-v1") => {
                         BootInputScheduleV1::TitleAdvanceV1
                     }
+                    Some("menu_navigate_v1" | "menu-navigate-v1") => {
+                        BootInputScheduleV1::MenuNavigateV1
+                    }
+                    Some("menu_confirm_v1" | "menu-confirm-v1") => {
+                        BootInputScheduleV1::MenuConfirmV1
+                    }
                     _ => {
                         return Err(format!(
-                            "--input-schedule must be neutral or title_advance_v1 ({USAGE})"
+                            "--input-schedule must be neutral, title_advance_v1, menu_confirm_v1 or menu_navigate_v1 ({USAGE})"
                         ));
                     }
                 });

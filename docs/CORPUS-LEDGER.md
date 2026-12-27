@@ -596,14 +596,16 @@ instructions, then modeled at 20M and 200M), and tries the two tail V2
 `title_advance_v1` rungs (modeled at 20M and 200M) only when all four neutral
 rungs fail or leave unresolved `outside_all_mappings` targets. On the same
 condition after those, it tries the two V2 `realistic250k` cadence rungs
-(modeled at 200M, neutral and then `title_advance_v1`), eight rungs in all. Only
+(modeled at 200M, neutral and then `title_advance_v1`). If the same condition
+persists, it tries `menu_confirm_v1` at 800M and `menu_navigate_v1` at 1.2B,
+both modeled at `realistic250k`. These ten attempts share the original deadline. Only
 the first zero goes to the gate. The pilot accepts only its own fresh two-run
 V1 receipt (neutral schedule at the legacy cadence) or V2 receipt (a scripted
 schedule, the realistic cadence, or both), rejecting schema, schedule and
 cadence mismatches. It bounds JSON size and allocations before parsing (128 MiB
 and 4,096 banks), and checks the selected configuration, input schedule, VI
 cadence, input and modeled task count. A row from a cadence rung carries
-`boot_capture_vi_cadence`, and the capture profile in `run.json` is `v3`. The
+`boot_capture_vi_cadence`, and the capture profile in `run.json` is `v4`. The
 existing gate retains replay, admission, materialization and compilation
 authority. The pilot checks the runner source digest against gate output and
 requires actual probe output.

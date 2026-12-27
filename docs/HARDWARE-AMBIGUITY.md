@@ -2528,8 +2528,8 @@ that path.
   1. `Legacy33600`, the default: 33,600 instructions per field (2,016,000 per
      second), the only rate V1 receipts have ever used.
   2. `Realistic250k`: 250,000 instructions per field (15,000,000 per second).
-     It needs a V2 receipt, which names it, and the selector reaches it only on
-     its last two rungs after every legacy rung.
+     It needs a V2 receipt, which names it, and the selector reaches it only after
+     every legacy rung. The menu schedules use this same rate.
   Neither number is a measurement, and neither is used outside capture.
 - **Sources.** `TvType::nominal_field_cycles` gives 1,562,500 CPU cycles per
   NTSC field at 93.75 MHz. A field of 33,600 instructions therefore assumes

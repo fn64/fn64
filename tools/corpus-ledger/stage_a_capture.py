@@ -34,21 +34,26 @@ STOP = "stop_at_first_launch"
 MODELED = "complete_modeled_tasks"
 NEUTRAL = "neutral"
 TITLE_ADVANCE_V1 = "title_advance_v1"
+MENU_CONFIRM_V1 = "menu_confirm_v1"
+MENU_NAVIGATE_V1 = "menu_navigate_v1"
 LEGACY33600 = "legacy33600"
 REALISTIC250K = "realistic250k"
 NEUTRAL_LADDER = [(p, n, NEUTRAL, LEGACY33600)
                   for p in (STOP, MODELED) for n in (20_000_000, 200_000_000)]
 SCRIPTED_LADDER = [(MODELED, n, TITLE_ADVANCE_V1, LEGACY33600) for n in (20_000_000, 200_000_000)]
 CADENCE_LADDER = [(MODELED, 200_000_000, s, REALISTIC250K) for s in (NEUTRAL, TITLE_ADVANCE_V1)]
-LADDER = NEUTRAL_LADDER + SCRIPTED_LADDER + CADENCE_LADDER
+MENU_LADDER = [(MODELED, 800_000_000, MENU_CONFIRM_V1, REALISTIC250K),
+               (MODELED, 1_200_000_000, MENU_NAVIGATE_V1, REALISTIC250K)]
+LADDER = NEUTRAL_LADDER + SCRIPTED_LADDER + CADENCE_LADDER + MENU_LADDER
 # The selector may stop after any of these many attempts once one is scored.
-TAIL_STARTS = (len(NEUTRAL_LADDER), len(NEUTRAL_LADDER) + len(SCRIPTED_LADDER))
+TAIL_STARTS = (len(NEUTRAL_LADDER), len(NEUTRAL_LADDER) + len(SCRIPTED_LADDER),
+               len(LADDER) - len(MENU_LADDER))
 MIB = 1 << 20
 MAX_RECEIPT = 128 * MIB
 MAX_BANKS = 4096
 FLAGS = f"FN64_RECOMPILE_JOBS={cold.RECOMPILE_JOBS}"
 PROFILE = (
-    "v3-two-runs-first-zero-"
+    "v4-two-runs-first-zero-"
     + "-".join(f"{p}@{n}" + "".join(f"/{x}" for x in (s, c) if x not in (NEUTRAL, LEGACY33600))
                for p, n, s, c in LADDER)
     + f"-bytes{MAX_RECEIPT}-banks{MAX_BANKS}"
@@ -302,9 +307,7 @@ def selection(report: dict, key: str, rc: int) -> tuple[int | None, int | None]:
             require(status in ("capture_refused", "preparation_refused") and isinstance(a["error"], str)
                     and a["error"] and a.keys() == fields | {"error"}, "invalid refusal")
     index = report["selected_index"]
-    # The selector stops early on zero, or before the scripted or the cadence
-    # tail when no outside_all_mappings targets remain; otherwise it runs the
-    # full 8-rung ladder.
+    # Each longer group can be skipped once no outside-mapping targets remain.
     finished = (
         best == 0
         or len(attempts) == len(LADDER)

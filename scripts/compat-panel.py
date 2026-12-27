@@ -217,7 +217,9 @@ class Results:
             check(
                 current
                 and report.get("gate_input") == "capture"
-                and report["boot_capture_input_schedule"] == "title_advance_v1"
+                and report["boot_capture_input_schedule"] in (
+                    "title_advance_v1", "menu_confirm_v1", "menu_navigate_v1"
+                )
             )
             expected_keys.add("boot_capture_input_schedule")
         if "boot_capture_vi_cadence" in report:
