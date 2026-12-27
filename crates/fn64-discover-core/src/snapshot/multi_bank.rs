@@ -544,6 +544,20 @@ pub(super) fn compose_materialized_banks_catalog_bound_with_limits(
         })
         .collect::<Result<_, _>>()?;
     let interval_index = BankIntervalIndex::new(&prepared);
+    let mut captured = BTreeMap::<&str, BTreeSet<u32>>::new();
+    for fact in base_facts.facts() {
+        if let Fact::FunctionEntryClaim {
+            target,
+            evidence: FunctionEntryEvidence::DeterministicBootCaptureEntry { .. },
+            ..
+        } = fact
+        {
+            captured
+                .entry(target.bank.as_str())
+                .or_default()
+                .insert(target.pc);
+        }
+    }
 
     // Collect every proven-source direct call whose target lands inside some
     // OTHER prepared bank's proven VA range, keyed by that target bank. The
@@ -678,7 +692,22 @@ pub(super) fn compose_materialized_banks_catalog_bound_with_limits(
                 let Some(target_index) = target_index else {
                     continue;
                 };
-                let target_bank = prepared[target_index].bank.as_str();
+                let target = &prepared[target_index];
+                let target_bank = target.bank.as_str();
+                // A unique captured interval can still be a different occupant
+                // of a shared slot. Do not recreate a root refused by capture.
+                if captured
+                    .get(target_bank)
+                    .is_some_and(|roots| !roots.contains(&target_pc))
+                    && !target.authorized_callable_roots.contains(&target_pc)
+                    && !crate::boot_capture::promoted_target_has_nonzero_valid_code(
+                        target.va_start,
+                        &target.bytes,
+                        target_pc,
+                    )
+                {
+                    continue;
+                }
                 if call_kind.is_some()
                     && !prepared[target_index]
                         .semantic_cross_bank_roots
@@ -745,6 +774,15 @@ pub(super) fn compose_materialized_banks_catalog_bound_with_limits(
         refresh_prepared_traversal_closure(bank, &projected_facts)?;
     }
 
+    let sole_boot = prepared.len() == 1
+        && prepared[0].bank == crate::banks::BOOT_BANK
+        && matches!(base_facts.proven_bank_images().as_slice(), [image]
+        if image.va_start == prepared[0].va_start && image.va_end == prepared[0].va_end
+            && matches!(image.backing, crate::facts::BankBackingV1::RomAffine {
+                rom_space: crate::facts::RomAddressSpace::Physical,
+                rom_start: crate::banks::BOOT_COPY_ROM_START, ..
+            }))
+        && fn64_abi::Ipl3RspWriteback::from_rom(&rom.bytes).is_none();
     let mut snapshots = Vec::with_capacity(prepared.len());
     for mut bank in prepared {
         let calls = cross_calls.remove(&bank.bank).unwrap_or_default();
@@ -789,6 +827,9 @@ pub(super) fn compose_materialized_banks_catalog_bound_with_limits(
             &bank.cross_bank_reachability_roots,
         );
         bank.authority_closure = authority_closure;
+        if sole_boot {
+            immutable_zero::refine(&mut bank.authority_closure.cfg, &bank.bytes, bank.va_start);
+        }
         validate_authoritative_delay_slot_roots(&bank)?;
         snapshots.push(finish_materialized_bank(rom, bank, &external_roots)?);
     }

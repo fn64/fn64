@@ -1907,3 +1907,74 @@
         assert_eq!(after.mapped_regions, 1);
         assert!(!after.admitted);
     }
+
+    #[test]
+    fn shared_slot_fragment_requires_a_corroborated_disjoint_source_gap() {
+        let slot = 0x8030_0000;
+        let mut rom = vec![0u8; 0x7000];
+        let mut fragment = |offset: u32, starts: &[u32]| {
+            let mut records = vec![];
+            for (i, &start) in starts.iter().enumerate() {
+                rom[start as usize..start as usize + 4]
+                    .copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+                let end = start + 0x1000;
+                let fields = [
+                    start,
+                    end,
+                    slot,
+                    slot + 8,
+                    slot + 8,
+                    slot + 0x1000,
+                    slot + 0x1000,
+                    slot + 0x1020,
+                ];
+                for (j, word) in fields.iter().enumerate() {
+                    let pos = offset as usize + i * 32 + j * 4;
+                    rom[pos..pos + 4].copy_from_slice(&word.to_be_bytes());
+                }
+                records.push(CandidateRecord {
+                    rom_start: start,
+                    rom_end: end,
+                    vram_dest: slot,
+                });
+            }
+            CandidateTable {
+                table_rom_offset: offset,
+                record_stride: 32,
+                field_rom_start: 0,
+                field_rom_end: 4,
+                field_vram_dest: 8,
+                source_end_field: SourceEndSemantics::ExclusiveEnd,
+                destination_field: DestinationFieldSemantics::Start,
+                records,
+            }
+        };
+        let anchor = fragment(0x100, &[0x1000, 0x3000]);
+        fragment(0x140, &[0x4000, 0x2000]);
+        let recover = |rom: &[u8]| {
+            let mut a = TableAdmission {
+                table: anchor.clone(),
+                region_deltas: vec![Some((slot - 0x1000, slot)), Some((slot - 0x3000, slot))],
+                mapped_regions: 2,
+                admitted: true,
+            };
+            extend_shared_slot(
+                rom,
+                &SearchConfig::aki_family(),
+                &DeltaVoteConfig::default(),
+                &mut a,
+            );
+            a
+        };
+        let result = recover(&rom);
+        assert_eq!(result.region_deltas[3], Some((slot - 0x2000, slot)));
+        let recipes =
+            crate::overlay_recipe::parse_overlay_load_recipes_v1(&rom, &result.table).unwrap();
+        assert_eq!(recipes[3].text_end, slot + 8);
+        assert_eq!(recipes[3].bss_end, slot + 0x1020);
+        let mut overlap = rom.clone();
+        overlap[0x160..0x164].copy_from_slice(&0x1ffcu32.to_be_bytes());
+        assert_eq!(recover(&overlap).mapped_regions, 2);
+        rom[0x170] ^= 1;
+        assert_eq!(recover(&rom).mapped_regions, 2);
+    }

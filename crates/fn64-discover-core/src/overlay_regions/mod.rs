@@ -1737,7 +1737,83 @@ pub fn admit_overlay_region_tables(
             admission.admitted &= admission.mapped_regions >= min_mapped_regions;
         }
     }
+    if recovery.admissions.iter().filter(|a| a.admitted).count() == 1 {
+        for (index, a) in recovery.admissions.iter_mut().enumerate().take(dense_count) {
+            if a.admitted {
+                extend_shared_slot(rom_bytes, config, delta_config, a);
+                recovery.candidate_tables[index] = a.table.clone();
+            }
+        }
+    }
     recovery
+}
+
+/// Short images interrupt the ordinary size-filtered walk. Rejoin a
+/// compact section array only when the full run tiles one source interval
+/// and fills an internal hole in an independently admitted shared slot.
+fn extend_shared_slot(
+    rom: &[u8],
+    config: &SearchConfig,
+    delta_config: &DeltaVoteConfig,
+    admission: &mut TableAdmission,
+) {
+    let table = &admission.table;
+    if !admission.admitted
+        || table.record_stride != 32
+        || records_chain(table)
+        || delta_destination_agreements(admission) < 2
+        || table.field_rom_start.checked_add(8) != Some(table.field_vram_dest)
+    {
+        return;
+    }
+    let slot = table.records[0].vram_dest;
+    if !table.records.iter().all(|r| r.vram_dest == slot) {
+        return;
+    }
+    let mut extended = table.clone();
+    let mut cursor =
+        table.table_rom_offset as usize + table.field_rom_start as usize + table.records.len() * 32;
+    while read_u32_be(rom, cursor + 8) == Some(slot) {
+        let (Some(start), Some(end)) = (read_u32_be(rom, cursor), read_u32_be(rom, cursor + 4))
+        else {
+            return;
+        };
+        if start < config.min_rom_offset
+            || end <= start
+            || end - start > config.max_region_len
+            || end as usize > rom.len()
+        {
+            return;
+        }
+        extended.records.push(CandidateRecord {
+            rom_start: start,
+            rom_end: end,
+            vram_dest: slot,
+        });
+        cursor += 32;
+    }
+    if !records_chain(&extended) || extended.interval_set().len() != extended.records.len() {
+        return;
+    }
+    let Ok(recipes) = crate::overlay_recipe::parse_overlay_load_recipes_v1(rom, &extended) else {
+        return;
+    };
+    if slot < config.vram_lo || recipes.iter().any(|r| r.bss_end > config.vram_hi) {
+        return;
+    }
+    for record in &extended.records[table.records.len()..] {
+        let bytes = &rom[record.rom_start as usize..record.rom_end as usize];
+        let vote = infer_region_delta(bytes, record.rom_start, &[], delta_config);
+        let agrees = !matches!(vote.outcome, DeltaVoteOutcome::Admitted { va_start, .. } if va_start != slot);
+        let valid = agrees
+            && MappingHypothesis::from_descriptor(*record, config)
+                .is_some_and(|mapping| descriptor_mapping_corroborated(bytes, mapping).is_ok());
+        admission
+            .region_deltas
+            .push(valid.then_some((slot.wrapping_sub(record.rom_start), slot)));
+        admission.mapped_regions += u32::from(valid);
+    }
+    admission.table = extended;
 }
 
 /// A descriptor-family table whose location is in VROM. Its records retain

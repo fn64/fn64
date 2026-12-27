@@ -293,7 +293,7 @@ fn valid_stack(sp: u32) -> bool {
 
 /// Fields the modeled encodings fix at zero (MIPS IV ISA, instruction
 /// descriptions); `decode` ignores them.
-fn reserved_fields(word: u32) -> u32 {
+pub(crate) fn reserved_fields(word: u32) -> u32 {
     let (rs, rt, rd, sa) = (0x1f << 21, 0x1f << 16, 0x1f << 11, 0x1f << 6);
     match (word >> 26, word & 0x3f) {
         (0x00, 0x00 | 0x02 | 0x03) => rs,

@@ -1511,8 +1511,12 @@ fn finish_materialized_bank(
     // cannot confer execution authority. Project only exact claimant roots
     // from the separately built authority closure onto fully-contained broad
     // blocks; candidate owners remain candidates.
-    let authority_reachability =
+    let mut authority_reachability =
         AuthorityReachabilityProjection::from_authority_closure(&authority_closure);
+    if closure.cfg.bank == crate::banks::BOOT_BANK {
+        authority_reachability.vector_saves =
+            crate::boot_capture::vector_save_slots(&bytes, va_start);
+    }
     let block_proof = prove_reachable_blocks_with_authority_projection(
         &closure.cfg,
         &partition,
@@ -1781,6 +1785,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+mod immutable_zero;
 mod multi_bank;
 pub use multi_bank::*;
 

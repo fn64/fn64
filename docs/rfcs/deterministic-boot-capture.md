@@ -202,6 +202,28 @@ the slot held when the call ran: Step 2 does not root a later image at an
 address that ran only in an image it replaced. An address that ran in the live
 image, or in an earlier load of that same image, stays a root.
 
+For an external target inside an existing capture, the VA alone cannot
+identify which occupant the caller expects. Step 2 preserves execution at
+that VA and physical word. Otherwise the entry must pass the same bounded
+decode as a new span, including the reserved-field masks from the TLB
+flow analysis and the first transfer's delay word. Snapshot composition
+repeats that check for new cross-bank roots so it cannot recreate rejected
+roots from interval membership. This is a filter for invalid entries, not
+evidence that a particular overlay is active.
+
+A resident exception hook can save the general vector in five blank words
+between a hook return and a jump past the overwritten vector. The full
+receipt still has to replay. The capture ledger must show five ordered,
+single-word stores from the corresponding vector loads, with matching live
+values and no other writer to the slots. A saved register jump and its delay
+word must match the chain shape. Only matching generation-zero single-word
+images may then be omitted from bank admission. The block proof and gap
+planner reserve the entire save area for live dynamic fetch, including the
+jump's delay word. A synthetic PI interrupt reaches the original handler
+through the saved words and executes its exception return. Tests also cover
+an extra same-value store, static pack exclusion and live dispatch with a
+changed handler. Other resident aliases retain the existing refusal.
+
 A 4 KiB page holds at most `MAX_GENERATIONS_PER_PAGE` (8) generations. A
 capture holds at most `MAX_TOTAL_GENERATIONS` (32) superseded banks, and as
 many banks past generation 0. Past either cap it fails with

@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BlockProofBlocker {
+    RuntimeVectorSave,
     AnalysisBankMismatch,
     Unowned,
     NoAuthoritativeReachability { roots: Vec<u32> },
@@ -40,6 +41,7 @@ impl BlockProofBlocker {
     /// why block proof refused across a whole program.
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::RuntimeVectorSave => "runtime_vector_save",
             Self::AnalysisBankMismatch => "analysis_bank_mismatch",
             Self::Unowned => "unowned",
             Self::NoAuthoritativeReachability { .. } => "no_authoritative_reachability",
@@ -230,6 +232,7 @@ fn authority_delay_slot_va(block: &BasicBlock) -> Option<u32> {
 /// Broad traversal roots never enter this type. A broad block may consume a
 /// record only when one authority block fully contains its exact extent.
 pub(crate) struct AuthorityReachabilityProjection {
+    pub(crate) vector_saves: Vec<std::ops::Range<u32>>,
     bank: String,
     blocks: Vec<AuthorityBlockReachability>,
 }
@@ -275,6 +278,7 @@ impl AuthorityReachabilityProjection {
         blocks.sort_by_key(|block| (block.start_va, block.end_va));
         Self {
             bank: cfg.bank.clone(),
+            vector_saves: Vec::new(),
             blocks,
         }
     }
@@ -404,6 +408,14 @@ fn prove_reachable_blocks_inner(
                     roots: claimant_roots,
                 });
             }
+        }
+        if authority.is_some_and(|projection| {
+            projection
+                .vector_saves
+                .iter()
+                .any(|slot| block.start_va < slot.end && slot.start < block.end_va)
+        }) {
+            blockers.insert(BlockProofBlocker::RuntimeVectorSave);
         }
         validate_block(block, cfg, &mut blockers);
         let backing =

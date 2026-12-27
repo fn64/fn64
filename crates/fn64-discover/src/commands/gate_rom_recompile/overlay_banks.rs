@@ -391,6 +391,18 @@ fn plan_within(input: &OverlayPlanInput<'_>, called_words: usize) -> Result<Over
     let boot = mapping(input.physical, &input.resident.bank)?;
     let mut resident = ResidentBlocks::split(input.resident, &slots);
     resident.taken.extend(ipl3_written_pages(input.rom, boot));
+    if let Some(bytes) = input
+        .rom
+        .bytes
+        .get(boot.rom_start as usize..boot.rom_end as usize)
+    {
+        resident
+            .taken
+            .extend(fn64_discover::boot_capture::vector_save_slots(
+                bytes,
+                boot.va_start,
+            ));
+    }
     plan.gaps = resident_gaps(input.rom, boot, &resident)?;
     let (called, tally) = called_gaps(input.rom, boot, &resident, &plan.gaps, called_words);
     if tally.over_limit != 0 {

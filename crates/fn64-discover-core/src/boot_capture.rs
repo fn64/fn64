@@ -50,6 +50,10 @@ mod contrast;
 mod generations;
 mod reconcile;
 mod rsp_task_model;
+mod vector_save;
+
+pub use vector_save::vector_save_slots;
+use vector_save::VectorSave;
 
 use generations::{
     captured_bank_name, check_generation_caps, Boundary, Fence, GenerationLedger, ObservedRoots,
@@ -957,6 +961,7 @@ impl Unestablished {
 }
 
 struct IsolatedRun {
+    vector_saves: Vec<VectorSave>,
     snapshot: BootCaptureRunSnapshotV1,
     read: Unestablished,
     /// Per-bank non-boot instruction VAs executed during the run.
@@ -998,6 +1003,9 @@ fn require_fill_independence(
                 return Err(vary.refusal(format!("the contrast run failed: {error}")));
             }
         };
+        if canonical.vector_saves != contrast.vector_saves {
+            return Err(vary.refusal("exception vector saves differ".into()));
+        }
         contrast::verify_contrast_and_collect_diffs(
             canonical,
             &contrast,
@@ -1049,6 +1057,7 @@ fn two_run_boot_capture_with_trace(
     let run2 = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
     let receipt = verify_two_run_boot_capture(&run1.snapshot, &run2.snapshot)?;
     if run1.executed_vas_by_bank != run2.executed_vas_by_bank
+        || run1.vector_saves != run2.vector_saves
         || run1.guest_written.words != run2.guest_written.words
         || run1.boot_executed_max_pa != run2.boot_executed_max_pa
     {
@@ -1176,14 +1185,28 @@ pub fn admit_boot_capture_receipt_reconciled(
         });
     }
 
+    // These words are live RDRAM instructions, never generation images.
+    // The complete, unfiltered receipt above remains the replay authority.
+    let filtered;
+    let images = if replay_run.vector_saves.is_empty() {
+        &receipt.banks
+    } else {
+        filtered = receipt
+            .banks
+            .iter()
+            .filter(|bank| !replay_run.vector_saves.iter().any(|save| save.covers(bank)))
+            .cloned()
+            .collect::<Vec<_>>();
+        &filtered
+    };
+
     // If any captured bank occupies `boot`'s unexecuted trailing data/BSS span
     // (direct-mapped in-boot-shadow overlay), prove resident `boot` code,
     // entries, CFG, jump tables, and executed words stay strictly below `split`
     // before allowing the unexecuted tail to be trimmed. Any bank that aliases
     // resident `boot` physical memory fails closed with
     // `GenerationalBootPhysicalAlias`.
-    let boot_va_overlapping: Vec<&BootCaptureBankV1> = receipt
-        .banks
+    let boot_va_overlapping: Vec<&BootCaptureBankV1> = images
         .iter()
         .filter(|bank| bank.va_start < boot_va_end && boot_va_start < bank.va_end)
         .collect();
@@ -1282,13 +1305,13 @@ pub fn admit_boot_capture_receipt_reconciled(
     let use_guarded_catalog_admission =
         requires_catalog_admission || boot_trim_va_end.is_some();
     if use_guarded_catalog_admission {
-        ensure_boot_physical_immutability(&receipt.banks)?;
+        ensure_boot_physical_immutability(images)?;
     }
 
     let plan = reconcile::plan_captured_bank_reconciliation(
         rom,
         facts,
-        &receipt.banks,
+        images,
         use_guarded_catalog_admission,
         boot_trim_va_end,
         &replay_run.executed_vas_by_bank,
@@ -3260,6 +3283,12 @@ fn execute_boot_capture_run_isolated(
     let mut executed_by_pa: BTreeMap<u32, ExecutedObservation> = BTreeMap::new();
     let mut observed_roots = ObservedRoots::default();
     let mut ledger = GenerationLedger::new(mem.as_mut_slice());
+    let mut vector_saves: Vec<_> = vector_save_slots(boot_rom_slice, boot_va_start)
+        .into_iter()
+        .map(VectorSave::new)
+        .collect();
+    let mut previous_pc = None;
+    let mut straight = 0u32;
     let mut observed_boot_roots: BTreeSet<u32> = BTreeSet::from([boot_va_start]);
     let mut pending_rsp_launch_fault: Option<(u32, String)> = None;
 
@@ -3679,6 +3708,18 @@ fn execute_boot_capture_run_isolated(
                     physical_address,
                 });
             }
+            if !vector_saves.is_empty() {
+                let resident = slot0_in_boot && pc >= boot_va_start && fetched.len() == 1;
+                straight = if resident && previous_pc == pc.checked_sub(4) {
+                    straight.saturating_add(1)
+                } else {
+                    u32::from(resident)
+                };
+                previous_pc = Some(pc);
+                for save in &mut vector_saves {
+                    save.observe(&state.unit_written_words, pc, straight, &ctx, &mem, &ledger);
+                }
+            }
             ledger.settle(
                 Boundary {
                     number: boundary,
@@ -3868,6 +3909,7 @@ fn execute_boot_capture_run_isolated(
     let superseded_banks = u32::try_from(superseded_banks)
         .expect("superseded bank count fits within MAX_TOTAL_GENERATIONS");
     Ok(IsolatedRun {
+        vector_saves,
         snapshot: BootCaptureRunSnapshotV1 {
             normalized_rom_sha256: rom.sha256.clone(),
             instruction_budget,
@@ -4222,13 +4264,15 @@ impl DraftCapturedBank {
 /// Verify that a Step-2 CFG-promoted target decodes as executable MIPS III code
 /// rather than zero-filled BSS/padding or undecodable data: walk up to 16
 /// straight-line words starting at `target_va` inside `[va_start, va_end)` and
-/// require at least one non-`nop` (`!= 0`) valid instruction before any
-/// undecodable word, prohibited delay slot, or span end.
-fn promoted_target_has_nonzero_valid_code(
+/// check canonical fields through the first transfer, including its delay.
+/// The runtime decoder ignores unused bits, so packed data can otherwise
+/// appear to be a run of shifts leading to a direct call.
+pub(crate) fn promoted_target_has_nonzero_valid_code(
     va_start: u32,
     bytes: &[u8],
     target_va: u32,
 ) -> bool {
+    use crate::boot_tlb_alias::flow::reserved_fields;
     const MAX_LOOKAHEAD_WORDS: usize = 16;
     let Some(byte_len) = u32::try_from(bytes.len()).ok() else {
         return false;
@@ -4251,7 +4295,7 @@ fn promoted_target_has_nonzero_valid_code(
             break;
         };
         let inst = decode(word);
-        if inst.is_unassigned_encoding() {
+        if word & reserved_fields(word) != 0 || inst.is_unassigned_encoding() {
             return false;
         }
         if word != 0 {
@@ -4281,7 +4325,8 @@ fn promoted_target_has_nonzero_valid_code(
                     return false;
                 };
                 let delay_inst = decode(delay_word);
-                if delay_inst.is_unassigned_encoding()
+                if delay_word & reserved_fields(delay_word) != 0
+                    || delay_inst.is_unassigned_encoding()
                     || delay_inst.is_prohibited_in_delay_slot()
                 {
                     return false;
@@ -7600,6 +7645,232 @@ mod tests {
         .expect("identical CFG path with non-zero instruction at target must promote");
         assert_eq!(live_receipt.banks.len(), 1);
         assert_eq!(live_receipt.banks[0].bank, "boot_capture_80200000");
+    }
+
+    #[test]
+    fn zero_guard_prunes_only_the_private_call_in_a_closed_resident_image() {
+        for (delay, unsupported) in [(0, 0), (0xae00_0440, 1), (0x2604_0440, 1)] {
+            let rom = rom_with_boot_and_payload(
+                &[
+                    0x3c10_8000,
+                    0x8e02_0440,
+                    0x1040_0003,
+                    delay,
+                    0x0c08_0000,
+                    0,
+                    0x03e0_0008,
+                    0,
+                ],
+                &[],
+            );
+            let mut facts = FactDb::new();
+            seed_synthetic_boot_bank_facts(&mut facts);
+            let composed = compose_materialized_banks_validated_v2_with_limits(
+                &rom,
+                &facts,
+                &[MaterializedBankInput {
+                    bank: BOOT_BANK,
+                    va_start: 0x8000_0400,
+                    bytes: &rom.bytes[0x1000..0x2000],
+                    seed_roots: &[0x8000_0400],
+                }],
+                MultiBankCompositionLimits::default(),
+            )
+            .unwrap();
+            assert_eq!(scoreboard(composed.snapshots()).unsupported, unsupported);
+        }
+    }
+
+    #[test]
+    fn vector_save_replay_refuses_an_unrelated_store_even_with_identical_bytes() {
+        let make = |extra_store| {
+            let mut boot = vec![
+                0x3c0a_8000,
+                0x354a_0180,
+                0x3c0e_3c1a,
+                0x35ce_8000,
+                0xad4e_0000,
+                0x3c0e_375a,
+                0x35ce_0900,
+                0xad4e_0004,
+                0x3c0e_0340,
+                0x35ce_0008,
+                0xad4e_0008,
+                0xad40_000c,
+                0xad40_0010,
+                0x3c08_8000,
+                0x3508_07ec,
+                0x3c09_8000,
+                0x3529_0800,
+                0x252b_0000,
+                extra_store,
+                0x8d4c_0000,
+                0x8d0d_0000,
+                0x2508_0004,
+                0xad2c_0000,
+                0x2529_0004,
+                0xad4d_0000,
+                0x150b_fff9,
+                0x254a_0004,
+                0x1080_0003, // The direct edge is cold. Only the PI interrupt enters the hook.
+                0,
+                0x0800_0200,
+                0,
+            ];
+            // Enable MI_INTR_PI and Status.IE | IM2, then interrupt a resident loop.
+            boot.extend([
+                0x3c08_a430,
+                0x3409_0200,
+                0xad09_000c,
+                0x3c08_3400,
+                0x3508_0401,
+                0x4088_6000,
+            ]);
+            boot.extend(pi_transfer(0x0020_0000, 0x1000_2000, 16, PI_WR_LEN));
+            boot.extend([0x1000_ffff, 0]);
+            boot.resize(0xfb, 0);
+            boot.extend([0x3c1a_8000, 0x375a_0800, 0, 0x0340_0008, 0]);
+            boot.extend([0, 0, 0, 0, 0, 0x3c1a_8000, 0x375a_0194, 0x0340_0008, 0]);
+            boot.resize(0x140, 0);
+            // The original handler clears the PI interrupt and resumes via EPC.
+            boot.extend([0x3c1a_a460, 0x341b_0002, 0xaf5b_0010, 0x4200_0018]);
+            rom_with_boot_and_payload(&boot, &[])
+        };
+        for (store, allowed) in [(0, true), (0xad20_0000, false)] {
+            let rom = make(store);
+            let receipt = run_deterministic_boot_capture(
+                &rom,
+                BootCaptureConfigV1::stop_at_first_launch(256),
+            )
+            .unwrap();
+            let mut facts = FactDb::new();
+            seed_synthetic_boot_bank_facts(&mut facts);
+            let result = admit_boot_capture_receipt_reconciled(&rom, &mut facts, &receipt);
+            if allowed {
+                let admission = result.unwrap();
+                assert_eq!(admission.boot_executed_max_pa, Some(0x90c));
+                assert!(admission.admitted_banks.is_empty());
+                let composed = compose_materialized_banks_validated_v2_with_limits(
+                    &rom,
+                    &facts,
+                    &[MaterializedBankInput {
+                        bank: BOOT_BANK,
+                        va_start: 0x8000_0400,
+                        bytes: &rom.bytes[0x1000..0x2000],
+                        seed_roots: &[0x8000_0400],
+                    }],
+                    MultiBankCompositionLimits::default(),
+                )
+                .unwrap();
+                assert!(classified_destinations(composed.snapshots())
+                    .iter()
+                    .any(|d| {
+                        d.va == 0x8000_0800
+                            && d.class() == crate::closure::DestinationClass::DynamicMips
+                    }));
+                let pack = emit_validated_block_pack_v2(&composed, 0, &rom).unwrap();
+                assert!(!pack.banks[0].blocks.is_empty());
+                assert!(pack.banks[0]
+                    .blocks
+                    .iter()
+                    .all(|b| b.end_va <= 0x8000_0800 || b.start_va >= 0x8000_0814));
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(BootCaptureError::GenerationalBootPhysicalAlias { .. })
+                    ),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn captured_external_root_preserves_unexecuted_function_but_not_packed_data() {
+        let mut boot = pi_transfer(0x0020_0000, 0x1000_2000, 48, PI_WR_LEN);
+        // The taken path executes only the first function in the captured slot.
+        boot.extend([0x1080_0005, 0, 0x0c08_0004, 0, 0x0c08_0008, 0]);
+        boot.extend(ENTER_PAYLOAD);
+        let payload = [
+            0x2402_0001,
+            0x03e0_0008,
+            0,
+            0,
+            0x27bd_fff0,
+            0x03e0_0008,
+            0x27bd_0010,
+            0,
+            0x0064_0000,
+            0x0c0c_0000,
+            0,
+            0,
+        ];
+        let rom = rom_with_boot_and_payload(&boot, &payload);
+        let receipt =
+            run_deterministic_boot_capture(&rom, BootCaptureConfigV1::stop_at_first_launch(256))
+                .unwrap();
+        assert_eq!(receipt.banks.len(), 1);
+        let bank = &receipt.banks[0];
+        assert!(bank.va_end > 0x8020_0020);
+        assert_eq!(bank.seed_roots, [0x8020_0000, 0x8020_0010]);
+
+        let mut facts = FactDb::new();
+        seed_synthetic_boot_bank_facts(&mut facts);
+        admit_boot_capture_receipt(&rom, &mut facts, &receipt).unwrap();
+        let composed = compose_materialized_banks_validated_v2_with_limits(
+            &rom,
+            &facts,
+            &[
+                MaterializedBankInput {
+                    bank: BOOT_BANK,
+                    va_start: 0x8000_0400,
+                    bytes: &rom.bytes[0x1000..0x2000],
+                    seed_roots: &[0x8000_0400],
+                },
+                MaterializedBankInput {
+                    bank: &bank.bank,
+                    va_start: bank.va_start,
+                    bytes: &bank.bytes,
+                    seed_roots: &bank.seed_roots,
+                },
+            ],
+            MultiBankCompositionLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(scoreboard(composed.snapshots()).unsupported, 0);
+        let pack = emit_validated_block_pack_v2(&composed, 1, &rom).unwrap();
+        let blocks = &pack.banks[0].blocks;
+        assert!(blocks.iter().any(|b| b.start_va == 0x8020_0010));
+        assert!(blocks.iter().all(|b| b.end_va <= 0x8020_0020));
+    }
+
+    #[test]
+    fn captured_external_root_requires_canonical_code_until_first_transfer() {
+        let plausible = |words: &[u32]| {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+            promoted_target_has_nonzero_valid_code(0, &bytes, 0)
+        };
+        let ret = 0x03e0_0008;
+        let reserved_shift = 0x0064_0000;
+        assert!(!plausible(&[
+            0,
+            0x0022_0032,
+            reserved_shift,
+            0x0c00_0001,
+            0
+        ]));
+        assert!(!plausible(&[0, 0, 0x0043_002c, reserved_shift, ret, 0]));
+        assert!(!plausible(&[ret, reserved_shift]));
+        assert!(plausible(&[
+            0,
+            0x27bd_fff0,
+            ret,
+            0x27bd_0010,
+            reserved_shift
+        ]));
+        assert!(plausible(&[0x0022_0032, ret, 0]));
+        assert!(plausible(&[0x2442_0001; 20]));
     }
 
     #[test]

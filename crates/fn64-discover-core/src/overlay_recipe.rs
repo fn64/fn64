@@ -4,9 +4,8 @@
 //! AKI-family records carry the complete nine-word layout described by the
 //! public overlay-loading sequence: ROM bounds, loaded image start, text/data
 //! cache extents, and the zeroed BSS extent. This module promotes that wider
-//! shape only when every word is present and all independent range equations
-//! agree. A malformed or ambiguous table fails loudly; it never degrades to a
-//! simple linear mapping.
+//! shape only when every role is present and all independent range equations
+//! agree. Compact records encode the equal load and text starts once.
 
 pub use crate::overlay_regions::admitted_layout::AdmittedLayoutRefusal;
 use crate::overlay_regions::admitted_layout::{
@@ -131,14 +130,16 @@ fn read_u32(bytes: &[u8], offset: u32) -> Option<u32> {
         .map(|word| u32::from_be_bytes(word.try_into().unwrap()))
 }
 
-/// Parse the complete nine-role records from one already-recovered table.
+/// Parse nine-role records, including compact records with a single
+/// load/text start. Both forms must satisfy the same section equations.
 /// The table's phase-adjusted `field_rom_start` identifies the first semantic
 /// word; consecutive semantic records remain exactly `record_stride` apart.
 pub fn parse_overlay_load_recipes_v1(
     rom_bytes: &[u8],
     table: &CandidateTable,
 ) -> Result<Vec<OverlayLoadRecipeV1>, OverlayRecipeError> {
-    if table.record_stride < 9 * 4
+    let compact = table.record_stride == 8 * 4;
+    if (!compact && table.record_stride < 9 * 4)
         || table.field_rom_start.checked_add(4) != Some(table.field_rom_end)
         || table.field_rom_start.checked_add(8) != Some(table.field_vram_dest)
         || table.source_end_field != SourceEndSemantics::ExclusiveEnd
@@ -162,8 +163,13 @@ pub fn parse_overlay_load_recipes_v1(
             })?;
         let mut fields = [0u32; 9];
         for (field_index, field) in fields.iter_mut().enumerate() {
+            let index = if compact && field_index >= 3 {
+                field_index - 1
+            } else {
+                field_index
+            };
             let offset = descriptor_rom_offset
-                .checked_add(field_index as u32 * 4)
+                .checked_add(index as u32 * 4)
                 .ok_or(OverlayRecipeError::DescriptorAddressOverflow {
                     record: record_index,
                 })?;

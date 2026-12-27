@@ -1467,6 +1467,16 @@ of the tables already contains the whole layout. Overlap gives no
 authority to select an active image. Load-only records cannot establish those
 bounds.
 
+Compact eight-word section descriptors encode the equal load and text starts
+once. As exercised by the synthetic shared-slot table test, short images can
+interrupt a size-filtered array. A single admitted shared-slot fragment with
+two destination agreements can extend through adjacent records when the
+complete section equations hold and the distinct ROM intervals tile one
+contiguous span after sorting. Added mappings require a bounded descriptor
+CFG and no contradictory delta vote. Descriptor order does not select an
+active generation. The gate pairs proven images with recipes by ROM interval
+before building the topology and backed catalog.
+
 Each refusal is `NoUniqueAdmittedTable` with an `AdmittedLayoutRefusal` naming
 the cause, such as `MixedNonRecipeTable`, `OpenDeltaConflict`,
 `ConflictingSectionBounds`, `OverlappingRomSource` or `CrossKsegAliasConflict`.
@@ -2240,6 +2250,15 @@ stride. Thus a four-record subset of a five-record table cannot be mislabeled
 complete. This pass proves table geometry and role layout only, never
 executable permission. Real wrapper-summary production and unique source-bank
 mapping translation are still open.
+
+A narrow resident-image proof in `snapshot/immutable_zero.rs` can exclude a
+private external call behind an aligned zero-word load and an ordinary
+equality or inequality branch. It changes only authority reachability. The
+broad CFG and guest branch bytes stay intact. The synthetic tests require a
+single physical boot image without IPL3 writeback, reject stores across the
+whole image (including MMIO and delay words), and reject address materialization,
+open transfers and competing entries. A zero ROM word and no matching store
+displacement alone cannot discharge an unknown pointer or DMA writer.
 
 ### 4. Trace ingestion
 
