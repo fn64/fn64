@@ -197,14 +197,18 @@ next lane doesn't argue it again and a capture can settle it later.
 `UnbackedFetchRegion::classify` in `fn64-cpu-runtime` treats the unpopulated
 space above 8 MiB, RDRAM configuration, and RCP registers as impossible code
 targets. As an fn64 unbacked-fetch modeling limit (matching live
-`try_load_physical_w` and `closure.rs`), SP DMEM/IMEM repeat mirrors
-(`0x0400_2000..=0x0403_FFFF`) also classify as `NoDevice` and compile to a loud
-fault, while canonical SP DMEM/IMEM (`0x0400_0000..=0x0400_1FFF`, matching
-libultra `rcp.h`) stay eligible for code and still refuse. Treat 64DD ASIC and
+`try_load_physical_w`, `primary_cache`/`read_line`, and [DESIGN.md](DESIGN.md)'s
+uncached SP execution rule), SP DMEM/IMEM repeat mirrors
+(`0x0400_2000..=0x0403_FFFF`) and cached KSEG0 SP DMEM/IMEM
+(`0x8400_0000..=0x8400_1FFF`, where cached 32-byte I-cache line fills cannot
+execute from RCP SP memory) also classify as `NoDevice` and compile to a loud
+fault, while uncached KSEG1 canonical SP DMEM/IMEM
+(`0xA400_0000..=0xA400_1FFF`, matching libultra `rcp.h` and IPL3 execution)
+stay eligible for code and still refuse. Treat 64DD ASIC and
 IPL space and the PI save domain as absent execution devices. This policy
 leaves data accesses alone (SP memory data accesses still alias across
-`0x0400_0000..0x0404_0000`). Revisit the 64DD ranges before supporting a
-mounted drive.
+`0x0400_0000..0x0404_0000` in both segments). Revisit the 64DD ranges before
+supporting a mounted drive.
 
 **Evidence and alternatives.** [DESIGN.md](DESIGN.md) records the SP
 mirrors, RDRAM, save and cartridge-only 64DD data-access rules.

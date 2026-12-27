@@ -2495,14 +2495,15 @@ ranges follow [the device map](DESIGN.md) and the fetch policy in
 
 | Physical range (inclusive) | Gate report counter | Fault signature |
 |---|---|---|
-| `0x0080_0000–0x03FF_FFFF`, `0x0400_2000–0x04FF_FFFF` | `impossible_target_stubs` | `stagea:impossible-target <addr>` |
+| `0x0080_0000–0x03FF_FFFF`, `0x0400_2000–0x04FF_FFFF`, and KSEG0 `0x8400_0000–0x8400_1FFF` | `impossible_target_stubs` | `stagea:impossible-target <addr>` |
 | `0x0500_0000–0x0FFF_FFFF` | `absent_device_target_stubs` | `stagea:absent-device-target <addr>` |
 
-fn64 emulates no 64DD and never executes from save media or SP DMEM/IMEM
-repeat mirrors (`0x0400_2000–0x0403_FFFF`); a static transfer there traps.
+fn64 emulates no 64DD and never executes from save media, SP DMEM/IMEM
+repeat mirrors (`0x0400_2000–0x0403_FFFF`), or cached KSEG0 SP DMEM/IMEM
+(`0x8400_0000–0x8400_1FFF`); a static transfer there traps.
 Adding 64DD support requires treating its registers and IPL ROM as real paths.
-RDRAM including Expansion Pak space, canonical SP DMEM/IMEM
-(`0x0400_0000–0x0400_1FFF`), cartridge ROM, PIF and translated addresses
+RDRAM including Expansion Pak space, uncached KSEG1 canonical SP DMEM/IMEM
+(`0xA400_0000–0xA400_1FFF`), cartridge ROM, PIF and translated addresses
 retain the existing rules.
 
 The scoreboard and cold receipts retain `outside_all_mappings`. The gate

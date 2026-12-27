@@ -3,14 +3,15 @@
 //! overlay loader, RSP task, timer, and the top-level WM-block catalog.
 
 use super::core::{
-    absolute_from_lui_offset, imm, is_addiu, is_jr_ra, is_lui, is_lw, jal_field, jal_target, op,
-    rd, resolve_call_value, rs, rt, unique_entry_match, unique_match, CallValue, HostBinding,
-    HostBindingDiscoveryError, HostBindingSymbol,
+    absolute_from_lui_offset, collapse_overlapping_runs, imm, is_addiu, is_jr_ra, is_lui, is_lw,
+    jal_field, jal_target, op, rd, resolve_call_value, rs, rt, unique_entry_match, unique_match,
+    CallValue, HostBinding, HostBindingDiscoveryError, HostBindingSymbol,
 };
 use super::mesg::{
-    is_create_mesg_queue, is_epi_start_dma, is_jam_mesg, is_pi_start_dma, is_recv_mesg,
-    is_send_mesg, is_set_event_mesg, CREATE_MESG_QUEUE_WORDS, EPI_START_DMA_WORDS, JAM_MESG_WORDS,
-    PI_START_DMA_WORDS, RECV_MESG_WORDS, SEND_MESG_WORDS, SET_EVENT_MESG_WORDS,
+    cart_rom_init_handle_va, is_create_mesg_queue, is_epi_start_dma, is_jam_mesg, is_pi_start_dma,
+    is_recv_mesg, is_send_mesg, is_set_event_mesg, CART_ROM_INIT_WORDS, CREATE_MESG_QUEUE_WORDS,
+    EPI_START_DMA_WORDS, JAM_MESG_WORDS, PI_START_DMA_WORDS, RECV_MESG_WORDS, SEND_MESG_WORDS,
+    SET_EVENT_MESG_WORDS,
 };
 use super::sp_task::{
     is_sp_task_start_go, is_sp_task_yield, is_sp_task_yielded, unique_sp_task_load_match,
@@ -508,6 +509,73 @@ pub fn discover_pi_start_dma_host_binding(
         HostBindingSymbol::OsPiStartDma,
         is_pi_start_dma,
     )
+}
+
+/// Discover the optional extended PI DMA entry (`osEPiStartDma`) in one
+/// resident image via its structural recognizer (request types 15/16).
+pub fn discover_epi_start_dma_host_binding(
+    words: &[u32],
+    va_start: u32,
+) -> Result<Option<HostBinding>, HostBindingDiscoveryError> {
+    discover_optional_host_binding(
+        words,
+        va_start,
+        EPI_START_DMA_WORDS,
+        HostBindingSymbol::OsEPiStartDma,
+        |body, _| is_epi_start_dma(body),
+    )
+}
+
+/// A uniquely recognized `osCartRomInit()` entry and the static Cartridge ROM
+/// `OSPiHandle *` VA (`PI_DOMAIN1`, `baseAddress = PHYS_TO_K1(PI_DOM1_ADDR2)`)
+/// that it initializes and returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CartRomInitBinding {
+    pub vram: u32,
+    pub handle_vram: u32,
+}
+
+/// Discover the optional `osCartRomInit()` routine and its returned static
+/// Cartridge ROM `OSPiHandle *` VA. Returns `Ok(None)` when absent and
+/// fails closed (`Err`) if multiple distinct routines match.
+pub fn discover_cart_rom_init_binding(
+    words: &[u32],
+    va_start: u32,
+) -> Result<Option<CartRomInitBinding>, HostBindingDiscoveryError> {
+    if !va_start.is_multiple_of(4) {
+        return Err(HostBindingDiscoveryError::UnalignedImage);
+    }
+    va_start
+        .checked_add(
+            u32::try_from(words.len())
+                .map_err(|_| HostBindingDiscoveryError::AddressOverflow)?
+                .checked_mul(4)
+                .ok_or(HostBindingDiscoveryError::AddressOverflow)?,
+        )
+        .ok_or(HostBindingDiscoveryError::AddressOverflow)?;
+
+    let mut raw_vrams = Vec::new();
+    let mut handle_by_vram = std::collections::BTreeMap::new();
+    for index in 0..words.len() {
+        let end = (index + CART_ROM_INIT_WORDS).min(words.len());
+        if let Some(handle_vram) = cart_rom_init_handle_va(&words[index..end]) {
+            let vram = va_start + index as u32 * 4;
+            raw_vrams.push(vram);
+            handle_by_vram.insert(vram, handle_vram);
+        }
+    }
+    let collapsed = collapse_overlapping_runs(&raw_vrams);
+    match collapsed.as_slice() {
+        [] => Ok(None),
+        &[vram] => {
+            let handle_vram = handle_by_vram[&vram];
+            Ok(Some(CartRomInitBinding { vram, handle_vram }))
+        }
+        _ => Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+            symbol: HostBindingSymbol::OsEPiStartDma,
+            candidates: collapsed,
+        }),
+    }
 }
 
 /// Discover the optional `osRecvMesg` entry in one resident image via its

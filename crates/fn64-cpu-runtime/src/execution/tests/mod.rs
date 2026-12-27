@@ -1,19 +1,21 @@
     use super::*;
 
     #[test]
-    fn unbacked_fetch_regions_require_direct_mapping_and_keep_canonical_sp_memory() {
+    fn unbacked_fetch_regions_require_direct_mapping_and_keep_uncached_sp_memory() {
         use UnbackedFetchRegion::{AbsentDevice, NoDevice};
 
         for segment in [0x8000_0000, 0xA000_0000] {
+            let kseg0_sp = (segment == 0x8000_0000).then_some(NoDevice);
             for (physical, expected) in [
                 (0, None),
                 (0x0040_0000, None),
                 (0x007F_FFFF, None),
                 (0x0080_0000, Some(NoDevice)),
                 (0x03FF_FFFF, Some(NoDevice)),
-                (0x0400_0000, None),
-                (0x0400_1000, None),
-                (0x0400_1FFF, None),
+                (0x0400_0000, kseg0_sp),
+                (0x0400_0FFC, kseg0_sp),
+                (0x0400_1000, kseg0_sp),
+                (0x0400_1FFF, kseg0_sp),
                 (0x0400_2000, Some(NoDevice)),
                 (0x0400_4338, Some(NoDevice)),
                 (0x0403_FFFF, Some(NoDevice)),
@@ -30,7 +32,15 @@
                 assert_eq!(UnbackedFetchRegion::classify(va), expected, "{va:#010X}");
             }
         }
-        for va in [0x0080_0000, 0x6500_0000, 0xC080_0000, 0xE500_0000] {
+        for va in [
+            0x0080_0000,
+            0x0400_0000,
+            0x6500_0000,
+            0xC080_0000,
+            0xC400_0000,
+            0xE400_0000,
+            0xE500_0000,
+        ] {
             assert_eq!(UnbackedFetchRegion::classify(va), None);
         }
     }

@@ -202,10 +202,18 @@ impl Site {
         rom_span: Option<(u32, u32)>,
     ) -> Self {
         let (call_pc, wrapper_va) = match *source {
-            CandidateSource::DirectPiStartDma { call_pc, .. } => (call_pc, None),
-            CandidateSource::VerifiedWrapper { call_pc, wrapper_va, .. } => {
-                (call_pc, Some(wrapper_va))
+            CandidateSource::DirectPiStartDma { call_pc, .. }
+            | CandidateSource::DirectEPiStartDma { call_pc, .. } => (call_pc, None),
+            CandidateSource::VerifiedWrapper {
+                call_pc,
+                wrapper_va,
+                ..
             }
+            | CandidateSource::VerifiedEPiWrapper {
+                call_pc,
+                wrapper_va,
+                ..
+            } => (call_pc, Some(wrapper_va)),
         };
         Self {
             call_pc,

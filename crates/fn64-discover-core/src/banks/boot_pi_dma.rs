@@ -43,14 +43,18 @@ use crate::cfg::{BlockTerminator, Cfg, WordClass};
 use crate::facts::{BankAddr, Fact, FactDb, ProofState, RomAddressSpace};
 use crate::hardware_address::direct_mapped_physical_span;
 use crate::host_bindings::{
+    discover_cart_rom_init_binding, discover_epi_start_dma_host_binding,
     discover_pi_start_dma_host_binding, discover_recv_mesg_host_binding,
     discover_start_thread_host_binding,
 };
 use crate::loaders::VirtualAddress;
 use crate::overlay_recipe::{OverlayLoadRecipeV1, OVERLAY_RECIPE_SCHEMA_V1};
 use crate::pi_dma::{
-    infer_pi_start_dma_wrappers_with_context, normalize_cart_rom_device_address,
-    slice_load_request_calls, slice_os_pi_start_dma_calls, DmaWrapperContext, PiDmaDirection,
+    discover_proven_cart_handles, infer_epi_start_dma_wrappers,
+    infer_pi_start_dma_wrappers_with_context, is_proven_cart_handle_at_call,
+    normalize_cart_rom_device_address, slice_load_request_calls, slice_os_epi_start_dma_calls,
+    slice_os_pi_start_dma_calls, DmaWrapperContext, EpiDirectionSource, EpiHandleSource,
+    EpiParamSlot, PiDmaDirection, ProvenCartHandles,
 };
 use crate::resolve::build_cfg_value_set_closed;
 use crate::rom::NormalizedRom;
@@ -101,6 +105,16 @@ enum CandidateSource {
         os_pi_start_dma: u32,
         chunked: bool,
         size_is_end: bool,
+    },
+    DirectEPiStartDma {
+        call_pc: u32,
+        os_epi_start_dma: u32,
+    },
+    VerifiedEPiWrapper {
+        call_pc: u32,
+        wrapper_va: u32,
+        os_epi_start_dma: u32,
+        two_level_target: Option<u32>,
     },
 }
 
@@ -397,12 +411,21 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
         .map(|chunk| u32::from_be_bytes(chunk.try_into().expect("four-byte word")))
         .collect();
 
-    let Ok(Some(pi_binding)) = discover_pi_start_dma_host_binding(&boot_words, boot_va_start)
-    else {
-        return Err(ScanUnavailable::PiBinding);
+    let os_pi_start_dma = match discover_pi_start_dma_host_binding(&boot_words, boot_va_start) {
+        Ok(Some(binding)) if boot_va_start <= binding.vram && binding.vram < boot_va_end => {
+            Some(binding.vram)
+        }
+        Ok(_) => None,
+        Err(_) => return Err(ScanUnavailable::PiBinding),
     };
-    let os_pi_start_dma = pi_binding.vram;
-    if !(boot_va_start <= os_pi_start_dma && os_pi_start_dma < boot_va_end) {
+    let os_epi_start_dma = match discover_epi_start_dma_host_binding(&boot_words, boot_va_start) {
+        Ok(Some(binding)) if boot_va_start <= binding.vram && binding.vram < boot_va_end => {
+            Some(binding.vram)
+        }
+        Ok(_) => None,
+        Err(_) => return Err(ScanUnavailable::PiBinding),
+    };
+    if os_pi_start_dma.is_none() && os_epi_start_dma.is_none() {
         return Err(ScanUnavailable::PiBinding);
     }
 
@@ -479,179 +502,415 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
         .map(|b| b.vram)
         .filter(|&va| boot_va_start <= va && va < boot_va_end)
         .map(VirtualAddress::new);
-    let wrappers = infer_pi_start_dma_wrappers_with_context(
-        &boot_words,
-        boot_va_start,
-        VirtualAddress::new(os_pi_start_dma),
-        DmaWrapperContext {
-            os_recv_mesg,
-            os_start_thread,
-        },
-    );
-    report.wrappers_verified = wrappers.len();
-    report.thread_global_trust_wrappers = wrappers
-        .iter()
-        .filter(|wrapper| wrapper.relies_on_thread_global_trust)
-        .count();
-    let summarized: BTreeSet<_> = wrappers
-        .iter()
-        .map(|wrapper| wrapper.nested_dma_call_pc)
-        .collect();
 
     let mut potential_writes = 0;
-    // Direct `osPiStartDma` calls: slice each call ONLY within its dominating
-    // straight-line block chain so incoming branch edges cannot skip argument
-    // setup (e.g. an `OS_WRITE` path bypassing `direction = 0`).
-    for (call_pc, slice_start, slice_end) in dom_index.dominating_calls_to(os_pi_start_dma) {
-        potential_writes += 1;
-        let start_idx = ((slice_start - boot_va_start) / 4) as usize;
-        let end_idx = ((slice_end - boot_va_start) / 4) as usize;
-        let Some(subslice) = boot_words.get(start_idx..end_idx) else {
-            continue;
-        };
-        // At a proven direct call, incoming argument spills can establish
-        // submission even when the continuation has no full wrapper proof.
-        // Never promote that site to wrapper or completion evidence.
-        if !summarized.contains(&call_pc)
-            && crate::host_bindings::spills_read_arguments(subslice, boot_va_start, &boot_words)
-                .is_some()
-        {
-            let callers = dom_index.dominating_calls_to(slice_start);
-            potential_writes += callers.len().saturating_sub(1);
-            for (caller, start, end) in callers {
-                let first = ((start - boot_va_start) / 4) as usize;
-                let past = ((end - boot_va_start) / 4) as usize;
-                let Some(incoming) = boot_words.get(first..past) else {
-                    continue;
-                };
-                let Ok(args) = slice_load_request_calls(
-                    incoming,
-                    VirtualAddress::new(start),
-                    VirtualAddress::new(slice_start),
-                    RDRAM_WINDOW_BYTES,
-                    5,
-                    4,
-                    6,
-                ) else {
-                    continue;
-                };
-                for args in args.into_iter().filter(|args| args.call_pc.get() == caller) {
-                    let (Some(dram), Some(size)) =
-                        (args.dram_pointer.proven(), args.byte_count.proven())
-                    else {
-                        continue;
-                    };
-                    record_candidate(
-                        args.device_address.proven().map(|dev| dev.get()),
-                        size.get(),
-                        dram.get(),
-                        CandidateSource::DirectPiStartDma {
-                            call_pc,
-                            os_pi_start_dma,
-                        },
-                    );
-                }
-            }
-            continue;
-        }
-        let Ok(direct_slices) = slice_os_pi_start_dma_calls(
-            subslice,
-            VirtualAddress::new(slice_start),
-            VirtualAddress::new(os_pi_start_dma),
-            RDRAM_WINDOW_BYTES,
-        ) else {
-            continue;
-        };
-        for slice in direct_slices {
-            if slice.call_pc.get() != call_pc {
-                continue;
-            }
-            if slice.direction.proven() == Some(&PiDmaDirection::FromRdram) {
-                potential_writes -= 1;
-            }
-            if slice.direction.proven() != Some(&PiDmaDirection::ToRdram) {
-                continue;
-            }
-            let (Some(dram_ptr), Some(byte_count)) =
-                (slice.dram_pointer.proven(), slice.byte_count.proven())
-            else {
-                continue;
-            };
-            record_candidate(
-                slice.device_address.proven().map(|d| d.get()),
-                byte_count.get(),
-                dram_ptr.get(),
-                CandidateSource::DirectPiStartDma {
-                    call_pc,
-                    os_pi_start_dma,
-                },
-            );
-        }
-    }
 
-    for wrapper in wrappers {
-        if boot_closure.cfg.word_class.get(&wrapper.entry_va) != Some(&WordClass::ProvenCode) {
-            continue;
-        }
-        for (call_pc, slice_start, slice_end) in dom_index.dominating_calls_to(wrapper.entry_va) {
+    if let Some(os_pi_start_dma) = os_pi_start_dma {
+        let wrappers = infer_pi_start_dma_wrappers_with_context(
+            &boot_words,
+            boot_va_start,
+            VirtualAddress::new(os_pi_start_dma),
+            DmaWrapperContext {
+                os_recv_mesg,
+                os_start_thread,
+            },
+        );
+        report.wrappers_verified += wrappers.len();
+        report.thread_global_trust_wrappers += wrappers
+            .iter()
+            .filter(|wrapper| wrapper.relies_on_thread_global_trust)
+            .count();
+        let summarized: BTreeSet<_> = wrappers
+            .iter()
+            .map(|wrapper| wrapper.nested_dma_call_pc)
+            .collect();
+
+        // Direct `osPiStartDma` calls: slice each call ONLY within its dominating
+        // straight-line block chain so incoming branch edges cannot skip argument
+        // setup (e.g. an `OS_WRITE` path bypassing `direction = 0`).
+        for (call_pc, slice_start, slice_end) in dom_index.dominating_calls_to(os_pi_start_dma) {
             potential_writes += 1;
             let start_idx = ((slice_start - boot_va_start) / 4) as usize;
             let end_idx = ((slice_end - boot_va_start) / 4) as usize;
             let Some(subslice) = boot_words.get(start_idx..end_idx) else {
                 continue;
             };
-            let Ok(slices) = slice_load_request_calls(
+            // At a proven direct call, incoming argument spills can establish
+            // submission even when the continuation has no full wrapper proof.
+            // Never promote that site to wrapper or completion evidence.
+            if !summarized.contains(&call_pc)
+                && crate::host_bindings::spills_read_arguments(subslice, boot_va_start, &boot_words)
+                    .is_some()
+            {
+                let callers = dom_index.dominating_calls_to(slice_start);
+                potential_writes += callers.len().saturating_sub(1);
+                for (caller, start, end) in callers {
+                    let first = ((start - boot_va_start) / 4) as usize;
+                    let past = ((end - boot_va_start) / 4) as usize;
+                    let Some(incoming) = boot_words.get(first..past) else {
+                        continue;
+                    };
+                    let Ok(args) = slice_load_request_calls(
+                        incoming,
+                        VirtualAddress::new(start),
+                        VirtualAddress::new(slice_start),
+                        RDRAM_WINDOW_BYTES,
+                        5,
+                        4,
+                        6,
+                    ) else {
+                        continue;
+                    };
+                    for args in args.into_iter().filter(|args| args.call_pc.get() == caller) {
+                        let (Some(dram), Some(size)) =
+                            (args.dram_pointer.proven(), args.byte_count.proven())
+                        else {
+                            continue;
+                        };
+                        record_candidate(
+                            args.device_address.proven().map(|dev| dev.get()),
+                            size.get(),
+                            dram.get(),
+                            CandidateSource::DirectPiStartDma {
+                                call_pc,
+                                os_pi_start_dma,
+                            },
+                        );
+                    }
+                }
+                continue;
+            }
+            let Ok(direct_slices) = slice_os_pi_start_dma_calls(
                 subslice,
                 VirtualAddress::new(slice_start),
-                VirtualAddress::new(wrapper.entry_va),
+                VirtualAddress::new(os_pi_start_dma),
                 RDRAM_WINDOW_BYTES,
-                wrapper.dram_register,
-                wrapper.device_register,
-                wrapper.size_register,
             ) else {
                 continue;
             };
-            for slice in slices {
+            for slice in direct_slices {
                 if slice.call_pc.get() != call_pc {
                     continue;
                 }
-                // For `size_is_end` wrappers, `slice.byte_count` holds the raw
-                // exclusive ROM end address (e.g. `0x1010_1000`), NOT a byte
-                // count, so `slice.rdram_address` (and therefore `candidate()`)
-                // rejects it as overflowing RDRAM. Read the raw proven operands
-                // directly and subtract `raw_dev` before validating RDRAM bounds
-                // inside `record_candidate`.
-                let (Some(dram_ptr), Some(raw_size)) =
+                if slice.direction.proven() == Some(&PiDmaDirection::FromRdram) {
+                    potential_writes -= 1;
+                }
+                if slice.direction.proven() != Some(&PiDmaDirection::ToRdram) {
+                    continue;
+                }
+                let (Some(dram_ptr), Some(byte_count)) =
                     (slice.dram_pointer.proven(), slice.byte_count.proven())
                 else {
                     continue;
                 };
-                let (dev_addr, byte_len) = if wrapper.size_is_end {
-                    let Some(dev) = slice.device_address.proven() else {
-                        continue;
-                    };
-                    let Some(len) = raw_size.get().checked_sub(dev.get()) else {
-                        continue;
-                    };
-                    (Some(dev.get()), len)
-                } else {
-                    (
-                        slice.device_address.proven().map(|d| d.get()),
-                        raw_size.get(),
-                    )
-                };
                 record_candidate(
-                    dev_addr,
-                    byte_len,
+                    slice.device_address.proven().map(|d| d.get()),
+                    byte_count.get(),
                     dram_ptr.get(),
-                    CandidateSource::VerifiedWrapper {
+                    CandidateSource::DirectPiStartDma {
                         call_pc,
-                        wrapper_va: wrapper.entry_va,
                         os_pi_start_dma,
-                        chunked: wrapper.chunked,
-                        size_is_end: wrapper.size_is_end,
                     },
                 );
+            }
+        }
+
+        for wrapper in wrappers {
+            if boot_closure.cfg.word_class.get(&wrapper.entry_va) != Some(&WordClass::ProvenCode) {
+                continue;
+            }
+            for (call_pc, slice_start, slice_end) in dom_index.dominating_calls_to(wrapper.entry_va)
+            {
+                potential_writes += 1;
+                let start_idx = ((slice_start - boot_va_start) / 4) as usize;
+                let end_idx = ((slice_end - boot_va_start) / 4) as usize;
+                let Some(subslice) = boot_words.get(start_idx..end_idx) else {
+                    continue;
+                };
+                let Ok(slices) = slice_load_request_calls(
+                    subslice,
+                    VirtualAddress::new(slice_start),
+                    VirtualAddress::new(wrapper.entry_va),
+                    RDRAM_WINDOW_BYTES,
+                    wrapper.dram_register,
+                    wrapper.device_register,
+                    wrapper.size_register,
+                ) else {
+                    continue;
+                };
+                for slice in slices {
+                    if slice.call_pc.get() != call_pc {
+                        continue;
+                    }
+                    // For `size_is_end` wrappers, `slice.byte_count` holds the raw
+                    // exclusive ROM end address (e.g. `0x1010_1000`), NOT a byte
+                    // count, so `slice.rdram_address` (and therefore `candidate()`)
+                    // rejects it as overflowing RDRAM. Read the raw proven operands
+                    // directly and subtract `raw_dev` before validating RDRAM bounds
+                    // inside `record_candidate`.
+                    let (Some(dram_ptr), Some(raw_size)) =
+                        (slice.dram_pointer.proven(), slice.byte_count.proven())
+                    else {
+                        continue;
+                    };
+                    let (dev_addr, byte_len) = if wrapper.size_is_end {
+                        let Some(dev) = slice.device_address.proven() else {
+                            continue;
+                        };
+                        let Some(len) = raw_size.get().checked_sub(dev.get()) else {
+                            continue;
+                        };
+                        (Some(dev.get()), len)
+                    } else {
+                        (
+                            slice.device_address.proven().map(|d| d.get()),
+                            raw_size.get(),
+                        )
+                    };
+                    record_candidate(
+                        dev_addr,
+                        byte_len,
+                        dram_ptr.get(),
+                        CandidateSource::VerifiedWrapper {
+                            call_pc,
+                            wrapper_va: wrapper.entry_va,
+                            os_pi_start_dma,
+                            chunked: wrapper.chunked,
+                            size_is_end: wrapper.size_is_end,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(os_epi_start_dma) = os_epi_start_dma {
+        let proven_handles = match discover_cart_rom_init_binding(&boot_words, boot_va_start) {
+            Ok(Some(cart_init))
+                if boot_va_start <= cart_init.vram && cart_init.vram < boot_va_end =>
+            {
+                let init_call_pcs: Vec<u32> = dom_index
+                    .dominating_calls_to(cart_init.vram)
+                    .into_iter()
+                    .map(|(call_pc, _, _)| call_pc)
+                    .collect();
+                discover_proven_cart_handles(&boot_words, boot_va_start, &init_call_pcs, &cart_init)
+            }
+            _ => ProvenCartHandles::default(),
+        };
+
+        let (epi_level1, epi_cart_wrappers) = infer_epi_start_dma_wrappers(
+            &boot_words,
+            boot_va_start,
+            VirtualAddress::new(os_epi_start_dma),
+            os_recv_mesg,
+            &proven_handles,
+        );
+        report.wrappers_verified += epi_cart_wrappers.len();
+
+        let proven_l1_entries: BTreeSet<u32> = epi_level1
+            .iter()
+            .filter(|w| {
+                boot_closure.cfg.word_class.get(&w.entry_va) == Some(&WordClass::ProvenCode)
+            })
+            .map(|w| w.entry_va)
+            .collect();
+        let summarized_epi_calls: BTreeSet<u32> = epi_level1
+            .iter()
+            .filter(|w| proven_l1_entries.contains(&w.entry_va))
+            .map(|w| w.nested_dma_call_pc)
+            .collect();
+        let summarized_l1_calls: BTreeSet<u32> = epi_cart_wrappers
+            .iter()
+            .filter(|w| {
+                w.two_level_target.is_some()
+                    && boot_closure.cfg.word_class.get(&w.entry_va) == Some(&WordClass::ProvenCode)
+            })
+            .map(|w| w.nested_call_pc)
+            .collect();
+        let cart_wrapper_entries: BTreeSet<u32> =
+            epi_cart_wrappers.iter().map(|w| w.entry_va).collect();
+
+        // Direct `osEPiStartDma(handle, mb, direction)` calls (message types 15/16).
+        // Calls with unproven/non-cartridge handles (e.g. SRAM/FlashRAM/64DD)
+        // never admit a ROM bank, but their known RDRAM destination spans still
+        // enter `ineligible` so overlapping candidates are withheld.
+        for (call_pc, slice_start, slice_end) in dom_index.dominating_calls_to(os_epi_start_dma) {
+            if summarized_epi_calls.contains(&call_pc) {
+                continue;
+            }
+            potential_writes += 1;
+            let start_idx = ((slice_start - boot_va_start) / 4) as usize;
+            let end_idx = ((slice_end - boot_va_start) / 4) as usize;
+            let Some(subslice) = boot_words.get(start_idx..end_idx) else {
+                continue;
+            };
+            let Ok(direct_slices) = slice_os_epi_start_dma_calls(
+                subslice,
+                VirtualAddress::new(slice_start),
+                VirtualAddress::new(os_epi_start_dma),
+                RDRAM_WINDOW_BYTES,
+            ) else {
+                continue;
+            };
+            let call_offset = ((call_pc - slice_start) / 4) as usize;
+            for slice in direct_slices {
+                if slice.call_pc.get() != call_pc {
+                    continue;
+                }
+                if slice.direction.proven() == Some(&PiDmaDirection::FromRdram) {
+                    potential_writes -= 1;
+                }
+                if slice.direction.proven() != Some(&PiDmaDirection::ToRdram) {
+                    continue;
+                }
+                let (Some(dram_ptr), Some(byte_count)) =
+                    (slice.dram_pointer.proven(), slice.byte_count.proven())
+                else {
+                    continue;
+                };
+                let is_cart_handle = slice
+                    .handle_pointer
+                    .proven()
+                    .is_some_and(|h| proven_handles.contains_direct_handle(h.get()))
+                    || is_proven_cart_handle_at_call(subslice, call_offset, 4, &proven_handles);
+                let dev_addr = is_cart_handle
+                    .then(|| slice.device_address.proven().map(|d| d.get()))
+                    .flatten();
+                record_candidate(
+                    dev_addr,
+                    byte_count.get(),
+                    dram_ptr.get(),
+                    CandidateSource::DirectEPiStartDma {
+                        call_pc,
+                        os_epi_start_dma,
+                    },
+                );
+            }
+        }
+
+        // Verified 1-level and 2-level Cartridge-ROM read wrappers over `osEPiStartDma`.
+        for wrapper in &epi_cart_wrappers {
+            if boot_closure.cfg.word_class.get(&wrapper.entry_va) != Some(&WordClass::ProvenCode) {
+                continue;
+            }
+            for (call_pc, slice_start, slice_end) in dom_index.dominating_calls_to(wrapper.entry_va)
+            {
+                potential_writes += 1;
+                let start_idx = ((slice_start - boot_va_start) / 4) as usize;
+                let end_idx = ((slice_end - boot_va_start) / 4) as usize;
+                let Some(subslice) = boot_words.get(start_idx..end_idx) else {
+                    continue;
+                };
+                let Ok(slices) = slice_load_request_calls(
+                    subslice,
+                    VirtualAddress::new(slice_start),
+                    VirtualAddress::new(wrapper.entry_va),
+                    RDRAM_WINDOW_BYTES,
+                    wrapper.dram_register,
+                    wrapper.device_register,
+                    wrapper.size_register,
+                ) else {
+                    continue;
+                };
+                for slice in slices {
+                    if slice.call_pc.get() != call_pc {
+                        continue;
+                    }
+                    let (Some(dram_ptr), Some(byte_count)) =
+                        (slice.dram_pointer.proven(), slice.byte_count.proven())
+                    else {
+                        continue;
+                    };
+                    record_candidate(
+                        slice.device_address.proven().map(|d| d.get()),
+                        byte_count.get(),
+                        dram_ptr.get(),
+                        CandidateSource::VerifiedEPiWrapper {
+                            call_pc,
+                            wrapper_va: wrapper.entry_va,
+                            os_epi_start_dma,
+                            two_level_target: wrapper.two_level_target,
+                        },
+                    );
+                }
+            }
+        }
+
+        // Account for direct callers of parameterized Level-1 EPI wrappers that
+        // bypass verified Level-2 wrappers so potential writes and overlapping
+        // RDRAM destinations remain conservatively withheld.
+        for l1 in &epi_level1 {
+            if cart_wrapper_entries.contains(&l1.entry_va)
+                || !proven_l1_entries.contains(&l1.entry_va)
+            {
+                continue;
+            }
+            for (call_pc, slice_start, slice_end) in dom_index.dominating_calls_to(l1.entry_va) {
+                if summarized_l1_calls.contains(&call_pc) {
+                    continue;
+                }
+                potential_writes += 1;
+                let start_idx = ((slice_start - boot_va_start) / 4) as usize;
+                let end_idx = ((slice_end - boot_va_start) / 4) as usize;
+                let Some(subslice) = boot_words.get(start_idx..end_idx) else {
+                    continue;
+                };
+                if let (
+                    EpiParamSlot::Reg(dram_reg),
+                    EpiParamSlot::Reg(dev_reg),
+                    EpiParamSlot::Reg(size_reg),
+                ) = (l1.dram, l1.device, l1.size)
+                {
+                    if let Ok(slices) = slice_load_request_calls(
+                        subslice,
+                        VirtualAddress::new(slice_start),
+                        VirtualAddress::new(l1.entry_va),
+                        RDRAM_WINDOW_BYTES,
+                        dram_reg,
+                        dev_reg,
+                        size_reg,
+                    ) {
+                        let call_offset = ((call_pc - slice_start) / 4) as usize;
+                        let is_cart_handle = match l1.handle {
+                            EpiHandleSource::ProvenCart => true,
+                            EpiHandleSource::Param(EpiParamSlot::Reg(h_reg)) => {
+                                is_proven_cart_handle_at_call(
+                                    subslice,
+                                    call_offset,
+                                    h_reg,
+                                    &proven_handles,
+                                )
+                            }
+                            EpiHandleSource::Param(EpiParamSlot::StackArg(_)) => false,
+                        };
+                        let fixed_read = l1.direction == EpiDirectionSource::FixedRead;
+                        for slice in slices {
+                            if slice.call_pc.get() != call_pc {
+                                continue;
+                            }
+                            let (Some(dram_ptr), Some(byte_count)) =
+                                (slice.dram_pointer.proven(), slice.byte_count.proven())
+                            else {
+                                continue;
+                            };
+                            let dev_addr = (is_cart_handle && fixed_read)
+                                .then(|| slice.device_address.proven().map(|d| d.get()))
+                                .flatten();
+                            record_candidate(
+                                dev_addr,
+                                byte_count.get(),
+                                dram_ptr.get(),
+                                CandidateSource::VerifiedEPiWrapper {
+                                    call_pc,
+                                    wrapper_va: l1.entry_va,
+                                    os_epi_start_dma,
+                                    two_level_target: None,
+                                },
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -698,6 +957,25 @@ fn publish_admitted_boot_pi_dma_bank(
             "CFG-verified {} wrapper 0x{wrapper_va:08x} (size_is_end={size_is_end}, osPiStartDma=0x{os_pi_start_dma:08x}) at boot 0x{call_pc:08x}",
             if *chunked { "chunked" } else { "1-shot" },
         ),
+        CandidateSource::DirectEPiStartDma {
+            call_pc,
+            os_epi_start_dma,
+        } => format!(
+            "direct osEPiStartDma (0x{os_epi_start_dma:08x}) at boot 0x{call_pc:08x}"
+        ),
+        CandidateSource::VerifiedEPiWrapper {
+            call_pc,
+            wrapper_va,
+            os_epi_start_dma,
+            two_level_target,
+        } => match two_level_target {
+            Some(l1) => format!(
+                "CFG-verified 2-level osEPiStartDma wrapper 0x{wrapper_va:08x} -> 0x{l1:08x} (osEPiStartDma=0x{os_epi_start_dma:08x}) at boot 0x{call_pc:08x}"
+            ),
+            None => format!(
+                "CFG-verified 1-level osEPiStartDma wrapper 0x{wrapper_va:08x} (osEPiStartDma=0x{os_epi_start_dma:08x}) at boot 0x{call_pc:08x}"
+            ),
+        },
     };
     let evidence_fact = db.insert(Fact::Evidence {
         subject: BankAddr::new(&bank_name, candidate.key.va_start),
@@ -2093,5 +2371,365 @@ mod tests {
             neg_tail.is_none(),
             "overlay overlapping clean resident boot code must be refused"
         );
+    }
+
+    /// Clean-room recognized `osEPiStartDma` body (request types 15/16).
+    fn epi_start_dma_body(callee_va: u32) -> Vec<u32> {
+        vec![
+            u_type(0x0f, 0, 2, 0x800a),       // lui   $v0, 0x800a
+            i_type(0x23, 2, 2, 0x100),        // lw    $v0, 0x100($v0)
+            i_type(0x09, 29, 29, -24),        // addiu $sp, $sp, -24
+            i_type(0x2b, 29, 16, 16),         // sw    $s0, 16($sp)
+            r_type(5, 0, 16, 0x21),           // addu  $s0, $a1, $zero
+            i_type(0x05, 2, 0, 3),            // bne   $v0, $zero, +3
+            i_type(0x2b, 29, 31, 20),         // sw    $ra, 20($sp)
+            i_type(0x04, 0, 0, 10),           // beq   $zero, $zero, +10 (epilogue)
+            i_type(0x09, 0, 2, -1),           // addiu $v0, $zero, -1
+            i_type(0x05, 6, 0, 3),            // bne   $a2, $zero, +3
+            i_type(0x2b, 16, 4, 0x14),        // sw    $a0, 0x14($s0)
+            i_type(0x04, 0, 0, 2),            // beq   $zero, $zero, +2
+            i_type(0x09, 0, 2, 15),           // addiu $v0, $zero, 15 (OS_MESG_TYPE_EDMAREAD)
+            i_type(0x09, 0, 2, 16),           // addiu $v0, $zero, 16 (OS_MESG_TYPE_EDMAWRITE)
+            i_type(0x29, 16, 2, 0),           // sh    $v0, 0($s0)
+            jal(callee_va),                   // jal   send_mesg
+            NOP,
+            i_type(0x23, 29, 31, 20),         // lw    $ra, 20($sp)
+            i_type(0x23, 29, 16, 16),         // lw    $s0, 16($sp)
+            JR_RA,
+            i_type(0x09, 29, 29, 24),         // addiu $sp, $sp, 24
+        ]
+    }
+
+    /// Clean-room recognized `osCartRomInit()` initializing a static `OSPiHandle`
+    /// at `handle_va` with `baseAddress = (base_addr_hi << 16)`.
+    fn cart_rom_init_body(handle_va: u32, base_addr_hi: u16) -> Vec<u32> {
+        let mut words = vec![
+            i_type(0x09, 29, 29, -32),
+            i_type(0x2b, 29, 31, 24),
+        ];
+        emit_const32(&mut words, 8, handle_va);
+        words.extend([
+            i_type(0x28, 8, 0, 4),                // sb    $zero, 4($t0)   (type = DEVICE_TYPE_CART)
+            i_type(0x28, 8, 0, 9),                // sb    $zero, 9($t0)   (domain = PI_DOMAIN1)
+            u_type(0x0f, 0, 9, base_addr_hi),     // lui   $t1, base_addr_hi
+            i_type(0x2b, 8, 9, 12),               // sw    $t1, 12($t0)    (baseAddress)
+            i_type(0x2b, 8, 0, 16),               // sw    $zero, 16($t0)  (speed = 0)
+            u_type(0x0f, 0, 10, 0xa460),          // lui   $t2, 0xa460
+            u_type(0x0d, 10, 11, 0x0010),         // ori   $t3, $t2, 0x10  (PI_STATUS)
+            i_type(0x23, 11, 11, 0),
+            u_type(0x0d, 10, 11, 0x0014),         // PI_BSD_DOM1_LAT
+            u_type(0x0d, 10, 11, 0x0018),         // PI_BSD_DOM1_PWD
+            u_type(0x0d, 10, 11, 0x001c),         // PI_BSD_DOM1_PGS
+            u_type(0x0d, 10, 11, 0x0020),         // PI_BSD_DOM1_RLS
+        ]);
+        emit_const32(&mut words, 2, handle_va);
+        words.extend([
+            i_type(0x23, 29, 31, 24),
+            JR_RA,
+            i_type(0x09, 29, 29, 32),
+        ]);
+        words
+    }
+
+    fn cache_inval_leaf_body() -> Vec<u32> {
+        vec![
+            i_type(0x2f, 4, 17, 0), // cache 0x11, 0($a0)
+            JR_RA,
+            NOP,
+        ]
+    }
+
+    #[test]
+    fn direct_epi_start_dma_admits_cart_handle_and_rejects_non_cart_or_overlapping_writes() {
+        const HANDLE_VA: u32 = 0x8008_1000;
+        const MSG_VA: u32 = 0x8008_2000;
+        const TARGET_VA: u32 = 0x8005_0000;
+        const TARGET_ROM: usize = 0x0002_0000;
+        const ALT_ROM: usize = 0x0003_0000;
+        const BANK_LEN: u32 = 0x40;
+
+        let build = |use_cart_base: bool,
+                     direction: i16,
+                     add_overlap_handle: Option<u32>|
+         -> (NormalizedRom, FactDb) {
+            let mut boot = vec![NOP; BOOT_LEN / 4];
+            let init_off = 0x200usize;
+            let epi_off = 0x280usize;
+            let helper_off = 0x300usize;
+            let init_va = BOOT_VA + init_off as u32 * 4;
+            let epi_va = BOOT_VA + epi_off as u32 * 4;
+            let helper_va = BOOT_VA + helper_off as u32 * 4;
+
+            let mut entry = Vec::new();
+            entry.extend([i_type(0x09, 29, 29, -32), i_type(0x2b, 29, 31, 24)]);
+            entry.extend([jal(init_va), NOP]);
+            // Direct osEPiStartDma(HANDLE_VA, MSG_VA, direction)
+            emit_const32(&mut entry, 5, MSG_VA);
+            emit_const32(&mut entry, 8, TARGET_VA);
+            emit_const32(&mut entry, 9, TARGET_ROM as u32);
+            emit_const32(&mut entry, 10, BANK_LEN);
+            entry.extend([
+                i_type(0x2b, 5, 8, 0x08),
+                i_type(0x2b, 5, 9, 0x0c),
+                i_type(0x2b, 5, 10, 0x10),
+            ]);
+            emit_const32(&mut entry, 4, HANDLE_VA);
+            entry.extend([jal(epi_va), i_type(0x09, 0, 6, direction)]);
+            if let Some(other_handle) = add_overlap_handle {
+                emit_const32(&mut entry, 5, MSG_VA + 0x40);
+                emit_const32(&mut entry, 8, TARGET_VA + 0x10);
+                emit_const32(&mut entry, 9, ALT_ROM as u32);
+                emit_const32(&mut entry, 10, BANK_LEN);
+                entry.extend([
+                    i_type(0x2b, 5, 8, 0x08),
+                    i_type(0x2b, 5, 9, 0x0c),
+                    i_type(0x2b, 5, 10, 0x10),
+                ]);
+                emit_const32(&mut entry, 4, other_handle);
+                entry.extend([jal(epi_va), i_type(0x09, 0, 6, 0)]);
+            }
+            entry.extend([
+                jal(TARGET_VA),
+                NOP,
+                i_type(0x23, 29, 31, 24),
+                JR_RA,
+                i_type(0x09, 29, 29, 32),
+            ]);
+            boot[0..entry.len()].copy_from_slice(&entry);
+
+            let init_body = cart_rom_init_body(HANDLE_VA, if use_cart_base { 0xb000 } else { 0xa800 });
+            boot[init_off..init_off + init_body.len()].copy_from_slice(&init_body);
+            let epi_body = epi_start_dma_body(helper_va);
+            boot[epi_off..epi_off + epi_body.len()].copy_from_slice(&epi_body);
+            boot[helper_off] = JR_RA;
+
+            let seg = [i_type(0x09, 0, 2, 7), JR_RA, NOP, NOP];
+            build_rom_with_proven_boot(&boot, &[(TARGET_ROM, &seg), (ALT_ROM, &seg)])
+        };
+
+        // Positive: proven osCartRomInit handle (0xB000_0000) + OS_READ -> admitted.
+        let (rom_ok, mut db_ok) = build(true, 0, None);
+        let rep_ok = scan_boot_pi_dma_banks(&rom_ok, &mut db_ok);
+        assert_eq!(rep_ok.candidate_loads, 1);
+        assert_eq!(rep_ok.admitted_banks, 1);
+        assert!(db_ok
+            .proven_rom_mappings()
+            .iter()
+            .any(|f| matches!(f, Fact::RomMapping { bank, va_start, .. } if bank == "boot_pidma_0" && *va_start == TARGET_VA)));
+
+        // Negative 1: non-cartridge domain handle (0xA800_0000 SRAM) -> rejected.
+        let (rom_sram, mut db_sram) = build(false, 0, None);
+        let rep_sram = scan_boot_pi_dma_banks(&rom_sram, &mut db_sram);
+        assert_eq!(rep_sram.admitted_banks, 0);
+
+        // Negative 2: OS_WRITE (direction = 1) -> rejected.
+        let (rom_write, mut db_write) = build(true, 1, None);
+        let rep_write = scan_boot_pi_dma_banks(&rom_write, &mut db_write);
+        assert_eq!(rep_write.admitted_banks, 0);
+
+        // Negative 3: overlapping valid cart load -> BOTH withheld.
+        let (rom_ov, mut db_ov) = build(true, 0, Some(HANDLE_VA));
+        let rep_ov = scan_boot_pi_dma_banks(&rom_ov, &mut db_ov);
+        assert_eq!(rep_ov.overlapping_candidates_withheld, 2);
+        assert_eq!(rep_ov.admitted_banks, 0);
+
+        // Negative 4: valid cart load overlapped by an ineligible non-cart-handle
+        // (unknown/SRAM handle) write to the same RDRAM span -> STILL withheld!
+        let (rom_inelig_ov, mut db_inelig_ov) = build(true, 0, Some(0x8008_9990));
+        let rep_inelig_ov = scan_boot_pi_dma_banks(&rom_inelig_ov, &mut db_inelig_ov);
+        assert_eq!(rep_inelig_ov.overlapping_candidates_withheld, 1);
+        assert_eq!(rep_inelig_ov.admitted_banks, 0);
+    }
+
+    #[test]
+    fn two_level_epi_wrapper_with_global_cart_handle_admits_and_rejects_clobbered_slot() {
+        const HANDLE_VA: u32 = 0x8008_1000;
+        const SLOT_VA: u32 = 0x800a_73a0;
+        const MSG_VA: u32 = 0x8013_96a0;
+        const TARGET_VA: u32 = 0x8006_0000;
+        const TARGET_ROM: usize = 0x0002_4000;
+        const BANK_LEN: u32 = 0x40;
+
+        let build = |clobber_slot: bool| -> (NormalizedRom, FactDb) {
+            let mut boot = vec![NOP; BOOT_LEN / 4];
+            let init_fn_off = 0x100usize;
+            let l1_off = 0x140usize;
+            let l2_off = 0x1c0usize;
+            let cache_off = 0x200usize;
+            let init_off = 0x240usize;
+            let epi_off = 0x2c0usize;
+            let helper_off = 0x340usize;
+
+            let init_fn_va = BOOT_VA + init_fn_off as u32 * 4;
+            let l1_va = BOOT_VA + l1_off as u32 * 4;
+            let l2_va = BOOT_VA + l2_off as u32 * 4;
+            let cache_va = BOOT_VA + cache_off as u32 * 4;
+            let init_va = BOOT_VA + init_off as u32 * 4;
+            let epi_va = BOOT_VA + epi_off as u32 * 4;
+            let helper_va = BOOT_VA + helper_off as u32 * 4;
+
+            // Entry: init gCartHandle, optionally clobber gCartHandle, call l2(rom, dram, len), call TARGET_VA.
+            let mut entry = vec![i_type(0x09, 29, 29, -32), i_type(0x2b, 29, 31, 24)];
+            entry.extend([jal(init_fn_va), NOP]);
+            if clobber_slot {
+                entry.extend([
+                    u_type(0x0f, 0, 1, 0x800a),
+                    i_type(0x2b, 1, 0, 0x73a0), // second write clobbers gCartHandle!
+                ]);
+            }
+            emit_const32(&mut entry, 4, TARGET_ROM as u32);
+            emit_const32(&mut entry, 5, TARGET_VA);
+            emit_const32(&mut entry, 6, BANK_LEN);
+            entry.extend([
+                jal(l2_va),
+                NOP,
+                jal(TARGET_VA),
+                NOP,
+                i_type(0x23, 29, 31, 24),
+                JR_RA,
+                i_type(0x09, 29, 29, 32),
+            ]);
+            boot[0..entry.len()].copy_from_slice(&entry);
+
+            // init_fn: gCartHandle = osCartRomInit()
+            let init_fn = [
+                i_type(0x09, 29, 29, -24),
+                i_type(0x2b, 29, 31, 16),
+                jal(init_va),
+                NOP,
+                i_type(0x23, 29, 31, 16),
+                u_type(0x0f, 0, 1, 0x800a),
+                i_type(0x2b, 1, 2, 0x73a0),
+                JR_RA,
+                i_type(0x09, 29, 29, 24),
+            ];
+            boot[init_fn_off..init_fn_off + init_fn.len()].copy_from_slice(&init_fn);
+
+            // Level-1 wrapper: (a0=handle, a1=dir, a2=dram, a3=dev, sp+16=size)
+            // Branches on dir for cache leaf, then fills static OSIoMesg at MSG_VA via (MSG_VA + 2) base!
+            let mut l1 = vec![
+                i_type(0x09, 29, 29, -40),
+                i_type(0x2b, 29, 18, 24),
+                i_type(0x23, 29, 18, 56),      // $s2 = caller sp+16 (size)
+                i_type(0x2b, 29, 19, 28),
+                r_type(4, 0, 19, 0x2d),        // daddu $s3, $a0, $zero (handle)
+                i_type(0x2b, 29, 16, 16),
+                r_type(5, 0, 16, 0x2d),        // daddu $s0, $a1, $zero (dir)
+                i_type(0x2b, 29, 17, 20),
+                r_type(6, 0, 17, 0x2d),        // daddu $s1, $a2, $zero (dram)
+                i_type(0x2b, 29, 20, 32),
+                r_type(7, 0, 20, 0x2d),        // daddu $s4, $a3, $zero (dev)
+                i_type(0x05, 16, 0, 4),        // bne $s0, $zero, else
+                i_type(0x2b, 29, 31, 36),
+                r_type(17, 0, 4, 0x2d),
+                jal(cache_va),
+                r_type(18, 0, 5, 0x2d),
+                // else / join:
+                r_type(19, 0, 4, 0x2d),        // $a0 = handle
+                u_type(0x0f, 0, 2, ((MSG_VA + 2) >> 16) as u16),
+                u_type(0x0d, 2, 2, ((MSG_VA + 2) & 0xffff) as u16),
+                i_type(0x09, 2, 5, -2),        // $a1 = MSG_VA
+                r_type(16, 0, 6, 0x2d),        // $a2 = dir
+                i_type(0x28, 2, 0, 0),         // sb $zero, 0($v0)
+                i_type(0x2b, 2, 17, 6),        // sw dram, +8(mb)
+                i_type(0x2b, 2, 20, 10),       // sw dev,  +12(mb)
+                jal(epi_va),
+                i_type(0x2b, 2, 18, 14),       // sw size, +16(mb) in delay slot
+                i_type(0x23, 29, 31, 36),
+                i_type(0x23, 29, 20, 32),
+                i_type(0x23, 29, 19, 28),
+                i_type(0x23, 29, 18, 24),
+                i_type(0x23, 29, 17, 20),
+                i_type(0x23, 29, 16, 16),
+                JR_RA,
+                i_type(0x09, 29, 29, 40),
+            ];
+            let _ = SLOT_VA;
+            boot[l1_off..l1_off + l1.len()].copy_from_slice(&l1);
+            l1.clear();
+
+            // Level-2 cart-read wrapper: (a0=dev, a1=dram, a2=size) -> l1(*(gCartHandle), 0, dram, dev, size)
+            let l2 = [
+                i_type(0x09, 29, 29, -32),
+                r_type(4, 0, 7, 0x2d),         // $a3 = dev
+                r_type(5, 0, 2, 0x2d),         // $v0 = dram
+                u_type(0x0f, 0, 4, 0x800a),
+                i_type(0x23, 4, 4, 0x73a0),    // $a0 = *(gCartHandle)
+                r_type(0, 0, 5, 0x2d),         // $a1 = 0 (OS_READ)
+                i_type(0x2b, 29, 6, 16),       // 16($sp) = size
+                i_type(0x2b, 29, 31, 24),
+                jal(l1_va),
+                r_type(2, 0, 6, 0x2d),         // $a2 = dram in delay slot
+                i_type(0x23, 29, 31, 24),
+                JR_RA,
+                i_type(0x09, 29, 29, 32),
+            ];
+            boot[l2_off..l2_off + l2.len()].copy_from_slice(&l2);
+
+            let cache_body = cache_inval_leaf_body();
+            boot[cache_off..cache_off + cache_body.len()].copy_from_slice(&cache_body);
+            let init_body = cart_rom_init_body(HANDLE_VA, 0xb000);
+            boot[init_off..init_off + init_body.len()].copy_from_slice(&init_body);
+            let epi_body = epi_start_dma_body(helper_va);
+            boot[epi_off..epi_off + epi_body.len()].copy_from_slice(&epi_body);
+            boot[helper_off] = JR_RA;
+
+            let seg = [i_type(0x09, 0, 2, 42), JR_RA, NOP, NOP];
+            build_rom_with_proven_boot(&boot, &[(TARGET_ROM, &seg)])
+        };
+
+        // Positive: single-writer gCartHandle + 2-level wrapper admits TARGET_VA.
+        let (rom_ok, mut db_ok) = build(false);
+        let rep_ok = scan_boot_pi_dma_banks(&rom_ok, &mut db_ok);
+        assert_eq!(rep_ok.wrappers_verified, 1);
+        assert_eq!(rep_ok.candidate_loads, 1);
+        assert_eq!(rep_ok.admitted_banks, 1);
+        assert!(db_ok
+            .proven_rom_mappings()
+            .iter()
+            .any(|f| matches!(f, Fact::RomMapping { bank, va_start, .. } if bank == "boot_pidma_0" && *va_start == TARGET_VA)));
+
+        // Negative: second store clobbers gCartHandle -> single-writer proof fails -> 0 admitted.
+        let (rom_bad, mut db_bad) = build(true);
+        let rep_bad = scan_boot_pi_dma_banks(&rom_bad, &mut db_bad);
+        assert_eq!(rep_bad.wrappers_verified, 0);
+        assert_eq!(rep_bad.admitted_banks, 0);
+    }
+
+    #[test]
+    fn epi_and_cart_rom_init_host_binding_recognizers_reject_duplicates_and_non_cart_bases() {
+        let mut img = vec![NOP; 512];
+        assert_eq!(discover_epi_start_dma_host_binding(&img, BOOT_VA), Ok(None));
+        assert_eq!(discover_cart_rom_init_binding(&img, BOOT_VA), Ok(None));
+
+        let epi = epi_start_dma_body(BOOT_VA + 0x400);
+        img[0x20..0x20 + epi.len()].copy_from_slice(&epi);
+        let found_epi = discover_epi_start_dma_host_binding(&img, BOOT_VA)
+            .expect("unique osEPiStartDma")
+            .expect("present");
+        assert_eq!(found_epi.vram, BOOT_VA + 0x20 * 4);
+
+        let cart = cart_rom_init_body(0x8008_1000, 0xb000);
+        img[0x80..0x80 + cart.len()].copy_from_slice(&cart);
+        let found_cart = discover_cart_rom_init_binding(&img, BOOT_VA)
+            .expect("unique osCartRomInit")
+            .expect("present");
+        assert_eq!(found_cart.vram, BOOT_VA + 0x80 * 4);
+        assert_eq!(found_cart.handle_vram, 0x8008_1000);
+
+        // Negative: 64DD base (0xA600_0000) is never recognized as osCartRomInit.
+        let mut dd_img = vec![NOP; 512];
+        let dd = cart_rom_init_body(0x8008_1000, 0xa600);
+        dd_img[0x80..0x80 + dd.len()].copy_from_slice(&dd);
+        assert_eq!(discover_cart_rom_init_binding(&dd_img, BOOT_VA), Ok(None));
+
+        // Negative: duplicate osEPiStartDma or osCartRomInit fails closed.
+        let mut dup_epi = img.clone();
+        dup_epi[0x120..0x120 + epi.len()].copy_from_slice(&epi);
+        assert!(discover_epi_start_dma_host_binding(&dup_epi, BOOT_VA).is_err());
+
+        let mut dup_cart = img.clone();
+        dup_cart[0x140..0x140 + cart.len()].copy_from_slice(&cart);
+        assert!(discover_cart_rom_init_binding(&dup_cart, BOOT_VA).is_err());
     }
 }

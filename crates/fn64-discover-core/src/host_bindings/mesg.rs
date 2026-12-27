@@ -18,6 +18,7 @@ mod pi_submission;
 pub(crate) use pi_submission::spills_read_arguments;
 
 pub(super) const CREATE_MESG_QUEUE_WORDS: usize = 12;
+pub(super) const CART_ROM_INIT_WORDS: usize = 128;
 pub(super) const EPI_START_DMA_WORDS: usize = 26;
 pub(super) const SEND_MESG_WORDS: usize = 83;
 pub(super) const SET_EVENT_MESG_WORDS: usize = 48;
@@ -243,8 +244,8 @@ pub(super) fn is_epi_start_dma(words: &[u32]) -> bool {
                     const_type[rt(word) as usize] = false;
                 }
             }
-            // move/addu: propagate an argument tag across a register copy.
-            0x00 if word & 0x3f == 0x21 => {
+            // move/addu/or/daddu: propagate an argument tag across a register copy.
+            0x00 if matches!(word & 0x7ff, 0x21 | 0x25 | 0x2d) => {
                 let source = if rt(word) == 0 {
                     registers[rs(word) as usize]
                 } else if rs(word) == 0 {
@@ -285,6 +286,199 @@ pub(super) fn is_epi_start_dma(words: &[u32]) -> bool {
     }
 
     const_15_seen && const_16_seen && stored_type_header && stored_dev_addr && direction_tested
+}
+
+/// Recognize libultra's `osCartRomInit()` and extract the returned static
+/// `OSPiHandle *` VA.
+///
+/// Every clause is a published libultra ABI property (`osCartRomInit` manual
+/// entry and `rcp.h` `PI_DOM1_ADDR2` / `PI_BSD_DOM1_*` registers):
+/// - frame-establishing routine returning a 4-byte-aligned KSEG0/KSEG1 RDRAM
+///   `OSPiHandle *` in `$v0`;
+/// - initializes `handle->type = DEVICE_TYPE_CART (0)` (`+0x04`),
+///   `handle->domain = PI_DOMAIN1 (0)` (`+0x09`),
+///   `handle->baseAddress = PHYS_TO_K1(PI_DOM1_ADDR2)` (`0xB000_0000` or
+///   physical `0x1000_0000`, `+0x0c`), and `handle->speed = 0` (`+0x10`);
+/// - accesses `PI_STATUS_REG` (`0xA460_0010`) and all four Domain 1 BSD
+///   timing registers (`0xA460_0014..=0xA460_0020`).
+///
+/// Non-cartridge init routines (`osDriveRomInit` `0xA600_0000`,
+/// `osLeoDiskInit` `0xA500_0000`, SRAM/FlashRAM `0xA800_0000` / domain 1)
+/// cannot satisfy the `baseAddress` and `domain` clauses.
+pub(super) fn cart_rom_init_handle_va(words: &[u32]) -> Option<u32> {
+    if words.len() < 24 {
+        return None;
+    }
+    let frame_size = if is_addiu(words[0], 29, 29, imm(words[0])) && imm(words[0]) < 0 {
+        imm(words[0])
+    } else if op(words[0]) == 0x0f
+        && words
+            .get(1)
+            .is_some_and(|&lw| is_lw(lw, rt(words[0]), rt(words[0])))
+    {
+        words
+            .iter()
+            .take(6)
+            .find_map(|&w| (is_addiu(w, 29, 29, imm(w)) && imm(w) < 0).then_some(imm(w)))?
+    } else {
+        return None;
+    };
+    let restore_size = frame_size.checked_neg()?;
+    if restore_size < 16 || restore_size % 8 != 0 {
+        return None;
+    }
+
+    let mut regs: [Option<u32>; 32] = [None; 32];
+    regs[0] = Some(0);
+    let mut zero_byte_stores = BTreeSet::<u32>::new();
+    let mut zero_word_stores = BTreeSet::<u32>::new();
+    let mut cart_base_stores = BTreeSet::<u32>::new();
+    let mut pi_dom1_mask: u8 = 0;
+
+    let mark_pi_dom1 = |addr: u32, mask: &mut u8| match addr {
+        0xa460_0010 => *mask |= 1 << 0,
+        0xa460_0014 => *mask |= 1 << 1,
+        0xa460_0018 => *mask |= 1 << 2,
+        0xa460_001c => *mask |= 1 << 3,
+        0xa460_0020 => *mask |= 1 << 4,
+        _ => {}
+    };
+
+    let mut step = |word: u32,
+                    regs: &mut [Option<u32>; 32],
+                    frame_restored: &mut bool| {
+        if is_addiu(word, 29, 29, restore_size) {
+            *frame_restored = true;
+            return;
+        }
+        let opcode = op(word);
+        match opcode {
+            0x0f => {
+                let dst = rt(word) as usize;
+                if dst != 0 {
+                    let val = (u32::from(word as u16)) << 16;
+                    regs[dst] = Some(val);
+                }
+            }
+            0x09 => {
+                let dst = rt(word) as usize;
+                if dst != 0 {
+                    let val = regs[rs(word) as usize]
+                        .map(|base| base.wrapping_add(i32::from(imm(word)) as u32));
+                    regs[dst] = val;
+                    if let Some(addr) = val {
+                        mark_pi_dom1(addr, &mut pi_dom1_mask);
+                    }
+                }
+            }
+            0x0d => {
+                let dst = rt(word) as usize;
+                if dst != 0 {
+                    let val = regs[rs(word) as usize].map(|base| base | u32::from(word as u16));
+                    regs[dst] = val;
+                    if let Some(addr) = val {
+                        mark_pi_dom1(addr, &mut pi_dom1_mask);
+                    }
+                }
+            }
+            0x00 if matches!(word & 0x7ff, 0x21 | 0x25 | 0x2d) => {
+                let dst = rd(word) as usize;
+                if dst != 0 {
+                    regs[dst] = if rt(word) == 0 {
+                        regs[rs(word) as usize]
+                    } else if rs(word) == 0 {
+                        regs[rt(word) as usize]
+                    } else {
+                        None
+                    };
+                }
+            }
+            0x28 => {
+                if let Some(base) = regs[rs(word) as usize] {
+                    let addr = base.wrapping_add(i32::from(imm(word)) as u32);
+                    if regs[rt(word) as usize] == Some(0) {
+                        zero_byte_stores.insert(addr);
+                    }
+                }
+            }
+            0x2b => {
+                if let Some(base) = regs[rs(word) as usize] {
+                    let addr = base.wrapping_add(i32::from(imm(word)) as u32);
+                    mark_pi_dom1(addr, &mut pi_dom1_mask);
+                    match regs[rt(word) as usize] {
+                        Some(0) => {
+                            zero_word_stores.insert(addr);
+                        }
+                        Some(0xb000_0000 | 0x1000_0000) => {
+                            cart_base_stores.insert(addr);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            0x23 => {
+                if let Some(base) = regs[rs(word) as usize] {
+                    let addr = base.wrapping_add(i32::from(imm(word)) as u32);
+                    mark_pi_dom1(addr, &mut pi_dom1_mask);
+                }
+                let dst = rt(word) as usize;
+                if dst != 0 {
+                    regs[dst] = None;
+                }
+            }
+            0x02..=0x07 | 0x14..=0x17 | 0x01 => {}
+            _ => {
+                if let Some(dst) = written_gpr(word) {
+                    if dst != 0 {
+                        regs[dst as usize] = None;
+                    }
+                }
+            }
+        }
+        regs[0] = Some(0);
+    };
+
+    let mut frame_restored = false;
+    let mut returned_handle = None;
+    let mut index = 1usize;
+    while index < words.len() {
+        let word = words[index];
+        if is_jr_ra(word) {
+            if let Some(&slot) = words.get(index + 1) {
+                step(slot, &mut regs, &mut frame_restored);
+            }
+            if frame_restored {
+                returned_handle = regs[2];
+            }
+            break;
+        }
+        if jal_field(word).is_some() {
+            if let Some(&slot) = words.get(index + 1) {
+                step(slot, &mut regs, &mut frame_restored);
+            }
+            for caller_saved in (1usize..16).chain([24usize, 25, 31]) {
+                regs[caller_saved] = None;
+            }
+            index += 2;
+            continue;
+        }
+        step(word, &mut regs, &mut frame_restored);
+        index += 1;
+    }
+
+    let handle_va = returned_handle?;
+    if !handle_va.is_multiple_of(4) || pi_dom1_mask != 0b1_1111 {
+        return None;
+    }
+    let phys = crate::hardware_address::direct_mapped_physical_address(handle_va)?;
+    if phys.checked_add(0x74)? > fn64_cpu_runtime::RDRAM_LEN as u32 {
+        return None;
+    }
+    let has_type_cart = zero_byte_stores.contains(&handle_va.checked_add(4)?);
+    let has_domain_1 = zero_byte_stores.contains(&handle_va.checked_add(9)?);
+    let has_cart_base = cart_base_stores.contains(&handle_va.checked_add(12)?);
+    let has_speed_zero = zero_word_stores.contains(&handle_va.checked_add(16)?);
+    (has_type_cart && has_domain_1 && has_cart_base && has_speed_zero).then_some(handle_va)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

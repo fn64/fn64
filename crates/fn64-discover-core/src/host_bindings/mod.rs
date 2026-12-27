@@ -88,13 +88,15 @@ pub use flash::{
     discover_flash_host_bindings, discover_programmed_io_host_bindings, extract_flash_handle_vram,
 };
 pub use io::{
-    discover_drive_rom_init_host_binding, discover_os_create_thread_host_binding,
+    discover_cart_rom_init_binding, discover_drive_rom_init_host_binding,
+    discover_epi_start_dma_host_binding, discover_os_create_thread_host_binding,
     discover_overlay_loader_host_bindings, discover_pi_start_dma_host_binding,
     discover_recv_mesg_host_binding, discover_rsp_task_host_bindings,
     discover_si_device_busy_host_binding, discover_start_thread_host_binding,
     discover_stop_thread_host_binding, discover_stop_timer_host_binding,
     discover_timer_host_bindings, discover_wm_block_runtime_host_bindings, guest_jam_mesg_present,
-    stop_timer_beside_host_set_timer, DriveRomInitBinding, StopTimerBesideHostSetTimer,
+    stop_timer_beside_host_set_timer, CartRomInitBinding, DriveRomInitBinding,
+    StopTimerBesideHostSetTimer,
 };
 pub use mesg::classify_os_pi_start_dma_candidate;
 pub(crate) use mesg::spills_read_arguments;

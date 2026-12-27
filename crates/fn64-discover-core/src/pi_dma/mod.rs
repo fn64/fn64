@@ -1541,6 +1541,13 @@ pub use boot_wrappers::{
     normalize_cart_rom_device_address, DmaWrapperContext, PiStartDmaWrapper,
 };
 
+pub mod epi_wrappers;
+pub use epi_wrappers::{
+    discover_proven_cart_handles, infer_epi_start_dma_wrappers, is_proven_cart_handle_at_call,
+    EpiCartReadWrapper, EpiDirectionSource, EpiHandleSource, EpiLevel1Wrapper, EpiParamSlot,
+    ProvenCartHandles,
+};
+
 #[cfg(test)]
 mod physical_end_wrapper_tests;
 

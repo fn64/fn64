@@ -407,20 +407,23 @@ impl fmt::Display for ExecutionKey {
 /// loud fault instead of refusing the whole ROM.
 ///
 /// Physical map: n64brew "Memory map" and libultra `rcp.h`. RDRAM, the
-/// Expansion Pak range, canonical SP DMEM/IMEM (`0x0400_0000..=0x0400_1FFF`),
-/// cartridge ROM, the PIF and KUSEG/KSEG2/KSEG3 targets are never classified:
-/// they may hold code, so such targets still refuse. Hardware aliases SP
-/// DMEM/IMEM every 8 KiB through `0x0403_FFFF`, and data accesses still alias
-/// them in `host.rs`; as an fn64 unbacked-fetch modeling limit (matching live
-/// `try_load_physical_w` and `closure.rs`'s canonical `RspDmem`/`RspImem`
-/// bounds), static fetches into the repeat mirrors `0x0400_2000..=0x0403_FFFF`
-/// classify as [`Self::NoDevice`] and compile to a loud fault.
+/// Expansion Pak range, uncached KSEG1 canonical SP DMEM/IMEM
+/// (`0xA400_0000..=0xA400_1FFF`, where IPL3 executes), cartridge ROM, the PIF
+/// and KUSEG/KSEG2/KSEG3 targets are never classified: they may hold code, so
+/// such targets still refuse. Hardware aliases SP DMEM/IMEM every 8 KiB
+/// through `0x0403_FFFF`, and data accesses still alias both KSEG0 and KSEG1
+/// mirrors in `host.rs`; as an fn64 unbacked-fetch modeling limit (matching
+/// live `try_load_physical_w`, `primary_cache`/`read_line`, and `DESIGN.md`'s
+/// uncached SP execution rule), static fetches into SP DMEM/IMEM repeat
+/// mirrors (`0x0400_2000..=0x0403_FFFF`) or cached KSEG0 SP DMEM/IMEM
+/// (`0x8400_0000..=0x8400_1FFF`) classify as [`Self::NoDevice`] and compile to
+/// a loud fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UnbackedFetchRegion {
     /// Physical ranges that hold no executable code in fn64: the unused range
     /// above 8 MiB, RDRAM configuration registers, RCP register blocks from
-    /// `0x0404_0000`, and (as an fn64 fetch-modeling limit) the SP DMEM/IMEM
-    /// repeat mirrors (`0x0400_2000..=0x0403_FFFF`).
+    /// `0x0404_0000`, SP DMEM/IMEM repeat mirrors (`0x0400_2000..=0x0403_FFFF`),
+    /// and cached KSEG0 SP DMEM/IMEM (`0x8400_0000..=0x8400_1FFF`).
     NoDevice,
     /// A PI device fn64 never executes from: 64DD registers and IPL ROM
     /// (fn64 emulates no 64DD), and the SRAM/FlashRAM save domain. Supporting
@@ -433,8 +436,10 @@ impl UnbackedFetchRegion {
         if va < 0x8000_0000 || va >= 0xC000_0000 {
             return None;
         }
+        let is_kseg0 = va < 0xA000_0000;
         match va & 0x1FFF_FFFF {
             0x0080_0000..=0x03FF_FFFF | 0x0400_2000..=0x04FF_FFFF => Some(Self::NoDevice),
+            0x0400_0000..=0x0400_1FFF if is_kseg0 => Some(Self::NoDevice),
             0x0500_0000..=0x0FFF_FFFF => Some(Self::AbsentDevice),
             _ => None,
         }

@@ -1860,8 +1860,8 @@ mod tests {
     }
 
     #[test]
-    fn sp_mirror_static_transfer_gets_no_device_stub_while_dmem_imem_refuse() {
-        let make = |va| UnsupportedDestinationAuditV1 {
+    fn sp_kseg0_and_mirror_static_transfers_get_no_device_stub_while_kseg1_dmem_imem_refuse() {
+        let make = |va, kind| UnsupportedDestinationAuditV1 {
             destination_va: va,
             reason: DestinationReason::OutsideAllMappings,
             incoming: vec![IncomingTransferV1 {
@@ -1869,24 +1869,51 @@ mod tests {
                 block_start_va: BASE,
                 block_end_va: BASE + 8,
                 source_site_va: BASE,
-                kind: ConcreteTransferKind::Tail,
+                kind,
             }],
         };
-        assert_eq!(
-            make(0x8400_4338).trap_stub_region(),
-            Some(UnbackedFetchRegion::NoDevice)
-        );
-        assert_eq!(
-            make(0x8400_2000).trap_stub_region(),
-            Some(UnbackedFetchRegion::NoDevice)
-        );
-        assert_eq!(
-            make(0x8403_FFFC).trap_stub_region(),
-            Some(UnbackedFetchRegion::NoDevice)
-        );
-        assert_eq!(make(0x8400_0000).trap_stub_region(), None);
-        assert_eq!(make(0x8400_1000).trap_stub_region(), None);
-        assert_eq!(make(0x8400_1FFC).trap_stub_region(), None);
+        // SP repeat mirrors (both KSEG0 and KSEG1) and cached KSEG0 SP DMEM/IMEM
+        // compile to loud NoDevice trap stubs for static transfers.
+        for va in [
+            0x8400_0000,
+            0x8400_0FFC,
+            0x8400_1000,
+            0x8400_1FFC,
+            0x8400_2000,
+            0x8400_4338,
+            0x8403_FFFC,
+            0xA400_2000,
+            0xA403_FFFC,
+        ] {
+            assert_eq!(
+                make(va, ConcreteTransferKind::Tail).trap_stub_region(),
+                Some(UnbackedFetchRegion::NoDevice),
+                "{va:#010X}"
+            );
+            assert_eq!(
+                make(va, ConcreteTransferKind::Call).trap_stub_region(),
+                Some(UnbackedFetchRegion::NoDevice),
+                "{va:#010X}"
+            );
+        }
+        // Negative controls: uncached KSEG1 canonical SP DMEM/IMEM still refuse
+        // (IPL3/CPU code executes uncached there), and non-static edges into KSEG0
+        // SP DMEM/IMEM still refuse.
+        for va in [0xA400_0000, 0xA400_0FFC, 0xA400_1000, 0xA400_1FFC] {
+            assert_eq!(
+                make(va, ConcreteTransferKind::Tail).trap_stub_region(),
+                None,
+                "{va:#010X}"
+            );
+        }
+        for kind in [
+            ConcreteTransferKind::ResolvedIndirectJump,
+            ConcreteTransferKind::ResolvedIndirectCall,
+            ConcreteTransferKind::PlainFallthrough,
+            ConcreteTransferKind::CallContinuation,
+        ] {
+            assert_eq!(make(0x8400_0000, kind).trap_stub_region(), None, "{kind:?}");
+        }
     }
 
     #[test]
