@@ -127,9 +127,18 @@ pub fn board_register(addr: u32) -> Option<u32> {
     }
 }
 
-/// Read-only counters, SP FIFO flags and the fixed RI profile (ambiguity §68).
+/// Read-only DPC registers (`DPC_CURRENT` and counters), SP FIFO flags, and the fixed RI profile (ambiguity §68).
 pub fn ignores_register_write(addr: u32) -> bool {
-    matches!(addr, 0xa404_0014 | 0xa404_0018 | 0xa410_0010 | 0xa410_0014 | 0xa410_0018 | 0xa410_001c)
+    matches!(
+        addr,
+        0xa404_0014
+            | 0xa404_0018
+            | 0xa410_0008
+            | 0xa410_0010
+            | 0xa410_0014
+            | 0xa410_0018
+            | 0xa410_001c
+    )
         || ((0xa470_0000..=0xa470_001c).contains(&addr) && addr.is_multiple_of(4))
 }
 
@@ -510,18 +519,6 @@ impl MmioSpace {
             o if o == base::DP_CMD | 0x00 => self.dp.start = value,
             o if o == base::DP_CMD | 0x04 => self.dp.end = value,
             o if o == base::DP_CMD | 0x0C => self.dp.apply_status_command(value),
-            o if matches!(
-                o,
-                x if x == (base::DP_CMD | 0x08)
-                    || x == (base::DP_CMD | 0x10)
-                    || x == (base::DP_CMD | 0x14)
-                    || x == (base::DP_CMD | 0x18)
-                    || x == (base::DP_CMD | 0x1C)
-            ) => {
-                // DPC_CURRENT, DPC_CLOCK, DPC_BUFBUSY, DPC_PIPEBUSY, and
-                // DPC_TMEM are read-only hardware registers; writes are
-                // hardware no-ops (counters clear only via DPC_STATUS).
-            }
 
             o if o == base::MI | 0x00 => self.mi.apply_mode_command(value),
             o if o == base::MI | 0x0C => self.mi.apply_mask_command(value),

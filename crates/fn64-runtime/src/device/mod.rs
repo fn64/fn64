@@ -1378,8 +1378,6 @@ pub(crate) struct PendingDpc {
 pub(crate) const PIF_COMMAND_CONFIGURE_JOYBUS: u8 = 0x01;
 /// Command bit 0x02 of PIF RAM byte 63: answer the CIC-NUS-6105 challenge.
 pub(crate) const PIF_COMMAND_CIC_CHALLENGE: u8 = 0x02;
-/// Command bit 0x08 of PIF RAM byte 63: terminate boot (idempotent after boot).
-pub(crate) const PIF_COMMAND_TERMINATE_BOOT: u8 = 0x08;
 
 /// A pending SI transaction that will run PIF commands at `deadline`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

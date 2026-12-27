@@ -2521,3 +2521,163 @@ fn mi_repeat_swl_swr_sdl_sdr_follow_vr4300_sysad_bus_transactions() {
     super::set_mi_repeat_hook(|| None);
     super::set_mmio_hooks(previous_mmio.0, previous_mmio.1);
 }
+
+#[test]
+fn unaligned_stores_to_rdram_config_bus_route_to_mmio_even_when_sparsely_backed() {
+    thread_local! {
+        static WRITES: std::cell::RefCell<Vec<(u64, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn read_sentinel_rdram_reg(vaddr: u64) -> Option<u32> {
+        let physical = vaddr as u32 & 0x1fff_ffff;
+        (0x03f0_0000..=0x03ff_ffff)
+            .contains(&physical)
+            .then_some(0xAAAA_AAAA)
+    }
+    fn record_rdram_reg_write(vaddr: u64, value: u32) -> bool {
+        let physical = vaddr as u32 & 0x1fff_ffff;
+        if (0x03f0_0000..=0x03ff_ffff).contains(&physical) {
+            WRITES.with(|w| w.borrow_mut().push((vaddr, value)));
+            return true;
+        }
+        false
+    }
+
+    WRITES.with(|w| w.borrow_mut().clear());
+    let previous =
+        super::set_mmio_hooks(Some(read_sentinel_rdram_reg), Some(record_rdram_reg_write));
+    // Full sparse allocation covering KSEG1 0xA3F0_0000 (backing offset 0x23F0_0000),
+    // matching fn64-boot-harness / fn64-shell's live runner backing window.
+    let mut sparse = vec![0u8; 0x2400_0000];
+    let mut mem = Rdram::new(&mut sparse);
+
+    let base = 0xffff_ffff_a3f0_0020u64;
+    // Before B1: word_backed(0xA3F00020) was true on sparse backing, causing
+    // SWL at +1 to read 0xAAAAAAAA and merge old register bits (0xAA556677
+    // instead of 0x44556677), and SDL/SDR to write low word before high word.
+    mem.try_store_wl_reg(base + 1, 0x1122_3344_5566_7788)
+        .unwrap();
+    mem.try_store_wr(base + 1, 0x5566_7788).unwrap();
+    mem.try_store_dl(base + 1, 0x1122_3344_5566_7788).unwrap();
+    mem.try_store_dr(base + 5, 0x1122_3344_5566_7788).unwrap();
+
+    // Direct unchecked paths must obey the exact same RDRAM-config-first order.
+    mem.store_wl_reg(base + 5, 0x1122_3344_5566_7788);
+    mem.store_wr(base + 5, 0x5566_7788);
+    mem.store_dl(base + 1, 0x1122_3344_5566_7788);
+    mem.store_dr(base + 5, 0x1122_3344_5566_7788);
+
+    let recorded = WRITES.with(|w| w.borrow().clone());
+    assert_eq!(
+        recorded,
+        vec![
+            // Checked paths: exact shifted bus words in high-then-low order.
+            (base, 0x4455_6677),
+            (base, 0x7788_0000),
+            (base, 0x0011_2233),
+            (base + 4, 0x4455_6677),
+            (base, 0x3344_5566),
+            (base + 4, 0x7788_0000),
+            // Unchecked paths.
+            (base + 4, 0x4455_6677),
+            (base + 4, 0x7788_0000),
+            (base, 0x0011_2233),
+            (base + 4, 0x4455_6677),
+            (base, 0x3344_5566),
+            (base + 4, 0x7788_0000),
+        ]
+    );
+
+    super::set_mmio_hooks(previous.0, previous.1);
+}
+
+#[test]
+fn cached_tlb_merge_stores_do_not_consume_mi_repeat_while_uncached_tlb_stores_do() {
+    thread_local! {
+        static NEXT_REPEAT: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    }
+    fn take_repeat() -> Option<u8> {
+        NEXT_REPEAT.with(|slot| slot.take())
+    }
+    fn passthrough_mmio(_: u64, _: u32) -> bool {
+        false
+    }
+
+    let previous_mmio = super::set_mmio_hooks(None, Some(passthrough_mmio));
+    super::set_mi_repeat_hook(take_repeat);
+
+    let mut ctx = RecompContext::new();
+    // Map VPN 0x0001_0000 -> physical page 0 with EntryLo.C = 3 (cached, D=1, V=1, G=1),
+    // and VPN 0x0001_2000 -> physical page 0 with EntryLo.C = 2 (uncached, D=1, V=1, G=1).
+    let cached_lo0 = (3 << 3) | 0b111; // PFN=0, C=3 (cached), D=1, V=1, G=1
+    let uncached_lo0 = (2 << 3) | 0b111; // PFN=0, C=2 (uncached), D=1, V=1, G=1
+    ctx.write_cop0(5, 0); // 4 KiB pages
+    ctx.write_cop0(0, 0);
+    ctx.write_cop0_64(10, 0x0001_0000);
+    ctx.write_cop0(2, cached_lo0);
+    ctx.write_cop0(3, 0b001); // G=1 so entry is global
+    ctx.tlbwi_record();
+
+    ctx.write_cop0(0, 1);
+    ctx.write_cop0_64(10, 0x0001_2000);
+    ctx.write_cop0(2, uncached_lo0);
+    ctx.write_cop0(3, 0b001);
+    ctx.tlbwi_record();
+
+    let mut storage = [0u8; 64];
+    let mut mem = Rdram::new(&mut storage);
+    let cached_va = 0x0001_0000u64;
+    let uncached_va = 0x0001_2000u64;
+    let init_words = |mem: &mut Rdram<'_>| {
+        for i in 0..8u64 {
+            mem.store_w(crate::RDRAM_VBASE + i * 4, 0x1112_1314);
+        }
+    };
+
+    // Cached TLB (EntryLo.C = 3): SWL/SWR/SDL/SDR must NOT consume MI Repeat
+    // and must NOT overwrite adjacent words.
+    init_words(&mut mem);
+    NEXT_REPEAT.with(|slot| slot.set(Some(8)));
+    mem.try_store_wl_translated(&ctx, cached_va + 1, 0x1122_3344_5566_7788)
+        .unwrap();
+    assert_eq!(NEXT_REPEAT.with(|slot| slot.get()), Some(8), "cached TLB SWL consumed MI Repeat");
+    assert_eq!(mem.load_w(crate::RDRAM_VBASE) as u32, 0x1155_6677);
+    assert_eq!(mem.load_w(crate::RDRAM_VBASE + 4) as u32, 0x1112_1314);
+
+    init_words(&mut mem);
+    NEXT_REPEAT.with(|slot| slot.set(Some(8)));
+    mem.try_store_wr_translated(&ctx, cached_va + 1, 0x5566_7788)
+        .unwrap();
+    assert_eq!(NEXT_REPEAT.with(|slot| slot.get()), Some(8), "cached TLB SWR consumed MI Repeat");
+    assert_eq!(mem.load_w(crate::RDRAM_VBASE) as u32, 0x7788_1314);
+    assert_eq!(mem.load_w(crate::RDRAM_VBASE + 4) as u32, 0x1112_1314);
+
+    init_words(&mut mem);
+    NEXT_REPEAT.with(|slot| slot.set(Some(16)));
+    mem.try_store_dl_translated(&ctx, cached_va + 1, 0x1122_3344_5566_7788)
+        .unwrap();
+    assert_eq!(NEXT_REPEAT.with(|slot| slot.get()), Some(16), "cached TLB SDL consumed MI Repeat");
+    assert_eq!(mem.load_w(crate::RDRAM_VBASE) as u32, 0x1111_2233);
+    assert_eq!(mem.load_w(crate::RDRAM_VBASE + 4) as u32, 0x4455_6677);
+    assert_eq!(mem.load_w(crate::RDRAM_VBASE + 8) as u32, 0x1112_1314);
+
+    init_words(&mut mem);
+    NEXT_REPEAT.with(|slot| slot.set(Some(16)));
+    mem.try_store_dr_translated(&ctx, cached_va + 4, 0x1122_3344_5566_7788)
+        .unwrap();
+    assert_eq!(NEXT_REPEAT.with(|slot| slot.get()), Some(16), "cached TLB SDR consumed MI Repeat");
+    assert_eq!(mem.load_w(crate::RDRAM_VBASE) as u32, 0x4455_6677);
+    assert_eq!(mem.load_w(crate::RDRAM_VBASE + 4) as u32, 0x8812_1314);
+    assert_eq!(mem.load_w(crate::RDRAM_VBASE + 8) as u32, 0x1112_1314);
+
+    // Uncached TLB (EntryLo.C = 2): SWL DOES consume MI Repeat and repeats across word 1.
+    init_words(&mut mem);
+    NEXT_REPEAT.with(|slot| slot.set(Some(5)));
+    mem.try_store_wl_translated(&ctx, uncached_va + 1, 0x1122_3344_5566_7788)
+        .unwrap();
+    assert_eq!(NEXT_REPEAT.with(|slot| slot.get()), None, "uncached TLB SWL must consume MI Repeat");
+    assert_eq!(mem.load_w(crate::RDRAM_VBASE) as u32, 0x1155_6677);
+    assert_eq!(mem.load_w(crate::RDRAM_VBASE + 4) as u32, 0x4412_1314);
+
+    super::set_mi_repeat_hook(|| None);
+    super::set_mmio_hooks(previous_mmio.0, previous_mmio.1);
+}

@@ -1874,6 +1874,73 @@ impl<'a> Rdram<'a> {
             && low & 0x1fff_ffff < 0x0400_0000
     }
 
+    /// Unpopulated RDRAM (`0x0080_0000..0x03F0_0000`) and Rambus RDRAM chip
+    /// configuration registers (`0x03F0_0000..=0x03FF_FFFF`) above installed
+    /// 8 MiB RDRAM. Must be checked ahead of sparse host backing so live
+    /// sparse allocations covering `0x03F0_0000..=0x03FF_FFFF` route merge
+    /// stores directly to the MMIO register/bus hooks without reading or
+    /// merging sparse backing bytes.
+    #[inline]
+    fn is_non_ram_rdram_bus(vaddr: u64) -> bool {
+        let low = vaddr as u32;
+        let physical = low & 0x1fff_ffff;
+        matches!(vaddr >> 32, 0 | 0xffff_ffff)
+            && (0x8000_0000..0xc000_0000).contains(&low)
+            && (RDRAM_LEN as u32..0x0400_0000).contains(&physical)
+    }
+
+    #[inline]
+    fn write_rdram_bus_wl(vaddr: u64, val: u64) -> bool {
+        let word_addr = vaddr & !0x3;
+        Self::is_non_ram_rdram_bus(word_addr)
+            && Self::write_mmio_word(word_addr, (val >> (((vaddr & 0x3) as u32) * 8)) as u32)
+    }
+
+    #[inline]
+    fn write_rdram_bus_wr(vaddr: u64, val: u32) -> bool {
+        let word_addr = vaddr & !0x3;
+        Self::is_non_ram_rdram_bus(word_addr)
+            && Self::write_mmio_word(word_addr, val << (24 - ((vaddr & 0x3) as u32) * 8))
+    }
+
+    #[inline]
+    fn write_rdram_bus_dl(vaddr: u64, val: u64) -> bool {
+        let dword_addr = vaddr & !0x7;
+        if !Self::is_non_ram_rdram_bus(dword_addr) {
+            return false;
+        }
+        let misalign = (vaddr & 0x7) as u32;
+        match misalign {
+            0 => Self::write_mmio_dword(dword_addr, val),
+            1..=3 => {
+                Self::write_mmio_word(dword_addr, (val >> (32 + misalign * 8)) as u32)
+                    && Self::write_mmio_word(dword_addr + 4, (val >> (misalign * 8)) as u32)
+            }
+            4 => Self::write_mmio_word(dword_addr + 4, (val >> 32) as u32),
+            _ => Self::write_mmio_word(dword_addr + 4, (val >> (misalign * 8)) as u32),
+        }
+    }
+
+    #[inline]
+    fn write_rdram_bus_dr(vaddr: u64, val: u64) -> bool {
+        let dword_addr = vaddr & !0x7;
+        if !Self::is_non_ram_rdram_bus(dword_addr) {
+            return false;
+        }
+        let misalign = (vaddr & 0x7) as u32;
+        match misalign {
+            7 => Self::write_mmio_dword(dword_addr, val),
+            0..=3 => Self::write_mmio_word(dword_addr, (val as u32) << (24 - misalign * 8)),
+            _ => {
+                Self::write_mmio_word(dword_addr, (val >> ((misalign - 3) * 8)) as u32)
+                    && Self::write_mmio_word(
+                        dword_addr + 4,
+                        (val as u32) << (24 - (misalign - 4) * 8),
+                    )
+            }
+        }
+    }
+
     fn read_rdram_bus_word(vaddr: u64) -> Option<u32> {
         Self::is_rdram_bus(vaddr)
             .then(|| Self::read_mmio_word(vaddr))
@@ -2335,12 +2402,10 @@ impl<'a> Rdram<'a> {
             self.store_w(word_addr, val as u32);
             return;
         }
-        let bus_word = (val >> (misalign * 8)) as u32;
-        if Self::is_rdram_bus(word_addr) && !self.word_backed(word_addr) {
-            if Self::write_mmio_word(word_addr, bus_word) {
-                return;
-            }
+        if Self::write_rdram_bus_wl(vaddr, val) {
+            return;
         }
+        let bus_word = (val >> (misalign * 8)) as u32;
         if self.repeat_word(vaddr, bus_word) {
             return;
         }
@@ -2368,12 +2433,10 @@ impl<'a> Rdram<'a> {
             self.store_w(word_addr, val);
             return;
         }
-        let shifted = val << (24 - misalign * 8);
-        if Self::is_rdram_bus(word_addr) && !self.word_backed(word_addr) {
-            if Self::write_mmio_word(word_addr, shifted) {
-                return;
-            }
+        if Self::write_rdram_bus_wr(vaddr, val) {
+            return;
         }
+        let shifted = val << (24 - misalign * 8);
         if self.repeat_word(word_addr, shifted) {
             return;
         }
@@ -2512,19 +2575,8 @@ impl<'a> Rdram<'a> {
     pub fn store_dl(&mut self, vaddr: u64, val: u64) {
         let dword_addr = vaddr & !0x7;
         let misalign = (vaddr & 0x7) as u32;
-        if Self::is_rdram_bus(dword_addr) && !self.dword_backed(dword_addr) {
-            let consumed = match misalign {
-                0 => Self::write_mmio_dword(dword_addr, val),
-                1..=3 => {
-                    Self::write_mmio_word(dword_addr, (val >> (32 + misalign * 8)) as u32)
-                        && Self::write_mmio_word(dword_addr + 4, (val >> (misalign * 8)) as u32)
-                }
-                4 => Self::write_mmio_word(dword_addr + 4, (val >> 32) as u32),
-                _ => Self::write_mmio_word(dword_addr + 4, (val >> (misalign * 8)) as u32),
-            };
-            if consumed {
-                return;
-            }
+        if Self::write_rdram_bus_dl(vaddr, val) {
+            return;
         }
         // On VR4300's 32-bit SysAD bus, unaligned SDL at offsets 1..=3 splits
         // into a partial word store on word 0 followed by a word store on word 1
@@ -2556,21 +2608,8 @@ impl<'a> Rdram<'a> {
     pub fn store_dr(&mut self, vaddr: u64, val: u64) {
         let dword_addr = vaddr & !0x7;
         let misalign = (vaddr & 0x7) as u32;
-        if Self::is_rdram_bus(dword_addr) && !self.dword_backed(dword_addr) {
-            let consumed = match misalign {
-                7 => Self::write_mmio_dword(dword_addr, val),
-                0..=3 => Self::write_mmio_word(dword_addr, (val as u32) << (24 - misalign * 8)),
-                _ => {
-                    Self::write_mmio_word(dword_addr, (val >> ((misalign - 3) * 8)) as u32)
-                        && Self::write_mmio_word(
-                            dword_addr + 4,
-                            (val as u32) << (24 - (misalign - 4) * 8),
-                        )
-                }
-            };
-            if consumed {
-                return;
-            }
+        if Self::write_rdram_bus_dr(vaddr, val) {
+            return;
         }
         // On VR4300's 32-bit SysAD bus, unaligned SDR at offsets 4..=6 splits
         // into a word store on word 0 followed by a partial word store on word 1
@@ -2641,13 +2680,29 @@ impl<'a> Rdram<'a> {
         vaddr: u64,
         access: DataAccessKind,
     ) -> Result<u64, DataAccessError> {
-        match ctx.translate_data_address(vaddr, access)? {
-            TranslatedDataAddress::Direct(address) => Ok(address),
+        let (translated, uncached) = ctx.translate_data_address_uncached(vaddr, access)?;
+        match translated {
+            TranslatedDataAddress::Direct(address) => {
+                if uncached && (address as u32 & 0x1fff_ffff) < 0x0400_0000 {
+                    Ok(address | (1 << 29))
+                } else {
+                    Ok(address)
+                }
+            }
             TranslatedDataAddress::DirectPhysical(physical)
             | TranslatedDataAddress::Mapped(physical)
                 if physical < 0x2000_0000 =>
             {
-                Ok(0xffff_ffff_a000_0000 | u64::from(physical))
+                // Preserve architectural cacheability on the RDRAM bus
+                // (0x0000_0000..0x0400_0000) so cached TLB/XKPHYS stores
+                // (EntryLo.C != 2 / VA[61:59] != 2) stay on the KSEG0 alias
+                // and cannot consume MI Repeat, while uncached accesses use KSEG1.
+                let base = if physical < 0x0400_0000 && !uncached {
+                    RDRAM_VBASE
+                } else {
+                    0xffff_ffff_a000_0000
+                };
+                Ok(base | u64::from(physical))
             }
             TranslatedDataAddress::DirectPhysical(physical)
             | TranslatedDataAddress::Mapped(physical)
@@ -2728,7 +2783,13 @@ impl<'a> Rdram<'a> {
             if offset < RDRAM_LEN as u64 && self.mem.get(start..start + width as usize).is_some() {
                 return Some(match access {
                     DataAccessKind::Load => RDRAM_VBASE | offset,
-                    DataAccessKind::Store => vaddr,
+                    DataAccessKind::Store => {
+                        if (ctx.cop0_config.raw() & 0b111) == 2 {
+                            0xffff_ffff_a000_0000 | offset
+                        } else {
+                            vaddr
+                        }
+                    }
                 });
             }
         }
@@ -3143,13 +3204,11 @@ impl<'a> Rdram<'a> {
     /// Checked SWL using the full 64-bit source register.
     #[inline]
     pub fn try_store_wl_reg(&mut self, vaddr: u64, val: u64) -> Result<(), u64> {
-        let word_addr = vaddr & !0x3;
-        if self.word_backed(word_addr) {
+        if Self::write_rdram_bus_wl(vaddr, val) {
+            return Ok(());
+        }
+        if self.word_backed(vaddr & !0x3) {
             self.store_wl_reg(vaddr, val);
-            Ok(())
-        } else if Self::is_rdram_bus(word_addr)
-            && Self::write_mmio_word(word_addr, (val >> (((vaddr & 0x3) as u32) * 8)) as u32)
-        {
             Ok(())
         } else {
             Err(vaddr)
@@ -3178,13 +3237,11 @@ impl<'a> Rdram<'a> {
     /// Checked SWR.
     #[inline]
     pub fn try_store_wr(&mut self, vaddr: u64, val: u32) -> Result<(), u64> {
-        let word_addr = vaddr & !0x3;
-        if self.word_backed(word_addr) {
+        if Self::write_rdram_bus_wr(vaddr, val) {
+            return Ok(());
+        }
+        if self.word_backed(vaddr & !0x3) {
             self.store_wr(vaddr, val);
-            Ok(())
-        } else if Self::is_rdram_bus(word_addr)
-            && Self::write_mmio_word(word_addr, val << (24 - ((vaddr & 0x3) as u32) * 8))
-        {
             Ok(())
         } else {
             Err(vaddr)
@@ -3233,26 +3290,12 @@ impl<'a> Rdram<'a> {
     /// Checked SDL.
     #[inline]
     pub fn try_store_dl(&mut self, vaddr: u64, val: u64) -> Result<(), u64> {
-        let dword_addr = vaddr & !0x7;
-        if self.dword_backed(dword_addr) {
+        if Self::write_rdram_bus_dl(vaddr, val) {
+            return Ok(());
+        }
+        if self.dword_backed(vaddr & !0x7) {
             self.store_dl(vaddr, val);
             Ok(())
-        } else if Self::is_rdram_bus(dword_addr) {
-            let misalign = (vaddr & 0x7) as u32;
-            let consumed = match misalign {
-                0 => Self::write_mmio_dword(dword_addr, val),
-                1..=3 => {
-                    Self::write_mmio_word(dword_addr, (val >> (32 + misalign * 8)) as u32)
-                        && Self::write_mmio_word(dword_addr + 4, (val >> (misalign * 8)) as u32)
-                }
-                4 => Self::write_mmio_word(dword_addr + 4, (val >> 32) as u32),
-                _ => Self::write_mmio_word(dword_addr + 4, (val >> (misalign * 8)) as u32),
-            };
-            if consumed {
-                Ok(())
-            } else {
-                Err(vaddr)
-            }
         } else {
             Err(vaddr)
         }
@@ -3274,28 +3317,12 @@ impl<'a> Rdram<'a> {
     /// Checked SDR.
     #[inline]
     pub fn try_store_dr(&mut self, vaddr: u64, val: u64) -> Result<(), u64> {
-        let dword_addr = vaddr & !0x7;
-        if self.dword_backed(dword_addr) {
+        if Self::write_rdram_bus_dr(vaddr, val) {
+            return Ok(());
+        }
+        if self.dword_backed(vaddr & !0x7) {
             self.store_dr(vaddr, val);
             Ok(())
-        } else if Self::is_rdram_bus(dword_addr) {
-            let misalign = (vaddr & 0x7) as u32;
-            let consumed = match misalign {
-                7 => Self::write_mmio_dword(dword_addr, val),
-                0..=3 => Self::write_mmio_word(dword_addr, (val as u32) << (24 - misalign * 8)),
-                _ => {
-                    Self::write_mmio_word(dword_addr, (val >> ((misalign - 3) * 8)) as u32)
-                        && Self::write_mmio_word(
-                            dword_addr + 4,
-                            (val as u32) << (24 - (misalign - 4) * 8),
-                        )
-                }
-            };
-            if consumed {
-                Ok(())
-            } else {
-                Err(vaddr)
-            }
         } else {
             Err(vaddr)
         }

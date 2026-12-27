@@ -534,6 +534,14 @@ SP queue overflow, DPC cancellation and FlashRAM and Transfer Pak responses.
 Save format 22 and digest v8 retain the same fields
 ([HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md) #68).
 
+Protocol 31 overlays live RCP `IP2` on `MFC0 Cause`, aligns interior CP0
+`Count`/`Compare` and post-`ERET` `IP7` delivery, routes RDRAM config-bus
+unaligned/merge stores ahead of sparse backing, preserves architectural TLB
+cacheability for MI Repeat and fixes `MI_MODE` repeat latching, ignores
+read-only `DPC_CURRENT` writes, and returns zero for write-only SI register
+reads. Save format 22 and digest v8 retain the same fields
+([HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md) #53, #65).
+
 ### Bridge
 
 `fn64-net-bridge` stands between two runners. Each runner still speaks the

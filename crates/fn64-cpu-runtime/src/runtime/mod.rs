@@ -1743,6 +1743,74 @@ impl RecompContext {
     /// and privilege failures return AdEL/AdES currency before any TLB lookup
     /// or memory side effect. Instruction fetch retains a separate 32-bit-PC
     /// boundary in [`Self::translate_instruction_address`].
+    /// Translate `vaddr` and report whether the architectural access bypasses
+    /// the data cache (VR4300 User's Manual 5.2.4 / Table 5-3: KSEG1, KSEG0
+    /// when `Config.K0 == 2`, ERL unmapped low 2 GiB, XKPHYS with `VA[61:59]
+    /// == 2`, or a TLB page with `EntryLo.C == 2`).
+    #[inline]
+    pub(crate) fn translate_data_address_uncached(
+        &self,
+        vaddr: u64,
+        access: DataAccessKind,
+    ) -> Result<(TranslatedDataAddress, bool), DataAccessError> {
+        const UNCACHED_COHERENCY: u32 = 2;
+        if self.maps_kseg_directly(vaddr) {
+            let uncached =
+                vaddr & (1 << 29) != 0 || (self.cop0_config.raw() & 0b111) == UNCACHED_COHERENCY;
+            return Ok((TranslatedDataAddress::Direct(vaddr), uncached));
+        }
+        trap_undefined_translation(self.translate_data_address_uncached_diagnostic(vaddr, access))
+    }
+
+    #[inline]
+    fn translate_data_address_uncached_diagnostic(
+        &self,
+        vaddr: u64,
+        access: DataAccessKind,
+    ) -> Result<(TranslatedDataAddress, bool), InstructionTranslationDiagnosticErrorV1> {
+        const UNCACHED_COHERENCY: u32 = 2;
+        let route = self.classify_data_address(vaddr).map_err(|()| {
+            InstructionTranslationDiagnosticErrorV1::Access(DataAccessError::AddressError {
+                vaddr,
+                access,
+            })
+        })?;
+        match route {
+            AddressRoute::DirectVirtual(address) => {
+                let uncached = address & (1 << 29) != 0
+                    || (self.cop0_config.raw() & 0b111) == UNCACHED_COHERENCY;
+                Ok((TranslatedDataAddress::Direct(address), uncached))
+            }
+            AddressRoute::DirectPhysical(physical) => {
+                let uncached = vaddr >> 62 != 0b10
+                    || ((vaddr >> 59) as u32 & 0b111) == UNCACHED_COHERENCY;
+                Ok((TranslatedDataAddress::DirectPhysical(physical), uncached))
+            }
+            AddressRoute::Mapped { address, extended } => {
+                self.translate_mapped_data_address_uncached_diagnostic(
+                    vaddr, address, access, extended,
+                )
+            }
+        }
+    }
+
+    fn translate_mapped_data_address_uncached_diagnostic(
+        &self,
+        vaddr: u64,
+        address: u64,
+        access: DataAccessKind,
+        extended: bool,
+    ) -> Result<(TranslatedDataAddress, bool), InstructionTranslationDiagnosticErrorV1> {
+        const UNCACHED_COHERENCY: u32 = 2;
+        self.scan_tlb(vaddr, address, access, extended)
+            .map(|page| {
+                (
+                    TranslatedDataAddress::Mapped(page.physical),
+                    page.coherency == UNCACHED_COHERENCY,
+                )
+            })
+    }
+
     #[inline]
     pub fn translate_data_address(
         &self,

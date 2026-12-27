@@ -781,8 +781,13 @@ mod tests {
         let mem = Rdram::new(&mut bytes);
         let mut ctx = RecompContext::new();
         ctx.initialize_invalid_tlb_entries();
-        let pages =
-            [(1, DIRTY), (2, VALID), (0, 0), (3, DIRTY)].map(|(page, bits)| page << 6 | bits);
+        let pages = [
+            (1, (3 << 3) | DIRTY),
+            (2, (2 << 3) | VALID),
+            (0, 0),
+            (3, (2 << 3) | DIRTY),
+        ]
+        .map(|(page, bits)| page << 6 | bits);
         for (index, pair) in pages.chunks(2).enumerate() {
             let entry = crate::TlbEntryRaw {
                 page_mask: 0,
@@ -806,6 +811,7 @@ mod tests {
             0x0040_4000,
             0x9000_0000_0000_0000,
             0x9000_0000_0000_0000 + LEN as u64,
+            0x9800_0000_0000_0000,
         ];
         let mut allowed = [0; 2];
         for status in [0, 1 << 7, 1 << 4, 1 << 4 | 1 << 1, 1 << 3, 1 << 2] {
@@ -821,11 +827,24 @@ mod tests {
                     ]
                 }) {
                     let below = addr & (width - 1);
-                    let translated = match ctx.translate_data_address(addr - below, kind) {
-                        Ok(Direct(address)) => Some((address & 0x1fff_ffff, address)),
-                        Ok(DirectPhysical(physical) | Mapped(physical)) => {
+                    let translated = match ctx.translate_data_address_uncached(addr - below, kind) {
+                        Ok((Direct(address), uncached)) => {
+                            let physical = address & 0x1fff_ffff;
+                            let store_addr = if uncached {
+                                0xffff_ffff_a000_0000 | physical
+                            } else {
+                                address
+                            };
+                            Some((physical, store_addr))
+                        }
+                        Ok((DirectPhysical(physical) | Mapped(physical), uncached)) => {
                             let physical = u64::from(physical);
-                            Some((physical, 0xffff_ffff_a000_0000 | physical))
+                            let base = if uncached {
+                                0xffff_ffff_a000_0000
+                            } else {
+                                kseg0
+                            };
+                            Some((physical, base | physical))
                         }
                         Err(_) => None,
                     };
