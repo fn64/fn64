@@ -157,7 +157,7 @@ mod tests {
         let bytes = *identity().fingerprint().as_bytes();
         assert_eq!(
             crate::hex(&bytes),
-            "021a0003889feacacb9f6960facdeb2b019384759647630fe423c406fb8b444f"
+            "021b0003f15422eef54b5e168fc41b9419c3ea72ae2753391fed421be3f46178"
         );
     }
 

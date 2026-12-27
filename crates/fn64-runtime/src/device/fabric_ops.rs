@@ -1297,18 +1297,25 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 requested,
             });
         }
-        // Loud trap before any mutation: reaching an unjoined retirement would
-        // either raise DP for render effects the guest cannot yet observe or
-        // silently slip the deadline to whenever the host renderer finishes.
+        // Loud trap before any mutation: reaching an unjoined publication or
+        // retirement would either raise DP / advance past render effects the
+        // guest cannot yet observe or silently slip the deadline to whenever
+        // the host renderer finishes.
         if !stop_before_unjoined_dpc {
-            if let Some(unjoined) = self
-                .pending_dpc_retirements
+            let unjoined_deadline = self
+                .pending_dpc_publications
                 .iter()
-                .find(|retirement| !retirement.redeemed && retirement.deadline <= requested)
-            {
-                return Err(DeviceFault::DpcRetirementUnjoined {
-                    deadline: unjoined.deadline,
-                });
+                .filter(|entry| !entry.redeemed && entry.deadline <= requested)
+                .map(|entry| entry.deadline)
+                .chain(
+                    self.pending_dpc_retirements
+                        .iter()
+                        .filter(|entry| !entry.redeemed && entry.deadline <= requested)
+                        .map(|entry| entry.deadline),
+                )
+                .min();
+            if let Some(deadline) = unjoined_deadline {
+                return Err(DeviceFault::DpcRetirementUnjoined { deadline });
             }
         }
         let mut notifications = Vec::new();
@@ -1318,15 +1325,20 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 break;
             }
             if stop_before_unjoined_dpc {
-                if let DeviceEvent::DpcRetire { token } = event {
-                    if self
+                let unjoined_dpc = match event {
+                    DeviceEvent::DpcRetire { token } => self
                         .pending_dpc_retirements
                         .iter()
-                        .any(|r| r.token == token && !r.redeemed)
-                    {
-                        held_at_gate = true;
-                        break;
-                    }
+                        .any(|r| r.token == token && !r.redeemed),
+                    DeviceEvent::DpcPublish { token, .. } => self
+                        .pending_dpc_publications
+                        .iter()
+                        .any(|p| p.event_token == token && !p.redeemed),
+                    _ => false,
+                };
+                if unjoined_dpc {
+                    held_at_gate = true;
+                    break;
                 }
             }
             let prepared_ai_promotion = match event {
@@ -1718,6 +1730,21 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     let notification = DeviceNotification::RcpTaskComplete(completion);
                     notifications.push(notification);
                     self.record(DeviceTraceKind::NotificationReady(notification));
+                }
+                DeviceEvent::DpcPublish { token, run } => {
+                    let publication = self
+                        .pending_dpc_publications
+                        .pop_front()
+                        .expect("a DPC publication event owns its queued publication");
+                    assert_eq!(
+                        (publication.event_token, publication.run, publication.deadline),
+                        (token, run, key.0),
+                        "DPC publications fire in queue order at their own deadlines"
+                    );
+                    assert!(
+                        publication.redeemed,
+                        "the pre-advance trap admits only redeemed publications"
+                    );
                 }
                 DeviceEvent::DpcRetire { token } => {
                     crate::rcp_trace::record(crate::rcp_trace::Event::Retire {

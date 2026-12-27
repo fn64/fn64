@@ -1693,6 +1693,7 @@ fn try_encode_device_component(
             ScheduledDeviceEventKind::Sp => 5,
             ScheduledDeviceEventKind::Dp => 6,
             ScheduledDeviceEventKind::DpcRetire => 8,
+            ScheduledDeviceEventKind::DpcPublish => 10,
             ScheduledDeviceEventKind::SpSignal(command) => {
                 out.push(9);
                 push_u32(&mut out, command);

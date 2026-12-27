@@ -1416,6 +1416,7 @@ pub(crate) fn take_hle_stepped_before_wait() -> bool {
 }
 
 /// True when an authoritative controller input source is currently installed.
+#[cfg(feature = "recomp-rs")]
 pub(crate) fn authoritative_controller_input_installed() -> bool {
     AUTHORITATIVE_POLLS.with_borrow(Option::is_some)
 }

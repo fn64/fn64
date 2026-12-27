@@ -5717,3 +5717,99 @@ fn a_transaction_holding_more_color_targets_than_the_registry_retains_publishes_
         "the transaction's targets all stay resident"
     );
 }
+
+#[test]
+fn batch_run_schedule_matches_wgpu_staged_writes_across_targets_and_full_sync() {
+    use fn64_render::{BatchRunPlanner, RawRdpScan, RdpWork, RdpWorkWalker};
+
+    let run_batch = |lists: Vec<Vec<u32>>| {
+        let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+        configure_fill_target_height(&mut backend);
+        let mut walker = RdpWorkWalker::new();
+        let mut planner = BatchRunPlanner::new(walker);
+        let mut prior = RdpWork::default();
+        let member_count = lists.len();
+        let mut requests = Vec::new();
+        for list in lists {
+            let RawRdpScan::Complete(work) = planner.walk(&mut walker, &list, prior).unwrap()
+            else {
+                panic!("incomplete fixture");
+            };
+            prior = prior.merge(work);
+            requests.push(session.plan_request(full_sync_capture(list)));
+        }
+        let planned = backend.plan_raw_dpc_task_batch(requests).unwrap();
+        for (index, member) in planned.iter().enumerate() {
+            member.observe_run_schedule(&mut planner, index);
+        }
+        let schedule = planner.finish(member_count);
+        let bounds = planned
+            .into_iter()
+            .map(|p| finalize_and_submit_pair(&mut session, p).unwrap())
+            .collect();
+        let prepared = backend.execute_raw_dpc_task_batch(bounds).unwrap();
+        let mut staged_per_member = Vec::new();
+        let mut payloads_per_member = Vec::new();
+        for member in prepared {
+            let sub = member.submission();
+            let writes = backend.staged_guest_render_target_writes(sub);
+            let committed = session
+                .commit_guest_render_target_writes(member, writes.clone())
+                .unwrap();
+            let payloads = backend.committed_guest_render_target_bytes(sub);
+            staged_per_member.push(writes);
+            payloads_per_member.push(payloads);
+            let mut fabric = admitted_fabric();
+            let token = fabric.pending_dpc_submission().unwrap().token;
+            let ready = fabric.prepare_dpc_commit(token).unwrap();
+            backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+        }
+        (schedule, staged_per_member, payloads_per_member)
+    };
+
+    let fill_target = |addr: u32, color: u32| {
+        let mut words = vec![
+            word(0x2d, 0),
+            (FILL_TARGET_WIDTH * 4) << 12 | (FILL_TARGET_HEIGHT * 4),
+        ];
+        words.extend(fill_cycle_other_mode(0));
+        words.extend([set_color_image_rgba16()[0], addr]);
+        words.extend(set_fill_color(color));
+        words.extend(fill_rectangle(0, 0, FILL_TARGET_WIDTH - 1, FILL_TARGET_HEIGHT - 1));
+        words
+    };
+    let addr_a = FILL_TARGET_ADDRESS;
+    let addr_b = FILL_TARGET_ADDRESS + FILL_TARGET_STRIDE;
+    let sync = [word(FULL_SYNC, 0), 0];
+
+    // 1. Single-member A -> B -> A yields 3 distinct intermediate runs with distinct payloads.
+    let mut aba = fill_target(addr_a, 0x1111_1111);
+    aba.extend(fill_target(addr_b, 0x2222_2222));
+    aba.extend(fill_target(addr_a, 0x3333_3333));
+    aba.extend(sync);
+    let (schedule, staged, payloads) = run_batch(vec![aba]);
+    let schedule = schedule.expect("A -> B -> A must schedule 3 runs");
+    assert_eq!(schedule.runs().len(), 3);
+    assert!(schedule.runs()[0].prefix_cycles < schedule.runs()[1].prefix_cycles);
+    assert!(schedule.runs()[1].prefix_cycles < schedule.runs()[2].prefix_cycles);
+    assert_eq!(staged[0].len(), 3);
+    assert_eq!(payloads[0].len(), 3);
+    // Run 0 carries 0x1111, Run 1 carries 0x2222, Run 2 carries 0x3333.
+    assert!(payloads[0][0].iter().all(|&b| b == 0x11));
+    assert!(payloads[0][1].iter().all(|&b| b == 0x22));
+    assert!(payloads[0][2].iter().all(|&b| b == 0x33));
+    for (run_idx, run) in schedule.runs().iter().enumerate() {
+        assert_eq!(run.writes, vec![(0, staged[0][run_idx].access())]);
+    }
+
+    // 2. Single-member A -> FullSync -> A splits into 2 runs with distinct intermediate payloads.
+    let mut a_sync_a = fill_target(addr_a, 0x4444_4444);
+    a_sync_a.extend(sync);
+    a_sync_a.extend(fill_target(addr_a, 0x5555_5555));
+    let (schedule, staged, payloads) = run_batch(vec![a_sync_a]);
+    let schedule = schedule.expect("A -> FullSync -> A must schedule 2 runs");
+    assert_eq!(schedule.runs().len(), 2);
+    assert_eq!(staged[0].len(), 2);
+    assert!(payloads[0][0].iter().all(|&b| b == 0x44));
+    assert!(payloads[0][1].iter().all(|&b| b == 0x55));
+}

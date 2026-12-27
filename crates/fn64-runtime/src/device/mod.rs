@@ -1422,6 +1422,7 @@ pub(crate) enum DeviceEvent {
     Sp { token: u64 },
     SpSignal { token: u64, command: u32 },
     Dp { token: u64 },
+    DpcPublish { token: u64, run: u32 },
     DpcRetire { token: u64 },
 }
 
@@ -1456,7 +1457,42 @@ pub enum ScheduledDeviceEventKind {
     Sp,
     SpSignal(u32),
     Dp,
+    DpcPublish,
     DpcRetire,
+}
+
+/// One scheduled early target-run publication owned by an outstanding DPC
+/// batch retirement. Redeemed when the host writes that run's bytes into RDRAM
+/// at its deterministic prefix deadline; firing unredeemed is a loud fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingDpcPublication {
+    pub(crate) retirement_token: u64,
+    pub(crate) event_token: u64,
+    pub(crate) run: u32,
+    pub(crate) deadline: crate::EmulatedInstant,
+    pub(crate) redeemed: bool,
+}
+
+impl PendingDpcPublication {
+    pub const fn retirement_token(self) -> u64 {
+        self.retirement_token
+    }
+
+    pub const fn event_token(self) -> u64 {
+        self.event_token
+    }
+
+    pub const fn run(self) -> u32 {
+        self.run
+    }
+
+    pub const fn deadline(self) -> crate::EmulatedInstant {
+        self.deadline
+    }
+
+    pub const fn redeemed(self) -> bool {
+        self.redeemed
+    }
 }
 
 /// What retiring a handed-off DPC batch makes guest-visible at its deadline.

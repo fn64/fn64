@@ -460,3 +460,171 @@ fn dpc_run_flags_survive_an_earlier_sync_and_clear_on_plain_dp_completion() {
     fabric.advance_to(at(30), &mut rdram).unwrap();
     assert_eq!(fabric.read_mmio(DPC_STATUS_REG).unwrap(), 0x81);
 }
+
+#[test]
+fn early_publications_schedule_redeem_and_trap_if_unjoined() {
+    let mut fabric = fabric();
+    let mut rdram = Rdram::new(64);
+    let submission = admitted(&mut fabric);
+    let ticket = fabric
+        .hand_off_dpc_batch_with_publications(
+            submission.token,
+            Cycles::new(50),
+            DpcRetirementCompletion::FullSync,
+            &[Cycles::new(10), Cycles::new(30)],
+        )
+        .unwrap();
+
+    let dpc_events: Vec<_> = fabric
+        .scheduled_events()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                ScheduledDeviceEventKind::DpcPublish | ScheduledDeviceEventKind::DpcRetire
+            )
+        })
+        .map(|e| (e.at.get(), e.kind))
+        .collect();
+    assert_eq!(
+        dpc_events,
+        [
+            (10, ScheduledDeviceEventKind::DpcPublish),
+            (30, ScheduledDeviceEventKind::DpcPublish),
+            (50, ScheduledDeviceEventKind::DpcRetire),
+        ]
+    );
+    assert!(fabric.save_blocker().is_some());
+
+    // Advancing onto an unredeemed DpcPublish traps loudly without mutation.
+    assert_eq!(
+        fabric.advance_to(at(10), &mut rdram).unwrap_err(),
+        DeviceFault::DpcRetirementUnjoined { deadline: at(10) }
+    );
+    assert_eq!(fabric.now(), at(0));
+
+    // Redeeming run 0 allows advancing past 10 without raising DP or clearing CMD_BUSY.
+    fabric.redeem_dpc_publication(&ticket, 0).unwrap();
+    assert!(fabric.advance_to(at(10), &mut rdram).unwrap().is_empty());
+    assert!(!fabric.interrupt_pending(InterruptSource::Dp));
+    assert_eq!(
+        fabric.snapshot().dpc_status & HANDOFF_STATUS_BITS,
+        HANDOFF_STATUS_BITS
+    );
+    assert!(fabric.save_blocker().is_some());
+
+    // Unredeemed run 1 still traps at 30.
+    assert_eq!(
+        fabric.advance_to(at(30), &mut rdram).unwrap_err(),
+        DeviceFault::DpcRetirementUnjoined { deadline: at(30) }
+    );
+    fabric.redeem_dpc_publication(&ticket, 1).unwrap();
+    assert!(fabric.advance_to(at(30), &mut rdram).unwrap().is_empty());
+    assert!(!fabric.interrupt_pending(InterruptSource::Dp));
+
+    // Commit member + redeem retirement -> fires FullSync at 50.
+    fabric.commit_dpc_submission(submission.token).unwrap();
+    fabric.redeem_dpc_retirement(ticket).unwrap();
+    assert_eq!(
+        fabric.advance_to(at(50), &mut rdram).unwrap(),
+        dp_notification()
+    );
+    assert!(fabric.interrupt_pending(InterruptSource::Dp));
+    assert_eq!(fabric.save_blocker(), None);
+}
+
+#[test]
+fn pull_in_and_cancel_clear_remaining_early_publications() {
+    // Pull-in removes unredeemed DpcPublish events so LaterGraphics can retire cleanly.
+    {
+        let mut fabric = fabric();
+        let mut rdram = Rdram::new(64);
+        let submission = admitted(&mut fabric);
+        let mut ticket = fabric
+            .hand_off_dpc_batch_with_publications(
+                submission.token,
+                Cycles::new(50),
+                DpcRetirementCompletion::FullSync,
+                &[Cycles::new(10), Cycles::new(30)],
+            )
+            .unwrap();
+        fabric.redeem_dpc_publication(&ticket, 0).unwrap();
+        fabric.advance_to(at(15), &mut rdram).unwrap();
+        fabric.commit_dpc_submission(submission.token).unwrap();
+        assert_eq!(fabric.pull_in_dpc_retirement(&mut ticket).unwrap(), at(16));
+        fabric.redeem_dpc_retirement(ticket).unwrap();
+        assert_eq!(
+            fabric.advance_to(at(16), &mut rdram).unwrap(),
+            dp_notification()
+        );
+        assert!(fabric.next_deadline().is_none());
+    }
+
+    // Cancel removes all unredeemed DpcPublish events cleanly.
+    {
+        let mut fabric = fabric();
+        let submission = admitted(&mut fabric);
+        let ticket = fabric
+            .hand_off_dpc_batch_with_publications(
+                submission.token,
+                Cycles::new(50),
+                DpcRetirementCompletion::FullSync,
+                &[Cycles::new(10), Cycles::new(30)],
+            )
+            .unwrap();
+        fabric.cancel_dpc_retirement(ticket).unwrap();
+        fabric.cancel_dpc_submission(submission.token).unwrap();
+        assert!(fabric.next_deadline().is_none());
+        assert_eq!(fabric.save_blocker(), None);
+    }
+}
+
+#[test]
+fn has_pending_event_before_unjoined_dpc_at_distinguishes_tie_order() {
+    // PI queued BEFORE DpcPublish at the same cycle -> true.
+    {
+        let mut fabric = fabric();
+        fabric
+            .start_pi_dma(PiDmaRequest {
+                direction: DmaDirection::ToRdram,
+                dram_addr: RdramAddr::from_offset(0),
+                device: PiDeviceAddress::RomOffset(0),
+                len: 8,
+            })
+            .unwrap();
+        let pi_at = fabric.next_deadline().unwrap();
+        let submission = admitted(&mut fabric);
+        let _ticket = fabric
+            .hand_off_dpc_batch_with_publications(
+                submission.token,
+                Cycles::new(pi_at.get() + 20),
+                DpcRetirementCompletion::FullSync,
+                &[Cycles::new(pi_at.get())],
+            )
+            .unwrap();
+        assert!(fabric.has_pending_event_before_unjoined_dpc_at(pi_at));
+    }
+
+    // DpcPublish queued BEFORE PI at the same cycle -> false.
+    {
+        let mut fabric = fabric();
+        let submission = admitted(&mut fabric);
+        let _ticket = fabric
+            .hand_off_dpc_batch_with_publications(
+                submission.token,
+                Cycles::new(50),
+                DpcRetirementCompletion::FullSync,
+                &[Cycles::new(10)],
+            )
+            .unwrap();
+        // FixedPiTiming(10) in `fabric()` schedules PI at 10 with a higher token.
+        fabric
+            .start_pi_dma(PiDmaRequest {
+                direction: DmaDirection::ToRdram,
+                dram_addr: RdramAddr::from_offset(0),
+                device: PiDeviceAddress::RomOffset(0),
+                len: 8,
+            })
+            .unwrap();
+        assert!(!fabric.has_pending_event_before_unjoined_dpc_at(at(10)));
+    }
+}

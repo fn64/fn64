@@ -1247,16 +1247,21 @@ pub(crate) fn start_live_dp_full_sync() -> Result<fn64_runtime::DpFullSyncSchedu
     })
 }
 
-/// Hand an RSP task batch's active first DPC member to the renderer worker:
-/// command fetch completes now and the batch retires at `now + latency`.
-pub(crate) fn hand_off_live_dpc_batch(
+/// Hand an RSP task batch to the renderer worker with optional strictly
+/// increasing early per-target-run publication latencies (`0 < lat < latency`).
+pub(crate) fn hand_off_live_dpc_batch_with_publications(
     first_token: u64,
     latency: fn64_runtime::Cycles,
     completion: fn64_runtime::DpcRetirementCompletion,
+    publication_latencies: &[fn64_runtime::Cycles],
 ) -> Result<fn64_runtime::DpcRetirementTicket, DeviceFault> {
     with_host(|host| {
-        host.device_fabric
-            .hand_off_dpc_batch(first_token, latency, completion)
+        host.device_fabric.hand_off_dpc_batch_with_publications(
+            first_token,
+            latency,
+            completion,
+            publication_latencies,
+        )
     })
 }
 
@@ -1529,7 +1534,7 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
         write_raw_si_status(value);
         return true;
     }
-    let (effect, rdram, rdram_len) = with_host(|host| {
+    let (effect, rdram, rdram_len, raw_pi_sync) = with_host(|host| {
         let is_pi_dma_start = matches!(addr.get(), 0xA460_0008 | 0xA460_000C);
         let is_si_dma_start = matches!(addr.get(), 0xA480_0004 | 0xA480_0010);
         let is_sp_dma_start = matches!(addr.get(), 0xA404_0008 | 0xA404_000C);
@@ -1565,9 +1570,15 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
         }
         let write_result = fabric.write_mmio(addr, value);
         if is_si_dma_start && matches!(write_result, Err(DeviceFault::SiBusy)) {
-            return (fn64_runtime::DeviceMmioWriteEffect::None, rdram, rdram_len);
+            return (
+                fn64_runtime::DeviceMmioWriteEffect::None,
+                rdram,
+                rdram_len,
+                None,
+            );
         }
         let effect = write_result.unwrap_or_else(|error| panic!("raw MMIO write failed: {error}"));
+        let mut raw_pi_sync = None;
         if is_pi_dma_start {
             let request = fabric
                 .pending_pi_request()
@@ -1586,6 +1597,15 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
                 owner: PendingPiCompletionOwner::RawOsEvent,
                 bytes_committed: false,
             });
+            if request.len > 0 && crate::has_gpu_resident_ranges() {
+                let start = request.dram_addr.offset();
+                let range = fn64_render::ir::PhysicalRange::try_new(
+                    start,
+                    u32::try_from(end).expect("raw PI DMA end exceeds u32"),
+                )
+                .expect("validated nonzero raw PI DMA span must form a valid PhysicalRange");
+                raw_pi_sync = Some((request.direction, range));
+            }
         } else if is_si_dma_start {
             let request = fabric
                 .pending_si_request()
@@ -1602,8 +1622,18 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
             host.pending_pi_completions.clear();
             fn64_runtime::device_history::forget_early_pi_copies();
         }
-        (effect, rdram, rdram_len)
+        (effect, rdram, rdram_len, raw_pi_sync)
     });
+    if let Some((direction, range)) = raw_pi_sync {
+        match direction {
+            DmaDirection::FromRdram => {
+                let _ = crate::sync_gpu_resident_rdram_range(range);
+            }
+            DmaDirection::ToRdram => {
+                crate::sync_and_invalidate_gpu_resident_rdram_range(range);
+            }
+        }
+    }
     if addr.get() == 0xA404_0010 && fn64_runtime::device::sp_status_command_sets_halt(value) {
         crate::task_dispatch::cancel_in_flight_sp_work_on_cpu_halt();
     }
@@ -1645,4 +1675,15 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
         crate::task_dispatch::wake_rsp_poll_on_cpu_write();
     }
     true
+}
+
+/// Hand an RSP task batch's active first DPC member to the renderer worker:
+/// command fetch completes now and the batch retires at `now + latency`.
+#[cfg(test)]
+pub(crate) fn hand_off_live_dpc_batch(
+    first_token: u64,
+    latency: fn64_runtime::Cycles,
+    completion: fn64_runtime::DpcRetirementCompletion,
+) -> Result<fn64_runtime::DpcRetirementTicket, DeviceFault> {
+    hand_off_live_dpc_batch_with_publications(first_token, latency, completion, &[])
 }

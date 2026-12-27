@@ -265,6 +265,29 @@ impl fn64_render::RawDpcBackend for GatedRawDpcBackend {
         self.inner.committed_guest_render_target_bytes(submission)
     }
 
+    fn materialize_pending_deferred_guest_writes(
+        &mut self,
+        submission: fn64_render::ir::SubmissionIdentity,
+    ) -> Option<Vec<std::sync::Arc<[u8]>>> {
+        self.inner
+            .materialize_pending_deferred_guest_writes(submission)
+    }
+
+    fn sync_gpu_resident_rdram_range(
+        &mut self,
+        range: fn64_render::ir::PhysicalRange,
+        rdram: &mut [u8],
+    ) -> Result<fn64_render::GpuRangeSyncOutcome, fn64_render::RenderError> {
+        self.inner.sync_gpu_resident_rdram_range(range, rdram)
+    }
+
+    fn invalidate_gpu_resident_rdram_range(
+        &mut self,
+        range: fn64_render::ir::PhysicalRange,
+    ) -> usize {
+        self.inner.invalidate_gpu_resident_rdram_range(range)
+    }
+
     fn take_raw_dpc_visual_target_snapshot(
         &mut self,
         submission: fn64_render::ir::SubmissionIdentity,

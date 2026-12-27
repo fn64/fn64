@@ -345,6 +345,20 @@ pub trait RawDpcBackend {
         Vec::new()
     }
 
+    /// Materialize host bytes for a pending `DeferredGpuResident` submission
+    /// when an earlier target run must publish to guest RDRAM before the
+    /// batch's final `DpcRetire` commits the backend registry.
+    ///
+    /// Returns `None` when `submission` has no pending deferred GPU target or
+    /// the backend does not use deferred GPU residency.
+    fn materialize_pending_deferred_guest_writes(
+        &mut self,
+        submission: fn64_render_ir::SubmissionIdentity,
+    ) -> Option<Vec<Arc<[u8]>>> {
+        let _ = submission;
+        None
+    }
+
     /// Consume the exact device-order color target and physical coverage for
     /// the immediately preceding raw-DPC publication.
     ///

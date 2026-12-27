@@ -4036,6 +4036,56 @@ impl RawDpcBackend for WgpuBackend {
         payloads
     }
 
+    fn materialize_pending_deferred_guest_writes(
+        &mut self,
+        submission: fn64_render_ir::SubmissionIdentity,
+    ) -> Option<Vec<Arc<[u8]>>> {
+        let (key, deferred_writes) = {
+            let pending = self
+                .pending_fill_publication
+                .as_ref()
+                .filter(|pending| pending.submission == submission)
+                .or_else(|| {
+                    self.task_batch_pending_fill_publications
+                        .iter()
+                        .find(|pending| pending.submission == submission)
+                })?;
+            let PendingColorPublication::DeferredGpuResident(deferred) = &pending.color else {
+                return None;
+            };
+            let writes: Vec<CompletedWrite> = pending
+                .guest_writes
+                .iter()
+                .copied()
+                .filter(|w| w.content().is_deferred_gpu_resident())
+                .collect();
+            (deferred.key(), writes)
+        };
+        if deferred_writes.is_empty() {
+            return Some(Vec::new());
+        }
+        let session = self.rdp_raster_session.as_mut()?;
+        let readback = session.materialize_lazy(key).ok()?.or_else(|| {
+            session
+                .materialize_or_cached_committed(key)
+                .ok()
+                .flatten()
+                .map(|(_, rb)| rb)
+        })?;
+        let base = key.address().get();
+        let mut payloads = Vec::with_capacity(deferred_writes.len());
+        for write in deferred_writes {
+            let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
+            else {
+                return None;
+            };
+            let start = usize::try_from(range.start().get().checked_sub(base)?).ok()?;
+            let end = start.checked_add(usize::try_from(range.len()).ok()?)?;
+            payloads.push(Arc::<[u8]>::from(readback.bytes.get(start..end)?));
+        }
+        Some(payloads)
+    }
+
     fn take_raw_dpc_visual_target_snapshot(
         &mut self,
         submission: fn64_render_ir::SubmissionIdentity,

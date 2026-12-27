@@ -45,6 +45,20 @@ impl PlannedRawDpcSubmission {
     pub fn declared_tmem_load_bytes(&self) -> u64 {
         self.plan.declared_tmem_load_bytes()
     }
+
+    /// Feed this member's validated semantic commands and accesses into a
+    /// batch target-run planner without exposing the sealed plan.
+    pub fn observe_run_schedule(
+        &self,
+        planner: &mut crate::BatchRunPlanner,
+        member_index: usize,
+    ) {
+        planner.plan_member(
+            member_index,
+            self.plan.commands.iter().map(OwnedSemanticCommand::as_ref),
+            &self.plan.accesses,
+        );
+    }
 }
 
 /// Sealed transport: publicly nameable only because it crosses the

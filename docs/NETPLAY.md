@@ -512,6 +512,9 @@ device event, not only at Compare. Protocol 25 charges for data-cache
 transfers (#1121) and stops the VI beam while the control type is zero (#1134).
 Protocol 26 snapshots SI `DramToPif` source bytes at admission (HARDWARE-
 AMBIGUITY 63) and floors odd active RGBA16 VI scanout origins (entry 62).
+Protocol 27 publishes earlier color-target runs of a multi-target async RDP
+batch at their `WORK_V3` prefix deadlines and orders same-cycle DPC ties behind
+earlier-queued device events (#1132).
 
 ### Bridge
 

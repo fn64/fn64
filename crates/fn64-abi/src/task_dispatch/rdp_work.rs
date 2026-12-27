@@ -60,10 +60,20 @@ impl TaskWork {
     /// Count the next commands the RDP gets. They must be whole: a cut command
     /// is parked before dispatch and arrives here once, with its last bytes.
     pub(crate) fn count(&mut self, words: &[u32]) {
+        self.count_with_planner(words, None);
+    }
+
+    pub(crate) fn count_with_planner(
+        &mut self,
+        words: &[u32],
+        planner: Option<&mut fn64_render::BatchRunPlanner>,
+    ) {
         let mut walker = WALKER.get();
-        let scan = walker
-            .walk(words)
-            .unwrap_or_else(|error| panic!("RDP work count: {error}"));
+        let scan = match planner {
+            Some(planner) => planner.walk(&mut walker, words, self.0),
+            None => walker.walk(words),
+        }
+        .unwrap_or_else(|error| panic!("RDP work count: {error}"));
         WALKER.set(walker);
         match scan {
             RawRdpScan::Complete(work) => self.0 = self.0.merge(work),

@@ -70,6 +70,9 @@ pub struct DeviceFabric<R: RomStorage, T: PiTimingModel> {
     /// deadline, in strictly nondecreasing deadline order. Every entry but
     /// the last is redeemed; at most one ticket is outstanding at a time.
     pub(crate) pending_dpc_retirements: VecDeque<PendingDpcRetirement>,
+    /// Early per-target-run publication events belonging to outstanding DPC
+    /// retirements, ordered by `(deadline, event_token)`.
+    pub(crate) pending_dpc_publications: VecDeque<PendingDpcPublication>,
     pub(crate) si_dram_addr: RdramAddr,
     pub(crate) si_dma_error: bool,
     pub(crate) pending_si: Option<PendingSi>,
@@ -144,6 +147,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             pending_dpc: None,
             stalled_dpc: None,
             pending_dpc_retirements: VecDeque::new(),
+            pending_dpc_publications: VecDeque::new(),
             si_dram_addr: RdramAddr::from_offset(0),
             si_dma_error: false,
             pending_si: None,
@@ -338,6 +342,34 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         })
     }
 
+    /// True when any scheduled event at `deadline` is ordered strictly before
+    /// an unredeemed `DpcPublish` or `DpcRetire` at the same `deadline`
+    /// (for example `PI -> DpcRetire`, `PI -> DpcPublish`, or
+    /// `SP DMA -> SI -> DpcRetire` sharing one cycle).
+    pub fn has_pending_event_before_unjoined_dpc_at(
+        &self,
+        deadline: crate::EmulatedInstant,
+    ) -> bool {
+        let first_unjoined_dpc = self
+            .pending_dpc_publications
+            .iter()
+            .filter(|entry| !entry.redeemed && entry.deadline == deadline)
+            .map(|entry| (entry.deadline, entry.event_token))
+            .chain(
+                self.pending_dpc_retirements
+                    .iter()
+                    .filter(|entry| !entry.redeemed && entry.deadline == deadline)
+                    .map(|entry| (entry.deadline, entry.token)),
+            )
+            .min();
+        let Some(dpc_key) = first_unjoined_dpc else {
+            return false;
+        };
+        self.events
+            .first_key_value()
+            .is_some_and(|(&first_key, _)| first_key.0 == deadline && first_key < dpc_key)
+    }
+
     /// True when a pending PIF-executing SI event at `deadline` is ordered
     /// strictly before an unjoined DPC retirement at the same `deadline`
     /// (for example `SP DMA -> SI -> DPC retirement` sharing one cycle).
@@ -428,6 +460,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         (token, ScheduledDeviceEventKind::SpSignal(command))
                     }
                     DeviceEvent::Dp { token } => (token, ScheduledDeviceEventKind::Dp),
+                    DeviceEvent::DpcPublish { token, .. } => {
+                        (token, ScheduledDeviceEventKind::DpcPublish)
+                    }
                     DeviceEvent::DpcRetire { token } => {
                         (token, ScheduledDeviceEventKind::DpcRetire)
                     }
@@ -1249,6 +1284,24 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         latency: Cycles,
         completion: DpcRetirementCompletion,
     ) -> Result<DpcRetirementTicket, DeviceFault> {
+        self.hand_off_dpc_batch_with_publications(first_token, latency, completion, &[])
+    }
+
+    /// Hand off a raw-DPC batch with optional strictly-increasing early
+    /// target-run publication latencies (`0 < pub_latency < latency`).
+    ///
+    /// Each early publication schedules a `DeviceEvent::DpcPublish` ordered
+    /// ahead of the batch's `DpcRetire` event (and ahead of any device event
+    /// started later at the same cycle). All early publications must be
+    /// redeemed at their deadlines (or cleared by `pull_in_dpc_retirement` /
+    /// `cancel_dpc_retirement`) before time advances past them.
+    pub fn hand_off_dpc_batch_with_publications(
+        &mut self,
+        first_token: u64,
+        latency: Cycles,
+        completion: DpcRetirementCompletion,
+        publication_latencies: &[Cycles],
+    ) -> Result<DpcRetirementTicket, DeviceFault> {
         assert!(
             latency.get() > 0,
             "a DPC retirement latency must be nonzero"
@@ -1276,8 +1329,35 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         {
             return Err(DeviceFault::DpcRetirementOutstanding);
         }
-        let token = self.next_event_sequence;
-        let next_event_sequence = token.checked_add(1).ok_or(DeviceFault::DeadlineOverflow)?;
+        let mut pub_deadlines = Vec::with_capacity(publication_latencies.len());
+        let mut prev_latency: Option<Cycles> = None;
+        for &pub_latency in publication_latencies {
+            assert!(
+                pub_latency.get() > 0 && pub_latency < latency,
+                "early DPC publication latency {pub_latency:?} must satisfy 0 < lat < {latency:?}"
+            );
+            if let Some(prev) = prev_latency {
+                assert!(
+                    pub_latency > prev,
+                    "early DPC publication latencies must be strictly increasing ({prev:?} -> {pub_latency:?})"
+                );
+            }
+            prev_latency = Some(pub_latency);
+            let pub_deadline = self
+                .now
+                .checked_add(pub_latency)
+                .ok_or(DeviceFault::DeadlineOverflow)?;
+            pub_deadlines.push(pub_deadline);
+        }
+        let needed_tokens = u64::try_from(pub_deadlines.len())
+            .ok()
+            .and_then(|count| count.checked_add(1))
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        let first_seq = self.next_event_sequence;
+        let next_event_sequence = first_seq
+            .checked_add(needed_tokens)
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        let token = first_seq + u64::try_from(pub_deadlines.len()).expect("len fits u64");
         let reserve_dp = match (completion, self.pending_dp) {
             (DpcRetirementCompletion::NoInterrupt, _) => false,
             (DpcRetirementCompletion::FullSync, None) => true,
@@ -1302,6 +1382,25 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         if reserve_dp {
             self.pending_dp = Some(token);
         }
+        for (index, pub_deadline) in pub_deadlines.into_iter().enumerate() {
+            let run = u32::try_from(index).expect("early DPC publication index fits u32");
+            let event_token = first_seq + u64::from(run);
+            self.pending_dpc_publications
+                .push_back(PendingDpcPublication {
+                    retirement_token: token,
+                    event_token,
+                    run,
+                    deadline: pub_deadline,
+                    redeemed: false,
+                });
+            self.events.insert(
+                (pub_deadline, event_token),
+                DeviceEvent::DpcPublish {
+                    token: event_token,
+                    run,
+                },
+            );
+        }
         self.pending_dpc_retirements
             .push_back(PendingDpcRetirement {
                 token,
@@ -1318,6 +1417,45 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         })
     }
 
+    /// Record that the host wrote early target-run `run`'s bytes to RDRAM at
+    /// its scheduled publication deadline.
+    pub fn redeem_dpc_publication(
+        &mut self,
+        ticket: &DpcRetirementTicket,
+        run: u32,
+    ) -> Result<(), DeviceFault> {
+        let _ = self.dpc_retirement_index(ticket)?;
+        let entry = self
+            .pending_dpc_publications
+            .iter_mut()
+            .find(|entry| entry.retirement_token == ticket.token && !entry.redeemed)
+            .ok_or(DeviceFault::UnknownDpcRetirement {
+                token: ticket.token,
+            })?;
+        assert_eq!(
+            entry.run, run,
+            "early DPC publications must be redeemed in run order (expected {}, got {run})",
+            entry.run
+        );
+        entry.redeemed = true;
+        Ok(())
+    }
+
+    fn remove_unredeemed_dpc_publications(&mut self, retirement_token: u64) {
+        self.pending_dpc_publications.retain(|entry| {
+            if entry.retirement_token == retirement_token && !entry.redeemed {
+                let removed = self.events.remove(&(entry.deadline, entry.event_token));
+                assert!(
+                    removed.is_some(),
+                    "an unredeemed DPC publication owns its scheduled event"
+                );
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     /// Record that the host joined the renderer and committed every batch
     /// member, so the scheduled retirement may fire at its deadline.
     pub fn redeem_dpc_retirement(
@@ -1328,6 +1466,14 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         if self.pending_dpc.is_some() {
             return Err(DeviceFault::DpcRetirementMembersUncommitted);
         }
+        assert!(
+            !self
+                .pending_dpc_publications
+                .iter()
+                .any(|entry| entry.retirement_token == ticket.token && !entry.redeemed),
+            "cannot redeem DPC retirement {} while early publications remain unredeemed",
+            ticket.token
+        );
         self.pending_dpc_retirements[index].redeemed = true;
         Ok(())
     }
@@ -1340,6 +1486,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         ticket: &mut DpcRetirementTicket,
     ) -> Result<crate::EmulatedInstant, DeviceFault> {
         let index = self.dpc_retirement_index(ticket)?;
+        self.remove_unredeemed_dpc_publications(ticket.token);
         let next_cycle = self
             .now
             .checked_add(Cycles::new(1))
@@ -1374,6 +1521,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         ticket: DpcRetirementTicket,
     ) -> Result<(), DeviceFault> {
         let index = self.dpc_retirement_index(&ticket)?;
+        self.remove_unredeemed_dpc_publications(ticket.token);
         let retirement = self
             .pending_dpc_retirements
             .remove(index)

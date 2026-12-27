@@ -2259,3 +2259,43 @@ that path.
   buffer through both KSEG0 (cached) and KSEG1 (uncached) before SI busy
   clears; read back PIF RAM to measure exact bus-fetch timing for uncached
   mid-transfer writes versus cached write-back hits.
+
+## 64. Per-target-run publication of async RDP batches
+
+- **Decision (#1132).** Under `RdpWorkModel::WORK_V3`, when an async raw-DPC
+  task batch writes to two or more uninterrupted color-target runs (partitioned
+  across submission boundaries by physical `SetColorImage` layout `(format,
+  size, width, address)` and closed on target change, `FullSync`, or batch
+  end), every earlier run `r` whose cumulative `WORK_V3` prefix through its
+  last draw finishes strictly before the batch's retirement latency schedules a
+  `DeviceEvent::DpcPublish` at `handoff + prefix_cycles(r)` in `DeviceFabric`
+  (coalescing runs that round to the same cycle). Early publications do not
+  wait for the SP-completion floor that `DpcRetire` uses. At that deadline the
+  runtime writes only that run's validated guest bytes to RDRAM while keeping
+  `DPC_STATUS_CMD_BUSY` set, `MI_INTR_DP` low, and save-state capture `Busy`
+  until `DpcRetire`. The final run (and every single-run batch) still publishes
+  at `DpcRetire`. On exact same-cycle ties between `DpcPublish`/`DpcRetire` and
+  other device events (`PI`, `SI`, `SP`), `DeviceFabric` executes earlier-queued
+  events strictly before the unjoined DPC event so last-writer order matches
+  queue order. If a later DMA or CPU store mutates an already-published early
+  run before `DpcRetire`, the backend invalidates its stale resident target
+  after publishing the batch.
+- **Sources.** The public N64 Programming Manual chapter 12 and `gDPFullSync`
+  manual describe stream-order RDP command processing with `FullSync` signaling
+  end-of-list completion; they do not specify per-primitive RDRAM
+  write-retirement guarantees or visibility cycles. No allowed source gives
+  per-primitive visibility cycles, so the prefix timestamps reuse the assumed
+  `WORK_V3` coefficients from §29.
+- **Alternatives.** Publish every write of a graphics task atomically at
+  `DpcRetire` (the prior rule), which lets an early clear clobber a PI DMA
+  block that landed after the clear finished and before `FullSync`. Publish
+  every draw individually, which multiplies scheduler events without hardware
+  justification.
+- **Affected ROMs.** `86db95f334c5` (pump 4169, batch `0xd41a`): an early
+  fill to `[0x480, 0x25c80)` precedes a streaming PI DMA into `[0x480, 0x17f0)`
+  whose first 128-byte block lands 2,305 cycles before `DpcRetire`; whole-task
+  copyback overwrote 127 bytes of that first block (including 3 bytes of the
+  live instruction at `0x80000480`) and caused an `AdES` exception.
+- **Capture.** Issue an early fill to buffer A followed by long unrelated work
+  on buffer B and `FullSync`, race it against uncached CPU reads and streaming
+  PI blocks into A, and sweep the fill position relative to PI block landings.

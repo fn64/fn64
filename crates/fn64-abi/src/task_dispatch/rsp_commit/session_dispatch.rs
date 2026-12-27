@@ -478,81 +478,6 @@ fn dispatch_owned_raw_dpc_capture_via_session(
     }
 }
 
-/// Copy one already-committed submission's guest render-target writes into
-/// live RDRAM, and nothing else.
-///
-/// Called only from `try_dispatch_raw_dpc_via_session`, and only after
-/// `commit_guest_render_target_writes` returned `Ok`. `writes` is that exact
-/// committed list, so every range here has already been validated against
-/// the packet's own guest-write journal by
-/// `GuestCommitEffectReport::try_new`.
-///
-/// **The copy is self-checking.** Each write's committed `ContentDigest` is
-/// re-derived from the bytes the backend hands over, in the same
-/// `ir_effect_content_digest` domain, and a mismatch panics BEFORE any byte
-/// is written. A backend whose byte transport disagrees with the digest it
-/// already committed is a defect that must be loud, not one that silently
-/// scribbles a wrong rectangle into guest memory. The digest is the
-/// authority; the bytes are the payload it vouched for.
-///
-/// **Exactly the committed ranges, no more.** Each `CompletedWrite` is
-/// copied at its own `ResourceRegion::Rdram` range and nowhere else. A
-/// partial-width fill declares N *disjoint* per-row ranges strided by the
-/// color image's width (`fn64-render-wgpu`'s `raw_dpc::plan_fill` collapses
-/// to a single range only when the rectangle spans the full image width), so
-/// this loop writes N separate spans and never the gaps between them.
-/// Collapsing them into one span would claim far more bytes than the fill
-/// wrote.
-///
-/// **Byte-lane mapping: the payload is LOGICAL, the storage is PHYSICAL.**
-/// The backend hands over guest-order bytes -- `targets/fill.rs`'s
-/// `write_pixel` emits `packed.to_be_bytes()`, big-endian as the RDP writes
-/// them -- while this crate's RDRAM allocation is N64Recomp native-word
-/// storage, where a logical byte at offset `o` lives at `o ^ 3`
-/// (`crates/fn64-runtime/src/rdram.rs`'s module doc, transcribed from
-/// `recomp.h`'s `MEM_B`/`MEM_H`). So the copy goes through
-/// `RdramViewMut::write_logical_bytes`, which owns that one mapping.
-///
-/// This was a `copy_from_slice` into the raw allocation and that was WRONG,
-/// measured not argued: the VI reads the same memory through
-/// `PhysicalRdramRead::read_u16`'s `^2` lane XOR, so a raw-copied fill
-/// presented with adjacent columns swapped AND each halfword byte-reversed.
-/// The lane-mapped convention is the established one -- the reference
-/// backend's own RDP writeback uses `view.write_u16`
-/// (`crates/fn64-render-reference/src/backend/framebuffer_io.rs:188`) and
-/// `vi_scanout.rs`'s "Byte-lane authority" section names it as the single
-/// authority -- and the raw copy here was the outlier. The two legacy
-/// copybacks in this file stay raw and are NOT the same case: they round-trip
-/// `real` through a whole-RDRAM `image`, so their bytes are already physical.
-///
-/// **Byte granularity, not halfword.** `write_logical_bytes` maps one byte at
-/// a time (`^3`), so it is correct for an arbitrary `CompletedWrite` range
-/// with no alignment or even-length precondition. A `write_u16` loop would
-/// need both and a committed range guarantees neither -- it is a byte range
-/// whose seam is byte-typed, even though a fill's rows happen to be RGBA16.
-///
-/// **What the digest covers: the PAYLOAD, not the memory image.** The
-/// `ir_effect_content_digest` re-check below hashes the backend's logical
-/// bytes exactly as handed over, before any lane mapping. That is the right
-/// domain and not an oversight: the digest is the backend's own commitment
-/// about the content it rendered, and the backend has no opinion about host
-/// storage layout. Hashing the post-mapping image would compare a value the
-/// backend never computed, and would make the self-check pass or fail on
-/// this crate's storage convention rather than on byte transport integrity.
-///
-/// Writes go through `track_rdp_renderer_mutation` for the same reason the
-/// legacy `dispatch_captured_raw_rdp` path does: a guest-visible renderer
-/// write must reach the write-barrier journal, not bypass it. The tracker is
-/// handed the WHOLE `real` allocation, not the destination subslice: it
-/// snapshots and diffs watched ranges by absolute physical offset
-/// (`recompiled/snapshots.rs`'s `track_catalog_nested_mutation` reads through
-/// `RdramView::read_u8(RdramAddr::from_offset(physical))`), so a subslice
-/// would have made every watched offset name the wrong byte.
-struct ValidatedGuestCopyback<'a> {
-    addr: fn64_runtime::RdramAddr,
-    bytes: &'a [u8],
-}
-
 thread_local! {
     /// Active physical RDRAM ranges whose authoritative bytes currently live on
     /// the GPU under `DpcReadbackMode::DeferredGpuResident`.
@@ -705,12 +630,23 @@ pub(crate) fn sync_and_invalidate_gpu_resident_rdram_range(
     sync_and_invalidate_gpu_resident_range_on_slice(real, range);
 }
 
-pub(super) fn copy_committed_guest_writes(
-    real: &mut [u8],
+#[derive(Clone)]
+pub(super) struct OwnedValidatedGuestWrite {
+    pub(super) range: fn64_render::ir::PhysicalRange,
+    pub(super) bytes: std::sync::Arc<[u8]>,
+}
+
+pub(super) enum StagedMemberGuestWrite {
+    Materialized(OwnedValidatedGuestWrite),
+    Deferred(fn64_render::ir::PhysicalRange),
+}
+
+pub(super) fn extract_and_validate_member_guest_writes(
+    real_len: usize,
     submission: fn64_render::ir::SubmissionIdentity,
     writes: &[fn64_render::ir::CompletedWrite],
-) {
-    let census_started = renderer_copyback_census::started();
+    materialize_deferred: bool,
+) -> Vec<StagedMemberGuestWrite> {
     let payloads = RENDER_BACKEND.with(|cell| {
         let mut backend = cell.borrow_mut();
         let backend = backend
@@ -721,135 +657,208 @@ pub(super) fn copy_committed_guest_writes(
             .committed_guest_render_target_bytes(submission)
     });
 
-    let mut materialized_writes = Vec::new();
-    let mut deferred_ranges = Vec::new();
+    let mut materialized_count = 0usize;
+    let mut deferred_count = 0usize;
     for write in writes {
         if write.content().is_deferred_gpu_resident() {
-            let fn64_render::ir::ResourceRegion::Rdram { range, .. } = write.access().region()
-            else {
-                panic!(
-                    "a deferred GPU-resident write must name an RDRAM region; \
-                     commit_guest_render_target_writes admitted a write that does not"
-                );
-            };
-            deferred_ranges.push(range);
+            deferred_count += 1;
         } else {
-            materialized_writes.push(*write);
+            materialized_count += 1;
         }
     }
 
     assert_eq!(
         payloads.len(),
-        materialized_writes.len(),
+        materialized_count,
         "the backend committed {} materialized guest render-target write(s) (plus {} deferred) \
          but produced bytes for {} -- a committed write with mismatched payload transport is a \
          backend defect, never a reason to copy a partial rectangle",
-        materialized_writes.len(),
-        deferred_ranges.len(),
+        materialized_count,
+        deferred_count,
         payloads.len()
     );
 
-    if materialized_writes.is_empty() {
-        for range in deferred_ranges {
+    let deferred_payloads = if materialize_deferred && deferred_count > 0 {
+        RENDER_BACKEND.with(|cell| {
+            let mut backend = cell.borrow_mut();
+            let backend = backend
+                .as_mut()
+                .expect("materialize_pending_deferred_guest_writes: no render backend registered");
+            backend
+                .backend_mut("materialize_pending_deferred_guest_writes")
+                .materialize_pending_deferred_guest_writes(submission)
+        })
+    } else {
+        None
+    };
+    if let Some(ref deferred) = deferred_payloads {
+        assert_eq!(
+            deferred.len(),
+            deferred_count,
+            "the backend materialized {} deferred guest write(s) for {} declared deferred write(s)",
+            deferred.len(),
+            deferred_count,
+        );
+    }
+
+    // Convert the host allocation length once at the boundary where the
+    // renderer's typed physical layout is matched to this concrete storage.
+    // Past this point each prepared value keeps a validated PhysicalRange
+    // rather than a raw host index.
+    let registered_layout = fn64_render::ir::PhysicalMemoryLayout::try_new(
+        u32::try_from(real_len).expect("registered RDRAM exceeds the RDP address width"),
+    )
+    .expect("registered RDRAM must be a valid physical memory layout");
+
+    let mut mat_iter = payloads.into_iter();
+    let mut def_iter = deferred_payloads.map(IntoIterator::into_iter);
+    let mut staged = Vec::with_capacity(writes.len());
+    for (index, write) in writes.iter().enumerate() {
+        let fn64_render::ir::ResourceRegion::Rdram { range, .. } = write.access().region() else {
+            panic!(
+                "a committed guest render-target write must name an RDRAM region; \
+                 commit_guest_render_target_writes admitted a write that does not"
+            );
+        };
+        if write.content().is_deferred_gpu_resident() {
+            if let Some(bytes) = def_iter.as_mut().and_then(Iterator::next) {
+                let payload_byte_count = u32::try_from(bytes.len())
+                    .expect("deferred guest-write payload exceeds the RDP address width");
+                assert_eq!(
+                    range.layout(),
+                    registered_layout,
+                    "deferred guest write range [{:#x}, {:#x}) was validated against a different \
+                     physical memory layout",
+                    range.start().get(),
+                    range.end(),
+                );
+                assert_eq!(
+                    range.len(),
+                    payload_byte_count,
+                    "deferred guest write range [{:#x}, {:#x}) spans {} byte(s) but its \
+                     payload is {}",
+                    range.start().get(),
+                    range.end(),
+                    range.len(),
+                    bytes.len()
+                );
+                staged.push(StagedMemberGuestWrite::Materialized(
+                    OwnedValidatedGuestWrite { range, bytes },
+                ));
+            } else {
+                staged.push(StagedMemberGuestWrite::Deferred(range));
+            }
+            continue;
+        }
+        let bytes = mat_iter
+            .next()
+            .expect("materialized payload count was checked above");
+        let payload_byte_count = u32::try_from(bytes.len())
+            .expect("committed guest-write payload exceeds the RDP address width");
+        assert_eq!(
+            payload_byte_count,
+            write.byte_count(),
+            "committed guest write #{index} declares {} byte(s) but its payload is {}",
+            write.byte_count(),
+            bytes.len()
+        );
+        assert_eq!(
+            fn64_render::ir_effect_content_digest(&bytes),
+            write.content(),
+            "committed guest write #{index}'s payload does not hash to the ContentDigest the \
+             backend already committed for it"
+        );
+        assert_eq!(
+            range.layout(),
+            registered_layout,
+            "committed guest write range [{:#x}, {:#x}) was validated against a different \
+             physical memory layout",
+            range.start().get(),
+            range.end(),
+        );
+        assert_eq!(
+            range.len(),
+            payload_byte_count,
+            "committed guest write range [{:#x}, {:#x}) spans {} byte(s) but its \
+             payload is {}",
+            range.start().get(),
+            range.end(),
+            range.len(),
+            bytes.len()
+        );
+        staged.push(StagedMemberGuestWrite::Materialized(
+            OwnedValidatedGuestWrite { range, bytes },
+        ));
+    }
+    staged
+}
+
+pub(super) fn apply_owned_validated_guest_writes(
+    real: &mut [u8],
+    materialized: &[OwnedValidatedGuestWrite],
+    deferred_ranges: &[fn64_render::ir::PhysicalRange],
+) {
+    let census_started = renderer_copyback_census::started();
+    if materialized.is_empty() {
+        for &range in deferred_ranges {
             record_gpu_resident_range(range);
         }
         return;
     }
 
-    // Convert the host allocation length once at the boundary where the
-    // renderer's typed physical layout is matched to this concrete storage.
-    // Past this point each prepared value keeps an RdramAddr rather than a
-    // host index, so copyback cannot accidentally mix address domains.
-    let registered_layout = fn64_render::ir::PhysicalMemoryLayout::try_new(
-        u32::try_from(real.len()).expect("registered RDRAM exceeds the RDP address width"),
-    )
-    .expect("registered RDRAM must be a valid physical memory layout");
-
-    // Every payload is validated against its own committed write BEFORE the
-    // first byte is copied, so a mismatch in the last write cannot leave the
-    // earlier ones already applied. The collected type is the proof consumed
-    // by the mutation transaction below.
-    let prepared = materialized_writes
-        .iter()
-        .zip(payloads.iter())
-        .enumerate()
-        .map(|(index, (write, bytes))| {
-            let payload_byte_count = u32::try_from(bytes.len())
-                .expect("committed guest-write payload exceeds the RDP address width");
-            assert_eq!(
-                payload_byte_count,
-                write.byte_count(),
-                "committed guest write #{index} declares {} byte(s) but its payload is {}",
-                write.byte_count(),
-                bytes.len()
-            );
-            assert_eq!(
-                fn64_render::ir_effect_content_digest(bytes),
-                write.content(),
-                "committed guest write #{index}'s payload does not hash to the ContentDigest the \
-                 backend already committed for it"
-            );
-            let fn64_render::ir::ResourceRegion::Rdram { range, .. } = write.access().region()
-            else {
-                panic!(
-                    "a committed guest render-target write must name an RDRAM region; \
-                     commit_guest_render_target_writes admitted a write that does not"
-                );
-            };
-            assert_eq!(
-                range.layout(),
-                registered_layout,
-                "committed guest write range [{:#x}, {:#x}) was validated against a different \
-                 physical memory layout",
-                range.start().get(),
-                range.end(),
-            );
-            assert_eq!(
-                range.len(),
-                payload_byte_count,
-                "committed guest write range [{:#x}, {:#x}) spans {} byte(s) but its \
-                 payload is {}",
-                range.start().get(),
-                range.end(),
-                range.len(),
-                bytes.len()
-            );
-            ValidatedGuestCopyback {
-                addr: fn64_runtime::RdramAddr::from_offset(range.start().get()),
-                bytes,
-            }
-        })
-        .collect::<Vec<_>>();
-
     if renderer_copyback_batch_enabled() {
-        // A committed submission is one writer transaction. Observing its
+        // A committed write group is one writer transaction. Observing its
         // rows separately repeats catalog snapshot/diff work and exposes
         // intermediate row states that no guest instruction can observe.
         track_rdp_renderer_mutation(real, |real| {
             let mut view = fn64_runtime::RdramViewMut::from_storage(real);
-            for write in &prepared {
-                view.write_logical_bytes(write.addr, write.bytes);
+            for write in materialized {
+                view.write_logical_bytes(
+                    fn64_runtime::RdramAddr::from_offset(write.range.start().get()),
+                    &write.bytes,
+                );
             }
         });
     } else {
-        for write in &prepared {
+        for write in materialized {
             track_rdp_renderer_mutation(real, |real| {
-                fn64_runtime::RdramViewMut::from_storage(real)
-                    .write_logical_bytes(write.addr, write.bytes);
+                fn64_runtime::RdramViewMut::from_storage(real).write_logical_bytes(
+                    fn64_runtime::RdramAddr::from_offset(write.range.start().get()),
+                    &write.bytes,
+                );
             });
         }
     }
-    for write in &prepared {
-        let start = write.addr.offset();
-        let end = start.saturating_add(u32::try_from(write.bytes.len()).unwrap_or(u32::MAX));
-        remove_gpu_resident_fully_covered(start, end);
+    for write in materialized {
+        remove_gpu_resident_fully_covered(write.range.start().get(), write.range.end());
     }
-    for range in deferred_ranges {
+    for &range in deferred_ranges {
         record_gpu_resident_range(range);
     }
     renderer_copyback_census::record(
         census_started,
-        prepared.len(),
-        prepared.iter().map(|write| write.bytes.len()).sum(),
+        materialized.len(),
+        materialized.iter().map(|write| write.bytes.len()).sum(),
     );
+}
+
+pub(super) fn remove_gpu_resident_overlapping_pub(start: u32, end: u32) {
+    remove_gpu_resident_overlapping(start, end);
+}
+
+pub(super) fn copy_committed_guest_writes(
+    real: &mut [u8],
+    submission: fn64_render::ir::SubmissionIdentity,
+    writes: &[fn64_render::ir::CompletedWrite],
+) {
+    let staged = extract_and_validate_member_guest_writes(real.len(), submission, writes, false);
+    let mut materialized = Vec::new();
+    let mut deferred_ranges = Vec::new();
+    for entry in staged {
+        match entry {
+            StagedMemberGuestWrite::Materialized(write) => materialized.push(write),
+            StagedMemberGuestWrite::Deferred(range) => deferred_ranges.push(range),
+        }
+    }
+    apply_owned_validated_guest_writes(real, &materialized, &deferred_ranges);
 }

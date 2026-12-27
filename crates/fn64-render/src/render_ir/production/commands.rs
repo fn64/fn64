@@ -463,7 +463,7 @@ pub(super) enum OwnedSemanticCommand {
 }
 
 impl OwnedSemanticCommand {
-    fn as_ref(&self) -> RawDpcSemanticCommandRef<'_> {
+    pub(super) fn as_ref(&self) -> RawDpcSemanticCommandRef<'_> {
         match self {
             Self::TmemLoad(semantics) => RawDpcSemanticCommandRef::TmemLoad(semantics),
             Self::State(state) => RawDpcSemanticCommandRef::State(state),

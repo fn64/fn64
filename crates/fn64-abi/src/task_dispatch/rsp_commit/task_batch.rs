@@ -294,6 +294,9 @@ pub(crate) struct PendingRawDpcTaskBatch {
     retirement_workload: fn64_render::RawDpcWorkloadInputs,
     /// The drawing work, while the retirement policy or the cost shadow uses it.
     pub(crate) work: Option<crate::task_dispatch::rdp_work::TaskWork>,
+    /// Ordered per-target-run publication schedule under `WorkV3` when the
+    /// batch contains at least two write-bearing target runs.
+    pub(crate) run_schedule: Option<fn64_render::BatchRunSchedule>,
 }
 
 struct PendingRawDpcVisualMemberEvidence {
@@ -423,6 +426,8 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
     let mut observations = Vec::with_capacity(closed_streams.len());
     // Task 6.2 Step 1: retained only while the join census is armed.
     let mut census_command_words = crate::task_dispatch::render_join_census::armed().then(Vec::new);
+    let mut run_planner = crate::task_dispatch::rdp_work::charged_drawing_state()
+        .map(fn64_render::BatchRunPlanner::new);
     let mut work = crate::task_dispatch::rdp_work::TaskWork::begin();
     let mut read_epoch_boundaries = Vec::with_capacity(closed_streams.len());
     let mut timing_members = structural_workloads
@@ -458,7 +463,8 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
             words.extend(capture.submission().command_words());
         }
         if let Some(work) = work.as_mut() {
-            work.count(&capture.submission().command_words());
+            let words = capture.submission().command_words();
+            work.count_with_planner(&words, run_planner.as_mut());
         }
         full_sync_count = full_sync_count
             .checked_add(sites)
@@ -511,6 +517,12 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
                     .unwrap_or_else(|error| panic!("plan_raw_dpc_task_batch: {error}"))
             })
         })
+    });
+    let run_schedule = run_planner.and_then(|mut planner| {
+        for (member_index, member) in planned.iter().enumerate() {
+            member.observe_run_schedule(&mut planner, member_index);
+        }
+        planner.finish(member_count)
     });
     // Match the ordinary path's census boundary exactly: capturing logical
     // guest bytes is outside `Phase::Finalize`; only typed
@@ -674,6 +686,7 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
         census_command_words,
         retirement_workload,
         work,
+        run_schedule,
     };
     let Some(prepared) = prepared else {
         return RawDpcTaskBatchDispatch::Pending(pending);
@@ -782,116 +795,17 @@ fn finish_raw_dpc_task_batch_via_session(
             }
         }
 
-        let publication_census_started = task_batch_phase_census::started();
-        let observation_started = render_observation
-            .as_ref()
-            .map(crate::render_observation::PendingRenderBatchObservation::phase_started);
-        let (mut transaction, ack) = if let Some((transaction, ack)) = active.take() {
-            assert_eq!(
-                transaction
-                    .token
-                    .expect("initial active DPC transaction was unexpectedly disarmed"),
-                expected_fabric.token,
-                "initial active DPC identity diverged from the token bound into its render plan"
-            );
-            (transaction, ack)
-        } else {
-            let activated = with_host(|host| {
-                host.device_fabric
-                    .activate_reserved_dpc_submission(reservation)
-            })
-            .unwrap_or_else(|error| panic!("activating reserved raw-DPC submission: {error}"))
-            .expect("a completed RSP task cannot activate a frozen DPC reservation");
-            assert_eq!(
-                activated, expected_fabric,
-                "activated DPC identity diverged from the token bound into its render plan"
-            );
-            LiveDpcTransaction::new(activated)
-        };
-        transaction.validate_atomic_completion(ack);
-        transaction.with_ready_commit(|ready| {
-            RAW_DPC_SESSION.with(|session_cell| {
-                let mut session = session_cell.borrow_mut();
-                let session = session
-                    .as_mut()
-                    .expect("task-batch raw-DPC session vanished");
-                let capsule = session
-                    .seal_publication(committed, ready)
-                    .unwrap_or_else(|error| panic!("task-batch seal_publication: {error}"));
-                RENDER_BACKEND.with(|backend_cell| {
-                    backend_cell
-                        .borrow_mut()
-                        .as_mut()
-                        .expect("task-batch raw-DPC backend vanished")
-                        .backend_mut("publish_raw_dpc")
-                        .publish_raw_dpc(capsule)
-                })
-            })
-        });
-        record_rdp_renderer_publication_v1();
-        if let Some(observation) = render_observation.as_mut() {
-            observation.note_publication_cycle(crate::emulated_now());
-        }
-        task_batch_phase_census::finish_phase(
-            task_batch_phase_census::Phase::Publication,
-            publication_census_started,
+        publish_committed_task_batch_member(
+            real,
+            member_index,
+            expected_fabric,
+            submission,
+            committed,
+            reservation,
+            active,
+            render_observation,
+            visual_evidence,
         );
-        if let (Some(observation), Some(started)) =
-            (render_observation.as_mut(), observation_started)
-        {
-            observation.finish_publication(started);
-        }
-        if let Some(evidence) = visual_evidence.as_ref() {
-            let member_evidence = &evidence.members[member_index];
-            let member_ordinal =
-                u32::try_from(member_index).expect("raw-DPC visual member ordinal exceeds u32");
-            let target = RENDER_BACKEND.with(|cell| {
-                cell.borrow_mut()
-                    .as_mut()
-                    .expect("task-batch raw-DPC backend vanished")
-                    .backend_mut("take_raw_dpc_visual_target_snapshot")
-                    .take_raw_dpc_visual_target_snapshot(submission)
-            });
-            let result = match target {
-                Err(refusal) => Err(crate::RawDpcVisualCheckpointObservationRefusal::Target(
-                    refusal,
-                )),
-                Ok(target) => {
-                    let vi_registers = capture_raw_dpc_visual_vi_registers();
-                    let memory_bytes =
-                        u32::try_from(real.len()).expect("registered RDRAM allocation fits u32");
-                    let post_copyback_rdram = fn64_runtime::RdramView::from_storage(real)
-                        .read_logical_bytes(fn64_runtime::RdramAddr::from_offset(0), memory_bytes);
-                    fn64_render::raw_dpc_visual_checkpoint_evidence_v1(
-                        fn64_render::RawDpcVisualCheckpointInputV1 {
-                            task_batch_identity: evidence.identity,
-                            member_ordinal,
-                            capture_source:
-                                fn64_render::RawDpcVisualCaptureSource::ExactLiveTransaction,
-                            capture: &member_evidence.capture,
-                            guest_read_plan: &member_evidence.guest_read_plan,
-                            guest_reads: &member_evidence.guest_reads,
-                            vi_registers: Some(vi_registers),
-                            target_address: target.target_address(),
-                            target_width: target.target_width(),
-                            target_height: target.target_height(),
-                            target_format: target.target_format(),
-                            target_device_bytes: target.target_device_bytes(),
-                            coverage: target.coverage(),
-                            post_copyback_rdram: &post_copyback_rdram,
-                        },
-                    )
-                    .map_err(crate::RawDpcVisualCheckpointObservationRefusal::Checkpoint)
-                }
-            };
-            crate::visual_checkpoint_observation::record(
-                crate::RawDpcVisualCheckpointObservation {
-                    task_batch_identity: evidence.identity,
-                    member_ordinal,
-                    result,
-                },
-            );
-        }
     }
     assert_eq!(reservation.remaining(), 0);
     task_batch_phase_census::finish(*task_census_started, *member_count);
@@ -929,6 +843,564 @@ fn finish_raw_dpc_task_batch_via_session(
         render_observation,
         completed_guest_task_observation,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_committed_task_batch_member(
+    real: &mut [u8],
+    member_index: usize,
+    expected_fabric: fn64_runtime::DpcSubmission,
+    submission: fn64_render::ir::SubmissionIdentity,
+    committed: fn64_render::GuestCommittedRawDpc,
+    reservation: &mut fn64_runtime::device::ReservedDpcSubmissionBatch,
+    active: &mut Option<(LiveDpcTransaction, DpcAckGuard)>,
+    render_observation: &mut Option<crate::render_observation::PendingRenderBatchObservation>,
+    visual_evidence: &Option<PendingRawDpcVisualBatchEvidence>,
+) {
+    let publication_census_started = task_batch_phase_census::started();
+    let observation_started = render_observation
+        .as_ref()
+        .map(crate::render_observation::PendingRenderBatchObservation::phase_started);
+    let (mut transaction, ack) = if let Some((transaction, ack)) = active.take() {
+        assert_eq!(
+            transaction
+                .token
+                .expect("initial active DPC transaction was unexpectedly disarmed"),
+            expected_fabric.token,
+            "initial active DPC identity diverged from the token bound into its render plan"
+        );
+        (transaction, ack)
+    } else {
+        let activated = with_host(|host| {
+            host.device_fabric
+                .activate_reserved_dpc_submission(reservation)
+        })
+        .unwrap_or_else(|error| panic!("activating reserved raw-DPC submission: {error}"))
+        .expect("a completed RSP task cannot activate a frozen DPC reservation");
+        assert_eq!(
+            activated, expected_fabric,
+            "activated DPC identity diverged from the token bound into its render plan"
+        );
+        LiveDpcTransaction::new(activated)
+    };
+    transaction.validate_atomic_completion(ack);
+    transaction.with_ready_commit(|ready| {
+        RAW_DPC_SESSION.with(|session_cell| {
+            let mut session = session_cell.borrow_mut();
+            let session = session
+                .as_mut()
+                .expect("task-batch raw-DPC session vanished");
+            let capsule = session
+                .seal_publication(committed, ready)
+                .unwrap_or_else(|error| panic!("task-batch seal_publication: {error}"));
+            RENDER_BACKEND.with(|backend_cell| {
+                backend_cell
+                    .borrow_mut()
+                    .as_mut()
+                    .expect("task-batch raw-DPC backend vanished")
+                    .backend_mut("publish_raw_dpc")
+                    .publish_raw_dpc(capsule)
+            })
+        })
+    });
+    record_rdp_renderer_publication_v1();
+    if let Some(observation) = render_observation.as_mut() {
+        observation.note_publication_cycle(crate::emulated_now());
+    }
+    task_batch_phase_census::finish_phase(
+        task_batch_phase_census::Phase::Publication,
+        publication_census_started,
+    );
+    if let (Some(observation), Some(started)) =
+        (render_observation.as_mut(), observation_started)
+    {
+        observation.finish_publication(started);
+    }
+    if let Some(evidence) = visual_evidence.as_ref() {
+        let member_evidence = &evidence.members[member_index];
+        let member_ordinal =
+            u32::try_from(member_index).expect("raw-DPC visual member ordinal exceeds u32");
+        let target = RENDER_BACKEND.with(|cell| {
+            cell.borrow_mut()
+                .as_mut()
+                .expect("task-batch raw-DPC backend vanished")
+                .backend_mut("take_raw_dpc_visual_target_snapshot")
+                .take_raw_dpc_visual_target_snapshot(submission)
+        });
+        let result = match target {
+            Err(refusal) => Err(crate::RawDpcVisualCheckpointObservationRefusal::Target(
+                refusal,
+            )),
+            Ok(target) => {
+                let vi_registers = capture_raw_dpc_visual_vi_registers();
+                let memory_bytes =
+                    u32::try_from(real.len()).expect("registered RDRAM allocation fits u32");
+                let post_copyback_rdram = fn64_runtime::RdramView::from_storage(real)
+                    .read_logical_bytes(fn64_runtime::RdramAddr::from_offset(0), memory_bytes);
+                fn64_render::raw_dpc_visual_checkpoint_evidence_v1(
+                    fn64_render::RawDpcVisualCheckpointInputV1 {
+                        task_batch_identity: evidence.identity,
+                        member_ordinal,
+                        capture_source:
+                            fn64_render::RawDpcVisualCaptureSource::ExactLiveTransaction,
+                        capture: &member_evidence.capture,
+                        guest_read_plan: &member_evidence.guest_read_plan,
+                        guest_reads: &member_evidence.guest_reads,
+                        vi_registers: Some(vi_registers),
+                        target_address: target.target_address(),
+                        target_width: target.target_width(),
+                        target_height: target.target_height(),
+                        target_format: target.target_format(),
+                        target_device_bytes: target.target_device_bytes(),
+                        coverage: target.coverage(),
+                        post_copyback_rdram: &post_copyback_rdram,
+                    },
+                )
+                .map_err(crate::RawDpcVisualCheckpointObservationRefusal::Checkpoint)
+            }
+        };
+        crate::visual_checkpoint_observation::record(
+            crate::RawDpcVisualCheckpointObservation {
+                task_batch_identity: evidence.identity,
+                member_ordinal,
+                result,
+            },
+        );
+    }
+}
+
+/// One scheduled early publication group (one or more contiguous runs that
+/// share the exact same modeled `WORK_V3` completion cycle `< DpcRetire`).
+pub(crate) struct ScheduledEarlyRunGroup {
+    pub(crate) run_index: u32,
+    pub(crate) deadline: fn64_runtime::EmulatedInstant,
+    pub(crate) run_range: std::ops::Range<usize>,
+}
+
+struct ReadyEarlyRunGroup {
+    run_index: u32,
+    deadline: fn64_runtime::EmulatedInstant,
+    writes: Vec<super::session_dispatch::OwnedValidatedGuestWrite>,
+    deferred_ranges: Vec<fn64_render::ir::PhysicalRange>,
+}
+
+struct CommittedMemberForPublication {
+    member_index: usize,
+    expected_fabric: fn64_runtime::DpcSubmission,
+    submission: fn64_render::ir::SubmissionIdentity,
+    committed: fn64_render::GuestCommittedRawDpc,
+}
+
+/// A multi-run batch whose worker has already been joined at an early
+/// `DpcPublish` deadline. Remaining early runs and final retirement writes stay
+/// buffered on the emulation thread until their scheduled deadlines arrive.
+pub(crate) struct JoinedRawDpcTaskBatch {
+    rdram: usize,
+    reservation: fn64_runtime::device::ReservedDpcSubmissionBatch,
+    active: Option<(LiveDpcTransaction, DpcAckGuard)>,
+    committed_members: Vec<CommittedMemberForPublication>,
+    observations: Vec<RspRdpObservationKind>,
+    full_sync_count: usize,
+    member_count: usize,
+    task_census_started: Option<std::time::Instant>,
+    pub(crate) render_observation: Option<crate::render_observation::PendingRenderBatchObservation>,
+    guest_task_observation: Option<(
+        crate::render_observation::PendingGuestTaskObservation,
+        crate::GuestTaskOutcome,
+    )>,
+    execution_mechanism: Option<fn64_render::RawDpcTaskBatchExecutionMechanism>,
+    worker_span: Option<crate::render_observation::RenderWorkerSpan>,
+    join_cause: Option<crate::RenderBatchJoinCause>,
+    visual_evidence: Option<PendingRawDpcVisualBatchEvidence>,
+    census_command_words: Option<Vec<u32>>,
+    remaining_early_groups: std::collections::VecDeque<ReadyEarlyRunGroup>,
+    final_writes: Vec<super::session_dispatch::OwnedValidatedGuestWrite>,
+    final_deferred_ranges: Vec<fn64_render::ir::PhysicalRange>,
+    published_early_writes: Vec<super::session_dispatch::OwnedValidatedGuestWrite>,
+}
+
+impl JoinedRawDpcTaskBatch {
+    pub(crate) fn census_command_words(&self) -> &[u32] {
+        self.census_command_words.as_deref().unwrap_or(&[])
+    }
+
+    pub(crate) fn next_early_publish_deadline(&self) -> Option<fn64_runtime::EmulatedInstant> {
+        self.remaining_early_groups.front().map(|group| group.deadline)
+    }
+
+    pub(crate) fn publish_next_early_group(&mut self) -> u32 {
+        let group = self
+            .remaining_early_groups
+            .pop_front()
+            .expect("publish_next_early_group called with no remaining early groups");
+        let real = unsafe { renderer_rdram_slice(self.rdram as *mut u8) };
+        if !group.writes.is_empty() || !group.deferred_ranges.is_empty() {
+            let observation_started = self
+                .render_observation
+                .as_ref()
+                .map(crate::render_observation::PendingRenderBatchObservation::phase_started);
+            task_batch_phase_census::timed(task_batch_phase_census::Phase::Copyback, || {
+                super::session_dispatch::apply_owned_validated_guest_writes(
+                    real,
+                    &group.writes,
+                    &group.deferred_ranges,
+                );
+            });
+            if let (Some(observation), Some(started)) =
+                (self.render_observation.as_mut(), observation_started)
+            {
+                observation.finish_copyback(started);
+            }
+            self.published_early_writes.extend(group.writes);
+        }
+        group.run_index
+    }
+
+    pub(crate) fn take_process_exit_guest_task_observation(
+        &mut self,
+    ) -> Option<crate::GuestTaskObservation> {
+        let (observation, _) = self.guest_task_observation.take()?;
+        let batch_id = self
+            .render_observation
+            .as_ref()
+            .expect("guest task raw-DPC queue lost its paired batch observation")
+            .batch_id();
+        Some(observation.complete(
+            crate::GuestTaskOutcome::AbandonedAtProcessExit,
+            crate::emulated_now(),
+            crate::GuestRspDispatchLane::Interpreted,
+            crate::GuestTaskRdpExecution::Unavailable,
+            crate::GuestTaskQueueIdentity::RawDpcTaskBatch { batch_id },
+            crate::RenderBatchHostThread::RdpWorker,
+            self.join_cause,
+        ))
+    }
+
+    pub(crate) fn finalize(
+        mut self,
+    ) -> (
+        fn64_render::DpFullSyncStatus,
+        Option<crate::render_observation::CompletedRenderBatchObservation>,
+    ) {
+        let real = unsafe { renderer_rdram_slice(self.rdram as *mut u8) };
+        // Detect any intervening RDRAM mutation (PI/SI/SP DMA or CPU store)
+        // overlapping an already-published early run BEFORE applying remaining
+        // runs so stale resident targets in the backend are invalidated right
+        // after `publish_raw_dpc`.
+        let mut stale_early_ranges = Vec::new();
+        if !self.published_early_writes.is_empty() {
+            let view = fn64_runtime::RdramView::from_storage(real);
+            let mut scratch = Vec::new();
+            for write in &self.published_early_writes {
+                scratch.resize(write.bytes.len(), 0);
+                view.copy_logical_bytes(
+                    fn64_runtime::RdramAddr::from_offset(write.range.start().get()),
+                    &mut scratch,
+                );
+                if scratch.as_slice() != write.bytes.as_ref() {
+                    stale_early_ranges.push(write.range);
+                }
+            }
+        }
+        // On a `LaterGraphics` pull-in, apply any still-pending early groups
+        // in wire order before the final run.
+        while let Some(group) = self.remaining_early_groups.pop_front() {
+            if !group.writes.is_empty() || !group.deferred_ranges.is_empty() {
+                super::session_dispatch::apply_owned_validated_guest_writes(
+                    real,
+                    &group.writes,
+                    &group.deferred_ranges,
+                );
+            }
+        }
+        if !self.final_writes.is_empty() || !self.final_deferred_ranges.is_empty() {
+            let observation_started = self
+                .render_observation
+                .as_ref()
+                .map(crate::render_observation::PendingRenderBatchObservation::phase_started);
+            task_batch_phase_census::timed(task_batch_phase_census::Phase::Copyback, || {
+                super::session_dispatch::apply_owned_validated_guest_writes(
+                    real,
+                    &self.final_writes,
+                    &self.final_deferred_ranges,
+                );
+            });
+            if let (Some(observation), Some(started)) =
+                (self.render_observation.as_mut(), observation_started)
+            {
+                observation.finish_copyback(started);
+            }
+        }
+        for member in self.committed_members {
+            publish_committed_task_batch_member(
+                real,
+                member.member_index,
+                member.expected_fabric,
+                member.submission,
+                member.committed,
+                &mut self.reservation,
+                &mut self.active,
+                &mut self.render_observation,
+                &self.visual_evidence,
+            );
+        }
+        if !stale_early_ranges.is_empty() {
+            RENDER_BACKEND.with(|backend_cell| {
+                if let Some(backend) = backend_cell.borrow_mut().as_mut() {
+                    let raw = backend.backend_mut("invalidate_gpu_resident_rdram_range");
+                    for &range in &stale_early_ranges {
+                        let _ = raw.invalidate_gpu_resident_rdram_range(range);
+                    }
+                }
+            });
+            for range in stale_early_ranges {
+                super::session_dispatch::remove_gpu_resident_overlapping_pub(
+                    range.start().get(),
+                    range.end(),
+                );
+            }
+        }
+        assert_eq!(self.reservation.remaining(), 0);
+        task_batch_phase_census::finish(self.task_census_started, self.member_count);
+        let completed_guest_task_observation =
+            self.guest_task_observation
+                .take()
+                .map(|(observation, outcome)| {
+                    let batch_id = self
+                        .render_observation
+                        .as_ref()
+                        .expect("guest task raw-DPC queue lost its paired batch observation")
+                        .batch_id();
+                    let host_thread = if self.worker_span.is_some() {
+                        crate::RenderBatchHostThread::RdpWorker
+                    } else {
+                        crate::RenderBatchHostThread::Emulation
+                    };
+                    observation.complete(
+                        outcome,
+                        crate::emulated_now(),
+                        crate::GuestRspDispatchLane::Interpreted,
+                        crate::render_observation::rdp_execution_from_mechanism(
+                            self.execution_mechanism,
+                        ),
+                        crate::GuestTaskQueueIdentity::RawDpcTaskBatch { batch_id },
+                        host_thread,
+                        self.join_cause,
+                    )
+                });
+        let render_observation = self
+            .render_observation
+            .take()
+            .map(|observation| observation.complete(crate::emulated_now()));
+        record_rsp_rdp_observations(self.observations);
+        if let Some(observation) = completed_guest_task_observation {
+            crate::render_observation::record_completed_guest_task(observation);
+        }
+        let full_sync = if self.full_sync_count == 0 {
+            fn64_render::DpFullSyncStatus::NotReached
+        } else {
+            fn64_render::DpFullSyncStatus::Reached
+        };
+        (full_sync, render_observation)
+    }
+}
+
+/// Join and validate every member of a multi-run batch, partitioning validated
+/// writes into their scheduled early publication groups and the final
+/// retirement group without yet copying any byte to RDRAM.
+pub(crate) fn prepare_joined_raw_dpc_task_batch(
+    mut pending: PendingRawDpcTaskBatch,
+    prepared: ThreadedRawDpcBatchExecution,
+    early_groups: Vec<ScheduledEarlyRunGroup>,
+) -> JoinedRawDpcTaskBatch {
+    if let Some(observation) = pending.render_observation.as_mut() {
+        observation.set_worker_span(prepared.worker_span);
+        observation.set_execution_mechanism(prepared.mechanism);
+    }
+    pending.worker_span = prepared.worker_span;
+    pending.execution_mechanism = prepared.mechanism;
+    let prepared = prepared
+        .result
+        .unwrap_or_else(|error| panic!("execute_raw_dpc_task_batch: {error}"));
+    let schedule = pending
+        .run_schedule
+        .take()
+        .expect("early publication groups require a planned BatchRunSchedule");
+    let runs = schedule.into_runs();
+    let real_len = unsafe { renderer_rdram_slice(pending.rdram as *mut u8).len() };
+    assert_eq!(prepared.len(), pending.reserved.len());
+
+    // Mark which members contribute to at least one early run so deferred GPU
+    // surfaces for those members materialize host bytes for early RDRAM copy.
+    let early_run_end = early_groups
+        .last()
+        .map_or(0, |group| group.run_range.end);
+    let mut member_has_early_run = vec![false; pending.member_count];
+    for run in &runs[..early_run_end] {
+        for &(member_index, _) in &run.writes {
+            member_has_early_run[member_index] = true;
+        }
+    }
+
+    let mut committed_members = Vec::with_capacity(prepared.len());
+    let mut member_staged: Vec<
+        std::collections::VecDeque<(
+            fn64_render::ir::ResourceAccess,
+            super::session_dispatch::StagedMemberGuestWrite,
+        )>,
+    > = Vec::with_capacity(prepared.len());
+
+    for (member_index, (member, expected_fabric)) in prepared
+        .into_iter()
+        .zip(pending.reserved.iter().copied())
+        .enumerate()
+    {
+        let submission = member.submission();
+        let observation_started = pending
+            .render_observation
+            .as_ref()
+            .map(crate::render_observation::PendingRenderBatchObservation::phase_started);
+        let staged_writes =
+            task_batch_phase_census::timed(task_batch_phase_census::Phase::StagedWrites, || {
+                RENDER_BACKEND.with(|cell| {
+                    cell.borrow_mut()
+                        .as_mut()
+                        .expect("task-batch raw-DPC backend vanished")
+                        .backend_mut("staged_guest_render_target_writes")
+                        .staged_guest_render_target_writes(submission)
+                })
+            });
+        if let (Some(observation), Some(started)) =
+            (pending.render_observation.as_mut(), observation_started)
+        {
+            observation.finish_staged_writes(started);
+        }
+        let copy_writes = staged_writes.clone();
+        let observation_started = pending
+            .render_observation
+            .as_ref()
+            .map(crate::render_observation::PendingRenderBatchObservation::phase_started);
+        let committed =
+            crate::session_phase_census::timed(crate::session_phase_census::Phase::Commit, || {
+                RAW_DPC_SESSION.with(|cell| {
+                    let mut session = cell.borrow_mut();
+                    let session = session
+                        .as_mut()
+                        .expect("task-batch raw-DPC session vanished");
+                    if staged_writes.is_empty() {
+                        session.commit_zero_guest_writes(member)
+                    } else {
+                        session.commit_guest_render_target_writes(member, staged_writes)
+                    }
+                    .unwrap_or_else(|error| panic!("task-batch guest commit: {error}"))
+                })
+            });
+        if let (Some(observation), Some(started)) =
+            (pending.render_observation.as_mut(), observation_started)
+        {
+            observation.finish_commit(started);
+        }
+        let validated = if copy_writes.is_empty() {
+            Vec::new()
+        } else {
+            super::session_dispatch::extract_and_validate_member_guest_writes(
+                real_len,
+                submission,
+                &copy_writes,
+                member_has_early_run[member_index],
+            )
+        };
+        let queue = copy_writes
+            .into_iter()
+            .zip(validated)
+            .map(|(write, staged)| (write.access(), staged))
+            .collect();
+        member_staged.push(queue);
+        committed_members.push(CommittedMemberForPublication {
+            member_index,
+            expected_fabric,
+            submission,
+            committed,
+        });
+    }
+
+    let mut take_run_writes =
+        |run: &fn64_render::ScheduledTargetRun,
+         writes_out: &mut Vec<super::session_dispatch::OwnedValidatedGuestWrite>,
+         deferred_out: &mut Vec<fn64_render::ir::PhysicalRange>| {
+            for &(member_index, expected_access) in &run.writes {
+                let (actual_access, staged) = member_staged[member_index]
+                    .pop_front()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "BatchRunSchedule expected a guest write for member {member_index} \
+                             ({expected_access:?}) but staged writes ended early"
+                        )
+                    });
+                assert_eq!(
+                    actual_access, expected_access,
+                    "BatchRunSchedule write access diverged from staged guest write for member \
+                     {member_index}"
+                );
+                match staged {
+                    super::session_dispatch::StagedMemberGuestWrite::Materialized(write) => {
+                        writes_out.push(write);
+                    }
+                    super::session_dispatch::StagedMemberGuestWrite::Deferred(range) => {
+                        deferred_out.push(range);
+                    }
+                }
+            }
+        };
+
+    let mut remaining_early_groups = std::collections::VecDeque::with_capacity(early_groups.len());
+    for group in early_groups {
+        let mut writes = Vec::new();
+        let mut deferred_ranges = Vec::new();
+        for run in &runs[group.run_range] {
+            take_run_writes(run, &mut writes, &mut deferred_ranges);
+        }
+        remaining_early_groups.push_back(ReadyEarlyRunGroup {
+            run_index: group.run_index,
+            deadline: group.deadline,
+            writes,
+            deferred_ranges,
+        });
+    }
+    let mut final_writes = Vec::new();
+    let mut final_deferred_ranges = Vec::new();
+    for run in &runs[early_run_end..] {
+        take_run_writes(run, &mut final_writes, &mut final_deferred_ranges);
+    }
+    for (member_index, remaining) in member_staged.iter().enumerate() {
+        assert!(
+            remaining.is_empty(),
+            "member {member_index} had {} staged guest write(s) unclaimed by BatchRunSchedule",
+            remaining.len()
+        );
+    }
+
+    JoinedRawDpcTaskBatch {
+        rdram: pending.rdram,
+        reservation: pending.reservation,
+        active: pending.active,
+        committed_members,
+        observations: pending.observations,
+        full_sync_count: pending.full_sync_count,
+        member_count: pending.member_count,
+        task_census_started: pending.task_census_started,
+        render_observation: pending.render_observation,
+        guest_task_observation: pending.guest_task_observation,
+        execution_mechanism: pending.execution_mechanism,
+        worker_span: pending.worker_span,
+        join_cause: pending.join_cause,
+        visual_evidence: pending.visual_evidence,
+        census_command_words: pending.census_command_words,
+        remaining_early_groups,
+        final_writes,
+        final_deferred_ranges,
+        published_early_writes: Vec::new(),
+    }
 }
 
 pub(crate) fn poll_pending_raw_dpc_task_batch(

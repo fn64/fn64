@@ -442,21 +442,29 @@ pub(super) fn stage_color_commands(
     }
 
     // Partition the stream-ordered schedule into contiguous runs sharing the
-    // same command-position `SetColorImage` (e.g. Z-buffer clear followed by
-    // color-buffer clear + draws). Single-target packets stay a 1-run fast path.
-    let mut runs: Vec<(ColorImage, Vec<(u32, ColorCommandKind)>)> = Vec::new();
-    for entry @ (_, kind) in schedule {
+    // same command-position `SetColorImage` and `FullSync` epoch (e.g. Z-buffer
+    // clear followed by color-buffer clear + draws, or draws separated by an
+    // intermediate `FullSync`). Single-target packets stay a 1-run fast path.
+    type ColorRun = ((ColorImage, usize), Vec<(u32, ColorCommandKind)>);
+    let mut runs: Vec<ColorRun> = Vec::new();
+    for entry @ (command_index, kind) in schedule {
         let image = command_color_image(&collector.plan, kind)
             .ok_or(WgpuRawDpcExecutionError::NoStagedColorImage)?;
-        if let Some((last_image, last_run)) = runs.last_mut() {
-            if *last_image == image {
+        let full_sync_epoch = collector
+            .plan
+            .full_sync_sites
+            .partition_point(|(sync_index, _)| *sync_index < command_index);
+        let run_key = (image, full_sync_epoch);
+        if let Some((last_key, last_run)) = runs.last_mut() {
+            if *last_key == run_key {
                 last_run.push(entry);
                 continue;
             }
         }
-        runs.push((image, vec![entry]));
+        runs.push((run_key, vec![entry]));
     }
-    let (final_image, schedule) = runs.pop().expect("non-empty schedule produces at least one run");
+    let ((final_image, _), schedule) =
+        runs.pop().expect("non-empty schedule produces at least one run");
     // Flush any active ordered CPU color accumulator BEFORE staging prior
     // target runs so `stage_prior_target_run` observes the exact latest
     // resident generation and bytes committed by earlier members in the same
@@ -489,7 +497,7 @@ pub(super) fn stage_color_commands(
     let mut prior_guest_writes = Vec::new();
     let mut depth_workspace = PacketDepthWorkspace::default();
     let mut packet_prior_batch = (!runs.is_empty()).then(ColorTargetExecutionBatch::new);
-    for (run_image, run_schedule) in runs {
+    for ((run_image, _), run_schedule) in runs {
         let run_key = color_target_key_for_image(collector, packet, run_image)?;
         materialize_gpu_overlapping_into_registry(collector, run_key.range())?;
         materialize_cpu_depth_sources(collector, run_key, &run_schedule)?;

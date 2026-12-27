@@ -23,6 +23,7 @@ state_struct!(PendingSpDma { token, request });
 state_struct!(DpcCounter24 { 0 });
 state_struct!(DpcRegisters { start, end, current, status, clock, busy, pipe_busy, tmem_busy });
 state_struct!(PendingDpcRetirement { token, deadline, completion, redeemed });
+state_struct!(PendingDpcPublication { retirement_token, event_token, run, deadline, redeemed });
 state_struct!(PifDmaLatch { joybus_frame_configured });
 
 state_enum!(DpcSubmissionSource { 0 => Rdram, 1 => Dmem });
@@ -55,6 +56,7 @@ state_enum!(DeviceEvent {
     7 => SpSignal { token token, command command },
     8 => Dp { token token },
     9 => DpcRetire { token token },
+    10 => DpcPublish { token token, run run },
 });
 
 state_owner! {
@@ -84,6 +86,7 @@ state_owner! {
             dpc: DpcRegisters,
             stalled_dpc: Option<StalledDpc>,
             pending_dpc_retirements: VecDeque<PendingDpcRetirement>,
+            pending_dpc_publications: VecDeque<PendingDpcPublication>,
             si_dram_addr: RdramAddr,
             si_dma_error: bool,
             pending_si: Option<PendingSi>,
@@ -158,7 +161,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     pub fn save_blocker(&self) -> Option<SaveBlocker> {
         if self.pending_dpc.is_some() {
             Some(SaveBlocker::Busy("a DPC submission is executing"))
-        } else if self.pending_dpc_retirements.iter().any(|entry| !entry.redeemed) {
+        } else if self.pending_dpc_retirements.iter().any(|entry| !entry.redeemed)
+            || self.pending_dpc_publications.iter().any(|entry| !entry.redeemed)
+        {
             Some(SaveBlocker::Busy("a DPC batch is waiting for the renderer"))
         } else {
             None

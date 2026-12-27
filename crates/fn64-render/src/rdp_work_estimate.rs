@@ -349,6 +349,14 @@ impl RdpWorkWalker {
     /// state. Once its other bytes arrive, pass it again from its first word,
     /// as `fn64-abi` does for a parked command.
     pub fn walk(&mut self, words: &[u32]) -> Result<RawRdpScan<RdpWork, usize>, RenderError> {
+        self.walk_with(words, |_, _, _| {})
+    }
+
+    pub(crate) fn walk_with(
+        &mut self,
+        words: &[u32],
+        mut observed: impl FnMut(usize, u8, &RdpWork),
+    ) -> Result<RawRdpScan<RdpWork, usize>, RenderError> {
         let byte_len = size_of_val(words);
         let mut work = RdpWork::default();
         let mut index = 0;
@@ -373,9 +381,14 @@ impl RdpWorkWalker {
             };
             work.command_words += u64::from(width / 8);
             self.command(command, &mut work);
+            observed(index * size_of::<u32>(), wire_opcode, &work);
             index = end;
         }
         Ok(RawRdpScan::Complete(work))
+    }
+
+    pub(crate) const fn color_image_words(&self) -> Option<[u32; 2]> {
+        self.color_image
     }
 
     fn command(&mut self, command: &[u32], work: &mut RdpWork) {

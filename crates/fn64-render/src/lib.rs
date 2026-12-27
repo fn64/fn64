@@ -42,6 +42,7 @@ mod presentation_geometry;
 mod raw_dpc_batch;
 mod rdp_completion;
 mod rdp_retirement_estimate;
+mod rdp_run_schedule;
 mod rdp_work_estimate;
 mod render_ir;
 mod settings;
@@ -91,6 +92,7 @@ pub use rdp_retirement_estimate::{
     estimate_rdp_retirement_cycles, RawDpcWorkloadInputs, RdpCostModel, RdpCpuCycles,
     RdpRetirementModel, RdpRetirementPolicyId,
 };
+pub use rdp_run_schedule::{BatchRunPlanner, BatchRunSchedule, ScheduledTargetRun};
 pub use rdp_work_estimate::{RdpWork, RdpWorkModel, RdpWorkTerms, RdpWorkWalker};
 pub use render_ir::{
     decode_raw_dpc_capture, ir_effect_content_digest, new_raw_dpc_roles,

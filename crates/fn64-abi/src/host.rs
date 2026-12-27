@@ -140,26 +140,26 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
             hold_or_trap_on_missing_poll(wait, boundary, target);
             return vi_retrace_ticks;
         }
-        // When an authoritative SI poll shares `boundary` AFTER earlier
-        // same-cycle events (e.g. SP-to-RDRAM DMA) but BEFORE an unjoined
-        // DPC retirement at `boundary`, execute only the events ordered before
-        // `DpcRetire` first so SI is gated at its own turn without
-        // prematurely joining or copying back the later DPC batch on `Missing`.
-        if crate::si::authoritative_controller_input_installed()
-            && with_host(|host| {
-                host.device_fabric
-                    .has_pending_pif_before_unjoined_dpc_at(fn64_runtime::EmulatedInstant::new(
-                        boundary,
-                    ))
-            })
-        {
+        // Exact interleaving closed here: when ANY device event (such as a PI
+        // DMA block landing, SP DMA, or an authoritative SI poll) shares
+        // `boundary` STRICTLY BEFORE an unjoined `DpcPublish` or `DpcRetire`
+        // in the fabric's `(deadline, sequence)` queue, execute those earlier
+        // events first. Otherwise renderer settlement would copy pixels before
+        // earlier-queued DMAs at the same cycle (inverting last-writer order on
+        // exact ties) or join ahead of a gated missing SI poll.
+        if with_host(|host| {
+            host.device_fabric
+                .has_pending_event_before_unjoined_dpc_at(fn64_runtime::EmulatedInstant::new(
+                    boundary,
+                ))
+        }) {
             with_executor(|exec| exec.advance_clock_to(boundary));
             let ticks = crate::pi::advance_device_time_before_dpc_retire(boundary);
             #[cfg(feature = "recomp-rs")]
             crate::recompiled::exception_forensics::note_vi_interrupts(ticks);
             vi_retrace_ticks = vi_retrace_ticks
                 .checked_add(ticks)
-                .expect("VI retrace count overflow during pre-DPC authoritative SI gate");
+                .expect("VI retrace count overflow during pre-DPC same-cycle advance");
             if let Some(wait) = crate::si::take_controller_gate_hold() {
                 hold_or_trap_on_missing_poll(wait, boundary, target);
                 return vi_retrace_ticks;
@@ -252,6 +252,7 @@ fn hold_or_trap_on_missing_poll(
 /// field (see `present_render_backend`). Worker speed therefore never changes
 /// which guest cycle observes the batch.
 fn settle_renderer_before_boundary(boundary: u64) {
+    crate::task_dispatch::publish_due_async_lle_render_runs(boundary);
     if crate::task_dispatch::async_retirement_deadline()
         .is_some_and(|deadline| deadline.get() <= boundary)
     {
@@ -2888,7 +2889,7 @@ mod simulation_digest {
         kind
     });
     variants!(ScheduledDeviceEventKind {
-        0 => Pi, 1 => Ai, 2 => Si, 3 => PifControl, 4 => SpDma, 5 => Vi, 6 => Sp, 7 => Dp, 8 => DpcRetire, 9 => SpSignal(command),
+        0 => Pi, 1 => Ai, 2 => Si, 3 => PifControl, 4 => SpDma, 5 => Vi, 6 => Sp, 7 => Dp, 8 => DpcRetire, 9 => SpSignal(command), 10 => DpcPublish,
     });
     structure!(PendingEepromWriteSnapshot {
         offset,

@@ -29,6 +29,8 @@ use super::audio_priority_join::{
 };
 use super::*;
 
+mod graphics_pi;
+
 const MEMBER0: (u32, u32) = (0x100, 0x120);
 const MEMBER1: (u32, u32) = (0x200, 0x228);
 const DPC_BUSY_BITS: u32 = fn64_runtime::DPC_STATUS_END_VALID

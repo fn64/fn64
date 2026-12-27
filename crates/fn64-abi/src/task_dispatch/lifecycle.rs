@@ -1237,8 +1237,16 @@ pub(crate) fn step_hle_render_chunk() {
 
 /// One graphics task's raw-DPC batch running on the renderer worker, with
 /// the device-fabric retirement it must redeem before that deadline.
+enum ScheduledRawDpcStage {
+    Running {
+        pending: Box<PendingRawDpcTaskBatch>,
+        early_groups: Vec<ScheduledEarlyRunGroup>,
+    },
+    Joined(Box<JoinedRawDpcTaskBatch>),
+}
+
 pub(crate) struct ScheduledRawDpcTaskBatch {
-    pending: Option<PendingRawDpcTaskBatch>,
+    stage: Option<ScheduledRawDpcStage>,
     retirement: Option<fn64_runtime::DpcRetirementTicket>,
     /// Device-fabric instant of the handoff, when the deadline was committed.
     scheduled_at: fn64_runtime::EmulatedInstant,
@@ -1252,22 +1260,59 @@ impl ScheduledRawDpcTaskBatch {
             .deadline()
     }
 
+    fn next_early_publish_deadline(&self) -> Option<fn64_runtime::EmulatedInstant> {
+        match self.stage.as_ref()? {
+            ScheduledRawDpcStage::Running { early_groups, .. } => {
+                early_groups.first().map(|group| group.deadline)
+            }
+            ScheduledRawDpcStage::Joined(joined) => joined.next_early_publish_deadline(),
+        }
+    }
+
+    fn census_command_words(&self) -> &[u32] {
+        match self.stage.as_ref() {
+            Some(ScheduledRawDpcStage::Running { pending, .. }) => pending.census_command_words(),
+            Some(ScheduledRawDpcStage::Joined(joined)) => joined.census_command_words(),
+            None => &[],
+        }
+    }
+
+    fn take_render_observation(
+        &mut self,
+    ) -> Option<crate::render_observation::PendingRenderBatchObservation> {
+        match self.stage.as_mut()? {
+            ScheduledRawDpcStage::Running { pending, .. } => pending.render_observation.take(),
+            ScheduledRawDpcStage::Joined(joined) => joined.render_observation.take(),
+        }
+    }
+
+    fn take_process_exit_guest_task_observation(&mut self) -> Option<crate::GuestTaskObservation> {
+        match self.stage.as_mut()? {
+            ScheduledRawDpcStage::Running { pending, .. } => {
+                pending.take_process_exit_guest_task_observation()
+            }
+            ScheduledRawDpcStage::Joined(joined) => {
+                joined.take_process_exit_guest_task_observation()
+            }
+        }
+    }
+
     fn into_parts(
         mut self,
     ) -> (
-        PendingRawDpcTaskBatch,
+        ScheduledRawDpcStage,
         fn64_runtime::DpcRetirementTicket,
         fn64_runtime::EmulatedInstant,
     ) {
-        let pending = self
-            .pending
+        let stage = self
+            .stage
             .take()
-            .expect("scheduled raw-DPC batch missing pending batch");
+            .expect("scheduled raw-DPC batch missing stage");
         let retirement = self
             .retirement
             .take()
             .expect("scheduled raw-DPC batch missing retirement ticket");
-        (pending, retirement, self.scheduled_at)
+        (stage, retirement, self.scheduled_at)
     }
 }
 
@@ -1314,10 +1359,46 @@ pub(crate) fn schedule_raw_dpc_task_batch(mut pending: PendingRawDpcTaskBatch, s
     let cap = field.unwrap_or(u64::MAX).max(floor);
     let latency = estimate.get().clamp(floor, cap);
     let scheduled_at = with_host(|host| host.device_fabric.now());
-    let retirement = crate::pi::hand_off_live_dpc_batch(
+
+    let mut early_groups = Vec::new();
+    let mut early_latencies = Vec::new();
+    if let Some(schedule) = pending.run_schedule.as_ref() {
+        let runs = schedule.runs();
+        if runs.len() >= 2 {
+            // Early runs are all runs before the final run whose modeled
+            // prefix finishes strictly before `latency`. Coalesce runs that
+            // share the exact same cycle so each cycle holds at most one
+            // unjoined DPC publication event.
+            let mut idx = 0usize;
+            while idx + 1 < runs.len() {
+                let prefix = runs[idx].prefix_cycles.get();
+                if prefix == 0 || prefix >= latency {
+                    break;
+                }
+                let start = idx;
+                while idx + 1 < runs.len() && runs[idx].prefix_cycles.get() == prefix {
+                    idx += 1;
+                }
+                let run_index =
+                    u32::try_from(early_groups.len()).expect("early run group index exceeds u32");
+                let deadline = scheduled_at
+                    .checked_add(fn64_runtime::Cycles::new(prefix))
+                    .expect("early DPC publication deadline overflow");
+                early_groups.push(ScheduledEarlyRunGroup {
+                    run_index,
+                    deadline,
+                    run_range: start..idx,
+                });
+                early_latencies.push(fn64_runtime::Cycles::new(prefix));
+            }
+        }
+    }
+
+    let retirement = crate::pi::hand_off_live_dpc_batch_with_publications(
         pending.first_dpc_token(),
         fn64_runtime::Cycles::new(latency),
         pending.retirement_completion(),
+        &early_latencies,
     )
     .unwrap_or_else(|error| panic!("handing off raw-DPC task batch: {error}"));
     if fn64_runtime::rcp_trace::active() {
@@ -1345,7 +1426,10 @@ pub(crate) fn schedule_raw_dpc_task_batch(mut pending: PendingRawDpcTaskBatch, s
         );
     }
     let scheduled = ScheduledRawDpcTaskBatch {
-        pending: Some(pending),
+        stage: Some(ScheduledRawDpcStage::Running {
+            pending: Box::new(pending),
+            early_groups,
+        }),
         retirement: Some(retirement),
         scheduled_at,
     };
@@ -1365,6 +1449,89 @@ pub(crate) fn async_retirement_deadline() -> Option<fn64_runtime::EmulatedInstan
             .as_ref()
             .map(ScheduledRawDpcTaskBatch::deadline)
     })
+}
+
+/// Publish any early target-run groups whose deterministic `DpcPublish`
+/// deadline is due at or before `boundary`.
+///
+/// On the first due early group, privately joins the worker thread (with guest
+/// time stopped), validates and buffers every run's writes, writes the due
+/// group to RDRAM, and redeems its `DpcPublish` event while keeping the batch
+/// parked (`async_lle_render_pending() == true`, save-state `Busy`,
+/// `DPC_STATUS_CMD_BUSY` set) until `DpcRetire`.
+pub(crate) fn publish_due_async_lle_render_runs(boundary: u64) {
+    let due = ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(ScheduledRawDpcTaskBatch::next_early_publish_deadline)
+            .is_some_and(|deadline| deadline.get() <= boundary)
+    });
+    if !due {
+        return;
+    }
+    let Some(mut scheduled) = ASYNC_LLE_RENDER_CONTINUATION.with(|cell| cell.borrow_mut().take())
+    else {
+        return;
+    };
+    let stage = scheduled
+        .stage
+        .take()
+        .expect("scheduled raw-DPC batch missing stage");
+    let mut joined = match stage {
+        ScheduledRawDpcStage::Running {
+            mut pending,
+            early_groups,
+        } => {
+            pending.note_join(crate::RenderBatchJoinCause::RdpDeadline);
+            let started = std::time::Instant::now();
+            #[cfg(feature = "field-costs")]
+            let joining = fn64_runtime::field_costs::sound(fn64_runtime::field_costs::Sound::Join);
+            let prepared = poll_raw_dpc_worker(true)
+                .expect("a blocking raw-DPC worker poll must return completed execution");
+            #[cfg(feature = "field-costs")]
+            drop(joining);
+            let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            RDP_DEADLINE_STALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
+            RDP_DEADLINE_STALL_NS.with(|cell| cell.set(cell.get().saturating_add(elapsed)));
+            if time_pump_stages() {
+                note_nested_stage(elapsed);
+                note_render_join_wait(crate::RenderBatchJoinCause::RdpDeadline, elapsed);
+            }
+            rdp_cost_shadow::joined(
+                crate::RenderBatchJoinCause::RdpDeadline,
+                std::time::Duration::from_nanos(elapsed),
+            );
+            Box::new(prepare_joined_raw_dpc_task_batch(
+                *pending,
+                prepared,
+                early_groups,
+            ))
+        }
+        ScheduledRawDpcStage::Joined(joined) => joined,
+    };
+    let retirement = scheduled
+        .retirement
+        .as_ref()
+        .expect("scheduled raw-DPC batch missing retirement ticket");
+    while joined
+        .next_early_publish_deadline()
+        .is_some_and(|deadline| deadline.get() <= boundary)
+    {
+        let run_index = joined.publish_next_early_group();
+        with_host(|host| {
+            host.device_fabric
+                .redeem_dpc_publication(retirement, run_index)
+        })
+        .unwrap_or_else(|error| panic!("redeeming early raw-DPC publication: {error}"));
+    }
+    scheduled.stage = Some(ScheduledRawDpcStage::Joined(joined));
+    ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
+        assert!(
+            cell.borrow().is_none(),
+            "re-parking joined raw-DPC batch collided with another batch"
+        );
+        cell.replace(Some(scheduled));
+    });
 }
 
 /// Blocking join of the outstanding batch, then redemption of its retirement.
@@ -1392,36 +1559,42 @@ pub(crate) fn join_async_lle_render_task(cause: crate::RenderBatchJoinCause) {
     else {
         return;
     };
-    let (mut pending, mut retirement, scheduled_at) = scheduled.into_parts();
+    let (stage, mut retirement, scheduled_at) = scheduled.into_parts();
     assert_ne!(
         cause,
         crate::RenderBatchJoinCause::ViVisibility,
         "a VI edge before the retirement deadline presents the previous field instead of joining"
     );
-    pending.note_join(cause);
-    let started = (cause == crate::RenderBatchJoinCause::RdpDeadline
-        || time_pump_stages()
-        || rdp_cost_shadow::armed())
-    .then(std::time::Instant::now);
-    #[cfg(feature = "field-costs")]
-    let joining = fn64_runtime::field_costs::sound(fn64_runtime::field_costs::Sound::Join);
-    let result = poll_pending_raw_dpc_task_batch(pending, true);
-    #[cfg(feature = "field-costs")]
-    drop(joining);
-    if let Some(started) = started {
-        let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        if cause == crate::RenderBatchJoinCause::RdpDeadline {
-            RDP_DEADLINE_STALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
-            RDP_DEADLINE_STALL_NS.with(|cell| cell.set(cell.get().saturating_add(elapsed)));
+    let (full_sync, render_observation) = match stage {
+        ScheduledRawDpcStage::Running { mut pending, .. } => {
+            pending.note_join(cause);
+            let started = (cause == crate::RenderBatchJoinCause::RdpDeadline
+                || time_pump_stages()
+                || rdp_cost_shadow::armed())
+            .then(std::time::Instant::now);
+            #[cfg(feature = "field-costs")]
+            let joining = fn64_runtime::field_costs::sound(fn64_runtime::field_costs::Sound::Join);
+            let result = poll_pending_raw_dpc_task_batch(*pending, true);
+            #[cfg(feature = "field-costs")]
+            drop(joining);
+            if let Some(started) = started {
+                let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                if cause == crate::RenderBatchJoinCause::RdpDeadline {
+                    RDP_DEADLINE_STALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
+                    RDP_DEADLINE_STALL_NS.with(|cell| cell.set(cell.get().saturating_add(elapsed)));
+                }
+                if time_pump_stages() {
+                    note_nested_stage(elapsed);
+                    note_render_join_wait(cause, elapsed);
+                }
+                rdp_cost_shadow::joined(cause, std::time::Duration::from_nanos(elapsed));
+            }
+            let Err((full_sync, render_observation)) = result else {
+                unreachable!("a blocking raw-DPC join cannot leave the batch pending")
+            };
+            (full_sync, render_observation)
         }
-        if time_pump_stages() {
-            note_nested_stage(elapsed);
-            note_render_join_wait(cause, elapsed);
-        }
-        rdp_cost_shadow::joined(cause, std::time::Duration::from_nanos(elapsed));
-    }
-    let Err((full_sync, render_observation)) = result else {
-        unreachable!("a blocking raw-DPC join cannot leave the batch pending")
+        ScheduledRawDpcStage::Joined(joined) => joined.finalize(),
     };
     assert_eq!(
         full_sync == fn64_render::DpFullSyncStatus::Reached,
@@ -1512,14 +1685,12 @@ fn note_render_join_census(
     let rdram_bytes = u32::try_from(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE).unwrap_or(u32::MAX);
     ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
         if let Some(scheduled) = cell.borrow().as_ref() {
-            if let Some(pending) = scheduled.pending.as_ref() {
-                crate::task_dispatch::render_join_census::note_join(
-                    header,
-                    pending.census_command_words(),
-                    rdram_bytes,
-                    cause,
-                );
-            }
+            crate::task_dispatch::render_join_census::note_join(
+                header,
+                scheduled.census_command_words(),
+                rdram_bytes,
+                cause,
+            );
         }
     });
 }
@@ -2520,12 +2691,7 @@ pub fn take_process_exit_render_batch_incomplete_observation(
     crate::render_observation::record_process_exit_pending_render_batch_dp(crate::emulated_now());
     ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
         let mut pending = cell.borrow_mut();
-        let observation = pending
-            .as_mut()?
-            .pending
-            .as_mut()?
-            .render_observation
-            .take()?;
+        let observation = pending.as_mut()?.take_render_observation()?;
         // Exact terminal interleaving: consume only the diagnostic metadata.
         // The continuation and renderer worker remain untouched; polling here
         // could publish guest writes or device completion solely for tracing.
@@ -2576,8 +2742,7 @@ pub fn take_process_exit_guest_task_observations() -> Vec<crate::GuestTaskObserv
         if let Some(observation) = cell
             .borrow_mut()
             .as_mut()
-            .and_then(|scheduled| scheduled.pending.as_mut())
-            .and_then(PendingRawDpcTaskBatch::take_process_exit_guest_task_observation)
+            .and_then(ScheduledRawDpcTaskBatch::take_process_exit_guest_task_observation)
         {
             observations.push(observation);
         }
