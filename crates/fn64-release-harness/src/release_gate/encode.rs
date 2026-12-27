@@ -1578,10 +1578,16 @@ fn try_encode_device_component(
         None => out.push(0),
     }
     match snapshot.pending_si {
-        Some(fn64_runtime::PendingSiSnapshot::Dma { token, request }) => {
+        Some(fn64_runtime::PendingSiSnapshot::Dma {
+            token,
+            request,
+            staged_write,
+        }) => {
             out.push(1);
             push_u64(&mut out, token);
             encode_si_request(&mut out, request);
+            // Bound in live `fn64_abi::host` simulation digests only.
+            let _ = staged_write;
         }
         Some(fn64_runtime::PendingSiSnapshot::PifControl { token, command }) => {
             out.push(2);

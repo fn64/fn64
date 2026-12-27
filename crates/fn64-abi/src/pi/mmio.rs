@@ -1115,6 +1115,41 @@ pub(crate) unsafe fn submit_live_ai_dma(
     Ok(())
 }
 
+fn read_live_si_dma_write_bytes(
+    rdram: *mut u8,
+    rdram_len: usize,
+    dram_addr: RdramAddr,
+) -> [u8; 64] {
+    assert!(
+        !rdram.is_null(),
+        "SI DramToPif DMA start has a null RDRAM pointer"
+    );
+    let offset = dram_addr.offset() as usize;
+    let end = offset
+        .checked_add(64)
+        .expect("SI DramToPif DMA RDRAM range overflow");
+    assert!(
+        end <= rdram_len,
+        "SI DramToPif DMA logical RDRAM range [{offset:#x}, {end:#x}) exceeds allocation length {rdram_len:#x}"
+    );
+    let storage_end = end
+        .checked_add(3)
+        .expect("SI DramToPif DMA storage extent overflow")
+        & !3;
+    assert!(
+        storage_end <= rdram_len,
+        "SI DramToPif DMA storage range end {storage_end:#x} exceeds allocation length {rdram_len:#x}"
+    );
+    // SAFETY: non-null live process RDRAM allocation and full XOR-3 storage
+    // range `[offset..storage_end)` were validated above.
+    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+    std::array::from_fn(|index| {
+        let logical = u32::try_from(offset + index).expect("SI DramToPif DMA address exceeds u32");
+        // SAFETY: `storage_end <= rdram_len` covers every `logical ^ 3` index.
+        unsafe { storage.read_u8(RdramAddr::from_offset(logical)) }
+    })
+}
+
 pub(crate) fn start_live_si_dma(
     request: fn64_runtime::SiDmaRequest,
     owner: PendingSiCompletionOwner,
@@ -1129,6 +1164,13 @@ pub(crate) fn start_live_si_dma(
     );
     with_host(|host| {
         host.device_fabric.start_si_dma(request)?;
+        if request.kind == fn64_runtime::SiDmaKind::DramToPif {
+            let PendingSiCompletionOwner::ProcessRdram { rdram, rdram_len } = owner else {
+                panic!("DramToPif SI DMA requires ProcessRdram completion ownership");
+            };
+            let staged = read_live_si_dma_write_bytes(rdram, rdram_len, request.dram_addr);
+            host.device_fabric.stage_pending_si_write(staged);
+        }
         assert!(
             host.pending_si_completion.is_none(),
             "SI hardware accepted a request while prior completion ownership remained live"
@@ -1548,6 +1590,10 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
             let request = fabric
                 .pending_si_request()
                 .expect("SI start register write succeeded without a pending transfer");
+            if request.kind == fn64_runtime::SiDmaKind::DramToPif {
+                let staged = read_live_si_dma_write_bytes(rdram, rdram_len, request.dram_addr);
+                fabric.stage_pending_si_write(staged);
+            }
             host.pending_si_completion = Some(PendingSiCompletion {
                 request,
                 owner: PendingSiCompletionOwner::ProcessRdram { rdram, rdram_len },

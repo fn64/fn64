@@ -1346,6 +1346,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 if let Some(PendingSi::Dma {
                     token: pending,
                     request,
+                    ..
                 }) = self.pending_si
                 {
                     if pending == token
@@ -1374,6 +1375,13 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         PiBytes::Blocks(progress) => {
                             let landing = self.next_pi_block(request, progress);
                             self.pi_dma.land_blocks(rdram, request, progress.landed..landing.end);
+                            if request.direction == DmaDirection::ToRdram {
+                                self.refresh_staged_si_write_range(
+                                    rdram,
+                                    request.dram_addr.offset() as usize + progress.landed as usize,
+                                    (landing.end - progress.landed) as usize,
+                                );
+                            }
                             if !landing.last {
                                 let progress = PiBlockProgress { landed: landing.end, ..progress };
                                 let next = self.next_pi_block(request, progress).lands_at;
@@ -1402,6 +1410,13 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                                 .map_err(DeviceFault::PiTransfer)?;
                             self.pi_dma
                                 .record_sram_dma_commit(Cycles::new(self.now.get()), completion);
+                            if request.direction == DmaDirection::ToRdram {
+                                self.refresh_staged_si_write_range(
+                                    rdram,
+                                    request.dram_addr.offset() as usize,
+                                    completion.len as usize,
+                                );
+                            }
                             self.record(DeviceTraceKind::PiBytesCommitted(request));
                             completion
                         }
@@ -1496,7 +1511,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     if pending.token() != token {
                         continue;
                     }
-                    let PendingSi::Dma { request, .. } = pending else {
+                    let PendingSi::Dma {
+                        request,
+                        staged_write,
+                        ..
+                    } = pending
+                    else {
                         continue;
                     };
                     match request.kind {
@@ -1507,11 +1527,15 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         // with reads alone (public n64brew PIF-NUS "Joybus frame";
                         // ISC ares `PIF::intA`/`joyRun`).
                         SiDmaKind::DramToPif => {
-                            let bytes =
-                                rdram.dma_read_bytes_flat(request.dram_addr.offset() as usize, 64);
+                            let bytes = staged_write.unwrap_or_else(|| {
+                                rdram
+                                    .dma_read_bytes_flat(request.dram_addr.offset() as usize, 64)
+                                    .try_into()
+                                    .expect("64-byte SI DMA")
+                            });
                             self.pif_latch.store(
                                 &mut self.pif_ram,
-                                bytes.as_slice().try_into().expect("64-byte SI DMA"),
+                                &bytes,
                                 Cycles::new(self.now.get()),
                             )?;
                         }
@@ -1632,6 +1656,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                                         offset,
                                         &line[..installed],
                                     );
+                                    self.refresh_staged_si_write_range(rdram, offset, installed);
                                 }
                             }
                         }

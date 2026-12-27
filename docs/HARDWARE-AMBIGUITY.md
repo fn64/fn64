@@ -2206,3 +2206,48 @@ that path.
   f83f ffc1` from `0x1000`) steady across fields on hardware, vary low origin
   bits 0–7, verify 24-bit register readback separately from captured pixels,
   and distinguish 8-, 4-, and 2-byte floors from unaligned byte reads.
+
+## 63. SI `DramToPif` source snapshot at admission
+
+- **Decision.** When a live `SiDmaKind::DramToPif` (`SI_PIF_ADDR_WR64B_REG`
+  or `start_live_si_dma`) transfer is admitted, `fn64-abi`
+  (`crates/fn64-abi/src/pi/mmio.rs`) snapshots the 64-byte source block from
+  process RDRAM across cache models (both Play and `--exact-cache`) and stages
+  it in `PendingSi::Dma.staged_write` via
+  `DeviceFabric::stage_pending_si_write`
+  (`crates/fn64-runtime/src/device/fabric.rs`). At `DeviceEvent::Si`
+  completion (`now + 6,000` master cycles,
+  `crates/fn64-runtime/src/device/fabric_ops.rs`), the fabric commits those
+  staged bytes into `pif_ram` via `pif_latch.store`, keeping SI busy/error
+  status, 6,000-cycle latency, and `MI_INTR_SI` timing unchanged. Earlier
+  deadline device-to-RDRAM DMA commits (SP `RspToRdram` and PI `ToRdram`
+  deadline commits) that overlap the pending SI source range refresh the
+  overlapping staged bytes (`refresh_staged_si_write_range`) so same-cycle DMA
+  ordering remains coherent. Save-state format rises to 19, simulation digest
+  to `v6`, and simulation protocol to 26.
+- **Sources and alternatives.** On physical N64 hardware (VR4300 User's Manual
+  ch. 5, write-back data cache) and in `fn64 --exact-cache` (entry 58),
+  `__osSiRawStartDma(OS_WRITE)` flushes the 64-byte source lines with
+  `osWritebackDCache`, leaving them valid and clean in D-cache; subsequent
+  cached CPU writes to the same KSEG0 lines hit the write-back cache without
+  mutating RDRAM while SI transfers the flushed RDRAM block. Play mode keeps
+  only D-cache tags without data bytes, so cached stores mutate RDRAM
+  immediately. ISC ares (`ares/n64/si/io.cpp`, `ares/n64/si/dma.cpp`) queues
+  `SI_DMA_Write` and reads RDRAM at queued completion (`SI::dmaWrite` ->
+  `PIF::dmaWrite`), surviving this race because ares models a data-holding
+  D-cache (`ares/n64/cpu/dcache.cpp`). Admission staging is fn64's
+  approximation of that guest-visible result. Alternatives are keeping
+  completion-time reads in Play mode (which allows cached post-admission writes
+  to overwrite the in-flight SI payload) or running full data-holding D-cache
+  emulation in Play mode.
+- **Affected ROMs.** `3f46508afd36` overwrites `__osContPifRam` (`0x137ca0`)
+  with its 17-word `[00, 00, 00, ff] x 15` pre-read clear inside the
+  6,000-cycle `DramToPif` window whenever `osRecvMesg` returns immediately on a
+  queued message (`WR #14` in second 1 and, with `#1121` D-cache stalls,
+  `WR #21` in second 41), permanently latching an all-skip PIF frame and zero
+  controller reads under completion-time RDRAM reads.
+- **Capture.** On hardware, flush a known 64-byte Joybus command frame to
+  RDRAM, start `SI_PIF_ADDR_WR64B_REG`, and immediately overwrite the source
+  buffer through both KSEG0 (cached) and KSEG1 (uncached) before SI busy
+  clears; read back PIF RAM to measure exact bus-fetch timing for uncached
+  mid-transfer writes versus cached write-back hits.

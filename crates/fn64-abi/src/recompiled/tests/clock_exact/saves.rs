@@ -283,7 +283,7 @@ fn with_peer<R>(
 }
 
 /// Recordings hold such digests, so the value for the same state may change only
-/// with the digest's domain. This is the one of version 5 (#1121).
+/// with the digest's domain. This is the one of version 6 (SI DramToPif staged write).
 #[test]
 fn s2_a_block_clock_digest_keeps_its_value() {
     with_peer_digest(|digest| {
@@ -295,7 +295,7 @@ fn s2_a_block_clock_digest_keeps_its_value() {
             .collect();
         assert_eq!(
             hex,
-            "a31c8e5bcc7d0f0468152d469eb20220e6bb62567ac6f3da3bf4064300e1080a"
+            "c9359f57ad3cfc194b0b887903740882c33d10ab58dcd5c871b35cc4884ce638"
         );
     });
 }

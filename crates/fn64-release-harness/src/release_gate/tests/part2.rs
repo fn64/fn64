@@ -232,6 +232,7 @@ fn device_evidence_wire_binds_every_future_state_family() {
                 kind: SiDmaKind::PifToDram,
                 dram_addr: RdramAddr::from_offset(80),
             },
+            staged_write: None,
         })
     });
     changed!("SI error", |value: &mut DeviceEvidenceSnapshot| {

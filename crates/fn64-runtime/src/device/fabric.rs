@@ -311,7 +311,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// deadline is a controller-read poll *before* committing it; once the
     /// event has fired the PIF has already sampled its input.
     pub fn pending_pif_execution(&self) -> Option<PendingPifExecution> {
-        let Some(PendingSi::Dma { token, request }) = self.pending_si else {
+        let Some(PendingSi::Dma { token, request, .. }) = self.pending_si else {
             return None;
         };
         if !self.si_dma_runs_pif(request.kind) {
@@ -345,7 +345,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         &self,
         deadline: crate::EmulatedInstant,
     ) -> bool {
-        let Some(PendingSi::Dma { token, request }) = self.pending_si else {
+        let Some(PendingSi::Dma { token, request, .. }) = self.pending_si else {
             return false;
         };
         if !self.si_dma_runs_pif(request.kind) {
@@ -482,7 +482,15 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 rollback_status: pending.rollback.status,
             }),
             pending_si: self.pending_si.map(|pending| match pending {
-                PendingSi::Dma { token, request } => PendingSiSnapshot::Dma { token, request },
+                PendingSi::Dma {
+                    token,
+                    request,
+                    staged_write,
+                } => PendingSiSnapshot::Dma {
+                    token,
+                    request,
+                    staged_write,
+                },
                 PendingSi::PifControl { token, command } => {
                     PendingSiSnapshot::PifControl { token, command }
                 }
@@ -2216,11 +2224,70 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .checked_add(1)
             .ok_or(DeviceFault::DeadlineOverflow)?;
         self.si_dram_addr = request.dram_addr;
-        self.pending_si = Some(PendingSi::Dma { token, request });
+        self.pending_si = Some(PendingSi::Dma {
+            token,
+            request,
+            staged_write: None,
+        });
         self.events
             .insert((deadline, token), DeviceEvent::Si { token });
         self.record(DeviceTraceKind::SiDmaStarted(request));
         Ok(())
+    }
+
+    /// Stage the 64-byte RDRAM source payload captured at `DramToPif` admission
+    /// so later cached CPU stores in Play mode (which mutate RDRAM directly in
+    /// the absence of a write-back data cache) cannot corrupt an in-flight SI
+    /// write before `SiBytesCommitted` (docs/HARDWARE-AMBIGUITY.md entry 63).
+    pub fn stage_pending_si_write(&mut self, bytes: [u8; 64]) {
+        match &mut self.pending_si {
+            Some(PendingSi::Dma {
+                request,
+                staged_write,
+                ..
+            }) if request.kind == SiDmaKind::DramToPif => {
+                assert!(
+                    staged_write.is_none(),
+                    "pending SI DramToPif write already has staged bytes"
+                );
+                *staged_write = Some(bytes);
+            }
+            other => panic!(
+                "stage_pending_si_write requires an active DramToPif transfer, found {other:?}"
+            ),
+        }
+    }
+
+    /// Mirror a real device-to-RDRAM DMA commit (SP `RspToRdram` or PI
+    /// `ToRdram`) into any overlapping bytes of a staged `DramToPif` buffer so
+    /// hardware DMA ordering stays coherent while Play-mode cached CPU stores
+    /// remain isolated from the in-flight SI transfer.
+    pub(crate) fn refresh_staged_si_write_range<M: DmaMemory + ?Sized>(
+        &mut self,
+        rdram: &M,
+        write_start: usize,
+        write_len: usize,
+    ) {
+        let Some(PendingSi::Dma {
+            request,
+            staged_write: Some(staged),
+            ..
+        }) = &mut self.pending_si
+        else {
+            return;
+        };
+        if request.kind != SiDmaKind::DramToPif || write_len == 0 {
+            return;
+        }
+        let si_start = request.dram_addr.offset() as usize;
+        let si_end = si_start.saturating_add(64).min(rdram.installed_len());
+        let write_end = write_start.saturating_add(write_len).min(rdram.installed_len());
+        let overlap_start = si_start.max(write_start);
+        let overlap_end = si_end.min(write_end);
+        if overlap_start < overlap_end {
+            let refreshed = rdram.dma_read_bytes_flat(overlap_start, overlap_end - overlap_start);
+            staged[overlap_start - si_start..overlap_end - si_start].copy_from_slice(&refreshed);
+        }
     }
 
     /// Admit a Controller Manager SI request and atomically stage its 64-byte
@@ -2259,7 +2326,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         self.pif_ram = command;
         self.pif_latch = latch;
         self.si_dram_addr = request.dram_addr;
-        self.pending_si = Some(PendingSi::Dma { token, request });
+        self.pending_si = Some(PendingSi::Dma {
+            token,
+            request,
+            staged_write: None,
+        });
         self.events
             .insert((deadline, token), DeviceEvent::Si { token });
         self.record(DeviceTraceKind::SiDmaStarted(request));

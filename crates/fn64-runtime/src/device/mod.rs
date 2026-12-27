@@ -1389,6 +1389,7 @@ pub(crate) enum PendingSi {
     Dma {
         token: u64,
         request: SiDmaRequest,
+        staged_write: Option<[u8; 64]>,
     },
     PifControl {
         token: u64,
@@ -1574,6 +1575,7 @@ pub enum PendingSiSnapshot {
     Dma {
         token: u64,
         request: SiDmaRequest,
+        staged_write: Option<[u8; 64]>,
     },
     PifControl {
         token: u64,

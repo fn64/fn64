@@ -41,7 +41,7 @@ state_enum!(SpDmaDirection { 0 => RdramToRsp, 1 => RspToRdram });
 state_enum!(SiDmaKind { 0 => DramToPif, 1 => PifToDram, 2 => ControllerQuery, 3 => ControllerRead });
 state_enum!(InterruptSource { 0 => Sp, 1 => Si, 2 => Ai, 3 => Vi, 4 => Pi, 5 => Dp });
 state_enum!(PendingSi {
-    0 => Dma { token token, request request },
+    0 => Dma { token token, request request, staged_write staged_write },
     1 => PifControl { token token, command command },
 });
 state_enum!(DeviceEvent {

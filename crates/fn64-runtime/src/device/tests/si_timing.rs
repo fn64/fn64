@@ -243,3 +243,90 @@ fn si_64us_window_survives_cold_code_and_dcache_latency() {
     fabric.write_mmio(SI_PIF_ADDR_RD64B_REG, 0).unwrap();
     assert_eq!(fabric.si_status() & 9, 1);
 }
+
+#[test]
+fn dram_to_pif_commits_staged_write_bytes_even_if_source_rdram_is_overwritten_in_flight() {
+    let mut fabric = fabric();
+    let mut rdram = Rdram::new(0x200);
+    let four_port = pad_read_frame(4);
+    let mut all_skip = [0u8; 64];
+    for word in all_skip[..60].chunks_exact_mut(4) {
+        word.copy_from_slice(&[0x00, 0x00, 0x00, 0xff]);
+    }
+    rdram.dma_write_bytes(0x40, &four_port);
+
+    fabric.write_mmio(SI_DRAM_ADDR_REG, 0x40).unwrap();
+    fabric.write_mmio(SI_PIF_ADDR_WR64B_REG, 0).unwrap();
+    fabric.stage_pending_si_write(four_port);
+    assert_eq!(fabric.next_deadline(), Some(at(6_000)));
+
+    // Guest clears the source buffer in RDRAM while WR64B is still in flight
+    // and attempts an overlapping RD64B before completion.
+    fabric.advance_to(at(100), &mut rdram).unwrap();
+    rdram.dma_write_bytes(0x40, &all_skip);
+    assert_eq!(fabric.si_status() & 1, 1);
+    assert_eq!(
+        fabric.write_mmio(SI_PIF_ADDR_RD64B_REG, 0),
+        Err(DeviceFault::SiBusy)
+    );
+    assert_eq!(fabric.si_status() & 9, 9);
+
+    // PIF RAM stays untouched until the exact 6,000-cycle commit boundary.
+    fabric.advance_to(at(5_999), &mut rdram).unwrap();
+    let mid = fabric.evidence_snapshot();
+    assert_eq!(mid.pif_ram, [0u8; 64]);
+    assert!(!mid.joybus_frame_configured);
+
+    // At t=6,000, the staged 4-port 0x01 frame commits, not the overwritten all-skip bytes.
+    fabric.advance_to(at(6_000), &mut rdram).unwrap();
+    let snap = fabric.evidence_snapshot();
+    assert_eq!(snap.guest.si_status & 1, 0);
+    assert!(snap.joybus_frame_configured);
+    let mut expected_pif = four_port;
+    expected_pif[63] = 0;
+    assert_eq!(snap.pif_ram, expected_pif);
+
+    // Subsequent RD64B charges full 4-port Joybus wire latency and executes the 0x01 frame.
+    fabric.write_mmio(SI_STATUS_REG, 0).unwrap();
+    fabric.write_mmio(SI_DRAM_ADDR_REG, 0x80).unwrap();
+    fabric.write_mmio(SI_PIF_ADDR_RD64B_REG, 0).unwrap();
+    let expected_read = master_cycles_from_us(64 + 100 + 4 * 174);
+    let read_done = fabric.next_deadline().unwrap();
+    assert_eq!(read_done.get() - 6_000, expected_read);
+    let mut executed = None;
+    fabric
+        .advance_to_with_pif(read_done, &mut rdram, |_, pif_ram, _| {
+            executed = Some(*pif_ram);
+        })
+        .unwrap();
+    assert_eq!(executed, Some(expected_pif));
+}
+
+#[test]
+fn pending_si_staged_write_round_trips_through_fabric_save_state() {
+    use crate::state_codec::{decode_state, encode_state};
+
+    let mut fabric = fabric();
+    let mut rdram = Rdram::new(0x200);
+    let four_port = pad_read_frame(4);
+    rdram.dma_write_bytes(0x40, &four_port);
+
+    fabric.write_mmio(SI_DRAM_ADDR_REG, 0x40).unwrap();
+    fabric.write_mmio(SI_PIF_ADDR_WR64B_REG, 0).unwrap();
+    fabric.stage_pending_si_write(four_port);
+    let wire = encode_state(&fabric.save_state());
+    let decoded = decode_state(&wire).expect("DeviceFabricState roundtrip decode");
+
+    // Overwrite source RDRAM and restore into a fresh fabric before completion.
+    rdram.dma_write_bytes(0x40, &[0xA5; 64]);
+    let mut restored = super::fabric();
+    restored.load_state(decoded);
+    assert_eq!(
+        restored.evidence_snapshot().pending_si,
+        fabric.evidence_snapshot().pending_si
+    );
+    restored.advance_to(at(6_000), &mut rdram).unwrap();
+    let mut expected_pif = four_port;
+    expected_pif[63] = 0;
+    assert_eq!(restored.evidence_snapshot().pif_ram, expected_pif);
+}

@@ -2437,7 +2437,7 @@ mod simulation_digest {
         }
 
         let mut sha = Sha256::new();
-        hash_field(&mut sha, b"fn64-sim-state-digest-v5");
+        hash_field(&mut sha, b"fn64-sim-state-digest-v6");
         hash_field(&mut sha, &state.0);
         sha.update(wire_len(physical_len));
         with_registered_physical_rdram_read(|rdram| {
@@ -2855,7 +2855,7 @@ mod simulation_digest {
     });
     variants!(DpcSubmissionSource { 0 => Rdram, 1 => Dmem });
     variants!(PendingSiSnapshot {
-        0 => Dma {token, request},
+        0 => Dma {token, request, staged_write},
         1 => PifControl {token, command},
     });
     structure!(SiDmaRequest { kind, dram_addr });

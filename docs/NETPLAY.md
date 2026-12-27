@@ -179,7 +179,7 @@ Interleavings covered by tests in `crates/fn64-abi/src/si/netplay_tests.rs`
 Call `fn64_abi::simulation_state_digest()` after the host pump returns, at
 the same committed poll and virtual-time boundary on both peers. Its
 `SimulationStateDigest` wraps a SHA-256 under the
-`fn64-sim-state-digest-v5` domain. Fixed-width encodings, explicit enum tags,
+`fn64-sim-state-digest-v6` domain. Fixed-width encodings, explicit enum tags,
 and length-prefixed fields make the digest independent of Rust layout and map
 insertion order. Event and queue ordering is preserved. Version 2 binds what the
 SP DMA registers read as, instead of the last lengths written (#1150). Version 3 binds
@@ -510,6 +510,8 @@ whole soon after the CPU asks it to yield (#1089). Protocol 24 lands a raw
 cartridge read in blocks of 128 bytes and ends a block-clock slice at the next
 device event, not only at Compare. Protocol 25 charges for data-cache
 transfers (#1121) and stops the VI beam while the control type is zero (#1134).
+Protocol 26 snapshots SI `DramToPif` source bytes at admission (HARDWARE-
+AMBIGUITY 63) and floors odd active RGBA16 VI scanout origins (entry 62).
 
 ### Bridge
 

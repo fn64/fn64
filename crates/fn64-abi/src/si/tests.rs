@@ -2522,3 +2522,85 @@ fn pif_tx_skip_and_reset_flags_consume_full_footprint_and_respect_five_channel_l
         execute_controller_pif(Cycles::ZERO, &mut five_then_garbage, pi_dma)
     });
 }
+
+#[test]
+fn raw_mmio_dram_to_pif_stages_source_at_admission_for_live_controller_read() {
+    reset_controller_manager();
+    set_controller_port_state(0, fn64_runtime::PortState::StandardControllerNoPak);
+    set_controller_state(0, 0x8000, 11, -12);
+
+    let mut rdram = vec![0u8; 0x200];
+    let mut frame = [0u8; 64];
+    frame[0..8].copy_from_slice(&[0xFF, 0x01, 0x04, 0x01, 0xFF, 0xFF, 0xFF, 0xFF]);
+    frame[8] = 0xFE;
+    frame[63] = 0x01;
+    {
+        let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+        for (i, byte) in frame.iter().copied().enumerate() {
+            view.write_u8(RdramAddr::from_offset(0x40 + i as u32), byte);
+        }
+    }
+
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+
+    // Admit raw MMIO WR64B from 0x40 -> PIF RAM.
+    assert!(crate::pi::write_live_device_mmio(0xFFFF_FFFF_A480_0000, 0x40));
+    assert!(crate::pi::write_live_device_mmio(
+        0xFFFF_FFFF_A480_0010,
+        0x1FC0_07C0
+    ));
+    let wr_done = crate::next_device_deadline().expect("WR64B completion deadline");
+
+    // Overwrite 0x40..0x80 with the 17-word all-skip clear while WR64B is in flight
+    // and verify SI reports busy (and rejects an overlapping RD64B without losing WR64B).
+    {
+        let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+        for word_idx in 0..15u32 {
+            view.write_u32(RdramAddr::from_offset(0x40 + word_idx * 4), 0x0000_00FF);
+        }
+        view.write_u32(RdramAddr::from_offset(0x7C), 0x0000_0000);
+    }
+    assert_eq!(
+        crate::pi::read_live_device_mmio(0xFFFF_FFFF_A480_0018).unwrap() & 1,
+        1
+    );
+    assert!(crate::pi::write_live_device_mmio(
+        0xFFFF_FFFF_A480_0004,
+        0x1FC0_07C0
+    ));
+
+    // Advance to WR64B completion and acknowledge SI interrupt.
+    crate::advance_virtual_time(wr_done);
+    assert!(crate::pi::write_live_device_mmio(0xFFFF_FFFF_A480_0018, 0));
+
+    // Issue raw MMIO RD64B back into 0x40 and verify port 1's live controller read executed.
+    assert!(crate::pi::write_live_device_mmio(0xFFFF_FFFF_A480_0000, 0x40));
+    assert!(crate::pi::write_live_device_mmio(
+        0xFFFF_FFFF_A480_0004,
+        0x1FC0_07C0
+    ));
+    let rd_done = crate::next_device_deadline().expect("RD64B completion deadline");
+    crate::advance_virtual_time(rd_done);
+
+    let view = fn64_runtime::RdramView::from_storage(&rdram);
+    assert_eq!(view.read_u8(RdramAddr::from_offset(0x44)), 0x80);
+    assert_eq!(view.read_u8(RdramAddr::from_offset(0x45)), 0x00);
+    assert_eq!(view.read_u8(RdramAddr::from_offset(0x46)) as i8, 11);
+    assert_eq!(view.read_u8(RdramAddr::from_offset(0x47)) as i8, -12);
+    assert!(
+        crate::copy_controller_operations().iter().any(|op| {
+            op.port == 0
+                && op.device == fn64_runtime::ControllerOperationDevice::StandardController
+                && op.operation == fn64_runtime::ControllerOperationKind::Read
+        }),
+        "staged WR64B must preserve the 0x01 command so RD64B records a standard controller read"
+    );
+
+    with_host(|host| {
+        host.runtime_rdram = std::ptr::null_mut();
+        host.runtime_rdram_len = 0;
+    });
+}
