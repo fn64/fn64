@@ -21,6 +21,7 @@ sha2 = "0.10"
 thiserror.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 static_assertions = "1.1"
 # Test-only: the executor-drives-the-fallback-lane integration proof lives in
 # tests/executor_fallback.rs. Production dependency direction remains one-way;
