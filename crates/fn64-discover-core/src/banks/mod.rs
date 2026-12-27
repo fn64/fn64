@@ -1802,10 +1802,10 @@ pub use boot_tail::{
 };
 
 mod boot_pi_dma;
+pub(crate) use boot_pi_dma::recover_finite_pi;
 pub use boot_pi_dma::{
-    diagnose_boot_pi_dma_pairs, scan_boot_pi_dma_banks,
-    scan_boot_pi_dma_banks_with_tail_overlays, BootPiDmaPairs, BootPiDmaReport,
-    BootPiDmaTailOverlays,
+    diagnose_boot_pi_dma_pairs, scan_boot_pi_dma_banks, scan_boot_pi_dma_banks_with_tail_overlays,
+    BootPiDmaPairs, BootPiDmaReport, BootPiDmaTailOverlays,
 };
 
 mod boot_tlb_alias;

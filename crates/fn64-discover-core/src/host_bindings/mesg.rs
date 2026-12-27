@@ -37,7 +37,7 @@ pub(super) const SET_EVENT_MESG_WORDS: usize = 48;
 /// is left free. Requiring both queue heads to receive the *same* computed
 /// address is what keeps this a queue-initializer predicate rather than
 /// "any six stores through `$a0`".
-pub(super) fn is_create_mesg_queue(words: &[u32]) -> bool {
+pub(crate) fn is_create_mesg_queue(words: &[u32]) -> bool {
     if words.len() < 9 {
         return false;
     }

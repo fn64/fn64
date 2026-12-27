@@ -58,6 +58,8 @@ pub struct AdmittedBootCaptureBankV1 {
 /// [`FactDb`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootCaptureAdmissionV1 {
+    /// Additional raw generations that must share this capture's guarded catalog.
+    pub pi_generations: Vec<(String, crate::overlay_recipe::OverlayLoadRecipeV1)>,
     /// Captured banks published into `facts`, each strictly disjoint in VA space
     /// from all pre-existing proven banks and from each other.
     pub admitted_banks: Vec<AdmittedBootCaptureBankV1>,

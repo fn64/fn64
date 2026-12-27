@@ -2056,6 +2056,43 @@ still holds the verified chunk. A mutable load or an initial nonzero bias
 cannot stand in for an argument. Call-site constants, disjoint spans and
 executable corroboration remain separate requirements for admitting a bank.
 
+**Finite PI reads alongside a replayed capture.**
+
+The capture-assisted recompile gate can add a physical generation after
+two-run replay. The evidence comes from the proven IPL3 CFG, the normalized
+cartridge, the replayed image, the VR4300 branch and delay-slot rules and
+the public libultra Functions Reference entries `osPiStartDma`,
+`osCreateMesgQueue` and `osRecvMesg`. The diagnostic below stays separate.
+
+* For a resolved switch, evaluate each constant call argument in a separate
+  o32 frame. Take the branch decision before its slot and read the call
+  arguments after its slot. Cache calls must be verified leaves. A skipped
+  load contributes no image. The two distinct transfers must start at the
+  same VA, and the shorter one must match a captured suffix exactly.
+  Split the capture at that boundary, preserving bytes and roots on each
+  side. Only independent boot targets beyond the shorter image corroborate
+  the longer generation. Never shift its source by the shorter length.
+* For a pointer list, follow caller branch alternatives through the record
+  load to a loader followed immediately by an external call. Require the
+  recovered modes to cover the manager's declared domain. Parse each full
+  row and every pointed-to descriptor. Check the ordered allocations and
+  concrete calls, including the actual final chunk, both cursor steps,
+  odd-byte preservation and blocking receive on the submitted queue.
+  Require one common descriptor covering the call across all selected
+  lists. A sibling in a different group confers no root. Unsupported
+  post-copy ranges, callbacks after the selected copy and overlapping
+  finalizer stores withhold the image.
+
+The resulting byte interval must be cart-backed, physically disjoint
+from boot and competing known writes except the verified replacement,
+and decode cleanly from the corroborating roots. The raw recipe and
+capture slices compose together through `GenerationTopologyV1` and
+`BackedPrecompiledGenerationCatalogV1`. This is a conditional load proof.
+Observing the wait path does not establish that a request succeeded or
+that an opaque guest call preserved memory. Live physical backing,
+whole-image digest matching and write invalidation remain mandatory.
+Untraced selectors and other writes confer no static authority.
+
 **Diagnosing shared boot PI-DMA destinations.**
 
 Run `fn64-discover diagnose-boot-pi-dma <rom>` locally. The private JSON

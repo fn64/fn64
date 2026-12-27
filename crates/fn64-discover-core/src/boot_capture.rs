@@ -1150,6 +1150,25 @@ pub fn admit_boot_capture_receipt_reconciled(
     facts: &mut FactDb,
     receipt: &BootCaptureReceiptV1,
 ) -> Result<BootCaptureAdmissionV1, BootCaptureError> {
+    admit_with_pi(rom, facts, receipt, false)
+}
+
+/// Replay a capture before deriving complementary physical PI generations.
+/// The returned recipes must be composed with every capture in a backed catalog.
+pub fn admit_boot_capture_with_pi_generations(
+    rom: &NormalizedRom,
+    facts: &mut FactDb,
+    receipt: &BootCaptureReceiptV1,
+) -> Result<BootCaptureAdmissionV1, BootCaptureError> {
+    admit_with_pi(rom, facts, receipt, true)
+}
+
+fn admit_with_pi(
+    rom: &NormalizedRom,
+    facts: &mut FactDb,
+    receipt: &BootCaptureReceiptV1,
+    finite_pi: bool,
+) -> Result<BootCaptureAdmissionV1, BootCaptureError> {
     validate_boot_capture_receipt(receipt, rom)?;
 
     let requires_catalog_admission = receipt.requires_guarded_catalog_admission();
@@ -1308,7 +1327,7 @@ pub fn admit_boot_capture_receipt_reconciled(
         ensure_boot_physical_immutability(images)?;
     }
 
-    let plan = reconcile::plan_captured_bank_reconciliation(
+    let mut plan = reconcile::plan_captured_bank_reconciliation(
         rom,
         facts,
         images,
@@ -1321,7 +1340,13 @@ pub fn admit_boot_capture_receipt_reconciled(
     // Swappable-overlay promotion (`plan.requires_guarded_catalog`) must still
     // enforce the exact same resident `boot` physical-immutability guard
     // before mutating `facts`.
-    let requires_guarded_catalog = use_guarded_catalog_admission || plan.requires_guarded_catalog;
+    let generation = if finite_pi && boot_trim_va_end.is_none() {
+        crate::banks::recover_finite_pi(rom, facts, &mut plan.banks_to_publish)
+    } else {
+        None
+    };
+    let requires_guarded_catalog =
+        use_guarded_catalog_admission || plan.requires_guarded_catalog || generation.is_some();
     if requires_guarded_catalog && !use_guarded_catalog_admission {
         ensure_boot_physical_immutability(&plan.banks_to_publish)?;
     }
@@ -1492,6 +1517,10 @@ pub fn admit_boot_capture_receipt_reconciled(
     }
 
     Ok(BootCaptureAdmissionV1 {
+        pi_generations: generation
+            .into_iter()
+            .map(|proof| proof.publish(facts))
+            .collect(),
         admitted_banks,
         reconciled_proven_banks: plan.reconciled_proven_banks,
         boot_trim_va_end,

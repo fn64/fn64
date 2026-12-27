@@ -53,15 +53,17 @@ use fn64_cpu_runtime_codegen::{
     LinkCallLowering,
 };
 use fn64_discover::banks::{
-    validate_resident_boot_prefix_trim, validate_static_boot_tail_trim, BootPiDmaTailOverlays,
-    BootRomSpan, OverlaySlice, BOOT_BANK,
+    validate_resident_boot_prefix_trim, validate_static_boot_tail_trim, BootRomSpan, OverlaySlice,
+    BOOT_BANK,
 };
 use fn64_discover::block_pack::{
     emit_validated_block_pack_v3_with_cache, materialize_block_pack_with_facts, BlockPackError,
     BlockPackV1, MaterializedPackedBank, BLOCK_PACK_SCHEMA_V2, BLOCK_PACK_SCHEMA_V3,
 };
+#[cfg(test)]
+use fn64_discover::boot_capture::admit_boot_capture_receipt_reconciled;
 use fn64_discover::boot_capture::{
-    admit_boot_capture_receipt_reconciled, validate_boot_capture_receipt, BootCaptureBankV1,
+    admit_boot_capture_with_pi_generations, validate_boot_capture_receipt, BootCaptureBankV1,
     BootCaptureReceiptV1, BootCaptureViCadenceV2, BootInputScheduleV1,
 };
 use fn64_discover::catalog_transfer_fixed_point::{
@@ -654,6 +656,7 @@ fn prepare_rom_recompile(
         } => (facts, None, tail_overlays),
         other => (other.into_facts(), None, None),
     };
+    let mut pi_recipes = Vec::new();
     let (
         admitted_capture_banks,
         capture_boot_trim_va_end,
@@ -663,8 +666,9 @@ fn prepare_rom_recompile(
         if let Some(receipt) = boot_capture_receipt {
             validate_boot_capture_receipt(receipt, rom)
                 .map_err(|error| format!("validating boot-capture receipt: {error}"))?;
-            let admission = admit_boot_capture_receipt_reconciled(rom, &mut facts, receipt)
+            let admission = admit_boot_capture_with_pi_generations(rom, &mut facts, receipt)
                 .map_err(|error| format!("admitting boot-capture receipt: {error}"))?;
+            pi_recipes = admission.pi_generations;
             (
                 admission
                     .admitted_banks
@@ -688,7 +692,8 @@ fn prepare_rom_recompile(
     // captured in-boot-shadow overlays, `boot_pi_dma` tail overlays, or
     // recovered overlays supersede `boot`'s unexecuted stale IPL3 tail.
     let mut boot_trim_va_end = capture_boot_trim_va_end;
-    if let Some(tail) = boot_pi_dma_tail_overlays.as_ref() {
+    if let Some(tail) = boot_pi_dma_tail_overlays {
+        pi_recipes.extend(tail.recipes);
         boot_trim_va_end = Some(match boot_trim_va_end {
             Some(cur) => cur.min(tail.boot_trim_va_end),
             None => tail.boot_trim_va_end,
@@ -890,15 +895,13 @@ fn prepare_rom_recompile(
                 &admitted_capture_banks,
                 has_catalog_capture_banks,
             )?
-        } else if let (Some(tail_overlays), true) =
-            (boot_pi_dma_tail_overlays.as_ref(), has_overlay_banks)
-        {
+        } else if !pi_recipes.is_empty() && has_overlay_banks {
             compose_catalog_bound_boot_pi_dma_snapshots(
                 rom,
                 &facts,
                 &physical,
                 &inputs,
-                tail_overlays,
+                &pi_recipes,
                 &admitted_capture_banks,
                 has_catalog_capture_banks,
             )?
@@ -1075,7 +1078,7 @@ fn compose_catalog_bound_boot_pi_dma_snapshots(
     facts: &FactDb,
     physical: &[PhysicalBank],
     inputs: &[MaterializedBankInput<'_>],
-    tail_overlays: &BootPiDmaTailOverlays,
+    recipes: &[(String, OverlayLoadRecipeV1)],
     captured_banks: &[BootCaptureBankV1],
     use_guarded_catalog_for_captures: bool,
 ) -> Result<(ValidatedComposedSnapshotsV2, TextExtents, f64, bool), String> {
@@ -1101,8 +1104,7 @@ fn compose_catalog_bound_boot_pi_dma_snapshots(
     }];
     let mut matched_recipes = Vec::with_capacity(overlay_banks.len());
     for bank in &overlay_banks {
-        let (_, recipe) = tail_overlays
-            .recipes
+        let (_, recipe) = recipes
             .iter()
             .find(|(name, recipe)| {
                 name == &bank.bank
@@ -5735,7 +5737,7 @@ mod tests {
             &rom,
             fn64_discover::DiscoveryOutcome::BootPiDma {
                 facts: pidma_facts,
-                tail_overlays: Some(BootPiDmaTailOverlays {
+                tail_overlays: Some(fn64_discover::banks::BootPiDmaTailOverlays {
                     boot_trim_va_end: OV_VA,
                     recipes: vec![("boot_pidma_0".to_owned(), recipe)],
                 }),

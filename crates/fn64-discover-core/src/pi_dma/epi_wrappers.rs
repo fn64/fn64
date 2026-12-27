@@ -501,7 +501,7 @@ pub fn is_proven_cart_handle_at_call(
 /// Pure VR4300 cache-maintenance leaf verifier (`osInvalDCache`, `osInvalICache`,
 /// `osWritebackDCache`): writes only temporaries (`$at, $v0..$v1, $t0..$t9`),
 /// performs no memory stores or calls, uses only valid I/D cache ops, and returns.
-fn is_cache_maintenance_leaf(words: &[u32]) -> bool {
+pub(crate) fn is_cache_maintenance_leaf(words: &[u32]) -> bool {
     let mut pending = vec![0usize];
     let mut seen = [false; MAX_CACHE_LEAF_WORDS];
     let mut returned = false;

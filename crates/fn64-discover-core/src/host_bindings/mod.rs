@@ -52,6 +52,7 @@ mod external_reference;
 mod flash;
 mod io;
 mod mesg;
+pub(crate) use mesg::is_create_mesg_queue;
 mod probe;
 mod save_chip;
 mod sp_task;
@@ -124,8 +125,7 @@ use core::{
 };
 #[cfg(test)]
 use mesg::{
-    classify_os_pi_start_dma_candidate_with_limits, is_create_mesg_queue, OsPiShapeLimits,
-    DEFAULT_PI_SHAPE_LIMITS,
+    classify_os_pi_start_dma_candidate_with_limits, OsPiShapeLimits, DEFAULT_PI_SHAPE_LIMITS,
 };
 #[cfg(test)]
 use sp_task::{extract_sp_task_load_helpers, is_sp_task_load, is_sp_task_start_go};

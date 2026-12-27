@@ -351,6 +351,9 @@ fn bank_cfg_decodes_cleanly(cfg: &Cfg, bank_bytes: &[u8], va_start: u32) -> bool
     cfg_decodes_cleanly(cfg, bank_bytes, va_start)
 }
 
+mod finite;
+pub(crate) use finite::recover_finite_pi;
+
 mod pairing;
 pub use pairing::{diagnose_boot_pi_dma_pairs, BootPiDmaPairs};
 
@@ -943,8 +946,6 @@ fn publish_admitted_boot_pi_dma_bank(
     candidate: &CandidateLoad,
     seeds: &BTreeSet<u32>,
 ) -> String {
-    let bank_name = format!("boot_pidma_{bank_ordinal}");
-    let first_seed = *seeds.iter().next().expect("admitted bank has >= 1 seed");
     let source_summary = match &candidate.sources[0] {
         CandidateSource::DirectPiStartDma {
             call_pc,
@@ -982,24 +983,36 @@ fn publish_admitted_boot_pi_dma_bank(
             ),
         },
     };
+    publish_pi_mapping(db, bank_ordinal, candidate.key, seeds, source_summary)
+}
+
+fn publish_pi_mapping(
+    db: &mut FactDb,
+    bank_ordinal: usize,
+    key: CandidateKey,
+    seeds: &BTreeSet<u32>,
+    source_summary: String,
+) -> String {
+    let bank_name = format!("boot_pidma_{bank_ordinal}");
+    let first_seed = *seeds.iter().next().expect("admitted bank has >= 1 seed");
     let evidence_fact = db.insert(Fact::Evidence {
-        subject: BankAddr::new(&bank_name, candidate.key.va_start),
+        subject: BankAddr::new(&bank_name, key.va_start),
         note: format!(
             "{source_summary}: ROM [0x{:x},0x{:x}) -> VA [0x{:08x},0x{:08x}) corroborated by {} authoritative target(s) (first 0x{first_seed:08x})",
-            candidate.key.rom_start,
-            candidate.key.rom_end,
-            candidate.key.va_start,
-            candidate.key.va_end,
+            key.rom_start,
+            key.rom_end,
+            key.va_start,
+            key.va_end,
             seeds.len(),
         ),
     });
     let mapping_fact = db.insert(Fact::RomMapping {
         bank: bank_name.clone(),
         rom_space: RomAddressSpace::Physical,
-        rom_start: candidate.key.rom_start,
-        rom_end: candidate.key.rom_end,
-        va_start: candidate.key.va_start,
-        va_end: candidate.key.va_end,
+        rom_start: key.rom_start,
+        rom_end: key.rom_end,
+        va_start: key.va_start,
+        va_end: key.va_end,
     });
     db.conclude(
         format!("bank:{bank_name}"),
@@ -1013,24 +1026,24 @@ fn publish_admitted_boot_pi_dma_bank(
 
 fn flat_overlay_recipe_for_candidate(
     rom: &NormalizedRom,
-    candidate: &CandidateLoad,
+    key: CandidateKey,
 ) -> Option<OverlayLoadRecipeV1> {
     let bytes = rom
         .bytes
-        .get(candidate.key.rom_start as usize..candidate.key.rom_end as usize)?;
+        .get(key.rom_start as usize..key.rom_end as usize)?;
     let sha = format!("{:x}", Sha256::digest(bytes));
     Some(OverlayLoadRecipeV1 {
         schema: OVERLAY_RECIPE_SCHEMA_V1.to_owned(),
         descriptor_rom_offset: 0,
-        rom_start: candidate.key.rom_start,
-        rom_end: candidate.key.rom_end,
-        load_start: candidate.key.va_start,
-        text_start: candidate.key.va_start,
-        text_end: candidate.key.va_end,
-        data_start: candidate.key.va_end,
-        data_end: candidate.key.va_end,
-        bss_start: candidate.key.va_end,
-        bss_end: candidate.key.va_end,
+        rom_start: key.rom_start,
+        rom_end: key.rom_end,
+        load_start: key.va_start,
+        text_start: key.va_start,
+        text_end: key.va_end,
+        data_start: key.va_end,
+        data_end: key.va_end,
+        bss_start: key.va_end,
+        bss_end: key.va_end,
         loaded_sha256: sha.clone(),
         text_sha256: sha,
     })
@@ -1271,7 +1284,7 @@ fn try_admit_boot_tail_overlays(
         let mut recipes = Vec::with_capacity(corroborated.len());
         for (bank_ordinal, (idx, seeds)) in corroborated.into_iter().enumerate() {
             let candidate = &slot_candidates[idx];
-            let recipe = flat_overlay_recipe_for_candidate(rom, candidate)?;
+            let recipe = flat_overlay_recipe_for_candidate(rom, candidate.key)?;
             let bank_name = publish_admitted_boot_pi_dma_bank(db, bank_ordinal, candidate, &seeds);
             recipes.push((bank_name, recipe));
             report.admitted_banks += 1;
