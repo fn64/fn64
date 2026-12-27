@@ -3995,3 +3995,129 @@ fn depth_free_and_depth_present_paths_agree_on_a_depth_disabled_draw() {
         "the covered rectangle is columns 2..122 on rows 0..90"
     );
 }
+
+#[test]
+fn hw3b_r2_specialized_wrap_clear_on_coverage_commits_depth_on_non_wrap() {
+    let key = key_at(8, 4);
+    let registry = ColorTargetRegistry::try_new(layout(), 4).unwrap();
+    let candidate = registry.begin_candidate(key).unwrap();
+
+    // Exact EnvTexelLerpSourceOverRgba16 with WrapClearOnCoverage + Z_CMP | Z_UPD:
+    // OneCycle, G_CD_DISABLE (3<<6), G_AD_NOISE (2<<4);
+    // low: Z_SOURCE_SEL (1<<2) | Z_CMP (1<<4) | Z_UPD (1<<5) | IM_RD (1<<6) |
+    //      CLR_ON_CVG (1<<7) | CVG_DST_WRAP (1<<8) | FORCE_BL (1<<14) | M=FB (1<<22).
+    let mode = OtherMode::from_wire(
+        (3 << 6) | (2 << 4),
+        (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 14) | (1 << 22),
+    );
+    let combine = CombineParams::from_wire(
+        (5 << 20) | (3 << 15) | (1 << 12) | (3 << 9) | (5 << 5) | 3,
+        (1 << 28)
+            | (1 << 24)
+            | (1 << 21)
+            | (3 << 18)
+            | (1 << 15)
+            | (7 << 12)
+            | (7 << 9)
+            | (1 << 6)
+            | (7 << 3)
+            | 7,
+    );
+    let shading = TexrectShading::new(
+        combine,
+        Color4::from_wire(0xf800_00ff),
+        PrimColor::from_wire(0, 0x8080_80ff),
+    );
+    let blend_state = TexrectBlendRegisters::default().mode_state(mode);
+    // Confirm this genuinely hits the specialized EnvTexelLerpSourceOverRgba16 (WrapClearOnCoverage) path!
+    let specialized = EnvTexelLerpSourceOverRgba16Program::try_admit(
+        ColorTargetFormat::Rgba16,
+        shading.clone(),
+        blend_state,
+        TexrectCombinerEvaluation::OneCycle,
+        true,
+    )
+    .expect("must admit EnvTexelLerpSourceOverRgba16");
+    assert_eq!(specialized.coverage, SourceOverRgba16Coverage::WrapClearOnCoverage);
+
+    // Textured triangle with half-pixel left edge at x = 1.5 -> column 1 has prim_cov = 4!
+    // Combined with seeded memory_coverage = 3, 4 + 3 = 7 <= 8 (non-wrapping CLR_ON_CVG!).
+    let raw_words: [u32; 24] = [
+        (0x0au32 << 24) | (1 << 23) | (2 * 4),
+        0,
+        (6u32 << 16),
+        0,
+        (1u32 << 16) | 0x8000,
+        0,
+        (6u32 << 16),
+        0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let raw_bytes: Vec<u8> = raw_words.iter().flat_map(|w| w.to_be_bytes()).collect();
+    let raw_tri = RawTriangle::decode(0x0a, &raw_bytes).unwrap();
+    let tmem = crate::PhysicalTmemState::try_new().unwrap();
+    let tile = TexrectTileBinding::try_from_neutral(
+        fn64_render::NeutralTileDescriptor {
+            format: fn64_render::NeutralImageFormat::Rgba,
+            size: fn64_render::NeutralPixelSize::Bits16,
+            line_words: 1,
+            tmem_word_address: 0,
+            palette: 0,
+            s_mode: fn64_render::NeutralTileAddressMode { mirror: false, clamp: true },
+            mask_s: 0,
+            shift_s: 0,
+            t_mode: fn64_render::NeutralTileAddressMode { mirror: false, clamp: true },
+            mask_t: 0,
+            shift_t: 0,
+        },
+        fn64_render::NeutralTileSize { low_s: 0, low_t: 0, high_s: 4, high_t: 4 },
+    )
+    .unwrap();
+
+    // Seed background color to pure green (0x07c0, bit0=0 matching mem_cov=3) and far Z=0x3ffff.
+    let mut resident = vec![0u8; 8 * 4 * 2];
+    for px in resident.chunks_exact_mut(2) {
+        px.copy_from_slice(&0x07c0u16.to_be_bytes());
+    }
+    let mut coverage = ColorCoverageState::unknown(key.extent());
+    for pixel in 0..(8 * 4) {
+        coverage.set_exact(pixel, crate::Coverage::new(3));
+    }
+    let mut depth_cells = vec![DepthCell::drawn(0x3ffff, 0); 8 * 4];
+    let declared = declared_accesses(key, &raw_tri, None);
+
+    let completed = execute_raw_triangle_with_coverage(
+        &candidate,
+        mode,
+        &raw_tri,
+        shading,
+        TexrectBlendRegisters::default(),
+        &resident,
+        &declared,
+        Some(RawTriangleTexture {
+            tile,
+            tmem: &tmem,
+            lut_mode: crate::TextureLutMode::Disabled,
+        }),
+        Some(RawTriangleDepth {
+            cells: DepthCells::ReadWrite(&mut depth_cells),
+            compare: true,
+            mode: crate::state::DepthMode::Opaque,
+            source_is_primitive: true,
+            prim_depth: Some(crate::state::PrimDepth::from_wire(0x1000_0000)),
+        }),
+        coverage,
+    )
+    .expect("specialized WrapClearOnCoverage triangle must execute");
+
+    let out_bytes = completed.device_bytes().device_bytes();
+    // Column 1 row 0 had prim_cov=4 + mem_cov=3 = 7 (non-wrapping CLR_ON_CVG):
+    // 1. Color stays green (RGB5 0, 31, 0), coverage bit updates to 1 (stored=6 -> bit2=1 -> 0x07c1).
+    assert_eq!(u16::from_be_bytes([out_bytes[2], out_bytes[3]]), 0x07c1);
+    // 2. Depth MUST be committed to 0x1000 << 3 = 0x8000 (not left at 0x3ffff!).
+    assert_eq!(
+        depth_cells[1].z, 0x8000,
+        "non-wrapping WrapClearOnCoverage must still commit depth (matching GenericTerminal)"
+    );
+}

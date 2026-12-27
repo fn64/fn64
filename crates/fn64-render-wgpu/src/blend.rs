@@ -966,7 +966,17 @@ impl PreparedBlendPlan {
             }
             CompiledCycleStep::Passthrough { selected } => {
                 if selected == BlendColorInput::Framebuffer {
-                    *final_alpha = 0.0;
+                    if is_first_cycle {
+                        let sample = memory.get()?;
+                        *blender_rgb = [
+                            sample.rgba[0] as f32,
+                            sample.rgba[1] as f32,
+                            sample.rgba[2] as f32,
+                        ];
+                        *final_alpha = 1.0;
+                    } else {
+                        *final_alpha = 0.0;
+                    }
                 } else {
                     *blender_rgb = Self::resolve_step_color(
                         selected,
@@ -1271,12 +1281,30 @@ impl PreparedBlendPlan {
     }
 }
 
+/// Returns a one-cycle [`BlendModeState`] carrying `state`'s cycle-0 selectors
+/// with `FORCE_BL` enabled so cycle 0 runs with hardware's non-final-cycle
+/// rules (never bypassed by `!blend_enabled`, shift-by-5 wrap for
+/// `B = FramebufferAlpha`, per paraLLEl-RDP `blender.h:122` and
+/// `memory_interfacing.h:534-544`). Used when two-cycle `CLR_ON_CVG` selects
+/// `M = Combined` on a non-wrapping fragment.
+pub(crate) const fn cycle0_handoff_state(state: BlendModeState) -> BlendModeState {
+    let high = state.other_mode.high() & !(0x3 << 20);
+    let low = state.other_mode.low() | (1 << 14);
+    BlendModeState {
+        other_mode: OtherMode::from_wire(high, low),
+        blend_color_register: state.blend_color_register,
+        fog_color: state.fog_color,
+    }
+}
+
 /// Pair of pre-compiled blender plans (`blend_enabled = false` and `true`) for
-/// one primitive's latched [`BlendModeState`].
+/// one primitive's latched [`BlendModeState`], plus the cycle-0-only plan used
+/// when two-cycle `CLR_ON_CVG` selects `M = Combined` on a non-wrapping pixel.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PreparedBlender {
     off: PreparedBlendPlan,
     on: PreparedBlendPlan,
+    cycle0: PreparedBlendPlan,
 }
 
 impl PreparedBlender {
@@ -1284,6 +1312,7 @@ impl PreparedBlender {
         Self {
             off: PreparedBlendPlan::compile(state, false),
             on: PreparedBlendPlan::compile(state, true),
+            cycle0: PreparedBlendPlan::compile(cycle0_handoff_state(state), true),
         }
     }
 
@@ -1294,6 +1323,11 @@ impl PreparedBlender {
         } else {
             &self.off
         }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn cycle0_plan(&self) -> &PreparedBlendPlan {
+        &self.cycle0
     }
 
     #[inline(always)]

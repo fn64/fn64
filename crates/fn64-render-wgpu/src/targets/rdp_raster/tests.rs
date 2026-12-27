@@ -2776,3 +2776,210 @@ fn batch_lanes_refuse_a_program_whose_evaluated_slices_read_noise() {
         Err(RdpRasterError::UnsupportedCombinerNoise)
     ));
 }
+
+#[test]
+fn hw3b_r2_cvg_x_alpha_zero_alpha_opaque_z_passes_in_cpu_raster() {
+    use super::RdpRawTriangleOp;
+    use crate::combiner::CombineParams;
+    use crate::state::{Color4, PrimColor};
+    use crate::targets::fragment::{TexrectBlendRegisters, TexrectShading};
+
+    // Exact B2 scenario: opaque Z_CMP | Z_UPD, IM_RD, !AA_EN, CVG_X_ALPHA,
+    // equal Z (frag_z == mem_z), full prim_cov (8) + full mem_cov (8), and
+    // combined alpha = 0 -> eff_cov = 0, so eff_cov + mem_cov = 8 (no wrap!),
+    // meaning opaque Z uses `nearer` (PASSES) rather than `in_front` (REJECTS).
+    let key = test_key(8, 8, ColorTargetFormat::Rgba16);
+    let z_key = test_z_key(0x40000, 8, 8);
+    let prim_passthrough = CombineParams::from_wire(
+        (15 << 20) | (16 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 16,
+        (15 << 28)
+            | (15 << 24)
+            | (7 << 21)
+            | (7 << 18)
+            | (3 << 15)
+            | (7 << 12)
+            | (3 << 9)
+            | (3 << 6)
+            | (7 << 3)
+            | 3,
+    );
+    let tri_words: [u32; 8] = [
+        (0x08u32 << 24) | (1 << 23) | (8 * 4),
+        (8u32 << 16),
+        (8u32 << 16),
+        0,
+        0,
+        0,
+        (8u32 << 16),
+        0,
+    ];
+    let tri_bytes: Vec<u8> = tri_words.iter().flat_map(|w| w.to_be_bytes()).collect();
+    let tri = crate::RawTriangle::decode(0x08, &tri_bytes).unwrap();
+    // Draw 1: seed Z buffer to prim_z = 0x1000 and color to blue with full coverage.
+    let seed_mode = OtherMode::from_wire(
+        (3 << 6) | (3 << 4),
+        (1 << 2) | (1 << 5) | (2 << 8),
+    );
+    let op_seed = RdpRawTriangleOp::try_new(
+        key,
+        seed_mode,
+        tri,
+        TexrectShading::new(
+            prim_passthrough,
+            Color4::from_wire(0),
+            PrimColor::from_wire(0, 0x0000_f8ff),
+        ),
+        TexrectBlendRegisters::default(),
+        None,
+        Some(crate::state::PrimDepth::from_wire(0x1000_0000)),
+        full_scissor(8, 8),
+    )
+    .unwrap()
+    .unwrap();
+    // Draw 2: exact equal prim_z = 0x1000, opaque Z_CMP | Z_UPD, IM_RD, !AA_EN,
+    // CVG_X_ALPHA, red with alpha = 0!
+    let test_mode = OtherMode::from_wire(
+        (3 << 6) | (3 << 4),
+        (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (2 << 8) | (1 << 12),
+    );
+    let op_test = RdpRawTriangleOp::try_new(
+        key,
+        test_mode,
+        tri,
+        TexrectShading::new(
+            prim_passthrough,
+            Color4::from_wire(0),
+            PrimColor::from_wire(0, 0xf800_0000),
+        ),
+        TexrectBlendRegisters::default(),
+        None,
+        Some(crate::state::PrimDepth::from_wire(0x1000_0000)),
+        full_scissor(8, 8),
+    )
+    .unwrap()
+    .unwrap();
+
+    let batch = RdpDrawBatch::try_new(
+        key,
+        vec![
+            RdpDrawCommand::RawTriangle(op_seed),
+            RdpDrawCommand::RawTriangle(op_test),
+        ],
+    )
+    .unwrap();
+    let mut cpu = CpuRdpRasterBackend::new();
+    let mut surf = cpu
+        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+        .unwrap();
+    let mut depth = cpu.create_z_buffer(z_key, DepthSeed::MaxDepth).unwrap();
+    let fence = cpu
+        .submit_batch(&mut surf, RdpBatchDepthAttachment::Bound(&mut depth), &batch)
+        .unwrap();
+    let rb = cpu.readback_surface(&surf, fence.color_fence()).unwrap();
+    assert_eq!(
+        &rb.bytes[0..2],
+        &0xf801u16.to_be_bytes(),
+        "eff_cov=0 + mem_cov=8 does not wrap, so opaque equal-Z compare must pass and write red"
+    );
+    cpu.release_z_buffer(depth).unwrap();
+    cpu.release_surface(surf).unwrap();
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn hw3b_r2_cvg_x_alpha_zero_alpha_opaque_z_matches_cpu_and_gpu() {
+    use super::gpu::GpuRdpRasterBackend;
+    use crate::combiner::CombineParams;
+    use crate::state::{Color4, PrimColor};
+    use crate::targets::fragment::TexrectShading;
+
+    let (device, queue) = request_host_gpu_device();
+    let mut gpu = GpuRdpRasterBackend::new(device, queue);
+    let mut cpu = CpuRdpRasterBackend::new();
+    let key = test_key(8, 8, ColorTargetFormat::Rgba16);
+    let z_key = test_z_key(0x40000, 8, 8);
+    let prim_passthrough = CombineParams::from_wire(
+        (15 << 20) | (16 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 16,
+        (15 << 28)
+            | (15 << 24)
+            | (7 << 21)
+            | (7 << 18)
+            | (3 << 15)
+            | (7 << 12)
+            | (3 << 9)
+            | (3 << 6)
+            | (7 << 3)
+            | 3,
+    );
+    let tri = make_test_raw_triangle(0x08, true, 0, 8, 8, 0, 8, 8, 0, 0, 0, None, None, None);
+    let seed_mode = OtherMode::from_wire((3 << 6) | (3 << 4), (1 << 2) | (1 << 5) | (2 << 8));
+    let op_seed = RdpRawTriangleOp::try_new(
+        key,
+        seed_mode,
+        tri,
+        TexrectShading::new(
+            prim_passthrough,
+            Color4::from_wire(0),
+            PrimColor::from_wire(0, 0x0000_f8ff),
+        ),
+        TexrectBlendRegisters::default(),
+        None,
+        Some(crate::state::PrimDepth::from_wire(0x1000_0000)),
+        full_scissor(8, 8),
+    )
+    .unwrap()
+    .unwrap();
+    let test_mode = OtherMode::from_wire(
+        (3 << 6) | (3 << 4),
+        (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (2 << 8) | (1 << 12),
+    );
+    let op_test = RdpRawTriangleOp::try_new(
+        key,
+        test_mode,
+        tri,
+        TexrectShading::new(
+            prim_passthrough,
+            Color4::from_wire(0),
+            PrimColor::from_wire(0, 0xf800_0000),
+        ),
+        TexrectBlendRegisters::default(),
+        None,
+        Some(crate::state::PrimDepth::from_wire(0x1000_0000)),
+        full_scissor(8, 8),
+    )
+    .unwrap()
+    .unwrap();
+    let batch = RdpDrawBatch::try_new(
+        key,
+        vec![
+            RdpDrawCommand::RawTriangle(op_seed),
+            RdpDrawCommand::RawTriangle(op_test),
+        ],
+    )
+    .unwrap();
+
+    let mut cpu_surf = cpu
+        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+        .unwrap();
+    let mut gpu_surf = gpu
+        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+        .unwrap();
+    let mut cpu_z = cpu.create_z_buffer(z_key, DepthSeed::MaxDepth).unwrap();
+    let mut gpu_z = gpu.create_z_buffer(z_key, DepthSeed::MaxDepth).unwrap();
+
+    let cf = cpu
+        .submit_batch(&mut cpu_surf, RdpBatchDepthAttachment::Bound(&mut cpu_z), &batch)
+        .unwrap();
+    let gf = gpu
+        .submit_batch(&mut gpu_surf, RdpBatchDepthAttachment::Bound(&mut gpu_z), &batch)
+        .unwrap();
+    let cpu_rb = cpu.readback_surface(&cpu_surf, cf.color_fence()).unwrap();
+    let gpu_rb = gpu.readback_surface(&gpu_surf, gf.color_fence()).unwrap();
+    assert_eq!(gpu_rb.bytes, cpu_rb.bytes);
+    assert_eq!(gpu_rb.coverage.cells(), cpu_rb.coverage.cells());
+    assert_eq!(&gpu_rb.bytes[0..2], &0xf801u16.to_be_bytes());
+    gpu.release_z_buffer(gpu_z).unwrap();
+    gpu.release_surface(gpu_surf).unwrap();
+    cpu.release_z_buffer(cpu_z).unwrap();
+    cpu.release_surface(cpu_surf).unwrap();
+}

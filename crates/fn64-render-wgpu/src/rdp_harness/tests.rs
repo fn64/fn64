@@ -6973,3 +6973,90 @@ fn hw3b_raw_dpc_texrect_rgb_dither_is_screen_space_registered() {
         }
     }
 }
+
+#[test]
+fn hw3b_r2_short_z_image_refuses_fill_and_texrect_past_resident_rows() {
+    const W: u32 = 8;
+    const H: u32 = 4;
+    const CBUF: u32 = TARGET_ADDRESS;
+    // Exactly 1 resident depth row (8 pixels * 2 bytes = 16 bytes) at end of RDRAM.
+    const SHORT_ZBUF: u32 = LAYOUT_BYTES - (W * 2);
+
+    let build = |use_texrect: bool, draw_bottom_row: u32| -> Vec<u32> {
+        let mut words = Vec::new();
+        words.extend([(0x2du32 << 24), ((W * 4) << 12) | (H * 4)]);
+        words.extend([0x2f30_0000, 0]);
+        // Clear the 1-row Z image to max depth (0xfffc) via FillRectangle on row 0.
+        words.extend([(0x3fu32 << 24) | (2 << 19) | (W - 1), SHORT_ZBUF]);
+        words.extend([0x37u32 << 24, 0xfffc_fffc]);
+        words.extend([(0x36u32 << 24) | (((W - 1) * 4) << 12), 0]);
+        words.extend([(0x3fu32 << 24) | (2 << 19) | (W - 1), CBUF]);
+        words.extend([0x3eu32 << 24, SHORT_ZBUF]);
+        words.extend([0x37u32 << 24, 0x0001_0001]);
+        words.extend([(0x36u32 << 24) | (((W - 1) * 4) << 12) | ((H - 1) * 4), 0]);
+        // Solid PRIM passthrough combiner.
+        words.extend([0x3au32 << 24, 0xf800_00ff]);
+        words.extend([
+            (0x3cu32 << 24) | (15 << 20) | (16 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 16,
+            (15 << 28)
+                | (15 << 24)
+                | (7 << 21)
+                | (7 << 18)
+                | (3 << 15)
+                | (7 << 12)
+                | (3 << 9)
+                | (3 << 6)
+                | (7 << 3)
+                | 3,
+        ]);
+        // OneCycle + Z_SOURCE_SEL | Z_CMP | Z_UPD.
+        let z_low = (1 << 2) | (1 << 4) | (1 << 5) | 0x0f0a_0000;
+        words.extend([(0x2fu32 << 24) | (3 << 6) | (3 << 4), z_low]);
+        words.extend([0x2eu32 << 24, 0x1000_0000]);
+        if use_texrect {
+            words.extend([
+                (0x24u32 << 24) | ((W * 4) << 12) | (draw_bottom_row * 4),
+                0,
+                0,
+                (1024u32 << 16) | 1024,
+            ]);
+        } else {
+            words.extend([(0x36u32 << 24) | ((W * 4) << 12) | (draw_bottom_row * 4), 0]);
+        }
+        words
+    };
+
+    for use_texrect in [false, true] {
+        // Row 0 fits inside the 1-row Z image and must execute cleanly.
+        let ok_words = build(use_texrect, 1);
+        let out = run_raw_dpc_wgpu(W, H, CBUF, (W * H * 2) as usize, &ok_words, &[]);
+        assert_eq!(
+            u16::from_be_bytes([out[0], out[1]]),
+            0xf801,
+            "use_texrect={use_texrect}: row 0 must succeed against 1-row Z image"
+        );
+
+        // Row 1 exceeds the 1-row Z image and must be refused cleanly (never panic).
+        let (mut wb, sess) = WgpuBackend::try_new().unwrap();
+        wb.disable_gpu_triangle_draw_for_test();
+        configure_extent(&mut wb, W, H);
+        let oob_words = build(use_texrect, 2);
+        let plan_res = wb.plan_raw_dpc(sess.plan_request(capture(oob_words)));
+        assert!(
+            plan_res.is_err(),
+            "use_texrect={use_texrect}: depth-tested rectangle past resident Z rows must return Err"
+        );
+    }
+
+    // Direct bounds-safety guard on RectangleDepth::passes/commit for out-of-range pixel_index.
+    let mut cells = [crate::targets::DepthCell::drawn(0x1000, 0); 8];
+    let mut depth = crate::targets::RectangleDepth {
+        cells: crate::targets::DepthCells::ReadWrite(&mut cells),
+        compare: true,
+        mode: crate::state::DepthMode::Opaque,
+        source_is_primitive: true,
+        prim_depth: Some(crate::state::PrimDepth::from_wire(0x0800_0000)),
+    };
+    assert!(!depth.passes(99, crate::Coverage::FULL, crate::Coverage::FULL, true));
+    depth.commit(99);
+}

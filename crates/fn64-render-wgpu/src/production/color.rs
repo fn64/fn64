@@ -1102,6 +1102,7 @@ pub(super) fn stage_color_commands(
                         };
                         let mode = collector.plan.fills[index].2;
                         let z_addr = collector.plan.fills[index].9;
+                        let required_rows = fill_visible_bottom(collector, index, key.extent());
                         let registry = collector
                             .color_targets
                             .as_ref()
@@ -1111,6 +1112,7 @@ pub(super) fn stage_color_commands(
                             z_addr,
                             index,
                             key,
+                            required_rows,
                             DepthSources {
                                 registry,
                                 prior: PriorTargetRuns {
@@ -1150,6 +1152,7 @@ pub(super) fn stage_color_commands(
                         let (_, triangle_index, _, command_index, _, _, _, z_addr) =
                             collector.plan.texrect_commands[index];
                         let mode = collector.plan.triangles[triangle_index].draw.other_mode;
+                        let required_rows = texrect_visible_bottom(collector, index, key.extent());
                         let registry = collector
                             .color_targets
                             .as_ref()
@@ -1159,6 +1162,7 @@ pub(super) fn stage_color_commands(
                             z_addr,
                             triangle_index,
                             key,
+                            required_rows,
                             DepthSources {
                                 registry,
                                 prior: PriorTargetRuns {
@@ -1957,6 +1961,61 @@ fn overlay_rdram_bytes(
 }
 
 /// Where a packet's depth image comes from at one command position.
+fn fill_visible_bottom(
+    collector: &ExecutionCollector<'_>,
+    index: usize,
+    extent: crate::targets::ColorTargetExtent,
+) -> Option<u32> {
+    let (_, fill, mode, scissor, ..) = &collector.plan.fills[index];
+    let rect = crate::FillRectangle::from_wire_fields(
+        fill.upper_left_x,
+        fill.upper_left_y,
+        fill.lower_right_x,
+        fill.lower_right_y,
+    );
+    match crate::targets::resolve_fill_bounds(
+        rect,
+        mode.cycle_type(),
+        *scissor,
+        extent.width(),
+        extent.height(),
+    ) {
+        crate::PrimitiveClip::Empty => Some(0),
+        crate::PrimitiveClip::Visible(bounds) => Some(bounds.bottom()),
+    }
+}
+
+fn texrect_visible_bottom(
+    collector: &ExecutionCollector<'_>,
+    index: usize,
+    extent: crate::targets::ColorTargetExtent,
+) -> Option<u32> {
+    let (_, triangle_index, ..) = collector.plan.texrect_commands[index];
+    let draw_state = &collector.plan.triangles[triangle_index].draw;
+    let Some(viewport) = draw_state.viewport else {
+        return Some(0);
+    };
+    if viewport.left < 0
+        || viewport.top < 0
+        || viewport.right <= viewport.left
+        || viewport.bottom <= viewport.top
+    {
+        return Some(0);
+    }
+    let clipped = crate::targets::clip_texrect_pixel_bounds_for_cycle(
+        (viewport.left as u32)..(viewport.right as u32),
+        (viewport.top as u32)..(viewport.bottom as u32),
+        draw_state.scissor,
+        extent.width(),
+        extent.height(),
+        draw_state.other_mode.cycle_type(),
+    );
+    match clipped {
+        crate::PrimitiveClip::Empty => Some(0),
+        crate::PrimitiveClip::Visible(bounds) => Some(bounds.bottom()),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct DepthSources<'a> {
     registry: &'a ColorTargetRegistry,
@@ -2122,16 +2181,21 @@ impl PacketDepthWorkspace {
 
     /// The depth memory for any combined-cycle draw (`Fill`, `Texrect`, or
     /// `RawTriangle`), or `None` when it neither compares nor updates depth.
+    /// When `required_rows` is `Some(0)`, the draw is clipped empty and needs
+    /// no depth binding; when `Some(rows)` exceeds the resident Z rows, refuse
+    /// cleanly instead of binding a truncated slice.
     fn bind_for_mode(
         &mut self,
         mode: OtherMode,
         z_image_address: Option<u32>,
         triangle_index: usize,
         key: ColorTargetKey,
+        required_rows: Option<u32>,
         sources: DepthSources<'_>,
     ) -> Result<Option<crate::targets::DepthCells<'_>>, WgpuRawDpcExecutionError> {
         if !matches!(mode.cycle_type(), CycleType::OneCycle | CycleType::TwoCycle)
             || !(mode.depth_compare_enabled() || mode.depth_update_enabled())
+            || required_rows == Some(0)
         {
             return Ok(None);
         }
@@ -2139,6 +2203,9 @@ impl PacketDepthWorkspace {
             .ok_or(WgpuRawDpcExecutionError::DepthDrawWithoutZImage { triangle_index })?;
         let extent = crate::targets::resident_depth_extent(z_addr, key.extent(), key.address().layout())
             .ok_or(WgpuRawDpcExecutionError::DepthDrawOutsideRdram { triangle_index })?;
+        if required_rows.is_some_and(|rows| rows > extent.height()) {
+            return Err(WgpuRawDpcExecutionError::DepthDrawOutsideRdram { triangle_index });
+        }
         Ok(Some(if mode.depth_update_enabled() {
             crate::targets::DepthCells::ReadWrite(self.update(z_addr, extent, sources))
         } else {
@@ -2161,6 +2228,7 @@ impl PacketDepthWorkspace {
             scheduled.z_image_address,
             scheduled.triangle_index.get(),
             key,
+            None,
             sources,
         )
     }
@@ -2397,6 +2465,7 @@ fn stage_prior_target_run(
             ColorCommandKind::Fill(index) => {
                 let mode = collector.plan.fills[index].2;
                 let z_addr = collector.plan.fills[index].9;
+                let required_rows = fill_visible_bottom(collector, index, key.extent());
                 let registry = collector
                     .color_targets
                     .as_ref()
@@ -2406,6 +2475,7 @@ fn stage_prior_target_run(
                     z_addr,
                     index,
                     key,
+                    required_rows,
                     DepthSources {
                         registry,
                         prior: PriorTargetRuns {
@@ -2431,6 +2501,7 @@ fn stage_prior_target_run(
                 let (_, triangle_index, _, command_index, _, _, _, z_addr) =
                     collector.plan.texrect_commands[index];
                 let mode = collector.plan.triangles[triangle_index].draw.other_mode;
+                let required_rows = texrect_visible_bottom(collector, index, key.extent());
                 let registry = collector
                     .color_targets
                     .as_ref()
@@ -2440,6 +2511,7 @@ fn stage_prior_target_run(
                     z_addr,
                     triangle_index,
                     key,
+                    required_rows,
                     DepthSources {
                         registry,
                         prior: PriorTargetRuns {

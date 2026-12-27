@@ -2415,8 +2415,8 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                         mem_delta,
                     );
                     let im_rd = blend_state.other_mode.image_read_enabled();
+                    let effective = before_depth.map(|(_, cov)| cov).or(primitive_coverage);
                     let im_rd_wraps = if im_rd {
-                        let effective = before_depth.map(|(_, cov)| cov).or(primitive_coverage);
                         match (effective, exact_coverage.as_deref()) {
                             (Some(prim_cov), Some(cov_buf)) => {
                                 prim_cov.count() + crate::Coverage::new(cov_buf[pixel]).count()
@@ -2425,8 +2425,9 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             _ => coverage_mask == crate::CoverageMask::FULL,
                         }
                     } else {
-                        // Memory coverage reads as 8 (`crate::coverage::memory_coverage`).
-                        true
+                        // Memory coverage reads as 8 (`crate::coverage::memory_coverage`),
+                        // so any non-zero effective coverage overflows (`eff + 8 > 8`).
+                        effective.map_or(true, |cov| cov.count() > 0)
                     };
                     match crate::depth_mode::depth_mode_decision(d.mode, relations, im_rd_wraps) {
                         crate::depth_mode::DepthModeDecision::Pass => true,
@@ -2462,12 +2463,9 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                         let prim_cov =
                             primitive_coverage.expect("exact coverage destination resolved a mask");
                         let mem_cov = crate::Coverage::new(coverage[pixel]);
-                        let wrote = match program.coverage {
-                            SourceOverRgba16Coverage::Full => true,
-                            SourceOverRgba16Coverage::WrapClearOnCoverage => {
-                                prim_cov.count() + mem_cov.count() > crate::Coverage::FULL.count()
-                            }
-                        };
+                        // `EnvTexelLerpSourceOverRgba16` has `AlphaCompare::None` and
+                        // `!CVG_X_ALPHA`, so neither `Full` nor non-wrapping `CLR_ON_CVG`
+                        // suppresses depth writes (paraLLEl-RDP `memory_interfacing.h:553-558`).
                         (
                             program.write_rgba16_with_coverage(
                                 &mut bytes[offset..offset + bytes_per_pixel],
@@ -2475,7 +2473,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                                 prim_cov,
                                 mem_cov,
                             ),
-                            wrote,
+                            true,
                         )
                     }
                     RawTriangleFragmentProgram::CoverageFogRgba16(_) => {
@@ -2682,9 +2680,9 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                 }
             };
             // Commit depth AFTER the colour write, and only when `Z_UPD` is
-            // set, color actually committed (not rejected by alpha compare,
-            // zero coverage, or non-wrapping CLR_ON_CVG), and this draw carries
-            // a fragment Z.
+            // set, the fragment survived alpha compare / AA_EN zero-coverage
+            // discard (non-wrapping `CLR_ON_CVG` still commits depth), and
+            // this draw carries a fragment Z.
             if wrote_color {
                 if let (Some(d), Some((frag_z, frag_dz))) = (depth.as_mut(), fragment_depth) {
                     if let DepthCells::ReadWrite(cells) = &mut d.cells {

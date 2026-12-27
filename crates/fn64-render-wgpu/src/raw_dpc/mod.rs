@@ -1994,6 +1994,13 @@ fn plan_fill(
     };
     if let Some(key) = key {
         refuse_rows_past_key(location, rectangle, key)?;
+        refuse_depth_rows_past_rdram(location, rectangle, other_mode, state, key.extent(), layout)?;
+    } else if matches!(other_mode.cycle_type(), CycleType::OneCycle | CycleType::TwoCycle)
+        && (other_mode.depth_compare_enabled() || other_mode.depth_update_enabled())
+    {
+        if let Ok(extent) = crate::targets::ColorTargetExtent::try_new(image.width(), rectangle.bottom()) {
+            refuse_depth_rows_past_rdram(location, rectangle, other_mode, state, extent, layout)?;
+        }
     }
     // Against the key's rows, not the configured height: a buffer flush
     // against the end of RDRAM keys fewer rows (#374), and a fill of all of
@@ -2076,6 +2083,34 @@ fn refuse_rows_past_key(
             location,
             reason: "destination rectangle covers a row past the last row resident in RDRAM",
         });
+    }
+    Ok(())
+}
+
+/// Same visible-row Z-image validation as `plan_raw_triangle`: a combined-cycle
+/// rectangle with depth compare/update must not reach past the last Z row
+/// resident in installed RDRAM.
+fn refuse_depth_rows_past_rdram(
+    location: RawDpcCommandLocation,
+    rectangle: crate::targets::ClippedPixelBounds,
+    other_mode: OtherMode,
+    state: &RdpState,
+    extent: crate::targets::ColorTargetExtent,
+    layout: fn64_render_ir::PhysicalMemoryLayout,
+) -> Result<(), RawDpcDecodeError> {
+    if matches!(other_mode.cycle_type(), CycleType::OneCycle | CycleType::TwoCycle)
+        && (other_mode.depth_compare_enabled() || other_mode.depth_update_enabled())
+    {
+        if let Some(z) = state.z_image() {
+            let z_rows = crate::targets::resident_depth_extent(z.address().get(), extent, layout)
+                .map_or(0, |depth_extent| depth_extent.height());
+            if rectangle.bottom() > z_rows {
+                return Err(RawDpcDecodeError::InvalidCommand {
+                    location,
+                    reason: "depth-tested rectangle covers a Z image row past the last row resident in RDRAM",
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -2325,6 +2360,14 @@ fn plan_texture_rectangle(
     let seed = if let Some(target_height) = state.color_target_height().filter(|&h| h > 0) {
         let key = derive_color_target_key(location, image, target_height, layout)?;
         refuse_rows_past_key(location, rectangle, key)?;
+        refuse_depth_rows_past_rdram(
+            location,
+            rectangle,
+            state.other_mode(),
+            state,
+            key.extent(),
+            layout,
+        )?;
         let already_resident = seeded_targets.holds_current_bytes(state, key);
         let planned_rows = rectangle.write_count(image.width());
         if planned

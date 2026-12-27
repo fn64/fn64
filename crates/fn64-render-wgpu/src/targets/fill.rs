@@ -407,18 +407,22 @@ impl RectangleDepth<'_> {
         if !self.compare {
             return true;
         }
-        let (frag_z, frag_dz) = self.fragment_z_dz();
-        let super::DepthCell {
+        let Some(&super::DepthCell {
             z: mem_z,
             dz: mem_delta,
             ..
-        } = self.cells[pixel_index];
-        let relations = crate::depth_mode::relations(frag_z.min(0x3ffff), frag_dz, mem_z, mem_delta);
-        let im_rd_wraps = if image_read_enabled {
-            effective_coverage.count() + memory_coverage.count() > crate::Coverage::FULL.count()
-        } else {
-            true
+        }) = self.cells.get(pixel_index)
+        else {
+            return false;
         };
+        let (frag_z, frag_dz) = self.fragment_z_dz();
+        let relations = crate::depth_mode::relations(frag_z.min(0x3ffff), frag_dz, mem_z, mem_delta);
+        let mem_count = if image_read_enabled {
+            memory_coverage.count()
+        } else {
+            crate::Coverage::FULL.count()
+        };
+        let im_rd_wraps = effective_coverage.count() + mem_count > crate::Coverage::FULL.count();
         match crate::depth_mode::depth_mode_decision(self.mode, relations, im_rd_wraps) {
             crate::depth_mode::DepthModeDecision::Pass => true,
             crate::depth_mode::DepthModeDecision::Reject => false,
@@ -433,7 +437,9 @@ impl RectangleDepth<'_> {
     pub(crate) fn commit(&mut self, pixel_index: usize) {
         let (frag_z, frag_dz) = self.fragment_z_dz();
         if let super::DepthCells::ReadWrite(cells) = &mut self.cells {
-            cells[pixel_index] = super::DepthCell::drawn(frag_z, frag_dz);
+            if let Some(cell) = cells.get_mut(pixel_index) {
+                *cell = super::DepthCell::drawn(frag_z, frag_dz);
+            }
         }
     }
 }

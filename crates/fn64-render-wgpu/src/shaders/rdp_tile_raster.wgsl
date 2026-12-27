@@ -862,72 +862,6 @@ fn rdp_raw_triangle_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let idx = y * op.target_width + x;
-    let z_cmp = (op.flags & TRI_FLAG_Z_CMP) != 0u;
-    let z_upd = (op.flags & TRI_FLAG_Z_UPD) != 0u;
-    var frag_z = 0u;
-    let frag_dz = op.depth_delta_z & 0xffffu;
-    if z_cmp || z_upd {
-        if (op.flags & TRI_FLAG_Z_SRC_PRIM) != 0u {
-            frag_z = min(op.prim_z_working, 0x3ffffu);
-        } else {
-            frag_z = rdp_depth_working_z(span, op.planes[7], covered.first_bit);
-        }
-    }
-
-    // Set when Z alone would refuse an interpenetrating fragment with IM_RD
-    // clear; the refusal waits for the discard checks after the combiner.
-    var inter_refusal_pending = false;
-    if z_cmp {
-        let depth_word = rdp_depth[idx];
-        let mem_z = depth_word & 0x3ffffu;
-        let mem_dz_exp = (depth_word >> 18u) & 0xfu;
-        let mem_dz = 1u << mem_dz_exp;
-        let dz_max = max(frag_dz, mem_dz);
-        let memory_is_max = mem_z >= 0x3ffffu;
-        let farther = (frag_z + dz_max) >= mem_z;
-        let nearer = frag_z <= (mem_z + dz_max);
-        let in_front = frag_z < mem_z;
-
-        let im_rd = (op.flags & TRI_FLAG_IMAGE_READ_EN) != 0u;
-        // IM_RD clear reads memory coverage as 8 (paraLLEl-RDP
-        // decode_memory_color), so every covered pixel overflows.
-        var im_rd_wraps = true;
-        if im_rd {
-            let existing = rdp_color_cov[idx];
-            let dst_cov = select(
-                rdp_color_cov[op.target_pixels + idx],
-                (existing >> 16u) & 0xfu,
-                op.target_format == 0u,
-            );
-            im_rd_wraps = (covered.count + dst_cov) > 8u;
-        }
-
-        let z_mode = (op.flags >> TRI_FLAG_Z_MODE_SHIFT) & 3u;
-        // With IM_RD set every wrapping interpenetrating fragment refuses
-        // here, before the discard checks.
-        if z_mode == 1u && im_rd && im_rd_wraps {
-            atomicMin(&rdp_status, RDP_STATUS_UNSUPPORTED_INTER_CVG_ADJUST);
-            return;
-        }
-        var passes = false;
-        if z_mode == 1u && im_rd_wraps && in_front && farther {
-            inter_refusal_pending = true;
-            passes = true;
-        } else if z_mode <= 1u {
-            // Opaque / Interpenetrating
-            passes = select(nearer, in_front, im_rd_wraps);
-        } else if z_mode == 2u {
-            // Translucent
-            passes = in_front;
-        } else {
-            // Decal
-            passes = farther && nearer && !memory_is_max;
-        }
-        if !passes {
-            return;
-        }
-    }
-
     let params = CombineParams(op.combine_word0, op.combine_word1);
     var inputs: CombinerInputs;
     inputs.tex_val0 = tex_val0;
@@ -954,6 +888,82 @@ fn rdp_raw_triangle_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g = float_to_u8_rdp(color.g);
     let b = float_to_u8_rdp(color.b);
     let a = float_to_u8_rdp(color.a);
+
+    // Hardware applies CVG_X_ALPHA and AA_EN zero-coverage kill before the
+    // depth test (paraLLEl-RDP `shading.h:338-350`, `memory_interfacing.h:516`).
+    var eff_cov = covered.count;
+    if (op.flags & TRI_FLAG_CVG_X_ALPHA) != 0u {
+        eff_cov = min((eff_cov * a + 127u) / 255u, 8u);
+    }
+    if (op.flags & TRI_FLAG_AA_EN) != 0u && eff_cov == 0u {
+        return;
+    }
+
+    let z_cmp = (op.flags & TRI_FLAG_Z_CMP) != 0u;
+    let z_upd = (op.flags & TRI_FLAG_Z_UPD) != 0u;
+    var frag_z = 0u;
+    let frag_dz = op.depth_delta_z & 0xffffu;
+    if z_cmp || z_upd {
+        if (op.flags & TRI_FLAG_Z_SRC_PRIM) != 0u {
+            frag_z = min(op.prim_z_working, 0x3ffffu);
+        } else {
+            frag_z = rdp_depth_working_z(span, op.planes[7], covered.first_bit);
+        }
+    }
+
+    // Set when Z alone would refuse an interpenetrating fragment with IM_RD
+    // clear; the refusal waits for alpha-compare discard checks.
+    var inter_refusal_pending = false;
+    if z_cmp {
+        let depth_word = rdp_depth[idx];
+        let mem_z = depth_word & 0x3ffffu;
+        let mem_dz_exp = (depth_word >> 18u) & 0xfu;
+        let mem_dz = 1u << mem_dz_exp;
+        let dz_max = max(frag_dz, mem_dz);
+        let memory_is_max = mem_z >= 0x3ffffu;
+        let farther = (frag_z + dz_max) >= mem_z;
+        let nearer = frag_z <= (mem_z + dz_max);
+        let in_front = frag_z < mem_z;
+
+        let im_rd = (op.flags & TRI_FLAG_IMAGE_READ_EN) != 0u;
+        // IM_RD clear reads memory coverage as 8 (paraLLEl-RDP
+        // decode_memory_color).
+        var mem_cov = 8u;
+        if im_rd {
+            let existing = rdp_color_cov[idx];
+            mem_cov = select(
+                rdp_color_cov[op.target_pixels + idx],
+                (existing >> 16u) & 0xfu,
+                op.target_format == 0u,
+            );
+        }
+        let im_rd_wraps = (eff_cov + mem_cov) > 8u;
+
+        let z_mode = (op.flags >> TRI_FLAG_Z_MODE_SHIFT) & 3u;
+        // With IM_RD set every wrapping interpenetrating fragment refuses
+        // here, before the discard checks.
+        if z_mode == 1u && im_rd && im_rd_wraps {
+            atomicMin(&rdp_status, RDP_STATUS_UNSUPPORTED_INTER_CVG_ADJUST);
+            return;
+        }
+        var passes = false;
+        if z_mode == 1u && im_rd_wraps && in_front && farther {
+            inter_refusal_pending = true;
+            passes = true;
+        } else if z_mode <= 1u {
+            // Opaque / Interpenetrating
+            passes = select(nearer, in_front, im_rd_wraps);
+        } else if z_mode == 2u {
+            // Translucent
+            passes = in_front;
+        } else {
+            // Decal
+            passes = farther && nearer && !memory_is_max;
+        }
+        if !passes {
+            return;
+        }
+    }
 
     if inter_refusal_pending {
         let adjusted = surviving_fragment_coverage(

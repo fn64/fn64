@@ -683,10 +683,7 @@ fn the_alpha_dither_stage_perturbs_where_the_mode_says_it_should() {
     // `AlphaDither::Pattern` with `RgbDither::Disabled` substitutes `Bayer`
     // (`BAYER[0][0] == 0`), bumping alpha 223 -> 231 while keeping RGB dither
     // off so the output isolates the alpha-dither stage cleanly.
-    let magic = mode(
-        (WM2000_HIGH & !(0x3 << 4) & !(0x3 << 6)) | (0x0 << 4) | (0x3 << 6),
-        WM2000_LOW,
-    );
+    let magic = mode(0x0008_accf, 0x0050_4240);
     let stages = TexrectFragmentStages::try_new(magic, Color4::from_wire(0)).unwrap();
     assert_eq!(stages.alpha_dither, AlphaDither::Pattern);
 

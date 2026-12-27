@@ -611,10 +611,31 @@ pub(in crate::targets) fn blend_and_write_pixel(
     // `CLR_ON_CVG` without a wrap returns the final cycle's `M` input
     // (paraLLEl-RDP `shaders/blender.h:69-73`).
     let mut blended = if state.other_mode.clear_on_coverage() && !coverage.wraps {
-        let Some(rgb) = clear_on_coverage_m_rgb(state, combined) else {
-            return Ok(());
-        };
-        [rgb[0], rgb[1], rgb[2], 255]
+        match ClearOnCoverageSource::from_state(state) {
+            ClearOnCoverageSource::Framebuffer => return Ok(()),
+            ClearOnCoverageSource::Combined => [combined[0], combined[1], combined[2], 255],
+            ClearOnCoverageSource::Constant(rgb) => [rgb[0], rgb[1], rgb[2], 255],
+            ClearOnCoverageSource::TwoCycleCycle0Output => {
+                let mut combined = combined;
+                combined[3] = apply_alpha_dither(
+                    combined[3],
+                    stages.alpha_dither,
+                    stages.rgb_dither,
+                    column as i32,
+                    row as i32,
+                    NOISE_DITHER_THRESHOLD,
+                );
+                let c0_state = crate::blend::cycle0_handoff_state(state);
+                let mut dest_sample = read_pixel(format, dest);
+                if format == ColorTargetFormat::Rgba16 {
+                    dest_sample.rgba[0] &= !7;
+                    dest_sample.rgba[1] &= !7;
+                    dest_sample.rgba[2] &= !7;
+                }
+                let c0 = blend_texrect_fragment(combined, dest_sample, c0_state, column, row)?;
+                [c0[0], c0[1], c0[2], 255]
+            }
+        }
     } else {
         let mut combined = combined;
         combined[3] = apply_alpha_dither(
@@ -769,15 +790,40 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage_outcome(
         });
     }
     let mut blended = if state.other_mode.clear_on_coverage() && !coverage.wraps {
-        let Some(rgb) = clear_on_coverage_m_rgb(state, combined) else {
-            write_coverage_only(format, dest, destination_cov);
-            return Ok(FragmentWriteOutcome {
-                destination: destination_cov,
-                wrote_color: false,
-                commit_depth: true,
-            });
-        };
-        [rgb[0], rgb[1], rgb[2], 255]
+        match ClearOnCoverageSource::from_state(state) {
+            ClearOnCoverageSource::Framebuffer => {
+                write_coverage_only(format, dest, destination_cov);
+                return Ok(FragmentWriteOutcome {
+                    destination: destination_cov,
+                    wrote_color: false,
+                    commit_depth: true,
+                });
+            }
+            ClearOnCoverageSource::Combined => [combined[0], combined[1], combined[2], 255],
+            ClearOnCoverageSource::Constant(rgb) => [rgb[0], rgb[1], rgb[2], 255],
+            ClearOnCoverageSource::TwoCycleCycle0Output => {
+                let mut combined = combined;
+                combined[3] = apply_alpha_dither(
+                    combined[3],
+                    stages.alpha_dither,
+                    stages.rgb_dither,
+                    column as i32,
+                    row as i32,
+                    NOISE_DITHER_THRESHOLD,
+                );
+                let c0_state = crate::blend::cycle0_handoff_state(state);
+                let read_memory = || {
+                    Ok::<_, TexrectExecutionError>(blender_sample(
+                        format,
+                        read_pixel(format, dest),
+                        exact_memory_coverage.then_some(memory_coverage),
+                        stages.coverage_mode.image_read,
+                    ))
+                };
+                let c0 = blend_fragment(combined, read_memory, 0, c0_state, true)?.rgba;
+                [c0[0], c0[1], c0[2], 255]
+            }
+        }
     } else {
         let mut combined = combined;
         combined[3] = apply_alpha_dither(
@@ -1026,6 +1072,7 @@ const fn dither_rgb_channel(channel: u8, threshold: u8) -> u8 {
 enum ClearOnCoverageSource {
     Framebuffer,
     Combined,
+    TwoCycleCycle0Output,
     Constant([u8; 3]),
 }
 
@@ -1038,6 +1085,7 @@ impl ClearOnCoverageSource {
         let final_cycle = state.cycle(count - 1);
         match final_cycle.m {
             crate::blend::BlendColorInput::Framebuffer => Self::Framebuffer,
+            crate::blend::BlendColorInput::Combined if count == 2 => Self::TwoCycleCycle0Output,
             crate::blend::BlendColorInput::Combined => Self::Combined,
             crate::blend::BlendColorInput::Blend => Self::Constant([
                 state.blend_color_register[0],
@@ -1051,21 +1099,6 @@ impl ClearOnCoverageSource {
             ]),
         }
     }
-
-    #[inline(always)]
-    const fn resolve(self, combined: [u8; 4]) -> Option<[u8; 3]> {
-        match self {
-            Self::Framebuffer => None,
-            Self::Combined => Some([combined[0], combined[1], combined[2]]),
-            Self::Constant(rgb) => Some(rgb),
-        }
-    }
-}
-
-#[cfg(test)]
-#[inline(always)]
-const fn clear_on_coverage_m_rgb(state: BlendModeState, combined: [u8; 4]) -> Option<[u8; 3]> {
-    ClearOnCoverageSource::from_state(state).resolve(combined)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1176,6 +1209,8 @@ impl PreparedFragmentTerminal {
             }
             (ColorTargetFormat::Rgba16, Some(threshold))
                 if image_read_enabled
+                    && (!clear_on_coverage
+                        || matches!(clear_on_coverage_source, ClearOnCoverageSource::Framebuffer))
                     && matches!(
                         blender.on_plan(),
                         crate::blend::PreparedBlendPlan::DualSourceSingle {
@@ -1575,15 +1610,35 @@ impl PreparedFragmentTerminal {
             destination_cov
         };
         let mut blended = if self.clear_on_coverage && !wraps {
-            let Some(rgb) = self.clear_on_coverage_source.resolve(combined) else {
-                write_coverage_only(self.format, dest, destination_cov);
-                return Ok(FragmentWriteOutcome {
-                    destination: destination_cov,
-                    wrote_color: false,
-                    commit_depth: true,
-                });
-            };
-            [rgb[0], rgb[1], rgb[2], 255]
+            match self.clear_on_coverage_source {
+                ClearOnCoverageSource::Framebuffer => {
+                    write_coverage_only(self.format, dest, destination_cov);
+                    return Ok(FragmentWriteOutcome {
+                        destination: destination_cov,
+                        wrote_color: false,
+                        commit_depth: true,
+                    });
+                }
+                ClearOnCoverageSource::Combined => [combined[0], combined[1], combined[2], 255],
+                ClearOnCoverageSource::Constant(rgb) => [rgb[0], rgb[1], rgb[2], 255],
+                ClearOnCoverageSource::TwoCycleCycle0Output => {
+                    combined[3] = self.alpha_dither.apply(combined[3], column, row);
+                    let read_memory = || {
+                        Ok::<_, TexrectExecutionError>(blender_sample(
+                            self.format,
+                            read_pixel(self.format, dest),
+                            Some(memory_coverage),
+                            self.coverage_mode.image_read,
+                        ))
+                    };
+                    let c0 = self
+                        .blender
+                        .cycle0_plan()
+                        .execute(combined, read_memory, shade_alpha)?
+                        .rgba;
+                    [c0[0], c0[1], c0[2], 255]
+                }
+            }
         } else {
             combined[3] = self.alpha_dither.apply(combined[3], column, row);
             let read_memory = || {
@@ -1675,10 +1730,28 @@ impl PreparedFragmentTerminal {
             return Ok(false);
         }
         let mut blended = if self.clear_on_coverage && !coverage.wraps {
-            let Some(rgb) = self.clear_on_coverage_source.resolve(combined) else {
-                return Ok(true);
-            };
-            [rgb[0], rgb[1], rgb[2], 255]
+            match self.clear_on_coverage_source {
+                ClearOnCoverageSource::Framebuffer => return Ok(true),
+                ClearOnCoverageSource::Combined => [combined[0], combined[1], combined[2], 255],
+                ClearOnCoverageSource::Constant(rgb) => [rgb[0], rgb[1], rgb[2], 255],
+                ClearOnCoverageSource::TwoCycleCycle0Output => {
+                    combined[3] = self.alpha_dither.apply(combined[3], column, row);
+                    let read_memory = || {
+                        Ok::<_, TexrectExecutionError>(blender_sample(
+                            self.format,
+                            read_pixel(self.format, dest),
+                            None,
+                            self.coverage_mode.image_read,
+                        ))
+                    };
+                    let c0 = self
+                        .blender
+                        .cycle0_plan()
+                        .execute(combined, read_memory, shade_alpha)?
+                        .rgba;
+                    [c0[0], c0[1], c0[2], 255]
+                }
+            }
         } else {
             combined[3] = self.alpha_dither.apply(combined[3], column, row);
             let read_memory = || {
@@ -2445,5 +2518,67 @@ mod prepared_terminal_differential_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hw3b_r2_two_cycle_clr_on_cvg_m_combined_preserves_cycle0_composite() {
+        let blend_regs = TexrectBlendRegisters::default();
+        // TwoCycle (1 << 20), G_CD_DISABLE (3 << 6), G_AD_DISABLE (3 << 4).
+        let high = (1 << 20) | (3 << 6) | (3 << 4);
+        // Cycle 0: source-over P=Combined(0), A=Combined(0), M=Framebuffer(1), B=OneMinusA(0).
+        // Cycle 1: M=Combined(0) -> P=Combined(0), A=Combined(0), M=Combined(0), B=OneMinusA(0).
+        // Flags: CLR_ON_CVG (0x80) | IM_RD (0x40) | FORCE_BL (0x4000) | CVG_DST_WRAP (0x100).
+        let low = pack_cycle1(0, 0, 1, 0) | pack_cycle2(0, 0, 0, 0) | 0x41c0;
+        let mode = OtherMode::from_wire(high, low);
+        let state = blend_regs.mode_state(mode);
+        let stages = TexrectFragmentStages::try_new(mode, blend_regs.blend_color()).unwrap();
+        let terminal = PreparedFragmentTerminal::new(ColorTargetFormat::Rgba32, state, stages);
+
+        // Non-wrapping coverage: prim_cov=3 + mem_cov=4 = 7 <= 8 (`!wraps`).
+        let mut seed = [0u8; 4];
+        write_pixel(
+            ColorTargetFormat::Rgba32,
+            &mut seed,
+            [200, 40, 16, 255],
+            Coverage::new(4),
+        );
+        let combined = [40, 200, 240, 128]; // ~50% alpha
+
+        let mut actual_buf = seed;
+        let actual = terminal
+            .execute_exact_coverage_outcome(
+                &mut actual_buf,
+                combined,
+                0,
+                0,
+                Coverage::new(3),
+                Coverage::new(4),
+            )
+            .unwrap();
+        let mut oracle_buf = seed;
+        let oracle = blend_and_write_pixel_with_coverage_outcome(
+            ColorTargetFormat::Rgba32,
+            &mut oracle_buf,
+            combined,
+            state,
+            stages,
+            0,
+            0,
+            Coverage::new(3),
+            Coverage::new(4),
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(actual, oracle);
+        assert_eq!(actual_buf, oracle_buf);
+        assert!(actual.wrote_color);
+        assert!(actual.commit_depth);
+        // Must be the Cycle-0 ~50% blend (~[120, 120, 128]), NOT raw `combined` [40, 200, 240]!
+        let rgb = &actual_buf[0..3];
+        assert_ne!(rgb, &combined[0..3], "must not drop Cycle-0 composite");
+        assert!((rgb[0] as i16 - 120).abs() <= 1, "R={}", rgb[0]);
+        assert!((rgb[1] as i16 - 120).abs() <= 1, "G={}", rgb[1]);
+        assert!((rgb[2] as i16 - 128).abs() <= 1, "B={}", rgb[2]);
     }
 }

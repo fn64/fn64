@@ -492,6 +492,11 @@ impl CpuRdpRasterBackend {
                 };
 
                 let pixel_index = row_base + x as usize;
+                let rgba = prepared_combiner.combine_rgba8_pair(texel, [0; 4], shade_rgba);
+                let eff_cov = terminal.pixel_coverage(prim_cov, rgba[3]);
+                if op.other_mode().antialias_enabled() && eff_cov.count() == 0 {
+                    continue;
+                }
                 let frag_depth = if let Some((plane, dz)) = depth_pixel_plane {
                     let span_val = attr_span.interpolate_depth(plane, x as i32);
                     let wz = triangle_span::AttributeSpanRow::depth_working_z(
@@ -509,13 +514,13 @@ impl CpuRdpRasterBackend {
                         .ok_or(RdpRasterError::MissingDepthAttachment)?;
                     let DepthCell { z: mem_z, dz: mem_dz, .. } = cells_ref[pixel_index];
                     let rel = crate::depth_mode::relations(frag_z.min(0x3ffff), frag_dz, mem_z, mem_dz);
-                    let mem_cov = Coverage::new(surface.coverage.cells()[pixel_index]);
-                    let im_rd_wraps = if im_rd {
-                        prim_cov.count() + mem_cov.count() > Coverage::FULL.count()
+                    let mem_count = if im_rd {
+                        Coverage::new(surface.coverage.cells()[pixel_index]).count()
                     } else {
                         // Memory coverage reads as 8 (`crate::coverage::memory_coverage`).
-                        true
+                        Coverage::FULL.count()
                     };
+                    let im_rd_wraps = eff_cov.count() + mem_count > Coverage::FULL.count();
                     match crate::depth_mode::depth_mode_decision(
                         depth_mode.surface_mode(),
                         rel,
@@ -529,15 +534,14 @@ impl CpuRdpRasterBackend {
                     }
                 }
 
-                let rgba = prepared_combiner.combine_rgba8_pair(texel, [0; 4], shade_rgba);
                 let offset = pixel_index * bpp;
                 let cells = surface.coverage.cells_mut();
-                let outcome = terminal.execute_exact_coverage_outcome_with_shade_alpha(
+                let outcome = terminal.execute_with_pixel_coverage(
                     &mut surface.bytes[offset..offset + bpp],
                     rgba,
                     x,
                     y,
-                    prim_cov,
+                    eff_cov,
                     Coverage::new(cells[pixel_index]),
                     shade_alpha_u8,
                 )?;

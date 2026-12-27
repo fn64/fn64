@@ -598,11 +598,12 @@ impl GpuRdpRasterBackend {
             && !matches!(
                 blend_state.cycle(blend_state.cycle_count() - 1).m,
                 crate::blend::BlendColorInput::Framebuffer
-                    | crate::blend::BlendColorInput::Combined
             )
+            && !(blend_state.cycle_count() == 1
+                && blend_state.cycle(0).m == crate::blend::BlendColorInput::Combined)
         {
             return Err(RdpRasterError::GpuUnsupported(
-                "CLR_ON_CVG with Blend/Fog M is not yet admitted on GPU compute".into(),
+                "CLR_ON_CVG with non-framebuffer M (other than 1-cycle Combined) is not yet admitted on GPU compute".into(),
             ));
         }
         Ok(())
