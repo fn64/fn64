@@ -2393,18 +2393,11 @@ mod game {
             let recording = knobs.debug.record_flight.as_ref().map(|path| {
                 let control = wgpu_control.as_ref().expect("recording needs wgpu");
                 control.set_vi_edge_blanking(false);
-                let record_save_type = save_chip.save_type().unwrap_or_else(|| {
-                    eprintln!(
-                        "[fn64-shell] --record-flight requires a cartridge save chip; \
-                         set `save-type` in fn64.toml for a save-free cartridge"
-                    );
-                    std::process::exit(2)
-                });
                 recording::Recording::start(
                     path,
                     identity.id(),
                     recorded_file.as_deref().expect("recording digest"),
-                    record_save_type,
+                    save_chip.save_type(),
                     enable_controller_pak,
                     recording::Engine::from_lane(lane),
                 )

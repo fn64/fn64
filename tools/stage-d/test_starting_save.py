@@ -54,7 +54,7 @@ class StartingSave(unittest.TestCase):
 
     def test_a_file_must_fit_its_device_exactly(self):
         sizes = {"sram": 32768, "eeprom4k": 512, "eeprom16k": 2048, "flash": 131072}
-        self.assertEqual(set(field_scripts.SAVE_BYTES), {"neutral", *sizes})
+        self.assertEqual(set(field_scripts.SAVE_BYTES), {"neutral", "none", *sizes})
         for save_type, size in sizes.items():
             self.start(save_type, save=self.file(b"\1" * size)).check_files()
             for wrong in (0, size - 1, size + 1):

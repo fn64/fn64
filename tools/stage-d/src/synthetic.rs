@@ -596,10 +596,31 @@ fn the_guest_starts_with_the_save_and_pak_the_script_names_every_time() {
 #[test]
 fn the_boot_opens_the_save_device_the_script_names() {
     let lab = Lab::new("device");
-    for (named, booted) in [("neutral", "None"), ("eeprom4k", "Eeprom4k"), ("flash", "FlashRam")] {
+    for (named, booted) in [
+        ("neutral", "None"),
+        ("none", "None"),
+        ("eeprom4k", "Eeprom4k"),
+        ("flash", "FlashRam"),
+    ] {
         let table = lab.changed_table(named, &rows(2, &[]), |entry| entry["start"]["save_type"] = named.into());
         let (code, record, stderr) = lab.probe(named, 2, &["--field-scripts", &table, "--diag-unchecked-stamp"]);
         assert_eq!(code, 0, "{stderr}");
+        assert_eq!(record.unwrap()["power_on"]["save_type"], booted);
+    }
+    // `none` authoritatively overrides an inferred SRAM cartridge to save-free.
+    let mut sram_rom = cartridge(None, Seed::One);
+    let mut unreachable_sram = Vec::new();
+    store(&mut unreachable_sram, 0xa460_0004, 0x0800_0000);
+    store(&mut unreachable_sram, 0xa460_000c, 7);
+    for (i, word) in unreachable_sram.iter().enumerate() {
+        let at = (ROM_START + 0x8000) as usize + i * 4;
+        sram_rom[at..at + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    let sram_lab = Lab::with("device-sram-none", sram_rom);
+    for (named, booted) in [("neutral", "SramBanked"), ("none", "None")] {
+        let table = sram_lab.changed_table(named, &rows(2, &[]), |entry| entry["start"]["save_type"] = named.into());
+        let (code, record, stderr) = sram_lab.probe(named, 2, &["--field-scripts", &table, "--diag-unchecked-stamp"]);
+        assert_eq!(code, 0, "{named}: {stderr}");
         assert_eq!(record.unwrap()["power_on"]["save_type"], booted);
     }
 }

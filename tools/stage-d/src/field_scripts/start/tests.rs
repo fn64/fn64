@@ -59,12 +59,15 @@ fn both_readers_accept_and_record_the_same_forms() {
 #[test]
 fn a_blank_start_is_what_a_run_has_without_one() {
     let blank = load(&json!({"save_type": "neutral", "save": "blank", "accessory": "none"})).unwrap();
-    assert!(blank.save_type.is_none() && blank.accessory.is_none());
+    assert!(blank.save_type == SaveTypeChoice::Inferred && blank.accessory.is_none());
     assert_eq!(contents(blank.storage(SaveType::FlashRam)), vec![0xff; 128 * 1024]);
+    let save_free = load(&json!({"save_type": "none", "save": "blank", "accessory": "rumble"})).unwrap();
+    assert_eq!(save_free.save_type, SaveTypeChoice::None);
+    assert!(matches!(save_free.accessory, Some(Plugged::Rumble)) && save_free.record.accessory == Held::Rumble);
     let rumble = load(&json!({"save_type": "neutral", "save": "blank", "accessory": "rumble"})).unwrap();
     assert!(matches!(rumble.accessory, Some(Plugged::Rumble)) && rumble.record.accessory == Held::Rumble);
     let pak = load(&json!({"save_type": "eeprom4k", "save": "blank", "accessory": "blank"})).unwrap();
-    assert_eq!(pak.save_type, Some(SaveType::Eeprom4k));
+    assert_eq!(pak.save_type, SaveTypeChoice::Device(SaveType::Eeprom4k));
     assert_eq!(image_in(&pak), ControllerPak::new().raw_image());
 }
 
@@ -80,7 +83,7 @@ fn the_guest_gets_the_bytes_that_were_digested_and_never_writes_the_file() {
         let loaded = load(&with_save(device, &path, &sha256_hex(&bytes))).unwrap();
         // Nothing reads it again.
         std::fs::write(&path, b"changed").unwrap();
-        assert_eq!(loaded.save_type, Some(ty));
+        assert_eq!(loaded.save_type, SaveTypeChoice::Device(ty));
         assert_eq!(loaded.record.save, Held::Sha256(sha256_hex(&bytes)));
         let mut storage = loaded.storage(ty);
         storage.write_from(0, &[0xee; 8]);
@@ -99,6 +102,13 @@ fn the_guest_gets_the_bytes_that_were_digested_and_never_writes_the_file() {
 fn a_save_never_goes_into_another_device() {
     let loaded = load(&json!({"save_type": "sram", "save": "blank", "accessory": "none"})).unwrap();
     loaded.storage(SaveType::FlashRam);
+}
+
+#[test]
+#[should_panic(expected = "the boot opened a SramBanked for a save-free start")]
+fn a_save_free_start_refuses_an_opened_device() {
+    let loaded = load(&json!({"save_type": "none", "save": "blank", "accessory": "none"})).unwrap();
+    loaded.storage(SaveType::SramBanked);
 }
 
 #[test]

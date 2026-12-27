@@ -586,7 +586,7 @@ fn run_probe(generated: Option<GeneratedProbe>) -> Finished {
     let booted = boot::boot_with_program(
         &rom_path,
         boot::BootOptions {
-            save_type: save_type_explicit.then_some(save_type),
+            save_type: boot::SaveTypeChoice::from_override(save_type_explicit.then_some(save_type)),
             audio: host_audio(),
             log_tag: "fn64-k10-probe",
             wait_pc_telemetry: sample_wait_pc,

@@ -27,11 +27,32 @@ pub struct BootInfo {
 pub type SaveOpener =
     Box<dyn FnOnce(fn64_runtime::SaveType, &str) -> Box<dyn fn64_runtime::SaveStorage>>;
 
-pub struct BootOptions {
-    /// `None` uses ROM-intrinsic static boot-bank save-chip inference
+/// Cartridge save-chip selection for headless boots.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SaveTypeChoice {
+    /// Use ROM-intrinsic static boot-bank save-chip inference
     /// (FlashRAM, 4K/16K EEPROM, SRAM, or no cartridge save chip).
-    /// `Some(ty)` is strictly authoritative and overrides static inference.
-    pub save_type: Option<fn64_runtime::SaveType>,
+    #[default]
+    Inferred,
+    /// Authoritatively install no cartridge save chip (overrides static inference).
+    None,
+    /// Authoritatively install this cartridge save device (overrides static inference).
+    Device(fn64_runtime::SaveType),
+}
+
+impl SaveTypeChoice {
+    pub const fn from_override(save_type: Option<fn64_runtime::SaveType>) -> Self {
+        match save_type {
+            Some(ty) => Self::Device(ty),
+            None => Self::Inferred,
+        }
+    }
+}
+
+pub struct BootOptions {
+    /// Cartridge save-chip selection (`Inferred` uses static boot-bank inference;
+    /// `None` or `Device(ty)` authoritatively overrides it).
+    pub save_type: SaveTypeChoice,
     /// `None` installs no audio backend; AI DMA still runs.
     pub audio: Option<Box<dyn fn64_audio::AudioBackend>>,
     /// Prefix of the boot's stderr lines, e.g. `corpus-reel`.
@@ -60,7 +81,7 @@ pub fn boot(
     boot_with(
         rom_path,
         BootOptions {
-            save_type,
+            save_type: SaveTypeChoice::from_override(save_type),
             audio: Some(audio),
             log_tag: "corpus-reel",
             wait_pc_telemetry: false,
@@ -112,12 +133,16 @@ pub fn boot_prepared(
 ) -> BootInfo {
     let tv_type = prepared.tv_type();
     let inference = prepared.save_inference();
-    let save_type = options.save_type.or_else(|| prepared.inferred_save_type());
+    let save_type = match options.save_type {
+        SaveTypeChoice::Inferred => prepared.inferred_save_type(),
+        SaveTypeChoice::None => None,
+        SaveTypeChoice::Device(ty) => Some(ty),
+    };
     let save_type_name = match save_type {
         Some(ty) => format!("{ty:?}"),
         None => "None".to_owned(),
     };
-    if options.save_type.is_some() {
+    if options.save_type != SaveTypeChoice::Inferred {
         eprintln!(
             "[{}] save_type={save_type_name} (explicit override; inferred={:?} via {:?})",
             options.log_tag, inference.chip, inference.provenance

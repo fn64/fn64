@@ -24,11 +24,12 @@ ENTRY_FIELDS = {"field_clock", "path", "sha256", "fields", "start"}
 # The parts of a timing stamp that are text; its fourth, `protocol`, is a 16-bit number.
 STAMP_TEXT = {"timing_revision": re.compile(r"[a-z0-9-]{1,32}"), "policy_digest": re.compile(r"[0-9a-f]{64}"),
               "raw_file_key": re.compile(r"[0-9a-f]{12}")}
-# What a `start` may name, with the exact size of a file for it. "neutral" is the boot's own choice.
-SAVE_BYTES = {"neutral": None, "sram": 32 << 10, "eeprom4k": 512, "eeprom16k": 2 << 10, "flash": 128 << 10}
+# What a `start` may name, with the exact size of a file for it. "neutral" is the boot's own choice;
+# "none" is explicitly no cartridge save chip.
+SAVE_BYTES = {"neutral": None, "none": None, "sram": 32 << 10, "eeprom4k": 512, "eeprom16k": 2 << 10, "flash": 128 << 10}
 PAK_BYTES = 32 << 10
 # The save devices as a record and as a `start` name them. "neutral" may be any of them.
-DEVICES = {"SramBanked": "sram", "Eeprom4k": "eeprom4k", "Eeprom16k": "eeprom16k", "FlashRam": "flash"}
+DEVICES = {"None": "none", "SramBanked": "sram", "Eeprom4k": "eeprom4k", "Eeprom16k": "eeprom16k", "FlashRam": "flash"}
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -183,8 +184,8 @@ class Start:
             "save": held(start["save"], ("blank",), f"starting save {self.rom}"),
             "accessory": held(start["accessory"], ("none", "rumble", "blank"), f"Controller Pak {self.rom}"),
         }
-        need(start["save_type"] != "neutral" or self.record["save"] == "blank",
-             f"starting save {self.rom}: a file needs a save_type other than neutral")
+        need(start["save_type"] not in ("neutral", "none") or self.record["save"] == "blank",
+             f"starting save {self.rom}: a file needs a save_type other than neutral or none")
 
     def check_apart_from(self, out: Path, folders: list[Path]) -> None:
         for key, what in (("save", "starting save"), ("accessory", "Controller Pak")):

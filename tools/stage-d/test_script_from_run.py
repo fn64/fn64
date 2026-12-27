@@ -137,7 +137,12 @@ class ScriptFromRun(unittest.TestCase):
         self.assertEqual(self.start(), blank)
         for held in ("blank", "rumble"):
             self.assertEqual(self.start(accessory=held), blank | {"accessory": held})
-        for booted, named in (("Eeprom4k", "eeprom4k"), ("Eeprom16k", "eeprom16k"), ("FlashRam", "flash")):
+        for booted, named in (
+            ("None", "none"),
+            ("Eeprom4k", "eeprom4k"),
+            ("Eeprom16k", "eeprom16k"),
+            ("FlashRam", "flash"),
+        ):
             self.assertEqual(self.start(save_type=booted), blank | {"save_type": named})
         save, pak = self.tmp / "a.sav", self.tmp / "a.mpk"
         save.write_bytes(b"\1" * 512)

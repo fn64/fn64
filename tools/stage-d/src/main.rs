@@ -969,7 +969,10 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
             field_scripts::load_start(path, &args.rom, &args.out_dir).unwrap_or_else(|rejection| refuse("start", &rejection))
         })),
     };
-    let save_type = start.as_ref().map_or(save_type, |start| start.save_type);
+    let save_type = start.as_ref().map_or_else(
+        || boot::SaveTypeChoice::from_override(save_type),
+        |start| start.save_type,
+    );
     let clock_shift = args.diag_clock_shift.map(|ticks| ClockShift::of(&args.rom, ticks));
     if args.pad_from.is_some() {
         create_private(&args.out_dir).unwrap_or_else(|e| refuse("out-dir", &format_args!("no new folder there: {}", e.kind())));

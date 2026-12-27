@@ -309,13 +309,16 @@ impl Recording {
         path: &Path,
         rom: &str,
         file_digest: &str,
-        chip: fn64_runtime::SaveType,
+        chip: Option<fn64_runtime::SaveType>,
         pak: bool,
         engine: Engine,
     ) -> io::Result<Self> {
         let revision = option_env!("FN64_BUILD_SHA")
             .ok_or_else(|| io::Error::other("missing build revision"))?;
-        let save_type = format!("{chip:?}");
+        let save_type = match chip {
+            Some(chip) => format!("{chip:?}"),
+            None => "None".to_owned(),
+        };
         let mut policy = HeadlessPolicy::dynamic(&save_type);
         policy.controller_pak = pak;
         policy.rumble_pak = !pak;
@@ -555,7 +558,13 @@ fn drive(synthetic: bool, end: End) {
     );
     if synthetic {
         let (cart, pak) = fn64_abi::save_state::live_saves();
-        assert_eq!(cart.unwrap(), vec![0xff; 32 << 10]);
+        assert_eq!(
+            cart,
+            shell
+                .save_chip
+                .save_type()
+                .map(|ty| vec![0xff; ty.byte_len()])
+        );
         assert_eq!(pak.unwrap(), fn64_runtime::ControllerPak::new().raw_image());
     }
     use crate::video_config::{FrameRateTarget, RenderResolution};
@@ -705,7 +714,7 @@ mod tests {
                 &path,
                 &digest,
                 &digest,
-                fn64_runtime::SaveType::SramBanked,
+                Some(fn64_runtime::SaveType::SramBanked),
                 false,
                 Engine::Dynamic,
             )
@@ -792,7 +801,7 @@ mod tests {
                 &path,
                 &digest,
                 &digest,
-                fn64_runtime::SaveType::SramBanked,
+                Some(fn64_runtime::SaveType::SramBanked),
                 true,
                 engine,
             )
@@ -807,6 +816,51 @@ mod tests {
         }
         assert_eq!(headers[0]["timing_stamp"], headers[1]["timing_stamp"]);
         assert_eq!(headers[0]["power_on"], headers[1]["power_on"]);
+    }
+
+    #[test]
+    fn header_supports_save_free_and_all_cartridge_save_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let digest = "a".repeat(64);
+        let cases = [
+            ("none", None, "None"),
+            ("eeprom4k", Some(fn64_runtime::SaveType::Eeprom4k), "Eeprom4k"),
+            ("eeprom16k", Some(fn64_runtime::SaveType::Eeprom16k), "Eeprom16k"),
+            ("sram", Some(fn64_runtime::SaveType::SramBanked), "SramBanked"),
+            ("flash", Some(fn64_runtime::SaveType::FlashRam), "FlashRam"),
+        ];
+        for (label, chip, expected_name) in cases {
+            let mut by_engine = Vec::new();
+            for (suffix, engine) in [("dyn", Engine::Dynamic), ("aot", Engine::Aot)] {
+                let path = dir.path().join(format!("{label}-{suffix}.jsonl"));
+                Recording::start(&path, &digest, &digest, chip, false, engine)
+                    .unwrap()
+                    .finish(End::Complete)
+                    .unwrap();
+                let raw = std::fs::read_to_string(&path).unwrap();
+                let header: serde_json::Value =
+                    serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+                assert_eq!(header["power_on"]["save_type"], expected_name);
+                assert_eq!(header["power_on"]["save"], "blank");
+                assert_eq!(header["power_on"]["accessory"], "rumble");
+                let mut policy = HeadlessPolicy::dynamic(expected_name);
+                policy.rumble_pak = true;
+                let expected_stamp = TimingStamp::current(
+                    &digest,
+                    policy.digest(),
+                    ReplayClock::Rust(fn64_runtime::TimingRevision::PLAY),
+                )
+                .unwrap();
+                assert_eq!(
+                    header["timing_stamp"],
+                    serde_json::to_value(&expected_stamp).unwrap(),
+                    "{label}/{suffix}"
+                );
+                by_engine.push(header);
+            }
+            assert_eq!(by_engine[0]["timing_stamp"], by_engine[1]["timing_stamp"]);
+            assert_eq!(by_engine[0]["power_on"], by_engine[1]["power_on"]);
+        }
     }
 
     #[test]

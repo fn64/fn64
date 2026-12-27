@@ -1218,6 +1218,10 @@ mod flight_aot_tests {
         assert_eq!(aot_rows[0]["timing_stamp"], dyn_rows[0]["timing_stamp"]);
         assert_eq!(aot_rows[0]["rom_sha256"], dyn_rows[0]["rom_sha256"]);
         assert_eq!(aot_rows[0]["power_on"], dyn_rows[0]["power_on"]);
+        assert_eq!(
+            aot_rows[0]["power_on"],
+            serde_json::json!({"save_type": "None", "save": "blank", "accessory": "blank"})
+        );
 
         assert_eq!(aot_rows.len(), dyn_rows.len());
         assert!(aot_rows.len() > 2, "expected pump rows between header and footer");
@@ -1270,6 +1274,15 @@ mod flight_aot_tests {
             std::fs::read(dyn_dir.path().join(format!("scripts/{key}.json"))).unwrap(),
             "converted field scripts must be byte-identical across Static AOT and dynamic"
         );
+        for dir in [&aot_dir, &dyn_dir] {
+            let table: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.path().join("scripts/table.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                table["scripts"][&rom_sha]["start"],
+                serde_json::json!({"save_type": "none", "save": "blank", "accessory": "blank"})
+            );
+        }
     }
 }
 

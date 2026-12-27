@@ -198,3 +198,28 @@ class TestFlight(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             receipt = json.loads((replay/"play-comparison.json").read_text())
             self.assertEqual(receipt["status"], "matched")
+
+    def test_save_free_flight_converts_and_compares_for_dynamic_and_aot(self):
+        for engine in ("dynamic", "aot"):
+            with self.subTest(engine=engine), tempfile.TemporaryDirectory() as tmp:
+                trace = copy.deepcopy(TRACE)
+                trace[0]["engine"] = engine
+                trace[0]["power_on"] = dict(save_type="None", accessory="rumble", save="blank")
+                data = read(trace)
+                out = Path(tmp)/"scripts"
+                flight.convert(data, out)
+                table = field_scripts.Table((out/"table.json").read_bytes())
+                table.check_files(ROM)
+                self.assertEqual(
+                    table.scripts[ROM]["start"],
+                    dict(save_type="none", save="blank", accessory="rumble"),
+                )
+                run = dict(schema="fn64.stage-d.run.v1", rom_sha256=ROM, timing_stamp=STAMP,
+                           vi_fields=5, target_fields=5, timed_out=False, crash=None,
+                           power_on=trace[0]["power_on"], field_script=flight.binding(data, table),
+                           trace=dict(frame=data.frame, polls=data.polls))
+                flight.compare(data, table, run)
+                mismatched = copy.deepcopy(run)
+                mismatched["power_on"] = dict(save_type="SramBanked", accessory="rumble", save="blank")
+                with self.assertRaisesRegex(ValueError, "replay started differently"):
+                    flight.compare(data, table, mismatched)

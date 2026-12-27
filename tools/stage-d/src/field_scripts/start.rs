@@ -9,6 +9,7 @@ use super::{is_digest, read_bounded, Rejection, Source};
 use crate::power_on::Held;
 use crate::save_manifest::{sha256_hex, Object};
 use fn64_runtime::{ControllerPak, InMemorySaveStorage, SaveStorage, SaveType};
+use fn64_session::headless::SaveTypeChoice;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::ErrorKind;
@@ -32,7 +33,7 @@ pub enum Problem {
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoSaveType => f.write_str("a file needs a save_type other than neutral"),
+            Self::NoSaveType => f.write_str("a file needs a save_type other than neutral or none"),
             Self::Size { found, needed } => write!(f, "{found} bytes, but the device has {needed}"),
             Self::Digest { found } => write!(f, "its SHA-256 is {found}, not the table's"),
             Self::Blank => f.write_str("the file is a blank device; the table must say \"blank\""),
@@ -56,6 +57,8 @@ pub struct Start {
 enum Device {
     /// The boot's own choice, as without `--save-type`.
     Neutral,
+    /// Explicitly no cartridge save chip.
+    None,
     Sram,
     Eeprom4k,
     Eeprom16k,
@@ -68,6 +71,7 @@ impl TryFrom<String> for Device {
     fn try_from(name: String) -> Result<Self, Self::Error> {
         Ok(match name.as_str() {
             "neutral" => Self::Neutral,
+            "none" => Self::None,
             "sram" => Self::Sram,
             "eeprom4k" => Self::Eeprom4k,
             "eeprom16k" => Self::Eeprom16k,
@@ -78,14 +82,15 @@ impl TryFrom<String> for Device {
 }
 
 impl Device {
-    /// `None` leaves the choice to the boot.
-    fn save_type(self) -> Option<SaveType> {
+    /// `Inferred` leaves the choice to the boot; `None` explicitly installs no save chip.
+    fn save_type(self) -> SaveTypeChoice {
         match self {
-            Self::Neutral => None,
-            Self::Sram => Some(SaveType::SramBanked),
-            Self::Eeprom4k => Some(SaveType::Eeprom4k),
-            Self::Eeprom16k => Some(SaveType::Eeprom16k),
-            Self::Flash => Some(SaveType::FlashRam),
+            Self::Neutral => SaveTypeChoice::Inferred,
+            Self::None => SaveTypeChoice::None,
+            Self::Sram => SaveTypeChoice::Device(SaveType::SramBanked),
+            Self::Eeprom4k => SaveTypeChoice::Device(SaveType::Eeprom4k),
+            Self::Eeprom16k => SaveTypeChoice::Device(SaveType::Eeprom16k),
+            Self::Flash => SaveTypeChoice::Device(SaveType::FlashRam),
         }
     }
 }
@@ -218,8 +223,8 @@ pub struct Record {
 /// The checked contents, in memory.
 pub struct Loaded {
     pub record: Record,
-    /// `None` leaves the choice to the boot.
-    pub save_type: Option<SaveType>,
+    /// `Inferred` leaves the choice to the boot; `None` forces no cartridge save chip.
+    pub save_type: SaveTypeChoice,
     save: Option<Vec<u8>>,
     pub accessory: Option<Plugged>,
 }
@@ -244,7 +249,13 @@ impl Plugged {
 impl Loaded {
     /// The cartridge save for the device the boot opens.
     pub fn storage(&self, device: SaveType) -> InMemorySaveStorage {
-        assert!(self.save_type.is_none_or(|named| named == device), "the boot opened a {device:?}");
+        match self.save_type {
+            SaveTypeChoice::Inferred => {}
+            SaveTypeChoice::None => panic!("the boot opened a {device:?} for a save-free start"),
+            SaveTypeChoice::Device(named) => {
+                assert_eq!(named, device, "the boot opened a {device:?}");
+            }
+        }
         let mut storage = InMemorySaveStorage::for_device(device);
         if let Some(bytes) = &self.save {
             storage.write_from(0, bytes);
@@ -259,7 +270,9 @@ impl Start {
         let (save, pak) = (Source::save(rom), Source::pak(rom));
         let save = match (&self.save, self.save_type) {
             (Save::Blank, _) => Held::Blank,
-            (Save::File(_), Device::Neutral) => return Err(Rejection::Start(save, Problem::NoSaveType)),
+            (Save::File(_), Device::Neutral | Device::None) => {
+                return Err(Rejection::Start(save, Problem::NoSaveType));
+            }
             (Save::File(file), _) => file.check(save)?,
         };
         let accessory = match &self.accessory {
@@ -300,7 +313,7 @@ impl Start {
         let record = self.check(rom)?;
         let save_type = self.save_type.save_type();
         let save = match (&self.save, save_type) {
-            (Save::File(file), Some(device)) => {
+            (Save::File(file), SaveTypeChoice::Device(device)) => {
                 let source = Source::save(rom);
                 let bytes = file.read(&source, device.byte_len())?;
                 if bytes.iter().all(|&b| b == 0xff) {

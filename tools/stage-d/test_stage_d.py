@@ -1139,8 +1139,10 @@ class FieldScripts(unittest.TestCase):
         for start, began, others in (
                 (self.BLANK, self.BEGAN, ({"save": {"sha256": "1" * 64}}, {"accessory": "blank"},
                                           {"accessory": "rumble"}, {"save_type": "disk"}, {"save_type": None})),
+                (self.BLANK | {"save_type": "none"}, self.BEGAN | {"save_type": "None"},
+                 ({"save_type": "SramBanked"}, {"accessory": "rumble"}, {"save_type": None})),
                 (saved, {"save_type": "Eeprom4k", "save": {"sha256": saved["save"]["sha256"]}, "accessory": "none"},
-                 ({"save": "blank"}, {"save": {"sha256": "1" * 64}}, {"save_type": "SramBanked"}))):
+                 ({"save": "blank"}, {"save": {"sha256": "1" * 64}}, {"save_type": "SramBanked"}, {"save_type": "None"}))):
             table = self.write_table("t.json", start=start)
             self.table_id = hashlib.sha256(table.read_bytes()).hexdigest()
             (self.out / stage_d.FIELD_SCRIPTS_PIN).unlink(missing_ok=True)

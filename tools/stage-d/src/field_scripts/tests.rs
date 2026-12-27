@@ -208,7 +208,7 @@ fn a_table_gives_a_run_its_starting_save_and_pak() {
     let digest = sha256_hex(&[1; 512]);
     let start = json!({"save_type": "eeprom4k", "save": {"path": save, "sha256": digest}, "accessory": "blank"});
     let bound = case.bind(|doc| entry(doc)["start"] = start).unwrap();
-    assert_eq!(bound.start.save_type, Some(fn64_runtime::SaveType::Eeprom4k));
+    assert_eq!(bound.start.save_type, fn64_session::headless::SaveTypeChoice::Device(fn64_runtime::SaveType::Eeprom4k));
     assert!(bound.start.accessory.is_some());
     assert_eq!(
         serde_json::to_value(&bound.binding).unwrap()["start"],

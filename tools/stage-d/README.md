@@ -282,10 +282,10 @@ fields differently and must be converted first.
 
 `start` is what the run begins with, and every part of it must be given:
 
-- `save_type`: `sram`, `eeprom4k`, `eeprom16k`, `flash`, or `neutral` for the
-  boot's own choice.
+- `save_type`: `sram`, `eeprom4k`, `eeprom16k`, `flash`, `none` (no cartridge
+  save chip), or `neutral` for the boot's own choice.
 - `save`: `"blank"`, or `{"path": "/abs/a.sav", "sha256": "..."}`, which needs a
-  `save_type` other than `neutral`.
+  `save_type` other than `neutral` or `none`.
 - `accessory`: what is in controller port 1. `"none"`, `"rumble"` for a Rumble Pak,
   `"blank"` for a freshly formatted Controller Pak, or
   `{"path": "/abs/a.mpk", "sha256": "..."}` for a used one.
@@ -653,7 +653,8 @@ with neutral input unless the keyboard supplies input. Recording stops at
 `fn64.play.v1` is append-only JSON Lines. The header names the normalized
 ROM digest, engine revision, true engine mode (`"aot"` or `"dynamic"`),
 timing stamp (including the raw
-file key), field clock, VI edge mode, accessory and blank save device. Each
+file key), field clock, VI edge mode, accessory and blank save device (or
+`"None"` for a save-free cartridge). Each
 pump stores the first field number, VI counters before and after, held pad,
 all port-one reads in order, post-VI picture hash, simulated time and SHA-256
 of guest RAM. No pictures or RAM bytes are stored. As in the probe's loop,
