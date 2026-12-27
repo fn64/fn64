@@ -1412,8 +1412,23 @@ impl WindowApp {
             WindowEvent::DroppedFile(path) => self.switch_rom(path),
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
+                if let Some(reason) = reconcile_pad_for_window_event(&mut self.pad, &self.config, &event) {
+                    let (b, sx, sy) = self.pad.resolve();
+                    println!(
+                        "[fn64-shell] input: {reason} -> pad buttons={b:#06x} stick=({sx},{sy})"
+                    );
+                }
                 if let Some(controls) = self.audio_controls.as_ref() {
                     self.audio.apply_to(controls, focused);
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                if let Some(reason) = reconcile_pad_for_window_event(&mut self.pad, &self.config, &event) {
+                    let (b, sx, sy) = self.pad.resolve();
+                    println!(
+                        "[fn64-shell] input: {reason} ({:?}) -> pad buttons={b:#06x} stick=({sx},{sy})",
+                        modifiers.state()
+                    );
                 }
             }
             WindowEvent::Occluded(occluded) => {
@@ -1797,6 +1812,28 @@ impl WindowApp {
     }
 }
 
+/// Reconcile held keyboard pad state against window focus loss and live OS
+/// modifier updates.
+///
+/// On macOS/AppKit, a focus-stealing shortcut (e.g. `Cmd+Shift+...`) or
+/// `flagsChanged:` quirk can drop the `KeyboardInput` key-up for `ShiftLeft`
+/// (N64 `Z`), leaving `Z` permanently latched because gamepad input is OR'd
+/// with keyboard input. Clearing held state on `Focused(false)` and reconciling
+/// modifier keys on `ModifiersChanged` closes both paths.
+fn reconcile_pad_for_window_event(
+    pad: &mut PadState,
+    config: &InputConfig,
+    event: &WindowEvent,
+) -> Option<&'static str> {
+    match event {
+        WindowEvent::Focused(false) => pad.clear_if_active().then_some("focus-lost"),
+        WindowEvent::ModifiersChanged(modifiers) => pad
+            .sync_modifiers(config, (*modifiers).into())
+            .then_some("modifiers-synced"),
+        _ => None,
+    }
+}
+
 fn initially_occluded(window: &Window) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -2024,5 +2061,56 @@ mod tests {
             }
             until_building(false);
         }
+    }
+
+    #[test]
+    fn focus_loss_and_modifiers_changed_clear_dropped_shift_left_even_with_dock_open() {
+        use winit::event::{Modifiers, WindowEvent};
+        use winit::keyboard::{KeyCode, ModifiersState};
+
+        let config = crate::input_map::InputConfig::default();
+        let mut pad = crate::input_map::PadState::new();
+        let mut dock = crate::couch_dock::CouchDock::new(None);
+
+        // Reproduce the macOS Cmd+Shift focus-steal bug: ShiftLeft presses N64 Z
+        // (0x2000), focus is lost with no matching key-up, and the drawer must
+        // neither consume Focused(false) nor leave Z latched.
+        assert!(pad.apply(&config, KeyCode::ShiftLeft, true));
+        assert_eq!(pad.resolve(), (crate::input_map::BTN_Z, 0, 0));
+
+        let focus_lost = WindowEvent::Focused(false);
+        assert!(
+            !dock.on_window_event(&focus_lost, 1.0),
+            "drawer must not consume Focused(false)"
+        );
+        assert_eq!(
+            super::reconcile_pad_for_window_event(&mut pad, &config, &focus_lost),
+            Some("focus-lost")
+        );
+        assert_eq!(pad.resolve(), (0, 0, 0));
+
+        // Same when ShiftLeft key-up is dropped without focus loss and OS reports
+        // ModifiersChanged with !shift.
+        assert!(pad.apply(&config, KeyCode::ShiftLeft, true));
+        assert_eq!(pad.resolve(), (crate::input_map::BTN_Z, 0, 0));
+
+        let shift_held = WindowEvent::ModifiersChanged(Modifiers::from(ModifiersState::SHIFT));
+        assert!(!dock.on_window_event(&shift_held, 1.0));
+        assert_eq!(
+            super::reconcile_pad_for_window_event(&mut pad, &config, &shift_held),
+            None
+        );
+        assert_eq!(pad.resolve(), (crate::input_map::BTN_Z, 0, 0));
+
+        let shift_released = WindowEvent::ModifiersChanged(Modifiers::from(ModifiersState::empty()));
+        assert!(
+            !dock.on_window_event(&shift_released, 1.0),
+            "drawer must not consume ModifiersChanged"
+        );
+        assert_eq!(
+            super::reconcile_pad_for_window_event(&mut pad, &config, &shift_released),
+            Some("modifiers-synced")
+        );
+        assert_eq!(pad.resolve(), (0, 0, 0));
     }
 }

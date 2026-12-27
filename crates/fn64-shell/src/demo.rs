@@ -184,6 +184,12 @@ impl ApplicationHandler for Demo {
                     px.resize_surface(new_size.width, new_size.height);
                 }
             }
+            WindowEvent::Focused(false) => {
+                self.pad.clear();
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.pad.sync_modifiers(&self.config, modifiers.into());
+            }
             // F1 opens/closes the settings overlay, Escape closes it --
             // the same bindings as the game path (`main.rs`), so the demo
             // teaches the real shortcuts rather than demo-only ones.

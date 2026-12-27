@@ -15,7 +15,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use winit::keyboard::KeyCode;
+use winit::event::Modifiers;
+use winit::keyboard::{KeyCode, ModifiersKeyState, ModifiersState};
 
 // N64 OSContPad.button bits (controller.h:4-17).
 pub const BTN_A: u16 = 0x8000;
@@ -514,6 +515,73 @@ pub fn key_from_name(name: &str) -> Option<KeyCode> {
     })
 }
 
+/// Per-modifier-family OS state used to reconcile latched modifier keys in
+/// [`PadState::sync_modifiers`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModifierPairState {
+    /// OS aggregate flag (e.g. `ModifiersState::SHIFT`). When `false`, neither
+    /// the left nor the right key in this family is physically held.
+    pub active: bool,
+    /// Platform-reported per-side state when available (e.g. macOS
+    /// `NX_DEVICEL*KEYMASK`). Both `left_pressed` and `right_pressed` are
+    /// `false` on platforms that do not expose per-side metadata.
+    pub left_pressed: bool,
+    pub right_pressed: bool,
+}
+
+impl ModifierPairState {
+    fn from_winit(active: bool, left: ModifiersKeyState, right: ModifiersKeyState) -> Self {
+        Self {
+            active,
+            left_pressed: left == ModifiersKeyState::Pressed,
+            right_pressed: right == ModifiersKeyState::Pressed,
+        }
+    }
+}
+
+/// Snapshot of live OS modifier state across all four modifier families.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModifierSnapshot {
+    pub shift: ModifierPairState,
+    pub control: ModifierPairState,
+    pub alt: ModifierPairState,
+    pub super_key: ModifierPairState,
+}
+
+impl From<Modifiers> for ModifierSnapshot {
+    fn from(modifiers: Modifiers) -> Self {
+        let state = modifiers.state();
+        Self {
+            shift: ModifierPairState::from_winit(
+                state.shift_key(),
+                modifiers.lshift_state(),
+                modifiers.rshift_state(),
+            ),
+            control: ModifierPairState::from_winit(
+                state.control_key(),
+                modifiers.lcontrol_state(),
+                modifiers.rcontrol_state(),
+            ),
+            alt: ModifierPairState::from_winit(
+                state.alt_key(),
+                modifiers.lalt_state(),
+                modifiers.ralt_state(),
+            ),
+            super_key: ModifierPairState::from_winit(
+                state.super_key(),
+                modifiers.lsuper_state(),
+                modifiers.rsuper_state(),
+            ),
+        }
+    }
+}
+
+impl From<ModifiersState> for ModifierSnapshot {
+    fn from(state: ModifiersState) -> Self {
+        Self::from(Modifiers::from(state))
+    }
+}
+
 /// Accumulates the live pad state from key-down/key-up events, then resolves
 /// it to the `(buttons, stick_x, stick_y)` tuple
 /// `fn64_abi::set_controller_state` expects. Holding two opposing stick keys
@@ -569,10 +637,54 @@ impl PadState {
         self.resolve() != before
     }
 
-    /// Drop all held state (used when the settings overlay opens, so keys
-    /// held at that moment don't stay latched into the game).
+    /// Reconcile latched modifier keys against live OS modifier state.
+    ///
+    /// On macOS/AppKit, winit emits `ModifiersChanged` without a matching
+    /// `KeyboardInput` key-up when modifiers reset on focus loss, when a
+    /// `flagsChanged:` event carries `keyCode == 0`, or when a non-modifier
+    /// event observes cleared modifier flags. Without this pass, a
+    /// modifier-mapped N64 button (notably `ShiftLeft` -> `Z`) stays stuck.
+    ///
+    /// Never releases a side while its aggregate flag is active unless the OS
+    /// explicitly reports the opposite side as the sole pressed key, so
+    /// platforms without per-side metadata never suffer false releases.
+    pub fn sync_modifiers(&mut self, config: &InputConfig, snapshot: ModifierSnapshot) -> bool {
+        let mut changed = false;
+        let families = [
+            (snapshot.shift, KeyCode::ShiftLeft, KeyCode::ShiftRight),
+            (
+                snapshot.control,
+                KeyCode::ControlLeft,
+                KeyCode::ControlRight,
+            ),
+            (snapshot.alt, KeyCode::AltLeft, KeyCode::AltRight),
+            (snapshot.super_key, KeyCode::SuperLeft, KeyCode::SuperRight),
+        ];
+        for (pair, left_key, right_key) in families {
+            if !pair.active {
+                changed |= self.apply(config, left_key, false);
+                changed |= self.apply(config, right_key, false);
+            } else if pair.left_pressed && !pair.right_pressed {
+                changed |= self.apply(config, right_key, false);
+            } else if pair.right_pressed && !pair.left_pressed {
+                changed |= self.apply(config, left_key, false);
+            }
+        }
+        changed
+    }
+
+    /// Drop all held state (used when the settings overlay opens or window
+    /// focus is lost, so held keys don't stay latched into the game).
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Drop all held state and return `true` if the resolved pad state was
+    /// non-neutral before clearing.
+    pub fn clear_if_active(&mut self) -> bool {
+        let was_active = self.resolve() != (0, 0, 0);
+        self.clear();
+        was_active
     }
 
     /// The current `(buttons, stick_x, stick_y)` to hand to
@@ -770,5 +882,135 @@ mod tests {
         // Invalid port key fails loudly at TOML parse time.
         let invalid = "[port_gamepads.p5]\nA = \"East\"\n";
         assert!(toml::from_str::<InputConfig>(invalid).is_err());
+    }
+
+    #[test]
+    fn missing_shift_key_up_clears_when_modifiers_report_no_shift() {
+        let c = InputConfig::default();
+        let mut pad = PadState::new();
+
+        // ShiftLeft is mapped to N64 Z by default.
+        assert!(pad.apply(&c, KeyCode::ShiftLeft, true));
+        assert_eq!(pad.resolve(), (BTN_Z, 0, 0));
+
+        // While OS still reports Shift active, Z stays held.
+        assert!(!pad.sync_modifiers(&c, ModifiersState::SHIFT.into()));
+        assert_eq!(pad.resolve(), (BTN_Z, 0, 0));
+
+        // Dropped KeyboardInput key-up: ModifiersChanged reports !shift.
+        assert!(pad.sync_modifiers(&c, ModifiersState::empty().into()));
+        assert_eq!(pad.resolve(), (0, 0, 0));
+
+        // A late or duplicate release after modifier reconciliation is a no-op.
+        assert!(!pad.apply(&c, KeyCode::ShiftLeft, false));
+        assert_eq!(pad.resolve(), (0, 0, 0));
+    }
+
+    #[test]
+    fn focus_loss_clear_releases_latched_shift_and_stick_without_drift() {
+        let c = InputConfig::default();
+        let mut pad = PadState::new();
+
+        assert!(pad.apply(&c, KeyCode::ShiftLeft, true));
+        assert!(pad.apply(&c, KeyCode::KeyW, true));
+        assert_eq!(pad.resolve(), (BTN_Z, 0, STICK_FULL));
+
+        assert!(pad.clear_if_active());
+        assert_eq!(pad.resolve(), (0, 0, 0));
+        assert!(!pad.clear_if_active());
+
+        // Late unpaired releases after focus returns must not corrupt stick axes.
+        assert!(!pad.apply(&c, KeyCode::ShiftLeft, false));
+        assert!(!pad.apply(&c, KeyCode::KeyW, false));
+        assert_eq!(pad.resolve(), (0, 0, 0));
+    }
+
+    #[test]
+    fn normal_shift_lifecycle_and_left_right_transitions_work_cleanly() {
+        let mut c = InputConfig::default();
+        c.bind_key(BindTarget::Button(N64Button::L), KeyCode::ShiftRight);
+        let mut pad = PadState::new();
+
+        // 1. Normal press/hold/release with aggregate-only ModifiersState.
+        assert!(pad.apply(&c, KeyCode::ShiftLeft, true));
+        assert!(!pad.sync_modifiers(&c, ModifiersState::SHIFT.into()));
+        assert_eq!(pad.resolve(), (BTN_Z, 0, 0));
+        assert!(pad.apply(&c, KeyCode::ShiftLeft, false));
+        assert!(!pad.sync_modifiers(&c, ModifiersState::empty().into()));
+        assert_eq!(pad.resolve(), (0, 0, 0));
+
+        // 2. Press both shifts, release Left normally while holding Right.
+        assert!(pad.apply(&c, KeyCode::ShiftLeft, true));
+        assert!(pad.apply(&c, KeyCode::ShiftRight, true));
+        assert_eq!(pad.resolve(), (BTN_Z | BTN_L, 0, 0));
+        assert!(!pad.sync_modifiers(&c, ModifiersState::SHIFT.into()));
+        assert!(pad.apply(&c, KeyCode::ShiftLeft, false));
+        assert_eq!(pad.resolve(), (BTN_L, 0, 0));
+        // Aggregate Shift is still active, so ShiftRight stays held.
+        assert!(!pad.sync_modifiers(&c, ModifiersState::SHIFT.into()));
+        assert_eq!(pad.resolve(), (BTN_L, 0, 0));
+        // Dropped ShiftRight key-up clears when aggregate Shift drops.
+        assert!(pad.sync_modifiers(&c, ModifiersState::empty().into()));
+        assert_eq!(pad.resolve(), (0, 0, 0));
+
+        // 3. Per-side metadata (macOS): press both shifts, drop ShiftLeft key-up
+        //    while ShiftRight stays held -> ShiftLeft clears immediately.
+        assert!(pad.apply(&c, KeyCode::ShiftLeft, true));
+        assert!(pad.apply(&c, KeyCode::ShiftRight, true));
+        let both = ModifierSnapshot {
+            shift: ModifierPairState {
+                active: true,
+                left_pressed: true,
+                right_pressed: true,
+            },
+            ..ModifierSnapshot::default()
+        };
+        assert!(!pad.sync_modifiers(&c, both));
+        assert_eq!(pad.resolve(), (BTN_Z | BTN_L, 0, 0));
+
+        let right_only = ModifierSnapshot {
+            shift: ModifierPairState {
+                active: true,
+                left_pressed: false,
+                right_pressed: true,
+            },
+            ..ModifierSnapshot::default()
+        };
+        assert!(pad.sync_modifiers(&c, right_only));
+        assert_eq!(pad.resolve(), (BTN_L, 0, 0));
+
+        assert!(pad.sync_modifiers(&c, ModifierSnapshot::default()));
+        assert_eq!(pad.resolve(), (0, 0, 0));
+    }
+
+    #[test]
+    fn modifier_sync_reconciles_all_families_and_modifier_bound_stick_without_touching_other_keys() {
+        let mut c = InputConfig::default();
+        c.bind_key(BindTarget::Button(N64Button::L), KeyCode::ControlLeft);
+        c.bind_key(BindTarget::Button(N64Button::R), KeyCode::AltLeft);
+        c.bind_key(BindTarget::Button(N64Button::Start), KeyCode::SuperLeft);
+        c.bind_key(BindTarget::Stick(StickDir::Up), KeyCode::ShiftRight);
+        let mut pad = PadState::new();
+
+        pad.apply(&c, KeyCode::KeyX, true); // non-modifier A
+        pad.apply(&c, KeyCode::ShiftLeft, true); // Z
+        pad.apply(&c, KeyCode::ShiftRight, true); // Stick Up
+        pad.apply(&c, KeyCode::ControlLeft, true); // L
+        pad.apply(&c, KeyCode::AltLeft, true); // R
+        pad.apply(&c, KeyCode::SuperLeft, true); // Start
+        assert_eq!(
+            pad.resolve(),
+            (BTN_A | BTN_Z | BTN_L | BTN_R | BTN_START, 0, STICK_FULL)
+        );
+
+        // Drop Shift only: clears ShiftLeft (Z) and ShiftRight (Stick Up),
+        // leaving Control/Alt/Super and non-modifier A intact.
+        let without_shift = ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER;
+        assert!(pad.sync_modifiers(&c, without_shift.into()));
+        assert_eq!(pad.resolve(), (BTN_A | BTN_L | BTN_R | BTN_START, 0, 0));
+
+        // Drop Control, Alt, Super: only non-modifier A remains.
+        assert!(pad.sync_modifiers(&c, ModifiersState::empty().into()));
+        assert_eq!(pad.resolve(), (BTN_A, 0, 0));
     }
 }
