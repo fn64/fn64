@@ -2537,6 +2537,36 @@ live digest match. This is conditional CPU coverage. The recognition does not
 prove which load ran, that tables stay unchanged throughout gameplay, or that
 the probe harness executed the guest loader.
 
+#### Bounded evaluated RNC method 1 overlays in Stage A
+
+A selector-driven `boot` loader may also admit guarded evaluated overlays
+directly from the normalized IPL3 image via `MaterializationEvaluatorV1::RncMethod1V1`
+(`crates/fn64-discover-core/src/rnc1.rs` and `evaluated_overlay/rnc1_loader.rs`).
+The recognizer requires uniquely identified libultra `osPiStartDma` and
+`osRecvMesg` entries, closed constant selector arguments across every direct
+`jal` caller in `boot` (with conservative per-register invalidation and no
+incoming branch bypassing the reaching definition), a temporary PI-DMA read
+followed by a blocking `osRecvMesg` on the same queue, an `"RNC"` header check
+that demonstrably guards the guest decoder call, and bounded clean-room guest
+execution of the decoder on each actual admitted ROM DMA stream directly into
+its actual destination address asserting byte-for-byte agreement with
+`MaterializationEvaluatorV1::RncMethod1V1`, complete destination byte-write
+coverage, strict read/write bounds, and preserved callee-saved state.
+
+The clean-room RNC method 1 decoder rejects unsupported methods (non-`0x01`),
+encrypted streams, malformed or over-subscribed Huffman tables, out-of-range
+backreferences, resource-limit overflows, and packed or unpacked CRC-16
+mismatches, while excluding trailing DMA padding outside the packed payload
+extent. Decoded images digest `.text` only while extending physical replacement
+invalidation through the aligned end of the decoded image so `.data` writes
+preserve activation and `.text` writes retire it. When an overlay replaces a
+stale unexecuted suffix of the 1 MiB IPL3 copy, `validate_static_boot_tail_trim`
+must prove the trimmed `boot` prefix clean and independently verify every
+covered tail target fails raw-tail resident-code checks before trimming so
+shadowed entries rederive their CFG in the decoded generation rather than
+falling off the cold bank boundary. Guarded cross-generation calls skip any
+alternative in which the target address is a branch or jump delay slot.
+
 #### Transfers into memory that holds no code
 
 The cold and boot-capture Stage A gates can compile a direct jump, call or

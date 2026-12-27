@@ -199,6 +199,9 @@ pub enum MaterializationEvaluatorV1 {
     /// `0x1173`, five-byte header, three-byte big-endian output length.
     #[serde(rename = "headered_raw_deflate_1173_sequence_v1")]
     HeaderedRawDeflate1173SequenceV1 { stream_count: u32 },
+    /// Single RNC method 1 stream (`RNC\x01`, 18-byte header, both CRC-16s checked).
+    #[serde(rename = "rnc_method1_v1")]
+    RncMethod1V1,
     /// Deterministic two-run guest-CPU boot capture under `instruction_budget`,
     /// extracting `[physical_start, physical_start + byte_len)` for
     /// `generation` from RDRAM.
@@ -325,6 +328,9 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
         MaterializationEvaluatorV1::HeaderedRawDeflate1173SequenceV1 { stream_count } => {
             hasher.update([2]);
             hash_u32(&mut hasher, stream_count);
+        }
+        MaterializationEvaluatorV1::RncMethod1V1 => {
+            hasher.update([9]);
         }
         MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
             instruction_budget,

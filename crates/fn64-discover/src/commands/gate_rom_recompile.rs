@@ -822,8 +822,8 @@ fn prepare_rom_recompile(
         bank_roots.push(roots.into_iter().collect());
     }
 
-    let evaluated =
-        if physical.len() == 1 && resident == BOOT_BANK && !admitted_capture_banks.is_empty() {
+    let evaluated = if physical.len() == 1 && resident == BOOT_BANK {
+        let mut admitted = if !admitted_capture_banks.is_empty() {
             fn64_discover::evaluated_overlay::admit_evaluated_overlays_v1(
                 rom,
                 &mut facts,
@@ -834,6 +834,43 @@ fn prepare_rom_recompile(
         } else {
             vec![]
         };
+        if admitted.is_empty() {
+            let boot_span = BootRomSpan {
+                rom_start: physical[0].rom_start,
+                rom_end: physical[0].rom_end,
+                va_start: physical[0].va_start,
+                va_end: physical[0].va_end,
+            };
+            let rnc1 = fn64_discover::evaluated_overlay::admit_boot_rnc1_evaluated_overlays_v1(
+                rom,
+                &mut facts,
+                boot_span,
+                &admitted_capture_banks,
+                capture_boot_executed_max_pa,
+            )?;
+            if let Some(trim_end) = rnc1.boot_trim_va_end {
+                if physical[0].va_start < trim_end && trim_end < physical[0].va_end {
+                    let trimmed_len = trim_end - physical[0].va_start;
+                    physical[0].va_end = trim_end;
+                    physical[0].rom_end = physical[0].rom_start + trimmed_len;
+                    bank_bytes[0] = rom
+                        .bytes
+                        .get(physical[0].rom_start as usize..physical[0].rom_end as usize)
+                        .ok_or_else(|| {
+                            format!(
+                                "{} trimmed ROM interval [{:#x},{:#x}) is outside the normalized image",
+                                physical[0].bank, physical[0].rom_start, physical[0].rom_end
+                            )
+                        })?;
+                    bank_roots[0] = callable_roots(&facts, &physical[0]);
+                }
+            }
+            admitted = rnc1.stages;
+        }
+        admitted
+    } else {
+        vec![]
+    };
     let mut inputs = Vec::with_capacity(total_bank_count + evaluated.len());
     for (index, bank) in physical.iter().enumerate() {
         inputs.push(MaterializedBankInput {

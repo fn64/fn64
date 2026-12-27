@@ -289,6 +289,7 @@ pub mod program_transfer_index;
 pub mod regions;
 pub mod reloc_grade;
 pub mod resolve;
+pub mod rnc1;
 pub mod rom;
 pub mod runtime_generation_catalog;
 pub mod rzip_scan;

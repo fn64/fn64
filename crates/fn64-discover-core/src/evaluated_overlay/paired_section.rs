@@ -1,36 +1,13 @@
 //! Paired section discovery from an IPL3 initializer and captured o32 loader.
 //! The join is by loader index, never by source order or descriptor ROM hints.
+use super::EvaluatedOverlayV1;
 use crate::{
     boot_capture::BootCaptureBankV1,
     facts::{Fact, MaterializationEvaluatorV1, MaterializedImageSourceV1, ProofState},
-    materialized_image::{
-        evaluate_materialized_image_v1, MaterializedImageEvaluationV1, MaterializedImageLimitsV1,
-    },
+    materialized_image::{evaluate_materialized_image_v1, MaterializedImageLimitsV1},
     FactDb, NormalizedRom, RomAddressSpace,
 };
 use std::collections::BTreeMap;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EvaluatedOverlayV1 {
-    pub(crate) bank: String,
-    pub(crate) caller: String,
-    pub(crate) caller_digest: String,
-    pub(crate) start: u32,
-    pub(crate) text_end: u32,
-    pub(crate) bss_end: u32,
-    pub(crate) image: MaterializedImageEvaluationV1,
-}
-
-impl EvaluatedOverlayV1 {
-    pub fn input(&self) -> crate::snapshot::MaterializedBankInput<'_> {
-        crate::snapshot::MaterializedBankInput {
-            bank: &self.bank,
-            va_start: self.start,
-            bytes: &self.image.bytes()[..(self.text_end - self.start) as usize],
-            seed_roots: &[],
-        }
-    }
-}
 
 fn word(b: &[u8], i: usize) -> Option<u32> {
     Some(u32::from_be_bytes(

@@ -81,7 +81,14 @@ impl CatalogBoundExactTransferV1 {
                 && generation.materialized_bank == self.source_bank
                 && generation.image_start <= self.source_pc
                 && self.source_pc < generation.image_end
-        });
+        }) || (self.source_generation == 0
+            && topology.immutable_prefix.bank == self.source_bank
+            && topology.immutable_prefix.va_start <= self.source_pc
+            && self.source_pc < topology.immutable_prefix.va_end
+            && topology
+                .evaluated
+                .iter()
+                .any(|stage| stage.caller == self.source_bank && stage.bank == self.target_bank));
         let target_matches = topology.generations.iter().any(|generation| {
             generation.generation_id == self.target_generation
                 && generation.materialized_bank == self.target_bank
@@ -548,7 +555,7 @@ pub fn build_generation_topology_with_evaluated_overlays_v1(
             recipes: recipes.len(),
         });
     }
-    if overlays.is_empty() && captured_banks.is_empty() {
+    if overlays.is_empty() && captured_banks.is_empty() && evaluated.is_empty() {
         return Err(GenerationTopologyError::NoOverlayGenerations);
     }
     if resident.name != resident_bank {
@@ -647,13 +654,23 @@ pub fn build_generation_topology_with_evaluated_overlays_v1(
                 index: overlays.len() + captured_banks.len() + index,
             });
         }
-        let [caller] = captured_banks else {
-            return Err(invalid);
+        let caller_ok = if stage.caller == resident_bank {
+            let captures_disjoint = captured_banks.iter().all(|bank| {
+                bank.va_end
+                    .checked_sub(bank.va_start)
+                    .and_then(|len| bank.physical_start.checked_add(len))
+                    .is_some_and(|cap_end| span.end <= bank.physical_start || cap_end <= span.start)
+            });
+            resident.loaded_sha256 == stage.caller_digest && captures_disjoint
+        } else if let [caller] = captured_banks {
+            caller.bank == stage.caller
+                && caller.bytes_sha256 == stage.caller_digest
+                && caller.va_end == stage.start
+                && caller.physical_start + caller.bytes.len() as u32 <= span.start
+        } else {
+            false
         };
-        if caller.bank != stage.caller
-            || caller.bytes_sha256 != stage.caller_digest
-            || caller.va_end != stage.start
-            || caller.physical_start + caller.bytes.len() as u32 > span.start
+        if !caller_ok
             || !overlays.is_empty()
             || crate::materialized_image::rederive_materialized_image_v1(
                 rom,
@@ -1340,6 +1357,26 @@ fn validate_catalog_bound_exact_transfer_inputs_v1(
     Ok(())
 }
 
+fn evaluated_target_is_delay_slot(stage: &EvaluatedOverlayV1, target_pc: u32) -> bool {
+    let Some(offset) = target_pc.checked_sub(stage.start) else {
+        return false;
+    };
+    if offset < 4 || !offset.is_multiple_of(4) {
+        return false;
+    }
+    let prev_off = (offset - 4) as usize;
+    let Some(prev_bytes) = stage.input().bytes.get(prev_off..prev_off + 4) else {
+        return false;
+    };
+    let prev_word = u32::from_be_bytes([
+        prev_bytes[0],
+        prev_bytes[1],
+        prev_bytes[2],
+        prev_bytes[3],
+    ]);
+    decode(prev_word).has_delay_slot()
+}
+
 fn verify_catalog_bound_exact_transfer_prevalidated_v1(
     rom: &NormalizedRom,
     dense_pack: &DenseAotPackV1,
@@ -1349,6 +1386,118 @@ fn verify_catalog_bound_exact_transfer_prevalidated_v1(
     catalog_definition_sha256: [u8; 32],
     request: ExactTransferRequestV1,
 ) -> Result<CatalogBoundExactTransferResolutionV1, CatalogBoundExactTransferErrorV1> {
+    let targets_evaluated = topology
+        .evaluated
+        .iter()
+        .any(|e| e.start <= request.target_pc && request.target_pc < e.bss_end);
+    if targets_evaluated
+        && request.source_bank == topology.immutable_prefix.bank
+        && topology.immutable_prefix.va_start <= request.source_pc
+        && request.source_pc < topology.immutable_prefix.va_end
+        && topology
+            .evaluated
+            .iter()
+            .any(|e| e.caller == topology.immutable_prefix.bank)
+    {
+        let resident = dense_pack
+            .generations
+            .first()
+            .ok_or(CatalogBoundExactTransferErrorV1::DensePackMismatch)?;
+        if resident.name != topology.immutable_prefix.bank
+            || resident.load_start != topology.immutable_prefix.va_start
+            || resident.load_end < topology.immutable_prefix.va_end
+        {
+            return Err(CatalogBoundExactTransferErrorV1::DensePackMismatch);
+        }
+        let resident_bytes = rom
+            .bytes
+            .get(resident.source_rom_start as usize..resident.source_rom_end as usize)
+            .ok_or(CatalogBoundExactTransferErrorV1::SourceSiteOutsideImage)?;
+        if Sha256::digest(resident_bytes).as_slice()
+            != parse_sha256(&resident.loaded_sha256)
+                .ok_or(CatalogBoundExactTransferErrorV1::DensePackMismatch)?
+                .as_slice()
+        {
+            return Err(CatalogBoundExactTransferErrorV1::DensePackMismatch);
+        }
+        let offset = usize::try_from(request.source_pc - resident.load_start)
+            .map_err(|_| CatalogBoundExactTransferErrorV1::SourceSiteOutsideImage)?;
+        let control = resident_bytes
+            .get(offset..offset + 4)
+            .ok_or(CatalogBoundExactTransferErrorV1::SourceSiteOutsideImage)?;
+        let delay = resident_bytes
+            .get(offset + 4..offset + 8)
+            .ok_or(CatalogBoundExactTransferErrorV1::MissingDelayWord)?;
+        let control = u32::from_be_bytes([control[0], control[1], control[2], control[3]]);
+        let delay = u32::from_be_bytes([delay[0], delay[1], delay[2], delay[3]]);
+        if !direct_transfer_matches(control, request.source_pc, &request) {
+            return Err(CatalogBoundExactTransferErrorV1::TransferEncodingMismatch);
+        }
+        // Guarded calls from the immutable resident prefix always emit
+        // `BlockExit::ResolveCall` wrapped in `finalize_executable_write_exit`,
+        // so any delay-slot store commits and triggers write-watch invalidation
+        // before the runtime catalog verifies the live `.text` SHA-256. Still
+        // reject prohibited, unknown, or reserved delay-slot instructions.
+        let decoded_delay = decode(delay);
+        if decoded_delay.is_prohibited_in_delay_slot()
+            || matches!(
+                decoded_delay,
+                Instruction::Unknown { .. }
+                    | Instruction::ReservedCop0 { .. }
+                    | Instruction::ReservedCop1 { .. }
+            )
+        {
+            return Err(CatalogBoundExactTransferErrorV1::ControlOrDelayMayWriteMemory {
+                pc: request.source_pc + 4,
+            });
+        }
+        let mut members = Vec::new();
+        for stage in &topology.evaluated {
+            if request.target_pc < stage.start
+                || request.target_pc >= stage.text_end
+                || evaluated_target_is_delay_slot(stage, request.target_pc)
+            {
+                continue;
+            }
+            if stage.caller != resident.name
+                || stage.caller_digest != resident.loaded_sha256
+                || request.kind != ExactTransferKindV1::Call
+            {
+                continue;
+            }
+            let target = topology
+                .generations
+                .iter()
+                .find(|g| {
+                    g.role == CatalogGenerationRoleV1::EvaluatedOverlay
+                        && g.materialized_bank == stage.bank
+                })
+                .ok_or(CatalogBoundExactTransferErrorV1::CatalogTopologyMismatch)?;
+            members.push(CatalogBoundExactTransferV1 {
+                schema: CATALOG_BOUND_EXACT_TRANSFER_SCHEMA_V1,
+                normalized_rom_sha256: rom.sha256.clone(),
+                dense_pack_sha256: dense_aot_pack_sha256_v1(dense_pack),
+                topology_sha256: topology.topology_sha256.clone(),
+                catalog_definition_sha256,
+                source_generation: 0,
+                source_bank: request.source_bank.clone(),
+                source_pc: request.source_pc,
+                kind: request.kind,
+                target_pc: request.target_pc,
+                target_generation: target.generation_id,
+                target_bank: target.materialized_bank.clone(),
+            });
+        }
+        return Ok(if members.is_empty() {
+            CatalogBoundExactTransferResolutionV1::ActivationMiss {
+                request,
+                excluded_generations: vec![],
+            }
+        } else {
+            CatalogBoundExactTransferResolutionV1::Guarded(GuardedTransfersV1(members))
+        });
+    }
+
     let source_generations = topology
         .generations
         .iter()
@@ -1403,11 +1552,7 @@ fn verify_catalog_bound_exact_transfer_prevalidated_v1(
         target_generation: target.generation_id,
         target_bank: target.materialized_bank.clone(),
     };
-    if topology
-        .evaluated
-        .iter()
-        .any(|e| e.start <= request.target_pc && request.target_pc < e.bss_end)
-    {
+    if targets_evaluated {
         let mut members = Vec::new();
         for stage in &topology.evaluated {
             if request.target_pc < stage.start || request.target_pc >= stage.text_end {

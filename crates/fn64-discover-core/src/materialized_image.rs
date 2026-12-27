@@ -16,6 +16,7 @@ use crate::headered_raw_deflate::{
     materialize_headered_raw_deflate_1173_sequence, materialize_headered_raw_deflate_sequence,
     HeaderedRawDeflateError, HeaderedRawDeflateLimits,
 };
+use crate::rnc1::{materialize_rnc1_stream, Rnc1Error, Rnc1Limits};
 use crate::NormalizedRom;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -96,6 +97,8 @@ pub enum MaterializedImageErrorV1 {
     },
     #[error("raw-DEFLATE evaluator failed: {0:?}")]
     Decoder(HeaderedRawDeflateError),
+    #[error("RNC method 1 evaluator failed: {0:?}")]
+    Rnc1(Rnc1Error),
     #[error("deterministic boot-capture evaluator failed: {reason}")]
     BootCapture {
         reason: String,
@@ -115,6 +118,12 @@ pub enum MaterializedImageErrorV1 {
 impl From<HeaderedRawDeflateError> for MaterializedImageErrorV1 {
     fn from(error: HeaderedRawDeflateError) -> Self {
         Self::Decoder(error)
+    }
+}
+
+impl From<Rnc1Error> for MaterializedImageErrorV1 {
+    fn from(error: Rnc1Error) -> Self {
+        Self::Rnc1(error)
     }
 }
 
@@ -328,6 +337,48 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
                     max_streams: limits.max_streams,
                 },
             )?
+        }
+        MaterializationEvaluatorV1::RncMethod1V1 => {
+            let max_output = limits
+                .max_stream_output_bytes
+                .min(limits.max_aggregate_output_bytes);
+            let decoded = materialize_rnc1_stream(
+                &materialized.bytes,
+                source_cursor,
+                Rnc1Limits {
+                    max_input_bytes: limits.max_source_bytes,
+                    max_output_bytes: max_output,
+                    ..Rnc1Limits::default()
+                },
+            )?;
+            let stream = MaterializedImageStreamV1 {
+                source_range: narrow_range("stream source range", decoded.source_range)?,
+                encoded_range: narrow_range("stream encoded range", decoded.packed_range)?,
+                output_range: narrow_range("stream output range", decoded.output_range)?,
+                declared_output_len: narrow("declared output length", decoded.declared_output_len)?,
+                source_sha256: decoded.source_sha256,
+                output_sha256: decoded.output_sha256,
+            };
+            let trailing_suffix = MaterializedImageSuffixV1 {
+                offset: narrow("trailing suffix offset", decoded.trailing_suffix.offset)?,
+                len: narrow("trailing suffix length", decoded.trailing_suffix.len)?,
+                sha256: decoded.trailing_suffix.sha256,
+            };
+            let output_len = narrow("aggregate output length", decoded.bytes.len())?;
+            let receipt = EvaluatedImageReceiptV1 {
+                evaluator: evaluator.clone(),
+                source: source.clone(),
+                source_sha256: sha256(&materialized.bytes),
+                output_len,
+                output_sha256: sha256(&decoded.bytes),
+                streams: vec![stream],
+                trailing_suffix,
+            };
+            return Ok(MaterializedImageEvaluationV1 {
+                receipt,
+                bytes: decoded.bytes,
+                source_backing_evidence: materialized.backing_evidence,
+            });
         }
         MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
             instruction_budget,

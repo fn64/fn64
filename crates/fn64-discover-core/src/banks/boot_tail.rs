@@ -336,10 +336,11 @@ fn entry_has_nonzero_word(cfg: &Cfg, bank_bytes: &[u8], va_start: u32, entry: u3
 /// 1. Every target in `[split, boot.va_end)` is covered by at least one overlay
 ///    in `overlays` whose bytes decode cleanly at that target with non-zero
 ///    instructions; AND
-/// 2. Decoding those targets inside raw `boot` IPL3 tail bytes demonstrably
-///    fails clean resident-code checks (invalid/prohibited/ran-off-end decode,
-///    all-zero entry, or an unmapped target outside both `boot` and every
-///    overlay), preserving genuine `ResidentTail` code byte-for-byte.
+/// 2. Decoding each target in `[split, boot.va_end)` independently inside raw
+///    `boot` IPL3 tail bytes demonstrably fails clean resident-code checks
+///    (invalid/prohibited/ran-off-end decode, all-zero entry, or an unmapped
+///    target outside both `boot` and every overlay), preserving any genuine
+///    `ResidentTail` function byte-for-byte even when mixed with stale entries.
 pub fn validate_static_boot_tail_trim(
     rom: &NormalizedRom,
     facts: &FactDb,
@@ -373,37 +374,36 @@ pub fn validate_static_boot_tail_trim(
     }
 
     let boot_bytes = &rom.bytes[boot.rom_start as usize..boot.rom_end as usize];
-    let tail_roots: Vec<u32> = check.tail_targets.iter().copied().collect();
-    let raw_tail_cfg =
-        build_cfg_value_set_closed(BOOT_BANK, boot_bytes, boot.va_start, &tail_roots).cfg;
-
-    let raw_tail_clean_decode = cfg_decodes_cleanly(&raw_tail_cfg, boot_bytes, boot.va_start);
-    let raw_tail_nonzero = check
-        .tail_targets
-        .iter()
-        .all(|&target| entry_has_nonzero_word(&raw_tail_cfg, boot_bytes, boot.va_start, target));
     let target_is_mapped = |va: u32| {
         (boot.va_start <= va && va < boot.va_end) || overlays.iter().any(|ov| ov.contains(va))
     };
-    let raw_tail_has_unmapped_target = raw_tail_cfg.blocks.iter().any(|block| {
-        if block.start_va < split {
-            return false;
-        }
-        match &block.terminator {
-            BlockTerminator::Call { target, .. }
-            | BlockTerminator::Tail { target }
-            | BlockTerminator::UnconditionalBranch { target }
-            | BlockTerminator::Branch { target, .. }
-            | BlockTerminator::BranchLikely { target, .. } => !target_is_mapped(*target),
-            BlockTerminator::ResolvedIndirect { targets, .. } => {
-                targets.iter().any(|&t| !target_is_mapped(t))
-            }
-            _ => false,
-        }
-    });
 
-    if raw_tail_clean_decode && raw_tail_nonzero && !raw_tail_has_unmapped_target {
-        return Err(BootTailTrimRefusal::TailHoldsCleanResidentCode);
+    for &target in &check.tail_targets {
+        let raw_target_cfg =
+            build_cfg_value_set_closed(BOOT_BANK, boot_bytes, boot.va_start, &[target]).cfg;
+        let target_clean_decode = cfg_decodes_cleanly(&raw_target_cfg, boot_bytes, boot.va_start);
+        let target_nonzero =
+            entry_has_nonzero_word(&raw_target_cfg, boot_bytes, boot.va_start, target);
+        let target_has_unmapped_target = raw_target_cfg.blocks.iter().any(|block| {
+            if block.start_va < split {
+                return false;
+            }
+            match &block.terminator {
+                BlockTerminator::Call { target, .. }
+                | BlockTerminator::Tail { target }
+                | BlockTerminator::UnconditionalBranch { target }
+                | BlockTerminator::Branch { target, .. }
+                | BlockTerminator::BranchLikely { target, .. } => !target_is_mapped(*target),
+                BlockTerminator::ResolvedIndirect { targets, .. } => {
+                    targets.iter().any(|&t| !target_is_mapped(t))
+                }
+                _ => false,
+            }
+        });
+
+        if target_clean_decode && target_nonzero && !target_has_unmapped_target {
+            return Err(BootTailTrimRefusal::TailHoldsCleanResidentCode);
+        }
     }
 
     Ok(check)
@@ -572,6 +572,97 @@ mod tests {
                 }
             ),
             "jump table in tail must fail closed with JumpTableMemoryInTail, got {err_jt:?}"
+        );
+    }
+
+    #[test]
+    fn static_boot_tail_trim_refuses_mixed_resident_and_stale_targets() {
+        // Boot prefix [0x8000_0400, 0x8000_1400) directly calls TWO targets inside
+        // candidate tail [0x8000_1400, 0x8000_2400):
+        //   - RESIDENT_TARGET (0x8000_1500): genuine returning resident function
+        //     on raw boot bytes (`addiu $v0, $zero, 1; jr $ra; nop`).
+        //   - STALE_TARGET (0x8000_1600): all-zero stale bytes in raw boot that
+        //     run off the end of boot at 0x8000_2400.
+        // Even though both targets are cleanly covered by the overlay slice and
+        // STALE_TARGET fails raw-tail decode, checking each target independently
+        // MUST refuse the trim because RESIDENT_TARGET holds clean resident code.
+        const RESIDENT_TARGET: u32 = SPLIT + 0x100;
+        const STALE_TARGET: u32 = SPLIT + 0x200;
+
+        let jal = |target: u32| (3u32 << 26) | ((target & 0x0fff_ffff) >> 2);
+        let addiu = |rs: u32, rt: u32, imm: i16| {
+            (9u32 << 26) | (rs << 21) | (rt << 16) | (imm as u16 as u32)
+        };
+        let sw = |base: u32, rt: u32, off: i16| {
+            (43u32 << 26) | (base << 21) | (rt << 16) | (off as u16 as u32)
+        };
+        let lw = |base: u32, rt: u32, off: i16| {
+            (35u32 << 26) | (base << 21) | (rt << 16) | (off as u16 as u32)
+        };
+
+        let mut raw = vec![0u8; 0x3000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, BOOT_START);
+        let put_va = |buf: &mut [u8], va: u32, word: u32| {
+            put_u32(buf, 0x1000 + (va - BOOT_START) as usize, word);
+        };
+
+        // Resident boot entry calls both RESIDENT_TARGET and STALE_TARGET.
+        put_va(&mut raw, BOOT_START, addiu(29, 29, -24));
+        put_va(&mut raw, BOOT_START + 4, sw(29, 31, 20));
+        put_va(&mut raw, BOOT_START + 8, jal(RESIDENT_TARGET));
+        put_va(&mut raw, BOOT_START + 12, 0);
+        put_va(&mut raw, BOOT_START + 16, jal(STALE_TARGET));
+        put_va(&mut raw, BOOT_START + 20, 0);
+        put_va(&mut raw, BOOT_START + 24, lw(29, 31, 20));
+        put_va(&mut raw, BOOT_START + 28, 0x03e0_0008); // jr $ra
+        put_va(&mut raw, BOOT_START + 32, addiu(29, 29, 24));
+
+        // Genuine returning resident function at RESIDENT_TARGET in raw boot:
+        put_va(&mut raw, RESIDENT_TARGET, addiu(0, 2, 1));
+        put_va(&mut raw, RESIDENT_TARGET + 4, 0x03e0_0008);
+        put_va(&mut raw, RESIDENT_TARGET + 8, 0);
+        // STALE_TARGET..BOOT_END remains all zeros in raw boot.
+
+        // Overlay cleanly covers both targets with returning functions.
+        let mut overlay_bytes = vec![0u8; 0x1000];
+        let put_ov = |buf: &mut [u8], va: u32, word: u32| {
+            put_u32(buf, (va - SPLIT) as usize, word);
+        };
+        put_ov(&mut overlay_bytes, RESIDENT_TARGET, addiu(0, 2, 7));
+        put_ov(&mut overlay_bytes, RESIDENT_TARGET + 4, 0x03e0_0008);
+        put_ov(&mut overlay_bytes, RESIDENT_TARGET + 8, 0);
+        put_ov(&mut overlay_bytes, STALE_TARGET, addiu(0, 2, 9));
+        put_ov(&mut overlay_bytes, STALE_TARGET + 4, 0x03e0_0008);
+        put_ov(&mut overlay_bytes, STALE_TARGET + 8, 0);
+
+        let rom = normalize(&raw).unwrap();
+        let facts = boot_facts_with_entry(None);
+        let boot_span = BootRomSpan {
+            rom_start: 0x1000,
+            rom_end: 0x1000 + BOOT_LEN,
+            va_start: BOOT_START,
+            va_end: BOOT_START + BOOT_LEN,
+        };
+        let overlays = [OverlaySlice {
+            va_start: SPLIT,
+            bytes: &overlay_bytes,
+        }];
+
+        assert_eq!(
+            validate_static_boot_tail_trim(&rom, &facts, boot_span, SPLIT, &overlays, None)
+                .unwrap_err(),
+            BootTailTrimRefusal::TailHoldsCleanResidentCode
+        );
+
+        // Control: once RESIDENT_TARGET is also zeroed in raw boot, the same
+        // trim succeeds because every target fails raw-tail resident checks.
+        put_va(&mut raw, RESIDENT_TARGET, 0);
+        put_va(&mut raw, RESIDENT_TARGET + 4, 0);
+        let rom_stale = normalize(&raw).unwrap();
+        assert!(
+            validate_static_boot_tail_trim(&rom_stale, &facts, boot_span, SPLIT, &overlays, None)
+                .is_ok()
         );
     }
 }
