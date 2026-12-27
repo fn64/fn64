@@ -219,6 +219,8 @@ fn an_unidentified_accessory_answers_like_an_empty_slot_and_buttons_keep_working
     assert!(!write_block(0xC000, [1; 32]));
     assert!(!rumble_active(0));
     assert_eq!(identify(0x00), CHANGED);
+    assert_eq!(read_block(0x8000), ([0; 32], true));
+    assert!(write_block(0x8020, [0x80; 32]));
     assert_eq!(read_block(0x8000), ([0x80; 32], true));
     assert!(write_block(0xC000, [1; 32]));
     assert!(rumble_active(0));

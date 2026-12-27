@@ -479,6 +479,9 @@ impl ControllerPak {
     ) -> Result<(), PfsError> {
         validate_raw_block(address)?;
         if address >= PFS_BANK_CAPACITY {
+            if self.bank_count.get() == 1 {
+                return Ok(());
+            }
             // Public traces establish uniform 32-byte accessory writes, while
             // the hardware description only names one written bank value. A
             // nonuniform payload therefore has no clean-room-supported latch

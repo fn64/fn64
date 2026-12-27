@@ -568,16 +568,14 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 let index = ((addr.get() - VI_STATUS_REG.get()) / 4) as usize;
                 Ok(self.vi_registers[index])
             }
-            AI_DRAM_ADDR_REG => Ok(self.ai_dram_addr.offset()),
-            AI_LEN_REG => Ok(self.ai_length()),
-            AI_CONTROL_REG => Ok(self.ai_control),
+            AI_DRAM_ADDR_REG | AI_LEN_REG | AI_CONTROL_REG | AI_DACRATE_REG | AI_BITRATE_REG => {
+                Ok(self.ai_length())
+            }
             AI_STATUS_REG => {
                 let value = self.ai_status();
                 crate::rcp_trace::record(crate::rcp_trace::Event::StatusRead { register: addr.get(), value });
                 Ok(value)
             },
-            AI_DACRATE_REG => Ok(self.ai_dacrate),
-            AI_BITRATE_REG => Ok(self.ai_bitrate),
             PI_DRAM_ADDR_REG => Ok(self.pi_dram_addr.offset()),
             PI_CART_ADDR_REG => Ok(self.pi_cart_addr),
             PI_RD_LEN_REG | PI_WR_LEN_REG => Ok(0x7f),
@@ -596,8 +594,64 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 crate::rcp_trace::record(crate::rcp_trace::Event::StatusRead { register: addr.get(), value });
                 Ok(value)
             },
-            _ => Err(DeviceFault::UnmodeledMmioRead { addr }),
+            _ => crate::mmio::board_register(addr.get()).ok_or(DeviceFault::UnmodeledMmioRead { addr }),
         }
+    }
+
+    /// A rejected raw trigger sets ERROR without taking completion ownership.
+    /// The process allocation can be shorter than the installed memory.
+    pub fn write_pi_length(
+        &mut self,
+        direction: DmaDirection,
+        encoded: u32,
+        capacity: usize,
+    ) -> Result<Option<PiDmaRequest>, DeviceFault> {
+        let len = (encoded & 0x00ff_ffff) + 1;
+        let Ok(device) = decode_raw_pi_device_address(self.pi_cart_addr) else {
+            self.pi_status |= PI_STATUS_ERROR;
+            return Ok(None);
+        };
+        let request = PiDmaRequest {
+            direction,
+            dram_addr: self.pi_dram_addr,
+            device,
+            len,
+        };
+        let capacity = capacity.min(crate::rdram::DEFAULT_RDRAM_SIZE);
+        let bus_len = match direction {
+            DmaDirection::ToRdram => len.next_multiple_of(2),
+            DmaDirection::FromRdram => len,
+        };
+        let oversized_save = matches!(device, PiDeviceAddress::SramOffset(_))
+            && self
+                .pi_dma
+                .save_len()
+                .is_some_and(|size| bus_len as usize > size);
+        if self.pending_pi.is_some()
+            || (direction == DmaDirection::FromRdram
+                && matches!(device, PiDeviceAddress::RomOffset(_)))
+            || oversized_save
+            || physical_pi_device_range(device, bus_len).is_err()
+            || request
+                .rdram_end()
+                .is_none_or(|end| end as usize > capacity)
+        {
+            self.pi_status |= PI_STATUS_ERROR;
+            return Ok(None);
+        }
+        self.start_latched_pi_dma(request)?;
+        if pi_raw_trace::enabled() {
+            let register = match direction {
+                DmaDirection::FromRdram => pi_raw_trace::PiLengthRegister::Read,
+                DmaDirection::ToRdram => pi_raw_trace::PiLengthRegister::Write,
+            };
+            pi_raw_trace::emit(pi_raw_trace::PiRawTraceEvent::Start {
+                at: self.now,
+                register,
+                request,
+            });
+        }
+        Ok(Some(request))
     }
 
     pub fn write_mmio(
@@ -637,37 +691,42 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 let admission = self.accept_ai_dma(request)?;
                 return Ok(DeviceMmioWriteEffect::AiDmaAccepted(admission));
             }
-            AI_CONTROL_REG => {
-                let requested = value & 1;
-                let has_active_nonzero_ai = self
-                    .current_ai
-                    .is_some_and(|current| current.request.len != 0);
-                if self.ai_control == 1 && requested == 0 && has_active_nonzero_ai {
-                    return Err(DeviceFault::AiControlWhileBusy {
-                        current: self.ai_control,
-                        requested,
-                    });
-                }
-                let prepared = if requested == 1 {
-                    self.current_ai
-                        .filter(|pending| pending.deadline == pending.started_at)
-                        .map(|dormant| self.prepare_ai_dma(dormant.id, dormant.request, self.now))
-                        .transpose()?
+            AI_CONTROL_REG | AI_BITRATE_REG => {
+                let (control, bitrate) = if addr == AI_CONTROL_REG {
+                    (value & 1, self.ai_bitrate)
                 } else {
-                    None
+                    (self.ai_control, value & AI_BITRATE_MASK)
                 };
-                self.ai_control = requested;
-                if let Some(prepared) = prepared {
-                    let start = AiDmaStart {
-                        id: prepared.id,
-                        request: prepared.request,
-                        started_at: prepared.started_at,
-                        dacrate: self.ai_dacrate,
-                    };
-                    self.commit_ai_dma(prepared);
-                    return Ok(DeviceMmioWriteEffect::AiDmaStarted(start));
+                let mut effect = DeviceMmioWriteEffect::None;
+                if let Some(mut current) = self.current_ai {
+                    let running = bitrate != 0 && (control != 0 || current.request.len == 0);
+                    let active = current.deadline != current.started_at;
+                    if active && !running {
+                        current.paused_remaining =
+                            (current.request.len != 0).then(|| self.ai_length());
+                        self.events.remove(&(current.deadline, current.token));
+                        current.deadline = current.started_at;
+                        self.current_ai = Some(current);
+                    } else if !active && running {
+                        let mut prepared =
+                            self.prepare_ai_dma(current.id, current.request, self.now)?;
+                        if let Some(remaining) = current.paused_remaining {
+                            prepared.deadline =
+                                self.ai_dma_deadline(remaining, self.now, self.ai_dacrate)?;
+                        } else if current.request.len != 0 {
+                            effect = DeviceMmioWriteEffect::AiDmaStarted(AiDmaStart {
+                                id: prepared.id,
+                                request: prepared.request,
+                                started_at: prepared.started_at,
+                                dacrate: self.ai_dacrate,
+                            });
+                        }
+                        self.commit_ai_slot(prepared);
+                    }
                 }
-                return Ok(DeviceMmioWriteEffect::None);
+                self.ai_control = control;
+                self.ai_bitrate = bitrate;
+                return Ok(effect);
             }
             AI_STATUS_REG => {
                 self.clear_interrupt(InterruptSource::Ai);
@@ -744,14 +803,6 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     sample_rate_hz,
                     affected_dma_ids,
                 });
-            }
-            AI_BITRATE_REG => {
-                let bitrate = value & AI_BITRATE_MASK;
-                if bitrate == self.ai_bitrate {
-                    return Ok(DeviceMmioWriteEffect::None);
-                }
-                self.ai_bitrate = bitrate;
-                return Ok(DeviceMmioWriteEffect::None);
             }
             DPC_START_REG => {
                 if self.pending_dpc.is_some() {
@@ -1089,32 +1140,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 Ok(())
             }
             PI_RD_LEN_REG | PI_WR_LEN_REG => {
-                let len = (value & 0x00ff_ffff)
-                    .checked_add(1)
-                    .ok_or(DeviceFault::PiLengthOverflow { encoded: value })?;
-                let device = decode_raw_pi_device_address(self.pi_cart_addr)?;
-                let (register, direction) = if addr == PI_RD_LEN_REG {
-                    (
-                        pi_raw_trace::PiLengthRegister::Read,
-                        DmaDirection::FromRdram,
-                    )
+                let direction = if addr == PI_RD_LEN_REG {
+                    DmaDirection::FromRdram
                 } else {
-                    (pi_raw_trace::PiLengthRegister::Write, DmaDirection::ToRdram)
+                    DmaDirection::ToRdram
                 };
-                let request = PiDmaRequest {
-                    direction,
-                    dram_addr: self.pi_dram_addr,
-                    device,
-                    len,
-                };
-                self.start_latched_pi_dma(request)?;
-                if pi_raw_trace::enabled() {
-                    pi_raw_trace::emit(pi_raw_trace::PiRawTraceEvent::Start {
-                        at: self.now,
-                        register,
-                        request,
-                    });
-                }
+                self.write_pi_length(direction, value, crate::rdram::DEFAULT_RDRAM_SIZE)?;
                 Ok(())
             }
             PI_STATUS_REG if value & !0b11 == 0 => {
@@ -1368,7 +1399,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         .is_some_and(|current| current.token == token) =>
                 {
                     self.queued_ai
-                        .filter(|next| next.request.len == 0 || self.ai_control & 1 != 0)
+                        .filter(|next| {
+                            next.request.len == 0
+                                || (self.ai_control & 1 != 0 && self.ai_bitrate != 0)
+                        })
                         .map(|next| self.prepare_ai_dma(next.id, next.request, key.0))
                         .transpose()?
                 }
@@ -1504,9 +1538,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                             // AI_CONTROL is 0 (`ares/n64/ai/ai.cpp:50`),
                             // promoting a nonzero queued buffer into slot 0
                             // where it remains CONTROL-dormant until enabled.
-                            debug_assert_eq!(self.ai_control & 1, 0);
+                            debug_assert!(self.ai_control == 0 || self.ai_bitrate == 0);
                             debug_assert_ne!(next.request.len, 0);
                             self.current_ai = Some(PendingAi {
+                                paused_remaining: None,
                                 id: next.id,
                                 token: self.next_event_sequence,
                                 request: next.request,

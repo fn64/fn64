@@ -2531,6 +2531,10 @@ impl Executor {
         self.peripherals.retained_controller_pak(port)
     }
 
+    pub fn set_rumble_unlocked(&mut self, port: usize, unlocked: bool) {
+        self.peripherals.set_rumble_unlocked(port, unlocked);
+    }
+
     pub fn set_rumble(&mut self, port: usize, active: bool) -> Result<(), crate::si::RumbleError> {
         self.peripherals.set_rumble(port, active)
     }

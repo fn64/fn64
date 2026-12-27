@@ -97,15 +97,6 @@ fn record_rejected_pif_command(header: &PifCommandHeader, port: usize, now: Cycl
     );
 }
 
-fn accessory_address(pif_ram: &[u8; 64], cursor: usize, command: u8, port: usize) -> u16 {
-    let (address, supplied_crc, expected_crc) = accessory_address_parts(pif_ram, cursor);
-    assert_eq!(
-        supplied_crc, expected_crc,
-        "SI PIF accessory command {command:#04x} on channel {port} has address CRC {supplied_crc:#04x} for {address:#06x}; expected {expected_crc:#04x}"
-    );
-    address
-}
-
 fn accessory_address_parts(pif_ram: &[u8; 64], cursor: usize) -> (u16, u8, u8) {
     let encoded = u16::from_be_bytes([pif_ram[cursor + 3], pif_ram[cursor + 4]]);
     let address = encoded & ACCESSORY_ADDR_MASK;
@@ -120,7 +111,7 @@ fn voice_zero_address(
     port: usize,
     now: Cycles,
 ) -> u16 {
-    let address = accessory_address(pif_ram, cursor, command, port);
+    let (address, _, _) = accessory_address_parts(pif_ram, cursor);
     if address != 0 {
         trap_raw_voice(
             command,
@@ -354,7 +345,12 @@ fn is_unestablished_voice_packet(
     }
     match header.command {
         0x0A => true,
-        0x02 | 0x03 => header.has_modeled_shape(port, port_state),
+        0x02 | 0x03 => {
+            header.has_modeled_shape(port, port_state) && {
+                let (_, supplied, expected) = accessory_address_parts(pif_ram, cursor);
+                supplied == expected
+            }
+        }
         0x0B => {
             header.has_modeled_shape(port, port_state) && pif_ram[cursor + 3..cursor + 5] != [0, 0]
         }
@@ -532,12 +528,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
 ) {
     executor.advance_transfer_paks_to(now);
     if pif_ram[PIF_CONTROLLER_CONTROL] & PIF_CONTROL_CIC6105_CHALLENGE != 0 {
-        assert_eq!(
-            pif_ram[PIF_CONTROLLER_CONTROL],
-            PIF_CONTROL_CIC6105_CHALLENGE,
-            "combined PIF control byte {:#04x} with CIC-NUS-6105 bit 0x02 is not implemented",
-            pif_ram[PIF_CONTROLLER_CONTROL]
-        );
+        // The challenge owns the response bytes even when CONFIGURE is set.
         let challenge: [u8; 15] = pif_ram[0x30..0x3f]
             .try_into()
             .expect("15-byte CIC-6105 challenge slice");
@@ -595,6 +586,17 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
             cursor = next;
             port += 1;
             continue;
+        }
+        if state == fn64_runtime::PortState::VoiceRecognitionUnit
+            && matches!(command, 0x02 | 0x03 | 0x09 | 0x0c | 0x0d)
+        {
+            let (_, supplied, expected) = accessory_address_parts(pif_ram, cursor);
+            if supplied != expected {
+                mark_timeout(pif_ram, cursor);
+                cursor = next;
+                port += 1;
+                continue;
+            }
         }
         match command {
             0x00 | 0xFF if port < EEPROM_CHANNEL => {
@@ -667,7 +669,9 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                 let mut data = [0u8; ACCESSORY_BLOCK_BYTES];
                 match responding_accessory(executor.pif(), port) {
                     fn64_runtime::PortState::StandardControllerRumblePak => {
-                        if address == ACCESSORY_ADDR_RUMBLE_PROBE {
+                        if address >= ACCESSORY_ADDR_RUMBLE_MOTOR {
+                            data.fill(u8::from(executor.pif().rumble_active(port)));
+                        } else if address >= ACCESSORY_ADDR_RUMBLE_PROBE && executor.pif().rumble_unlocked(port) {
                             data.fill(0x80);
                         }
                     }
@@ -729,15 +733,23 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                 pif_ram[next - 1] = joybus_data_crc(&data);
             }
             0x03 if port < EEPROM_CHANNEL => {
-                let address = accessory_address(pif_ram, cursor, command, port);
+                let (address, supplied, expected) = accessory_address_parts(pif_ram, cursor);
                 let data: [u8; ACCESSORY_BLOCK_BYTES] = pif_ram
                     [cursor + 5..cursor + 5 + ACCESSORY_BLOCK_BYTES]
                     .try_into()
                     .expect("fixed accessory write payload must be 32 bytes");
                 let data_crc = joybus_data_crc(&data);
+                if supplied != expected && is_standard_controller(state) {
+                    pif_ram[rx_off] = !data_crc;
+                    cursor = next;
+                    port += 1;
+                    continue;
+                }
                 match responding_accessory(executor.pif(), port) {
                     fn64_runtime::PortState::StandardControllerRumblePak => {
-                        if address == ACCESSORY_ADDR_RUMBLE_MOTOR {
+                        if (ACCESSORY_ADDR_RUMBLE_PROBE..ACCESSORY_ADDR_RUMBLE_MOTOR).contains(&address) {
+                            executor.set_rumble_unlocked(port, data[ACCESSORY_BLOCK_BYTES - 1] == 0x80);
+                        } else if address >= ACCESSORY_ADDR_RUMBLE_MOTOR {
                             executor
                                 .set_rumble(port, data[ACCESSORY_BLOCK_BYTES - 1] & 1 != 0)
                                 .expect("typed Rumble Pak identity changed during one PIF command");
@@ -761,8 +773,12 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                         let physical_offset = usize::from(pak.active_bank())
                             * fn64_runtime::pfs::PFS_BANK_CAPACITY
                             + usize::from(address);
-                        pak.raw_write_block(address as usize, &data)
-                            .expect("validated Controller Pak block address was rejected");
+                        if pak.raw_write_block(address as usize, &data).is_err() {
+                            pif_ram[rx_off] = !data_crc;
+                            cursor = next;
+                            port += 1;
+                            continue;
+                        }
                         if usize::from(address) < fn64_runtime::pfs::PFS_BANK_CAPACITY {
                             observations
                                 .save_operations
@@ -933,7 +949,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                         fn64_runtime::PortState::VoiceRecognitionUnit
                     ) =>
             {
-                let address = accessory_address(pif_ram, cursor, command, port);
+                let (address, _, _) = accessory_address_parts(pif_ram, cursor);
                 executor
                     .voice_unit_mut(port)
                     .expect("VRU identity exists without VoiceUnit state")

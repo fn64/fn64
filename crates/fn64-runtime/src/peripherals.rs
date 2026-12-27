@@ -140,8 +140,8 @@ pub struct RetraceTick {
     pub event_vi_ticks: u32,
 }
 
-/// Saved peripheral state. Which controllers are plugged in, live input and
-/// rumble belong to the host at load time, and [`TaskLog`] is diagnostic.
+/// Saved peripheral state. Controller presence and live input belong to the
+/// host. Rumble status is guest-readable. [`TaskLog`] is diagnostic.
 /// `accessories` refuses a session with another accessory, and carries how far
 /// the game has got with a swapped one. A Controller Pak the player has put
 /// aside is the host's alone and is not saved.
@@ -410,6 +410,10 @@ impl Peripherals {
         self.pif.init_motor(port)
     }
 
+    pub fn set_rumble_unlocked(&mut self, port: usize, unlocked: bool) {
+        self.pif.set_rumble_unlocked(port, unlocked);
+    }
+
     pub fn set_rumble(&mut self, port: usize, active: bool) -> Result<(), RumbleError> {
         self.pif.set_rumble(port, active)
     }
@@ -673,14 +677,18 @@ mod tests {
         let seen = live.save_state();
         live.init_motor(0).unwrap();
         live.set_rumble(0, true).unwrap();
-        let ready = live.save_state();
+        use crate::state_codec::{decode_state, encode_state};
+        let ready = decode_state(&encode_state(&live.save_state())).unwrap();
 
         reload(&mut live, &ready);
         assert!(live.pif().rumble_active(0), "the same accessory runs on");
         reload(&mut live, &seen);
         assert!(!live.pif().motor_ready(0));
+        assert!(!live.pif().rumble_unlocked(0));
         assert!(!live.pif().rumble_active(0));
         reload(&mut live, &ready);
+        assert!(live.pif().rumble_unlocked(0));
+        assert!(live.pif().rumble_active(0));
         assert!(live.pif().motor_ready(0));
     }
 

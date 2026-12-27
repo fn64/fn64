@@ -3813,3 +3813,35 @@ fn hw1_adjacent_pif_stores_drop_the_busy_word_and_keep_one_completion() {
     assert_eq!(read_raw_mmio_word(FIRST + 4), Some(0));
     assert_eq!(crate::next_device_deadline(), None);
 }
+
+#[test]
+fn hw2b_raw_mi_ri_and_pi_error() {
+    load_rom(vec![0; 128]);
+    for (addr, value) in [
+        (0xa430_0004u32, 0x0202_0102),
+        (0xa470_0000, 14),
+        (0xa470_0010, 0x63634),
+        (0xa470_001c, 0),
+    ] {
+        assert_eq!(read_live_device_mmio(u64::from(addr)), Some(value));
+        assert_eq!(
+            fn64_runtime::MmioSpace::new().read_w(addr - 0xa400_0000),
+            value
+        );
+        assert!(live_device_mmio_addr(u64::from(addr), true).is_none());
+    }
+    let mut data = [0x55u8; 64];
+    with_host(|host| {
+        host.runtime_rdram = data.as_mut_ptr();
+        host.runtime_rdram_len = data.len();
+    });
+    assert!(write_live_device_mmio(0xa460_0004, 0x1000_0000));
+    for reg in [0xa460_0008, 0xa460_000c] {
+        for len in [u32::MAX, 65] {
+            assert!(write_live_device_mmio(reg, len));
+            assert_eq!(read_live_device_mmio(0xa460_0010), Some(4));
+            assert!(write_live_device_mmio(0xa460_0010, 1));
+        }
+    }
+    assert_eq!(data, [0x55; 64]);
+}

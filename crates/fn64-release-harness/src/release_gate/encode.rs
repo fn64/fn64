@@ -560,6 +560,7 @@ pub(super) fn encode_runtime_peripherals(
     for active in peripherals.pif.rumble_on {
         out.push(active as u8);
     }
+    // The Rumble unlock latch is bound by the live simulation digest only.
     if let Some(links) = peripherals.pif.swapped_accessory_links() {
         // Not a valid presence byte, which is what follows without a swap.
         out.push(0xA5);
@@ -1541,6 +1542,7 @@ fn try_encode_device_component(
     match snapshot.current_ai {
         Some(pending) => {
             out.push(1);
+            // Paused bytes are bound by the live digest. Keep v19/v23 pinned.
             push_u64(&mut out, pending.id.get());
             push_u64(&mut out, pending.token);
             encode_ai_request(&mut out, pending.request);

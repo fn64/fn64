@@ -2398,3 +2398,53 @@ that path.
   transfer and sample BUSY, FULL and the first visible byte. Vary the
   issuing END position of a fixed clear, split the final command across
   writes and time target visibility and MI-DP against Count and VI.
+
+## 67. Protocol 29 raw probes, AI clock gates and VI comparison
+
+- **Sources.** N64brew [Joybus Protocol](https://n64brew.dev/wiki/Joybus_Protocol?oldid=5942)
+  commands 02 and 03, [Rumble Pak](https://n64brew.dev/wiki/Rumble_Pak?oldid=5769)
+  memory map, [PIF-NUS](https://n64brew.dev/wiki/PIF-NUS?oldid=5759)
+  command processing, [MIPS Interface](https://n64brew.dev/wiki/MIPS_Interface)
+  MI_VERSION, [RDRAM Interface](https://n64brew.dev/wiki/RDRAM_Interface)
+  register map, [Parallel Interface](https://n64brew.dev/wiki/Parallel_Interface)
+  length, status and first block, [Audio Interface](https://n64brew.dev/wiki/Audio_Interface?oldid=5924)
+  clocks and read access, [Video Interface](https://n64brew.dev/wiki/Video_Interface?oldid=5791)
+  VI_V_INTR and VI_V_TOTAL, and [Signal Processor Interface](https://n64brew.dev/wiki/Signal_Processor_Interface)
+  SP_STATUS. These specify register behavior more completely than power-on
+  values, undocumented packet combinations or sub-sample timing.
+- **Decision.** The runtime MMIO profile reports MI_VERSION 0x02020102,
+  RI_MODE 0x0e, RI_REFRESH 0x63634 and idle RI_BANK_STATUS zero. Raw PI
+  triggers outside the installed memory, chip or bus window, writes to
+  cartridge ROM and overlapping starts set ERROR without a new completion.
+  The ABI checks the actual allocation too. These values model one board
+  and a bounded DMA engine. They do not simulate refresh or bus contention.
+- **Decision.** SI gives the challenge priority for control 03. A bad Pak
+  write address returns the complemented payload CRC without a device write.
+  Bad Voice address checksums report timeout. Single-bank upper writes
+  acknowledge even mixed data and leave storage alone. Unsupported bank
+  selections on larger Paks return a complemented CRC. Transfer Pak ignores
+  the 80 identification write. Rumble identification starts locked, samples
+  the final write byte across 8000–BFFF and returns 00 or 80. Motor access
+  across C000–FFFF is independent and reads replicated 00 or 01. Machine
+  states preserve both latches because the guest can read them.
+- **Decision.** DeviceFabric starts with BITRATE 15 for callers that submit
+  audio before programming precision. Zero stops sample ticks. CONTROL zero
+  gates nonempty slots. A pause saves the eight-byte-rounded LEN and cancels
+  the event. Resume prices the remaining bytes at the current divider without
+  a second PCM start. A zero-length slot still needs a running sample clock
+  to retire. The VI uses the existing rounded field interval and spaces the
+  lines of each parity evenly within it. The explicit test clock with no
+  programmed vertical total retains one edge per interval. Raw SP single
+  step uses the existing self-halt deadline and preserves a pending branch
+  target across the halt before its delay slot.
+- **Alternatives.** Hardware may wrap an oversized PI request, retain a
+  different RI bank history, sample a different accessory byte, combine PIF
+  operations in another order or resume AI partway through a sample. The
+  model does not resolve half-line phase within a field or pause host audio
+  already handed to the backend.
+- **Affected ROMs.** Synthetic probes only. No corpus reach established.
+- **Capture.** Log the board revision and MI/RI values after IPL. Compare PI
+  status, IRQ and guard bytes on range crossings. Capture mixed Pak writes,
+  corrupted CRCs and combined PIF replies on the wire. Sample Count, LEN and
+  IRQ through both AI gates, CURRENT at VI targets 0, 14, 15 and 1023 for
+  totals 524 and 525, and SP PC and HALT on either side of a delay slot.

@@ -17,7 +17,7 @@ state_struct!(InterruptOccurrence { source, at, event_sequence });
 state_struct!(StalledDpc { source, command_start, exposed_end, bytes_required, retained_words });
 state_struct!(PendingPi { token, request, bytes });
 state_struct!(PiBlockProgress { started_at, completes_at, timing, landed });
-state_struct!(PendingAi { id, token, request, started_at, deadline });
+state_struct!(PendingAi { paused_remaining, id, token, request, started_at, deadline });
 state_struct!(QueuedAi { id, request });
 state_struct!(PendingSpDma { token, request });
 state_struct!(DpcCounter24 { 0 });

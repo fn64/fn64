@@ -2154,6 +2154,10 @@ fn two_consecutive_normal_tasks_retire_running_lineage_without_yield_query() {
 }
 
 pub(super) fn kick_poll_program(rdram: &mut [u8], program: &[u32]) {
+    kick_with_status(rdram, program, 1);
+}
+
+fn kick_with_status(rdram: &mut [u8], program: &[u32], status: u32) {
     crate::load_rom(Vec::new());
     with_host(|host| {
         host.runtime_rdram = rdram.as_mut_ptr();
@@ -2171,7 +2175,10 @@ pub(super) fn kick_poll_program(rdram: &mut [u8], program: &[u32]) {
             .unwrap();
     });
     crate::pi::set_live_sp_pc(0);
-    assert!(crate::pi::write_live_device_mmio(0xFFFF_FFFF_A404_0010, 1));
+    assert!(crate::pi::write_live_device_mmio(
+        0xFFFF_FFFF_A404_0010,
+        status
+    ));
 }
 
 #[test]
@@ -2259,7 +2266,7 @@ fn lle_poll_refetches_dma_input_after_the_guest_updates_rdram() {
 }
 
 mod sig2_order {
-    use super::{kick_poll_program, with_executor, with_host};
+    use super::{kick_poll_program, kick_with_status, with_executor, with_host};
     use fn64_audio::rsp::{rsp_cycles_to_master, run_imem, runtime::RspMachine, RspExitReason};
     use fn64_runtime::{InterruptSource, SpHaltWait, SP_STATUS_INTERRUPT_ON_BREAK as IOB};
 
@@ -2871,6 +2878,45 @@ mod sig2_order {
         ));
         let break_at = crate::next_device_deadline().expect("the rest reaches BREAK");
         assert_eq!(finish(break_at), (running | STOP, running & IOB != 0));
+    }
+
+    #[test]
+    fn hw2b_sstep_halts_after_one_instruction() {
+        let mut ram = [0u8; 4096];
+        with_executor(|e| *e = fn64_runtime::Executor::new());
+        crate::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
+        kick_with_status(
+            &mut ram,
+            &[
+                0x2401_0001,
+                0x2421_0001,
+                0x1000_0002,
+                0xac01_0010,
+                0xac00_0010,
+                13,
+            ],
+            0x41,
+        );
+        for pc in [4, 8, 12, 20] {
+            let deadline = crate::next_device_deadline().unwrap();
+            crate::advance_virtual_time(deadline);
+            assert_eq!(
+                sample(),
+                (
+                    fn64_runtime::SP_STATUS_HALT | fn64_runtime::SP_STATUS_SINGLE_STEP,
+                    false
+                )
+            );
+            assert_eq!(with_host(|h| h.device_fabric.sp_pc()), pc);
+            assert_eq!(marker(), if pc == 20 { 2 } else { 0 });
+            assert!(crate::pi::write_live_device_mmio(STATUS, 1));
+        }
+        let deadline = crate::next_device_deadline().unwrap();
+        crate::advance_virtual_time(deadline);
+        assert_eq!(
+            sample(),
+            (STOP | fn64_runtime::SP_STATUS_SINGLE_STEP, false)
+        );
     }
 
     #[test]

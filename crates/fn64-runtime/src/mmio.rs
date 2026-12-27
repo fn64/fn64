@@ -116,6 +116,17 @@ mod base {
     pub const SI: u32 = 0x0080_0000;
 }
 
+/// Fixed post-IPL board profile. See HARDWARE-AMBIGUITY §67.
+pub fn board_register(addr: u32) -> Option<u32> {
+    match addr {
+        0xa430_0004 => Some(0x0202_0102),
+        0xa470_0000 => Some(0x0e),
+        0xa470_0010 => Some(0x0006_3634),
+        0xa470_001c => Some(0),
+        _ => None,
+    }
+}
+
 /// Compatibility-only AI byte image. Real register offsets (from
 /// `base::AI`): `DRAM_ADDR` @0x00, `LEN` @0x04, `CONTROL` @0x08, `STATUS`
 /// @0x0C (write-any-value clears the AI interrupt; read returns status
@@ -403,13 +414,16 @@ impl MmioSpace {
     /// existing "translate once, pass a resolved offset" convention), then
     /// subtract this module's window base before calling in.
     pub fn read_w(&mut self, window_offset: u32) -> u32 {
+        if let Some(value) = board_register(0xa400_0000u32.wrapping_add(window_offset)) {
+            return value;
+        }
         match window_offset {
             o if o == base::AI | 0x0C => self.ai.status(),
             o if o == base::AI | 0x04 => self.ai.length(),
-            o if o == base::AI | 0x00 => self.ai.dram_addr,
-            o if o == base::AI | 0x08 => self.ai.control,
-            o if o == base::AI | 0x10 => self.ai.dacrate,
-            o if o == base::AI | 0x14 => self.ai.bitrate,
+            o if o == base::AI | 0x00 => self.ai.length(),
+            o if o == base::AI | 0x08 => self.ai.length(),
+            o if o == base::AI | 0x10 => self.ai.length(),
+            o if o == base::AI | 0x14 => self.ai.length(),
 
             o if o == base::VI | 0x10 => self.vi.current_line,
             o if o == base::VI | 0x00 /* VI_STATUS shares offset 0 with mode in some maps */ => self.vi.status,

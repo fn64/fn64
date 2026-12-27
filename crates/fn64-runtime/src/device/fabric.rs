@@ -129,7 +129,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             ai_dram_addr: RdramAddr::from_offset(0),
             ai_control: 0,
             ai_dacrate: 0,
-            ai_bitrate: 0,
+            ai_bitrate: 15, // Post-IPL clock profile, HARDWARE-AMBIGUITY §67.
             current_ai: None,
             queued_ai: None,
             ai_dma_address_carry: false,
@@ -502,6 +502,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 },
             }),
             current_ai: self.current_ai.map(|pending| PendingAiSnapshot {
+                paused_remaining: pending.paused_remaining,
                 id: pending.id,
                 token: pending.token,
                 request: pending.request,
@@ -797,7 +798,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             status |= AI_STATUS_BUSY;
         }
         if self.queued_ai.is_some() {
-            status |= AI_STATUS_FULL;
+            status |= AI_STATUS_FULL | 1;
         }
         status
     }
@@ -852,7 +853,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         let Some(current) = self.current_ai else {
             return 0;
         };
-        if current.request.len == 0 || self.ai_control & 1 == 0 {
+        if let Some(remaining) = current.paused_remaining {
+            return remaining;
+        }
+        if current.request.len == 0 || current.started_at == current.deadline {
             return current.request.len;
         }
         let duration = current.deadline.get() - current.started_at.get();
@@ -1597,8 +1601,8 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// the `osViGetCurrentField` manual define it as zero in non-interlaced
     /// mode and alternating zero/one for interlaced fields.
     pub fn vi_field(&self) -> u32 {
-        const VI_STATUS_SERRATE: u32 = 1 << 6;
-        if self.vi_registers[0] & VI_STATUS_SERRATE == 0 {
+        let total = self.vi_registers[6];
+        if total == 0 || total & 1 != 0 {
             return 0;
         }
         self.vi_field_interval.map_or(0, |interval| {
@@ -1639,10 +1643,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .get();
         let phase = elapsed % interval.get();
         let field = self.vi_field();
-        let lines_in_field = (total + 1 - field) / 2;
-        if lines_in_field == 0 {
-            return field;
-        }
+        let lines_in_field = (total + 2 - field) / 2;
         let line = u32::try_from(
             (u128::from(phase) * u128::from(lines_in_field)) / u128::from(interval.get()),
         )
@@ -1768,54 +1769,50 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         self.reschedule_vi_interrupt()
     }
 
-    pub(crate) fn vi_interrupt_offset(&self, interval: Cycles) -> Cycles {
-        let total = self.vi_registers[6] & 0x3ff;
-        if total == 0 {
-            return interval;
-        }
-        let target = (self.vi_registers[3] & 0x3ff).min(total.saturating_sub(1));
-        if target == 0 {
-            return interval;
-        }
-        let offset = (u128::from(interval.get()) * u128::from(target)).div_ceil(u128::from(total));
-        Cycles::new(
-            u64::try_from(offset)
-                .expect("VI interrupt offset exceeds u64")
-                .max(1),
-        )
-    }
-
     pub(crate) fn reschedule_vi_interrupt(&mut self) -> Result<(), DeviceFault> {
         let Some(interval) = self.vi_field_interval else {
             return Ok(());
         };
-        let offset = self.vi_interrupt_offset(interval).get();
-        let elapsed = self
-            .now
-            .checked_duration_since(self.vi_epoch)
-            .expect("VI epoch cannot follow the device clock")
-            .get();
-        let field = elapsed / interval.get();
-        let mut deadline = self
-            .vi_epoch
-            .get()
-            .checked_add(
-                field
-                    .checked_mul(interval.get())
-                    .ok_or(DeviceFault::DeadlineOverflow)?,
-            )
-            .and_then(|base| base.checked_add(offset))
-            .ok_or(DeviceFault::DeadlineOverflow)?;
-        if deadline <= self.now.get() {
-            deadline = deadline
-                .checked_add(interval.get())
-                .ok_or(DeviceFault::DeadlineOverflow)?;
+        if let Some(stale) = self.pending_vi.take() {
+            self.events
+                .retain(|_, event| !matches!(event, DeviceEvent::Vi { token } if *token == stale));
         }
-        if let Some(stale_token) = self.pending_vi.take() {
-            self.events.retain(
-                |_, event| !matches!(event, DeviceEvent::Vi { token } if *token == stale_token),
-            );
+        let total = self.vi_registers[6];
+        let target = self.vi_registers[3];
+        if total != 0 && target > total {
+            return Ok(());
         }
+        let period = u128::from(interval.get());
+        let epoch = u128::from(self.vi_epoch.get());
+        let now = u128::from(self.now.get());
+        let current = (now - epoch) / period;
+        // VI_V_TOTAL is a terminal count. In an odd field an even
+        // comparator fires one line early, including across the boundary
+        // for target zero (N64brew VI_V_INTR).
+        let interlaced = total != 0 && total & 1 == 0;
+        let mut deadline = u128::MAX;
+        for index in current..=current + 2 {
+            let field = u32::from(interlaced && index & 1 != 0);
+            let lines = (total + 2 - field) / 2;
+            let base = epoch + index * period;
+            let line = if total == 0 { 0 } else { target / 2 };
+            let offset = |line: u32| (period * u128::from(line)).div_ceil(u128::from(lines));
+            if interlaced && target == 0 && field == 0 {
+                let last = base + offset(lines - 1);
+                if last > now {
+                    deadline = deadline.min(last);
+                }
+            }
+            let early = field == 1 && target & 1 == 0;
+            let Some(line) = line.checked_sub(u32::from(early)) else {
+                continue;
+            };
+            let at = base + offset(line);
+            if at > now {
+                deadline = deadline.min(at);
+            }
+        }
+        let deadline = u64::try_from(deadline).map_err(|_| DeviceFault::DeadlineOverflow)?;
         let token = self.next_event_sequence;
         self.next_event_sequence = self
             .next_event_sequence
@@ -2229,7 +2226,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             });
             None
         } else {
-            if self.ai_control & 1 != 0 {
+            if self.ai_control & 1 != 0 && self.ai_bitrate != 0 {
                 let prepared = self.prepare_ai_dma(id, effective_request, self.now)?;
                 self.ai_dram_addr = request.dram_addr;
                 self.commit_ai_dma(prepared);
@@ -2245,6 +2242,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 // scheduling a completion; the 0->1 CONTROL transition below
                 // replaces it with a timed transfer at that exact guest cycle.
                 self.current_ai = Some(PendingAi {
+                    paused_remaining: None,
                     id,
                     token: self.next_event_sequence,
                     request: effective_request,
@@ -2306,8 +2304,19 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             self.queued_ai = Some(QueuedAi { id, request });
             self.next_ai_dma_id = next_ai_dma_id;
         } else {
-            let prepared = self.prepare_ai_dma(id, request, self.now)?;
-            self.commit_ai_slot(prepared);
+            if self.ai_bitrate == 0 {
+                self.current_ai = Some(PendingAi {
+                    id,
+                    token: self.next_event_sequence,
+                    request,
+                    started_at: self.now,
+                    deadline: self.now,
+                    paused_remaining: None,
+                });
+            } else {
+                let prepared = self.prepare_ai_dma(id, request, self.now)?;
+                self.commit_ai_slot(prepared);
+            }
             self.next_ai_dma_id = next_ai_dma_id;
             self.raise_interrupt(InterruptSource::Ai);
         }
@@ -2326,6 +2335,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .checked_add(1)
             .ok_or(DeviceFault::DeadlineOverflow)?;
         Ok(PendingAi {
+            paused_remaining: None,
             id,
             token,
             request,

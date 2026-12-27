@@ -227,7 +227,7 @@ pub(crate) fn begin_rsp_interpreter_phase(
                 state.resume_address()
             );
             assert!(
-                !state.resume_delay(),
+                !state.resume_delay() || matches!(owner, RspInterpreterOwner::RawKick { .. }),
                 "RSP {} cannot inherit a pending branch-delay continuation",
                 owner.describe()
             );
@@ -401,7 +401,7 @@ pub(crate) fn commit_rsp_interpreter_phase(
         state.resume_address()
     );
     assert!(
-        !state.resume_delay(),
+        !state.resume_delay() || matches!(expected_owner, RspInterpreterOwner::RawKick { .. }),
         "RSP {} reached a commit boundary in a branch-delay continuation",
         expected_owner.describe()
     );

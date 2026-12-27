@@ -368,6 +368,31 @@ fn run_predecoded_imem<T: std::borrow::Borrow<OpTiming>>(
             }
         }
         let timing = timing_at(idx).expect("in-bounds: `decoded[idx]` exists");
+        let step = RspDpEndStep::new(step_base.saturating_add(steps));
+        if std::mem::take(&mut machine.ctx.resume_delay) {
+            let target = machine.ctx.jump_target;
+            let reason = run_delay(machine, Some((instr, timing)), pc, target, step);
+            machine.ctx.steps = machine.ctx.steps.saturating_add(steps);
+            return InterpreterResult {
+                reason: reason.unwrap_or(RspExitReason::StepLimit),
+                pc: target,
+                steps,
+                rsp_cycles: machine.pipeline.cycles() - cycle_base,
+            };
+        }
+        let finish_branch = |machine: &mut RspMachine<'_>, target, pc: &mut u32| {
+            // An ordinary interpreter budget counts a branch and delay slot
+            // together. A raw SP single step stops between the two issues.
+            if step_budget == 1 && machine.sp_status() & fn64_runtime::SP_STATUS_SINGLE_STEP != 0 {
+                machine.ctx.jump_target = target;
+                machine.ctx.resume_delay = true;
+                *pc = delay_pc;
+                None
+            } else {
+                *pc = target;
+                run_delay(machine, delay(), delay_pc, target, step)
+            }
+        };
         machine.issue_instruction(timing.borrow(), pc, Slot::Sequential);
         let reason = match instr {
             Instr::Break => {
@@ -527,15 +552,7 @@ fn run_predecoded_imem<T: std::borrow::Borrow<OpTiming>>(
                         cycle: machine.pipeline.cycles(),
                     });
                 }
-                let reason = run_delay(
-                    machine,
-                    delay(),
-                    delay_pc,
-                    resume,
-                    RspDpEndStep::new(step_base.saturating_add(steps)),
-                );
-                pc = resume;
-                reason
+                finish_branch(machine, resume, &mut pc)
             }
             Instr::BranchZ {
                 op,
@@ -566,65 +583,25 @@ fn run_predecoded_imem<T: std::borrow::Borrow<OpTiming>>(
                         cycle: machine.pipeline.cycles(),
                     });
                 }
-                let reason = run_delay(
-                    machine,
-                    delay(),
-                    delay_pc,
-                    resume,
-                    RspDpEndStep::new(step_base.saturating_add(steps)),
-                );
-                pc = resume;
-                reason
+                finish_branch(machine, resume, &mut pc)
             }
             Instr::Jump { target } => {
                 let resume = target as u32;
-                let reason = run_delay(
-                    machine,
-                    delay(),
-                    delay_pc,
-                    resume,
-                    RspDpEndStep::new(step_base.saturating_add(steps)),
-                );
-                pc = resume;
-                reason
+                finish_branch(machine, resume, &mut pc)
             }
             Instr::Jal { target, ret } => {
                 machine.set_reg(31, ret as u32);
                 let resume = target as u32;
-                let reason = run_delay(
-                    machine,
-                    delay(),
-                    delay_pc,
-                    resume,
-                    RspDpEndStep::new(step_base.saturating_add(steps)),
-                );
-                pc = resume;
-                reason
+                finish_branch(machine, resume, &mut pc)
             }
             Instr::Jr { rs } => {
                 let resume = canonical_rsp_pc(machine.reg(rs));
-                let reason = run_delay(
-                    machine,
-                    delay(),
-                    delay_pc,
-                    resume,
-                    RspDpEndStep::new(step_base.saturating_add(steps)),
-                );
-                pc = resume;
-                reason
+                finish_branch(machine, resume, &mut pc)
             }
             Instr::Jalr { rd, rs, ret } => {
                 let resume = canonical_rsp_pc(machine.reg(rs));
                 machine.set_reg(rd, ret as u32);
-                let reason = run_delay(
-                    machine,
-                    delay(),
-                    delay_pc,
-                    resume,
-                    RspDpEndStep::new(step_base.saturating_add(steps)),
-                );
-                pc = resume;
-                reason
+                finish_branch(machine, resume, &mut pc)
             }
             Instr::Unknown { word } => Some(trap_unknown(pc, word)),
         };

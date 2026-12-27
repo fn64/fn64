@@ -407,7 +407,7 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         fabric.start_ai_dma(second).unwrap();
         assert_eq!(
             fabric.ai_status(),
-            AI_STATUS_ENABLED | AI_STATUS_BUSY | AI_STATUS_FULL
+            AI_STATUS_ENABLED | AI_STATUS_BUSY | AI_STATUS_FULL | 1
         );
         assert_eq!(fabric.ai_length(), 400);
         assert_eq!(fabric.start_ai_dma(first), Err(DeviceFault::AiFull));
@@ -500,15 +500,9 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
                 .count(),
             ai_events_before + 1
         );
-        assert_eq!(
-            fabric.write_mmio(AI_CONTROL_REG, 0),
-            Err(DeviceFault::AiControlWhileBusy {
-                current: 1,
-                requested: 0,
-            })
-        );
-        assert_eq!(fabric.ai_control(), 1);
-        assert_eq!(fabric.ai_status(), AI_STATUS_ENABLED | AI_STATUS_BUSY);
+        fabric.write_mmio(AI_CONTROL_REG, 0).unwrap();
+        assert_eq!(fabric.ai_control(), 0);
+        assert_eq!(fabric.ai_status(), AI_STATUS_BUSY);
     }
 
 
@@ -527,7 +521,7 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         };
         fabric.start_ai_dma(first).unwrap();
         fabric.start_ai_dma(second).unwrap();
-        assert_eq!(fabric.ai_status(), AI_STATUS_BUSY | AI_STATUS_FULL);
+        assert_eq!(fabric.ai_status(), AI_STATUS_BUSY | AI_STATUS_FULL | 1);
         assert_eq!(fabric.ai_length(), 8);
         assert_eq!(fabric.start_ai_dma(first), Err(DeviceFault::AiFull));
         assert_eq!(
@@ -1711,11 +1705,7 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
                 TvType::Pal.programmed_field_cycles(3_093, 525).unwrap()
             ))
         );
-        let interval = fabric.vi_field_interval().unwrap();
-        assert_eq!(
-            fabric.next_vi_deadline(),
-            Some(at(fabric.vi_interrupt_offset(interval).get()))
-        );
+        assert_eq!(fabric.next_vi_deadline(), None);
         assert_eq!(fabric.snapshot().tv_type, Some(TvType::Pal));
     }
 
@@ -1829,7 +1819,7 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
 
         let mut interlaced = fabric();
         interlaced.write_mmio(VI_STATUS_REG, 1 << 6).unwrap();
-        interlaced.write_mmio(VI_V_SYNC_REG, 525).unwrap();
+        interlaced.write_mmio(VI_V_SYNC_REG, 524).unwrap();
         interlaced.arm_vi(Cycles::new(1_000)).unwrap();
 
         interlaced.advance_to(at(999), &mut rdram).unwrap();
@@ -1867,10 +1857,10 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
 
         fabric.arm_vi(Cycles::new(1_000)).unwrap();
         let old_deadline = fabric.next_deadline().unwrap();
-        fabric.write_mmio(VI_INTR_REG, 1).unwrap();
+        fabric.write_mmio(VI_INTR_REG, 2).unwrap();
         let new_deadline = fabric.next_deadline().unwrap();
         assert!(new_deadline < old_deadline);
-        assert_eq!(new_deadline, at(1));
+        assert_eq!(new_deadline, at(2));
     }
 
     // Seed the four DPC counters to distinct nonzero values (1,2,3,4) with the
@@ -2104,7 +2094,12 @@ fn hw1_mi_conflicting_pairs_preserve_each_mask_bit() {
 fn hw1_pi_lengths_ignore_reserved_bits_and_read_back() {
     for reg in [PI_WR_LEN_REG, PI_RD_LEN_REG] {
         let mut f = fabric();
-        f.write_mmio(PI_CART_ADDR_REG, 0x1000_0000).unwrap();
+        let cart = if reg == PI_RD_LEN_REG {
+            0x0800_0000
+        } else {
+            0x1000_0000
+        };
+        f.write_mmio(PI_CART_ADDR_REG, cart).unwrap();
         f.write_mmio(reg, 0xff00_0007).unwrap();
         assert_eq!(f.evidence_snapshot().pending_pi.unwrap().request.len, 8);
         assert_eq!(f.read_mmio(reg).unwrap(), 0x7f);
@@ -2206,4 +2201,155 @@ fn hw1_flush_during_admission_prevents_late_tail_replay() {
         assert_eq!((submission.start, submission.end), (16, 40));
         assert!(retained_tail.is_empty());
     }
+}
+
+#[test]
+fn hw2b_vi_comparator() {
+    for (total, target, samples) in [
+        (525, 14, [14, 14]),
+        (525, 15, [14, 14]),
+        (524, 14, [14, 13]),
+        (524, 15, [14, 15]),
+    ] {
+        let mut f = fabric();
+        let mut ram = Rdram::new(0);
+        f.write_mmio(VI_V_SYNC_REG, total).unwrap();
+        f.write_mmio(VI_INTR_REG, target).unwrap();
+        f.arm_vi(Cycles::new(10000)).unwrap();
+        for sample in samples {
+            f.advance_to(f.next_vi_deadline().unwrap(), &mut ram)
+                .unwrap();
+            assert_eq!(f.vi_current(), sample);
+            f.write_mmio(VI_CURRENT_REG, 0).unwrap();
+        }
+        f.write_mmio(VI_INTR_REG, 1023).unwrap();
+        assert_eq!(f.next_vi_deadline(), None);
+        f.advance_to(at(50000), &mut ram).unwrap();
+        assert!(!f.interrupt_pending(InterruptSource::Vi));
+        f.write_mmio(VI_INTR_REG, 0).unwrap();
+        assert!(f.next_vi_deadline().is_some());
+    }
+}
+
+#[test]
+fn hw2b_pi_max_and_crossing() {
+    for reg in [PI_RD_LEN_REG, PI_WR_LEN_REG] {
+        for (cart, dram, len) in [
+            (0x0800_0000, 0, u32::MAX),
+            (0x0800_0000, 0x7ffffe, 7),
+            (0x0fff_fffe, 0, 7),
+        ] {
+            let mut f = fabric();
+            f.write_mmio(PI_CART_ADDR_REG, cart).unwrap();
+            f.write_mmio(PI_DRAM_ADDR_REG, dram).unwrap();
+            f.write_mmio(reg, len).unwrap();
+            assert_eq!(f.read_mmio(PI_STATUS_REG).unwrap() & 5, 4);
+            assert!(f.evidence_snapshot().pending_pi.is_none());
+            f.write_mmio(PI_STATUS_REG, 1).unwrap();
+            assert_eq!(f.read_mmio(PI_STATUS_REG).unwrap() & 5, 0);
+        }
+    }
+}
+
+#[test]
+fn hw2b_ai_clock_and_mirrors() {
+    for gate in [AI_BITRATE_REG, AI_CONTROL_REG] {
+        let mut f = fabric();
+        let mut ram = Rdram::new(0);
+        f.configure_tv_type(TvType::Ntsc).unwrap();
+        f.write_mmio(AI_DACRATE_REG, 1000).unwrap();
+        f.write_mmio(AI_BITRATE_REG, 15).unwrap();
+        f.write_mmio(AI_CONTROL_REG, 1).unwrap();
+        f.write_mmio(AI_LEN_REG, 128).unwrap();
+        f.write_mmio(AI_LEN_REG, 64).unwrap();
+        assert_eq!(f.ai_status() & 1, 1);
+        f.advance_to(at(20000), &mut ram).unwrap();
+        let remaining = f.ai_length();
+        assert!((1..128).contains(&remaining));
+        f.write_mmio(gate, 0).unwrap();
+        use crate::state_codec::{decode_state, encode_state};
+        let mut restored = fabric();
+        restored.load_state(decode_state(&encode_state(&f.save_state())).unwrap());
+        f.advance_to(at(100000), &mut ram).unwrap();
+        restored.advance_to(at(100000), &mut ram).unwrap();
+        assert_eq!(f.evidence_snapshot(), restored.evidence_snapshot());
+        for reg in [
+            AI_LEN_REG,
+            AI_CONTROL_REG,
+            AI_DRAM_ADDR_REG,
+            AI_DACRATE_REG,
+            AI_BITRATE_REG,
+        ] {
+            assert_eq!(f.read_mmio(reg).unwrap(), remaining);
+        }
+        assert!(!f.interrupt_pending(InterruptSource::Ai));
+        f.write_mmio(gate, 1).unwrap();
+        restored.write_mmio(gate, 1).unwrap();
+        assert_eq!(f.next_deadline(), restored.next_deadline());
+        f.advance_to(at(200000), &mut ram).unwrap();
+        restored.advance_to(at(200000), &mut ram).unwrap();
+        assert_eq!(f.evidence_snapshot(), restored.evidence_snapshot());
+        assert_eq!(f.ai_length(), 0);
+        assert_eq!(f.ai_status() & 1, 0);
+        assert!(f.interrupt_pending(InterruptSource::Ai));
+    }
+}
+
+#[test]
+fn hw2b_interlaced_zero_and_terminal_line() {
+    let mut f = fabric();
+    let mut ram = Rdram::new(0);
+    f.write_mmio(VI_V_SYNC_REG, 524).unwrap();
+    f.write_mmio(VI_INTR_REG, 0).unwrap();
+    f.arm_vi(Cycles::new(26_300)).unwrap();
+    for (deadline, current) in [(26_200, 524), (52_600, 0)] {
+        assert_eq!(f.next_vi_deadline(), Some(at(deadline)));
+        f.advance_to(at(deadline), &mut ram).unwrap();
+        assert_eq!(f.vi_current(), current);
+        f.write_mmio(VI_CURRENT_REG, 0).unwrap();
+    }
+    f.write_mmio(VI_INTR_REG, 525).unwrap();
+    assert_eq!(f.next_vi_deadline(), None);
+    f.write_mmio(VI_INTR_REG, 524).unwrap();
+    assert_eq!(f.next_vi_deadline(), Some(at(78_800)));
+}
+
+#[test]
+fn hw2b_stopped_ai_clock_defers_first_tick() {
+    for len in [0, 128] {
+        let mut f = fabric();
+        let mut ram = Rdram::new(0);
+        f.configure_tv_type(TvType::Ntsc).unwrap();
+        f.write_mmio(AI_BITRATE_REG, 0).unwrap();
+        f.write_mmio(AI_CONTROL_REG, 1).unwrap();
+        f.write_mmio(AI_LEN_REG, len).unwrap();
+        f.advance_to(at(1000), &mut ram).unwrap();
+        assert_ne!(f.ai_status() & AI_STATUS_BUSY, 0);
+        assert_eq!(f.ai_length(), len);
+        let effect = f.write_mmio(AI_BITRATE_REG, 15).unwrap();
+        assert_eq!(
+            matches!(effect, DeviceMmioWriteEffect::AiDmaStarted(_)),
+            len != 0
+        );
+        f.advance_to(at(2000), &mut ram).unwrap();
+        assert_eq!(f.ai_status() & AI_STATUS_BUSY, 0);
+    }
+}
+
+#[test]
+fn hw2b_pi_oversized_sram_never_owns_a_completion() {
+    let mut f = fabric();
+    let part = crate::save::SaveType::SramBanked;
+    f.pi_dma_mut()
+        .set_save(Box::new(crate::save::InMemorySaveStorage::for_device(part)));
+    f.write_mmio(PI_CART_ADDR_REG, 0x0800_0000).unwrap();
+    for reg in [PI_RD_LEN_REG, PI_WR_LEN_REG] {
+        f.write_mmio(reg, part.byte_len() as u32).unwrap();
+        assert_eq!(f.pi_status_word(), PI_STATUS_ERROR);
+        assert!(f.pending_pi_request().is_none());
+        f.write_mmio(PI_STATUS_REG, 1).unwrap();
+    }
+    f.write_mmio(PI_WR_LEN_REG, part.byte_len() as u32 - 1)
+        .unwrap();
+    assert_eq!(f.pi_status_word(), PI_STATUS_DMA_BUSY);
 }

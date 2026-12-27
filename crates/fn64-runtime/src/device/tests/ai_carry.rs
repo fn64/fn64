@@ -48,7 +48,7 @@ fn ai_dma_8kib_boundary_carries_into_next_transfer() {
             start: None,
         })
     );
-    assert_eq!(fabric.read_mmio(AI_DRAM_ADDR_REG).unwrap(), 0x003f_2000);
+    assert_eq!(fabric.ai_dram_addr().offset(), 0x003f_2000);
 
     // Promote transfer 2 when transfer 1 finishes; AiDmaStarted carries effective address.
     let d1 = fabric.current_ai.unwrap().deadline;
@@ -219,7 +219,7 @@ fn raw_mmio_full_fifo_ignores_dram_addr_and_nonzero_len_without_mutating_carry()
         fabric.write_mmio(AI_DRAM_ADDR_REG, 0x0000_4000).unwrap(),
         DeviceMmioWriteEffect::None
     );
-    assert_eq!(fabric.read_mmio(AI_DRAM_ADDR_REG).unwrap(), 0x0000_1000);
+    assert_eq!(fabric.ai_dram_addr().offset(), 0x0000_1000);
     assert_eq!(
         fabric.write_mmio(AI_LEN_REG, 0x80).unwrap(),
         DeviceMmioWriteEffect::None
@@ -241,10 +241,10 @@ fn raw_mmio_full_fifo_ignores_dram_addr_and_nonzero_len_without_mutating_carry()
     let mut rdram = Rdram::new(0);
     let d1 = fabric.current_ai.unwrap().deadline;
     fabric.advance_to(d1, &mut rdram).unwrap();
-    assert_eq!(fabric.read_mmio(AI_DRAM_ADDR_REG).unwrap(), 0x0000_1000);
+    assert_eq!(fabric.ai_dram_addr().offset(), 0x0000_1000);
 
     fabric.write_mmio(AI_DRAM_ADDR_REG, 0x0000_4000).unwrap();
-    assert_eq!(fabric.read_mmio(AI_DRAM_ADDR_REG).unwrap(), 0x0000_4000);
+    assert_eq!(fabric.ai_dram_addr().offset(), 0x0000_4000);
     let after = fabric.write_mmio(AI_LEN_REG, 0x80).unwrap();
     assert_eq!(
         after,
@@ -277,7 +277,7 @@ fn raw_mmio_full_fifo_zero_len_ignores_without_clock_fault_or_state_mutation() {
     let current_before = fabric.current_ai;
     let queued_before = fabric.queued_ai;
     let status_before = fabric.read_mmio(AI_STATUS_REG).unwrap();
-    let dram_before = fabric.read_mmio(AI_DRAM_ADDR_REG).unwrap();
+    let dram_before = fabric.ai_dram_addr().offset();
     let next_id_before = fabric.next_ai_dma_id;
 
     // Clear the typed TV standard so `ai_sample_rate_hz()` would fail with
@@ -300,6 +300,6 @@ fn raw_mmio_full_fifo_zero_len_ignores_without_clock_fault_or_state_mutation() {
     assert_eq!(fabric.current_ai, current_before);
     assert_eq!(fabric.queued_ai, queued_before);
     assert_eq!(fabric.read_mmio(AI_STATUS_REG).unwrap(), status_before);
-    assert_eq!(fabric.read_mmio(AI_DRAM_ADDR_REG).unwrap(), dram_before);
+    assert_eq!(fabric.ai_dram_addr().offset(), dram_before);
     assert_eq!(fabric.next_ai_dma_id, next_id_before);
 }

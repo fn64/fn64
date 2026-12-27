@@ -339,6 +339,7 @@ mod tests {
             fn64_runtime::AI_STATUS_ENABLED
                 | fn64_runtime::AI_STATUS_BUSY
                 | fn64_runtime::AI_STATUS_FULL
+                | 1
         );
 
         let first_deadline = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
@@ -1101,6 +1102,7 @@ mod tests {
             fn64_runtime::AI_STATUS_ENABLED
                 | fn64_runtime::AI_STATUS_BUSY
                 | fn64_runtime::AI_STATUS_FULL
+                | 1
         );
         assert_eq!(
             with_host(|host| host.device_fabric.snapshot().ai_dram_addr.offset()),

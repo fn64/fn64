@@ -48,9 +48,6 @@ impl PifDmaLatch {
         pif_ram.copy_from_slice(bytes);
         if command & PIF_COMMAND_CIC_CHALLENGE != 0 {
             // The challenge response is not a Joybus frame.
-            // A combined 0x03 keeps both bits so the read
-            // reaches the executor's unsupported-combination
-            // trap instead of answering as a plain 0x02.
             self.joybus_frame_configured = false;
         } else if command & PIF_COMMAND_CONFIGURE_JOYBUS != 0 {
             self.joybus_frame_configured = true;

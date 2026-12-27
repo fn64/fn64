@@ -100,7 +100,7 @@ impl BootCapturePif {
         port0: [u8; 4],
     ) -> Result<(), BootPifError> {
         let control = ram[PIF_CONTROLLER_CONTROL];
-        if control & PIF_CONTROL_CIC6105_CHALLENGE != 0 && control != PIF_CONTROL_CIC6105_CHALLENGE
+        if control & PIF_CONTROL_CIC6105_CHALLENGE != 0 && !matches!(control, 2 | 3)
         {
             return Err(BootPifError::CombinedControl(control));
         }
@@ -225,11 +225,16 @@ mod tests {
         pif.execute(now, &mut ram).unwrap();
         assert_ne!(ram[0x30..0x3f], [0; 15]);
         assert!(!latch.runs_pif(read, &ram));
+        let challenge = ram;
         frame[63] = 3;
         latch.store(&mut ram, &frame, now).unwrap();
+        pif.execute(now, &mut ram).unwrap();
+        assert_eq!(ram, challenge);
+        assert!(!latch.runs_pif(read, &ram));
+        ram[63] = 6;
         assert!(matches!(
             pif.execute(now, &mut ram),
-            Err(BootPifError::CombinedControl(3))
+            Err(BootPifError::CombinedControl(6))
         ));
     }
 

@@ -900,7 +900,9 @@ pub(crate) fn live_device_mmio_addr(vaddr: u64, write: bool) -> Option<MmioAddr>
                 | 0xA460_002C
                 | 0xA460_0030
         );
-    let is_mi_read = !write && matches!(addr, 0xA430_0008 | 0xA430_000C);
+    let is_mi_read = !write
+        && (matches!(addr, 0xA430_0008 | 0xA430_000C)
+            || fn64_runtime::mmio::board_register(addr).is_some());
     let is_mi_write = write && addr == 0xA430_000C;
     let is_dpc_read = !write
         && matches!(
@@ -1544,9 +1546,6 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
             addr.get(),
             0xA410_0004 | 0xA460_0008 | 0xA460_000C | 0xA480_0004 | 0xA480_0010
         );
-        if is_pi_dma_start && !host.pending_pi_completions.is_empty() {
-            panic!("raw MMIO PI DMA start while the PI channel is busy");
-        }
         if is_pi_dma_start && !host.rom_installed {
             panic!("raw MMIO PI DMA start has no installed cartridge ROM");
         }
@@ -1562,15 +1561,27 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
             );
         }
         let fabric = &mut host.device_fabric;
-        if addr.get() == 0xA460_0008
-            && (0x1000_0000..0x1FC0_0000).contains(&fabric.snapshot().pi_cart_addr)
-        {
-            panic!(
-                "raw MMIO PI write targets read-only cartridge ROM at device address {:#010x}",
-                fabric.snapshot().pi_cart_addr
-            );
-        }
-        let write_result = fabric.write_mmio(addr, value);
+        let write_result = if is_pi_dma_start {
+            let direction = if addr.get() == 0xA460_0008 {
+                DmaDirection::FromRdram
+            } else {
+                DmaDirection::ToRdram
+            };
+            match fabric.write_pi_length(direction, value, rdram_len) {
+                Ok(None) => {
+                    return (
+                        fn64_runtime::DeviceMmioWriteEffect::None,
+                        rdram,
+                        rdram_len,
+                        None,
+                    )
+                }
+                Ok(Some(_)) => Ok(fn64_runtime::DeviceMmioWriteEffect::None),
+                Err(error) => Err(error),
+            }
+        } else {
+            fabric.write_mmio(addr, value)
+        };
         if is_si_dma_start && matches!(write_result, Err(DeviceFault::SiBusy)) {
             return (
                 fn64_runtime::DeviceMmioWriteEffect::None,

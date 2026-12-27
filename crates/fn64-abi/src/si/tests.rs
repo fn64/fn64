@@ -786,6 +786,13 @@ fn raw_voice_captured_initialization_sequence_reaches_shared_readiness() {
             execute_controller_pif(Cycles::new(17), packet, pi_dma)
         });
     };
+    for (tx, rx, command) in [(3, 1, 0x0d), (7, 1, 0x0c), (3, 37, 0x09)] {
+        let mut packet = [0; 64];
+        packet[..5].copy_from_slice(&[tx, rx, command, 0, 1]);
+        packet[2 + usize::from(tx + rx)] = 0xfe;
+        run(&mut packet);
+        assert_eq!(packet[1], rx | 0x40);
+    }
     for encoded_address in [0x1E0Cu16, 0x6E07, 0x080E, 0x5618, 0x030F] {
         let mut packet = [0u8; 64];
         packet[0] = 3;
@@ -2398,10 +2405,8 @@ fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_default()
 }
 
-/// A raw `0x03` write must reach the executor's unsupported-combination trap
-/// at the read, not be split into a parse plus a plain challenge.
 #[test]
-fn raw_combined_0x03_write_traps_at_the_read_dma() {
+fn hw2b_raw_combined_challenge() {
     reset_controller_manager();
     load_rom(vec![0; 0x100]);
     let mut rdram = vec![0u8; 64];
@@ -2412,11 +2417,10 @@ fn raw_combined_0x03_write_traps_at_the_read_dma() {
         0x03,
         "the write keeps both command bits"
     );
-    let trapped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        raw_si_dma(&mut rdram, 0);
-    }))
-    .expect_err("the read must trap");
-    assert!(panic_text(trapped).contains("combined PIF control byte 0x03 with CIC-NUS-6105 bit 0x02"));
+    raw_si_dma(&mut rdram, 0);
+    let response = read_logical_bytes(&rdram, 0, 64);
+    assert_eq!(response[0x30..0x32], [0xbf, 0xe0]);
+    assert_eq!(response[63], 0);
 }
 
 /// Boot-sequence command bits are modeled only on the direct CPU store path;
@@ -2444,18 +2448,6 @@ fn raw_dma_write_with_a_boot_command_byte_traps() {
             .any(|event| event.operation == "runtime.device.dma-pif-control"));
     }
     fn64_runtime::reset_unsupported_events();
-}
-
-#[test]
-#[should_panic(expected = "combined PIF control byte 0x03 with CIC-NUS-6105 bit 0x02")]
-fn pif_control_0x03_with_cic6105_bit_traps_loudly() {
-    with_executor(|executor| *executor = fn64_runtime::Executor::new());
-    load_rom(vec![0; 0x100]);
-    let mut packet = [0xFFu8; 64];
-    packet[PIF_CONTROLLER_CONTROL] = 0x03;
-    crate::pi::with_pi_dma("pif combined 0x03 trap", |pi_dma| {
-        execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
-    });
 }
 
 #[test]
@@ -2612,4 +2604,56 @@ fn raw_mmio_dram_to_pif_stages_source_at_admission_for_live_controller_read() {
         host.runtime_rdram = std::ptr::null_mut();
         host.runtime_rdram_len = 0;
     });
+}
+
+#[test]
+fn hw2b_accessory_probes() {
+    reset_controller_manager();
+    load_rom(vec![0; 0x100]);
+    let transfer = |address: u16, write: Option<u8>, corrupt: bool| {
+        let mut p = [0; 64];
+        p[..3].copy_from_slice(if write.is_some() {
+            &[35, 1, 3]
+        } else {
+            &[3, 33, 2]
+        });
+        p[3..5].copy_from_slice(
+            &(address | u16::from(accessory_address_crc(address)) ^ u16::from(corrupt))
+                .to_be_bytes(),
+        );
+        if let Some(value) = write {
+            p[5..37].fill(value);
+            if value == 0x42 {
+                p[6] = 1;
+            }
+        }
+        p[38] = 0xfe;
+        crate::pi::with_pi_dma("probe", |dma| {
+            execute_controller_pif(Cycles::ZERO, &mut p, dma)
+        });
+        p
+    };
+    set_controller_port_state(0, fn64_runtime::PortState::StandardControllerControllerPak);
+    let original = with_executor(|e| e.controller_pak(0).unwrap().raw_image().to_vec());
+    for addr in [0x8000, 0xffe0] {
+        let p = transfer(addr, Some(0x42), false);
+        assert_eq!(p[37], joybus_data_crc(&p[5..37]));
+    }
+    assert_eq!(transfer(0, Some(1), true)[37], !joybus_data_crc(&[1; 32]));
+    with_executor(|e| assert_eq!(e.controller_pak(0).unwrap().raw_image(), original));
+    set_controller_port_state(0, fn64_runtime::PortState::StandardControllerRumblePak);
+    for addr in [0x8000, 0x8020, 0xbfe0] {
+        assert_eq!(transfer(addr, None, false)[5..37], [0; 32]);
+        transfer(addr, Some(0x80), false);
+        assert_eq!(transfer(addr, None, false)[5..37], [0x80; 32]);
+        transfer(addr, Some(0), false);
+    }
+    for addr in [0xc000, 0xc020, 0xffe0] {
+        transfer(addr, Some(1), true);
+        assert!(!rumble_active(0));
+        transfer(addr, Some(1), false);
+        assert!(rumble_active(0));
+        assert_eq!(transfer(addr, None, false)[5..37], [1; 32]);
+        transfer(addr, Some(0), false);
+    }
 }

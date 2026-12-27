@@ -523,6 +523,7 @@ impl TransferPak {
         match address {
             0x8000..=0x9fe0 => match data[0] {
                 0x84 => self.set_power(true),
+                0x80 => {} // Rumble identification probe, not a power command.
                 0x00 | 0xfe => {
                     self.set_power(false);
                 }
@@ -1164,7 +1165,11 @@ mod tests {
         let mut data = [0; TRANSFER_PAK_BLOCK_SIZE];
         pak.read_block(0x8000, &mut data);
         assert_eq!(data, filled(0));
+        pak.write_block(0x8000, &filled(0x80));
+        pak.read_block(0x8000, &mut data);
+        assert_eq!(data, filled(0));
         pak.write_block(0x8000, &filled(0x84));
+        pak.write_block(0x8020, &filled(0x80));
         pak.read_block(0x8000, &mut data);
         assert_eq!(data, filled(0x84));
         pak.read_block(0xb000, &mut data);

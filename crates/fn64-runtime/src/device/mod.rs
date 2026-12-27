@@ -1076,13 +1076,6 @@ pub enum DeviceFault {
     #[error("AI DMA start while both FIFO slots are occupied")]
     AiFull,
     #[error(
-        "AI_CONTROL transition {current:#x}->{requested:#x} while the AI FIFO is active has no admitted hardware behavior"
-    )]
-    AiControlWhileBusy {
-        current: u32,
-        requested: u32,
-    },
-    #[error(
         "AI_DACRATE transition {current:#x}->{requested:#x} while the AI FIFO is active has no admitted hardware behavior"
     )]
     AiDacrateWhileBusy {
@@ -1267,6 +1260,7 @@ pub(crate) struct PiBlockLanding {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PendingAi {
+    paused_remaining: Option<u32>,
     id: AiDmaId,
     token: u64,
     request: AiDmaRequest,
@@ -1589,6 +1583,7 @@ pub struct PendingPiSnapshot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingAiSnapshot {
+    pub paused_remaining: Option<u32>,
     pub id: AiDmaId,
     pub token: u64,
     pub request: AiDmaRequest,

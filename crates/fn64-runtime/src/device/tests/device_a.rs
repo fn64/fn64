@@ -315,10 +315,10 @@ use super::*;
                 }),
             })
         );
-        assert_eq!(fabric.read_mmio(AI_DRAM_ADDR_REG).unwrap(), 0x00ff_1238);
-        assert_eq!(fabric.read_mmio(AI_CONTROL_REG).unwrap(), 1);
-        assert_eq!(fabric.read_mmio(AI_DACRATE_REG).unwrap(), 151);
-        assert_eq!(fabric.read_mmio(AI_BITRATE_REG).unwrap(), 5);
+        assert_eq!(fabric.read_mmio(AI_DRAM_ADDR_REG).unwrap(), 0x80);
+        assert_eq!(fabric.read_mmio(AI_CONTROL_REG).unwrap(), 0x80);
+        assert_eq!(fabric.read_mmio(AI_DACRATE_REG).unwrap(), 0x80);
+        assert_eq!(fabric.read_mmio(AI_BITRATE_REG).unwrap(), 0x80);
         assert_eq!(fabric.read_mmio(AI_LEN_REG).unwrap(), 0x80);
         assert_eq!(
             fabric.read_mmio(AI_STATUS_REG).unwrap(),
@@ -593,7 +593,7 @@ use super::*;
             assert_eq!(fabric.ai_length(), 0x80);
             assert_eq!(
                 fabric.ai_status(),
-                AI_STATUS_ENABLED | AI_STATUS_BUSY | AI_STATUS_FULL
+                AI_STATUS_ENABLED | AI_STATUS_BUSY | AI_STATUS_FULL | 1
             );
             assert!(!fabric.interrupt_pending(InterruptSource::Ai));
 
@@ -669,7 +669,7 @@ use super::*;
         double_zero.write_mmio(AI_LEN_REG, 7).unwrap();
         assert_eq!(
             double_zero.ai_status(),
-            AI_STATUS_ENABLED | AI_STATUS_BUSY | AI_STATUS_FULL
+            AI_STATUS_ENABLED | AI_STATUS_BUSY | AI_STATUS_FULL | 1
         );
         assert!(!double_zero.interrupt_pending(InterruptSource::Ai));
 
@@ -719,7 +719,7 @@ use super::*;
         );
         assert_eq!(
             fabric.ai_status(),
-            AI_STATUS_ENABLED | AI_STATUS_BUSY | AI_STATUS_FULL
+            AI_STATUS_ENABLED | AI_STATUS_BUSY | AI_STATUS_FULL | 1
         );
 
         // Disabling CONTROL while slot 0 is zero-length must succeed cleanly
@@ -728,7 +728,7 @@ use super::*;
             fabric.write_mmio(AI_CONTROL_REG, 0).unwrap(),
             DeviceMmioWriteEffect::None
         );
-        assert_eq!(fabric.ai_status(), AI_STATUS_BUSY | AI_STATUS_FULL);
+        assert_eq!(fabric.ai_status(), AI_STATUS_BUSY | AI_STATUS_FULL | 1);
 
         // Zero slot retires on its sample tick, promotes the queued nonzero
         // buffer as dormant (deadline == started_at), raises MI_INTR_AI, and
@@ -2029,21 +2029,13 @@ use super::*;
 
 
     #[test]
-    fn raw_pi_rd_len_rejects_a_write_to_cartridge_rom_loudly() {
+    fn raw_pi_rd_len_reports_a_write_to_cartridge_rom() {
         let mut fabric = fabric();
-        let mut rdram = Rdram::new(0x100);
-        fabric.write_mmio(PI_DRAM_ADDR_REG, 0x20).unwrap();
         fabric.write_mmio(PI_CART_ADDR_REG, 0x1000_0010).unwrap();
         fabric.write_mmio(PI_RD_LEN_REG, 3).unwrap();
-
-        assert_eq!(
-            fabric.advance_to(at(12), &mut rdram),
-            Err(DeviceFault::PiTransfer(PiDmaError::ReadOnlyDevice {
-                device: PiDeviceAddress::RomOffset(0x10),
-            }))
-        );
+        assert_eq!(fabric.pending_pi_request(), None);
+        assert_eq!(fabric.read_mmio(PI_STATUS_REG).unwrap(), PI_STATUS_ERROR);
     }
-
 
     #[test]
     fn raw_pi_sram_round_trips_in_both_register_directions() {
@@ -2132,33 +2124,18 @@ use super::*;
             assert_eq!(fabric.read_mmio(PI_CART_ADDR_REG).unwrap(), physical);
         }
 
-        for physical in [0x07ff_fffe, 0x1fc0_0000, 0x1fcf_fffe] {
-            let mut fabric = fabric();
-            fabric.write_mmio(PI_CART_ADDR_REG, physical).unwrap();
-            assert_eq!(
-                fabric.write_mmio(PI_WR_LEN_REG, 0),
-                Err(DeviceFault::InvalidPiCartAddress { physical })
-            );
-            assert_eq!(fabric.pending_pi_request(), None);
-            assert_eq!(fabric.read_mmio(PI_CART_ADDR_REG).unwrap(), physical);
-        }
-
-        for (physical, device) in [
-            (0x0fff_fffe, PiDeviceAddress::SramOffset(0x07ff_fffe)),
-            (0x1fbf_fffe, PiDeviceAddress::RomOffset(0x0fbf_fffe)),
-            (0xffff_fffe, PiDeviceAddress::Dom1Addr3Offset(0xe02f_fffe)),
+        for (physical, encoded) in [
+            (0x07ff_fffe, 0), (0x1fc0_0000, 0), (0x1fcf_fffe, 0),
+            (0x0fff_fffe, 2), (0x1fbf_fffe, 2), (0xffff_fffe, 2),
         ] {
             let mut fabric = fabric();
             fabric.write_mmio(PI_CART_ADDR_REG, physical).unwrap();
-            assert_eq!(
-                fabric.write_mmio(PI_WR_LEN_REG, 2),
-                Err(DeviceFault::InvalidPiDeviceRange { device, len: 3 })
-            );
+            fabric.write_mmio(PI_WR_LEN_REG, encoded).unwrap();
+            assert_eq!(fabric.read_mmio(PI_STATUS_REG).unwrap(), PI_STATUS_ERROR);
             assert_eq!(fabric.pending_pi_request(), None);
             assert_eq!(fabric.read_mmio(PI_CART_ADDR_REG).unwrap(), physical);
         }
     }
-
 
     #[test]
     fn rom_offset_above_eight_mib_is_not_inferred_as_sram() {

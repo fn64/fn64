@@ -2438,7 +2438,7 @@ mod simulation_digest {
         }
 
         let mut sha = Sha256::new();
-        hash_field(&mut sha, b"fn64-sim-state-digest-v7");
+        hash_field(&mut sha, b"fn64-sim-state-digest-v8");
         hash_field(&mut sha, &state.0);
         sha.update(wire_len(physical_len));
         with_registered_physical_rdram_read(|rdram| {
@@ -2829,6 +2829,7 @@ mod simulation_digest {
         2 => Dom1Addr3Offset(offset)
     });
     structure!(PendingAiSnapshot {
+        paused_remaining,
         id,
         token,
         request,
@@ -2964,9 +2965,16 @@ mod simulation_digest {
     // The authoritative gate supplies every pad sample while the digest is usable.
     impl Encode for PifEvidenceSnapshot {
         fn encode(&self, out: &mut Encoding) {
-            let Self { ports, inputs: _, rumble_on, accessory_links: _ } = self;
+            let Self {
+                ports,
+                inputs: _,
+                rumble_on,
+                rumble_unlocked,
+                accessory_links: _,
+            } = self;
             out.field(ports);
             out.field(rumble_on);
+            out.field(rumble_unlocked);
             if let Some(links) = self.swapped_accessory_links() {
                 out.field(links);
             }

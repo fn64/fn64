@@ -462,14 +462,11 @@ pub fn arm_vi_retrace(interval: u64) {
 /// beam with the 16-bit type. Preserve the other control bits and any
 /// running mode.
 ///
-/// VI_INTR is written first and set to zero deliberately. The reset image
-/// leaves it at 0x3ff, which `vi_interrupt_offset` clamps to `v_sync - 1` and
-/// turns into a fractional offset a hair *inside* the field; zero is that
-/// function's documented "use the whole interval" input, so the first edge
-/// lands on the field boundary itself.
+/// Program a reachable line-zero comparator before enabling scanout.
+/// Target one matches line zero in both fields, including interlace.
 pub fn program_vi_mode_timing(h_sync: u32, v_sync: u32) {
     assert!(
-        crate::pi::write_live_device_mmio(0xFFFF_FFFF_A440_000C, 0),
+        crate::pi::write_live_device_mmio(0xFFFF_FFFF_A440_000C, 1),
         "program_vi_mode_timing: VI_INTR register is unmapped"
     );
     assert!(
@@ -1153,9 +1150,9 @@ mod tests {
         let first_offset = fn64_runtime::TvType::Ntsc
             .programmed_field_cycles(3_093, 525)
             .unwrap()
-            .checked_mul(100)
+            .checked_mul(50)
             .unwrap()
-            .div_ceil(525);
+            .div_ceil(263);
         assert_eq!(crate::next_vi_deadline(), Some(first_offset));
         assert_eq!(
             crate::pi::read_live_device_mmio(0xFFFF_FFFF_A440_000C),
@@ -1186,19 +1183,19 @@ mod tests {
             let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
             view.write_u32(mode.checked_add(4).unwrap(), 0x42);
             view.write_u32(mode.checked_add(8).unwrap(), 320);
-            view.write_u32(mode.checked_add(16).unwrap(), 525);
+            view.write_u32(mode.checked_add(16).unwrap(), 524);
             view.write_u32(mode.checked_add(28).unwrap(), 0x006c_02ec);
             for (offset, value) in [
                 (40, 0x20),
                 (44, 0x111),
                 (48, 0x0025_01ff),
                 (52, 0x133),
-                (56, 0),
+                (56, 1),
                 (60, 0x80),
                 (64, 0x211),
                 (68, 0x0026_0200),
                 (72, 0x233),
-                (76, 0),
+                (76, 1),
             ] {
                 view.write_u32(mode.checked_add(offset).unwrap(), value);
             }
@@ -1249,7 +1246,7 @@ mod tests {
         ));
         assert!(crate::pi::write_live_device_mmio(
             0xFFFF_FFFF_A440_0018,
-            525
+            524
         ));
         arm_vi_retrace(1_000);
 
@@ -1516,12 +1513,14 @@ mod tests {
             let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
             view.write_u32(mode.checked_add(4).unwrap(), 2 | (1 << 6));
             view.write_u32(mode.checked_add(8).unwrap(), 320);
-            view.write_u32(mode.checked_add(16).unwrap(), 525);
+            view.write_u32(mode.checked_add(16).unwrap(), 524);
             view.write_u32(mode.checked_add(28).unwrap(), 0x006c_02ec);
             view.write_u32(mode.checked_add(32).unwrap(), 0x0100_0400);
             view.write_u32(mode.checked_add(40).unwrap(), 0x20);
             view.write_u32(mode.checked_add(44).unwrap(), 0x0200_0400);
             view.write_u32(mode.checked_add(48).unwrap(), 0x0026_0200);
+            view.write_u32(mode.checked_add(56).unwrap(), 1);
+            view.write_u32(mode.checked_add(76).unwrap(), 1);
             view.write_u32(mode.checked_add(60).unwrap(), 0x40);
             view.write_u32(mode.checked_add(64).unwrap(), 0x0300_0400);
             view.write_u32(mode.checked_add(68).unwrap(), 0x0025_01ff);
@@ -1635,6 +1634,7 @@ mod tests {
             (0, 0x311e),
             (1, 0x0000_027f),
             (2, 320),
+            (3, 1),
             (6, 0x20d),
             (7, 0xc15),
             (9, 0),

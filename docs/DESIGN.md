@@ -1778,7 +1778,10 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   loads only where that port has one now, and the other way round; Rumble Pak,
   Transfer Pak and empty slots must match too. A controller that is unplugged on
   one side is the host's business unless the other side holds a Controller Pak.
-  `LoadableState::check` covers this too.
+  `LoadableState::check` covers this too. Format 22 includes the Rumble
+  identification and motor latches and paused AI progress. These enter
+  simulation digest v8. The pinned release evidence layouts retain their
+  previous fields.
 - **Player saves are never lost to Undo and Load.** A loaded state's in-game
   save (cartridge save and Controller Pak) becomes the active one and stays
   active after a restart. The in-game save it displaces stays in the history and
@@ -4241,9 +4244,10 @@ batch counting loops.
   checks the complete half-open device range without wrapping at either PI
   window boundary; typed-start failures leave every readable latch and trace
   unchanged, while an explicitly programmed raw CART latch remains readable
-  after a rejected length trigger. SRAM chip addressing inside an admitted
+  after a rejected length trigger. Raw range and busy errors set PI_STATUS
+  ERROR without creating another event (hardware ambiguity 67). SRAM chip addressing inside an admitted
   Domain 2 range still masks the installed power-of-two part's real address
-  lines and may wrap once; a transfer longer than the whole part traps. In the
+  lines and may wrap once. Raw lengths exceeding the part set ERROR. In the
   public PI register convention, `PI_WR_LEN` starts device-to-RDRAM and
   `PI_RD_LEN` starts RDRAM-to-device; a ROM write is a loud typed rejection.
   `fn64_runtime::pi_blocks::PiBlocks` says where every device-to-RDRAM
@@ -4310,7 +4314,8 @@ batch counting loops.
   rather than lone nonzero retirement). Live `AI_DACRATE` writes retime only
   the undrained bytes of an occupied FIFO (ISC ares `fc834543`,
   `ares/n64/ai/io.cpp` and `ares/n64/ai/ai.cpp`), while `AI_BITRATE` latches
-  precision without changing DAC timing. When a raw `AI_LEN_REG` write masks to
+  precision and stops the clock at zero. Non-status reads mirror LEN and
+  FULL appears in bits 31 and 0 (N64brew Audio Interface, register reads). When a raw `AI_LEN_REG` write masks to
   zero (`(value & 0x0003_FFF8) == 0`), `DeviceFabric` follows ISC ares's FIFO
   occupancy and interrupt semantics (`ares/n64/ai/io.cpp` lines 36–48 and
   `ares/n64/ai/ai.cpp` lines 35–58, commit `99a40a48`) once the IPL television clock is
@@ -4323,10 +4328,9 @@ batch counting loops.
   (`ceil(CPU_CLOCK_HZ * (DACRATE + 1) / VI_CLOCK)`, at least one CPU cycle,
   including fn64's boot-default `DACRATE == 0`, whereas ISC ares initializes
   its DAC to 44,100 Hz) so `deadline > started_at` never collides with the
-  `deadline == started_at` `AI_CONTROL`-dormant sentinel. Because ISC ares
-  gates only nonzero RDRAM word fetches on `dmaEnable` (`AI_CONTROL & 1`),
-  disabling `AI_CONTROL` is refused (`AiControlWhileBusy`) only while slot 0
-  holds a nonzero transfer, and zero-length slot 0 retires on its sample tick
+  `deadline == started_at` dormant sentinel. Disabling CONTROL pauses
+  nonzero DMA at the rounded remaining length (hardware ambiguity 67).
+  With a running clock a zero-length slot retires on its sample tick
   regardless of `AI_CONTROL`, reads zero RDRAM bytes, delivers zero PCM samples
   or host start/retime events to `AudioBackend`, records no nonzero DMA
   trace/closure completion, raises `MI_INTR_AI` directly without synthesizing
@@ -4913,11 +4917,12 @@ batch counting loops.
   precision, non-Metal APIs, MSAA, or representative full-ROM reach.
   VI is scheduled in this fabric rather than asserted after an executor ticker
   fires. Its 14-word raw register image is shared with typed MMIO;
-  `VI_CURRENT` is derived from the programmed `VI_V_SYNC`: progressive output
-  exposes the public even half-line sequence,
-  while `VI_STATUS.SERRATE` alternates even/odd fields and the sampled low bit.
-  Equality with `VI_INTR` raises the common MI source, and any `VI_CURRENT`
-  write acknowledges it without replacing the sampled line.
+  the programmed vertical terminal count selects field parity and line
+  comparison (N64brew VI_V_INTR). Odd totals ignore target bit zero.
+  Even totals alternate fields, with even targets one line early in odd
+  fields. Target zero then matches the previous even field's final line.
+  Unreachable targets schedule no IRQ. Writing VI_CURRENT acknowledges
+  the MI source without replacing the sampled line.
   With a configured TV standard, type zero stops the beam, cancels its next
   edge and leaves an asserted interrupt pending. Enabling scanout restarts
   at line zero (#1134). An explicit `arm_vi` interval remains an override.

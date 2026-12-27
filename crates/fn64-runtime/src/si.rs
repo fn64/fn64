@@ -128,8 +128,15 @@ crate::state_enum!(AccessoryLink {
 pub(crate) struct PortAccessory {
     state: PortState,
     link: AccessoryLink,
+    unlocked: bool,
+    motor_on: bool,
 }
-crate::state_struct!(PortAccessory { state, link });
+crate::state_struct!(PortAccessory {
+    state,
+    link,
+    unlocked,
+    motor_on
+});
 
 impl PortAccessory {
     /// The accessory the player has given this port: the one in the slot, or
@@ -188,6 +195,7 @@ pub struct PifEvidenceSnapshot {
     pub ports: [PortState; 4],
     pub inputs: [ContInput; 4],
     pub rumble_on: [bool; 4],
+    pub rumble_unlocked: [bool; 4],
     pub accessory_links: [AccessoryLink; 4],
 }
 
@@ -213,6 +221,7 @@ pub struct PifModel {
     /// default, which is inert anyway (the game checks `errno`/absence first).
     inputs: [ContInput; 4],
     rumble_on: [bool; 4],
+    rumble_unlocked: [bool; 4],
     accessory_links: [AccessoryLink; 4],
 }
 
@@ -227,6 +236,7 @@ impl Default for PifModel {
             ],
             inputs: [ContInput::default(); 4],
             rumble_on: [false; 4],
+            rumble_unlocked: [false; 4],
             accessory_links: [AccessoryLink::Wired; 4],
         }
     }
@@ -242,6 +252,7 @@ impl PifModel {
             ports: self.ports,
             inputs: self.inputs,
             rumble_on: self.rumble_on,
+            rumble_unlocked: self.rumble_unlocked,
             accessory_links: self.accessory_links,
         }
     }
@@ -259,6 +270,7 @@ impl PifModel {
             .unwrap_or_else(|| panic!("controller port {port} is outside physical ports 0..=3"));
         *slot = state;
         self.rumble_on[port] = false;
+        self.rumble_unlocked[port] = false;
         self.accessory_links[port] = AccessoryLink::Wired;
     }
 
@@ -270,6 +282,8 @@ impl PifModel {
         PortAccessory {
             state: self.port_state(port),
             link: self.accessory_link(port),
+            unlocked: self.rumble_unlocked[port],
+            motor_on: self.rumble_on[port],
         }
     }
 
@@ -278,6 +292,8 @@ impl PifModel {
         if self.accessory(port) != saved {
             self.set_port_state(port, saved.state);
             self.accessory_links[port] = saved.link;
+            self.rumble_unlocked[port] = saved.unlocked;
+            self.rumble_on[port] = saved.motor_on;
         }
     }
 
@@ -331,6 +347,7 @@ impl PifModel {
     pub fn init_motor(&mut self, port: usize) -> Result<(), RumbleError> {
         self.identify(port);
         self.set_rumble(port, false)?;
+        self.rumble_unlocked[port] = true;
         if let Some(AccessoryLink::Identified { motor_ready }) = self.accessory_links.get_mut(port)
         {
             *motor_ready = true;
@@ -359,6 +376,14 @@ impl PifModel {
             PortState::VoiceRecognitionUnit => Err(RumbleError::WrongDevice),
             PortState::StandardControllerNoPak | PortState::Absent => Err(RumbleError::NoPak),
         }
+    }
+
+    pub fn rumble_unlocked(&self, port: usize) -> bool {
+        self.rumble_unlocked[port]
+    }
+
+    pub(crate) fn set_rumble_unlocked(&mut self, port: usize, unlocked: bool) {
+        self.rumble_unlocked[port] = unlocked;
     }
 
     pub fn rumble_active(&self, port: usize) -> bool {

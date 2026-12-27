@@ -351,7 +351,14 @@ unsafe fn run_segment(
         #[cfg(feature = "field-costs")]
         let execute = fn64_runtime::field_costs::sound(fn64_runtime::field_costs::Sound::Execute);
         let rsp_started = time_pump_stages().then(std::time::Instant::now);
-        let (result, poll) = if paced {
+        let single_step =
+            raw_kick && machine.sp_status() & fn64_runtime::SP_STATUS_SINGLE_STEP != 0;
+        let (result, poll) = if single_step {
+            (
+                fn64_audio::rsp::run_cached_imem(&cached_program, pc, &mut machine, 1),
+                None,
+            )
+        } else if paced {
             let result = fn64_audio::rsp::run_cached_imem(
                 &cached_program,
                 pc,
@@ -477,6 +484,10 @@ unsafe fn run_segment(
                     result.pc
                 )
             }
+        }
+        if single_step {
+            stop = RspStop::SelfHalt;
+            break;
         }
     }
 

@@ -205,6 +205,7 @@ fn device_evidence_wire_binds_every_future_state_family() {
     });
     changed!("current AI", |value: &mut DeviceEvidenceSnapshot| {
         value.current_ai = Some(PendingAiSnapshot {
+            paused_remaining: None,
             id: fn64_runtime::AiDmaId::new(1),
             token: 2,
             request: AiDmaRequest {
