@@ -1747,3 +1747,163 @@
             "exact vram_hi boundary must remain admissible"
         );
     }
+
+    fn sparse_segments() -> RomBuilder {
+        let mut rom = RomBuilder::new(0x30000);
+        for (i, slot) in [0, 4, 5, 9].into_iter().enumerate() {
+            let start = 0x10000 + i as u32 * 0x2000;
+            let va = 0x8020_0000 + i as u32 * 0x2100;
+            rom.plant_admissible_and_corroborating_region(start, va);
+            let fields = [va, va + 0x2100, start, start + 0x2000, va, va + 0x2000, 0];
+            for (j, word) in fields.into_iter().enumerate() {
+                rom.put_u32(0x2000 + slot * 28 + j as u32 * 4, word);
+            }
+        }
+        rom
+    }
+
+    fn recovered_sparse_sources(rom: &RomBuilder, floor: u32) -> Vec<u32> {
+        let recovery = recover_overlay_regions(
+            &rom.bytes,
+            &SearchConfig::aki_family(),
+            &DeltaVoteConfig::default(),
+            floor,
+        );
+        recovery
+            .admitted_intervals()
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect()
+    }
+
+    #[test]
+    fn sparse_segment_pairs_keep_physical_offsets_and_both_linked_ends() {
+        let mut rom = sparse_segments();
+        // A short section in a skipped slot is structural evidence only.
+        for (i, word) in [
+            0x80400000, 0x80400200, 0x22000, 0x22100, 0x80400000, 0x80400080, 0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rom.put_u32(0x2000 + 28 + i as u32 * 4, word);
+        }
+        assert_eq!(
+            recovered_sparse_sources(&rom, 2),
+            [0x10000, 0x12000, 0x14000, 0x16000]
+        );
+        assert!(recovered_sparse_sources(&rom, 3).is_empty());
+        rom.put_u32(0, 0x8037_1240);
+        let normalized = crate::rom::normalize(&rom.bytes).unwrap();
+        let recovery = recover_overlay_regions(
+            &rom.bytes,
+            &SearchConfig::aki_family(),
+            &DeltaVoteConfig::default(),
+            2,
+        );
+        let mut db = crate::facts::FactDb::new();
+        let banks = crate::banks::scan_recovered_overlay_regions(
+            &normalized,
+            &recovery,
+            "segments",
+            &crate::banks::BankNamePattern::new("overlay_", 0, ""),
+            &mut db,
+        );
+        assert_eq!(banks.len(), 4);
+    }
+
+    #[test]
+    fn sparse_segment_pairs_require_geometry_votes_and_clean_cfg() {
+        for (offset, value) in [
+            (0x2000 + 4, 0x8020_2104),  // allocation gap
+            (0x2000 + 16, 0x8020_0004), // text start disagrees
+            (0x2000 + 20, 0x8020_2004), // text outside image
+            (0x2000 + 28, 1),           // unknown slot
+            (0x10000, 0x03e0_0008),     // valid leaf, no third vote
+            (0x1002c, 0x03e0_0008),     // control transfer in delay slot
+        ] {
+            let mut rom = sparse_segments();
+            rom.put_u32(offset, value);
+            assert_eq!(
+                recovered_sparse_sources(&rom, 2),
+                [0x12000, 0x14000, 0x16000],
+                "offset {offset:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_segment_pairs_respect_search_limits_and_conflicting_sources() {
+        let mut rom = sparse_segments();
+        let vote = DeltaVoteConfig::default();
+        let mut config = SearchConfig::aki_family();
+        config.min_rom_offset = 0x2040;
+        let recovery = recover_overlay_regions(&rom.bytes, &config, &vote, 2);
+        assert_eq!(
+            recovery.admitted_intervals(),
+            [(0x12000, 0x14000), (0x14000, 0x16000), (0x16000, 0x18000)]
+        );
+
+        // A second dense table independently votes for a shorter span
+        // inside the sparse image. The extension must not replace it.
+        rom.plant_admissible_and_corroborating_region(0x24000, 0x8030_0000);
+        for (i, word) in [0x10000, 0x11f00, 0x8020_0000, 0x24000, 0x26000, 0x8030_0000]
+            .into_iter()
+            .enumerate()
+        {
+            rom.put_u32(0x3000 + i as u32 * 4, word);
+        }
+        let recovery = recover_overlay_regions(&rom.bytes, &SearchConfig::aki_family(), &vote, 2);
+        let spans = recovery.admitted_intervals();
+        assert!(spans.contains(&(0x10000, 0x11f00)));
+        assert!(!spans.contains(&(0x10000, 0x12000)));
+    }
+
+    #[test]
+    fn sparse_segment_pairs_reject_source_gap_with_valid_text_bounds() {
+        let mut rom = sparse_segments();
+        rom.put_u32(0x2000 + 12, 0x11ff0);
+        rom.put_u32(0x2000 + 20, 0x8020_1ff0);
+        assert_eq!(
+            recovered_sparse_sources(&rom, 2),
+            [0x12000, 0x14000, 0x16000]
+        );
+    }
+
+    #[test]
+    fn sparse_segment_pairs_retract_non_abutting_fallback_and_recheck_floor() {
+        let mut rom = sparse_segments();
+        rom.plant_descriptor_corroborating_region(0x20000);
+        rom.plant_admissible_and_corroborating_region(0x24000, 0x8030_0000);
+        for (i, word) in [0x20000, 0x22000, 0x8020_0000, 0x24000, 0x26000, 0x8030_0000]
+            .into_iter()
+            .enumerate()
+        {
+            rom.put_u32(0x3000 + i as u32 * 4, word);
+        }
+        let fallback_table = |rom: &RomBuilder| {
+            let recovery = recover_overlay_regions(
+                &rom.bytes,
+                &SearchConfig::aki_family(),
+                &DeltaVoteConfig::default(),
+                2,
+            );
+            recovery
+                .admissions
+                .into_iter()
+                .find(|a| {
+                    a.table.records[0].rom_start == 0x20000
+                        && a.table.records[0].vram_dest == 0x8020_0000
+                })
+                .unwrap()
+        };
+        let after = fallback_table(&rom);
+        assert!(recovered_sparse_sources(&rom, 2).contains(&0x10000));
+        rom.put_u32(0x2000, 0);
+        let before = fallback_table(&rom);
+        assert!(before.admitted && before.region_deltas[0].is_some());
+        assert_eq!(before.mapped_regions, 2);
+        assert_eq!(after.region_deltas, [None, before.region_deltas[1]]);
+        assert_eq!(after.mapped_regions, 1);
+        assert!(!after.admitted);
+    }

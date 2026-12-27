@@ -92,6 +92,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod admitted_layout;
+mod sparse_segments;
 
 /// Bounds and predicates the family search validates each record against.
 /// Every field is part of the reported result's meaning; a gate must print
@@ -1236,7 +1237,7 @@ fn apply_unique_descriptor_fallbacks<A>(
     apply_unique_descriptor_fallbacks_with_swap_pairs(
         admissions,
         raw_mappings,
-        fallbacks,
+        &fallbacks,
         region_deltas,
         mapped_regions,
         false,
@@ -1253,22 +1254,49 @@ fn apply_unique_descriptor_fallbacks<A>(
 fn apply_unique_descriptor_fallbacks_with_swap_pairs<A>(
     admissions: &mut [A],
     raw_mappings: &BTreeSet<MappingHypothesis>,
-    fallbacks: Vec<DescriptorFallback>,
+    fallbacks: &[DescriptorFallback],
     mut region_deltas: impl FnMut(&mut A) -> &mut Vec<Option<(u32, u32)>>,
     mut mapped_regions: impl FnMut(&mut A) -> &mut u32,
     allow_small_swap_pairs: bool,
 ) -> BTreeSet<(usize, usize)> {
+    let admitted = unique_descriptor_fallbacks(raw_mappings, fallbacks, allow_small_swap_pairs);
+    let admitted_keys: BTreeSet<_> = admitted
+        .iter()
+        .map(|candidate| (candidate.admission_index, candidate.record_index))
+        .collect();
+    for candidate in admitted {
+        let admission = &mut admissions[candidate.admission_index];
+        let slot = &mut region_deltas(admission)[candidate.record_index];
+        if slot.is_none() {
+            *slot = Some((
+                candidate
+                    .mapping
+                    .va_start
+                    .wrapping_sub(candidate.mapping.source_start),
+                candidate.mapping.va_start,
+            ));
+            *mapped_regions(admission) += 1;
+        }
+    }
+    admitted_keys
+}
+
+fn unique_descriptor_fallbacks(
+    raw_mappings: &BTreeSet<MappingHypothesis>,
+    fallbacks: &[DescriptorFallback],
+    allow_small_swap_pairs: bool,
+) -> Vec<DescriptorFallback> {
     // Shape detection spans BOTH evidence sets. A two-overlay swap pair
     // typically has one record win a raw delta vote while its sibling stays
     // open, so a fallbacks-only view sees a single claimant and can never
     // recognize the pair (measured on WCW/nWo Revenge: record 1 votes, record
     // 2 falls back, both declare 0x80090000).
     let swapping_engine = if allow_small_swap_pairs {
-        overlapping_destination_is_engine_shape_across(&fallbacks, raw_mappings)
+        overlapping_destination_is_engine_shape_across(fallbacks, raw_mappings)
     } else {
-        overlapping_destination_is_engine_shape(&fallbacks)
+        overlapping_destination_is_engine_shape(fallbacks)
     };
-    let admitted: Vec<_> = fallbacks
+    fallbacks
         .iter()
         .filter(|candidate| {
             // A delta-vote mapping is independently derived evidence, so it
@@ -1294,27 +1322,8 @@ fn apply_unique_descriptor_fallbacks_with_swap_pairs<A>(
                 });
             !conflicts_with_raw && !conflicts_with_fallback
         })
-        .collect();
-
-    let admitted_keys: BTreeSet<_> = admitted
-        .iter()
-        .map(|candidate| (candidate.admission_index, candidate.record_index))
-        .collect();
-    for candidate in admitted {
-        let admission = &mut admissions[candidate.admission_index];
-        let slot = &mut region_deltas(admission)[candidate.record_index];
-        if slot.is_none() {
-            *slot = Some((
-                candidate
-                    .mapping
-                    .va_start
-                    .wrapping_sub(candidate.mapping.source_start),
-                candidate.mapping.va_start,
-            ));
-            *mapped_regions(admission) += 1;
-        }
-    }
-    admitted_keys
+        .copied()
+        .collect()
 }
 
 /// The full result: the raw family candidates, then the delta_vote-filtered
@@ -1637,10 +1646,10 @@ pub fn admit_overlay_region_tables(
             }
         }
     }
-    let _ = apply_unique_descriptor_fallbacks_with_swap_pairs(
+    let fallback_keys = apply_unique_descriptor_fallbacks_with_swap_pairs(
         &mut admissions,
         &raw_mappings,
-        fallbacks,
+        &fallbacks,
         |admission| &mut admission.region_deltas,
         |admission| &mut admission.mapped_regions,
         true,
@@ -1697,13 +1706,38 @@ pub fn admit_overlay_region_tables(
 
     collapse_overlapping_admissions(&mut admissions);
 
-    OverlayRecovery {
+    let mut recovery = OverlayRecovery {
         config: config.clone(),
         delta_config: *delta_config,
         min_mapped_regions,
         candidate_tables,
         admissions,
+    };
+    let dense_count = recovery.admissions.len();
+    sparse_segments::extend(rom_bytes, &mut recovery, &fallback_keys);
+    if recovery.admissions.len() > dense_count && !fallback_keys.is_empty() {
+        // Sparse pairs have independent votes. Recompute the swap shape with
+        // those votes present, without promoting previously rejected aliases.
+        for pair in &recovery.admissions[dense_count..] {
+            for record in &pair.table.records {
+                raw_mappings.insert(
+                    MappingHypothesis::from_descriptor(*record, config)
+                        .expect("sparse pairs have validated destination bounds"),
+                );
+            }
+        }
+        let retained: BTreeSet<_> = unique_descriptor_fallbacks(&raw_mappings, &fallbacks, true)
+            .into_iter()
+            .map(|candidate| (candidate.admission_index, candidate.record_index))
+            .collect();
+        for &(index, record) in fallback_keys.difference(&retained) {
+            let admission = &mut recovery.admissions[index];
+            admission.region_deltas[record] = None;
+            admission.mapped_regions -= 1;
+            admission.admitted &= admission.mapped_regions >= min_mapped_regions;
+        }
     }
+    recovery
 }
 
 /// A descriptor-family table whose location is in VROM. Its records retain

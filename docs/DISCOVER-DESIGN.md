@@ -334,6 +334,29 @@ digest.
 > instead of I-type offsets, excludes `jal` (`0x03`), and requires loop targets
 > to remain inside `[entry_va, nested_dma_call]`.
 
+> Physical section tables with gaps (2026-12-27). After ordinary table
+> selection, `overlay_regions::sparse_segments` checks both ends of runs of
+> seven-word records. Every anchor row must have an independent delta vote
+> agreeing with its declared destination. Each row holds the allocation bounds,
+> physical ROM bounds, text bounds starting at the allocation base, and zero.
+> The search stops at the first code-sized row within 16 slots. Only vacant
+> rows and well-formed short sections may intervene. Neither supplies a bank.
+> A pair spanning a gap must abut in both ROM and allocation order. Both
+> images must independently pass the ordinary size and address checks, vote
+> for their declared destinations, and pass descriptor-rooted CFG validation.
+> Conflicting ROM spans prevent extension. The pair retains its actual byte
+> spacing so the bank scanner can re-read both descriptors.
+>
+> Sparse votes join the raw mapping set before the final fallback check.
+> Discovery recomputes swap evidence and rechecks every descriptor fallback
+> against the expanded set. A distinct raw image overlapping a fallback in VA
+> displaces that fallback unless the physical swap rule recognizes a swapping
+> engine and the two ROM intervals abut. Each retraction clears the record's
+> delta and reduces its table's mapped count. Tables falling below the
+> minimum lose admission. This pass can only retract fallbacks. Runtime
+> selection of a shared slot remains a separate check. See the synthetic
+> `sparse_segment_pairs` tests in `fn64-discover-core`.
+
 A ROM offset is not inherently tied to one runtime address. Discover candidate
 ROM-to-RDRAM mappings from:
 
