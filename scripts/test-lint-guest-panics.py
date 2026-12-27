@@ -8,14 +8,21 @@ Proves that the guest-panic CI lint:
   2. Ignores strings, raw strings, char literals, line comments, and nested
      block comments.
   3. Accurately ignores `#[cfg(test)]` modules/functions/impls/statements,
+     `#[cfg(test)]` non-items (struct fields, enum variants, match arms, fn
+     parameters) without swallowing following production code,
      `#[cfg(all(..., test, ...))]`, standalone `#[test]` functions, `tests/`
      directories, and `*tests*.rs` files, while still scanning
      `#[cfg(not(test))]` and `#[cfg(any(test, feature = "..."))]`.
-  4. Honors `// host-invariant: <reason>` within the 3-line window (and rejects
-     empty tags, out-of-window tags, or tags inside string literals).
-  5. Enforces the shrink-only per-`file::symbol` baseline ratchet: fails on any
-     new panic/assert or count growth, passes on equal or shrunk counts, and
-     refuses `--write-baseline` increases without `--allow-raise`.
+  4. Honors real comment tokens `// host-invariant: <reason>` (same-line or
+     within 3 preceding lines, one tag per site) and rejects empty tags,
+     out-of-window tags, tags inside single- or multi-line string literals, and
+     one tag trying to exempt multiple sites.
+  5. Enforces the strict shrink-only per-`file::symbol` baseline ratchet: fails
+     on any new panic/assert or count growth, fails on stale over-provisioned
+     baseline entries (`actual < baseline`) until `--write-baseline` locks in
+     the lower count, refuses `--write-baseline` increases without
+     `--allow-raise`, and fails closed (exit 2) if any `TARGET_PATHS` entry is
+     missing.
 
 Run: python3 scripts/test-lint-guest-panics.py    (stdlib only, <0.2 s)
 """
@@ -44,9 +51,17 @@ _SPEC.loader.exec_module(lint)
 class TempRepo:
     """Isolated synthetic repository matching the protected hardware paths."""
 
-    def __init__(self) -> None:
+    def __init__(self, populate_targets: bool = True) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
+        if populate_targets:
+            for rel in lint.TARGET_PATHS:
+                target = self.root / rel
+                if rel.endswith(".rs"):
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text("", encoding="utf-8")
+                else:
+                    target.mkdir(parents=True, exist_ok=True)
 
     def write(self, rel: str, text: str) -> Path:
         path = self.root / rel
@@ -163,6 +178,85 @@ class CfgTestExclusionTests(unittest.TestCase):
         sites = lint.scan_source("crates/fn64-runtime/src/mmio.rs", src)
         self.assertEqual([s.symbol for s in sites], ["prod_or_test", "prod_only", "feature_gated"])
 
+    def test_cfg_test_non_items_do_not_swallow_following_production_code(self) -> None:
+        cases = [
+            (
+                "struct field",
+                (
+                    "struct S {\n"
+                    "    #[cfg(test)]\n"
+                    "    dbg: HashMap<u32, String>,\n"
+                    "    live: u32,\n"
+                    "}\n"
+                    "impl S {\n"
+                    "    fn get(&self, x: Option<u32>) -> u32 { x.unwrap() }\n"
+                    "}\n"
+                ),
+                [("S::get", ".unwrap(")],
+            ),
+            (
+                "enum variant",
+                (
+                    "enum Sink {\n"
+                    "    File(u32),\n"
+                    "    #[cfg(test)]\n"
+                    "    Memory(std::rc::Rc<RefCell<String>>),\n"
+                    "}\n"
+                    "impl Sink {\n"
+                    "    fn write(&self) {\n"
+                    '        None::<u32>.expect("lock");\n'
+                    '        panic!("io");\n'
+                    "    }\n"
+                    "}\n"
+                ),
+                [("Sink::write", ".expect("), ("Sink::write", "panic!")],
+            ),
+            (
+                "match arm",
+                (
+                    "fn f(v: Option<u32>) -> u32 {\n"
+                    "    match v {\n"
+                    "        #[cfg(test)]\n"
+                    '        Some(99) => panic!("test arm"),\n'
+                    "        Some(x) => Some(x).unwrap(),\n"
+                    "        None => 0,\n"
+                    "    }\n"
+                    "}\n"
+                ),
+                [("f", ".unwrap(")],
+            ),
+            (
+                "fn parameter",
+                (
+                    "fn f(\n"
+                    "    x: Option<u32>,\n"
+                    "    #[cfg(test)]\n"
+                    "    _hook: fn()\n"
+                    ") -> u32 {\n"
+                    "    x.unwrap()\n"
+                    "}\n"
+                ),
+                [("f", ".unwrap(")],
+            ),
+        ]
+        for label, src, expected in cases:
+            with self.subTest(case=label):
+                sites = lint.scan_source("crates/fn64-runtime/src/mmio.rs", src)
+                self.assertEqual([(s.symbol, s.kind) for s in sites], expected, sites)
+
+    def test_cfg_test_generic_fn_with_where_clause_remains_ignored(self) -> None:
+        src = (
+            "#[cfg(test)]\n"
+            "fn helper<T, U>(x: T, y: U)\n"
+            "where\n"
+            "    T: Clone,\n"
+            "    U: Copy,\n"
+            "{\n"
+            '    panic!("test helper");\n'
+            "}\n"
+        )
+        self.assertEqual(lint.scan_source("crates/fn64-runtime/src/mmio.rs", src), [])
+
     def test_ignores_test_directories_and_test_filenames(self) -> None:
         repo = TempRepo()
         self.addCleanup(repo.close)
@@ -183,8 +277,16 @@ class CfgTestExclusionTests(unittest.TestCase):
             "pub fn ok(x: u32) -> u32 { x }\n",
         )
         sites, file_count = lint.scan_tree(repo.root)
-        self.assertEqual(file_count, 1)
+        self.assertGreaterEqual(file_count, 1)
         self.assertEqual(sites, [])
+
+    def test_missing_target_path_fails_closed_with_exit_2(self) -> None:
+        repo = TempRepo(populate_targets=False)
+        self.addCleanup(repo.close)
+        repo.write("crates/fn64-runtime/src/mmio.rs", "pub fn ok() {}\n")
+        res = repo.run_cli()
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("missing target path", res.stderr)
 
 
 class HostInvariantTagTests(unittest.TestCase):
@@ -205,7 +307,7 @@ class HostInvariantTagTests(unittest.TestCase):
 
     def test_empty_tag_out_of_window_or_string_tag_is_rejected(self) -> None:
         src = (
-            "fn f(x: u32) {\n"
+            "fn f(x: u32, opt: Option<u32>) {\n"
             "    // host-invariant:\n"
             "    assert!(x < 4);\n"
             "    // host-invariant: too far above\n"
@@ -214,10 +316,28 @@ class HostInvariantTagTests(unittest.TestCase):
             "    let _3 = 3;\n"
             "    assert!(x < 5);\n"
             '    panic!("// host-invariant: fake tag inside string literal");\n'
+            '    let _ml = "line 1\n'
+            "// host-invariant: fake tag inside multiline string\n"
+            '";\n'
+            "    let _ = opt.unwrap();\n"
             "}\n"
         )
         sites = lint.scan_source("crates/fn64-runtime/src/mmio.rs", src)
-        self.assertEqual(len(sites), 3, sites)
+        self.assertEqual(len(sites), 4, sites)
+
+    def test_single_tag_exempts_at_most_one_site(self) -> None:
+        src = (
+            "fn f(a: Option<u32>, b: Option<u32>, c: Option<u32>, d: Option<u32>) -> u32 {\n"
+            "    // host-invariant: covers a only\n"
+            "    let x = a.unwrap();\n"
+            "    let y = b.unwrap();\n"
+            "    let z = c.unwrap() + d.unwrap(); // host-invariant: covers c only\n"
+            "    x + y + z\n"
+            "}\n"
+        )
+        sites = lint.scan_source("crates/fn64-runtime/src/mmio.rs", src)
+        self.assertEqual(len(sites), 2, sites)
+        self.assertEqual([s.line for s in sites], [4, 5])
 
 
 class ShrinkOnlyBaselineTests(unittest.TestCase):
@@ -279,14 +399,16 @@ class ShrinkOnlyBaselineTests(unittest.TestCase):
         self.assertIn("write_w", new_sym.stderr)
         self.assertIn("exceeds baseline 0", new_sym.stderr)
 
-        # Fixing the panic passes CI and allows --write-baseline to shrink to 0.
+        # Fixing the panic makes the old baseline stale and fails CI until
+        # --write-baseline locks in the lower count.
         self.repo.write(
             "crates/fn64-runtime/src/mmio.rs",
             "pub fn read_w(_off: u32) -> u32 { 0 }\n",
         )
         shrunk_check = self.repo.run_cli()
-        self.assertEqual(shrunk_check.returncode, 0, shrunk_check.stderr)
-        self.assertIn("can be shrunk", shrunk_check.stdout)
+        self.assertEqual(shrunk_check.returncode, 1)
+        self.assertIn("stale guest-panics baseline", shrunk_check.stderr)
+        self.assertIn("--write-baseline", shrunk_check.stderr)
 
         shrunk_write = self.repo.run_cli("--write-baseline")
         self.assertEqual(shrunk_write.returncode, 0, shrunk_write.stderr)
@@ -294,6 +416,10 @@ class ShrinkOnlyBaselineTests(unittest.TestCase):
             (self.repo.root / ".github/ci/guest-panics-baseline.json").read_text(encoding="utf-8")
         )
         self.assertEqual(bl["counts"], {})
+
+        # After locking in the lower baseline, CI passes cleanly.
+        after_shrink = self.repo.run_cli()
+        self.assertEqual(after_shrink.returncode, 0, after_shrink.stderr)
 
         # Once shrunk to 0, reintroducing the old panic fails immediately.
         self.repo.write(
@@ -312,6 +438,12 @@ class ShrinkOnlyBaselineTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("guest-panics lint: ok", result.stdout)
+        # Verify B1 fix: Sink::write in rdp_cost_shadow.rs must be in baseline.
+        bl = lint.load_baseline(REPO_ROOT / ".github/ci/guest-panics-baseline.json")
+        self.assertEqual(
+            bl.get("crates/fn64-abi/src/task_dispatch/rdp_cost_shadow.rs::Sink::write"),
+            2,
+        )
 
 
 if __name__ == "__main__":

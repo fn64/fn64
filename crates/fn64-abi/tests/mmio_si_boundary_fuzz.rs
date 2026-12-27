@@ -37,31 +37,44 @@ const SI_BUF_OFFSET: u32 = 0x0000_2000;
 const BACKEDGE_YIELD_ITERS: u32 = 4096;
 
 /// Known-pending `fn64-abi` raw MMIO panics on `a323d7a2e` (tracked for HW-2b).
-/// Remove each entry as HW-2b lands its fix so regressions fail CI immediately.
+/// Every entry names an exact known message signature (no broad catch-all
+/// prefixes); remove each entry as HW-2b lands its fix so regressions fail CI.
 const KNOWN_PENDING_ABI_MMIO_PANICS: &[&str] = &[
     // MmioSpace fallback panics on MI_VERSION (0xA430_0004), RI_* (0xA470_0000..=0xA470_001C), etc.
     "MmioSpace::read_w: unmodeled hardware register ",
     "MmioSpace::write_w: unmodeled hardware register ",
-    // `crates/fn64-abi/src/pi/mmio.rs:1548,1568,1582,1591,1658`
-    "raw MMIO write failed: ",
+    // `crates/fn64-abi/src/pi/mmio.rs:1548,1568,1591,1658`
     "raw MMIO PI DMA start while the PI channel is busy",
     "raw MMIO PI write targets read-only cartridge ROM ",
     "raw PI DMA RDRAM range ends at ",
     "raw DPC command range ends at ",
-    // `crates/fn64-abi/src/task_dispatch/rsp_commit/scheduled.rs:344,406,412,540`
-    // (random RDRAM bytes fed to DPC_START..DPC_END hitting unsupported/invalid RDP opcodes)
-    "dispatch_raw_rdp: ",
-    "dispatch_raw_rdp_xbus: ",
-    "splitting raw DPC transaction ",
-    "readmitting a cut raw DPC command: ",
-    // `crates/fn64-abi/src/pi/mmio.rs:1133,1141` (24-bit SI_DRAM_ADDR >= 8 MiB)
+    // `crates/fn64-abi/src/pi/mmio.rs:1582` (exact `DeviceFault` variants from raw MMIO writes)
+    "raw MMIO write failed: unmodeled MMIO write at ",
+    "raw MMIO write failed: PI CART address ",
+    "raw MMIO write failed: AI_CONTROL transition ",
+    "raw MMIO write failed: AI_DACRATE transition ",
+    "raw MMIO write failed: AI_BITRATE transition ",
+    "raw MMIO write failed: AI DMA start while both FIFO slots are occupied",
+    "raw MMIO write failed: SP DMA start while active and pending slots are full",
+    "raw MMIO write failed: SP DMA DRAM addressing overflows the 24-bit physical domain",
+    "raw MMIO write failed: PI encoded DMA length ",
+    "raw MMIO write failed: PI device-relative range ",
+    "raw MMIO write failed: invalid stalled DPC continuation: ",
+    "raw MMIO write failed: invalid Rdram DPC command range ",
+    "raw MMIO write failed: invalid Dmem DPC command range ",
+    "raw MMIO write failed: graphics task start while DP is busy",
+    "raw MMIO write failed: RSP task start while SP is busy",
+    // `crates/fn64-abi/src/task_dispatch/rsp_commit/scheduled.rs:344`
+    // (random RDRAM/DMEM bytes fed to DPC_END hitting an undocumented raw RDP opcode)
+    "dispatch_raw_rdp: backend 'rdp-full-sync-site-count' failed: raw RDP opcode ",
+    // `crates/fn64-abi/src/pi/mmio.rs:1133,1141` (24-bit SI_DRAM_ADDR >= 8 MiB on WR64B)
     "SI DramToPif DMA logical RDRAM range ",
     "SI DramToPif DMA storage range end ",
     // `crates/fn64-abi/src/pi/timing.rs:491` (direct PIF RAM write unsupported control byte)
-    "direct PIF RAM write at ",
-    // `crates/fn64-abi/src/pi/timing.rs:976` (unsupported PIF control byte / SP DMA OOB on advance)
-    "device advance failed: ",
-    // `crates/fn64-runtime/src/rdram.rs:332` (SI/SP/PI DMA into unpopulated RDRAM >= 8 MiB)
+    "failed: unsupported PIF control byte ",
+    // `crates/fn64-abi/src/pi/timing.rs:976` (unsupported PIF control byte on advance)
+    "device advance failed: unsupported PIF control byte ",
+    // `crates/fn64-runtime/src/rdram.rs:332` (SI RD64B / SP DMA into unpopulated RDRAM >= 8 MiB)
     "write_u8: logical RDRAM range ",
     "read_u8: logical RDRAM range ",
 ];
@@ -95,7 +108,10 @@ const KNOWN_PENDING_ABI_JOYBUS_PANICS: &[&str] = &[
     "Transfer Pak data read at ",
     "Transfer Pak data write at ",
     // `crates/fn64-runtime/src/transfer_pak.rs:1098-1102` (MBC3 RTC out-of-range guest writes)
-    "MBC3 RTC ",
+    "MBC3 RTC seconds write ",
+    "MBC3 RTC minutes write ",
+    "MBC3 RTC hours write ",
+    "MBC3 RTC day-high write ",
 ];
 
 fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {

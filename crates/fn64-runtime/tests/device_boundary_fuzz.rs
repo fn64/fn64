@@ -28,12 +28,11 @@ const RDRAM_LEN: usize = fn64_runtime::rdram::DEFAULT_RDRAM_SIZE;
 /// Remove each entry as HW-2b lands its fix so regressions fail CI immediately.
 const KNOWN_PENDING_FABRIC_PANICS: &[&str] = &[
     // Discovery F-01: 24-bit SI/PI/SP DRAM_ADDR >= 8 MiB (0x0080_0000..0x00FF_FFFF)
-    // or DMA length crossing 8 MiB panics in `crates/fn64-runtime/src/rdram.rs:332` /
-    // `dma_read_bytes_flat` instead of modeling unpopulated RDRAM / open-bus bounds.
+    // or DMA length crossing 8 MiB panics in `crates/fn64-runtime/src/rdram.rs:332`
+    // (`RdramView::range` via `write_logical_bytes` / `copy_logical_bytes`)
+    // instead of modeling unpopulated RDRAM / open-bus bounds.
     "write_u8: logical RDRAM range ",
     "read_u8: logical RDRAM range ",
-    "dma_read_bytes_flat: ",
-    "dma_write_bytes: ",
 ];
 
 /// Known-pending `MmioSpace` host panics on `a323d7a2e` (tracked for HW-2b).
@@ -57,7 +56,10 @@ const KNOWN_PENDING_TRANSFER_PAK_PANICS: &[&str] = &[
     "Transfer Pak data read at ",
     "Transfer Pak data write at ",
     // `crates/fn64-runtime/src/transfer_pak.rs:1098-1102` (MBC3 RTC out-of-range guest writes)
-    "MBC3 RTC ",
+    "MBC3 RTC seconds write ",
+    "MBC3 RTC minutes write ",
+    "MBC3 RTC hours write ",
+    "MBC3 RTC day-high write ",
 ];
 
 fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
@@ -362,7 +364,10 @@ proptest! {
                 let _ = fabric.snapshot();
                 let _ = fabric.save_blocker();
             }));
-            check_known_pending(res, KNOWN_PENDING_FABRIC_PANICS, "DeviceFabric")?;
+            if res.is_err() {
+                check_known_pending(res, KNOWN_PENDING_FABRIC_PANICS, "DeviceFabric")?;
+                break;
+            }
             if fabric.save_blocker().is_some() {
                 break;
             }
@@ -518,7 +523,10 @@ proptest! {
                     tpak.read_block(addr, &mut buf);
                 }
             }));
-            check_known_pending(res, KNOWN_PENDING_TRANSFER_PAK_PANICS, "TransferPak")?;
+            if res.is_err() {
+                check_known_pending(res, KNOWN_PENDING_TRANSFER_PAK_PANICS, "TransferPak")?;
+                break;
+            }
         }
     }
 

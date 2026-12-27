@@ -9,8 +9,8 @@ hardware responses or typed errors rather than panicking the host process.
 
 In non-test library sources under the protected hardware/device paths:
   - `crates/fn64-runtime/src/device/`
-  - `crates/fn64-runtime/src/mmio.rs`, `pfs.rs`, `save.rs`, `si.rs`, `transfer_pak.rs`
-  - `crates/fn64-abi/src/pi/`, `crates/fn64-abi/src/si/`, `crates/fn64-abi/src/task_dispatch/`
+  - `crates/fn64-runtime/src/mmio.rs`, `pfs.rs`, `rdram.rs`, `save.rs`, `si.rs`, `transfer_pak.rs`
+  - `crates/fn64-abi/src/pi/`, `crates/fn64-abi/src/save.rs`, `crates/fn64-abi/src/si/`, `crates/fn64-abi/src/task_dispatch/`
   - `crates/fn64-audio/src/rsp/recomp/runtime/`
 
 every non-test occurrence of:
@@ -19,21 +19,35 @@ every non-test occurrence of:
   - `.unwrap(`, `.unwrap_err(`, `.expect(`, `.expect_err(`
 
 must either:
-  1. Carry an adjacent `// host-invariant: <reason>` comment (within 3 preceding
-     lines or on the same line) proving the trap is unreachable from any guest
+  1. Carry an adjacent real comment token `// host-invariant: <reason>` (on the
+     same line, or a standalone comment within 3 preceding lines; each tag
+     exempts at most one site) proving the trap is unreachable from any guest
      input, OR
-  2. Fit within the shrink-only per-`file::symbol` baseline ratchet in
-     `.github/ci/guest-panics-baseline.json`.
+  2. Match the exact per-`file::symbol` count in the shrink-only baseline
+     ratchet `.github/ci/guest-panics-baseline.json`.
 
-Any new `file::symbol` with an untagged panic/assert site, or any growth in an
-existing `file::symbol`'s count, fails immediately. `--write-baseline` lowers
-the baseline after panics are removed or explicitly justified and refuses to
-raise any count unless `--allow-raise` is passed explicitly.
+Any new `file::symbol` with an untagged panic/assert site, any growth in an
+existing `file::symbol`'s count, OR any stale baseline entry whose live count
+has dropped (`actual < baseline`) fails CI immediately (exit 1). Missing paths
+in `TARGET_PATHS` fail closed (exit 2) so renames cannot silently shrink scope.
+`--write-baseline` lowers the baseline after panics are removed or explicitly
+justified and refuses to raise any count unless `--allow-raise` is passed
+explicitly.
 
 Test-only code is excluded: files under `tests/`, `tests.rs`, `*_tests.rs`,
-`*tests*.rs`, `#[cfg(test)]` / `#[cfg(all(..., test, ...))]` items/statements,
-and standalone `#[test]` functions. `#[cfg(any(test, ...))]` and
+`*tests*.rs`, `#[cfg(test)]` / `#[cfg(all(..., test, ...))]` items, non-items
+(struct fields, enum variants, match arms, fn parameters), and statements, plus
+standalone `#[test]` functions. `#[cfg(any(test, ...))]` and
 `#[cfg(not(test))]` compile in non-test builds and remain in scope.
+
+# Nonclaims (Intentional Exclusions)
+
+This lexical checker intentionally does NOT flag:
+  - `debug_assert!`, `debug_assert_eq!`, `debug_assert_ne!` (compiled out in
+    release builds; not part of the release guest-panic surface).
+  - UFCS calls such as `Option::unwrap(x)` or `Result::expect(x, ...)` (only
+    method-call syntax `.unwrap(` / `.expect(` is matched).
+  - `assert_matches!` (not used as a core panic macro in this codebase).
 
 Run with `--self-test` to exercise the checker against synthetic sources, or run
 `python3 scripts/test-lint-guest-panics.py` for the full unittest suite.
@@ -58,16 +72,19 @@ TARGET_PATHS: tuple[str, ...] = (
     "crates/fn64-runtime/src/device",
     "crates/fn64-runtime/src/mmio.rs",
     "crates/fn64-runtime/src/pfs.rs",
+    "crates/fn64-runtime/src/rdram.rs",
     "crates/fn64-runtime/src/save.rs",
     "crates/fn64-runtime/src/si.rs",
     "crates/fn64-runtime/src/transfer_pak.rs",
     "crates/fn64-abi/src/pi",
+    "crates/fn64-abi/src/save.rs",
     "crates/fn64-abi/src/si",
     "crates/fn64-abi/src/task_dispatch",
     "crates/fn64-audio/src/rsp/recomp/runtime",
 )
 
-# Number of lines above a site where `// host-invariant: <reason>` is accepted.
+# Number of lines above a site where a standalone `// host-invariant: <reason>`
+# comment token is accepted (consumed by at most one following site).
 INVARIANT_WINDOW = 3
 
 PANIC_SITE = re.compile(
@@ -75,14 +92,10 @@ PANIC_SITE = re.compile(
     r"|\.(?P<method>unwrap|unwrap_err|expect|expect_err)\s*\("
 )
 
-HOST_INVARIANT_LINE = re.compile(
-    r"^\s*(?://+|/\*+|\*)\s*host-invariant\s*:\s*\S", re.IGNORECASE
-)
-HOST_INVARIANT_INLINE = re.compile(
-    r"(?://+|/\*+)\s*host-invariant\s*:\s*\S", re.IGNORECASE
-)
+HOST_INVARIANT_TAG = re.compile(r"\bhost-invariant\s*:\s*\S", re.IGNORECASE)
 
 IDENT_CHAR = re.compile(r"[A-Za-z0-9_]")
+IDENT_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 RAW_STRING_OPEN = re.compile(r'(?:b|c)?r(#*)"')
 CFG_ATTR_OPEN = re.compile(r"#\[cfg\(")
 TEST_ATTR = re.compile(r"#\[(?:(?:core|std)::prelude::v1::)?test\]")
@@ -90,6 +103,17 @@ FN_DECL = re.compile(
     r"\b(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:\S+\s+)?)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
 IMPL_DECL = re.compile(r"\bimpl\b")
+ITEM_KEYWORDS = frozenset(
+    {"fn", "struct", "enum", "trait", "impl", "mod", "type", "use", "union", "macro_rules"}
+)
+
+
+@dataclass(frozen=True)
+class CommentToken:
+    start_line: int
+    end_line: int
+    text: str
+    is_trailing: bool
 
 
 @dataclass(frozen=True)
@@ -113,14 +137,16 @@ def is_test_file(relative: Path) -> bool:
     return stem == "tests" or stem.endswith("_tests") or "tests" in stem
 
 
-def strip_comments_and_strings(source: str) -> str:
-    """Blank comments and string/char literal contents, preserving offsets and newlines.
+def lex_source(source: str) -> tuple[str, list[CommentToken]]:
+    """Blank comments and string/char literal contents and extract comment tokens.
 
-    Handles nested block comments, raw/byte/C strings (`r#"..."#`, `br#"..."#`,
-    `cr"..."`), normal/byte/C strings, and char/byte literals while leaving
-    lifetimes (`'a`) intact.
+    Preserves byte offsets and newlines in the returned code string. Handles
+    nested block comments, raw/byte/C strings (`r#"..."#`, `br#"..."#`,
+    `cr"..."`), normal/byte/C strings (including multi-line strings), and
+    char/byte literals while leaving lifetimes (`'a`) intact.
     """
     out = list(source)
+    comments: list[CommentToken] = []
     length = len(source)
 
     def blank(start: int, end: int) -> None:
@@ -132,14 +158,26 @@ def strip_comments_and_strings(source: str) -> str:
         return index > 0 and IDENT_CHAR.match(source[index - 1]) is not None
 
     index = 0
+    line = 0
+    line_has_code = False
     while index < length:
         ch = source[index]
         if source.startswith("//", index):
             end = source.find("\n", index)
             end = length if end == -1 else end
+            comments.append(
+                CommentToken(
+                    start_line=line,
+                    end_line=line,
+                    text=source[index + 2 : end],
+                    is_trailing=line_has_code,
+                )
+            )
             blank(index, end)
             index = end
         elif source.startswith("/*", index):
+            start_line = line
+            trailing = line_has_code
             depth, end = 0, index
             while end < length:
                 if source.startswith("/*", end):
@@ -149,7 +187,19 @@ def strip_comments_and_strings(source: str) -> str:
                     if depth == 0:
                         break
                 else:
+                    if source[end] == "\n":
+                        line += 1
+                        line_has_code = False
                     end += 1
+            inner_end = end - 2 if end >= index + 4 and source[end - 2 : end] == "*/" else end
+            comments.append(
+                CommentToken(
+                    start_line=start_line,
+                    end_line=line,
+                    text=source[index + 2 : inner_end],
+                    is_trailing=trailing,
+                )
+            )
             blank(index, end)
             index = end
         elif (
@@ -157,36 +207,65 @@ def strip_comments_and_strings(source: str) -> str:
             and not preceded_by_ident(index)
             and (raw := RAW_STRING_OPEN.match(source, index))
         ):
+            line_has_code = True
             open_end = raw.end()
             closer = '"' + raw.group(1)
             close = source.find(closer, open_end)
             close = length if close == -1 else close
+            newlines = source.count("\n", index, close)
+            if newlines:
+                line += newlines
+                line_has_code = True
             blank(open_end, close)
             index = close + len(closer)
         elif ch == '"':
+            line_has_code = True
             end = index + 1
             while end < length and source[end] != '"':
-                end += 2 if source[end] == "\\" else 1
+                if source[end] == "\\":
+                    if end + 1 < length and source[end + 1] == "\n":
+                        line += 1
+                    end += 2
+                else:
+                    if source[end] == "\n":
+                        line += 1
+                    end += 1
             blank(index + 1, end)
             index = end + 1
         elif ch == "'":
             if index + 1 < length and source[index + 1] == "\\":
+                line_has_code = True
                 end = index + 2
                 if end < length and source[end] == "u" and end + 1 < length and source[end + 1] == "{":
                     close = source.find("'", end + 2)
                 else:
                     close = source.find("'", end + 1)
                 close = length if close == -1 else close
+                line += source.count("\n", index, close)
                 blank(index + 1, close)
                 index = close + 1
             elif index + 2 < length and source[index + 2] == "'":
+                line_has_code = True
+                if source[index + 1] == "\n":
+                    line += 1
                 blank(index + 1, index + 2)
                 index += 3
             else:
+                line_has_code = True
                 index += 1
         else:
+            if ch == "\n":
+                line += 1
+                line_has_code = False
+            elif not ch.isspace():
+                line_has_code = True
             index += 1
-    return "".join(out)
+    return "".join(out), comments
+
+
+def strip_comments_and_strings(source: str) -> str:
+    """Blank comments and string/char literal contents, preserving offsets and newlines."""
+    return lex_source(source)[0]
 
 
 def _skip_ws(code: str, index: int) -> int:
@@ -251,13 +330,115 @@ def cfg_is_test_only(predicate: str) -> bool:
     return False
 
 
+def _starts_item_declaration(code: str, start: int) -> tuple[bool, bool]:
+    """Return `(is_item, semicolon_terminated)` for the construct starting at `start`.
+
+    Distinguishes Rust item declarations (`fn`, `struct`, `enum`, `trait`,
+    `impl`, `mod`, `type`, `static`, `const IDENT`, `use`, `union`,
+    `macro_rules`) from non-item constructs (struct fields, enum variants,
+    match arms, fn parameters, expressions, array/tuple elements).
+    """
+    length = len(code)
+    cur = _skip_ws(code, start)
+
+    # Optional visibility: `pub` or `pub(...)`.
+    m = IDENT_TOKEN.match(code, cur)
+    if m and m.group(0) == "pub":
+        cur = _skip_ws(code, m.end())
+        if cur < length and code[cur] == "(":
+            cur = _skip_balanced(code, cur, "(", ")")
+            cur = _skip_ws(code, cur)
+
+    # Optional qualifiers before an item keyword.
+    saw_const = False
+    while cur < length:
+        m = IDENT_TOKEN.match(code, cur)
+        if not m:
+            return (False, False)
+        kw = m.group(0)
+        if kw in ITEM_KEYWORDS:
+            return (True, False)
+        if kw == "static":
+            return (True, True)
+        if kw == "const":
+            nxt = _skip_ws(code, m.end())
+            if nxt < length and code[nxt] == "{":
+                # `const { ... }` block expression, not a `const` item.
+                return (False, False)
+            saw_const = True
+            cur = nxt
+            continue
+        if kw in ("default", "unsafe", "async"):
+            cur = _skip_ws(code, m.end())
+            continue
+        if kw == "extern":
+            cur = _skip_ws(code, m.end())
+            if cur < length and code[cur] == '"':
+                # Blanked ABI string literal `"C"`.
+                end_q = code.find('"', cur + 1)
+                cur = _skip_ws(code, end_q + 1 if end_q != -1 else length)
+            continue
+        # `const NAME: T = ...;` (not `const fn` / `const unsafe fn`).
+        if saw_const:
+            return (True, True)
+        return (False, False)
+    return (False, False)
+
+
+def _try_skip_generic_args(code: str, index: int) -> int | None:
+    """If `code[index] == '<'` opens a generic type argument list, return index after `>`."""
+    length = len(code)
+    a_depth = 0
+    p_depth = 0
+    b_depth = 0
+    cur = index
+    while cur < length:
+        ch = code[cur]
+        if ch == "<":
+            a_depth += 1
+        elif ch == ">":
+            if cur > 0 and code[cur - 1] == "-":
+                cur += 1
+                continue
+            if p_depth == 0 and b_depth == 0:
+                a_depth -= 1
+                if a_depth == 0:
+                    return cur + 1
+        elif ch == "(":
+            p_depth += 1
+        elif ch == ")":
+            if p_depth == 0:
+                return None
+            p_depth -= 1
+        elif ch == "[":
+            b_depth += 1
+        elif ch == "]":
+            if b_depth == 0:
+                return None
+            b_depth -= 1
+        elif ch in ";{}":
+            return None
+        elif code.startswith("=>", cur) or code.startswith("&&", cur) or code.startswith("||", cur) or code.startswith("==", cur) or code.startswith("!=", cur):
+            return None
+        cur += 1
+    return None
+
+
 def _advance_past_annotated_item(code: str, start: int) -> int:
-    """Advance from the end of an outer attribute past stacked attributes and its item."""
+    """Advance from the end of an outer attribute past stacked attributes and its item/non-item.
+
+    Handles both Rust items (which may contain commas inside `<T, U>` generics
+    or `where` clauses before `;` / `{...}`) and comma- or delimiter-terminated
+    non-items (struct fields, enum variants, match arms, fn parameters, and
+    elements inside `(...)`, `[...]`, or `{...}`).
+    """
     length = len(code)
     cur = _skip_ws(code, start)
     while cur < length and code.startswith("#[", cur):
         cur = _skip_balanced(code, cur + 1, "[", "]")
         cur = _skip_ws(code, cur)
+
+    is_item, semi_only = _starts_item_declaration(code, cur)
 
     p_depth = 0
     b_depth = 0
@@ -266,16 +447,33 @@ def _advance_past_annotated_item(code: str, start: int) -> int:
         if ch == "(":
             p_depth += 1
         elif ch == ")":
+            if p_depth == 0:
+                return cur
             p_depth -= 1
         elif ch == "[":
             b_depth += 1
         elif ch == "]":
+            if b_depth == 0:
+                return cur
             b_depth -= 1
         elif p_depth == 0 and b_depth == 0:
+            if ch == "}":
+                return cur
             if ch == ";":
                 return cur + 1
+            if not is_item:
+                if ch == "<":
+                    gen_end = _try_skip_generic_args(code, cur)
+                    if gen_end is not None:
+                        cur = gen_end
+                        continue
+                if ch == ",":
+                    return cur + 1
             if ch == "{":
                 end_brace = _skip_balanced(code, cur, "{", "}")
+                if semi_only:
+                    cur = end_brace
+                    continue
                 nxt = _skip_ws(code, end_brace)
                 # Handle `#[cfg(test)] if cond { ... } else { ... }` chains.
                 if code.startswith("else", nxt) and (
@@ -284,6 +482,8 @@ def _advance_past_annotated_item(code: str, start: int) -> int:
                     cur = nxt + 4
                     continue
                 if nxt < length and code[nxt] == ";":
+                    return nxt + 1
+                if not is_item and nxt < length and code[nxt] == ",":
                     return nxt + 1
                 return end_brace
         cur += 1
@@ -416,39 +616,50 @@ def enclosing_symbol(pos: int, fn_spans: list[tuple[int, int, str]]) -> str:
     return best_symbol
 
 
-def has_host_invariant_tag(lines: list[str], line_index: int) -> bool:
-    """True if up to INVARIANT_WINDOW preceding comment lines or a trailing comment on `line_index` carry `host-invariant: <reason>`."""
-    start = max(0, line_index - INVARIANT_WINDOW)
-    for probe in lines[start:line_index]:
-        if HOST_INVARIANT_LINE.search(probe):
+def _consume_host_invariant_tag(
+    tags: list[CommentToken],
+    consumed: set[int],
+    line_index: int,
+) -> bool:
+    """Consume one matching `host-invariant: <reason>` comment token for `line_index`.
+
+    Matches either an unused comment token on the same line or the closest
+    unused standalone (non-trailing) comment token ending within
+    `INVARIANT_WINDOW` lines above `line_index`. Each tag can exempt at most
+    one panic/assert site.
+    """
+    # Prefer an unused tag on the same line (e.g. inline trailing or block comment).
+    for idx, tag in enumerate(tags):
+        if idx in consumed:
+            continue
+        if tag.start_line <= line_index <= tag.end_line:
+            consumed.add(idx)
             return True
-    if line_index < len(lines):
-        # For the site's own line, only accept a real comment (not inside a string literal).
-        line = lines[line_index]
-        # Find the first `//` or `/*` outside quoted strings.
-        in_str = False
-        escaped = False
-        for i, ch in enumerate(line):
-            if in_str:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_str = False
-            elif ch == '"':
-                in_str = True
-            elif line.startswith("//", i) or line.startswith("/*", i):
-                return bool(HOST_INVARIANT_INLINE.search(line[i:]))
+
+    # Otherwise consume the closest unused standalone preceding tag within window.
+    best_idx: int | None = None
+    best_line = -1
+    for idx, tag in enumerate(tags):
+        if idx in consumed or tag.is_trailing:
+            continue
+        gap = line_index - tag.end_line
+        if 0 < gap <= INVARIANT_WINDOW and tag.end_line > best_line:
+            best_idx = idx
+            best_line = tag.end_line
+    if best_idx is not None:
+        consumed.add(best_idx)
+        return True
     return False
 
 
 def scan_source(relative: str, source: str, include_tagged: bool = False) -> list[PanicSite]:
     """Return all live non-test panic/assert sites in one source file."""
-    code = strip_comments_and_strings(source)
+    code, comments = lex_source(source)
     test_spans = test_only_spans(code)
     fn_spans = build_symbol_scopes(code)
     lines = source.splitlines()
+    invariant_tags = [c for c in comments if HOST_INVARIANT_TAG.search(c.text)]
+    consumed_tags: set[int] = set()
 
     sites: list[PanicSite] = []
     for match in PANIC_SITE.finditer(code):
@@ -456,7 +667,9 @@ def scan_source(relative: str, source: str, include_tagged: bool = False) -> lis
         if any(start <= pos < end for start, end in test_spans):
             continue
         line_index = code.count("\n", 0, pos)
-        if not include_tagged and has_host_invariant_tag(lines, line_index):
+        if not include_tagged and _consume_host_invariant_tag(
+            invariant_tags, consumed_tags, line_index
+        ):
             continue
         kind = f"{match.group('macro')}!" if match.group("macro") else f".{match.group('method')}("
         symbol = enclosing_symbol(pos, fn_spans)
@@ -474,7 +687,17 @@ def scan_source(relative: str, source: str, include_tagged: bool = False) -> lis
 
 
 def collect_target_files(root: Path, targets: tuple[str, ...] = TARGET_PATHS) -> list[Path]:
-    """Resolve all non-test `.rs` files under `targets` relative to `root`."""
+    """Resolve all non-test `.rs` files under `targets` relative to `root`.
+
+    Fails closed (`FileNotFoundError`) if any configured target path is missing
+    so renames or moves cannot silently shrink lint coverage.
+    """
+    missing = [target for target in targets if not (root / target).exists()]
+    if missing:
+        raise FileNotFoundError(
+            "missing target path(s) in TARGET_PATHS: " + ", ".join(missing)
+        )
+
     files: list[Path] = []
     seen: set[Path] = set()
     for target in targets:
@@ -530,10 +753,12 @@ def load_baseline(path: Path) -> dict[str, int]:
 def check_against_baseline(
     sites: list[PanicSite],
     baseline: dict[str, int],
-) -> tuple[list[str], int, int]:
-    """Compare observed sites against the shrink-only baseline.
+) -> tuple[list[str], list[tuple[str, int, int]]]:
+    """Compare observed sites against the strict shrink-only baseline.
 
-    Returns `(violations, shrinkable_keys, shrinkable_slots)`.
+    Returns `(violations, stale_entries)` where `stale_entries` lists
+    `(key, allowed, actual)` for every key whose live count dropped below its
+    baseline so removed panics cannot leave silent regression headroom.
     """
     by_key: dict[str, list[PanicSite]] = {}
     for site in sites:
@@ -552,15 +777,13 @@ def check_against_baseline(
                 "responses/errors or justify true host invariants with `// host-invariant: <reason>`"
             )
 
-    shrinkable_keys = 0
-    shrinkable_slots = 0
-    for key, allowed in baseline.items():
+    stale_entries: list[tuple[str, int, int]] = []
+    for key, allowed in sorted(baseline.items()):
         actual = len(by_key.get(key, ()))
         if actual < allowed:
-            shrinkable_keys += 1
-            shrinkable_slots += allowed - actual
+            stale_entries.append((key, allowed, actual))
 
-    return violations, shrinkable_keys, shrinkable_slots
+    return violations, stale_entries
 
 
 def write_baseline(
@@ -675,6 +898,53 @@ def self_test() -> int:
             "    let c = 3;\n    assert!(x < 4);\n}\n",
             1,
         ),
+        (
+            "host-invariant inside multiline string literal does not exempt code",
+            'fn f(x: Option<u32>) -> u32 {\n    let _s = "line 1\n// host-invariant: fake\n";\n'
+            "    x.unwrap()\n}\n",
+            1,
+        ),
+        (
+            "single host-invariant tag exempts only the single immediately following site",
+            "fn f(x: Option<u32>, y: Option<u32>) -> u32 {\n"
+            "    // host-invariant: covers x only\n"
+            "    let a = x.unwrap();\n"
+            "    let b = y.unwrap();\n"
+            "    a + b\n}\n",
+            1,
+        ),
+        (
+            "cfg(test) struct field does not swallow following impl unwrap",
+            "struct S {\n    #[cfg(test)]\n    dbg: HashMap<u32, String>,\n    live: u32,\n}\n"
+            "impl S {\n    fn get(&self, x: Option<u32>) -> u32 { x.unwrap() }\n}\n",
+            1,
+        ),
+        (
+            "cfg(test) enum variant does not swallow following impl expect/panic",
+            "enum Sink {\n    File(u32),\n    #[cfg(test)]\n    Memory(std::rc::Rc<RefCell<String>>),\n}\n"
+            "impl Sink {\n    fn write(&self) {\n        None::<u32>.expect(\"lock\");\n"
+            "        panic!(\"io\");\n    }\n}\n",
+            2,
+        ),
+        (
+            "cfg(test) match arm does not swallow following arm unwrap",
+            "fn f(v: Option<u32>) -> u32 {\n    match v {\n        #[cfg(test)]\n"
+            "        Some(99) => panic!(\"test only\"),\n"
+            "        Some(x) => Some(x).unwrap(),\n        None => 0,\n    }\n}\n",
+            1,
+        ),
+        (
+            "cfg(test) fn parameter does not swallow fn body unwrap",
+            "fn f(\n    x: Option<u32>,\n    #[cfg(test)]\n    _hook: fn()\n) -> u32 {\n"
+            "    x.unwrap()\n}\n",
+            1,
+        ),
+        (
+            "cfg(test) generic fn with where clause is still fully ignored",
+            "#[cfg(test)]\nfn helper<T, U>(x: T, y: U)\nwhere\n    T: Clone,\n    U: Copy,\n{\n"
+            "    panic!(\"test helper\");\n}\n",
+            0,
+        ),
     ]
 
     failed = 0
@@ -687,17 +957,23 @@ def self_test() -> int:
                 file=sys.stderr,
             )
 
-    # Verify shrink-only baseline behavior in a temp directory.
+    # Verify strict shrink-only baseline behavior in a temp directory.
     with tempfile.TemporaryDirectory() as tmp:
         bl_path = Path(tmp) / "baseline.json"
         initial = {"src/a.rs::foo": 2}
         assert write_baseline(bl_path, initial, {}, allow_raise=True, quiet=True) == 0
         loaded = load_baseline(bl_path)
         assert loaded == initial
-        # Shrinking is allowed.
+        # Shrinking live count below baseline is flagged as stale until --write-baseline runs.
+        one_site = [PanicSite("src/a.rs", 1, "panic!", "foo", "panic!()")]
+        violations, stale = check_against_baseline(one_site, loaded)
+        assert violations == [] and stale == [("src/a.rs::foo", 2, 1)]
+        # Shrinking via --write-baseline is allowed.
         assert write_baseline(bl_path, {"src/a.rs::foo": 1}, loaded, allow_raise=False, quiet=True) == 0
         loaded = load_baseline(bl_path)
         assert loaded == {"src/a.rs::foo": 1}
+        violations, stale = check_against_baseline(one_site, loaded)
+        assert violations == [] and stale == []
         # Growing is refused.
         assert write_baseline(bl_path, {"src/a.rs::foo": 2}, loaded, allow_raise=False, quiet=True) == 1
         # Adding a new key is refused.
@@ -746,7 +1022,11 @@ def main(argv: list[str] | None = None) -> int:
     baseline_path = args.baseline if args.baseline is not None else (
         root / ".github" / "ci" / "guest-panics-baseline.json"
     )
-    sites, file_count = scan_tree(root)
+    try:
+        sites, file_count = scan_tree(root)
+    except FileNotFoundError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 2
     counts = count_by_key(sites)
 
     if args.list:
@@ -782,7 +1062,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     baseline = load_baseline(baseline_path)
-    violations, shrinkable_keys, shrinkable_slots = check_against_baseline(sites, baseline)
+    violations, stale_entries = check_against_baseline(sites, baseline)
     if violations:
         for violation in violations:
             print(violation, file=sys.stderr)
@@ -793,14 +1073,26 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    shrink_note = (
-        f"; {shrinkable_slots} baseline slot(s) across {shrinkable_keys} symbol(s) can be shrunk"
-        if shrinkable_slots
-        else ""
-    )
+    if stale_entries:
+        excess_slots = sum(allowed - actual for _, allowed, actual in stale_entries)
+        for key, allowed, actual in stale_entries[:15]:
+            print(
+                f"{key}: baseline allows {allowed} site(s), but only {actual} live site(s) remain",
+                file=sys.stderr,
+            )
+        if len(stale_entries) > 15:
+            print(f"... and {len(stale_entries) - 15} more stale baseline key(s)", file=sys.stderr)
+        print(
+            f"FAIL: {len(stale_entries)} symbol(s) have stale guest-panics baseline entries "
+            f"({excess_slots} excess slot(s)) -- run `python3 scripts/lint-guest-panics.py --write-baseline` "
+            "to lock in the lower count",
+            file=sys.stderr,
+        )
+        return 1
+
     print(
         f"guest-panics lint: ok ({len(sites)} baselined sites across {len(counts)} symbols "
-        f"in {file_count} files{shrink_note})"
+        f"in {file_count} files)"
     )
     return 0
 
