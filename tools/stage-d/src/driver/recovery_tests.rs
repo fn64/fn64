@@ -8,6 +8,7 @@ fn live(f: u64) -> FieldObservation {
         polled: true,
         frame_changed: true,
         lit_hash: Some(f),
+        visual: None,
         audible: true,
         si_total: (f % 60 == 59).then_some(f + 1),
         audio_nonzero_total: None,
@@ -433,6 +434,7 @@ fn unpolled_guest_never_triggers_recovery() {
         polled: false,
         frame_changed: false,
         lit_hash: Some(42),
+        visual: None,
         audible: true,
         si_total: (f % 60 == 59).then_some(f + 1),
         audio_nonzero_total: Some(100),
@@ -773,6 +775,7 @@ fn v5_audio_resume_handles_30hz_and_brief_fade_then_suppresses_repeat_start() {
             polled: f % 2 == 0,
             frame_changed: !(fade_start..fade_end).contains(&f),
             lit_hash: (!(fade_start..fade_end).contains(&f)).then_some(f),
+            visual: None,
             audible: sample && active_fields > 0,
             si_total: sample.then_some(n),
             audio_nonzero_total: sample.then_some(active_fields * 100),
@@ -1115,6 +1118,7 @@ fn v5_silent_post_fade_relight_fires_start_and_cutscene_b_fires_once_at_6360() {
             polled: true,
             frame_changed: !blank,
             lit_hash: (!blank).then_some(f),
+            visual: None,
             audible: sample && aud > 0,
             si_total: sample.then_some(n),
             audio_nonzero_total: sample.then_some(aud),
@@ -1143,6 +1147,7 @@ fn v5_silent_post_fade_relight_fires_start_and_cutscene_b_fires_once_at_6360() {
             polled: true,
             frame_changed: !blank,
             lit_hash: (!blank).then_some(f),
+            visual: None,
             audible: sample && aud > 0,
             si_total: sample.then_some(n),
             audio_nonzero_total: sample.then_some(aud),
@@ -1290,5 +1295,811 @@ fn v5_stale_since_tap_never_cancels_subsequent_interventions_or_falsely_latches(
     assert!(
         !post_unconfirmed_starts.is_empty(),
         "unconfirmed second Resume must not falsely latch wander START suppression"
+    );
+}
+
+const V6: &str = include_str!("../../policy/explore-v6.toml");
+
+fn solid_visual(r: u8, g: u8, b: u8) -> visual::FrameVisualSummary {
+    visual::FrameVisualSummary {
+        tiles: [visual::TileRgb { r, g, b, sig: 0 }; visual::TILE_COUNT],
+        ..Default::default()
+    }
+}
+
+fn menu_row_visual(row: usize) -> visual::FrameVisualSummary {
+    let mut v = solid_visual(30, 35, 50);
+    let tile_row = row.min(visual::TILE_ROWS - 1);
+    let idx = tile_row * visual::TILE_COLS + 4;
+    v.tiles[idx] = visual::TileRgb {
+        r: 40,
+        g: 220,
+        b: 40,
+        sig: 0x55,
+    };
+    v
+}
+
+fn letterbox_visual(seed: u8) -> visual::FrameVisualSummary {
+    let mut v = solid_visual(80u8.wrapping_add(seed), 110, 140);
+    v.top_black_pct = 16;
+    v.bot_black_pct = 16;
+    v.mid_dark_pct = 5;
+    v
+}
+
+fn dialogue_band_visual(seed: u8) -> visual::FrameVisualSummary {
+    let mut v = solid_visual(90u8.wrapping_add(seed), 120, 80);
+    for i in 40..48 {
+        v.tiles[i] = visual::TileRgb {
+            r: 25,
+            g: 25,
+            b: 30,
+            sig: 0x11,
+        };
+    }
+    v.bot_band_dark_pct = 55;
+    v.bot_band_bright_pct = 18;
+    v.mid_dark_pct = 10;
+    v
+}
+
+fn run_interactive(
+    policy: &str,
+    fields: u64,
+    mut step: impl FnMut(u64, PadState) -> FieldObservation,
+) -> Vec<Hold> {
+    let mut d = Driver::new(Policy::parse(policy).unwrap());
+    let mut out = Vec::new();
+    for f in 0..fields {
+        let (pad, started) = d.pad_for(f);
+        out.extend(started);
+        d.observe(f, step(f, pad));
+    }
+    out
+}
+
+#[test]
+fn v6_policy_parses_and_rejects_invalid_v6_knobs() {
+    Policy::parse(V6).unwrap();
+    for bad in [
+        V6.replace("max_unread_confirm_retries = 2", "max_unread_confirm_retries = 0"),
+        V6.replace("scene_cut_min_tiles = 32", "scene_cut_min_tiles = 49"),
+        V6.replace("spatial_menu_min_static_tiles = 40", "spatial_menu_min_static_tiles = 49"),
+        V6.replace("menu_vertical_sweep_max_steps = 12", "menu_vertical_sweep_max_steps = 0"),
+        V6.replace("menu_sweep_tap_spacing = 24", "menu_sweep_tap_spacing = 12"),
+        V6.replace("attract_followup_delay = 75", "attract_followup_delay = 0"),
+        V6.replace("attract_followup_max = 3", "attract_followup_max = 0"),
+        V6.replace("attract_scene_cut_min_tiles = 32", "attract_scene_cut_min_tiles = 0"),
+        V6.replace("cutscene_letterbox_from = 4500", "cutscene_letterbox_from = 6600"),
+    ] {
+        assert!(Policy::parse(&bad).is_err(), "accepted invalid v6 policy:\n{bad}");
+    }
+}
+
+#[test]
+fn v6_m1_unread_menu_a_retry_and_post_cut_backoff_reset() {
+    let start_btn = button_mask("START").unwrap();
+    let a_btn = button_mask("A").unwrap();
+    let ddown_btn = button_mask("DDOWN").unwrap();
+
+    // Case A: Unread menu A retries up to 2 times without advancing cursor to DDOWN,
+    // and caps at 2 retries so an unpolled slot never stalls forever.
+    let v6_no_attract = V6.replace("attract_followup_enabled = true", "attract_followup_enabled = false");
+    let mut start_seen = false;
+    let mut a_attempts = 0u32;
+    let holds = run_interactive(&v6_no_attract, 1800, |f, pad| {
+        if pad.buttons == start_btn {
+            start_seen = true;
+        }
+        // Make the first 2 A taps unread (0 polls during the 6f tap), then poll on the 3rd.
+        let suppress_poll = start_seen && pad.buttons == a_btn && a_attempts < 2;
+        if pad.buttons == a_btn && f > 0 && suppress_poll {
+            // Count once when the 6f tap finishes.
+        }
+        FieldObservation {
+            polled: !suppress_poll,
+            visual: Some(solid_visual(40, 50, 60)),
+            ..live(f)
+        }
+    });
+    // Simpler deterministic check using exact field windows for unread A taps.
+    let base_holds = holds_until(&v6_no_attract, 1500, |f| FieldObservation {
+        visual: Some(solid_visual(40, 50, 60)),
+        ..live(f)
+    });
+    let first_a = base_holds.iter().find(|h| h.pad.buttons == a_btn).unwrap();
+    // Unread first A tap (0 polls during [first_a.from, first_a.to)), then polled after.
+    let retried = holds_until(&v6_no_attract, 1500, |f| {
+        let unread_window = (first_a.from_field..first_a.to_field).contains(&f);
+        FieldObservation {
+            polled: !unread_window,
+            visual: Some(solid_visual(40, 50, 60)),
+            ..live(f)
+        }
+    });
+    let menu_btns: Vec<u16> = retried
+        .iter()
+        .take(5)
+        .map(|h| h.pad.buttons)
+        .collect();
+    // START (read), A (unread -> retried!), A (read), A (read), DDOWN.
+    assert_eq!(
+        menu_btns,
+        [start_btn, a_btn, a_btn, a_btn, ddown_btn],
+        "unread A should retry without advancing cursor: {retried:?}"
+    );
+    // Cap at max_unread_confirm_retries = 2: if 3 consecutive A taps are all unread,
+    // the 3rd advances the cursor rather than looping forever.
+    let capped = run_interactive(&v6_no_attract, 3000, |f, pad| {
+        let drop_a = f >= first_a.from_field && pad.buttons == a_btn;
+        FieldObservation {
+            polled: !drop_a,
+            visual: Some(solid_visual(40, 50, 60)),
+            ..live(f)
+        }
+    });
+    // menu_taps has two consecutive A slots; each retries at most twice (3 tries each),
+    // so tap #8 (after START + 3x A#1 + 3x A#2) advances to DDOWN instead of stalling forever.
+    let capped_btns: Vec<u16> = capped.iter().take(8).map(|h| h.pad.buttons).collect();
+    assert_eq!(
+        capped_btns,
+        [start_btn, a_btn, a_btn, a_btn, a_btn, a_btn, a_btn, ddown_btn],
+        "unread confirm retry must cap at 2 per slot and reach DDOWN: {capped_btns:?}"
+    );
+    let _ = holds;
+    let _ = &mut a_attempts;
+
+    // Case B: After menu backoff grows, a major scene cut (>= 32/48 tiles)
+    // after the 2nd A (right before DDOWN) resets nudge_interval back to 120f and
+    // withholds DDOWN even on an animated post-cut menu!
+    let scene_a = solid_visual(20, 20, 20);
+    let scene_b = solid_visual(210, 190, 170);
+    let mut cut_at: Option<u64> = None;
+    let h_cut = run_interactive(&v6_no_attract, 3600, |f, pad| {
+        // Trigger scene cut when the 3rd menu tap (second A at f=480, right before DDOWN) is read!
+        if cut_at.is_none() && f > 350 && pad.buttons == a_btn {
+            cut_at = Some(f + 15);
+        }
+        let in_b = cut_at.is_some_and(|c| f >= c);
+        FieldObservation {
+            visual: Some(if in_b { scene_b } else { scene_a }),
+            ..live(f)
+        }
+    });
+    let c = cut_at.expect("should have triggered scene cut");
+    let after_cut: Vec<&Hold> = h_cut.iter().filter(|h| h.from_field > c).collect();
+    assert!(
+        after_cut.len() >= 2,
+        "expected rapid nudges after post-cut backoff reset: {after_cut:?}"
+    );
+    // DDOWN was next in menu_taps right after the 2nd A, so post-cut confirm must
+    // withhold DDOWN and fire A first on the animated post-cut menu!
+    assert_eq!(
+        after_cut[0].pad.buttons, a_btn,
+        "post-cut animated menu must withhold DDOWN and confirm default first: {after_cut:?}"
+    );
+    let gap = after_cut[1].from_field - after_cut[0].from_field;
+    assert!(
+        gap <= 185,
+        "nudge interval should have reset to 120f (growing to 180f), got gap={gap}"
+    );
+}
+
+#[test]
+fn v6_m2a_pulsing_menu_confirms_with_start_before_dright() {
+    let start_btn = button_mask("START").unwrap();
+    let a_btn = button_mask("A").unwrap();
+    let dright_btn = button_mask("DRIGHT").unwrap();
+
+    let v6_only_m2a = V6
+        .replace("attract_followup_enabled = true", "attract_followup_enabled = false")
+        .replace("spatial_menu_min_static_tiles = 40", "spatial_menu_min_static_tiles = 0")
+        .replace("menu_b_noop_vertical_sweep = true", "menu_b_noop_vertical_sweep = false")
+        .replace("cutscene_letterbox_min_fields = 180", "cutscene_letterbox_min_fields = 0");
+
+    let intro_vis = solid_visual(20, 20, 40);
+    let carousel_vis_a = solid_visual(180, 190, 200);
+    let mut carousel_vis_b = carousel_vis_a;
+    carousel_vis_b.tiles[20] = visual::TileRgb {
+        r: 220,
+        g: 220,
+        b: 220,
+        sig: 0xaa,
+    };
+    let mut entered_at: Option<u64> = None;
+
+    let holds = run_interactive(&v6_only_m2a, 5400, |f, pad| {
+        if entered_at.is_none() && f >= 4500 && pad.buttons == start_btn {
+            entered_at = Some(f + 6);
+        }
+        if let Some(c) = entered_at {
+            if f >= c {
+                // 2-frame pulsing carousel every 5 fields; A does nothing.
+                let phase = ((f - c) / 5) % 2;
+                return FieldObservation {
+                    polled: true,
+                    frame_changed: (f - c) % 5 == 0,
+                    lit_hash: Some(700_000 + phase),
+                    visual: Some(if phase == 0 {
+                        carousel_vis_a
+                    } else {
+                        carousel_vis_b
+                    }),
+                    audible: true,
+                    si_total: (f % 60 == 59).then_some(f + 1),
+                    audio_nonzero_total: None,
+                    ai_buffers_total: None,
+                };
+            }
+        }
+        FieldObservation {
+            visual: Some(intro_vis),
+            ..live(f)
+        }
+    });
+    let enter = entered_at.expect("wander START should have entered carousel");
+    let post_nudges: Vec<&Hold> = holds
+        .iter()
+        .filter(|h| h.from_field > enter && h.reason == Reason::Nudge)
+        .collect();
+    // Sequence after START entry: DDOWN, A (no-op!), then DRIGHT replaced by START!
+    assert!(
+        post_nudges.iter().any(|h| h.pad.buttons == a_btn),
+        "expected A nudge probe on carousel: {post_nudges:?}"
+    );
+    let a_pos = post_nudges.iter().position(|h| h.pad.buttons == a_btn).unwrap();
+    let after_a = post_nudges[a_pos + 1];
+    assert_eq!(
+        after_a.pad.buttons, start_btn,
+        "DRIGHT nudge after no-op A on pulsing carousel must be replaced with START, got {post_nudges:?}"
+    );
+    assert_ne!(after_a.pad.buttons, dright_btn);
+}
+
+#[test]
+fn v6_m2b_spatial_menu_exit_and_m2c_b_noop_vertical_sweep() {
+    let start_btn = button_mask("START").unwrap();
+    let b_btn = button_mask("B").unwrap();
+    let ddown_btn = button_mask("DDOWN").unwrap();
+    let dup_btn = button_mask("DUP").unwrap();
+
+    let v6_menu = V6
+        .replace("attract_followup_enabled = true", "attract_followup_enabled = false")
+        .replace("confirm_pulsing_menu_before_dpad = true", "confirm_pulsing_menu_before_dpad = false")
+        .replace("cutscene_letterbox_min_fields = 180", "cutscene_letterbox_min_fields = 0");
+
+    // Case A: Clamping 6-row static-backdrop menu (row 5 = Exit) with >24 unique hashes
+    // (exceeding hash-only menu_max_frames = 24, so ONLY M2b SpatialMenuExit catches it!)
+    // and B is a complete no-op -> M2c sweeps DDOWN to row 5, detects clamp, confirms START!
+    let mut row: usize = 1;
+    let mut exited = false;
+    let mut prev_btn: u16 = 0;
+    let mut slider_hash: u64 = 1;
+    let game_vis = solid_visual(220, 140, 40);
+    let holds_clamp = run_interactive(&v6_menu, 6200, |f, pad| {
+        if f >= 4500 && !exited {
+            let edge = pad.buttons & !prev_btn;
+            if edge & ddown_btn != 0 && row < 5 {
+                row += 1;
+            } else if edge & dup_btn != 0 && row > 0 {
+                row -= 1;
+            } else if edge & start_btn != 0 && row == 5 {
+                exited = true;
+            }
+            // Generate >40 unique hashes on the same static backdrop (47/48 static tiles!).
+            if f % 20 == 0 {
+                slider_hash += 1;
+            }
+        }
+        prev_btn = pad.buttons;
+        if f < 4500 || exited {
+            FieldObservation {
+                visual: Some(game_vis),
+                ..live(f)
+            }
+        } else {
+            FieldObservation {
+                polled: true,
+                frame_changed: f % 20 == 0,
+                lit_hash: Some(500_000 + slider_hash * 10 + row as u64),
+                visual: Some(menu_row_visual(row)),
+                audible: true,
+                si_total: (f % 60 == 59).then_some(f + 1),
+                audio_nonzero_total: None,
+                ai_buffers_total: None,
+            }
+        }
+    });
+    assert!(exited, "M2b+M2c must detect 47/48 static menu and exit via bottom START");
+    let menu_exits: Vec<u16> = holds_clamp
+        .iter()
+        .filter(|h| h.reason == Reason::MenuExit)
+        .map(|h| h.pad.buttons)
+        .collect();
+    assert_eq!(menu_exits[0], b_btn, "MenuExit must try B first: {menu_exits:?}");
+    assert!(
+        menu_exits.contains(&ddown_btn) && menu_exits.last() == Some(&start_btn),
+        "B-noop must sweep DDOWN to clamp and confirm START: {menu_exits:?}"
+    );
+
+    // Case B: Wrapping 6-row static-backdrop menu (row 5 wraps to row 0 on DDOWN) ->
+    // detects wrap on centroid jump, issues DUP back to row 5, confirms START!
+    let mut row_w: usize = 2;
+    let mut exited_w = false;
+    let mut prev_btn_w: u16 = 0;
+    let mut hash_w: u64 = 1;
+    let holds_wrap = run_interactive(&v6_menu, 6200, |f, pad| {
+        if f >= 4500 && !exited_w {
+            let edge = pad.buttons & !prev_btn_w;
+            if edge & ddown_btn != 0 {
+                row_w = (row_w + 1) % 6;
+            } else if edge & dup_btn != 0 {
+                row_w = (row_w + 5) % 6;
+            } else if edge & start_btn != 0 && row_w == 5 {
+                exited_w = true;
+            }
+            if f % 20 == 0 {
+                hash_w += 1;
+            }
+        }
+        prev_btn_w = pad.buttons;
+        if f < 4500 || exited_w {
+            FieldObservation {
+                visual: Some(game_vis),
+                ..live(f)
+            }
+        } else {
+            FieldObservation {
+                polled: true,
+                frame_changed: f % 20 == 0,
+                lit_hash: Some(600_000 + hash_w * 10 + row_w as u64),
+                visual: Some(menu_row_visual(row_w)),
+                audible: true,
+                si_total: (f % 60 == 59).then_some(f + 1),
+                audio_nonzero_total: None,
+                ai_buffers_total: None,
+            }
+        }
+    });
+    assert!(exited_w, "M2c must detect bottom->top wrap, step DUP back, and exit via START");
+    let wrap_exits: Vec<u16> = holds_wrap
+        .iter()
+        .filter(|h| h.reason == Reason::MenuExit)
+        .map(|h| h.pad.buttons)
+        .collect();
+    assert!(
+        wrap_exits.contains(&dup_btn) && wrap_exits.last() == Some(&start_btn),
+        "wrap-around sweep must step DUP back to bottom row and confirm START: {wrap_exits:?}"
+    );
+}
+
+#[test]
+fn v6_m3_attract_exit_followup_start_and_cancellation() {
+    let start_btn = button_mask("START").unwrap();
+
+    // Case A: Menu-phase START triggers a >=32/48 scene cut from attract story to Title Screen ->
+    // M3 schedules one AttractFollowUp START ~75f after the cut settles.
+    let attract_vis = solid_visual(20, 20, 30);
+    let title_vis = solid_visual(210, 180, 140);
+    let mut cut_field: Option<u64> = None;
+    let holds = run_interactive(V6, 600, |f, pad| {
+        if cut_field.is_none() && pad.buttons == start_btn {
+            cut_field = Some(f + 10);
+        }
+        let in_title = cut_field.is_some_and(|c| f >= c);
+        FieldObservation {
+            visual: Some(if in_title { title_vis } else { attract_vis }),
+            ..live_with_audio(f)
+        }
+    });
+    let c = cut_field.expect("START should trigger cut");
+    let followups: Vec<&Hold> = holds
+        .iter()
+        .filter(|h| h.reason == Reason::AttractFollowUp)
+        .collect();
+    assert_eq!(followups.len(), 1, "expected 1 AttractFollowUp START: {followups:?}");
+    assert_eq!(followups[0].pad.buttons, start_btn);
+    assert!(
+        (c + 70..=c + 95).contains(&followups[0].from_field),
+        "expected followup ~75f after cut {c}, got {:?}",
+        followups[0]
+    );
+
+    // Case B: Second scene cut during the 75f settle cancels AttractFollowUp immediately.
+    let play_vis = solid_visual(40, 200, 80);
+    let mut cut2: Option<u64> = None;
+    let holds_cancelled = run_interactive(V6, 600, |f, pad| {
+        if cut2.is_none() && pad.buttons == start_btn {
+            cut2 = Some(f + 10);
+        }
+        let vis = match cut2 {
+            Some(c1) if f >= c1 + 25 => play_vis,
+            Some(c1) if f >= c1 => title_vis,
+            _ => attract_vis,
+        };
+        FieldObservation {
+            visual: Some(vis),
+            ..live_with_audio(f)
+        }
+    });
+    assert!(
+        holds_cancelled.iter().all(|h| h.reason != Reason::AttractFollowUp),
+        "second scene cut during settle must cancel AttractFollowUp"
+    );
+
+    // Case C: Audio drop to zero when START fires cancels AttractFollowUp during settle.
+    let mut cut3: Option<u64> = None;
+    let holds_audio_cancel = run_interactive(V6, 600, |f, pad| {
+        if cut3.is_none() && pad.buttons == start_btn {
+            cut3 = Some(f + 10);
+        }
+        let n = f + 1;
+        let sample = n.is_multiple_of(60);
+        // Audio freezes as soon as START fires (at c1 - 10), so the next 60f bucket sees aud_delta == 0.
+        let frozen_aud = cut3.map_or(n, |c1| n.min(c1.saturating_sub(10)));
+        FieldObservation {
+            visual: Some(if cut3.is_some_and(|c1| f >= c1) {
+                title_vis
+            } else {
+                attract_vis
+            }),
+            audible: sample && frozen_aud == n,
+            audio_nonzero_total: sample.then_some(frozen_aud * 100),
+            ai_buffers_total: sample.then_some(n),
+            ..live(f)
+        }
+    });
+    assert!(
+        holds_audio_cancel.iter().all(|h| h.reason != Reason::AttractFollowUp),
+        "audio drop during settle must cancel AttractFollowUp"
+    );
+}
+
+#[test]
+fn v6_m4_blank_tolerant_and_visual_gated_cutscene_skip() {
+    let b_btn = button_mask("B").unwrap();
+    let start_btn = button_mask("START").unwrap();
+    let a_btn = button_mask("A").unwrap();
+
+    // Case A: Sustained letterbox (>= 180f, tolerating a 40f camera-cut blank) triggers
+    // early CutsceneSkip (B -> START -> A) around 4720, cancelling as soon as START clears letterbox!
+    let mut cleared = false;
+    let holds_lb = run_interactive(V6, 5200, |f, pad| {
+        if f >= 4600 && pad.buttons == start_btn {
+            cleared = true;
+        }
+        let blank = (4560..4600).contains(&f);
+        let vis = if f < 4500 || cleared {
+            solid_visual(90, 130, 70)
+        } else {
+            letterbox_visual((f % 20) as u8)
+        };
+        FieldObservation {
+            frame_changed: !blank,
+            lit_hash: (!blank).then_some(f),
+            visual: (!blank).then_some(vis),
+            ..live(f)
+        }
+    });
+    let lb_skips: Vec<u16> = holds_lb
+        .iter()
+        .filter(|h| h.reason == Reason::CutsceneSkip)
+        .map(|h| h.pad.buttons)
+        .collect();
+    assert_eq!(
+        lb_skips,
+        [b_btn, start_btn],
+        "letterbox skip should fire B, then START, and cancel A once letterbox clears: {lb_skips:?}"
+    );
+    let first_lb = holds_lb.iter().find(|h| h.reason == Reason::CutsceneSkip).unwrap();
+    assert!(
+        (4680..4800).contains(&first_lb.from_field),
+        "letterbox skip should tolerate 40f blank and fire early, got {:?}",
+        first_lb
+    );
+
+    // Case B: Non-letterbox dialogue cutscene with a 55f camera-cut blank at 5915 (which broke v5!)
+    // still triggers CutsceneSkip in [6360, 6600] under v6.
+    let holds_dlg = holds_until(V6, 6700, |f| {
+        let blank = (5915..5970).contains(&f);
+        FieldObservation {
+            frame_changed: !blank,
+            lit_hash: (!blank).then_some(f),
+            visual: (!blank).then_some(if f >= 5400 {
+                dialogue_band_visual((f % 15) as u8)
+            } else {
+                solid_visual(90, 130, 70)
+            }),
+            ..live(f)
+        }
+    });
+    let dlg_skips: Vec<u16> = holds_dlg
+        .iter()
+        .filter(|h| h.reason == Reason::CutsceneSkip)
+        .map(|h| h.pad.buttons)
+        .collect();
+    assert_eq!(
+        dlg_skips,
+        [b_btn, start_btn, a_btn],
+        "blank-tolerant dialogue cutscene must fire B, START, A in [6360, 6600]: {dlg_skips:?}"
+    );
+
+    // Case C: Normal gameplay with NO letterbox and NO dialogue band (including a bright static
+    // gameplay floor/HUD with bot_dark=0%, bot_bright=95%) must NOT fire blind 6360 CutsceneSkip.
+    let holds_play = holds_until(V6, 6800, |f| {
+        let mut vis = solid_visual((f % 120) as u8 + 60, 120, 80);
+        for i in 40..48 {
+            vis.tiles[i] = visual::TileRgb { r: 210, g: 220, b: 200, sig: 0xff };
+        }
+        vis.bot_band_dark_pct = 0;
+        vis.bot_band_bright_pct = 95;
+        FieldObservation {
+            visual: Some(vis),
+            ..live(f)
+        }
+    });
+    assert!(
+        holds_play.iter().all(|h| h.reason != Reason::CutsceneSkip),
+        "normal gameplay (including bright static floor/HUD) must not trigger visual-gated CutsceneSkip"
+    );
+
+    // Case D: When harmful_start_latched is set (via earlier wander START pause confirmed by Resume),
+    // CutsceneSkip skips START and emits only B then A.
+    let mut paused = false;
+    let mut unpaused_at: Option<u64> = None;
+    let mut pause_started: Option<u64> = None;
+    let holds_latched = run_interactive(V6, 6200, |f, pad| {
+        if pause_started.is_none() && f >= 4500 && pad.buttons == start_btn {
+            pause_started = Some(f + 10);
+        }
+        if let Some(ps) = pause_started {
+            if f == ps && unpaused_at.is_none() {
+                paused = true;
+            }
+            if paused && f >= ps + 180 && pad.buttons == start_btn {
+                paused = false;
+                unpaused_at = Some(f + 1);
+            }
+        }
+        let gameplay_vis = solid_visual(
+            (f % 180) as u8 + 40,
+            ((f * 3) % 180) as u8 + 40,
+            ((f * 5) % 180) as u8 + 40,
+        );
+        if paused {
+            FieldObservation {
+                lit_hash: Some(900_000 + (f % 14)),
+                visual: Some(solid_visual(90, 130, 70)),
+                ..live(f)
+            }
+        } else if unpaused_at.is_some_and(|u| f >= u + 200) {
+            FieldObservation {
+                visual: Some(letterbox_visual((f % 20) as u8)),
+                ..live(f)
+            }
+        } else {
+            FieldObservation {
+                visual: Some(gameplay_vis),
+                ..live(f)
+            }
+        }
+    });
+    assert!(
+        holds_latched.iter().any(|h| h.reason == Reason::Resume),
+        "expected Resume to confirm pause and latch harmful_start_latched"
+    );
+    let latched_skips: Vec<u16> = holds_latched
+        .iter()
+        .filter(|h| h.reason == Reason::CutsceneSkip)
+        .map(|h| h.pad.buttons)
+        .collect();
+    assert_eq!(
+        latched_skips,
+        [b_btn, a_btn],
+        "harmful_start_latched must omit START from cutscene_skip_taps: {latched_skips:?}"
+    );
+}
+
+#[test]
+fn v4_and_v5_ignore_visual_observations_bit_for_bit() {
+    let obs_without_visual = |f: u64| FieldObservation {
+        visual: None,
+        ..live_with_audio(f)
+    };
+    let obs_with_visual = |f: u64| {
+        let vis = if f < 2000 {
+            solid_visual(20, 20, 20)
+        } else if f < 4500 {
+            solid_visual(200, 180, 160)
+        } else if f < 5500 {
+            letterbox_visual((f % 10) as u8)
+        } else {
+            dialogue_band_visual((f % 10) as u8)
+        };
+        FieldObservation {
+            visual: Some(vis),
+            ..live_with_audio(f)
+        }
+    };
+    for policy in [OLD, NEW, V5] {
+        assert_eq!(
+            holds_until(policy, 7200, obs_without_visual),
+            holds_until(policy, 7200, obs_with_visual),
+            "legacy policy must be 100% invariant to FieldObservation.visual"
+        );
+    }
+}
+
+#[test]
+fn v5_cutscene_skip_at_field_6600_is_invariant_to_letterbox_visual() {
+    let b_btn = button_mask("B").unwrap();
+    // 20f blank [5680, 5700) (< relight_start_min_blank=45) resets unbroken_lit_fields so it
+    // first reaches 900 on f=6599 (now=6600), right on v5's inclusive cutscene_b_until=6600
+    // boundary. Unpolled lit window [6400, 6599) (gap_blank=0) ensures no Wander hold is in
+    // flight at f=6600, so CutsceneSkip dispatches at exact field 6600.
+    let make_obs = |with_letterbox: bool| {
+        move |f: u64| {
+            let lit = !(5680..5700).contains(&f);
+            let polled = !(6400..6599).contains(&f);
+            FieldObservation {
+                polled,
+                frame_changed: lit,
+                lit_hash: lit.then_some(f),
+                visual: (lit && with_letterbox).then(|| letterbox_visual((f % 16) as u8)),
+                ..live(f)
+            }
+        }
+    };
+    let without_vis = holds_until(V5, 6700, make_obs(false));
+    let with_vis = holds_until(V5, 6700, make_obs(true));
+    assert_eq!(
+        without_vis, with_vis,
+        "v5 must be bit-identical at field 6600 even when obs.visual is Some(letterbox)"
+    );
+    let cutscenes: Vec<&Hold> = with_vis
+        .iter()
+        .filter(|h| h.reason == Reason::CutsceneSkip)
+        .collect();
+    assert_eq!(cutscenes.len(), 1, "expected CutsceneSkip at field 6600: {cutscenes:?}");
+    assert_eq!(cutscenes[0].from_field, 6600);
+    assert_eq!(cutscenes[0].pad.buttons, b_btn);
+}
+
+#[test]
+fn v6_m3_queued_attract_followup_cancels_on_second_cut_or_audio_drop() {
+    let start_btn = button_mask("START").unwrap();
+    // Isolate M3 in wander phase so an in-flight Wander hold delays dispatch after fire_at.
+    let v6_m3_only = V6
+        .replace("confirm_pulsing_menu_before_dpad = true", "confirm_pulsing_menu_before_dpad = false")
+        .replace("spatial_menu_min_static_tiles = 40", "spatial_menu_min_static_tiles = 0")
+        .replace("menu_b_noop_vertical_sweep = true", "menu_b_noop_vertical_sweep = false")
+        .replace("cutscene_letterbox_min_fields = 180", "cutscene_letterbox_min_fields = 0")
+        .replace("cutscene_b_at = 6360", "cutscene_b_at = 0")
+        .replace("cutscene_b_until = 6600", "cutscene_b_until = 0");
+
+    let attract_vis = solid_visual(20, 20, 30);
+    let title_vis = solid_visual(210, 180, 140);
+    let play_vis = solid_visual(40, 200, 80);
+
+    // Find the first wander START nudge and the subsequent Wander hold that spans fire_at.
+    let base_wander = run_interactive(&v6_m3_only, 5000, |f, _pad| FieldObservation {
+        visual: Some(attract_vis),
+        ..live_with_audio(f)
+    });
+    let wander_start = base_wander
+        .iter()
+        .find(|h| h.from_field >= 4500 && h.reason == Reason::Nudge && h.pad.buttons == start_btn)
+        .unwrap();
+    // Pick a cut offset inside 4..=45 such that fire_at = cut_field + 75 lands inside a Wander hold
+    // with at least 20 fields remaining before the hold finishes.
+    let mut chosen_cut: Option<(u64, u64, u64)> = None;
+    for offset in 6..=40u64 {
+        let cut_f = wander_start.from_field + offset;
+        let fire_at = cut_f + 1 + 75;
+        if let Some(wh) = base_wander.iter().find(|h| {
+            h.reason == Reason::Wander
+                && h.from_field <= fire_at
+                && h.to_field >= fire_at + 20
+        }) {
+            chosen_cut = Some((cut_f, fire_at, wh.to_field));
+            break;
+        }
+    }
+    let (cut_f, fire_at, hold_end) =
+        chosen_cut.expect("expected a Wander hold spanning fire_at with >=20f queued delay");
+
+    // Control: no cut or audio drop while queued -> AttractFollowUp dispatches after hold_end.
+    let control = run_interactive(&v6_m3_only, hold_end + 120, |f, _| FieldObservation {
+        visual: Some(if f >= cut_f { title_vis } else { attract_vis }),
+        ..live_with_audio(f)
+    });
+    let ctrl_followups: Vec<&Hold> = control
+        .iter()
+        .filter(|h| h.reason == Reason::AttractFollowUp && h.from_field > cut_f)
+        .collect();
+    assert_eq!(ctrl_followups.len(), 1, "control must fire queued AttractFollowUp: {ctrl_followups:?}");
+    assert!(
+        ctrl_followups[0].from_field >= hold_end,
+        "AttractFollowUp should have been delayed behind Wander hold ending at {hold_end}, got {:?}",
+        ctrl_followups[0]
+    );
+
+    // Case A: Second scene cut occurs while AttractFollowUp is queued (between fire_at and hold_end)
+    // -> must cancel cleanly before dispatch.
+    let second_cut_at = fire_at + 5;
+    let cancelled_cut = run_interactive(&v6_m3_only, hold_end + 120, |f, _| {
+        let vis = if f >= second_cut_at {
+            play_vis
+        } else if f >= cut_f {
+            title_vis
+        } else {
+            attract_vis
+        };
+        FieldObservation {
+            visual: Some(vis),
+            ..live_with_audio(f)
+        }
+    });
+    assert!(
+        cancelled_cut
+            .iter()
+            .all(|h| !(h.reason == Reason::AttractFollowUp && h.from_field > cut_f)),
+        "second scene cut while queued must cancel AttractFollowUp: {:?}",
+        cancelled_cut.iter().filter(|h| h.reason == Reason::AttractFollowUp).collect::<Vec<_>>()
+    );
+
+    // Case B: Audio drops to zero on a 60f sample boundary while AttractFollowUp is queued ->
+    // must cancel cleanly before dispatch.
+    let v6_long_wander = v6_m3_only
+        .replace("hold_min_s = 0.5", "hold_min_s = 3.0")
+        .replace("hold_max_s = 2.5", "hold_max_s = 4.0")
+        .replace("nudge_every_s = 2.5", "nudge_every_s = 5.0");
+    let base_long = run_interactive(&v6_long_wander, 5400, |f, _| FieldObservation {
+        visual: Some(attract_vis),
+        ..live_with_audio(f)
+    });
+    let ws2 = base_long
+        .iter()
+        .find(|h| h.from_field >= 4500 && h.reason == Reason::Nudge && h.pad.buttons == start_btn)
+        .unwrap();
+    let mut chosen_aud: Option<(u64, u64, u64, u64)> = None;
+    for offset in 6..=40u64 {
+        let cf = ws2.from_field + offset;
+        let fa = cf + 1 + 75;
+        if let Some(wh) = base_long.iter().find(|h| {
+            h.reason == Reason::Wander && h.from_field <= fa && h.to_field >= fa + 65
+        }) {
+            // Find the first 60f audio sample boundary strictly after fa and before wh.to_field.
+            let boundary = ((fa / 60) + 1) * 60;
+            if boundary > fa && boundary + 5 < wh.to_field {
+                chosen_aud = Some((cf, fa, boundary, wh.to_field));
+                break;
+            }
+        }
+    }
+    let (cf2, _fa2, aud_boundary, hold_end2) =
+        chosen_aud.expect("expected 60f audio boundary inside queued Wander hold");
+    let prev_boundary = aud_boundary - 60;
+    let cancelled_aud = run_interactive(&v6_long_wander, hold_end2 + 120, |f, _| {
+        let n = f + 1;
+        let sample = n.is_multiple_of(60);
+        // Audio stays active through prev_boundary, then drops to zero before aud_boundary
+        // so the aud_boundary sample (while AttractFollowUp is queued!) sees aud_delta == 0.
+        let active_n = n.min(prev_boundary);
+        FieldObservation {
+            visual: Some(if f >= cf2 { title_vis } else { attract_vis }),
+            audible: sample && active_n == n,
+            audio_nonzero_total: sample.then_some(active_n * 100),
+            ai_buffers_total: sample.then_some(n),
+            ..live(f)
+        }
+    });
+    assert!(
+        cancelled_aud
+            .iter()
+            .all(|h| !(h.reason == Reason::AttractFollowUp && h.from_field > cf2)),
+        "audio drop while queued must cancel AttractFollowUp: {:?}",
+        cancelled_aud.iter().filter(|h| h.reason == Reason::AttractFollowUp).collect::<Vec<_>>()
     );
 }

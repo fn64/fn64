@@ -707,6 +707,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 struct Latest {
     hash: Option<u64>,
     lit: bool,
+    visual: Option<driver::visual::FrameVisualSummary>,
     rgba: Vec<u8>,
     size: (usize, usize),
 }
@@ -733,6 +734,11 @@ impl Latest {
                 changed = true;
                 self.hash = Some(hash);
                 self.lit = !capture::is_uniform_rgba(rgba) && capture::is_non_black(rgba);
+                self.visual = if self.lit {
+                    driver::visual::extract(rgba, w as usize, h as usize)
+                } else {
+                    None
+                };
                 self.rgba.clear();
                 self.rgba.extend_from_slice(rgba);
                 self.size = (w as usize, h as usize);
@@ -1383,6 +1389,7 @@ fn run(args: Args, boot: impl FnOnce(Vec<u8>, boot::BootOptions) -> boot::BootIn
                     polled: k == 0 && field_reads > 0,
                     frame_changed: k == 0 && changed,
                     lit_hash: latest.hash.filter(|_| latest.lit),
+                    visual: latest.visual.filter(|_| latest.lit),
                     si_total: second_end.then_some(si_dma),
                     audible: second_end && audio_stats.nonzero_samples > 0,
                     audio_nonzero_total: second_end.then_some(audio_stats.nonzero_samples),

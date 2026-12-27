@@ -129,15 +129,24 @@ One capture by hand:
 ## Experimental controller policy
 
 The default and runtime guard policy stays `policy/explore.toml`. For an
-isolated policy comparison, pass `--policy tools/stage-d/policy/explore-v4.toml`
-or `--policy tools/stage-d/policy/explore-v5.toml` to the probe. `explore-v5.toml`
+isolated policy comparison, pass `--policy tools/stage-d/policy/explore-v4.toml`,
+`--policy tools/stage-d/policy/explore-v5.toml`, or
+`--policy tools/stage-d/policy/explore-v6.toml` to the probe. `explore-v5.toml`
 adds strictly general, opt-in driver and recovery knobs (all defaulting to `v4`
 behavior when omitted): guest-observed neutral release after a read `START`,
 budgeted multi-shot recovery with 30 Hz/brief-fade-safe audio-drop and
 motion-collapse pause detection plus feedback-gated wander-`START` suppression,
 default-first menu `DDOWN` withholding with faster repeatable `B`-first
 `MenuExit`, unread menu `START` retry, silent post-fade relight `START`, and a
-single clean centered `B` `CutsceneSkip` tap inside `[6360, 6600]`. Pass
+single clean centered `B` `CutsceneSkip` tap inside `[6360, 6600]`.
+`explore-v6.toml` adds strictly general, deterministic integer screen-aware
+visual features (`src/driver/visual.rs`, `8×6` tile grid + letterbox/subtitle
+bands computed in-process on changed lit fields) and four opt-in mechanisms
+(all off by default so `v4`/`v5` stay bit-identical): unread menu confirm retry
+(`START`/`A`, capped at 2) with post-cut backoff reset, pulsing-menu default
+`START` confirm + static-backdrop `MenuExit` with `B`-noop vertical-exit sweep,
+attract-exit scene-cut follow-up `START`, and blank-tolerant, visual-gated
+`CutsceneSkip`. Pass
 `--save-chips PATH` on both arms and every role to supply declared Controller
 Pak hardware (see `docs/STAGE-D.md`). Keep cartridge `--save-manifest` usage
 fixed per input. The stock Python runners do not forward the chip table or bind

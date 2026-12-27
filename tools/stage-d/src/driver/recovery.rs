@@ -1,6 +1,11 @@
-use super::{button_mask, FieldObservation, Hold, PolicyError, Reason, B_MASK};
+use super::{
+    button_mask, visual, FieldObservation, Hold, PolicyError, Reason, A_MASK, B_MASK, DDOWN_MASK,
+    DUP_MASK, START_MASK,
+};
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+
+const ATTRACT_FOLLOWUP_CUTOFF: u64 = 6600;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "String")]
@@ -34,6 +39,34 @@ fn default_cutscene_b_tap() -> Button {
     Button(B_MASK)
 }
 
+fn default_12_usize() -> usize {
+    12
+}
+
+fn default_24_u64() -> u64 {
+    24
+}
+
+fn default_75_u64() -> u64 {
+    75
+}
+
+fn default_3_usize() -> usize {
+    3
+}
+
+fn default_32_u8() -> u8 {
+    32
+}
+
+fn default_4500_u64() -> u64 {
+    4500
+}
+
+fn default_6600_u64() -> u64 {
+    6600
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Rules {
@@ -52,6 +85,14 @@ pub(super) struct Rules {
     #[serde(default)]
     menu_allow_sparse_poll: bool,
     menu_max_frames: usize,
+    #[serde(default)]
+    spatial_menu_min_static_tiles: u8,
+    #[serde(default)]
+    menu_b_noop_vertical_sweep: bool,
+    #[serde(default = "default_12_usize")]
+    menu_vertical_sweep_max_steps: usize,
+    #[serde(default = "default_24_u64")]
+    menu_sweep_tap_spacing: u64,
     menu_taps: Vec<Button>,
     #[serde(default)]
     menu_taps_alt: Vec<Button>,
@@ -85,6 +126,14 @@ pub(super) struct Rules {
     start_gap_min_pre_frames: usize,
     #[serde(default = "default_180")]
     start_suppress_quiet_release_fields: u64,
+    #[serde(default)]
+    attract_followup_enabled: bool,
+    #[serde(default = "default_75_u64")]
+    attract_followup_delay: u64,
+    #[serde(default = "default_3_usize")]
+    attract_followup_max: usize,
+    #[serde(default = "default_32_u8")]
+    attract_scene_cut_min_tiles: u8,
     early_start_from: u64,
     early_start_until: u64,
     early_start_cutoff: u64,
@@ -113,6 +162,18 @@ pub(super) struct Rules {
     cutscene_b_min_lit: usize,
     #[serde(default = "default_cutscene_b_tap")]
     cutscene_b_tap: Button,
+    #[serde(default)]
+    cutscene_max_blank_gap: usize,
+    #[serde(default = "default_4500_u64")]
+    cutscene_letterbox_from: u64,
+    #[serde(default = "default_6600_u64")]
+    cutscene_letterbox_until: u64,
+    #[serde(default)]
+    cutscene_letterbox_min_fields: usize,
+    #[serde(default)]
+    cutscene_skip_taps: Vec<Button>,
+    #[serde(default)]
+    cutscene_visual_gate: bool,
     fade_fields: usize,
     poll_gap: usize,
     gap_blank: usize,
@@ -144,6 +205,19 @@ impl Rules {
             && (self.cutscene_b_at == 0
                 || self.cutscene_b_until < self.cutscene_b_at
                 || self.cutscene_b_min_lit == 0);
+        let spatial_menu_bad =
+            usize::from(self.spatial_menu_min_static_tiles) > visual::TILE_COUNT;
+        let menu_sweep_bad = self.menu_b_noop_vertical_sweep
+            && (self.menu_vertical_sweep_max_steps == 0
+                || self.menu_sweep_tap_spacing < release.saturating_add(tap));
+        let attract_bad = self.attract_followup_enabled
+            && (self.attract_followup_delay == 0
+                || self.attract_followup_max == 0
+                || self.attract_scene_cut_min_tiles == 0
+                || usize::from(self.attract_scene_cut_min_tiles) > visual::TILE_COUNT);
+        let letterbox_bad = self.cutscene_letterbox_min_fields > 0
+            && (self.cutscene_letterbox_from == 0
+                || self.cutscene_letterbox_until <= self.cutscene_letterbox_from);
         if self.min_deliveries == 0
             || self.max_interventions == 0
             || self.check_every == 0
@@ -166,6 +240,10 @@ impl Rules {
                 && self.start_suppress_quiet_release_fields == 0)
             || relight_bad
             || cutscene_bad
+            || spatial_menu_bad
+            || menu_sweep_bad
+            || attract_bad
+            || letterbox_bad
             || self.fade_fields == 0
             || self.poll_gap == 0
             || self.settle_fields == 0
@@ -217,6 +295,7 @@ fn max_unpolled_run<'a>(samples: impl IntoIterator<Item = &'a Sample>) -> usize 
 #[derive(Default)]
 struct Sample {
     lit: Option<u64>,
+    visual: Option<visual::FrameVisualSummary>,
     changed: bool,
     polled: bool,
     delivered: Option<u16>,
@@ -229,6 +308,44 @@ pub(super) enum Action {
     Explore,
     Wait,
     Tap(u16, Reason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepStage {
+    Down,
+    StepBackToBottom,
+    ConfirmBottom(u8),
+    Up,
+    StepBackToTop,
+    ConfirmTop(u8),
+    Done,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MenuSweep {
+    backdrop: visual::FrameVisualSummary,
+    stage: SweepStage,
+    next: u64,
+    steps_in_stage: usize,
+    zero_change_streak: u8,
+    extreme_centroid_y: Option<u8>,
+    pre_step_visual: Option<visual::FrameVisualSummary>,
+    awaiting_eval: bool,
+}
+
+impl MenuSweep {
+    fn new(backdrop: visual::FrameVisualSummary, next: u64) -> Self {
+        Self {
+            backdrop,
+            stage: SweepStage::Down,
+            next,
+            steps_in_stage: 0,
+            zero_change_streak: 0,
+            extreme_centroid_y: None,
+            pre_step_visual: None,
+            awaiting_eval: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -247,7 +364,30 @@ enum Phase {
         next: u64,
         index: usize,
     },
+    MenuSweep(MenuSweep),
     Done,
+}
+
+#[derive(Clone, Debug)]
+enum AttractWatch {
+    WatchingForCut {
+        start_field: u64,
+        in_wander: bool,
+        pre_start_uniq: usize,
+        audio_was_active: bool,
+        pre_visual: visual::FrameVisualSummary,
+        in_fade: bool,
+        fade_len: usize,
+    },
+    Settling {
+        cut_field: u64,
+        fire_at: u64,
+        in_wander: bool,
+        pre_start_uniq: usize,
+        audio_was_active: bool,
+        post_visual: visual::FrameVisualSummary,
+        post_hashes: BTreeSet<u64>,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -274,6 +414,14 @@ struct History {
     blank: usize,
     recent_blank_run: usize,
     unbroken_lit_fields: usize,
+    blank_tolerant_lit_fields: usize,
+    letterbox_lit_fields: usize,
+    letterbox_blank_run: usize,
+    dialogue_band_lit_fields: usize,
+    dialogue_band_blank_run: usize,
+    dark_cinematic_lit_fields: usize,
+    dark_cinematic_blank_run: usize,
+    last_visual: Option<visual::FrameVisualSummary>,
     clean_b_delivered: bool,
     unpolled: usize,
     last_gap: Option<u64>,
@@ -294,6 +442,7 @@ struct History {
     ever_had_audio_nonzero: bool,
     audio_drop_watch: Option<AudioDropWatch>,
     start_gap_watch: Option<StartGapWatch>,
+    attract_watch: Option<AttractWatch>,
     pre_tap: BTreeSet<u64>,
     since_tap: BTreeSet<u64>,
 }
@@ -308,8 +457,15 @@ pub(super) struct Recovery {
     prompt_used: bool,
     early_start_used: bool,
     cutscene_b_used: bool,
+    letterbox_skip_used: bool,
+    cutscene_from_letterbox_trigger: bool,
+    cutscene_started_letterbox: bool,
+    cutscene_pre_visual: Option<visual::FrameVisualSummary>,
+    attract_followups_used: usize,
     menu_exit_attempts: usize,
     current_menu_alt: bool,
+    menu_b_pre_visual: Option<visual::FrameVisualSummary>,
+    menu_b_had_blank: bool,
     relight_pending: bool,
     pending_resume_from_nudge: bool,
     pending_audio_resume_from_nudge: bool,
@@ -328,13 +484,24 @@ impl Recovery {
             prompt_used: false,
             early_start_used: false,
             cutscene_b_used: false,
+            letterbox_skip_used: false,
+            cutscene_from_letterbox_trigger: false,
+            cutscene_started_letterbox: false,
+            cutscene_pre_visual: None,
+            attract_followups_used: 0,
             menu_exit_attempts: 0,
             current_menu_alt: false,
+            menu_b_pre_visual: None,
+            menu_b_had_blank: false,
             relight_pending: false,
             pending_resume_from_nudge: false,
             pending_audio_resume_from_nudge: false,
             harmful_start_latched: false,
         }
+    }
+
+    pub(super) fn harmful_start_latched(&self) -> bool {
+        self.harmful_start_latched
     }
 
     fn enter_taps(&mut self, reason: Reason, next: u64) {
@@ -350,14 +517,27 @@ impl Recovery {
         self.relight_pending = false;
         self.pending_resume_from_nudge = false;
         self.pending_audio_resume_from_nudge = false;
+        self.menu_b_pre_visual = None;
+        self.menu_b_had_blank = false;
+        self.cutscene_from_letterbox_trigger = false;
+        self.cutscene_started_letterbox = false;
+        self.cutscene_pre_visual = None;
         self.history.pre_tap.clear();
         self.history.since_tap.clear();
         if count {
             self.interventions_used += 1;
         }
         let budget_done = self.interventions_used >= self.rules.max_interventions;
-        let cutscene_pending = self.rules.cutscene_b_at > 0 && !self.cutscene_b_used;
-        if budget_done && !cutscene_pending && !self.rules.suppress_harmful_wander_start {
+        let cutscene_pending = (self.rules.cutscene_b_at > 0 && !self.cutscene_b_used)
+            || (self.rules.cutscene_letterbox_min_fields > 0 && !self.letterbox_skip_used);
+        let attract_pending = self.rules.attract_followup_enabled
+            && self.attract_followups_used < self.rules.attract_followup_max
+            && now < ATTRACT_FOLLOWUP_CUTOFF;
+        if budget_done
+            && !cutscene_pending
+            && !attract_pending
+            && !self.rules.suppress_harmful_wander_start
+        {
             self.phase = Phase::Done;
         } else {
             self.phase = Phase::Watching;
@@ -371,10 +551,17 @@ impl Recovery {
         self.relight_pending = false;
         self.pending_resume_from_nudge = false;
         self.pending_audio_resume_from_nudge = false;
+        self.menu_b_pre_visual = None;
+        self.menu_b_had_blank = false;
+        self.cutscene_from_letterbox_trigger = false;
+        self.cutscene_started_letterbox = false;
+        self.cutscene_pre_visual = None;
         self.history.pre_tap.clear();
         self.history.since_tap.clear();
         if self.rules.max_interventions == 1
             && self.rules.cutscene_b_at == 0
+            && self.rules.cutscene_letterbox_min_fields == 0
+            && !self.rules.attract_followup_enabled
             && !self.rules.suppress_harmful_wander_start
         {
             self.phase = Phase::Done;
@@ -416,10 +603,24 @@ impl Recovery {
         if matches!(self.phase, Phase::Done) {
             return;
         }
-        let (gap, blank, prev_blank_run, audio_step, gap_triggered) =
-            self.history.record(field, now, obs, hold, wander, &self.rules);
+        let can_attract_followup = self.rules.attract_followup_enabled
+            && !self.harmful_start_latched
+            && self.attract_followups_used < self.rules.attract_followup_max
+            && now < ATTRACT_FOLLOWUP_CUTOFF;
+        let (gap, blank, prev_blank_run, audio_step, gap_triggered) = self.history.record(
+            field,
+            now,
+            obs,
+            hold,
+            wander,
+            &self.rules,
+            can_attract_followup,
+        );
         if gap_triggered && self.rules.suppress_harmful_wander_start {
             self.harmful_start_latched = true;
+        }
+        if self.harmful_start_latched {
+            self.history.attract_watch = None;
         }
 
         let r = &self.rules;
@@ -452,7 +653,8 @@ impl Recovery {
                     {
                         self.harmful_start_latched = true;
                     }
-                    let count = reason != Some(Reason::CutsceneSkip);
+                    let count =
+                        !matches!(reason, Some(Reason::CutsceneSkip | Reason::AttractFollowUp));
                     self.finish_intervention(now, count);
                 }
                 return;
@@ -462,9 +664,25 @@ impl Recovery {
                     self.cancel_without_firing();
                     return;
                 }
-                if reason == Reason::CutsceneSkip && index == 0 && now > r.cutscene_b_until {
-                    self.cancel_without_firing();
-                    return;
+                if reason == Reason::AttractFollowUp && index == 0 {
+                    if now >= ATTRACT_FOLLOWUP_CUTOFF
+                        || !matches!(self.history.attract_watch, Some(AttractWatch::Settling { .. }))
+                    {
+                        self.history.attract_watch = None;
+                        self.cancel_without_firing();
+                        return;
+                    }
+                }
+                if reason == Reason::CutsceneSkip && index == 0 {
+                    let expired = if self.cutscene_from_letterbox_trigger {
+                        now >= r.cutscene_letterbox_until
+                    } else {
+                        now > r.cutscene_b_until
+                    };
+                    if expired {
+                        self.cancel_without_firing();
+                        return;
+                    }
                 }
                 if reason == Reason::AudioResume && index == 0 {
                     if audio_step.is_some_and(|(aud_delta, ai_delta)| aud_delta > 0 || ai_delta == 0)
@@ -479,6 +697,32 @@ impl Recovery {
                         return;
                     }
                 }
+                if reason == Reason::MenuExit && index == 1 && r.menu_b_noop_vertical_sweep {
+                    if obs.lit_hash.is_none() {
+                        self.menu_b_had_blank = true;
+                    }
+                    if now >= next {
+                        if let (Some(pre_b), Some(cur)) =
+                            (self.menu_b_pre_visual, self.history.last_visual)
+                        {
+                            let is_cut = visual::scene_cut_tiles(
+                                &pre_b,
+                                &cur,
+                                visual::SCENE_CUT_TILE_L1,
+                            ) >= 24;
+                            let changed = visual::changed_tile_count(
+                                &pre_b,
+                                &cur,
+                                visual::STATIC_TILE_MAX_L1,
+                            );
+                            if !self.menu_b_had_blank && !is_cut && changed <= 2 {
+                                self.menu_b_pre_visual = None;
+                                self.phase = Phase::MenuSweep(MenuSweep::new(cur, next));
+                                return;
+                            }
+                        }
+                    }
+                }
                 if index > 0 {
                     if let Some(hash) = obs.lit_hash {
                         if !self.history.pre_tap.contains(&hash) {
@@ -486,8 +730,30 @@ impl Recovery {
                         }
                     }
                 }
-                let cancelled_by_motion =
-                    index > 0 && self.history.since_tap.len() >= r.cancel_frames;
+                let cancelled_by_motion = if reason == Reason::CutsceneSkip
+                    && !r.cutscene_skip_taps.is_empty()
+                {
+                    if index == 0 {
+                        false
+                    } else {
+                        let letterbox_cleared = self.cutscene_started_letterbox
+                            && obs.lit_hash.is_some()
+                            && obs
+                                .visual
+                                .is_some_and(|v| !visual::is_letterbox_cutscene(&v));
+                        let fade_started = self.history.recent_blank_run >= 10;
+                        let scene_cut = self
+                            .cutscene_pre_visual
+                            .zip(obs.visual)
+                            .is_some_and(|(pre, cur)| {
+                                visual::scene_cut_tiles(&pre, &cur, visual::SCENE_CUT_TILE_L1)
+                                    >= 32
+                            });
+                        letterbox_cleared || fade_started || scene_cut
+                    }
+                } else {
+                    index > 0 && self.history.since_tap.len() >= r.cancel_frames
+                };
                 let timed_out = now.saturating_sub(next) >= r.fade_fields as u64;
                 if cancelled_by_motion || timed_out {
                     if index > 0 {
@@ -498,15 +764,144 @@ impl Recovery {
                         {
                             self.harmful_start_latched = true;
                         }
-                        let count = reason != Reason::CutsceneSkip;
+                        let count = !matches!(reason, Reason::CutsceneSkip | Reason::AttractFollowUp);
                         self.finish_intervention(now, count);
                     } else {
+                        if reason == Reason::AttractFollowUp {
+                            self.history.attract_watch = None;
+                        }
                         self.cancel_without_firing();
                     }
                 }
                 return;
             }
+            Phase::MenuSweep(mut sweep) => {
+                let left_via_fade = obs.lit_hash.is_none() && self.history.recent_blank_run >= 4;
+                let left_via_cut = obs.visual.is_some_and(|cur| {
+                    visual::scene_cut_tiles(&sweep.backdrop, &cur, visual::SCENE_CUT_TILE_L1) >= 24
+                });
+                let timed_out = now.saturating_sub(sweep.next) >= r.fade_fields as u64;
+                if left_via_fade || left_via_cut || timed_out {
+                    self.finish_intervention(now, true);
+                    return;
+                }
+                if sweep.awaiting_eval && now >= sweep.next {
+                    sweep.awaiting_eval = false;
+                    let stats = sweep.pre_step_visual.zip(self.history.last_visual).and_then(
+                        |(pre, cur)| visual::changed_y_stats(&pre, &cur, visual::STATIC_TILE_MAX_L1),
+                    );
+                    match sweep.stage {
+                        SweepStage::Down => {
+                            if let Some(st) = stats {
+                                sweep.zero_change_streak = 0;
+                                let span = st.max_row.saturating_sub(st.min_row);
+                                let wrapped = sweep.extreme_centroid_y.is_some_and(|max_cy| {
+                                    max_cy >= st.centroid_y_x10.saturating_add(20)
+                                        || (span >= 3
+                                            && max_cy >= st.centroid_y_x10.saturating_add(12))
+                                });
+                                if wrapped {
+                                    sweep.stage = SweepStage::StepBackToBottom;
+                                } else {
+                                    sweep.extreme_centroid_y = Some(
+                                        sweep
+                                            .extreme_centroid_y
+                                            .map_or(st.centroid_y_x10, |m| m.max(st.centroid_y_x10)),
+                                    );
+                                    if sweep.steps_in_stage >= r.menu_vertical_sweep_max_steps {
+                                        sweep.stage = SweepStage::ConfirmBottom(0);
+                                    }
+                                }
+                            } else {
+                                sweep.zero_change_streak = sweep.zero_change_streak.saturating_add(1);
+                                if sweep.zero_change_streak >= 2
+                                    || sweep.steps_in_stage >= r.menu_vertical_sweep_max_steps
+                                {
+                                    sweep.stage = SweepStage::ConfirmBottom(0);
+                                }
+                            }
+                        }
+                        SweepStage::StepBackToBottom => {
+                            sweep.stage = SweepStage::ConfirmBottom(0);
+                        }
+                        SweepStage::ConfirmBottom(0) => {
+                            sweep.stage = SweepStage::ConfirmBottom(1);
+                        }
+                        SweepStage::ConfirmBottom(_) => {
+                            sweep.stage = SweepStage::Up;
+                            sweep.steps_in_stage = 0;
+                            sweep.zero_change_streak = 0;
+                            sweep.extreme_centroid_y = None;
+                        }
+                        SweepStage::Up => {
+                            if let Some(st) = stats {
+                                sweep.zero_change_streak = 0;
+                                let span = st.max_row.saturating_sub(st.min_row);
+                                let wrapped = sweep.extreme_centroid_y.is_some_and(|min_cy| {
+                                    st.centroid_y_x10 >= min_cy.saturating_add(20)
+                                        || (span >= 3
+                                            && st.centroid_y_x10 >= min_cy.saturating_add(12))
+                                });
+                                if wrapped {
+                                    sweep.stage = SweepStage::StepBackToTop;
+                                } else {
+                                    sweep.extreme_centroid_y = Some(
+                                        sweep
+                                            .extreme_centroid_y
+                                            .map_or(st.centroid_y_x10, |m| m.min(st.centroid_y_x10)),
+                                    );
+                                    if sweep.steps_in_stage >= r.menu_vertical_sweep_max_steps {
+                                        sweep.stage = SweepStage::ConfirmTop(0);
+                                    }
+                                }
+                            } else {
+                                sweep.zero_change_streak = sweep.zero_change_streak.saturating_add(1);
+                                if sweep.zero_change_streak >= 2
+                                    || sweep.steps_in_stage >= r.menu_vertical_sweep_max_steps
+                                {
+                                    sweep.stage = SweepStage::ConfirmTop(0);
+                                }
+                            }
+                        }
+                        SweepStage::StepBackToTop => {
+                            sweep.stage = SweepStage::ConfirmTop(0);
+                        }
+                        SweepStage::ConfirmTop(0) => {
+                            sweep.stage = SweepStage::ConfirmTop(1);
+                        }
+                        SweepStage::ConfirmTop(_) | SweepStage::Done => {
+                            sweep.stage = SweepStage::Done;
+                        }
+                    }
+                }
+                if sweep.stage == SweepStage::Done {
+                    self.finish_intervention(now, true);
+                } else {
+                    self.phase = Phase::MenuSweep(sweep);
+                }
+                return;
+            }
             Phase::Done => return,
+        }
+
+        if r.attract_followup_enabled
+            && !self.harmful_start_latched
+            && self.attract_followups_used < r.attract_followup_max
+            && now < ATTRACT_FOLLOWUP_CUTOFF
+        {
+            if let Some(AttractWatch::Settling { fire_at, .. }) = self.history.attract_watch {
+                if now >= fire_at {
+                    if obs.polled && obs.lit_hash.is_some() {
+                        // Keep `attract_watch` active until actual dispatch in `action()` so a
+                        // second scene cut, audio drop, or pause collapse while queued still cancels.
+                        self.history.pre_tap.clear();
+                        self.enter_taps(Reason::AttractFollowUp, now);
+                        return;
+                    } else if now > fire_at.saturating_add(30) {
+                        self.history.attract_watch = None;
+                    }
+                }
+            }
         }
 
         let h = &mut self.history;
@@ -573,14 +968,36 @@ impl Recovery {
         } else if budget_ready && now.is_multiple_of(r.check_every) {
             if let Some(reason) = h.menu(r, self.poll_window_fields).or_else(|| h.shoulder(r)) {
                 reason
+            } else if self.letterbox_cutscene_ready(now, obs) {
+                self.letterbox_skip_used = true;
+                self.cutscene_from_letterbox_trigger = true;
+                self.cutscene_started_letterbox = true;
+                self.cutscene_pre_visual = self.history.last_visual;
+                Reason::CutsceneSkip
             } else if self.cutscene_b_ready(now, obs) {
                 self.cutscene_b_used = true;
+                self.cutscene_from_letterbox_trigger = false;
+                let visual_skip = !r.cutscene_skip_taps.is_empty();
+                self.cutscene_started_letterbox =
+                    visual_skip && obs.visual.is_some_and(|v| visual::is_letterbox_cutscene(&v));
+                self.cutscene_pre_visual = visual_skip.then_some(self.history.last_visual).flatten();
                 Reason::CutsceneSkip
             } else {
                 return;
             }
+        } else if self.letterbox_cutscene_ready(now, obs) {
+            self.letterbox_skip_used = true;
+            self.cutscene_from_letterbox_trigger = true;
+            self.cutscene_started_letterbox = true;
+            self.cutscene_pre_visual = self.history.last_visual;
+            Reason::CutsceneSkip
         } else if self.cutscene_b_ready(now, obs) {
             self.cutscene_b_used = true;
+            self.cutscene_from_letterbox_trigger = false;
+            let visual_skip = !r.cutscene_skip_taps.is_empty();
+            self.cutscene_started_letterbox =
+                visual_skip && obs.visual.is_some_and(|v| visual::is_letterbox_cutscene(&v));
+            self.cutscene_pre_visual = visual_skip.then_some(self.history.last_visual).flatten();
             Reason::CutsceneSkip
         } else {
             return;
@@ -606,22 +1023,79 @@ impl Recovery {
         self.enter_taps(reason, now);
     }
 
+    fn letterbox_cutscene_ready(&self, now: u64, obs: FieldObservation) -> bool {
+        let r = &self.rules;
+        r.cutscene_letterbox_min_fields > 0
+            && !self.letterbox_skip_used
+            && now >= r.cutscene_letterbox_from
+            && now < r.cutscene_letterbox_until
+            && obs.polled
+            && obs.lit_hash.is_some()
+            && self.history.letterbox_lit_fields >= r.cutscene_letterbox_min_fields
+    }
+
     fn cutscene_b_ready(&self, now: u64, obs: FieldObservation) -> bool {
         let r = &self.rules;
+        if r.cutscene_visual_gate {
+            return r.cutscene_b_at > 0
+                && !self.cutscene_b_used
+                && !self.letterbox_skip_used
+                && now >= r.cutscene_b_at
+                && now <= r.cutscene_b_until
+                && obs.polled
+                && obs.lit_hash.is_some()
+                && self.history.blank_tolerant_lit_fields >= r.cutscene_b_min_lit
+                && (self.history.letterbox_lit_fields >= 60
+                    || self.history.dialogue_band_lit_fields >= 120
+                    || (self.history.dark_cinematic_lit_fields >= 180
+                        && self.history.recent_changed_count(180) >= 30));
+        }
+        let lit_count = if r.cutscene_max_blank_gap > 0 {
+            self.history.blank_tolerant_lit_fields
+        } else {
+            self.history.unbroken_lit_fields
+        };
         r.cutscene_b_at > 0
             && !self.cutscene_b_used
             && !self.history.clean_b_delivered
             && now >= r.cutscene_b_at
             && now <= r.cutscene_b_until
             && obs.polled
-            && self.history.unbroken_lit_fields >= r.cutscene_b_min_lit
+            && lit_count >= r.cutscene_b_min_lit
     }
 
     pub(super) fn action(&mut self, field: u64, tap_fields: u64) -> Action {
+        if let Phase::MenuSweep(sweep) = &mut self.phase {
+            if field < sweep.next {
+                return Action::Wait;
+            }
+            let btn = match sweep.stage {
+                SweepStage::Down => DDOWN_MASK,
+                SweepStage::StepBackToBottom => DUP_MASK,
+                SweepStage::ConfirmBottom(0) => START_MASK,
+                SweepStage::ConfirmBottom(_) => A_MASK,
+                SweepStage::Up => DUP_MASK,
+                SweepStage::StepBackToTop => DDOWN_MASK,
+                SweepStage::ConfirmTop(0) => START_MASK,
+                SweepStage::ConfirmTop(_) => A_MASK,
+                SweepStage::Done => {
+                    self.finish_intervention(field, true);
+                    return Action::Explore;
+                }
+            };
+            sweep.pre_step_visual = self.history.last_visual;
+            sweep.awaiting_eval = true;
+            if matches!(sweep.stage, SweepStage::Down | SweepStage::Up) {
+                sweep.steps_in_stage += 1;
+            }
+            sweep.next = field + self.rules.menu_sweep_tap_spacing;
+            return Action::Tap(btn, Reason::MenuExit);
+        }
         let (reason, next, index) = match &mut self.phase {
             Phase::Watching | Phase::Done => return Action::Explore,
             Phase::Fading { .. } | Phase::Rest { .. } => return Action::Wait,
             Phase::Taps { reason, next, index } => (reason, next, index),
+            Phase::MenuSweep(_) => unreachable!("handled above"),
         };
         let r = &self.rules;
         if *reason == Reason::EarlyStart && field.saturating_add(tap_fields) >= r.early_start_cutoff
@@ -629,9 +1103,26 @@ impl Recovery {
             self.cancel_without_firing();
             return Action::Explore;
         }
-        if *reason == Reason::CutsceneSkip && *index == 0 && field > r.cutscene_b_until {
-            self.cancel_without_firing();
-            return Action::Explore;
+        if *reason == Reason::AttractFollowUp && *index == 0 {
+            if field.saturating_add(tap_fields) >= ATTRACT_FOLLOWUP_CUTOFF
+                || self.harmful_start_latched
+                || !matches!(self.history.attract_watch, Some(AttractWatch::Settling { .. }))
+            {
+                self.history.attract_watch = None;
+                self.cancel_without_firing();
+                return Action::Explore;
+            }
+        }
+        if *reason == Reason::CutsceneSkip && *index == 0 {
+            let expired = if self.cutscene_from_letterbox_trigger {
+                field >= r.cutscene_letterbox_until
+            } else {
+                field > r.cutscene_b_until
+            };
+            if expired {
+                self.cancel_without_firing();
+                return Action::Explore;
+            }
         }
         if field < *next {
             return Action::Wait;
@@ -654,14 +1145,31 @@ impl Recovery {
                     std::slice::from_ref(&r.skip_tap)
                 }
             }
-            Reason::CutsceneSkip => std::slice::from_ref(&r.cutscene_b_tap),
-            Reason::EarlyStart | Reason::AudioResume | Reason::Skip => {
+            Reason::CutsceneSkip => {
+                if !r.cutscene_skip_taps.is_empty() {
+                    &r.cutscene_skip_taps[..]
+                } else {
+                    std::slice::from_ref(&r.cutscene_b_tap)
+                }
+            }
+            Reason::EarlyStart | Reason::AudioResume | Reason::Skip | Reason::AttractFollowUp => {
                 std::slice::from_ref(&r.skip_tap)
             }
             _ => unreachable!("not a recovery tap"),
         };
+        if *reason == Reason::CutsceneSkip && !r.cutscene_skip_taps.is_empty() {
+            while *index < taps.len() && taps[*index].0 == START_MASK && self.harmful_start_latched
+            {
+                *index += 1;
+            }
+            if *index >= taps.len() {
+                self.finish_intervention(field, false);
+                return Action::Explore;
+            }
+        }
         let tap_reason = *reason;
-        let action = Action::Tap(taps[*index].0, tap_reason);
+        let btn = taps[*index].0;
+        let action = Action::Tap(btn, tap_reason);
         self.history.since_tap.clear();
         if tap_reason == Reason::AudioResume
             && r.suppress_harmful_wander_start
@@ -672,8 +1180,18 @@ impl Recovery {
         if tap_reason == Reason::Skip {
             self.relight_pending = false;
         }
+        if tap_reason == Reason::AttractFollowUp {
+            self.history.attract_watch = None;
+            self.attract_followups_used += 1;
+        }
         if tap_reason == Reason::MenuExit && *index == 0 {
             self.menu_exit_attempts += 1;
+            if r.menu_b_noop_vertical_sweep && btn == B_MASK {
+                self.menu_b_pre_visual = self.history.last_visual;
+                self.menu_b_had_blank = false;
+            } else {
+                self.menu_b_pre_visual = None;
+            }
         }
         *index += 1;
         *next = field + r.tap_spacing;
@@ -696,6 +1214,7 @@ impl History {
         hold: Option<Hold>,
         wander: u64,
         r: &Rules,
+        can_attract_followup: bool,
     ) -> (usize, usize, usize, Option<(u64, u64)>, bool) {
         let mut gap_triggered = false;
         let delivered =
@@ -706,8 +1225,36 @@ impl History {
             if hold.pad.buttons == B_MASK && hold.pad.stick_x == 0 && hold.pad.stick_y == 0 {
                 self.clean_b_delivered = true;
             }
+            if hold.pad.buttons == r.skip_tap.0 && !is_explore_reason(hold.reason) {
+                self.attract_watch = None;
+            }
             if hold.pad.buttons == r.skip_tap.0 && is_explore_reason(hold.reason) {
                 self.last_start_delivered = Some(now);
+                if can_attract_followup
+                    && matches!(hold.reason, Reason::Nudge | Reason::Waiting)
+                {
+                    if let Some(pre_v) = self.last_visual.or(obs.visual) {
+                        let pre_start_uniq = if self.samples.len() >= r.pause_window {
+                            let start = self.samples.len() - r.pause_window;
+                            self.samples
+                                .range(start..)
+                                .filter_map(|s| s.lit)
+                                .collect::<BTreeSet<_>>()
+                                .len()
+                        } else {
+                            0
+                        };
+                        self.attract_watch = Some(AttractWatch::WatchingForCut {
+                            start_field: now,
+                            in_wander: hold.from_field >= wander,
+                            pre_start_uniq,
+                            audio_was_active: self.audio_active_fields >= r.audio_drop_pre_fields,
+                            pre_visual: pre_v,
+                            in_fade: false,
+                            fade_len: 0,
+                        });
+                    }
+                }
                 if hold.from_field >= wander && self.audio_active_fields >= r.audio_drop_pre_fields
                 {
                     self.audio_drop_watch = Some(AudioDropWatch {
@@ -781,6 +1328,62 @@ impl History {
         } else {
             0
         };
+        if obs.lit_hash.is_some() {
+            self.blank_tolerant_lit_fields = self.blank_tolerant_lit_fields.saturating_add(1);
+            if let Some(v) = obs.visual {
+                self.last_visual = Some(v);
+                self.letterbox_blank_run = 0;
+                if visual::is_letterbox_cutscene(&v) {
+                    self.letterbox_lit_fields = self.letterbox_lit_fields.saturating_add(1);
+                } else {
+                    self.letterbox_lit_fields = 0;
+                }
+                self.dialogue_band_blank_run = 0;
+                let prev_30 = self
+                    .samples
+                    .len()
+                    .checked_sub(30)
+                    .and_then(|i| self.samples[i].visual);
+                let static_bottom = prev_30
+                    .is_some_and(|pv| visual::bottom_row_static_tiles(&v, &pv, 10) >= 6);
+                let dialogue_now = v.bot_band_bright_pct >= 2
+                    && v.bot_band_bright_pct <= 45
+                    && v.mid_dark_pct < 90
+                    && (v.bot_band_dark_pct >= 40
+                        || (v.bot_band_dark_pct >= 25 && static_bottom));
+                if dialogue_now {
+                    self.dialogue_band_lit_fields = self.dialogue_band_lit_fields.saturating_add(1);
+                } else {
+                    self.dialogue_band_lit_fields = 0;
+                }
+                self.dark_cinematic_blank_run = 0;
+                if v.mid_dark_pct >= 75 {
+                    self.dark_cinematic_lit_fields = self.dark_cinematic_lit_fields.saturating_add(1);
+                } else {
+                    self.dark_cinematic_lit_fields = 0;
+                }
+            } else {
+                self.letterbox_lit_fields = 0;
+                self.dialogue_band_lit_fields = 0;
+                self.dark_cinematic_lit_fields = 0;
+            }
+        } else {
+            if r.cutscene_max_blank_gap == 0 || self.recent_blank_run > r.cutscene_max_blank_gap {
+                self.blank_tolerant_lit_fields = 0;
+            }
+            self.letterbox_blank_run += 1;
+            if self.letterbox_blank_run > r.cutscene_max_blank_gap {
+                self.letterbox_lit_fields = 0;
+            }
+            self.dialogue_band_blank_run += 1;
+            if self.dialogue_band_blank_run > r.cutscene_max_blank_gap {
+                self.dialogue_band_lit_fields = 0;
+            }
+            self.dark_cinematic_blank_run += 1;
+            if self.dark_cinematic_blank_run > r.cutscene_max_blank_gap {
+                self.dark_cinematic_lit_fields = 0;
+            }
+        }
         let next_unpolled = if obs.polled { 0 } else { self.unpolled + 1 };
         let lost_poll = if r.audio_drop_max_unpolled == 0 {
             !obs.polled
@@ -801,6 +1404,7 @@ impl History {
         }
         self.samples.push_back(Sample {
             lit: obs.lit_hash,
+            visual: obs.visual,
             changed: obs.frame_changed,
             polled: obs.polled,
             delivered: delivered.map(|b| b.pad.buttons),
@@ -928,7 +1532,147 @@ impl History {
             blank + usize::from(obs.lit_hash.is_none())
         };
         self.unpolled = next_unpolled;
+        if let Some(watch) = self.attract_watch.take() {
+            let next_watch = match watch {
+                AttractWatch::WatchingForCut {
+                    start_field,
+                    in_wander,
+                    pre_start_uniq,
+                    audio_was_active,
+                    pre_visual,
+                    mut in_fade,
+                    mut fade_len,
+                } => {
+                    let elapsed = now.saturating_sub(start_field);
+                    if !can_attract_followup {
+                        None
+                    } else if obs.lit_hash.is_none() {
+                        if elapsed <= 45 || in_fade {
+                            in_fade = true;
+                            fade_len += 1;
+                            if fade_len <= 90 {
+                                Some(AttractWatch::WatchingForCut {
+                                    start_field,
+                                    in_wander,
+                                    pre_start_uniq,
+                                    audio_was_active,
+                                    pre_visual,
+                                    in_fade,
+                                    fade_len,
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else if in_fade && fade_len >= 10 {
+                        obs.visual.map(|cur_v| AttractWatch::Settling {
+                            cut_field: now,
+                            fire_at: now.saturating_add(r.attract_followup_delay),
+                            in_wander,
+                            pre_start_uniq,
+                            audio_was_active,
+                            post_visual: cur_v,
+                            post_hashes: obs.lit_hash.into_iter().collect(),
+                        })
+                    } else if (4..=45).contains(&elapsed) {
+                        let cut_hit = obs.visual.is_some_and(|cur_v| {
+                            visual::scene_cut_tiles(
+                                &pre_visual,
+                                &cur_v,
+                                visual::SCENE_CUT_TILE_L1,
+                            ) >= r.attract_scene_cut_min_tiles
+                        });
+                        if cut_hit {
+                            Some(AttractWatch::Settling {
+                                cut_field: now,
+                                fire_at: now.saturating_add(r.attract_followup_delay),
+                                in_wander,
+                                pre_start_uniq,
+                                audio_was_active,
+                                post_visual: obs.visual.expect("checked"),
+                                post_hashes: obs.lit_hash.into_iter().collect(),
+                            })
+                        } else {
+                            Some(AttractWatch::WatchingForCut {
+                                start_field,
+                                in_wander,
+                                pre_start_uniq,
+                                audio_was_active,
+                                pre_visual,
+                                in_fade: false,
+                                fade_len: 0,
+                            })
+                        }
+                    } else if elapsed < 4 {
+                        Some(AttractWatch::WatchingForCut {
+                            start_field,
+                            in_wander,
+                            pre_start_uniq,
+                            audio_was_active,
+                            pre_visual,
+                            in_fade,
+                            fade_len,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                AttractWatch::Settling {
+                    cut_field,
+                    fire_at,
+                    in_wander,
+                    pre_start_uniq,
+                    audio_was_active,
+                    post_visual,
+                    mut post_hashes,
+                } => {
+                    let audio_dropped = self
+                        .audio_drop_watch
+                        .is_some_and(|w| w.silence_started)
+                        || (audio_was_active
+                            && audio_step.is_some_and(|(aud_d, ai_d)| aud_d == 0 && ai_d > 0));
+                    if let Some(h) = obs.lit_hash {
+                        post_hashes.insert(h);
+                    }
+                    let pause_collapsed = in_wander
+                        && r.pause_collapse_min_pre > 0
+                        && pre_start_uniq >= r.pause_collapse_min_pre
+                        && now >= cut_field.saturating_add(30)
+                        && post_hashes.len() <= 1;
+                    let second_cut = now >= cut_field.saturating_add(10)
+                        && (self.recent_blank_run >= 4
+                            || obs.visual.is_some_and(|cur_v| {
+                                visual::scene_cut_tiles(
+                                    &post_visual,
+                                    &cur_v,
+                                    visual::SCENE_CUT_TILE_L1,
+                                ) >= r.attract_scene_cut_min_tiles
+                            }));
+                    if !can_attract_followup || audio_dropped || pause_collapsed || second_cut {
+                        None
+                    } else {
+                        Some(AttractWatch::Settling {
+                            cut_field,
+                            fire_at,
+                            in_wander,
+                            pre_start_uniq,
+                            audio_was_active,
+                            post_visual,
+                            post_hashes,
+                        })
+                    }
+                }
+            };
+            self.attract_watch = next_watch;
+        }
         (gap, blank, prev_blank_run, audio_step, gap_triggered)
+    }
+
+    fn recent_changed_count(&self, window: usize) -> usize {
+        let start = self.samples.len().saturating_sub(window);
+        self.samples.range(start..).filter(|s| s.changed).count()
     }
 
     fn early_start(&self, now: u64, polled: bool, r: &Rules) -> bool {
@@ -1034,6 +1778,44 @@ impl History {
                         .len();
                     if (2..=r.menu_max_frames).contains(&frames) {
                         return Some(Reason::MenuExit);
+                    }
+                    if r.spatial_menu_min_static_tiles > 0 && frames >= 2 {
+                        if let Some(ref_v) = s[start].visual {
+                            let mut moved = [false; visual::TILE_COUNT];
+                            let mut saw_check = false;
+                            let mut idx = start + 60;
+                            while idx < s.len() {
+                                if let Some(v) = s[idx].visual {
+                                    saw_check = true;
+                                    for (t, m) in moved.iter_mut().enumerate() {
+                                        if !*m
+                                            && visual::tile_l1(ref_v.tiles[t], v.tiles[t])
+                                                > visual::STATIC_TILE_MAX_L1
+                                        {
+                                            *m = true;
+                                        }
+                                    }
+                                }
+                                idx += 60;
+                            }
+                            if let Some(last_v) = s.back().and_then(|x| x.visual) {
+                                saw_check = true;
+                                for (t, m) in moved.iter_mut().enumerate() {
+                                    if !*m
+                                        && visual::tile_l1(ref_v.tiles[t], last_v.tiles[t])
+                                            > visual::STATIC_TILE_MAX_L1
+                                    {
+                                        *m = true;
+                                    }
+                                }
+                            }
+                            if saw_check {
+                                let static_count = moved.iter().filter(|&&m| !m).count() as u8;
+                                if static_count >= r.spatial_menu_min_static_tiles {
+                                    return Some(Reason::MenuExit);
+                                }
+                            }
+                        }
                     }
                 }
             }

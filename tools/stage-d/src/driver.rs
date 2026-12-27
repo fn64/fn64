@@ -7,9 +7,11 @@
 //! seeded PRNG, so a replay of the same ROM makes the same decisions.
 
 mod recovery;
+pub mod visual;
 use recovery::{Recovery, Rules};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, VecDeque};
 
 pub const POLICY_SCHEMA: &str = "fn64.stage-d.policy.v1";
 pub const FIELDS_PER_SECOND: u64 = 60;
@@ -17,7 +19,18 @@ pub const FIELDS_PER_SECOND: u64 = 60;
 const A_MASK: u16 = 0x8000;
 const B_MASK: u16 = 0x4000;
 const START_MASK: u16 = 0x1000;
+const DUP_MASK: u16 = 0x0800;
+const DDOWN_MASK: u16 = 0x0400;
+const DRIGHT_MASK: u16 = 0x0100;
 const DPAD_MASK: u16 = 0x0f00;
+
+fn default_two_u8() -> u8 {
+    2
+}
+
+fn default_scene_cut_min_tiles() -> u8 {
+    32
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PadState {
@@ -70,9 +83,19 @@ struct RawPolicy {
     #[serde(default)]
     retry_unread_menu_start: bool,
     #[serde(default)]
+    retry_unread_menu_confirm: bool,
+    #[serde(default = "default_two_u8")]
+    max_unread_confirm_retries: u8,
+    #[serde(default)]
+    reset_menu_backoff_on_cut: bool,
+    #[serde(default = "default_scene_cut_min_tiles")]
+    scene_cut_min_tiles: u8,
+    #[serde(default)]
     confirm_before_dpad: bool,
     #[serde(default)]
     confirm_before_dpad_animated: bool,
+    #[serde(default)]
+    confirm_pulsing_menu_before_dpad: bool,
     wander: RawWander,
     recovery: Option<Rules>,
 }
@@ -109,8 +132,13 @@ pub struct Policy {
     menu_taps: Vec<u16>,
     require_neutral_poll_after_start: bool,
     retry_unread_menu_start: bool,
+    retry_unread_menu_confirm: bool,
+    max_unread_confirm_retries: u8,
+    reset_menu_backoff_on_cut: bool,
+    scene_cut_min_tiles: u8,
     confirm_before_dpad: bool,
     confirm_before_dpad_animated: bool,
+    confirm_pulsing_menu_before_dpad: bool,
     wander_hold_min: u64,
     wander_hold_max: u64,
     stick_magnitude: i8,
@@ -173,6 +201,15 @@ impl Policy {
             return Err(PolicyError::Invalid(
                 "confirm_before_dpad_animated requires confirm_before_dpad",
             ));
+        }
+        if raw.retry_unread_menu_confirm && raw.max_unread_confirm_retries == 0 {
+            return Err(PolicyError::Invalid(
+                "max_unread_confirm_retries must be > 0 when retry_unread_menu_confirm is enabled",
+            ));
+        }
+        if raw.scene_cut_min_tiles == 0 || usize::from(raw.scene_cut_min_tiles) > visual::TILE_COUNT
+        {
+            return Err(PolicyError::Invalid("scene_cut_min_tiles must be in 1..=48"));
         }
         let menu_taps = masks(&raw.menu_taps)?;
         let waiting_taps = masks(&raw.wander.waiting_taps)?;
@@ -244,8 +281,13 @@ impl Policy {
             menu_taps,
             require_neutral_poll_after_start: raw.require_neutral_poll_after_start,
             retry_unread_menu_start: raw.retry_unread_menu_start,
+            retry_unread_menu_confirm: raw.retry_unread_menu_confirm,
+            max_unread_confirm_retries: raw.max_unread_confirm_retries,
+            reset_menu_backoff_on_cut: raw.reset_menu_backoff_on_cut,
+            scene_cut_min_tiles: raw.scene_cut_min_tiles,
             confirm_before_dpad: raw.confirm_before_dpad,
             confirm_before_dpad_animated: raw.confirm_before_dpad_animated,
+            confirm_pulsing_menu_before_dpad: raw.confirm_pulsing_menu_before_dpad,
             wander_hold_min,
             wander_hold_max,
             stick_magnitude: raw.wander.stick_magnitude,
@@ -264,6 +306,7 @@ pub struct FieldObservation {
     pub polled: bool,
     pub frame_changed: bool,
     pub lit_hash: Option<u64>,
+    pub visual: Option<visual::FrameVisualSummary>,
     pub audible: bool,
     pub si_total: Option<u64>,
     pub audio_nonzero_total: Option<u64>,
@@ -289,6 +332,7 @@ pub enum Reason {
     AudioResume,
     Skip,
     CutsceneSkip,
+    AttractFollowUp,
     /// A `--pad-from` reader's press.
     #[allow(dead_code)] // as below
     Recipe,
@@ -323,6 +367,29 @@ impl Rng {
     }
 }
 
+struct PulsingAProbe {
+    pre_hashes: BTreeSet<u64>,
+    pre_visual: visual::FrameVisualSummary,
+    check_from: u64,
+    check_until: u64,
+    saw_change: bool,
+}
+
+struct PulsingMenuWatch {
+    cut_field: u64,
+    cut_visual: visual::FrameVisualSummary,
+    recent_hashes: VecDeque<u64>,
+    a_probe: Option<PulsingAProbe>,
+    replace_next_dright: bool,
+}
+
+struct PendingWanderStartCut {
+    pre_visual: visual::FrameVisualSummary,
+    check_from: u64,
+    check_until: u64,
+    saw_blank: bool,
+}
+
 pub struct Driver {
     policy: Policy,
     recovery: Option<Recovery>,
@@ -342,12 +409,25 @@ pub struct Driver {
     current_hold_read: bool,
     awaiting_neutral_poll: bool,
     last_lit_hash: Option<u64>,
+    last_visual: Option<visual::FrameVisualSummary>,
     menu_static_hash: Option<u64>,
     menu_static_run: u64,
     pending_confirm_hash: Option<u64>,
     pre_confirm_hash: Option<u64>,
     confirm_check_from: u64,
     confirm_seen_other_lit: bool,
+    consecutive_unread_retries: u8,
+    menu_blank_run: u64,
+    menu_unpolled_run: u64,
+    pending_poll_gap_cut: bool,
+    pending_confirm_visual: Option<visual::FrameVisualSummary>,
+    pre_confirm_visual: Option<visual::FrameVisualSummary>,
+    confirm_visual_check_from: u64,
+    confirm_visual_check_until: u64,
+    post_cut_confirm_armed: bool,
+    pending_wander_start_visual: Option<visual::FrameVisualSummary>,
+    pending_wander_start_cut: Option<PendingWanderStartCut>,
+    pulsing_watch: Option<PulsingMenuWatch>,
 }
 
 impl Driver {
@@ -372,33 +452,64 @@ impl Driver {
             current_hold_read: false,
             awaiting_neutral_poll: false,
             last_lit_hash: None,
+            last_visual: None,
             menu_static_hash: None,
             menu_static_run: 0,
             pending_confirm_hash: None,
             pre_confirm_hash: None,
             confirm_check_from: 0,
             confirm_seen_other_lit: false,
+            consecutive_unread_retries: 0,
+            menu_blank_run: 0,
+            menu_unpolled_run: 0,
+            pending_poll_gap_cut: false,
+            pending_confirm_visual: None,
+            pre_confirm_visual: None,
+            confirm_visual_check_from: 0,
+            confirm_visual_check_until: 0,
+            post_cut_confirm_armed: false,
+            pending_wander_start_visual: None,
+            pending_wander_start_cut: None,
+            pulsing_watch: None,
         }
     }
 
+    fn arm_post_cut_menu_reset(&mut self) {
+        self.nudge_interval = self.policy.nudge_initial_fields;
+        self.prev_nudge_interval = self.policy.nudge_initial_fields;
+        self.post_cut_confirm_armed = true;
+    }
 
     /// Fold in what happened during `field`.
     pub fn observe(&mut self, field: u64, obs: FieldObservation) {
         if let Some(recovery) = &mut self.recovery {
             recovery.observe(field, obs, self.current, self.policy.menu_until_field);
         }
+        let prev_unpolled = self.menu_unpolled_run;
         if obs.polled {
             self.last_poll = Some(field);
+            self.menu_unpolled_run = 0;
             if self.current.is_some() {
                 self.current_hold_read = true;
             } else {
                 self.awaiting_neutral_poll = false;
             }
+        } else {
+            self.menu_unpolled_run = self.menu_unpolled_run.saturating_add(1);
         }
         if obs.frame_changed {
             self.static_since = field + 1;
         }
+        let prev_blank = self.menu_blank_run;
+        if obs.lit_hash.is_none() {
+            self.menu_blank_run = self.menu_blank_run.saturating_add(1);
+        } else {
+            self.menu_blank_run = 0;
+        }
         self.last_lit_hash = obs.lit_hash;
+        if let Some(v) = obs.visual {
+            self.last_visual = Some(v);
+        }
         match obs.lit_hash {
             Some(hash) if Some(hash) == self.menu_static_hash => {
                 self.menu_static_run = self.menu_static_run.saturating_add(1);
@@ -424,6 +535,111 @@ impl Driver {
                 }
             }
         }
+        if self.policy.reset_menu_backoff_on_cut && field < self.policy.menu_until_field {
+            if obs.polled && prev_unpolled >= 60 && self.last_hold_start.is_some() {
+                self.pending_poll_gap_cut = true;
+            }
+            if obs.lit_hash.is_some()
+                && self.last_hold_start.is_some()
+                && (prev_blank >= 30 || self.pending_poll_gap_cut)
+            {
+                self.pending_poll_gap_cut = false;
+                self.pre_confirm_visual = None;
+                self.arm_post_cut_menu_reset();
+            } else if let Some(pre_v) = self.pre_confirm_visual {
+                if field > self.confirm_visual_check_until {
+                    self.pre_confirm_visual = None;
+                } else if field >= self.confirm_visual_check_from {
+                    if let Some(cur_v) = obs.visual {
+                        if visual::scene_cut_tiles(&pre_v, &cur_v, visual::SCENE_CUT_TILE_L1)
+                            >= self.policy.scene_cut_min_tiles
+                        {
+                            self.pre_confirm_visual = None;
+                            self.arm_post_cut_menu_reset();
+                        }
+                    }
+                }
+            }
+        }
+        if self.policy.confirm_pulsing_menu_before_dpad {
+            if let Some(mut cut_watch) = self.pending_wander_start_cut.take() {
+                if obs.lit_hash.is_none() {
+                    cut_watch.saw_blank = true;
+                }
+                if field <= cut_watch.check_until {
+                    let triggered = field >= cut_watch.check_from
+                        && obs.lit_hash.is_some()
+                        && obs.visual.is_some_and(|cur_v| {
+                            cut_watch.saw_blank
+                                || visual::scene_cut_tiles(
+                                    &cut_watch.pre_visual,
+                                    &cur_v,
+                                    visual::SCENE_CUT_TILE_L1,
+                                ) >= self.policy.scene_cut_min_tiles
+                        });
+                    if triggered {
+                        let cur_v = obs.visual.expect("checked above");
+                        self.pulsing_watch = Some(PulsingMenuWatch {
+                            cut_field: field,
+                            cut_visual: cur_v,
+                            recent_hashes: obs.lit_hash.into_iter().collect(),
+                            a_probe: None,
+                            replace_next_dright: false,
+                        });
+                    } else {
+                        self.pending_wander_start_cut = Some(cut_watch);
+                    }
+                }
+            }
+            let mut clear_pulsing = false;
+            if let Some(pw) = &mut self.pulsing_watch {
+                if let Some(h) = obs.lit_hash {
+                    if pw.recent_hashes.len() == 90 {
+                        pw.recent_hashes.pop_front();
+                    }
+                    pw.recent_hashes.push_back(h);
+                }
+                if let Some(cur_v) = obs.visual {
+                    if visual::scene_cut_tiles(&pw.cut_visual, &cur_v, visual::SCENE_CUT_TILE_L1)
+                        >= 24
+                    {
+                        clear_pulsing = true;
+                    }
+                }
+                if !clear_pulsing {
+                    if let Some(probe) = &mut pw.a_probe {
+                        if field >= probe.check_from && field <= probe.check_until {
+                            if obs.lit_hash.is_none() {
+                                probe.saw_change = true;
+                            } else if let Some(cur_v) = obs.visual {
+                                let new_hash = obs
+                                    .lit_hash
+                                    .is_some_and(|h| !probe.pre_hashes.contains(&h));
+                                let changed = visual::changed_tile_count(
+                                    &probe.pre_visual,
+                                    &cur_v,
+                                    visual::STATIC_TILE_MAX_L1,
+                                );
+                                if new_hash && changed > 1 {
+                                    probe.saw_change = true;
+                                }
+                            } else {
+                                probe.saw_change = true;
+                            }
+                        }
+                        if field >= probe.check_until {
+                            if !probe.saw_change {
+                                pw.replace_next_dright = true;
+                            }
+                            pw.a_probe = None;
+                        }
+                    }
+                }
+            }
+            if clear_pulsing {
+                self.pulsing_watch = None;
+            }
+        }
     }
 
     fn polling(&self, field: u64) -> bool {
@@ -442,6 +658,18 @@ impl Driver {
         self.pending_confirm_hash = None;
         self.pre_confirm_hash = None;
         self.confirm_seen_other_lit = false;
+        self.pending_confirm_visual = None;
+        self.pending_wander_start_visual = None;
+        if self.policy.confirm_pulsing_menu_before_dpad
+            && field >= self.policy.menu_until_field
+            && pad.buttons == START_MASK
+            && !self
+                .recovery
+                .as_ref()
+                .is_some_and(Recovery::harmful_start_latched)
+        {
+            self.pending_wander_start_visual = self.last_visual;
+        }
         self.last_hold_start = Some(field);
         // A wait or wander hold restarts the static clock so the same still
         // frame does not trigger back-to-back taps.
@@ -470,7 +698,26 @@ impl Driver {
             {
                 self.awaiting_neutral_poll = true;
             }
-            if self.policy.retry_unread_menu_start
+            if self.policy.retry_unread_menu_confirm {
+                if was_read {
+                    self.consecutive_unread_retries = 0;
+                    if h.from_field < self.policy.menu_until_field
+                        && (h.pad.buttons == START_MASK || h.pad.buttons == A_MASK)
+                    {
+                        self.post_cut_confirm_armed = false;
+                    }
+                } else if h.from_field < self.policy.menu_until_field
+                    && matches!(h.reason, Reason::Waiting | Reason::Nudge)
+                    && (h.pad.buttons == START_MASK || h.pad.buttons == A_MASK)
+                    && self.consecutive_unread_retries < self.policy.max_unread_confirm_retries
+                {
+                    self.menu_cursor = self.menu_cursor.saturating_sub(1);
+                    self.nudge_interval = self.prev_nudge_interval;
+                    self.consecutive_unread_retries += 1;
+                } else {
+                    self.consecutive_unread_retries = 0;
+                }
+            } else if self.policy.retry_unread_menu_start
                 && !was_read
                 && h.from_field < self.policy.menu_until_field
                 && matches!(h.reason, Reason::Waiting | Reason::Nudge)
@@ -485,8 +732,28 @@ impl Driver {
                     self.confirm_check_from = h.to_field + self.policy.release_fields;
                     self.confirm_seen_other_lit = false;
                 }
+                if let Some(vis) = self.pending_confirm_visual.take() {
+                    self.pre_confirm_visual = Some(vis);
+                    self.confirm_visual_check_from = h.to_field + self.policy.release_fields;
+                    self.confirm_visual_check_until = h.to_field + 90;
+                }
+                if let Some(vis) = self.pending_wander_start_visual.take() {
+                    self.pending_wander_start_cut = Some(PendingWanderStartCut {
+                        pre_visual: vis,
+                        check_from: h.from_field + 4,
+                        check_until: h.to_field + 60,
+                        saw_blank: false,
+                    });
+                }
             } else {
                 self.pending_confirm_hash = None;
+                self.pending_confirm_visual = None;
+                self.pending_wander_start_visual = None;
+                if let Some(pw) = &mut self.pulsing_watch {
+                    if h.pad.buttons == A_MASK && h.reason == Reason::Nudge {
+                        pw.a_probe = None;
+                    }
+                }
             }
         }
         if field < self.next_free
@@ -512,16 +779,21 @@ impl Driver {
             let is_waiting = self.waiting(field);
             if is_waiting || since_last >= self.nudge_interval {
                 let mut b = p.menu_taps[self.menu_cursor % p.menu_taps.len()];
-                let withhold_dpad = p.confirm_before_dpad
+                let withhold_dpad_hash = p.confirm_before_dpad
                     && (b & DPAD_MASK) != 0
                     && self.pre_confirm_hash.is_some()
                     && self.confirm_seen_other_lit
                     && self.last_lit_hash.is_some()
                     && (p.confirm_before_dpad_animated
                         || (is_waiting && self.menu_static_run >= p.static_fields));
-                if withhold_dpad {
+                let withhold_dpad_cut = p.reset_menu_backoff_on_cut
+                    && (b & DPAD_MASK) != 0
+                    && self.post_cut_confirm_armed
+                    && self.last_lit_hash.is_some();
+                if withhold_dpad_hash || withhold_dpad_cut {
                     self.menu_cursor += 1;
                     b = p.menu_taps[self.menu_cursor % p.menu_taps.len()];
+                    self.post_cut_confirm_armed = false;
                 }
                 self.menu_cursor += 1;
                 self.prev_nudge_interval = self.nudge_interval;
@@ -543,8 +815,16 @@ impl Driver {
                 } else {
                     None
                 };
+                let confirm_visual = if p.reset_menu_backoff_on_cut
+                    && (b == A_MASK || b == START_MASK)
+                {
+                    self.last_visual
+                } else {
+                    None
+                };
                 let hold = self.tap(field, b, reason);
                 self.pending_confirm_hash = confirm_hash;
+                self.pending_confirm_visual = confirm_visual;
                 Some(hold)
             } else {
                 None
@@ -560,9 +840,56 @@ impl Driver {
                 .map_or_else(|| field.saturating_sub(p.menu_until_field), |s| field.saturating_sub(s));
             since >= every
         }) {
-            let b = p.wander_nudge_taps[self.wander_nudge_cursor % p.wander_nudge_taps.len()];
+            let mut b = p.wander_nudge_taps[self.wander_nudge_cursor % p.wander_nudge_taps.len()];
             self.wander_nudge_cursor += 1;
             self.last_wander_nudge = Some(field);
+            if p.confirm_pulsing_menu_before_dpad {
+                if b == DRIGHT_MASK
+                    && self
+                        .pulsing_watch
+                        .as_ref()
+                        .is_some_and(|pw| pw.replace_next_dright)
+                    && !self
+                        .recovery
+                        .as_ref()
+                        .is_some_and(Recovery::harmful_start_latched)
+                {
+                    b = START_MASK;
+                    self.pulsing_watch = None;
+                } else if b == A_MASK {
+                    if let (Some(pw), Some(cur_v)) = (&mut self.pulsing_watch, self.last_visual) {
+                        if field >= pw.cut_field + 90 {
+                            let uniq = pw
+                                .recent_hashes
+                                .iter()
+                                .copied()
+                                .collect::<BTreeSet<_>>()
+                                .len();
+                            let is_pulsing = (1..=6).contains(&uniq)
+                                || visual::static_tiles(
+                                    &pw.cut_visual,
+                                    &cur_v,
+                                    visual::STATIC_TILE_MAX_L1,
+                                ) >= 42;
+                            if is_pulsing {
+                                pw.a_probe = Some(PulsingAProbe {
+                                    pre_hashes: pw
+                                        .recent_hashes
+                                        .iter()
+                                        .rev()
+                                        .take(30)
+                                        .copied()
+                                        .collect(),
+                                    pre_visual: cur_v,
+                                    check_from: field + p.tap_fields,
+                                    check_until: field + p.tap_fields + 30,
+                                    saw_change: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             if b == START_MASK
                 && self
                     .recovery

@@ -86,6 +86,7 @@ fn compare(run: Capture, old: &Policy, new: &Policy, chips: &[u8]) -> String {
             frame_changed: t.flags[i] & 1 != 0,
             lit_hash: (t.flags[i] & 2 != 0)
                 .then(|| u64::from_str_radix(&t.frame[i], 16).expect("frame hash")),
+            visual: None,
             si_total: second_end.then(|| t.si_dma[i / 60]),
             audible: second_end && t.audio_nonzero[i / 60] > 0,
             audio_nonzero_total: second_end.then(|| t.audio_nonzero[i / 60]),
