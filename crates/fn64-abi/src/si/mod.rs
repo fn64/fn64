@@ -423,7 +423,17 @@ fn standard_controller_read_ports(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PifInput {
     Live,
-    BootCapture,
+    BootCapture { port0: [u8; 4] },
+}
+
+impl PifInput {
+    const fn is_live(self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    const fn is_boot_capture(self) -> bool {
+        matches!(self, Self::BootCapture { .. })
+    }
 }
 
 fn preflight_frame(
@@ -450,7 +460,7 @@ fn preflight_frame(
             }
             Ok(PifWalkStep::End) => break,
             Ok(PifWalkStep::Command(header)) => header,
-            Err(_) if input == PifInput::Live => break,
+            Err(_) if input.is_live() => break,
             Err(_) => return Err(BootPifError::MalformedFrame { cursor }),
         };
         let state = if port < EEPROM_CHANNEL {
@@ -464,7 +474,7 @@ fn preflight_frame(
         if !header.has_modeled_shape(port, state) {
             // Live preflight only decides whether to poll. The live command
             // executor records the rejection at the actual execution deadline.
-            if input == PifInput::Live {
+            if input.is_live() {
                 cursor = header.next;
                 port += 1;
                 continue;
@@ -484,7 +494,7 @@ fn preflight_frame(
             );
             return Err(error);
         }
-        if input == PifInput::BootCapture && matches!(header.command, 0x02 | 0x03) {
+        if input.is_boot_capture() && matches!(header.command, 0x02 | 0x03) {
             let (_, supplied, expected) = accessory_address_parts(pif_ram, cursor);
             if supplied != expected {
                 return Err(BootPifError::AccessoryCrc { port });
@@ -617,7 +627,13 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                             .expect("standard controller must occupy a physical port");
                         executed_reads.insert(physical);
                         let response = match input {
-                            PifInput::BootCapture => executor.pif().read_data_response(port),
+                            PifInput::BootCapture { port0 } => {
+                                if port == 0 {
+                                    port0
+                                } else {
+                                    executor.pif().read_data_response(port)
+                                }
+                            }
                             PifInput::Live => match authoritative_input(physical) {
                                 Some(input) => input.read_data_response(),
                                 None => CONTROLLER_READ_SOURCE.with_borrow_mut(|source| match source {
@@ -959,7 +975,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     // the whole byte here too, since hand-rolled joybus code (AKI titles)
     // polls it for completion and a stale bit reads as "PIF still busy".
     pif_ram[PIF_CONTROLLER_CONTROL] = 0;
-    if input == PifInput::BootCapture {
+    if input.is_boot_capture() {
         return;
     }
     fn64_runtime::timing_census::note_pif_walk(

@@ -214,6 +214,24 @@ pub enum MaterializationEvaluatorV1 {
         #[serde(default, skip_serializing_if = "is_zero_u32")]
         generation: u32,
     },
+    /// Deterministic two-run guest-CPU boot capture with a non-neutral
+    /// [`crate::boot_capture::BootInputScheduleV1`], extracting
+    /// `[physical_start, physical_start + byte_len)` for `generation` from
+    /// RDRAM. Domain-separated from `DeterministicBootCaptureV1` so neutral
+    /// and scripted evaluators can never collide.
+    DeterministicBootCaptureV2 {
+        instruction_budget: u32,
+        #[serde(
+            default,
+            skip_serializing_if = "crate::boot_capture::RspLaunchPolicyV1::is_stop_at_first_launch"
+        )]
+        rsp_launch_policy: crate::boot_capture::RspLaunchPolicyV1,
+        input_schedule: crate::boot_capture::BootInputScheduleV1,
+        physical_start: u32,
+        byte_len: u32,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        generation: u32,
+    },
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -323,6 +341,30 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
             if generation != 0 {
                 hash_u32(&mut hasher, generation);
             }
+        }
+        MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
+            instruction_budget,
+            rsp_launch_policy,
+            input_schedule,
+            physical_start,
+            byte_len,
+            generation,
+        } => {
+            // Distinct tag `7` ensures V2 scripted evaluators can never collide
+            // with V1 neutral evaluators (tags 3..=6).
+            hasher.update([7]);
+            hasher.update([match rsp_launch_policy {
+                crate::boot_capture::RspLaunchPolicyV1::StopAtFirstLaunch => 0,
+                crate::boot_capture::RspLaunchPolicyV1::CompleteModeledTasks => 1,
+            }]);
+            hasher.update([match input_schedule {
+                crate::boot_capture::BootInputScheduleV1::Neutral => 0,
+                crate::boot_capture::BootInputScheduleV1::TitleAdvanceV1 => 1,
+            }]);
+            hash_u32(&mut hasher, instruction_budget);
+            hash_u32(&mut hasher, physical_start);
+            hash_u32(&mut hasher, byte_len);
+            hash_u32(&mut hasher, generation);
         }
     }
     hasher.update([match receipt.source.rom_space {

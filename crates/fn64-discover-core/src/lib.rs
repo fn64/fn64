@@ -323,9 +323,10 @@ pub use boot_capture::{
     run_boot_capture_ladder, run_deterministic_boot_capture, validate_boot_capture_receipt,
     verify_live_rdram_against_boot_capture_bank, verify_two_run_boot_capture,
     AdmittedBootCaptureBankV1, BootCaptureAdmissionV1, BootCaptureBankV1, BootCaptureConfigV1,
-    BootCaptureError, BootCaptureReceiptV1, BootCaptureRunSnapshotV1, RspLaunchPolicyV1,
-    BOOT_CAPTURE_LADDER_V1, BOOT_CAPTURE_RECEIPT_SCHEMA_V1,
-    DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET,
+    BootCaptureError, BootCaptureReceiptV1, BootCaptureRunSnapshotV1, BootInputScheduleV1,
+    RspLaunchPolicyV1, BOOT_CAPTURE_LADDER_V1, BOOT_CAPTURE_LADDER_V2,
+    BOOT_CAPTURE_RECEIPT_SCHEMA_V1, BOOT_CAPTURE_RECEIPT_SCHEMA_V2,
+    BOOT_CAPTURE_SCRIPTED_LADDER_V2, DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET,
 };
 pub use facts::{BankAddr, Fact, FactDb, ProofState, RomAddressSpace};
 pub use rom::{normalize, NormalizedRom, RomByteOrder, RomRejectReason};

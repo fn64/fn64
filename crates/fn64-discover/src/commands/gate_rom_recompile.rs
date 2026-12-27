@@ -59,7 +59,7 @@ use fn64_discover::block_pack::{
 };
 use fn64_discover::boot_capture::{
     admit_boot_capture_receipt_reconciled, validate_boot_capture_receipt, BootCaptureBankV1,
-    BootCaptureReceiptV1,
+    BootCaptureReceiptV1, BootInputScheduleV1,
 };
 use fn64_discover::catalog_transfer_fixed_point::{
     compose_catalog_bound_direct_transfer_fixed_point_v1,
@@ -171,6 +171,12 @@ fn report_input(receipt: Option<&BootCaptureReceiptV1>) -> (GateInput, u32) {
     }
 }
 
+fn report_input_schedule(receipt: Option<&BootCaptureReceiptV1>) -> Option<BootInputScheduleV1> {
+    receipt
+        .filter(|receipt| !receipt.input_schedule.is_neutral())
+        .map(|receipt| receipt.input_schedule)
+}
+
 /// Content-free certification receipt. No ROM bytes, no local paths.
 #[derive(Debug, Serialize)]
 struct RecompileReportV1 {
@@ -203,6 +209,10 @@ struct RecompileReportV1 {
     /// RSP tasks completed by boot capture's capture-only model (`#765e`);
     /// Stage A reports these ROMs in a separate bucket.
     boot_capture_rsp_modeled_tasks: u32,
+    /// Non-neutral deterministic port-0 input schedule used by V2 boot capture;
+    /// omitted for cold runs and V1 neutral captures so V1 JSON stays identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot_capture_input_schedule: Option<BootInputScheduleV1>,
     runner_sha256: String,
     rustc_compiles: bool,
     harness_runs: bool,
@@ -371,6 +381,7 @@ fn run_impl() -> Result<(), String> {
     if let Ok(path) = std::env::var("FN64_RECOMPILE_REPORT") {
         let (gate_input, boot_capture_rsp_modeled_tasks) =
             report_input(boot_capture_receipt.as_ref());
+        let boot_capture_input_schedule = report_input_schedule(boot_capture_receipt.as_ref());
         let report = RecompileReportV1 {
             schema: "fn64.rom-recompile-report.v1",
             schema_version: 1,
@@ -392,6 +403,7 @@ fn run_impl() -> Result<(), String> {
             total_destinations: board.total_destinations,
             gate_input,
             boot_capture_rsp_modeled_tasks,
+            boot_capture_input_schedule,
             runner_sha256,
             rustc_compiles: ran,
             harness_runs: ran,
@@ -589,12 +601,27 @@ fn load_validated_boot_capture_receipt(
     Ok(receipt)
 }
 
-pub(super) fn capture_unsupported_count(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CapturePreparationScore {
+    pub(super) unsupported_destinations: u64,
+    pub(super) outside_all_mappings: u64,
+}
+
+pub(super) fn capture_preparation_score(
     detailed: &fn64_discover::AutoDiscoveryDetailed,
     receipt: &BootCaptureReceiptV1,
-) -> Result<u64, String> {
-    prepare_rom_recompile(&detailed.rom, detailed.outcome.clone(), Some(receipt))
-        .map(|prepared| prepared.blocking_unsupported)
+) -> Result<CapturePreparationScore, String> {
+    let prepared = prepare_rom_recompile(&detailed.rom, detailed.outcome.clone(), Some(receipt))?;
+    let outside_all_mappings = prepared
+        .unsupported_reasons
+        .by_reason
+        .get("outside_all_mappings")
+        .copied()
+        .unwrap_or(0);
+    Ok(CapturePreparationScore {
+        unsupported_destinations: prepared.blocking_unsupported,
+        outside_all_mappings,
+    })
 }
 
 fn prepare_rom_recompile(
@@ -702,10 +729,14 @@ fn prepare_rom_recompile(
     // generations, so on the overlay path they compose as resident banks beside
     // the topology, which first proves no generation can write over them.
     let has_overlay_banks = physical.iter().any(|bank| bank.bank != BOOT_BANK);
-    let is_generational_capture =
-        boot_capture_receipt.is_some_and(BootCaptureReceiptV1::is_generational);
-    let has_generational_capture_banks =
-        is_generational_capture && !admitted_capture_banks.is_empty();
+    // Route both generational receipts AND all non-neutral (V2 scripted-input)
+    // receipts exclusively through guarded catalog-bound admission
+    // (`GenerationTopologyV1` + `BackedPrecompiledGenerationCatalogV1`), NEVER
+    // flat unguarded resident admission, even when `superseded_banks == 0`.
+    let requires_catalog_capture = boot_capture_receipt
+        .is_some_and(BootCaptureReceiptV1::requires_guarded_catalog_admission);
+    let has_catalog_capture_banks =
+        requires_catalog_capture && !admitted_capture_banks.is_empty();
     let compose_start = std::time::Instant::now();
     let (composed, overlay_text, overlay_recovery_secs, overlay_recovery_reused) =
         if let (Some(recovery), true) = (overlay_recovery.as_deref(), has_overlay_banks) {
@@ -716,9 +747,9 @@ fn prepare_rom_recompile(
                 &inputs,
                 recovery,
                 &admitted_capture_banks,
-                has_generational_capture_banks,
+                has_catalog_capture_banks,
             )?
-        } else if has_generational_capture_banks {
+        } else if has_catalog_capture_banks {
             compose_catalog_bound_generational_capture_snapshots(
                 rom,
                 &facts,
@@ -4023,6 +4054,7 @@ mod tests {
             retired_instructions: receipt.retired_instructions,
             rsp_launch_policy: receipt.rsp_launch_policy,
             rsp_modeled_tasks: receipt.rsp_modeled_tasks,
+            input_schedule: receipt.input_schedule,
             superseded_banks: receipt.superseded_banks,
             banks: receipt.banks.clone(),
         };
@@ -4524,5 +4556,313 @@ mod tests {
                 .unwrap();
         assert_eq!(cleared_prepared.blocking_unsupported, 0);
         assert_eq!(cleared_prepared.materialized.len(), 2);
+    }
+
+    #[test]
+    fn title_advance_v1_routes_through_guarded_generation_catalog_and_rejects_unloaded_rdram() {
+        use fn64_cpu_runtime::{
+            CodeOrigin, GenerationLookupError, GuestPc, Rdram, RDRAM_LEN,
+        };
+        use fn64_discover::boot_capture::{
+            run_deterministic_boot_capture, BootCaptureConfigV1, BootInputScheduleV1,
+            BOOT_CAPTURE_RECEIPT_SCHEMA_V2,
+        };
+        use fn64_discover::facts::{
+            function_entry_subject, BankAddr, CandidateDetector, FunctionEntryEvidence,
+            MaterializationEvaluatorV1,
+        };
+
+        const BOOT_START: u32 = 0x8000_0400;
+        const SLOT: u32 = 0x8020_0000;
+        let put_u32 = |buf: &mut [u8], off: usize, word: u32| {
+            buf[off..off + 4].copy_from_slice(&word.to_be_bytes());
+        };
+
+        let mut raw = vec![0u8; 0x3000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, BOOT_START);
+        let boot_words: &[u32] = &[
+            0x3c10_8010, // lui   $s0, 0x8010
+            0x3611_0040, // ori   $s1, $s0, 0x0040
+            0x3c12_a480, // lui   $s2, 0xa480
+            0x3c08_0104, // lui   $t0, 0x0104
+            0x3508_01ff, // ori   $t0, $t0, 0x01ff
+            0xae08_0000, // sw    $t0, 0($s0)
+            0x3c08_ffff, // lui   $t0, 0xffff
+            0x3508_fffe, // ori   $t0, $t0, 0xfffe
+            0xae08_0004, // sw    $t0, 4($s0)
+            0x2408_0001, // addiu $t0, $zero, 1
+            0xae08_003c, // sw    $t0, 0x3c($s0)
+            0x3c13_0010, // lui   $s3, 0x0010
+            0x3674_0040, // ori   $s4, $s3, 0x0040
+            0x3c15_1fc0, // lui   $s5, 0x1fc0
+            0x36b5_07c0, // ori   $s5, $s5, 0x07c0
+            0xae53_0000, // sw    $s3, 0($s2)
+            0xae55_0010, // sw    $s5, 0x10($s2)
+            0x2409_0200, // addiu $t1, $zero, 512
+            0x1520_ffff, // bne   $t1, $zero, -1
+            0x2529_ffff, // addiu $t1, $t1, -1
+            0xae54_0000, // sw    $s4, 0($s2)
+            0xae55_0004, // sw    $s5, 4($s2)
+            0x922a_0003, // lbu   $t2, 3($s1)
+            0x240b_0010, // addiu $t3, $zero, 0x10 (START)
+            0x154b_fff8, // bne   $t2, $t3, -8
+            0x0000_0000, // nop
+            0x3c0c_a460, // lui   $t4, 0xa460
+            0x3c0d_0020, // lui   $t5, 0x0020
+            0xad8d_0000, // sw    $t5, 0($t4)
+            0x3c0d_1000, // lui   $t5, 0x1000
+            0x35ad_2000, // ori   $t5, $t5, 0x2000
+            0xad8d_0004, // sw    $t5, 4($t4)
+            0x240d_000b, // addiu $t5, $zero, 11
+            0xad8d_000c, // sw    $t5, 0x0c($t4)
+            0x0808_0000, // j     0x8020_0000
+            0x0000_0000, // nop
+        ];
+        for (i, &w) in boot_words.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        let payload_words: [u32; 3] = [0x2402_002a, 0x03e0_0008, 0x0000_0000];
+        for (i, &w) in payload_words.iter().enumerate() {
+            put_u32(&mut raw, 0x2000 + i * 4, w);
+        }
+        let rom = fn64_discover::normalize(&raw).unwrap();
+
+        let make_boot_outcome = || {
+            let mut facts = FactDb::new();
+            let mapping = facts.insert(Fact::RomMapping {
+                bank: BOOT_BANK.to_owned(),
+                rom_space: RomAddressSpace::Physical,
+                rom_start: 0x1000,
+                rom_end: 0x2000,
+                va_start: BOOT_START,
+                va_end: BOOT_START + 0x1000,
+            });
+            facts
+                .conclude(
+                    format!("bank:{BOOT_BANK}"),
+                    ProofState::Proven,
+                    vec![mapping],
+                    "synthetic_boot",
+                )
+                .unwrap();
+            let entry = BankAddr::new(BOOT_BANK, BOOT_START);
+            let claim = facts.insert(Fact::FunctionEntryClaim {
+                target: entry.clone(),
+                detector: CandidateDetector::HardwareEntrypoint,
+                evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+                proposed_state: ProofState::Proven,
+            });
+            facts
+                .conclude(
+                    function_entry_subject(&entry),
+                    ProofState::Proven,
+                    vec![mapping, claim],
+                    "synthetic_boot_entry",
+                )
+                .unwrap();
+            fn64_discover::DiscoveryOutcome::BootBankOnly { facts }
+        };
+
+        let budget = 2_500_000;
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::complete_modeled_tasks(budget)
+                .with_input_schedule(BootInputScheduleV1::TitleAdvanceV1),
+        )
+        .unwrap();
+        assert_eq!(receipt.schema, BOOT_CAPTURE_RECEIPT_SCHEMA_V2);
+        assert_eq!(receipt.superseded_banks, 0);
+        assert!(!receipt.is_generational());
+        assert!(receipt.requires_guarded_catalog_admission());
+        assert_eq!(
+            report_input_schedule(Some(&receipt)),
+            Some(BootInputScheduleV1::TitleAdvanceV1)
+        );
+        assert_eq!(report_input_schedule(None), None);
+
+        // `prepare_rom_recompile` routes the non-neutral receipt through the
+        // guarded catalog-bound path (even with `superseded_banks == 0`) and
+        // closes to 0 unsupported destinations.
+        let prepared = prepare_rom_recompile(&rom, make_boot_outcome(), Some(&receipt)).unwrap();
+        assert_eq!(prepared.blocking_unsupported, 0);
+        assert_eq!(prepared.whole_pack.schema_version, BLOCK_PACK_SCHEMA_V3);
+        assert_eq!(prepared.materialized.len(), 2);
+
+        // Verify the admitted fact uses DeterministicBootCaptureV2 and the
+        // live `BackedPrecompiledGenerationCatalogV1` rejects stale/unloaded
+        // RDRAM before the bank is loaded, activating only on exact SHA-256 match.
+        let mut facts = make_boot_outcome().into_facts();
+        let admission = admit_boot_capture_receipt_reconciled(&rom, &mut facts, &receipt).unwrap();
+        assert_eq!(admission.admitted_banks.len(), 1);
+        assert!(matches!(
+            admission.admitted_banks[0].evaluated_receipt.evaluator,
+            MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
+                input_schedule: BootInputScheduleV1::TitleAdvanceV1,
+                ..
+            }
+        ));
+        let captured_banks: Vec<BootCaptureBankV1> = admission
+            .admitted_banks
+            .into_iter()
+            .map(|entry| entry.bank)
+            .collect();
+        let dense_pack = build_dense_aot_pack_v1(
+            &rom,
+            &[DenseAotGenerationInput {
+                name: BOOT_BANK,
+                source_rom_start: 0x1000,
+                source_rom_end: 0x2000,
+                load_start: BOOT_START,
+                text_start: BOOT_START,
+                text_end: BOOT_START + 0x1000,
+                data_start: BOOT_START + 0x1000,
+                data_end: BOOT_START + 0x1000,
+                bss_start: BOOT_START + 0x1000,
+                bss_end: BOOT_START + 0x1000,
+            }],
+        )
+        .unwrap();
+        let topology = build_generation_topology_with_boot_captures_v1(
+            &rom,
+            &dense_pack,
+            BOOT_BANK,
+            ROM_RECOMPILE_RESIDENT_TAIL_IDENTITY_DOMAIN_V1,
+            &[],
+            &captured_banks,
+        )
+        .unwrap();
+        let mut catalog = build_backed_dense_generation_catalog_with_boot_captures_v1(
+            &rom,
+            &dense_pack,
+            &topology,
+            &captured_banks,
+        )
+        .unwrap();
+
+        assert_eq!(catalog.generations().len(), 1);
+        assert_eq!(catalog.generations()[0].origin(), CodeOrigin::BootCapture);
+
+        // Stale/zeroed RDRAM before the scripted bank is loaded MUST be rejected.
+        let mut storage = vec![0u8; RDRAM_LEN];
+        assert_eq!(
+            catalog.resolve_active(GuestPc::new(SLOT)),
+            Err(GenerationLookupError::NoActiveGeneration {
+                pc: GuestPc::new(SLOT),
+            })
+        );
+        {
+            let mem = Rdram::new(&mut storage);
+            let err = catalog
+                .activate_for_fetch(GuestPc::new(SLOT), &mem)
+                .expect_err("guarded catalog must reject stale/unloaded RDRAM before bank is loaded");
+            assert!(
+                matches!(err, GenerationLookupError::AotMiss(ref miss) if miss.va_start == GuestPc::new(SLOT)),
+                "expected AotMiss at 0x{SLOT:08x}, got {err:?}"
+            );
+        }
+
+        // Once live RDRAM holds the exact captured bytes, activation succeeds.
+        {
+            let mut mem = Rdram::new(&mut storage);
+            for (i, &w) in payload_words.iter().enumerate() {
+                mem.store_w(u64::from(SLOT) + (i as u64) * 4, w);
+            }
+            let activated = catalog
+                .activate_for_fetch(GuestPc::new(SLOT), &mem)
+                .expect("exact live RDRAM bytes must activate guarded BootCapture generation");
+            assert_eq!(activated.entry.pc, GuestPc::new(SLOT));
+        }
+
+        // Mutating 1 bit in RDRAM + write-watch invalidation rejects re-activation.
+        let retired = catalog
+            .invalidate_physical_write(0x0020_0000, 0x0020_0004)
+            .unwrap();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(
+            catalog.resolve_active(GuestPc::new(SLOT)),
+            Err(GenerationLookupError::NoActiveGeneration {
+                pc: GuestPc::new(SLOT),
+            })
+        );
+        {
+            let mut mem = Rdram::new(&mut storage);
+            mem.store_w(u64::from(SLOT), payload_words[0] ^ 1);
+            let err = catalog
+                .activate_for_fetch(GuestPc::new(SLOT), &mem)
+                .expect_err("mutated RDRAM must fail live SHA-256 verification");
+            assert!(
+                matches!(err, GenerationLookupError::AotMiss(ref miss) if miss.va_start == GuestPc::new(SLOT)),
+                "expected AotMiss after mutation, got {err:?}"
+            );
+        }
+
+        // Discriminating routing proof through `prepare_rom_recompile` itself:
+        // a non-generational (`superseded_banks == 0`, `generation == 0`) KUSEG
+        // TLB alias of resident `boot` physical memory succeeds on V1 Neutral's
+        // flat resident path, whereas an otherwise identical V2 `TitleAdvanceV1`
+        // receipt MUST enter guarded catalog admission and fail closed with
+        // `GenerationalBootPhysicalAlias` (never falling through to flat resident).
+        let mut alias_raw = vec![0u8; 0x3000];
+        put_u32(&mut alias_raw, 0x00, 0x8037_1240);
+        put_u32(&mut alias_raw, 0x08, BOOT_START);
+        let alias_boot_words: &[u32] = &[
+            0x4080_2800, // mtc0  $zero, PageMask (4 KiB pages)
+            0x3c08_0020, // lui   $t0, 0x0020 (EntryHi VPN2 = 0x0020_0000)
+            0x4088_5000, // mtc0  $t0, EntryHi
+            0x2408_001b, // addiu $t0, $zero, 0x1b (EntryLo0: PFN=0, C=3, D=0, V=1, G=1)
+            0x4088_1000, // mtc0  $t0, EntryLo0
+            0x2408_0001, // addiu $t0, $zero, 0x01 (EntryLo1: invalid, G=1)
+            0x4088_1800, // mtc0  $t0, EntryLo1
+            0x4080_0000, // mtc0  $zero, Index (slot 0)
+            0x4200_0002, // tlbwi
+            0x3c08_0020, // lui   $t0, 0x0020
+            0x3508_0440, // ori   $t0, $t0, 0x0440
+            0x0100_0008, // jr    $t0
+            0x0000_0000, // nop
+        ];
+        for (i, &w) in alias_boot_words.iter().enumerate() {
+            put_u32(&mut alias_raw, 0x1000 + i * 4, w);
+        }
+        put_u32(&mut alias_raw, 0x1040, 0x2402_0077); // addiu $v0, $zero, 0x77
+        put_u32(&mut alias_raw, 0x1044, 0x03e0_0008); // jr    $ra
+        put_u32(&mut alias_raw, 0x1048, 0x0000_0000); // nop
+        let alias_rom = fn64_discover::normalize(&alias_raw).unwrap();
+
+        let neutral_alias = run_deterministic_boot_capture(
+            &alias_rom,
+            BootCaptureConfigV1::stop_at_first_launch(2_048),
+        )
+        .unwrap();
+        assert!(!neutral_alias.requires_guarded_catalog_admission());
+        let neutral_prepared =
+            prepare_rom_recompile(&alias_rom, make_boot_outcome(), Some(&neutral_alias))
+                .expect("V1 Neutral non-generational KUSEG boot alias uses flat resident path");
+        assert_eq!(neutral_prepared.blocking_unsupported, 0);
+
+        let scripted_alias = run_deterministic_boot_capture(
+            &alias_rom,
+            BootCaptureConfigV1::complete_modeled_tasks(2_048)
+                .with_input_schedule(BootInputScheduleV1::TitleAdvanceV1),
+        )
+        .unwrap();
+        assert_eq!(scripted_alias.schema, BOOT_CAPTURE_RECEIPT_SCHEMA_V2);
+        assert_eq!(scripted_alias.superseded_banks, 0);
+        assert!(!scripted_alias.is_generational());
+        assert!(scripted_alias.requires_guarded_catalog_admission());
+        let alias_err = match prepare_rom_recompile(
+            &alias_rom,
+            make_boot_outcome(),
+            Some(&scripted_alias),
+        ) {
+            Ok(_) => panic!(
+                "V2 non-generational receipt must route through guarded catalog admission and reject resident boot physical alias"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            alias_err.contains("aliases resident \"boot\" physical span"),
+            "unexpected V2 guarded-routing rejection: {alias_err}"
+        );
     }
 }

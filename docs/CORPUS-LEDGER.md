@@ -591,13 +591,17 @@ private input snapshot against the authorized metadata.
 
 One run slot covers the [deterministic ladder](rfcs/deterministic-boot-capture.md)
 and full gate. The 3,600-second budget starts after slot admission.
-The selector tries stop at 20M and 200M instructions, then modeled at
-20M and 200M. Only the first zero goes to the gate. The pilot accepts
-only its own fresh two-run receipt, bounds JSON size and allocations before
-parsing (128 MiB and 4,096 banks), and checks the selected configuration,
-input and modeled task count. The existing gate retains replay, admission,
-materialization and compilation authority. The pilot checks the runner
-source digest against gate output and requires actual probe output.
+The selector tries all four V1 neutral rungs first (stop at 20M and 200M
+instructions, then modeled at 20M and 200M), and tries the two tail V2
+`title_advance_v1` rungs (modeled at 20M and 200M) only when all four neutral
+rungs fail or leave unresolved `outside_all_mappings` targets. Only the first
+zero goes to the gate. The pilot accepts only its own fresh two-run V1 neutral
+or V2 scripted receipt (rejecting schema/schedule mismatches), bounds JSON size
+and allocations before parsing (128 MiB and 4,096 banks), and checks the
+selected configuration, input schedule, input and modeled task count. The
+existing gate retains replay, admission, materialization and compilation
+authority. The pilot checks the runner source digest against gate output and
+requires actual probe output.
 
 The new directory holds private diagnostics and, for measured attempts,
 `aot-gate.jsonl` plus `run.json` with the separate `stage-a-capture-v1`

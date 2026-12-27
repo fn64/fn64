@@ -111,6 +111,13 @@ fn receipt_digest_hex(receipt: &BootCaptureReceiptV1) -> String {
     };
     hasher.update([policy_tag]);
     hasher.update(receipt.rsp_modeled_tasks.to_be_bytes());
+    if !receipt.input_schedule.is_neutral() {
+        let schedule_tag: u8 = match receipt.input_schedule {
+            fn64_discover::boot_capture::BootInputScheduleV1::Neutral => 0,
+            fn64_discover::boot_capture::BootInputScheduleV1::TitleAdvanceV1 => 1,
+        };
+        hasher.update([schedule_tag]);
+    }
     hasher.update((receipt.banks.len() as u64).to_be_bytes());
     for bank in &receipt.banks {
         update_len_prefixed(&mut hasher, bank.bank.as_bytes());
@@ -1615,7 +1622,8 @@ mod tests {
     fn capture_identity_distinguishes_word_limit_image_limit_and_receipt_contents() {
         use clap::Parser;
         use fn64_discover::boot_capture::{
-            BootCaptureBankV1, RspLaunchPolicyV1, BOOT_CAPTURE_RECEIPT_SCHEMA_V1,
+            BootCaptureBankV1, BootInputScheduleV1, RspLaunchPolicyV1,
+            BOOT_CAPTURE_RECEIPT_SCHEMA_V1,
         };
         let make_receipt = |bytes_sha: &str, roots: Vec<u32>| BootCaptureReceiptV1 {
             schema: BOOT_CAPTURE_RECEIPT_SCHEMA_V1.to_owned(),
@@ -1624,6 +1632,7 @@ mod tests {
             retired_instructions: 1234,
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
             rsp_modeled_tasks: 0,
+            input_schedule: BootInputScheduleV1::Neutral,
             superseded_banks: 0,
             deterministic_runs: 2,
             banks: vec![BootCaptureBankV1 {
@@ -1669,7 +1678,9 @@ mod tests {
     #[test]
     fn a_capture_build_names_its_capture_and_keeps_the_cold_counts() {
         use clap::Parser;
-        use fn64_discover::boot_capture::{RspLaunchPolicyV1, BOOT_CAPTURE_RECEIPT_SCHEMA_V1};
+        use fn64_discover::boot_capture::{
+            BootInputScheduleV1, RspLaunchPolicyV1, BOOT_CAPTURE_RECEIPT_SCHEMA_V1,
+        };
         let resident = MaterializedPackedBank {
             bank: "boot".into(),
             bank_id: 1,
@@ -1683,6 +1694,7 @@ mod tests {
             retired_instructions: 1234,
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
             rsp_modeled_tasks: 0,
+            input_schedule: BootInputScheduleV1::Neutral,
             superseded_banks: 0,
             deterministic_runs: 2,
             banks: Vec::new(),
@@ -1717,7 +1729,9 @@ mod tests {
 
     #[test]
     fn a_receipt_for_another_rom_fails_the_build() {
-        use fn64_discover::boot_capture::{RspLaunchPolicyV1, BOOT_CAPTURE_RECEIPT_SCHEMA_V1};
+        use fn64_discover::boot_capture::{
+            BootInputScheduleV1, RspLaunchPolicyV1, BOOT_CAPTURE_RECEIPT_SCHEMA_V1,
+        };
         let mut bytes = vec![0u8; 0x2000];
         bytes[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
         bytes[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
@@ -1729,6 +1743,7 @@ mod tests {
             retired_instructions: 10,
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
             rsp_modeled_tasks: 0,
+            input_schedule: BootInputScheduleV1::Neutral,
             superseded_banks: 0,
             deterministic_runs: 2,
             banks: Vec::new(),

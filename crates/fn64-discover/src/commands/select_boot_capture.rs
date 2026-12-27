@@ -1,9 +1,9 @@
 //! Select one complete capture using the same preparation as the whole-ROM gate.
 
-use super::gate_rom_recompile::capture_unsupported_count;
+use super::gate_rom_recompile::{capture_preparation_score, CapturePreparationScore};
 use fn64_discover::boot_capture::{
-    run_deterministic_boot_capture, BootCaptureConfigV1, BootCaptureReceiptV1, RspLaunchPolicyV1,
-    BOOT_CAPTURE_LADDER_V1,
+    run_deterministic_boot_capture, BootCaptureConfigV1, BootCaptureReceiptV1, BootInputScheduleV1,
+    RspLaunchPolicyV1, BOOT_CAPTURE_LADDER_V1, BOOT_CAPTURE_SCRIPTED_LADDER_V2,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,8 @@ pub struct Args {
 struct Attempt {
     instruction_budget: u32,
     rsp_launch_policy: RspLaunchPolicyV1,
+    #[serde(skip_serializing_if = "BootInputScheduleV1::is_neutral")]
+    input_schedule: BootInputScheduleV1,
     #[serde(flatten)]
     outcome: Outcome,
 }
@@ -48,42 +50,62 @@ struct Selection {
 
 fn select(
     mut capture: impl FnMut(BootCaptureConfigV1) -> Result<BootCaptureReceiptV1, String>,
-    mut prepare: impl FnMut(&BootCaptureReceiptV1) -> Result<u64, String>,
+    mut prepare: impl FnMut(&BootCaptureReceiptV1) -> Result<CapturePreparationScore, String>,
 ) -> Selection {
     let mut attempts = Vec::new();
     let mut selected = None;
-    let mut best = None;
-    for config in BOOT_CAPTURE_LADDER_V1 {
-        let outcome = match capture(config) {
-            Err(error) => Outcome::CaptureRefused { error },
-            Ok(receipt) => {
-                let rsp_modeled_tasks = receipt.rsp_modeled_tasks;
-                match prepare(&receipt) {
-                    Err(error) => Outcome::PreparationRefused {
-                        rsp_modeled_tasks,
-                        error,
-                    },
-                    Ok(unsupported_destinations) => {
-                        if best.is_none_or(|count| unsupported_destinations < count) {
-                            best = Some(unsupported_destinations);
-                            selected = Some((attempts.len(), receipt));
-                        }
-                        Outcome::Prepared {
+    let mut best: Option<CapturePreparationScore> = None;
+
+    let mut run_rungs = |rungs: &[BootCaptureConfigV1],
+                         best: &mut Option<CapturePreparationScore>|
+     -> bool {
+        for &config in rungs {
+            let outcome = match capture(config) {
+                Err(error) => Outcome::CaptureRefused { error },
+                Ok(receipt) => {
+                    let rsp_modeled_tasks = receipt.rsp_modeled_tasks;
+                    match prepare(&receipt) {
+                        Err(error) => Outcome::PreparationRefused {
                             rsp_modeled_tasks,
-                            unsupported_destinations,
+                            error,
+                        },
+                        Ok(score) => {
+                            if best.is_none_or(|prev| {
+                                score.unsupported_destinations < prev.unsupported_destinations
+                            }) {
+                                *best = Some(score);
+                                selected = Some((attempts.len(), receipt));
+                            }
+                            Outcome::Prepared {
+                                rsp_modeled_tasks,
+                                unsupported_destinations: score.unsupported_destinations,
+                            }
                         }
                     }
                 }
+            };
+            attempts.push(Attempt {
+                instruction_budget: config.instruction_budget,
+                rsp_launch_policy: config.rsp_launch_policy,
+                input_schedule: config.input_schedule,
+                outcome,
+            });
+            if best.is_some_and(|score| score.unsupported_destinations == 0) {
+                return true;
             }
-        };
-        attempts.push(Attempt {
-            instruction_budget: config.instruction_budget,
-            rsp_launch_policy: config.rsp_launch_policy,
-            outcome,
-        });
-        if best == Some(0) {
-            break;
         }
+        false
+    };
+
+    // Always try all V1 Neutral rungs first; scripted `TitleAdvanceV1` rungs
+    // sit strictly at the tail and are ONLY tried when every Neutral rung
+    // fails or leaves unresolved `OutsideAllMappings` targets.
+    if run_rungs(&BOOT_CAPTURE_LADDER_V1, &mut best) {
+        return Selection { attempts, selected };
+    }
+    let should_try_scripted = best.is_none_or(|score| score.outside_all_mappings > 0);
+    if should_try_scripted {
+        let _ = run_rungs(&BOOT_CAPTURE_SCRIPTED_LADDER_V2, &mut best);
     }
     Selection { attempts, selected }
 }
@@ -102,7 +124,7 @@ pub fn run(args: Args) -> Result<(), crate::CommandError> {
     drop(bytes);
     let selection = select(
         |cfg| run_deterministic_boot_capture(&detailed.rom, cfg).map_err(|e| e.to_string()),
-        |receipt| capture_unsupported_count(&detailed, receipt),
+        |receipt| capture_preparation_score(&detailed, receipt),
     );
     let publication = publish(&args.output, &selection);
     let selected_index = publication
@@ -138,24 +160,40 @@ fn publish(path: &Path, selection: &Selection) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fn64_discover::boot_capture::{
+        BOOT_CAPTURE_LADDER_V2, BOOT_CAPTURE_RECEIPT_SCHEMA_V1, BOOT_CAPTURE_RECEIPT_SCHEMA_V2,
+    };
 
     fn receipt(config: BootCaptureConfigV1) -> Result<BootCaptureReceiptV1, String> {
+        let schema = if config.input_schedule.is_neutral() {
+            BOOT_CAPTURE_RECEIPT_SCHEMA_V1
+        } else {
+            BOOT_CAPTURE_RECEIPT_SCHEMA_V2
+        };
         Ok(BootCaptureReceiptV1 {
-            schema: String::new(),
+            schema: schema.to_owned(),
             normalized_rom_sha256: String::new(),
             instruction_budget: config.instruction_budget,
             retired_instructions: 1,
             rsp_launch_policy: config.rsp_launch_policy,
             rsp_modeled_tasks: u32::from(!config.rsp_launch_policy.is_stop_at_first_launch()),
+            input_schedule: config.input_schedule,
             superseded_banks: 0,
             deterministic_runs: 2,
             banks: Vec::new(),
         })
     }
 
+    fn score(unsupported_destinations: u64, outside_all_mappings: u64) -> CapturePreparationScore {
+        CapturePreparationScore {
+            unsupported_destinations,
+            outside_all_mappings,
+        }
+    }
+
     #[test]
     fn a_later_zero_wins_and_stops_capture() {
-        let mut scores = [1, 2, 0].into_iter();
+        let mut scores = [score(1, 1), score(2, 2), score(0, 0)].into_iter();
         let result = select(receipt, |_| Ok(scores.next().unwrap()));
         assert_eq!(result.attempts.len(), 3);
         assert_eq!(
@@ -166,9 +204,42 @@ mod tests {
 
     #[test]
     fn first_zero_does_no_extra_work() {
-        let result = select(receipt, |_| Ok(0));
+        let result = select(receipt, |_| Ok(score(0, 0)));
         assert_eq!(result.attempts.len(), 1);
         assert_eq!(result.selected.unwrap().0, 0);
+    }
+
+    #[test]
+    fn neutral_without_outside_all_mappings_skips_scripted_rungs() {
+        let mut scores = [score(4, 0), score(2, 0), score(2, 0), score(3, 0)].into_iter();
+        let result = select(receipt, |_| Ok(scores.next().unwrap()));
+        assert_eq!(result.attempts.len(), BOOT_CAPTURE_LADDER_V1.len());
+        assert_eq!(
+            result.selected,
+            Some((1, receipt(BOOT_CAPTURE_LADDER_V1[1]).unwrap()))
+        );
+    }
+
+    #[test]
+    fn scripted_rungs_run_when_neutral_leaves_outside_all_mappings_and_can_win() {
+        let mut scores = [
+            score(4, 4),
+            score(2, 2),
+            score(2, 2),
+            score(3, 3),
+            score(0, 0),
+        ]
+        .into_iter();
+        let result = select(receipt, |_| Ok(scores.next().unwrap()));
+        assert_eq!(result.attempts.len(), 5);
+        assert_eq!(
+            result.selected,
+            Some((4, receipt(BOOT_CAPTURE_LADDER_V2[4]).unwrap()))
+        );
+        assert_eq!(
+            result.attempts[4].input_schedule,
+            BootInputScheduleV1::TitleAdvanceV1
+        );
     }
 
     #[test]
@@ -185,7 +256,7 @@ mod tests {
                 if r.rsp_modeled_tasks > 0 {
                     Err("composition refused".into())
                 } else {
-                    Ok(1)
+                    Ok(score(1, 0))
                 }
             },
         );
@@ -198,9 +269,17 @@ mod tests {
 
     #[test]
     fn earliest_minimum_survives_ties_and_worse_attempts() {
-        let mut scores = [4, 2, 2, 3].into_iter();
+        let mut scores = [
+            score(4, 4),
+            score(2, 2),
+            score(2, 2),
+            score(3, 3),
+            score(2, 2),
+            score(5, 5),
+        ]
+        .into_iter();
         let result = select(receipt, |_| Ok(scores.next().unwrap()));
-        assert_eq!(result.attempts.len(), 4);
+        assert_eq!(result.attempts.len(), BOOT_CAPTURE_LADDER_V2.len());
         assert_eq!(
             result.selected,
             Some((1, receipt(BOOT_CAPTURE_LADDER_V1[1]).unwrap()))
@@ -220,7 +299,7 @@ mod tests {
             |_| Err("admission".into()),
         );
         assert!(result.selected.is_none());
-        assert_eq!(result.attempts.len(), 4);
+        assert_eq!(result.attempts.len(), BOOT_CAPTURE_LADDER_V2.len());
         assert!(
             matches!(&result.attempts[0].outcome, Outcome::CaptureRefused { error } if error == "capture")
         );
@@ -259,13 +338,14 @@ mod tests {
                 Ok(r)
             },
             |r| {
-                Ok(u64::from(
+                let count = u64::from(
                     r.instruction_budget == BOOT_CAPTURE_LADDER_V1[0].instruction_budget,
-                ))
+                );
+                Ok(score(count, count))
             },
         );
         publish(&path, &result).unwrap();
-        let other = select(receipt, |_| Ok(0));
+        let other = select(receipt, |_| Ok(score(0, 0)));
         assert!(publish(&path, &other).is_err());
         let actual = std::fs::read(&path).unwrap();
         let (index, winner) = result.selected.unwrap();

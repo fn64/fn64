@@ -846,6 +846,7 @@ mod tests {
             retired_instructions: 1000,
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
             rsp_modeled_tasks: 0,
+            input_schedule: fn64_discover::boot_capture::BootInputScheduleV1::Neutral,
             superseded_banks: 0,
             deterministic_runs: 2,
             banks,

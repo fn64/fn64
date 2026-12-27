@@ -31,7 +31,7 @@ fn select_boot_capture_reports_exhaustion_and_preserves_existing_output() {
     let report: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
     assert_eq!(report.get("selected_index"), Some(&serde_json::Value::Null));
     let attempts = report["attempts"].as_array().unwrap();
-    let ladder = fn64_discover::boot_capture::BOOT_CAPTURE_LADDER_V1;
+    let ladder = fn64_discover::boot_capture::BOOT_CAPTURE_LADDER_V2;
     assert_eq!(attempts.len(), ladder.len());
     for (attempt, cfg) in attempts.iter().zip(ladder) {
         assert_eq!(attempt["instruction_budget"], cfg.instruction_budget);
@@ -39,6 +39,17 @@ fn select_boot_capture_reports_exhaustion_and_preserves_existing_output() {
             attempt["rsp_launch_policy"],
             serde_json::json!(cfg.rsp_launch_policy)
         );
+        if cfg.input_schedule.is_neutral() {
+            assert!(
+                attempt.get("input_schedule").is_none(),
+                "neutral attempts must omit input_schedule"
+            );
+        } else {
+            assert_eq!(
+                attempt["input_schedule"],
+                serde_json::json!(cfg.input_schedule)
+            );
+        }
         assert_eq!(attempt["status"], "capture_refused");
         assert!(!attempt["error"].as_str().unwrap().is_empty());
     }

@@ -163,7 +163,12 @@ pub enum MaterializedBackingSpanErrorV1 {
 pub struct MaterializedBackingSpanCacheV1 {
     evaluated_outputs: BTreeMap<String, Vec<u8>>,
     boot_captures: BTreeMap<
-        (String, u32, crate::boot_capture::RspLaunchPolicyV1),
+        (
+            String,
+            u32,
+            crate::boot_capture::RspLaunchPolicyV1,
+            crate::boot_capture::BootInputScheduleV1,
+        ),
         crate::boot_capture::BootCaptureRunSnapshotV1,
     >,
 }
@@ -178,6 +183,7 @@ impl MaterializedBackingSpanCacheV1 {
                 snapshot.normalized_rom_sha256.clone(),
                 snapshot.instruction_budget,
                 snapshot.rsp_launch_policy,
+                snapshot.input_schedule,
             ),
             snapshot,
         );
@@ -327,7 +333,31 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
             physical_start,
             byte_len,
             generation,
+        }
+        | MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
+            instruction_budget,
+            rsp_launch_policy,
+            physical_start,
+            byte_len,
+            generation,
+            ..
         } => {
+            let input_schedule = match evaluator {
+                MaterializationEvaluatorV1::DeterministicBootCaptureV1 { .. } => {
+                    crate::boot_capture::BootInputScheduleV1::Neutral
+                }
+                MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
+                    input_schedule, ..
+                } => {
+                    if input_schedule.is_neutral() {
+                        return Err(MaterializedImageErrorV1::BootCapture {
+                            reason: "deterministic boot-capture V2 evaluator requires a non-neutral input schedule".to_owned(),
+                        });
+                    }
+                    *input_schedule
+                }
+                _ => unreachable!(),
+            };
             let expected_rom_end = narrow("normalized ROM length", rom.len())?;
             if source.rom_space != RomAddressSpace::Physical
                 || source.rom_start != 0
@@ -359,10 +389,16 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
             let config = crate::boot_capture::BootCaptureConfigV1 {
                 instruction_budget: *instruction_budget,
                 rsp_launch_policy: *rsp_launch_policy,
+                input_schedule,
             };
             let output = match cache {
                 Some(cache) => {
-                    let key = (rom.sha256.clone(), *instruction_budget, *rsp_launch_policy);
+                    let key = (
+                        rom.sha256.clone(),
+                        *instruction_budget,
+                        *rsp_launch_policy,
+                        input_schedule,
+                    );
                     if !cache.boot_captures.contains_key(&key) {
                         let snapshot =
                             crate::boot_capture::run_verified_boot_capture_snapshot_v1(rom, config)

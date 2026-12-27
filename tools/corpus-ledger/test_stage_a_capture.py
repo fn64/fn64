@@ -52,11 +52,13 @@ def write(path, data):
 
 
 def attempt(i, score):
-    policy, budget = pilot.LADDER[i]
+    policy, budget, schedule = pilot.LADDER[i]
     a = dict(rsp_launch_policy=policy, instruction_budget=budget)
+    if schedule != pilot.NEUTRAL:
+        a["input_schedule"] = schedule
     if score is None:
         return a | dict(status="capture_refused", error="private")
-    return a | dict(status="prepared", unsupported_destinations=score, rsp_modeled_tasks=int(i >= 2))
+    return a | dict(status="prepared", unsupported_destinations=score, rsp_modeled_tasks=int(policy == pilot.MODELED))
 
 
 class PilotTests(unittest.TestCase):
@@ -108,11 +110,15 @@ class PilotTests(unittest.TestCase):
         self.selection = dict(normalized_rom_sha256=self.raw, selected_index=winner, attempts=attempts)
         write(self.root / "selection", self.selection)
         if winner is not None:
-            self.receipt = dict(schema="fn64.boot-capture-receipt.v1", normalized_rom_sha256=self.raw,
-                                deterministic_runs=2, instruction_budget=attempts[winner]["instruction_budget"],
+            policy, budget, schedule = pilot.LADDER[winner]
+            schema = "fn64.boot-capture-receipt.v1" if schedule == pilot.NEUTRAL else "fn64.boot-capture-receipt.v2"
+            self.receipt = dict(schema=schema, normalized_rom_sha256=self.raw,
+                                deterministic_runs=2, instruction_budget=budget,
                                 retired_instructions=4, banks=[dict(bytes=list(range(4)), seed_roots=[4])])
-            if winner >= 2:
+            if policy == pilot.MODELED:
                 self.receipt.update(rsp_launch_policy=pilot.MODELED, rsp_modeled_tasks=1)
+            if schedule != pilot.NEUTRAL:
+                self.receipt["input_schedule"] = schedule
             write(self.root / "receipt", self.receipt)
 
     def run_pilot(self, code, out=None):
@@ -158,13 +164,65 @@ class PilotTests(unittest.TestCase):
         self.prepare([0], 0)
         write(self.root / "report", self.report | dict(boot_capture_rsp_modeled_tasks=0))
         self.assertEqual(pilot.stage_a.verdict(self.run_pilot(0), self.rev, "capture"), (True, False))
-        for scores, i in [([None]*4, None), ([3, 2, 2, 4], 1)]:
+        for tag, (scores, i) in enumerate([([None]*6, None), ([3, 2, 2, 4], 1), ([3, 2, 2, 4, 2, 5], 1)]):
             self.prepare(scores, i)
-            out = self.root / f"diagnostic{i}"
+            out = self.root / f"diagnostic{tag}"
             row = self.run_pilot(1, out)
             self.assertEqual(row["stage"], "capture")
             self.assertFalse((out / "gate.stdout").exists())
             self.assertEqual(pilot.stage_a.verdict(row, self.rev, "capture"), (False, False))
+
+    def test_scripted_v2_selection_and_mismatched_schema_schedule_rejection(self):
+        self.prepare([None, None, None, None, None, 0], 5)
+        v2_report = self.report | dict(boot_capture_input_schedule=pilot.TITLE_ADVANCE_V1)
+        write(self.root / "report", v2_report)
+        row = self.run_pilot(0, self.root / "v2_pass")
+        self.assertEqual(row["selected_index"], 5)
+        self.assertEqual(row["boot_capture_input_schedule"], pilot.TITLE_ADVANCE_V1)
+        self.assertEqual(row["attempts"][5]["input_schedule"], pilot.TITLE_ADVANCE_V1)
+        self.assertNotIn("input_schedule", row["attempts"][0])
+        self.assertEqual(pilot.stage_a.verdict(row, self.rev, "capture"), (True, True))
+
+        # Mismatched V1/V2 schema + input_schedule combinations must fail closed before replay.
+        for label, bad_receipt in [
+            ("v2_missing_schedule", {k: v for k, v in self.receipt.items() if k != "input_schedule"}),
+            ("v2_neutral_schedule", self.receipt | dict(input_schedule=pilot.NEUTRAL)),
+            ("v1_with_scripted_schedule", self.receipt | dict(schema="fn64.boot-capture-receipt.v1")),
+            ("v1_wrong_for_scripted_attempt", {k: v for k, v in self.receipt.items() if k != "input_schedule"} | dict(schema="fn64.boot-capture-receipt.v1")),
+        ]:
+            write(self.root / "receipt", bad_receipt)
+            out = self.root / f"bad_{label}"
+            with self.subTest(case=label), self.assertRaises(ValueError):
+                self.run_pilot(0, out)
+            self.assertFalse((out / "gate.stdout").exists())
+
+        # V2 gate report missing or mismatching boot_capture_input_schedule must be rejected.
+        self.prepare([None, None, None, None, None, 0], 5)
+        for bad_report in [self.report, self.report | dict(boot_capture_input_schedule=pilot.NEUTRAL)]:
+            write(self.root / "v2_pass" / "gate.json", bad_report)
+            with self.assertRaises(ValueError):
+                pilot.gate_evidence(self.root / "v2_pass", self.raw, 1, 0, pilot.TITLE_ADVANCE_V1)
+
+        # V1 neutral attempt carrying a V2 receipt or unexpected input_schedule must fail closed.
+        self.prepare([2, None, 0], 2)
+        for bad_neutral in [
+            self.receipt | dict(schema="fn64.boot-capture-receipt.v2"),
+            self.receipt | dict(input_schedule=pilot.TITLE_ADVANCE_V1),
+            self.receipt | dict(schema="fn64.boot-capture-receipt.v2", input_schedule=pilot.TITLE_ADVANCE_V1),
+        ]:
+            write(self.root / "receipt", bad_neutral)
+            with self.assertRaises(ValueError):
+                pilot.check_receipt(self.root / "receipt", self.raw, self.selection["attempts"][2])
+
+        # Neutral selector attempt carrying unexpected input_schedule or scripted attempt missing it fails.
+        self.prepare([0], 0)
+        self.selection["attempts"][0]["input_schedule"] = pilot.NEUTRAL
+        with self.assertRaises(ValueError):
+            pilot.selection(self.selection, self.raw, 0)
+        self.prepare([None, None, None, None, 0], 4)
+        del self.selection["attempts"][4]["input_schedule"]
+        with self.assertRaises(ValueError):
+            pilot.selection(self.selection, self.raw, 0)
 
     def test_invalid_cold_and_mixed_reasons(self):
         for k, v in dict(fn64_sha="b"*40, sha256="b"*64, schema="bad", gate_input="capture",
@@ -237,7 +295,7 @@ class PilotTests(unittest.TestCase):
             pilot.admit(self.req)
 
     def test_ladder_order_exhaustion_earliest_minimum_and_exit(self):
-        for scores, winner in [([1], 0), ([0, 0], 0), ([2, 2, 3, 4], 1), ([1, 0], 0), ([None]*3, None)]:
+        for scores, winner in [([1], 0), ([0, 0], 0), ([2, 2, 3, 4], 1), ([1, 0], 0), ([None]*3, None), ([None]*5, None)]:
             self.prepare(scores, winner)
             with self.assertRaises(ValueError):
                 pilot.selection(self.selection, self.raw, int(winner is None))

@@ -82,26 +82,37 @@ impl BootCapturePif {
         })
     }
 
-    /// Run the same command walker as a timed SI read. Reject guest packet
-    /// errors the live executor would flag or drop, before any response mutation.
+    /// Run the same command walker as a timed SI read with neutral port-0
+    /// input (`[0; 4]`). Reject guest packet errors the live executor would
+    /// flag or drop, before any response mutation.
     pub fn execute(&mut self, now: Cycles, ram: &mut [u8; 64]) -> Result<(), BootPifError> {
+        self.execute_with_port0(now, ram, [0; 4])
+    }
+
+    /// Run the same command walker as a timed SI read, supplying an explicit
+    /// deterministic four-byte Joybus response (`[button_hi, button_lo, stick_x,
+    /// stick_y]`) for controller port 0 `cmd 0x01` reads. Host live input is
+    /// still ignored and unbacked devices/malformed packets still fail closed.
+    pub fn execute_with_port0(
+        &mut self,
+        now: Cycles,
+        ram: &mut [u8; 64],
+        port0: [u8; 4],
+    ) -> Result<(), BootPifError> {
         let control = ram[PIF_CONTROLLER_CONTROL];
         if control & PIF_CONTROL_CIC6105_CHALLENGE != 0 && control != PIF_CONTROL_CIC6105_CHALLENGE
         {
             return Err(BootPifError::CombinedControl(control));
         }
-        preflight_frame(
-            ram,
-            |port| self.executor.pif().port_state(port),
-            PifInput::BootCapture,
-        )?;
+        let input = PifInput::BootCapture { port0 };
+        preflight_frame(ram, |port| self.executor.pif().port_state(port), input)?;
         execute_pif_commands(
             now,
             ram,
             &mut self.executor,
             &mut self.pi,
             &mut PifExecutionObservations::default(),
-            PifInput::BootCapture,
+            input,
         );
         Ok(())
     }
@@ -220,5 +231,23 @@ mod tests {
             pif.execute(now, &mut ram),
             Err(BootPifError::CombinedControl(3))
         ));
+    }
+
+    #[test]
+    fn boot_pif_execute_with_port0_delivers_deterministic_buttons_and_ignores_live_input() {
+        let profile = BootDeviceProfile::neutral_v1(true);
+        let _guard = ControllerReadOverride::install([true; 4], |_| panic!("live input sampled"));
+        let mut pif = BootCapturePif::new(profile).unwrap();
+        let now = Cycles::new(0);
+        for port0 in [[0x10, 0x00, 0, 0], [0x80, 0x00, 0, 0], [0x40, 0x00, 0, 0], [0; 4]] {
+            let mut frame = [0xff; 64];
+            frame[..3].copy_from_slice(&[1, 4, 1]);
+            frame[7..10].copy_from_slice(&[1, 4, 1]);
+            frame[14] = 0xfe;
+            frame[63] = 0;
+            pif.execute_with_port0(now, &mut frame, port0).unwrap();
+            assert_eq!(frame[3..7], port0);
+            assert_eq!(frame[8], 0x84, "absent port 1 must stay marked absent");
+        }
     }
 }

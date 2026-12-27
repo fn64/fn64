@@ -57,10 +57,74 @@ pub use generations::{GenerationCap, MAX_GENERATIONS_PER_PAGE, MAX_TOTAL_GENERAT
 pub use reconcile::{AdmittedBootCaptureBankV1, BootCaptureAdmissionV1};
 
 pub const BOOT_CAPTURE_RECEIPT_SCHEMA_V1: &str = "fn64.boot-capture-receipt.v1";
+pub const BOOT_CAPTURE_RECEIPT_SCHEMA_V2: &str = "fn64.boot-capture-receipt.v2";
 pub const DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET: u32 = 250_000;
 pub const MAX_BOOT_CAPTURE_RDRAM_BYTES: u32 = RDRAM_LEN as u32;
 // The seeded osMemSize is the runtime's RDRAM size; capture must model the same device.
 const _: () = assert!(RDRAM_LEN == fn64_runtime::rdram::DEFAULT_RDRAM_SIZE);
+
+/// Standard N64 Joybus controller button bitmasks (big-endian `u16` wire layout;
+/// N64 Programming Manual Chapter 26 `OSContPad` `A_BUTTON`/`B_BUTTON`/`START_BUTTON`,
+/// n64brew wiki Joybus standard-controller read-buttons response).
+const N64_BUTTON_A: u16 = 0x8000;
+const N64_BUTTON_B: u16 = 0x4000;
+const N64_BUTTON_START: u16 = 0x1000;
+
+/// Closed, ROM-agnostic controller input schedule for deterministic boot capture.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BootInputScheduleV1 {
+    /// V1 default: port 0 always neutral (`[0, 0, 0, 0]`).
+    #[default]
+    Neutral,
+    /// Deterministic VI-field-indexed pulse schedule on controller port 0:
+    /// neutral warm-up for fields `0..60`, then 30-field slots with 4-field
+    /// button presses and 26 neutral fields in a 10-slot repeating cadence
+    /// (`START`, `A`, `START`, `A`, `START`, `A`, `START`, `A`, `B`, neutral),
+    /// with centered analog stick.
+    TitleAdvanceV1,
+}
+
+impl BootInputScheduleV1 {
+    pub const fn is_neutral(&self) -> bool {
+        matches!(self, Self::Neutral)
+    }
+
+    /// Four-byte Joybus standard-controller read-data response (`[button_hi,
+    /// button_lo, stick_x, stick_y]`) for port 0 at zero-based `vi_field`.
+    pub const fn port0_read_data_response(self, vi_field: u32) -> [u8; 4] {
+        match self {
+            Self::Neutral => [0; 4],
+            Self::TitleAdvanceV1 => title_advance_v1_port0_response(vi_field),
+        }
+    }
+}
+
+const TITLE_ADVANCE_V1_WARMUP_FIELDS: u32 = 60;
+const TITLE_ADVANCE_V1_SLOT_FIELDS: u32 = 30;
+const TITLE_ADVANCE_V1_PULSE_FIELDS: u32 = 4;
+
+const fn title_advance_v1_port0_response(vi_field: u32) -> [u8; 4] {
+    if vi_field < TITLE_ADVANCE_V1_WARMUP_FIELDS {
+        return [0; 4];
+    }
+    let offset = vi_field - TITLE_ADVANCE_V1_WARMUP_FIELDS;
+    let phase = offset % TITLE_ADVANCE_V1_SLOT_FIELDS;
+    if phase >= TITLE_ADVANCE_V1_PULSE_FIELDS {
+        return [0; 4];
+    }
+    let slot = (offset / TITLE_ADVANCE_V1_SLOT_FIELDS) % 10;
+    let button = match slot {
+        0 | 2 | 4 | 6 => N64_BUTTON_START,
+        1 | 3 | 5 | 7 => N64_BUTTON_A,
+        8 => N64_BUTTON_B,
+        _ => 0,
+    };
+    let [bhi, blo] = button.to_be_bytes();
+    [bhi, blo, 0, 0]
+}
 
 const BOOT_CAPTURE_SENTINEL_RETURN_PC: u32 = 0xffff_fffc;
 const BOOT_CAPTURE_INITIAL_SP: u64 = 0xffff_ffff_807f_f000;
@@ -87,6 +151,7 @@ const BITMAP_LEN: usize = RDRAM_WORDS / 64;
 pub struct BootCaptureConfigV1 {
     pub instruction_budget: u32,
     pub rsp_launch_policy: RspLaunchPolicyV1,
+    pub input_schedule: BootInputScheduleV1,
 }
 
 impl BootCaptureConfigV1 {
@@ -94,6 +159,7 @@ impl BootCaptureConfigV1 {
         Self {
             instruction_budget,
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
+            input_schedule: BootInputScheduleV1::Neutral,
         }
     }
 
@@ -101,7 +167,13 @@ impl BootCaptureConfigV1 {
         Self {
             instruction_budget,
             rsp_launch_policy: RspLaunchPolicyV1::CompleteModeledTasks,
+            input_schedule: BootInputScheduleV1::Neutral,
         }
+    }
+
+    pub const fn with_input_schedule(mut self, input_schedule: BootInputScheduleV1) -> Self {
+        self.input_schedule = input_schedule;
+        self
     }
 }
 
@@ -141,6 +213,26 @@ pub const BOOT_CAPTURE_LADDER_V1: [BootCaptureConfigV1; 4] = [
     BootCaptureConfigV1::complete_modeled_tasks(200_000_000),
 ];
 
+/// Scripted title-advance rungs tried strictly after all V1 `Neutral` rungs
+/// fail or leave unresolved `OutsideAllMappings` targets.
+pub const BOOT_CAPTURE_SCRIPTED_LADDER_V2: [BootCaptureConfigV1; 2] = [
+    BootCaptureConfigV1::complete_modeled_tasks(20_000_000)
+        .with_input_schedule(BootInputScheduleV1::TitleAdvanceV1),
+    BootCaptureConfigV1::complete_modeled_tasks(200_000_000)
+        .with_input_schedule(BootInputScheduleV1::TitleAdvanceV1),
+];
+
+/// Full V2 capture ladder: all four V1 `Neutral` rungs first, then the
+/// `TitleAdvanceV1` rungs at the tail.
+pub const BOOT_CAPTURE_LADDER_V2: [BootCaptureConfigV1; 6] = [
+    BOOT_CAPTURE_LADDER_V1[0],
+    BOOT_CAPTURE_LADDER_V1[1],
+    BOOT_CAPTURE_LADDER_V1[2],
+    BOOT_CAPTURE_LADDER_V1[3],
+    BOOT_CAPTURE_SCRIPTED_LADDER_V2[0],
+    BOOT_CAPTURE_SCRIPTED_LADDER_V2[1],
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BootCaptureBankV1 {
@@ -169,6 +261,9 @@ pub struct BootCaptureRunSnapshotV1 {
     /// RSP tasks the capture-only model completed without running microcode.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub rsp_modeled_tasks: u32,
+    /// Deterministic port-0 input schedule (omitted for V1 `Neutral`).
+    #[serde(default, skip_serializing_if = "BootInputScheduleV1::is_neutral")]
+    pub input_schedule: BootInputScheduleV1,
     /// Captured banks whose executed bytes were overwritten before the run ended.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub superseded_banks: u32,
@@ -192,6 +287,10 @@ pub struct BootCaptureReceiptV1 {
     pub rsp_launch_policy: RspLaunchPolicyV1,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub rsp_modeled_tasks: u32,
+    /// Deterministic port-0 input schedule; omitted in V1 `Neutral` receipts
+    /// and required in V2 scripted-input receipts.
+    #[serde(default, skip_serializing_if = "BootInputScheduleV1::is_neutral")]
+    pub input_schedule: BootInputScheduleV1,
     /// Captured banks whose executed bytes were overwritten before the run ended.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub superseded_banks: u32,
@@ -206,14 +305,29 @@ impl BootCaptureReceiptV1 {
     pub fn is_generational(&self) -> bool {
         self.superseded_banks != 0 || self.banks.iter().any(|bank| bank.generation != 0)
     }
+
+    /// True when captured banks MUST enter the guarded generation catalog
+    /// (`GenerationTopologyV1` + `BackedPrecompiledGenerationCatalogV1`) rather
+    /// than flat resident-bank admission: either because boot capture observed
+    /// generational replacement (`is_generational()`) or because a non-neutral
+    /// input schedule was used (so captured banks may only load after live user
+    /// input).
+    pub fn requires_guarded_catalog_admission(&self) -> bool {
+        self.is_generational() || !self.input_schedule.is_neutral()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BootCaptureError {
     #[error("two-run boot capture diverged: {reason}")]
     NonDeterministicCapture { reason: String },
-    #[error("unsupported boot-capture receipt schema {actual:?}; expected {BOOT_CAPTURE_RECEIPT_SCHEMA_V1:?}")]
+    #[error("unsupported boot-capture receipt schema {actual:?}; expected {BOOT_CAPTURE_RECEIPT_SCHEMA_V1:?} or {BOOT_CAPTURE_RECEIPT_SCHEMA_V2:?}")]
     UnsupportedSchema { actual: String },
+    #[error("boot-capture receipt schema {schema:?} is inconsistent with input schedule {input_schedule:?}")]
+    InconsistentInputScheduleSchema {
+        schema: String,
+        input_schedule: BootInputScheduleV1,
+    },
     #[error("boot-capture receipt requires deterministic_runs >= 2, got {actual}")]
     InsufficientDeterministicRuns { actual: u32 },
     #[error("invalid lowercase SHA-256 in {field}: {value:?}")]
@@ -425,6 +539,14 @@ pub fn verify_two_run_boot_capture(
             ),
         });
     }
+    if run1.input_schedule != run2.input_schedule {
+        return Err(BootCaptureError::NonDeterministicCapture {
+            reason: format!(
+                "input_schedule differed ({:?} vs {:?})",
+                run1.input_schedule, run2.input_schedule
+            ),
+        });
+    }
     if run1.superseded_banks != run2.superseded_banks {
         return Err(BootCaptureError::NonDeterministicCapture {
             reason: format!(
@@ -493,13 +615,19 @@ pub fn verify_two_run_boot_capture(
     validate_captured_banks(&run1.banks)?;
     validate_superseded_bank_count(run1.superseded_banks, run1.banks.len())?;
 
+    let schema = if run1.input_schedule.is_neutral() {
+        BOOT_CAPTURE_RECEIPT_SCHEMA_V1
+    } else {
+        BOOT_CAPTURE_RECEIPT_SCHEMA_V2
+    };
     Ok(BootCaptureReceiptV1 {
-        schema: BOOT_CAPTURE_RECEIPT_SCHEMA_V1.to_owned(),
+        schema: schema.to_owned(),
         normalized_rom_sha256: run1.normalized_rom_sha256.clone(),
         instruction_budget: run1.instruction_budget,
         retired_instructions: run1.retired_instructions,
         rsp_launch_policy: run1.rsp_launch_policy,
         rsp_modeled_tasks: run1.rsp_modeled_tasks,
+        input_schedule: run1.input_schedule,
         superseded_banks: run1.superseded_banks,
         deterministic_runs: 2,
         banks: run1.banks.clone(),
@@ -512,10 +640,20 @@ pub fn validate_boot_capture_receipt(
     receipt: &BootCaptureReceiptV1,
     rom: &NormalizedRom,
 ) -> Result<(), BootCaptureError> {
-    if receipt.schema != BOOT_CAPTURE_RECEIPT_SCHEMA_V1 {
-        return Err(BootCaptureError::UnsupportedSchema {
-            actual: receipt.schema.clone(),
-        });
+    match (receipt.schema.as_str(), receipt.input_schedule) {
+        (BOOT_CAPTURE_RECEIPT_SCHEMA_V1, BootInputScheduleV1::Neutral) => {}
+        (BOOT_CAPTURE_RECEIPT_SCHEMA_V2, schedule) if !schedule.is_neutral() => {}
+        (BOOT_CAPTURE_RECEIPT_SCHEMA_V1 | BOOT_CAPTURE_RECEIPT_SCHEMA_V2, input_schedule) => {
+            return Err(BootCaptureError::InconsistentInputScheduleSchema {
+                schema: receipt.schema.clone(),
+                input_schedule,
+            });
+        }
+        _ => {
+            return Err(BootCaptureError::UnsupportedSchema {
+                actual: receipt.schema.clone(),
+            });
+        }
     }
     if receipt.deterministic_runs < 2 {
         return Err(BootCaptureError::InsufficientDeterministicRuns {
@@ -823,10 +961,17 @@ pub fn run_boot_capture_ladder(
     for &config in rungs {
         match two_run_boot_capture(rom, config) {
             Ok(receipt) => return Ok(receipt),
-            Err(error) => attempts.push(format!(
-                "{:?}@{}: {error}",
-                config.rsp_launch_policy, config.instruction_budget
-            )),
+            Err(error) => {
+                let schedule_suffix = if config.input_schedule.is_neutral() {
+                    String::new()
+                } else {
+                    format!("/{:?}", config.input_schedule)
+                };
+                attempts.push(format!(
+                    "{:?}@{}{schedule_suffix}: {error}",
+                    config.rsp_launch_policy, config.instruction_budget
+                ));
+            }
         }
     }
     Err(BootCaptureError::LadderExhausted { attempts })
@@ -874,8 +1019,8 @@ pub fn admit_boot_capture_receipt_reconciled(
 ) -> Result<BootCaptureAdmissionV1, BootCaptureError> {
     validate_boot_capture_receipt(receipt, rom)?;
 
-    let is_generational = receipt.is_generational();
-    let boot_phys_span = if is_generational {
+    let requires_catalog_admission = receipt.requires_guarded_catalog_admission();
+    let boot_phys_span = if requires_catalog_admission {
         let mut probe_facts = FactDb::new();
         let (boot_va_start, boot_copy_len) = match discover_boot_bank(rom, &mut probe_facts) {
             BootBankDiscovery::Proven { load_delta, .. } => {
@@ -950,6 +1095,7 @@ pub fn admit_boot_capture_receipt_reconciled(
         BootCaptureConfigV1 {
             instruction_budget: receipt.instruction_budget,
             rsp_launch_policy: receipt.rsp_launch_policy,
+            input_schedule: receipt.input_schedule,
         },
     )?;
     if replayed != *receipt {
@@ -962,7 +1108,7 @@ pub fn admit_boot_capture_receipt_reconciled(
         rom,
         facts,
         &receipt.banks,
-        is_generational,
+        requires_catalog_admission,
         &replay_run.executed_vas_by_bank,
         &replay_run.guest_written,
     )?;
@@ -987,6 +1133,7 @@ pub fn admit_boot_capture_receipt_reconciled(
         retired_instructions: replayed.retired_instructions,
         rsp_launch_policy: replayed.rsp_launch_policy,
         rsp_modeled_tasks: replayed.rsp_modeled_tasks,
+        input_schedule: replayed.input_schedule,
         superseded_banks: replayed.superseded_banks,
         banks: replayed.banks,
     });
@@ -996,12 +1143,23 @@ pub fn admit_boot_capture_receipt_reconciled(
         Vec::with_capacity(plan.banks_to_publish.len());
     for bank in plan.banks_to_publish {
         let byte_len = bank.va_end - bank.va_start;
-        let evaluator = MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
-            instruction_budget: receipt.instruction_budget,
-            rsp_launch_policy: receipt.rsp_launch_policy,
-            physical_start: bank.physical_start,
-            byte_len,
-            generation: bank.generation,
+        let evaluator = if receipt.input_schedule.is_neutral() {
+            MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
+                instruction_budget: receipt.instruction_budget,
+                rsp_launch_policy: receipt.rsp_launch_policy,
+                physical_start: bank.physical_start,
+                byte_len,
+                generation: bank.generation,
+            }
+        } else {
+            MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
+                instruction_budget: receipt.instruction_budget,
+                rsp_launch_policy: receipt.rsp_launch_policy,
+                input_schedule: receipt.input_schedule,
+                physical_start: bank.physical_start,
+                byte_len,
+                generation: bank.generation,
+            }
         };
         let evaluation = evaluate_materialized_image_with_cache_v1(
             rom,
@@ -1039,25 +1197,48 @@ pub fn admit_boot_capture_receipt_reconciled(
         } else {
             format!(", gen {}", bank.generation)
         };
+        let (bank_rule, entry_rule, note) = if receipt.input_schedule.is_neutral() {
+            (
+                "deterministic_boot_capture_v1",
+                "deterministic_boot_capture_entry_v1",
+                format!(
+                    "deterministic boot capture v1 ({} runs, budget {} instructions{generation_suffix}): physical [0x{:08x}, 0x{:08x}) -> VA [0x{:08x}, 0x{:08x}), sha256 {}",
+                    receipt.deterministic_runs,
+                    receipt.instruction_budget,
+                    bank.physical_start,
+                    bank.physical_start + byte_len,
+                    bank.va_start,
+                    bank.va_end,
+                    bank.bytes_sha256
+                ),
+            )
+        } else {
+            (
+                "deterministic_boot_capture_v2",
+                "deterministic_boot_capture_entry_v2",
+                format!(
+                    "deterministic boot capture v2 (schedule {:?}, {} runs, budget {} instructions{generation_suffix}): physical [0x{:08x}, 0x{:08x}) -> VA [0x{:08x}, 0x{:08x}), sha256 {}",
+                    receipt.input_schedule,
+                    receipt.deterministic_runs,
+                    receipt.instruction_budget,
+                    bank.physical_start,
+                    bank.physical_start + byte_len,
+                    bank.va_start,
+                    bank.va_end,
+                    bank.bytes_sha256
+                ),
+            )
+        };
         let evidence_fact = facts.insert(Fact::Evidence {
             subject: BankAddr::new(&bank.bank, bank.va_start),
-            note: format!(
-                "deterministic boot capture v1 ({} runs, budget {} instructions{generation_suffix}): physical [0x{:08x}, 0x{:08x}) -> VA [0x{:08x}, 0x{:08x}), sha256 {}",
-                receipt.deterministic_runs,
-                receipt.instruction_budget,
-                bank.physical_start,
-                bank.physical_start + byte_len,
-                bank.va_start,
-                bank.va_end,
-                bank.bytes_sha256
-            ),
+            note,
         });
         facts
             .conclude(
                 format!("bank:{}", bank.bank),
                 ProofState::Proven,
                 vec![evaluated_fact, evidence_fact],
-                "deterministic_boot_capture_v1",
+                bank_rule,
             )
             .map_err(|error| BootCaptureError::FactAdmission {
                 bank: bank.bank.clone(),
@@ -1080,7 +1261,7 @@ pub fn admit_boot_capture_receipt_reconciled(
                     function_entry_subject(&target),
                     ProofState::Proven,
                     vec![evaluated_fact, evidence_fact, claim_fact],
-                    "deterministic_boot_capture_entry_v1",
+                    entry_rule,
                 )
                 .map_err(|error| BootCaptureError::FactAdmission {
                     bank: bank.bank.clone(),
@@ -3084,10 +3265,12 @@ fn execute_boot_capture_run_isolated(
                         pc,
                         detail: e.to_string(),
                     };
+                    let vi_field = retired_instructions / INSTRUCTIONS_PER_VI_FIELD;
+                    let port0 = config.input_schedule.port0_read_data_response(vi_field);
                     device
                         .as_mut()
                         .map_err(|e| fault(e))?
-                        .execute(now, &mut ram)
+                        .execute_with_port0(now, &mut ram, port0)
                         .map_err(|e| fault(&e))?;
                 }
                 // The write observer re-enters ACTIVE_BOOT_CAPTURE.
@@ -3311,6 +3494,7 @@ fn execute_boot_capture_run_isolated(
             retired_instructions,
             rsp_launch_policy,
             rsp_modeled_tasks,
+            input_schedule: config.input_schedule,
             superseded_banks,
             banks,
         },
@@ -4510,6 +4694,7 @@ mod tests {
             retired_instructions: 100,
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
             rsp_modeled_tasks: 0,
+            input_schedule: BootInputScheduleV1::Neutral,
             superseded_banks: 0,
             banks,
         };
@@ -8187,5 +8372,282 @@ mod tests {
         assert_eq!(r1, r2, "AI FIFO boot capture must be bit-exact deterministic");
         assert_eq!(r1.banks.len(), 1);
         assert_eq!(r1.banks[0].va_start, 0x8020_0000);
+    }
+
+    #[test]
+    fn boot_input_schedule_v1_port0_cadence_is_deterministic_and_closed() {
+        // Neutral is always all-zero regardless of VI field.
+        for field in [0, 59, 60, 61, 90, 300, 10_000] {
+            assert_eq!(BootInputScheduleV1::Neutral.port0_read_data_response(field), [0; 4]);
+        }
+
+        // TitleAdvanceV1: neutral warm-up for fields 0..60.
+        for field in 0..60 {
+            assert_eq!(
+                BootInputScheduleV1::TitleAdvanceV1.port0_read_data_response(field),
+                [0; 4],
+                "field {field} must be neutral warm-up"
+            );
+        }
+        // Slot 0 (fields 60..64): START (0x1000), then neutral until field 90.
+        for field in 60..64 {
+            assert_eq!(
+                BootInputScheduleV1::TitleAdvanceV1.port0_read_data_response(field),
+                [0x10, 0x00, 0, 0]
+            );
+        }
+        assert_eq!(
+            BootInputScheduleV1::TitleAdvanceV1.port0_read_data_response(64),
+            [0; 4]
+        );
+        // Slot 1 (fields 90..94): A (0x8000).
+        for field in 90..94 {
+            assert_eq!(
+                BootInputScheduleV1::TitleAdvanceV1.port0_read_data_response(field),
+                [0x80, 0x00, 0, 0]
+            );
+        }
+        // Slot 8 (fields 300..304): B (0x4000) after the initial 8 START/A cadence slots.
+        for field in 300..304 {
+            assert_eq!(
+                BootInputScheduleV1::TitleAdvanceV1.port0_read_data_response(field),
+                [0x40, 0x00, 0, 0]
+            );
+        }
+        // Slot 9 (fields 330..360): full neutral pause before repeating START at field 360.
+        for field in 330..360 {
+            assert_eq!(
+                BootInputScheduleV1::TitleAdvanceV1.port0_read_data_response(field),
+                [0; 4]
+            );
+        }
+        assert_eq!(
+            BootInputScheduleV1::TitleAdvanceV1.port0_read_data_response(360),
+            [0x10, 0x00, 0, 0]
+        );
+    }
+
+    #[test]
+    fn title_advance_v1_unlocks_synthetic_pif_title_loop_and_binds_v2_receipt_and_evaluator() {
+        // Synthetic title-loop ROM: configures a standard Joybus port-0 read-buttons
+        // frame, polls SI until it observes START (0x1000) and then A (0x8000),
+        // PI-DMAs a 12-byte bank to 0x8020_0000, and jumps to it.
+        let mut raw = vec![0u8; 0x3000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, 0x8000_0400);
+        let boot_words: &[u32] = &[
+            0x3c10_8010, // lui   $s0, 0x8010 (request frame VA)
+            0x3611_0040, // ori   $s1, $s0, 0x0040 (response frame VA)
+            0x3c12_a480, // lui   $s2, 0xa480 (SI base)
+            0x3c08_0104, // lui   $t0, 0x0104
+            0x3508_01ff, // ori   $t0, $t0, 0x01ff (tx=1, rx=4, cmd=1, rx0=0xff)
+            0xae08_0000, // sw    $t0, 0($s0)
+            0x3c08_ffff, // lui   $t0, 0xffff
+            0x3508_fffe, // ori   $t0, $t0, 0xfffe (rx1..3, end=0xfe)
+            0xae08_0004, // sw    $t0, 4($s0)
+            0x2408_0001, // addiu $t0, $zero, 1
+            0xae08_003c, // sw    $t0, 0x3c($s0) (PIF control = 0x01)
+            0x3c13_0010, // lui   $s3, 0x0010 (request phys)
+            0x3674_0040, // ori   $s4, $s3, 0x0040 (response phys)
+            0x3c15_1fc0, // lui   $s5, 0x1fc0
+            0x36b5_07c0, // ori   $s5, $s5, 0x07c0 (PIF RAM phys)
+            0xae53_0000, // sw    $s3, 0($s2) (SI_DRAM_ADDR)
+            0xae55_0010, // sw    $s5, 0x10($s2) (DramToPif)
+            // Wait loop 1: poll until button_hi == 0x10 (START)
+            0x2409_0200, // addiu $t1, $zero, 512
+            0x1520_ffff, // bne   $t1, $zero, -1
+            0x2529_ffff, // addiu $t1, $t1, -1
+            0xae54_0000, // sw    $s4, 0($s2) (SI_DRAM_ADDR)
+            0xae55_0004, // sw    $s5, 4($s2) (PifToDram)
+            0x922a_0003, // lbu   $t2, 3($s1) (button_hi)
+            0x240b_0010, // addiu $t3, $zero, 0x10 (START)
+            0x154b_fff8, // bne   $t2, $t3, -8
+            0x0000_0000, // nop
+            // Wait loop 2: poll until button_hi == 0x80 (A)
+            0x2409_0200, // addiu $t1, $zero, 512
+            0x1520_ffff, // bne   $t1, $zero, -1
+            0x2529_ffff, // addiu $t1, $t1, -1
+            0xae54_0000, // sw    $s4, 0($s2)
+            0xae55_0004, // sw    $s5, 4($s2)
+            0x922a_0003, // lbu   $t2, 3($s1)
+            0x240b_0080, // addiu $t3, $zero, 0x80 (A)
+            0x154b_fff8, // bne   $t2, $t3, -8
+            0x0000_0000, // nop
+            // PI DMA payload from ROM 0x2000 to RDRAM 0x8020_0000 (12 bytes)
+            0x3c0c_a460, // lui   $t4, 0xa460
+            0x3c0d_0020, // lui   $t5, 0x0020
+            0xad8d_0000, // sw    $t5, 0($t4) (PI_DRAM_ADDR)
+            0x3c0d_1000, // lui   $t5, 0x1000
+            0x35ad_2000, // ori   $t5, $t5, 0x2000
+            0xad8d_0004, // sw    $t5, 4($t4) (PI_CART_ADDR)
+            0x240d_000b, // addiu $t5, $zero, 11 (12 bytes)
+            0xad8d_000c, // sw    $t5, 0x0c($t4) (PI_WR_LEN)
+            0x0808_0000, // j     0x8020_0000
+            0x0000_0000, // nop
+        ];
+        for (i, &w) in boot_words.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        let payload_words: [u32; 3] = [
+            0x2402_002a, // addiu $v0, $zero, 42
+            0x03e0_0008, // jr    $ra
+            0x0000_0000, // nop
+        ];
+        for (i, &w) in payload_words.iter().enumerate() {
+            put_u32(&mut raw, 0x2000 + i * 4, w);
+        }
+        let rom = normalize(&raw).unwrap();
+        let budget = 3_500_000;
+
+        // 1. Neutral fails with NoCapturedBanks (never receives Start/A).
+        assert_eq!(
+            run_deterministic_boot_capture(&rom, BootCaptureConfigV1::complete_modeled_tasks(budget)),
+            Err(BootCaptureError::NoCapturedBanks)
+        );
+
+        // 2. TitleAdvanceV1 unlocks the bank, passes two-run equality, and emits V2 schema.
+        let v2_config = BootCaptureConfigV1::complete_modeled_tasks(budget)
+            .with_input_schedule(BootInputScheduleV1::TitleAdvanceV1);
+        let receipt = run_deterministic_boot_capture(&rom, v2_config).unwrap();
+        assert_eq!(receipt.schema, BOOT_CAPTURE_RECEIPT_SCHEMA_V2);
+        assert_eq!(receipt.input_schedule, BootInputScheduleV1::TitleAdvanceV1);
+        assert_eq!(receipt.superseded_banks, 0);
+        assert!(!receipt.is_generational());
+        assert!(
+            receipt.requires_guarded_catalog_admission(),
+            "non-neutral receipts must always require guarded catalog admission"
+        );
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].va_start, 0x8020_0000);
+        assert_eq!(receipt.banks[0].va_end, 0x8020_000c);
+        assert!(receipt.retired_instructions >= 90 * INSTRUCTIONS_PER_VI_FIELD);
+
+        // JSON wire contains explicit `input_schedule: "title_advance_v1"`.
+        let wire: serde_json::Value = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(wire["schema"], BOOT_CAPTURE_RECEIPT_SCHEMA_V2);
+        assert_eq!(wire["input_schedule"], "title_advance_v1");
+
+        // 3. Fail-closed tamper checks on schema and input_schedule.
+        let mut downgraded_schema = receipt.clone();
+        downgraded_schema.schema = BOOT_CAPTURE_RECEIPT_SCHEMA_V1.to_owned();
+        assert!(matches!(
+            validate_boot_capture_receipt(&downgraded_schema, &rom),
+            Err(BootCaptureError::InconsistentInputScheduleSchema { .. })
+        ));
+
+        let mut stripped_schedule_json = wire.clone();
+        stripped_schedule_json
+            .as_object_mut()
+            .unwrap()
+            .remove("input_schedule");
+        let stripped_schedule: BootCaptureReceiptV1 =
+            serde_json::from_value(stripped_schedule_json).unwrap();
+        assert!(matches!(
+            validate_boot_capture_receipt(&stripped_schedule, &rom),
+            Err(BootCaptureError::InconsistentInputScheduleSchema { .. })
+        ));
+
+        let mut forged_v1 = receipt.clone();
+        forged_v1.schema = BOOT_CAPTURE_RECEIPT_SCHEMA_V1.to_owned();
+        forged_v1.input_schedule = BootInputScheduleV1::Neutral;
+        let mut forged_facts = FactDb::new();
+        seed_synthetic_boot_bank_facts(&mut forged_facts);
+        assert_eq!(
+            admit_boot_capture_receipt(&rom, &mut forged_facts, &forged_v1),
+            Err(BootCaptureError::NoCapturedBanks)
+        );
+
+        // 4. Admission emits MaterializationEvaluatorV1::DeterministicBootCaptureV2
+        //    and rejects V2 evaluator tampered to Neutral.
+        let mut facts = FactDb::new();
+        seed_synthetic_boot_bank_facts(&mut facts);
+        let admitted = admit_boot_capture_receipt(&rom, &mut facts, &receipt).unwrap();
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(
+            admitted[0].evaluator,
+            MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
+                instruction_budget: budget,
+                rsp_launch_policy: RspLaunchPolicyV1::CompleteModeledTasks,
+                input_schedule: BootInputScheduleV1::TitleAdvanceV1,
+                physical_start: 0x0020_0000,
+                byte_len: 12,
+                generation: 0,
+            }
+        );
+
+        let bad_v2_neutral_eval = MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
+            instruction_budget: budget,
+            rsp_launch_policy: RspLaunchPolicyV1::CompleteModeledTasks,
+            input_schedule: BootInputScheduleV1::Neutral,
+            physical_start: 0x0020_0000,
+            byte_len: 12,
+            generation: 0,
+        };
+        assert!(
+            evaluate_materialized_image_with_cache_v1(
+                &rom,
+                &facts,
+                &admitted[0].source,
+                &bad_v2_neutral_eval,
+                MaterializedImageLimitsV1::default(),
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn neutral_receipt_omits_input_schedule_and_keeps_v1_schema_and_evaluator() {
+        let mut raw = vec![0u8; 0x3000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, 0x8000_0400);
+        let boot_words: &[u32] = &[
+            0x3c0c_a460, // lui   $t4, 0xa460
+            0x3c0d_0020, // lui   $t5, 0x0020
+            0xad8d_0000, // sw    $t5, 0($t4)
+            0x3c0d_1000, // lui   $t5, 0x1000
+            0x35ad_2000, // ori   $t5, $t5, 0x2000
+            0xad8d_0004, // sw    $t5, 4($t4)
+            0x240d_000b, // addiu $t5, $zero, 11
+            0xad8d_000c, // sw    $t5, 0x0c($t4)
+            0x0808_0000, // j     0x8020_0000
+            0x0000_0000, // nop
+        ];
+        for (i, &w) in boot_words.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        for (i, &w) in [0x2402_002au32, 0x03e0_0008, 0x0000_0000].iter().enumerate() {
+            put_u32(&mut raw, 0x2000 + i * 4, w);
+        }
+        let rom = normalize(&raw).unwrap();
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(2_048),
+        )
+        .unwrap();
+        assert_eq!(receipt.schema, BOOT_CAPTURE_RECEIPT_SCHEMA_V1);
+        assert_eq!(receipt.input_schedule, BootInputScheduleV1::Neutral);
+        assert!(!receipt.requires_guarded_catalog_admission());
+
+        let wire: serde_json::Value = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(wire["schema"], BOOT_CAPTURE_RECEIPT_SCHEMA_V1);
+        assert!(
+            wire.get("input_schedule").is_none(),
+            "V1 Neutral JSON must omit input_schedule for byte-identical compatibility"
+        );
+
+        let mut facts = FactDb::new();
+        seed_synthetic_boot_bank_facts(&mut facts);
+        let admitted = admit_boot_capture_receipt(&rom, &mut facts, &receipt).unwrap();
+        assert_eq!(
+            admitted[0].evaluator,
+            MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
+                instruction_budget: 2_048,
+                rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
+                physical_start: 0x0020_0000,
+                byte_len: 12,
+                generation: 0,
+            }
+        );
     }
 }

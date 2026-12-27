@@ -164,13 +164,20 @@ class CompatPanelTests(unittest.TestCase):
         refused = dict(unsupported_destinations=1, rustc_compiles=False, harness_runs=False)
         for change in ({"gate_input": "other"}, {"gate_input": None},
                        {"gate_input": "cold", "boot_capture_rsp_modeled_tasks": 1},
+                       {"gate_input": "cold", "boot_capture_input_schedule": "title_advance_v1"},
+                       {"gate_input": "capture", "boot_capture_input_schedule": "neutral"},
+                       {"gate_input": "capture", "boot_capture_input_schedule": "bad"},
+                       {"gate_input": "capture", "boot_capture_input_schedule": None},
                        {"gate_input": "cold", **refused}):
             self.report("--gate", self.gate("alpha", **(current | change)), ok=False)
         self.report("--gate", self.gate("alpha", gate_input="capture"), ok=False)
+        self.report("--gate", self.gate("alpha", boot_capture_input_schedule="title_advance_v1"), ok=False)
         public = self.report("--gate", self.gate("alpha", **current, gate_input="cold"),
                              "--gate", self.gate("beta", **current, gate_input="capture"),
+                             "--gate", self.gate("delta", **current, gate_input="capture",
+                                                 boot_capture_input_schedule="title_advance_v1"),
                              "--gate", self.gate("gamma", **current, **refused, gate_input="capture"))
-        self.assertEqual(public["stages"]["probe"]["pass"], 2)
+        self.assertEqual(public["stages"]["probe"]["pass"], 3)
         self.assertEqual(public["stages"]["probe"]["causes"], {"unsupported_destinations": 1})
 
     def test_capture_preflight_does_not_credit_an_unbuilt_runner(self):

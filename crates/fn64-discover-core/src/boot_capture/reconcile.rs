@@ -1503,7 +1503,7 @@ mod tests {
         use super::super::{
             admit_boot_capture_receipt_reconciled, extract_boot_capture_physical_span_v1,
             rederive_boot_capture_physical_span_v1, run_deterministic_boot_capture,
-            BootCaptureConfigV1, BootCaptureRunSnapshotV1, RspLaunchPolicyV1,
+            BootCaptureConfigV1, BootCaptureRunSnapshotV1, BootInputScheduleV1, RspLaunchPolicyV1,
         };
 
         // 1. Same-generation containment slicing must NEVER slice bytes from a
@@ -1518,6 +1518,7 @@ mod tests {
             retired_instructions: 100,
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
             rsp_modeled_tasks: 0,
+            input_schedule: BootInputScheduleV1::Neutral,
             superseded_banks: 1,
             banks: vec![
                 BootCaptureBankV1 {

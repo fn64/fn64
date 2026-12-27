@@ -32,13 +32,20 @@ import cluster_packet_sources as blind
 POLICY = "stage-a-capture-v1"
 STOP = "stop_at_first_launch"
 MODELED = "complete_modeled_tasks"
-LADDER = [(p, n) for p in (STOP, MODELED) for n in (20_000_000, 200_000_000)]
+NEUTRAL = "neutral"
+TITLE_ADVANCE_V1 = "title_advance_v1"
+NEUTRAL_LADDER = [(p, n, NEUTRAL) for p in (STOP, MODELED) for n in (20_000_000, 200_000_000)]
+SCRIPTED_LADDER = [(MODELED, n, TITLE_ADVANCE_V1) for n in (20_000_000, 200_000_000)]
+LADDER = NEUTRAL_LADDER + SCRIPTED_LADDER
 MIB = 1 << 20
 MAX_RECEIPT = 128 * MIB
 MAX_BANKS = 4096
 FLAGS = f"FN64_RECOMPILE_JOBS={cold.RECOMPILE_JOBS}"
-PROFILE = ("v1-two-runs-first-zero-" + "-".join(f"{p}@{n}" for p, n in LADDER)
-           + f"-bytes{MAX_RECEIPT}-banks{MAX_BANKS}")
+PROFILE = (
+    "v2-two-runs-first-zero-"
+    + "-".join(f"{p}@{n}" if s == NEUTRAL else f"{p}@{n}/{s}" for p, n, s in LADDER)
+    + f"-bytes{MAX_RECEIPT}-banks{MAX_BANKS}"
+)
 
 
 def run_metadata(revision: str, binary: str, capture: bool) -> dict:
@@ -98,18 +105,23 @@ COUNTERS = {"banks", "emitted_banks", "pack_blocks", "pack_words", "emitted_code
             "unsupported_destinations", "total_destinations"}
 STUBS = {"impossible_target_stubs", "absent_device_target_stubs"}
 REPORT_FIELDS = COUNTERS | STUBS | {
-    "schema", "schema_version", "gate_input", "boot_capture_rsp_modeled_tasks", "rustc_compiles",
-    "harness_runs", "runner_sha256", "unreached_overlay_banks", "normalized_rom_sha256",
-    "internal_name", "unsupported_destination_reasons",
+    "schema", "schema_version", "gate_input", "boot_capture_rsp_modeled_tasks",
+    "boot_capture_input_schedule", "rustc_compiles", "harness_runs", "runner_sha256",
+    "unreached_overlay_banks", "normalized_rom_sha256", "internal_name",
+    "unsupported_destination_reasons",
 }
 
 
-def check_report(g: dict, lane: str, tasks: int) -> None:
+def check_report(g: dict, lane: str, tasks: int, input_schedule: str = NEUTRAL) -> None:
     require(g["schema"] == cold.STAGE_A_ROW_SCHEMA and uint(g["schema_version"])
             and g["schema_version"] == 1 and g["gate_input"] == lane
             and uint(g["boot_capture_rsp_modeled_tasks"]) and g["boot_capture_rsp_modeled_tasks"] == tasks
             and g["rustc_compiles"] is True and g["harness_runs"] is True and digest(g["runner_sha256"]),
             "invalid gate evidence")
+    if lane == "cold" or input_schedule == NEUTRAL:
+        require("boot_capture_input_schedule" not in g, "unexpected input schedule")
+    else:
+        require(g.get("boot_capture_input_schedule") == input_schedule, "input schedule mismatch")
     for key in COUNTERS | (STUBS & g.keys()):
         require(uint(g[key]), "invalid counter")
     require(0 < g["emitted_banks"] <= g["banks"] and 0 < g["pack_blocks"] <= g["pack_words"]
@@ -249,11 +261,16 @@ def selection(report: dict, key: str, rc: int) -> tuple[int | None, int | None]:
             and 1 <= len(attempts) <= len(LADDER), "invalid selection")
     best = winner = None
     for i, a in enumerate(attempts):
-        policy, budget = LADDER[i]
+        policy, budget, schedule = LADDER[i]
         require(best != 0 and a["rsp_launch_policy"] == policy and uint(a["instruction_budget"])
                 and a["instruction_budget"] == budget, "invalid ladder")
         status = a["status"]
         fields = {"instruction_budget", "rsp_launch_policy", "status"}
+        if schedule == NEUTRAL:
+            require("input_schedule" not in a, "unexpected input schedule")
+        else:
+            fields.add("input_schedule")
+            require(a.get("input_schedule") == schedule, "invalid input schedule")
         if status != "capture_refused":
             fields.add("rsp_modeled_tasks")
             tasks = a["rsp_modeled_tasks"]
@@ -267,8 +284,15 @@ def selection(report: dict, key: str, rc: int) -> tuple[int | None, int | None]:
             require(status in ("capture_refused", "preparation_refused") and isinstance(a["error"], str)
                     and a["error"] and a.keys() == fields | {"error"}, "invalid refusal")
     index = report["selected_index"]
-    require((best == 0 or len(attempts) == len(LADDER)) and index == winner
-            and (index is None or uint(index)) and rc == int(winner is None), "inconsistent selection")
+    # The selector stops early on zero, or after the neutral ladder when no
+    # outside_all_mappings targets remain; otherwise it runs the full 6-rung ladder.
+    finished = (
+        best == 0
+        or len(attempts) == len(LADDER)
+        or (best is not None and len(attempts) == len(NEUTRAL_LADDER))
+    )
+    require(finished and index == winner and (index is None or uint(index))
+            and rc == int(winner is None), "inconsistent selection")
     return winner, best
 
 
@@ -280,7 +304,13 @@ def check_receipt(path: Path, key: str, attempt: dict) -> str:
             and data.count(b'"') <= 24 * MAX_BANKS + 32, "receipt allocation limit")
     r = parse(data)
     budget, tasks = r["instruction_budget"], r.get("rsp_modeled_tasks", 0)
-    require(r["schema"] == "fn64.boot-capture-receipt.v1" and r["normalized_rom_sha256"] == key
+    expected_schedule = attempt.get("input_schedule", NEUTRAL)
+    if expected_schedule == NEUTRAL:
+        schema_ok = r["schema"] == "fn64.boot-capture-receipt.v1" and "input_schedule" not in r
+    else:
+        schema_ok = (r["schema"] == "fn64.boot-capture-receipt.v2"
+                     and r.get("input_schedule") == expected_schedule)
+    require(schema_ok and r["normalized_rom_sha256"] == key
             and uint(r["deterministic_runs"]) and r["deterministic_runs"] == 2
             and uint(budget) and budget == attempt["instruction_budget"]
             and r.get("rsp_launch_policy", STOP) == attempt["rsp_launch_policy"]
@@ -311,12 +341,14 @@ def invoke(cmd: list, env: dict, out: Path, label: str, deadline: float) -> int:
                 raise
 
 
-def gate_evidence(out: Path, key: str, tasks: int, rc: int) -> dict:
+def gate_evidence(
+    out: Path, key: str, tasks: int, rc: int, input_schedule: str = NEUTRAL
+) -> dict:
     report = out / "gate.json"
     require(rc == 0, "incomplete gate after zero selection")
     data = bounded(report)
     g = parse(data)
-    check_report(g, "capture", tasks)
+    check_report(g, "capture", tasks, input_schedule)
     require(g["normalized_rom_sha256"] == key and g["unsupported_destinations"] == 0
             and "unsupported_destination_reasons" not in g, "gate mismatch")
     lines = bounded(out / "gate.stdout", 16 * MIB).decode().splitlines()
@@ -359,10 +391,13 @@ def retry(job: Pilot, out: Path, tmp: Path, deadline: float) -> dict:
                 "inconsistent selector failure")
         return result | dict(stage="capture", rc=1, passed=False)
     attempt = report["attempts"][index]
+    schedule = attempt.get("input_schedule", NEUTRAL)
     receipt_sha = check_receipt(receipt, key, attempt)
     receipt.chmod(0o400)
     result.update(receipt_sha256=receipt_sha, receipt_fn64_sha=job.revision,
                   boot_capture_rsp_modeled_tasks=attempt["rsp_modeled_tasks"])
+    if schedule != NEUTRAL:
+        result["boot_capture_input_schedule"] = schedule
     if best != 0:
         return result | dict(stage="capture", rc=1, passed=False)
     env.update(FN64_DISCOVER_ROM=str(source), FN64_CARGO_ARTIFACTS=str(job.artifacts),
@@ -375,7 +410,7 @@ def retry(job: Pilot, out: Path, tmp: Path, deadline: float) -> dict:
     job.check_build()
     require(nightly.file_sha256(source) == raw and nightly.file_sha256(receipt) == receipt_sha,
             "changed replay input")
-    return result | gate_evidence(out, key, attempt["rsp_modeled_tasks"], rc)
+    return result | gate_evidence(out, key, attempt["rsp_modeled_tasks"], rc, schedule)
 
 
 def execute(job: Pilot, out: Path, start: float) -> int:

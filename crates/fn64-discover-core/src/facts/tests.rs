@@ -1123,6 +1123,56 @@
     }
 
     #[test]
+    fn deterministic_boot_capture_v1_and_v2_evaluators_have_disjoint_identities() {
+        use crate::boot_capture::{BootInputScheduleV1, RspLaunchPolicyV1};
+
+        let mut v1_receipt = evaluated_receipt();
+        v1_receipt.evaluator = MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
+            instruction_budget: 20_000_000,
+            rsp_launch_policy: RspLaunchPolicyV1::CompleteModeledTasks,
+            physical_start: 0x0020_0000,
+            byte_len: 0x100,
+            generation: 0,
+        };
+        let mut v2_receipt = evaluated_receipt();
+        v2_receipt.evaluator = MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
+            instruction_budget: 20_000_000,
+            rsp_launch_policy: RspLaunchPolicyV1::CompleteModeledTasks,
+            input_schedule: BootInputScheduleV1::TitleAdvanceV1,
+            physical_start: 0x0020_0000,
+            byte_len: 0x100,
+            generation: 0,
+        };
+        let mut v2_neutral = v2_receipt.clone();
+        v2_neutral.evaluator = MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
+            instruction_budget: 20_000_000,
+            rsp_launch_policy: RspLaunchPolicyV1::CompleteModeledTasks,
+            input_schedule: BootInputScheduleV1::Neutral,
+            physical_start: 0x0020_0000,
+            byte_len: 0x100,
+            generation: 0,
+        };
+
+        let d_v1 = evaluated_image_receipt_sha256_v1(&v1_receipt);
+        let d_v2 = evaluated_image_receipt_sha256_v1(&v2_receipt);
+        let d_v2_neutral = evaluated_image_receipt_sha256_v1(&v2_neutral);
+        assert_ne!(d_v1, d_v2, "V1 and V2 evaluators must never collide");
+        assert_ne!(
+            d_v1, d_v2_neutral,
+            "V2 domain tag must be disjoint from V1 even for identical geometry"
+        );
+        assert_ne!(d_v2, d_v2_neutral);
+        assert_eq!(
+            serde_json::to_value(&v2_receipt).unwrap()["evaluator"]["kind"],
+            "deterministic_boot_capture_v2"
+        );
+        assert_eq!(
+            serde_json::to_value(&v2_receipt).unwrap()["evaluator"]["input_schedule"],
+            "title_advance_v1"
+        );
+    }
+
+    #[test]
     fn proven_bank_images_preserve_typed_backing_and_proof_gate() {
         let mut db = FactDb::new();
         let affine = db.insert(Fact::RomMapping {

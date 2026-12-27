@@ -213,6 +213,13 @@ class Results:
             if report["gate_input"] == "cold":
                 check(report["boot_capture_rsp_modeled_tasks"] == 0)
             expected_keys.add("gate_input")
+        if "boot_capture_input_schedule" in report:
+            check(
+                current
+                and report.get("gate_input") == "capture"
+                and report["boot_capture_input_schedule"] == "title_advance_v1"
+            )
+            expected_keys.add("boot_capture_input_schedule")
         cold.exact_keys(report, expected_keys, "gate")
         check(report["schema"] == "fn64.rom-recompile-report.v1")
         check(cold.require_u64(report["schema_version"], "gate version") == 1)
