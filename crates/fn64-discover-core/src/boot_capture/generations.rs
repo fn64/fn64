@@ -309,6 +309,10 @@ impl GenerationLedger {
         fences_in(&self.superseded, image)
     }
 
+    pub(super) fn word_changed(&self, physical: u32, rdram: &[u8]) -> bool {
+        self.settled[word(physical)] != rdram[word(physical)]
+    }
+
     /// Fold in one boundary's writes. If they change executed code, first keep
     /// the span that code was in, as it stood when the code last ran.
     pub(super) fn settle(

@@ -907,7 +907,9 @@ that path.
   reaching the deadline clears `PI_STATUS_IO_BUSY`. DMA busy is independent.
   `DeviceFabric::post_cart_write` uses one direct word transfer at the
   current Domain 1 timing as the expiry interval (194 CPU cycles at the
-  retail settings in `device/access_cost.rs`). Rust block runners sample the bus at
+  retail settings in `device/access_cost.rs`), and deterministic boot capture
+  (`crates/fn64-discover-core/src/boot_capture.rs`) mirrors the same latch and
+  interval on its retired-instruction clock. Rust block runners sample the bus at
   the checkpoint clock plus instructions already retired in the slice and
   stalls already recorded. The store starts the interval at that offset.
   Direct reads, further stores and PI status polls check expiry there, even

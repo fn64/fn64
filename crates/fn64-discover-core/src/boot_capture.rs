@@ -35,7 +35,11 @@ use fn64_cpu_runtime::{
 };
 use fn64_runtime::pi_blocks::PiBlocks;
 use fn64_abi::{BootCaptureDom2, BootDeviceProfile};
-use fn64_runtime::{Cycles, DmaDirection, Ipl3Build, IplBootGlobals, TvType};
+use fn64_runtime::{
+    Cycles, DmaDirection, Ipl3Build, IplBootGlobals, PiDomainTiming, RcpPiTiming, TvType,
+    AI_DRAM_ADDR_MASK, AI_LEN_MASK, AI_STATUS_BUSY, AI_STATUS_ENABLED, AI_STATUS_FULL,
+    PI_STATUS_IO_BUSY,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -68,6 +72,10 @@ const MI_INTR_AI: u32 = 1 << 2;
 const MI_INTR_VI: u32 = 1 << 3;
 const MI_INTR_PI: u32 = 1 << 4;
 const MI_INTR_DP: u32 = 1 << 5;
+const INSTRUCTIONS_PER_VI_FIELD: u32 = 33_600;
+const CAPTURE_INSTS_PER_SEC: u64 = (INSTRUCTIONS_PER_VI_FIELD as u64) * 60;
+const AI_DACRATE_MASK: u32 = 0x0000_3fff;
+const AI_BITRATE_MASK: u32 = 0x0000_000f;
 const RDRAM_WORDS: usize = RDRAM_LEN / 4;
 const BITMAP_LEN: usize = RDRAM_WORDS / 64;
 
@@ -1500,6 +1508,209 @@ struct PendingSiDma {
     to_rdram: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PiCartWrite {
+    word: u32,
+    expires_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CaptureAiSlot {
+    len: u32,
+    started_at: u64,
+    /// `deadline == started_at` marks a CONTROL-dormant slot (`AI_CONTROL == 0`);
+    /// scheduled slots always have duration >= 1 so deadlines never collide.
+    deadline: u64,
+}
+
+#[derive(Default)]
+struct CaptureAiState {
+    dram_addr: u32,
+    control: u32,
+    dacrate: u32,
+    bitrate: u32,
+    current: Option<CaptureAiSlot>,
+    queued: Option<u32>,
+}
+
+impl CaptureAiState {
+    fn duration_instructions(len: u32, dacrate: u32) -> u64 {
+        const BYTES_PER_STEREO_FRAME: u128 = 4;
+        let sample_ticks = (u128::from(len) / BYTES_PER_STEREO_FRAME).max(1);
+        let duration = (sample_ticks
+            * u128::from(CAPTURE_INSTS_PER_SEC)
+            * u128::from(u64::from(dacrate) + 1))
+        .div_ceil(u128::from(TvType::Ntsc.vi_clock_hz()));
+        u64::try_from(duration.max(1)).expect("AI capture duration fits u64")
+    }
+
+    const fn status(&self) -> u32 {
+        let mut status = 0;
+        if self.control & 1 != 0 {
+            status |= AI_STATUS_ENABLED;
+        }
+        if self.current.is_some() {
+            status |= AI_STATUS_BUSY;
+        }
+        if self.queued.is_some() {
+            status |= AI_STATUS_FULL;
+        }
+        status
+    }
+
+    const fn fifo_full(&self) -> bool {
+        self.current.is_some() && self.queued.is_some()
+    }
+
+    fn advance(&mut self, now: u64) -> bool {
+        let mut raise_ai = false;
+        while let Some(current) = self.current {
+            if current.deadline == current.started_at || now < current.deadline {
+                break;
+            }
+            let completed_at = current.deadline;
+            self.current = None;
+            let promoted_queued = if let Some(next_len) = self.queued.take() {
+                if next_len == 0 || (self.control & 1) != 0 {
+                    let duration = Self::duration_instructions(next_len, self.dacrate);
+                    self.current = Some(CaptureAiSlot {
+                        len: next_len,
+                        started_at: completed_at,
+                        deadline: completed_at.saturating_add(duration),
+                    });
+                } else {
+                    self.current = Some(CaptureAiSlot {
+                        len: next_len,
+                        started_at: completed_at,
+                        deadline: completed_at,
+                    });
+                }
+                true
+            } else {
+                false
+            };
+            if current.len != 0 || promoted_queued {
+                raise_ai = true;
+            }
+        }
+        raise_ai
+    }
+
+    fn remaining_len(&self, now: u64) -> u32 {
+        let Some(current) = self.current else {
+            return 0;
+        };
+        if current.len == 0 || self.control & 1 == 0 {
+            return current.len;
+        }
+        let duration = current.deadline.saturating_sub(current.started_at);
+        if duration == 0 {
+            return current.len;
+        }
+        let remaining_ticks = current.deadline.saturating_sub(now);
+        let remaining = (u128::from(current.len) * u128::from(remaining_ticks))
+            .div_ceil(u128::from(duration));
+        let aligned = remaining.div_ceil(8) * 8;
+        u32::try_from(aligned.min(u128::from(current.len))).expect("AI remaining length fits u32")
+    }
+
+    /// Enqueue a masked `AI_LEN` write into the 2-slot FIFO. Returns `true`
+    /// when hardware raises `MI_INTR_AI` immediately (masked-zero onto an empty FIFO).
+    fn enqueue(&mut self, len: u32, now: u64) -> bool {
+        if self.fifo_full() {
+            return false;
+        }
+        if self.current.is_some() {
+            self.queued = Some(len);
+            return false;
+        }
+        if len == 0 {
+            let duration = Self::duration_instructions(0, self.dacrate);
+            self.current = Some(CaptureAiSlot {
+                len: 0,
+                started_at: now,
+                deadline: now.saturating_add(duration),
+            });
+            return true;
+        }
+        if self.control & 1 != 0 {
+            let duration = Self::duration_instructions(len, self.dacrate);
+            self.current = Some(CaptureAiSlot {
+                len,
+                started_at: now,
+                deadline: now.saturating_add(duration),
+            });
+        } else {
+            self.current = Some(CaptureAiSlot {
+                len,
+                started_at: now,
+                deadline: now,
+            });
+        }
+        false
+    }
+
+    fn write_control(&mut self, value: u32, now: u64) {
+        let requested = value & 1;
+        if requested == self.control {
+            return;
+        }
+        if requested == 1 {
+            if let Some(current) = &mut self.current {
+                if current.deadline == current.started_at {
+                    let duration = Self::duration_instructions(current.len, self.dacrate);
+                    current.started_at = now;
+                    current.deadline = now.saturating_add(duration);
+                }
+            }
+        } else if let Some(current) = self.current {
+            if current.len != 0 && current.deadline != current.started_at {
+                let remaining = self.remaining_len(now);
+                self.current = Some(CaptureAiSlot {
+                    len: remaining,
+                    started_at: now,
+                    deadline: now,
+                });
+            }
+        }
+        self.control = requested;
+    }
+
+    fn write_dacrate(&mut self, dacrate: u32, now: u64) {
+        if dacrate == self.dacrate {
+            return;
+        }
+        if let Some(current) = self.current {
+            if current.deadline != current.started_at {
+                let remaining = self.remaining_len(now);
+                let duration = Self::duration_instructions(remaining, dacrate);
+                self.current = Some(CaptureAiSlot {
+                    len: remaining,
+                    started_at: now,
+                    deadline: now.saturating_add(duration),
+                });
+            }
+        }
+        self.dacrate = dacrate;
+    }
+}
+
+fn initial_pi_domain1_timing(rom_bytes: &[u8]) -> PiDomainTiming {
+    let Some(header) = rom_bytes.get(..4) else {
+        return PiDomainTiming::default();
+    };
+    let raw = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    if raw != 0x8037_1240 {
+        return PiDomainTiming::default();
+    }
+    PiDomainTiming {
+        latency: raw as u8,
+        pulse_width: (raw >> 8) as u8,
+        page_size: ((raw >> 16) & 0x0f) as u8,
+        release: ((raw >> 20) & 0x03) as u8,
+    }
+}
+
 struct CaptureThreadState {
     rom_bytes: Vec<u8>,
     guest_written: WordBitmap,
@@ -1507,9 +1718,13 @@ struct CaptureThreadState {
     unit_written_words: Vec<u32>,
     pi_dram_addr: u32,
     pi_cart_addr: u32,
+    pi_domain1: PiDomainTiming,
+    pi_domain2: PiDomainTiming,
+    cart_write: Option<PiCartWrite>,
     pending_pi_dma: Option<PendingPiDma>,
     si_dram_addr: u32,
     pending_si_dma: Option<PendingSiDma>,
+    ai: CaptureAiState,
     mi_intr: u32,
     mi_intr_mask: u32,
     vi_current: u32,
@@ -1527,7 +1742,7 @@ struct CaptureThreadState {
     dom2: Option<BootCaptureDom2>,
     save_fill: u8,
     dom2_fault: Option<String>,
-    /// Retired instructions, the clock FlashRAM deadlines run on.
+    /// Retired instructions, the clock FlashRAM, PI write-latch, and AI deadlines run on.
     now: u64,
 }
 
@@ -1614,7 +1829,39 @@ impl CaptureThreadState {
         })
     }
 
-    fn read_cartridge_word(&self, rom_offset: u32, low: u32) -> Option<u32> {
+    fn expire_cart_write(&mut self) {
+        if self
+            .cart_write
+            .is_some_and(|pending| pending.expires_at <= self.now)
+        {
+            self.cart_write = None;
+        }
+    }
+
+    fn post_cart_write(&mut self, word: u32) {
+        self.expire_cart_write();
+        if self.cart_write.is_none() {
+            let duration = RcpPiTiming::direct_word_read_cycles(self.pi_domain1);
+            let expires_at = self.now.saturating_add(duration);
+            self.cart_write = Some(PiCartWrite { word, expires_at });
+        }
+    }
+
+    fn take_cart_write(&mut self) -> Option<u32> {
+        self.expire_cart_write();
+        self.cart_write.take().map(|pending| pending.word)
+    }
+
+    fn advance_ai(&mut self) {
+        if self.ai.advance(self.now) {
+            self.mi_intr |= MI_INTR_AI;
+        }
+    }
+
+    fn read_cartridge_word(&mut self, rom_offset: u32, low: u32) -> Option<u32> {
+        if let Some(word) = self.take_cart_write() {
+            return Some(word);
+        }
         let start = usize::try_from(rom_offset).ok()?;
         if start >= self.rom_bytes.len() {
             // Completely beyond populated mask ROM: AD16 repeated-halfword open-bus
@@ -1714,15 +1961,40 @@ impl CaptureThreadState {
             // VI display/timing registers
             0x0440_0000..=0x0440_000c | 0x0440_0014..=0x0440_0034 => Some(0),
             0x0440_0010 => Some(self.vi_current),
-            // AI registers (audio output DMA has no RDRAM write side effect)
-            0x0450_0000..=0x0450_0014 => Some(0),
-            // PI registers (DMA addresses & BSD timing; the length registers
-            // are not read back)
+            // AI registers (output-only 2-slot audio FIFO; never mutates RDRAM)
+            0x0450_0000..=0x0450_0014 => {
+                self.advance_ai();
+                match phys {
+                    0x0450_0000 => Some(self.ai.dram_addr),
+                    0x0450_0004 => Some(self.ai.remaining_len(self.now)),
+                    0x0450_0008 => Some(self.ai.control),
+                    0x0450_000c => Some(self.ai.status()),
+                    0x0450_0010 => Some(self.ai.dacrate),
+                    0x0450_0014 => Some(self.ai.bitrate),
+                    _ => unreachable!(),
+                }
+            }
+            // PI registers (DMA addresses, IO-busy status, & BSD timing; the
+            // length registers are not read back)
             0x0460_0000 => Some(self.pi_dram_addr),
             0x0460_0004 => Some(self.pi_cart_addr),
             0x0460_000c => Some(0),
-            0x0460_0010 => Some(0), // PI_STATUS_REG: DMA/IO idle
-            0x0460_0014..=0x0460_0030 => Some(0),
+            0x0460_0010 => {
+                self.expire_cart_write();
+                Some(if self.cart_write.is_some() {
+                    PI_STATUS_IO_BUSY
+                } else {
+                    0
+                })
+            }
+            0x0460_0014 => Some(u32::from(self.pi_domain1.latency)),
+            0x0460_0018 => Some(u32::from(self.pi_domain1.pulse_width)),
+            0x0460_001c => Some(u32::from(self.pi_domain1.page_size)),
+            0x0460_0020 => Some(u32::from(self.pi_domain1.release)),
+            0x0460_0024 => Some(u32::from(self.pi_domain2.latency)),
+            0x0460_0028 => Some(u32::from(self.pi_domain2.pulse_width)),
+            0x0460_002c => Some(u32::from(self.pi_domain2.page_size)),
+            0x0460_0030 => Some(u32::from(self.pi_domain2.release)),
             // RI config registers
             0x0470_0000..=0x0470_001c => Some(0),
             // SI registers
@@ -1747,13 +2019,16 @@ impl CaptureThreadState {
                 .with_dom2(|dom2, now| dom2.write_word(now, offset.0, value))
                 .is_ok();
         }
+        if PI_ROM_WINDOW.contains(&phys) {
+            self.post_cart_write(value);
+            return true;
+        }
         if (0x0080_0000..0x03f0_0000).contains(&phys)
             || (0x0500_0000..0x0800_0000).contains(&phys)
-            || (0x1000_0000..0x1fc0_0000).contains(&phys)
             || (0x1fd0_0000..=0x1fff_ffff).contains(&phys)
         {
             // Retail hardware discards direct CPU writes to unpopulated RDRAM,
-            // absent N64DD windows, read-only cartridge ROM, and absent IS-Viewer.
+            // absent N64DD windows, and absent IS-Viewer.
             return true;
         }
         if let Some(idx) = sp_memory_word_index(phys) {
@@ -1872,10 +2147,35 @@ impl CaptureThreadState {
                 self.mi_intr &= !MI_INTR_VI;
                 true
             }
-            // AI registers (output-only audio DMA; AI_STATUS clears MI_INTR_AI)
-            0x0450_0000..=0x0450_0008 | 0x0450_0010..=0x0450_0014 => true,
-            0x0450_000c => {
-                self.mi_intr &= !MI_INTR_AI;
+            // AI registers (output-only 2-slot audio FIFO; AI_STATUS clears MI_INTR_AI)
+            0x0450_0000..=0x0450_0014 => {
+                self.advance_ai();
+                match phys {
+                    0x0450_0000 => {
+                        if !self.ai.fifo_full() {
+                            self.ai.dram_addr = value & AI_DRAM_ADDR_MASK;
+                        }
+                    }
+                    0x0450_0004 => {
+                        let len = value & AI_LEN_MASK;
+                        if self.ai.enqueue(len, self.now) {
+                            self.mi_intr |= MI_INTR_AI;
+                        }
+                    }
+                    0x0450_0008 => {
+                        self.ai.write_control(value, self.now);
+                    }
+                    0x0450_000c => {
+                        self.mi_intr &= !MI_INTR_AI;
+                    }
+                    0x0450_0010 => {
+                        self.ai.write_dacrate(value & AI_DACRATE_MASK, self.now);
+                    }
+                    0x0450_0014 => {
+                        self.ai.bitrate = value & AI_BITRATE_MASK;
+                    }
+                    _ => unreachable!(),
+                }
                 true
             }
             // PI DMA & BSD timing
@@ -1911,12 +2211,46 @@ impl CaptureThreadState {
                 true
             }
             0x0460_0010 => {
+                if (value & 0x01) != 0 {
+                    self.cart_write = None;
+                }
                 if (value & 0x02) != 0 {
                     self.mi_intr &= !MI_INTR_PI;
                 }
                 true
             }
-            0x0460_0014..=0x0460_0030 => true,
+            0x0460_0014 => {
+                self.pi_domain1.latency = value as u8;
+                true
+            }
+            0x0460_0018 => {
+                self.pi_domain1.pulse_width = value as u8;
+                true
+            }
+            0x0460_001c => {
+                self.pi_domain1.page_size = (value & 0x0f) as u8;
+                true
+            }
+            0x0460_0020 => {
+                self.pi_domain1.release = (value & 0x03) as u8;
+                true
+            }
+            0x0460_0024 => {
+                self.pi_domain2.latency = value as u8;
+                true
+            }
+            0x0460_0028 => {
+                self.pi_domain2.pulse_width = value as u8;
+                true
+            }
+            0x0460_002c => {
+                self.pi_domain2.page_size = (value & 0x0f) as u8;
+                true
+            }
+            0x0460_0030 => {
+                self.pi_domain2.release = (value & 0x03) as u8;
+                true
+            }
             // SI registers
             0x0480_0000 => {
                 self.si_dram_addr = value & 0x00ff_fff8;
@@ -2043,8 +2377,8 @@ impl CartridgeWordPort for BootCaptureCartridgePort {
         let rom_offset = (low & 0x1fff_ffff) - 0x1000_0000;
         ACTIVE_BOOT_CAPTURE.with(|slot| {
             match slot
-                .borrow()
-                .as_ref()
+                .borrow_mut()
+                .as_mut()
                 .and_then(|state| state.read_cartridge_word(rom_offset, low))
             {
                 Some(word) => CartridgeReadOutcome::Handled(word),
@@ -2252,6 +2586,7 @@ fn execute_boot_capture_run_isolated(
     let boot_phys_span = PhysicalSpan::try_new(boot_phys_start, boot_phys_end)
         .expect("validated boot physical span");
 
+    let pi_domain1 = initial_pi_domain1_timing(&rom.bytes);
     let _hooks = CaptureHooksGuard::install(CaptureThreadState {
         rom_bytes: rom.bytes.clone(),
         guest_written: WordBitmap::new(),
@@ -2259,9 +2594,13 @@ fn execute_boot_capture_run_isolated(
         unit_written_words: Vec::new(),
         pi_dram_addr: 0,
         pi_cart_addr: 0,
+        pi_domain1,
+        pi_domain2: PiDomainTiming::default(),
+        cart_write: None,
         pending_pi_dma: None,
         si_dram_addr: 0,
         pending_si_dma: None,
+        ai: CaptureAiState::default(),
         mi_intr: 0,
         mi_intr_mask: 0,
         vi_current: 0,
@@ -2312,7 +2651,6 @@ fn execute_boot_capture_run_isolated(
     const STATUS_IE: u32 = 1 << 0;
     const STATUS_EXL: u32 = 1 << 1;
     const STATUS_ERL: u32 = 1 << 2;
-    const INSTRUCTIONS_PER_VI_FIELD: u32 = 33_600;
 
     let vector_installed = |vec_pc: u32| -> bool {
         if !(0x8000_0000..0x8000_0400).contains(&vec_pc) || !vec_pc.is_multiple_of(4) {
@@ -2363,6 +2701,8 @@ fn execute_boot_capture_run_isolated(
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     state.vi_current = vi_line;
                     state.now = u64::from(*retired);
+                    state.expire_cart_write();
+                    state.advance_ai();
                     if vi_field_crossed {
                         state.mi_intr |= MI_INTR_VI;
                     }
@@ -2502,7 +2842,7 @@ fn execute_boot_capture_run_isolated(
             match region {
                 FetchRegion::LowMemExceptionPage | FetchRegion::DirectBootBank => continue,
                 FetchRegion::CapturedCandidate { backing } => {
-                    if self_overwritten {
+                    if self_overwritten && ledger.word_changed(word_pa.get(), mem.as_mut_slice()) {
                         return Err(BootCaptureError::CapturedCodeOverwrittenDuringBoot {
                             physical_address: word_pa.get(),
                         });
@@ -2634,12 +2974,11 @@ fn execute_boot_capture_run_isolated(
         ACTIVE_BOOT_CAPTURE.with(|slot| {
             let borrow = slot.borrow();
             let state = borrow.as_ref().expect("active boot-capture state");
-            // A unit whose DMA landed on its own words is as self-overwriting
-            // as one that stored to them.
-            if let Some(&physical_address) = captured_words
-                .iter()
-                .find(|&pa| state.unit_written_words.contains(pa))
-            {
+            // A unit whose DMA changed its own words is as self-overwriting
+            // as one that stored different bytes to them.
+            if let Some(&physical_address) = captured_words.iter().find(|&&pa| {
+                state.unit_written_words.contains(&pa) && ledger.word_changed(pa, mem.as_mut_slice())
+            }) {
                 return Err(BootCaptureError::CapturedCodeOverwrittenDuringBoot {
                     physical_address,
                 });
@@ -4629,15 +4968,16 @@ mod tests {
             0x8d0a_0000, // lw    $t2, 0($t0) -> 0
             0x1540_0022, // bne   $t2, $zero, +34 -> word 51 (jr $ra)
             0x0000_0000, // nop
-            0x3c08_b000, // lui   $t0, 0xb000
-            0xad09_0000, // sw    $t1, 0($t0) (cart ROM write discarded)
             // Read beyond-ROM PI_DOM1_ADDR2 (0xb080_0004 -> AD16 0x0004_0004).
             0x3c08_b080, // lui   $t0, 0xb080
             0x8d0a_0004, // lw    $t2, 4($t0)
             0x3c0b_0004, // lui   $t3, 0x0004
             0x356b_0004, // ori   $t3, $t3, 0x0004
-            0x154b_001a, // bne   $t2, $t3, +26 -> word 51 (jr $ra)
+            0x154b_001c, // bne   $t2, $t3, +28 -> word 51 (jr $ra)
             0x0000_0000, // nop
+            // Direct write to cart ROM (0xb000_0000) latches without faulting or mutating ROM.
+            0x3c08_b000, // lui   $t0, 0xb000
+            0xad09_0000, // sw    $t1, 0($t0)
             // Read absent IS-Viewer PI_DOM1_ADDR3 (0xbff0_0508 -> AD16 0x0508_0508).
             0x3c08_bff0, // lui   $t0, 0xbff0
             0x8d0a_0508, // lw    $t2, 0x0508($t0)
@@ -5386,13 +5726,16 @@ mod tests {
         // The store sits in the delay slot of the jump it overwrites.
         let mut delay_slot = payload(0x1000_2000);
         delay_slot.swap(10, 11);
-        for payload in [kicked, same_bytes, delay_slot] {
+        let make_boot = || {
             let mut boot = vec![0x03e0_8025]; // or $s0, $ra, $zero
             boot.extend(pi_transfer(0x0020_0000, 0x1000_2000, 56, PI_WR_LEN));
             boot.extend_from_slice(&[0x0c08_0000, 0x0000_0000]); // jal 0x8020_0000
             boot.extend_from_slice(&[0x0200_f825, 0x03e0_0008, 0x0000_0000]);
+            boot
+        };
+        for payload in [kicked, delay_slot] {
             let result = run_deterministic_boot_capture(
-                &rom_with_boot_and_payload(&boot, &payload),
+                &rom_with_boot_and_payload(&make_boot(), &payload),
                 BootCaptureConfigV1::stop_at_first_launch(4_096),
             );
             assert_eq!(
@@ -5402,6 +5745,15 @@ mod tests {
                 })
             );
         }
+        // Rewriting a word with its identical instruction bytes does not mutate code.
+        let same_receipt = run_deterministic_boot_capture(
+            &rom_with_boot_and_payload(&make_boot(), &same_bytes),
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .expect("identical same-unit PI DMA self-rewrite must succeed");
+        assert_eq!(same_receipt.banks.len(), 1);
+        assert_eq!(same_receipt.banks[0].generation, 0);
+        assert_eq!(same_receipt.banks[0].va_start, 0x8020_0000);
     }
 
     /// `lui $t0, 0x8020`, then a `sw` of `value` at `offset` from it.
@@ -6641,5 +6993,383 @@ mod tests {
         trim_trailing_zero_bss_tail(&mut geom_hi, &mut bytes_hi, 0xfffe_0008);
         assert_eq!(bytes_hi.len(), 0x10);
         assert_eq!(geom_hi.virtual_span.end, 0xfffe_0010);
+    }
+
+    #[test]
+    fn w1_same_unit_cpu_self_rewrite_allows_identical_word_and_refuses_mutation() {
+        // Case A: guest-written routine at 0x8020_0000 rewrites its own `sw`
+        // instruction word with the exact existing word -> succeeds with gen 0.
+        let make_boot = || {
+            let mut boot = vec![0x03e0_8025]; // or $s0, $ra, $zero
+            boot.extend(pi_transfer(0x0020_0000, 0x1000_2000, 24, PI_WR_LEN));
+            boot.extend_from_slice(&[
+                0x3c08_8020, // lui $t0, 0x8020
+                0x0c08_0000, // jal 0x8020_0000
+                0x0000_0000, // nop
+                0x0200_f825, // or $ra, $s0, $zero
+                0x03e0_0008, // jr $ra
+                0x0000_0000, // nop
+            ]);
+            boot
+        };
+        let identical_payload = [
+            0x8d09_0008u32, // lw   $t1, 8($t0)   (loads `sw $t1, 8($t0)`)
+            0x0000_0000,    // nop
+            0xad09_0008,    // sw   $t1, 8($t0)   (identical self-rewrite!)
+            0x03e0_0008,    // jr   $ra
+            0x0000_0000,    // nop
+            0x0000_0000,
+        ];
+        let ok_receipt = run_deterministic_boot_capture(
+            &rom_with_boot_and_payload(&make_boot(), &identical_payload),
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .expect("identical CPU self-rewrite must succeed");
+        assert_eq!(ok_receipt.banks.len(), 1);
+        assert_eq!(ok_receipt.banks[0].generation, 0);
+        assert_eq!(ok_receipt.banks[0].va_start, 0x8020_0000);
+
+        // Case B: flipping a single bit of the instruction word before storing
+        // it back onto itself MUST still fail closed with CapturedCodeOverwrittenDuringBoot.
+        let mutated_payload = [
+            0x8d09_0008u32, // lw   $t1, 8($t0)
+            0x3929_0001,    // xori $t1, $t1, 1   (1-bit mutation!)
+            0xad09_0008,    // sw   $t1, 8($t0)
+            0x03e0_0008,    // jr   $ra
+            0x0000_0000,    // nop
+            0x0000_0000,
+        ];
+        let err = run_deterministic_boot_capture(
+            &rom_with_boot_and_payload(&make_boot(), &mutated_payload),
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            BootCaptureError::CapturedCodeOverwrittenDuringBoot {
+                physical_address: 0x0020_0008,
+            }
+        );
+
+        // Case C: KUSEG TLB alias executing IPL3 boot physical words copies its
+        // own `sw` word back from Cart ROM onto KSEG0 (`PA 0x0000_0808`).
+        let mut raw = vec![0u8; 0x3000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, 0x8000_0400);
+        let kuseg_boot = [
+            0x4080_2800u32, // mtc0  $zero, PageMask (4 KiB)
+            0x3c08_0020,    // lui   $t0, 0x0020     (EntryHi VPN2 = 0x0020_0000)
+            0x4088_5000,    // mtc0  $t0, EntryHi
+            0x2408_001b,    // addiu $t0, $zero, 0x1b (even PFN=0 -> PA 0x0000_0000, D|V|G)
+            0x4088_1000,    // mtc0  $t0, EntryLo0
+            0x2408_0001,    // addiu $t0, $zero, 1    (odd invalid)
+            0x4088_1800,    // mtc0  $t0, EntryLo1
+            0x4080_0000,    // mtc0  $zero, Index
+            0x4200_0002,    // tlbwi
+            0x03e0_8025,    // or    $s0, $ra, $zero
+            0x3c08_0020,    // lui   $t0, 0x0020
+            0x3508_0800,    // ori   $t0, $t0, 0x0800
+            0x0100_f809,    // jalr  $t0
+            0x0000_0000,    // nop
+            0x0200_f825,    // or    $ra, $s0, $zero
+            0x03e0_0008,    // jr    $ra
+            0x0000_0000,    // nop
+        ];
+        for (i, &w) in kuseg_boot.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        // Routine at PA 0x0000_0800 (ROM offset 0x1400, KUSEG VA 0x0020_0800):
+        let alias_routine = [
+            0x3c0a_b000u32, // lui $t2, 0xb000
+            0x8d4b_140c,    // lw  $t3, 0x140c($t2)  (reads ROM word for `sw` at PA 0x080c)
+            0x3c0c_8000,    // lui $t4, 0x8000
+            0xad8b_080c,    // sw  $t3, 0x080c($t4)  (identical self-rewrite at PA 0x080c!)
+            0x03e0_0008,    // jr  $ra
+            0x0000_0000,    // nop
+        ];
+        for (i, &w) in alias_routine.iter().enumerate() {
+            put_u32(&mut raw, 0x1400 + i * 4, w);
+        }
+        let kuseg_rom = normalize(&raw).unwrap();
+        let kuseg_receipt = run_deterministic_boot_capture(
+            &kuseg_rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .expect("identical KUSEG alias self-copy must succeed");
+        assert_eq!(kuseg_receipt.banks.len(), 1);
+        assert_eq!(kuseg_receipt.banks[0].generation, 0);
+        assert_eq!(kuseg_receipt.banks[0].va_start, 0x0020_0400);
+    }
+
+    #[test]
+    fn w2_pi_cartridge_write_latch_parity() {
+        // Encode a synthetic boot program that exercises every PI cart write-latch
+        // invariant and traps on any mismatch (jumping to unwritten 0x8030_0000):
+        //   1. Direct `sw` to Cart ROM sets PI_STATUS_IO_BUSY (0x02) and latches word.
+        //   2. A second `sw` while latched is ignored (first write wins).
+        //   3. An immediate `lw` at a different Cart ROM offset returns the latched word
+        //      once and clears PI_STATUS_IO_BUSY; the next `lw` reads ROM bytes.
+        //   4. `PI_STATUS_RESET` (0x01) clears a pending latch immediately.
+        //   5. Waiting > `RcpPiTiming::direct_word_read_cycles` (194) instructions expires
+        //      the latch and clears PI_STATUS_IO_BUSY without a read.
+        let fail_jump = 0x080c_0000u32; // j 0x8030_0000 (unwritten -> loud trap)
+        let mut boot: Vec<u32> = Vec::new();
+        let emit_assert_eq_reg = |out: &mut Vec<u32>, reg_a: u32, reg_b: u32| {
+            // beq reg_a, reg_b, +3; nop; j 0x8030_0000; nop
+            out.push(0x1000_0003 | (reg_a << 21) | (reg_b << 16));
+            out.push(0x0000_0000);
+            out.push(fail_jump);
+            out.push(0x0000_0000);
+        };
+        let load_imm = |out: &mut Vec<u32>, reg: u32, val: u32| {
+            out.push(0x3c00_0000 | (reg << 16) | (val >> 16)); // lui
+            out.push(0x3400_0000 | (reg << 21) | (reg << 16) | (val & 0xffff)); // ori
+        };
+
+        // $s0 = 0xb000_2000 (Cart ROM payload), $s1 = 0xa460_0000 (PI regs)
+        // $s2 = 0xdead_beef, $s3 = 0x1111_2222, $s4 = 0x1234_5678 (ROM[0x2000])
+        // $s5 = PI_STATUS_IO_BUSY (2), $s6 = 0
+        load_imm(&mut boot, 16, 0xb000_2000);
+        load_imm(&mut boot, 17, 0xa460_0000);
+        load_imm(&mut boot, 18, 0xdead_beef);
+        load_imm(&mut boot, 19, 0x1111_2222);
+        load_imm(&mut boot, 20, 0x1234_5678);
+        load_imm(&mut boot, 21, PI_STATUS_IO_BUSY);
+        load_imm(&mut boot, 22, 0);
+
+        // 1. Direct write latches 0xdead_beef; PI_STATUS reads PI_STATUS_IO_BUSY.
+        boot.push(0xae12_0000); // sw $s2, 0($s0)
+        boot.push(0x8e28_0010); // lw $t0, 0x10($s1)  (PI_STATUS)
+        emit_assert_eq_reg(&mut boot, 8, 21);
+
+        // 2. Second write while busy is ignored; first write stays latched.
+        boot.push(0xae13_0004); // sw $s3, 4($s0)
+
+        // 3. Cross-address immediate cart read returns first latched word and clears IO_BUSY.
+        boot.push(0x8e08_0008); // lw $t0, 8($s0)
+        emit_assert_eq_reg(&mut boot, 8, 18);
+        boot.push(0x8e28_0010); // lw $t0, 0x10($s1)  (PI_STATUS == 0)
+        emit_assert_eq_reg(&mut boot, 8, 22);
+        boot.push(0x8e08_0000); // lw $t0, 0($s0)     (actual ROM word 0x1234_5678)
+        emit_assert_eq_reg(&mut boot, 8, 20);
+
+        // 4. PI_STATUS_RESET (0x01) clears a latched cart write.
+        boot.push(0xae13_0000); // sw $s3, 0($s0)
+        boot.push(0x8e28_0010); // lw $t0, 0x10($s1)  (IO_BUSY)
+        emit_assert_eq_reg(&mut boot, 8, 21);
+        boot.push(0x2409_0001); // addiu $t1, $zero, 1 (PI_STATUS_RESET)
+        boot.push(0xae29_0010); // sw $t1, 0x10($s1)
+        boot.push(0x8e28_0010); // lw $t0, 0x10($s1)  (PI_STATUS == 0)
+        emit_assert_eq_reg(&mut boot, 8, 22);
+        boot.push(0x8e08_0000); // lw $t0, 0($s0)     (ROM word, not 0x1111_2222)
+        emit_assert_eq_reg(&mut boot, 8, 20);
+
+        // 5. Expiry after > 194 retired instructions clears IO_BUSY and restores ROM read.
+        boot.push(0xae12_0000); // sw $s2, 0($s0)
+        boot.push(0x2409_0050); // addiu $t1, $zero, 80 (80 * 3 = 240 > 194 insts)
+        boot.push(0x2529_ffff); // loop: addiu $t1, $t1, -1
+        boot.push(0x1520_fffe); // bne $t1, $zero, loop
+        boot.push(0x0000_0000); // nop
+        boot.push(0x8e28_0010); // lw $t0, 0x10($s1)  (PI_STATUS == 0)
+        emit_assert_eq_reg(&mut boot, 8, 22);
+        boot.push(0x8e08_0000); // lw $t0, 0($s0)     (ROM word)
+        emit_assert_eq_reg(&mut boot, 8, 20);
+
+        // 6. Verify retail Domain 1 BSD timing readback from ROM header 0x8037_1240.
+        boot.push(0x8e28_0014); // lw $t0, 0x14($s1)  (PI_DOM1_LAT == 0x40)
+        load_imm(&mut boot, 9, 0x40);
+        emit_assert_eq_reg(&mut boot, 8, 9);
+
+        // Materialize and call captured payload at 0x8020_0000 so capture succeeds.
+        boot.push(0x03e0_b825); // or $s7, $ra, $zero
+        boot.extend(pi_transfer(0x0020_0000, 0x1000_2010, 12, PI_WR_LEN));
+        boot.extend_from_slice(&[
+            0x0c08_0000, // jal 0x8020_0000
+            0x0000_0000, // nop
+            0x02e0_f825, // or $ra, $s7, $zero
+            0x03e0_0008, // jr $ra
+            0x0000_0000, // nop
+        ]);
+
+        let payload = [
+            0x1234_5678u32, // ROM 0x2000: test sentinel
+            0x9abc_def0,    // ROM 0x2004
+            0x5555_aaaa,    // ROM 0x2008
+            0x0000_0000,    // ROM 0x200c
+            0x2402_002a,    // ROM 0x2010: addiu $v0, $zero, 42
+            0x03e0_0008,    // ROM 0x2014: jr $ra
+            0x0000_0000,    // ROM 0x2018: nop
+        ];
+        let rom = rom_with_boot_and_payload(&boot, &payload);
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(8_192),
+        )
+        .expect("PI cart write latch parity checks must all pass");
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].va_start, 0x8020_0000);
+    }
+
+    #[test]
+    fn w3_ai_two_slot_fifo_and_interrupt_parity() {
+        // Direct unit assertions on CaptureAiState:
+        let mut ai = CaptureAiState::default();
+        ai.write_dacrate(1520, 0);
+        ai.write_control(1, 0);
+        assert_eq!(ai.status(), AI_STATUS_ENABLED);
+        assert_eq!(ai.remaining_len(0), 0);
+
+        // Slot 0 enqueue: BUSY, not FULL.
+        assert!(!ai.enqueue(0x40, 10));
+        assert_eq!(ai.status(), AI_STATUS_ENABLED | AI_STATUS_BUSY);
+        assert_eq!(ai.remaining_len(10), 0x40);
+        let first_deadline = ai.current.unwrap().deadline;
+        assert!(first_deadline > 10);
+
+        // Mid-transfer AI_LEN countdown reads back strictly less than 0x40 and 8-aligned.
+        let mid = 10 + (first_deadline - 10) / 2;
+        let mid_len = ai.remaining_len(mid);
+        assert!(mid_len > 0 && mid_len < 0x40 && mid_len.is_multiple_of(8));
+
+        // Slot 1 enqueue: BUSY | FULL (bit 31 set => signed < 0).
+        assert!(!ai.enqueue(0x80, mid));
+        assert_eq!(ai.status(), AI_STATUS_ENABLED | AI_STATUS_BUSY | AI_STATUS_FULL);
+        assert!((ai.status() as i32) < 0);
+        assert!(ai.fifo_full());
+
+        // 3rd enqueue while FULL is ignored.
+        assert!(!ai.enqueue(0x20, mid));
+        assert_eq!(ai.queued, Some(0x80));
+
+        // Retire slot 0 -> MI_INTR_AI raised, slot 1 promoted, FULL clears while BUSY stays.
+        assert!(!ai.advance(first_deadline - 1));
+        assert!(ai.advance(first_deadline));
+        assert_eq!(ai.status(), AI_STATUS_ENABLED | AI_STATUS_BUSY);
+        assert_eq!(ai.remaining_len(first_deadline), 0x80);
+
+        // Retire slot 1 -> MI_INTR_AI raised again, FIFO empty, AI_LEN == 0.
+        let second_deadline = ai.current.unwrap().deadline;
+        assert!(ai.advance(second_deadline));
+        assert_eq!(ai.status(), AI_STATUS_ENABLED);
+        assert_eq!(ai.remaining_len(second_deadline), 0);
+
+        // End-to-end deterministic boot-capture ROM test exercising MMIO reads/writes,
+        // `slti $v0, $v0, 0` (AI_STATUS_FULL), AI_LEN countdown, MI_INTR_AI, and determinism.
+        let fail_jump = 0x080c_0000u32; // j 0x8030_0000 (unwritten -> loud trap)
+        let mut boot: Vec<u32> = Vec::new();
+        let emit_assert_eq_reg = |out: &mut Vec<u32>, reg_a: u32, reg_b: u32| {
+            out.push(0x1000_0003 | (reg_a << 21) | (reg_b << 16));
+            out.push(0x0000_0000);
+            out.push(fail_jump);
+            out.push(0x0000_0000);
+        };
+        let load_imm = |out: &mut Vec<u32>, reg: u32, val: u32| {
+            out.push(0x3c00_0000 | (reg << 16) | (val >> 16));
+            out.push(0x3400_0000 | (reg << 21) | (reg << 16) | (val & 0xffff));
+        };
+
+        // $s0 = 0xa450_0000 (AI regs), $s1 = 0xa430_0000 (MI regs)
+        load_imm(&mut boot, 16, 0xa450_0000);
+        load_imm(&mut boot, 17, 0xa430_0000);
+
+        // Configure AI_DACRATE = 1520, AI_BITRATE = 15, AI_CONTROL = 1, clear MI_INTR_AI.
+        load_imm(&mut boot, 8, 1520);
+        boot.push(0xae08_0010); // sw $t0, 0x10($s0) (AI_DACRATE)
+        load_imm(&mut boot, 8, 15);
+        boot.push(0xae08_0014); // sw $t0, 0x14($s0) (AI_BITRATE)
+        load_imm(&mut boot, 8, 1);
+        boot.push(0xae08_0008); // sw $t0, 0x08($s0) (AI_CONTROL)
+        boot.push(0xae00_000c); // sw $zero, 0x0c($s0) (AI_STATUS clear MI_INTR_AI)
+
+        // Enqueue buffer 1 (len = 0x40): expect ENABLED | BUSY (not FULL).
+        load_imm(&mut boot, 8, 0x0010_0000);
+        boot.push(0xae08_0000); // sw $t0, 0x00($s0) (AI_DRAM_ADDR)
+        load_imm(&mut boot, 8, 0x0040);
+        boot.push(0xae08_0004); // sw $t0, 0x04($s0) (AI_LEN)
+        boot.push(0x8e08_000c); // lw $t0, 0x0c($s0) (AI_STATUS)
+        load_imm(&mut boot, 9, AI_STATUS_ENABLED | AI_STATUS_BUSY);
+        emit_assert_eq_reg(&mut boot, 8, 9);
+
+        // Enqueue buffer 2 (len = 0x40): expect ENABLED | BUSY | FULL (slti < 0 == 1).
+        load_imm(&mut boot, 8, 0x0010_0040);
+        boot.push(0xae08_0000); // sw $t0, 0x00($s0)
+        load_imm(&mut boot, 8, 0x0040);
+        boot.push(0xae08_0004); // sw $t0, 0x04($s0)
+        boot.push(0x8e08_000c); // lw $t0, 0x0c($s0) (AI_STATUS)
+        load_imm(&mut boot, 9, AI_STATUS_ENABLED | AI_STATUS_BUSY | AI_STATUS_FULL);
+        emit_assert_eq_reg(&mut boot, 8, 9);
+        boot.push(0x290a_0000); // slti $t2, $t0, 0  (FULL bit 31 => 1)
+        load_imm(&mut boot, 9, 1);
+        emit_assert_eq_reg(&mut boot, 10, 9);
+
+        // Attempt 3rd enqueue while FULL: AI_DRAM_ADDR must remain 0x0010_0040.
+        load_imm(&mut boot, 8, 0x0010_0080);
+        boot.push(0xae08_0000); // sw $t0, 0x00($s0) (ignored while FULL)
+        boot.push(0x8e08_0000); // lw $t0, 0x00($s0)
+        load_imm(&mut boot, 9, 0x0010_0040);
+        emit_assert_eq_reg(&mut boot, 8, 9);
+
+        // Poll AI_STATUS until FULL clears (slot 0 retires, slot 1 promoted).
+        boot.push(0x8e08_000c); // wait_full: lw $t0, 0x0c($s0)
+        boot.push(0x0500_fffe); // bltz $t0, wait_full
+        boot.push(0x0000_0000); // nop
+
+        // MI_INTR must have MI_INTR_AI (0x04) set after slot 0 retired.
+        boot.push(0x8e28_0008); // lw $t0, 0x08($s1) (MI_INTR)
+        boot.push(0x3108_0004); // andi $t0, $t0, MI_INTR_AI
+        load_imm(&mut boot, 9, MI_INTR_AI);
+        emit_assert_eq_reg(&mut boot, 8, 9);
+        boot.push(0xae00_000c); // sw $zero, 0x0c($s0) (ack MI_INTR_AI)
+
+        // Spin briefly and verify AI_LEN counts down strictly below 0x40.
+        boot.push(0x240b_0064); // addiu $t3, $zero, 100
+        boot.push(0x256b_ffff); // spin: addiu $t3, $t3, -1
+        boot.push(0x1560_fffe); // bne $t3, $zero, spin
+        boot.push(0x0000_0000); // nop
+        boot.push(0x8e08_0004); // lw $t0, 0x04($s0) (AI_LEN)
+        boot.push(0x290a_0040); // slti $t2, $t0, 0x40 (must be < 0x40)
+        load_imm(&mut boot, 9, 1);
+        emit_assert_eq_reg(&mut boot, 10, 9);
+
+        // Poll AI_STATUS until BUSY clears (slot 1 retires).
+        load_imm(&mut boot, 11, AI_STATUS_BUSY);
+        boot.push(0x8e08_000c); // wait_busy: lw $t0, 0x0c($s0)
+        boot.push(0x010b_4024); // and $t0, $t0, $t3 (BUSY)
+        boot.push(0x1500_fffd); // bne $t0, $zero, wait_busy
+        boot.push(0x0000_0000); // nop
+
+        // Verify MI_INTR_AI raised again and AI_LEN == 0.
+        boot.push(0x8e28_0008); // lw $t0, 0x08($s1)
+        boot.push(0x3108_0004); // andi $t0, $t0, MI_INTR_AI
+        load_imm(&mut boot, 9, MI_INTR_AI);
+        emit_assert_eq_reg(&mut boot, 8, 9);
+        boot.push(0x8e08_0004); // lw $t0, 0x04($s0)
+        emit_assert_eq_reg(&mut boot, 8, 0);
+
+        // Materialize and call captured payload at 0x8020_0000.
+        boot.push(0x03e0_b825); // or $s7, $ra, $zero
+        boot.extend(pi_transfer(0x0020_0000, 0x1000_2000, 12, PI_WR_LEN));
+        boot.extend_from_slice(&[
+            0x0c08_0000, // jal 0x8020_0000
+            0x0000_0000, // nop
+            0x02e0_f825, // or $ra, $s7, $zero
+            0x03e0_0008, // jr $ra
+            0x0000_0000, // nop
+        ]);
+
+        let payload = [
+            0x2402_002au32, // addiu $v0, $zero, 42
+            0x03e0_0008,    // jr $ra
+            0x0000_0000,    // nop
+        ];
+        let rom = rom_with_boot_and_payload(&boot, &payload);
+        let config = BootCaptureConfigV1::stop_at_first_launch(16_384);
+        let r1 = run_deterministic_boot_capture(&rom, config)
+            .expect("AI 2-slot FIFO parity test must pass (run 1)");
+        let r2 = run_deterministic_boot_capture(&rom, config)
+            .expect("AI 2-slot FIFO parity test must pass (run 2)");
+        assert_eq!(r1, r2, "AI FIFO boot capture must be bit-exact deterministic");
+        assert_eq!(r1.banks.len(), 1);
+        assert_eq!(r1.banks[0].va_start, 0x8020_0000);
     }
 }
