@@ -1267,19 +1267,38 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                         }
                         // VI_ORIGIN addresses 24 bits. An origin in an empty RDRAM
                         // slot reads black for this field without aliasing installed RAM.
+                        // An active RGBA16 origin with bit 0 set cannot address whole
+                        // halfwords; floor it to a halfword boundary for scanout while
+                        // preserving the raw 24-bit register value in DeviceFabric
+                        // (docs/HARDWARE-AMBIGUITY.md entry 62).
                         let mut blanked = exec.vi().blanked;
+                        let mut scanout = scanout;
                         if let Some(regs) = scanout.registers() {
                             if !blanked
                                 && regs.status() & 3 >= 2
                                 && regs.active_window().is_some()
-                                && regs.origin() as usize >= fn64_runtime::rdram::DEFAULT_RDRAM_SIZE
                             {
-                                fn64_diag::hit_words(
-                                    fn64_diag::Kind::Unmodeled,
-                                    "read.vi_unpopulated_zero",
-                                    &[census_rdram_region(u64::from(regs.origin()))],
-                                );
-                                blanked = true;
+                                if regs.origin() as usize
+                                    >= fn64_runtime::rdram::DEFAULT_RDRAM_SIZE
+                                {
+                                    fn64_diag::hit_words(
+                                        fn64_diag::Kind::Unmodeled,
+                                        "read.vi_unpopulated_zero",
+                                        &[census_rdram_region(u64::from(regs.origin()))],
+                                    );
+                                    blanked = true;
+                                } else if regs.status() & 3 == 2 && regs.origin() & 1 != 0 {
+                                    fn64_diag::hit_words(
+                                        fn64_diag::Kind::Unmodeled,
+                                        "read.vi_unaligned_origin_mask",
+                                        &[2],
+                                    );
+                                    let mut words = regs.words();
+                                    words[1] &= !1;
+                                    scanout = fn64_render::ViScanoutState::Registers(
+                                        fn64_render::ViScanoutRegisters::from_words(words),
+                                    );
+                                }
                             }
                         }
                         presentations.push((

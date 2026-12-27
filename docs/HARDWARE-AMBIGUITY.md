@@ -2173,3 +2173,36 @@ that path.
 - **Capture.** On hardware program sync and a low interrupt target with
   type zero. Sample the current line and MI pending bits over two fields,
   then enable scanout partway through a field and time the first edge.
+
+## 62. Active RGBA16 VI scanout with an odd origin
+
+- **Decision.** When a live retrace presents an unblanked, in-bounds active
+  RGBA16 (`VI_CTRL[1:0] == 2`) window whose `VI_ORIGIN` has bit 0 set,
+  `fn64-abi` (`advance_device_time_step_inner` in
+  `crates/fn64-abi/src/pi/timing.rs`) counts
+  `read.vi_unaligned_origin_mask:00000002` and floors `VI_ORIGIN` bit 0 (`origin & !1`)
+  in the `ViScanoutRegisters` snapshot handed to the renderer. `DeviceFabric`
+  retains all 24 written bits for guest MMIO readback, inactive/blank fields
+  are left untouched, and renderer-direct callers still receive the typed
+  `InvalidViSourceAlignment` error.
+- **Sources and alternatives.** [N64brew VI_ORIGIN](https://n64brew.dev/wiki/Video_Interface)
+  documents that `VI_ORIGIN` stores 24 bits and that non-8-byte-aligned
+  values produce noisy, shifted, or interleaved video rather than halting the
+  device. ISC ares (`ares/n64/vi/io.cpp`, `ares/n64/vi/vi.cpp`,
+  `ares/n64/memory/lsb/writable.hpp`, software VI scanout) preserves 24-bit
+  readback and masks bit 0 on 16-bit RDRAM fetches (`address & maskHalf`).
+  MIT paraLLEl-RDP (`parallel-rdp/video_interface.cpp`, `scanout_memory_range`
+  and `vram_fetch_stage`) preserves 24-bit readback and floors `vi_offset` to
+  the 2-byte pixel boundary (`vi_offset >> 1`). Alternatives are flooring to 4
+  or 8 bytes, reading consecutive unaligned bytes, blanking the field, or
+  trapping on the host (which aborts valid guests).
+- **Affected ROMs.** `3f46508afd36` writes `VI_ORIGIN = 0x27f` in its boot
+  VI setup (`osVirtualToPhysical(0) + 0x280`). With data-cache transfer stalls
+  (#1121), the first `VI_INTR = 2` retrace fires ~5,970 cycles after VI enable
+  before the main thread reaches `osViBlack(TRUE)`, opening an active RGBA16
+  window with `VI_ORIGIN = 0x27f` for field 1 before aligned `0x200280` takes
+  over.
+- **Capture.** Hold a known interior RGBA16 pattern (`f801 ffff 07c1 003f
+  f83f ffc1` from `0x1000`) steady across fields on hardware, vary low origin
+  bits 0–7, verify 24-bit register readback separately from captured pixels,
+  and distinguish 8-, 4-, and 2-byte floors from unaligned byte reads.

@@ -1629,6 +1629,130 @@ mod tests {
     }
 
     #[test]
+    fn vi_odd_rgba16_origin_masks_bit_zero_at_scanout_and_preserves_register_readback() {
+        let presentations = install_vi_capture_backend();
+        for (index, value) in [
+            (0, 0x311e),
+            (1, 0x0000_027f),
+            (2, 320),
+            (6, 0x20d),
+            (7, 0xc15),
+            (9, 0),
+            (10, 0x0025_01ff),
+            (12, 0x200),
+            (13, 0x400),
+        ] {
+            assert!(crate::pi::write_live_device_mmio(
+                0xffff_ffff_a440_0000 + 4 * index,
+                value
+            ));
+        }
+        assert_eq!(
+            crate::pi::read_live_device_mmio(0xffff_ffff_a440_0004),
+            Some(0x0000_027f)
+        );
+        let base = with_host(|host| host.device_fabric.now().get());
+        arm_vi_retrace(10);
+        // Inactive H_START window does not fetch and keeps the raw odd origin.
+        crate::advance_virtual_time(base + 10);
+        // Opening H_START with odd RGBA16 origin masks bit 0 only for scanout.
+        assert!(crate::pi::write_live_device_mmio(
+            0xffff_ffff_a440_0024,
+            0x006c_02ec
+        ));
+        crate::advance_virtual_time(base + 20);
+        assert_eq!(
+            crate::pi::read_live_device_mmio(0xffff_ffff_a440_0004),
+            Some(0x0000_027f)
+        );
+        // Next field with aligned origin presents unmodified.
+        assert!(crate::pi::write_live_device_mmio(
+            0xffff_ffff_a440_0004,
+            0x0020_0280
+        ));
+        crate::advance_virtual_time(base + 30);
+
+        let fields = presentations.lock().unwrap();
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0].scanout.registers().unwrap().origin(), 0x0000_027f);
+        assert!(!fields[0].blanked);
+        assert_eq!(fields[1].scanout.registers().unwrap().origin(), 0x0000_027e);
+        assert!(!fields[1].blanked);
+        assert_eq!(fields[2].scanout.registers().unwrap().origin(), 0x0020_0280);
+        assert!(!fields[2].blanked);
+    }
+
+    #[test]
+    fn raw_mmio_odd_rgba16_origin_scans_from_halfword_floor_without_panicking() {
+        const ALIGNED_ORIGIN: u32 = 0x27e;
+        const ODD_ORIGIN: u32 = 0x27f;
+        let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+        {
+            let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+            for (index, pixel) in [0xf801u16, 0x07c1, 0x003f, 0xffff].into_iter().enumerate() {
+                view.write_u16(RdramAddr::from_offset(ALIGNED_ORIGIN + index as u32 * 2), pixel);
+            }
+        }
+
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let mut inner = fn64_render_reference::ReferenceBackend::new();
+        inner.create(&RenderConfig::ntsc(2, 1)).unwrap();
+        set_render_backend(
+            Box::new(ReferencePixelBackend {
+                inner,
+                frames: Arc::clone(&frames),
+            }),
+            rdram.len(),
+        );
+        with_host(|host| {
+            host.runtime_rdram = rdram.as_mut_ptr();
+            host.runtime_rdram_len = rdram.len();
+        });
+
+        for (index, value) in [
+            0x302,
+            ODD_ORIGIN,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            (100 << 16) | 102,
+            (20 << 16) | 22,
+            0,
+            0x400,
+            0x400,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index == 4 {
+                continue;
+            }
+            assert!(crate::pi::write_live_device_mmio(
+                0xFFFF_FFFF_A440_0000 + index as u64 * 4,
+                value,
+            ));
+        }
+
+        let base = with_host(|host| host.device_fabric.now().get());
+        arm_vi_retrace(10);
+        crate::advance_virtual_time(base + 10);
+
+        assert_eq!(
+            crate::pi::read_live_device_mmio(0xFFFF_FFFF_A440_0004),
+            Some(ODD_ORIGIN)
+        );
+        let captured = frames.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0], [255, 0, 0, 255, 0, 255, 0, 255]);
+        drop(captured);
+        with_host(|host| *host = HostState::default());
+    }
+
+    #[test]
     fn raw_mmio_vi_image_and_seed_cross_each_progressive_retrace_without_an_os_vi_mode() {
         let presentations = install_vi_capture_backend();
         let expected = [
