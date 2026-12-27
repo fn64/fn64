@@ -42,6 +42,15 @@ not allowed; fix the hardware/OS model generically (see docs/CLEAN-ROOM.md)". Ve
 `.github/ci/per-rom-allowlist.json`; do not add another entry to get a change through. The rule and
 its reasoning are in `docs/CLEAN-ROOM.md#generic-behavior-only`.
 
+## Guest-reachable panics (guest-panic lint)
+
+`ci.yml`'s `doc-drift lint` job and the local gate run `scripts/test-lint-guest-panics.py` and
+`scripts/lint-guest-panics.py`. The lint counts non-test `panic!`, `unwrap`/`expect` and `assert`
+sites in the hardware/device paths listed in its docstring. A site needs a `// host-invariant:`
+reason or a matching per-symbol count in `.github/ci/guest-panics-baseline.json`. Counts only
+shrink: `--write-baseline` lowers them, and raising one needs `--allow-raise` plus a reason in the
+commit message.
+
 ## No retail titles (title lint)
 
 `ci.yml`'s `doc-drift lint` job and the local gate run `scripts/lint-clean-room-names.py`. It matches

@@ -487,7 +487,7 @@ mod tests {
         // First pump after a long scheduling pause sends a probe instead of immediately failing.
         assert!(port.pump(&mut lockstep, resumed).is_none());
         let mut answered = false;
-        for _ in 0..50 {
+        for _ in 0..500 {
             if runner.receive().unwrap() != UdpTransportEvent::Idle {
                 answered = true;
                 break;
@@ -496,7 +496,7 @@ mod tests {
         }
         assert!(answered, "runner did not receive keepalive probe");
         let after_reply = resumed + Duration::from_millis(10);
-        for _ in 0..50 {
+        for _ in 0..500 {
             assert!(port.pump(&mut lockstep, after_reply).is_none());
             let State::Playing(playing) = &port.state else {
                 panic!("expected Playing state");

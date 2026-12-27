@@ -43,24 +43,9 @@ const KNOWN_PENDING_MMIO_SPACE_PANICS: &[&str] = &[
     "MmioSpace::write_w: unmodeled hardware register ",
 ];
 
-/// Known-pending `TransferPak` host panics on `a323d7a2e` (tracked for HW-2b).
-const KNOWN_PENDING_TRANSFER_PAK_PANICS: &[&str] = &[
-    // Discovery F-03: `crates/fn64-runtime/src/transfer_pak.rs:496,513,540,544,552,560,565,582`
-    // panics on guest-supplied Transfer Pak addresses, power values, bank/mode values,
-    // powered-off data accesses, and absent Game Boy cartridges.
-    "Transfer Pak read uses unsupported accessory address ",
-    "Transfer Pak write uses unsupported accessory address ",
-    "Transfer Pak power/probe write at ",
-    "Transfer Pak bank write at ",
-    "Transfer Pak mode write at ",
-    "Transfer Pak data read at ",
-    "Transfer Pak data write at ",
-    // `crates/fn64-runtime/src/transfer_pak.rs:1098-1102` (MBC3 RTC out-of-range guest writes)
-    "MBC3 RTC seconds write ",
-    "MBC3 RTC minutes write ",
-    "MBC3 RTC hours write ",
-    "MBC3 RTC day-high write ",
-];
+/// Known-pending `TransferPak` host panics. Empty since HW-2c bounded guest
+/// addresses, power, bank, mode and MBC3 RTC writes, so any panic fails.
+const KNOWN_PENDING_TRANSFER_PAK_PANICS: &[&str] = &[];
 
 fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {

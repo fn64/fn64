@@ -44,14 +44,10 @@ const KNOWN_PENDING_ABI_MMIO_PANICS: &[&str] = &[
     "MmioSpace::read_w: unmodeled hardware register ",
     "MmioSpace::write_w: unmodeled hardware register ",
     // `crates/fn64-abi/src/pi/mmio.rs:1548,1568,1591,1658`
-    "raw MMIO PI DMA start while the PI channel is busy",
-    "raw MMIO PI write targets read-only cartridge ROM ",
     "raw PI DMA RDRAM range ends at ",
-    "raw DPC command range ends at ",
     // `crates/fn64-abi/src/pi/mmio.rs:1582` (exact `DeviceFault` variants from raw MMIO writes)
     "raw MMIO write failed: unmodeled MMIO write at ",
     "raw MMIO write failed: PI CART address ",
-    "raw MMIO write failed: AI_CONTROL transition ",
     "raw MMIO write failed: AI_DACRATE transition ",
     "raw MMIO write failed: AI_BITRATE transition ",
     "raw MMIO write failed: AI DMA start while both FIFO slots are occupied",
@@ -67,9 +63,6 @@ const KNOWN_PENDING_ABI_MMIO_PANICS: &[&str] = &[
     // `crates/fn64-abi/src/task_dispatch/rsp_commit/scheduled.rs:344`
     // (random RDRAM/DMEM bytes fed to DPC_END hitting an undocumented raw RDP opcode)
     "dispatch_raw_rdp: backend 'rdp-full-sync-site-count' failed: raw RDP opcode ",
-    // `crates/fn64-abi/src/pi/mmio.rs:1133,1141` (24-bit SI_DRAM_ADDR >= 8 MiB on WR64B)
-    "SI DramToPif DMA logical RDRAM range ",
-    "SI DramToPif DMA storage range end ",
     // `crates/fn64-abi/src/pi/timing.rs:491` (direct PIF RAM write unsupported control byte)
     "failed: unsupported PIF control byte ",
     // `crates/fn64-abi/src/pi/timing.rs:976` (unsupported PIF control byte on advance)
@@ -79,39 +72,19 @@ const KNOWN_PENDING_ABI_MMIO_PANICS: &[&str] = &[
     "read_u8: logical RDRAM range ",
 ];
 
-/// Known-pending `fn64-abi` FlashRAM panics on `a323d7a2e` (tracked for HW-2b).
-const KNOWN_PENDING_ABI_FLASH_PANICS: &[&str] = &[
-    // Discovery F-09: `crates/fn64-abi/src/save.rs:669` panics on any unrecognized
-    // FlashRAM CIR command word written to PI_DOM2_ADDR2 + 0x10000 (0xA801_0000).
-    "FlashRAM CIR write at PI_DOM2_ADDR2+0x10000: unsupported command ",
-];
+/// Known-pending `fn64-abi` FlashRAM panics. Empty since HW-2b/HW-2c: an
+/// undocumented CIR command is a typed decode rejection, so any panic fails.
+const KNOWN_PENDING_ABI_FLASH_PANICS: &[&str] = &[];
 
 /// Known-pending `fn64-abi` Joybus/PIF/Accessory panics on `a323d7a2e` (tracked for HW-2b).
 const KNOWN_PENDING_ABI_JOYBUS_PANICS: &[&str] = &[
     // `crates/fn64-abi/src/pi/timing.rs:976` (PIF control byte outside 0x00/0x01/0x02)
     "device advance failed: unsupported PIF control byte ",
-    // `crates/fn64-abi/src/si/mod.rs:102` (bad Joybus accessory address CRC)
-    "SI PIF accessory command ",
     // `crates/fn64-abi/src/si/mod.rs:245,251` (malformed PIF header/overrun)
     "SI PIF command header at ",
     "SI PIF command at ",
-    // `crates/fn64-abi/src/si/mod.rs:535` (combined PIF control byte 0x03)
-    "combined PIF control byte ",
     // `crates/fn64-abi/src/si/mod.rs:765` (Controller Pak 0x8000+ nonuniform write)
     "validated Controller Pak block address was rejected",
-    // `crates/fn64-runtime/src/transfer_pak.rs:496,513,540,544,552,560,565,582`
-    "Transfer Pak read uses unsupported accessory address ",
-    "Transfer Pak write uses unsupported accessory address ",
-    "Transfer Pak power/probe write at ",
-    "Transfer Pak bank write at ",
-    "Transfer Pak mode write at ",
-    "Transfer Pak data read at ",
-    "Transfer Pak data write at ",
-    // `crates/fn64-runtime/src/transfer_pak.rs:1098-1102` (MBC3 RTC out-of-range guest writes)
-    "MBC3 RTC seconds write ",
-    "MBC3 RTC minutes write ",
-    "MBC3 RTC hours write ",
-    "MBC3 RTC day-high write ",
 ];
 
 fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
