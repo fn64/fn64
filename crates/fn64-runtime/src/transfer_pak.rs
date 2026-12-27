@@ -488,30 +488,16 @@ impl TransferPak {
                 data.fill(status);
             }
             0xc000..=0xffe0 => {
-                if !self.enabled {
+                let Some(cartridge) = self.cartridge.as_mut().filter(|_| self.enabled) else {
                     data.fill(0);
                     return;
-                }
-                let cartridge = self.cartridge.as_mut().unwrap_or_else(|| {
-                    panic!("Transfer Pak data read at {address:#06x} has no Game Boy cartridge")
-                });
+                };
                 let base = u16::from(self.transfer_bank) * 0x4000 + (address - 0xc000);
                 for (offset, byte) in data.iter_mut().enumerate() {
                     *byte = cartridge.read(base + offset as u16);
                 }
             }
-            _ => {
-                let context =
-                    format!("Transfer Pak read uses unsupported accessory address {address:#06x}");
-                crate::record_unsupported_event(
-                    crate::UnsupportedSubsystem::Runtime,
-                    "runtime.transfer-pak.read-address",
-                    &context,
-                    None,
-                    crate::UnsupportedDisposition::LoudTrap,
-                );
-                panic!("{context}");
-            }
+            _ => data.fill(0),
         }
     }
 
@@ -523,65 +509,21 @@ impl TransferPak {
         match address {
             0x8000..=0x9fe0 => match data[0] {
                 0x84 => self.set_power(true),
-                0x80 => {} // Rumble identification probe, not a power command.
-                0x00 | 0xfe => {
-                    self.set_power(false);
-                }
-                value => {
-                    let context = format!(
-                        "Transfer Pak power/probe write at {address:#06x} uses unsupported value {value:#04x}"
-                    );
-                    crate::record_unsupported_event(
-                        crate::UnsupportedSubsystem::Runtime,
-                        "runtime.transfer-pak.power-value",
-                        &context,
-                        None,
-                        crate::UnsupportedDisposition::LoudTrap,
-                    );
-                    panic!("{context}");
-                }
+                0x00 | 0xfe => self.set_power(false),
+                _ => {}
             },
-            0xa000..=0xafe0 => {
-                assert!(
-                    data[0] <= 3,
-                    "Transfer Pak bank write at {address:#06x} selects invalid bank {}",
-                    data[0]
-                );
-                self.transfer_bank = data[0];
-            }
-            0xb000..=0xbfe0 => {
-                assert!(
-                    data[0] <= 1,
-                    "Transfer Pak mode write at {address:#06x} selects invalid mode {}",
-                    data[0]
-                );
-                self.access_mode = data[0];
-            }
-            0xc000..=0xffe0 => {
-                assert!(
-                    self.enabled,
-                    "Transfer Pak data write at {address:#06x} while power is disabled"
-                );
-                let cartridge = self.cartridge.as_mut().unwrap_or_else(|| {
-                    panic!("Transfer Pak data write at {address:#06x} has no Game Boy cartridge")
-                });
+            0xa000..=0xafe0 if data[0] <= 3 => self.transfer_bank = data[0],
+            0xb000..=0xbfe0 if data[0] <= 1 => self.access_mode = data[0],
+            0xc000..=0xffe0 if self.enabled => {
+                let Some(cartridge) = self.cartridge.as_mut() else {
+                    return;
+                };
                 let base = u16::from(self.transfer_bank) * 0x4000 + (address - 0xc000);
                 for (offset, byte) in data.iter().copied().enumerate() {
                     cartridge.write(base + offset as u16, byte);
                 }
             }
-            _ => {
-                let context =
-                    format!("Transfer Pak write uses unsupported accessory address {address:#06x}");
-                crate::record_unsupported_event(
-                    crate::UnsupportedSubsystem::Runtime,
-                    "runtime.transfer-pak.write-address",
-                    &context,
-                    None,
-                    crate::UnsupportedDisposition::LoudTrap,
-                );
-                panic!("{context}");
-            }
+            _ => {}
         }
     }
 }
@@ -1095,18 +1037,11 @@ fn validate_rtc(rtc: [u8; 5]) -> Result<(), Mbc3BatteryMetadataError> {
 
 fn write_rtc_register(rtc: &mut [u8; 5], select: u8, value: u8) {
     let index = usize::from(select - 0x08);
-    match select {
-        0x08 => assert!(value < 60, "MBC3 RTC seconds write {value} exceeds 59"),
-        0x09 => assert!(value < 60, "MBC3 RTC minutes write {value} exceeds 59"),
-        0x0a => assert!(value < 24, "MBC3 RTC hours write {value} exceeds 23"),
-        0x0b => {}
-        0x0c => assert!(
-            value & 0x3e == 0,
-            "MBC3 RTC day-high write {value:#04x} sets undefined bits 1..5"
-        ),
-        _ => unreachable!("RTC register selection was validated by caller"),
+    let mut candidate = *rtc;
+    candidate[index] = value;
+    if validate_rtc(candidate).is_ok() {
+        *rtc = candidate;
     }
-    rtc[index] = value;
 }
 
 fn ram_size_from_header(code: u8) -> usize {
@@ -1675,5 +1610,31 @@ mod tests {
             crate::UnsupportedDisposition::ReturnedError
         );
         crate::complete_unsupported_observation(Cycles::ZERO, &"0".repeat(64));
+    }
+}
+
+#[test]
+fn hw2c_transfer_pak_probes_preserve_registers() {
+    let mut pak = TransferPak::new();
+    let before = pak.evidence_snapshot();
+    for addr in [0, 0x5180] {
+        let mut data = [0xff; 32];
+        pak.read_block(addr, &mut data);
+        assert_eq!(data, [0; 32]);
+    }
+    for (addr, value) in [
+        (0x92e0, 0x65),
+        (0xa280, 237),
+        (0xb4a0, 240),
+        (0xe320, 1),
+        (0x14a0, 1),
+    ] {
+        pak.write_block(addr, &[value; 32]);
+        assert_eq!(pak.evidence_snapshot(), before);
+    }
+    let mut rtc = [0; 5];
+    for reg in [8, 9, 10, 12] {
+        write_rtc_register(&mut rtc, reg, 0xff);
+        assert_eq!(rtc, [0; 5]);
     }
 }

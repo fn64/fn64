@@ -589,6 +589,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             PI_DOM2_PGS_REG => Ok(self.pi_domain2.page_size as u32),
             PI_DOM2_RLS_REG => Ok(self.pi_domain2.release as u32),
             SI_DRAM_ADDR_REG => Ok(self.si_dram_addr.offset()),
+            SI_PIF_ADDR_RD64B_REG | SI_PIF_ADDR_WR64B_REG => Ok(0),
             SI_STATUS_REG => {
                 let value = self.si_status();
                 crate::rcp_trace::record(crate::rcp_trace::Event::StatusRead { register: addr.get(), value });
@@ -1033,6 +1034,8 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 self.sp_dram_addr = RdramAddr::from_offset(value & 0x00ff_ffff);
                 Ok(())
             }
+            addr if crate::mmio::ignores_register_write(addr.get()) => Ok(()),
+            SP_RD_LEN_REG | SP_WR_LEN_REG if self.queued_sp_dma.is_some() => Ok(()),
             SP_RD_LEN_REG => {
                 self.start_sp_dma(SpDmaRequest {
                     direction: SpDmaDirection::RdramToRsp,
@@ -1062,7 +1065,8 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 self.observe_sp(crate::rcp_trace::SpEdge::PcWrite, None);
                 Ok(())
             }
-            MI_INTR_MASK_REG if value & !0x0FFF == 0 => {
+            MI_INTR_MASK_REG => {
+                let value = value & 0x0fff;
                 // MI_INTR_MASK is a command register, not a replacement
                 // value. Public N64 hardware documentation assigns one
                 // clear/set pair to each MI source, in MI_INTR bit order.
@@ -1148,7 +1152,8 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 self.write_pi_length(direction, value, crate::rdram::DEFAULT_RDRAM_SIZE)?;
                 Ok(())
             }
-            PI_STATUS_REG if value & !0b11 == 0 => {
+            PI_STATUS_REG => {
+                let value = value & 3;
                 if pi_raw_trace::enabled() {
                     pi_raw_trace::emit(pi_raw_trace::PiRawTraceEvent::StatusCommand {
                         at: self.now,
@@ -1595,10 +1600,14 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         // ISC ares `PIF::intA`/`joyRun`).
                         SiDmaKind::DramToPif => {
                             let bytes = staged_write.unwrap_or_else(|| {
-                                rdram
-                                    .dma_read_bytes_flat(request.dram_addr.offset() as usize, 64)
-                                    .try_into()
-                                    .expect("64-byte SI DMA")
+                                let offset = request.dram_addr.offset() as usize;
+                                let count = request.installed_bytes(rdram.installed_len());
+                                let mut bytes = [0; 64];
+                                if count != 0 {
+                                    bytes[..count]
+                                        .copy_from_slice(&rdram.dma_read_bytes_flat(offset, count));
+                                }
+                                bytes
                             });
                             self.pif_latch.store(
                                 &mut self.pif_ram,
@@ -1622,11 +1631,14 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                                     );
                                 }
                             }
-                            rdram.dma_write_bytes(
-                                crate::rom::DmaWriterChannel::Si,
-                                request.dram_addr.offset() as usize,
-                                &self.pif_ram,
-                            )
+                            let count = request.installed_bytes(rdram.installed_len());
+                            if count != 0 {
+                                rdram.dma_write_bytes(
+                                    crate::rom::DmaWriterChannel::Si,
+                                    request.dram_addr.offset() as usize,
+                                    &self.pif_ram[..count],
+                                );
+                            }
                         }
                         SiDmaKind::ControllerQuery | SiDmaKind::ControllerRead => {
                             execute_pif(self.now, &mut self.pif_ram, &mut self.pi_dma);

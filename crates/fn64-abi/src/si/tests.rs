@@ -2108,7 +2108,7 @@ fn host_battery_forwarding_materializes_before_guest_access() {
 }
 
 #[test]
-fn transfer_pak_removal_changes_status_and_data_access_traps_by_name() {
+fn hw2c_transfer_pak_removal_changes_status_and_disconnects_data() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     load_rom(vec![0; 0x100]);
     set_controller_port_state(0, fn64_runtime::PortState::StandardControllerTransferPak);
@@ -2123,16 +2123,9 @@ fn transfer_pak_removal_changes_status_and_data_access_traps_by_name() {
         let mut status = [0xff; 32];
         pak.read_block(0xb000, &mut status);
         assert_eq!(status, [0xc0; 32]);
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pak.read_block(0xc000, &mut status)
-        }))
-        .expect_err("powered Transfer Pak without a cartridge must not fabricate data");
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .expect("panic must carry Transfer Pak context");
-        assert!(message.contains("no Game Boy cartridge"), "{message}");
+        pak.write_block(0xc000, &[0x11; 32]);
+        pak.read_block(0xc000, &mut status);
+        assert_eq!(status, [0; 32]);
     });
 }
 
@@ -2397,14 +2390,6 @@ fn raw_cic_challenge_response_survives_a_second_read_dma() {
     assert_eq!(read_logical_bytes(&rdram, 0, 64), response);
 }
 
-fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
-    payload
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| payload.downcast_ref::<&str>().map(|text| (*text).to_owned()))
-        .unwrap_or_default()
-}
-
 #[test]
 fn hw2b_raw_combined_challenge() {
     reset_controller_manager();
@@ -2423,31 +2408,17 @@ fn hw2b_raw_combined_challenge() {
     assert_eq!(response[63], 0);
 }
 
-/// Boot-sequence command bits are modeled only on the direct CPU store path;
-/// an SI DMA write carrying one is refused loudly, not copied and ignored.
 #[test]
-fn raw_dma_write_with_a_boot_command_byte_traps() {
-    reset_controller_manager();
+fn hw2c_dma_masks_boot_and_reserved_bits() {
     load_rom(vec![0; 0x100]);
-    for control in [0x08u8, 0x10, 0x20, 0x40, 0x09] {
+    for control in [0x98u8, 0x08, 0x10, 0x20, 0x40, 0x09, 0xff] {
         reset_controller_manager();
-        fn64_runtime::reset_unsupported_events();
-        fn64_runtime::arm_unsupported_events(None).unwrap();
         let mut rdram = vec![0u8; 64];
         write_logical_bytes(&mut rdram, 63, &[control]);
-        let trapped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            raw_si_dma(&mut rdram, 1);
-        }))
-        .expect_err("the write must trap");
-        assert!(
-            panic_text(trapped).contains(&format!("unsupported PIF control byte {control:#04x}")),
-            "control {control:#04x}"
-        );
-        assert!(fn64_runtime::copy_unsupported_events()
-            .iter()
-            .any(|event| event.operation == "runtime.device.dma-pif-control"));
+        raw_si_dma(&mut rdram, 1);
+        let expected = if control & 2 == 0 {0} else {control & 3};
+        assert_eq!(with_host(|host| host.device_fabric.pif_ram()[63]), expected);
     }
-    fn64_runtime::reset_unsupported_events();
 }
 
 #[test]

@@ -379,6 +379,16 @@ pub(crate) unsafe fn dispatch_dpc_submission(
         crate::task_dispatch::join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
     }
 
+    if RDRAM_LEN.with(Cell::get) == 0
+        && RAW_DPC_SESSION.with(|cell| cell.borrow().is_none())
+        && RENDER_BACKEND.with(|cell| cell.borrow().is_none())
+    {
+        fn64_diag::hit(fn64_diag::Kind::Unmodeled, "write.dpc_headless");
+        with_host(|host| host.device_fabric.cancel_dpc_submission(submission.token))
+            .expect("headless raw DPC range must still own its transaction");
+        return;
+    }
+
     // **Stall before routing.** The DPC accepts END extensions in 8-byte
     // increments, so a multiword command straddles several END writes.
     // Hardware parks CURRENT at that command's start rather than decoding a

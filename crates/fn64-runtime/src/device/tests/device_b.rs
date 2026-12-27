@@ -749,14 +749,13 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
     }
 
     #[test]
-    fn rejected_direct_pif_control_is_preflighted_before_pif_mutation() {
-        let mut unsupported = fabric();
-        assert_eq!(
-            unsupported.pif_ram_cpu_write_w(60, 0x07),
-            Err(DeviceFault::UnsupportedPifControl { control: 0x07 })
-        );
-        assert_eq!(unsupported.pif_ram_cpu_read_w(60), 0);
-        assert_eq!(unsupported.next_deadline(), None);
+    fn hw2c_direct_pif_masks_control_before_commit() {
+        for control in 0..=255 {
+            let mut f = fabric();
+            f.pif_ram_cpu_write_w(60, 0x11223300 | control).unwrap();
+            assert_eq!(f.pif_ram_cpu_read_w(60), 0x11223300 | (control & 8));
+            assert!(f.next_deadline().is_some());
+        }
 
         let mut overflow = fabric();
         overflow.set_pif_control_latency(Cycles::new(5));
@@ -820,7 +819,7 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
 
 
     #[test]
-    fn sp_dma_pending_slot_starts_before_busy_can_clear() {
+    fn hw2c_sp_dma_pending_slot_starts_before_busy_can_clear() {
         let mut fabric = fabric();
         let mut rdram = Rdram::new(0x100);
         rdram.dma_write_bytes(0x20, &[1; 8]);
@@ -833,10 +832,11 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
         fabric.write_mmio(SP_DRAM_ADDR_REG, 0x30).unwrap();
         fabric.write_mmio(SP_RD_LEN_REG, 7).unwrap();
         assert_eq!(fabric.read_mmio(SP_DMA_FULL_REG).unwrap(), 1);
-        assert_eq!(
-            fabric.write_mmio(SP_RD_LEN_REG, 7),
-            Err(DeviceFault::SpDmaFull)
-        );
+        for reg in [SP_RD_LEN_REG, SP_WR_LEN_REG] {
+            let before = fabric.snapshot();
+            fabric.write_mmio(reg, 31).unwrap();
+            assert_eq!(fabric.snapshot(), before);
+        }
 
         fabric.advance_to(at(14), &mut rdram).unwrap();
         assert_eq!(fabric.read_mmio(SP_DMA_BUSY_REG).unwrap(), 1);
@@ -2352,4 +2352,40 @@ fn hw2b_pi_oversized_sram_never_owns_a_completion() {
     f.write_mmio(PI_WR_LEN_REG, part.byte_len() as u32 - 1)
         .unwrap();
     assert_eq!(f.pi_status_word(), PI_STATUS_DMA_BUSY);
+}
+
+#[test]
+fn hw2c_si_installed_prefix_and_unpopulated_tail() {
+    let mut f = fabric();
+    f.set_si_latency(Cycles::new(5));
+    let mut ram = Rdram::new(0x800000);
+    ram.dma_write_bytes(0x7fffe0, &[0x55; 32]);
+    ram.dma_write_bytes(0, &[0xaa; 64]);
+    for (addr, count) in [(0x7fffe0, 32), (0x4c8000c1, 0)] {
+        f.write_mmio(SI_DRAM_ADDR_REG, addr).unwrap();
+        f.write_mmio(SI_PIF_ADDR_WR64B_REG, 0).unwrap();
+        f.advance_to(f.next_deadline().unwrap(), &mut ram).unwrap();
+        assert_eq!(&f.pif_ram()[..count], &vec![0x55; count]);
+        assert_eq!(&f.pif_ram()[count..], &vec![0; 64 - count]);
+        ram.dma_write_bytes(0x7fffe0, &[0xbb; 32]);
+        f.write_mmio(SI_STATUS_REG, 0).unwrap();
+        f.write_mmio(SI_PIF_ADDR_RD64B_REG, 0).unwrap();
+        f.advance_to(f.next_deadline().unwrap(), &mut ram).unwrap();
+        assert_eq!(f.si_status(), 1 << 12);
+        assert_eq!(
+            ram.dma_read_bytes_flat(0x7fffe0, 32),
+            [if count == 0 { 0xbb } else { 0x55 }; 32]
+        );
+        assert_eq!(ram.dma_read_bytes_flat(0, 64), [0xaa; 64]);
+    }
+}
+
+#[test]
+fn hw2c_mask_commands_keep_low_bits() {
+    let mut f = fabric();
+    f.write_mmio(MI_INTR_MASK_REG, 0x1000_0002).unwrap();
+    assert_eq!(f.read_mmio(MI_INTR_MASK_REG).unwrap(), 1);
+    f.raise_interrupt(InterruptSource::Pi);
+    f.write_mmio(PI_STATUS_REG, 0xeb1d_2802).unwrap();
+    assert!(!f.interrupt_pending(InterruptSource::Pi));
 }

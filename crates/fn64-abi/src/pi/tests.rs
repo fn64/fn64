@@ -2723,13 +2723,17 @@ fn flashram_programmed_status_read_ignores_the_offset() {
 }
 
 #[test]
-#[should_panic(expected = "unsupported command 0x99000000")]
-fn flashram_cir_unknown_command_traps_loudly() {
+fn hw2c_flashram_unknown_cir_preserves_state() {
     load_rom(vec![0u8; 0x1000]);
     set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
         fn64_runtime::SaveType::FlashRam,
     )));
-    let _ = write_raw_mmio_word(0xffff_ffff_a801_0000, 0x9900_0000);
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xe100_0000));
+    let before = crate::flash_evidence_snapshot();
+    for value in [0, 0x9900_0000] {
+        assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, value));
+        assert_eq!(crate::flash_evidence_snapshot(), before);
+    }
 }
 
 #[test]
@@ -3865,7 +3869,7 @@ fn hw2b_raw_mi_ri_and_pi_error() {
             fn64_runtime::MmioSpace::new().read_w(addr - 0xa400_0000),
             value
         );
-        assert!(live_device_mmio_addr(u64::from(addr), true).is_none());
+        assert_eq!(live_device_mmio_addr(u64::from(addr), true).is_some(), addr != 0xa430_0004);
     }
     let mut data = [0x55u8; 64];
     with_host(|host| {
@@ -3881,4 +3885,64 @@ fn hw2b_raw_mi_ri_and_pi_error() {
         }
     }
     assert_eq!(data, [0x55; 64]);
+}
+
+#[test]
+fn hw2c_raw_register_probes() {
+    load_rom(vec![0; 128]);
+    for addr in [
+        0xa4040014, 0xa4040018, 0xa4100010, 0xa4100014, 0xa4100018, 0xa410001c,
+    ]
+    .into_iter()
+    .chain((0xa4700000..=0xa470001c).step_by(4))
+    {
+        let before = read_raw_mmio_word(addr).unwrap();
+        assert!(write_raw_mmio_word(addr, u32::MAX));
+        assert_eq!(read_raw_mmio_word(addr), Some(before));
+    }
+    assert_eq!(read_raw_mmio_word(0xa4800004), Some(0));
+}
+
+fn hw2c_dpc_probe(end: u32) {
+    load_rom(vec![0; 128]);
+    let ram = process_lifetime_rdram();
+    unsafe { crate::register_process_rdram(ram.as_mut_ptr(), ram.len()) };
+    assert!(write_live_device_mmio(0xa4100004, end));
+    with_host(|host| assert!(host.device_fabric.pending_dpc_submission().is_none()));
+    assert_eq!(read_live_device_mmio(0xa4100008), Some(0));
+}
+
+#[test]
+fn hw2c_unpopulated_dpc_end() {
+    hw2c_dpc_probe(0x00ff_fff8);
+    assert!(write_live_device_mmio(0xa4100000, 0x0080_0000));
+    assert!(write_live_device_mmio(0xa4100004, 0x0080_0008));
+    assert_eq!(read_live_device_mmio(0xa4100000), Some(0x0080_0000));
+    assert_eq!(read_live_device_mmio(0xa4100004), Some(0));
+    with_host(|host| assert!(host.device_fabric.pending_dpc_submission().is_none()));
+}
+
+#[test]
+fn hw2c_headless_dpc_end() {
+    hw2c_dpc_probe(0x0100_0008);
+}
+
+#[test]
+fn hw2c_si_above_physical_ram_completes_both_directions() {
+    load_rom(vec![0; 128]);
+    let ram = process_lifetime_rdram_with_len(0x800200);
+    ram[0x800000..].fill(0x55);
+    unsafe { crate::register_process_rdram(ram.as_mut_ptr(), ram.len()) };
+    assert!(write_raw_mmio_word(0xbfc0_07fc, 1));
+    advance_virtual_time(crate::next_device_deadline().unwrap());
+    assert_eq!(read_raw_mmio_word(0xbfc0_07fc), Some(0));
+    assert!(write_raw_mmio_word(0xa480_0000, 0x4c80_00c1));
+    for reg in [0xa480_0004, 0xa480_0010] {
+        assert!(write_raw_mmio_word(0xa480_0018, 0));
+        assert!(write_raw_mmio_word(reg, 0));
+        advance_virtual_time(crate::next_device_deadline().unwrap());
+        assert_eq!(read_raw_mmio_word(0xa480_0018), Some(1 << 12));
+        assert_eq!(&ram[0x800000..], &[0x55; 512]);
+    }
+    with_host(|host| assert_eq!(host.device_fabric.pif_ram(), &[0; 64]));
 }

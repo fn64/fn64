@@ -413,14 +413,12 @@ mod tests {
     fn runtime_loud_site_records_before_preserving_its_panic() {
         arm_unsupported_events(None).unwrap();
         let trapped = std::panic::catch_unwind(|| {
-            let mut pak = crate::TransferPak::new();
-            let mut block = [0; crate::TRANSFER_PAK_BLOCK_SIZE];
-            pak.read_block(0x0000, &mut block);
+            crate::SectionRegistry::new().resolve(0x8000_0000);
         });
         assert!(trapped.is_err());
         let events = copy_unsupported_events();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].operation, "runtime.transfer-pak.read-address");
+        assert_eq!(events[0].operation, "runtime.overlay.get-function");
         assert_eq!(events[0].disposition, UnsupportedDisposition::LoudTrap);
     }
 

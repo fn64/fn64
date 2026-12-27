@@ -80,53 +80,11 @@
       "trigger": "CPU read of PI domain-2 address 1"
     },
     {
-      "operation": "abi.save.flash.unknown-cir-command",
-      "subsystem": "abi",
-      "disposition": "loud_trap",
-      "path": "crates/fn64-abi/src/save.rs",
-      "trigger": "FlashRAM CIR write at PI_DOM2_ADDR2+"
-    },
-    {
       "operation": "runtime.overlay.get-function",
       "subsystem": "runtime",
       "disposition": "loud_trap",
       "path": "crates/fn64-runtime/src/overlay.rs",
       "trigger": "get_function: no loaded section resolves vram"
-    },
-    {
-      "operation": "runtime.device.dma-pif-control",
-      "subsystem": "runtime",
-      "disposition": "returned_error",
-      "path": "crates/fn64-runtime/src/device/pif_dma.rs",
-      "trigger": "SI DMA write PIF control byte {command:#04x} is not admitted"
-    },
-    {
-      "operation": "runtime.device.direct-pif-control",
-      "subsystem": "runtime",
-      "disposition": "returned_error",
-      "path": "crates/fn64-runtime/src/device/fabric.rs",
-      "trigger": "direct CPU PIF control byte {control:#04x} is not admitted"
-    },
-    {
-      "operation": "runtime.transfer-pak.read-address",
-      "subsystem": "runtime",
-      "disposition": "loud_trap",
-      "path": "crates/fn64-runtime/src/transfer_pak.rs",
-      "trigger": "Transfer Pak read uses unsupported accessory address"
-    },
-    {
-      "operation": "runtime.transfer-pak.power-value",
-      "subsystem": "runtime",
-      "disposition": "loud_trap",
-      "path": "crates/fn64-runtime/src/transfer_pak.rs",
-      "trigger": "Transfer Pak power/probe write at"
-    },
-    {
-      "operation": "runtime.transfer-pak.write-address",
-      "subsystem": "runtime",
-      "disposition": "loud_trap",
-      "path": "crates/fn64-runtime/src/transfer_pak.rs",
-      "trigger": "Transfer Pak write uses unsupported accessory address"
     },
     {
       "operation": "runtime.transfer-pak.battery-metadata-version",

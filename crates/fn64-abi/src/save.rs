@@ -656,17 +656,11 @@ pub(crate) fn flash_mmio_write_word(offset: u32, value: u32) {
     let now = Cycles::new(crate::sim_time());
     with_host(|host| {
         if let Err(UnknownFlashCommand(raw)) = host.flash.bus_store_word(now, offset, value) {
-            let message = format!(
-                "FlashRAM CIR write at PI_DOM2_ADDR2+{offset:#x}: unsupported command {raw:#010x}"
+            fn64_diag::hit_words(
+                fn64_diag::Kind::Unmodeled,
+                "write.flash_unknown_cir",
+                &[u64::from(raw >> 24)],
             );
-            fn64_runtime::record_unsupported_event(
-                fn64_runtime::UnsupportedSubsystem::Abi,
-                "abi.save.flash.unknown-cir-command",
-                &message,
-                Some(now),
-                fn64_runtime::UnsupportedDisposition::LoudTrap,
-            );
-            panic!("{message}");
         }
     });
 }

@@ -529,6 +529,11 @@ SP single-step, PI range errors, board probes and accessory responses.
 Save format 22 and simulation digest v8 include paused AI progress and the
 Rumble Pak unlock latch ([HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md) #67).
 
+Protocol 30 changes SI memory boundaries, PIF controls, raw register probes,
+SP queue overflow, DPC cancellation and FlashRAM and Transfer Pak responses.
+Save format 22 and digest v8 retain the same fields
+([HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md) #68).
+
 ### Bridge
 
 `fn64-net-bridge` stands between two runners. Each runner still speaks the

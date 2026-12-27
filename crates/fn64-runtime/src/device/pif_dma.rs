@@ -23,29 +23,16 @@ impl PifDmaLatch {
         }
     }
 
-    /// Reject DMA-only control faults before changing either RAM or the latch.
+    /// DMA recognizes only the Joybus and challenge bits (ambiguity §68).
     pub fn store(
         &mut self,
         pif_ram: &mut [u8; 64],
         bytes: &[u8; 64],
-        now: Cycles,
+        _now: Cycles,
     ) -> Result<(), DeviceFault> {
-        let command = bytes[63];
-        // Boot-sequence commands (0x08 terminate, 0x10/0x20/0x40
-        // checksum handshake) are admitted only as the direct
-        // CPU store path models them; a DMA carrying them is
-        // not modeled and must not be silently copied.
-        if command & !(PIF_COMMAND_CONFIGURE_JOYBUS | PIF_COMMAND_CIC_CHALLENGE) != 0 {
-            crate::record_unsupported_event(
-                crate::UnsupportedSubsystem::Runtime,
-                "runtime.device.dma-pif-control",
-                format!("SI DMA write PIF control byte {command:#04x} is not admitted"),
-                Some(now),
-                crate::UnsupportedDisposition::ReturnedError,
-            );
-            return Err(DeviceFault::UnsupportedPifControl { control: command });
-        }
+        let command = bytes[63] & (PIF_COMMAND_CONFIGURE_JOYBUS | PIF_COMMAND_CIC_CHALLENGE);
         pif_ram.copy_from_slice(bytes);
+        pif_ram[63] = command;
         if command & PIF_COMMAND_CIC_CHALLENGE != 0 {
             // The challenge response is not a Joybus frame.
             self.joybus_frame_configured = false;

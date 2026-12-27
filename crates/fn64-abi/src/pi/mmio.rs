@@ -924,13 +924,12 @@ pub(crate) fn live_device_mmio_addr(vaddr: u64, write: bool) -> Option<MmioAddr>
         addr,
         0xA450_0000 | 0xA450_0004 | 0xA450_0008 | 0xA450_000C | 0xA450_0010 | 0xA450_0014
     );
-    let is_si_read = !write && matches!(addr, 0xA480_0000 | SI_STATUS_REG);
-    let is_si_write = write
-        && matches!(
-            addr,
-            0xA480_0000 | 0xA480_0004 | 0xA480_0010 | SI_STATUS_REG
-        );
-    (is_sp
+    let is_si = matches!(
+        addr,
+        0xA480_0000 | 0xA480_0004 | 0xA480_0010 | SI_STATUS_REG
+    );
+    ((write && fn64_runtime::mmio::ignores_register_write(addr))
+        || is_sp
         || is_pi_write
         || is_pi_read
         || is_mi_read
@@ -939,8 +938,7 @@ pub(crate) fn live_device_mmio_addr(vaddr: u64, write: bool) -> Option<MmioAddr>
         || is_dpc_write
         || is_vi
         || is_ai
-        || is_si_read
-        || is_si_write)
+        || is_si)
         .then(|| MmioAddr::new(addr))
 }
 
@@ -1122,36 +1120,19 @@ pub(crate) unsafe fn submit_live_ai_dma(
 fn read_live_si_dma_write_bytes(
     rdram: *mut u8,
     rdram_len: usize,
-    dram_addr: RdramAddr,
+    request: fn64_runtime::SiDmaRequest,
 ) -> [u8; 64] {
-    assert!(
-        !rdram.is_null(),
-        "SI DramToPif DMA start has a null RDRAM pointer"
-    );
-    let offset = dram_addr.offset() as usize;
-    let end = offset
-        .checked_add(64)
-        .expect("SI DramToPif DMA RDRAM range overflow");
-    assert!(
-        end <= rdram_len,
-        "SI DramToPif DMA logical RDRAM range [{offset:#x}, {end:#x}) exceeds allocation length {rdram_len:#x}"
-    );
-    let storage_end = end
-        .checked_add(3)
-        .expect("SI DramToPif DMA storage extent overflow")
-        & !3;
-    assert!(
-        storage_end <= rdram_len,
-        "SI DramToPif DMA storage range end {storage_end:#x} exceeds allocation length {rdram_len:#x}"
-    );
-    // SAFETY: non-null live process RDRAM allocation and full XOR-3 storage
-    // range `[offset..storage_end)` were validated above.
+    assert!(!rdram.is_null() && rdram_len.is_multiple_of(4));
+    let count = request.installed_bytes(rdram_len);
+    let mut bytes = [0; 64];
+    // SAFETY: the registered allocation covers complete XOR-3 words.
     let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    std::array::from_fn(|index| {
-        let logical = u32::try_from(offset + index).expect("SI DramToPif DMA address exceeds u32");
-        // SAFETY: `storage_end <= rdram_len` covers every `logical ^ 3` index.
-        unsafe { storage.read_u8(RdramAddr::from_offset(logical)) }
-    })
+    for (index, byte) in bytes[..count].iter_mut().enumerate() {
+        let logical = request.dram_addr.offset() + index as u32;
+        // SAFETY: installed_bytes bounds the entire prefix by the allocation.
+        *byte = unsafe { storage.read_u8(RdramAddr::from_offset(logical)) };
+    }
+    bytes
 }
 
 pub(crate) fn start_live_si_dma(
@@ -1172,7 +1153,7 @@ pub(crate) fn start_live_si_dma(
             let PendingSiCompletionOwner::ProcessRdram { rdram, rdram_len } = owner else {
                 panic!("DramToPif SI DMA requires ProcessRdram completion ownership");
             };
-            let staged = read_live_si_dma_write_bytes(rdram, rdram_len, request.dram_addr);
+            let staged = read_live_si_dma_write_bytes(rdram, rdram_len, request);
             host.device_fabric.stage_pending_si_write(staged);
         }
         assert!(
@@ -1624,7 +1605,7 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
                 .pending_si_request()
                 .expect("SI start register write succeeded without a pending transfer");
             if request.kind == fn64_runtime::SiDmaKind::DramToPif {
-                let staged = read_live_si_dma_write_bytes(rdram, rdram_len, request.dram_addr);
+                let staged = read_live_si_dma_write_bytes(rdram, rdram_len, request);
                 fabric.stage_pending_si_write(staged);
             }
             host.pending_si_completion = Some(PendingSiCompletion {
@@ -1665,12 +1646,13 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
                 !rdram.is_null(),
                 "raw DPC submission has no registered RDRAM"
             );
-            if submission.source == fn64_runtime::DpcSubmissionSource::Rdram {
-                assert!(
-                    submission.end as usize <= rdram_len,
-                    "raw DPC command range ends at {:#010x}, beyond registered RDRAM {rdram_len:#x}",
-                    submission.end
-                );
+            if submission.source == fn64_runtime::DpcSubmissionSource::Rdram
+                && submission.end as usize > rdram_len.min(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE)
+            {
+                fn64_diag::hit(fn64_diag::Kind::Unmodeled, "write.dpc_unpopulated_range");
+                with_host(|host| host.device_fabric.cancel_dpc_submission(submission.token))
+                    .expect("unpopulated raw DPC range must still own its transaction");
+                return true;
             }
             unsafe {
                 crate::task_dispatch::dispatch_dpc_submission(rdram, submission, retained_tail)
@@ -1699,4 +1681,23 @@ pub(crate) fn hand_off_live_dpc_batch(
     completion: fn64_runtime::DpcRetirementCompletion,
 ) -> Result<fn64_runtime::DpcRetirementTicket, DeviceFault> {
     hand_off_live_dpc_batch_with_publications(first_token, latency, completion, &[])
+}
+
+#[test]
+fn hw2c_si_staging_excludes_host_backing() {
+    let mut ram = vec![0x55; 0x800100];
+    for (addr, count) in [(0x7fffe1, 31), (0x8000c1, 0)] {
+        let bytes = read_live_si_dma_write_bytes(
+            ram.as_mut_ptr(),
+            ram.len(),
+            fn64_runtime::SiDmaRequest {
+                kind: fn64_runtime::SiDmaKind::DramToPif,
+                dram_addr: RdramAddr::from_offset(addr),
+            },
+        );
+        assert_eq!(
+            bytes,
+            std::array::from_fn(|i| if i < count { 0x55 } else { 0 })
+        );
+    }
 }

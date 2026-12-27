@@ -795,21 +795,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             self.si_dma_error = true;
             return Err(DeviceFault::SiBusy);
         }
-        let command = if offset == 60 {
-            match value as u8 {
-                0 => PifControlCommand::WordWrite,
-                0x08 => PifControlCommand::TerminateBoot,
-                control => {
-                    crate::record_unsupported_event(
-                        crate::UnsupportedSubsystem::Runtime,
-                        "runtime.device.direct-pif-control",
-                        format!("direct CPU PIF control byte {control:#04x} is not admitted"),
-                        Some(Cycles::new(self.now.get())),
-                        crate::UnsupportedDisposition::ReturnedError,
-                    );
-                    return Err(DeviceFault::UnsupportedPifControl { control });
-                }
-            }
+        // Only the boot termination strobe belongs to the direct word path.
+        let value = if offset == 60 { value & 0xffff_ff08 } else { value };
+        let command = if offset == 60 && value & 8 != 0 {
+            PifControlCommand::TerminateBoot
         } else {
             PifControlCommand::WordWrite
         };
@@ -2506,7 +2495,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             return;
         }
         let si_start = request.dram_addr.offset() as usize;
-        let si_end = si_start.saturating_add(64).min(rdram.installed_len());
+        let si_end = si_start + request.installed_bytes(rdram.installed_len());
         let write_end = write_start.saturating_add(write_len).min(rdram.installed_len());
         let overlap_start = si_start.max(write_start);
         let overlap_end = si_end.min(write_end);

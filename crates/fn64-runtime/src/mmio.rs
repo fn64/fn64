@@ -122,9 +122,15 @@ pub fn board_register(addr: u32) -> Option<u32> {
         0xa430_0004 => Some(0x0202_0102),
         0xa470_0000 => Some(0x0e),
         0xa470_0010 => Some(0x0006_3634),
-        0xa470_001c => Some(0),
+        0xa470_0004 | 0xa470_0008 | 0xa470_000c | 0xa470_0014 | 0xa470_0018 | 0xa470_001c => Some(0),
         _ => None,
     }
+}
+
+/// Read-only counters, SP FIFO flags and the fixed RI profile (ambiguity §68).
+pub fn ignores_register_write(addr: u32) -> bool {
+    matches!(addr, 0xa404_0014 | 0xa404_0018 | 0xa410_0010 | 0xa410_0014 | 0xa410_0018 | 0xa410_001c)
+        || ((0xa470_0000..=0xa470_001c).contains(&addr) && addr.is_multiple_of(4))
 }
 
 /// Compatibility-only AI byte image. Real register offsets (from
@@ -434,6 +440,7 @@ impl MmioSpace {
             o if o == base::PI | 0x10 => self.pi.status,
 
             o if o == base::SI | 0x18 => self.si.status,
+            o if o == base::SI | 4 || o == base::SI | 0x10 => 0,
 
             o if o == base::DP_CMD | 0x00 => self.dp.start,
             o if o == base::DP_CMD | 0x04 => self.dp.end,
@@ -459,6 +466,9 @@ impl MmioSpace {
 
     /// Word write, same `window_offset` convention as `read_w`.
     pub fn write_w(&mut self, window_offset: u32, value: u32) {
+        if ignores_register_write(0xa400_0000u32.wrapping_add(window_offset)) {
+            return;
+        }
         match window_offset {
             o if o == base::AI | 0x00 => self.ai.dram_addr = value,
             o if o == base::AI | 0x04 => self.ai.set_next_buffer(self.ai.dram_addr, value),

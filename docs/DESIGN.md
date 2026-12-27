@@ -4384,9 +4384,10 @@ batch counting loops.
   copying PIF RAM back. A later write without `0x01` keeps the parse. fn64
   re-walks the current PIF RAM rather than replaying the parse's channel
   offsets as ares does, so a CIC-NUS-6105 challenge write drops the parse:
-  its response is not a Joybus frame. A DMA write carrying a boot-sequence
-  command bit (`0x08`, `0x10`, `0x20`, `0x40`, `0x80`) is refused as an
-  unsupported PIF control byte; only the direct CPU store path admits `0x08`. Controller Manager calls (`osContStartQuery`/`ReadData`, `osPfsIsPlug`)
+  its response is not a Joybus frame. DMA retains only control bits 0 and 1.
+  Direct stores retain only the boot termination bit `0x08`. Unpopulated
+  SI memory reads as zero and drops writes (HARDWARE-AMBIGUITY entry 68).
+  Controller Manager calls (`osContStartQuery`/`ReadData`, `osPfsIsPlug`)
   stage their own frame, and one fabric predicate decides whether an SI event
   runs the PIF for the commit, the netplay gate, and same-cycle DPC ordering.
   The netplay input gate therefore admits at the read.
@@ -5192,7 +5193,7 @@ batch counting loops.
   PI Domain 2 Address 2 (`0x0800_0000..=0x0FFF_FFFF`) SRAM reads/writes (with
   save-operation recording), 128 KiB FlashRAM hardware CIR/status/ID/buffer/array
   MMIO and mode-aware PI DMA (`DEVICE_TYPE_FLASH = 8` admitted on `PI_DOM2_ADDR2`,
-  unknown CIR opcodes trapping loudly), or open-bus reads / discarded writes
+  unknown live CIR opcodes ignored), or open-bus reads / discarded writes
   when unpopulated, and
   absent 64DD ASIC/IPL windows (`PI_DOM2_ADDR1` AD16 open-bus and `PI_DOM1_ADDR1`
   `0` by default on cartridge-only boots where `configure_leo_disk` has not been

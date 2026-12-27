@@ -555,6 +555,16 @@ pub struct SiDmaRequest {
     pub dram_addr: RdramAddr,
 }
 
+impl SiDmaRequest {
+    /// Only the populated prefix participates, even with host MMIO backing.
+    pub fn installed_bytes(self, allocation_len: usize) -> usize {
+        allocation_len
+            .min(crate::rdram::DEFAULT_RDRAM_SIZE)
+            .saturating_sub(self.dram_addr.offset() as usize)
+            .min(64)
+    }
+}
+
 /// One direct CPU-issued PIF control operation.
 ///
 /// This is distinct from SI DMA: it owns the same serial engine and interrupt

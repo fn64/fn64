@@ -2457,3 +2457,38 @@ that path.
   corrupted CRCs and combined PIF replies on the wire. Sample Count, LEN and
   IRQ through both AI gates, CURRENT at VI targets 0, 14, 15 and 1023 for
   totals 524 and 525, and SP PC and HALT on either side of a delay slot.
+
+## 68. Protocol 30 device boundary probes
+
+- **Sources.** The register and PIF references in §67, the SI staging
+  contract in §63, the raw DPC transaction rules in DESIGN, the FlashRAM
+  command decoder in fn64-abi and the cartridge windows and battery metadata
+  checks in fn64-runtime define the supported operations. The responses
+  below are deterministic choices for synthetic probes beyond those cases.
+- **SI and PIF.** Intersect each 64-byte transfer with installed memory
+  (at most 8 MiB), including staged writes and device refreshes. Read zeros
+  and discard writes beyond it without wrapping, changing timing or losing
+  the SI interrupt. Read either PIF trigger as zero. Direct stores recognize
+  control bit 3, DMA recognizes bits 0 and 1, with challenge priority as in
+  §67. Other bits clear without suppressing the rest of the payload.
+- **Registers.** Ignore further SP triggers while both slots are owned,
+  writes to the two SP DMA flags, four DPC counters and the fixed RI
+  profile. Remaining RI registers read zero. MI mask and PI status decode
+  only the low twelve and two bits respectively.
+- **DPC.** Cancel the raw transaction and count a diagnostic if any of
+  its RDRAM fetch lies outside the installed span. A headless process with
+  no renderer registration or raw session also cancels before capture.
+  Rollback preserves pre-admission registers and issues no FullSync.
+  Headless cancellation is a host limitation and supplies no rendering
+  evidence. A partially installed renderer remains a setup error.
+- **Accessories and save.** Unknown live FlashRAM CIR opcodes leave the
+  settled sequencer unchanged. Unmapped or disconnected Transfer Pak block
+  reads return zero. Disconnected data writes, unknown power probes and
+  invalid bank, mode or MBC3 clock values leave the affected state alone.
+- **Alternatives and capture.** Hardware could alias absent RAM, fetch a
+  command prefix, retain open-bus values, mask Pak selectors or latch more
+  control bits. Trace guard bytes and SI interrupts at the memory edge,
+  DPC CURRENT and DP IRQ after crossing it, FIFO contents after three
+  starts, register readback, PIF replies, Pak bus traffic and Flash status
+  around each probe on a known board revision.
+- **Affected ROMs.** Synthetic counterexamples only. No corpus run.
