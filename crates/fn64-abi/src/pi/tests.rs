@@ -281,12 +281,12 @@ fn raw_pif_ram_window_round_trips_through_the_device_fabric() {
     assert!(write_raw_mmio_word(0xFFFF_FFFF_BFC0_07C8, 0xDEAD_BEEF));
     assert_eq!(read_raw_mmio_word(0xFFFF_FFFF_BFC0_07C8), Some(0xDEAD_BEEF));
     assert_eq!(read_raw_mmio_word(0xFFFF_FFFF_9FC0_07C8), Some(0xDEAD_BEEF));
-    advance_virtual_time(crate::next_device_deadline().unwrap());
+    assert_eq!(crate::next_device_deadline(), None);
     // The final-word store runs the PIF command interpreter; a zero
     // command byte must leave a readable (non-faulting) window behind.
     assert!(write_raw_mmio_word(0xFFFF_FFFF_BFC0_07FC, 0));
     assert_eq!(read_raw_mmio_word(0xFFFF_FFFF_BFC0_07FC), Some(0));
-    advance_virtual_time(crate::next_device_deadline().unwrap());
+    assert_eq!(crate::next_device_deadline(), None);
     assert!(write_raw_mmio_word(0x0000_0000_9FC0_07CC, 0x1234_5678));
     assert_eq!(read_raw_mmio_word(0x0000_0000_BFC0_07CC), Some(0x1234_5678));
     // One byte past the window is NOT PIF RAM.
@@ -3805,13 +3805,30 @@ fn hw1_adjacent_pif_stores_drop_the_busy_word_and_keep_one_completion() {
     let deadline = crate::next_device_deadline().unwrap();
     assert!(write_raw_mmio_word(FIRST + 4, 0xdead_beef));
     assert_eq!(crate::next_device_deadline(), Some(deadline));
-    assert_eq!(read_raw_mmio_word(FIRST), Some(0x1234_5678));
-    assert_eq!(read_raw_mmio_word(FIRST + 4), Some(0));
     assert_eq!(read_raw_mmio_word(STATUS), Some(3 | (1 << 3)));
     advance_virtual_time(deadline);
+    assert_eq!(read_raw_mmio_word(FIRST), Some(0x1234_5678));
     assert_eq!(read_raw_mmio_word(STATUS), Some((1 << 12) | (1 << 3)));
     assert_eq!(read_raw_mmio_word(FIRST + 4), Some(0));
     assert_eq!(crate::next_device_deadline(), None);
+}
+
+#[test]
+fn pif_read_drains_posted_word_before_the_next_subword_store() {
+    const FIRST: u64 = 0xffff_ffff_bfc0_07c0;
+    const STATUS: u64 = 0xffff_ffff_a480_0018;
+    // Bus words after SH +2, SB +0, SB +2 and SB +3 lane expansion.
+    for word in [0x4241_31a2, 0x7800_0000, 0x3456_7800, 0x1234_5678] {
+        assert!(write_raw_mmio_word(FIRST, word));
+        let deadline = crate::next_device_deadline().unwrap();
+        assert_eq!(read_raw_mmio_word(STATUS), Some(3));
+        assert_eq!(read_raw_mmio_word(FIRST), Some(word));
+        assert_eq!(read_raw_mmio_word(STATUS), Some(1 << 12));
+        assert_eq!(crate::next_device_deadline(), None);
+        assert!(write_raw_mmio_word(STATUS, 0));
+        assert_eq!(read_raw_mmio_word(STATUS), Some(0));
+        assert!(deadline > 0);
+    }
 }
 
 #[test]

@@ -348,9 +348,17 @@ fn read_raw_mmio_word_inner(vaddr: u64, elapsed: Cycles) -> Option<u32> {
         return Some(with_host(|host| host.rdram_regs.read_word(addr)));
     }
     if let Some(offset) = pif_ram_window_offset(vaddr) {
-        return Some(with_host(|host| {
-            host.device_fabric.pif_ram_cpu_read_w(offset)
-        }));
+        let (word, interrupt) = with_host(|host| {
+            let interrupt = host.device_fabric.drain_pif_word_for_read();
+            (host.device_fabric.pif_ram_cpu_read_w(offset), interrupt)
+        });
+        if let Some(interrupt) = interrupt {
+            let authority = with_executor(|exec| exec.kernel_authority_evidence_snapshot());
+            if matches!(authority, fn64_runtime::KernelAuthorityEvidenceSnapshot::HostKernel) {
+                with_host(|host| retain_host_interrupt_route(host, interrupt));
+            }
+        }
+        return Some(word);
     }
     if let Some(offset) = cartridge_rom_window_offset(vaddr) {
         return Some(with_host(|host| {

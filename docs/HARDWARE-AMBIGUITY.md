@@ -2338,11 +2338,13 @@ that path.
 
 ## 65. Protocol 28 device responses and command termination
 
-- **Decision.** In `fn64-runtime` a direct PIF word store takes the existing
-  control transaction deadline, including a final word with command zero.
-  Busy and MI-SI follow the same owner as terminate-boot. A second word
-  store while SI is busy sets DMA_ERROR and drops the word. The first
-  transfer keeps its deadline and is the only one to raise MI-SI.
+- **Decision.** A direct PIF word store posts an SI transaction, including
+  a final word with command zero. A direct CPU PIF RAM read drains a posted
+  data word before sampling RAM. It removes that word's scheduled completion,
+  releases SI and raises or coalesces MI-SI at the read instant. Reads leave
+  SI DMA and terminate-boot alone. Without a read, the 4,616-cycle deadline
+  still applies and a second store during busy sets DMA_ERROR and drops the
+  second word.
   A raw EEPROM read
   during programming sets the RX timeout flag. The pending write and the
   EEPROM Manager's 15 ms wait are unchanged. Both PI length registers read
@@ -2356,8 +2358,15 @@ that path.
   STATUS), RSP Interface (5376, INTBREAK) and MIPS Interface (5753, mask
   pairs). These also ground the connected bad-address response, 24-bit
   length, conditional BREAK interrupt and conflicting MI pair no-op.
-- **Alternatives.** The references do not settle the exact direct-store
-  latency, data during programming, short unaligned PI residue or CURRENT
+  The MIT n64-systemtest 3.0.0 PIF RAM SB cases at offsets 0 and 3 require
+  the new bus word after a preceding write and read. Holding busy through
+  that read returned the previous SH or SB value. ISC ares
+  (`n64/si/io.cpp`, `readWord` and `writeForceFinish`) ends a pending bus
+  write on read. We retain our normal completion interrupt on that path.
+- **Alternatives.** The data checks do not settle the read stall duration,
+  MI-SI timing or disposition of two stores without a read. A CPU stall
+  until completion could also satisfy the readback checks. Other open
+  questions include data during programming, short unaligned PI residue or CURRENT
   after FLUSH. Returning old EEPROM bytes, retaining PI residue and holding
   CURRENT at the abandoned command would be distinguishable.
 - **Affected ROMs.** No specific exposure established. These are synthetic

@@ -732,7 +732,48 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         ServicedHostInterrupt { source }
     }
 
-    /// Direct CPU word load from the 64-byte PIF RAM window
+    /// A CPU read drains a posted data word before sampling RAM. It cannot
+    /// retire a DMA or the terminate-boot handshake (ambiguity 65).
+    pub fn drain_pif_word_for_read(&mut self) -> Option<InterruptOccurrence> {
+        let Some(PendingSi::PifControl {
+            token,
+            command: PifControlCommand::WordWrite,
+        }) = self.pending_si else {
+            return None;
+        };
+        let key = self.events.keys().find(|(_, seq)| *seq == token).copied()
+            .expect("posted PIF word has no completion");
+        self.events.remove(&key);
+        self.complete_pif_control(token, PifControlCommand::WordWrite)
+    }
+
+    pub(crate) fn complete_pif_control(
+        &mut self,
+        token: u64,
+        command: PifControlCommand,
+    ) -> Option<InterruptOccurrence> {
+        if command == PifControlCommand::TerminateBoot {
+            self.pif_ram[63] = 0;
+        }
+        self.record(DeviceTraceKind::PifControlComplete(command));
+        // Release the owner before MI-SI rises, including a coalesced edge.
+        self.pending_si = None;
+        self.record(DeviceTraceKind::SiBusyCleared);
+        let interrupt = InterruptOccurrence {
+            source: InterruptSource::Si,
+            at: self.now,
+            event_sequence: token,
+        };
+        if !self.raise_or_coalesce_interrupt_occurrence(interrupt) {
+            return None;
+        }
+        self.record(DeviceTraceKind::NotificationReady(
+            DeviceNotification::PifControlComplete { command, interrupt },
+        ));
+        Some(interrupt)
+    }
+
+    /// Sample the 64-byte PIF RAM window after draining any posted data word
     /// (`0x1FC007C0..0x1FC00800`). Real hardware exposes PIF RAM to uncached
     /// CPU loads as well as SI DMA; AKI-era hand-rolled joybus code and
     /// boot-handshake polls read it directly (e.g. the terminate-boot status
