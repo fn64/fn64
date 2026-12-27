@@ -283,7 +283,8 @@ fn with_peer<R>(
 }
 
 /// Recordings hold such digests, so the value for the same state may change only
-/// with the digest's domain. This is the one of version 7 (raw BREAK, SI word writes and SP DMA timing).
+/// with the digest's domain. Version 8 includes paused AI progress and
+/// Rumble Pak unlock state.
 #[test]
 fn s2_a_block_clock_digest_keeps_its_value() {
     with_peer_digest(|digest| {
@@ -295,7 +296,7 @@ fn s2_a_block_clock_digest_keeps_its_value() {
             .collect();
         assert_eq!(
             hex,
-            "2e90753b63739389980a6565a06f0118e786e0c00bc7e468805521f16483abdb"
+            "30da4707c0e43de880b2c4c2d1584bef594c3f3950b7c481f9755d16f15bce18"
         );
     });
 }
