@@ -105,7 +105,8 @@ pub(super) fn plan_captured_bank_reconciliation(
     rom: &NormalizedRom,
     facts: &FactDb,
     receipt_banks: &[BootCaptureBankV1],
-    executed_va_by_pa: &BTreeMap<u32, u32>,
+    is_generational: bool,
+    executed_vas_by_bank: &BTreeMap<String, BTreeSet<u32>>,
     guest_written: &WordBitmap,
 ) -> Result<ReconciliationPlan, BootCaptureError> {
     let existing_images = facts.proven_bank_images();
@@ -141,12 +142,18 @@ pub(super) fn plan_captured_bank_reconciliation(
             continue;
         }
 
-        let captured_analysis = analyze_captured_bank(bank, executed_va_by_pa);
+        let empty_executed = BTreeSet::new();
+        let bank_executed_vas = executed_vas_by_bank
+            .get(&bank.bank)
+            .unwrap_or(&empty_executed);
+        let captured_analysis = analyze_captured_bank(bank, bank_executed_vas);
 
         // Evaluate reconciliation against each overlapping proven bank.
         let mut reconciled_flags = vec![false; overlapping.len()];
         let mut exact_match_flags = vec![false; overlapping.len()];
+        let mut swappable_flags = vec![false; overlapping.len()];
         for (idx, proven) in overlapping.iter().enumerate() {
+            swappable_flags[idx] = is_swappable_proven_bank(facts, &existing_images, proven);
             let Some(proven_bytes) = materialize_proven_bank_bytes(rom, facts, proven) else {
                 continue;
             };
@@ -163,55 +170,73 @@ pub(super) fn plan_captured_bank_reconciliation(
             exact_match_flags[idx] = outcome.exact_bytes_equal;
         }
 
-        // Invariant 1: every captured code word inside ANY overlapping proven
-        // bank must be covered by a proven bank that reconciled it.
+        // Invariant 2 (checked first so non-swappable proven banks ALWAYS
+        // reconcile, for both resident and generational receipts).
         let mut reconciled_indices = BTreeSet::new();
+        for (idx, proven) in overlapping.iter().enumerate() {
+            if !swappable_flags[idx] && !reconciled_flags[idx] {
+                return Err(overlap_error(bank, proven));
+            }
+            if reconciled_flags[idx] && (!swappable_flags[idx] || exact_match_flags[idx]) {
+                reconciled_indices.insert(idx);
+            }
+        }
+
+        // Invariant 1: every captured code word inside ANY overlapping proven
+        // bank must be covered by a proven bank that reconciled it — except
+        // that a generational capture may introduce competing code into a
+        // swappable overlay slot (composed downstream as its own BootCapture
+        // generation in GenerationTopologyV1 + BackedPrecompiledGenerationCatalogV1).
+        let mut unreconciled_swappable_indices = BTreeSet::new();
         for &code_va in &captured_analysis.code_words {
-            let mut first_covering: Option<&ProvenBankImageV1> = None;
+            let mut first_covering: Option<(usize, &ProvenBankImageV1)> = None;
             let mut matched_idx: Option<usize> = None;
+            let mut covering_swappable_indices = Vec::new();
             for (idx, proven) in overlapping.iter().enumerate() {
                 if proven.va_start <= code_va && code_va < proven.va_end {
-                    first_covering.get_or_insert(*proven);
+                    first_covering.get_or_insert((idx, *proven));
+                    if swappable_flags[idx] {
+                        covering_swappable_indices.push(idx);
+                    }
                     if reconciled_flags[idx] {
                         matched_idx = Some(idx);
                         break;
                     }
                 }
             }
-            if let Some(covering) = first_covering {
+            if let Some((_, covering)) = first_covering {
                 if let Some(idx) = matched_idx {
                     reconciled_indices.insert(idx);
+                } else if is_generational
+                    && !covering_swappable_indices.is_empty()
+                    && overlapping
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, proven)| proven.va_start <= code_va && code_va < proven.va_end)
+                        .all(|(idx, _)| swappable_flags[idx])
+                {
+                    unreconciled_swappable_indices.extend(covering_swappable_indices);
                 } else {
                     return Err(overlap_error(bank, covering));
                 }
             }
         }
 
-        // Invariant 2: every non-swappable overlapping proven bank must
-        // reconcile cleanly (swappable overlay slots can hold another overlay
-        // from the same slot as long as every captured code word in that slot
-        // reconciled under Invariant 1).
-        for (idx, proven) in overlapping.iter().enumerate() {
-            let swappable = is_swappable_proven_bank(facts, &existing_images, proven);
-            if !swappable && !reconciled_flags[idx] {
-                return Err(overlap_error(bank, proven));
-            }
-            if reconciled_flags[idx] && (!swappable || exact_match_flags[idx]) {
-                reconciled_indices.insert(idx);
-            }
+        for idx in &reconciled_indices {
+            reconciled_proven_banks.insert(overlapping[*idx].bank.clone());
         }
 
-        for idx in reconciled_indices {
-            reconciled_proven_banks.insert(overlapping[idx].bank.clone());
-        }
-
-        // Subtract all overlapping proven VA intervals from the captured span
-        // and emit only complement intervals that contain executable code.
-        let uncovered = subtract_intervals(
-            bank.va_start,
-            bank.va_end,
-            overlapping.iter().map(|img| (img.va_start, img.va_end)),
-        );
+        // Subtract every reconciled or non-swappable overlapping proven VA
+        // interval from the captured span, keeping any competing generational
+        // swappable-slot span intact so it publishes as a distinct generation.
+        let intervals_to_subtract = overlapping
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| {
+                !is_generational || !unreconciled_swappable_indices.contains(idx)
+            })
+            .map(|(_, img)| (img.va_start, img.va_end));
+        let uncovered = subtract_intervals(bank.va_start, bank.va_end, intervals_to_subtract);
         for (seg_start, seg_end) in uncovered {
             let seg_roots = collect_segment_roots(bank, &captured_analysis, seg_start, seg_end);
             if seg_roots.is_empty() {
@@ -220,7 +245,7 @@ pub(super) fn plan_captured_bank_reconciliation(
             let seg_bank_name = if seg_start == bank.va_start {
                 bank.bank.clone()
             } else {
-                captured_bank_name(seg_start, 0)
+                captured_bank_name(seg_start, bank.generation)
             };
             if facts.conclusion(&format!("bank:{seg_bank_name}")).is_some()
                 || !planned_names.insert(seg_bank_name.clone())
@@ -242,7 +267,7 @@ pub(super) fn plan_captured_bank_reconciliation(
                 bytes_sha256: seg_sha256,
                 bytes: seg_bytes,
                 seed_roots: seg_roots,
-                generation: 0,
+                generation: bank.generation,
             });
         }
     }
@@ -285,17 +310,12 @@ struct CapturedBankCodeAnalysis {
 
 fn analyze_captured_bank(
     bank: &BootCaptureBankV1,
-    executed_va_by_pa: &BTreeMap<u32, u32>,
+    bank_executed_vas: &BTreeSet<u32>,
 ) -> CapturedBankCodeAnalysis {
-    let bank_len = bank.va_end - bank.va_start;
-    let phys_end = bank.physical_start + bank_len;
-    let mut executed_vas = BTreeSet::new();
-    for (&pa, &va) in executed_va_by_pa.range(bank.physical_start..phys_end) {
-        let expected_va = bank.va_start + (pa - bank.physical_start);
-        if va == expected_va {
-            executed_vas.insert(va);
-        }
-    }
+    let executed_vas: BTreeSet<u32> = bank_executed_vas
+        .range(bank.va_start..bank.va_end)
+        .copied()
+        .collect();
     // Seed the CFG from `bank.seed_roots` only (never from every executed word,
     // which includes branch/return delay slots that would fall straight through
     // past `jr $ra` into trailing `.data`). Every executed word is still added
@@ -1422,6 +1442,189 @@ mod tests {
             &proven_alias,
             0x0020_0400,
             0x0020_0410
+        ));
+    }
+
+    #[test]
+    fn same_generation_containment_slicing_and_generational_reconciliation() {
+        use super::super::{
+            admit_boot_capture_receipt_reconciled, extract_boot_capture_physical_span_v1,
+            rederive_boot_capture_physical_span_v1, run_deterministic_boot_capture,
+            BootCaptureConfigV1, BootCaptureRunSnapshotV1, RspLaunchPolicyV1,
+        };
+
+        // 1. Same-generation containment slicing must NEVER slice bytes from a
+        //    different generation at an overlapping physical sub-span.
+        let g0_words: [u32; 4] = [0x2402_0011, 0x2402_0012, 0x03e0_0008, 0x0000_0000];
+        let g1_words: [u32; 4] = [0x2402_0021, 0x2402_0022, 0x03e0_0008, 0x0000_0000];
+        let g0_bytes: Vec<u8> = g0_words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let g1_bytes: Vec<u8> = g1_words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let snapshot = BootCaptureRunSnapshotV1 {
+            normalized_rom_sha256: "a".repeat(64),
+            instruction_budget: 4_096,
+            retired_instructions: 100,
+            rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
+            rsp_modeled_tasks: 0,
+            superseded_banks: 1,
+            banks: vec![
+                BootCaptureBankV1 {
+                    bank: "boot_capture_80200000".to_owned(),
+                    va_start: 0x8020_0000,
+                    va_end: 0x8020_0010,
+                    physical_start: 0x0020_0000,
+                    bytes_sha256: sha256_hex(&g0_bytes),
+                    bytes: g0_bytes.clone(),
+                    seed_roots: vec![0x8020_0000],
+                    generation: 0,
+                },
+                BootCaptureBankV1 {
+                    bank: "boot_capture_80200000_g1".to_owned(),
+                    va_start: 0x8020_0000,
+                    va_end: 0x8020_0010,
+                    physical_start: 0x0020_0000,
+                    bytes_sha256: sha256_hex(&g1_bytes),
+                    bytes: g1_bytes.clone(),
+                    seed_roots: vec![0x8020_0000],
+                    generation: 1,
+                },
+            ],
+        };
+        let cfg = BootCaptureConfigV1::stop_at_first_launch(4_096);
+        let sub_g0 =
+            extract_boot_capture_physical_span_v1(&snapshot, cfg, 0x0020_0004, 8, 0).unwrap();
+        let sub_g1 =
+            extract_boot_capture_physical_span_v1(&snapshot, cfg, 0x0020_0004, 8, 1).unwrap();
+        assert_eq!(sub_g0, g0_bytes[4..12]);
+        assert_eq!(sub_g1, g1_bytes[4..12]);
+        assert_ne!(sub_g0, sub_g1);
+        assert!(matches!(
+            extract_boot_capture_physical_span_v1(&snapshot, cfg, 0x0020_0004, 8, 2),
+            Err(BootCaptureError::RederivationFailed { .. })
+        ));
+
+        // 2. Generational boot capture overlapping a non-swappable proven bank:
+        //    boot loads Image A ([prefix_fn @ 0x8020_0000, tail_a @ 0x8020_0010])
+        //    and calls both, then loads Image B ([prefix_fn @ 0x8020_0000,
+        //    tail_b @ 0x8020_0010]) with identical prefix bytes and different
+        //    tail bytes, and calls both. A pre-existing non-swappable proven
+        //    bank covers [0x8020_0000, 0x8020_0010).
+        const BOOT_START: u32 = 0x8000_0400;
+        const SLOT: u32 = 0x8020_0000;
+        let put_u32 = |buf: &mut [u8], off: usize, word: u32| {
+            buf[off..off + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        let mut raw = vec![0u8; 0x3000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, BOOT_START);
+        raw[0x20..0x24].copy_from_slice(b"GREC");
+        let pi_load_and_call_both = |rom_off: u32| -> Vec<u32> {
+            vec![
+                0x3c08_a460,                      // lui $t0, 0xa460
+                0x3c09_0020,                      // lui $t1, 0x0020 (dram)
+                0xad09_0000,                      // sw  $t1, 0($t0)
+                0x3c09_1000,                      // lui $t1, 0x1000 (cart)
+                0x3529_0000 | (rom_off & 0xffff), // ori $t1, $t1, rom_off
+                0xad09_0004,                      // sw  $t1, 4($t0)
+                0x2409_001b,                      // addiu $t1, $zero, 27 (28 bytes)
+                0xad09_000c,                      // sw  $t1, 12($t0)
+                0x0c08_0000,                      // jal 0x8020_0000 (prefix)
+                0x0000_0000,                      // nop
+                0x0c08_0004,                      // jal 0x8020_0010 (tail)
+                0x0000_0000,                      // nop
+            ]
+        };
+        let mut boot_words = Vec::new();
+        boot_words.extend(pi_load_and_call_both(0x2000));
+        boot_words.extend(pi_load_and_call_both(0x2100));
+        boot_words.push(0x03e0_0008); // jr $ra
+        boot_words.push(0x0000_0000); // nop
+        for (i, w) in boot_words.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, *w);
+        }
+        // Image A at ROM 0x2000 (28 bytes): shared prefix [0..16) + tail A [16..28)
+        let img_a: [u32; 7] = [
+            0x2402_0007, 0x03e0_0008, 0x0000_0000, 0x0000_0000, // prefix [0x8020_0000..0x8020_0010)
+            0x2402_0001, 0x03e0_0008, 0x0000_0000,              // tail A [0x8020_0010..0x8020_001c)
+        ];
+        // Image B at ROM 0x2100 (28 bytes): identical prefix [0..16) + tail B [16..28)
+        let img_b: [u32; 7] = [
+            0x2402_0007, 0x03e0_0008, 0x0000_0000, 0x0000_0000, // prefix [0x8020_0000..0x8020_0010)
+            0x2402_0002, 0x03e0_0008, 0x0000_0000,              // tail B [0x8020_0010..0x8020_001c)
+        ];
+        for (i, w) in img_a.iter().enumerate() {
+            put_u32(&mut raw, 0x2000 + i * 4, *w);
+        }
+        for (i, w) in img_b.iter().enumerate() {
+            put_u32(&mut raw, 0x2100 + i * 4, *w);
+        }
+        let rom = crate::normalize(&raw).unwrap();
+        let receipt = run_deterministic_boot_capture(&rom, cfg).unwrap();
+        assert!(receipt.is_generational());
+        assert_eq!(receipt.banks.len(), 2);
+
+        // Pre-existing non-swappable proven bank covering the shared prefix [0x8020_0000..0x8020_0010).
+        let mut facts = FactDb::new();
+        let prefix_map = facts.insert(Fact::RomMapping {
+            bank: "proven_prefix".to_owned(),
+            rom_space: RomAddressSpace::Physical,
+            rom_start: 0x2000,
+            rom_end: 0x2010,
+            va_start: SLOT,
+            va_end: SLOT + 0x10,
+        });
+        facts
+            .conclude("bank:proven_prefix", ProofState::Proven, vec![prefix_map], "test")
+            .unwrap();
+
+        let admission = admit_boot_capture_receipt_reconciled(&rom, &mut facts, &receipt).unwrap();
+        assert_eq!(admission.reconciled_proven_banks, vec!["proven_prefix"]);
+        assert_eq!(admission.admitted_banks.len(), 2);
+        // Both trimmed sub-spans preserve their distinct generation and re-derive cleanly.
+        assert_eq!(admission.admitted_banks[0].bank.bank, "boot_capture_80200010");
+        assert_eq!(admission.admitted_banks[0].bank.generation, 0);
+        assert_eq!(admission.admitted_banks[0].bank.va_start, SLOT + 0x10);
+        assert_eq!(admission.admitted_banks[0].bank.va_end, SLOT + 0x1c);
+        assert_eq!(admission.admitted_banks[1].bank.bank, "boot_capture_80200010_g1");
+        assert_eq!(admission.admitted_banks[1].bank.generation, 1);
+        assert_eq!(admission.admitted_banks[1].bank.va_start, SLOT + 0x10);
+        assert_eq!(admission.admitted_banks[1].bank.va_end, SLOT + 0x1c);
+        assert_eq!(
+            rederive_boot_capture_physical_span_v1(&rom, cfg, 0x0020_0010, 12, 0).unwrap(),
+            admission.admitted_banks[0].bank.bytes
+        );
+        assert_eq!(
+            rederive_boot_capture_physical_span_v1(&rom, cfg, 0x0020_0010, 12, 1).unwrap(),
+            admission.admitted_banks[1].bank.bytes
+        );
+        assert_ne!(
+            admission.admitted_banks[0].bank.bytes,
+            admission.admitted_banks[1].bank.bytes
+        );
+
+        // Negative control: if a non-swappable proven bank DISAGREES with a
+        // generational bank over the overlap, admission MUST still fail closed
+        // with OverlapsProvenBank.
+        let mut mismatch_facts = FactDb::new();
+        let bad_prefix = mismatch_facts.insert(Fact::RomMapping {
+            bank: "mismatched_prefix".to_owned(),
+            rom_space: RomAddressSpace::Physical,
+            rom_start: 0x2010, // tail bytes != prefix bytes!
+            rom_end: 0x201c,
+            va_start: SLOT,
+            va_end: SLOT + 0x0c,
+        });
+        mismatch_facts
+            .conclude(
+                "bank:mismatched_prefix",
+                ProofState::Proven,
+                vec![bad_prefix],
+                "test",
+            )
+            .unwrap();
+        assert!(matches!(
+            admit_boot_capture_receipt_reconciled(&rom, &mut mismatch_facts, &receipt),
+            Err(BootCaptureError::OverlapsProvenBank { existing_bank, .. })
+                if existing_bank == "mismatched_prefix"
         ));
     }
 }

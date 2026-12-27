@@ -2,6 +2,7 @@
 //!
 //! This derives topology only. It never claims that a generation was active.
 
+use crate::boot_capture::{BootCaptureBankV1, MAX_BOOT_CAPTURE_RDRAM_BYTES};
 use crate::dense_aot_pack::{
     build_dense_aot_pack_v1, DenseAotGenerationInput, DenseAotGenerationV1, DenseAotPackV1,
     DENSE_AOT_PACK_SCHEMA_V1,
@@ -128,6 +129,7 @@ pub struct ValidatedCatalogBoundExactTransferContextV1<'a> {
     rom: &'a NormalizedRom,
     dense_pack: &'a DenseAotPackV1,
     topology: &'a GenerationTopologyV1,
+    captured_banks: &'a [BootCaptureBankV1],
     catalog: BackedGenerationCatalogEvidenceV1,
     catalog_definition_sha256: [u8; 32],
 }
@@ -141,6 +143,7 @@ impl ValidatedCatalogBoundExactTransferContextV1<'_> {
             self.rom,
             self.dense_pack,
             self.topology,
+            self.captured_banks,
             &self.catalog,
             self.catalog_definition_sha256,
             request,
@@ -181,6 +184,7 @@ pub struct ImmutableExecutablePrefixV1 {
 pub enum CatalogGenerationRoleV1 {
     ResidentTail,
     Overlay,
+    BootCapture,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -343,7 +347,24 @@ pub enum GenerationTopologyError {
     ResidentAliasConflict { index: usize },
     ResidentTailOutsideRom,
     OverlayRecipeMismatch { index: usize },
+    InvalidBootCaptureBank { index: usize },
     StateLimitExceeded { states: usize, limit: usize },
+}
+
+/// Deterministic, domain-separated generation ID for a boot-capture bank.
+pub fn boot_capture_generation_id_v1(rom_sha256: &str, bank: &BootCaptureBankV1) -> u64 {
+    let mut digest = Sha256::new();
+    digest.update(b"fn64:boot-capture-generation:v1:");
+    digest.update((rom_sha256.len() as u64).to_be_bytes());
+    digest.update(rom_sha256.as_bytes());
+    digest.update((bank.bank.len() as u64).to_be_bytes());
+    digest.update(bank.bank.as_bytes());
+    digest.update(bank.generation.to_be_bytes());
+    for value in [bank.va_start, bank.va_end, bank.physical_start] {
+        digest.update(value.to_be_bytes());
+    }
+    digest.update(bank.bytes_sha256.as_bytes());
+    u64::from_be_bytes(digest.finalize()[..8].try_into().unwrap())
 }
 
 fn valid_sha256(value: &str) -> bool {
@@ -417,6 +438,7 @@ fn topology_sha256(
         digest.update([match generation.role {
             CatalogGenerationRoleV1::ResidentTail => 0,
             CatalogGenerationRoleV1::Overlay => 1,
+            CatalogGenerationRoleV1::BootCapture => 2,
         }]);
         digest.update((generation.name.len() as u64).to_be_bytes());
         digest.update(generation.name.as_bytes());
@@ -445,6 +467,27 @@ pub fn build_generation_topology_v1(
     resident_tail_identity_domain: &[u8],
     recipes: &[OverlayLoadRecipeV1],
 ) -> Result<GenerationTopologyV1, GenerationTopologyError> {
+    build_generation_topology_with_boot_captures_v1(
+        rom,
+        dense_pack,
+        resident_bank,
+        resident_tail_identity_domain,
+        recipes,
+        &[],
+    )
+}
+
+/// Validate and derive the immutable prefix, resident tail, overlay
+/// generations, and generational boot-capture banks into one unified
+/// ROM-bound [`GenerationTopologyV1`].
+pub fn build_generation_topology_with_boot_captures_v1(
+    rom: &NormalizedRom,
+    dense_pack: &DenseAotPackV1,
+    resident_bank: &str,
+    resident_tail_identity_domain: &[u8],
+    recipes: &[OverlayLoadRecipeV1],
+    captured_banks: &[BootCaptureBankV1],
+) -> Result<GenerationTopologyV1, GenerationTopologyError> {
     if dense_pack.schema != DENSE_AOT_PACK_SCHEMA_V1 {
         return Err(GenerationTopologyError::DensePackSchema);
     }
@@ -458,14 +501,14 @@ pub fn build_generation_topology_v1(
         .generations
         .split_first()
         .ok_or(GenerationTopologyError::NoResidentGeneration)?;
-    if overlays.is_empty() || recipes.is_empty() {
-        return Err(GenerationTopologyError::NoOverlayGenerations);
-    }
     if overlays.len() != recipes.len() {
         return Err(GenerationTopologyError::OverlayCountMismatch {
             dense: overlays.len(),
             recipes: recipes.len(),
         });
+    }
+    if overlays.is_empty() && captured_banks.is_empty() {
+        return Err(GenerationTopologyError::NoOverlayGenerations);
     }
     if resident.name != resident_bank {
         return Err(GenerationTopologyError::ResidentBankMismatch);
@@ -477,7 +520,7 @@ pub fn build_generation_topology_v1(
         .ok_or(GenerationTopologyError::InvalidResidentSplit)?;
     let mut split = resident.load_end;
     let mut invalidation_end = resident.load_start;
-    let mut generations = Vec::with_capacity(overlays.len() + 1);
+    let mut generations = Vec::with_capacity(overlays.len() + captured_banks.len() + 1);
     for (index, (generation, recipe)) in overlays.iter().zip(recipes).enumerate() {
         if !overlay_matches(generation, recipe) {
             return Err(GenerationTopologyError::OverlayRecipeMismatch { index });
@@ -508,6 +551,50 @@ pub fn build_generation_topology_v1(
             invalidation_start: generation.load_start,
             invalidation_end: generation.bss_end,
             image_sha256: generation.loaded_sha256.clone(),
+        });
+    }
+    for (index, bank) in captured_banks.iter().enumerate() {
+        let Some(byte_len) = bank.va_end.checked_sub(bank.va_start) else {
+            return Err(GenerationTopologyError::InvalidBootCaptureBank { index });
+        };
+        if bank.bank.trim().is_empty()
+            || bank.bank == resident_bank
+            || byte_len == 0
+            || !bank.va_start.is_multiple_of(4)
+            || !bank.va_end.is_multiple_of(4)
+            || !bank.physical_start.is_multiple_of(4)
+            || usize::try_from(byte_len).ok() != Some(bank.bytes.len())
+        {
+            return Err(GenerationTopologyError::InvalidBootCaptureBank { index });
+        }
+        if !valid_sha256(&bank.bytes_sha256)
+            || format!("{:x}", Sha256::digest(&bank.bytes)) != bank.bytes_sha256
+        {
+            return Err(GenerationTopologyError::InvalidDigest {
+                field: "boot_capture",
+            });
+        }
+        let Some(physical_end) = bank.physical_start.checked_add(byte_len) else {
+            return Err(GenerationTopologyError::InvalidBootCaptureBank { index });
+        };
+        if physical_end > MAX_BOOT_CAPTURE_RDRAM_BYTES {
+            return Err(GenerationTopologyError::InvalidBootCaptureBank { index });
+        }
+        if bank.physical_start < resident_physical.end && resident_physical.start < physical_end {
+            return Err(GenerationTopologyError::ResidentAliasConflict {
+                index: overlays.len() + index,
+            });
+        }
+        generations.push(CatalogGenerationGeometryV1 {
+            role: CatalogGenerationRoleV1::BootCapture,
+            name: bank.bank.clone(),
+            materialized_bank: bank.bank.clone(),
+            generation_id: boot_capture_generation_id_v1(&rom.sha256, bank),
+            image_start: bank.va_start,
+            image_end: bank.va_end,
+            invalidation_start: bank.va_start,
+            invalidation_end: bank.va_end,
+            image_sha256: bank.bytes_sha256.clone(),
         });
     }
     // Only writes intersecting the resident image contribute to its tail.
@@ -793,23 +880,40 @@ fn generation_bytes<'a>(
     rom: &'a NormalizedRom,
     dense_pack: &DenseAotPackV1,
     topology: &GenerationTopologyV1,
+    captured_banks: &'a [BootCaptureBankV1],
     generation: &CatalogGenerationGeometryV1,
 ) -> Option<&'a [u8]> {
-    let dense = if generation.role == CatalogGenerationRoleV1::ResidentTail {
-        dense_pack.generations.first()?
-    } else {
-        dense_pack
-            .generations
+    if topology.normalized_rom_sha256 != rom.sha256 {
+        return None;
+    }
+    let bytes = if generation.role == CatalogGenerationRoleV1::BootCapture {
+        let mut matches = captured_banks
             .iter()
-            .find(|dense| dense.name == generation.materialized_bank)?
+            .filter(|bank| bank.bank == generation.materialized_bank);
+        let bank = matches.next()?;
+        if matches.next().is_some()
+            || bank.va_start != generation.image_start
+            || bank.va_end != generation.image_end
+        {
+            return None;
+        }
+        bank.bytes.as_slice()
+    } else {
+        let dense = if generation.role == CatalogGenerationRoleV1::ResidentTail {
+            dense_pack.generations.first()?
+        } else {
+            dense_pack
+                .generations
+                .iter()
+                .find(|dense| dense.name == generation.materialized_bank)?
+        };
+        let offset = generation.image_start.checked_sub(dense.load_start)?;
+        let rom_start = dense.source_rom_start.checked_add(offset)?;
+        let byte_len = generation.image_end.checked_sub(generation.image_start)?;
+        let rom_end = rom_start.checked_add(byte_len)?;
+        rom.bytes.get(rom_start as usize..rom_end as usize)?
     };
-    let offset = generation.image_start.checked_sub(dense.load_start)?;
-    let rom_start = dense.source_rom_start.checked_add(offset)?;
-    let byte_len = generation.image_end.checked_sub(generation.image_start)?;
-    let rom_end = rom_start.checked_add(byte_len)?;
-    let bytes = rom.bytes.get(rom_start as usize..rom_end as usize)?;
-    (Sha256::digest(bytes).as_slice() == parse_sha256(&generation.image_sha256)?.as_slice()
-        && topology.normalized_rom_sha256 == rom.sha256)
+    (Sha256::digest(bytes).as_slice() == parse_sha256(&generation.image_sha256)?.as_slice())
         .then_some(bytes)
 }
 
@@ -859,6 +963,7 @@ fn topology_matches_dense_and_catalog(
     rom: &NormalizedRom,
     dense_pack: &DenseAotPackV1,
     topology: &GenerationTopologyV1,
+    captured_banks: &[BootCaptureBankV1],
     catalog: &BackedGenerationCatalogEvidenceV1,
 ) -> bool {
     if topology.schema != GENERATION_TOPOLOGY_SCHEMA_V1
@@ -890,7 +995,7 @@ fn topology_matches_dense_and_catalog(
             && runtime.invalidation_start.get() == generation.invalidation_start
             && runtime.invalidation_end.get() == generation.invalidation_end
             && Some(runtime.expected_sha256) == parse_sha256(&generation.image_sha256)
-            && generation_bytes(rom, dense_pack, topology, generation).is_some()
+            && generation_bytes(rom, dense_pack, topology, captured_banks, generation).is_some()
             && backing_covers_invalidation(catalog, generation)
     })
 }
@@ -930,6 +1035,7 @@ fn generations_conflict_on_physical_byte(
     rom: &NormalizedRom,
     dense_pack: &DenseAotPackV1,
     topology: &GenerationTopologyV1,
+    captured_banks: &[BootCaptureBankV1],
     catalog: &BackedGenerationCatalogEvidenceV1,
     source: &CatalogGenerationGeometryV1,
     target: &CatalogGenerationGeometryV1,
@@ -937,10 +1043,12 @@ fn generations_conflict_on_physical_byte(
     if source.generation_id == target.generation_id {
         return false;
     }
-    let Some(source_bytes) = generation_bytes(rom, dense_pack, topology, source) else {
+    let Some(source_bytes) = generation_bytes(rom, dense_pack, topology, captured_banks, source)
+    else {
         return false;
     };
-    let Some(target_bytes) = generation_bytes(rom, dense_pack, topology, target) else {
+    let Some(target_bytes) = generation_bytes(rom, dense_pack, topology, captured_banks, target)
+    else {
         return false;
     };
     let source_physical = source_bytes
@@ -981,15 +1089,40 @@ pub fn validate_catalog_bound_exact_transfer_context_v1<'a>(
     topology: &'a GenerationTopologyV1,
     catalog: &BackedPrecompiledGenerationCatalogV1,
 ) -> Result<ValidatedCatalogBoundExactTransferContextV1<'a>, CatalogBoundExactTransferErrorV1> {
+    validate_catalog_bound_exact_transfer_context_with_boot_captures_v1(
+        rom,
+        dense_pack,
+        topology,
+        catalog,
+        &[],
+    )
+}
+
+/// Variant of [`validate_catalog_bound_exact_transfer_context_v1`] that also
+/// supplies validated generational boot-capture banks for `BootCapture`
+/// generations in `topology`.
+pub fn validate_catalog_bound_exact_transfer_context_with_boot_captures_v1<'a>(
+    rom: &'a NormalizedRom,
+    dense_pack: &'a DenseAotPackV1,
+    topology: &'a GenerationTopologyV1,
+    catalog: &BackedPrecompiledGenerationCatalogV1,
+    captured_banks: &'a [BootCaptureBankV1],
+) -> Result<ValidatedCatalogBoundExactTransferContextV1<'a>, CatalogBoundExactTransferErrorV1> {
     let evidence = catalog.evidence_snapshot();
     let definition = catalog.canonical_definition_sha256();
     validate_catalog_bound_exact_transfer_inputs_v1(
-        rom, dense_pack, topology, &evidence, definition,
+        rom,
+        dense_pack,
+        topology,
+        captured_banks,
+        &evidence,
+        definition,
     )?;
     Ok(ValidatedCatalogBoundExactTransferContextV1 {
         rom,
         dense_pack,
         topology,
+        captured_banks,
         catalog: evidence,
         catalog_definition_sha256: definition,
     })
@@ -1013,6 +1146,7 @@ fn verify_catalog_bound_exact_transfer_v1(
         rom,
         dense_pack,
         topology,
+        &[],
         catalog,
         catalog_definition_sha256,
     )?;
@@ -1020,6 +1154,7 @@ fn verify_catalog_bound_exact_transfer_v1(
         rom,
         dense_pack,
         topology,
+        &[],
         catalog,
         catalog_definition_sha256,
         request,
@@ -1030,6 +1165,7 @@ fn validate_catalog_bound_exact_transfer_inputs_v1(
     rom: &NormalizedRom,
     dense_pack: &DenseAotPackV1,
     topology: &GenerationTopologyV1,
+    captured_banks: &[BootCaptureBankV1],
     catalog: &BackedGenerationCatalogEvidenceV1,
     catalog_definition_sha256: [u8; 32],
 ) -> Result<(), CatalogBoundExactTransferErrorV1> {
@@ -1056,7 +1192,7 @@ fn validate_catalog_bound_exact_transfer_inputs_v1(
     if catalog_definition_sha256_v1(catalog) != catalog_definition_sha256 {
         return Err(CatalogBoundExactTransferErrorV1::CatalogDefinitionDigestMismatch);
     }
-    if !topology_matches_dense_and_catalog(rom, dense_pack, topology, catalog) {
+    if !topology_matches_dense_and_catalog(rom, dense_pack, topology, captured_banks, catalog) {
         return Err(CatalogBoundExactTransferErrorV1::CatalogTopologyMismatch);
     }
     Ok(())
@@ -1066,6 +1202,7 @@ fn verify_catalog_bound_exact_transfer_prevalidated_v1(
     rom: &NormalizedRom,
     dense_pack: &DenseAotPackV1,
     topology: &GenerationTopologyV1,
+    captured_banks: &[BootCaptureBankV1],
     catalog: &BackedGenerationCatalogEvidenceV1,
     catalog_definition_sha256: [u8; 32],
     request: ExactTransferRequestV1,
@@ -1089,7 +1226,7 @@ fn verify_catalog_bound_exact_transfer_prevalidated_v1(
     if !backing_covers_invalidation(catalog, source) {
         return Err(CatalogBoundExactTransferErrorV1::SourceBackingIncomplete);
     }
-    let source_bytes = generation_bytes(rom, dense_pack, topology, source)
+    let source_bytes = generation_bytes(rom, dense_pack, topology, captured_banks, source)
         .ok_or(CatalogBoundExactTransferErrorV1::SourceSiteOutsideImage)?;
     let offset = usize::try_from(request.source_pc - source.image_start)
         .map_err(|_| CatalogBoundExactTransferErrorV1::SourceSiteOutsideImage)?;
@@ -1120,8 +1257,15 @@ fn verify_catalog_bound_exact_transfer_prevalidated_v1(
     let mut excluded_generations = Vec::new();
     let mut compatible = Vec::new();
     for target in targets {
-        if generations_conflict_on_physical_byte(rom, dense_pack, topology, catalog, source, target)
-        {
+        if generations_conflict_on_physical_byte(
+            rom,
+            dense_pack,
+            topology,
+            captured_banks,
+            catalog,
+            source,
+            target,
+        ) {
             excluded_generations.push(target.generation_id);
         } else {
             compatible.push(target);

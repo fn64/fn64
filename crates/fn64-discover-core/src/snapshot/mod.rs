@@ -566,11 +566,13 @@ pub fn compose_materialized_bank_validated_v2(
     let projection_index =
         FactProjectionIndex::new(base_facts).map_err(SnapshotError::FactProjection)?;
     let projected_facts = projection_index.project(input.bank);
+    let mut cache = MaterializedBackingSpanCacheV1::default();
     let mut prepared = prepare_materialized_bank(
         rom,
         &projected_facts,
         input,
         MaterializedImageLimitsV1::default(),
+        &mut cache,
     )?;
     refresh_prepared_traversal_closure(&mut prepared, &projected_facts)?;
     let authorized_roots = prepared.authorized_callable_roots.clone();
@@ -588,6 +590,7 @@ fn prepare_materialized_bank(
     base_facts: &FactDb,
     input: MaterializedBankInput<'_>,
     materialized_image_limits: MaterializedImageLimitsV1,
+    materialized_cache: &mut MaterializedBackingSpanCacheV1,
 ) -> Result<PreparedBank, SnapshotError> {
     if input.bank.is_empty() || input.bank.trim() != input.bank {
         return Err(SnapshotError::InvalidBankName);
@@ -667,6 +670,7 @@ fn prepare_materialized_bank(
         va_end,
         &backing,
         materialized_image_limits,
+        materialized_cache,
     )?;
     if rederived != input.bytes {
         return Err(SnapshotError::MaterializedBytesMismatch {
@@ -731,6 +735,7 @@ fn prepare_materialized_bank(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn materialize_selected_backing(
     rom: &NormalizedRom,
     facts: &FactDb,
@@ -739,6 +744,7 @@ fn materialize_selected_backing(
     va_end: u32,
     backing: &BankBackingSpanV1,
     limits: MaterializedImageLimitsV1,
+    cache: &mut MaterializedBackingSpanCacheV1,
 ) -> Result<Vec<u8>, SnapshotError> {
     materialize_backing_span_v1(
         rom,
@@ -748,7 +754,7 @@ fn materialize_selected_backing(
         va_end,
         backing,
         limits,
-        &mut MaterializedBackingSpanCacheV1::default(),
+        cache,
     )
     .map_err(|error| match error {
         MaterializedBackingSpanErrorV1::MissingEvaluatedImageReceipt { receipt_sha256 } => {

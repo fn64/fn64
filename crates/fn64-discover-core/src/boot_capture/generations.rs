@@ -448,33 +448,71 @@ impl GenerationLedger {
     }
 
     /// Join the banks live at the end of the run to the superseded ones. Also
-    /// returns how many superseded banks are not live any more.
+    /// returns how many superseded banks are not live any more and the exact
+    /// per-bank executed virtual addresses (keeping superseded and live
+    /// generations isolated from each other).
     pub(super) fn finish(
         self,
         live: Vec<BootCaptureBankV1>,
-    ) -> Result<(Vec<BootCaptureBankV1>, usize), BootCaptureError> {
+        live_executed_by_pa: &BTreeMap<u32, ExecutedObservation>,
+    ) -> Result<
+        (
+            Vec<BootCaptureBankV1>,
+            usize,
+            BTreeMap<String, BTreeSet<u32>>,
+        ),
+        BootCaptureError,
+    > {
         let mut banks: Vec<BootCaptureBankV1> = self
             .superseded
             .iter()
             .map(|kept| kept.bank.clone())
             .collect();
+        let mut executed_vas_by_bank: BTreeMap<String, BTreeSet<u32>> = self
+            .superseded
+            .iter()
+            .map(|kept| {
+                let vas = kept
+                    .ran
+                    .iter()
+                    .map(|&pa| kept.bank.va_start + (pa - kept.bank.physical_start))
+                    .collect();
+                (kept.bank.bank.clone(), vas)
+            })
+            .collect();
         let mut gone = banks.len();
         for mut bank in live {
+            let bank_len = bank.va_end - bank.va_start;
+            let phys_end = bank.physical_start + bank_len;
+            let live_vas = live_executed_by_pa
+                .range(bank.physical_start..phys_end)
+                .filter_map(|(&pa, obs)| {
+                    let expected_va = bank.va_start + (pa - bank.physical_start);
+                    (obs.virtual_pc == expected_va).then_some(expected_va)
+                });
             if let Some(kept) = banks[..self.superseded.len()]
                 .iter_mut()
                 .find(|kept| same_image(kept, &bank))
             {
                 merge_roots(&mut kept.seed_roots, &bank.seed_roots);
+                executed_vas_by_bank
+                    .entry(kept.bank.clone())
+                    .or_default()
+                    .extend(live_vas);
                 gone -= 1;
                 continue;
             }
             bank.generation = self.generation_of(&bank);
             bank.bank = captured_bank_name(bank.va_start, bank.generation);
+            executed_vas_by_bank
+                .entry(bank.bank.clone())
+                .or_default()
+                .extend(live_vas);
             banks.push(bank);
         }
         check_generation_caps(&banks)?;
         banks.sort_by(|left, right| left.bank.cmp(&right.bank));
-        Ok((banks, gone))
+        Ok((banks, gone, executed_vas_by_bank))
     }
 }
 

@@ -162,6 +162,26 @@ pub enum MaterializedBackingSpanErrorV1 {
 #[derive(Debug, Default)]
 pub struct MaterializedBackingSpanCacheV1 {
     evaluated_outputs: BTreeMap<String, Vec<u8>>,
+    boot_captures: BTreeMap<
+        (String, u32, crate::boot_capture::RspLaunchPolicyV1),
+        crate::boot_capture::BootCaptureRunSnapshotV1,
+    >,
+}
+
+impl MaterializedBackingSpanCacheV1 {
+    pub(crate) fn insert_boot_capture_snapshot(
+        &mut self,
+        snapshot: crate::boot_capture::BootCaptureRunSnapshotV1,
+    ) {
+        self.boot_captures.insert(
+            (
+                snapshot.normalized_rom_sha256.clone(),
+                snapshot.instruction_budget,
+                snapshot.rsp_launch_policy,
+            ),
+            snapshot,
+        );
+    }
 }
 
 /// Re-derived candidate bytes and their content-only receipt.
@@ -199,6 +219,17 @@ pub fn evaluate_materialized_image_v1(
     source: &MaterializedImageSourceV1,
     evaluator: &MaterializationEvaluatorV1,
     limits: MaterializedImageLimitsV1,
+) -> Result<MaterializedImageEvaluationV1, MaterializedImageErrorV1> {
+    evaluate_materialized_image_with_cache_v1(rom, facts, source, evaluator, limits, None)
+}
+
+pub(crate) fn evaluate_materialized_image_with_cache_v1(
+    rom: &NormalizedRom,
+    facts: &FactDb,
+    source: &MaterializedImageSourceV1,
+    evaluator: &MaterializationEvaluatorV1,
+    limits: MaterializedImageLimitsV1,
+    cache: Option<&mut MaterializedBackingSpanCacheV1>,
 ) -> Result<MaterializedImageEvaluationV1, MaterializedImageErrorV1> {
     validate_limits(limits)?;
     let source_len_u32 = source.rom_end.checked_sub(source.rom_start).ok_or(
@@ -295,6 +326,7 @@ pub fn evaluate_materialized_image_v1(
             rsp_launch_policy,
             physical_start,
             byte_len,
+            generation,
         } => {
             let expected_rom_end = narrow("normalized ROM length", rom.len())?;
             if source.rom_space != RomAddressSpace::Physical
@@ -324,18 +356,47 @@ pub fn evaluate_materialized_image_v1(
                     ),
                 });
             }
-            let output = crate::boot_capture::rederive_boot_capture_physical_span_v1(
-                rom,
-                crate::boot_capture::BootCaptureConfigV1 {
-                    instruction_budget: *instruction_budget,
-                    rsp_launch_policy: *rsp_launch_policy,
-                },
-                *physical_start,
-                *byte_len,
-            )
-            .map_err(|error| MaterializedImageErrorV1::BootCapture {
-                reason: error.to_string(),
-            })?;
+            let config = crate::boot_capture::BootCaptureConfigV1 {
+                instruction_budget: *instruction_budget,
+                rsp_launch_policy: *rsp_launch_policy,
+            };
+            let output = match cache {
+                Some(cache) => {
+                    let key = (rom.sha256.clone(), *instruction_budget, *rsp_launch_policy);
+                    if !cache.boot_captures.contains_key(&key) {
+                        let snapshot =
+                            crate::boot_capture::run_verified_boot_capture_snapshot_v1(rom, config)
+                                .map_err(|error| MaterializedImageErrorV1::BootCapture {
+                                    reason: error.to_string(),
+                                })?;
+                        cache.boot_captures.insert(key.clone(), snapshot);
+                    }
+                    let snapshot = cache
+                        .boot_captures
+                        .get(&key)
+                        .expect("verified boot-capture snapshot was cached");
+                    crate::boot_capture::extract_boot_capture_physical_span_v1(
+                        snapshot,
+                        config,
+                        *physical_start,
+                        *byte_len,
+                        *generation,
+                    )
+                    .map_err(|error| MaterializedImageErrorV1::BootCapture {
+                        reason: error.to_string(),
+                    })?
+                }
+                None => crate::boot_capture::rederive_boot_capture_physical_span_v1(
+                    rom,
+                    config,
+                    *physical_start,
+                    *byte_len,
+                    *generation,
+                )
+                .map_err(|error| MaterializedImageErrorV1::BootCapture {
+                    reason: error.to_string(),
+                })?,
+            };
             let receipt = EvaluatedImageReceiptV1 {
                 evaluator: evaluator.clone(),
                 source: source.clone(),
@@ -401,8 +462,24 @@ pub fn rederive_materialized_image_v1(
     expected: &EvaluatedImageReceiptV1,
     limits: MaterializedImageLimitsV1,
 ) -> Result<MaterializedImageEvaluationV1, MaterializedImageErrorV1> {
-    let actual =
-        evaluate_materialized_image_v1(rom, facts, &expected.source, &expected.evaluator, limits)?;
+    rederive_materialized_image_with_cache_v1(rom, facts, expected, limits, None)
+}
+
+fn rederive_materialized_image_with_cache_v1(
+    rom: &NormalizedRom,
+    facts: &FactDb,
+    expected: &EvaluatedImageReceiptV1,
+    limits: MaterializedImageLimitsV1,
+    cache: Option<&mut MaterializedBackingSpanCacheV1>,
+) -> Result<MaterializedImageEvaluationV1, MaterializedImageErrorV1> {
+    let actual = evaluate_materialized_image_with_cache_v1(
+        rom,
+        facts,
+        &expected.source,
+        &expected.evaluator,
+        limits,
+        cache,
+    )?;
     if actual.receipt != *expected {
         return Err(MaterializedImageErrorV1::ReceiptMismatch {
             expected_sha256: crate::facts::evaluated_image_receipt_sha256_v1(expected),
@@ -555,13 +632,14 @@ pub fn materialize_backing_span_v1(
                 }
             };
             if !cache.evaluated_outputs.contains_key(receipt_sha256) {
-                let evaluation = rederive_materialized_image_v1(rom, facts, &receipt, limits)
-                    .map_err(|error| {
-                        MaterializedBackingSpanErrorV1::EvaluatedImageRederivation {
-                            receipt_sha256: receipt_sha256.clone(),
-                            error,
-                        }
-                    })?;
+                let evaluation =
+                    rederive_materialized_image_with_cache_v1(rom, facts, &receipt, limits, Some(cache))
+                        .map_err(|error| {
+                            MaterializedBackingSpanErrorV1::EvaluatedImageRederivation {
+                                receipt_sha256: receipt_sha256.clone(),
+                                error,
+                            }
+                        })?;
                 cache
                     .evaluated_outputs
                     .insert(receipt_sha256.clone(), evaluation.bytes().to_vec());

@@ -3,13 +3,14 @@
 //! The generated harness and offline gates call this same constructor so
 //! shard identities, image digests, and physical backing rules cannot drift.
 
+use crate::boot_capture::BootCaptureBankV1;
 use crate::dense_aot_pack::{dense_aot_artifact_bank_id, DenseAotPackV1, DENSE_AOT_SHARD_BYTES};
 use crate::generation_topology::{CatalogGenerationRoleV1, GenerationTopologyV1};
 use crate::NormalizedRom;
 use fn64_cpu_runtime::{
-    BackedExecutableSpanV1, BackedPrecompiledGenerationCatalogV1, BankId, GenerationId, GuestPc,
-    PrecompiledGeneration, PrecompiledGenerationBackingV1, PrecompiledGenerationCatalog,
-    PrecompiledShard,
+    BackedExecutableSpanV1, BackedPrecompiledGenerationCatalogV1, BankId, CodeOrigin,
+    GenerationId, GuestPc, PrecompiledGeneration, PrecompiledGenerationBackingV1,
+    PrecompiledGenerationCatalog, PrecompiledShard,
 };
 use sha2::{Digest, Sha256};
 
@@ -25,6 +26,12 @@ pub enum RuntimeGenerationCatalogError {
     NoMatchingDenseBank { generation: String },
     #[error("runtime generation {generation} has multiple matching dense banks")]
     MultipleMatchingDenseBanks { generation: String },
+    #[error("runtime generation {generation} has no matching boot-capture bank")]
+    NoMatchingBootCaptureBank { generation: String },
+    #[error("runtime generation {generation} has multiple matching boot-capture banks")]
+    MultipleMatchingBootCaptureBanks { generation: String },
+    #[error("runtime generation {generation} boot-capture geometry disagrees with topology")]
+    BootCaptureGeometryMismatch { generation: String },
     #[error("runtime generation {generation} begins before dense bank {dense}")]
     BeginsBeforeDenseBank { generation: String, dense: String },
     #[error("runtime generation {generation} source start overflow")]
@@ -91,11 +98,24 @@ pub enum RuntimeGenerationCatalogError {
 /// generation topology.
 ///
 /// External/runtime-captured executable images are intentionally absent. They
-/// augment this immutable ROM-derived denominator through a separate path.
+/// augment this immutable ROM-derived denominator through
+/// [`build_backed_dense_generation_catalog_with_boot_captures_v1`].
 pub fn build_backed_dense_generation_catalog_v1(
     rom: &NormalizedRom,
     dense_pack: &DenseAotPackV1,
     topology: &GenerationTopologyV1,
+) -> Result<BackedPrecompiledGenerationCatalogV1, RuntimeGenerationCatalogError> {
+    build_backed_dense_generation_catalog_with_boot_captures_v1(rom, dense_pack, topology, &[])
+}
+
+/// Build the backed runtime generation catalog for a validated topology that
+/// includes generational boot-capture banks alongside (or without) ROM-sourced
+/// overlays.
+pub fn build_backed_dense_generation_catalog_with_boot_captures_v1(
+    rom: &NormalizedRom,
+    dense_pack: &DenseAotPackV1,
+    topology: &GenerationTopologyV1,
+    captured_banks: &[BootCaptureBankV1],
 ) -> Result<BackedPrecompiledGenerationCatalogV1, RuntimeGenerationCatalogError> {
     let resident = dense_pack
         .generations
@@ -105,62 +125,141 @@ pub fn build_backed_dense_generation_catalog_v1(
     let mut backings = Vec::with_capacity(topology.generations.len());
 
     for generation in &topology.generations {
-        let dense = match generation.role {
-            CatalogGenerationRoleV1::ResidentTail => resident,
-            CatalogGenerationRoleV1::Overlay => {
-                let mut matches = dense_pack
-                    .generations
-                    .iter()
-                    .filter(|candidate| candidate.name == generation.materialized_bank);
-                let dense = matches.next().ok_or_else(|| {
-                    RuntimeGenerationCatalogError::NoMatchingDenseBank {
-                        generation: generation.name.clone(),
+        let (bytes, shard_bytes_all, artifact_identity_name, origin, physical_backing_start) =
+            match generation.role {
+                CatalogGenerationRoleV1::BootCapture => {
+                    let mut matches = captured_banks
+                        .iter()
+                        .filter(|candidate| candidate.bank == generation.materialized_bank);
+                    let bank = matches.next().ok_or_else(|| {
+                        RuntimeGenerationCatalogError::NoMatchingBootCaptureBank {
+                            generation: generation.name.clone(),
+                        }
+                    })?;
+                    if matches.next().is_some() {
+                        return Err(
+                            RuntimeGenerationCatalogError::MultipleMatchingBootCaptureBanks {
+                                generation: generation.name.clone(),
+                            },
+                        );
                     }
-                })?;
-                if matches.next().is_some() {
-                    return Err(RuntimeGenerationCatalogError::MultipleMatchingDenseBanks {
-                        generation: generation.name.clone(),
-                    });
+                    let expected_len = generation.image_end.checked_sub(generation.image_start).ok_or_else(|| {
+                        RuntimeGenerationCatalogError::InvertedImageGeometry {
+                            generation: generation.name.clone(),
+                        }
+                    })?;
+                    if bank.va_start != generation.image_start
+                        || bank.va_end != generation.image_end
+                        || bank.va_start != generation.invalidation_start
+                        || bank.va_end != generation.invalidation_end
+                        || usize::try_from(expected_len).ok() != Some(bank.bytes.len())
+                    {
+                        return Err(RuntimeGenerationCatalogError::BootCaptureGeometryMismatch {
+                            generation: generation.name.clone(),
+                        });
+                    }
+                    (
+                        bank.bytes.as_slice(),
+                        bank.bytes.as_slice(),
+                        bank.bank.as_str(),
+                        CodeOrigin::BootCapture,
+                        Some(bank.physical_start),
+                    )
                 }
-                dense
-            }
-        };
-        let source_offset = generation
-            .image_start
-            .checked_sub(dense.load_start)
-            .ok_or_else(|| RuntimeGenerationCatalogError::BeginsBeforeDenseBank {
-                generation: generation.name.clone(),
-                dense: dense.name.clone(),
-            })?;
-        let source_start = dense
-            .source_rom_start
-            .checked_add(source_offset)
-            .ok_or_else(|| RuntimeGenerationCatalogError::SourceStartOverflow {
-                generation: generation.name.clone(),
-            })?;
-        let byte_len = generation
-            .image_end
-            .checked_sub(generation.image_start)
-            .ok_or_else(|| RuntimeGenerationCatalogError::InvertedImageGeometry {
-                generation: generation.name.clone(),
-            })?;
-        let source_end = source_start.checked_add(byte_len).ok_or_else(|| {
-            RuntimeGenerationCatalogError::SourceEndOverflow {
-                generation: generation.name.clone(),
-            }
-        })?;
-        if source_end > dense.source_rom_end {
-            return Err(RuntimeGenerationCatalogError::ExceedsDenseSourceBank {
-                generation: generation.name.clone(),
-                dense: dense.name.clone(),
-            });
-        }
-        let bytes = rom
-            .bytes
-            .get(source_start as usize..source_end as usize)
-            .ok_or_else(|| RuntimeGenerationCatalogError::SourceOutsideRom {
-                generation: generation.name.clone(),
-            })?;
+                CatalogGenerationRoleV1::ResidentTail | CatalogGenerationRoleV1::Overlay => {
+                    let dense = match generation.role {
+                        CatalogGenerationRoleV1::ResidentTail => resident,
+                        CatalogGenerationRoleV1::Overlay => {
+                            let mut matches = dense_pack
+                                .generations
+                                .iter()
+                                .filter(|candidate| candidate.name == generation.materialized_bank);
+                            let dense = matches.next().ok_or_else(|| {
+                                RuntimeGenerationCatalogError::NoMatchingDenseBank {
+                                    generation: generation.name.clone(),
+                                }
+                            })?;
+                            if matches.next().is_some() {
+                                return Err(
+                                    RuntimeGenerationCatalogError::MultipleMatchingDenseBanks {
+                                        generation: generation.name.clone(),
+                                    },
+                                );
+                            }
+                            dense
+                        }
+                        CatalogGenerationRoleV1::BootCapture => unreachable!(),
+                    };
+                    let source_offset = generation
+                        .image_start
+                        .checked_sub(dense.load_start)
+                        .ok_or_else(|| RuntimeGenerationCatalogError::BeginsBeforeDenseBank {
+                            generation: generation.name.clone(),
+                            dense: dense.name.clone(),
+                        })?;
+                    let source_start = dense
+                        .source_rom_start
+                        .checked_add(source_offset)
+                        .ok_or_else(|| RuntimeGenerationCatalogError::SourceStartOverflow {
+                            generation: generation.name.clone(),
+                        })?;
+                    let byte_len = generation
+                        .image_end
+                        .checked_sub(generation.image_start)
+                        .ok_or_else(|| RuntimeGenerationCatalogError::InvertedImageGeometry {
+                            generation: generation.name.clone(),
+                        })?;
+                    let source_end = source_start.checked_add(byte_len).ok_or_else(|| {
+                        RuntimeGenerationCatalogError::SourceEndOverflow {
+                            generation: generation.name.clone(),
+                        }
+                    })?;
+                    if source_end > dense.source_rom_end {
+                        return Err(RuntimeGenerationCatalogError::ExceedsDenseSourceBank {
+                            generation: generation.name.clone(),
+                            dense: dense.name.clone(),
+                        });
+                    }
+                    let bytes = rom
+                        .bytes
+                        .get(source_start as usize..source_end as usize)
+                        .ok_or_else(|| RuntimeGenerationCatalogError::SourceOutsideRom {
+                            generation: generation.name.clone(),
+                        })?;
+                    let artifact_identity_name = match generation.role {
+                        CatalogGenerationRoleV1::ResidentTail => RESIDENT_TAIL_ARTIFACT_IDENTITY_V1,
+                        CatalogGenerationRoleV1::Overlay => generation.materialized_bank.as_str(),
+                        CatalogGenerationRoleV1::BootCapture => unreachable!(),
+                    };
+                    // Shards tile in whole DENSE_AOT_SHARD_BYTES blocks and the LAST one
+                    // may overhang `image_end` -- a generation may end mid-shard. So the
+                    // shard list is chunked from the dense bank's own bytes, not from the
+                    // digest slice above: chunking `bytes` would emit a final shard that
+                    // stops at `image_end` and disagree with the shard geometry the pack
+                    // emits, which is exactly the catalog-digest mismatch this produced.
+                    let shard_span_end = source_start
+                        .checked_add(
+                            byte_len.div_ceil(DENSE_AOT_SHARD_BYTES) * DENSE_AOT_SHARD_BYTES,
+                        )
+                        .ok_or_else(|| RuntimeGenerationCatalogError::ShardSpanOverflow {
+                            generation: generation.name.clone(),
+                        })?
+                        .min(dense.source_rom_end);
+                    let shard_bytes_all = rom
+                        .bytes
+                        .get(source_start as usize..shard_span_end as usize)
+                        .ok_or_else(|| RuntimeGenerationCatalogError::ShardSpanOutsideRom {
+                            generation: generation.name.clone(),
+                        })?;
+                    (
+                        bytes,
+                        shard_bytes_all,
+                        artifact_identity_name,
+                        CodeOrigin::ProvenOverlay,
+                        None,
+                    )
+                }
+            };
         let image_sha256: [u8; 32] = Sha256::digest(bytes).into();
         let image_sha256_hex = image_sha256
             .iter()
@@ -171,28 +270,6 @@ pub fn build_backed_dense_generation_catalog_v1(
                 generation: generation.name.clone(),
             });
         }
-        let artifact_identity_name = match generation.role {
-            CatalogGenerationRoleV1::ResidentTail => RESIDENT_TAIL_ARTIFACT_IDENTITY_V1,
-            CatalogGenerationRoleV1::Overlay => generation.materialized_bank.as_str(),
-        };
-        // Shards tile in whole DENSE_AOT_SHARD_BYTES blocks and the LAST one
-        // may overhang `image_end` -- a generation may end mid-shard. So the
-        // shard list is chunked from the dense bank's own bytes, not from the
-        // digest slice above: chunking `bytes` would emit a final shard that
-        // stops at `image_end` and disagree with the shard geometry the pack
-        // emits, which is exactly the catalog-digest mismatch this produced.
-        let shard_span_end = source_start
-            .checked_add(byte_len.div_ceil(DENSE_AOT_SHARD_BYTES) * DENSE_AOT_SHARD_BYTES)
-            .ok_or_else(|| RuntimeGenerationCatalogError::ShardSpanOverflow {
-                generation: generation.name.clone(),
-            })?
-            .min(dense.source_rom_end);
-        let shard_bytes_all = rom
-            .bytes
-            .get(source_start as usize..shard_span_end as usize)
-            .ok_or_else(|| RuntimeGenerationCatalogError::ShardSpanOutsideRom {
-                generation: generation.name.clone(),
-            })?;
         let shards = shard_bytes_all
             .chunks(DENSE_AOT_SHARD_BYTES as usize)
             .enumerate()
@@ -255,34 +332,37 @@ pub fn build_backed_dense_generation_catalog_v1(
                 .map_err(|error| RuntimeGenerationCatalogError::BuildingGeneration {
                     generation: generation.name.clone(),
                     error,
-                })?,
+                })?
+                .with_origin(origin),
             )
             .map_err(|error| RuntimeGenerationCatalogError::RegisteringGeneration {
                 generation: generation.name.clone(),
                 error,
             })?;
-        if !(0x8000_0000..0xc000_0000).contains(&generation.invalidation_start)
-            || generation.invalidation_end > 0xc000_0000
-        {
-            return Err(RuntimeGenerationCatalogError::InvalidationRangeNotKseg {
-                generation: generation.name.clone(),
-            });
-        }
+        let physical_start = match physical_backing_start {
+            Some(physical_start) => physical_start,
+            None => {
+                if !(0x8000_0000..0xc000_0000).contains(&generation.invalidation_start)
+                    || generation.invalidation_end > 0xc000_0000
+                {
+                    return Err(RuntimeGenerationCatalogError::InvalidationRangeNotKseg {
+                        generation: generation.name.clone(),
+                    });
+                }
+                generation.invalidation_start & 0x1fff_ffff
+            }
+        };
         let backing_len = generation
             .invalidation_end
             .checked_sub(generation.invalidation_start)
             .ok_or_else(|| RuntimeGenerationCatalogError::InvertedInvalidationGeometry {
                 generation: generation.name.clone(),
             })?;
-        let span = BackedExecutableSpanV1::new(
-            invalidation_start,
-            generation.invalidation_start & 0x1fff_ffff,
-            backing_len,
-        )
-        .map_err(|error| RuntimeGenerationCatalogError::BuildingPhysicalBacking {
-            generation: generation.name.clone(),
-            error,
-        })?;
+        let span = BackedExecutableSpanV1::new(invalidation_start, physical_start, backing_len)
+            .map_err(|error| RuntimeGenerationCatalogError::BuildingPhysicalBacking {
+                generation: generation.name.clone(),
+                error,
+            })?;
         backings.push(
             PrecompiledGenerationBackingV1::new(generation_id, vec![span]).map_err(|error| {
                 RuntimeGenerationCatalogError::ClosingPhysicalBacking {

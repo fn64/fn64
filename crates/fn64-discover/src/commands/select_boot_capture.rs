@@ -147,6 +147,7 @@ mod tests {
             retired_instructions: 1,
             rsp_launch_policy: config.rsp_launch_policy,
             rsp_modeled_tasks: u32::from(!config.rsp_launch_policy.is_stop_at_first_launch()),
+            superseded_banks: 0,
             deterministic_runs: 2,
             banks: Vec::new(),
         })

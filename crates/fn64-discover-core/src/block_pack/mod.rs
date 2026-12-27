@@ -292,7 +292,8 @@ pub fn emit_block_pack_v1(
     snapshot: &ProgramSnapshotV1,
     rom: &NormalizedRom,
 ) -> Result<BlockPackV1, BlockPackError> {
-    emit_block_pack_from_snapshot(snapshot, rom)
+    let mut cache = MaterializedBackingSpanCacheV1::default();
+    emit_block_pack_from_snapshot(snapshot, rom, &mut cache)
 }
 
 /// Historical name retained for callers while the pack wire advances to V3.
@@ -312,18 +313,32 @@ pub fn emit_validated_block_pack_v3(
     snapshot_index: usize,
     rom: &NormalizedRom,
 ) -> Result<BlockPackV1, BlockPackError> {
+    let mut cache = MaterializedBackingSpanCacheV1::default();
+    emit_validated_block_pack_v3_with_cache(composition, snapshot_index, rom, &mut cache)
+}
+
+/// Variant of [`emit_validated_block_pack_v3`] that reuses an operation-local
+/// [`MaterializedBackingSpanCacheV1`] across multiple snapshots of one
+/// composition without weakening per-snapshot verification.
+pub fn emit_validated_block_pack_v3_with_cache(
+    composition: &ValidatedComposedSnapshotsV2,
+    snapshot_index: usize,
+    rom: &NormalizedRom,
+    materialized_cache: &mut MaterializedBackingSpanCacheV1,
+) -> Result<BlockPackV1, BlockPackError> {
     let snapshot = composition.snapshot(snapshot_index).ok_or(
         BlockPackError::ValidatedSnapshotIndexOutsideComposition {
             index: snapshot_index,
             count: composition.snapshots().len(),
         },
     )?;
-    emit_block_pack_from_snapshot(snapshot, rom)
+    emit_block_pack_from_snapshot(snapshot, rom, materialized_cache)
 }
 
 fn emit_block_pack_from_snapshot(
     snapshot: &ProgramSnapshotV1,
     rom: &NormalizedRom,
+    materialized_cache: &mut MaterializedBackingSpanCacheV1,
 ) -> Result<BlockPackV1, BlockPackError> {
     if snapshot.schema_version != PROGRAM_SNAPSHOT_SCHEMA_V6 {
         return Err(BlockPackError::UnsupportedSnapshotSchema {
@@ -336,7 +351,6 @@ fn emit_block_pack_from_snapshot(
     }
     let mut banks = Vec::with_capacity(snapshot.banks.len());
     let mut bank_ids = BTreeSet::new();
-    let mut materialized_cache = MaterializedBackingSpanCacheV1::default();
     for bank_snapshot in &snapshot.banks {
         let bank = &bank_snapshot.input.bank;
         // Emission admits both claims. A `Proven` block is reachable from an
@@ -359,7 +373,7 @@ fn emit_block_pack_from_snapshot(
                         rom,
                         &snapshot.facts,
                         MaterializedImageLimitsV1::default(),
-                        &mut materialized_cache,
+                        materialized_cache,
                     )? {
                         dropped_unpredictable_delay += 1;
                     } else {
@@ -410,7 +424,7 @@ fn emit_block_pack_from_snapshot(
             rom,
             &snapshot.facts,
             MaterializedImageLimitsV1::default(),
-            &mut materialized_cache,
+            materialized_cache,
         )?;
         validate_completed_geometry(bank, &geometry)?;
         let bank_id = stable_bank_id(&snapshot.normalized_rom_sha256, bank);
@@ -430,7 +444,7 @@ fn emit_block_pack_from_snapshot(
                 geom.end_va,
                 &geom.backing,
                 MaterializedImageLimitsV1::default(),
-                &mut materialized_cache,
+                materialized_cache,
             )?;
             blocks.push(PackedBlockV1 {
                 start_va: geom.start_va,

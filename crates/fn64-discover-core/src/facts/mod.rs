@@ -200,7 +200,8 @@ pub enum MaterializationEvaluatorV1 {
     #[serde(rename = "headered_raw_deflate_1173_sequence_v1")]
     HeaderedRawDeflate1173SequenceV1 { stream_count: u32 },
     /// Deterministic two-run guest-CPU boot capture under `instruction_budget`,
-    /// extracting `[physical_start, physical_start + byte_len)` from RDRAM.
+    /// extracting `[physical_start, physical_start + byte_len)` for
+    /// `generation` from RDRAM.
     DeterministicBootCaptureV1 {
         instruction_budget: u32,
         #[serde(
@@ -210,7 +211,13 @@ pub enum MaterializationEvaluatorV1 {
         rsp_launch_policy: crate::boot_capture::RspLaunchPolicyV1,
         physical_start: u32,
         byte_len: u32,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        generation: u32,
     },
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 /// Immutable encoded input selected from the normalized ROM. `cursor` is
@@ -300,15 +307,22 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
             rsp_launch_policy,
             physical_start,
             byte_len,
+            generation,
         } => {
-            // Stop-at-first-launch evaluators keep their pre-`#765e` identity.
-            hasher.update([match rsp_launch_policy {
-                crate::boot_capture::RspLaunchPolicyV1::StopAtFirstLaunch => 3,
-                crate::boot_capture::RspLaunchPolicyV1::CompleteModeledTasks => 4,
+            // Stop-at-first-launch and generation-0 evaluators keep their
+            // pre-`#765e` / pre-generational identities.
+            hasher.update([match (rsp_launch_policy, generation) {
+                (crate::boot_capture::RspLaunchPolicyV1::StopAtFirstLaunch, 0) => 3,
+                (crate::boot_capture::RspLaunchPolicyV1::CompleteModeledTasks, 0) => 4,
+                (crate::boot_capture::RspLaunchPolicyV1::StopAtFirstLaunch, _) => 5,
+                (crate::boot_capture::RspLaunchPolicyV1::CompleteModeledTasks, _) => 6,
             }]);
             hash_u32(&mut hasher, instruction_budget);
             hash_u32(&mut hasher, physical_start);
             hash_u32(&mut hasher, byte_len);
+            if generation != 0 {
+                hash_u32(&mut hasher, generation);
+            }
         }
     }
     hasher.update([match receipt.source.rom_space {

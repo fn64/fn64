@@ -7,17 +7,21 @@
 //! catalog. Non-authorized outcomes remain typed diagnostics and never become
 //! roots.
 
+use crate::boot_capture::BootCaptureBankV1;
 use crate::cfg::{BlockTerminator, WordClass};
 use crate::dense_aot_pack::DenseAotPackV1;
 use crate::facts::FactDb;
 use crate::generation_topology::{
-    validate_catalog_bound_exact_transfer_context_v1, CatalogBoundExactTransferErrorV1,
-    CatalogBoundExactTransferResolutionV1, CatalogBoundExactTransferV1, ExactTransferKindV1,
-    ExactTransferRequestV1, GenerationTopologyV1,
+    validate_catalog_bound_exact_transfer_context_with_boot_captures_v1,
+    CatalogBoundExactTransferErrorV1, CatalogBoundExactTransferResolutionV1,
+    CatalogBoundExactTransferV1, ExactTransferKindV1, ExactTransferRequestV1, GenerationTopologyV1,
 };
+#[cfg(test)]
+use crate::generation_topology::validate_catalog_bound_exact_transfer_context_v1;
+use crate::materialized_image::MaterializedBackingSpanCacheV1;
 use crate::owner_proof::exact_authority_direct_call;
 use crate::snapshot::{
-    compose_materialized_banks_catalog_bound_v1, MaterializedBankInput, ProgramSnapshotV1,
+    compose_materialized_banks_catalog_bound_cached_v1, MaterializedBankInput, ProgramSnapshotV1,
     SnapshotError, ValidatedComposedSnapshotsV2,
 };
 use crate::NormalizedRom;
@@ -130,18 +134,49 @@ pub fn compose_catalog_bound_direct_transfer_fixed_point_v1(
     catalog: &BackedPrecompiledGenerationCatalogV1,
     limits: CatalogTransferFixedPointLimitsV1,
 ) -> Result<CatalogTransferFixedPointResultV1, CatalogTransferFixedPointErrorV1> {
+    compose_catalog_bound_direct_transfer_fixed_point_with_boot_captures_v1(
+        rom,
+        base_facts,
+        inputs,
+        dense_pack,
+        topology,
+        catalog,
+        &[],
+        limits,
+    )
+}
+
+/// Variant of [`compose_catalog_bound_direct_transfer_fixed_point_v1`] for
+/// topologies that include generational boot-capture banks.
+#[allow(clippy::too_many_arguments)]
+pub fn compose_catalog_bound_direct_transfer_fixed_point_with_boot_captures_v1(
+    rom: &NormalizedRom,
+    base_facts: &FactDb,
+    inputs: &[MaterializedBankInput<'_>],
+    dense_pack: &DenseAotPackV1,
+    topology: &GenerationTopologyV1,
+    catalog: &BackedPrecompiledGenerationCatalogV1,
+    captured_banks: &[BootCaptureBankV1],
+    limits: CatalogTransferFixedPointLimitsV1,
+) -> Result<CatalogTransferFixedPointResultV1, CatalogTransferFixedPointErrorV1> {
     if limits.max_rounds == 0 || limits.max_capabilities == 0 {
         return Err(CatalogTransferFixedPointErrorV1::InvalidLimits);
     }
-    let context =
-        validate_catalog_bound_exact_transfer_context_v1(rom, dense_pack, topology, catalog)
-            .map_err(CatalogTransferFixedPointErrorV1::Context)?;
+    let context = validate_catalog_bound_exact_transfer_context_with_boot_captures_v1(
+        rom,
+        dense_pack,
+        topology,
+        catalog,
+        captured_banks,
+    )
+    .map_err(CatalogTransferFixedPointErrorV1::Context)?;
     let mut capabilities = Vec::<CatalogBoundExactTransferV1>::new();
     let mut findings = BTreeMap::<ExactTransferRequestV1, CatalogTransferDispositionV1>::new();
     let mut authority_states = BTreeSet::new();
+    let mut materialized_cache = MaterializedBackingSpanCacheV1::default();
 
     for round in 0..limits.max_rounds {
-        let validated = compose_materialized_banks_catalog_bound_v1(
+        let validated = compose_materialized_banks_catalog_bound_cached_v1(
             rom,
             base_facts,
             inputs,
@@ -149,6 +184,7 @@ pub fn compose_catalog_bound_direct_transfer_fixed_point_v1(
             topology,
             context.catalog_definition_sha256(),
             &capabilities,
+            &mut materialized_cache,
         )
         .map_err(CatalogTransferFixedPointErrorV1::Composition)?;
         let state = authority_state(validated.snapshots());

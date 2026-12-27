@@ -1624,6 +1624,7 @@ mod tests {
             retired_instructions: 1234,
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
             rsp_modeled_tasks: 0,
+            superseded_banks: 0,
             deterministic_runs: 2,
             banks: vec![BootCaptureBankV1 {
                 bank: "boot_capture_80100000".to_owned(),
@@ -1682,6 +1683,7 @@ mod tests {
             retired_instructions: 1234,
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
             rsp_modeled_tasks: 0,
+            superseded_banks: 0,
             deterministic_runs: 2,
             banks: Vec::new(),
         };
@@ -1727,6 +1729,7 @@ mod tests {
             retired_instructions: 10,
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
             rsp_modeled_tasks: 0,
+            superseded_banks: 0,
             deterministic_runs: 2,
             banks: Vec::new(),
         };

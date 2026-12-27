@@ -1202,7 +1202,7 @@
             .generations
             .iter()
             .map(|generation| {
-                let bytes = generation_bytes(&rom, &dense, &topology, generation).unwrap();
+                let bytes = generation_bytes(&rom, &dense, &topology, &[], generation).unwrap();
                 let generation_name = if generation.role == CatalogGenerationRoleV1::ResidentTail {
                     "resident_tail"
                 } else {
@@ -1296,4 +1296,493 @@
             verify(0x800e_1bb4, ExactTransferKindV1::Call, 0x8013_c3c0,),
             Err(CatalogBoundExactTransferErrorV1::ControlOrDelayMayWriteMemory { pc: 0x800e_1bb8 })
         ));
+    }
+
+    #[test]
+    fn boot_capture_generations_build_topology_catalog_and_enforce_live_runtime_dispatch() {
+        use crate::banks::BOOT_BANK;
+        use crate::boot_capture::{
+            admit_boot_capture_receipt, run_deterministic_boot_capture, BootCaptureConfigV1,
+        };
+        use crate::runtime_generation_catalog::build_backed_dense_generation_catalog_with_boot_captures_v1;
+        use fn64_cpu_runtime::{
+            verify_precompiled_instruction_word, CodeOrigin, GenerationLookupError, GuestPc, Rdram,
+            RDRAM_LEN,
+        };
+
+        // Synthetic ROM: boot writes Image A (returns 1) to 0x8020_0000 and calls
+        // it, then overwrites 0x8020_0000 with Image B (returns 2) and calls it.
+        const SLOT: u32 = 0x8020_0000;
+        const SLOT_PHYS: u32 = 0x0020_0000;
+        const BOOT_START: u32 = 0x8000_0400;
+        let put_u32 = |buf: &mut [u8], off: usize, word: u32| {
+            buf[off..off + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        let mut raw = vec![0u8; 0x3000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, BOOT_START);
+        raw[0x20..0x24].copy_from_slice(b"GENT");
+        let pi_load_and_call = |rom_off: u32| -> Vec<u32> {
+            vec![
+                0x3c08_a460,                       // lui $t0, 0xa460
+                0x3c09_0020,                       // lui $t1, 0x0020 (dram)
+                0xad09_0000,                       // sw  $t1, 0($t0)
+                0x3c09_1000,                       // lui $t1, 0x1000 (cart)
+                0x3529_0000 | (rom_off & 0xffff),  // ori $t1, $t1, rom_off
+                0xad09_0004,                       // sw  $t1, 4($t0)
+                0x2409_000b,                       // addiu $t1, $zero, 11 (12 bytes)
+                0xad09_000c,                       // sw  $t1, 12($t0)
+                0x0c08_0000,                       // jal 0x8020_0000
+                0x0000_0000,                       // nop
+            ]
+        };
+        let mut boot_words = Vec::new();
+        boot_words.extend(pi_load_and_call(0x2000));
+        boot_words.extend(pi_load_and_call(0x2100));
+        boot_words.push(0x03e0_0008); // jr $ra
+        boot_words.push(0x0000_0000); // nop
+        for (i, word) in boot_words.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, *word);
+        }
+        // Image A at ROM 0x2000: addiu $v0, $zero, 1; jr $ra; nop
+        for (i, word) in [0x2402_0001u32, 0x03e0_0008, 0x0000_0000].iter().enumerate() {
+            put_u32(&mut raw, 0x2000 + i * 4, *word);
+        }
+        // Image B at ROM 0x2100: addiu $v0, $zero, 2; jr $ra; nop
+        for (i, word) in [0x2402_0002u32, 0x03e0_0008, 0x0000_0000].iter().enumerate() {
+            put_u32(&mut raw, 0x2100 + i * 4, *word);
+        }
+
+        let rom = crate::normalize(&raw).unwrap();
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .unwrap();
+        assert!(receipt.is_generational());
+        assert_eq!(receipt.superseded_banks, 1);
+        assert_eq!(receipt.banks.len(), 2);
+
+        let mut facts = crate::FactDb::new();
+        let boot_mapping = facts.insert(crate::Fact::RomMapping {
+            bank: BOOT_BANK.to_owned(),
+            rom_space: crate::RomAddressSpace::Physical,
+            rom_start: 0x1000,
+            rom_end: 0x2000,
+            va_start: BOOT_START,
+            va_end: BOOT_START + 0x1000,
+        });
+        facts
+            .conclude(
+                format!("bank:{BOOT_BANK}"),
+                crate::ProofState::Proven,
+                vec![boot_mapping],
+                "test_boot",
+            )
+            .unwrap();
+        let admitted = admit_boot_capture_receipt(&rom, &mut facts, &receipt).unwrap();
+        assert_eq!(admitted.len(), 2);
+
+        let dense = build_dense_aot_pack_v1(
+            &rom,
+            &[DenseAotGenerationInput {
+                name: BOOT_BANK,
+                source_rom_start: 0x1000,
+                source_rom_end: 0x2000,
+                load_start: BOOT_START,
+                text_start: BOOT_START,
+                text_end: BOOT_START + 0x1000,
+                data_start: BOOT_START + 0x1000,
+                data_end: BOOT_START + 0x1000,
+                bss_start: BOOT_START + 0x1000,
+                bss_end: BOOT_START + 0x1000,
+            }],
+        )
+        .unwrap();
+        let topology = build_generation_topology_with_boot_captures_v1(
+            &rom,
+            &dense,
+            BOOT_BANK,
+            RESIDENT_ID_DOMAIN,
+            &[],
+            &receipt.banks,
+        )
+        .unwrap();
+        assert_eq!(topology.generations.len(), 2);
+        assert!(topology
+            .generations
+            .iter()
+            .all(|g| g.role == CatalogGenerationRoleV1::BootCapture));
+
+        let mut catalog = build_backed_dense_generation_catalog_with_boot_captures_v1(
+            &rom,
+            &dense,
+            &topology,
+            &receipt.banks,
+        )
+        .unwrap();
+        assert_eq!(catalog.generations().len(), 2);
+        assert!(catalog
+            .generations()
+            .iter()
+            .all(|g| g.origin() == CodeOrigin::BootCapture));
+
+        // Validate exact-transfer context binds cleanly to the backed catalog.
+        let _context = validate_catalog_bound_exact_transfer_context_with_boot_captures_v1(
+            &rom,
+            &dense,
+            &topology,
+            &catalog,
+            &receipt.banks,
+        )
+        .unwrap();
+
+        // Live dispatch lifecycle on Rdram:
+        let mut storage = vec![0u8; RDRAM_LEN];
+        let write_slot = |storage: &mut [u8], bytes: &[u8]| {
+            for (i, &byte) in bytes.iter().enumerate() {
+                storage[(SLOT_PHYS as usize + i) ^ 3] = byte;
+            }
+        };
+
+        // 1. Unloaded (zeroed) slot: NoActiveGeneration before activation, fails closed on fetch.
+        assert_eq!(
+            catalog.resolve_active(GuestPc::new(SLOT)),
+            Err(GenerationLookupError::NoActiveGeneration {
+                pc: GuestPc::new(SLOT),
+            })
+        );
+        {
+            let mem = Rdram::new(&mut storage);
+            assert!(matches!(
+                catalog.activate_for_fetch(GuestPc::new(SLOT), &mem),
+                Err(GenerationLookupError::NoGenerationMatched { .. })
+            ));
+        }
+
+        // 2. Load Image A: activates g0 cleanly and passes live word verification.
+        write_slot(&mut storage, &receipt.banks[0].bytes);
+        let g0_entry = {
+            let mem = Rdram::new(&mut storage);
+            let resolved = catalog
+                .activate_for_fetch(GuestPc::new(SLOT), &mem)
+                .unwrap();
+            assert_eq!(
+                resolved.generation.get(),
+                boot_capture_generation_id_v1(&rom.sha256, &receipt.banks[0])
+            );
+            assert_eq!(
+                catalog.resolve_active(GuestPc::new(SLOT)),
+                Ok(resolved.entry)
+            );
+            verify_precompiled_instruction_word(
+                resolved.entry.bank,
+                GuestPc::new(SLOT),
+                0x2402_0001,
+                &mem,
+            )
+            .unwrap();
+            resolved.entry
+        };
+
+        // 3. Overwrite slot with Image B: live word check for stale g0 fails
+        //    (detecting replacement before any stale instruction effect), physical
+        //    invalidation retires g0 to NoActiveGeneration, and re-activation
+        //    selects g1 with a distinct shard BankId.
+        write_slot(&mut storage, &receipt.banks[1].bytes);
+        {
+            let mem = Rdram::new(&mut storage);
+            let miss = verify_precompiled_instruction_word(
+                g0_entry.bank,
+                GuestPc::new(SLOT),
+                0x2402_0001,
+                &mem,
+            )
+            .expect_err("stale g0 word must be rejected when RDRAM holds Image B");
+            assert_eq!(miss.expected_bank, g0_entry.bank);
+            assert_eq!(miss.va_start, GuestPc::new(SLOT));
+        }
+        let retired = catalog
+            .invalidate_physical_write(SLOT_PHYS, SLOT_PHYS + 12)
+            .unwrap();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(
+            catalog.resolve_active(GuestPc::new(SLOT)),
+            Err(GenerationLookupError::NoActiveGeneration {
+                pc: GuestPc::new(SLOT),
+            })
+        );
+        let g1_entry = {
+            let mem = Rdram::new(&mut storage);
+            let resolved = catalog
+                .activate_for_fetch(GuestPc::new(SLOT), &mem)
+                .unwrap();
+            assert_eq!(
+                resolved.generation.get(),
+                boot_capture_generation_id_v1(&rom.sha256, &receipt.banks[1])
+            );
+            assert_ne!(resolved.entry.bank, g0_entry.bank);
+            verify_precompiled_instruction_word(
+                resolved.entry.bank,
+                GuestPc::new(SLOT),
+                0x2402_0002,
+                &mem,
+            )
+            .unwrap();
+            resolved.entry
+        };
+        assert_ne!(g0_entry.bank, g1_entry.bank);
+
+        // 4. Clearing the slot retires g1 and refuses unrecognized bytes.
+        write_slot(&mut storage, &[0u8; 12]);
+        catalog
+            .invalidate_physical_write(SLOT_PHYS, SLOT_PHYS + 12)
+            .unwrap();
+        assert_eq!(
+            catalog.resolve_active(GuestPc::new(SLOT)),
+            Err(GenerationLookupError::NoActiveGeneration {
+                pc: GuestPc::new(SLOT),
+            })
+        );
+        {
+            let mem = Rdram::new(&mut storage);
+            assert!(matches!(
+                catalog.activate_for_fetch(GuestPc::new(SLOT), &mem),
+                Err(GenerationLookupError::NoGenerationMatched { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn boot_capture_generations_resolve_conflicting_cross_gen_call_and_refuse_unsound_inputs() {
+        use crate::banks::BOOT_BANK;
+        use crate::boot_capture::BootCaptureBankV1;
+        use crate::runtime_generation_catalog::{
+            build_backed_dense_generation_catalog_with_boot_captures_v1,
+            RuntimeGenerationCatalogError,
+        };
+        use fn64_cpu_runtime::{BackedGenerationCatalogErrorV1, GenerationCatalogError};
+
+        let mut raw = vec![0u8; 0x3000];
+        raw[0..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        raw[8..12].copy_from_slice(&BOOT.to_be_bytes());
+        let rom = crate::normalize(&raw).unwrap();
+        let dense = build_dense_aot_pack_v1(
+            &rom,
+            &[DenseAotGenerationInput {
+                name: BOOT_BANK,
+                source_rom_start: 0x1000,
+                source_rom_end: 0x2000,
+                load_start: BOOT,
+                text_start: BOOT,
+                text_end: BOOT + 0x1000,
+                data_start: BOOT + 0x1000,
+                data_end: BOOT + 0x1000,
+                bss_start: BOOT + 0x1000,
+                bss_end: BOOT + 0x1000,
+            }],
+        )
+        .unwrap();
+
+        let mk_bank =
+            |name: &str, va_start: u32, physical_start: u32, words: &[u32], generation: u32| {
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+                let va_end = va_start + bytes.len() as u32;
+                BootCaptureBankV1 {
+                    bank: name.to_owned(),
+                    va_start,
+                    va_end,
+                    physical_start,
+                    bytes_sha256: format!("{:x}", Sha256::digest(&bytes)),
+                    bytes,
+                    seed_roots: vec![va_start],
+                    generation,
+                }
+            };
+
+        const SRC: u32 = 0x8020_0000;
+        const TGT: u32 = 0x8021_0000;
+        let jal_tgt = 0x0c00_0000 | ((TGT >> 2) & 0x03ff_ffff);
+
+        // Source bank S at 0x8020_0000 calls TGT = 0x8021_0000.
+        // Target T_compat at 0x8021_0000 (phys disjoint from S) can coexist with S.
+        // Target T_conflict spans [0x8020_0000, 0x8021_000c) with conflicting bytes
+        // at 0x0020_0000, so it cannot coexist with S.
+        let src = mk_bank("boot_capture_80200000", SRC, 0x0020_0000, &[jal_tgt, 0, 0x03e0_0008, 0], 0);
+        let tgt_compat = mk_bank(
+            "boot_capture_80210000",
+            TGT,
+            0x0021_0000,
+            &[0x2402_0001, 0x03e0_0008, 0],
+            0,
+        );
+        let mut conflict_words = vec![0x2402_0099u32; ((TGT - SRC) / 4) as usize];
+        conflict_words.extend([0x2402_0002, 0x03e0_0008, 0]);
+        let tgt_conflict = mk_bank("boot_capture_80200000_g1", SRC, 0x0020_0000, &conflict_words, 1);
+
+        let captured = vec![src.clone(), tgt_compat.clone(), tgt_conflict];
+        let topology = build_generation_topology_with_boot_captures_v1(
+            &rom,
+            &dense,
+            BOOT_BANK,
+            RESIDENT_ID_DOMAIN,
+            &[],
+            &captured,
+        )
+        .unwrap();
+        let catalog = build_backed_dense_generation_catalog_with_boot_captures_v1(
+            &rom, &dense, &topology, &captured,
+        )
+        .unwrap();
+        let context = validate_catalog_bound_exact_transfer_context_with_boot_captures_v1(
+            &rom, &dense, &topology, &catalog, &captured,
+        )
+        .unwrap();
+        let resolved = context
+            .verify(ExactTransferRequestV1 {
+                source_bank: src.bank.clone(),
+                source_pc: SRC,
+                kind: ExactTransferKindV1::Call,
+                target_pc: TGT,
+            })
+            .unwrap();
+        assert!(matches!(
+            resolved,
+            CatalogBoundExactTransferResolutionV1::Authorized(ref cap)
+                if cap.target_bank() == tgt_compat.bank
+        ));
+
+        // Ambiguous: two targets BOTH physically disjoint from S must return Ambiguous.
+        let tgt_other = mk_bank(
+            "boot_capture_80210000_g1",
+            TGT,
+            0x0021_0000,
+            &[0x2402_0003, 0x03e0_0008, 0],
+            1,
+        );
+        let ambig_captured = vec![src.clone(), tgt_compat.clone(), tgt_other];
+        let ambig_topo = build_generation_topology_with_boot_captures_v1(
+            &rom,
+            &dense,
+            BOOT_BANK,
+            RESIDENT_ID_DOMAIN,
+            &[],
+            &ambig_captured,
+        )
+        .unwrap();
+        let ambig_cat = build_backed_dense_generation_catalog_with_boot_captures_v1(
+            &rom,
+            &dense,
+            &ambig_topo,
+            &ambig_captured,
+        )
+        .unwrap();
+        let ambig_ctx = validate_catalog_bound_exact_transfer_context_with_boot_captures_v1(
+            &rom,
+            &dense,
+            &ambig_topo,
+            &ambig_cat,
+            &ambig_captured,
+        )
+        .unwrap();
+        assert!(matches!(
+            ambig_ctx
+                .verify(ExactTransferRequestV1 {
+                    source_bank: src.bank.clone(),
+                    source_pc: SRC,
+                    kind: ExactTransferKindV1::Call,
+                    target_pc: TGT,
+                })
+                .unwrap(),
+            CatalogBoundExactTransferResolutionV1::Ambiguous {
+                compatible_generations,
+                ..
+            } if compatible_generations.len() == 2
+        ));
+
+        // Negative 1: aliasing resident boot physical memory fails ResidentAliasConflict.
+        let boot_alias = mk_bank(
+            "boot_capture_00200400",
+            0x0020_0400,
+            BOOT & 0x1fff_ffff,
+            &[0x03e0_0008, 0],
+            0,
+        );
+        assert!(matches!(
+            build_generation_topology_with_boot_captures_v1(
+                &rom,
+                &dense,
+                BOOT_BANK,
+                RESIDENT_ID_DOMAIN,
+                &[],
+                &[boot_alias],
+            ),
+            Err(GenerationTopologyError::ResidentAliasConflict { .. })
+        ));
+
+        // Negative 2: identical image bytes at the same VA fails AmbiguousImageIdentity.
+        let dup_a = mk_bank("boot_capture_80200000", SRC, 0x0020_0000, &[0x03e0_0008, 0], 0);
+        let dup_b = mk_bank("boot_capture_80200000_g1", SRC, 0x0020_0000, &[0x03e0_0008, 0], 1);
+        let dup_topo = build_generation_topology_with_boot_captures_v1(
+            &rom,
+            &dense,
+            BOOT_BANK,
+            RESIDENT_ID_DOMAIN,
+            &[],
+            &[dup_a.clone(), dup_b.clone()],
+        )
+        .unwrap();
+        assert!(matches!(
+            build_backed_dense_generation_catalog_with_boot_captures_v1(
+                &rom,
+                &dense,
+                &dup_topo,
+                &[dup_a, dup_b],
+            ),
+            Err(RuntimeGenerationCatalogError::RegisteringGeneration {
+                error: GenerationCatalogError::AmbiguousImageIdentity { .. },
+                ..
+            })
+        ));
+
+        // Negative 3: inconsistent overlapping VA->PA mappings fail InconsistentOverlappingMappings.
+        let map_a = mk_bank("boot_capture_00300000", 0x0030_0000, 0x0030_0000, &[0x2402_0001, 0x03e0_0008], 0);
+        let map_b = mk_bank("boot_capture_00300000_g1", 0x0030_0000, 0x0031_0000, &[0x2402_0002, 0x03e0_0008], 1);
+        let map_topo = build_generation_topology_with_boot_captures_v1(
+            &rom,
+            &dense,
+            BOOT_BANK,
+            RESIDENT_ID_DOMAIN,
+            &[],
+            &[map_a.clone(), map_b.clone()],
+        )
+        .unwrap();
+        assert!(matches!(
+            build_backed_dense_generation_catalog_with_boot_captures_v1(
+                &rom,
+                &dense,
+                &map_topo,
+                &[map_a, map_b],
+            ),
+            Err(RuntimeGenerationCatalogError::ClosingCatalog(
+                BackedGenerationCatalogErrorV1::InconsistentOverlappingMappings { .. }
+            ))
+        ));
+
+        // Negative 4: tampered digest fails InvalidDigest.
+        let mut bad_digest = src;
+        bad_digest.bytes_sha256 = "0".repeat(64);
+        assert_eq!(
+            build_generation_topology_with_boot_captures_v1(
+                &rom,
+                &dense,
+                BOOT_BANK,
+                RESIDENT_ID_DOMAIN,
+                &[],
+                &[bad_digest],
+            ),
+            Err(GenerationTopologyError::InvalidDigest {
+                field: "boot_capture"
+            })
+        );
     }

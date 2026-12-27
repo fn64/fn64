@@ -17,7 +17,10 @@ use crate::facts::{
     FactDb, FunctionEntryEvidence, MaterializationEvaluatorV1, MaterializedImageSourceV1,
     ProofState, RomAddressSpace,
 };
-use crate::materialized_image::{evaluate_materialized_image_v1, MaterializedImageLimitsV1};
+use crate::materialized_image::{
+    evaluate_materialized_image_with_cache_v1, MaterializedBackingSpanCacheV1,
+    MaterializedImageLimitsV1,
+};
 use crate::resolve::build_cfg_value_set_closed;
 use crate::snapshot::derive_boot_authority_roots;
 use crate::NormalizedRom;
@@ -154,6 +157,9 @@ pub struct BootCaptureRunSnapshotV1 {
     /// RSP tasks the capture-only model completed without running microcode.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub rsp_modeled_tasks: u32,
+    /// Captured banks whose executed bytes were overwritten before the run ended.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub superseded_banks: u32,
     pub banks: Vec<BootCaptureBankV1>,
 }
 
@@ -174,8 +180,20 @@ pub struct BootCaptureReceiptV1 {
     pub rsp_launch_policy: RspLaunchPolicyV1,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub rsp_modeled_tasks: u32,
+    /// Captured banks whose executed bytes were overwritten before the run ended.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub superseded_banks: u32,
     pub deterministic_runs: u32,
     pub banks: Vec<BootCaptureBankV1>,
+}
+
+impl BootCaptureReceiptV1 {
+    /// True when any captured bank was superseded during capture or belongs to
+    /// a generation past 0, requiring generational catalog composition instead
+    /// of flat resident-bank admission.
+    pub fn is_generational(&self) -> bool {
+        self.superseded_banks != 0 || self.banks.iter().any(|bank| bank.generation != 0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -285,8 +303,19 @@ pub enum BootCaptureError {
         cap: GenerationCap,
         physical_address: u32,
     },
-    #[error("boot capture replaced executed code ({superseded_banks} superseded or later-generation bank(s)); generations cannot be admitted yet")]
-    GenerationalAdmissionUnsupported { superseded_banks: usize },
+    #[error("boot-capture receipt claims {superseded_banks} superseded bank(s) across {bank_count} captured bank(s)")]
+    InvalidSupersededBankCount {
+        superseded_banks: u32,
+        bank_count: usize,
+    },
+    #[error("generational captured bank {bank:?} physical span [0x{physical_start:08x}, 0x{physical_end:08x}) aliases resident {BOOT_BANK:?} physical span [0x{boot_physical_start:08x}, 0x{boot_physical_end:08x})")]
+    GenerationalBootPhysicalAlias {
+        bank: String,
+        physical_start: u32,
+        physical_end: u32,
+        boot_physical_start: u32,
+        boot_physical_end: u32,
+    },
     #[error("guest attempted to execute unwritten non-boot physical RDRAM word 0x{physical_address:08x} at PC 0x{pc:08x}")]
     ExecutedUnwrittenRdram { pc: u32, physical_address: u32 },
     #[error("physical RDRAM word 0x{physical_address:08x} executed at competing virtual PCs 0x{first_va:08x} and 0x{second_va:08x}")]
@@ -380,6 +409,14 @@ pub fn verify_two_run_boot_capture(
             ),
         });
     }
+    if run1.superseded_banks != run2.superseded_banks {
+        return Err(BootCaptureError::NonDeterministicCapture {
+            reason: format!(
+                "superseded_banks differed ({} vs {})",
+                run1.superseded_banks, run2.superseded_banks
+            ),
+        });
+    }
     if run1.banks.len() != run2.banks.len() {
         return Err(BootCaptureError::NonDeterministicCapture {
             reason: format!(
@@ -438,6 +475,7 @@ pub fn verify_two_run_boot_capture(
         });
     }
     validate_captured_banks(&run1.banks)?;
+    validate_superseded_bank_count(run1.superseded_banks, run1.banks.len())?;
 
     Ok(BootCaptureReceiptV1 {
         schema: BOOT_CAPTURE_RECEIPT_SCHEMA_V1.to_owned(),
@@ -446,6 +484,7 @@ pub fn verify_two_run_boot_capture(
         retired_instructions: run1.retired_instructions,
         rsp_launch_policy: run1.rsp_launch_policy,
         rsp_modeled_tasks: run1.rsp_modeled_tasks,
+        superseded_banks: run1.superseded_banks,
         deterministic_runs: 2,
         banks: run1.banks.clone(),
     })
@@ -488,7 +527,8 @@ pub fn validate_boot_capture_receipt(
             rsp_modeled_tasks: receipt.rsp_modeled_tasks,
         });
     }
-    validate_captured_banks(&receipt.banks)
+    validate_captured_banks(&receipt.banks)?;
+    validate_superseded_bank_count(receipt.superseded_banks, receipt.banks.len())
 }
 
 /// Verify at play time that a live RDRAM slice matches a build-time
@@ -595,23 +635,10 @@ impl Unestablished {
 struct IsolatedRun {
     snapshot: BootCaptureRunSnapshotV1,
     read: Unestablished,
-    /// Captured banks whose executed bytes are gone at the end of the run.
-    superseded_banks: usize,
-    /// Non-boot instruction words executed during the run (`pa -> virtual_pc`).
-    executed_va_by_pa: BTreeMap<u32, u32>,
+    /// Per-bank non-boot instruction VAs executed during the run.
+    executed_vas_by_bank: BTreeMap<String, BTreeSet<u32>>,
     /// Physical RDRAM words written by guest CPU stores, PI DMA, or SI DMA.
     guest_written: WordBitmap,
-}
-
-impl IsolatedRun {
-    /// Admission composes banks as if each held for the whole session, and
-    /// nothing downstream selects one generation by live bytes.
-    fn require_admissible(superseded_banks: usize) -> Result<(), BootCaptureError> {
-        if superseded_banks != 0 {
-            return Err(BootCaptureError::GenerationalAdmissionUnsupported { superseded_banks });
-        }
-        Ok(())
-    }
 }
 
 /// Rerun a capture that read unestablished state with contrast fills, and
@@ -634,7 +661,7 @@ fn require_fill_independence(
         let contrast = execute_on_fresh_thread(rom, config, vary.contrast_fills())
             .map_err(|error| vary.refusal(format!("the contrast run failed: {error}")))?;
         if contrast.snapshot.banks != canonical.snapshot.banks
-            || contrast.superseded_banks != canonical.superseded_banks
+            || contrast.snapshot.superseded_banks != canonical.snapshot.superseded_banks
         {
             return Err(vary.refusal("the contrast run captured different banks".to_owned()));
         }
@@ -651,16 +678,14 @@ pub fn run_deterministic_boot_capture(
     config: BootCaptureConfigV1,
 ) -> Result<BootCaptureReceiptV1, BootCaptureError> {
     warn_if_ipl3_stores_unmeasured(rom);
-    two_run_boot_capture(rom, config).map(|(receipt, _)| receipt)
+    two_run_boot_capture(rom, config)
 }
 
-/// The receipt, and how many of its captured banks were superseded.
 fn two_run_boot_capture(
     rom: &NormalizedRom,
     config: BootCaptureConfigV1,
-) -> Result<(BootCaptureReceiptV1, usize), BootCaptureError> {
-    let (receipt, run1) = two_run_boot_capture_with_trace(rom, config)?;
-    Ok((receipt, run1.superseded_banks))
+) -> Result<BootCaptureReceiptV1, BootCaptureError> {
+    two_run_boot_capture_with_trace(rom, config).map(|(receipt, _)| receipt)
 }
 
 fn two_run_boot_capture_with_trace(
@@ -693,7 +718,7 @@ pub fn run_boot_capture_ladder(
     let mut attempts = Vec::with_capacity(rungs.len());
     for &config in rungs {
         match two_run_boot_capture(rom, config) {
-            Ok((receipt, _)) => return Ok(receipt),
+            Ok(receipt) => return Ok(receipt),
             Err(error) => attempts.push(format!(
                 "{:?}@{}: {error}",
                 config.rsp_launch_policy, config.instruction_budget
@@ -708,15 +733,19 @@ pub fn run_boot_capture_ladder(
 /// backing and authoritative entry claims.
 ///
 /// Replays the full two-run deterministic capture and verifies exact canonical
-/// receipt equality (geometry, bytes, digests, seed roots, retirement count)
-/// BEFORE mutating `facts`, so tampered or non-reproducible receipts fail
-/// atomically with zero partial fact publication.
+/// receipt equality (geometry, bytes, digests, seed roots, retirement count,
+/// generation numbers, and superseded count) BEFORE mutating `facts`, so
+/// tampered or non-reproducible receipts fail atomically with zero partial
+/// fact publication.
 ///
 /// When a captured bank overlaps one or more pre-existing proven banks in
 /// `facts`, reconciliation verifies physical backing compatibility and exact
 /// code/CFG agreement over the intersection (failing closed with
-/// [`BootCaptureError::OverlapsProvenBank`] on any disagreement) and publishes
-/// only disjoint non-overlapping captured code spans.
+/// [`BootCaptureError::OverlapsProvenBank`] on any disagreement over a
+/// non-swappable proven bank or any non-generational swappable overlap) and
+/// publishes reconciled/trimmed captured spans. Generational captures that
+/// alias resident `boot` physical memory fail closed with
+/// [`BootCaptureError::GenerationalBootPhysicalAlias`].
 pub fn admit_boot_capture_receipt(
     rom: &NormalizedRom,
     facts: &mut FactDb,
@@ -740,13 +769,50 @@ pub fn admit_boot_capture_receipt_reconciled(
     receipt: &BootCaptureReceiptV1,
 ) -> Result<BootCaptureAdmissionV1, BootCaptureError> {
     validate_boot_capture_receipt(receipt, rom)?;
-    IsolatedRun::require_admissible(
-        receipt
-            .banks
-            .iter()
-            .filter(|bank| bank.generation != 0)
-            .count(),
-    )?;
+
+    let is_generational = receipt.is_generational();
+    let boot_phys_span = if is_generational {
+        let mut probe_facts = FactDb::new();
+        let (boot_va_start, boot_copy_len) = match discover_boot_bank(rom, &mut probe_facts) {
+            BootBankDiscovery::Proven { load_delta, .. } => {
+                let va_start = rom
+                    .header
+                    .entry_point
+                    .checked_sub(load_delta)
+                    .ok_or_else(|| BootCaptureError::InvalidBootGeometry {
+                        reason: "IPL3 load delta underflowed header entry point".to_owned(),
+                    })?;
+                (va_start, BOOT_COPY_SIZE)
+            }
+            BootBankDiscovery::Open { .. } => {
+                let available = rom
+                    .len()
+                    .saturating_sub(BOOT_COPY_ROM_START as usize)
+                    .min(BOOT_COPY_SIZE as usize);
+                let copy_len = (available as u32) & !3;
+                (rom.header.entry_point, copy_len)
+            }
+        };
+        if boot_copy_len == 0
+            || !boot_va_start.is_multiple_of(4)
+            || !(0x8000_0000..0xc000_0000).contains(&boot_va_start)
+        {
+            return Err(BootCaptureError::InvalidBootGeometry {
+                reason: format!(
+                    "invalid initial boot VA 0x{boot_va_start:08x} or copy length 0x{boot_copy_len:x}"
+                ),
+            });
+        }
+        let boot_phys_start = boot_va_start & 0x1fff_ffff;
+        let boot_phys_end = boot_phys_start.checked_add(boot_copy_len).ok_or_else(|| {
+            BootCaptureError::InvalidBootGeometry {
+                reason: "boot physical span overflow".to_owned(),
+            }
+        })?;
+        Some((boot_phys_start, boot_phys_end))
+    } else {
+        None
+    };
 
     let existing_images = facts.proven_bank_images();
     for bank in &receipt.banks {
@@ -756,6 +822,20 @@ pub fn admit_boot_capture_receipt_reconciled(
             return Err(BootCaptureError::BankAlreadyExists {
                 bank: bank.bank.clone(),
             });
+        }
+        // Resident boot physical memory must stay immutable; a generational
+        // capture that aliases resident boot physical bytes fails closed.
+        if let Some((boot_phys_start, boot_phys_end)) = boot_phys_span {
+            let physical_end = bank.physical_start + (bank.va_end - bank.va_start);
+            if bank.physical_start < boot_phys_end && boot_phys_start < physical_end {
+                return Err(BootCaptureError::GenerationalBootPhysicalAlias {
+                    bank: bank.bank.clone(),
+                    physical_start: bank.physical_start,
+                    physical_end,
+                    boot_physical_start: boot_phys_start,
+                    boot_physical_end: boot_phys_end,
+                });
+            }
         }
     }
 
@@ -768,7 +848,6 @@ pub fn admit_boot_capture_receipt_reconciled(
             rsp_launch_policy: receipt.rsp_launch_policy,
         },
     )?;
-    IsolatedRun::require_admissible(replay_run.superseded_banks)?;
     if replayed != *receipt {
         return Err(BootCaptureError::RederivationMismatch {
             bank: receipt.banks[0].bank.clone(),
@@ -779,7 +858,8 @@ pub fn admit_boot_capture_receipt_reconciled(
         rom,
         facts,
         &receipt.banks,
-        &replay_run.executed_va_by_pa,
+        is_generational,
+        &replay_run.executed_vas_by_bank,
         &replay_run.guest_written,
     )?;
 
@@ -794,6 +874,19 @@ pub fn admit_boot_capture_receipt_reconciled(
         cursor: 0,
     };
 
+    // Reuse the just-verified two-run replay snapshot while staging every
+    // bank's content-free EvaluatedImageReceiptV1.
+    let mut cache = MaterializedBackingSpanCacheV1::default();
+    cache.insert_boot_capture_snapshot(BootCaptureRunSnapshotV1 {
+        normalized_rom_sha256: replayed.normalized_rom_sha256,
+        instruction_budget: replayed.instruction_budget,
+        retired_instructions: replayed.retired_instructions,
+        rsp_launch_policy: replayed.rsp_launch_policy,
+        rsp_modeled_tasks: replayed.rsp_modeled_tasks,
+        superseded_banks: replayed.superseded_banks,
+        banks: replayed.banks,
+    });
+
     // Stage all evaluated-image receipts before publishing any facts to `facts`.
     let mut staged: Vec<(BootCaptureBankV1, EvaluatedImageReceiptV1)> =
         Vec::with_capacity(plan.banks_to_publish.len());
@@ -804,13 +897,15 @@ pub fn admit_boot_capture_receipt_reconciled(
             rsp_launch_policy: receipt.rsp_launch_policy,
             physical_start: bank.physical_start,
             byte_len,
+            generation: bank.generation,
         };
-        let evaluation = evaluate_materialized_image_v1(
+        let evaluation = evaluate_materialized_image_with_cache_v1(
             rom,
             facts,
             &source,
             &evaluator,
             MaterializedImageLimitsV1::default(),
+            Some(&mut cache),
         )
         .map_err(|error| BootCaptureError::RederivationFailed {
             bank: bank.bank.clone(),
@@ -835,10 +930,15 @@ pub fn admit_boot_capture_receipt_reconciled(
             va_end: bank.va_end,
             receipt: evaluated_receipt.clone(),
         });
+        let generation_suffix = if bank.generation == 0 {
+            String::new()
+        } else {
+            format!(", gen {}", bank.generation)
+        };
         let evidence_fact = facts.insert(Fact::Evidence {
             subject: BankAddr::new(&bank.bank, bank.va_start),
             note: format!(
-                "deterministic boot capture v1 ({} runs, budget {} instructions): physical [0x{:08x}, 0x{:08x}) -> VA [0x{:08x}, 0x{:08x}), sha256 {}",
+                "deterministic boot capture v1 ({} runs, budget {} instructions{generation_suffix}): physical [0x{:08x}, 0x{:08x}) -> VA [0x{:08x}, 0x{:08x}), sha256 {}",
                 receipt.deterministic_runs,
                 receipt.instruction_budget,
                 bank.physical_start,
@@ -895,11 +995,21 @@ pub fn admit_boot_capture_receipt_reconciled(
     })
 }
 
-pub(crate) fn rederive_boot_capture_physical_span_v1(
+pub(crate) fn run_verified_boot_capture_snapshot_v1(
     rom: &NormalizedRom,
+    config: BootCaptureConfigV1,
+) -> Result<BootCaptureRunSnapshotV1, BootCaptureError> {
+    let run = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
+    require_fill_independence(rom, config, &run)?;
+    Ok(run.snapshot)
+}
+
+pub(crate) fn extract_boot_capture_physical_span_v1(
+    snapshot: &BootCaptureRunSnapshotV1,
     config: BootCaptureConfigV1,
     physical_start: u32,
     byte_len: u32,
+    generation: u32,
 ) -> Result<Vec<u8>, BootCaptureError> {
     if byte_len == 0 || !physical_start.is_multiple_of(4) || !byte_len.is_multiple_of(4) {
         return Err(BootCaptureError::UnalignedBankGeometry {
@@ -924,10 +1034,12 @@ pub(crate) fn rederive_boot_capture_physical_span_v1(
             byte_len,
         });
     }
-    let run = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
-    require_fill_independence(rom, config, &run)?;
-    IsolatedRun::require_admissible(run.superseded_banks)?;
-    for bank in run.snapshot.banks {
+    for bank in &snapshot.banks {
+        // Containment slicing is strictly confined to the requested generation
+        // so trimmed sub-spans can never pull bytes from another generation.
+        if bank.generation != generation {
+            continue;
+        }
         let bank_len = bank.va_end - bank.va_start;
         let Some(bank_phys_end) = bank.physical_start.checked_add(bank_len) else {
             continue;
@@ -941,10 +1053,58 @@ pub(crate) fn rederive_boot_capture_physical_span_v1(
     Err(BootCaptureError::RederivationFailed {
         bank: format!("physical@0x{physical_start:08x}"),
         detail: format!(
-            "deterministic boot capture under budget {} ({:?}) did not materialize exact executable physical bank [0x{physical_start:08x}, 0x{physical_end:08x})",
+            "deterministic boot capture under budget {} ({:?}) did not materialize exact executable physical bank [0x{physical_start:08x}, 0x{physical_end:08x}) at generation {generation}",
             config.instruction_budget, config.rsp_launch_policy
         ),
     })
+}
+
+pub(crate) fn rederive_boot_capture_physical_span_v1(
+    rom: &NormalizedRom,
+    config: BootCaptureConfigV1,
+    physical_start: u32,
+    byte_len: u32,
+    generation: u32,
+) -> Result<Vec<u8>, BootCaptureError> {
+    if byte_len == 0 || !physical_start.is_multiple_of(4) || !byte_len.is_multiple_of(4) {
+        return Err(BootCaptureError::UnalignedBankGeometry {
+            bank: format!("physical@0x{physical_start:08x}"),
+            va_start: 0,
+            va_end: byte_len,
+            physical_start,
+            byte_len: byte_len as usize,
+        });
+    }
+    let Some(physical_end) = physical_start.checked_add(byte_len) else {
+        return Err(BootCaptureError::OutOfRdramPhysicalSpan {
+            bank: format!("physical@0x{physical_start:08x}"),
+            physical_start,
+            byte_len,
+        });
+    };
+    if physical_end > MAX_BOOT_CAPTURE_RDRAM_BYTES {
+        return Err(BootCaptureError::OutOfRdramPhysicalSpan {
+            bank: format!("physical@0x{physical_start:08x}"),
+            physical_start,
+            byte_len,
+        });
+    }
+    let snapshot = run_verified_boot_capture_snapshot_v1(rom, config)?;
+    extract_boot_capture_physical_span_v1(&snapshot, config, physical_start, byte_len, generation)
+}
+
+fn validate_superseded_bank_count(
+    superseded_banks: u32,
+    bank_count: usize,
+) -> Result<(), BootCaptureError> {
+    let count = superseded_banks as usize;
+    if count > bank_count || count > MAX_TOTAL_GENERATIONS {
+        return Err(BootCaptureError::InvalidSupersededBankCount {
+            superseded_banks,
+            bank_count,
+        });
+    }
+    Ok(())
 }
 
 fn validate_captured_banks(banks: &[BootCaptureBankV1]) -> Result<(), BootCaptureError> {
@@ -2631,7 +2791,8 @@ fn execute_boot_capture_run_isolated(
         final_translation: &final_translation,
         fences: &fences,
     })?;
-    let (banks, superseded_banks) = ledger.finish(live_banks)?;
+    let (banks, superseded_banks, executed_vas_by_bank) =
+        ledger.finish(live_banks, &executed_by_pa)?;
 
     if banks.is_empty() {
         if let Some((fault_pc, detail)) = pending_rsp_launch_fault {
@@ -2657,10 +2818,8 @@ fn execute_boot_capture_run_isolated(
             },
         )
     });
-    let executed_va_by_pa: BTreeMap<u32, u32> = executed_by_pa
-        .into_iter()
-        .map(|(pa, obs)| (pa, obs.virtual_pc))
-        .collect();
+    let superseded_banks = u32::try_from(superseded_banks)
+        .expect("superseded bank count fits within MAX_TOTAL_GENERATIONS");
     Ok(IsolatedRun {
         snapshot: BootCaptureRunSnapshotV1 {
             normalized_rom_sha256: rom.sha256.clone(),
@@ -2668,11 +2827,11 @@ fn execute_boot_capture_run_isolated(
             retired_instructions,
             rsp_launch_policy,
             rsp_modeled_tasks,
+            superseded_banks,
             banks,
         },
         read,
-        superseded_banks,
-        executed_va_by_pa,
+        executed_vas_by_bank,
         guest_written,
     })
 }
@@ -3867,6 +4026,7 @@ mod tests {
             retired_instructions: 100,
             rsp_launch_policy: RspLaunchPolicyV1::StopAtFirstLaunch,
             rsp_modeled_tasks: 0,
+            superseded_banks: 0,
             banks,
         };
 
@@ -4976,38 +5136,80 @@ mod tests {
             assert_eq!((bank.va_start, bank.va_end), (SLOT, SLOT + 12));
             assert_eq!(bank.seed_roots, [SLOT]);
         }
+        assert!(receipt.is_generational());
+        assert_eq!(receipt.superseded_banks, 1);
         let json = serde_json::to_string(&receipt).unwrap();
         assert!(json.contains("\"generation\":1") && !json.contains("\"generation\":0"));
+        assert!(json.contains("\"superseded_banks\":1"));
         assert_eq!(
             serde_json::from_str::<BootCaptureReceiptV1>(&json).unwrap(),
             receipt
         );
 
-        // Nothing downstream selects a generation, so admission refuses, also
-        // when the later generation is stripped from the receipt.
-        assert_eq!(
-            admit(&rom, &receipt),
-            Err(BootCaptureError::GenerationalAdmissionUnsupported {
-                superseded_banks: 1
-            })
-        );
-        let mut first_only = receipt.clone();
-        first_only.banks.truncate(1);
-        assert_eq!(
-            admit(&rom, &first_only),
-            Err(BootCaptureError::GenerationalAdmissionUnsupported {
-                superseded_banks: 1
-            })
-        );
+        // Both generations admit cleanly with distinct generation-bound evaluators.
+        assert_eq!(admit(&rom, &receipt), Ok(2));
+        let g0_bytes = rederive_boot_capture_physical_span_v1(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+            0x0020_0000,
+            12,
+            0,
+        )
+        .unwrap();
+        let g1_bytes = rederive_boot_capture_physical_span_v1(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+            0x0020_0000,
+            12,
+            1,
+        )
+        .unwrap();
+        assert_eq!(g0_bytes, receipt.banks[0].bytes);
+        assert_eq!(g1_bytes, receipt.banks[1].bytes);
+        assert_ne!(g0_bytes, g1_bytes);
         assert!(matches!(
             rederive_boot_capture_physical_span_v1(
                 &rom,
                 BootCaptureConfigV1::stop_at_first_launch(4_096),
                 0x0020_0000,
                 12,
+                2,
             ),
-            Err(BootCaptureError::GenerationalAdmissionUnsupported { .. })
+            Err(BootCaptureError::RederivationFailed { .. })
         ));
+
+        // Stripping the later generation or forging superseded_banks fails rederivation.
+        let mut first_only = receipt.clone();
+        first_only.banks.truncate(1);
+        assert_eq!(
+            admit(&rom, &first_only),
+            Err(BootCaptureError::RederivationMismatch {
+                bank: "boot_capture_80200000".to_owned()
+            })
+        );
+        let mut forged_non_gen = receipt.clone();
+        forged_non_gen.superseded_banks = 0;
+        assert_eq!(
+            admit(&rom, &forged_non_gen),
+            Err(BootCaptureError::RederivationMismatch {
+                bank: "boot_capture_80200000".to_owned()
+            })
+        );
+
+        // Tampering with a generation's bytes/digest fails validation or rederivation.
+        let mut tampered = receipt.clone();
+        tampered.banks[1].bytes[3] ^= 1;
+        assert!(matches!(
+            admit(&rom, &tampered),
+            Err(BootCaptureError::BankDigestMismatch { .. })
+        ));
+        tampered.banks[1].bytes_sha256 = sha256_hex(&tampered.banks[1].bytes);
+        assert_eq!(
+            admit(&rom, &tampered),
+            Err(BootCaptureError::RederivationMismatch {
+                bank: "boot_capture_80200000".to_owned()
+            })
+        );
 
         // Without the generations the two banks collide.
         let mut flat = receipt.clone();
@@ -5091,7 +5293,7 @@ mod tests {
     }
 
     #[test]
-    fn run_code_cleared_afterwards_is_captured_but_not_admitted() {
+    fn run_code_cleared_afterwards_is_admitted_as_generational() {
         let clear = vec![
             0x3c08_8020, // lui $t0, 0x8020
             0xad00_0000, // sw  $zero, 0($t0)
@@ -5099,10 +5301,17 @@ mod tests {
         ];
         let (rom, receipt) = capture_slot(&[load_and_call(0), clear]);
         assert_eq!(slot_images(&receipt), [("boot_capture_80200000", 0, 1)]);
+        assert_eq!(receipt.superseded_banks, 1);
+        assert!(receipt.is_generational());
+        assert_eq!(admit(&rom, &receipt), Ok(1));
+
+        // Forging superseded_banks = 0 on a cleared-afterwards receipt must fail.
+        let mut forged = receipt.clone();
+        forged.superseded_banks = 0;
         assert_eq!(
-            admit(&rom, &receipt),
-            Err(BootCaptureError::GenerationalAdmissionUnsupported {
-                superseded_banks: 1
+            admit(&rom, &forged),
+            Err(BootCaptureError::RederivationMismatch {
+                bank: "boot_capture_80200000".to_owned()
             })
         );
     }
@@ -5620,7 +5829,8 @@ mod tests {
         );
 
         // Negative control 2: a store over an already-executed KUSEG-aliased
-        // boot-phys word keeps both generations, and neither can be admitted.
+        // boot-phys word keeps both generations, and admission refuses because
+        // the generational banks alias resident boot physical memory.
         let mut overwrite_raw = raw.clone();
         put_u32(&mut overwrite_raw, 0x1040, 0x3c09_8000); // lui $t1, 0x8000
         put_u32(&mut overwrite_raw, 0x1044, 0xad20_0440); // sw  $zero, 0x0440($t1) (overwrites PA 0x440)
@@ -5640,10 +5850,10 @@ mod tests {
         assert_eq!(generations, [(0, 0x3c), (1, 0x00)]);
         let mut facts = FactDb::new();
         seed_synthetic_boot_bank_facts(&mut facts);
-        assert_eq!(
+        assert!(matches!(
             admit_boot_capture_receipt(&overwrite_rom, &mut facts, &receipt),
-            Err(BootCaptureError::GenerationalAdmissionUnsupported { superseded_banks: 1 })
-        );
+            Err(BootCaptureError::GenerationalBootPhysicalAlias { .. })
+        ));
     }
 
     #[test]

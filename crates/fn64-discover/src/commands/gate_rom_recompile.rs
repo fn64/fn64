@@ -54,15 +54,17 @@ use fn64_cpu_runtime_codegen::{
 };
 use fn64_discover::banks::BOOT_BANK;
 use fn64_discover::block_pack::{
-    emit_validated_block_pack_v2, materialize_block_pack_with_facts, BlockPackError, BlockPackV1,
-    MaterializedPackedBank, BLOCK_PACK_SCHEMA_V2, BLOCK_PACK_SCHEMA_V3,
+    emit_validated_block_pack_v3_with_cache, materialize_block_pack_with_facts, BlockPackError,
+    BlockPackV1, MaterializedPackedBank, BLOCK_PACK_SCHEMA_V2, BLOCK_PACK_SCHEMA_V3,
 };
 use fn64_discover::boot_capture::{
     admit_boot_capture_receipt_reconciled, validate_boot_capture_receipt, BootCaptureBankV1,
     BootCaptureReceiptV1,
 };
 use fn64_discover::catalog_transfer_fixed_point::{
-    compose_catalog_bound_direct_transfer_fixed_point_v1, CatalogTransferFixedPointLimitsV1,
+    compose_catalog_bound_direct_transfer_fixed_point_v1,
+    compose_catalog_bound_direct_transfer_fixed_point_with_boot_captures_v1,
+    CatalogTransferFixedPointLimitsV1,
 };
 use fn64_discover::closure::{
     classified_destinations, scoreboard, unbacked_target_stubs, unsupported_destination_audit_v1,
@@ -73,8 +75,10 @@ use fn64_discover::delta_vote::DeltaVoteConfig;
 use fn64_discover::dense_aot_pack::{build_dense_aot_pack_v1, DenseAotGenerationInput};
 use fn64_discover::facts::{FunctionEntryEvidence, ProofState};
 use fn64_discover::generation_topology::{
-    admitted_overlay_span_conflict_v1, build_generation_topology_v1, ResidentSpanConflictV1,
+    admitted_overlay_span_conflict_v1, build_generation_topology_v1,
+    build_generation_topology_with_boot_captures_v1, ResidentSpanConflictV1,
 };
+use fn64_discover::materialized_image::MaterializedBackingSpanCacheV1;
 use fn64_discover::overlay_load_mapping::{
     admitted_overlay_load_mappings_v1, arena_invalidation_ranges, per_slot_invalidation_ranges,
     proven_overlay_load_mappings_v1, OverlayLoadMappingV1,
@@ -86,7 +90,10 @@ use fn64_discover::overlay_recipe::{
 use fn64_discover::overlay_regions::OverlayRecovery;
 #[cfg(test)]
 use fn64_discover::overlay_regions::{recover_overlay_regions, SearchConfig};
-use fn64_discover::runtime_generation_catalog::build_backed_dense_generation_catalog_v1;
+use fn64_discover::runtime_generation_catalog::{
+    build_backed_dense_generation_catalog_v1,
+    build_backed_dense_generation_catalog_with_boot_captures_v1,
+};
 use fn64_discover::snapshot::{
     compose_materialized_banks_validated_v2_with_limits, MaterializedBankInput,
     MultiBankCompositionLimits, ValidatedComposedSnapshotsV2,
@@ -456,6 +463,7 @@ fn collect_whole_rom_block_pack(
     let snapshots = composed.snapshots();
     let mut emitted_pairs = Vec::with_capacity(snapshots.len());
     let mut unreached_overlay_banks = Vec::new();
+    let mut materialized_cache = MaterializedBackingSpanCacheV1::default();
 
     for (index, snapshot) in snapshots.iter().enumerate() {
         if snapshot.banks.len() != 1 {
@@ -465,7 +473,12 @@ fn collect_whole_rom_block_pack(
             ));
         }
         let expected_bank = &snapshot.banks[0].input.bank;
-        match emit_validated_block_pack_v2(composed, index, rom) {
+        match emit_validated_block_pack_v3_with_cache(
+            composed,
+            index,
+            rom,
+            &mut materialized_cache,
+        ) {
             Ok(pack) => {
                 if pack.banks.len() != 1 {
                     return Err(format!(
@@ -689,6 +702,10 @@ fn prepare_rom_recompile(
     // generations, so on the overlay path they compose as resident banks beside
     // the topology, which first proves no generation can write over them.
     let has_overlay_banks = physical.iter().any(|bank| bank.bank != BOOT_BANK);
+    let is_generational_capture =
+        boot_capture_receipt.is_some_and(BootCaptureReceiptV1::is_generational);
+    let has_generational_capture_banks =
+        is_generational_capture && !admitted_capture_banks.is_empty();
     let compose_start = std::time::Instant::now();
     let (composed, overlay_text, overlay_recovery_secs, overlay_recovery_reused) =
         if let (Some(recovery), true) = (overlay_recovery.as_deref(), has_overlay_banks) {
@@ -698,6 +715,16 @@ fn prepare_rom_recompile(
                 &physical,
                 &inputs,
                 recovery,
+                &admitted_capture_banks,
+                has_generational_capture_banks,
+            )?
+        } else if has_generational_capture_banks {
+            compose_catalog_bound_generational_capture_snapshots(
+                rom,
+                &facts,
+                &resident,
+                &physical,
+                &inputs,
                 &admitted_capture_banks,
             )?
         } else {
@@ -786,6 +813,75 @@ fn print_scoreboard(label: &str, board: &ClosureScoreboard) {
 /// Consumes the winning [`OverlayRecovery`] carried directly inside
 /// [`fn64_discover::DiscoveryOutcome::RecoveredOverlays`], eliminating duplicate
 /// ROM scans, re-normalization, and strategy/recovery mismatches by type.
+fn compose_catalog_bound_generational_capture_snapshots(
+    rom: &fn64_discover::NormalizedRom,
+    facts: &FactDb,
+    resident_name: &str,
+    physical: &[PhysicalBank],
+    inputs: &[MaterializedBankInput<'_>],
+    captured_banks: &[BootCaptureBankV1],
+) -> Result<(ValidatedComposedSnapshotsV2, TextExtents, f64, bool), String> {
+    let resident = physical
+        .iter()
+        .find(|bank| bank.bank == resident_name)
+        .ok_or_else(|| {
+            format!("generational boot-capture composition requires resident bank {resident_name:?}")
+        })?;
+    let dense_inputs = [DenseAotGenerationInput {
+        name: resident.bank.as_str(),
+        source_rom_start: resident.rom_start,
+        source_rom_end: resident.rom_end,
+        load_start: resident.va_start,
+        text_start: resident.va_start,
+        text_end: resident.va_end,
+        data_start: resident.va_end,
+        data_end: resident.va_end,
+        bss_start: resident.va_end,
+        bss_end: resident.va_end,
+    }];
+    let dense_pack = build_dense_aot_pack_v1(rom, &dense_inputs)
+        .map_err(|error| format!("building dense AOT pack for generational capture: {error:?}"))?;
+    let topology = build_generation_topology_with_boot_captures_v1(
+        rom,
+        &dense_pack,
+        resident_name,
+        ROM_RECOMPILE_RESIDENT_TAIL_IDENTITY_DOMAIN_V1,
+        &[],
+        captured_banks,
+    )
+    .map_err(|error| format!("building generational boot-capture topology: {error}"))?;
+    for bank in physical.iter().filter(|bank| bank.bank != resident_name) {
+        if let Some(conflict) = topology.resident_span_conflict_v1(bank.va_start, bank.va_end) {
+            return Err(format!(
+                "static resident bank {:?} [{:#010x}, {:#010x}) conflicts with generational boot-capture topology: {conflict:?}",
+                bank.bank, bank.va_start, bank.va_end
+            ));
+        }
+    }
+    let generation_catalog = build_backed_dense_generation_catalog_with_boot_captures_v1(
+        rom,
+        &dense_pack,
+        &topology,
+        captured_banks,
+    )
+    .map_err(|error| format!("building generational boot-capture runtime catalog: {error}"))?;
+    let catalog_fixed_point =
+        compose_catalog_bound_direct_transfer_fixed_point_with_boot_captures_v1(
+            rom,
+            facts,
+            inputs,
+            &dense_pack,
+            &topology,
+            &generation_catalog,
+            captured_banks,
+            CatalogTransferFixedPointLimitsV1::default(),
+        )
+        .map_err(|error| {
+            format!("composing catalog-bound generational boot-capture transfer closure: {error:?}")
+        })?;
+    Ok((catalog_fixed_point.into_validated(), TextExtents::new(), 0.0, false))
+}
+
 fn compose_catalog_bound_overlay_snapshots(
     rom: &fn64_discover::NormalizedRom,
     facts: &FactDb,
@@ -793,6 +889,7 @@ fn compose_catalog_bound_overlay_snapshots(
     inputs: &[MaterializedBankInput<'_>],
     recovery: &OverlayRecovery,
     captured_banks: &[BootCaptureBankV1],
+    is_generational_capture: bool,
 ) -> Result<(ValidatedComposedSnapshotsV2, TextExtents, f64, bool), String> {
     let overlay_recovery_secs = 0.0;
     let overlay_recovery_reused = true;
@@ -806,7 +903,7 @@ fn compose_catalog_bound_overlay_snapshots(
         .collect();
     let GateOverlayRecipes { recipes, source } =
         recover_gate_overlay_recipes(&rom.bytes, &recovery, &overlay_banks)?;
-    if !captured_banks.is_empty() {
+    if !captured_banks.is_empty() && !is_generational_capture {
         let load_only_arenas;
         let arenas = match source {
             GateOverlayRecipeSource::AdmittedSectionRecipes => &recipes,
@@ -921,32 +1018,64 @@ fn compose_catalog_bound_overlay_snapshots(
     // to be a fixed distinguishing tag for this gate's own resident-tail
     // generation identity, the same role `gate_wm2000_recompile`'s WM-specific
     // constant plays for its one hardcoded game.
-    let topology = build_generation_topology_v1(
-        rom,
-        &dense_pack,
-        BOOT_BANK,
-        ROM_RECOMPILE_RESIDENT_TAIL_IDENTITY_DOMAIN_V1,
-        &matched_recipes,
-    )
-    .map_err(|error| format!("building generation topology: {error}"))?;
-    for captured in captured_banks {
-        if let Some(conflict) = topology.resident_span_conflict_v1(captured.va_start, captured.va_end)
-        {
-            return Err(resident_capture_conflict(captured, conflict));
-        }
-    }
-    let generation_catalog = build_backed_dense_generation_catalog_v1(rom, &dense_pack, &topology)
+    let catalog_fixed_point = if is_generational_capture {
+        let topology = build_generation_topology_with_boot_captures_v1(
+            rom,
+            &dense_pack,
+            BOOT_BANK,
+            ROM_RECOMPILE_RESIDENT_TAIL_IDENTITY_DOMAIN_V1,
+            &matched_recipes,
+            captured_banks,
+        )
+        .map_err(|error| format!("building generation topology: {error}"))?;
+        let generation_catalog = build_backed_dense_generation_catalog_with_boot_captures_v1(
+            rom,
+            &dense_pack,
+            &topology,
+            captured_banks,
+        )
         .map_err(|error| format!("building runtime generation catalog: {error}"))?;
-    let catalog_fixed_point = compose_catalog_bound_direct_transfer_fixed_point_v1(
-        rom,
-        facts,
-        inputs,
-        &dense_pack,
-        &topology,
-        &generation_catalog,
-        CatalogTransferFixedPointLimitsV1::default(),
-    )
-    .map_err(|error| format!("composing catalog-bound overlay transfer closure: {error:?}"))?;
+        compose_catalog_bound_direct_transfer_fixed_point_with_boot_captures_v1(
+            rom,
+            facts,
+            inputs,
+            &dense_pack,
+            &topology,
+            &generation_catalog,
+            captured_banks,
+            CatalogTransferFixedPointLimitsV1::default(),
+        )
+        .map_err(|error| format!("composing catalog-bound overlay transfer closure: {error:?}"))?
+    } else {
+        let topology = build_generation_topology_v1(
+            rom,
+            &dense_pack,
+            BOOT_BANK,
+            ROM_RECOMPILE_RESIDENT_TAIL_IDENTITY_DOMAIN_V1,
+            &matched_recipes,
+        )
+        .map_err(|error| format!("building generation topology: {error}"))?;
+        for captured in captured_banks {
+            if let Some(conflict) =
+                topology.resident_span_conflict_v1(captured.va_start, captured.va_end)
+            {
+                return Err(resident_capture_conflict(captured, conflict));
+            }
+        }
+        let generation_catalog =
+            build_backed_dense_generation_catalog_v1(rom, &dense_pack, &topology)
+                .map_err(|error| format!("building runtime generation catalog: {error}"))?;
+        compose_catalog_bound_direct_transfer_fixed_point_v1(
+            rom,
+            facts,
+            inputs,
+            &dense_pack,
+            &topology,
+            &generation_catalog,
+            CatalogTransferFixedPointLimitsV1::default(),
+        )
+        .map_err(|error| format!("composing catalog-bound overlay transfer closure: {error:?}"))?
+    };
     Ok((
         catalog_fixed_point.into_validated(),
         text,
@@ -3894,6 +4023,7 @@ mod tests {
             retired_instructions: receipt.retired_instructions,
             rsp_launch_policy: receipt.rsp_launch_policy,
             rsp_modeled_tasks: receipt.rsp_modeled_tasks,
+            superseded_banks: receipt.superseded_banks,
             banks: receipt.banks.clone(),
         };
         let mut run2 = run1.clone();
@@ -4232,5 +4362,167 @@ mod tests {
         assert_eq!(seq_rederived, par_reused_z64);
         assert_eq!(seq_rederived, par_reused_v64);
         assert_eq!(seq_rederived, par_reused_n64);
+    }
+
+    #[test]
+    fn generational_boot_capture_slot_swap_closes_gate_and_isolates_generations() {
+        use fn64_discover::boot_capture::{run_deterministic_boot_capture, BootCaptureConfigV1};
+        use fn64_discover::facts::{function_entry_subject, BankAddr, CandidateDetector};
+
+        const BOOT_START: u32 = 0x8000_0400;
+        const SLOT: u32 = 0x8020_0000;
+        let put_u32 = |buf: &mut [u8], off: usize, word: u32| {
+            buf[off..off + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        let pi_load_and_call = |rom_off: u32| -> Vec<u32> {
+            vec![
+                0x3c08_a460,                      // lui $t0, 0xa460
+                0x3c09_0020,                      // lui $t1, 0x0020 (dram)
+                0xad09_0000,                      // sw  $t1, 0($t0)
+                0x3c09_1000,                      // lui $t1, 0x1000 (cart)
+                0x3529_0000 | (rom_off & 0xffff), // ori $t1, $t1, rom_off
+                0xad09_0004,                      // sw  $t1, 4($t0)
+                0x2409_000b,                      // addiu $t1, $zero, 11 (12 bytes)
+                0xad09_000c,                      // sw  $t1, 12($t0)
+                0x0c08_0000,                      // jal 0x8020_0000
+                0x0000_0000,                      // nop
+            ]
+        };
+
+        let build_slot_rom = |steps: &[Vec<u32>]| {
+            let mut raw = vec![0u8; 0x3000];
+            put_u32(&mut raw, 0x00, 0x8037_1240);
+            put_u32(&mut raw, 0x08, BOOT_START);
+            raw[0x20..0x24].copy_from_slice(b"GENA");
+            let mut boot_words = Vec::new();
+            for step in steps {
+                boot_words.extend_from_slice(step);
+            }
+            boot_words.push(0x03e0_0008); // jr $ra
+            boot_words.push(0x0000_0000); // nop
+            for (i, word) in boot_words.iter().enumerate() {
+                put_u32(&mut raw, 0x1000 + i * 4, *word);
+            }
+            // Image A at ROM 0x2000: addiu $v0, $zero, 1; jr $ra; nop
+            for (i, word) in [0x2402_0001u32, 0x03e0_0008, 0x0000_0000].iter().enumerate() {
+                put_u32(&mut raw, 0x2000 + i * 4, *word);
+            }
+            // Image B at ROM 0x2100: addiu $v0, $zero, 2; jr $ra; nop
+            for (i, word) in [0x2402_0002u32, 0x03e0_0008, 0x0000_0000].iter().enumerate() {
+                put_u32(&mut raw, 0x2100 + i * 4, *word);
+            }
+            fn64_discover::normalize(&raw).unwrap()
+        };
+
+        let make_boot_outcome = || {
+            let mut facts = FactDb::new();
+            let mapping = facts.insert(Fact::RomMapping {
+                bank: BOOT_BANK.to_owned(),
+                rom_space: RomAddressSpace::Physical,
+                rom_start: 0x1000,
+                rom_end: 0x2000,
+                va_start: BOOT_START,
+                va_end: BOOT_START + 0x1000,
+            });
+            facts
+                .conclude(
+                    format!("bank:{BOOT_BANK}"),
+                    ProofState::Proven,
+                    vec![mapping],
+                    "synthetic_boot",
+                )
+                .unwrap();
+            let entry = BankAddr::new(BOOT_BANK, BOOT_START);
+            let claim = facts.insert(Fact::FunctionEntryClaim {
+                target: entry.clone(),
+                detector: CandidateDetector::HardwareEntrypoint,
+                evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+                proposed_state: ProofState::Proven,
+            });
+            facts
+                .conclude(
+                    function_entry_subject(&entry),
+                    ProofState::Proven,
+                    vec![mapping, claim],
+                    "synthetic_boot_entry",
+                )
+                .unwrap();
+            fn64_discover::DiscoveryOutcome::BootBankOnly { facts }
+        };
+
+        // 1. Two-generation slot swap: Image A -> Image B at 0x8020_0000.
+        let rom = build_slot_rom(&[pi_load_and_call(0x2000), pi_load_and_call(0x2100)]);
+        let cold = prepare_rom_recompile(&rom, make_boot_outcome(), None).unwrap();
+        assert_eq!(cold.blocking_unsupported, 1);
+
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .unwrap();
+        assert!(receipt.is_generational());
+        assert_eq!(receipt.superseded_banks, 1);
+        assert_eq!(receipt.banks.len(), 2);
+
+        let prepared = prepare_rom_recompile(&rom, make_boot_outcome(), Some(&receipt)).unwrap();
+        assert_eq!(prepared.blocking_unsupported, 0);
+        assert_eq!(prepared.composed_bank_count, 3);
+        assert_eq!(prepared.whole_pack.schema_version, BLOCK_PACK_SCHEMA_V3);
+        assert_eq!(prepared.materialized.len(), 3);
+
+        // Each generation materialized its own distinct words under a distinct BankId.
+        let g0 = prepared
+            .materialized
+            .iter()
+            .find(|bank| bank.bank == "boot_capture_80200000")
+            .unwrap();
+        let g1 = prepared
+            .materialized
+            .iter()
+            .find(|bank| bank.bank == "boot_capture_80200000_g1")
+            .unwrap();
+        assert_ne!(g0.bank_id, g1.bank_id);
+        assert_eq!(g0.blocks[0].start_va, SLOT);
+        assert_eq!(g1.blocks[0].start_va, SLOT);
+        assert_eq!(g0.blocks[0].words, vec![0x2402_0001, 0x03e0_0008, 0x0000_0000]);
+        assert_eq!(g1.blocks[0].words, vec![0x2402_0002, 0x03e0_0008, 0x0000_0000]);
+
+        // Sharding and driver generation register all 3 distinct banks cleanly.
+        let mut bank_shards = Vec::new();
+        for (index, bank) in prepared.materialized.iter().enumerate() {
+            bank_shards.push(plan_bank_shards(bank, index).unwrap());
+        }
+        let flat_shards: Vec<BankShard> = bank_shards.iter().flatten().cloned().collect();
+        let units = plan_compile_units(&flat_shards);
+        let driver = render_driver_source(&units, &flat_shards, &prepared.materialized);
+        assert!(driver.contains("register_run_rom_bank_0"));
+        assert!(driver.contains("register_run_rom_bank_1"));
+        assert!(driver.contains("register_run_rom_bank_2"));
+
+        // Negative control: tampering with g1 digest or stripping g1 fails preparation.
+        let mut stripped = receipt.clone();
+        stripped.banks.truncate(1);
+        assert!(prepare_rom_recompile(&rom, make_boot_outcome(), Some(&stripped)).is_err());
+
+        // 2. Cleared-afterwards (1 bank, superseded_banks == 1) also closes cleanly.
+        let clear = vec![
+            0x3c08_8020, // lui $t0, 0x8020
+            0xad00_0000, // sw  $zero, 0($t0)
+            0xad00_0004, // sw  $zero, 4($t0)
+        ];
+        let cleared_rom = build_slot_rom(&[pi_load_and_call(0x2000), clear]);
+        let cleared_receipt = run_deterministic_boot_capture(
+            &cleared_rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .unwrap();
+        assert!(cleared_receipt.is_generational());
+        assert_eq!(cleared_receipt.superseded_banks, 1);
+        assert_eq!(cleared_receipt.banks.len(), 1);
+        let cleared_prepared =
+            prepare_rom_recompile(&cleared_rom, make_boot_outcome(), Some(&cleared_receipt))
+                .unwrap();
+        assert_eq!(cleared_prepared.blocking_unsupported, 0);
+        assert_eq!(cleared_prepared.materialized.len(), 2);
     }
 }

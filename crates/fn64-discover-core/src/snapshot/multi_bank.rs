@@ -442,7 +442,15 @@ pub fn compose_materialized_banks_validated_v2_with_limits(
     inputs: &[MaterializedBankInput<'_>],
     limits: MultiBankCompositionLimits,
 ) -> Result<ValidatedComposedSnapshotsV2, SnapshotError> {
-    compose_materialized_banks_catalog_bound_with_limits(rom, base_facts, inputs, &[], limits)
+    let mut cache = MaterializedBackingSpanCacheV1::default();
+    compose_materialized_banks_catalog_bound_with_limits(
+        rom,
+        base_facts,
+        inputs,
+        &[],
+        limits,
+        &mut cache,
+    )
 }
 
 /// Compose with move-only, catalog-bound authority for exact transfers whose
@@ -458,6 +466,30 @@ pub fn compose_materialized_banks_catalog_bound_v1(
     topology: &GenerationTopologyV1,
     catalog_definition_sha256: [u8; 32],
     capabilities: &[CatalogBoundExactTransferV1],
+) -> Result<ValidatedComposedSnapshotsV2, SnapshotError> {
+    let mut cache = MaterializedBackingSpanCacheV1::default();
+    compose_materialized_banks_catalog_bound_cached_v1(
+        rom,
+        base_facts,
+        inputs,
+        dense_pack,
+        topology,
+        catalog_definition_sha256,
+        capabilities,
+        &mut cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compose_materialized_banks_catalog_bound_cached_v1(
+    rom: &NormalizedRom,
+    base_facts: &FactDb,
+    inputs: &[MaterializedBankInput<'_>],
+    dense_pack: &DenseAotPackV1,
+    topology: &GenerationTopologyV1,
+    catalog_definition_sha256: [u8; 32],
+    capabilities: &[CatalogBoundExactTransferV1],
+    materialized_cache: &mut MaterializedBackingSpanCacheV1,
 ) -> Result<ValidatedComposedSnapshotsV2, SnapshotError> {
     let dense_pack_sha256 = dense_aot_pack_sha256_v1(dense_pack);
     if let Some(index) = capabilities.iter().position(|capability| {
@@ -476,6 +508,7 @@ pub fn compose_materialized_banks_catalog_bound_v1(
         inputs,
         capabilities,
         MultiBankCompositionLimits::default(),
+        materialized_cache,
     )
 }
 
@@ -485,6 +518,7 @@ pub(super) fn compose_materialized_banks_catalog_bound_with_limits(
     inputs: &[MaterializedBankInput<'_>],
     capabilities: &[CatalogBoundExactTransferV1],
     limits: MultiBankCompositionLimits,
+    materialized_cache: &mut MaterializedBackingSpanCacheV1,
 ) -> Result<ValidatedComposedSnapshotsV2, SnapshotError> {
     validate_unique_bank_names(inputs)?;
     let projection_index = check_multi_bank_limits(base_facts, inputs, limits)?;
@@ -502,6 +536,7 @@ pub(super) fn compose_materialized_banks_catalog_bound_with_limits(
                     seed_roots: input.seed_roots,
                 },
                 limits.materialized_image,
+                materialized_cache,
             )
         })
         .collect::<Result<_, _>>()?;
