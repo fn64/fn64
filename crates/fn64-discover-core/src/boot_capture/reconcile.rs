@@ -75,11 +75,20 @@ pub struct BootCaptureAdmissionV1 {
     /// serialized into receipt JSON). Downstream static tail trims MUST NOT
     /// trim `boot` at or below this word.
     pub boot_executed_max_pa: Option<u32>,
+    /// True when downstream composition MUST route admitted captured banks
+    /// through `GenerationTopologyV1` + `BackedPrecompiledGenerationCatalogV1`
+    /// (live SHA-256 verification + write-watch invalidation) rather than flat
+    /// unguarded resident admission. Set for generational receipts, non-neutral
+    /// V2 scripted-input receipts, in-boot-shadow captures
+    /// (`boot_trim_va_end.is_some()`), and captures that introduce competing
+    /// code into a proven swappable overlay slot.
+    pub requires_guarded_catalog: bool,
 }
 
 pub(super) struct ReconciliationPlan {
     pub(super) banks_to_publish: Vec<BootCaptureBankV1>,
     pub(super) reconciled_proven_banks: Vec<String>,
+    pub(super) requires_guarded_catalog: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -116,7 +125,7 @@ pub(super) fn plan_captured_bank_reconciliation(
     rom: &NormalizedRom,
     facts: &FactDb,
     receipt_banks: &[BootCaptureBankV1],
-    is_generational: bool,
+    initially_guarded_catalog: bool,
     boot_trim_va_end: Option<u32>,
     executed_vas_by_bank: &BTreeMap<String, BTreeSet<u32>>,
     guest_written: &WordBitmap,
@@ -149,6 +158,7 @@ pub(super) fn plan_captured_bank_reconciliation(
         .collect();
     let mut banks_to_publish = Vec::new();
     let mut reconciled_proven_banks = BTreeSet::new();
+    let mut requires_guarded_catalog = initially_guarded_catalog;
 
     for bank in receipt_banks {
         if existing_images.iter().any(|img| img.bank == bank.bank)
@@ -216,9 +226,11 @@ pub(super) fn plan_captured_bank_reconciliation(
 
         // Invariant 1: every captured code word inside ANY overlapping proven
         // bank must be covered by a proven bank that reconciled it — except
-        // that a generational capture may introduce competing code into a
-        // swappable overlay slot (composed downstream as its own BootCapture
-        // generation in GenerationTopologyV1 + BackedPrecompiledGenerationCatalogV1).
+        // that a capture may introduce competing code into a swappable overlay
+        // slot (when every overlapping proven bank covering that word is
+        // swappable), which promotes the admission to guarded catalog
+        // composition (`GenerationTopologyV1` +
+        // `BackedPrecompiledGenerationCatalogV1`).
         let mut unreconciled_swappable_indices = BTreeSet::new();
         for &code_va in &captured_analysis.code_words {
             let mut first_covering: Option<(usize, &ProvenBankImageV1)> = None;
@@ -239,8 +251,7 @@ pub(super) fn plan_captured_bank_reconciliation(
             if let Some((_, covering)) = first_covering {
                 if let Some(idx) = matched_idx {
                     reconciled_indices.insert(idx);
-                } else if is_generational
-                    && !covering_swappable_indices.is_empty()
+                } else if !covering_swappable_indices.is_empty()
                     && overlapping
                         .iter()
                         .enumerate()
@@ -253,20 +264,21 @@ pub(super) fn plan_captured_bank_reconciliation(
                 }
             }
         }
+        if !unreconciled_swappable_indices.is_empty() {
+            requires_guarded_catalog = true;
+        }
 
         for idx in &reconciled_indices {
             reconciled_proven_banks.insert(overlapping[*idx].bank.clone());
         }
 
         // Subtract every reconciled or non-swappable overlapping proven VA
-        // interval from the captured span, keeping any competing generational
-        // swappable-slot span intact so it publishes as a distinct generation.
+        // interval from the captured span, keeping any competing swappable-slot
+        // span intact so it publishes as a distinct catalog-guarded generation.
         let intervals_to_subtract = overlapping
             .iter()
             .enumerate()
-            .filter(|(idx, _)| {
-                !is_generational || !unreconciled_swappable_indices.contains(idx)
-            })
+            .filter(|(idx, _)| !unreconciled_swappable_indices.contains(idx))
             .map(|(_, img)| (img.va_start, img.va_end));
         let uncovered = subtract_intervals(bank.va_start, bank.va_end, intervals_to_subtract);
         for (seg_start, seg_end) in uncovered {
@@ -307,6 +319,7 @@ pub(super) fn plan_captured_bank_reconciliation(
     Ok(ReconciliationPlan {
         banks_to_publish,
         reconciled_proven_banks: reconciled_proven_banks.into_iter().collect(),
+        requires_guarded_catalog,
     })
 }
 
@@ -326,6 +339,12 @@ fn is_swappable_proven_bank(
     existing_images: &[ProvenBankImageV1],
     proven: &ProvenBankImageV1,
 ) -> bool {
+    // Resident `boot` is never a swappable overlay bank; any unexecuted stale
+    // tail trim is validated explicitly before reconciliation via
+    // `validate_resident_boot_prefix_trim`.
+    if proven.bank == BOOT_BANK {
+        return false;
+    }
     !facts.proven_activation_load_addresses(&proven.bank).is_empty()
         || existing_images.iter().any(|other| {
             other.bank != proven.bank
@@ -1358,13 +1377,16 @@ mod tests {
 
         let admission = admit_boot_capture_receipt_reconciled(&rom, &mut facts, &receipt).unwrap();
         assert_eq!(admission.reconciled_proven_banks, vec!["recovered_overlay_1"]);
+        assert!(!admission.requires_guarded_catalog);
         assert_eq!(admission.admitted_banks.len(), 1);
         assert_eq!(admission.admitted_banks[0].bank.bank, "boot_capture_80200000");
         assert_eq!(admission.admitted_banks[0].bank.va_start, PAYLOAD_VA);
         assert_eq!(admission.admitted_banks[0].bank.va_end, PAYLOAD_VA + 0x20);
 
-        // Without `recovered_overlay_1` (only mismatching `recovered_overlay_0`),
-        // captured code in 0x8020_0020..0x8020_0030 is unreconciled -> MUST REJECT!
+        // Without `recovered_overlay_1` (only mismatching swappable `recovered_overlay_0`),
+        // competing code in the swappable overlay slot promotes to guarded catalog
+        // admission (`requires_guarded_catalog == true`) and keeps the competing span
+        // intact so `BackedPrecompiledGenerationCatalogV1` guards both generations.
         let mut facts_missing_active = FactDb::new();
         insert_proven_rom_bank(
             &mut facts_missing_active,
@@ -1375,7 +1397,28 @@ mod tests {
             PAYLOAD_VA + 0x40,
             true,
         );
-        let err = admit_boot_capture_receipt_reconciled(&rom, &mut facts_missing_active, &receipt)
+        let promoted =
+            admit_boot_capture_receipt_reconciled(&rom, &mut facts_missing_active, &receipt)
+                .unwrap();
+        assert!(promoted.requires_guarded_catalog);
+        assert!(promoted.reconciled_proven_banks.is_empty());
+        assert_eq!(promoted.admitted_banks.len(), 1);
+        assert_eq!(promoted.admitted_banks[0].bank.va_start, PAYLOAD_VA);
+        assert_eq!(promoted.admitted_banks[0].bank.va_end, PAYLOAD_VA + 0x38);
+
+        // Negative control: when the overlapping proven bank is NON-swappable,
+        // mismatched code MUST still fail closed with `OverlapsProvenBank`.
+        let mut facts_non_swappable = FactDb::new();
+        insert_proven_rom_bank(
+            &mut facts_non_swappable,
+            "resident_proven_0",
+            CODE_ROM_OFFSET + 0x1000,
+            CODE_ROM_OFFSET + 0x1020,
+            PAYLOAD_VA + 0x20,
+            PAYLOAD_VA + 0x40,
+            false,
+        );
+        let err = admit_boot_capture_receipt_reconciled(&rom, &mut facts_non_swappable, &receipt)
             .unwrap_err();
         assert!(matches!(err, BootCaptureError::OverlapsProvenBank { .. }));
     }
@@ -1711,6 +1754,154 @@ mod tests {
             admit_boot_capture_receipt_reconciled(&rom, &mut mismatch_facts, &receipt),
             Err(BootCaptureError::OverlapsProvenBank { existing_bank, .. })
                 if existing_bank == "mismatched_prefix"
+        ));
+    }
+
+    #[test]
+    fn batch6a_swappable_overlay_promotion_enforces_boot_physical_immutability_and_resident_boot_protection()
+    {
+        // Build a synthetic non-generational (`superseded_banks == 0`,
+        // `generation == 0`) V1 Neutral ROM that:
+        //   1. Installs a KUSEG TLB alias (`0x0020_0400 -> PA 0x0000_0400`,
+        //      physically aliasing resident `boot`) and calls `0x0020_04c0`.
+        //   2. PI-DMAs a payload from ROM 0x2000 to `PAYLOAD_VA` (`0x8020_0000`)
+        //      and calls `PAYLOAD_VA`.
+        const ALIAS_VA: u32 = 0x0020_04c0;
+        let mut raw = vec![0u8; 0x10_000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, ENTRY_VA);
+
+        let dram_phys = PAYLOAD_VA & 0x1fff_ffff;
+        let cart_addr = 0x1000_0000 | CODE_ROM_OFFSET;
+        let boot_words: &[u32] = &[
+            0x27bd_fff0, // addiu $sp, $sp, -16
+            0xafbf_000c, // sw    $ra, 12($sp)
+            // Map KUSEG 0x0020_0000..0x0020_1000 -> PA 0x0000_0000..0x0000_1000 (aliases boot!).
+            0x4080_2800, // mtc0  $zero, PageMask (4 KiB pages)
+            0x3c08_0020, // lui   $t0, 0x0020 (EntryHi VPN2 = 0x0020_0000)
+            0x4088_5000, // mtc0  $t0, EntryHi
+            0x2408_001b, // addiu $t0, $zero, 0x1b (EntryLo0: PFN=0, C=3, D=0, V=1, G=1)
+            0x4088_1000, // mtc0  $t0, EntryLo0
+            0x2408_0001, // addiu $t0, $zero, 0x01 (EntryLo1: invalid, G=1)
+            0x4088_1800, // mtc0  $t0, EntryLo1
+            0x4080_0000, // mtc0  $zero, Index (slot 0)
+            0x4200_0002, // tlbwi
+            // Call KUSEG alias of resident boot routine at 0x0020_04c0.
+            0x3c08_0020, // lui   $t0, 0x0020
+            0x3508_04c0, // ori   $t0, $t0, 0x04c0
+            0x0100_f809, // jalr  $ra, $t0
+            0x0000_0000, // nop
+            // PI DMA 16 bytes from ROM 0x2000 to 0x8020_0000.
+            0x3c08_a460, // lui   $t0, 0xa460 (PI_BASE)
+            0x3c09_0000 | (dram_phys >> 16),
+            0x3529_0000 | (dram_phys & 0xffff),
+            0xad09_0000, // sw    $t1, 0($t0) -> PI_DRAM_ADDR
+            0x3c09_0000 | (cart_addr >> 16),
+            0x3529_0000 | (cart_addr & 0xffff),
+            0xad09_0004, // sw    $t1, 4($t0) -> PI_CART_ADDR
+            0x2409_000f, // addiu $t1, $zero, 15 (16 bytes)
+            0xad09_000c, // sw    $t1, 12($t0) -> PI_WR_LEN
+            jal(PAYLOAD_VA),
+            0x0000_0000, // nop
+            0x8fbf_000c, // lw    $ra, 12($sp)
+            0x27bd_0010, // addiu $sp, $sp, 16
+            0x03e0_0008, // jr    $ra
+            0x0000_0000, // nop
+        ];
+        for (i, &w) in boot_words.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        // Resident boot helper at VA 0x8000_04c0 (ROM 0x10c0, PA 0x4c0), called via KUSEG 0x0020_04c0.
+        put_u32(&mut raw, 0x10c0, 0x2402_0077); // addiu $v0, $zero, 0x77
+        put_u32(&mut raw, 0x10c4, 0x03e0_0008); // jr    $ra
+        put_u32(&mut raw, 0x10c8, 0x0000_0000); // nop
+        // Payload at ROM 0x2000 -> VA 0x8020_0000:
+        put_u32(&mut raw, CODE_ROM_OFFSET as usize, 0x2402_002a);
+        put_u32(&mut raw, CODE_ROM_OFFSET as usize + 4, 0x03e0_0008);
+        put_u32(&mut raw, CODE_ROM_OFFSET as usize + 8, 0x0000_0000);
+        put_u32(&mut raw, CODE_ROM_OFFSET as usize + 12, 0x0000_0000);
+
+        let rom = normalize(&raw).expect("synthetic ROM normalizes");
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(10_000),
+        )
+        .unwrap();
+        assert!(!receipt.requires_guarded_catalog_admission());
+        assert_eq!(receipt.superseded_banks, 0);
+        assert!(receipt.banks.iter().any(|b| b.va_start <= ALIAS_VA && ALIAS_VA < b.va_end));
+        assert!(receipt.banks.iter().any(|b| b.va_start == PAYLOAD_VA));
+
+        // 1. Without a conflicting swappable overlay, the V1 Neutral receipt stays
+        //    on the flat resident path (`requires_guarded_catalog == false`).
+        let mut resident_facts = FactDb::new();
+        let resident_adm =
+            admit_boot_capture_receipt_reconciled(&rom, &mut resident_facts, &receipt).unwrap();
+        assert!(!resident_adm.requires_guarded_catalog);
+
+        // 2. When a swappable `recovered_overlay_0` conflicts with `PAYLOAD_VA`,
+        //    reconciliation promotes `requires_guarded_catalog = true`, which MUST
+        //    re-verify resident `boot` physical immutability and reject the KUSEG
+        //    boot alias with `GenerationalBootPhysicalAlias` BEFORE mutating `facts`.
+        let mut alias_conflict_facts = FactDb::new();
+        insert_proven_rom_bank(
+            &mut alias_conflict_facts,
+            "recovered_overlay_0",
+            CODE_ROM_OFFSET + 0x1000,
+            CODE_ROM_OFFSET + 0x1010,
+            PAYLOAD_VA,
+            PAYLOAD_VA + 0x10,
+            true,
+        );
+        let before = alias_conflict_facts.proven_bank_images();
+        let err =
+            admit_boot_capture_receipt_reconciled(&rom, &mut alias_conflict_facts, &receipt)
+                .unwrap_err();
+        assert!(
+            matches!(err, BootCaptureError::GenerationalBootPhysicalAlias { .. }),
+            "promoted swappable-overlay capture must reject KUSEG resident boot alias with GenerationalBootPhysicalAlias, got {err:?}"
+        );
+        assert_eq!(
+            alias_conflict_facts.proven_bank_images(),
+            before,
+            "failed admission must not mutate FactDb"
+        );
+
+        // 3. `is_swappable_proven_bank` MUST always return false for `BOOT_BANK`,
+        //    even if another proven bank overlaps `boot` in `existing_images`.
+        let boot_img = ProvenBankImageV1 {
+            bank: BOOT_BANK.to_owned(),
+            va_start: ENTRY_VA,
+            va_end: ENTRY_VA + 0x1000,
+            backing: BankBackingV1::RomAffine {
+                rom_space: RomAddressSpace::Physical,
+                rom_start: 0x1000,
+                rom_end: 0x2000,
+            },
+        };
+        let overlapping_ov = ProvenBankImageV1 {
+            bank: "recovered_overlay_0".to_owned(),
+            va_start: ENTRY_VA + 0x800,
+            va_end: ENTRY_VA + 0x1000,
+            backing: BankBackingV1::RomAffine {
+                rom_space: RomAddressSpace::Physical,
+                rom_start: 0x2000,
+                rom_end: 0x2800,
+            },
+        };
+        let empty_facts = FactDb::new();
+        assert!(
+            !is_swappable_proven_bank(
+                &empty_facts,
+                &[boot_img.clone(), overlapping_ov.clone()],
+                &boot_img,
+            ),
+            "BOOT_BANK must never be classified as swappable"
+        );
+        assert!(is_swappable_proven_bank(
+            &empty_facts,
+            &[boot_img, overlapping_ov.clone()],
+            &overlapping_ov,
         ));
     }
 }

@@ -1008,9 +1008,10 @@ pub fn run_boot_capture_ladder(
 /// `facts`, reconciliation verifies physical backing compatibility and exact
 /// code/CFG agreement over the intersection (failing closed with
 /// [`BootCaptureError::OverlapsProvenBank`] on any disagreement over a
-/// non-swappable proven bank or any non-generational swappable overlap) and
-/// publishes reconciled/trimmed captured spans. Generational captures that
-/// alias resident `boot` physical memory fail closed with
+/// non-swappable proven bank), promotes unreconciled swappable-overlay overlaps
+/// to guarded catalog admission (`requires_guarded_catalog = true`), and
+/// publishes reconciled/trimmed captured spans. Any guarded-catalog capture
+/// that aliases resident `boot` physical memory fails closed with
 /// [`BootCaptureError::GenerationalBootPhysicalAlias`].
 pub fn admit_boot_capture_receipt(
     rom: &NormalizedRom,
@@ -1161,21 +1162,28 @@ pub fn admit_boot_capture_receipt_reconciled(
 
     let effective_boot_phys_end = boot_trim_va_end
         .map_or(boot_phys_end, |split| boot_phys_start + (split - boot_va_start));
+    let ensure_boot_physical_immutability =
+        |banks: &[BootCaptureBankV1]| -> Result<(), BootCaptureError> {
+            for bank in banks {
+                let physical_end = bank.physical_start + (bank.va_end - bank.va_start);
+                if bank.physical_start < effective_boot_phys_end && boot_phys_start < physical_end
+                {
+                    return Err(BootCaptureError::GenerationalBootPhysicalAlias {
+                        bank: bank.bank.clone(),
+                        physical_start: bank.physical_start,
+                        physical_end,
+                        boot_physical_start: boot_phys_start,
+                        boot_physical_end: effective_boot_phys_end,
+                    });
+                }
+            }
+            Ok(())
+        };
+
     let use_guarded_catalog_admission =
         requires_catalog_admission || boot_trim_va_end.is_some();
     if use_guarded_catalog_admission {
-        for bank in &receipt.banks {
-            let physical_end = bank.physical_start + (bank.va_end - bank.va_start);
-            if bank.physical_start < effective_boot_phys_end && boot_phys_start < physical_end {
-                return Err(BootCaptureError::GenerationalBootPhysicalAlias {
-                    bank: bank.bank.clone(),
-                    physical_start: bank.physical_start,
-                    physical_end,
-                    boot_physical_start: boot_phys_start,
-                    boot_physical_end: effective_boot_phys_end,
-                });
-            }
-        }
+        ensure_boot_physical_immutability(&receipt.banks)?;
     }
 
     let plan = reconcile::plan_captured_bank_reconciliation(
@@ -1187,6 +1195,14 @@ pub fn admit_boot_capture_receipt_reconciled(
         &replay_run.executed_vas_by_bank,
         &replay_run.guest_written,
     )?;
+
+    // Swappable-overlay promotion (`plan.requires_guarded_catalog`) must still
+    // enforce the exact same resident `boot` physical-immutability guard
+    // before mutating `facts`.
+    let requires_guarded_catalog = use_guarded_catalog_admission || plan.requires_guarded_catalog;
+    if requires_guarded_catalog && !use_guarded_catalog_admission {
+        ensure_boot_physical_immutability(&plan.banks_to_publish)?;
+    }
 
     let rom_end = u32::try_from(rom.len()).map_err(|_| BootCaptureError::RederivationFailed {
         bank: receipt.banks[0].bank.clone(),
@@ -1354,6 +1370,7 @@ pub fn admit_boot_capture_receipt_reconciled(
         reconciled_proven_banks: plan.reconciled_proven_banks,
         boot_trim_va_end,
         boot_executed_max_pa: replay_run.boot_executed_max_pa,
+        requires_guarded_catalog,
     })
 }
 

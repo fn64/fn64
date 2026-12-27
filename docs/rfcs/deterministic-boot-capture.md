@@ -198,15 +198,18 @@ capture holds at most `MAX_TOTAL_GENERATIONS` (32) superseded banks, and as
 many banks past generation 0. Past either cap it fails with
 `BootCaptureError::GenerationCapExceeded`.
 
-**Generational, scripted-input, and in-boot-shadow guarded admission.** Receipts
+**Generational, scripted-input, in-boot-shadow, and swappable-overlay guarded admission.** Receipts
 with `superseded_banks > 0` or any bank past generation 0
 (`BootCaptureReceiptV1::is_generational()`), **all** non-neutral
 (`BootInputScheduleV1::TitleAdvanceV1`) V2 receipts even when
 `superseded_banks == 0`
-(`BootCaptureReceiptV1::requires_guarded_catalog_admission()`), and receipts
+(`BootCaptureReceiptV1::requires_guarded_catalog_admission()`), receipts
 containing an in-boot-shadow overlay that supersedes `boot`'s unexecuted
-trailing data/BSS portion (`BootCaptureAdmissionV1::boot_trim_va_end.is_some()`)
-are admitted exclusively through the guarded generation catalog —
+trailing data/BSS portion (`BootCaptureAdmissionV1::boot_trim_va_end.is_some()`),
+and V1 `Neutral` receipts that introduce competing code over a proven swappable
+overlay slot (`BootCaptureAdmissionV1::requires_guarded_catalog`) or compose
+beside an unbounded `LoadOnlyFallback` / conflicting admitted overlay arena are
+admitted exclusively through the guarded generation catalog —
 `MaterializationEvaluatorV1::DeterministicBootCaptureV1` (V1 Neutral) or
 `DeterministicBootCaptureV2` (V2 non-neutral, keyed by `input_schedule`,
 `generation`, `physical_start`, and `byte_len`), and composed via
@@ -214,10 +217,11 @@ are admitted exclusively through the guarded generation catalog —
 `BackedPrecompiledGenerationCatalogV1` (`CodeOrigin::BootCapture`, live
 SHA-256 activation verification + write-watch invalidation) +
 `compose_catalog_bound_direct_transfer_fixed_point_with_boot_captures_v1` —
-and never through unguarded flat resident admission, because scripted-input
-and in-boot-shadow banks may only load dynamically at play time. Only V1
-`Neutral` receipts with `superseded_banks == 0`, all banks at generation 0, and
-zero in-boot-shadow overlap keep the resident fast-path unchanged. During span
+and never through unguarded flat resident admission, because scripted-input,
+in-boot-shadow, and swappable-overlay banks may only load dynamically at play
+time. Only V1 `Neutral` receipts with `superseded_banks == 0`, all banks at
+generation 0, zero in-boot-shadow overlap, and disjointness from every admitted
+overlay arena keep the resident fast-path unchanged. During span
 extraction, only spans genuinely anchored inside `boot_va` may grow inside
 `boot_va` (bounded strictly above `boot_executed_max_pa`); anchors outside
 `boot_va` never grow backward into `boot_va`. Before trimming `boot`'s
@@ -275,7 +279,7 @@ NormalizedRom (.z64)
 
 1. **Content-free `FactDb` and `BlockPackV1`:** `MaterializationEvaluatorV1::DeterministicBootCaptureV1 { instruction_budget, rsp_launch_policy, physical_start, byte_len, generation }` (for V1 `Neutral` captures) and `MaterializationEvaluatorV1::DeterministicBootCaptureV2 { instruction_budget, rsp_launch_policy, input_schedule, physical_start, byte_len, generation }` (for V2 non-neutral captures, rejecting `Neutral`) let `evaluate_materialized_image_v1` and `rederive_materialized_image_v1` (`crates/fn64-discover-core/src/materialized_image.rs`) deterministically re-derive each generation's captured bank bytes (and reconciled same-generation sub-spans) directly from `NormalizedRom`. Containment slicing is strictly confined to the requested `generation` so a trimmed sub-span can never pull bytes from a different generation. Consequently, neither `FactDb` (`Fact::EvaluatedImage`) nor `BlockPackV1` (`BLOCK_PACK_SCHEMA_V3` `BankBackingSpanV1::Materialized`) embeds raw captured bytes, and tampering with `bytes`, `bytes_sha256`, `generation`, `superseded_banks`, `schema`, or `input_schedule` in a receipt JSON is caught by validation and re-derivation mismatch during admission and snapshot composition.
 2. **Cross-bank closure to zero `unsupported`:** For V1 `Neutral` non-generational receipts, `BOOT_BANK` and the reconciled admitted captured bank(s) compose through `compose_materialized_banks_validated_v2_with_limits`; for generational receipts (`BootCaptureReceiptV1::is_generational()`) and ALL V2 non-neutral receipts (`BootCaptureReceiptV1::requires_guarded_catalog_admission()`) with published captured banks, `BOOT_BANK` and the reconciled admitted captured generations compose exclusively through `build_generation_topology_with_boot_captures_v1` + `build_backed_dense_generation_catalog_with_boot_captures_v1` + `compose_catalog_bound_direct_transfer_fixed_point_with_boot_captures_v1`, isolating conflicting generations while resolving unambiguous or physically-compatible transfers and driving `unsupported` destinations to `0`.
-3. **Overlap reconciliation & composition beside recovered overlays (`#765f`):** Admission reconciles a captured bank that overlaps one or more pre-existing proven bank images (such as a `boot_tlb_alias` view or an active `recovered_overlay` bank) only after verifying compatible physical backing and exact code/CFG agreement over the intersection (exact byte equality, or guest-written non-code `.data` mutations absent from both captured and proven CFG code with identical value-set-closed CFGs on both images). Every non-swappable overlapping proven bank must reconcile for both resident and generational captures (failing closed with `OverlapsProvenBank` on any disagreement), and reconciled overlaps publish only disjoint non-overlapping captured code spans as trimmed `DeterministicBootCaptureV1` sub-spans preserving `generation` (dropping non-code `.bss`/heap tails). When discovery selects `RecoveredOverlays` and proves overlay banks, non-generational captured banks join `compose_catalog_bound_overlay_snapshots` as resident banks beside `GenerationTopologyV1` after `GenerationTopologyV1::resident_span_conflict_v1` and `admitted_overlay_span_conflict_v1` prove physical disjointness from every generation's invalidation interval and every admitted overlay's load arena (any unproved competing code in a swappable overlay slot fails closed with `OverlapsProvenBank`). Generational captured banks instead enter `GenerationTopologyV1` (`CatalogGenerationRoleV1::BootCapture`) and `BackedPrecompiledGenerationCatalogV1` (`CodeOrigin::BootCapture`) directly alongside the recovered overlays — reconciling matching proven overlays while admitting competing generational code in swappable overlay slots as distinct generations and enforcing `AmbiguousImageIdentity`, `InconsistentOverlappingMappings`, and resident-boot physical isolation.
+3. **Overlap reconciliation & composition beside recovered overlays (`#765f`):** Admission reconciles a captured bank that overlaps one or more pre-existing proven bank images (such as a `boot_tlb_alias` view or an active `recovered_overlay` bank) only after verifying compatible physical backing and exact code/CFG agreement over the intersection (exact byte equality, or guest-written non-code `.data` mutations absent from both captured and proven CFG code with identical value-set-closed CFGs on both images). Every non-swappable overlapping proven bank (including resident `boot`, which is never treated as swappable) must reconcile for both resident and guarded-catalog captures (failing closed with `OverlapsProvenBank` on any disagreement), and reconciled overlaps publish only disjoint non-overlapping captured code spans as trimmed `DeterministicBootCaptureV1` sub-spans preserving `generation` (dropping non-code `.bss`/heap tails). When a captured bank introduces unreconciled competing code exclusively inside proven swappable overlay slot(s), reconciliation keeps the competing span intact and promotes `BootCaptureAdmissionV1::requires_guarded_catalog = true` even when `superseded_banks == 0`, re-verifying resident `boot` physical immutability (`GenerationalBootPhysicalAlias`) before mutating `FactDb`. When discovery selects `RecoveredOverlays` (or `BootPiDma` tail overlays) and proves overlay banks, captured banks that are proven physically disjoint from every admitted overlay arena (and every generation's invalidation interval) may compose as resident banks beside `GenerationTopologyV1`; whenever `requires_guarded_catalog` is set, a captured bank conflicts with an admitted overlay arena, or a `LoadOnlyFallback` descriptor table does not bound all admitted arenas, captured banks enter `GenerationTopologyV1` (`CatalogGenerationRoleV1::BootCapture`) and `BackedPrecompiledGenerationCatalogV1` (`CodeOrigin::BootCapture`) directly alongside the recovered overlays — enforcing `AmbiguousImageIdentity`, `InconsistentOverlappingMappings`, and resident-boot physical isolation (`ResidentAliasConflict`).
 
 ## 5. Planned Play-Time SHA-256 Verification Contract (Wave 2 Runtime Integration)
 
