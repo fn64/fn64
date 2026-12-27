@@ -535,24 +535,32 @@ pub struct CartRomInitBinding {
     pub handle_vram: u32,
 }
 
+/// Failure modes of [`discover_cart_rom_init_binding`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CartRomInitDiscoveryError {
+    UnalignedImage,
+    AddressOverflow,
+    NonUniqueCartRomInit { candidates: Vec<u32> },
+}
+
 /// Discover the optional `osCartRomInit()` routine and its returned static
 /// Cartridge ROM `OSPiHandle *` VA. Returns `Ok(None)` when absent and
 /// fails closed (`Err`) if multiple distinct routines match.
 pub fn discover_cart_rom_init_binding(
     words: &[u32],
     va_start: u32,
-) -> Result<Option<CartRomInitBinding>, HostBindingDiscoveryError> {
+) -> Result<Option<CartRomInitBinding>, CartRomInitDiscoveryError> {
     if !va_start.is_multiple_of(4) {
-        return Err(HostBindingDiscoveryError::UnalignedImage);
+        return Err(CartRomInitDiscoveryError::UnalignedImage);
     }
     va_start
         .checked_add(
             u32::try_from(words.len())
-                .map_err(|_| HostBindingDiscoveryError::AddressOverflow)?
+                .map_err(|_| CartRomInitDiscoveryError::AddressOverflow)?
                 .checked_mul(4)
-                .ok_or(HostBindingDiscoveryError::AddressOverflow)?,
+                .ok_or(CartRomInitDiscoveryError::AddressOverflow)?,
         )
-        .ok_or(HostBindingDiscoveryError::AddressOverflow)?;
+        .ok_or(CartRomInitDiscoveryError::AddressOverflow)?;
 
     let mut raw_vrams = Vec::new();
     let mut handle_by_vram = std::collections::BTreeMap::new();
@@ -571,8 +579,7 @@ pub fn discover_cart_rom_init_binding(
             let handle_vram = handle_by_vram[&vram];
             Ok(Some(CartRomInitBinding { vram, handle_vram }))
         }
-        _ => Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
-            symbol: HostBindingSymbol::OsEPiStartDma,
+        _ => Err(CartRomInitDiscoveryError::NonUniqueCartRomInit {
             candidates: collapsed,
         }),
     }

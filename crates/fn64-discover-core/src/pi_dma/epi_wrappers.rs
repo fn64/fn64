@@ -87,6 +87,18 @@ impl ProvenCartHandles {
 
 /// Prove direct Cartridge-ROM handles and single-writer `gCartHandle` global
 /// slots initialized from an authoritative `jal osCartRomInit` in `boot`.
+///
+/// Scope boundary of the single-writer global-slot check:
+/// - Tracks direct `lui`/`addiu`/`ori`/move-derived constant addresses across
+///   the entire `boot` image (including branch/jump delay slots, conditional
+///   branch fallthroughs, and callee-saved registers across `jal`) and rejects
+///   any slot receiving a competing store or `addiu`/`daddiu`/`ori` address
+///   materialization (pointer escape) in `boot`.
+/// - Does **not** prove absence of writes via `$gp`-relative addressing,
+///   arbitrarily computed dynamic pointers, or code outside `boot` (loaded
+///   overlays); recovered loads remain candidate-strength until they clear all
+///   downstream `boot_pi_dma` disjointness, executable-corroboration, and
+///   clean-decode gates.
 pub fn discover_proven_cart_handles(
     boot_words: &[u32],
     boot_va_start: u32,
@@ -122,7 +134,9 @@ pub fn discover_proven_cart_handles(
                     let slot_va = base.wrapping_add(i32::from(imm(word)) as u32);
                     if let Some(pa) = direct_mapped_physical_address(slot_va) {
                         if pa.is_multiple_of(4)
-                            && pa.checked_add(4).is_some_and(|e| e <= fn64_cpu_runtime::RDRAM_LEN as u32)
+                            && pa
+                                .checked_add(4)
+                                .is_some_and(|e| e <= fn64_cpu_runtime::RDRAM_LEN as u32)
                         {
                             candidate_slots
                                 .entry(pa)
@@ -147,13 +161,33 @@ pub fn discover_proven_cart_handles(
     }
 
     // Reject any candidate slot that receives ANY other store across `boot` or
-    // whose address is materialized via `addiu`/`ori` (preventing pointer escapes).
+    // whose address is materialized via `addiu`/`daddiu`/`ori` (preventing
+    // pointer escapes). Evaluate delay slots BEFORE resetting control-transfer
+    // state so `lui at, hi; jr ra / b L / jal f; sw rX, lo(at)` and
+    // `lui a0, hi; jal f; addiu a0, a0, lo` are always caught, and preserve
+    // callee-saved `$s0..$s7`/`$gp`/`$sp`/`$fp` across `jal`/`jalr`.
     let mut rejected_phys = BTreeSet::<u32>::new();
-    let mut consts: [Option<u32>; 32] = [None; 32];
-    consts[0] = Some(0);
-    for (idx, &word) in boot_words.iter().enumerate() {
+    let inspect_word = |consts: &mut [Option<u32>; 32],
+                        idx: usize,
+                        word: u32,
+                        rejected_phys: &mut BTreeSet<u32>| {
         let opcode = op(word);
-        if matches!(opcode, 0x28 | 0x29 | 0x2a | 0x2b | 0x2e | 0x38 | 0x39 | 0x3c | 0x3d | 0x3f) {
+        if matches!(
+            opcode,
+            0x28 | 0x29
+                | 0x2a
+                | 0x2b
+                | 0x2c
+                | 0x2d
+                | 0x2e
+                | 0x38
+                | 0x39
+                | 0x3a
+                | 0x3c
+                | 0x3d
+                | 0x3e
+                | 0x3f
+        ) {
             if let Some(base) = consts[rs(word) as usize] {
                 let addr = base.wrapping_add(i32::from(imm(word)) as u32);
                 if let Some(pa) = direct_mapped_physical_address(addr) {
@@ -167,8 +201,8 @@ pub fn discover_proven_cart_handles(
                 }
             }
         }
-        step_const_regs(&mut consts, word);
-        if matches!(opcode, 0x09 | 0x0d) {
+        step_const_regs(consts, word);
+        if matches!(opcode, 0x09 | 0x0d | 0x19) {
             if let Some(addr) = consts[rt(word) as usize] {
                 if let Some(pa) = direct_mapped_physical_address(addr) {
                     for &slot_pa in candidate_slots.keys() {
@@ -179,9 +213,79 @@ pub fn discover_proven_cart_handles(
                 }
             }
         }
-        if !matches!(classify_control(word), ControlOp::Plain) {
-            consts = [None; 32];
-            consts[0] = Some(0);
+    };
+
+    let mut consts: [Option<u32>; 32] = [None; 32];
+    consts[0] = Some(0);
+    let mut idx = 0usize;
+    while idx < boot_words.len() {
+        let word = boot_words[idx];
+        let ctrl = classify_control(word);
+        inspect_word(&mut consts, idx, word, &mut rejected_phys);
+        match ctrl {
+            ControlOp::Plain => {
+                idx += 1;
+            }
+            ControlOp::Jal { .. } | ControlOp::Jalr { .. } => {
+                if idx + 1 < boot_words.len() {
+                    inspect_word(
+                        &mut consts,
+                        idx + 1,
+                        boot_words[idx + 1],
+                        &mut rejected_phys,
+                    );
+                }
+                for r in 1..32u8 {
+                    if !is_callee_saved(r) {
+                        consts[r as usize] = None;
+                    }
+                }
+                consts[0] = Some(0);
+                idx += 2;
+            }
+            ControlOp::Branch { .. } | ControlOp::UntakenBranch { likely: false, .. } => {
+                if idx + 1 < boot_words.len() {
+                    inspect_word(
+                        &mut consts,
+                        idx + 1,
+                        boot_words[idx + 1],
+                        &mut rejected_phys,
+                    );
+                }
+                idx += 2;
+            }
+            ControlOp::BranchLikely { .. } | ControlOp::UntakenBranch { likely: true, .. } => {
+                // Delay slot executes on the taken edge only; inspect it on a
+                // copy so the not-taken fallthrough retains pre-slot constants.
+                if idx + 1 < boot_words.len() {
+                    let mut taken_consts = consts;
+                    inspect_word(
+                        &mut taken_consts,
+                        idx + 1,
+                        boot_words[idx + 1],
+                        &mut rejected_phys,
+                    );
+                }
+                idx += 2;
+            }
+            ControlOp::J { .. } | ControlOp::Jr { .. } | ControlOp::UnconditionalBranch { .. } => {
+                if idx + 1 < boot_words.len() {
+                    inspect_word(
+                        &mut consts,
+                        idx + 1,
+                        boot_words[idx + 1],
+                        &mut rejected_phys,
+                    );
+                }
+                consts = [None; 32];
+                consts[0] = Some(0);
+                idx += 2;
+            }
+            ControlOp::Trap | ControlOp::Eret | ControlOp::Invalid { .. } => {
+                consts = [None; 32];
+                consts[0] = Some(0);
+                idx += 1;
+            }
         }
     }
 
@@ -202,7 +306,7 @@ fn step_const_regs(consts: &mut [Option<u32>; 32], word: u32) {
                 consts[dst] = Some(u32::from(word as u16) << 16);
             }
         }
-        0x09 => {
+        0x09 | 0x19 => {
             let dst = rt(word) as usize;
             if dst != 0 {
                 consts[dst] =
@@ -251,7 +355,14 @@ fn written_gpr(word: u32) -> Option<u8> {
                 }
             }
         }
-        0x08..=0x0f | 0x18 | 0x19 | 0x20..=0x27 | 0x30 | 0x34 | 0x37 => {
+        0x01 if matches!(rt(word), 0x10 | 0x11 | 0x12 | 0x13) => Some(31),
+        // COP0/COP1/COP2 moves to GPR: mfc*/dmfc*/cfc* (`rs` in `0..=2`).
+        0x10 | 0x11 | 0x12 if matches!(rs(word), 0 | 1 | 2) => {
+            let d = rt(word);
+            (d != 0).then_some(d)
+        }
+        // ALU immediates, loads (including `ldl`/`ldr`), and `sc`/`scd` (write status to `rt`).
+        0x08..=0x0f | 0x18..=0x1b | 0x20..=0x27 | 0x30 | 0x34 | 0x37 | 0x38 | 0x3c => {
             let d = rt(word);
             (d != 0).then_some(d)
         }
@@ -269,7 +380,9 @@ pub fn is_proven_cart_handle_at_call(
     reg: u8,
     proven: &ProvenCartHandles,
 ) -> bool {
-    if call_index + 1 >= subslice.len() || (proven.direct_handles.is_empty() && proven.global_slots.is_empty()) {
+    if call_index + 1 >= subslice.len()
+        || (proven.direct_handles.is_empty() && proven.global_slots.is_empty())
+    {
         return false;
     }
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -663,6 +776,7 @@ impl EpiState {
                     }
                     _ => {
                         self.mem.clear();
+                        self.stack.clear();
                     }
                 }
             }
@@ -684,11 +798,16 @@ impl EpiState {
                     }
                     _ => {
                         self.mem.clear();
+                        self.stack.clear();
                     }
                 }
             }
-            0x2a | 0x2e | 0x38 | 0x39 | 0x3c | 0x3d | 0x3f => {
+            0x2a | 0x2c | 0x2d | 0x2e | 0x38 | 0x39 | 0x3a | 0x3c | 0x3d | 0x3e | 0x3f => {
                 self.mem.clear();
+                self.stack.clear();
+                if let Some(d) = written_gpr(word) {
+                    self.regs[d as usize] = EpiVal::Unknown;
+                }
             }
             _ => {
                 if let Some(d) = written_gpr(word) {

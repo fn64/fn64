@@ -95,8 +95,8 @@ pub use io::{
     discover_si_device_busy_host_binding, discover_start_thread_host_binding,
     discover_stop_thread_host_binding, discover_stop_timer_host_binding,
     discover_timer_host_bindings, discover_wm_block_runtime_host_bindings, guest_jam_mesg_present,
-    stop_timer_beside_host_set_timer, CartRomInitBinding, DriveRomInitBinding,
-    StopTimerBesideHostSetTimer,
+    stop_timer_beside_host_set_timer, CartRomInitBinding, CartRomInitDiscoveryError,
+    DriveRomInitBinding, StopTimerBesideHostSetTimer,
 };
 pub use mesg::classify_os_pi_start_dma_candidate;
 pub(crate) use mesg::spills_read_arguments;

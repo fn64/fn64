@@ -1,11 +1,16 @@
 //! Mechanical recovery of non-overlapping physical code banks loaded directly
-//! from the proven IPL3 `boot` bank via `osPiStartDma` or a CFG-verified
-//! 1-level `osPiStartDma(..., OS_READ, ...)` wrapper.
+//! from the proven IPL3 `boot` bank via legacy `osPiStartDma` (types 11/12),
+//! extended `osEPiStartDma` (types 15/16, with proven `osCartRomInit` handle /
+//! single-writer `gCartHandle` slot), or CFG-verified `OS_READ` wrappers.
 //!
 //! Every admitted bank must clear all seven soundness gates:
 //! 1. `bank:boot` is `Proven` in `db` with a physical `RomMapping`.
-//! 2. `discover_pi_start_dma_host_binding` uniquely recognizes `osPiStartDma`
-//!    in `boot`.
+//! 2. `discover_pi_start_dma_host_binding` and/or
+//!    `discover_epi_start_dma_host_binding` uniquely recognizes the PI DMA
+//!    entry in `boot` (ambiguous matches fail closed). For `osEPiStartDma`,
+//!    Cartridge-ROM admission additionally requires a uniquely recognized
+//!    `osCartRomInit` (`PI_DOMAIN1`, `baseAddress = 0xB000_0000 | 0x1000_0000`)
+//!    and either its direct handle VA or a single-writer `gCartHandle` slot.
 //! 3. Each DMA call site is an authoritative `Call` block in `boot`'s CFG
 //!    (seeded from `rom.header.entry_point` plus proven `osCreateThread` /
 //!    semantic-callback entries), and its constant arguments are sliced ONLY
@@ -2697,6 +2702,158 @@ mod tests {
     }
 
     #[test]
+    fn global_cart_handle_rejects_delay_slot_clobber_escape_and_callee_saved_write() {
+        const HANDLE_VA: u32 = 0x8008_1000;
+        const MSG_VA: u32 = 0x8013_96a0;
+        const TARGET_VA: u32 = 0x8006_0000;
+        const TARGET_ROM: usize = 0x0002_4000;
+        const BANK_LEN: u32 = 0x40;
+
+        #[derive(Clone, Copy)]
+        enum Tamper {
+            None,
+            DelaySlotClobberInJrRa,
+            DelaySlotAddressEscapeInJal,
+            CalleeSavedStoreAcrossJal,
+        }
+
+        let build = |tamper: Tamper| -> (NormalizedRom, FactDb) {
+            let mut boot = vec![NOP; BOOT_LEN / 4];
+            let init_fn_off = 0x100usize;
+            let l1_off = 0x140usize;
+            let l2_off = 0x1c0usize;
+            let tamper_off = 0x200usize;
+            let init_off = 0x240usize;
+            let epi_off = 0x2c0usize;
+            let helper_off = 0x340usize;
+
+            let init_fn_va = BOOT_VA + init_fn_off as u32 * 4;
+            let l1_va = BOOT_VA + l1_off as u32 * 4;
+            let l2_va = BOOT_VA + l2_off as u32 * 4;
+            let init_va = BOOT_VA + init_off as u32 * 4;
+            let epi_va = BOOT_VA + epi_off as u32 * 4;
+            let helper_va = BOOT_VA + helper_off as u32 * 4;
+
+            let mut entry = vec![i_type(0x09, 29, 29, -32), i_type(0x2b, 29, 31, 24)];
+            entry.extend([jal(init_fn_va), NOP]);
+            emit_const32(&mut entry, 4, TARGET_ROM as u32);
+            emit_const32(&mut entry, 5, TARGET_VA);
+            emit_const32(&mut entry, 6, BANK_LEN);
+            entry.extend([
+                jal(l2_va),
+                NOP,
+                jal(TARGET_VA),
+                NOP,
+                i_type(0x23, 29, 31, 24),
+                JR_RA,
+                i_type(0x09, 29, 29, 32),
+            ]);
+            boot[0..entry.len()].copy_from_slice(&entry);
+
+            let init_fn = [
+                i_type(0x09, 29, 29, -24),
+                i_type(0x2b, 29, 31, 16),
+                jal(init_va),
+                NOP,
+                i_type(0x23, 29, 31, 16),
+                u_type(0x0f, 0, 1, 0x800a),
+                i_type(0x2b, 1, 2, 0x73a0),
+                JR_RA,
+                i_type(0x09, 29, 29, 24),
+            ];
+            boot[init_fn_off..init_fn_off + init_fn.len()].copy_from_slice(&init_fn);
+
+            let l1 = [
+                i_type(0x09, 29, 29, -40),
+                i_type(0x2b, 29, 18, 24),
+                i_type(0x23, 29, 18, 56),
+                i_type(0x2b, 29, 31, 36),
+                u_type(0x0f, 0, 2, ((MSG_VA + 2) >> 16) as u16),
+                u_type(0x0d, 2, 2, ((MSG_VA + 2) & 0xffff) as u16),
+                r_type(5, 0, 8, 0x2d),
+                i_type(0x09, 2, 5, -2),
+                i_type(0x2b, 2, 6, 6),
+                i_type(0x2b, 2, 7, 10),
+                r_type(8, 0, 6, 0x2d),
+                jal(epi_va),
+                i_type(0x2b, 2, 18, 14),
+                i_type(0x23, 29, 31, 36),
+                i_type(0x23, 29, 18, 24),
+                JR_RA,
+                i_type(0x09, 29, 29, 40),
+            ];
+            boot[l1_off..l1_off + l1.len()].copy_from_slice(&l1);
+
+            let l2 = [
+                i_type(0x09, 29, 29, -32),
+                r_type(4, 0, 7, 0x2d),
+                r_type(5, 0, 2, 0x2d),
+                u_type(0x0f, 0, 4, 0x800a),
+                i_type(0x23, 4, 4, 0x73a0),
+                r_type(0, 0, 5, 0x2d),
+                i_type(0x2b, 29, 6, 16),
+                i_type(0x2b, 29, 31, 24),
+                jal(l1_va),
+                r_type(2, 0, 6, 0x2d),
+                i_type(0x23, 29, 31, 24),
+                JR_RA,
+                i_type(0x09, 29, 29, 32),
+            ];
+            boot[l2_off..l2_off + l2.len()].copy_from_slice(&l2);
+
+            // Plant competing write or address escape elsewhere in `boot`.
+            let tamper_seq: Vec<u32> = match tamper {
+                Tamper::None => vec![],
+                Tamper::DelaySlotClobberInJrRa => vec![
+                    u_type(0x0f, 0, 1, 0x800a), // lui  $at, 0x800a
+                    JR_RA,                      // jr   $ra
+                    i_type(0x2b, 1, 0, 0x73a0), // sw   $zero, 0x73a0($at) in delay slot!
+                ],
+                Tamper::DelaySlotAddressEscapeInJal => vec![
+                    u_type(0x0f, 0, 4, 0x800a), // lui   $a0, 0x800a
+                    jal(helper_va),             // jal   helper
+                    i_type(0x09, 4, 4, 0x73a0), // addiu $a0, $a0, 0x73a0 in delay slot!
+                ],
+                Tamper::CalleeSavedStoreAcrossJal => vec![
+                    u_type(0x0f, 0, 16, 0x800a), // lui  $s0, 0x800a
+                    jal(helper_va),              // jal  helper ($s0 preserved)
+                    NOP,
+                    i_type(0x2b, 16, 2, 0x73a0), // sw   $v0, 0x73a0($s0)
+                ],
+            };
+            boot[tamper_off..tamper_off + tamper_seq.len()].copy_from_slice(&tamper_seq);
+
+            let init_body = cart_rom_init_body(HANDLE_VA, 0xb000);
+            boot[init_off..init_off + init_body.len()].copy_from_slice(&init_body);
+            let epi_body = epi_start_dma_body(helper_va);
+            boot[epi_off..epi_off + epi_body.len()].copy_from_slice(&epi_body);
+            boot[helper_off] = JR_RA;
+
+            let seg = [i_type(0x09, 0, 2, 99), JR_RA, NOP, NOP];
+            build_rom_with_proven_boot(&boot, &[(TARGET_ROM, &seg)])
+        };
+
+        // Positive baseline: no tamper -> admitted.
+        let (rom_ok, mut db_ok) = build(Tamper::None);
+        let rep_ok = scan_boot_pi_dma_banks(&rom_ok, &mut db_ok);
+        assert_eq!(rep_ok.wrappers_verified, 1);
+        assert_eq!(rep_ok.admitted_banks, 1);
+
+        // Negative controls: delay-slot clobber, delay-slot address escape, and
+        // callee-saved store across jal MUST all reject `gCartHandle`.
+        for tamper in [
+            Tamper::DelaySlotClobberInJrRa,
+            Tamper::DelaySlotAddressEscapeInJal,
+            Tamper::CalleeSavedStoreAcrossJal,
+        ] {
+            let (rom_bad, mut db_bad) = build(tamper);
+            let rep_bad = scan_boot_pi_dma_banks(&rom_bad, &mut db_bad);
+            assert_eq!(rep_bad.wrappers_verified, 0);
+            assert_eq!(rep_bad.admitted_banks, 0);
+        }
+    }
+
+    #[test]
     fn epi_and_cart_rom_init_host_binding_recognizers_reject_duplicates_and_non_cart_bases() {
         let mut img = vec![NOP; 512];
         assert_eq!(discover_epi_start_dma_host_binding(&img, BOOT_VA), Ok(None));
@@ -2723,13 +2880,23 @@ mod tests {
         dd_img[0x80..0x80 + dd.len()].copy_from_slice(&dd);
         assert_eq!(discover_cart_rom_init_binding(&dd_img, BOOT_VA), Ok(None));
 
-        // Negative: duplicate osEPiStartDma or osCartRomInit fails closed.
+        // Negative: duplicate osEPiStartDma or osCartRomInit fails closed with
+        // its own distinct error type/symbol.
         let mut dup_epi = img.clone();
         dup_epi[0x120..0x120 + epi.len()].copy_from_slice(&epi);
-        assert!(discover_epi_start_dma_host_binding(&dup_epi, BOOT_VA).is_err());
+        assert!(matches!(
+            discover_epi_start_dma_host_binding(&dup_epi, BOOT_VA),
+            Err(crate::host_bindings::HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                symbol: crate::host_bindings::HostBindingSymbol::OsEPiStartDma,
+                ..
+            })
+        ));
 
         let mut dup_cart = img.clone();
         dup_cart[0x140..0x140 + cart.len()].copy_from_slice(&cart);
-        assert!(discover_cart_rom_init_binding(&dup_cart, BOOT_VA).is_err());
+        assert!(matches!(
+            discover_cart_rom_init_binding(&dup_cart, BOOT_VA),
+            Err(crate::host_bindings::CartRomInitDiscoveryError::NonUniqueCartRomInit { .. })
+        ));
     }
 }
