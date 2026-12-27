@@ -13,6 +13,10 @@ use crate::facts::FactDb;
 use crate::resolve::written_gpr;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod checked_pi;
+mod pi_submission;
+pub(crate) use pi_submission::spills_read_arguments;
+
 pub(super) const CREATE_MESG_QUEUE_WORDS: usize = 12;
 pub(super) const EPI_START_DMA_WORDS: usize = 26;
 pub(super) const SEND_MESG_WORDS: usize = 83;
@@ -706,7 +710,8 @@ pub(super) fn classify_os_pi_start_dma_candidate_with_limits(
 
 pub(super) const RECV_MESG_WORDS: usize = 96;
 pub(super) const JAM_MESG_WORDS: usize = 96;
-pub(super) const PI_START_DMA_WORDS: usize = 96;
+const COMPACT_PI_WORDS: usize = 96;
+pub(super) const PI_START_DMA_WORDS: usize = 160;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MesgAbiValue {
@@ -1108,12 +1113,13 @@ fn pi_frame(words: &[u32]) -> Option<(usize, i16)> {
 
 /// An inactive manager may return inline before the active request body.
 /// Trim only if all three paths still match in the proposed prefix.
+/// A complete compact match must not borrow a later routine's epilogue.
 pub(super) fn pi_start_dma_body_words(words: &[u32], pc: u32) -> Option<usize> {
     let (frame_index, frame) = pi_frame(words)?;
     let restore = frame.checked_neg()?;
     (frame_index + 3..=words.len()).find(|&end| {
-        is_jr_ra(words[end - 2])
-            && is_addiu(words[end - 1], 29, 29, restore)
+        (end == COMPACT_PI_WORDS
+            || (is_jr_ra(words[end - 2]) && is_addiu(words[end - 1], 29, 29, restore)))
             && is_pi_start_dma(&words[..end], pc)
     })
 }
@@ -1139,7 +1145,11 @@ pub(super) fn is_pi_start_dma(words: &[u32], pc: u32) -> bool {
         (20, V::ByteCount),
         (24, V::ReturnQueue),
     ]);
-    let path = |active, write| pi_dma_path(words, pc, &entry, frame_index + 1, active, write);
+    if frame_index == 0 && checked_pi::matches(words, pc, &entry, frame).is_some() {
+        return true;
+    }
+    let words = &words[..words.len().min(COMPACT_PI_WORDS)];
+    let path = |active, write| pi_dma_path(words, pc, &entry, frame_index + 1, active, write, None);
     path(false, false) && path(true, false) && path(true, true)
 }
 
@@ -1150,6 +1160,7 @@ fn pi_dma_path(
     mut index: usize,
     active: bool,
     write: bool,
+    priority_dispatch: Option<usize>,
 ) -> bool {
     use MesgAbiValue as V;
 
@@ -1218,6 +1229,12 @@ fn pi_dma_path(
         } else {
             word
         };
+        if priority_dispatch.is_some()
+            && is_store_opcode(op(executed))
+            && state.read(rs(executed)) != V::IoMessage
+        {
+            return false;
+        }
         if is_store_opcode(op(executed)) && state.read(rs(executed)) == V::IoMessage {
             if !active {
                 return false;
@@ -1243,7 +1260,14 @@ fn pi_dma_path(
                     && state.read(29) == V::Stack(0)
                     && state.read(2) == V::Literal(-1);
             }
-            Some(None) => return fields == REQUIRED_FIELDS,
+            Some(None) => {
+                return fields == REQUIRED_FIELDS
+                    && priority_dispatch.is_none_or(|dispatch| {
+                        index == dispatch
+                            && state.read(rs(word)) == V::Priority
+                            && state.read(rt(word)) == V::Literal(1)
+                    })
+            }
         }
     }
     false

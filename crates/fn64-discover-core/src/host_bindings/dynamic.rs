@@ -255,14 +255,13 @@ fn trimmed_body_words(window: &[u32], vram: u32, symbol: HostBindingSymbol) -> u
                 .or_else(first_return_end)
                 .unwrap_or(window.len())
         }
-        HostBindingSymbol::OsPiStartDma if super::core::op(window[0]) == 0x0f => {
+        HostBindingSymbol::OsPiStartDma => {
             super::mesg::pi_start_dma_body_words(window, vram).unwrap_or(window.len())
         }
         // Recognizers that may inspect past an early return: trim only at a
         // matching stack-frame teardown `jr $ra; addiu $sp, $sp, +frame`,
         // otherwise retain the bounded window.
         HostBindingSymbol::OsEPiStartDma
-        | HostBindingSymbol::OsPiStartDma
         | HostBindingSymbol::OsRecvMesg
         | HostBindingSymbol::OsSendMesg
         | HostBindingSymbol::OsSetEventMesg

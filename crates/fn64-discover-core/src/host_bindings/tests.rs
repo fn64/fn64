@@ -4080,6 +4080,135 @@ mod standalone_message_bindings {
         words
     }
 
+    fn checked_pi() -> Vec<u32> {
+        let mut body = vec![addiu(29, 29, -48), sw(31, 29, 36)];
+        for arg in 4..=7 {
+            body.push(sw(arg, 29, 48 + 4 * (arg as i16 - 4)));
+        }
+        body.extend([
+            instruction(15, 8, 0, 0x8001u16 as i16),
+            lw(8, 8, 4),
+            instruction(5, 0, 8, 6),
+            0,
+            addiu(4, 0, 80),
+            call(BASE + 0x1000),
+            move_reg(5, 0),
+        ]);
+        let mut exits = vec![body.len()];
+        body.extend([0, addiu(2, 0, -1)]);
+        for (index, offset) in [52, 56, 60, 64, 68, 68].into_iter().enumerate() {
+            body.push(lw(10, 29, offset));
+            match index {
+                0 | 1 => body.extend([
+                    instruction(4, 0, 10, 10),
+                    0,
+                    addiu(1, 0, 1),
+                    instruction(4, 1, 10, 7),
+                    0,
+                ]),
+                2..=4 => body.extend([
+                    instruction(12, 9, 10, if index == 3 { 7 } else { 1 }),
+                    instruction(4, 0, 9, 7),
+                    0,
+                ]),
+                _ => body.extend([
+                    instruction(4, 0, 10, 6),
+                    0,
+                    instruction(15, 1, 0, 256),
+                    instruction(13, 1, 1, 1),
+                    (10 << 21) | (1 << 16) | (1 << 11) | 0x2b,
+                    instruction(5, 0, 1, 7),
+                    0,
+                ]),
+            }
+            body.extend([
+                addiu(4, 0, 81 + index as i16),
+                addiu(5, 0, 1),
+                call(BASE + 0x1000),
+                lw(6, 29, offset),
+            ]);
+            exits.push(body.len());
+            body.extend([0, addiu(2, 0, -1)]);
+        }
+        body.extend([
+            lw(9, 29, 56),
+            instruction(5, 0, 9, 2),
+            addiu(8, 0, 12),
+            addiu(8, 0, 11),
+            lw(10, 29, 48),
+            instruction(0x29, 8, 10, 0),
+            lw(9, 29, 52),
+            instruction(0x28, 9, 10, 2),
+        ]);
+        for (source, field) in [(72, 4), (64, 8), (60, 12), (68, 16)] {
+            body.extend([lw(8, 29, source), lw(10, 29, 48), sw(8, 10, field)]);
+        }
+        body.extend([
+            lw(8, 29, 52),
+            addiu(1, 0, 1),
+            instruction(5, 1, 8, 5),
+            0,
+            call(BASE + 0x2000),
+            0,
+            instruction(4, 0, 0, 3),
+            0,
+            call(BASE + 0x3000),
+            0,
+        ]);
+        for exit in exits {
+            body[exit] = instruction(4, 0, 0, (body.len() - exit - 1) as i16);
+        }
+        body.extend([lw(31, 29, 36), 0x03e0_0008, addiu(29, 29, 48)]);
+        body
+    }
+
+    #[test]
+    fn checked_pi_requires_all_guards_and_request_fields() {
+        let body = checked_pi();
+        let discover = |words: &[u32]| discover_pi_start_dma_host_binding(words, BASE);
+        assert_eq!(
+            discover(&body),
+            Ok(Some(HostBinding {
+                symbol: HostBindingSymbol::OsPiStartDma,
+                vram: BASE,
+            }))
+        );
+        for end in 0..body.len() {
+            assert_eq!(discover(&body[..end]), Ok(None), "prefix {end}");
+        }
+        let request = body
+            .iter()
+            .position(|&w| w == instruction(5, 0, 9, 2))
+            .unwrap()
+            - 1;
+        for (i, &word) in body.iter().enumerate() {
+            if word == 0 || (i >= request && !matches!(word >> 26, 0x28 | 0x29 | 0x2b)) {
+                continue;
+            }
+            let mut broken = body.clone();
+            broken[i] = 0;
+            assert_eq!(discover(&broken), Ok(None), "removed word {i}");
+        }
+        for (original, replacement) in [
+            (instruction(5, 0, 8, 6), instruction(5, 0, 8, 5)),
+            (instruction(12, 9, 10, 7), instruction(12, 9, 10, 3)),
+            (instruction(15, 1, 0, 256), instruction(15, 1, 0, 128)),
+            (lw(8, 29, 68), lw(8, 29, 72)),
+            (addiu(8, 0, 11), addiu(8, 0, 12)),
+            (addiu(8, 0, 12), addiu(8, 0, 11)),
+            (addiu(29, 29, 48), addiu(29, 29, 40)),
+        ] {
+            let mut broken = body.clone();
+            let i = body.iter().position(|&word| word == original).unwrap();
+            broken[i] = replacement;
+            assert_eq!(discover(&broken), Ok(None), "changed word {i}");
+        }
+        assert!(matches!(
+            discover(&body.repeat(2)),
+            Err(HostBindingDiscoveryError::NonUniqueSemanticMatch { .. })
+        ));
+    }
+
     fn guard_first_pi() -> Vec<u32> {
         let mut words = legacy_pi(false, 16);
         words[..3].rotate_left(1);
@@ -4093,33 +4222,51 @@ mod standalone_message_bindings {
         words
     }
 
-    #[test]
-    fn dynamic_guard_first_pi_backing_covers_both_sides_of_the_guard() {
+    fn inline_guard_first_pi() -> Vec<u32> {
+        let mut words = guard_first_pi();
+        words[5] = instruction(5, 0, 9, 4);
+        words.splice(7..9, [addiu(2, 0, -1), 0x03e0_0008, addiu(29, 29, 48)]);
+        words
+    }
+
+    fn dynamic_pi_backing(words: &[u32]) -> usize {
         use super::super::dynamic::{
             recognize_dynamic_code_generation_host_bindings, DynamicCodeGenerationImage,
         };
 
+        let image = DynamicCodeGenerationImage {
+            va_start: BASE,
+            words,
+            already_bound: &[],
+        };
+        let result = recognize_dynamic_code_generation_host_bindings(&image).unwrap();
+        let binding = result.bindings.iter()
+            .find(|b| b.symbol == HostBindingSymbol::OsPiStartDma)
+            .unwrap();
+        assert_eq!(binding.vram, BASE);
+        binding.backing_words as usize
+    }
+
+    #[test]
+    fn dynamic_guard_first_pi_backing_covers_both_sides_of_the_guard() {
         let mut shared = guard_first_pi();
         let epilogue = BASE + (shared.len() as u32 - 3) * 4;
         shared[7] = 0x0800_0000 | ((epilogue >> 2) & 0x03ff_ffff);
-        let mut inline = guard_first_pi();
-        inline[5] = instruction(5, 0, 9, 4);
-        inline.splice(7..9, [addiu(2, 0, -1), 0x03e0_0008, addiu(29, 29, 48)]);
-        for mut words in [shared, inline] {
+        for mut words in [shared, inline_guard_first_pi(), checked_pi()] {
             let end = words.len();
             words.extend([addiu(8, 0, 1); 96]);
-            let image = DynamicCodeGenerationImage {
-                va_start: BASE,
-                words: &words,
-                already_bound: &[],
-            };
-            let result = recognize_dynamic_code_generation_host_bindings(&image).unwrap();
-            let binding = result.bindings.iter()
-                .find(|b| b.symbol == HostBindingSymbol::OsPiStartDma)
-                .unwrap();
-            assert_eq!(binding.vram, BASE);
-            assert_eq!(binding.backing_words as usize, end);
+            assert_eq!(dynamic_pi_backing(&words), end);
         }
+    }
+
+    #[test]
+    fn compact_pi_backing_stops_at_the_compact_window_without_a_final_epilogue() {
+        let mut words = inline_guard_first_pi();
+        words.truncate(words.len() - 3);
+        words.resize(160, 0);
+        assert_eq!(dynamic_pi_backing(&words), 96);
+        words[120..122].copy_from_slice(&[0x03e0_0008, addiu(29, 29, 48)]);
+        assert_eq!(dynamic_pi_backing(&words), 96);
     }
 
     #[test]

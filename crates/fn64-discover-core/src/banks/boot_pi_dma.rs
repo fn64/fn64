@@ -10,7 +10,10 @@
 //!    (seeded from `rom.header.entry_point` plus proven `osCreateThread` /
 //!    semantic-callback entries), and its constant arguments are sliced ONLY
 //!    over the single-entry dominating straight-line block chain ending at
-//!    `call_pc` (never crossing merge leaders or branches).
+//!    `call_pc` (never crossing merge leaders or branches). A direct submission
+//!    may inherit arguments from a proven caller through a straight-line
+//!    spill/reload prefix with a stack-preserving cache leaf. This says nothing
+//!    about the post-submission continuation or completion.
 //! 4. Transfer direction is `PiDmaDirection::ToRdram` (`OS_READ = 0`) and the
 //!    device address normalizes into a 4-byte-aligned cartridge ROM interval
 //!    inside `rom.bytes` (rejecting IPL3 `< 0x1000`, SRAM/FlashRAM
@@ -486,6 +489,37 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
                 .push(source);
         };
 
+    let os_recv_mesg = discover_recv_mesg_host_binding(&boot_words, boot_va_start)
+        .ok()
+        .flatten()
+        .map(|b| b.vram)
+        .filter(|&va| boot_va_start <= va && va < boot_va_end)
+        .map(VirtualAddress::new);
+    let os_start_thread = discover_start_thread_host_binding(&boot_words, boot_va_start)
+        .ok()
+        .flatten()
+        .map(|b| b.vram)
+        .filter(|&va| boot_va_start <= va && va < boot_va_end)
+        .map(VirtualAddress::new);
+    let wrappers = infer_pi_start_dma_wrappers_with_context(
+        &boot_words,
+        boot_va_start,
+        VirtualAddress::new(os_pi_start_dma),
+        DmaWrapperContext {
+            os_recv_mesg,
+            os_start_thread,
+        },
+    );
+    report.wrappers_verified = wrappers.len();
+    report.thread_global_trust_wrappers = wrappers
+        .iter()
+        .filter(|wrapper| wrapper.relies_on_thread_global_trust)
+        .count();
+    let summarized: BTreeSet<_> = wrappers
+        .iter()
+        .map(|wrapper| wrapper.nested_dma_call_pc)
+        .collect();
+
     let mut potential_writes = 0;
     // Direct `osPiStartDma` calls: slice each call ONLY within its dominating
     // straight-line block chain so incoming branch edges cannot skip argument
@@ -497,6 +531,51 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
         let Some(subslice) = boot_words.get(start_idx..end_idx) else {
             continue;
         };
+        // At a proven direct call, incoming argument spills can establish
+        // submission even when the continuation has no full wrapper proof.
+        // Never promote that site to wrapper or completion evidence.
+        if !summarized.contains(&call_pc)
+            && crate::host_bindings::spills_read_arguments(subslice, boot_va_start, &boot_words)
+                .is_some()
+        {
+            let callers = dom_index.dominating_calls_to(slice_start);
+            potential_writes += callers.len().saturating_sub(1);
+            for (caller, start, end) in callers {
+                let first = ((start - boot_va_start) / 4) as usize;
+                let past = ((end - boot_va_start) / 4) as usize;
+                let Some(incoming) = boot_words.get(first..past) else {
+                    continue;
+                };
+                let Ok(args) = slice_load_request_calls(
+                    incoming,
+                    VirtualAddress::new(start),
+                    VirtualAddress::new(slice_start),
+                    RDRAM_WINDOW_BYTES,
+                    5,
+                    4,
+                    6,
+                ) else {
+                    continue;
+                };
+                for args in args.into_iter().filter(|args| args.call_pc.get() == caller) {
+                    let (Some(dram), Some(size)) =
+                        (args.dram_pointer.proven(), args.byte_count.proven())
+                    else {
+                        continue;
+                    };
+                    record_candidate(
+                        args.device_address.proven().map(|dev| dev.get()),
+                        size.get(),
+                        dram.get(),
+                        CandidateSource::DirectPiStartDma {
+                            call_pc,
+                            os_pi_start_dma,
+                        },
+                    );
+                }
+            }
+            continue;
+        }
         let Ok(direct_slices) = slice_os_pi_start_dma_calls(
             subslice,
             VirtualAddress::new(slice_start),
@@ -532,32 +611,6 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
         }
     }
 
-    let os_recv_mesg = discover_recv_mesg_host_binding(&boot_words, boot_va_start)
-        .ok()
-        .flatten()
-        .map(|b| b.vram)
-        .filter(|&va| boot_va_start <= va && va < boot_va_end)
-        .map(VirtualAddress::new);
-    let os_start_thread = discover_start_thread_host_binding(&boot_words, boot_va_start)
-        .ok()
-        .flatten()
-        .map(|b| b.vram)
-        .filter(|&va| boot_va_start <= va && va < boot_va_end)
-        .map(VirtualAddress::new);
-    let wrappers = infer_pi_start_dma_wrappers_with_context(
-        &boot_words,
-        boot_va_start,
-        VirtualAddress::new(os_pi_start_dma),
-        DmaWrapperContext {
-            os_recv_mesg,
-            os_start_thread,
-        },
-    );
-    report.wrappers_verified = wrappers.len();
-    report.thread_global_trust_wrappers = wrappers
-        .iter()
-        .filter(|wrapper| wrapper.relies_on_thread_global_trust)
-        .count();
     for wrapper in wrappers {
         if boot_closure.cfg.word_class.get(&wrapper.entry_va) != Some(&WordClass::ProvenCode) {
             continue;
@@ -1015,6 +1068,106 @@ mod tests {
         boot[..entry.len()].copy_from_slice(&entry);
         install_wrapper(&mut boot, 0x180, 0x200);
         build_rom_with_proven_boot(&boot, &[])
+    }
+
+    fn spilled_pi_submission() -> Vec<u32> {
+        let mut boot = vec![NOP; BOOT_LEN / 4];
+        let addr = |i: usize| BOOT_VA + i as u32 * 4;
+        let mut caller = Vec::new();
+        emit_const32(&mut caller, 4, 0x0010_2000);
+        emit_const32(&mut caller, 5, 0x8020_0000);
+        emit_const32(&mut caller, 9, 0x0010_2030);
+        caller.extend([
+            jal(addr(64)),
+            r_type(9, 4, 6, 0x23),
+            jal(0x8020_0000),
+            NOP,
+            JR_RA,
+            NOP,
+        ]);
+        boot[..caller.len()].copy_from_slice(&caller);
+        let submit = [
+            i_type(9, 29, 29, -64),
+            i_type(43, 29, 31, 32),
+            i_type(43, 29, 4, 64),
+            i_type(43, 29, 5, 68),
+            i_type(43, 29, 6, 72),
+            r_type(5, 0, 4, 0x25),
+            jal(addr(128)),
+            r_type(6, 0, 5, 0x25),
+            i_type(35, 29, 7, 64),
+            i_type(35, 29, 8, 68),
+            i_type(35, 29, 9, 72),
+            u_type(15, 0, 10, 0x8003),
+            i_type(43, 29, 10, 24),
+            i_type(9, 29, 4, 40),
+            r_type(0, 0, 5, 0x25),
+            r_type(0, 0, 6, 0x25),
+            i_type(43, 29, 8, 16),
+            jal(addr(256)),
+            i_type(43, 29, 9, 20),
+            r_type(12, 0, 0, 8),
+            NOP,
+        ];
+        boot[64..64 + submit.len()].copy_from_slice(&submit);
+        boot[128..134].copy_from_slice(&[
+            i_type(4, 5, 0, 3),
+            NOP,
+            i_type(47, 4, 17, 0),
+            NOP,
+            JR_RA,
+            NOP,
+        ]);
+        let pi = pi_start_dma_body(addr(384));
+        boot[256..256 + pi.len()].copy_from_slice(&pi);
+        boot[384] = JR_RA;
+        boot
+    }
+
+    fn scan_submission(image: &[u32]) -> BootPiDmaReport {
+        let (rom, mut db) = build_rom_with_proven_boot(image, &[(0x10_2000, &[JR_RA, NOP])]);
+        scan_boot_pi_dma_banks(&rom, &mut db)
+    }
+
+    #[test]
+    fn compact_pi_submission_retains_overlapping_writes() {
+        for (offset, size, candidates) in [(4, 0x30, 2), (8, 0x2f, 1)] {
+            let mut boot = spilled_pi_submission();
+            let mut second = Vec::new();
+            emit_const32(&mut second, 4, 0x0010_3000);
+            emit_const32(&mut second, 5, 0x8020_0000 + offset);
+            second.extend([boot[6], i_type(9, 0, 6, size)]);
+            boot.copy_within(8..12, 8 + second.len());
+            boot[8..8 + second.len()].copy_from_slice(&second);
+
+            let report = scan_submission(&boot);
+            assert_eq!(report.wrappers_verified, 0);
+            assert_eq!(report.admitted_banks, 0, "overlap at +{offset}");
+            assert_eq!(report.candidate_loads, candidates);
+            assert_eq!(report.overlapping_candidates_withheld, candidates);
+        }
+    }
+
+    #[test]
+    fn checked_pi_submission_proves_spills_only_through_preserving_cache_leaf() {
+        let boot = spilled_pi_submission();
+        let valid = scan_submission(&boot);
+        assert_eq!(valid.wrappers_verified, 0);
+        assert_eq!(valid.admitted_banks, 1);
+        for (index, word) in [
+            (7, NOP),
+            (64 + 7, NOP),
+            (64 + 10, i_type(35, 29, 9, 68)),
+            (64 + 15, i_type(9, 0, 6, 1)),
+            (64 + 18, i_type(43, 29, 8, 20)),
+            (129, i_type(43, 29, 0, 68)),
+            (130, i_type(43, 29, 0, 72)),
+            (133, i_type(9, 29, 29, 8)),
+        ] {
+            let mut broken = boot.clone();
+            broken[index] = word;
+            assert_eq!(scan_submission(&broken).admitted_banks, 0, "mutation at {index}");
+        }
     }
 
     #[test]

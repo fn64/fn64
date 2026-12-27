@@ -14,6 +14,9 @@
 //! cross-check when its call chain resolves. The optional legacy
 //! `osPiStartDma` tracks the seven o32 arguments through their `OSIoMesg`
 //! stores and verifies the PI manager guard and both transfer request types.
+//! Diagnostic PI implementations get a larger window only when each failed
+//! argument check reaches a common reporter and minus-one return. Both valid
+//! directions must build the request before dispatching on priority.
 //! The optional `osStopThread` follows the interrupt-masked dispatch and
 //! dequeue paths through the documented `OSThread` state and queue fields.
 //! The RSP task recognizers likewise follow the public task-load, start, yield,
@@ -93,6 +96,7 @@ pub use io::{
     stop_timer_beside_host_set_timer, DriveRomInitBinding, StopTimerBesideHostSetTimer,
 };
 pub use mesg::classify_os_pi_start_dma_candidate;
+pub(crate) use mesg::spills_read_arguments;
 pub use probe::{probe_wm_block_runtime_host_bindings, HostBindingProbeOutcome};
 
 // Test-only bridge: `tests.rs` predates the concern split and reaches every
