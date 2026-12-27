@@ -581,3 +581,519 @@ fn lod_tiles_unbound_mip_refuses_frame_n_synchronously_without_publishing_black(
         .expect("frame 3 must succeed without inheriting frame 2's LOD failure");
     assert_eq!(&f3_geo.rgba8()[0..3], &[0, 255, 0]);
 }
+
+/// Build a Guest with custom framebuffer dimensions and RDRAM layout size for
+/// exact resolution / aspect-ratio seam reproduction (e.g. 320x240 4:3).
+struct CustomGuest {
+    backend: WgpuBackend,
+    session: RawDpcAbiSession,
+    memory: Vec<u8>,
+    layout_bytes: u32,
+    fb_addr: u32,
+    z_addr: u32,
+    width: u32,
+    height: u32,
+}
+
+impl CustomGuest {
+    fn new(width: u32, height: u32, scale: PresentationGeometryScale) -> Self {
+        let fb_bytes = width * height * 2;
+        let fb_addr = 0x10000u32;
+        let z_addr = (fb_addr + fb_bytes + 0xfff) & !0xfff;
+        let layout_bytes = ((z_addr + fb_bytes + 0x10000) & !0xfff).max(0x80000);
+        let (mut backend, session) = WgpuBackend::try_new().unwrap();
+        backend
+            .create_inner(&fn64_render::RenderConfig {
+                width,
+                height,
+                tv_type: fn64_runtime::TvType::default(),
+            })
+            .unwrap();
+        backend.enable_presented_post_vi_field_delivery().unwrap();
+        let control = backend.presentation_geometry_control();
+        control.set_msaa(PresentationMsaa::Off);
+        control.set_scale(Some(scale));
+        Self {
+            backend,
+            session,
+            memory: vec![0; layout_bytes as usize],
+            layout_bytes,
+            fb_addr,
+            z_addr,
+            width,
+            height,
+        }
+    }
+
+    fn submit(&mut self, words: Vec<u32>) {
+        let planned = self
+            .backend
+            .plan_raw_dpc(
+                self.session
+                    .plan_request(capture_in_layout(words, self.layout_bytes)),
+            )
+            .unwrap();
+        let reads = DeferredGuestReadCapture::new(
+            planned
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let start = read.range().start().get() as usize;
+                    let end = start + read.range().len() as usize;
+                    CapturedGuestRead::try_new(*read, self.memory[start..end].to_vec()).unwrap()
+                })
+                .collect(),
+        );
+        let bound = self.session.finalize_and_submit(planned, reads).unwrap();
+        let submission = bound.submission();
+        let prepared = self.backend.execute_raw_dpc(bound).unwrap();
+        let writes = self.backend.staged_guest_render_target_writes(submission);
+        let committed = self
+            .session
+            .commit_guest_render_target_writes(prepared, writes.clone())
+            .unwrap();
+        let payloads = self.backend.committed_guest_render_target_bytes(submission);
+        for (write, bytes) in writes.iter().zip(&payloads) {
+            let ResourceRegion::Rdram { range, .. } = write.access().region() else {
+                panic!("a render target lives in RDRAM");
+            };
+            let start = range.start().get() as usize;
+            self.memory[start..start + bytes.len()].copy_from_slice(bytes);
+        }
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        self.backend
+            .publish_raw_dpc(self.session.seal_publication(committed, ready).unwrap());
+    }
+
+    fn present(&mut self) -> (Image, Image) {
+        let mut storage = vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+        fn64_runtime::RdramViewMut::from_storage(&mut storage)
+            .write_logical_bytes(fn64_runtime::RdramAddr::from_offset(0), &self.memory);
+        let mut words = [0; ViScanoutRegisters::WORD_COUNT];
+        words[0] = 0x0202;
+        words[1] = self.fb_addr;
+        words[2] = self.width;
+        words[9] = self.width;
+        words[10] = self.height * 2;
+        words[12] = 1024;
+        words[13] = 1024;
+        self.backend
+            .present(PresentRequest::live(
+                ViPresentation {
+                    scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(words)),
+                    ..Default::default()
+                },
+                fn64_runtime::PhysicalRdramRead::from_storage(&storage),
+            ))
+            .unwrap();
+        let PresentedPostViFieldAvailability::Ready(native) =
+            self.backend.take_presented_post_vi_field()
+        else {
+            panic!("the native field is always delivered");
+        };
+        let native_img = Image {
+            width: native.width(),
+            height: native.height(),
+            rgba: native.rgba8().to_vec(),
+        };
+        let field = self
+            .backend
+            .presentation_geometry_control()
+            .wait_for_field(&native, std::time::Duration::from_secs(10))
+            .unwrap();
+        let high = field.presentation_geometry().expect("a replayed field");
+        let high_img = Image {
+            width: high.width(),
+            height: high.height(),
+            rgba: high.rgba8().to_vec(),
+        };
+        (native_img, high_img)
+    }
+}
+
+/// Reproduces the `e9eca077b223` full-screen translucent fade diagonal seam:
+/// two adjacent `RawTriangle`s forming a 320x240 quad with Q16.16 truncated
+/// diagonal slope `dxhdy = -87381`, plus +/-1 LSB slope perturbations on a
+/// 16x16 45-degree diagonal whose edge passes through every pixel center.
+/// Every pixel in the upscaled fade must carry the exact uniform 1x-blended
+/// color with zero bright gap pixels and zero dark double-blended pixels.
+#[test]
+fn translucent_fullscreen_fade_diagonal_has_zero_seam_at_2x_and_4x() {
+    // 1) Exact 320x240 4:3 fade quad (dxhdy = -(320 << 16) / 240 = -87381).
+    let (w, h) = (320u32, 240u32);
+    let bottom = crate::wire_words::line(h as i16);
+    let diag_slope = -((w as i32) << 16) / (h as i32);
+    assert_eq!(diag_slope, -87_381);
+
+    let make_fade_quad = |width: u32, height: u32, fb_addr: u32, z_addr: u32, slope: i32| {
+        let bot = crate::wire_words::line(height as i16);
+        let right = width as i32;
+        let mut words = Vec::new();
+        // Clear framebuffer to opaque white (0xffff RGBA5551).
+        words.extend([
+            word(SET_COLOR_IMAGE, (2 << 19) | (width - 1)),
+            fb_addr,
+        ]);
+        words.extend(fill_cycle_other_mode(0));
+        words.extend(set_fill_color(0xffff_ffff));
+        words.extend(fill_rectangle(0, 0, width - 1, height - 1));
+        // Configure 1-cycle translucent black fade at alpha 0x80 (5-bit = 16/31).
+        words.extend([word(0x3e, 0), z_addr]);
+        words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (width - 1)), fb_addr]);
+        words.extend(set_other_mode(ONE_CYCLE, TRANSLUCENT));
+        words.extend([word(0x3c, 0x00ff_ffff), 0xfffd_f6db]);
+        words.extend(set_prim_color(0, 0, 0x0000_0080));
+        // Triangle 1 (upper-left): (0,0), (0,height), (width,0)
+        let tri1 = crate::wire_words::EdgeWords {
+            lft: true,
+            yl: bot,
+            ym: 0,
+            yh: 0,
+            xh: crate::wire_words::px(0),
+            dxhdy: 0,
+            xm: crate::wire_words::px(right),
+            dxmdy: 0,
+            xl: crate::wire_words::px(right),
+            dxldy: slope,
+            ..crate::wire_words::EdgeWords::zeroed()
+        };
+        // Triangle 2 (lower-right): (width,0), (0,height), (width,height)
+        let tri2 = crate::wire_words::EdgeWords {
+            lft: true,
+            yl: bot,
+            ym: bot,
+            yh: 0,
+            xh: crate::wire_words::px(right),
+            dxhdy: slope,
+            xm: crate::wire_words::px(right),
+            dxmdy: 0,
+            xl: crate::wire_words::px(right),
+            dxldy: 0,
+            ..crate::wire_words::EdgeWords::zeroed()
+        };
+        words.extend(tri1.words(0, 0x08));
+        words.extend(tri2.words(0, 0x08));
+        words
+    };
+
+    for scale in [PresentationGeometryScale::X2, PresentationGeometryScale::X4] {
+        for msaa in [PresentationMsaa::Off, PresentationMsaa::X4] {
+            let mut guest = CustomGuest::new(w, h, scale);
+            guest.backend.presentation_geometry_control().set_msaa(msaa);
+            let words = make_fade_quad(w, h, guest.fb_addr, guest.z_addr, diag_slope);
+            guest.submit(words);
+            let (_native, high) = guest.present();
+            let expected = high.at(4, 4);
+            // 50% black over white (~123); unfaded gap is ~255, double-blend is ~60.
+            assert!(
+                (110..=140).contains(&expected[0]),
+                "unexpected fade baseline {expected:?}"
+            );
+            for y in 0..high.height {
+                for x in 0..high.width {
+                    let px = high.at(x, y);
+                    assert_eq!(
+                        px, expected,
+                        "320x240 fade seam at {scale:?}/{msaa:?} ({x},{y}): got {px:?}, expected {expected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2) 16x16 45-degree diagonal (pixel centers lie directly on x + y = 16)
+    // with both +1 and -1 LSB Q16.16 slope drift.
+    for slope_drift in [-65_535i32, -65_537i32] {
+        for scale in [PresentationGeometryScale::X2, PresentationGeometryScale::X4] {
+            for msaa in [PresentationMsaa::Off, PresentationMsaa::X4] {
+                let mut guest = CustomGuest::new(16, 16, scale);
+                guest.backend.presentation_geometry_control().set_msaa(msaa);
+                let words = make_fade_quad(16, 16, guest.fb_addr, guest.z_addr, slope_drift);
+                guest.submit(words);
+                let (_native, high) = guest.present();
+                let expected = high.at(1, 1);
+                for y in 0..high.height {
+                    for x in 0..high.width {
+                        let px = high.at(x, y);
+                        assert_eq!(
+                            px, expected,
+                            "16x16 drift={slope_drift} fade seam at {scale:?}/{msaa:?} ({x},{y}): got {px:?}, expected {expected:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let _ = bottom;
+}
+
+/// Reproduces `f9ad43f64c3a`-style inter-texture / adjacent-polygon seams:
+/// two adjacent perspective-textured, Z-buffered 3D triangles sharing a sloped
+/// diagonal with distinct per-triangle W normalizations (~3.8x ratio), Q16.16
+/// diagonal slope drift, and a wrapping 8x8 tile whose wrap-around sentinel
+/// texel (index 7) is blue while interior texels (0..7) are green.
+///
+/// Asserts zero magenta background cracks and zero blue wrap-around seams at
+/// 1x (guest), 2x, and 4x under both Point and 3-point Bilinear filtering and
+/// both MSAA Off and 4x MSAA.
+#[test]
+fn adjacent_textured_3d_triangles_with_distinct_w_scales_have_no_edge_or_uv_seams() {
+    // 16x16 quad in RDRAM with 8x8 RGBA16 texture at 0x2000.
+    // Texels s in 0..7, t in 0..7 are opaque green (0x07c1); wrap sentinel
+    // s == 7 or t == 7 is opaque blue (0x003f).
+    const TEX_ADDR: u32 = 0x2000;
+    const GREEN_5551: u16 = 0x07c1;
+    const BLUE_5551: u16 = 0x003f;
+    const MAGENTA_5551: u16 = 0xf83f;
+    // SetCombine 1-cycle: output TEXEL0 directly (0 - 0) * 0 + TEXEL0.
+    const COMBINE_TEXEL0: [u32; 2] = [word(0x3c, 0x00ff_ffff), 0xfffc_f279];
+    const BILINEAR_HIGH: u32 = 2 << 12;
+
+    let build_textured_tri = |edges: crate::wire_words::EdgeWords,
+                              w_scale: f32,
+                              z_at: &dyn Fn(f32, f32) -> f32,
+                              s_at: &dyn Fn(f32, f32) -> f32,
+                              t_at: &dyn Fn(f32, f32) -> f32|
+     -> Vec<u32> {
+        let yh = f32::from(edges.yh) / 4.0;
+        let y_floor = yh.floor();
+        let xh = edges.xh as f32 / 65536.0;
+        let dxhdy = edges.dxhdy as f32 / 65536.0;
+
+        // Solve linear (s*w, t*w, w) and z planes from the three corners of the
+        // 16x16 quad covered by this triangle. Since s(x,y) = x * (5/16) and
+        // t(x,y) = y * (5/16) and w(x,y) = w_scale * (1.0 - 0.02*x + 0.01*y)
+        // is non-constant across the shared diagonal, both triangles have
+        // genuine perspective foreshortening with different per-triangle W
+        // normalization scales.
+        let (x0, y0) = (xh, y_floor);
+        let (x1, y1) = (xh + dxhdy * 16.0, y_floor + 16.0);
+        let (x2, y2) = (edges.xl as f32 / 65536.0, f32::from(edges.ym) / 4.0);
+        let w_at = |x: f32, y: f32| -> f32 { w_scale * (1.0 - 0.015 * x + 0.01 * y) };
+        let solve_plane = |f: &dyn Fn(f32, f32) -> f32| -> (i32, i32, i32, i32) {
+            let v0 = f(x0, y0);
+            let v1 = f(x1, y1);
+            let v2 = f(x2, y2);
+            let denom = (x2 - x0) * (y1 - y0) - (x1 - x0) * (y2 - y0);
+            let dx = ((v2 - v0) * (y1 - y0) - (v1 - v0) * (y2 - y0)) / denom;
+            let dy = ((x2 - x0) * (v1 - v0) - (x1 - x0) * (v2 - v0)) / denom;
+            let de = dy + dx * dxhdy;
+            let q = |v: f32| (v * 65536.0).round() as i32;
+            (q(v0), q(dx), q(de), q(dy))
+        };
+        // In RDP perspective coordinates: W is S15.16 (e.g. 7500..28000) and
+        // S/T are `texels * (W / 1024.0)`, so `tcdiv` recovers `texels * 32`
+        // (S10.5) at 1x and `decode_texture` recovers `(S/W) * 1024 = texels`.
+        let (s0, dsdx, dsde, dsdy) = solve_plane(&|x, y| s_at(x, y) * (w_at(x, y) / 1024.0));
+        let (t0, dtdx, dtde, dtdy) = solve_plane(&|x, y| t_at(x, y) * (w_at(x, y) / 1024.0));
+        let (w0, dwdx, dwde, dwdy) = solve_plane(&w_at);
+        let (z0, dzdx, dzde, dzdy) = solve_plane(z_at);
+
+        // Opcode 0x0b = textured + z-buffered triangle (no shade).
+        let mut out = edges.words(0, 0x0b).to_vec();
+        out.extend(crate::wire_words::coefficient_halves(
+            [s0, t0, w0, 0],
+            [dsdx, dtdx, dwdx, 0],
+            [dsde, dtde, dwde, 0],
+            [dsdy, dtdy, dwdy, 0],
+        ));
+        out.extend([z0 as u32, dzdx as u32, dzde as u32, dzdy as u32]);
+        out
+    };
+
+    for filter_high in [0u32, BILINEAR_HIGH] {
+        for scale in [PresentationGeometryScale::X2, PresentationGeometryScale::X4] {
+            for msaa in [PresentationMsaa::Off, PresentationMsaa::X4] {
+                let (w, h) = (16u32, 16u32);
+                let mut guest = CustomGuest::new(w, h, scale);
+                guest.backend.presentation_geometry_control().set_msaa(msaa);
+                // Populate 8x8 RGBA16 texture in guest RDRAM.
+                for ty in 0..8u32 {
+                    for tx in 0..8u32 {
+                        let texel = if tx == 7 || ty == 7 {
+                            BLUE_5551
+                        } else {
+                            GREEN_5551
+                        };
+                        let off = (TEX_ADDR + (ty * 8 + tx) * 2) as usize;
+                        guest.memory[off..off + 2].copy_from_slice(&texel.to_be_bytes());
+                    }
+                }
+                let mut words = Vec::new();
+                // Clear Z to far (0xfffc) and color to bright magenta (crack sentinel).
+                words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), guest.z_addr]);
+                words.extend(fill_cycle_other_mode(0));
+                words.extend(set_fill_color(0xfffc_fffc));
+                words.extend(fill_rectangle(0, 0, w - 1, h - 1));
+
+                words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), guest.fb_addr]);
+                words.extend(set_fill_color(
+                    (u32::from(MAGENTA_5551) << 16) | u32::from(MAGENTA_5551),
+                ));
+                words.extend(fill_rectangle(0, 0, w - 1, h - 1));
+
+                // Load 8x8 RGBA16 texture into TMEM at word 0, tile 0 wrapping (mask=3, clamp=0).
+                words.extend(set_texture_image(0, 2, 8, TEX_ADDR));
+                // Load tile 7 (line=2 64-bit words per 8 RGBA16 texels), then LoadTile 0..7 x 0..7.
+                words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 7 << 24]);
+                words.extend(load_sync());
+                words.extend([word(0x34, 0), (7 << 24) | ((7 * 4) << 12) | (7 * 4)]);
+                // Render tile 0: RGBA16, line=2, mask_t=3 (bits 17:14), mask_s=3 (bits 7:4), clamp=0.
+                words.extend([
+                    word(SET_TILE, (2 << 19) | (2 << 9)),
+                    (3 << 14) | (3 << 4),
+                ]);
+                words.extend(set_tile_size_words(0, 7 * 4, 7 * 4));
+
+                words.extend([word(0x3e, 0), guest.z_addr]);
+                words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), guest.fb_addr]);
+                words.extend(crate::wire_words::set_other_mode_bits(
+                    ONE_CYCLE,
+                    crate::wire_words::OTHER_MODE_TEXTURE_PERSPECTIVE | filter_high,
+                    Z_COMPARE_UPDATE,
+                ));
+                words.extend(COMBINE_TEXEL0);
+
+                // UVs run [0.0, 5.0] across [0, 16] so boundaries touch u=0, v=0.
+                let s_at = |x: f32, _y: f32| x * (5.0 / 16.0);
+                let t_at = |_x: f32, y: f32| y * (5.0 / 16.0);
+                let z_at = |x: f32, y: f32| 8000.0 + 120.0 * x + 90.0 * y;
+
+                let bot = crate::wire_words::line(h as i16);
+                let tri1 = crate::wire_words::EdgeWords {
+                    lft: true,
+                    yl: bot,
+                    ym: 0,
+                    yh: 0,
+                    xh: crate::wire_words::px(0),
+                    dxhdy: 0,
+                    xm: crate::wire_words::px(w as i32),
+                    dxmdy: 0,
+                    xl: crate::wire_words::px(w as i32),
+                    dxldy: -65_535,
+                    ..crate::wire_words::EdgeWords::zeroed()
+                };
+                let tri2 = crate::wire_words::EdgeWords {
+                    lft: true,
+                    yl: bot,
+                    ym: bot,
+                    yh: 0,
+                    xh: crate::wire_words::px(w as i32),
+                    dxhdy: -65_535,
+                    xm: crate::wire_words::px(w as i32),
+                    dxmdy: 0,
+                    xl: crate::wire_words::px(w as i32),
+                    dxldy: 0,
+                    ..crate::wire_words::EdgeWords::zeroed()
+                };
+                // Distinct per-triangle W normalizations (28000 vs 7500 -> 3.73x ratio).
+                words.extend(build_textured_tri(tri1, 28_000.0, &z_at, &s_at, &t_at));
+                words.extend(build_textured_tri(tri2, 7_500.0, &z_at, &s_at, &t_at));
+
+                guest.submit(words);
+                let (native, high) = guest.present();
+                for (label, img) in [("1x", &native), ("upscaled", &high)] {
+                    for y in 0..img.height {
+                        for x in 0..img.width {
+                            let [r, g, b] = img.at(x, y);
+                            assert!(
+                                r == 0 && g >= 248 && b == 0,
+                                "{label} filter={filter_high:#x} {scale:?}/{msaa:?} seam/crack at ({x},{y}): rgb=[{r},{g},{b}] (magenta=edge crack, blue=UV wrap seam)"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Proves 2-cycle `host_texel1` matches `host_sample` centering and wrap
+/// clamping on bilinear wrapping `TextureRectangle` draws at 2x and 4x.
+#[test]
+fn two_cycle_texrect_texel1_matches_texel0_without_wrap_seam() {
+    const TEX_ADDR: u32 = 0x2000;
+    const GREEN_5551: u16 = 0x07c1;
+    const BLUE_5551: u16 = 0x003f;
+    // 2-cycle combiner: cycle 0 outputs TEXEL1 (color_d0 = 2, alpha_d0 = 2),
+    // cycle 1 passes COMBINED (color_d1 = 0, alpha_d1 = 0).
+    // Standard 1-cycle/2-cycle SetCombine fields:
+    //   a0=31(0), c0=31(0), Aa0=7(0), Ac0=7(0), a1=31(0), c1=31(0) -> low = 0x00ff_ffff
+    //   b0=15(0), b1=15(0), Aa1=7(0), Ac1=7(0), d0=2(TEXEL1), Ab0=7(0), Ad0=2(TEXEL1), d1=0(COMBINED), Ab1=7(0), Ad1=0(COMBINED)
+    let combine_two_cycle_texel1 = crate::wire_words::set_combine(
+        0x00ff_ffff,
+        (15 << 28) | (15 << 24) | (7 << 21) | (7 << 18) | (2 << 15) | (7 << 12) | (2 << 9) | (7 << 3),
+    );
+    const BILINEAR_HIGH: u32 = 2 << 12;
+
+    for scale in [PresentationGeometryScale::X2, PresentationGeometryScale::X4] {
+        for msaa in [PresentationMsaa::Off, PresentationMsaa::X4] {
+            let (w, h) = (16u32, 16u32);
+            let mut guest = CustomGuest::new(w, h, scale);
+            guest.backend.presentation_geometry_control().set_msaa(msaa);
+            for ty in 0..8u32 {
+                for tx in 0..8u32 {
+                    // Column 7 and row 7 are blue wrap sentinels; 0..7 are green.
+                    let texel = if tx == 7 || ty == 7 {
+                        BLUE_5551
+                    } else {
+                        GREEN_5551
+                    };
+                    let off = (TEX_ADDR + (ty * 8 + tx) * 2) as usize;
+                    guest.memory[off..off + 2].copy_from_slice(&texel.to_be_bytes());
+                }
+            }
+            let mut words = Vec::new();
+            words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), guest.fb_addr]);
+            words.extend(fill_cycle_other_mode(0));
+            words.extend(set_fill_color(0x0001_0001));
+            words.extend(fill_rectangle(0, 0, w - 1, h - 1));
+
+            words.extend(set_texture_image(0, 2, 8, TEX_ADDR));
+            words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 7 << 24]);
+            words.extend(load_sync());
+            words.extend([word(0x34, 0), (7 << 24) | ((7 * 4) << 12) | (7 * 4)]);
+            // Bind both tile 0 and tile 1 to the same wrapping 8x8 TMEM image.
+            for tile in [0u32, 1] {
+                words.extend([
+                    word(SET_TILE, (2 << 19) | (2 << 9)),
+                    (tile << 24) | (3 << 14) | (3 << 4),
+                ]);
+                words.extend(set_tile_size_words(tile, 7 * 4, 7 * 4));
+            }
+
+            words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), guest.fb_addr]);
+            words.extend(crate::wire_words::set_other_mode_bits(
+                TWO_CYCLE,
+                BILINEAR_HIGH,
+                0,
+            ));
+            words.extend(combine_two_cycle_texel1);
+            // TextureRectangle 0..7 x 0..7 with s=0, t=0, dsdx=1024 (1.0), dtdy=1024 (1.0):
+            // 1x sampled texels are strictly 0..=6 (never touching blue sentinel 7).
+            // Without guest-pixel centering + wrap clamping in host_texel1,
+            // subpixel row/col 0 samples negative S/T and wraps into blue sentinel 7!
+            words.extend([
+                word(0x24, ((7 * 4) << 12) | (7 * 4)),
+                0, // tile 0, ulx=0, uly=0
+                0, // uls=0, ult=0
+                (1024u32 << 16) | 1024u32,
+            ]);
+            guest.submit(words);
+            let (_native, high) = guest.present();
+            let s = scale.factor();
+            for y in 0..(7 * s) {
+                for x in 0..(7 * s) {
+                    let [r, g, b] = high.at(x, y);
+                    assert!(
+                        r == 0 && g >= 248 && b == 0,
+                        "2-cycle texel1 wrap seam at {scale:?}/{msaa:?} ({x},{y}): rgb=[{r},{g},{b}]"
+                    );
+                }
+            }
+        }
+    }
+}

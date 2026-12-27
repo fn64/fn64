@@ -129,7 +129,7 @@ impl Rect {
     };
 }
 
-/// The pixels a scissor admits. Field-mode scissors admit every line: the
+/// The pixels a fill scissor admits. Field-mode scissors admit every line: the
 /// skipped lines belong to the other field, which the host image also shows.
 pub(super) fn scissor_rect(scissor: Option<crate::targets::RdpScissorRect>, whole: Rect) -> Rect {
     scissor.map_or(whole, |s| {
@@ -137,6 +137,28 @@ pub(super) fn scissor_rect(scissor: Option<crate::targets::RdpScissorRect>, whol
             x0: s.first_column(),
             y0: u32::from(s.upper_left_y()).div_ceil(4),
             x1: s.column_limit(),
+            y1: u32::from(s.lower_right_y()).div_ceil(4),
+        })
+    })
+}
+
+/// Conservative guest-pixel coverage for a draw clipped by `host_draw::draw_scissor`.
+///
+/// Because `draw_scissor` scales quarter-pixel `SetScissor` bounds directly
+/// into host attachment pixels (`(quarter * scale).div_ceil(4)`), a fractional
+/// upper-left like `ulx = 41` (10.25 guest px) writes subpixels inside guest
+/// pixel `10` at 2x/4x. Flooring upper-left (`quarter / 4`) and ceiling
+/// lower-right (`quarter.div_ceil(4)`) guarantees `covers` / depth `known` /
+/// `bank.touched` are always a superset of the host draw scissor at every scale.
+fn draw_scissor_covers(scissor: Option<crate::targets::RdpScissorRect>, whole: Rect) -> Rect {
+    scissor.map_or(whole, |s| {
+        if s.upper_left_x() >= s.lower_right_x() || s.upper_left_y() >= s.lower_right_y() {
+            return Rect::EMPTY;
+        }
+        whole.intersect(Rect {
+            x0: u32::from(s.upper_left_x()) / 4,
+            y0: u32::from(s.upper_left_y()) / 4,
+            x1: u32::from(s.lower_right_x()).div_ceil(4),
             y1: u32::from(s.lower_right_y()).div_ceil(4),
         })
     })
@@ -350,7 +372,8 @@ impl MemberPlan {
                                     prim_depth,
                                     combiner_constants: Default::default(),
                                 });
-                            plan.push(key, depth, clip, StepKind::Shaded(draws.to_vec()));
+                            let covers = draw_scissor_covers(scissor, whole);
+                            plan.push(key, depth, covers, StepKind::Shaded(draws.to_vec()));
                         }
                         _ => plan.push(key, None, clip, StepKind::Unsupported),
                     }
@@ -375,7 +398,7 @@ impl MemberPlan {
                     let first = plan.triangles;
                     plan.triangles += count;
                     let Some(key) = target else { continue };
-                    let covers = scissor_rect(scissor, Rect::of(key));
+                    let covers = draw_scissor_covers(scissor, Rect::of(key));
                     let undecoded_format = matches!(
                         table[usize::from(tile & 7)].0.map(|descriptor| descriptor.format()),
                         Some(crate::ImageFormat::Yuv | crate::ImageFormat::Reserved(_))
@@ -1213,5 +1236,35 @@ mod tests {
             histories.depth[&0x1000].known.contains(whole),
             "contiguous partial Z clears must cover the union rect"
         );
+    }
+
+    #[test]
+    fn draw_scissor_covers_is_a_superset_of_host_quarter_pixel_scissor_at_every_scale() {
+        let whole = Rect {
+            x0: 0,
+            y0: 0,
+            x1: 320,
+            y1: 240,
+        };
+        // Reversed/empty quarter-pixel scissor inside one guest pixel stays empty.
+        let empty = crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 42, 10, 41, 20);
+        assert!(draw_scissor_covers(Some(empty), whole).is_empty());
+
+        for ul in [0u16, 1, 2, 3, 4, 41, 43] {
+            for lr in [ul + 1, ul + 2, ul + 4, ul + 17] {
+                let s = crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, ul, ul, lr, lr);
+                let covers = draw_scissor_covers(Some(s), whole);
+                for scale in [1u32, 2, 4, 8] {
+                    let host_x0 = (u32::from(ul) * scale).div_ceil(4).min(whole.x1 * scale);
+                    let host_x1 = (u32::from(lr) * scale).div_ceil(4).min(whole.x1 * scale);
+                    if host_x0 < host_x1 {
+                        assert!(
+                            covers.x0 * scale <= host_x0 && host_x1 <= covers.x1 * scale,
+                            "ul={ul} lr={lr} scale={scale}: covers={covers:?} did not cover [{host_x0},{host_x1})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -14,8 +14,8 @@ use super::{
 };
 use crate::pipeline_timing::PipelineDevice;
 use crate::shader_manifest::{
-    host_replay_fragment_wgsl, presentation_triangle_fragment_wgsl, PRESENTATION_MSAA_SEED_WGSL,
-    TRIANGLE_PIPELINE_VERTEX_WGSL,
+    host_replay_fragment_wgsl, presentation_triangle_fragment_wgsl, PRESENTATION_HOST_VERTEX_WGSL,
+    PRESENTATION_MSAA_SEED_WGSL, TRIANGLE_PIPELINE_VERTEX_WGSL,
 };
 use crate::targets::ColorTargetKey;
 use crate::texture_pack::TexturePackControl;
@@ -454,12 +454,9 @@ impl PresentationPipelines {
             [
                 module(
                     "fn64-host-replay-vertex",
-                    screen_linear_shade(centroid_varyings(TRIANGLE_PIPELINE_VERTEX_WGSL)),
+                    PRESENTATION_HOST_VERTEX_WGSL.to_owned(),
                 ),
-                module(
-                    "fn64-host-replay-fragment",
-                    screen_linear_shade(centroid_varyings(&host_replay_fragment_wgsl())),
-                ),
+                module("fn64-host-replay-fragment", host_replay_fragment_wgsl()),
             ]
         });
         *slot = Some(HostPipelines::new(
@@ -475,18 +472,6 @@ impl PresentationPipelines {
             PRESENTATION_STATUS_FORMAT,
         ));
     }
-}
-
-/// The RDP steps shade linearly across the screen; only texture coordinates
-/// divide by W.
-fn screen_linear_shade(source: String) -> String {
-    let declaration = "@location(1) @interpolate(perspective, centroid)";
-    assert_eq!(source.matches(declaration).count(), 1);
-    source.replacen(
-        declaration,
-        "@location(1) @interpolate(linear, centroid)",
-        1,
-    )
 }
 
 /// `presentation_status_reduce.wgsl` packs the failing pixel index above an

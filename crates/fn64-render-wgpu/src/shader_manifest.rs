@@ -279,6 +279,9 @@ pub fn presentation_triangle_fragment_wgsl() -> String {
     )
 }
 
+pub const PRESENTATION_HOST_VERTEX_WGSL: &str =
+    include_str!("shaders/presentation_host_vertex.wgsl");
+
 const PRESENTATION_HOST_FRAGMENT_WGSL: &str =
     include_str!("shaders/presentation_host_fragment.wgsl");
 
@@ -353,6 +356,14 @@ pub fn host_replay_fragment_wgsl() -> String {
         source[..end].to_owned(),
         "    if fragment_combine_params.texture_referenced != 0u {",
         "    if true {",
+    );
+    // Snap tiny floating-point undershoot (e.g. -1e-5 at u=0 or 31.999998 at
+    // u=32) onto the integer S10.5 boundary before flooring so adjacent
+    // polygons do not wrap into the opposite tile edge or drop a texel step.
+    let sampling = replace_once(
+        sampling,
+        "        let raw = vec2<i32>(floor(coord));",
+        "        let raw = vec2<i32>(floor(coord + vec2<f32>(HOST_S10_5_SNAP_EPS)));",
     );
     format!("{sampling}    return sample;\n}}\n\n{PRESENTATION_HOST_FRAGMENT_WGSL}")
 }

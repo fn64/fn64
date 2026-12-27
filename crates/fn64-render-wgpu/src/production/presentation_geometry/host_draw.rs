@@ -1,6 +1,6 @@
 //! Lower a replayed history to host-resolution draws.
 
-use super::replay::{scissor_rect, DrawTiles, Op, Rect};
+use super::replay::{DrawTiles, Op, Rect};
 use super::DrawInputs;
 use crate::blend::BlendModeState;
 use crate::combiner::{AlphaInput, AlphaInputSlot, ColorInput, ColorInputSlot};
@@ -132,6 +132,25 @@ impl Raster {
         ]
     }
 
+    /// Map a raw quarter-pixel `SetScissor` directly into host attachment
+    /// pixels so adjacent scissored strips meet cleanly at 2x/4x instead of
+    /// rounding to whole guest pixels first.
+    fn draw_scissor(&self, scissor: Option<crate::targets::RdpScissorRect>) -> Option<[u32; 4]> {
+        let whole_w = self.guest.width * self.scale;
+        let whole_h = self.guest.height * self.scale;
+        let Some(s) = scissor else {
+            return (whole_w > 0 && whole_h > 0).then_some([0, 0, whole_w, whole_h]);
+        };
+        let to_host = |quarter: u16, limit: u32| -> u32 {
+            (u32::from(quarter) * self.scale).div_ceil(4).min(limit)
+        };
+        let x0 = to_host(s.upper_left_x(), whole_w);
+        let y0 = to_host(s.upper_left_y(), whole_h);
+        let x1 = to_host(s.lower_right_x(), whole_w);
+        let y1 = to_host(s.lower_right_y(), whole_h);
+        (x0 < x1 && y0 < y1).then_some([x0, y0, x1 - x0, y1 - y0])
+    }
+
     fn placement(&self, viewport: Option<RectViewportPixels>) -> TriangleRasterParams {
         let resolution = [self.guest.width as f32, self.guest.height as f32];
         let Some(v) = viewport else {
@@ -193,10 +212,9 @@ impl Raster {
     fn draw(&self, out: &mut HostReplay, inputs: &DrawInputs, index: usize, depth_only: bool) {
         let draw = &inputs.triangles[index];
         let mode = draw.other_mode;
-        let scissor = scissor_rect(draw.scissor, Rect::whole(self.guest));
-        if scissor.is_empty() {
+        let Some(scissor) = self.draw_scissor(draw.scissor) else {
             return;
-        }
+        };
         let is_rect = draw.source == TriangleSource::TextureRectangle;
         let copy = mode.cycle_type() == CycleType::Copy;
         let two_cycle = mode.cycle_type() == CycleType::TwoCycle;
@@ -223,18 +241,49 @@ impl Raster {
             32.0
         };
         let mut vertices = draw.vertices.map(crate::neutral_vertex_to_raster_vertex);
+        if !is_rect {
+            let span_dy = (vertices[1].position[1] - vertices[0].position[1].floor()).abs();
+            for vertex in &mut vertices {
+                vertex.position[0] = snap_shared_edge_x(vertex.position[0], span_dy);
+            }
+        }
         // Edge-derived vertices can carry a W no projection produces.
-        let projective = vertices
-            .iter()
-            .all(|v| v.position[3].is_finite() && v.position[3] > 0.0);
+        // Normalize projective W by the triangle's minimum W so `inv_w = 1/w`
+        // stays in `(0, 1]` and never overflows `uv * inv_w` in the shader.
+        let mut projective = !is_rect
+            && vertices
+                .iter()
+                .all(|v| v.position[3].is_finite() && v.position[3] > 0.0);
+        let w_min = if projective {
+            let min_w = vertices
+                .iter()
+                .map(|v| v.position[3])
+                .fold(f32::INFINITY, f32::min);
+            if !min_w.is_finite()
+                || min_w <= 0.0
+                || vertices.iter().any(|v| {
+                    let inv = min_w / v.position[3];
+                    !inv.is_finite() || inv <= 1.0e-30
+                })
+            {
+                projective = false;
+                1.0
+            } else {
+                min_w
+            }
+        } else {
+            1.0
+        };
         for vertex in &mut vertices {
             vertex.uv = vertex.uv.map(|coordinate| coordinate * to_s10_5);
             vertex.position[2] = primitive_depth
                 .unwrap_or(vertex.position[2])
                 .clamp(0.0, 1.0);
-            if !projective {
-                vertex.position[3] = 1.0;
-            }
+            vertex.position[3] = if projective {
+                vertex.position[3] / w_min
+            } else {
+                1.0
+            };
             if vertex
                 .position
                 .iter()
@@ -329,7 +378,7 @@ impl Raster {
         fixture.blend_params.fog_color = draw.fog_color;
         out.fixtures.push(fixture);
         out.states.push(HostDrawState {
-            scissor: self.scissor(scissor),
+            scissor,
             compare,
             depth_write,
             words,
@@ -405,5 +454,77 @@ fn blank_fixture(
         alpha_coverage_select: false,
         is_rect: true,
         sprite_filter: PresentationSpriteFilter::Off,
+    }
+}
+
+/// Snap an edge-reconstructed `RawTriangle` X coordinate back onto the N64
+/// S13.2 quarter-pixel grid when it sits within the Q16.16 `dxhdy`
+/// quantization and `h_intercept` float-cancellation envelope.
+///
+/// Adjacent RSP triangles sharing a vertex often reconstruct that vertex
+/// along different edges (`x2 = xh + dxhdy * dy` on one vs exact `x1`/`x3` on
+/// its neighbor). Without snapping, Q16.16 truncation of `dxhdy` separates
+/// shared endpoints by ~0.001–0.004 guest pixels, opening hairline gaps or
+/// double-blended diagonal seams at 2x/4x (especially under 4x MSAA).
+fn snap_shared_edge_x(x: f32, span_dy: f32) -> f32 {
+    if !x.is_finite() {
+        return x;
+    }
+    let tol = ((span_dy.abs() + 4.0) / 32_768.0).clamp(1.0 / 512.0, 1.0 / 32.0);
+    let quarter = (x * 4.0).round() * 0.25;
+    if (x - quarter).abs() <= tol {
+        quarter
+    } else {
+        x
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_shared_edge_x_closes_q16_diagonal_drift_without_snapping_subquarter_vertices() {
+        // 320x240 full-screen diagonal with Q16.16-truncated dxhdy = -87381:
+        // x2 = 320.0 + (-87381 / 65536) * 240 = 0.0012207031.
+        let drifted = 320.0 + (-87_381.0f32 / 65_536.0) * 240.0;
+        assert!(drifted > 0.001 && drifted < 0.002);
+        assert_eq!(snap_shared_edge_x(drifted, 240.0), 0.0);
+
+        // Quarter-pixel vertex with small negative drift snaps back to 117.75.
+        assert_eq!(snap_shared_edge_x(117.7491, 180.0), 117.75);
+
+        // Intentional eighth-pixel (0.125) and sixteenth-pixel (0.0625)
+        // coordinates lie well outside the Q16.16 envelope and remain exact.
+        assert_eq!(snap_shared_edge_x(10.125, 240.0), 10.125);
+        assert_eq!(snap_shared_edge_x(10.0625, 240.0), 10.0625);
+    }
+
+    #[test]
+    fn draw_scissor_preserves_quarter_pixel_boundaries_at_2x_and_4x() {
+        let raster_4x = Raster {
+            guest: TriangleTargetExtent {
+                width: 320,
+                height: 240,
+            },
+            scale: 4,
+            sprite_filter: PresentationSpriteFilter::Off,
+        };
+        let left = crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 41, 80);
+        let right = crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 41, 0, 120, 80);
+        let s_left = raster_4x.draw_scissor(Some(left)).unwrap();
+        let s_right = raster_4x.draw_scissor(Some(right)).unwrap();
+        assert_eq!(s_left, [0, 0, 41, 80]);
+        assert_eq!(s_right, [41, 0, 79, 80]);
+        // Adjacent quarter-pixel scissors meet with zero gap and zero overlap.
+        assert_eq!(s_left[0] + s_left[2], s_right[0]);
+
+        let raster_2x = Raster {
+            scale: 2,
+            ..raster_4x
+        };
+        let s_left_2 = raster_2x.draw_scissor(Some(left)).unwrap();
+        let s_right_2 = raster_2x.draw_scissor(Some(right)).unwrap();
+        assert_eq!(s_left_2[0] + s_left_2[2], s_right_2[0]);
     }
 }

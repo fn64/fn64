@@ -26,6 +26,10 @@ const HOST_DETAIL: u32 = 16384u;
 
 const HOST_TILE_TABLE: u32 = 16u;
 const HOST_TILE_WORDS: u32 = 20u;
+/// Sub-S10.5 epsilon (1/256 of one 1/32-texel step) absorbing float
+/// interpolation undershoot at exact texel boundaries without shifting any
+/// real S10.5 coordinate.
+const HOST_S10_5_SNAP_EPS: f32 = 1.0 / 256.0;
 
 fn host_float(index: u32) -> f32 {
     return bitcast<f32>(framebuffer_color_snapshot[index]);
@@ -201,11 +205,37 @@ fn host_blend_cycle(p: u32, a: u32, m: u32, b: u32, incoming: HostColor, alpha: 
 
 fn host_texel1(uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) -> TmemSampleResult {
     var coord = uv;
-    if (fragment_combine_params.sampling_flags & 2u) != 0u {
-        coord -= 0.5 * (duv_dx + duv_dy);
+    let is_point = (fragment_combine_params.sampling_flags & 1u) != 0u;
+    let is_rect = (fragment_combine_params.sampling_flags & 2u) != 0u;
+    let has_rect_bounds = (fragment_combine_params.sampling_flags & 16u) != 0u;
+    if is_rect {
+        if has_rect_bounds && !is_point {
+            coord -= 0.5 * (
+                fragment_combine_params.rect_scale.x * duv_dx
+                + fragment_combine_params.rect_scale.y * duv_dy
+            );
+            let wrap_s = tmem_tile_binding.mask_s != 0u && tmem_tile_binding.mode_s_clamp == 0u;
+            let wrap_t = tmem_tile_binding.mask_t != 0u && tmem_tile_binding.mode_t_clamp == 0u;
+            if wrap_s {
+                coord.x = clamp(
+                    coord.x,
+                    fragment_combine_params.uv_bounds.x,
+                    fragment_combine_params.uv_bounds.z,
+                );
+            }
+            if wrap_t {
+                coord.y = clamp(
+                    coord.y,
+                    fragment_combine_params.uv_bounds.y,
+                    fragment_combine_params.uv_bounds.w,
+                );
+            }
+        } else {
+            coord -= 0.5 * (duv_dx + duv_dy);
+        }
     }
-    let raw = vec2<i32>(floor(coord));
-    if (fragment_combine_params.sampling_flags & 1u) != 0u {
+    let raw = vec2<i32>(floor(coord + vec2<f32>(HOST_S10_5_SNAP_EPS)));
+    if is_point {
         return sample_committed_rgba16_point_bound(raw.x, raw.y);
     }
     return sample_committed_rgba16_three_nearest_bound(raw.x, raw.y);
@@ -214,8 +244,8 @@ fn host_texel1(uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) -> TmemSampl
 @fragment
 fn fs_host(
     @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) color: vec4<f32>,
+    @location(0) @interpolate(linear, centroid) stw: vec3<f32>,
+    @location(1) @interpolate(linear, centroid) color: vec4<f32>,
 ) -> FragmentOutput {
     let flags = framebuffer_color_snapshot[0];
     let keep = (flags & HOST_KEEP_COLOR) != 0u;
@@ -223,6 +253,7 @@ fn fs_host(
         let solid = select(vec4<f32>(fragment_material_params.prim_color.rgb, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0), keep);
         return FragmentOutput(solid, vec4<f32>(0.0));
     }
+    let uv = stw.xy / max(stw.z, 1.0e-30);
     let duv_dx = dpdx(uv);
     let duv_dy = dpdy(uv);
     tmem_tile_binding = host_base_tile;
