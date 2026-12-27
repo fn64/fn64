@@ -253,6 +253,9 @@ pub fn admitted_overlay_span_conflict_v1(
 
 impl GenerationTopologyV1 {
     fn executable_end(&self, generation: &CatalogGenerationGeometryV1) -> u32 {
+        if generation.role != CatalogGenerationRoleV1::EvaluatedOverlay {
+            return generation.image_end;
+        }
         self.evaluated
             .iter()
             .find(|s| s.bank == generation.materialized_bank)
@@ -663,6 +666,14 @@ pub fn build_generation_topology_with_evaluated_overlays_v1(
         {
             return Err(invalid);
         }
+        // A shorter live digest could also match the prefix of a longer load.
+        let text = stage.input().bytes;
+        if evaluated[..index].iter().any(|other| {
+            let prior = other.input().bytes;
+            other.start == stage.start && (text.starts_with(prior) || prior.starts_with(text))
+        }) {
+            return Err(invalid);
+        }
         let receipt = stage.image.receipt();
         let mut digest = Sha256::new();
         digest.update(b"fn64:evaluated-overlay:v1:");
@@ -677,10 +688,10 @@ pub fn build_generation_topology_with_evaluated_overlays_v1(
             materialized_bank: stage.bank.clone(),
             generation_id: u64::from_be_bytes(digest.finalize()[..8].try_into().unwrap()),
             image_start: stage.start,
-            image_end: stage.start + receipt.output_len,
+            image_end: stage.text_end,
             invalidation_start: stage.start,
             invalidation_end: stage.bss_end,
-            image_sha256: receipt.output_sha256.clone(),
+            image_sha256: format!("{:x}", Sha256::digest(text)),
         });
     }
     // Only writes intersecting the resident image contribute to its tail.
@@ -979,8 +990,8 @@ fn generation_bytes<'a>(
             .evaluated
             .iter()
             .find(|e| e.bank == generation.materialized_bank)?
-            .image
-            .bytes()
+            .input()
+            .bytes
     } else if generation.role == CatalogGenerationRoleV1::BootCapture {
         let mut matches = captured_banks
             .iter()

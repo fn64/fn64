@@ -165,31 +165,6 @@ impl PrecompiledGeneration {
         })
     }
 
-    /// Extend the activation digest through adjacent initialized data. Require
-    /// an exact shard boundary so the catalog wire also binds the fetch limit.
-    pub fn with_digested_data(mut self, end: GuestPc) -> Result<Self, GenerationCatalogError> {
-        if self.shards.last().map(|s| s.end) != Some(self.image_end)
-            || end <= self.image_end
-            || end > self.invalidation_end
-            || !end.is_instruction_aligned()
-        {
-            return Err(GenerationCatalogError::InvalidRange {
-                start: self.image_end,
-                end,
-            });
-        }
-        self.image_end = end;
-        Ok(self)
-    }
-
-    pub fn executable_end(&self) -> GuestPc {
-        self.shards
-            .last()
-            .expect("validated executable coverage")
-            .end
-            .min(self.image_end)
-    }
-
     pub const fn with_origin(mut self, origin: crate::CodeOrigin) -> Self {
         self.origin = origin;
         self
@@ -228,7 +203,7 @@ impl PrecompiledGeneration {
     }
 
     fn contains(&self, pc: GuestPc) -> bool {
-        self.image_start <= pc && pc < self.executable_end()
+        self.image_start <= pc && pc < self.image_end
     }
 
     fn byte_len(&self) -> u32 {
@@ -698,7 +673,7 @@ impl PrecompiledGenerationCatalog {
                 second: generation.id,
             });
         }
-        self.cover(generation.image_start..generation.executable_end());
+        self.cover(generation.image_start..generation.image_end);
         self.generations.push(generation);
         self.generations
             .sort_unstable_by_key(|candidate| candidate.id);
@@ -972,7 +947,7 @@ impl PrecompiledGenerationCatalog {
         }
         replacement.push(ActiveSegment {
             start: selected_generation.image_start,
-            end: selected_generation.executable_end(),
+            end: selected_generation.image_end,
             generation: selected,
         });
         replacement.sort_unstable_by_key(|segment| (segment.start, segment.end));
@@ -991,7 +966,7 @@ impl PrecompiledGenerationCatalog {
             .collect();
         crate::run_evidence::observe(|state| {
             state.activate_image(
-                selected_generation.image_start.get()..selected_generation.executable_end().get(),
+                selected_generation.image_start.get()..selected_generation.image_end.get(),
                 selected_generation.id,
                 selected_generation.origin,
                 !already_active,

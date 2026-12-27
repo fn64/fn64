@@ -135,7 +135,7 @@ pub fn build_backed_dense_generation_catalog_with_boot_captures_v1(
                             e.bank == generation.materialized_bank
                                 && e.start == generation.image_start
                                 && e.start == generation.invalidation_start
-                                && e.start + e.image.receipt().output_len == generation.image_end
+                                && e.text_end == generation.image_end
                                 && e.bss_end == generation.invalidation_end
                         })
                         .ok_or_else(|| {
@@ -144,7 +144,7 @@ pub fn build_backed_dense_generation_catalog_with_boot_captures_v1(
                             }
                         })?;
                     (
-                        stage.image.bytes(),
+                        stage.input().bytes,
                         stage.input().bytes,
                         stage.bank.as_str(),
                         CodeOrigin::ProvenOverlay,
@@ -344,29 +344,17 @@ pub fn build_backed_dense_generation_catalog_with_boot_captures_v1(
         let image_end = GuestPc::new(generation.image_end);
         let invalidation_start = GuestPc::new(generation.invalidation_start);
         let invalidation_end = GuestPc::new(generation.invalidation_end);
-        let text_end = if generation.role == CatalogGenerationRoleV1::EvaluatedOverlay {
-            GuestPc::new(generation.image_start + shard_bytes_all.len() as u32)
-        } else {
-            image_end
-        };
         catalog
             .register(
                 PrecompiledGeneration::new(
                     generation_id,
                     image_start,
-                    text_end,
+                    image_end,
                     invalidation_start,
                     invalidation_end,
                     image_sha256,
                     shards,
                 )
-                .and_then(|g| {
-                    if text_end < image_end {
-                        g.with_digested_data(image_end)
-                    } else {
-                        Ok(g)
-                    }
-                })
                 .map_err(|error| RuntimeGenerationCatalogError::BuildingGeneration {
                     generation: generation.name.clone(),
                     error,

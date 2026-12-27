@@ -708,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn evaluated_overlay_guards_text_digests_data_and_invalidates_through_bss() {
+    fn evaluated_overlay_mutable_data_preserves_activation_and_text_retires() {
         let (rom, caller, row, pair) = fixture();
         let stages = [stage(&rom, &FactDb::new(), &caller, pair, &row).unwrap()];
         let pack = dense(&rom, 0x8000_0400);
@@ -767,11 +767,25 @@ mod tests {
             .invalidate_physical_write(pa + 32, pa + 36)
             .unwrap()
             .is_empty());
+        bytes[16] ^= 1;
+        assert!(catalog
+            .invalidate_physical_write(pa + 16, pa + 20)
+            .unwrap()
+            .is_empty());
+        assert!(catalog.resolve_active(pc).is_ok());
         assert_eq!(
-            catalog.invalidate_physical_write(pa + 16, pa + 20).unwrap(),
+            catalog.invalidate_physical_write(pa, pa + 4).unwrap(),
             [backing.generation]
         );
-        bytes[16] ^= 1;
+        assert!(catalog.resolve_active(pc).is_err());
+        catalog
+            .activate_for_fetch_with_physical(pc, |p| bytes[(p - pa) as usize])
+            .unwrap();
+        bytes[0] ^= 1;
+        assert_eq!(
+            catalog.invalidate_physical_write(pa, pa + 4).unwrap(),
+            [backing.generation]
+        );
         assert!(catalog
             .activate_for_fetch_with_physical(pc, |p| bytes[(p - pa) as usize])
             .is_err());
@@ -803,7 +817,7 @@ mod tests {
     }
 
     #[test]
-    fn evaluated_overlay_guarded_set_selects_by_data_and_rejects_delay_store() {
+    fn evaluated_overlay_guarded_set_selects_by_text_and_rejects_delay_store() {
         let (rom, mut caller, row, pair) = fixture();
         let mut raw = rom.bytes.clone();
         let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
@@ -821,14 +835,38 @@ mod tests {
         let stream = encoder.finish().unwrap();
         let end = alt + prefix + stream.len();
         raw[alt + prefix..end].copy_from_slice(&stream);
-        let rom = crate::normalize(&raw).unwrap();
         caller.bytes.copy_within(0..4, 8);
         caller.bytes[12..].copy_from_slice(&i(43, 29, 4, 0).to_be_bytes());
         caller.bytes_sha256 = format!("{:x}", Sha256::digest(&caller.bytes));
-        let stages = [pair, (alt as u32, end as u32)]
-            .map(|src| stage(&rom, &FactDb::new(), &caller, src, &row).unwrap());
         let captures = [caller];
-        let pack = dense(&rom, 0x8000_0400);
+        let alternatives = |raw: &[u8], limit: usize| {
+            let rom = crate::normalize(raw).unwrap();
+            let stages = [pair, (alt as u32, limit as u32)]
+                .map(|src| stage(&rom, &FactDb::new(), &captures[0], src, &row).unwrap());
+            let pack = dense(&rom, 0x8000_0400);
+            (rom, pack, stages)
+        };
+        let (rom, pack, stages) = alternatives(&raw, end);
+        assert!(matches!(
+            build_generation_topology_with_evaluated_overlays_v1(
+                &rom,
+                &pack,
+                "boot",
+                b"test",
+                &[],
+                &captures,
+                &stages,
+            ),
+            Err(GenerationTopologyError::InvalidEvaluatedOverlay { index: 1 })
+        ));
+
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&[1; 16]).unwrap();
+        let text = encoder.finish().unwrap();
+        let data_start = alt + 6 + text.len();
+        raw.copy_within(alt + second as usize..end, data_start);
+        raw[alt + 6..data_start].copy_from_slice(&text);
+        let (rom, pack, stages) = alternatives(&raw, data_start + end - (alt + second as usize));
         let topology = build_generation_topology_with_evaluated_overlays_v1(
             &rom,
             &pack,
@@ -865,7 +903,7 @@ mod tests {
         ));
         let pa = SLOT & 0x1fff_ffff;
         for stage in &stages {
-            catalog.invalidate_physical_write(pa + 16, pa + 32).unwrap();
+            catalog.invalidate_physical_write(pa, pa + 16).unwrap();
             let got = catalog
                 .activate_for_fetch_with_physical(GuestPc::new(SLOT), |p| {
                     stage.image.bytes()[(p - pa) as usize]

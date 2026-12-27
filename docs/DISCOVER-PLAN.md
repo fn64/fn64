@@ -2466,9 +2466,10 @@ cannot substitute for the loader's physical lookup. Any incomplete row
 withholds the whole set.
 
 The evaluated receipt backs text and initialized data. Only text supplies CFG
-input and executable shards. The runtime hashes both sections on activation,
-and the physical replacement span continues through BSS. A write to BSS alone
-cannot change the digest. A write to initialized data retires the activation.
+input and executable shards. The runtime hashes text on activation. Equal text and prefix matches in
+the same slot disqualify the set. The physical replacement span continues
+through initialized data and BSS. Guest writes there preserve activation,
+while a text write retires it and the next fetch checks the live text again.
 Neither the immutable boot prefix nor the captured caller may overlap the
 slot physically.
 
