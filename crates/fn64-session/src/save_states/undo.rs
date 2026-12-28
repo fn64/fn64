@@ -364,18 +364,24 @@ impl UndoRing {
         self.other_versions = 0;
 
         let mut found = [(StackKind::Undo, Vec::new()), (StackKind::Redo, Vec::new())];
-        if let Ok(read_dir) = std::fs::read_dir(&self.directory) {
-            for item in read_dir.flatten() {
-                let path = item.path();
-                for (kind, entries) in &mut found {
-                    let Some(seq) = parse_seq(&path, *kind) else {
-                        continue;
-                    };
-                    match self.verify(*kind, seq) {
-                        Ok((meta, _)) => entries.push(UndoEntry { seq, meta }),
-                        Err(StateFileError::OtherFormat { .. }) => self.other_versions += 1,
-                        Err(_) => {}
-                    }
+        let entry_names: Vec<String> = if let Some(dir) = &self.confined_dir {
+            dir.list_entry_names().unwrap_or_default()
+        } else {
+            std::fs::read_dir(&self.directory)
+                .into_iter()
+                .flat_map(|read_dir| read_dir.flatten())
+                .filter_map(|item| item.file_name().into_string().ok())
+                .collect()
+        };
+        for name in entry_names {
+            for (kind, entries) in &mut found {
+                let Some(seq) = parse_seq_name(&name, *kind) else {
+                    continue;
+                };
+                match self.verify(*kind, seq) {
+                    Ok((meta, _)) => entries.push(UndoEntry { seq, meta }),
+                    Err(StateFileError::OtherFormat { .. }) => self.other_versions += 1,
+                    Err(_) => {}
                 }
             }
         }
@@ -1171,7 +1177,7 @@ impl UndoRing {
             }
         }
         if removed {
-            files::sync_dir(&self.directory);
+            self.sync_directory();
         }
     }
 
@@ -1230,8 +1236,7 @@ fn read_regular_file(path: &Path) -> Result<Vec<u8>, StateFileError> {
 
 /// The sequence number in a name exactly as [`UndoRing::path_for_kind`] writes
 /// it. Any other spelling would name a different file when read back.
-fn parse_seq(path: &Path, kind: StackKind) -> Option<u64> {
-    let name = path.file_name()?.to_str()?;
+fn parse_seq_name(name: &str, kind: StackKind) -> Option<u64> {
     let digits = name
         .strip_prefix(kind.prefix())?
         .strip_suffix(".fn64state")?;

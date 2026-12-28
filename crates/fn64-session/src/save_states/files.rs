@@ -105,84 +105,182 @@ fn parent(path: &Path) -> &Path {
 /// Pinned directory handle for confined M2 mod-profile save-state directories
 /// (`states/`, `states/<D>/`, and `states/<D>/undo/`).
 ///
-/// Every open, create, atomic rename, hard link, unlink, and directory fsync
-/// runs strictly through `openat`/`renameat`/`linkat`/`unlinkat`/`fsync` on
-/// the held directory descriptor (zero pathname re-opens and zero symlink
-/// traversal). Fails closed on non-Unix platforms where handle-relative
-/// `openat` confinement cannot be established.
-#[derive(Debug)]
-pub(super) struct PinnedStateDir {
-    #[cfg(unix)]
-    fd: std::os::unix::io::OwnedFd,
-}
+/// Every open, create, directory enumeration, atomic rename, hard link, unlink,
+/// and directory fsync runs strictly through `openat`/`fdopendir`/`readdir`/
+/// `renameat`/`linkat`/`unlinkat`/`fsync` on the held directory descriptor
+/// (zero pathname re-opens and zero symlink traversal). Fails closed on
+/// platforms without verified handle-relative `openat` constants.
+pub(super) use pinned_dir::PinnedStateDir;
 
-#[cfg(unix)]
-mod unix_sys {
-    use std::ffi::{c_char, c_int, c_uint, CString};
-    use std::io;
-
-    pub(super) const O_RDONLY: c_int = 0;
-    pub(super) const O_WRONLY: c_int = 1;
-    pub(super) const O_RDWR: c_int = 2;
-
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-    pub(super) const O_NONBLOCK: c_int = 0x0004;
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-    pub(super) const O_NOFOLLOW: c_int = 0x0100;
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-    pub(super) const O_CREAT: c_int = 0x0200;
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-    pub(super) const O_EXCL: c_int = 0x0800;
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-    pub(super) const O_DIRECTORY: c_int = 0x0010_0000;
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-    pub(super) const O_CLOEXEC: c_int = 0x0100_0000;
-
-    #[cfg(target_os = "linux")]
-    pub(super) const O_CREAT: c_int = 0o100;
-    #[cfg(target_os = "linux")]
-    pub(super) const O_EXCL: c_int = 0o200;
-    #[cfg(target_os = "linux")]
-    pub(super) const O_NONBLOCK: c_int = 0o4000;
-    #[cfg(target_os = "linux")]
-    pub(super) const O_CLOEXEC: c_int = 0o2_000_000;
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-    pub(super) const O_DIRECTORY: c_int = 0o40_000;
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-    pub(super) const O_NOFOLLOW: c_int = 0o100_000;
-    #[cfg(all(
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    all(
         target_os = "linux",
-        not(any(target_arch = "aarch64", target_arch = "arm"))
-    ))]
-    pub(super) const O_DIRECTORY: c_int = 0o200_000;
-    #[cfg(all(
-        target_os = "linux",
-        not(any(target_arch = "aarch64", target_arch = "arm"))
-    ))]
-    pub(super) const O_NOFOLLOW: c_int = 0o400_000;
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )
+))]
+mod pinned_dir {
+    use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const O_RDONLY: c_int = 0;
+    const O_WRONLY: c_int = 1;
+    const O_RDWR: c_int = 2;
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const F_DUPFD_CLOEXEC: c_int = 67;
+    #[cfg(target_os = "freebsd")]
+    const F_DUPFD_CLOEXEC: c_int = 17;
+    #[cfg(target_os = "linux")]
+    const F_DUPFD_CLOEXEC: c_int = 1030;
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    const O_NONBLOCK: c_int = 0x0004;
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    const O_NOFOLLOW: c_int = 0x0100;
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    const O_CREAT: c_int = 0x0200;
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    const O_EXCL: c_int = 0x0800;
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    const O_DIRECTORY: c_int = 0x0010_0000;
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    const O_CLOEXEC: c_int = 0x0100_0000;
+
+    #[cfg(target_os = "linux")]
+    const O_CREAT: c_int = 0o100;
+    #[cfg(target_os = "linux")]
+    const O_EXCL: c_int = 0o200;
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: c_int = 0o4000;
+    #[cfg(target_os = "linux")]
+    const O_CLOEXEC: c_int = 0o2_000_000;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const O_DIRECTORY: c_int = 0o40_000;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const O_NOFOLLOW: c_int = 0o100_000;
+    #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+    const O_DIRECTORY: c_int = 0o200_000;
+    #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+    const O_NOFOLLOW: c_int = 0o400_000;
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[repr(C)]
+    struct Dirent {
+        d_ino: u64,
+        d_seekoff: u64,
+        d_reclen: u16,
+        d_namlen: u16,
+        d_type: u8,
+        d_name: [c_char; 1024],
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[repr(C)]
+    struct Dirent {
+        d_fileno: u64,
+        d_off: i64,
+        d_reclen: u16,
+        d_type: u8,
+        d_pad0: u8,
+        d_namlen: u16,
+        d_pad1: u16,
+        d_name: [c_char; 256],
+    }
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    struct Dirent {
+        d_ino: u64,
+        d_off: i64,
+        d_reclen: u16,
+        d_type: u8,
+        d_name: [c_char; 256],
+    }
 
     extern "C" {
-        pub(super) fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
-        pub(super) fn openat(dirfd: c_int, path: *const c_char, oflag: c_int, ...) -> c_int;
-        pub(super) fn mkdirat(dirfd: c_int, path: *const c_char, mode: c_uint) -> c_int;
-        pub(super) fn renameat(
+        fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+        fn openat(dirfd: c_int, path: *const c_char, oflag: c_int, ...) -> c_int;
+        fn mkdirat(dirfd: c_int, path: *const c_char, mode: c_uint) -> c_int;
+        fn renameat(
             olddirfd: c_int,
             oldpath: *const c_char,
             newdirfd: c_int,
             newpath: *const c_char,
         ) -> c_int;
-        pub(super) fn linkat(
+        fn linkat(
             olddirfd: c_int,
             oldpath: *const c_char,
             newdirfd: c_int,
             newpath: *const c_char,
             flags: c_int,
         ) -> c_int;
-        pub(super) fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int;
-        pub(super) fn fsync(fd: c_int) -> c_int;
+        fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int;
+        fn fsync(fd: c_int) -> c_int;
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
+
+        #[cfg_attr(
+            all(target_os = "macos", target_arch = "x86_64"),
+            link_name = "fdopendir$INODE64"
+        )]
+        #[cfg_attr(
+            all(target_os = "macos", target_arch = "x86"),
+            link_name = "fdopendir$INODE64$UNIX2003"
+        )]
+        fn fdopendir(fd: c_int) -> *mut c_void;
+
+        #[cfg_attr(
+            all(target_os = "macos", any(target_arch = "x86", target_arch = "x86_64")),
+            link_name = "readdir$INODE64"
+        )]
+        fn readdir(dirp: *mut c_void) -> *mut Dirent;
+
+        #[cfg_attr(
+            all(target_os = "macos", target_arch = "x86_64"),
+            link_name = "rewinddir$INODE64"
+        )]
+        #[cfg_attr(
+            all(target_os = "macos", target_arch = "x86"),
+            link_name = "rewinddir$INODE64$UNIX2003"
+        )]
+        fn rewinddir(dirp: *mut c_void);
+
+        #[cfg_attr(
+            all(target_os = "macos", target_arch = "x86"),
+            link_name = "closedir$UNIX2003"
+        )]
+        fn closedir(dirp: *mut c_void) -> c_int;
+
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        fn __error() -> *mut c_int;
+        #[cfg(target_os = "linux")]
+        fn __errno_location() -> *mut c_int;
     }
 
-    pub(super) fn c_component(name: &str) -> io::Result<CString> {
+    fn set_errno(value: c_int) {
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        unsafe {
+            *__error() = value;
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            *__errno_location() = value;
+        }
+    }
+
+    fn c_component(name: &str) -> io::Result<CString> {
         if name.is_empty()
             || name == "."
             || name == ".."
@@ -197,25 +295,20 @@ mod unix_sys {
         CString::new(name)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in state filename"))
     }
-}
 
-impl PinnedStateDir {
-    pub(super) fn open_root(path: &Path) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt as _;
-            use std::os::unix::io::{FromRawFd as _, OwnedFd};
+    #[derive(Debug)]
+    pub(in super::super) struct PinnedStateDir {
+        fd: OwnedFd,
+    }
 
+    impl PinnedStateDir {
+        pub(in super::super) fn open_root(path: &Path) -> io::Result<Self> {
             let c_path = CString::new(path.as_os_str().as_bytes())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in state root"))?;
             let fd = unsafe {
-                unix_sys::open(
+                open(
                     c_path.as_ptr(),
-                    unix_sys::O_RDONLY
-                        | unix_sys::O_DIRECTORY
-                        | unix_sys::O_NOFOLLOW
-                        | unix_sys::O_CLOEXEC,
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
                 )
             };
             if fd < 0 {
@@ -226,29 +319,14 @@ impl PinnedStateDir {
                 fd: unsafe { OwnedFd::from_raw_fd(fd) },
             })
         }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "pinned handle-relative state confinement is unavailable on this platform",
-            ))
-        }
-    }
 
-    pub(super) fn open_subdir(&self, name: &str) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
-            let c_name = unix_sys::c_component(name)?;
+        pub(in super::super) fn open_subdir(&self, name: &str) -> io::Result<Self> {
+            let c_name = c_component(name)?;
             let fd = unsafe {
-                unix_sys::openat(
+                openat(
                     self.fd.as_raw_fd(),
                     c_name.as_ptr(),
-                    unix_sys::O_RDONLY
-                        | unix_sys::O_DIRECTORY
-                        | unix_sys::O_NOFOLLOW
-                        | unix_sys::O_CLOEXEC,
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
                 )
             };
             if fd < 0 {
@@ -259,22 +337,10 @@ impl PinnedStateDir {
                 fd: unsafe { OwnedFd::from_raw_fd(fd) },
             })
         }
-        #[cfg(not(unix))]
-        {
-            let _ = name;
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "pinned handle-relative state confinement is unavailable on this platform",
-            ))
-        }
-    }
 
-    pub(super) fn open_or_create_subdir(&self, name: &str) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd as _;
-            let c_name = unix_sys::c_component(name)?;
-            let rc = unsafe { unix_sys::mkdirat(self.fd.as_raw_fd(), c_name.as_ptr(), 0o700) };
+        pub(in super::super) fn open_or_create_subdir(&self, name: &str) -> io::Result<Self> {
+            let c_name = c_component(name)?;
+            let rc = unsafe { mkdirat(self.fd.as_raw_fd(), c_name.as_ptr(), 0o700) };
             if rc != 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() != io::ErrorKind::AlreadyExists {
@@ -283,29 +349,14 @@ impl PinnedStateDir {
             }
             self.open_subdir(name)
         }
-        #[cfg(not(unix))]
-        {
-            let _ = name;
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "pinned handle-relative state confinement is unavailable on this platform",
-            ))
-        }
-    }
 
-    pub(super) fn open_lock(&self, name: &str) -> io::Result<File> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
-            let c_name = unix_sys::c_component(name)?;
+        pub(in super::super) fn open_lock(&self, name: &str) -> io::Result<File> {
+            let c_name = c_component(name)?;
             let fd = unsafe {
-                unix_sys::openat(
+                openat(
                     self.fd.as_raw_fd(),
                     c_name.as_ptr(),
-                    unix_sys::O_RDWR
-                        | unix_sys::O_CREAT
-                        | unix_sys::O_NOFOLLOW
-                        | unix_sys::O_CLOEXEC,
+                    O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
                     0o600u32,
                 )
             };
@@ -322,29 +373,14 @@ impl PinnedStateDir {
             }
             Ok(file)
         }
-        #[cfg(not(unix))]
-        {
-            let _ = name;
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "pinned handle-relative state lock is unavailable on this platform",
-            ))
-        }
-    }
 
-    pub(super) fn open_read(&self, name: &str) -> io::Result<File> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
-            let c_name = unix_sys::c_component(name)?;
+        pub(in super::super) fn open_read(&self, name: &str) -> io::Result<File> {
+            let c_name = c_component(name)?;
             let fd = unsafe {
-                unix_sys::openat(
+                openat(
                     self.fd.as_raw_fd(),
                     c_name.as_ptr(),
-                    unix_sys::O_RDONLY
-                        | unix_sys::O_NOFOLLOW
-                        | unix_sys::O_NONBLOCK
-                        | unix_sys::O_CLOEXEC,
+                    O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
                 )
             };
             if fd < 0 {
@@ -360,30 +396,68 @@ impl PinnedStateDir {
             }
             Ok(file)
         }
-        #[cfg(not(unix))]
-        {
-            let _ = name;
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "pinned handle-relative state read is unavailable on this platform",
-            ))
-        }
-    }
 
-    fn create_new(&self, name: &str) -> io::Result<File> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
-            let c_name = unix_sys::c_component(name)?;
+        /// Enumerate immediate child entry names directly from this pinned
+        /// directory descriptor (`F_DUPFD_CLOEXEC` + `fdopendir` + `rewinddir`
+        /// + `readdir`), never reopening by pathname.
+        pub(in super::super) fn list_entry_names(&self) -> io::Result<Vec<String>> {
+            let dup_fd = unsafe { fcntl(self.fd.as_raw_fd(), F_DUPFD_CLOEXEC, 0) };
+            if dup_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let dirp = unsafe { fdopendir(dup_fd) };
+            if dirp.is_null() {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    close(dup_fd);
+                }
+                return Err(err);
+            }
+            struct DirGuard(*mut c_void);
+            impl Drop for DirGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        closedir(self.0);
+                    }
+                }
+            }
+            let _guard = DirGuard(dirp);
+            // `dup_fd` shares the open file description offset with `self.fd`;
+            // rewind so repeated scans always start at offset 0.
+            unsafe {
+                rewinddir(dirp);
+            }
+            let mut names = Vec::new();
+            loop {
+                set_errno(0);
+                let entry = unsafe { readdir(dirp) };
+                if entry.is_null() {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error().unwrap_or(0) != 0 {
+                        return Err(err);
+                    }
+                    break;
+                }
+                // SAFETY: `readdir` returns a valid `Dirent` whose `d_name` is
+                // NUL-terminated until the next `readdir`/`closedir`.
+                let bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+                if bytes == b"." || bytes == b".." {
+                    continue;
+                }
+                if let Ok(name) = std::str::from_utf8(bytes) {
+                    names.push(name.to_owned());
+                }
+            }
+            Ok(names)
+        }
+
+        fn create_new(&self, name: &str) -> io::Result<File> {
+            let c_name = c_component(name)?;
             let fd = unsafe {
-                unix_sys::openat(
+                openat(
                     self.fd.as_raw_fd(),
                     c_name.as_ptr(),
-                    unix_sys::O_WRONLY
-                        | unix_sys::O_CREAT
-                        | unix_sys::O_EXCL
-                        | unix_sys::O_NOFOLLOW
-                        | unix_sys::O_CLOEXEC,
+                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                     0o600u32,
                 )
             };
@@ -393,47 +467,35 @@ impl PinnedStateDir {
             // SAFETY: `fd` is a freshly opened owned descriptor >= 0.
             Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
         }
-        #[cfg(not(unix))]
-        {
-            let _ = name;
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "pinned handle-relative state create is unavailable on this platform",
-            ))
-        }
-    }
 
-    fn stage(&self, base_name: &str, bytes: &[u8]) -> io::Result<String> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-            let tmp_name = format!("{base_name}.{}.{serial}.tmp", std::process::id());
-            let mut file = match self.create_new(&tmp_name) {
-                Ok(f) => f,
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(err),
-            };
-            let written = file.write_all(bytes).and_then(|()| file.sync_all());
-            drop(file);
-            return match written {
-                Ok(()) => Ok(tmp_name),
-                Err(err) => {
-                    let _ = self.unlink(&tmp_name);
-                    Err(err)
-                }
-            };
+        fn stage(&self, base_name: &str, bytes: &[u8]) -> io::Result<String> {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+                let tmp_name = format!("{base_name}.{}.{serial}.tmp", std::process::id());
+                let mut file = match self.create_new(&tmp_name) {
+                    Ok(f) => f,
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(err),
+                };
+                let written = file.write_all(bytes).and_then(|()| file.sync_all());
+                drop(file);
+                return match written {
+                    Ok(()) => Ok(tmp_name),
+                    Err(err) => {
+                        let _ = self.unlink(&tmp_name);
+                        Err(err)
+                    }
+                };
+            }
         }
-    }
 
-    pub(super) fn write_atomically(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        let tmp = self.stage(name, bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd as _;
-            let c_tmp = unix_sys::c_component(&tmp)?;
-            let c_dst = unix_sys::c_component(name)?;
+        pub(in super::super) fn write_atomically(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+            let tmp = self.stage(name, bytes)?;
+            let c_tmp = c_component(&tmp)?;
+            let c_dst = c_component(name)?;
             let rc = unsafe {
-                unix_sys::renameat(
+                renameat(
                     self.fd.as_raw_fd(),
                     c_tmp.as_ptr(),
                     self.fd.as_raw_fd(),
@@ -448,33 +510,21 @@ impl PinnedStateDir {
             self.sync();
             Ok(())
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (tmp, name);
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "pinned handle-relative rename is unavailable on this platform",
-            ))
+
+        pub(in super::super) fn write_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+            let tmp = self.stage(name, bytes)?;
+            let linked = self.link_new(&tmp, name);
+            let _ = self.unlink(&tmp);
+            linked?;
+            self.sync();
+            Ok(())
         }
-    }
 
-    pub(super) fn write_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        let tmp = self.stage(name, bytes)?;
-        let linked = self.link_new(&tmp, name);
-        let _ = self.unlink(&tmp);
-        linked?;
-        self.sync();
-        Ok(())
-    }
-
-    pub(super) fn link_new(&self, from: &str, to: &str) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd as _;
-            let c_from = unix_sys::c_component(from)?;
-            let c_to = unix_sys::c_component(to)?;
+        pub(in super::super) fn link_new(&self, from: &str, to: &str) -> io::Result<()> {
+            let c_from = c_component(from)?;
+            let c_to = c_component(to)?;
             let rc = unsafe {
-                unix_sys::linkat(
+                linkat(
                     self.fd.as_raw_fd(),
                     c_from.as_ptr(),
                     self.fd.as_raw_fd(),
@@ -500,50 +550,107 @@ impl PinnedStateDir {
             }
             written
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (from, to);
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "pinned handle-relative link is unavailable on this platform",
-            ))
-        }
-    }
 
-    pub(super) fn unlink(&self, name: &str) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd as _;
-            let c_name = unix_sys::c_component(name)?;
-            let rc = unsafe { unix_sys::unlinkat(self.fd.as_raw_fd(), c_name.as_ptr(), 0) };
+        pub(in super::super) fn unlink(&self, name: &str) -> io::Result<()> {
+            let c_name = c_component(name)?;
+            let rc = unsafe { unlinkat(self.fd.as_raw_fd(), c_name.as_ptr(), 0) };
             if rc != 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
         }
-        #[cfg(not(unix))]
-        {
-            let _ = name;
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "pinned handle-relative unlink is unavailable on this platform",
-            ))
+
+        pub(in super::super) fn entry_exists(&self, name: &str) -> bool {
+            match self.open_read(name) {
+                Ok(_) => true,
+                Err(err) => err.kind() != io::ErrorKind::NotFound,
+            }
+        }
+
+        pub(in super::super) fn sync(&self) {
+            let _ = unsafe { fsync(self.fd.as_raw_fd()) };
         }
     }
+}
 
-    pub(super) fn entry_exists(&self, name: &str) -> bool {
-        match self.open_read(name) {
-            Ok(_) => true,
-            Err(err) => err.kind() != io::ErrorKind::NotFound,
-        }
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )
+)))]
+mod pinned_dir {
+    use std::fs::File;
+    use std::io;
+    use std::path::Path;
+
+    fn unsupported(op: &str) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("pinned handle-relative state {op} is unavailable on this platform"),
+        )
     }
 
-    pub(super) fn sync(&self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd as _;
-            let _ = unsafe { unix_sys::fsync(self.fd.as_raw_fd()) };
+    #[derive(Debug)]
+    pub(in super::super) struct PinnedStateDir;
+
+    impl PinnedStateDir {
+        pub(in super::super) fn open_root(_path: &Path) -> io::Result<Self> {
+            Err(unsupported("confinement"))
         }
+
+        pub(in super::super) fn open_subdir(&self, _name: &str) -> io::Result<Self> {
+            Err(unsupported("confinement"))
+        }
+
+        pub(in super::super) fn open_or_create_subdir(&self, _name: &str) -> io::Result<Self> {
+            Err(unsupported("confinement"))
+        }
+
+        pub(in super::super) fn open_lock(&self, _name: &str) -> io::Result<File> {
+            Err(unsupported("lock"))
+        }
+
+        pub(in super::super) fn open_read(&self, _name: &str) -> io::Result<File> {
+            Err(unsupported("read"))
+        }
+
+        pub(in super::super) fn list_entry_names(&self) -> io::Result<Vec<String>> {
+            Err(unsupported("enumeration"))
+        }
+
+        pub(in super::super) fn write_atomically(
+            &self,
+            _name: &str,
+            _bytes: &[u8],
+        ) -> io::Result<()> {
+            Err(unsupported("rename"))
+        }
+
+        pub(in super::super) fn write_new(&self, _name: &str, _bytes: &[u8]) -> io::Result<()> {
+            Err(unsupported("create"))
+        }
+
+        pub(in super::super) fn link_new(&self, _from: &str, _to: &str) -> io::Result<()> {
+            Err(unsupported("link"))
+        }
+
+        pub(in super::super) fn unlink(&self, _name: &str) -> io::Result<()> {
+            Err(unsupported("unlink"))
+        }
+
+        pub(in super::super) fn entry_exists(&self, _name: &str) -> bool {
+            false
+        }
+
+        pub(in super::super) fn sync(&self) {}
     }
 }
 

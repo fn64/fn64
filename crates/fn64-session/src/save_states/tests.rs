@@ -2566,7 +2566,19 @@ fn undo_ring_reload_from_disk_recovers_profiled_history_after_m1_rules_install()
     });
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )
+))]
 #[test]
 fn confined_states_lock_rejects_symlinked_states_rom_dir_and_undo_dir() {
     use std::os::unix::fs::symlink;
@@ -2610,4 +2622,63 @@ fn confined_states_lock_rejects_symlinked_states_rom_dir_and_undo_dir() {
     let mut undo = slots.open_undo_ring();
     undo.push(SlotMeta::default(), b"confined-undo-bytes").unwrap();
     assert_eq!(undo.read_newest().unwrap().1, b"confined-undo-bytes");
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )
+))]
+#[test]
+fn confined_undo_reload_enumerates_and_reads_from_same_pinned_dir_after_path_swap() {
+    on_session_thread(|| {
+        boot_with_eeprom();
+        let state_1 = next_state_with_save([1; 8]);
+        let state_2 = next_state_with_save([2; 8]);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let child_root = tmp.path().join("child");
+        let states_dir = child_root.join("states");
+        std::fs::create_dir_all(&states_dir).unwrap();
+
+        let rom_hex: String = ROM.iter().map(|b| format!("{b:02x}")).collect();
+        let undo_path = states_dir.join(&rom_hex).join("undo");
+
+        let lock = StatesLock::acquire_confined(&child_root, &states_dir).unwrap();
+        let slots = lock.slots_confined(ROM).unwrap();
+        let mut undo = slots.open_undo_ring();
+        let pushed = undo.push(SlotMeta::default(), &state_1).unwrap();
+        assert_eq!(pushed.seq, 1);
+
+        // Swap the directory at the original `states/<D>/undo` pathname for a
+        // decoy directory containing a different valid undo entry (`seq = 2`).
+        let moved_path = states_dir.join(&rom_hex).join("undo-moved");
+        std::fs::rename(&undo_path, &moved_path).unwrap();
+        std::fs::create_dir_all(&undo_path).unwrap();
+        let decoy_bytes = encode_file_with_meta(ROM, &SlotMeta::default(), &state_2);
+        std::fs::write(undo_path.join("undo-2.fn64state"), &decoy_bytes).unwrap();
+
+        // Reloading twice must enumerate and read strictly from the original
+        // pinned directory handle (rewinddir + readdir), never seeing the decoy
+        // directory placed at the old pathname.
+        for _ in 0..2 {
+            undo.reload_from_disk();
+            assert_eq!(
+                undo.entries().map(|e| e.seq).collect::<Vec<_>>(),
+                vec![1],
+                "confined reload must enumerate only the original pinned directory"
+            );
+            let (entry, payload) = undo.read_newest().expect("pinned undo entry readable");
+            assert_eq!(entry.seq, 1);
+            assert_eq!(payload, state_1);
+        }
+    });
 }
