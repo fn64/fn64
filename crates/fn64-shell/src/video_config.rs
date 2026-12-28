@@ -243,12 +243,21 @@ impl UpscaleStyle {
 #[serde(rename_all = "kebab-case")]
 pub enum SpriteFilter {
     /// The console's own nearest-texel look.
+    #[serde(alias = "original")]
+    #[value(alias = "original")]
     Off,
     /// Bilinear between texels.
     Smooth,
     /// Rounds staircase diagonals and keeps straight strokes and corners sharp.
     #[default]
+    #[serde(alias = "sharp")]
+    #[value(alias = "sharp")]
     EdgeSmooth,
+    /// 2D-only edge-aware pixel-art upscaling for HUD, fonts, minimaps, and
+    /// 2D sprites; leaves 3D perspective geometry untouched.
+    #[serde(rename = "smart-2d", alias = "smart2d")]
+    #[value(name = "smart-2d", alias = "smart2d")]
+    Smart2d,
 }
 
 impl SpriteFilter {
@@ -257,6 +266,7 @@ impl SpriteFilter {
             Self::Off => fn64_render_wgpu::PresentationSpriteFilter::Off,
             Self::Smooth => fn64_render_wgpu::PresentationSpriteFilter::Smooth,
             Self::EdgeSmooth => fn64_render_wgpu::PresentationSpriteFilter::EdgeSmooth,
+            Self::Smart2d => fn64_render_wgpu::PresentationSpriteFilter::Smart2d,
         }
     }
 }
@@ -1681,6 +1691,23 @@ mod tests {
             (saved.sprite_filter_override, saved.anti_aliasing_override),
             (None, None)
         );
+        video.set_sprite_filter(SpriteFilter::Smart2d);
+        assert_eq!(video.effective_sprite_filter(), SpriteFilter::Smart2d);
+        assert_eq!(
+            control.sprite_filter(),
+            fn64_render_wgpu::PresentationSpriteFilter::Smart2d
+        );
+        let smart_toml = toml::to_string_pretty(&video).unwrap();
+        assert!(smart_toml.contains("sprite_filter = \"smart-2d\""), "{smart_toml}");
+        let smart_back: VideoConfig = toml::from_str(&smart_toml).unwrap();
+        assert_eq!(smart_back.sprite_filter, SpriteFilter::Smart2d);
+        let alias_orig: VideoConfig = toml::from_str("sprite_filter = \"original\"\n").unwrap();
+        assert_eq!(alias_orig.sprite_filter, SpriteFilter::Off);
+        let alias_sharp: VideoConfig = toml::from_str("sprite_filter = \"sharp\"\n").unwrap();
+        assert_eq!(alias_sharp.sprite_filter, SpriteFilter::EdgeSmooth);
+        let alias_smart: VideoConfig = toml::from_str("sprite_filter = \"smart2d\"\n").unwrap();
+        assert_eq!(alias_smart.sprite_filter, SpriteFilter::Smart2d);
+
         video.set_sprite_filter(SpriteFilter::Off);
         video.set_anti_aliasing(AntiAliasing::Off);
         assert_eq!(video.effective_sprite_filter(), SpriteFilter::Off);

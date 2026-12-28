@@ -223,8 +223,9 @@ Measurements live in the
   with linear-light offscreen sRGB UI composition in `post_hdr_overlay.wgsl`
   and 1.5× game highlight lift while UI white stays at SDR reference).
   `PresentationSpriteFilter` controls point-sampled 2D art in the HD
-  raster (shell default Edge Smooth; renderer default Off). None of these
-  knobs affect guest memory or `SimulationStateDigest`.
+  raster (`Off`, `Smooth`, `EdgeSmooth`, and 2D-only texrect `Smart2d` via
+  `presentation_smart_2d.wgsl`; shell default Edge Smooth; renderer default
+  Off). None of these knobs affect guest memory or `SimulationStateDigest`.
 - **HD texture replacement & async texture dumper.** `texture_pack`
   (`crates/fn64-render-wgpu/src/texture_pack/`) decodes committed TMEM tiles
   through `tmem::PreparedTexelReader` into canonical RGBA8888 images and hashes

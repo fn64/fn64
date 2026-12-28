@@ -308,6 +308,7 @@ pub enum SpriteFilter {
     Smooth,
     #[default]
     EdgeSmooth,
+    Smart2d,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

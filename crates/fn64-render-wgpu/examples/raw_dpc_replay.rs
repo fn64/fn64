@@ -47,7 +47,7 @@
 //! the player backend, then presents an active field using its exact VI
 //! retrace cycle and register state. The optional last word selects the
 //! compose mode (default `direct`); `native-mean` refuses 8x. A trailing
-//! `--sprite-filter <off|smooth|edge-smooth>` selects the presentation-only
+//! `--sprite-filter <off|smooth|edge-smooth|smart-2d>` selects the presentation-only
 //! filter for point-sampled texture rectangles (default `off`); guest RDRAM
 //! and the write transcript do not depend on it.
 //! The text file contains the decimal retrace cycle followed by all 14
@@ -187,9 +187,11 @@ impl FieldReplay {
                     sprite_filter = match args.next().as_deref() {
                         Some("off") => Sprite::Off,
                         Some("smooth") => Sprite::Smooth,
-                        Some("edge-smooth") => Sprite::EdgeSmooth,
+                        Some("edge-smooth") | Some("sharp") => Sprite::EdgeSmooth,
+                        Some("smart-2d") | Some("smart2d") => Sprite::Smart2d,
+                        Some("original") => Sprite::Off,
                         other => panic!(
-                            "--sprite-filter must be off, smooth or edge-smooth, not {other:?}"
+                            "--sprite-filter must be off, smooth, edge-smooth, or smart-2d, not {other:?}"
                         ),
                     }
                 }

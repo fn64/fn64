@@ -880,6 +880,51 @@ fn fragment_combine_params_byte_layout_is_48_bytes_with_low_high_flags_and_rect_
     assert_eq!(flags(true, true, EdgeSmooth, None), 0b1011);
     assert_eq!(flags(true, true, EdgeSmooth, sample_bounds), 0b1_1011);
     assert_eq!(
+        flags(true, true, crate::PresentationSpriteFilter::Smart2d, None),
+        0b1111,
+        "Smart2d encodes sprite code 3 on point-sampled 2D rects"
+    );
+    assert_eq!(
+        flags(
+            true,
+            true,
+            crate::PresentationSpriteFilter::Smart2d,
+            sample_bounds
+        ),
+        0b1_1111,
+        "Smart2d carries presentation UV bounds on bit 4 for 2D rects"
+    );
+    assert_eq!(
+        flags(
+            true,
+            false,
+            crate::PresentationSpriteFilter::Smart2d,
+            sample_bounds
+        ),
+        0b0001,
+        "Smart2d leaves non-rect 3D draws bit-identical to Off (sprite code 0)"
+    );
+    assert_eq!(
+        flags(
+            false,
+            true,
+            crate::PresentationSpriteFilter::Smart2d,
+            sample_bounds
+        ),
+        0b1_0010,
+        "bilinear rects keep TF under Smart2d"
+    );
+    assert_eq!(
+        flags(
+            false,
+            false,
+            crate::PresentationSpriteFilter::Smart2d,
+            sample_bounds
+        ),
+        0,
+        "bilinear 3D triangles stay untouched under Smart2d"
+    );
+    assert_eq!(
         flags(false, true, EdgeSmooth, None),
         0b0010,
         "bilinear rects keep TF"
@@ -5790,6 +5835,421 @@ mod host_gpu_tests {
                 px[1], 0,
                 "4x presentation must clamp s_rel=8 to row 0 texel 7 instead of row 1 byte 0: {px:?}"
             );
+        }
+
+        #[test]
+        fn presentation_smart_2d_smooths_2d_diagonals_without_seams_or_3d_drift() {
+            let mut renderer = tlut_renderer();
+
+            let rgba5551 = |r: u8, g: u8, b: u8, a: bool| -> u16 {
+                ((u16::from(r >> 3)) << 11)
+                    | ((u16::from(g >> 3)) << 6)
+                    | ((u16::from(b >> 3)) << 1)
+                    | u16::from(a)
+            };
+            let white = rgba5551(255, 255, 255, true);
+            let shade_hi = rgba5551(255, 255, 255, true);
+            let shade_mid = rgba5551(230, 230, 230, true);
+            let shade_lo = rgba5551(205, 205, 205, true);
+            let black = rgba5551(0, 0, 0, true);
+            let magenta = rgba5551(255, 0, 255, true);
+            let teal = rgba5551(0, 200, 200, true);
+
+            let empty_tmem = || TmemGpuProjection {
+                bytes: [0u8; fn64_render_ir::TMEM_BYTES as usize],
+                validity_words: [0u32; crate::TMEM_VALIDITY_WORDS],
+            };
+            let write_row = |tmem: &mut TmemGpuProjection, row: usize, texels: [u16; 8]| {
+                for (col, val) in texels.into_iter().enumerate() {
+                    let linear = row * 16 + col * 2;
+                    let byte = if row & 1 != 0 { linear ^ 4 } else { linear };
+                    let be = val.to_be_bytes();
+                    tmem.bytes[byte] = be[0];
+                    tmem.bytes[byte + 1] = be[1];
+                    tmem.validity_words[byte / 32] |= 1 << (byte % 32);
+                    tmem.validity_words[(byte + 1) / 32] |= 1 << ((byte + 1) % 32);
+                }
+            };
+
+            // TMEM 1: 8x8 shaded 45-degree diagonal (x + y <= 7 shaded foreground,
+            // x + y > 7 black background). Shading steps (>1/64) prove Smart2d's
+            // perceptual metric handles shaded 16-bit N64 art, not just flat solids.
+            let mut tmem_diag = empty_tmem();
+            for row in 0..8 {
+                let fg = match row % 3 {
+                    0 => shade_hi,
+                    1 => shade_mid,
+                    _ => shade_lo,
+                };
+                let mut line = [black; 8];
+                for (col, slot) in line.iter_mut().enumerate() {
+                    if col + row <= 7 {
+                        *slot = fg;
+                    }
+                }
+                write_row(&mut tmem_diag, row, line);
+            }
+
+            // TMEM 2: 8x8 solid 90-degree white box at [0..4)x[0..4) on black.
+            let mut tmem_box = empty_tmem();
+            for row in 0..8 {
+                let mut line = [black; 8];
+                if row < 4 {
+                    for slot in &mut line[..4] {
+                        *slot = white;
+                    }
+                }
+                write_row(&mut tmem_box, row, line);
+            }
+
+            // TMEM 3: 4x2 white sub-atlas [0..4)x[0..2) surrounded by magenta staircase.
+            let mut tmem_atlas = empty_tmem();
+            write_row(&mut tmem_atlas, 0, [white, white, white, white, white, magenta, black, black]);
+            write_row(&mut tmem_atlas, 1, [white, white, white, white, magenta, black, black, black]);
+            write_row(&mut tmem_atlas, 2, [black, black, white, magenta, black, black, black, black]);
+            write_row(&mut tmem_atlas, 3, [black, black, magenta, black, black, black, black, black]);
+
+            // TMEM 4: multi-strip 2D background (cols 0..4 teal, cols 4..8 teal;
+            // rows 4..8 magenta) rendered as two adjacent 4x4 strips to prove zero
+            // tile-boundary seam across strip A [0..4) and strip B [4..8).
+            let mut tmem_strips = empty_tmem();
+            for row in 0..4 {
+                write_row(&mut tmem_strips, row, [teal; 8]);
+            }
+            for row in 4..8 {
+                write_row(&mut tmem_strips, row, [magenta; 8]);
+            }
+
+            let make_tile = |bound: u32| TileBindingParams {
+                tmem_word_address: 0,
+                line_words: 2,
+                mask_s: 0,
+                shift_s: 0,
+                mode_s_mirror: 0,
+                mode_s_clamp: 1,
+                mask_t: 0,
+                shift_t: 0,
+                mode_t_mirror: 0,
+                mode_t_clamp: 1,
+                low_s: 0,
+                low_t: 0,
+                high_s: 7 << 2,
+                high_t: 7 << 2,
+                bound,
+                format: 0,
+                pixel_size: 2,
+                palette: 0,
+                lut_mode: 0,
+                reserved_zero: 0,
+            };
+
+            let make_rect = |tmem: TmemGpuProjection,
+                             filter: crate::PresentationSpriteFilter,
+                             x0: f32,
+                             y0: f32,
+                             w: f32,
+                             h: f32,
+                             u0_tex: f32,
+                             v0_tex: f32,
+                             bound: u32| {
+                let extent = TriangleTargetExtent {
+                    width: 32,
+                    height: 32,
+                };
+                let raster_params = TriangleRasterParams {
+                    resolution: [8.0, 8.0],
+                    screen_scale: [w / 8.0, h / 8.0],
+                    screen_offset: [(2.0 * x0 + w) / 8.0 - 1.0, 1.0 - (2.0 * y0 + h) / 8.0],
+                };
+                let u0 = u0_tex * 32.0;
+                let u1 = (u0_tex + w) * 32.0;
+                let v0 = v0_tex * 32.0;
+                let v1 = (v0_tex + h) * 32.0;
+                let combine_params = CombineParams::from_wire(0, 1 << 6); // TEXEL0
+                let v = |x, y, u, v| RasterVertex {
+                    position: [x, y, 0.0, 1.0],
+                    uv: [u, v],
+                    color: [1.0; 4],
+                };
+                let tri = |verts| TriangleFixture {
+                    vertices: verts,
+                    raster_params,
+                    combine_params,
+                    point_sampling: true,
+                    tile_binding: make_tile(bound),
+                    tmem,
+                    extent,
+                    is_rect: true,
+                    sprite_filter: filter,
+                    ..covering_triangle_fixture()
+                };
+                [
+                    tri([
+                        v(-1.0, 1.0, u0, v0),
+                        v(1.0, 1.0, u1, v0),
+                        v(-1.0, -1.0, u0, v1),
+                    ]),
+                    tri([
+                        v(1.0, -1.0, u1, v1),
+                        v(1.0, 1.0, u1, v0),
+                        v(-1.0, -1.0, u0, v1),
+                    ]),
+                ]
+            };
+
+            let render_4x = |renderer: &mut TrianglePipelineRenderer,
+                             fixtures: &[TriangleFixture]| {
+                let extent = fixtures[0].extent;
+                let key = crate::ColorTargetKey::try_new(
+                    fn64_render_ir::PhysicalAddress::try_new(0x4000).unwrap(),
+                    crate::ColorTargetExtent::try_new(extent.width, extent.height).unwrap(),
+                    crate::ColorTargetFormat::Rgba16,
+                )
+                .unwrap();
+                renderer.begin_geometry_span(
+                    key,
+                    extent,
+                    super::GeometrySpanSeed::Uniform([0; 4]),
+                );
+                let raster = renderer
+                    .draw_presentation_resident(fixtures, |_, _| {})
+                    .unwrap();
+                renderer.reset_geometry_span();
+                let pixels = read_texture_rgba8(renderer, &raster.color);
+                (raster.status, pixels)
+            };
+
+            // 1. Live runtime toggle Off -> Smart2d -> Off on the same renderer:
+            //    Original (Off) stays 100% bit-identical to baseline.
+            let diag_off_a = make_rect(
+                tmem_diag,
+                crate::PresentationSpriteFilter::Off,
+                0.0,
+                0.0,
+                8.0,
+                8.0,
+                0.0,
+                0.0,
+                1,
+            );
+            let diag_smart = make_rect(
+                tmem_diag,
+                crate::PresentationSpriteFilter::Smart2d,
+                0.0,
+                0.0,
+                8.0,
+                8.0,
+                0.0,
+                0.0,
+                1,
+            );
+            let (st_off_a, px_off_a) = render_4x(&mut renderer, &diag_off_a);
+            let (st_smart, px_smart) = render_4x(&mut renderer, &diag_smart);
+            let (st_off_b, px_off_b) = render_4x(&mut renderer, &diag_off_a);
+            assert_eq!(st_off_a, crate::targets::PresentationStatusCheck::Checked(None));
+            assert_eq!(st_smart, crate::targets::PresentationStatusCheck::Checked(None));
+            assert_eq!(st_off_b, crate::targets::PresentationStatusCheck::Checked(None));
+            assert_eq!(
+                px_off_a, px_off_b,
+                "toggling Smart2d -> Off must restore bit-identical Original output"
+            );
+
+            // 2. Smart2d smooths shaded 45-degree diagonal on texel (3,4)
+            //    (4x block x=12..16, y=16..20): outer corner (15,19) bevels to
+            //    black, diagonal midpoints (15,18) & (14,19) anti-alias
+            //    symmetrically, inner (14,18) stays shaded foreground; Original
+            //    (Off) keeps uniform 4x4 nearest block.
+            let at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+                let i = (y * 32 + x) * 4;
+                [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+            };
+            assert_eq!(
+                at(&px_off_a, 15, 19),
+                at(&px_off_a, 14, 18),
+                "Original (Off) must keep texel (3,4) as a uniform 4x4 block"
+            );
+            let inner = at(&px_smart, 14, 18);
+            let mid_a = at(&px_smart, 15, 18);
+            let mid_b = at(&px_smart, 14, 19);
+            let outer = at(&px_smart, 15, 19);
+            assert!(
+                inner[0] >= 200,
+                "Smart2d inner subpixel must stay foreground: {inner:?}"
+            );
+            assert!(
+                outer[0] == 0 && outer[1] == 0 && outer[2] == 0,
+                "Smart2d outer corner must bevel cleanly to black: {outer:?}"
+            );
+            assert!(
+                mid_a[0] > 40 && mid_a[0] < 200 && mid_a == mid_b,
+                "Smart2d diagonal midpoints must anti-alias symmetrically: {mid_a:?} vs {mid_b:?}"
+            );
+
+            // 3. 90-degree solid box corner (texel (3,3), block x=12..16, y=12..16)
+            //    must stay razor-sharp white under Smart2d (no corner rounding).
+            let box_smart = make_rect(
+                tmem_box,
+                crate::PresentationSpriteFilter::Smart2d,
+                0.0,
+                0.0,
+                8.0,
+                8.0,
+                0.0,
+                0.0,
+                1,
+            );
+            let (st_box, px_box) = render_4x(&mut renderer, &box_smart);
+            assert_eq!(st_box, crate::targets::PresentationStatusCheck::Checked(None));
+            for y in 12..16 {
+                for x in 12..16 {
+                    assert_eq!(
+                        &at(&px_box, x, y)[..3],
+                        &[255, 255, 255],
+                        "Smart2d must preserve sharp 90-degree box corner at ({x},{y})"
+                    );
+                }
+            }
+
+            // 4. Sub-atlas and multi-strip seam freedom:
+            //    (a) 4x2 white sub-atlas surrounded by magenta staircase stays white.
+            let atlas_smart = make_rect(
+                tmem_atlas,
+                crate::PresentationSpriteFilter::Smart2d,
+                0.0,
+                0.0,
+                4.0,
+                2.0,
+                0.0,
+                0.0,
+                1,
+            );
+            let (st_atlas, px_atlas) = render_4x(&mut renderer, &atlas_smart);
+            assert_eq!(st_atlas, crate::targets::PresentationStatusCheck::Checked(None));
+            assert_eq!(
+                &at(&px_atlas, 15, 7)[..3],
+                &[255, 255, 255],
+                "Smart2d must clamp neighbor taps inside 4x2 sub-atlas (zero magenta bleed)"
+            );
+            //    (b) Two adjacent 4x4 strips meet at x=15 / x=16 with zero seam.
+            let strip_a = make_rect(
+                tmem_strips,
+                crate::PresentationSpriteFilter::Smart2d,
+                0.0,
+                0.0,
+                4.0,
+                4.0,
+                0.0,
+                0.0,
+                1,
+            );
+            let strip_b = make_rect(
+                tmem_strips,
+                crate::PresentationSpriteFilter::Smart2d,
+                4.0,
+                0.0,
+                4.0,
+                4.0,
+                4.0,
+                0.0,
+                1,
+            );
+            let strips: Vec<TriangleFixture> =
+                strip_a.into_iter().chain(strip_b).collect();
+            let (st_strips, px_strips) = render_4x(&mut renderer, &strips);
+            assert_eq!(st_strips, crate::targets::PresentationStatusCheck::Checked(None));
+            let expected_teal = at(&px_strips, 8, 8);
+            for y in 0..16 {
+                assert_eq!(
+                    at(&px_strips, 15, y),
+                    expected_teal,
+                    "left strip boundary at (15,{y}) must have zero seam"
+                );
+                assert_eq!(
+                    at(&px_strips, 16, y),
+                    expected_teal,
+                    "right strip boundary at (16,{y}) must have zero seam"
+                );
+            }
+
+            // 5. 3D non-rect triangle draw (`is_rect = false`) using the exact
+            //    same diagonal TMEM texture must be 100% bit-identical between
+            //    Off and Smart2d.
+            let make_3d = |filter: crate::PresentationSpriteFilter| {
+                let extent = TriangleTargetExtent {
+                    width: 32,
+                    height: 32,
+                };
+                TriangleFixture {
+                    vertices: [
+                        RasterVertex {
+                            position: [0.0, 0.0, 0.0, 1.0],
+                            uv: [0.0, 0.0],
+                            color: [1.0; 4],
+                        },
+                        RasterVertex {
+                            position: [32.0, 0.0, 0.0, 1.0],
+                            uv: [256.0, 0.0],
+                            color: [1.0; 4],
+                        },
+                        RasterVertex {
+                            position: [0.0, 32.0, 0.0, 1.0],
+                            uv: [0.0, 256.0],
+                            color: [1.0; 4],
+                        },
+                    ],
+                    raster_params: TriangleRasterParams {
+                        resolution: [32.0, 32.0],
+                        screen_scale: [1.0, 1.0],
+                        screen_offset: [0.0, 0.0],
+                    },
+                    combine_params: CombineParams::from_wire(0, 1 << 6),
+                    point_sampling: true,
+                    tile_binding: make_tile(1),
+                    tmem: tmem_diag,
+                    extent,
+                    is_rect: false,
+                    sprite_filter: filter,
+                    ..covering_triangle_fixture()
+                }
+            };
+            let (st_3d_off, px_3d_off) =
+                render_4x(&mut renderer, &[make_3d(crate::PresentationSpriteFilter::Off)]);
+            let (st_3d_smart, px_3d_smart) = render_4x(
+                &mut renderer,
+                &[make_3d(crate::PresentationSpriteFilter::Smart2d)],
+            );
+            assert_eq!(st_3d_off, crate::targets::PresentationStatusCheck::Checked(None));
+            assert_eq!(st_3d_smart, crate::targets::PresentationStatusCheck::Checked(None));
+            assert_eq!(
+                px_3d_smart, px_3d_off,
+                "Smart2d must leave 3D non-rect geometry 100% bit-identical to Off"
+            );
+
+            // 6. Fail-closed on invalid/unbound TMEM tile binding: status
+            //    attachment reports TMEM_SAMPLE_STATUS_NO_TILE_BINDING (1).
+            let unbound_smart = make_rect(
+                tmem_diag,
+                crate::PresentationSpriteFilter::Smart2d,
+                0.0,
+                0.0,
+                8.0,
+                8.0,
+                0.0,
+                0.0,
+                0,
+            );
+            let (st_unbound, _) = render_4x(&mut renderer, &unbound_smart);
+            match st_unbound {
+                crate::targets::PresentationStatusCheck::Checked(Some(failure)) => {
+                    assert_eq!(
+                        failure.status, 1,
+                        "unbound tile under Smart2d must fail closed with NO_TILE_BINDING (1)"
+                    );
+                }
+                other => panic!(
+                    "expected Smart2d on unbound tile to fail closed with status 1, got {other:?}"
+                ),
+            }
         }
 
         fn cpu_combiner_reference_with_params(

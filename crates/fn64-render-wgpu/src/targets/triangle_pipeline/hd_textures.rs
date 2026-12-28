@@ -356,13 +356,16 @@ impl HdTextureGpuCache {
             .effective_sampler_clamp(max_anisotropy, fidelity.texture_filter);
         // WebGPU requires Linear mag/min/mipmap whenever `anisotropy_clamp > 1`.
         // Under Authentic mode, point-sampled sprites with `sprite_filter == Off`
-        // keep crisp nearest sampling (clamping anisotropy to 1 below).
+        // (or 3D non-rect draws under `Smart2d`) keep crisp nearest sampling
+        // (clamping anisotropy to 1 below).
         let linear = match fidelity.texture_filter {
             PresentationTextureFilter::Nearest => false,
             PresentationTextureFilter::Bilinear => true,
             PresentationTextureFilter::Authentic => {
                 !(fixture.point_sampling
-                    && fixture.sprite_filter == PresentationSpriteFilter::Off)
+                    && (fixture.sprite_filter == PresentationSpriteFilter::Off
+                        || (!fixture.is_rect
+                            && fixture.sprite_filter == PresentationSpriteFilter::Smart2d)))
             }
         };
         let sampler_key = HdSamplerKey {

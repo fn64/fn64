@@ -260,10 +260,24 @@ const PRESENTATION_HD_SAMPLE_BRANCH_WGSL: &str = r#"        if hd_texture_params
             sample.status = TMEM_SAMPLE_STATUS_OK;
         } else if sprite_filter == SPRITE_FILTER_SMOOTH {"#;
 
+const PRESENTATION_SMART_2D_WGSL: &str = include_str!("shaders/presentation_smart_2d.wgsl");
+
+const PRESENTATION_SMART_2D_SAMPLE_BRANCH_WGSL: &str = r#"        } else if sprite_filter == SPRITE_FILTER_EDGE {
+            sample = sprite_edge(texel, ramp, color);
+        } else if sprite_filter == SPRITE_FILTER_SMART_2D && is_rect {
+            let smart_scale = sprite_scale() / f32(TEXEL_FRACTION_SCALE);
+            sample = sprite_smart_2d(
+                sprite_texel_position(uv),
+                duv_dx * smart_scale,
+                duv_dy * smart_scale,
+                color,
+            );
+        } else if is_point {"#;
+
 /// Presentation-only triangle fragment shader: extends
 /// [`triangle_pipeline_fragment_wgsl`] with `@group(1)` HD texture replacement
-/// bindings while leaving the frozen exact guest-RDRAM fragment shader source
-/// completely untouched.
+/// bindings and the 2D-only `Smart2d` upscaler while leaving the frozen exact
+/// guest-RDRAM fragment shader source completely untouched.
 pub fn presentation_triangle_fragment_wgsl() -> String {
     fn replace_once(source: String, from: &str, to: &str) -> String {
         assert_eq!(
@@ -279,10 +293,20 @@ pub fn presentation_triangle_fragment_wgsl() -> String {
         "struct FragmentOutput {",
         PRESENTATION_HD_TEXTURE_DECLS_WGSL,
     );
-    replace_once(
+    let source = replace_once(
+        source,
+        "@fragment\nfn fs_main(",
+        &format!("{PRESENTATION_SMART_2D_WGSL}\n@fragment\nfn fs_main("),
+    );
+    let source = replace_once(
         source,
         "        if sprite_filter == SPRITE_FILTER_SMOOTH {",
         PRESENTATION_HD_SAMPLE_BRANCH_WGSL,
+    );
+    replace_once(
+        source,
+        "        } else if sprite_filter == SPRITE_FILTER_EDGE {\n            sample = sprite_edge(texel, ramp, color);\n        } else if is_point {",
+        PRESENTATION_SMART_2D_SAMPLE_BRANCH_WGSL,
     )
 }
 

@@ -101,7 +101,14 @@ pub(super) fn fragment_combine_params_bytes(
     bytes[4..8].copy_from_slice(&combine_params.high().to_le_bytes());
     let texture_referenced: u32 = combine_params.references_texels_in_first_cycle().into();
     bytes[8..12].copy_from_slice(&texture_referenced.to_le_bytes());
-    let sprite = if point { sprite_filter as u32 } else { 0 };
+    // `Smart2d` is strictly 2D-only (`is_rect == true`); non-rect 3D draws
+    // stay bit-identical to `PresentationSpriteFilter::Off`.
+    let sprite = if point && (is_rect || sprite_filter != crate::PresentationSpriteFilter::Smart2d)
+    {
+        sprite_filter as u32
+    } else {
+        0
+    };
     let bounds_flag = u32::from(is_rect && rect_bounds.is_some());
     let flags = u32::from(point) | u32::from(is_rect) << 1 | sprite << 2 | bounds_flag << 4;
     bytes[12..16].copy_from_slice(&flags.to_le_bytes());

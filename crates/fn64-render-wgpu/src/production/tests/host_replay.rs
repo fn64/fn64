@@ -2164,3 +2164,106 @@ fn high_precision_hle_geometry_preserves_subpixel_xy_and_32bit_z_with_zero_sim_d
         "runtime toggle back to Standard must match Standard baseline bit-for-bit"
     );
 }
+
+/// End-to-end production `WgpuBackend` + `PresentationGeometryControl` test:
+/// toggling `Off -> Smart2d -> Off` mid-session leaves guest RDRAM and 1x VI
+/// scanout byte-identical, restores bit-identical 4x `Off` output, and smooths
+/// a 2D diagonal `TextureRectangle` cleanly through `host_replay_fragment_wgsl`.
+#[test]
+fn smart_2d_runtime_toggle_smooths_2d_texrect_and_preserves_native_and_rdram() {
+    use crate::PresentationSpriteFilter;
+
+    const TEX_ADDR: u32 = 0x2000;
+    const WHITE_5551: u16 = 0xffff;
+    const BLACK_5551: u16 = 0x0001;
+    const COMBINE_TEXEL0: [u32; 2] = [word(0x3c, 0x00ff_ffff), 0xfffc_f279];
+    let (w, h) = (16u32, 16u32);
+    let mut guest = CustomGuest::new(w, h, PresentationGeometryScale::X4);
+    let control = guest.backend.presentation_geometry_control();
+    control.set_msaa(PresentationMsaa::Off);
+
+    for ty in 0..8u32 {
+        for tx in 0..8u32 {
+            let texel = if tx + ty <= 7 { WHITE_5551 } else { BLACK_5551 };
+            let off = (TEX_ADDR + (ty * 8 + tx) * 2) as usize;
+            guest.memory[off..off + 2].copy_from_slice(&texel.to_be_bytes());
+        }
+    }
+
+    let build_words = |fb_addr: u32| {
+        let mut words = Vec::new();
+        words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), fb_addr]);
+        words.extend(fill_cycle_other_mode(0));
+        words.extend(set_fill_color(0x0001_0001));
+        words.extend(fill_rectangle(0, 0, w - 1, h - 1));
+
+        words.extend(set_texture_image(0, 2, 8, TEX_ADDR));
+        words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 7 << 24]);
+        words.extend(load_sync());
+        words.extend([word(0x34, 0), (7 << 24) | ((7 * 4) << 12) | (7 * 4)]);
+        words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), (1 << 19) | (1 << 9)]);
+        words.extend(set_tile_size_words(0, 7 * 4, 7 * 4));
+
+        words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), fb_addr]);
+        words.extend(crate::wire_words::set_other_mode_bits(
+            ONE_CYCLE,
+            (3 << 6) | (3 << 4),
+            0,
+        ));
+        words.extend(COMBINE_TEXEL0);
+        // Point-sampled 8x8 TextureRectangle at [0..8)x[0..8).
+        words.extend([
+            word(0x24, ((8 * 4) << 12) | (8 * 4)),
+            0,
+            0,
+            (1024u32 << 16) | 1024u32,
+        ]);
+        words
+    };
+
+    let render_mode = |guest: &mut CustomGuest, mode: PresentationSpriteFilter| {
+        guest
+            .backend
+            .presentation_geometry_control()
+            .set_sprite_filter(mode);
+        let words = build_words(guest.fb_addr);
+        guest.submit(words);
+        let (native, high) = guest.present();
+        let fb = guest.memory
+            [guest.fb_addr as usize..guest.fb_addr as usize + (w * h * 2) as usize]
+            .to_vec();
+        (fb, native, high)
+    };
+
+    let (fb_off_a, native_off_a, high_off_a) = render_mode(&mut guest, PresentationSpriteFilter::Off);
+    let (fb_smart, native_smart, high_smart) =
+        render_mode(&mut guest, PresentationSpriteFilter::Smart2d);
+    let (fb_off_b, native_off_b, high_off_b) = render_mode(&mut guest, PresentationSpriteFilter::Off);
+
+    assert_eq!(fb_smart, fb_off_a, "Smart2d must not alter guest RDRAM");
+    assert_eq!(fb_off_b, fb_off_a, "Off toggle must not alter guest RDRAM");
+    assert_eq!(
+        native_smart.rgba, native_off_a.rgba,
+        "Smart2d must not alter native 1x VI scanout"
+    );
+    assert_eq!(
+        native_off_b.rgba, native_off_a.rgba,
+        "Off toggle must not alter native 1x VI scanout"
+    );
+    assert_eq!(
+        high_off_b.rgba, high_off_a.rgba,
+        "toggling Smart2d -> Off must restore bit-identical 4x Original output"
+    );
+
+    // On texel (3,4) at 4x (block x=12..16, y=16..20), Off keeps a solid white
+    // block while Smart2d cleanly anti-aliases the diagonal corner.
+    assert_eq!(high_off_a.at(15, 19), [255, 255, 255]);
+    assert_eq!(high_smart.at(14, 18), [255, 255, 255]);
+    assert_eq!(high_smart.at(15, 19), [0, 0, 0]);
+    let mid_a = high_smart.at(15, 18);
+    let mid_b = high_smart.at(14, 19);
+    assert!(
+        mid_a[0] > 40 && mid_a[0] < 220 && mid_a == mid_b,
+        "host-replay Smart2d diagonal midpoints must anti-alias symmetrically: {mid_a:?} vs {mid_b:?}"
+    );
+}

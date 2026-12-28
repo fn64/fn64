@@ -364,8 +364,9 @@ pub struct Cli {
     pub upscale_style: Option<UpscaleStyle>,
 
     /// Smoothing of the game's 2D HUD and sprite art at higher resolutions
-    /// for this session: `off`, `smooth` (bilinear) or `edge-smooth`
-    /// (rounds staircase diagonals, keeps strokes sharp).
+    /// for this session: `off` (`original`), `smooth` (bilinear), `edge-smooth`
+    /// (`sharp`, rounds staircase diagonals), or `smart-2d` (2D-only edge-aware
+    /// pixel-art upscaling for texture rectangles; leaves 3D geometry untouched).
     #[arg(long, value_enum, value_name = "FILTER")]
     pub sprite_filter: Option<SpriteFilter>,
 
@@ -3927,6 +3928,18 @@ mod tests {
     fn an_unknown_backend_is_rejected_not_defaulted() {
         assert!(Cli::try_parse_from(["fn64", "--render", "vulkan"]).is_err());
         assert!(Cli::try_parse_from(["fn64", "--recomp", "cpp"]).is_err());
+        assert_eq!(
+            Cli::parse_from(["fn64", "--sprite-filter", "smart-2d"]).sprite_filter,
+            Some(SpriteFilter::Smart2d)
+        );
+        assert_eq!(
+            Cli::parse_from(["fn64", "--sprite-filter", "original"]).sprite_filter,
+            Some(SpriteFilter::Off)
+        );
+        assert_eq!(
+            Cli::parse_from(["fn64", "--sprite-filter", "sharp"]).sprite_filter,
+            Some(SpriteFilter::EdgeSmooth)
+        );
     }
 
     /// `--recomp` reports the COMPILED lane, never a request. Precedence does

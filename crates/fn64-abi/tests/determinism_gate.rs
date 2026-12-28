@@ -1048,10 +1048,11 @@ fn run_synthetic_guest(
                         control
                             .set_texture_dump_enabled(!toggle)
                             .expect("toggle async texture dump");
-                        control.set_sprite_filter(match done_now % 3 {
+                        control.set_sprite_filter(match done_now % 4 {
                             0 => PresentationSpriteFilter::Off,
                             1 => PresentationSpriteFilter::Smooth,
-                            _ => PresentationSpriteFilter::EdgeSmooth,
+                            2 => PresentationSpriteFilter::EdgeSmooth,
+                            _ => PresentationSpriteFilter::Smart2d,
                         });
                         control.set_frame_rate_target(match done_now % 3 {
                             0 => FrameRateTarget::Native,

@@ -973,6 +973,7 @@ fn sprite_filter_to_ui(filter: SpriteFilter) -> fn64_ui::SpriteFilter {
         SpriteFilter::Off => fn64_ui::SpriteFilter::Off,
         SpriteFilter::Smooth => fn64_ui::SpriteFilter::Smooth,
         SpriteFilter::EdgeSmooth => fn64_ui::SpriteFilter::EdgeSmooth,
+        SpriteFilter::Smart2d => fn64_ui::SpriteFilter::Smart2d,
     }
 }
 
@@ -981,6 +982,7 @@ fn sprite_filter_from_ui(filter: fn64_ui::SpriteFilter) -> SpriteFilter {
         fn64_ui::SpriteFilter::Off => SpriteFilter::Off,
         fn64_ui::SpriteFilter::Smooth => SpriteFilter::Smooth,
         fn64_ui::SpriteFilter::EdgeSmooth => SpriteFilter::EdgeSmooth,
+        fn64_ui::SpriteFilter::Smart2d => SpriteFilter::Smart2d,
     }
 }
 

@@ -187,9 +187,12 @@ use the game's own VI image, so some ROMs show no change. A single launch accept
 each original pixel's average color, at 2× and 4× only. A single launch accepts
 `--upscale-style crisp-hd|native-match`, or `upscale-style` under `[video]`.
 **2D HUD filter** changes how the game's pixel-art HUD and sprites look at
-2× and 4×. **Edge Smooth** (the default) rounds stair-step diagonals while
-straight strokes stay sharp, **Smooth** blends neighboring pixels, and **Off**
-keeps the console's square pixels. **MSAA** controls 4× hardware multisampling for 2× and 4× 3D geometry
+2× and 4×. **Sharp** (**Edge Smooth**, the default) rounds stair-step diagonals
+while straight strokes stay sharp, **Smart 2D** applies edge-aware pixel-art
+upscaling (45° and 2:1 directional AA with sharp 90° corners and exact tile-edge
+clamping) strictly to 2D texture-rectangle HUD, fonts, and sprites while leaving
+3D perspective geometry untouched, **Smooth** blends neighboring pixels, and
+**Original** (**Off**) keeps the console's square pixels. **MSAA** controls 4× hardware multisampling for 2× and 4× 3D geometry
 (**4×** by default, or **Off** for single-sample).
 **Anti-aliasing** defaults to **FXAA**, which softens jagged edges across the
 whole image before it is scaled to the window (**Off** disables it).
@@ -210,7 +213,10 @@ window, falling back to the normal aspect fit when 1× does not fit.
 (lifting bright game highlights up to 1.5× while keeping the settings UI at
 standard brightness) and falls back to SDR otherwise. All of these are
 presentation-only and never alter guest memory or simulation state.
-A single launch accepts `--sprite-filter off|smooth|edge-smooth`,
+A single launch accepts `--sprite-filter off|smooth|edge-smooth|smart-2d`
+(aliases `original` and `sharp` map to `off` and `edge-smooth`; `smart-2d`
+applies edge-aware pixel-art upscaling strictly to 2D texture-rectangle HUD,
+fonts, and sprites at 2×/4× while leaving 3D perspective geometry untouched),
 `--anisotropic-filtering off|4x|8x|16x`,
 `--texture-filter authentic|nearest|bilinear`, `--color-32bit off|auto|on`,
 `--geometry-precision standard|high-precision`, `--msaa off|4x`,

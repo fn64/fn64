@@ -1047,13 +1047,14 @@ fn resolution_selector(
         }
     });
     ui.horizontal(|ui| {
-        use SpriteFilter::{EdgeSmooth, Off, Smooth};
+        use SpriteFilter::{EdgeSmooth, Off, Smart2d, Smooth};
         ui.label("2D HUD filter");
         let mut filter = video.sprite_filter;
         for (value, name) in [
-            (Off, "Off"),
+            (Off, "Original"),
             (Smooth, "Smooth"),
-            (EdgeSmooth, "Edge Smooth"),
+            (EdgeSmooth, "Sharp"),
+            (Smart2d, "Smart 2D"),
         ] {
             if ui.selectable_value(&mut filter, value, name).changed() {
                 commands.push(UiCommand::SetSpriteFilter(value));

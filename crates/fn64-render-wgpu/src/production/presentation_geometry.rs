@@ -241,6 +241,10 @@ pub enum PresentationSpriteFilter {
     /// Edge-directed pixel-art filter: rounds genuine diagonal corners and
     /// leaves one-texel strokes intact.
     EdgeSmooth = 2,
+    /// 2D-only edge-aware pixel-art upscaling (perceptual directional AA over
+    /// 45-degree and 2:1 slopes with 90-degree corner preservation) applied
+    /// strictly to 2D texture-rectangle draws; leaves 3D geometry untouched.
+    Smart2d = 3,
 }
 
 impl PresentationSpriteFilter {
@@ -248,6 +252,7 @@ impl PresentationSpriteFilter {
         match code {
             1 => Self::Smooth,
             2 => Self::EdgeSmooth,
+            3 => Self::Smart2d,
             _ => Self::Off,
         }
     }
@@ -2766,7 +2771,7 @@ mod tests {
     fn compose_mode_sprite_filter_and_scale_share_one_stamp_without_collisions() {
         use PresentationComposeMode::{Direct, NativeMean};
         use PresentationGeometryScale::{X2, X4, X8};
-        use PresentationSpriteFilter::{EdgeSmooth, Off, Smooth};
+        use PresentationSpriteFilter::{EdgeSmooth, Off, Smart2d, Smooth};
         let state = LiveGeometry::default();
         let control = state.control();
         assert_eq!(control.compose_mode(), Direct);
@@ -2776,7 +2781,7 @@ mod tests {
             control.set_scale(Some(scale));
             for mode in [Direct, NativeMean, Direct] {
                 control.set_compose_mode(mode);
-                for filter in [Off, Smooth, EdgeSmooth, Off, EdgeSmooth] {
+                for filter in [Off, Smooth, EdgeSmooth, Smart2d, Off, Smart2d] {
                     control.set_sprite_filter(filter);
                     let (stamp, requested) = state.requested().unwrap();
                     assert_eq!(
@@ -2791,7 +2796,7 @@ mod tests {
         let before = state.requested().unwrap().0;
         control.set_compose_mode(Direct);
         control.set_scale(Some(X8));
-        control.set_sprite_filter(EdgeSmooth);
+        control.set_sprite_filter(Smart2d);
         assert_eq!(
             state.requested().unwrap().0,
             before,
