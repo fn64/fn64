@@ -2071,3 +2071,56 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
         }]
     );
 }
+
+#[test]
+fn home_mod_profile_preview_renders_and_emits_approval_unmodified_and_dismiss() {
+    use crate::couch::{ModProfilePackageUi, ModProfilePreviewUi};
+    let mut ui = CouchUi::new();
+    let packages = [ModProfilePackageUi {
+        id: "core-pack",
+        version: "1.0.0",
+        summary: "1 patch, 1 setting, 1 rule file",
+        permissions: "image.patch, memory.read, memory.write",
+    }];
+    let preview = ModProfilePreviewUi {
+        profile_id: "synth-profile",
+        source_summary: "source.z64 (0123456789abcdef)",
+        derived_summary: "derived (fedcba9876543210)",
+        receipt_prefix: "aaaaaaaaaaaaaaaa",
+        sim_policy_prefix: "bbbbbbbbbbbbbbbb",
+        effects_summary: "1 patch, 1 setting, 1 rule file",
+        permissions_summary: "image.patch, memory.read, memory.write",
+        conflicts_summary: None,
+        save_location: "/tmp/mods/v1/b/r",
+        packages: &packages,
+        already_approved: false,
+    };
+    let snap = CouchHomeSnapshot {
+        mod_profile_preview: Some(preview),
+        ..home()
+    };
+    let frame = home_frame(&mut ui, &snap);
+    assert!(label(&frame, "Mod Profile Preview — synth-profile").is_some());
+    assert!(label(&frame, "Approve & Launch Mod Profile").is_some());
+    assert!(label(&frame, "Launch Unmodified").is_some());
+
+    click(&mut ui, &frame, "Approve & Launch Mod Profile");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::ApproveAndLaunchModProfile]
+    );
+
+    let frame = home_frame(&mut ui, &snap);
+    click(&mut ui, &frame, "Launch Unmodified");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::LaunchUnmodifiedFromModPreview]
+    );
+
+    let frame = home_frame(&mut ui, &snap);
+    click(&mut ui, &frame, "Cancel");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::DismissModProfilePreview]
+    );
+}

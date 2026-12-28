@@ -530,6 +530,7 @@ pub struct TitleSettingsState {
     store: SettingStore,
     boot_values: BTreeMap<String, SettingValue>,
     rom_sha256: String,
+    frozen: bool,
 }
 
 impl TitleSettingsState {
@@ -567,7 +568,19 @@ impl TitleSettingsState {
             store,
             boot_values,
             rom_sha256,
+            frozen: false,
         }
+    }
+
+    /// Freeze profile-owned title settings until relaunch (used by active M2
+    /// mod profiles so live UI edits cannot drift from the pinned receipt).
+    pub fn freeze(&mut self) {
+        self.frozen = true;
+    }
+
+    #[allow(dead_code)]
+    pub fn is_frozen(&self) -> bool {
+        self.frozen
     }
 
     fn resolve_fog_planes(
@@ -725,6 +738,12 @@ impl TitleSettingsState {
         video: &mut crate::video_config::VideoConfig,
         persist: bool,
     ) {
+        if self.frozen {
+            eprintln!(
+                "[fn64-shell] title setting `{key}` is frozen by the active mod profile until relaunch"
+            );
+            return;
+        }
         let decl = self
             .plugin
             .settings()

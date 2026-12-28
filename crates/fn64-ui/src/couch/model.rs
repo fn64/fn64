@@ -382,6 +382,31 @@ pub enum LaunchStage<'a> {
     Stopped { reason: &'a str },
 }
 
+/// One package row inside [`ModProfilePreviewUi`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModProfilePackageUi<'a> {
+    pub id: &'a str,
+    pub version: &'a str,
+    pub summary: &'a str,
+    pub permissions: &'a str,
+}
+
+/// Pre-launch preview and approval card for a resolved M2 mod profile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModProfilePreviewUi<'a> {
+    pub profile_id: &'a str,
+    pub source_summary: &'a str,
+    pub derived_summary: &'a str,
+    pub receipt_prefix: &'a str,
+    pub sim_policy_prefix: &'a str,
+    pub effects_summary: &'a str,
+    pub permissions_summary: &'a str,
+    pub conflicts_summary: Option<&'a str>,
+    pub save_location: &'a str,
+    pub packages: &'a [ModProfilePackageUi<'a>],
+    pub already_approved: bool,
+}
+
 /// Immutable host state rendered by [`super::CouchUi::run_home`].
 #[derive(Debug, Clone, Default)]
 pub struct CouchHomeSnapshot<'a> {
@@ -398,6 +423,8 @@ pub struct CouchHomeSnapshot<'a> {
     pub library_indexing: bool,
     /// Pre-join netplay invite preflight card shown in Multiplayer before joining.
     pub invite_preflight: Option<InvitePreflightUi<'a>>,
+    /// Pre-launch mod profile preview & approval card (when a profile is staged for review).
+    pub mod_profile_preview: Option<ModProfilePreviewUi<'a>>,
     /// Ports P1 through P4.
     pub ports: [CouchPort<'a>; 4],
     /// Connected controller name, if any.
@@ -992,6 +1019,16 @@ pub enum CouchCommand {
     PlayDynamic {
         id: String,
     },
+    /// Open a local file picker to select a `fn64.mod-profile.v1` manifest for this ROM.
+    ChooseModProfile {
+        id: String,
+    },
+    /// Explicitly approve the previewed mod profile receipt (`R`) and launch it.
+    ApproveAndLaunchModProfile,
+    /// Launch the original base ROM unmodified instead of the previewed mod profile.
+    LaunchUnmodifiedFromModPreview,
+    /// Dismiss the mod profile preview without launching or taking locks.
+    DismissModProfilePreview,
     /// Go back to the library instead of waiting for the [`LaunchCard`]'s game.
     CancelLaunch,
     /// Start its native build again.

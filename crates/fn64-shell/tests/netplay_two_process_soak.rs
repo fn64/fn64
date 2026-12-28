@@ -404,6 +404,7 @@ fn netplay_soak_child_worker() {
         renderer: "none",
         boot_policy: &[],
         rdp_retirement: fn64_abi::rdp_retirement_policy(),
+        mod_profile_sim_policy: None,
     };
     let handshake = config.handshake(fn64_net::SemanticIdentity {
         rom_sha256: [0; 32],

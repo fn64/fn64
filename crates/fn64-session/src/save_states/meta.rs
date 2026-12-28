@@ -6,6 +6,7 @@
 //! so the drawer can scan all four cards without inflating RDRAM. Legacy
 //! `fn64stat` files written before metadata existed still decode cleanly.
 
+use super::profile::ModProfileStatePolicy;
 use super::{
     decode_v1_payload, StateFileError, FORMAT_VERSION, MAGIC, MAX_FILE_BYTES, MAX_PAYLOAD_BYTES,
 };
@@ -31,11 +32,13 @@ const FLAG_PLAY_TIME: u8 = 1 << 1;
 const FLAG_THUMBNAIL: u8 = 1 << 2;
 const FLAG_MEMORY_RULES_DIGEST: u8 = 1 << 3;
 const FLAG_MEMORY_RULES_FIRED: u8 = 1 << 4;
+const FLAG_MOD_PROFILE: u8 = 1 << 5;
 const KNOWN_FLAGS: u8 = FLAG_SAVED_AT
     | FLAG_PLAY_TIME
     | FLAG_THUMBNAIL
     | FLAG_MEMORY_RULES_DIGEST
-    | FLAG_MEMORY_RULES_FIRED;
+    | FLAG_MEMORY_RULES_FIRED
+    | FLAG_MOD_PROFILE;
 
 /// Bounds what a damaged file can make metadata scanning read or allocate.
 const MAX_META_BYTES: u32 = 256 * 1024;
@@ -94,6 +97,10 @@ pub struct SlotMeta {
     /// Sequence numbers of `WriteOnce` rules that had already fired at capture
     /// time (omitted when empty).
     pub memory_rules_fired_sequences: Vec<u64>,
+    /// Mod-profile receipt (`R`) and simulation policy (`S`) carried in flag
+    /// bit 5 when a mod profile is active (`None` for unprofiled sessions for
+    /// zero wire delta).
+    pub mod_profile: Option<ModProfileStatePolicy>,
 }
 
 impl SlotMeta {
@@ -108,7 +115,13 @@ impl SlotMeta {
             thumbnail,
             memory_rules_digest: None,
             memory_rules_fired_sequences: Vec::new(),
+            mod_profile: None,
         }
+    }
+
+    pub fn with_mod_profile(mut self, mod_profile: Option<ModProfileStatePolicy>) -> Self {
+        self.mod_profile = mod_profile;
+        self
     }
 
     /// Attach the calling thread's active simulation memory-rule manifest
@@ -157,6 +170,9 @@ pub(super) fn encode_meta(meta: &SlotMeta) -> Vec<u8> {
     if !meta.memory_rules_fired_sequences.is_empty() {
         flags |= FLAG_MEMORY_RULES_FIRED;
     }
+    if meta.mod_profile.is_some() {
+        flags |= FLAG_MOD_PROFILE;
+    }
     let mut out = Vec::new();
     out.push(META_FORMAT_VERSION);
     out.push(flags);
@@ -187,6 +203,10 @@ pub(super) fn encode_meta(meta: &SlotMeta) -> Vec<u8> {
         for &seq in &meta.memory_rules_fired_sequences {
             out.extend_from_slice(&seq.to_le_bytes());
         }
+    }
+    if let Some(profile) = meta.mod_profile {
+        out.extend_from_slice(&profile.receipt_sha256);
+        out.extend_from_slice(&profile.simulation_policy_sha256);
     }
     out
 }
@@ -267,6 +287,18 @@ pub(super) fn decode_meta(mut bytes: &[u8]) -> Result<SlotMeta, StateFileError> 
         Vec::new()
     };
 
+    let mod_profile = if flags & FLAG_MOD_PROFILE != 0 {
+        let (receipt_raw, rest) = bytes.split_first_chunk::<32>().ok_or(StateFileError::Damaged)?;
+        let (sim_raw, rest) = rest.split_first_chunk::<32>().ok_or(StateFileError::Damaged)?;
+        bytes = rest;
+        Some(ModProfileStatePolicy {
+            receipt_sha256: *receipt_raw,
+            simulation_policy_sha256: *sim_raw,
+        })
+    } else {
+        None
+    };
+
     if !bytes.is_empty() {
         return Err(StateFileError::Damaged);
     }
@@ -276,6 +308,7 @@ pub(super) fn decode_meta(mut bytes: &[u8]) -> Result<SlotMeta, StateFileError> 
         thumbnail,
         memory_rules_digest,
         memory_rules_fired_sequences,
+        mod_profile,
     })
 }
 
@@ -429,6 +462,7 @@ pub fn read_file_meta(rom_sha256: [u8; 32], path: &Path) -> Result<SlotMeta, Sta
             thumbnail: None,
             memory_rules_digest: None,
             memory_rules_fired_sequences: Vec::new(),
+            mod_profile: None,
         });
     }
     Err(StateFileError::NotAState)
@@ -515,6 +549,7 @@ pub(super) fn verify_file_integrity_and_meta(
             thumbnail: None,
             memory_rules_digest: None,
             memory_rules_fired_sequences: Vec::new(),
+            mod_profile: None,
         };
         return Ok((meta, state_checksum));
     }

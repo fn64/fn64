@@ -20,12 +20,16 @@
 //!   for cartridge intake) and the derived ROM is revalidated as canonical
 //!   big-endian `.z64` before returning.
 
+pub mod vcdiff;
+
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crc32fast::Hasher as Crc32Hasher;
 use fn64_title::sha256_hex;
+
+pub use vcdiff::{apply_vcdiff, VcdiffErrorDetail, VcdiffReason, VcdiffSection};
 
 use crate::{
     archive, ingest_rom_file, normalize_rom_bytes, NormalizedRomImage, RomByteOrder,
@@ -43,12 +47,14 @@ const MAGIC_VCDIFF: &[u8; 4] = &[0xD6, 0xC3, 0xC4, 0x00];
 const MAGIC_UPS1: &[u8; 4] = b"UPS1";
 
 /// Supported soft-patch container format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PatchFormat {
     /// Beat Patching System v1 (`BPS1`), with source, target, and patch CRC-32.
     Bps,
     /// International Patching System (`PATCH`..`EOF`), with RLE and truncation.
     Ips,
+    /// RFC 3284 VCDIFF (`D6 C3 C4 00`), profile-only at the shell boundary.
+    Vcdiff,
 }
 
 impl PatchFormat {
@@ -56,7 +62,26 @@ impl PatchFormat {
     pub const fn verifies_source_checksum(self) -> bool {
         match self {
             Self::Bps => true,
-            Self::Ips => false,
+            Self::Ips | Self::Vcdiff => false,
+        }
+    }
+
+    /// Lowercase canonical token used in mod-profile manifests and receipts.
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Bps => "bps",
+            Self::Ips => "ips",
+            Self::Vcdiff => "vcdiff",
+        }
+    }
+
+    /// Parse from a lowercase mod-profile format token (`"bps"`, `"ips"`, `"vcdiff"`).
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "bps" => Some(Self::Bps),
+            "ips" => Some(Self::Ips),
+            "vcdiff" => Some(Self::Vcdiff),
+            _ => None,
         }
     }
 }
@@ -66,6 +91,7 @@ impl fmt::Display for PatchFormat {
         f.write_str(match self {
             Self::Bps => "BPS",
             Self::Ips => "IPS",
+            Self::Vcdiff => "VCDIFF",
         })
     }
 }
@@ -118,6 +144,13 @@ pub enum PatchError {
     },
     #[error("malformed {format} patch: {detail}")]
     MalformedPatch { format: PatchFormat, detail: String },
+    #[error("VCDIFF decode failed: {0}")]
+    Vcdiff(VcdiffErrorDetail),
+    #[error(
+        "VCDIFF patches require a pinned mod profile (--mod-profile); \
+         legacy single --patch supports BPS and IPS only"
+    )]
+    VcdiffRequiresProfile,
     #[error("patched ROM failed canonical .z64 validation: {source}")]
     InvalidDerivedRom { source: RomIntakeError },
     #[error(
@@ -163,7 +196,11 @@ impl PatchProvenance {
         let verification = if self.source_verified_by_patch {
             "base CRC-32 verified"
         } else {
-            "IPS carries no base checksum"
+            match self.patch_format {
+                PatchFormat::Ips => "IPS carries no base checksum",
+                PatchFormat::Vcdiff => "VCDIFF carries no base checksum",
+                PatchFormat::Bps => "base CRC-32 verified",
+            }
         };
         format!(
             "soft-patch ({}, {verification}): source {} ({} bytes) -> derived {} ({} bytes) [patch {}]",
@@ -201,20 +238,26 @@ pub fn detect_patch_format(patch: &[u8]) -> Result<PatchFormat, PatchError> {
         return Ok(PatchFormat::Ips);
     }
     if patch.starts_with(MAGIC_VCDIFF) {
-        return Err(PatchError::UnsupportedFormat {
-            format: "xdelta3/VCDIFF",
-            hint: "supply a .bps (BPS1) or .ips (PATCH) patch; xdelta3/VCDIFF is deferred to M2",
-        });
+        return Ok(PatchFormat::Vcdiff);
+    }
+    if patch.starts_with(&MAGIC_VCDIFF[..3]) {
+        return Err(PatchError::Vcdiff(VcdiffErrorDetail {
+            reason: VcdiffReason::UnsupportedVersion,
+            window: None,
+            section: VcdiffSection::Header,
+            offset: 3,
+            limit: Some(0),
+        }));
     }
     if patch.starts_with(MAGIC_UPS1) {
         return Err(PatchError::UnsupportedFormat {
             format: "UPS",
-            hint: "supply a .bps (BPS1) or .ips (PATCH) patch",
+            hint: "supply a .bps (BPS1), .ips (PATCH), or profile VCDIFF patch",
         });
     }
     Err(PatchError::UnsupportedFormat {
         format: "unknown",
-        hint: "expected a BPS (.bps, magic BPS1) or IPS (.ips, magic PATCH) patch file",
+        hint: "expected a BPS (.bps, magic BPS1), IPS (.ips, magic PATCH), or profile VCDIFF patch file",
     })
 }
 
@@ -671,8 +714,8 @@ pub fn apply_ips(
     }
 }
 
-/// Detect format and apply a BPS v1 or IPS patch to raw bytes with output cap
-/// `max_output_bytes`.
+/// Detect format and apply a BPS v1, IPS, or VCDIFF patch to raw bytes with
+/// output cap `max_output_bytes`.
 pub fn apply_patch_bytes(
     source: &[u8],
     patch: &[u8],
@@ -682,6 +725,7 @@ pub fn apply_patch_bytes(
     let output = match format {
         PatchFormat::Bps => apply_bps(source, patch, max_output_bytes)?,
         PatchFormat::Ips => apply_ips(source, patch, max_output_bytes)?,
+        PatchFormat::Vcdiff => apply_vcdiff(source, patch, max_output_bytes)?,
     };
     Ok((format, output))
 }
@@ -1160,13 +1204,21 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_patch_formats_are_rejected_with_actionable_diagnostics() {
+    fn detects_vcdiff_and_rejects_unsupported_patch_formats_with_actionable_diagnostics() {
+        assert_eq!(
+            detect_patch_format(b"\xD6\xC3\xC4\x00payload").unwrap(),
+            PatchFormat::Vcdiff
+        );
+        assert!(!PatchFormat::Vcdiff.verifies_source_checksum());
+        assert_eq!(PatchFormat::Vcdiff.to_string(), "VCDIFF");
+        assert_eq!(PatchFormat::Vcdiff.token(), "vcdiff");
+        assert_eq!(PatchFormat::from_token("vcdiff"), Some(PatchFormat::Vcdiff));
         assert!(matches!(
-            detect_patch_format(b"\xD6\xC3\xC4\x00payload"),
-            Err(PatchError::UnsupportedFormat {
-                format: "xdelta3/VCDIFF",
+            detect_patch_format(b"\xD6\xC3\xC4\x01payload"),
+            Err(PatchError::Vcdiff(VcdiffErrorDetail {
+                reason: VcdiffReason::UnsupportedVersion,
                 ..
-            })
+            }))
         ));
         assert!(matches!(
             detect_patch_format(b"UPS1payload"),
@@ -1179,6 +1231,24 @@ mod tests {
                 ..
             })
         ));
+
+        // Verify preview wording distinguishes VCDIFF from IPS when source_verified_by_patch=false.
+        let vcdiff_prov = PatchProvenance {
+            source_order: RomByteOrder::Z64,
+            source_sha256: "0".repeat(64),
+            source_crc32: 0,
+            source_len: 4096,
+            patch_format: PatchFormat::Vcdiff,
+            patch_sha256: "1".repeat(64),
+            patch_len: 16,
+            source_verified_by_patch: false,
+            derived_sha256: "2".repeat(64),
+            derived_crc32: 1,
+            derived_len: 4096,
+        };
+        let preview = vcdiff_prov.identity_preview();
+        assert!(preview.contains("VCDIFF carries no base checksum"), "{preview}");
+        assert!(!preview.contains("IPS"), "{preview}");
     }
 
     #[test]

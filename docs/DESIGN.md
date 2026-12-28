@@ -1419,13 +1419,32 @@ preflight evaluates six domains — build/wire/simulation protocol & semantic
 fingerprint compatibility (`fn64-net/src/fingerprint.rs`, `admission.rs`), local
 ROM identity match (by SHA-256 only; ROM bytes are never transmitted),
 simulation settings digest and non-blocking disclosure for locally configured
-offline modifiers (`--patch`, `--memory-rules`, which `runner_args` strips
-automatically), 2-seat/4-seat port availability and seat-loss idle policy,
+offline modifiers (`--patch`, `--memory-rules`, `--mod-profile`, which
+`runner_args` strips automatically), 2-seat/4-seat port availability and seat-loss idle policy,
 explicit host-save isolation disclosure, and off-thread relay reachability /
 estimated lockstep delay. Checks requiring remote room state not carried in a
 bare invite link report `Pending` (verified on lobby connect) rather than
 fabricating a pass, and every failed check pairs with one concrete actionable
 remedy before enabling room entry.
+
+**Mod profiles, VCDIFF & ordered patch stacks (Tier 3 M2).** Unlinked offline
+launches accept `--mod-profile <PATH>` (or top-level `mod-profile` in
+`fn64.toml`, suppressed by `--no-mod-profile`; see
+[MOD-PROFILES](MOD-PROFILES.md)). `fn64-rom-intake` implements a pure-Rust,
+dependency-free RFC 3284 VCDIFF decoder (`apply_vcdiff`, profile-only at the
+shell boundary) and ordered `BPS | IPS | VCDIFF` patch stacks
+(`apply_patch_stack`) with per-step input/patch/output SHA-256 verification.
+`fn64-shell::mod_profile` validates closed `fn64.mod-profile.v1` manifests with
+strict relative-path confinement, declared execution ordering, exact per-package
+permission set equality, isolated in-memory title settings over derived-ROM
+discovery, merged single-group M1 memory rules with physical writer-overlap
+rejection, and F1 verified HD texture packs bound to `fn64.pack.tree.v1`.
+Canonical receipts (`B`, `D`, `S = fn64.mod.sim.v1`, `R = fn64.mod.receipt.v1`)
+gate explicit local owner-only approvals (`mods/approvals/<R>`) and materialize
+isolated child profiles at `<outer-saves-parent>/mods/v1/<B>/<R>` with
+save-state metadata bit 5 (`FLAG_MOD_PROFILE`) enforcing exact `D`/`R`/`S` and
+M1 latch compatibility without altering unprofiled save-state bytes, netplay
+fingerprints, ROM shelf entries, or AOT native builds.
 
 The typed-Rust windowed shell requires `FN64_BOOT_CONTEXT` to name the
 out-of-tree header-handoff observation for the exact ROM. It resolves thread

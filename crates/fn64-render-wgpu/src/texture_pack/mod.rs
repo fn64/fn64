@@ -23,7 +23,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -210,7 +210,7 @@ pub use rt64_v5::{
 pub use staging::{
     unsupported_archive_extension, InvalidTextureFile, InvalidTextureFileReason,
     MatchedTextureEntry, StagedTexturePack, TextureFormatConflict, TexturePackDiagnostics,
-    TexturePackScanReport, UNSUPPORTED_ARCHIVE_EXTENSIONS,
+    TexturePackScanReport, VerifiedTexturePackEntry, UNSUPPORTED_ARCHIVE_EXTENSIONS,
 };
 
 use dumper::DumperMetrics;
@@ -285,6 +285,8 @@ pub enum TexturePackError {
     },
     #[error("texture pack validation rejected ({count} invalid file(s); e.g. {summary})")]
     ValidationRejected { count: usize, summary: String },
+    #[error("verified texture override at {path} changed on disk (digest or size mismatch)")]
+    DigestMismatch { path: PathBuf },
     #[error("texture pack I/O error at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -659,6 +661,26 @@ pub enum TextureOverrideFormat {
     Ktx2,
 }
 
+/// Source of encoded override bytes for [`TextureOverrideEntry`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextureOverrideSource {
+    /// Local directory entry read lazily from disk up to [`MAX_OVERRIDE_FILE_BYTES`].
+    FilePath(PathBuf),
+    /// Immutable, pre-verified encoded bytes held in shared storage so async
+    /// GPU loading never performs a second read against mutable paths.
+    ImmutableBytes {
+        bytes: Arc<[u8]>,
+        sha256: [u8; 32],
+    },
+    /// Private content-addressed copy whose exact length and SHA-256 are
+    /// re-verified on every lazy read before decoding.
+    VerifiedFile {
+        path: PathBuf,
+        expected_len: u64,
+        expected_sha256: [u8; 32],
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextureOverrideEntry {
     pub path: PathBuf,
@@ -666,6 +688,19 @@ pub struct TextureOverrideEntry {
     /// Verified SHA-256 digest captured during full staging; when present,
     /// lazy reads re-verify the exact file bytes before decoding.
     pub expected_sha256: Option<[u8; 32]>,
+    pub source: TextureOverrideSource,
+}
+
+impl TextureOverrideEntry {
+    pub fn from_path(path: PathBuf, format: TextureOverrideFormat) -> Self {
+        let source = TextureOverrideSource::FilePath(path.clone());
+        Self {
+            path,
+            format,
+            expected_sha256: None,
+            source,
+        }
+    }
 }
 
 /// Non-blocking result of polling the background HD override loader.
@@ -865,25 +900,99 @@ fn hex_encode_32(bytes: &[u8; 32]) -> String {
     out
 }
 
+fn decode_override_bytes(
+    format: TextureOverrideFormat,
+    bytes: &[u8],
+) -> Result<TextureOverrideImage, TexturePackError> {
+    match format {
+        TextureOverrideFormat::Png => {
+            decode_png(bytes).map(TextureOverrideImage::from_decoded_with_mipmaps)
+        }
+        TextureOverrideFormat::Ktx2 => decode_ktx2(bytes),
+    }
+}
+
+fn read_bounded_regular_file(path: &Path, limit: u64) -> Result<Vec<u8>, TexturePackError> {
+    let sym = fs::symlink_metadata(path).map_err(|source| TexturePackError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !sym.file_type().is_file() {
+        return Err(TexturePackError::DigestMismatch {
+            path: path.to_path_buf(),
+        });
+    }
+    let file = File::open(path).map_err(|source| TexturePackError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| TexturePackError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() as u64 > limit {
+        return Err(TexturePackError::OverrideFileTooLarge {
+            path: path.to_path_buf(),
+            bytes: bytes.len() as u64,
+            limit,
+        });
+    }
+    Ok(bytes)
+}
+
 fn load_override_entry(
     entry: &TextureOverrideEntry,
 ) -> Result<TextureOverrideImage, TexturePackError> {
-    let bytes = read_file_bounded_override(&entry.path, MAX_OVERRIDE_FILE_BYTES)?;
-    if let Some(expected) = entry.expected_sha256 {
-        let actual = sha256_bytes(&bytes);
-        if actual != expected {
-            return Err(TexturePackError::OverrideDigestMismatch {
-                path: entry.path.clone(),
-                expected: hex_encode_32(&expected),
-                actual: hex_encode_32(&actual),
-            });
+    match &entry.source {
+        TextureOverrideSource::FilePath(path) => {
+            let bytes = read_file_bounded_override(path, MAX_OVERRIDE_FILE_BYTES)?;
+            if let Some(expected) = entry.expected_sha256 {
+                let actual = sha256_bytes(&bytes);
+                if actual != expected {
+                    return Err(TexturePackError::OverrideDigestMismatch {
+                        path: path.clone(),
+                        expected: hex_encode_32(&expected),
+                        actual: hex_encode_32(&actual),
+                    });
+                }
+            }
+            decode_override_bytes(entry.format, &bytes)
         }
-    }
-    match entry.format {
-        TextureOverrideFormat::Png => {
-            decode_png(&bytes).map(TextureOverrideImage::from_decoded_with_mipmaps)
+        TextureOverrideSource::ImmutableBytes { bytes, sha256 } => {
+            if bytes.len() as u64 > MAX_OVERRIDE_FILE_BYTES {
+                return Err(TexturePackError::OverrideFileTooLarge {
+                    path: entry.path.clone(),
+                    bytes: bytes.len() as u64,
+                    limit: MAX_OVERRIDE_FILE_BYTES,
+                });
+            }
+            let actual: [u8; 32] = Sha256::digest(bytes.as_ref()).into();
+            if actual != *sha256 {
+                return Err(TexturePackError::DigestMismatch {
+                    path: entry.path.clone(),
+                });
+            }
+            decode_override_bytes(entry.format, bytes)
         }
-        TextureOverrideFormat::Ktx2 => decode_ktx2(&bytes),
+        TextureOverrideSource::VerifiedFile {
+            path,
+            expected_len,
+            expected_sha256,
+        } => {
+            let limit = (*expected_len).min(MAX_OVERRIDE_FILE_BYTES);
+            let bytes = read_bounded_regular_file(path, limit)?;
+            if bytes.len() as u64 != *expected_len {
+                return Err(TexturePackError::DigestMismatch { path: path.clone() });
+            }
+            let actual: [u8; 32] = Sha256::digest(&bytes).into();
+            if actual != *expected_sha256 {
+                return Err(TexturePackError::DigestMismatch { path: path.clone() });
+            }
+            decode_override_bytes(entry.format, &bytes)
+        }
     }
 }
 

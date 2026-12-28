@@ -274,9 +274,10 @@ fn runner_args(
         args = crate::relaunch::with_players_game_flag(args);
     }
     // Members may differ in which native builds they have, and peers must run
-    // the same engine. Online rooms also forbid memory rules, including any
-    // configured in `fn64.toml`.
+    // the same engine. Online rooms also forbid memory rules and mod profiles,
+    // including any configured in `fn64.toml`.
     args = crate::relaunch::without_memory_rules(args);
+    args = crate::relaunch::without_mod_profile(args);
     args.push("--no-native".into());
     args.extend(spec.netplay_args().into_iter().map(OsString::from));
     args
@@ -612,5 +613,35 @@ mod tests {
             matches!(outage, RelayLatencyPreflight::Unreachable { ref endpoint, .. } if endpoint == &addr.to_string()),
             "expected Unreachable after listener closed, got {outage:?}"
         );
+    }
+
+    #[test]
+    fn room_runner_strips_mod_profile_and_receipt_and_suppresses_toml_mod_profile() {
+        use clap::Parser as _;
+        let receipt = "b".repeat(64);
+        let own = [
+            "fn64",
+            "--profile-dir",
+            "/own",
+            "--mod-profile",
+            "/tmp/profile.toml",
+            "--approved-mod-receipt",
+            &receipt,
+            "--relay-url",
+            "ws://a:1",
+        ]
+        .map(OsString::from);
+        let args = runner_args(&own, Path::new("/g.z64"), None, &spec(0, vec![], [0; 32]));
+        let cli = crate::cli::Cli::parse_from(std::iter::once("fn64".into()).chain(args));
+        assert!(cli.no_mod_profile);
+        assert!(cli.mod_profile.is_none());
+        assert!(cli.approved_mod_receipt.is_none());
+        let file: crate::cli::FileConfig =
+            toml::from_str("mod-profile = \"/tmp/from-toml.toml\"\n").unwrap();
+        let knobs = crate::cli::Knobs::resolve(cli, Some(file), |_| None);
+        assert!(knobs.mod_profile.is_none());
+        assert!(knobs.approved_mod_receipt.is_none());
+        assert!(knobs.netplay.is_some());
+        assert_eq!(knobs.check_launch_mode(), Ok(()));
     }
 }

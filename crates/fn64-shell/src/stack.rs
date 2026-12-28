@@ -136,6 +136,9 @@ pub fn banner(knobs: &crate::cli::Knobs, active_renderer: Option<&str>) -> Strin
     if let Some(patch) = &knobs.patch {
         out.push_str(&format!("[fn64-stack] soft patch : {}\n", patch.display()));
     }
+    if let Some(profile) = &knobs.mod_profile {
+        out.push_str(&format!("[fn64-stack] mod profile: {}\n", profile.display()));
+    }
     if let Some(source) = GAME_SOURCE {
         out.push_str(&format!("[fn64-stack] built from : {source}\n"));
     }

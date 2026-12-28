@@ -2241,6 +2241,7 @@ fn memory_rules_save_state_header_has_zero_delta_when_inactive_and_enforces_matc
         thumbnail: None,
         memory_rules_digest: Some(digest_a),
         memory_rules_fired_sequences: vec![1, 5],
+        mod_profile: None,
     };
     slots
         .write_with_meta(StateSlot::One, &plain_meta, b"plain-payload")
@@ -2390,4 +2391,101 @@ fn undo_captures_write_once_latch_after_settlement_and_does_not_refire_on_undo()
             "WriteOnce rule must not re-fire after undoing to post-settlement snapshot"
         );
     });
+}
+
+#[test]
+fn mod_profile_save_state_bit5_enforces_receipt_sim_policy_and_zero_unprofiled_delta() {
+    use std::collections::BTreeSet;
+
+    let rom_sha = [0x44u8; 32];
+    let payload = b"synthetic-session-bytes";
+    let unprofiled_meta = SlotMeta {
+        saved_at_unix_ms: Some(1_700_000_000_000),
+        play_time_secs: Some(42),
+        thumbnail: None,
+        memory_rules_digest: None,
+        memory_rules_fired_sequences: Vec::new(),
+        mod_profile: None,
+    };
+
+    // Unprofiled encoding must keep bit 5 clear and omit R/S bytes completely.
+    let encoded_unprofiled = meta::encode_meta(&unprofiled_meta);
+    assert_eq!(encoded_unprofiled[0], 1); // meta version 1
+    assert_eq!(encoded_unprofiled[1] & (1 << 5), 0);
+    assert_eq!(encoded_unprofiled.len(), 2 + 8 + 8);
+    assert_eq!(meta::decode_meta(&encoded_unprofiled).unwrap(), unprofiled_meta);
+
+    // Profiled encoding sets bit 5 and appends R (32B) then S (32B).
+    let policy_a = ModProfileStatePolicy {
+        receipt_sha256: [0x11u8; 32],
+        simulation_policy_sha256: [0x22u8; 32],
+    };
+    let policy_b = ModProfileStatePolicy {
+        receipt_sha256: [0x11u8; 32],
+        simulation_policy_sha256: [0x33u8; 32],
+    };
+    let profiled_meta = unprofiled_meta.clone().with_mod_profile(Some(policy_a));
+    let encoded_profiled = meta::encode_meta(&profiled_meta);
+    assert_ne!(encoded_profiled[1] & (1 << 5), 0);
+    assert_eq!(encoded_profiled.len(), encoded_unprofiled.len() + 64);
+    assert_eq!(&encoded_profiled[encoded_unprofiled.len()..encoded_unprofiled.len() + 32], &[0x11u8; 32]);
+    assert_eq!(&encoded_profiled[encoded_unprofiled.len() + 32..], &[0x22u8; 32]);
+    assert_eq!(meta::decode_meta(&encoded_profiled).unwrap(), profiled_meta);
+
+    // Both-sided presence & equality checks in slot_summaries and validate_slot_meta_policy.
+    let dir = tempfile::tempdir().unwrap();
+    let slots_unprofiled = StateSlots::new(dir.path(), rom_sha);
+    slots_unprofiled
+        .write_with_meta(StateSlot::One, &unprofiled_meta, payload)
+        .unwrap();
+    slots_unprofiled
+        .write_with_meta(StateSlot::Two, &profiled_meta, payload)
+        .unwrap();
+
+    // Unprofiled session accepts slot 1, rejects slot 2 (profiled).
+    let unprof_summaries = slots_unprofiled.slot_summaries();
+    assert!(unprof_summaries[0].as_ref().unwrap().loadable);
+    assert!(!unprof_summaries[1].as_ref().unwrap().loadable);
+
+    // Profiled session A rejects slot 1 (copied unprofiled slot), accepts slot 2.
+    let slots_a = StateSlots::new(dir.path(), rom_sha)
+        .with_policy(SaveStatePolicy::default().with_mod_profile(policy_a));
+    let a_summaries = slots_a.slot_summaries();
+    assert!(!a_summaries[0].as_ref().unwrap().loadable);
+    assert!(a_summaries[1].as_ref().unwrap().loadable);
+
+    // Alternate simulation policy B rejects both slots.
+    let slots_b = StateSlots::new(dir.path(), rom_sha)
+        .with_policy(SaveStatePolicy::default().with_mod_profile(policy_b));
+    let b_summaries = slots_b.slot_summaries();
+    assert!(!b_summaries[0].as_ref().unwrap().loadable);
+    assert!(!b_summaries[1].as_ref().unwrap().loadable);
+
+    // Active WriteOnce restriction and sorted/unique check.
+    let rules_digest = [0x99u8; 32];
+    let allowed: BTreeSet<u64> = [10, 20].into_iter().collect();
+    let strict_policy = SaveStatePolicy::default()
+        .with_mod_profile(policy_a)
+        .with_active_write_once_sequences(allowed);
+
+    let mut good_wo = profiled_meta.clone();
+    good_wo.memory_rules_digest = Some(rules_digest);
+    good_wo.memory_rules_fired_sequences = vec![10, 20];
+    assert!(validate_slot_meta_policy(&good_wo, Some(rules_digest), &strict_policy).is_ok());
+
+    // Unsorted / duplicate sequence rejected.
+    let mut dup_wo = good_wo.clone();
+    dup_wo.memory_rules_fired_sequences = vec![10, 10];
+    assert!(matches!(
+        validate_slot_meta_policy(&dup_wo, Some(rules_digest), &strict_policy),
+        Err(StateFileError::MemoryRulesMismatch)
+    ));
+
+    // Sequence outside active WriteOnce set rejected.
+    let mut foreign_wo = good_wo.clone();
+    foreign_wo.memory_rules_fired_sequences = vec![10, 99];
+    assert!(matches!(
+        validate_slot_meta_policy(&foreign_wo, Some(rules_digest), &strict_policy),
+        Err(StateFileError::MemoryRulesMismatch)
+    ));
 }

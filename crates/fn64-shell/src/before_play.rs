@@ -36,8 +36,7 @@ pub enum Next {
 pub fn next(knobs: &Knobs, why: &NotNative, engine: Result<(), String>) -> Next {
     if !knobs.is_attended()
         || knobs.no_native
-        || knobs.patch.is_some()
-        || knobs.memory_rules.is_some()
+        || knobs.is_offline_mod_isolated()
         || !knobs.native.automatic
     {
         return Next::Dynamic(None);
@@ -64,8 +63,7 @@ pub fn next(knobs: &Knobs, why: &NotNative, engine: Result<(), String>) -> Next 
 pub fn builds_beside(knobs: &Knobs) -> bool {
     knobs.effective_play_while_building()
         && !knobs.explicit_no_native
-        && knobs.patch.is_none()
-        && knobs.memory_rules.is_none()
+        && !knobs.is_offline_mod_isolated()
         && knobs.native.automatic
         && knobs.is_attended()
 }
@@ -1044,5 +1042,18 @@ mod tests {
         assert!(!unavail.engine.available);
         assert!(!unavail.engine.requirement_note.is_empty());
         assert!(unavail.cache_total_bytes > 0);
+    }
+
+    #[test]
+    fn mod_profile_never_waits_for_native_build_or_builds_beside() {
+        let mut knobs = crate::cli::Knobs::default();
+        knobs.mod_profile = Some(PathBuf::from("/mods/profile.toml"));
+        knobs.native.automatic = true;
+        knobs.native.play_while_building = true;
+        assert_eq!(
+            next(&knobs, &crate::aot_manager::NotNative::NoBuild, Ok(())),
+            Next::Dynamic(None)
+        );
+        assert!(!builds_beside(&knobs));
     }
 }

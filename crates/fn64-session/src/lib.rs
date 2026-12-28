@@ -30,7 +30,7 @@ mod start;
 mod synthetic_kernel;
 
 pub use context::default_entry_count;
-pub use discover::{DiscoverOptions, PreparedRom, SessionError};
+pub use discover::{DiscoverOptions, ModProfileProvenance, PreparedRom, SessionError};
 pub use elf_boot::ElfBootError;
 pub use fn64_rom_intake::PatchProvenance;
 pub use observed::{

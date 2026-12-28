@@ -28,8 +28,8 @@ use fn64_net::room::{
 };
 use fn64_ui::couch::{
     BuildCenterUi, BuildQueueRow, BuildTrialUi, CouchCommand, CouchGame, CouchHomeSnapshot,
-    CouchPort, CouchUi, HomeTab, InvitePreflightUi, PortOccupant, PreflightCheckRow,
-    PreflightCheckStatus, ThumbnailImage,
+    CouchPort, CouchUi, HomeTab, InvitePreflightUi, ModProfilePackageUi, ModProfilePreviewUi,
+    PortOccupant, PreflightCheckRow, PreflightCheckStatus, ThumbnailImage,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -144,7 +144,17 @@ pub fn vet_patched_rom(
     let describe = |error: &dyn std::fmt::Display| {
         format!("{} + {}: {error}", rom_path.display(), patch_path.display())
     };
-    let patched = fn64_rom_intake::ingest_patched_rom_files(rom_path, patch_path)
+    let patch_bytes = fn64_rom_intake::read_patch_file(patch_path)
+        .map_err(|error| describe(&error))?;
+    if matches!(
+        fn64_rom_intake::detect_patch_format(&patch_bytes),
+        Ok(fn64_rom_intake::PatchFormat::Vcdiff)
+    ) {
+        return Err(describe(&fn64_rom_intake::PatchError::VcdiffRequiresProfile));
+    }
+    let source = fn64_rom_intake::ingest_rom_file(rom_path)
+        .map_err(|error| describe(&error))?;
+    let patched = fn64_rom_intake::apply_soft_patch_to_image(&source, &patch_bytes)
         .map_err(|error| describe(&error))?;
     fn64_session::PreparedRom::discover(&patched.image.bytes, Default::default())
         .map_err(|error| describe(&error))?;
@@ -201,6 +211,7 @@ fn free_to_play(rom: VettedRom, saves: &Path) -> Result<VettedRom, String> {
 struct Boot {
     rom: PathBuf,
     patch: Option<PathBuf>,
+    mod_profile: Option<(PathBuf, String)>,
     started_by: StartedBy,
     /// The next process may hold the game back, should its build be gone.
     build_first: bool,
@@ -226,6 +237,86 @@ enum PickerPurpose {
     AddFolder,
     ChooseCover { id: String },
     RepairMissing { id: String },
+    ChooseModProfile { rom: PathBuf },
+}
+
+struct PendingModProfile {
+    preview: crate::mod_profile::ModProfilePreview,
+    canonical_receipt_bytes: Vec<u8>,
+    source_summary: String,
+    derived_summary: String,
+    receipt_prefix: String,
+    sim_policy_prefix: String,
+    effects_summary: String,
+    permissions_summary: String,
+    conflicts_summary: Option<String>,
+    save_location: String,
+    packages: Vec<(String, String, String, String)>,
+}
+
+impl PendingModProfile {
+    fn from_resolved(resolved: crate::mod_profile::ResolvedModProfile) -> Self {
+        let p = resolved.preview;
+        let source_summary = format!(
+            "{} ({})",
+            p.source_sha256.short_prefix(),
+            p.rom_path.display()
+        );
+        let derived_summary = format!(
+            "{} ({})",
+            p.derived_sha256.short_prefix(),
+            p.derived_header_title
+        );
+        let receipt_prefix = p.receipt_sha256.short_prefix();
+        let sim_policy_prefix = p.sim_policy_sha256.short_prefix();
+        let effects_summary = if p.effect_classes.is_empty() {
+            "none".to_owned()
+        } else {
+            p.effect_classes.join(", ")
+        };
+        let permissions_summary = p
+            .permissions
+            .iter()
+            .map(|perm| perm.token())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let conflicts_summary =
+            (!p.conflicts.is_empty()).then(|| p.conflicts.join("; "));
+        let save_location = p.isolated_save_path.display().to_string();
+        let packages = p
+            .packages
+            .iter()
+            .map(|pkg| {
+                let summary = format!(
+                    "patches={}, settings={}, rules={}, pack={}",
+                    pkg.patch_count,
+                    pkg.setting_count,
+                    pkg.rule_file_count,
+                    if pkg.has_texture_pack { "yes" } else { "no" }
+                );
+                let perms = pkg
+                    .permissions
+                    .iter()
+                    .map(|perm| perm.token())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (pkg.id.clone(), pkg.version.clone(), summary, perms)
+            })
+            .collect();
+        Self {
+            preview: p,
+            canonical_receipt_bytes: resolved.canonical_receipt_bytes,
+            source_summary,
+            derived_summary,
+            receipt_prefix,
+            sim_policy_prefix,
+            effects_summary,
+            permissions_summary,
+            conflicts_summary,
+            save_location,
+            packages,
+        }
+    }
 }
 
 enum PreflightUiState {
@@ -266,6 +357,8 @@ enum Wake {
         raw_code: String,
         report: InvitePreflightReport,
     },
+    /// Off-thread M2 mod-profile resolution for home preview completed.
+    ModProfileVetted(Result<Box<PendingModProfile>, String>),
     /// A native build moved on.
     NativePhase,
     /// The room changed, or closed.
@@ -314,6 +407,7 @@ fn boot(waiting: &Waiting, saves: &Path, build_first: bool) -> Result<Boot, Stri
     Ok(Boot {
         rom: rom.path,
         patch: None,
+        mod_profile: None,
         started_by: waiting.started_by,
         build_first,
     })
@@ -346,6 +440,11 @@ fn pick_png_cover() -> Result<Option<PathBuf>, String> {
     Err("No image dialog on this platform: place <sha256>.png in the profile covers folder.".to_owned())
 }
 
+#[cfg(not(target_os = "macos"))]
+fn pick_mod_profile() -> Result<Option<PathBuf>, String> {
+    Err("No file dialog on this platform: pass --mod-profile <PATH> on the command line.".to_owned())
+}
+
 /// The platform's own file dialog, run off the event loop.
 #[cfg(target_os = "macos")]
 fn pick_rom() -> Result<Option<PathBuf>, String> {
@@ -361,6 +460,13 @@ fn pick_folder() -> Result<Option<PathBuf>, String> {
 fn pick_png_cover() -> Result<Option<PathBuf>, String> {
     run_osascript_picker(
         "POSIX path of (choose file of type {\"public.png\"} with prompt \"Choose a local PNG cover\")",
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn pick_mod_profile() -> Result<Option<PathBuf>, String> {
+    run_osascript_picker(
+        "POSIX path of (choose file with prompt \"Choose a mod profile (.toml)\")",
     )
 }
 
@@ -407,6 +513,10 @@ struct RomDropApp {
     waiting: Option<Waiting>,
     /// Pre-join netplay invite preflight card state.
     invite_preflight: Option<PreflightUiState>,
+    /// Resolved M2 mod-profile preview waiting for explicit user approval.
+    mod_profile_preview: Option<PendingModProfile>,
+    /// Configured renderer backend for mod-profile texture pack admission.
+    render_backend: crate::cli::RenderBackendKind,
     /// Monotonic generation for invite preflight requests (discards stale replies).
     preflight_seq: u64,
     error: Option<String>,
@@ -447,6 +557,7 @@ impl RomDropApp {
             let boot = Boot {
                 rom: rom.path,
                 patch: None,
+                mod_profile: None,
                 started_by: StartedBy::Player,
                 build_first: !play_now,
             };
@@ -712,6 +823,7 @@ impl RomDropApp {
                     PickerPurpose::OpenRom | PickerPurpose::RepairMissing { .. } => pick_rom(),
                     PickerPurpose::AddFolder => pick_folder(),
                     PickerPurpose::ChooseCover { .. } => pick_png_cover(),
+                    PickerPurpose::ChooseModProfile { .. } => pick_mod_profile(),
                 };
                 let _ = proxy.send_event(Wake::Picked { purpose, result });
             });
@@ -813,10 +925,59 @@ impl RomDropApp {
             CouchCommand::AddLibraryFolder => {
                 self.open_picker(PickerPurpose::AddFolder);
             }
-            CouchCommand::Play { .. } | CouchCommand::PlayDynamic { .. }
+            CouchCommand::Play { .. }
+            | CouchCommand::PlayDynamic { .. }
+            | CouchCommand::ChooseModProfile { .. }
+            | CouchCommand::ApproveAndLaunchModProfile
                 if self.room.is_some() =>
             {
                 self.status = Some(LEAVE_THE_ROOM.to_owned());
+            }
+            CouchCommand::ChooseModProfile { id } => {
+                if let Some(rom) = self.available_shelf_path(&id) {
+                    self.open_picker(PickerPurpose::ChooseModProfile { rom });
+                }
+            }
+            CouchCommand::ApproveAndLaunchModProfile => {
+                if let Some(pending) = self.mod_profile_preview.take() {
+                    if in_use(&pending.preview.isolated_save_path) {
+                        self.error = Some(IN_USE.to_owned());
+                        self.mod_profile_preview = Some(pending);
+                        return;
+                    }
+                    match crate::mod_profile::record_receipt_approval(
+                        &self.paths,
+                        pending.preview.receipt_sha256,
+                        &pending.canonical_receipt_bytes,
+                    ) {
+                        Ok(_) => {
+                            let boot = Boot {
+                                rom: pending.preview.rom_path,
+                                patch: None,
+                                mod_profile: Some((
+                                    pending.preview.profile_path,
+                                    pending.preview.receipt_sha256.to_hex(),
+                                )),
+                                started_by: StartedBy::Player,
+                                build_first: false,
+                            };
+                            self.finish(event_loop, Outcome::Boot(boot));
+                        }
+                        Err(err) => {
+                            self.error = Some(format!("Cannot save mod profile approval: {err}"));
+                            self.mod_profile_preview = Some(pending);
+                        }
+                    }
+                }
+            }
+            CouchCommand::LaunchUnmodifiedFromModPreview => {
+                if let Some(pending) = self.mod_profile_preview.take() {
+                    self.vet(pending.preview.rom_path, true);
+                }
+            }
+            CouchCommand::DismissModProfilePreview => {
+                self.mod_profile_preview = None;
+                self.status = Some("Mod profile preview canceled.".to_owned());
             }
             CouchCommand::Play { id } => {
                 if let Some(path) = self.available_shelf_path(&id) {
@@ -1184,6 +1345,37 @@ impl RomDropApp {
         };
         let launching =
             (self.waiting.as_ref()).map(|game| (game, self.native.phase(&game.rom.path)));
+        let mod_profile_pkg_rows: Vec<ModProfilePackageUi<'_>> = self
+            .mod_profile_preview
+            .as_ref()
+            .map(|pending| {
+                pending
+                    .packages
+                    .iter()
+                    .map(|(id, version, summary, permissions)| ModProfilePackageUi {
+                        id,
+                        version,
+                        summary,
+                        permissions,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mod_profile_preview = self.mod_profile_preview.as_ref().map(|pending| {
+            ModProfilePreviewUi {
+                profile_id: &pending.preview.profile_id,
+                source_summary: &pending.source_summary,
+                derived_summary: &pending.derived_summary,
+                receipt_prefix: &pending.receipt_prefix,
+                sim_policy_prefix: &pending.sim_policy_prefix,
+                effects_summary: &pending.effects_summary,
+                permissions_summary: &pending.permissions_summary,
+                conflicts_summary: pending.conflicts_summary.as_deref(),
+                save_location: &pending.save_location,
+                packages: &mod_profile_pkg_rows,
+                already_approved: pending.preview.already_approved,
+            }
+        });
         let snapshot = CouchHomeSnapshot {
             launch: launching
                 .as_ref()
@@ -1194,6 +1386,7 @@ impl RomDropApp {
             build_center,
             library_indexing: self.library_indexing,
             invite_preflight,
+            mod_profile_preview,
             ports: screen.as_ref().map_or_else(local, RoomScreen::ports),
             controller: controller.as_deref(),
             room: screen.as_ref().map(|screen| screen.info(&members)),
@@ -1294,6 +1487,7 @@ impl ApplicationHandler<Wake> for RomDropApp {
                         let boot = Boot {
                             rom: rom.path,
                             patch: None,
+                            mod_profile: None,
                             started_by: StartedBy::Player,
                             build_first: false,
                         };
@@ -1375,6 +1569,20 @@ impl ApplicationHandler<Wake> for RomDropApp {
                     self.request_redraw();
                 }
             }
+            Wake::ModProfileVetted(result) => {
+                self.vetting = None;
+                match result {
+                    Ok(pending) => {
+                        self.error = None;
+                        self.status = None;
+                        self.mod_profile_preview = Some(*pending);
+                    }
+                    Err(error) => {
+                        self.error = Some(error);
+                    }
+                }
+                self.request_redraw();
+            }
             Wake::Picked { purpose, result } => {
                 self.picking = false;
                 match (purpose, result) {
@@ -1407,6 +1615,34 @@ impl ApplicationHandler<Wake> for RomDropApp {
                                 ),
                             });
                         }
+                    }
+                    (PickerPurpose::ChooseModProfile { rom }, Ok(Some(profile_path))) => {
+                        self.error = None;
+                        self.status = None;
+                        self.vetting = Some(Vetting {
+                            message: format!(
+                                "Validating mod profile {}…",
+                                profile_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("profile.toml")
+                            ),
+                            build_first: false,
+                        });
+                        let outer_paths = self.paths.clone();
+                        let render_backend = self.render_backend;
+                        self.spawn("fn64-mod-profile-vet", move || {
+                            let res = crate::mod_profile::resolve_mod_profile(
+                                &rom,
+                                &profile_path,
+                                &outer_paths,
+                                render_backend,
+                                None,
+                            )
+                            .map(|resolved| Box::new(PendingModProfile::from_resolved(resolved)))
+                            .map_err(|err| format!("Mod profile rejected: {err}"));
+                            Wake::ModProfileVetted(res)
+                        });
                     }
                     (_, Ok(None)) => {}
                     (_, Err(error)) => self.error = Some(error),
@@ -1732,6 +1968,8 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
         vetting: None,
         waiting: None,
         invite_preflight: None,
+        mod_profile_preview: None,
+        render_backend: knobs.render.backend,
         preflight_seq: 0,
         error: None,
         outcome: None,
@@ -1764,11 +2002,19 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
         Outcome::Quit => std::process::exit(0),
         Outcome::Boot(boot) => {
             let path = &boot.rom;
-            let error = match &boot.patch {
-                Some(patch) => {
+            let error = match (&boot.mod_profile, &boot.patch) {
+                (Some((profile, receipt)), _) => crate::relaunch::start_mod_profile_from_home(
+                    path,
+                    profile,
+                    receipt,
+                    boot.started_by,
+                ),
+                (None, Some(patch)) => {
                     crate::relaunch::start_patched_from_home(path, patch, boot.started_by)
                 }
-                None => crate::relaunch::start_from_home(path, boot.started_by, boot.build_first),
+                (None, None) => {
+                    crate::relaunch::start_from_home(path, boot.started_by, boot.build_first)
+                }
             };
             eprintln!(
                 "[fn64-shell] FATAL: cannot relaunch into {}: {error}",
@@ -1806,6 +2052,7 @@ mod tests {
             Outcome::Boot(Boot {
                 rom: "game.z64".into(),
                 patch: None,
+                mod_profile: None,
                 started_by: StartedBy::Player,
                 build_first: true,
             })
@@ -1858,6 +2105,7 @@ mod tests {
                 Ok(Boot {
                     rom: rom.path.clone(),
                     patch: None,
+                    mod_profile: None,
                     started_by,
                     build_first,
                 })
@@ -1946,6 +2194,15 @@ mod tests {
         std::fs::write(&bad_patch, b"GARBAGE").unwrap();
         let err = vet_patched_rom(&rom_path, &bad_patch, &paths).unwrap_err();
         assert!(err.contains("unsupported patch format"), "{err}");
+
+        // VCDIFF is profile-only at the shell boundary, even under a `.bps` filename.
+        let vcdiff_patch = dir.path().join("disguised.bps");
+        std::fs::write(&vcdiff_patch, [0xD6, 0xC3, 0xC4, 0x00, 0x00]).unwrap();
+        let vcdiff_err = vet_patched_rom(&rom_path, &vcdiff_patch, &paths).unwrap_err();
+        assert!(
+            vcdiff_err.contains("mod profile"),
+            "expected profile-only VCDIFF refusal, got: {vcdiff_err}"
+        );
 
         // Identity-preserving (no-op) patch must be refused before any save path opens.
         let noop_patch = dir.path().join("noop.ips");

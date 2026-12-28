@@ -362,6 +362,7 @@ pub(super) struct TextureFolder {
     default_folder: PathBuf,
     active_folder: PathBuf,
     dumps: PathBuf,
+    pinned_by_mod_profile: bool,
     drop_hovered: bool,
     pending: Option<PendingJob>,
     message: Option<String>,
@@ -375,7 +376,16 @@ pub(super) struct TextureFolder {
 }
 
 impl TextureFolder {
+    #[allow(dead_code)]
     pub fn new(video: &VideoConfig, paths: &ProfilePaths) -> Option<Self> {
+        Self::new_with_pin(video, paths, false)
+    }
+
+    pub fn new_with_pin(
+        video: &VideoConfig,
+        paths: &ProfilePaths,
+        pinned_by_mod_profile: bool,
+    ) -> Option<Self> {
         let sha = RomSha256::try_new(video.rom_sha.as_ref()?).ok()?;
         let textures_root =
             std::path::absolute(paths.textures_dir()).unwrap_or_else(|_| paths.textures_dir());
@@ -391,6 +401,9 @@ impl TextureFolder {
         let dumps = std::path::absolute(&config.dump_dir).unwrap_or(config.dump_dir);
         let mut preview = PreviewCache::default();
         if let Some(control) = video.geometry_control.as_ref() {
+            if pinned_by_mod_profile {
+                control.set_texture_hot_replacement_pinned(true);
+            }
             preview.sync_if_needed(control);
         }
         Some(Self {
@@ -399,6 +412,7 @@ impl TextureFolder {
             default_folder,
             active_folder,
             dumps,
+            pinned_by_mod_profile,
             drop_hovered: false,
             pending: None,
             message: None,
@@ -599,6 +613,20 @@ impl TextureFolder {
         control: Option<PresentationGeometryControl>,
         wake: impl FnOnce() + Send + 'static,
     ) -> bool {
+        if self.pinned_by_mod_profile
+            && matches!(
+                action,
+                TextureAction::ChooseFolder
+                    | TextureAction::ResetFolder
+                    | TextureAction::Reload
+                    | TextureAction::SetOverridesEnabled(_)
+            )
+        {
+            self.set_error_message(
+                "Texture pack selection is frozen by the active mod profile until relaunch.",
+            );
+            return false;
+        }
         if action == TextureAction::Cancel {
             if let Some(pending) = self.pending.take() {
                 pending.cancel.store(true, Ordering::Release);
@@ -882,6 +910,12 @@ impl TextureFolder {
                     (outcome, None)
                 },
                 wake,
+            );
+            return;
+        }
+        if self.pinned_by_mod_profile {
+            self.set_error_message(
+                "Texture pack selection is frozen by the active mod profile until relaunch.",
             );
             return;
         }

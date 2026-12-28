@@ -6,8 +6,8 @@ use super::cover::{cover_art, paint_cover, paint_game_cover, CoverTextureCache};
 use super::logo::paint_controller_port;
 use super::model::{
     BuildCenterUi, BuildTrialUi, CouchCommand, CouchGame, CouchHomeSnapshot, EngineMode, HomeTab,
-    InvitePreflightUi, LaunchCard, LaunchRoute, LaunchStage, NativeStatus, PortOccupant,
-    PreflightCheckStatus,
+    InvitePreflightUi, LaunchCard, LaunchRoute, LaunchStage, ModProfilePreviewUi, NativeStatus,
+    PortOccupant, PreflightCheckStatus,
 };
 use super::room::draw_lobby;
 use super::theme::{ALERT, AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
@@ -206,6 +206,10 @@ pub(super) fn draw_home(
                 draw_launch(ui, launch, commands);
                 return;
             }
+            if let Some(preview) = &snapshot.mod_profile_preview {
+                draw_mod_profile_preview(ui, preview, commands);
+                return;
+            }
             match state.tab {
                 HomeTab::Library => {
                     draw_library(ui, snapshot, state, hovering_file, commands);
@@ -270,6 +274,77 @@ fn draw_top_bar(ui: &mut Ui, rect: Rect, snapshot: &CouchHomeSnapshot<'_>, state
                 HAIRLINE
             };
             ui.painter().circle_filled(dot.center(), 4.0, color);
+        });
+    });
+}
+
+fn draw_mod_profile_preview(
+    ui: &mut Ui,
+    preview: &ModProfilePreviewUi<'_>,
+    commands: &mut Vec<CouchCommand>,
+) {
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new(format!("Mod Profile Preview — {}", preview.profile_id))
+                .heading()
+                .strong(),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Receipt {} · Sim policy {} · Isolated offline dynamic runtime",
+                preview.receipt_prefix, preview.sim_policy_prefix
+            ))
+            .small()
+            .color(TEXT_MUTED),
+        );
+        ui.add_space(6.0);
+        ui.label(format!("Source ROM: {}", preview.source_summary));
+        ui.label(format!("Derived ROM: {}", preview.derived_summary));
+        ui.label(format!("Effects: {}", preview.effects_summary));
+        ui.label(format!("Permissions: {}", preview.permissions_summary));
+        if let Some(conflicts) = preview.conflicts_summary {
+            ui.label(RichText::new(format!("Conflicts: {conflicts}")).color(ALERT));
+        }
+        ui.label(
+            RichText::new(format!("Isolated save: {}", preview.save_location))
+                .small()
+                .color(TEXT_MUTED),
+        );
+        if !preview.packages.is_empty() {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Ordered Packages").small().strong());
+            for (idx, pkg) in preview.packages.iter().enumerate() {
+                ui.label(
+                    RichText::new(format!(
+                        "{}. {}@{} — {} [{}]",
+                        idx + 1,
+                        pkg.id,
+                        pkg.version,
+                        pkg.summary,
+                        pkg.permissions
+                    ))
+                    .small()
+                    .color(TEXT_MUTED),
+                );
+            }
+        }
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            let approve_label = if preview.already_approved {
+                "Launch Approved Mod Profile"
+            } else {
+                "Approve & Launch Mod Profile"
+            };
+            if primary_button(ui, approve_label).clicked() {
+                commands.push(CouchCommand::ApproveAndLaunchModProfile);
+            }
+            if ui.button("Launch Unmodified").clicked() {
+                commands.push(CouchCommand::LaunchUnmodifiedFromModPreview);
+            }
+            if ui.button("Cancel").clicked() {
+                commands.push(CouchCommand::DismissModProfilePreview);
+            }
         });
     });
 }
@@ -817,7 +892,18 @@ fn draw_hero(
             }
             ui.add_enabled_ui(false, |ui| {
                 let _ = primary_button(ui, "Play Now");
-                let host = if hosting {
+                if ui
+            .button("Mod Profile...")
+            .on_hover_text(
+                "Preview and launch a pinned offline fn64.mod-profile.v1 with isolated saves.",
+            )
+            .clicked()
+        {
+            commands.push(CouchCommand::ChooseModProfile {
+                id: game.id.to_owned(),
+            });
+        }
+        let host = if hosting {
                     "Use in Room"
                 } else {
                     "Host 4P Online"
@@ -897,6 +983,17 @@ fn draw_hero(
                     id: game.id.to_owned(),
                 });
             }
+        }
+        if ui
+            .button("Mod Profile...")
+            .on_hover_text(
+                "Preview and launch a pinned offline fn64.mod-profile.v1 with isolated saves.",
+            )
+            .clicked()
+        {
+            commands.push(CouchCommand::ChooseModProfile {
+                id: game.id.to_owned(),
+            });
         }
         let host = if hosting {
             "Use in Room"

@@ -14,6 +14,14 @@ use std::path::Path;
 /// from the home window, dropping a ROM, or spawning an online room runner.
 pub const NO_MEMORY_RULES_FLAG: &str = "--no-memory-rules";
 
+/// Suppress any `mod-profile` from `fn64.toml` when launching an unmodified
+/// ROM, switching games, dropping a ROM, launching a legacy patch, or spawning
+/// an online room runner.
+pub const NO_MOD_PROFILE_FLAG: &str = "--no-mod-profile";
+
+/// Internal receipt pin passed from the home window to the child process.
+pub const APPROVED_MOD_RECEIPT_FLAG: &str = "--approved-mod-receipt";
+
 /// Strip any `--memory-rules` argument (in either spelling) and ensure
 /// `--no-memory-rules` is present so `fn64.toml` rules cannot leak into this
 /// launch.
@@ -21,6 +29,18 @@ pub fn without_memory_rules(argv: Vec<OsString>) -> Vec<OsString> {
     let mut args = without_option(&argv, "--memory-rules");
     if !args.iter().any(|arg| arg == NO_MEMORY_RULES_FLAG) {
         args.push(NO_MEMORY_RULES_FLAG.into());
+    }
+    args
+}
+
+/// Strip `--mod-profile` and `--approved-mod-receipt` (in either spelling) and
+/// ensure `--no-mod-profile` is present once so a configured `mod-profile`
+/// cannot leak into this launch.
+pub fn without_mod_profile(argv: Vec<OsString>) -> Vec<OsString> {
+    let args = without_option(&argv, "--mod-profile");
+    let mut args = without_option(&args, APPROVED_MOD_RECEIPT_FLAG);
+    if !args.iter().any(|arg| arg == NO_MOD_PROFILE_FLAG) {
+        args.push(NO_MOD_PROFILE_FLAG.into());
     }
     args
 }
@@ -72,6 +92,14 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
                 .is_some_and(|s| s.starts_with("--memory-rules="))
     });
     let strip_memory_rules = rom_changed && had_memory_rules;
+    let had_mod_profile = current_args.iter().any(|arg| {
+        arg == "--mod-profile"
+            || arg == APPROVED_MOD_RECEIPT_FLAG
+            || arg.to_str().is_some_and(|s| {
+                s.starts_with("--mod-profile=") || s.starts_with("--approved-mod-receipt=")
+            })
+    });
+    let strip_mod_profile = explicit_rom_changed && had_mod_profile;
 
     let mut out = Vec::with_capacity(current_args.len() + 4);
     if let Some(first) = current_args.first() {
@@ -108,6 +136,18 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
                 continue;
             }
         }
+        if strip_mod_profile {
+            if arg == "--mod-profile" || arg == APPROVED_MOD_RECEIPT_FLAG {
+                i += if i + 1 < current_args.len() { 2 } else { 1 };
+                continue;
+            }
+            if arg.to_str().is_some_and(|s| {
+                s.starts_with("--mod-profile=") || s.starts_with("--approved-mod-receipt=")
+            }) {
+                i += 1;
+                continue;
+            }
+        }
         if rom_override.is_some() {
             if arg == "--rom" {
                 // Skip both `--rom` and its value if present.
@@ -129,6 +169,9 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
     }
     if strip_memory_rules && !out.iter().any(|arg| arg == NO_MEMORY_RULES_FLAG) {
         out.push(NO_MEMORY_RULES_FLAG.into());
+    }
+    if strip_mod_profile && !out.iter().any(|arg| arg == NO_MOD_PROFILE_FLAG) {
+        out.push(NO_MOD_PROFILE_FLAG.into());
     }
     if let Some(rom) = rom_override {
         out.push(OsString::from("--rom"));
@@ -235,6 +278,7 @@ pub fn build_patched_relaunch_argv(
     argv = without_option(&argv, "--patch");
     argv.retain(|arg| arg != NO_PATCH_FLAG);
     argv = without_memory_rules(argv);
+    argv = without_mod_profile(argv);
     for opt in [
         "--netplay-role",
         "--netplay-bind",
@@ -274,12 +318,87 @@ pub fn start_patched_from_home(rom: &Path, patch: &Path, started_by: StartedBy) 
     }
 }
 
+/// Construct the argv list for launching an approved mod profile from the home
+/// window: passes absolute base ROM and profile paths, internal
+/// `--approved-mod-receipt <R>`, `--no-patch --no-memory-rules --no-native`,
+/// and strips netplay/room/build flags.
+pub fn build_mod_profile_relaunch_argv(
+    current_args: &[OsString],
+    rom: &Path,
+    profile: &Path,
+    approved_receipt_hex: &str,
+) -> Vec<OsString> {
+    let mut argv = build_relaunch_argv(current_args, Some(rom));
+    argv = without_option(&argv, "--mod-profile");
+    argv = without_option(&argv, APPROVED_MOD_RECEIPT_FLAG);
+    argv.retain(|arg| {
+        arg != NO_MOD_PROFILE_FLAG
+            && arg != NO_BUILD_FIRST_FLAG
+            && arg != "--finish-native-build"
+            && arg != "--trial-start"
+            && arg != "--force-build-first"
+    });
+    argv = with_no_patch_flag(argv);
+    argv = without_memory_rules(argv);
+    for opt in [
+        "--boot-context",
+        "--room-link",
+        "--netplay-role",
+        "--netplay-bind",
+        "--netplay-peer",
+        "--netplay-session",
+        "--netplay-delay",
+        "--netplay-ports",
+        "--netplay-soak-fields",
+    ] {
+        argv = without_option(&argv, opt);
+    }
+    argv.push(OsString::from("--mod-profile"));
+    argv.push(profile.as_os_str().to_os_string());
+    argv.push(OsString::from(APPROVED_MOD_RECEIPT_FLAG));
+    argv.push(OsString::from(approved_receipt_hex));
+    argv.push(OsString::from("--no-native"));
+    argv
+}
+
+/// Relaunch into an approved mod profile from the home window.
+pub fn start_mod_profile_from_home(
+    rom: &Path,
+    profile: &Path,
+    approved_receipt_hex: &str,
+    started_by: StartedBy,
+) -> io::Error {
+    match std::env::current_exe() {
+        Ok(exe) => {
+            let current_args: Vec<OsString> = std::env::args_os().collect();
+            let mut argv = build_mod_profile_relaunch_argv(
+                &current_args,
+                rom,
+                profile,
+                approved_receipt_hex,
+            );
+            if argv.is_empty() {
+                argv.push(exe.as_os_str().to_os_string());
+            } else {
+                argv[0] = exe.as_os_str().to_os_string();
+            }
+            let argv = match started_by {
+                StartedBy::Player => with_players_game_flag(argv),
+                StartedBy::CommandLine => argv,
+            };
+            exec_args(&exe, argv)
+        }
+        Err(error) => error,
+    }
+}
+
 fn home_argv(mut argv: Vec<OsString>, started_by: StartedBy, build_first: bool) -> Vec<OsString> {
     argv.retain(|arg| arg != NO_BUILD_FIRST_FLAG);
     if !build_first {
         argv.push(NO_BUILD_FIRST_FLAG.into());
     }
     let argv = without_memory_rules(argv);
+    let argv = without_mod_profile(argv);
     match started_by {
         StartedBy::Player => with_players_game_flag(argv),
         StartedBy::CommandLine => argv,
@@ -431,6 +550,7 @@ mod tests {
                 "/a.z64",
                 "--no-build-first",
                 "--no-memory-rules",
+                "--no-mod-profile",
                 "--players-game"
             ])
         );
@@ -443,10 +563,16 @@ mod tests {
         let next = home_argv(now, StartedBy::Player, true);
         assert!(!next.iter().any(|arg| arg == NO_BUILD_FIRST_FLAG));
 
-        // A script's launch stays non-player while still stripping memory rules.
+        // A script's launch stays non-player while still stripping memory rules and mod profiles.
         assert_eq!(
             home_argv(shelf.clone(), StartedBy::CommandLine, true),
-            os(&["/app/fn64", "--rom", "/a.z64", "--no-memory-rules"])
+            os(&[
+                "/app/fn64",
+                "--rom",
+                "/a.z64",
+                "--no-memory-rules",
+                "--no-mod-profile"
+            ])
         );
     }
 
@@ -589,13 +715,14 @@ mod tests {
                 "--no-memory-rules",
                 "--rom",
                 "/base.v64",
+                "--no-mod-profile",
                 "--patch",
                 "/mod.bps",
                 "--no-native",
             ])
         );
-        // Switching back to an unpatched ROM drops `--patch` and adds `--no-patch`
-        // and `--no-memory-rules` once each so configured TOML values cannot leak.
+        // Switching back to an unpatched ROM drops `--patch` and adds `--no-patch`,
+        // `--no-memory-rules`, and `--no-mod-profile` once each so configured TOML values cannot leak.
         let unpatched =
             build_unpatched_home_argv(&next, Path::new("/clean.z64"), StartedBy::Player, true);
         assert!(!unpatched.iter().any(|arg| arg == "--patch" || arg == "/mod.bps"));
@@ -610,7 +737,14 @@ mod tests {
                 .count(),
             1
         );
-        // Switching again does not duplicate `--no-patch` or `--no-memory-rules`.
+        assert_eq!(
+            unpatched
+                .iter()
+                .filter(|arg| *arg == NO_MOD_PROFILE_FLAG)
+                .count(),
+            1
+        );
+        // Switching again does not duplicate any `--no-*` flags.
         let unpatched2 =
             build_unpatched_home_argv(&unpatched, Path::new("/other.z64"), StartedBy::Player, true);
         assert_eq!(
@@ -622,6 +756,87 @@ mod tests {
                 .iter()
                 .filter(|arg| *arg == NO_MEMORY_RULES_FLAG)
                 .count(),
+            1
+        );
+        assert_eq!(
+            unpatched2
+                .iter()
+                .filter(|arg| *arg == NO_MOD_PROFILE_FLAG)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn mod_profile_relaunch_preserves_same_profile_and_strips_on_switches() {
+        let receipt = "a".repeat(64);
+        let base = os(&[
+            "/app/fn64",
+            "--profile-dir",
+            "/tmp/p1",
+            "--rom",
+            "/old.z64",
+            "--patch=/old.bps",
+            "--memory-rules=/old.gs",
+            "--no-mod-profile",
+            "--finish-native-build",
+            "--netplay-role",
+            "host",
+        ]);
+        let launched = build_mod_profile_relaunch_argv(
+            &base,
+            Path::new("/source.z64"),
+            Path::new("/mods/profile.toml"),
+            &receipt,
+        );
+        assert_eq!(
+            launched.iter().filter(|a| *a == "--mod-profile").count(),
+            1
+        );
+        assert_eq!(
+            launched.iter().filter(|a| *a == APPROVED_MOD_RECEIPT_FLAG).count(),
+            1
+        );
+        assert_eq!(launched.iter().filter(|a| *a == NO_PATCH_FLAG).count(), 1);
+        assert_eq!(
+            launched.iter().filter(|a| *a == NO_MEMORY_RULES_FLAG).count(),
+            1
+        );
+        assert!(launched.iter().any(|a| a == "--no-native"));
+        assert!(!launched.iter().any(|a| a == NO_MOD_PROFILE_FLAG));
+        assert!(!launched.iter().any(|a| a == "--finish-native-build"));
+        assert!(!launched.iter().any(|a| a == "--netplay-role"));
+
+        // Same-ROM restart preserves `--mod-profile` and `--approved-mod-receipt`.
+        let restarted = build_relaunch_argv(&launched, Some(Path::new("/source.z64")));
+        assert!(restarted.iter().any(|a| a == "--mod-profile"));
+        assert!(restarted.iter().any(|a| a == APPROVED_MOD_RECEIPT_FLAG));
+        assert!(!restarted.iter().any(|a| a == NO_MOD_PROFILE_FLAG));
+
+        // Switching to a different ROM strips both and emits `--no-mod-profile` once.
+        let switched = build_relaunch_argv(&launched, Some(Path::new("/other.z64")));
+        assert!(!switched
+            .iter()
+            .any(|a| a.to_str().is_some_and(|s| s.starts_with("--mod-profile"))));
+        assert!(!switched
+            .iter()
+            .any(|a| a.to_str().is_some_and(|s| s.starts_with(APPROVED_MOD_RECEIPT_FLAG))));
+        assert_eq!(
+            switched.iter().filter(|a| *a == NO_MOD_PROFILE_FLAG).count(),
+            1
+        );
+
+        // Same-path clean launch from home strips `--mod-profile` & receipt and emits `--no-mod-profile` once.
+        let clean_same = build_unpatched_home_argv(
+            &launched,
+            Path::new("/source.z64"),
+            StartedBy::Player,
+            true,
+        );
+        assert!(!clean_same.iter().any(|a| a == "--mod-profile"));
+        assert!(!clean_same.iter().any(|a| a == APPROVED_MOD_RECEIPT_FLAG));
+        assert_eq!(
+            clean_same.iter().filter(|a| *a == NO_MOD_PROFILE_FLAG).count(),
             1
         );
     }

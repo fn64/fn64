@@ -2150,3 +2150,76 @@ fn observation_capture_records_tmem_offset_invariance_ci4_tlut_variants_and_rt64
     assert_eq!((obs.width, obs.height), (4, 1));
     assert!(snap.lookup_observed_key(&rom_sha, obs.key).is_some());
 }
+
+#[test]
+fn verified_immutable_and_digest_pinned_pack_entries_reject_mutation_on_lazy_load() {
+    let dir = TempDir::new("verified-immutable-pack");
+    let hash = TextureHash::from_rgba8(2, 2, &[255, 0, 0, 255].repeat(4)).unwrap();
+    let png_bytes = encode_rgba8_png(2, 2, &[0, 255, 0, 255].repeat(4)).unwrap();
+    let png_sha: [u8; 32] = Sha256::digest(&png_bytes).into();
+
+    // 1. ImmutableBytes loads without touching disk even if path does not exist.
+    let missing_path = dir.path().join("never-written.png");
+    let staged_imm = StagedTexturePack::from_verified_entries(
+        dir.path().to_path_buf(),
+        vec![VerifiedTexturePackEntry {
+            hash,
+            file_name: format!("{hash}.png"),
+            path: missing_path,
+            format: TextureOverrideFormat::Png,
+            width: 2,
+            height: 2,
+            mip_levels: 2,
+            source: TextureOverrideSource::ImmutableBytes {
+                bytes: Arc::from(png_bytes.as_slice()),
+                sha256: png_sha,
+            },
+        }],
+    )
+    .expect("stage immutable");
+    let control = TexturePackControl::new();
+    control.commit_staged(staged_imm).expect("commit immutable");
+    assert_eq!(control.indexed_override_count(), 1);
+    assert!(matches!(
+        control.poll_or_request_override(&hash),
+        OverrideLoadStatus::Pending | OverrideLoadStatus::Ready(_)
+    ));
+    assert!(control.wait_for_pending_overrides(Duration::from_secs(5)));
+    assert!(matches!(
+        control.poll_or_request_override(&hash),
+        OverrideLoadStatus::Ready(img) if img.width() == 2 && img.height() == 2
+    ));
+
+    // 2. VerifiedFile succeeds while intact, and fails loudly if mutated on disk.
+    let cached_path = dir.path().join(format!("{hash}.png"));
+    fs::write(&cached_path, &png_bytes).unwrap();
+    let staged_file = StagedTexturePack::from_verified_entries(
+        dir.path().to_path_buf(),
+        vec![VerifiedTexturePackEntry {
+            hash,
+            file_name: format!("{hash}.png"),
+            path: cached_path.clone(),
+            format: TextureOverrideFormat::Png,
+            width: 2,
+            height: 2,
+            mip_levels: 2,
+            source: TextureOverrideSource::VerifiedFile {
+                path: cached_path.clone(),
+                expected_len: png_bytes.len() as u64,
+                expected_sha256: png_sha,
+            },
+        }],
+    )
+    .expect("stage verified file");
+    // Corrupt cached file before async loader reads it.
+    let mut corrupted = png_bytes.clone();
+    corrupted[0] ^= 0xFF;
+    fs::write(&cached_path, &corrupted).unwrap();
+    control.commit_staged(staged_file).expect("commit verified file");
+    let _ = control.poll_or_request_override(&hash);
+    assert!(control.wait_for_pending_overrides(Duration::from_secs(5)));
+    assert!(matches!(
+        control.poll_or_request_override(&hash),
+        OverrideLoadStatus::Failed(msg) if msg.contains("digest or size mismatch")
+    ));
+}

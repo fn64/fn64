@@ -94,6 +94,10 @@ pub enum LaunchConflict {
     ExportVideoWith(&'static str),
     PatchWithoutRom,
     PatchWith(&'static str),
+    ModProfileWithoutRom,
+    ModProfileWith(&'static str),
+    ApprovedModReceiptWithoutProfile,
+    InvalidApprovedModReceipt,
 }
 
 impl std::fmt::Display for LaunchConflict {
@@ -136,6 +140,24 @@ impl std::fmt::Display for LaunchConflict {
             }
             Self::PatchWith(other) => {
                 return write!(f, "--patch cannot be combined with {other}");
+            }
+            Self::ModProfileWithoutRom => {
+                return write!(f, "--mod-profile <PATH> requires --rom <PATH>");
+            }
+            Self::ModProfileWith(other) => {
+                return write!(
+                    f,
+                    "--mod-profile is offline-only and cannot be combined with {other}"
+                );
+            }
+            Self::ApprovedModReceiptWithoutProfile => {
+                return write!(f, "--approved-mod-receipt requires --mod-profile <PATH>");
+            }
+            Self::InvalidApprovedModReceipt => {
+                return write!(
+                    f,
+                    "--approved-mod-receipt must be a 64-character lowercase hex SHA-256"
+                );
             }
         };
         write!(
@@ -253,6 +275,22 @@ pub struct Cli {
     /// Ignore any `memory-rules` configured in `fn64.toml` for this launch.
     #[arg(long, conflicts_with = "memory_rules")]
     pub no_memory_rules: bool,
+
+    /// Closed UTF-8 TOML mod profile (`fn64.mod-profile.v1`) pinning ordered
+    /// patches, title settings, memory rules, and an optional F1 texture pack.
+    /// Offline-only and unlinked runtime-ROM builds only.
+    #[arg(long, value_name = "PATH")]
+    pub mod_profile: Option<PathBuf>,
+
+    /// Ignore any `mod-profile` configured in `fn64.toml` for this launch.
+    #[arg(long, conflicts_with = "mod_profile")]
+    pub no_mod_profile: bool,
+
+    /// Internal receipt pin passed by the home window after local approval.
+    /// Compared against the recomputed receipt and verified against the local
+    /// owner-only approval store; never authority by itself.
+    #[arg(long, hide = true, value_name = "SHA256")]
+    pub approved_mod_receipt: Option<String>,
 
     /// Recompiler lane this binary was BUILT with -- `rs` (fn64-cpu-runtime)
     /// or `c` (N64Recomp bodies). Assert-only: the lane is fixed at compile
@@ -565,6 +603,8 @@ pub struct FileConfig {
     pub boot_context: Option<PathBuf>,
     #[serde(default)]
     pub memory_rules: Option<PathBuf>,
+    #[serde(default)]
+    pub mod_profile: Option<PathBuf>,
     #[serde(default)]
     pub recomp: Option<RecompLane>,
     #[serde(default)]
@@ -985,6 +1025,10 @@ pub struct Knobs {
     pub boot_context: Option<PathBuf>,
     /// Local user-supplied memory rules file (`--memory-rules` / `fn64.toml`).
     pub memory_rules: Option<PathBuf>,
+    /// Closed mod profile manifest (`--mod-profile` / `fn64.toml`).
+    pub mod_profile: Option<PathBuf>,
+    /// Internal comparison pin for an approved mod profile receipt (`R`).
+    pub approved_mod_receipt: Option<String>,
     pub recomp: RecompLane,
     pub render: RenderKnobs,
     pub audio: AudioKnobs,
@@ -1049,6 +1093,8 @@ impl PartialEq for Knobs {
             && self.shard_root == other.shard_root
             && self.boot_context == other.boot_context
             && self.memory_rules == other.memory_rules
+            && self.mod_profile == other.mod_profile
+            && self.approved_mod_receipt == other.approved_mod_receipt
             && self.recomp == other.recomp
             && self.render == other.render
             && self.audio == other.audio
@@ -1312,6 +1358,8 @@ impl Default for Knobs {
             shard_root: None,
             boot_context: None,
             memory_rules: None,
+            mod_profile: None,
+            approved_mod_receipt: None,
             // Not `RecompLane::default()`: the lane is whatever this binary
             // was compiled with, and there is no such thing as a "default"
             // that differs from it.
@@ -1493,16 +1541,18 @@ impl Knobs {
             .or_else(|| env_str("ROM").map(PathBuf::from))
             .or(default.rom);
 
-        // Strictly CLI > fn64.toml > default (zero new FN64_* env vars).
-        // `--no-patch` suppresses any `patch` in `fn64.toml` (used by
-        // non-patched game switches and room runners), and overriding a
-        // configured `file.rom` with a different CLI `--rom` also drops
-        // `file.patch` so a TOML patch never leaks onto an unrelated ROM.
+        // Strictly CLI > fn64.toml > default (no environment-variable path).
+        // `--no-patch` suppresses any `patch` in `fn64.toml`, overriding a
+        // configured `file.rom` with a different CLI `--rom` drops `file.patch`,
+        // and an explicit CLI `--mod-profile` suppresses inherited `file.patch`
+        // (while an explicit CLI `--patch` + `--mod-profile` stays visible so
+        // `check_launch_mode` rejects the combination loudly).
+        let explicit_cli_mod_profile = cli.mod_profile.is_some();
         let patch = if cli.no_patch {
             None
         } else if cli.patch.is_some() {
             cli.patch
-        } else if cli_switches_configured_rom {
+        } else if cli_switches_configured_rom || explicit_cli_mod_profile {
             None
         } else {
             file.patch.or(default.patch)
@@ -1881,10 +1931,26 @@ impl Knobs {
             None
         } else if cli.memory_rules.is_some() {
             cli.memory_rules
-        } else if cli_switches_configured_rom {
+        } else if cli_switches_configured_rom || explicit_cli_mod_profile {
             None
         } else {
             file.memory_rules
+        };
+
+        let mod_profile = if cli.no_mod_profile {
+            None
+        } else if cli.mod_profile.is_some() {
+            cli.mod_profile
+        } else if cli_switches_configured_rom {
+            None
+        } else {
+            file.mod_profile
+        };
+
+        let approved_mod_receipt = if cli.no_mod_profile {
+            None
+        } else {
+            cli.approved_mod_receipt
         };
 
         Ok(Knobs {
@@ -1893,6 +1959,8 @@ impl Knobs {
             shard_root,
             boot_context,
             memory_rules,
+            mod_profile,
+            approved_mod_receipt,
             recomp,
             render: RenderKnobs { backend, wgpu },
             audio: AudioKnobs {
@@ -2302,6 +2370,13 @@ impl Knobs {
         knobs
     }
 
+    /// True when an offline mod-isolation surface (`--mod-profile`, `--patch`,
+    /// or `--memory-rules`) is active, excluding native AOT builds, observed
+    /// code recording, and online play.
+    pub fn is_offline_mod_isolated(&self) -> bool {
+        self.mod_profile.is_some() || self.patch.is_some() || self.memory_rules.is_some()
+    }
+
     /// Reject alternate launch modes that resolved together from any mix of
     /// flag, `fn64.toml` and environment.
     pub fn check_launch_mode(&self) -> Result<(), LaunchConflict> {
@@ -2309,6 +2384,43 @@ impl Knobs {
             self.diagnostics.wm2000_capture_dir.is_some(),
             "--wm2000-capture-dir",
         );
+        if self.approved_mod_receipt.is_some() {
+            if self.mod_profile.is_none() {
+                return Err(LaunchConflict::ApprovedModReceiptWithoutProfile);
+            }
+            if let Some(ref raw) = self.approved_mod_receipt {
+                if !fn64_boot_harness::is_valid_sha256_hex(raw) {
+                    return Err(LaunchConflict::InvalidApprovedModReceipt);
+                }
+            }
+        }
+        if self.mod_profile.is_some() {
+            if self.rom.is_none() {
+                return Err(LaunchConflict::ModProfileWithoutRom);
+            }
+            for (enabled, flag) in [
+                (self.patch.is_some(), "--patch"),
+                (self.memory_rules.is_some(), "--memory-rules"),
+                (self.netplay.is_some(), "--netplay-*"),
+                (self.room_link.is_some(), "--room-link"),
+                (self.boot_context.is_some(), "--boot-context"),
+                (self.controller_replay.is_some(), "--controller-replay"),
+                (self.field_replay.is_some(), "--field-replay"),
+                (self.debug.record_flight.is_some(), "--record-flight"),
+                (self.debug.replay_flight.is_some(), "--replay-flight"),
+                (self.debug.export_video.is_some(), "--export-video"),
+                (self.demo, "--demo"),
+                (self.finish_native_build, "--finish-native-build"),
+                (self.trial_start, "--trial-start"),
+                (self.diagnostics.input_probe.is_some(), "--input-probe"),
+                capture,
+                (self.export_app_identity.is_some(), "--export-app-identity"),
+            ] {
+                if enabled {
+                    return Err(LaunchConflict::ModProfileWith(flag));
+                }
+            }
+        }
         if self.field_replay.is_some() {
             for (enabled, flag) in [
                 (self.controller_replay.is_some(), "--controller-replay"),
@@ -2452,6 +2564,12 @@ impl Knobs {
         if let Some(path) = &self.memory_rules {
             out.push_str(&format!(
                 "memory-rules = {:?}\n",
+                path.display().to_string()
+            ));
+        }
+        if let Some(path) = &self.mod_profile {
+            out.push_str(&format!(
+                "mod-profile = {:?}\n",
                 path.display().to_string()
             ));
         }
@@ -4987,5 +5105,156 @@ present-mode = "mailbox"
         from_cli.config_source_path = Some(profile.join("fn64.toml"));
         let audio_ov = from_cli.session_audio_overrides(Some(&profile));
         assert_eq!(audio_ov.latency_preset, Some(LatencyPreset::Safe));
+    }
+
+    #[test]
+    fn mod_profile_cli_toml_precedence_suppression_and_mode_exclusions() {
+        // TOML `mod-profile` + `rom` resolves cleanly and renders in `to_toml()`.
+        let file: FileConfig = toml::from_str(
+            "rom = \"/roms/base.z64\"\nmod-profile = \"/mods/profile.toml\"\n",
+        )
+        .unwrap();
+        let from_file = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None);
+        assert_eq!(
+            from_file.mod_profile.as_deref(),
+            Some(Path::new("/mods/profile.toml"))
+        );
+        assert!(from_file.is_offline_mod_isolated());
+        assert_eq!(from_file.check_launch_mode(), Ok(()));
+        assert!(from_file
+            .to_toml()
+            .contains("mod-profile = \"/mods/profile.toml\""));
+
+        // `--no-mod-profile` suppresses `fn64.toml` `mod-profile`.
+        let file_sup: FileConfig = toml::from_str(
+            "rom = \"/roms/base.z64\"\nmod-profile = \"/mods/profile.toml\"\n",
+        )
+        .unwrap();
+        let suppressed = Knobs::resolve(
+            Cli::parse_from(["fn64", "--no-mod-profile"]),
+            Some(file_sup),
+            |_| None,
+        );
+        assert_eq!(suppressed.mod_profile, None);
+        assert!(!suppressed.is_offline_mod_isolated());
+
+        // Switching `--rom` drops inherited `file.mod_profile`.
+        let file_sw: FileConfig = toml::from_str(
+            "rom = \"/roms/a.z64\"\nmod-profile = \"/mods/a.toml\"\n",
+        )
+        .unwrap();
+        let switched = Knobs::resolve(
+            Cli::parse_from(["fn64", "--rom", "/roms/b.z64"]),
+            Some(file_sw),
+            |_| None,
+        );
+        assert_eq!(switched.mod_profile, None);
+
+        // Explicit CLI `--mod-profile` suppresses inherited `file.patch` and `file.memory_rules`.
+        let file_inherited: FileConfig = toml::from_str(
+            "rom = \"/roms/a.z64\"\npatch = \"/p/a.bps\"\nmemory-rules = \"/r/a.gs\"\n",
+        )
+        .unwrap();
+        let explicit_profile = Knobs::resolve(
+            Cli::parse_from(["fn64", "--mod-profile", "/mods/a.toml"]),
+            Some(file_inherited),
+            |_| None,
+        );
+        assert_eq!(
+            explicit_profile.mod_profile.as_deref(),
+            Some(Path::new("/mods/a.toml"))
+        );
+        assert_eq!(explicit_profile.patch, None);
+        assert_eq!(explicit_profile.memory_rules, None);
+        assert_eq!(explicit_profile.check_launch_mode(), Ok(()));
+
+        // Competing configured positives in `fn64.toml` fail closed.
+        let competing_file: FileConfig = toml::from_str(
+            "rom = \"/roms/a.z64\"\nmod-profile = \"/mods/a.toml\"\npatch = \"/p/a.bps\"\n",
+        )
+        .unwrap();
+        let competing = Knobs::resolve(Cli::parse_from(["fn64"]), Some(competing_file), |_| None);
+        assert_eq!(
+            competing.check_launch_mode(),
+            Err(LaunchConflict::ModProfileWith("--patch"))
+        );
+
+        // `--mod-profile` without `--rom` fails closed.
+        let no_rom = Knobs::resolve(
+            Cli::parse_from(["fn64", "--mod-profile", "/mods/a.toml"]),
+            None,
+            |_| None,
+        );
+        assert_eq!(no_rom.check_launch_mode(), Err(LaunchConflict::ModProfileWithoutRom));
+
+        // `--approved-mod-receipt` without `--mod-profile` fails closed.
+        let orphan_receipt = Knobs::resolve(
+            Cli::parse_from([
+                "fn64",
+                "--rom",
+                "/roms/a.z64",
+                "--approved-mod-receipt",
+                &"a".repeat(64),
+            ]),
+            None,
+            |_| None,
+        );
+        assert_eq!(
+            orphan_receipt.check_launch_mode(),
+            Err(LaunchConflict::ApprovedModReceiptWithoutProfile)
+        );
+
+        // Offline/mode exclusions: netplay, demo, finish-native-build, trial-start, patch, memory-rules.
+        let netplay_conflict = Knobs::resolve(
+            Cli::parse_from([
+                "fn64",
+                "--rom",
+                "/roms/a.z64",
+                "--mod-profile",
+                "/mods/a.toml",
+                "--netplay-role",
+                "host",
+                "--netplay-bind",
+                "127.0.0.1:7000",
+                "--netplay-peer",
+                "127.0.0.1:7001",
+                "--netplay-session",
+                "0123456789abcdef0123456789abcdef",
+            ]),
+            None,
+            |_| None,
+        );
+        assert_eq!(
+            netplay_conflict.check_launch_mode(),
+            Err(LaunchConflict::ModProfileWith("--netplay-*"))
+        );
+
+        for (flag, expected) in [
+            ("--demo", LaunchConflict::ModProfileWith("--demo")),
+            (
+                "--finish-native-build",
+                LaunchConflict::ModProfileWith("--finish-native-build"),
+            ),
+            (
+                "--trial-start",
+                LaunchConflict::ModProfileWith("--trial-start"),
+            ),
+        ] {
+            let k = Knobs::resolve(
+                Cli::parse_from([
+                    "fn64",
+                    "--rom",
+                    "/roms/a.z64",
+                    "--profile-dir",
+                    "/tmp/p",
+                    "--mod-profile",
+                    "/m.toml",
+                    flag,
+                ]),
+                None,
+                |_| None,
+            );
+            assert_eq!(k.check_launch_mode(), Err(expected), "{flag}");
+        }
     }
 }

@@ -239,6 +239,8 @@ def render_doc(occurrences: dict[str, Occurrence], knobs: dict[str, dict[str, st
         "| `--room-link` | none | set by the app for a room's match |",
         "| `--memory-rules` | top-level | `memory-rules` (offline unlinked builds only; see [MEMORY-RULES](MEMORY-RULES.md)) |",
         "| `--no-memory-rules` | none | ignore `memory-rules` in `fn64.toml` for this launch |",
+        "| `--mod-profile` | top-level | `mod-profile` (offline unlinked builds only; see [MOD-PROFILES](MOD-PROFILES.md)) |",
+        "| `--no-mod-profile` | none | ignore `mod-profile` in `fn64.toml` for this launch |",
         "",
         "A `[netplay]` table containing only `relay-url` configures the lobby "
         "without starting a loopback session. See [Interactive shell](NETPLAY.md#interactive-shell).",

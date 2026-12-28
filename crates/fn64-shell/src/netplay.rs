@@ -440,6 +440,9 @@ pub struct SimulationSettings<'a> {
     pub renderer: &'a str,
     pub boot_policy: &'a [u8],
     pub rdp_retirement: fn64_render::RdpRetirementPolicyId,
+    /// Separate tagged `fn64.mod.sim.v1` digest appended ONLY when a mod
+    /// profile is active; `None` leaves unprofiled digests byte-identical.
+    pub mod_profile_sim_policy: Option<[u8; 32]>,
 }
 
 impl SimulationSettings<'_> {
@@ -461,6 +464,10 @@ impl SimulationSettings<'_> {
             self.boot_policy,
         ];
         fields.extend(self.rdp_retirement.stamp().map(str::as_bytes));
+        if let Some(sim_policy) = self.mod_profile_sim_policy.as_ref() {
+            fields.push(b"fn64.mod.sim.v1");
+            fields.push(sim_policy.as_slice());
+        }
         SimulationPolicyDigest::from_bytes(hash_fields(b"fn64-shell-netplay-policy-v3", &fields))
     }
 }
@@ -599,6 +606,28 @@ pub enum NetplayError {
     Stopped,
     #[error("netplay cannot start while memory rules are active")]
     MemoryRulesActive,
+    #[error("netplay cannot start while a mod profile is active")]
+    ModProfileActive,
+}
+
+std::thread_local! {
+    static MOD_PROFILE_SESSION_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NETPLAY_SESSION_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mark or clear the calling simulation thread's active mod-profile session.
+/// Refuses the reverse transition if netplay is already active on this thread.
+pub fn set_mod_profile_session_active(active: bool) -> Result<(), NetplayError> {
+    if active && NETPLAY_SESSION_ACTIVE.with(std::cell::Cell::get) {
+        return Err(NetplayError::ModProfileActive);
+    }
+    MOD_PROFILE_SESSION_ACTIVE.with(|cell| cell.set(active));
+    Ok(())
+}
+
+/// Whether the calling simulation thread currently runs an active mod profile.
+pub fn is_mod_profile_session_active() -> bool {
+    MOD_PROFILE_SESSION_ACTIVE.with(std::cell::Cell::get)
 }
 
 impl NetplayError {
@@ -659,6 +688,9 @@ impl NetplaySession {
         config: NetplayConfig,
         handshake: HandshakeConfig,
     ) -> Result<Self, NetplayError> {
+        if is_mod_profile_session_active() {
+            return Err(NetplayError::ModProfileActive);
+        }
         Self::install_with_socket(UdpSocket::bind(config.bind)?, config, handshake)
     }
 
@@ -667,6 +699,9 @@ impl NetplaySession {
         config: NetplayConfig,
         handshake: HandshakeConfig,
     ) -> Result<Self, NetplayError> {
+        if is_mod_profile_session_active() {
+            return Err(NetplayError::ModProfileActive);
+        }
         validate_addresses(socket.local_addr()?, config.peer)?;
         if handshake
             != config.handshake_with(
@@ -680,6 +715,7 @@ impl NetplaySession {
         }
         fn64_abi::memory_rules::set_netplay_session_active(true)
             .map_err(|_| NetplayError::MemoryRulesActive)?;
+        NETPLAY_SESSION_ACTIVE.with(|cell| cell.set(true));
         let (transport, source) = match LoopbackUdpTransport::connect_with_retry_policy(
             socket,
             config.peer,
@@ -689,6 +725,7 @@ impl NetplaySession {
         ) {
             Ok(pair) => pair,
             Err(error) => {
+                NETPLAY_SESSION_ACTIVE.with(|cell| cell.set(false));
                 let _ = fn64_abi::memory_rules::set_netplay_session_active(false);
                 return Err(error.into());
             }
@@ -701,6 +738,7 @@ impl NetplaySession {
         ) {
             Ok(input) => input,
             Err(error) => {
+                NETPLAY_SESSION_ACTIVE.with(|cell| cell.set(false));
                 let _ = fn64_abi::memory_rules::set_netplay_session_active(false);
                 return Err(error.into());
             }
@@ -1125,6 +1163,7 @@ impl NetplaySession {
 impl Drop for NetplaySession {
     fn drop(&mut self) {
         self.shutdown(DisconnectReason::Finished);
+        NETPLAY_SESSION_ACTIVE.with(|cell| cell.set(false));
         let _ = fn64_abi::memory_rules::set_netplay_session_active(false);
     }
 }
@@ -1256,6 +1295,7 @@ mod tests {
             renderer: "wgpu",
             boot_policy: &[],
             rdp_retirement: fn64_render::RdpRetirementPolicyId::CompatibilityV2,
+            mod_profile_sim_policy: None,
         };
         use fn64_runtime::TimingRevision::{Block, Issue};
         assert_eq!(settings.digest_for(Block), settings.digest_for(Issue));
@@ -1297,6 +1337,7 @@ mod tests {
             renderer: "wgpu",
             boot_policy: &[],
             rdp_retirement: fn64_render::RdpRetirementPolicyId::CompatibilityV2,
+            mod_profile_sim_policy: None,
         };
         assert_eq!(base().digest(), base().digest());
         for distinct in [
@@ -1427,5 +1468,48 @@ mod tests {
         assert_eq!(guest.local_pad_slot(ControllerPort::PORT_1), None);
         assert_eq!(guest.local_pad_slot(ControllerPort::PORT_2), Some(0));
         assert_eq!(guest.local_pad_slot(ControllerPort::PORT_4), Some(1));
+    }
+
+    #[test]
+    fn mod_profile_sim_policy_changes_digest_and_interlock_blocks_netplay() {
+        let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
+        let plain = SimulationSettings {
+            title_digest: Some([1; 32]),
+            ports,
+            controller_pak: false,
+            lane: ExecutionLane::Dynamic,
+            renderer: "wgpu",
+            boot_policy: &[],
+            rdp_retirement: fn64_render::RdpRetirementPolicyId::CompatibilityV2,
+            mod_profile_sim_policy: None,
+        };
+        let profiled = SimulationSettings {
+            mod_profile_sim_policy: Some([0x5A; 32]),
+            ..plain
+        };
+        assert_ne!(plain.digest(), profiled.digest());
+
+        // Bidirectional thread-local interlock blocks NetplaySession::install
+        // while a mod profile session is active, and restores cleanly on clear.
+        assert!(!is_mod_profile_session_active());
+        set_mod_profile_session_active(true).unwrap();
+        assert!(is_mod_profile_session_active());
+        let config = raw().resolve(None).unwrap().unwrap();
+        let handshake = config.handshake(SemanticIdentity {
+            rom_sha256: [0; 32],
+            tv_type: TvType::Ntsc,
+            save_type: save_type_mode(CartridgeSaveChip::None),
+            simulation_settings: plain.digest(),
+        });
+        let err = match NetplaySession::install(config, handshake) {
+            Ok(_) => panic!("expected NetplaySession::install to fail while mod profile is active"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, NetplayError::ModProfileActive),
+            "expected ModProfileActive, got {err:?}"
+        );
+        set_mod_profile_session_active(false).unwrap();
+        assert!(!is_mod_profile_session_active());
     }
 }

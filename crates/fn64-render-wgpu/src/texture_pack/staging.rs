@@ -11,8 +11,8 @@ use super::ktx2_codec::decode_ktx2;
 use super::png_codec::decode_png;
 use super::{
     read_file_bounded_override, sha256_bytes, TextureHash, TextureOverrideEntry,
-    TextureOverrideFormat, TexturePackError, TexturePackIndex, MAX_OVERRIDE_FILE_BYTES,
-    MAX_OVERRIDE_TEXTURE_DIM,
+    TextureOverrideFormat, TextureOverrideSource, TexturePackError, TexturePackIndex,
+    MAX_OVERRIDE_FILE_BYTES, MAX_OVERRIDE_TEXTURE_DIM,
 };
 
 /// Archive extensions explicitly recognized as out-of-scope for F1 local folder
@@ -156,6 +156,21 @@ impl TexturePackScanReport {
     }
 }
 
+/// Pre-validated texture override entry bound to immutable shared bytes or a
+/// digest-pinned private file, ready to assemble into a [`StagedTexturePack`]
+/// without re-scanning mutable external directories.
+#[derive(Clone, Debug)]
+pub struct VerifiedTexturePackEntry {
+    pub hash: TextureHash,
+    pub file_name: String,
+    pub path: PathBuf,
+    pub format: TextureOverrideFormat,
+    pub width: u32,
+    pub height: u32,
+    pub mip_levels: u32,
+    pub source: TextureOverrideSource,
+}
+
 /// Off-thread validated texture pack ready for an atomic generation swap.
 #[derive(Clone, Debug)]
 pub struct StagedTexturePack {
@@ -164,6 +179,66 @@ pub struct StagedTexturePack {
 }
 
 impl StagedTexturePack {
+    /// Construct a validated [`StagedTexturePack`] from content-addressed,
+    /// pre-verified entries (rejecting duplicate hashes).
+    pub fn from_verified_entries(
+        pack_dir: PathBuf,
+        entries: Vec<VerifiedTexturePackEntry>,
+    ) -> Result<Self, TexturePackError> {
+        let mut index_entries = HashMap::with_capacity(entries.len());
+        let mut matched = Vec::with_capacity(entries.len());
+        for item in entries {
+            if index_entries.contains_key(&item.hash) {
+                return Err(TexturePackError::ValidationRejected {
+                    count: 1,
+                    summary: format!("duplicate texture hash {} in verified pack", item.hash),
+                });
+            }
+            let (file_len, file_sha256) = match &item.source {
+                TextureOverrideSource::ImmutableBytes { bytes, sha256 } => {
+                    (bytes.len() as u64, Some(*sha256))
+                }
+                TextureOverrideSource::VerifiedFile {
+                    expected_len,
+                    expected_sha256,
+                    ..
+                } => (*expected_len, Some(*expected_sha256)),
+                TextureOverrideSource::FilePath(_) => (0, None),
+            };
+            index_entries.insert(
+                item.hash,
+                TextureOverrideEntry {
+                    path: item.path,
+                    format: item.format,
+                    expected_sha256: file_sha256,
+                    source: item.source,
+                },
+            );
+            matched.push(MatchedTextureEntry {
+                hash: item.hash,
+                file_name: item.file_name,
+                format: item.format,
+                width: item.width,
+                height: item.height,
+                mip_levels: item.mip_levels,
+                file_len,
+                file_sha256,
+            });
+        }
+        matched.sort_by(|a, b| a.hash.cmp(&b.hash));
+        Ok(Self {
+            index: TexturePackIndex {
+                entries: index_entries,
+            },
+            report: TexturePackScanReport {
+                pack_dir,
+                matched,
+                invalid: Vec::new(),
+                conflicts: Vec::new(),
+            },
+        })
+    }
+
     pub fn report(&self) -> &TexturePackScanReport {
         &self.report
     }
@@ -523,11 +598,8 @@ pub(super) fn stage_dir_inner(
         };
 
         let priority = format_priority(format, ext_raw);
-        let entry = TextureOverrideEntry {
-            path,
-            format,
-            expected_sha256: file_sha256,
-        };
+        let mut entry = TextureOverrideEntry::from_path(path, format);
+        entry.expected_sha256 = file_sha256;
         let matched_entry = MatchedTextureEntry {
             hash,
             file_name: file_name.clone(),

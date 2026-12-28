@@ -133,6 +133,7 @@ impl InstalledRom {
             kernel,
             log_tag,
             patch_provenance,
+            mod_profile_provenance,
             ..
         } = self.rom;
         let log = |line: std::fmt::Arguments<'_>| {
@@ -141,6 +142,9 @@ impl InstalledRom {
             }
         };
         if let Some(image) = &generated {
+            if mod_profile_provenance.is_some() {
+                return Err(SessionError::ProfiledGeneratedProgramUnsupported);
+            }
             if patch_provenance.is_some() {
                 return Err(SessionError::PatchedGeneratedProgramUnsupported);
             }
@@ -564,6 +568,84 @@ mod tests {
                 ..
             })
         ));
+
+        // Legacy single-patch discovery refuses VCDIFF even with valid magic.
+        let vcdiff_err = PreparedRom::discover_patched(
+            &rom,
+            &[0xD6, 0xC3, 0xC4, 0x00, 0x00, 0x00, 0x07, 0x01, 0x00, 0x01, 0x01, 0x00, b'A', 0x02],
+            DiscoverOptions::default(),
+        )
+        .err()
+        .expect("VCDIFF must require mod profile");
+        assert!(matches!(
+            vcdiff_err,
+            SessionError::Patch(fn64_rom_intake::PatchError::VcdiffRequiresProfile)
+        ));
+    }
+
+    #[test]
+    fn mod_profile_provenance_validates_chain_is_exclusive_and_blocks_generated_code() {
+        use crate::discover::ModProfileProvenance;
+
+        // Empty stack with source != derived fails without panicking.
+        assert!(matches!(
+            ModProfileProvenance::try_new([1; 32], [2; 32], [3; 32], [4; 32], Vec::new()),
+            Err(SessionError::InvalidProfileProvenance(_))
+        ));
+
+        // Broken adjacency fails without panicking.
+        let bad_step = fn64_rom_intake::PatchStackStepReceipt {
+            step_index: 0,
+            format: fn64_rom_intake::PatchFormat::Ips,
+            input_sha256: [9; 32],
+            input_len: 4096,
+            patch_sha256: [8; 32],
+            patch_len: 16,
+            output_sha256: [2; 32],
+            output_len: 4096,
+            source_verified_by_patch: false,
+        };
+        assert!(matches!(
+            ModProfileProvenance::try_new([1; 32], [2; 32], [3; 32], [4; 32], vec![bad_step]),
+            Err(SessionError::InvalidProfileProvenance(_))
+        ));
+
+        // Settings-only profile (source == derived, 0 patch steps) still refuses GeneratedProgram.
+        crate::on_session_thread(|| {
+            let base = synthetic_kernel();
+            let digest = base.sha256();
+            let prov = ModProfileProvenance::try_new(digest, digest, [0xAA; 32], [0xBB; 32], Vec::new())
+                .expect("settings-only provenance");
+            let prepared = base
+                .try_with_mod_profile_provenance(prov)
+                .expect("attach profile provenance");
+            assert!(prepared.is_mod_profiled());
+            assert!(!prepared.is_soft_patched());
+
+            let generated = GeneratedProgram {
+                timing_revision: fn64_runtime::TimingRevision::PLAY,
+                rom_digest: prepared.sha256(),
+                code: CodeBank::new(
+                    BankId::new(1),
+                    GuestPc::new(IPL3_COPY_VA_START),
+                    vec![prepared.entry_word()],
+                )
+                .unwrap(),
+                runner: withheld_entry_runner,
+                artifact: ProgramArtifactIdentity::new([1; 32]),
+            };
+            let err = prepared
+                .install()
+                .start(StartOptions {
+                    generated: Some(generated),
+                    ..StartOptions::default()
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, SessionError::ProfiledGeneratedProgramUnsupported),
+                "{err:?}"
+            );
+        });
     }
 
     #[test]

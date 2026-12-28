@@ -19,6 +19,7 @@
 mod archive;
 mod header;
 mod patch;
+pub mod stack;
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -38,9 +39,15 @@ pub use archive::inspection::{
 };
 pub use header::decode_n64_header_title;
 pub use patch::{
-    apply_bps, apply_ips, apply_patch_bytes, apply_soft_patch_to_image, detect_patch_format,
-    ingest_patched_rom_files, read_patch_file, PatchError, PatchFormat, PatchProvenance,
-    PatchedRomImage, MAX_PATCH_BYTES,
+    apply_bps, apply_ips, apply_patch_bytes, apply_soft_patch_to_image, apply_vcdiff,
+    detect_patch_format, ingest_patched_rom_files, read_patch_file, PatchError, PatchFormat,
+    PatchProvenance, PatchedRomImage, VcdiffErrorDetail, VcdiffReason, VcdiffSection,
+    MAX_PATCH_BYTES,
+};
+pub use stack::{
+    apply_patch_stack, PatchStackError, PatchStackLimits, PatchStackResult, PatchStackStep,
+    PatchStackStepReceipt, DEFAULT_MAX_STACK_OUTPUT_BYTES, DEFAULT_MAX_STACK_PATCHES,
+    DEFAULT_MAX_STACK_PATCH_BYTES,
 };
 
 /// Hard decompressed ceiling: 64 MiB (largest commercial N64 cartridge).

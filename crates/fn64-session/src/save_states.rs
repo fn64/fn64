@@ -7,6 +7,7 @@
 mod files;
 mod lock;
 mod meta;
+mod profile;
 mod undo;
 
 use fn64_abi::save_state::{blocker, load_blocker, FORMAT_VERSION};
@@ -17,6 +18,7 @@ pub use meta::{
     decode_file_with_meta, encode_file_with_meta, read_file_meta, SlotMeta, SlotThumbnail,
     MASTER_CLOCK_HZ, THUMBNAIL_HEIGHT, THUMBNAIL_RGBA_LEN, THUMBNAIL_WIDTH,
 };
+pub use profile::{validate_slot_meta_policy, ModProfileStatePolicy, SaveStatePolicy};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -74,6 +76,8 @@ pub enum StateFileError {
     OtherRom,
     #[error("this save state was made with different active memory rules")]
     MemoryRulesMismatch,
+    #[error("this save state belongs to another mod profile or simulation policy")]
+    ModProfileMismatch,
     #[error("this save state is damaged")]
     Damaged,
     #[error("save state file: {0}")]
@@ -94,12 +98,22 @@ pub fn validate_memory_rules_digest(
 }
 
 /// Verify that `meta` matches the calling thread's active simulation memory
-/// rules before restoring a save state.
-pub fn check_memory_rules_compatibility(meta: &SlotMeta) -> Result<(), StateFileError> {
-    validate_memory_rules_digest(
-        meta.memory_rules_digest,
+/// rules and explicit [`SaveStatePolicy`] before restoring a save state.
+pub fn check_save_state_policy(
+    meta: &SlotMeta,
+    policy: &SaveStatePolicy,
+) -> Result<(), StateFileError> {
+    validate_slot_meta_policy(
+        meta,
         fn64_abi::memory_rules::active_simulation_rules_digest(),
+        policy,
     )
+}
+
+/// Verify that `meta` matches the calling thread's active simulation memory
+/// rules before restoring a save state (unprofiled default policy).
+pub fn check_memory_rules_compatibility(meta: &SlotMeta) -> Result<(), StateFileError> {
+    check_save_state_policy(meta, &SaveStatePolicy::default())
 }
 
 /// Wrap a captured session for `rom_sha256`.
@@ -168,12 +182,30 @@ pub struct SlotSummary {
 pub struct StateSlots {
     directory: PathBuf,
     rom_sha256: [u8; 32],
+    policy: SaveStatePolicy,
 }
 
 impl StateSlots {
     pub fn new(states_dir: &Path, rom_sha256: [u8; 32]) -> Self {
         let digest: String = rom_sha256.iter().map(|byte| format!("{byte:02x}")).collect();
-        Self { directory: states_dir.join(digest), rom_sha256 }
+        Self {
+            directory: states_dir.join(digest),
+            rom_sha256,
+            policy: SaveStatePolicy::default(),
+        }
+    }
+
+    pub fn with_policy(mut self, policy: SaveStatePolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn set_policy(&mut self, policy: SaveStatePolicy) {
+        self.policy = policy;
+    }
+
+    pub fn policy(&self) -> &SaveStatePolicy {
+        &self.policy
     }
 
     pub fn path(&self, slot: StateSlot) -> PathBuf {
@@ -212,7 +244,7 @@ impl StateSlots {
             match meta::verify_file_integrity_and_meta(self.rom_sha256, &path) {
                 Ok((meta, _)) => {
                     let loadable =
-                        validate_memory_rules_digest(meta.memory_rules_digest, live_rules).is_ok();
+                        validate_slot_meta_policy(&meta, live_rules, &self.policy).is_ok();
                     Some(SlotSummary { meta, loadable })
                 }
                 Err(StateFileError::Empty) => None,
@@ -228,6 +260,7 @@ impl StateSlots {
                             thumbnail: None,
                             memory_rules_digest: None,
                             memory_rules_fired_sequences: Vec::new(),
+                            mod_profile: None,
                         },
                         loadable: false,
                     })

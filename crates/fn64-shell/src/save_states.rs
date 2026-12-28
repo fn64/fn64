@@ -333,9 +333,10 @@ mod session {
     use crate::save_file::ControllerPakFile;
     use fn64_boot_harness::pinned_dir::{Access, PinnedDir, Staged};
     use fn64_session::save_states::{
-        capture_session, InGameSaves, LoadableState, SaveBlocker, SaveFiles,
-        SaveStateError, SlotMeta, SlotSummary, StateFileError, StateSlots, StatesLock,
-        StatesLockError, UndoOutcome, UndoRing, MASTER_CLOCK_HZ,
+        capture_session, check_save_state_policy, InGameSaves, LoadableState,
+        ModProfileStatePolicy, SaveBlocker, SaveFiles, SaveStateError, SaveStatePolicy, SlotMeta,
+        SlotSummary, StateFileError, StateSlots, StatesLock, StatesLockError, UndoOutcome,
+        UndoRing, MASTER_CLOCK_HZ,
     };
     use std::error::Error;
     use std::ffi::{OsStr, OsString};
@@ -388,13 +389,32 @@ mod session {
         /// `cartridge_save` and `controller_pak` are the player's save files,
         /// backed up before a load replaces what they hold. The lock is held as
         /// long as the result.
+        #[allow(dead_code)]
         pub fn open(
             lock: StatesLock,
             rom_sha256: [u8; 32],
             cartridge_save: PathBuf,
             controller_pak: Weak<ControllerPakFile>,
         ) -> Self {
-            let slots = lock.slots(rom_sha256);
+            Self::open_with_policy(
+                lock,
+                rom_sha256,
+                cartridge_save,
+                controller_pak,
+                SaveStatePolicy::default(),
+            )
+        }
+
+        /// Open save states with an explicit [`SaveStatePolicy`] (carrying mod
+        /// profile receipt `R`/`S` and active `WriteOnce` sequences when active).
+        pub fn open_with_policy(
+            lock: StatesLock,
+            rom_sha256: [u8; 32],
+            cartridge_save: PathBuf,
+            controller_pak: Weak<ControllerPakFile>,
+            policy: SaveStatePolicy,
+        ) -> Self {
+            let slots = lock.slots(rom_sha256).with_policy(policy);
             Self {
                 _lock: Some(lock),
                 ..Self::new(slots, cartridge_save, controller_pak)
@@ -406,7 +426,11 @@ mod session {
             cartridge_save: PathBuf,
             controller_pak: Weak<ControllerPakFile>,
         ) -> Self {
-            let undo = UndoRing::open(slots.undo_dir(), slots.rom_sha256());
+            let undo = UndoRing::open_with_policy(
+                slots.undo_dir(),
+                slots.rom_sha256(),
+                slots.policy().clone(),
+            );
             let board = SaveStateBoard::default();
             let initial_slots = summaries_to_board_slots(slots.slot_summaries());
             let initial_banner = (!undo.is_empty() || undo.has_redo()).then(|| {
@@ -438,6 +462,15 @@ mod session {
 
         pub fn board(&self) -> SaveStateBoard {
             self.board.clone()
+        }
+
+        /// Update the explicit live [`SaveStatePolicy`] (e.g. after installing
+        /// memory rules) and re-scan slots and undo/redo history.
+        #[allow(dead_code)]
+        pub fn set_policy(&mut self, policy: SaveStatePolicy) {
+            self.slots.set_policy(policy.clone());
+            self.undo.set_policy(policy);
+            self.refresh_slots();
         }
 
         /// Re-scan slot headers against the currently installed simulation
@@ -478,7 +511,8 @@ mod session {
                         play_time_secs,
                         thumbnail.as_ref().map(Thumbnail::to_slot_thumbnail),
                     )
-                    .with_live_memory_rules();
+                    .with_live_memory_rules()
+                    .with_mod_profile(self.slots.policy().mod_profile);
                     let board_slot = BoardSlot {
                         saved_at,
                         play_time_secs,
@@ -726,16 +760,18 @@ mod session {
             safety_thumbnail: Option<Thumbnail>,
         ) -> Result<Option<String>, Box<dyn Error>> {
             let (meta, raw) = self.slots.read_with_meta(session_slot(slot))?;
-            fn64_session::save_states::check_memory_rules_compatibility(&meta)?;
+            check_save_state_policy(&meta, self.slots.policy())?;
             let state = LoadableState::decode(&raw)?;
             let loaded_saves = InGameSaves::of(&state);
             let mut files = self.player_save_files();
             state.check()?;
             files.check(&state)?;
-            self.undo
-                .load_with_undo(state, safety_meta(safety_thumbnail), |next| {
-                    files.back_up(next)
-                })?;
+            let mod_profile = self.slots.policy().mod_profile;
+            self.undo.load_with_undo(
+                state,
+                safety_meta(safety_thumbnail, mod_profile),
+                |next| files.back_up(next),
+            )?;
             fn64_abi::memory_rules::restore_fired_write_once_sequence_numbers(
                 &meta.memory_rules_fired_sequences,
             );
@@ -748,7 +784,10 @@ mod session {
             safety_thumbnail: Option<Thumbnail>,
         ) -> Result<UndoOutcome, Box<dyn Error>> {
             let files = self.player_save_files();
-            Ok(self.undo.undo_load(safety_meta(safety_thumbnail), files)?)
+            let mod_profile = self.slots.policy().mod_profile;
+            Ok(self
+                .undo
+                .undo_load(safety_meta(safety_thumbnail, mod_profile), files)?)
         }
 
         fn try_redo(
@@ -756,7 +795,10 @@ mod session {
             safety_thumbnail: Option<Thumbnail>,
         ) -> Result<UndoOutcome, Box<dyn Error>> {
             let files = self.player_save_files();
-            Ok(self.undo.redo_load(safety_meta(safety_thumbnail), files)?)
+            let mod_profile = self.slots.policy().mod_profile;
+            Ok(self
+                .undo
+                .redo_load(safety_meta(safety_thumbnail, mod_profile), files)?)
         }
 
         fn player_save_files(&self) -> PlayerSaveFiles {
@@ -789,7 +831,10 @@ mod session {
         ))
     }
 
-    fn safety_meta(thumbnail: Option<Thumbnail>) -> SlotMeta {
+    fn safety_meta(
+        thumbnail: Option<Thumbnail>,
+        mod_profile: Option<ModProfileStatePolicy>,
+    ) -> SlotMeta {
         SlotMeta {
             saved_at_unix_ms: None,
             play_time_secs: None,
@@ -797,6 +842,7 @@ mod session {
             ..SlotMeta::default()
         }
         .with_live_memory_rules()
+        .with_mod_profile(mod_profile)
     }
 
     /// The cartridge `.sav` and, unless the game runs without one, the port 1

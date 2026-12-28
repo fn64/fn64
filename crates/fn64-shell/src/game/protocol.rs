@@ -41,6 +41,9 @@ pub(super) struct ReadyInfo {
     pub debug_telemetry: Option<crate::flight_recorder::DebugUiTelemetry>,
     /// Configured netplay WebSocket relay URL (`--relay-url` / `[netplay] relay-url`).
     pub netplay_relay_url: String,
+    /// True when this session runs under an active M2 mod profile: freezes
+    /// profile title settings and texture pack selection until relaunch.
+    pub mod_profile_pinned: bool,
 }
 
 /// What the window must stage into its presenter before rendering.

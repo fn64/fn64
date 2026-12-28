@@ -142,6 +142,7 @@ pub(super) struct WindowApp {
     audio_controls: Option<fn64_audio::AudioPresentationControls>,
     window_focused: bool,
     title_settings: Option<crate::title::TitleSettingsState>,
+    mod_profile_pinned: bool,
     debug_ui_enabled: bool,
     debug_telemetry: Option<crate::flight_recorder::DebugUiTelemetry>,
     #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
@@ -307,7 +308,7 @@ impl WindowApp {
         let display_pacer =
             crate::timing::HostDisplayPacer::new(ready.video.effective_frame_rate().presentation());
         let mut overlay = Overlay::with_relay_url(ready.netplay_relay_url);
-        if ready.netplay_active {
+        if ready.netplay_active || ready.mod_profile_pinned {
             overlay.lock_simulation_settings();
         }
         if settings {
@@ -364,12 +365,17 @@ impl WindowApp {
             pak_backup_status: None,
             pak_restore_busy: false,
             presets: Default::default(),
-            textures: textures::TextureFolder::new(&ready.video, &profile_paths),
+            textures: textures::TextureFolder::new_with_pin(
+                &ready.video,
+                &profile_paths,
+                ready.mod_profile_pinned,
+            ),
             video: ready.video,
             audio,
             audio_controls: ready.audio_controls,
             window_focused: true,
             title_settings: ready.title_settings,
+            mod_profile_pinned: ready.mod_profile_pinned,
             debug_ui_enabled: ready.debug_ui_enabled,
             debug_telemetry: ready.debug_telemetry,
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
@@ -1740,6 +1746,12 @@ impl WindowApp {
                 }
             }
             CouchCommand::SetP1Accessory(choice) => {
+                if self.mod_profile_pinned {
+                    self.couch_note(
+                        "Profile title settings are frozen by the active mod profile until relaunch.",
+                    );
+                    return;
+                }
                 let accessory = from_ui_p1_accessory(choice);
                 let Some(sha) = self.video.rom_sha.clone() else {
                     self.couch_note("Port 1 accessory choice requires a ROM identity.");
@@ -1856,7 +1868,11 @@ impl WindowApp {
             | CouchCommand::EndMatch
             | CouchCommand::RequestSeat { .. }
             | CouchCommand::AssignSeat { .. }
-            | CouchCommand::SendChat(_) => return,
+            | CouchCommand::SendChat(_)
+            | CouchCommand::ChooseModProfile { .. }
+            | CouchCommand::ApproveAndLaunchModProfile
+            | CouchCommand::LaunchUnmodifiedFromModPreview
+            | CouchCommand::DismissModProfilePreview => return,
         }
         self.request_redraw_if_visible();
     }

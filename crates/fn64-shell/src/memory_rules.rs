@@ -21,7 +21,31 @@ use fn64_abi::memory_rules::{
 };
 
 /// Upper bound on local rule file size (1 MiB) to fail closed on oversized inputs.
-const MAX_RULE_FILE_BYTES: u64 = 1024 * 1024;
+pub const MAX_RULE_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Explicit wire format of a local memory-rules file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemoryRulesFormat {
+    Toml,
+    GameShark,
+}
+
+impl MemoryRulesFormat {
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Toml => "toml",
+            Self::GameShark => "gameshark",
+        }
+    }
+
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "toml" => Some(Self::Toml),
+            "gameshark" => Some(Self::GameShark),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum MemoryRulesFileError {
@@ -33,6 +57,12 @@ pub enum MemoryRulesFileError {
     },
     #[error("memory rules file `{path}` exceeds maximum size of {MAX_RULE_FILE_BYTES} bytes")]
     FileTooLarge { path: PathBuf },
+    #[error("memory rules file `{path}` is not valid UTF-8: {source}")]
+    InvalidUtf8 {
+        path: PathBuf,
+        #[source]
+        source: std::str::Utf8Error,
+    },
     #[error("invalid TOML in memory rules file `{path}`: {source}")]
     Toml {
         path: PathBuf,
@@ -150,16 +180,16 @@ enum TomlPredicateKind {
     All,
 }
 
-/// Load and validate a local user memory rules file (`.toml` IR or GameShark /
-/// Action Replay code text) into a [`MemoryRuleGroup`].
-pub fn load_memory_rules_file(path: &Path) -> Result<MemoryRuleGroup, MemoryRulesFileError> {
+/// Read a bounded memory-rules file (<= [`MAX_RULE_FILE_BYTES`]) once as raw
+/// bytes so callers can hash and parse the exact same byte slice.
+pub fn read_memory_rules_bytes(path: &Path) -> Result<Vec<u8>, MemoryRulesFileError> {
     let file = std::fs::File::open(path).map_err(|source| MemoryRulesFileError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let mut raw = String::new();
+    let mut raw = Vec::new();
     file.take(MAX_RULE_FILE_BYTES + 1)
-        .read_to_string(&mut raw)
+        .read_to_end(&mut raw)
         .map_err(|source| MemoryRulesFileError::Io {
             path: path.to_path_buf(),
             source,
@@ -169,7 +199,43 @@ pub fn load_memory_rules_file(path: &Path) -> Result<MemoryRuleGroup, MemoryRule
             path: path.to_path_buf(),
         });
     }
+    Ok(raw)
+}
 
+/// Parse an already-bounded byte slice using an explicit [`MemoryRulesFormat`]
+/// and a stable caller-supplied `default_id` (never derived from filesystem paths).
+pub fn parse_memory_rules_bytes(
+    source_label: &Path,
+    format: MemoryRulesFormat,
+    default_id: &str,
+    bytes: &[u8],
+) -> Result<MemoryRuleGroup, MemoryRulesFileError> {
+    if bytes.len() as u64 > MAX_RULE_FILE_BYTES {
+        return Err(MemoryRulesFileError::FileTooLarge {
+            path: source_label.to_path_buf(),
+        });
+    }
+    let raw = std::str::from_utf8(bytes).map_err(|source| MemoryRulesFileError::InvalidUtf8 {
+        path: source_label.to_path_buf(),
+        source,
+    })?;
+    match format {
+        MemoryRulesFormat::Toml => parse_toml_rules(source_label, default_id, raw),
+        MemoryRulesFormat::GameShark => {
+            parse_gameshark_rules(default_id.to_owned(), default_id.to_owned(), raw).map_err(
+                |source| MemoryRulesFileError::Validation {
+                    path: source_label.to_path_buf(),
+                    source,
+                },
+            )
+        }
+    }
+}
+
+/// Load and validate a local user memory rules file (`.toml` IR or GameShark /
+/// Action Replay code text) into a [`MemoryRuleGroup`].
+pub fn load_memory_rules_file(path: &Path) -> Result<MemoryRuleGroup, MemoryRulesFileError> {
+    let bytes = read_memory_rules_bytes(path)?;
     let default_id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -177,21 +243,17 @@ pub fn load_memory_rules_file(path: &Path) -> Result<MemoryRuleGroup, MemoryRule
         .unwrap_or("local-memory-rules")
         .to_owned();
 
-    let is_toml = path
+    let format = if path
         .extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
-
-    if is_toml {
-        parse_toml_rules(path, &default_id, &raw)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+    {
+        MemoryRulesFormat::Toml
     } else {
-        parse_gameshark_rules(default_id.clone(), default_id, &raw).map_err(|source| {
-            MemoryRulesFileError::Validation {
-                path: path.to_path_buf(),
-                source,
-            }
-        })
-    }
+        MemoryRulesFormat::GameShark
+    };
+
+    parse_memory_rules_bytes(path, format, &default_id, &bytes)
 }
 
 fn parse_toml_rules(

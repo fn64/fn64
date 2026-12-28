@@ -44,6 +44,7 @@ use super::meta::{
     decode_file_with_meta, encode_file_with_meta, now_unix_ms, state_checksum,
     verify_file_integrity_and_meta, SlotMeta, MASTER_CLOCK_HZ,
 };
+use super::profile::SaveStatePolicy;
 use super::{
     files, restore_session, settle_for, LoadableState, SaveStateError, StateFileError,
     MAX_FILE_BYTES,
@@ -282,6 +283,7 @@ struct StagedEntry {
 pub struct UndoRing {
     directory: PathBuf,
     rom_sha256: [u8; 32],
+    policy: SaveStatePolicy,
     undo_entries: VecDeque<HistoryEntry>,
     redo_entries: VecDeque<HistoryEntry>,
     next_seq: u64,
@@ -292,9 +294,18 @@ impl UndoRing {
     /// Start an empty ring rooted at `directory`. Does not create the directory
     /// until an entry is written.
     pub fn new(directory: PathBuf, rom_sha256: [u8; 32]) -> Self {
+        Self::new_with_policy(directory, rom_sha256, SaveStatePolicy::default())
+    }
+
+    pub fn new_with_policy(
+        directory: PathBuf,
+        rom_sha256: [u8; 32],
+        policy: SaveStatePolicy,
+    ) -> Self {
         Self {
             directory,
             rom_sha256,
+            policy,
             undo_entries: VecDeque::new(),
             redo_entries: VecDeque::new(),
             next_seq: 1,
@@ -306,7 +317,15 @@ impl UndoRing {
     /// files that are not entries stay where they are and are not counted, and
     /// duplicates past capacity wait for the next step.
     pub fn open(directory: PathBuf, rom_sha256: [u8; 32]) -> Self {
-        let mut ring = Self::new(directory, rom_sha256);
+        Self::open_with_policy(directory, rom_sha256, SaveStatePolicy::default())
+    }
+
+    pub fn open_with_policy(
+        directory: PathBuf,
+        rom_sha256: [u8; 32],
+        policy: SaveStatePolicy,
+    ) -> Self {
+        let mut ring = Self::new_with_policy(directory, rom_sha256, policy);
         let mut found = [(StackKind::Undo, Vec::new()), (StackKind::Redo, Vec::new())];
         if let Ok(read_dir) = std::fs::read_dir(&ring.directory) {
             for item in read_dir.flatten() {
@@ -340,6 +359,14 @@ impl UndoRing {
         }
         ring.next_seq = ring.highest_seq() + 1;
         ring
+    }
+
+    pub fn set_policy(&mut self, policy: SaveStatePolicy) {
+        self.policy = policy;
+    }
+
+    pub fn policy(&self) -> &SaveStatePolicy {
+        &self.policy
     }
 
     fn highest_seq(&self) -> u64 {
@@ -576,7 +603,8 @@ impl UndoRing {
                 Err(error) => {
                     match error {
                         StateFileError::OtherFormat { .. }
-                        | StateFileError::MemoryRulesMismatch => unrestorable += 1,
+                        | StateFileError::MemoryRulesMismatch
+                        | StateFileError::ModProfileMismatch => unrestorable += 1,
                         _ => damaged += 1,
                     }
                     reason = error.to_string();
@@ -684,11 +712,14 @@ impl UndoRing {
             if safety_meta.play_time_secs.is_none() {
                 safety_meta.play_time_secs = Some(fn64_abi::sim_time() / MASTER_CLOCK_HZ);
             }
-            // Capture the active memory-rules manifest digest and WriteOnce
-            // fired latches AFTER settlement, at the exact instant `captured`
-            // was snapshotted, so any WriteOnce that fired during settlement
-            // is recorded in the safety entry and will not re-fire on undo.
-            safety_meta = safety_meta.with_live_memory_rules();
+            // Capture the active memory-rules manifest digest, WriteOnce
+            // fired latches, and mod-profile policy AFTER settlement, at the
+            // exact instant `captured` was snapshotted, so any WriteOnce that
+            // fired during settlement is recorded in the safety entry and will
+            // not re-fire on undo.
+            safety_meta = safety_meta
+                .with_live_memory_rules()
+                .with_mod_profile(self.policy.mod_profile);
             let written = self
                 .stage_write(dest, safety_meta, &captured)
                 .map_err(HookError::SafetyStore)?;
@@ -954,21 +985,23 @@ impl UndoRing {
     ) -> Result<(SlotMeta, LoadableState, [u8; 32]), StateFileError> {
         let bytes = read_regular_file(&self.path_for_kind(kind, seq))?;
         let (meta, payload) = decode_file_with_meta(self.rom_sha256, &bytes)?;
-        super::check_memory_rules_compatibility(&meta)?;
+        super::check_save_state_policy(&meta, &self.policy)?;
         let checksum = state_checksum(&bytes).ok_or(StateFileError::Damaged)?;
         let state = LoadableState::decode(&payload).map_err(|_| StateFileError::Damaged)?;
         Ok((meta, state, checksum))
     }
 
     /// What the entry holds on disk at this moment, or `None` if the file is
-    /// not usable. The file is hashed on every call; its session is inflated
+    /// not usable. The file is hashed on every call and its metadata policy is
+    /// re-validated even when the checksum cache hits; its session is inflated
     /// only if those bytes were not read before.
     fn usable_now(&mut self, kind: StackKind, idx: usize) -> Option<Contents> {
         let held = &self.stack(kind)[idx];
         let seq = held.entry.seq;
         if let Some(contents) = held.contents {
-            let (_, now) = self.verify(kind, seq).ok()?;
+            let (meta, now) = self.verify(kind, seq).ok()?;
             if now == contents.state_checksum {
+                super::check_save_state_policy(&meta, &self.policy).ok()?;
                 return Some(contents);
             }
         }

@@ -1,5 +1,7 @@
 //! Pure ROM discovery: everything a boot needs that the image alone decides.
 
+use std::collections::HashSet;
+
 use crate::bindings::{discover_bindings, DiscoveredBindings, KernelPlan};
 use crate::context::tv_type_of;
 use crate::elf_boot::{ElfBoot, ElfBootError};
@@ -34,6 +36,13 @@ pub enum SessionError {
          run on the isolated dynamic runtime"
     )]
     PatchedGeneratedProgramUnsupported,
+    #[error(
+        "generated native runners are not supported for mod-profiled sessions; \
+         run on the isolated dynamic runtime"
+    )]
+    ProfiledGeneratedProgramUnsupported,
+    #[error("invalid mod profile provenance: {0}")]
+    InvalidProfileProvenance(String),
     #[error("generated runner clock {artifact:?} differs from engine clock {engine:?}")]
     GeneratedClockMismatch {
         artifact: fn64_runtime::TimingRevision,
@@ -65,6 +74,114 @@ pub(crate) struct BootBank {
     pub va_start: u32,
 }
 
+/// Validated provenance for a mod-profiled session (`B`, `D`, `R`, `S`, and
+/// ordered patch-stack step receipts), mutually exclusive with legacy single
+/// [`fn64_rom_intake::PatchProvenance`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModProfileProvenance {
+    source_sha256: [u8; 32],
+    derived_sha256: [u8; 32],
+    receipt_sha256: [u8; 32],
+    simulation_policy_sha256: [u8; 32],
+    steps: Vec<fn64_rom_intake::PatchStackStepReceipt>,
+}
+
+impl ModProfileProvenance {
+    /// Validate adjacency, non-revisitation, duplicate patch exclusion, and
+    /// final identity without panicking on malformed input.
+    pub fn try_new(
+        source_sha256: [u8; 32],
+        derived_sha256: [u8; 32],
+        receipt_sha256: [u8; 32],
+        simulation_policy_sha256: [u8; 32],
+        steps: Vec<fn64_rom_intake::PatchStackStepReceipt>,
+    ) -> Result<Self, SessionError> {
+        if steps.is_empty() {
+            if source_sha256 != derived_sha256 {
+                return Err(SessionError::InvalidProfileProvenance(
+                    "empty patch stack requires source digest to equal derived digest".into(),
+                ));
+            }
+            return Ok(Self {
+                source_sha256,
+                derived_sha256,
+                receipt_sha256,
+                simulation_policy_sha256,
+                steps,
+            });
+        }
+
+        let mut expected_in = source_sha256;
+        let mut seen_patches = HashSet::with_capacity(steps.len());
+        let mut seen_images = HashSet::with_capacity(steps.len() + 1);
+        seen_images.insert(source_sha256);
+
+        for (idx, step) in steps.iter().enumerate() {
+            if step.step_index != idx {
+                return Err(SessionError::InvalidProfileProvenance(format!(
+                    "step {idx} has non-contiguous step_index {}",
+                    step.step_index
+                )));
+            }
+            if step.input_sha256 != expected_in {
+                return Err(SessionError::InvalidProfileProvenance(format!(
+                    "step {idx} input digest does not match previous image digest"
+                )));
+            }
+            if step.input_sha256 == step.output_sha256 {
+                return Err(SessionError::InvalidProfileProvenance(format!(
+                    "step {idx} is a no-op patch"
+                )));
+            }
+            if !seen_patches.insert(step.patch_sha256) {
+                return Err(SessionError::InvalidProfileProvenance(format!(
+                    "step {idx} duplicates an earlier patch digest"
+                )));
+            }
+            if !seen_images.insert(step.output_sha256) {
+                return Err(SessionError::InvalidProfileProvenance(format!(
+                    "step {idx} returns to an earlier image digest"
+                )));
+            }
+            expected_in = step.output_sha256;
+        }
+
+        if expected_in != derived_sha256 {
+            return Err(SessionError::InvalidProfileProvenance(
+                "final patch step output digest does not match derived digest".into(),
+            ));
+        }
+
+        Ok(Self {
+            source_sha256,
+            derived_sha256,
+            receipt_sha256,
+            simulation_policy_sha256,
+            steps,
+        })
+    }
+
+    pub const fn source_sha256(&self) -> [u8; 32] {
+        self.source_sha256
+    }
+
+    pub const fn derived_sha256(&self) -> [u8; 32] {
+        self.derived_sha256
+    }
+
+    pub const fn receipt_sha256(&self) -> [u8; 32] {
+        self.receipt_sha256
+    }
+
+    pub const fn simulation_policy_sha256(&self) -> [u8; 32] {
+        self.simulation_policy_sha256
+    }
+
+    pub fn steps(&self) -> &[fn64_rom_intake::PatchStackStepReceipt] {
+        &self.steps
+    }
+}
+
 /// A cartridge image proven bootable, with its inferred device profile.
 pub struct PreparedRom {
     pub(crate) rom: Vec<u8>,
@@ -81,6 +198,7 @@ pub struct PreparedRom {
     pub(crate) profile: fn64_abi::BootDeviceProfile,
     pub(crate) log_tag: Option<&'static str>,
     pub(crate) patch_provenance: Option<fn64_rom_intake::PatchProvenance>,
+    pub(crate) mod_profile_provenance: Option<ModProfileProvenance>,
 }
 
 impl PreparedRom {
@@ -132,6 +250,14 @@ impl PreparedRom {
         raw_patch: &[u8],
         options: DiscoverOptions,
     ) -> Result<Self, SessionError> {
+        if matches!(
+            fn64_rom_intake::detect_patch_format(raw_patch),
+            Ok(fn64_rom_intake::PatchFormat::Vcdiff)
+        ) {
+            return Err(SessionError::Patch(
+                fn64_rom_intake::PatchError::VcdiffRequiresProfile,
+            ));
+        }
         let source = fn64_rom_intake::ingest_rom_payload(raw_rom.to_vec())
             .map_err(fn64_rom_intake::PatchError::from)?;
         let patched = fn64_rom_intake::apply_soft_patch_to_image(&source, raw_patch)?;
@@ -156,6 +282,10 @@ impl PreparedRom {
         mut self,
         provenance: fn64_rom_intake::PatchProvenance,
     ) -> Self {
+        assert!(
+            self.mod_profile_provenance.is_none(),
+            "single-patch provenance is mutually exclusive with mod-profile provenance"
+        );
         assert_eq!(
             self.sha256_hex(),
             provenance.derived_sha256,
@@ -167,6 +297,27 @@ impl PreparedRom {
         );
         self.patch_provenance = Some(provenance);
         self
+    }
+
+    /// Attach validated mod-profile provenance (`B`, `D`, `R`, `S`, and ordered
+    /// patch steps) to a discovered ROM image without panicking on mismatch.
+    /// Mutually exclusive with single-patch provenance.
+    pub fn try_with_mod_profile_provenance(
+        mut self,
+        provenance: ModProfileProvenance,
+    ) -> Result<Self, SessionError> {
+        if self.patch_provenance.is_some() {
+            return Err(SessionError::InvalidProfileProvenance(
+                "mod-profile provenance is mutually exclusive with single-patch provenance".into(),
+            ));
+        }
+        if provenance.derived_sha256 != self.sha256 {
+            return Err(SessionError::InvalidProfileProvenance(
+                "mod-profile derived digest does not match PreparedRom image digest".into(),
+            ));
+        }
+        self.mod_profile_provenance = Some(provenance);
+        Ok(self)
     }
 
     /// Construct a `PreparedRom` directly from a synthetic boot bank for
@@ -249,6 +400,7 @@ impl PreparedRom {
             ),
             log_tag,
             patch_provenance: None,
+            mod_profile_provenance: None,
         }
     }
 
@@ -310,6 +462,17 @@ impl PreparedRom {
     /// True when this session boots a soft-patched derived ROM image.
     pub fn is_soft_patched(&self) -> bool {
         self.patch_provenance.is_some()
+    }
+
+    /// Validated mod-profile provenance receipt if this session runs under an
+    /// active mod profile.
+    pub fn mod_profile_provenance(&self) -> Option<&ModProfileProvenance> {
+        self.mod_profile_provenance.as_ref()
+    }
+
+    /// True when this session runs under an active mod profile.
+    pub fn is_mod_profiled(&self) -> bool {
+        self.mod_profile_provenance.is_some()
     }
 }
 

@@ -177,6 +177,8 @@ mod intake;
 mod library;
 #[allow(dead_code)]
 mod memory_rules;
+#[allow(dead_code)]
+mod mod_profile;
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
 mod netplay;
 /// What a player who leaves has read about saves that would be lost.
@@ -346,10 +348,26 @@ fn launch_knobs() -> Option<cli::Knobs> {
         );
         std::process::exit(2);
     }
+    #[cfg(fn64_game_linked)]
+    if knobs.mod_profile.is_some() {
+        eprintln!(
+            "[fn64-shell] --mod-profile is not supported in linked game builds; \
+             use an unlinked offline runtime-ROM launch"
+        );
+        std::process::exit(2);
+    }
     #[cfg(all(not(fn64_game_linked), not(fn64_runtime_rom)))]
     if knobs.memory_rules.is_some() {
         eprintln!(
             "[fn64-shell] --memory-rules requires the runtime-rom feature; {}",
+            intake::contract_notice()
+        );
+        std::process::exit(2);
+    }
+    #[cfg(all(not(fn64_game_linked), not(fn64_runtime_rom)))]
+    if knobs.mod_profile.is_some() {
+        eprintln!(
+            "[fn64-shell] --mod-profile requires the runtime-rom feature; {}",
             intake::contract_notice()
         );
         std::process::exit(2);
@@ -419,6 +437,16 @@ fn enter_native_build(knobs: &mut cli::Knobs) -> Option<before_play::VettedRom> 
             eprintln!(
                 "[fn64-shell] refusing cached native binary (bound to {installed}) for \
                  soft-patched launch; running isolated dynamic engine"
+            );
+        }
+        knobs.no_native = true;
+        return None;
+    }
+    if knobs.mod_profile.is_some() {
+        if let Some(installed) = native_program::installed() {
+            eprintln!(
+                "[fn64-shell] refusing cached native binary (bound to {installed}) for \
+                 mod-profile launch; running isolated dynamic engine"
             );
         }
         knobs.no_native = true;
@@ -1220,6 +1248,11 @@ mod game {
         /// `FN64_RENDER` would report the REQUEST rather than the fallback
         /// that may have replaced it.
         active_renderer: &'static str,
+        /// Effective profile paths for this session (the isolated child
+        /// profile when a mod profile is active, else the outer profile).
+        effective_profile_paths: crate::profile_paths::ProfilePaths,
+        /// True when launched under a validated M2 mod profile.
+        mod_profile_pinned: bool,
         /// The F3 HUD's own rolling timing window. Separate from the
         /// heartbeat's `TimingWindow`s on purpose: `take_stats()` DRAINS
         /// those, so sharing would make the two instruments steal each
@@ -1439,57 +1472,170 @@ mod game {
             let mut recorded_file = None;
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             let capture = capture || knobs.debug.record_flight.is_some();
-            let source_ingested = fn64_rom_intake::read_rom_file(&rom_path)
-                .and_then(|raw| {
-                    #[cfg(fn64_game_linked)]
-                    if knobs.field_replay.is_some() {
-                        use sha2::Digest as _;
-                        replay_file_sha = Some(format!("{:x}", sha2::Sha256::digest(&raw)));
-                    }
-                    #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
-                    if knobs.debug.record_flight.is_some() {
-                        use sha2::Digest as _;
-                        recorded_file = Some(format!("{:x}", sha2::Sha256::digest(&raw)));
-                    }
-                    fn64_rom_intake::ingest_rom_payload(raw)
-                })
-                .unwrap_or_else(|e| {
-                    if crate::stack::RUNTIME_ROM {
-                        #[cfg(windows)]
-                        crate::windows_startup::rom_rejected();
-                        eprintln!("[fn64-shell] cannot load {}: {e}", rom_path.display());
-                        std::process::exit(1);
-                    }
-                    panic!(
-                        "fn64-shell: failed to ingest ROM {}: {e}",
-                        rom_path.display()
-                    )
+            #[cfg(not(fn64_game_linked))]
+            let (
+                mut resolved_mod_profile,
+                mut staged_mod_texture_pack,
+                profile_paths,
+                ingested,
+                patch_provenance,
+            ) = if let Some(profile_path) = knobs.mod_profile.as_deref() {
+                let outer_paths = knobs.profile_paths();
+                let resolved = crate::mod_profile::resolve_mod_profile(
+                    &rom_path,
+                    profile_path,
+                    &outer_paths,
+                    knobs.render.backend,
+                    Some("fn64-shell"),
+                )
+                .unwrap_or_else(|error| {
+                    #[cfg(windows)]
+                    crate::windows_startup::rom_rejected();
+                    eprintln!(
+                        "[fn64-shell] mod profile {} rejected: {error}",
+                        profile_path.display()
+                    );
+                    std::process::exit(2);
                 });
-            #[cfg_attr(fn64_game_linked, allow(unused_variables))]
-            let (ingested, patch_provenance) = if let Some(patch_path) = &knobs.patch {
-                let patched = fn64_rom_intake::read_patch_file(patch_path)
-                    .and_then(|patch_bytes| {
-                        fn64_rom_intake::apply_soft_patch_to_image(&source_ingested, &patch_bytes)
+
+                let actual_hex = resolved.receipt_sha256.to_hex();
+                if let Some(pinned) = knobs.approved_mod_receipt.as_deref() {
+                    if pinned != actual_hex {
+                        eprintln!(
+                            "[fn64-shell] {}",
+                            crate::mod_profile::ModProfileError::ApprovedReceiptPinMismatch {
+                                pinned: pinned.to_owned(),
+                                actual: actual_hex,
+                            }
+                        );
+                        std::process::exit(2);
+                    }
+                }
+                let already_approved = crate::mod_profile::check_receipt_approved(
+                    &outer_paths,
+                    resolved.receipt_sha256,
+                    &resolved.canonical_receipt_bytes,
+                )
+                .unwrap_or_else(|error| {
+                    eprintln!("[fn64-shell] {error}");
+                    std::process::exit(2);
+                });
+
+                println!("{}", resolved.preview.format_cli_summary());
+                if !already_approved {
+                    if knobs.approved_mod_receipt.is_some() {
+                        eprintln!(
+                            "[fn64-shell] {}",
+                            crate::mod_profile::ModProfileError::ApprovalRequired {
+                                receipt: actual_hex,
+                            }
+                        );
+                        std::process::exit(2);
+                    }
+                    use std::io::{IsTerminal as _, Write as _};
+                    if knobs.is_attended() && std::io::stdin().is_terminal() {
+                        eprint!(
+                            "[fn64-shell] Approve receipt {actual_hex} and launch mod profile? [y/N]: "
+                        );
+                        let _ = std::io::stderr().flush();
+                        let mut answer = String::new();
+                        if std::io::stdin().read_line(&mut answer).is_err() {
+                            eprintln!("[fn64-shell] mod profile launch aborted: could not read confirmation");
+                            std::process::exit(2);
+                        }
+                        let trimmed = answer.trim();
+                        if !trimmed.eq_ignore_ascii_case("y") && !trimmed.eq_ignore_ascii_case("yes") {
+                            eprintln!("[fn64-shell] mod profile launch declined by user");
+                            std::process::exit(2);
+                        }
+                        crate::mod_profile::record_receipt_approval(
+                            &outer_paths,
+                            resolved.receipt_sha256,
+                            &resolved.canonical_receipt_bytes,
+                        )
+                        .unwrap_or_else(|error| {
+                            eprintln!("[fn64-shell] could not store mod profile approval: {error}");
+                            std::process::exit(1);
+                        });
+                    } else {
+                        eprintln!(
+                            "[fn64-shell] {}",
+                            crate::mod_profile::ModProfileError::ApprovalRequired {
+                                receipt: actual_hex,
+                            }
+                        );
+                        std::process::exit(2);
+                    }
+                }
+
+                let staged_pack = crate::mod_profile::materialize_approved_child_profile(
+                    &resolved,
+                    &outer_paths,
+                )
+                .unwrap_or_else(|error| {
+                    eprintln!("[fn64-shell] could not materialize mod profile: {error}");
+                    std::process::exit(1);
+                });
+                if let Err(error) = crate::netplay::set_mod_profile_session_active(true) {
+                    eprintln!("[fn64-shell] {error}");
+                    std::process::exit(2);
+                }
+                let child_paths = resolved.child_profile_paths.clone();
+                let derived = resolved.derived_image.clone();
+                (Some(resolved), staged_pack, child_paths, derived, None)
+            } else {
+                let source_ingested = fn64_rom_intake::read_rom_file(&rom_path)
+                    .and_then(|raw| {
+                        #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+                        if knobs.debug.record_flight.is_some() {
+                            use sha2::Digest as _;
+                            recorded_file = Some(format!("{:x}", sha2::Sha256::digest(&raw)));
+                        }
+                        fn64_rom_intake::ingest_rom_payload(raw)
                     })
                     .unwrap_or_else(|e| {
                         if crate::stack::RUNTIME_ROM {
                             #[cfg(windows)]
                             crate::windows_startup::rom_rejected();
-                            eprintln!(
-                                "[fn64-shell] cannot apply soft-patch {} to {}: {e}",
-                                patch_path.display(),
-                                rom_path.display()
-                            );
+                            eprintln!("[fn64-shell] cannot load {}: {e}", rom_path.display());
                             std::process::exit(1);
                         }
                         panic!(
-                            "fn64-shell: failed to apply soft-patch {} to {}: {e}",
-                            patch_path.display(),
+                            "fn64-shell: failed to ingest ROM {}: {e}",
                             rom_path.display()
                         )
                     });
-                #[cfg(not(fn64_game_linked))]
-                {
+                let (ingested, patch_provenance) = if let Some(patch_path) = &knobs.patch {
+                    let patched = fn64_rom_intake::read_patch_file(patch_path)
+                        .and_then(|patch_bytes| {
+                            if matches!(
+                                fn64_rom_intake::detect_patch_format(&patch_bytes),
+                                Ok(fn64_rom_intake::PatchFormat::Vcdiff)
+                            ) {
+                                return Err(fn64_rom_intake::PatchError::VcdiffRequiresProfile);
+                            }
+                            fn64_rom_intake::apply_soft_patch_to_image(
+                                &source_ingested,
+                                &patch_bytes,
+                            )
+                        })
+                        .unwrap_or_else(|e| {
+                            if crate::stack::RUNTIME_ROM {
+                                #[cfg(windows)]
+                                crate::windows_startup::rom_rejected();
+                                eprintln!(
+                                    "[fn64-shell] cannot apply soft-patch {} to {}: {e}",
+                                    patch_path.display(),
+                                    rom_path.display()
+                                );
+                                std::process::exit(1);
+                            }
+                            panic!(
+                                "fn64-shell: failed to apply soft-patch {} to {}: {e}",
+                                patch_path.display(),
+                                rom_path.display()
+                            )
+                        });
                     let preview = crate::rom_drop::PatchedLaunchPreview::from_patched(
                         &rom_path,
                         patch_path,
@@ -1497,13 +1643,70 @@ mod game {
                         &knobs.profile_paths(),
                     );
                     println!("[fn64-shell] {}", preview.summary_line());
-                }
-                #[cfg(fn64_game_linked)]
-                println!("[fn64-shell] {}", patched.provenance.identity_preview());
-                (patched.image, Some(patched.provenance))
-            } else {
-                (source_ingested, None)
+                    (patched.image, Some(patched.provenance))
+                } else {
+                    (source_ingested, None)
+                };
+                (None, None, knobs.profile_paths(), ingested, patch_provenance)
             };
+            #[cfg(fn64_game_linked)]
+            let (profile_paths, ingested, patch_provenance) = {
+                let source_ingested = fn64_rom_intake::read_rom_file(&rom_path)
+                    .and_then(|raw| {
+                        if knobs.field_replay.is_some() {
+                            use sha2::Digest as _;
+                            replay_file_sha = Some(format!("{:x}", sha2::Sha256::digest(&raw)));
+                        }
+                        fn64_rom_intake::ingest_rom_payload(raw)
+                    })
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "fn64-shell: failed to ingest ROM {}: {e}",
+                            rom_path.display()
+                        )
+                    });
+                let (ingested, patch_provenance) = if let Some(patch_path) = &knobs.patch {
+                    let patched = fn64_rom_intake::read_patch_file(patch_path)
+                        .and_then(|patch_bytes| {
+                            if matches!(
+                                fn64_rom_intake::detect_patch_format(&patch_bytes),
+                                Ok(fn64_rom_intake::PatchFormat::Vcdiff)
+                            ) {
+                                return Err(fn64_rom_intake::PatchError::VcdiffRequiresProfile);
+                            }
+                            fn64_rom_intake::apply_soft_patch_to_image(
+                                &source_ingested,
+                                &patch_bytes,
+                            )
+                        })
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "fn64-shell: failed to apply soft-patch {} to {}: {e}",
+                                patch_path.display(),
+                                rom_path.display()
+                            )
+                        });
+                    println!("[fn64-shell] {}", patched.provenance.identity_preview());
+                    (patched.image, Some(patched.provenance))
+                } else {
+                    (source_ingested, None)
+                };
+                (knobs.profile_paths(), ingested, patch_provenance)
+            };
+            #[cfg(not(fn64_game_linked))]
+            let mod_profile_pinned = resolved_mod_profile.is_some();
+            #[cfg(fn64_game_linked)]
+            let mod_profile_pinned = false;
+            #[cfg(not(fn64_game_linked))]
+            let mod_profile_sim_policy = resolved_mod_profile
+                .as_ref()
+                .map(|p| *p.sim_policy_sha256.as_bytes());
+            #[cfg(fn64_game_linked)]
+            let mod_profile_sim_policy: Option<[u8; 32]> = None;
+            #[cfg(not(fn64_game_linked))]
+            let mod_profile_receipt_digest = resolved_mod_profile
+                .as_ref()
+                .map(|p| *p.receipt_sha256.as_bytes());
             let rom_bytes = ingested.bytes;
             println!(
                 "[fn64-shell] ROM size: {} bytes (source order: {})",
@@ -1516,6 +1719,16 @@ mod game {
                     rom_path.display()
                 )
             });
+            #[cfg(not(fn64_game_linked))]
+            let mut raw_title_settings = if let Some(resolved) = resolved_mod_profile.as_ref() {
+                resolved.title_settings_toml_map()
+            } else {
+                knobs
+                    .game_settings(identity.id())
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            #[cfg(fn64_game_linked)]
             let mut raw_title_settings = knobs
                 .game_settings(identity.id())
                 .cloned()
@@ -1523,7 +1736,22 @@ mod game {
             #[cfg(fn64_game_linked)]
             let manifest = crate::title::LINKED_TITLE_MANIFEST.as_ref();
             #[cfg(not(fn64_game_linked))]
-            let (prepared_rom, manifest) = {
+            let (prepared_rom, manifest) = if let Some(resolved) = resolved_mod_profile.as_mut() {
+                let prepared = resolved.take_prepared_rom().unwrap_or_else(|error| {
+                    eprintln!("[fn64-shell] mod profile boot setup failed: {error}");
+                    std::process::exit(1);
+                });
+                let resolved_save_chip = resolved.save_chip;
+                println!(
+                    "[fn64-shell] save chip: {resolved_save_chip:?} (mod-profile derived discovery)"
+                );
+                let manifest = crate::title::runtime_title_manifest(
+                    &identity,
+                    resolved.tv_type,
+                    resolved_save_chip,
+                );
+                (prepared, Some(manifest))
+            } else {
                 #[cfg(test)]
                 let discover = test_game::discover;
                 #[cfg(not(test))]
@@ -1586,7 +1814,6 @@ mod game {
                         panic!("fn64-shell: compiled title manifest rejected boot: {err}")
                     });
             }
-            let profile_paths = knobs.profile_paths();
             let session_video =
                 knobs.session_video_overrides_for_game(identity.id(), profile_paths.config_dir());
             let mut video = crate::video_config::VideoConfig::load_in(
@@ -1629,7 +1856,8 @@ mod game {
                 .expect("fn64-shell: linked build must declare a title manifest");
             // A choice saved for this game replaces the default, either way.
             #[cfg(not(fn64_game_linked))]
-            let plugin = if !capture
+            let plugin = if !mod_profile_pinned
+                && !capture
                 && explicit_p1_accessory.is_none()
                 && crate::cartridge_accessories::starts_with_controller_pak(
                     knobs,
@@ -1704,6 +1932,9 @@ mod game {
                 );
             }
             title_settings.apply_all();
+            if mod_profile_pinned {
+                title_settings.freeze();
+            }
             let digest = title_settings.simulation_digest();
             let digest_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
             println!("[fn64-shell] simulation settings digest: {digest_hex}");
@@ -1829,6 +2060,13 @@ mod game {
                                 Box::new(file)
                             }
                             None => {
+                                if mod_profile_pinned {
+                                    eprintln!(
+                                        "[fn64-shell] mod-profile save storage unavailable for {}; aborting launch",
+                                        identity.id()
+                                    );
+                                    std::process::exit(1);
+                                }
                                 let (save, used) = crate::save_file::VolatileSave::new(save_type);
                                 volatile_save = Some(used);
                                 Box::new(save)
@@ -2029,14 +2267,21 @@ mod game {
                                     let control = backend.presentation_geometry_control();
                                     match fn64_render_wgpu::RomSha256::try_new(identity.id()) {
                                         Ok(rom_sha) => {
-                                            let textures_root =
-                                                knobs.profile_paths().textures_dir();
+                                            let textures_root = profile_paths.textures_dir();
                                             let mut tex_cfg =
                                                 fn64_render_wgpu::TexturePackConfig::for_rom(
                                                     &textures_root,
                                                     &rom_sha,
                                                 );
-                                            tex_cfg.overrides_enabled = knobs.debug.hd_textures;
+                                            #[cfg(not(fn64_game_linked))]
+                                            let has_staged_mod_pack = staged_mod_texture_pack.is_some();
+                                            #[cfg(fn64_game_linked)]
+                                            let has_staged_mod_pack = false;
+                                            tex_cfg.overrides_enabled = if mod_profile_pinned {
+                                                false
+                                            } else {
+                                                knobs.debug.hd_textures
+                                            };
                                             tex_cfg.dump_enabled = knobs.debug.dump_textures;
                                             match control.configure_texture_pack(tex_cfg) {
                                                 Ok(indexed) if indexed > 0 => {
@@ -2047,19 +2292,53 @@ mod game {
                                                 }
                                                 Ok(_) => {}
                                                 Err(err) => {
+                                                    if has_staged_mod_pack {
+                                                        eprintln!(
+                                                            "[fn64-shell] mod-profile texture pack setup failed: {err}"
+                                                        );
+                                                        std::process::exit(1);
+                                                    }
                                                     eprintln!(
                                                         "[fn64-shell] WARNING: texture pack setup failed: {err}"
                                                     );
                                                 }
                                             }
+                                            #[cfg(not(fn64_game_linked))]
+                                            if let Some(staged) = staged_mod_texture_pack.take() {
+                                                match control.commit_staged_texture_pack(staged) {
+                                                    Ok(report) => {
+                                                        control.set_texture_overrides_enabled(true);
+                                                        eprintln!(
+                                                            "[fn64-shell] mod-profile activated {} verified texture override(s) for {}",
+                                                            report.matched.len(),
+                                                            rom_sha.as_str()
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        eprintln!(
+                                                            "[fn64-shell] mod-profile texture pack activation failed: {err}"
+                                                        );
+                                                        std::process::exit(1);
+                                                    }
+                                                }
+                                            }
                                         }
                                         Err(err) => {
+                                            #[cfg(not(fn64_game_linked))]
+                                            if staged_mod_texture_pack.is_some() {
+                                                eprintln!(
+                                                    "[fn64-shell] mod-profile cannot configure texture pack for ROM id {:?}: {err}",
+                                                    identity.id()
+                                                );
+                                                std::process::exit(1);
+                                            }
                                             eprintln!(
                                                 "[fn64-shell] WARNING: cannot configure texture pack for ROM id {:?}: {err}",
                                                 identity.id()
                                             );
                                         }
                                     }
+                                    control.set_texture_hot_replacement_pinned(mod_profile_pinned);
                                     control.set_frame_rate_target(
                                         video.effective_frame_rate().presentation(),
                                     );
@@ -2142,6 +2421,13 @@ mod game {
                         "reference",
                     )
                 };
+            #[cfg(not(fn64_game_linked))]
+            if staged_mod_texture_pack.is_some() {
+                eprintln!(
+                    "[fn64-shell] mod profile declares a texture pack, but wgpu renderer did not initialize (active: {active_renderer}); aborting launch"
+                );
+                std::process::exit(1);
+            }
             if knobs
                 .video
                 .render_scale
@@ -2312,6 +2598,15 @@ mod game {
                 std::process::exit(1);
             });
             let controller_pak_file = controller_pak_file.map(std::rc::Rc::new);
+            #[cfg(not(fn64_game_linked))]
+            if mod_profile_pinned && enable_controller_pak && !capture && no_controller_pak.is_some()
+            {
+                eprintln!(
+                    "[fn64-shell] mod-profile Controller Pak storage unavailable ({}); aborting launch",
+                    no_controller_pak.as_deref().unwrap_or("unavailable")
+                );
+                std::process::exit(1);
+            }
 
             let offline_replay = offline_bundle_for_input
                 .map(|bundle| {
@@ -2349,11 +2644,35 @@ mod game {
                         .as_ref()
                         .map(std::rc::Rc::downgrade)
                         .unwrap_or_default();
-                    let states = crate::save_states::SaveStates::open(lock, digest, save, pak);
+                    let policy = if let (Some(receipt), Some(sim)) =
+                        (mod_profile_receipt_digest, mod_profile_sim_policy)
+                    {
+                        let active_write_once = resolved_mod_profile
+                            .as_ref()
+                            .map(|p| p.active_write_once_sequences.clone())
+                            .unwrap_or_default();
+                        fn64_session::save_states::SaveStatePolicy::default()
+                            .with_mod_profile(fn64_session::save_states::ModProfileStatePolicy {
+                                receipt_sha256: receipt,
+                                simulation_policy_sha256: sim,
+                            })
+                            .with_active_write_once_sequences(active_write_once)
+                    } else {
+                        fn64_session::save_states::SaveStatePolicy::default()
+                    };
+                    let states = crate::save_states::SaveStates::open_with_policy(
+                        lock, digest, save, pak, policy,
+                    );
                     let board = states.board();
                     (Some(states), board)
                 }
                 Err(reason) => {
+                    if mod_profile_pinned {
+                        eprintln!(
+                            "[fn64-shell] mod-profile save-state directory unavailable ({reason}); aborting launch"
+                        );
+                        std::process::exit(1);
+                    }
                     let board = crate::save_states::SaveStateBoard::unavailable(reason.clone());
                     if knobs.netplay.is_none() {
                         board.post(reason, true);
@@ -2396,16 +2715,32 @@ mod game {
                 crate::cli::RecompLane::Rs => ExecutionLane::LinkedRust,
             };
             #[cfg(not(fn64_game_linked))]
-            let parsed_memory_rules = knobs.memory_rules.as_deref().map(|path| {
-                crate::memory_rules::load_memory_rules_file(path).unwrap_or_else(|error| {
-                    eprintln!("[fn64-shell] {error}");
-                    std::process::exit(2);
-                })
-            });
+            let (parsed_memory_rules, expected_profile_rules_digest) =
+                if let Some(resolved) = resolved_mod_profile.as_mut() {
+                    (
+                        resolved.memory_rules.take(),
+                        resolved.expected_m1_rules_digest,
+                    )
+                } else {
+                    (
+                        knobs.memory_rules.as_deref().map(|path| {
+                            crate::memory_rules::load_memory_rules_file(path).unwrap_or_else(
+                                |error| {
+                                    eprintln!("[fn64-shell] {error}");
+                                    std::process::exit(2);
+                                },
+                            )
+                        }),
+                        None,
+                    )
+                };
             #[cfg(not(fn64_game_linked))]
             let (generated, lane) = crate::native_program::select(
                 identity.id(),
-                !knobs.no_native && knobs.patch.is_none() && parsed_memory_rules.is_none(),
+                !knobs.no_native
+                    && knobs.patch.is_none()
+                    && !mod_profile_pinned
+                    && parsed_memory_rules.is_none(),
             );
             #[cfg(not(fn64_game_linked))]
             if let (Some(_), Some(program)) = (&knobs.netplay, &generated) {
@@ -2441,6 +2776,12 @@ mod game {
                         std::process::exit(2);
                     },
                 );
+                if mod_profile_pinned && digest != expected_profile_rules_digest {
+                    eprintln!(
+                        "[fn64-shell] mod-profile installed memory-rules digest mismatch; aborting launch"
+                    );
+                    std::process::exit(2);
+                }
                 match digest {
                     Some(bytes) => {
                         let hex = crate::flight_recorder::encode_hex(&bytes);
@@ -2460,6 +2801,7 @@ mod game {
             #[cfg(not(fn64_game_linked))]
             let observed_store_dir = if knobs.is_attended()
                 && knobs.patch.is_none()
+                && !mod_profile_pinned
                 && !knobs.trial_start
                 && knobs.netplay.is_none()
                 && knobs.memory_rules.is_none()
@@ -2520,6 +2862,7 @@ mod game {
                     renderer: &renderer,
                     boot_policy: &boot_policy,
                     rdp_retirement: fn64_abi::rdp_retirement_policy(),
+                    mod_profile_sim_policy,
                 };
                 settings.digest()
             };
@@ -2612,7 +2955,6 @@ mod game {
             let flight_recorder = if knobs.debug.ui
                 || (!cfg!(feature = "play-recording") && knobs.debug.record_flight.is_some())
             {
-                let profile_paths = knobs.profile_paths();
                 let export_dir = profile_paths.bug_reports_dir();
                 let sim_digest =
                     crate::flight_recorder::encode_hex(&title_settings.simulation_digest());
@@ -2791,6 +3133,8 @@ mod game {
                 audio_buffer_observation_scratch: Vec::new(),
                 process_exit_prepared: false,
                 active_renderer,
+                effective_profile_paths: profile_paths,
+                mod_profile_pinned,
                 hud_timing: crate::stack::HudTiming::default(),
             });
             shell.sync_fast_forward(std::time::Instant::now());
@@ -5098,7 +5442,7 @@ mod game {
         }
 
         fn ready_info(&mut self, knobs: &crate::cli::Knobs) -> ReadyInfo {
-            let profile_paths = knobs.profile_paths();
+            let profile_paths = &self.effective_profile_paths;
             ReadyInfo {
                 #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
                 recording: self.recording.as_ref().map(|r| Arc::downgrade(&r.live)).unwrap_or_default(),
@@ -5125,6 +5469,7 @@ mod game {
                 census_armed: self.pump_census.armed(),
                 needs_every_presentation: self.needs_every_presentation(),
                 netplay_active: self.netplay.is_some(),
+                mod_profile_pinned: self.mod_profile_pinned,
                 debug_ui_enabled: knobs.debug.ui,
                 debug_telemetry: self.build_debug_telemetry(),
                 netplay_relay_url: knobs.netplay_relay_url.clone(),
@@ -5363,6 +5708,7 @@ mod game {
         }
 
         fn seal(&mut self) -> Self::Sealed {
+            let _ = crate::netplay::set_mod_profile_session_active(false);
             #[cfg(not(fn64_game_linked))]
             fn64_session::disable_observed_code_recording();
             settle_finished_flash();
@@ -5753,7 +6099,7 @@ mod game {
             }
         };
         #[cfg(not(fn64_game_linked))]
-        if effective_knobs.patch.is_none() {
+        if effective_knobs.patch.is_none() && effective_knobs.mod_profile.is_none() {
             if let Some(rom) = &effective_knobs.rom {
                 if let Err(error) = crate::rom_shelf::remember(&effective_knobs.profile_paths(), rom) {
                     eprintln!("[fn64-shell] cannot record the recent ROM: {error}");
@@ -5785,6 +6131,7 @@ mod game {
         #[cfg(not(fn64_game_linked))]
         if let Some(rom) = effective_knobs.rom.as_ref().filter(|_| {
             effective_knobs.patch.is_none()
+                && effective_knobs.mod_profile.is_none()
                 && (!cfg!(feature = "play-recording") || effective_knobs.debug.record_flight.is_none())
         }) {
             let running = crate::native_program::running();
