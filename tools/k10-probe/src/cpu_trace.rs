@@ -189,6 +189,14 @@ impl Columns {
                 | CpuFaultKind::StaleInstructionIdentity { .. }
                 | CpuFaultKind::MissingAotEntry,
             ) => 5u8.encode(out),
+            Some(CpuFaultKind::GuardedUnmappedTransfer {
+                transfer_pc,
+                link_register,
+                delay_slot_executed,
+            }) => {
+                (6u8, transfer_pc.get()).encode(out);
+                (link_register, delay_slot_executed).encode(out);
+            }
             // The runner activates the generation and goes on at the PC.
             None | Some(CpuFaultKind::NoActiveGeneration) => 0u8.encode(out),
         }
@@ -703,6 +711,80 @@ mod tests {
         }
         // The runner recovers from this one after it published it.
         assert_eq!(fault(CpuFaultKind::NoActiveGeneration), checkpoint);
+    }
+
+    #[test]
+    fn guarded_unmapped_transfer_encodes_distinctly_under_tag_6() {
+        use fn64_cpu_runtime::UnbackedFetchRegion::NoDevice;
+
+        let at = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1000));
+        let guarded = |transfer_pc, link_register, delay_slot_executed| CpuFault {
+            at,
+            kind: CpuFaultKind::GuardedUnmappedTransfer {
+                transfer_pc: GuestPc::new(transfer_pc),
+                link_register,
+                delay_slot_executed,
+            },
+        };
+
+        let sample = guarded(0x8000_2010, Some(31), true);
+        let mut raw = Columns::default();
+        raw.fault(Some(&sample));
+        assert_eq!(raw.exc.first().copied(), Some(6u8));
+        assert_eq!(
+            raw.exc,
+            encode_state(&((6u8, 0x8000_2010u32), (Some(31u8), true)))
+        );
+
+        let row = |fault| {
+            let row = stopped_with(BlockExit::Fault(fault));
+            assert_eq!(changed(&row), ["cpu_exc"], "{fault:?}");
+            assert_eq!(row, stopped_with(BlockExit::ExecutableWriteFault(fault)));
+            row
+        };
+
+        let mut rows = vec![
+            stopped_with(BlockExit::Checkpoint(at)),
+            row(CpuFault {
+                at,
+                kind: syscall(0x8000_1000, 0, None, None),
+            }),
+            row(CpuFault {
+                at,
+                kind: CpuFaultKind::MemoryFault { addr: 0 },
+            }),
+            row(CpuFault {
+                at,
+                kind: CpuFaultKind::UnsupportedInstruction { word: 0 },
+            }),
+            row(CpuFault {
+                at,
+                kind: CpuFaultKind::UnbackedTransferTarget { region: NoDevice },
+            }),
+            row(CpuFault {
+                at,
+                kind: CpuFaultKind::MissingAotEntry,
+            }),
+            row(guarded(0x8000_2010, None, false)),
+            row(guarded(0x8000_2010, None, true)),
+            row(guarded(0x8000_2010, Some(0), false)),
+            row(guarded(0x8000_2010, Some(31), false)),
+            row(guarded(0x8000_2010, Some(31), true)),
+            row(guarded(0x8000_2014, Some(31), true)),
+        ];
+        let distinct: BTreeSet<_> = rows.drain(..).collect();
+        assert_eq!(distinct.len(), 12);
+
+        sweep("cpu_exc", 32, |bits| {
+            stopped_with(BlockExit::Fault(guarded(bits as u32, None, false)))
+        });
+        sweep("cpu_exc", 8, |bits| {
+            stopped_with(BlockExit::Fault(guarded(
+                0x8000_2010,
+                Some(bits as u8),
+                false,
+            )))
+        });
     }
 
     #[test]
