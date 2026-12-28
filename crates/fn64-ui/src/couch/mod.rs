@@ -14,10 +14,16 @@
 //! 4. Paint with [`CouchUi::prepare_gpu_frame`], `encode_gpu_frame`, and
 //!    `finish_gpu_frame` (`wgpu-renderer` feature).
 
+pub mod controller_panel;
 mod cover;
 mod drawer;
+pub mod enhancements_panel;
+pub mod focus;
+pub mod ftue;
+pub mod glyphs;
 mod home;
 mod icons;
+pub mod join_modal;
 mod layout;
 mod logo;
 mod model;
@@ -34,19 +40,22 @@ pub use layout::{
 };
 pub use logo::{paint_app_mark, paint_controller_port};
 pub use model::{
-    AccessoriesState, BuildCenterUi, BuildQueueRow, BuildTrialUi, ChatLine, ControlsState,
-    CouchCommand, CouchGame, CouchHomeSnapshot, CouchPort, DrawerTab, EngineMode, ExportStatus,
-    FastForwardHotkey, GameAspect, GameSnapshot, HdCoverageStats, HomeTab, InternalResolution,
-    InvitePreflightUi, LatencyPresetChoice, LatencyState, LaunchCard, LaunchRoute, LaunchStage,
-    LinkQuality, LiveStats, LocalTextures, MemberGame, ModProfilePackageUi, ModProfilePreviewUi,
-    MouseRouteMode, NativeStatus, P1AccessoryChoice, PakBackupItem, PortAccessoryStatus,
-    PortHapticCapability, PortOccupant, PreflightCheckRow, PreflightCheckStatus, PresentModeOption,
-    RoomInfo, RoomMember, RoomNotice, RoomPhase, SaveStateBindings, SaveStates,
-    SaveStatesAvailability, ScaleRecovery, SlotCardState, SmoothMotionState, StateSlot,
-    TextureAction, TextureConflictItem, TextureImportAction, TextureImportNrmInfo,
-    TextureImportPreview, TextureImportRowItem, TextureInvalidItem, TextureMatchedItem,
-    ThumbnailImage, Toast, UndoBanner, ViewFilter, VisualPreset, VisualsState, VoiceModeChoice,
-    VoicePeerUi, VoiceState,
+    AccessoriesState, BuildCenterUi, BuildQueueRow, BuildTrialUi, ChatLine, ControllerFamily,
+    ControllerPreset, ControllerStudioState, ControlsState, CouchCommand, CouchGame,
+    CouchHomeSnapshot, CouchPort, DrawerTab, EngineMode, EnhancementsState, ExportStatus,
+    FastForwardHotkey, FeatureAvailability, FtueState, GameAspect, GameSnapshot, HdCoverageStats,
+    HomeTab, HudUpscaleMode, InputGlyphSet, InternalResolution, InvitePreflightUi,
+    LatencyPresetChoice, LatencyState, LaunchCard, LaunchRoute, LaunchStage, LinkQuality,
+    LivePadPreview, LiveStats, LocalTextures, MemberGame, ModProfilePackageUi, ModProfilePreviewUi,
+    MouseRouteMode, NativeStatus, OpenRoomItem, P1AccessoryChoice, PakBackupItem,
+    PortAccessoryStatus, PortHapticCapability, PortOccupant, PreflightCheckRow,
+    PreflightCheckStatus, PresentModeOption, RemapListeningState, RoomInfo, RoomMember, RoomNotice,
+    RoomPhase, SaveStateBindings, SaveStates, SaveStatesAvailability, ScaleRecovery, SlotCardState,
+    SmoothMotionState, StateSlot, StickCalibrationUiState, TextureAction, TextureConflictItem,
+    TextureImportAction, TextureImportNrmInfo, TextureImportPreview, TextureImportRowItem,
+    TextureInvalidItem, TextureMatchedItem, ThumbnailImage, Toast, UndoBanner, ViewFilter,
+    VisualPreset, VisualsState, WidescreenMode,
+    VoiceModeChoice, VoicePeerUi, VoiceState,
 };
 pub use save_model::{THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH};
 pub use theme::{

@@ -481,6 +481,314 @@ pub struct ModProfilePreviewUi<'a> {
     pub already_approved: bool,
 }
 
+/// Single active input glyph family rendered across a screen so keyboard
+/// keycaps and gamepad button pills are never mixed on the same frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum InputGlyphSet {
+    #[default]
+    KeyboardMouse,
+    /// Four-button diamond with A/B/X/Y labels, LB/RB shoulders, and Menu.
+    StandardAbxy,
+    /// Four-button geometric shape layout (Cross/Circle/Square/Triangle, L1/R1, Options).
+    ShapeButtons,
+    /// Six-button classic layout (A/B, C-buttons, Z, L/R, ZR, Start).
+    ClassicSixButton,
+}
+
+impl InputGlyphSet {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::KeyboardMouse => "Keyboard & Mouse",
+            Self::StandardAbxy => "Standard Gamepad",
+            Self::ShapeButtons => "Shape-Button Gamepad",
+            Self::ClassicSixButton => "Classic 6-Button",
+        }
+    }
+
+    pub const fn is_gamepad(self) -> bool {
+        !matches!(self, Self::KeyboardMouse)
+    }
+
+    pub const fn from_controller_family(family: ControllerFamily) -> Self {
+        family.glyph_set()
+    }
+}
+
+/// Detected physical controller hardware family for Port 1 dynamic glyphs and
+/// preset auto-selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ControllerFamily {
+    #[default]
+    Unknown,
+    StandardAbxy,
+    ShapeButtons,
+    ClassicSixButton,
+    InvertedAbxy,
+    Generic,
+}
+
+impl ControllerFamily {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "Keyboard",
+            Self::StandardAbxy => "Standard Gamepad",
+            Self::ShapeButtons => "Shape-Button Gamepad",
+            Self::ClassicSixButton => "Classic 6-Button Controller",
+            Self::InvertedAbxy => "East-Confirm Gamepad",
+            Self::Generic => "Gamepad",
+        }
+    }
+
+    pub const fn glyph_set(self) -> InputGlyphSet {
+        match self {
+            Self::Unknown => InputGlyphSet::KeyboardMouse,
+            Self::StandardAbxy | Self::InvertedAbxy | Self::Generic => InputGlyphSet::StandardAbxy,
+            Self::ShapeButtons => InputGlyphSet::ShapeButtons,
+            Self::ClassicSixButton => InputGlyphSet::ClassicSixButton,
+        }
+    }
+}
+
+/// Curated non-destructive controller layout presets selectable in FTUE and
+/// the Controllers & Paks drawer panel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ControllerPreset {
+    ClassicSixButton,
+    #[default]
+    ModernDualStick,
+    Keyboard,
+}
+
+impl ControllerPreset {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ClassicSixButton => "Classic 6-Button",
+            Self::ModernDualStick => "Modern Dual-Stick",
+            Self::Keyboard => "Keyboard",
+        }
+    }
+}
+
+/// Read-only live P1 controller telemetry consumed by FTUE Step 02 and the
+/// Controllers & Paks calibration canvas.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LivePadPreview<'a> {
+    pub device_name: &'a str,
+    pub family: ControllerFamily,
+    pub connected: bool,
+    pub preset: ControllerPreset,
+    /// Raw normalized host stick coordinates in `-1.0..=1.0`.
+    pub raw_stick_x: f32,
+    pub raw_stick_y: f32,
+    /// Calibrated N64 stick output in `-80..=80` (`OSContPad.stick_x/y`).
+    pub n64_stick_x: i8,
+    pub n64_stick_y: i8,
+    /// Active N64 `OSContPad.button` bitmask for live button test chips.
+    pub buttons_mask: u16,
+}
+
+/// Immutable host state for the 3-step First-Time User Experience screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FtueState<'a> {
+    pub visible: bool,
+    pub completed: bool,
+    pub indexed_game_count: usize,
+    pub pad_preview: Option<LivePadPreview<'a>>,
+    pub auto_save_on_exit: bool,
+    pub glyph_set: InputGlyphSet,
+}
+
+/// One public room entry displayed in the Frictionless Join Room modal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenRoomItem<'a> {
+    pub code: &'a str,
+    pub game_title: &'a str,
+    pub host_name: &'a str,
+    pub seated_count: u8,
+    pub max_seats: u8,
+    pub ping_ms: Option<u32>,
+    pub region: Option<&'a str>,
+    pub library_match: bool,
+}
+
+/// Per-feature honest availability gating for Video Enhancements so the UI
+/// never exposes a no-op toggle when the backend lacks support or netplay
+/// locks deterministic settings.
+///
+/// Defaults fail-closed to [`Self::Unavailable`] so an unpopulated
+/// [`EnhancementsState::default`] never advertises an unshipped enhancement as
+/// interactive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeatureAvailability<'a> {
+    Available,
+    Unavailable {
+        reason: &'a str,
+    },
+    LockedInMatch {
+        reason: &'a str,
+    },
+}
+
+impl Default for FeatureAvailability<'_> {
+    fn default() -> Self {
+        Self::Unavailable {
+            reason: "Not available in this build",
+        }
+    }
+}
+
+impl<'a> FeatureAvailability<'a> {
+    pub const fn is_available(self) -> bool {
+        matches!(self, Self::Available)
+    }
+
+    pub const fn is_unavailable(self) -> bool {
+        matches!(self, Self::Unavailable { .. })
+    }
+
+    pub const fn is_locked_in_match(self) -> bool {
+        matches!(self, Self::LockedInMatch { .. })
+    }
+
+    pub const fn reason(self) -> Option<&'a str> {
+        match self {
+            Self::Available => None,
+            Self::Unavailable { reason } | Self::LockedInMatch { reason } => Some(reason),
+        }
+    }
+}
+
+/// True Widescreen camera mode exposed in Video Enhancements (`#1258`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum WidescreenMode {
+    #[default]
+    Classic4x3,
+    Wide16x9,
+    Ultra21x9,
+}
+
+impl WidescreenMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Classic4x3 => "4:3 Classic",
+            Self::Wide16x9 => "16:9 Wide",
+            Self::Ultra21x9 => "21:9 Ultra",
+        }
+    }
+
+    pub const fn to_aspect(self) -> GameAspect {
+        match self {
+            Self::Classic4x3 => GameAspect::FourThree,
+            Self::Wide16x9 => GameAspect::Wide16x9,
+            Self::Ultra21x9 => GameAspect::Ultra21x9,
+        }
+    }
+
+    pub const fn from_aspect(aspect: GameAspect) -> Self {
+        match aspect {
+            GameAspect::FourThree | GameAspect::Fill => Self::Classic4x3,
+            GameAspect::Wide16x9 => Self::Wide16x9,
+            GameAspect::Ultra21x9 => Self::Ultra21x9,
+        }
+    }
+}
+
+/// 2D HUD & sprite upscaling mode exposed in Video Enhancements (`#1270`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum HudUpscaleMode {
+    #[default]
+    Original,
+    Sharp,
+    Smart2D,
+}
+
+impl HudUpscaleMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Sharp => "Sharp",
+            Self::Smart2D => "Smart 2D",
+        }
+    }
+}
+
+/// Per-feature state and honest availability gating for the Quick Drawer's
+/// Video Enhancements sub-view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnhancementsState<'a> {
+    pub widescreen_mode: WidescreenMode,
+    pub widescreen: FeatureAvailability<'a>,
+    pub anisotropic_16x: bool,
+    pub anisotropic_16x_availability: FeatureAvailability<'a>,
+    pub deband_32bit: bool,
+    pub deband_32bit_availability: FeatureAvailability<'a>,
+    pub float_precision: bool,
+    pub float_precision_availability: FeatureAvailability<'a>,
+    pub remaster_lighting: bool,
+    pub remaster_lighting_availability: FeatureAvailability<'a>,
+    pub hud_upscale: HudUpscaleMode,
+    pub hud_upscale_availability: FeatureAvailability<'a>,
+    pub studio_monitor_crt: bool,
+    pub studio_monitor_crt_availability: FeatureAvailability<'a>,
+    pub smooth_motion_availability: FeatureAvailability<'a>,
+}
+
+impl<'a> EnhancementsState<'a> {
+    /// Whether any enhancement toggle in this snapshot is currently interactive.
+    pub const fn any_available(&self) -> bool {
+        self.widescreen.is_available()
+            || self.anisotropic_16x_availability.is_available()
+            || self.deband_32bit_availability.is_available()
+            || self.float_precision_availability.is_available()
+            || self.remaster_lighting_availability.is_available()
+            || self.hud_upscale_availability.is_available()
+            || self.studio_monitor_crt_availability.is_available()
+            || self.smooth_motion_availability.is_available()
+    }
+
+    /// Return a copy with netplay-sensitive features locked during online matches.
+    pub const fn locked_for_match(mut self, reason: &'a str) -> Self {
+        if self.widescreen.is_available() {
+            self.widescreen = FeatureAvailability::LockedInMatch { reason };
+        }
+        if self.smooth_motion_availability.is_available() {
+            self.smooth_motion_availability = FeatureAvailability::LockedInMatch { reason };
+        }
+        self
+    }
+}
+
+/// Active button-remap listening state with remaining countdown seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemapListeningState {
+    pub button: crate::model::N64Button,
+    pub remaining_secs: u8,
+}
+
+/// Guided octagonal stick calibration progress surfaced in the controller studio.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StickCalibrationUiState {
+    #[default]
+    Idle,
+    Sweeping {
+        progress_percent: u8,
+    },
+}
+
+/// Snapshot rendered by the Quick Drawer's Controllers & Paks studio panel.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ControllerStudioState<'a> {
+    pub pad_preview: LivePadPreview<'a>,
+    pub active_preset: ControllerPreset,
+    pub deadzone_percent: u8,
+    pub calibration: StickCalibrationUiState,
+    pub has_custom_calibration: bool,
+    pub remap_listening: Option<RemapListeningState>,
+    pub bindings: &'a [(crate::model::N64Button, &'a str)],
+    pub rumble_enabled: bool,
+    pub glyph_set: InputGlyphSet,
+}
+
 /// Default production WebSocket relay URL shown in the Multiplayer relay switcher.
 pub const PRODUCTION_RELAY_URL: &str = "wss://relay.fn64.app";
 /// Default local/LAN WebSocket relay URL offered in the Multiplayer relay switcher.
@@ -490,6 +798,18 @@ pub const LOCAL_RELAY_URL: &str = "ws://127.0.0.1:8787";
 #[derive(Debug, Clone, Default)]
 pub struct CouchHomeSnapshot<'a> {
     pub games: &'a [CouchGame<'a>],
+    /// Most recently played available game id driving the Continue Playing hero.
+    pub continue_game_id: Option<&'a str>,
+    /// 3-step First-Time User Experience state, when onboarding is active.
+    pub ftue: Option<FtueState<'a>>,
+    /// Whether the Frictionless Join Room modal is currently open.
+    pub join_modal_open: bool,
+    /// Public open rooms filtered for the Join Room modal quick list.
+    pub open_rooms: &'a [OpenRoomItem<'a>],
+    /// Non-default relay host awaiting explicit user confirmation before join.
+    pub custom_relay_confirmation: Option<&'a str>,
+    /// Single active input glyph family for home-view hints.
+    pub glyph_set: InputGlyphSet,
     /// Whether games are compiled without being asked for; `None` when this
     /// build cannot compile games.
     pub automatic_native: Option<bool>,
@@ -1107,6 +1427,16 @@ pub struct GameSnapshot<'a> {
     pub controls: Option<ControlsState<'a>>,
     /// Explicit P1–P4 port map, rumble tests, P1 accessory choice, and pak backups.
     pub accessories: Option<AccessoriesState<'a>>,
+    /// Per-feature Video Enhancements state and honest availability gating.
+    pub enhancements: Option<EnhancementsState<'a>>,
+    /// Interactive controller preset, remapper, and octagonal stick studio state.
+    pub controller_studio: Option<ControllerStudioState<'a>>,
+    /// Whether offline periodic + exit auto-save is enabled.
+    pub auto_save_enabled: bool,
+    /// Dedicated pinned Auto-Save slot card (strictly separate from manual Slots 1–4).
+    pub auto_save_card: Option<SlotCardState<'a>>,
+    /// Single active input glyph family for in-game drawer hints.
+    pub glyph_set: InputGlyphSet,
 }
 
 /// Typed user actions from either Couch view.
@@ -1295,4 +1625,142 @@ pub enum CouchCommand {
     RestorePakBackup {
         file_name: String,
     },
+    /// Finish the 3-step FTUE welcome flow and persist completion.
+    CompleteFtue,
+    /// Skip the 3-step FTUE flow directly to the Home library.
+    SkipFtue,
+    /// Open the Frictionless Join Room modal.
+    OpenJoinModal,
+    /// Close the Frictionless Join Room modal.
+    CloseJoinModal,
+    /// Capture a clean game viewport screenshot immediately.
+    CaptureScreenshot,
+    /// Toggle offline periodic + exit auto-save.
+    SetAutoSaveEnabled(bool),
+    /// Load the dedicated offline Auto-Save slot without touching Slots 1–4.
+    LoadAutoSave,
+    /// Apply a non-destructive controller layout preset.
+    SelectControllerPreset(ControllerPreset),
+    /// Begin listening for a key or gamepad button to rebind `button`.
+    BeginButtonRemap(crate::model::N64Button),
+    /// Cancel an in-progress interactive button remap capture.
+    CancelButtonRemap,
+    /// Start guided 360-degree octagonal stick calibration.
+    BeginStickCalibration,
+    /// Reset stick calibration back to factory defaults.
+    ResetStickCalibration,
+    /// Set analog stick deadzone percentage (`5..=25`).
+    SetStickDeadzonePercent(u8),
+    /// Toggle host haptic rumble playback.
+    SetRumbleEnabled(bool),
+    /// Toggle 16x anisotropic texture filtering.
+    SetAnisotropic16x(bool),
+    /// Toggle 32-bit color debanding.
+    SetDeband32Bit(bool),
+    /// Toggle high-precision floating-point geometry / 32-bit depth.
+    SetFloatPrecision(bool),
+    /// Toggle Remaster Lighting (SSAO contact shadows and subtle bloom).
+    SetRemasterLighting(bool),
+    /// Select 2D HUD & sprite upscaling mode.
+    SetHudSpriteUpscale(HudUpscaleMode),
+    /// Explicitly confirm connecting to a non-default custom relay host.
+    ConfirmCustomRelay(String),
+}
+
+#[cfg(test)]
+mod enhancements_gating_tests {
+    use super::*;
+
+    #[test]
+    fn feature_availability_defaults_fail_closed_and_reports_honest_states() {
+        let default_avail = FeatureAvailability::default();
+        assert!(default_avail.is_unavailable());
+        assert!(!default_avail.is_available());
+        assert_eq!(default_avail.reason(), Some("Not available in this build"));
+        assert!(!EnhancementsState::default().any_available());
+
+        let avail = FeatureAvailability::Available;
+        assert!(avail.is_available());
+        assert!(!avail.is_unavailable());
+        assert!(!avail.is_locked_in_match());
+        assert_eq!(avail.reason(), None);
+
+        let unavail = FeatureAvailability::Unavailable {
+            reason: "Requires hardware geometry pipeline",
+        };
+        assert!(!unavail.is_available());
+        assert!(unavail.is_unavailable());
+        assert_eq!(unavail.reason(), Some("Requires hardware geometry pipeline"));
+
+        let locked = FeatureAvailability::LockedInMatch {
+            reason: "Locked during online matches",
+        };
+        assert!(!locked.is_available());
+        assert!(locked.is_locked_in_match());
+        assert_eq!(locked.reason(), Some("Locked during online matches"));
+    }
+
+    #[test]
+    fn enhancements_locked_for_match_preserves_unavailable_reasons_and_locks_available_netplay_controls()
+    {
+        let base = EnhancementsState {
+            widescreen: FeatureAvailability::Available,
+            smooth_motion_availability: FeatureAvailability::Unavailable {
+                reason: "Needs 120 Hz capable display",
+            },
+            anisotropic_16x_availability: FeatureAvailability::Available,
+            ..EnhancementsState::default()
+        };
+        let in_match = base.locked_for_match("Locked during online matches");
+        assert_eq!(
+            in_match.widescreen,
+            FeatureAvailability::LockedInMatch {
+                reason: "Locked during online matches",
+            }
+        );
+        // Unavailable stays Unavailable rather than being overwritten with LockedInMatch.
+        assert_eq!(
+            in_match.smooth_motion_availability,
+            FeatureAvailability::Unavailable {
+                reason: "Needs 120 Hz capable display",
+            }
+        );
+        // Purely cosmetic client-side clarity stays available during matches.
+        assert!(in_match.anisotropic_16x_availability.is_available());
+        assert!(in_match.any_available());
+    }
+
+    #[test]
+    fn enhancements_any_available_is_false_when_every_feature_is_gated() {
+        let unavailable = FeatureAvailability::Unavailable {
+            reason: "Not supported on current backend",
+        };
+        let state = EnhancementsState {
+            widescreen: unavailable,
+            anisotropic_16x_availability: unavailable,
+            deband_32bit_availability: unavailable,
+            float_precision_availability: unavailable,
+            remaster_lighting_availability: unavailable,
+            hud_upscale_availability: unavailable,
+            studio_monitor_crt_availability: unavailable,
+            smooth_motion_availability: unavailable,
+            ..EnhancementsState::default()
+        };
+        assert!(!state.any_available());
+    }
+
+    #[test]
+    fn widescreen_mode_round_trips_through_reused_game_aspect() {
+        for mode in [
+            WidescreenMode::Classic4x3,
+            WidescreenMode::Wide16x9,
+            WidescreenMode::Ultra21x9,
+        ] {
+            assert_eq!(WidescreenMode::from_aspect(mode.to_aspect()), mode);
+        }
+        assert_eq!(
+            WidescreenMode::from_aspect(GameAspect::Fill),
+            WidescreenMode::Classic4x3
+        );
+    }
 }

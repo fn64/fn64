@@ -31,9 +31,8 @@ const C_STICK_THRESHOLD: f32 = 0.5;
 /// Duration of a manual host rumble test pulse triggered from the Accessories UI.
 pub const RUMBLE_TEST_DURATION: Duration = Duration::from_millis(350);
 
-pub(crate) mod calibration;
-#[cfg(test)]
-mod database;
+pub mod calibration;
+pub mod database;
 
 /// Stateful per-port Schmitt-trigger tracker converting right-stick axes into
 /// digital N64 C-buttons with configurable threshold, hysteresis, and axis

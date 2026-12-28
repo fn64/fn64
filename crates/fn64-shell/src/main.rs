@@ -97,8 +97,9 @@ mod aot_policy;
 /// Whether a finished native build may be offered; data only.
 #[allow(dead_code)]
 mod aot_trial;
-/// What the windows of one profile must agree on before compiling.
-#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+/// What the windows of one profile must agree on before compiling, plus
+/// profile-scoped UI flags (such as FTUE onboarding completion).
+#[allow(dead_code)]
 mod profile_state;
 #[allow(dead_code)]
 mod app_identity;
@@ -166,6 +167,8 @@ fn game_profile_lookup(vram: u32) -> Option<fn64_cpu_runtime::RecompFunc> {
 mod gamepad;
 #[allow(dead_code)]
 mod input_map;
+#[allow(dead_code)]
+mod input_presets;
 /// Operator-facing message text: the content-free build's intake contract and
 /// the hotkey hint. Pure string construction, pinned by unit tests.
 #[allow(dead_code)]

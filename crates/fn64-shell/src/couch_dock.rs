@@ -8,11 +8,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use fn64_net::room::{RoomLinkClient, RoomStatus, RoomView};
 use fn64_ui::couch::{
-    compute_game_viewport_rect, AccessoriesState, ChatLine, ControlsState, CouchCommand, CouchPort,
-    CouchUi, DrawerTab, EngineMode, GameAspect, GameSnapshot, HdCoverageStats, InternalResolution,
-    LatencyPresetChoice, LatencyState, LiveStats, NativeStatus, PortOccupant, PresentModeOption,
-    SaveStateBindings, SaveStates, SaveStatesAvailability, SlotCardState, StateSlot, Toast,
-    UndoBanner, ViewFilter, ViewportRect, VisualsState,
+    compute_game_viewport_rect, AccessoriesState, ChatLine, ControllerStudioState, ControlsState,
+    CouchCommand, CouchPort, CouchUi, DrawerTab, EngineMode, EnhancementsState, GameAspect,
+    GameSnapshot, HdCoverageStats, InputGlyphSet, InternalResolution, LatencyPresetChoice,
+    LatencyState, LiveStats, NativeStatus, PortOccupant, PresentModeOption, SaveStateBindings,
+    SaveStates, SaveStatesAvailability, SlotCardState, StateSlot, Toast, UndoBanner, ViewFilter,
+    ViewportRect, VisualsState,
 };
 use fn64_ui::PreparedOverlayPaint;
 
@@ -66,6 +67,58 @@ pub struct DockHost<'a> {
     pub controls: Option<ControlsState<'a>>,
     pub accessories: Option<AccessoriesState<'a>>,
     pub smooth_motion: Option<fn64_ui::couch::SmoothMotionState<'a>>,
+    pub enhancements: Option<EnhancementsState<'a>>,
+    pub controller_studio: Option<ControllerStudioState<'a>>,
+    pub auto_save_enabled: bool,
+    pub auto_save_card: Option<SlotCardState<'a>>,
+    pub glyph_set: InputGlyphSet,
+}
+
+/// Owning host subsystem for additional [`CouchCommand`] variants so
+/// `room_ui`, `input_presets`, `save_states`, `screenshot`, and `video_config`
+/// can route commands independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandRoute {
+    RoomUi,
+    InputPresets,
+    SaveStates,
+    Screenshot,
+    VideoConfig,
+}
+
+/// Classify an additional [`CouchCommand`] into its owning host
+/// subsystem. Returns `None` for existing commands handled directly by host
+/// paths.
+pub const fn classify_additive_command(command: &CouchCommand) -> Option<CommandRoute> {
+    match command {
+        CouchCommand::CompleteFtue
+        | CouchCommand::SkipFtue
+        | CouchCommand::OpenJoinModal
+        | CouchCommand::CloseJoinModal
+        | CouchCommand::ConfirmCustomRelay(_) => Some(CommandRoute::RoomUi),
+
+        CouchCommand::SelectControllerPreset(_)
+        | CouchCommand::BeginButtonRemap(_)
+        | CouchCommand::CancelButtonRemap
+        | CouchCommand::BeginStickCalibration
+        | CouchCommand::ResetStickCalibration
+        | CouchCommand::SetStickDeadzonePercent(_)
+        | CouchCommand::SetRumbleEnabled(_) => Some(CommandRoute::InputPresets),
+
+        CouchCommand::SetAutoSaveEnabled(_) | CouchCommand::LoadAutoSave => {
+            Some(CommandRoute::SaveStates)
+        }
+
+        CouchCommand::CaptureScreenshot => Some(CommandRoute::Screenshot),
+
+        CouchCommand::SetAnisotropic16x(_)
+        | CouchCommand::SetDeband32Bit(_)
+        | CouchCommand::SetFloatPrecision(_)
+        | CouchCommand::SetRemasterLighting(_)
+        | CouchCommand::SetHudSpriteUpscale(_) => Some(CommandRoute::VideoConfig),
+
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -346,6 +399,13 @@ impl CouchDock {
             self.note(&text);
         }
         true
+    }
+
+    /// Classify each additional command
+    /// variant to its owning host subsystem (`room_ui`, `input_presets`,
+    /// `save_states`, `screenshot`, `video_config`).
+    pub fn route_additive_command(&mut self, command: &CouchCommand) -> Option<CommandRoute> {
+        classify_additive_command(command)
     }
 
     /// Route a window event. `true` means the game and shell must not see it.
@@ -656,6 +716,11 @@ impl CouchDock {
             live_stats: Some(live_stats),
             controls: host.controls,
             accessories: host.accessories.clone(),
+            enhancements: host.enhancements,
+            controller_studio: host.controller_studio,
+            auto_save_enabled: host.auto_save_enabled,
+            auto_save_card: host.auto_save_card,
+            glyph_set: host.glyph_set,
             ..GameSnapshot::default()
         };
         let frame = self.ui.run_game(size, scale, &snapshot);
@@ -946,6 +1011,63 @@ mod tests {
         }
         assert_eq!(crop_for_seat(None, 4), Off);
         assert_eq!(crop_for_seat(Some(0), 1), Off);
+    }
+
+    #[test]
+    fn additive_commands_classify_to_expected_host_subsystems() {
+        use fn64_ui::couch::{ControllerPreset, HudUpscaleMode};
+        use fn64_ui::N64Button;
+
+        let mut dock = CouchDock::new(None);
+        for cmd in [
+            CouchCommand::CompleteFtue,
+            CouchCommand::SkipFtue,
+            CouchCommand::OpenJoinModal,
+            CouchCommand::CloseJoinModal,
+            CouchCommand::ConfirmCustomRelay("wss://custom.example".into()),
+        ] {
+            assert_eq!(dock.route_additive_command(&cmd), Some(CommandRoute::RoomUi));
+        }
+        for cmd in [
+            CouchCommand::SelectControllerPreset(ControllerPreset::ClassicSixButton),
+            CouchCommand::BeginButtonRemap(N64Button::A),
+            CouchCommand::CancelButtonRemap,
+            CouchCommand::BeginStickCalibration,
+            CouchCommand::ResetStickCalibration,
+            CouchCommand::SetStickDeadzonePercent(12),
+            CouchCommand::SetRumbleEnabled(true),
+        ] {
+            assert_eq!(
+                dock.route_additive_command(&cmd),
+                Some(CommandRoute::InputPresets)
+            );
+        }
+        for cmd in [
+            CouchCommand::SetAutoSaveEnabled(true),
+            CouchCommand::LoadAutoSave,
+        ] {
+            assert_eq!(
+                dock.route_additive_command(&cmd),
+                Some(CommandRoute::SaveStates)
+            );
+        }
+        assert_eq!(
+            dock.route_additive_command(&CouchCommand::CaptureScreenshot),
+            Some(CommandRoute::Screenshot)
+        );
+        for cmd in [
+            CouchCommand::SetAnisotropic16x(true),
+            CouchCommand::SetDeband32Bit(true),
+            CouchCommand::SetFloatPrecision(true),
+            CouchCommand::SetRemasterLighting(false),
+            CouchCommand::SetHudSpriteUpscale(HudUpscaleMode::Smart2D),
+        ] {
+            assert_eq!(
+                dock.route_additive_command(&cmd),
+                Some(CommandRoute::VideoConfig)
+            );
+        }
+        assert_eq!(dock.route_additive_command(&CouchCommand::SetVsync(true)), None);
     }
 
     #[test]
@@ -1302,6 +1424,11 @@ mod tests {
             controls: None,
             accessories: None,
             smooth_motion: None,
+            enhancements: None,
+            controller_studio: None,
+            auto_save_enabled: false,
+            auto_save_card: None,
+            glyph_set: InputGlyphSet::default(),
         };
 
         // Run two frames so egui finishes layout measurement and texture uploads.

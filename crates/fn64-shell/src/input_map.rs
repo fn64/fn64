@@ -593,6 +593,14 @@ pub struct InputConfig {
     /// Hold-to-fast-forward keyboard hotkey for eligible offline sessions.
     #[serde(default)]
     pub fast_forward_key: FastForwardKey,
+    /// Rebindable screenshot keyboard hotkey. Defaults to `Some(KeyCode::F12)`
+    /// ONLY when `F12` is not bound to an N64 control; serializes `None` as
+    /// `"off"` so disabling persists cleanly across TOML reloads.
+    #[serde(
+        default = "crate::input_map::default_screenshot_key",
+        with = "crate::input_map::option_key_serde"
+    )]
+    pub screenshot_key: Option<KeyCode>,
     /// Sparse per-game controller profiles layered over global settings, keyed
     /// by canonical normalized ROM SHA-256 hex digest.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -628,6 +636,61 @@ pub(crate) fn default_stick_sensitivity() -> f32 {
 
 pub(crate) fn default_octagonal_gate() -> bool {
     true
+}
+
+pub(crate) fn default_screenshot_key() -> Option<KeyCode> {
+    Some(KeyCode::F12)
+}
+
+/// Custom serde for `Option<KeyCode>` so `None` persists as `"off"` in TOML
+/// while legacy `input.toml` files omitting the key still receive the default.
+pub(crate) mod option_key_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use winit::keyboard::KeyCode;
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<KeyCode>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(code) => serde::Serialize::serialize(code, serializer),
+            None => serializer.serialize_str("off"),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<KeyCode>, D::Error> {
+        use serde::de::IntoDeserializer;
+        let raw = String::deserialize(deserializer)?;
+        if raw.is_empty()
+            || raw.eq_ignore_ascii_case("off")
+            || raw.eq_ignore_ascii_case("disabled")
+        {
+            return Ok(None);
+        }
+        KeyCode::deserialize(raw.into_deserializer()).map(Some)
+    }
+}
+
+/// Built-in shell hotkeys reserved ahead of configurable shortcuts
+/// (`F1` quick drawer/overlay, `F2` legacy screenshot, `F3` HUD, `F11` fullscreen).
+const RESERVED_SHELL_KEYS: [KeyCode; 4] = [KeyCode::F1, KeyCode::F2, KeyCode::F3, KeyCode::F11];
+
+/// Whether `code` is free for a configurable shortcut: not reserved by a
+/// built-in shell hotkey (`F1`, `F2`, `F3`, `F11`) and not currently bound to
+/// any N64 button or analog stick direction (accounting for any active
+/// per-game input profile).
+pub fn shortcut_unbound(config: &InputConfig, code: KeyCode) -> bool {
+    !RESERVED_SHELL_KEYS.contains(&code)
+        && config.button_for_key(code).is_none()
+        && config.stick_axis(code).is_none()
+}
+
+/// Non-breaking default screenshot key: `Some(KeyCode::F12)` ONLY when `F12`
+/// is not already bound to an N64 control in `config`.
+pub fn default_screenshot_key_for(config: &InputConfig) -> Option<KeyCode> {
+    shortcut_unbound(config, KeyCode::F12).then_some(KeyCode::F12)
 }
 
 impl Default for InputConfig {
@@ -684,6 +747,7 @@ impl Default for InputConfig {
             right_stick: RightStickConfig::default(),
             mouse_routing: MouseRoutingConfig::default(),
             fast_forward_key: FastForwardKey::default(),
+            screenshot_key: default_screenshot_key(),
             game_profiles: BTreeMap::new(),
             active_game_id: None,
             persist: true,
@@ -898,10 +962,18 @@ impl InputConfig {
     /// configured key is currently bound to an N64 button or stick direction.
     pub fn effective_fast_forward_key(&self) -> Option<KeyCode> {
         let key = self.fast_forward_key.key_code()?;
-        if self.button_for_key(key).is_some() || self.stick_axis(key).is_some() {
+        if !shortcut_unbound(self, key) {
             return None;
         }
         Some(key)
+    }
+
+    /// Active screenshot keyboard hotkey, yielding `None` if disabled or if
+    /// the configured key (including the default `F12`) is bound to an N64
+    /// button or stick direction so existing user bindings are never stolen.
+    pub fn effective_screenshot_key(&self) -> Option<KeyCode> {
+        let key = self.screenshot_key?;
+        shortcut_unbound(self, key).then_some(key)
     }
     /// `~/.config/fn64/input.toml` (platform equivalent via `dirs`).
     pub fn path() -> Option<std::path::PathBuf> {
@@ -1944,5 +2016,74 @@ mod tests {
         assert!(cfg.has_active_game_profile());
         assert_eq!(cfg.button_for_key(KeyCode::KeyP), Some(BTN_START));
         assert!((cfg.effective_deadzone() - 0.22).abs() < 1e-6);
+    }
+
+    #[test]
+    fn shortcut_unbound_and_non_breaking_f12_screenshot_default() {
+        let mut cfg = InputConfig::default();
+        assert!(shortcut_unbound(&cfg, KeyCode::F12));
+        assert!(!shortcut_unbound(&cfg, KeyCode::KeyX));
+        assert!(!shortcut_unbound(&cfg, KeyCode::KeyW));
+        for reserved in [KeyCode::F1, KeyCode::F2, KeyCode::F3, KeyCode::F11] {
+            assert!(
+                !shortcut_unbound(&cfg, reserved),
+                "built-in shell key {reserved:?} must not report unbound"
+            );
+        }
+        assert_eq!(default_screenshot_key_for(&cfg), Some(KeyCode::F12));
+        assert_eq!(cfg.screenshot_key, Some(KeyCode::F12));
+        assert_eq!(cfg.effective_screenshot_key(), Some(KeyCode::F12));
+
+        // Binding F12 to an N64 button must never be stolen by the default F12 shortcut,
+        // and unbinding F12 restores the screenshot shortcut automatically.
+        cfg.bind_key(BindTarget::Button(N64Button::A), KeyCode::F12);
+        assert!(!shortcut_unbound(&cfg, KeyCode::F12));
+        assert_eq!(default_screenshot_key_for(&cfg), None);
+        assert_eq!(cfg.screenshot_key, Some(KeyCode::F12));
+        assert_eq!(cfg.effective_screenshot_key(), None);
+        cfg.unbind_key(BindTarget::Button(N64Button::A));
+        assert!(shortcut_unbound(&cfg, KeyCode::F12));
+        assert_eq!(cfg.effective_screenshot_key(), Some(KeyCode::F12));
+
+        // Built-in shell keys cannot be hijacked via screenshot_key either.
+        cfg.screenshot_key = Some(KeyCode::F1);
+        assert_eq!(cfg.effective_screenshot_key(), None);
+
+        // Rebinding screenshot_key to an unbound key works; disabling persists as "off".
+        cfg.screenshot_key = Some(KeyCode::F10);
+        assert_eq!(cfg.effective_screenshot_key(), Some(KeyCode::F10));
+        cfg.screenshot_key = None;
+        let text = toml::to_string_pretty(&cfg).expect("serialize disabled screenshot key");
+        assert!(
+            text.contains("screenshot_key = \"off\""),
+            "expected explicit off sentinel in TOML:\n{text}"
+        );
+        let reloaded: InputConfig =
+            toml::from_str(&text).expect("deserialize disabled screenshot key");
+        assert_eq!(reloaded.screenshot_key, None);
+        assert_eq!(reloaded.effective_screenshot_key(), None);
+    }
+
+    #[test]
+    fn legacy_input_toml_without_screenshot_key_preserves_f12_across_unbind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.toml");
+
+        // Case 1: legacy file without screenshot_key and F12 unbound -> defaults to F12.
+        std::fs::write(&path, "deadzone = 0.2\n").unwrap();
+        let loaded_free = InputConfig::load_in(Some(dir.path()));
+        assert_eq!(loaded_free.screenshot_key, Some(KeyCode::F12));
+        assert_eq!(loaded_free.effective_screenshot_key(), Some(KeyCode::F12));
+
+        // Case 2: legacy file where user already bound F12 to N64 A -> suppressed dynamically
+        // at runtime without overwriting screenshot_key, so unbinding F12 restores it.
+        std::fs::write(&path, "[keyboard]\nA = \"F12\"\n").unwrap();
+        let mut loaded_bound = InputConfig::load_in(Some(dir.path()));
+        assert!(!shortcut_unbound(&loaded_bound, KeyCode::F12));
+        assert_eq!(loaded_bound.screenshot_key, Some(KeyCode::F12));
+        assert_eq!(loaded_bound.effective_screenshot_key(), None);
+        loaded_bound.unbind_key(BindTarget::Button(N64Button::A));
+        assert!(shortcut_unbound(&loaded_bound, KeyCode::F12));
+        assert_eq!(loaded_bound.effective_screenshot_key(), Some(KeyCode::F12));
     }
 }

@@ -319,3 +319,308 @@ pub(super) fn hline(ui: &Ui, rect: Rect, y: f32) {
         Stroke::new(1.0, HAIRLINE),
     );
 }
+
+/// Direction emitted by [`stepper_row`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StepperDelta {
+    Decrement,
+    Increment,
+}
+
+impl StepperDelta {
+    #[allow(dead_code)]
+    pub(super) const fn signed_step(self) -> i8 {
+        match self {
+            Self::Decrement => -1,
+            Self::Increment => 1,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn apply_u8(self, value: u8, step: u8, min: u8, max: u8) -> u8 {
+        match self {
+            Self::Decrement => value.saturating_sub(step).max(min),
+            Self::Increment => value.saturating_add(step).min(max),
+        }
+    }
+}
+
+/// Shared Obsidian Cinema section container card with title and optional
+/// 1-line muted subtitle.
+#[allow(dead_code)]
+pub(super) fn section_card(
+    ui: &mut Ui,
+    title: &str,
+    subtitle: Option<&str>,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(RichText::new(title).font(ui_semibold(13.0)).color(TEXT));
+        if let Some(sub) = subtitle {
+            ui.label(RichText::new(sub).font(ui_regular(11.5)).color(TEXT_MUTED));
+        }
+        ui.add_space(4.0);
+        add_contents(ui);
+    });
+}
+
+/// Shared Obsidian Cinema one-way toggle row: paints a crisp vector capsule
+/// switch and returns `Some(!checked)` when activated while `enabled == true`.
+#[allow(dead_code)]
+pub(super) fn toggle_row(
+    ui: &mut Ui,
+    label: &str,
+    subtitle: Option<&str>,
+    checked: bool,
+    enabled: bool,
+) -> Option<bool> {
+    let mut toggled = None;
+    let fill = if enabled { SURFACE_ELEVATED } else { SURFACE };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        RichText::new(label)
+                            .font(ui_medium(13.0))
+                            .color(if enabled { TEXT } else { TEXT_MUTED }),
+                    );
+                    if let Some(sub) = subtitle {
+                        ui.label(RichText::new(sub).font(ui_regular(11.5)).color(TEXT_MUTED));
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let sense = if enabled {
+                        Sense::CLICK | Sense::FOCUSABLE
+                    } else {
+                        Sense::hover()
+                    };
+                    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, 18.0), sense);
+                    let track_fill = if !enabled {
+                        SURFACE
+                    } else if checked {
+                        READY
+                    } else {
+                        RAISED
+                    };
+                    let track_stroke = if response.has_focus() {
+                        Stroke::new(1.5, FOCUS_RING)
+                    } else if enabled && response.hovered() {
+                        Stroke::new(1.0, HAIRLINE_STRONG)
+                    } else {
+                        Stroke::new(1.0, HAIRLINE)
+                    };
+                    ui.painter().rect(
+                        rect,
+                        CornerRadius::same(9),
+                        track_fill,
+                        track_stroke,
+                        StrokeKind::Inside,
+                    );
+                    let knob_x = if checked {
+                        rect.right() - 9.0
+                    } else {
+                        rect.left() + 9.0
+                    };
+                    let knob_color = if !enabled {
+                        TEXT_MUTED
+                    } else if checked {
+                        CANVAS
+                    } else {
+                        TEXT_SECONDARY
+                    };
+                    ui.painter()
+                        .circle_filled(Pos2::new(knob_x, rect.center().y), 6.0, knob_color);
+
+                    let keyboard_activate = enabled
+                        && response.has_focus()
+                        && ui.input(|i| {
+                            i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)
+                        });
+                    if enabled && (response.clicked() || keyboard_activate) {
+                        toggled = Some(!checked);
+                    }
+                });
+            });
+        });
+    toggled
+}
+
+/// Shared Obsidian Cinema compact stepper row (`-` / value / `+`) returning
+/// [`StepperDelta`] when a bound-enabled step button is activated.
+#[allow(dead_code)]
+pub(super) fn stepper_row(
+    ui: &mut Ui,
+    label: &str,
+    value_label: &str,
+    can_decrement: bool,
+    can_increment: bool,
+    enabled: bool,
+) -> Option<StepperDelta> {
+    let mut delta = None;
+    let fill = if enabled { SURFACE_ELEVATED } else { SURFACE };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(label)
+                        .font(ui_medium(13.0))
+                        .color(if enabled { TEXT } else { TEXT_MUTED }),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let plus = ui.add_enabled(
+                        enabled && can_increment,
+                        egui::Button::new(RichText::new("+").font(mono_medium(13.0)).color(TEXT))
+                            .fill(RAISED)
+                            .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(26.0, 24.0)),
+                    );
+                    if plus.clicked() {
+                        delta = Some(StepperDelta::Increment);
+                    }
+                    ui.label(
+                        RichText::new(value_label)
+                            .font(mono_medium(12.5))
+                            .color(if enabled { TEXT } else { TEXT_MUTED }),
+                    );
+                    let minus = ui.add_enabled(
+                        enabled && can_decrement,
+                        egui::Button::new(RichText::new("-").font(mono_medium(13.0)).color(TEXT))
+                            .fill(RAISED)
+                            .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(26.0, 24.0)),
+                    );
+                    if minus.clicked() {
+                        delta = Some(StepperDelta::Decrement);
+                    }
+                });
+            });
+        });
+    delta
+}
+
+#[cfg(test)]
+mod primitive_tests {
+    use super::*;
+
+    #[test]
+    fn stepper_delta_clamps_within_bounds() {
+        assert_eq!(StepperDelta::Decrement.signed_step(), -1);
+        assert_eq!(StepperDelta::Increment.signed_step(), 1);
+        assert_eq!(StepperDelta::Decrement.apply_u8(5, 1, 5, 25), 5);
+        assert_eq!(StepperDelta::Decrement.apply_u8(12, 1, 5, 25), 11);
+        assert_eq!(StepperDelta::Increment.apply_u8(25, 1, 5, 25), 25);
+        assert_eq!(StepperDelta::Increment.apply_u8(12, 1, 5, 25), 13);
+    }
+
+    #[test]
+    fn section_card_toggle_row_and_stepper_row_render_cleanly() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply_couch_theme(&ctx);
+        let mut toggle_enabled_result = None;
+        let mut toggle_disabled_result = None;
+        let mut stepper_result = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                section_card(ui, "Core Clarity", Some("Subtle per-pixel controls"), |ui| {
+                    toggle_enabled_result = toggle_row(
+                        ui,
+                        "16x Anisotropic Filtering",
+                        Some("Crisp roads and floors"),
+                        true,
+                        true,
+                    );
+                    toggle_disabled_result = toggle_row(
+                        ui,
+                        "Remaster Lighting",
+                        Some("Requires hardware backend"),
+                        false,
+                        false,
+                    );
+                    stepper_result = stepper_row(ui, "Deadzone", "15%", true, true, true);
+                });
+            });
+        });
+        output.textures_delta.clear();
+        assert!(!output.shapes.is_empty());
+        assert_eq!(toggle_enabled_result, None);
+        assert_eq!(toggle_disabled_result, None);
+        assert_eq!(stepper_result, None);
+    }
+
+    #[test]
+    fn toggle_row_emits_new_value_on_click_and_ignores_when_disabled() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply_couch_theme(&ctx);
+        let mut toggle_rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let start = ui.cursor().min;
+                let _ = toggle_row(ui, "Auto-Save", None, false, true);
+                let end = ui.cursor().min;
+                toggle_rect = Rect::from_min_max(start, Pos2::new(ui.max_rect().right(), end.y));
+            });
+        });
+        out.textures_delta.clear();
+        // Click near the right edge where the pill switch sits.
+        let click_pos = Pos2::new(toggle_rect.right() - 24.0, toggle_rect.center().y);
+        let click_input = |pressed| egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut out = ctx.run_ui(click_input(true), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = toggle_row(ui, "Auto-Save", None, false, true);
+            });
+        });
+        out.textures_delta.clear();
+        let mut enabled_emit = None;
+        let mut out = ctx.run_ui(click_input(false), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                enabled_emit = toggle_row(ui, "Auto-Save", None, false, true);
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(enabled_emit, Some(true));
+
+        let mut out = ctx.run_ui(click_input(true), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = toggle_row(ui, "Auto-Save", None, false, false);
+            });
+        });
+        out.textures_delta.clear();
+        let mut disabled_emit = None;
+        let mut out = ctx.run_ui(click_input(false), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                disabled_emit = toggle_row(ui, "Auto-Save", None, false, false);
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(disabled_emit, None);
+    }
+}

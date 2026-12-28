@@ -131,6 +131,73 @@ fn gate_game_pad_input(
     }
 }
 
+/// Minimal delegation seam allowing the controller studio to
+/// intercept keyboard or gamepad presses during interactive button remapping
+/// without modifying `window.rs`.
+#[allow(dead_code)]
+pub(crate) trait RemapCaptureHook {
+    fn is_listening(&self) -> bool {
+        false
+    }
+
+    fn on_key_press(&mut self, _config: &mut InputConfig, _code: KeyCode) -> bool {
+        false
+    }
+
+    fn on_pad_press(&mut self, _config: &mut InputConfig, _button: gilrs::Button) -> bool {
+        false
+    }
+
+    fn poll(&mut self, _now: Instant) -> bool {
+        false
+    }
+}
+
+/// Default no-op [`RemapCaptureHook`] preserving existing gameplay and drawer
+/// behavior until the interactive remapper is installed.
+#[derive(Debug, Default)]
+pub(crate) struct NoopRemapCaptureHook;
+
+impl RemapCaptureHook for NoopRemapCaptureHook {}
+
+/// Action returned by [`AutoSaveScreenshotHook`] to the window loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum AutoSaveScreenshotAction {
+    None,
+    CaptureScreenshot,
+    TriggerAutoSave,
+}
+
+/// Minimal delegation seam allowing periodic/on-exit auto-save and rebindable
+/// screenshot hotkeys to hook into the window lifecycle without
+/// modifying `window.rs`.
+#[allow(dead_code)]
+pub(crate) trait AutoSaveScreenshotHook {
+    fn on_periodic_tick(&mut self, _now: Instant, _in_match: bool) -> AutoSaveScreenshotAction {
+        AutoSaveScreenshotAction::None
+    }
+
+    fn on_exit(&mut self, _in_match: bool) -> AutoSaveScreenshotAction {
+        AutoSaveScreenshotAction::None
+    }
+
+    fn on_screenshot_hotkey(
+        &mut self,
+        _config: &InputConfig,
+        _code: KeyCode,
+    ) -> AutoSaveScreenshotAction {
+        AutoSaveScreenshotAction::None
+    }
+}
+
+/// Default no-op [`AutoSaveScreenshotHook`] preserving existing gameplay and
+/// hotkey behavior until the auto-save and screenshot controller is installed.
+#[derive(Debug, Default)]
+pub(crate) struct NoopAutoSaveScreenshotHook;
+
+impl AutoSaveScreenshotHook for NoopAutoSaveScreenshotHook {}
+
 pub(super) struct WindowApp {
     session: Option<EmuSession>,
     joined: Option<std::thread::Result<ExitReport>>,
@@ -171,6 +238,8 @@ pub(super) struct WindowApp {
     frame_presenter: Option<crate::zoom_fill::FramePresenter>,
     screenshotter: crate::screenshot::Screenshotter,
     screenshot_dir: std::path::PathBuf,
+    remap_capture_hook: Box<dyn RemapCaptureHook>,
+    auto_save_screenshot_hook: Box<dyn AutoSaveScreenshotHook>,
     /// Taken from the mailbox, not yet presented.
     pending: Option<FramePayload>,
     /// Presentation-only host display pacer (`Native` / `30` / `60` / `120` Hz)
@@ -407,6 +476,8 @@ impl WindowApp {
             frame_presenter: None,
             screenshotter: crate::screenshot::Screenshotter::new(),
             screenshot_dir: ready.screenshot_dir,
+            remap_capture_hook: Box::new(NoopRemapCaptureHook),
+            auto_save_screenshot_hook: Box::new(NoopAutoSaveScreenshotHook),
             pending: None,
             display_pacer,
             motion: motion::WindowMotionController::new(),
@@ -561,6 +632,7 @@ impl WindowApp {
     /// The player closes the game. `fn64-emu` decides whether that loses
     /// anything they have not read about: see `Shell::may_leave`.
     pub(super) fn close(&mut self, path: &'static str) {
+        let _ = self.auto_save_screenshot_hook.on_exit(self.netplay_active);
         if self.restart.close(path) {
             self.leave(path);
         }
@@ -1558,6 +1630,11 @@ impl WindowApp {
                 controls: Some(controls),
                 accessories: Some(accessories),
                 smooth_motion: Some(self.motion.drawer_state(&self.video)),
+                enhancements: None,
+                controller_studio: None,
+                auto_save_enabled: false,
+                auto_save_card: None,
+                glyph_set: fn64_ui::couch::InputGlyphSet::default(),
             },
         );
         if repaint {
@@ -2071,7 +2148,27 @@ impl WindowApp {
             | CouchCommand::ChooseModProfile { .. }
             | CouchCommand::ApproveAndLaunchModProfile
             | CouchCommand::LaunchUnmodifiedFromModPreview
-            | CouchCommand::DismissModProfilePreview => return,
+            | CouchCommand::DismissModProfilePreview
+            | CouchCommand::CompleteFtue
+            | CouchCommand::SkipFtue
+            | CouchCommand::OpenJoinModal
+            | CouchCommand::CloseJoinModal
+            | CouchCommand::CaptureScreenshot
+            | CouchCommand::SetAutoSaveEnabled(_)
+            | CouchCommand::LoadAutoSave
+            | CouchCommand::SelectControllerPreset(_)
+            | CouchCommand::BeginButtonRemap(_)
+            | CouchCommand::CancelButtonRemap
+            | CouchCommand::BeginStickCalibration
+            | CouchCommand::ResetStickCalibration
+            | CouchCommand::SetStickDeadzonePercent(_)
+            | CouchCommand::SetRumbleEnabled(_)
+            | CouchCommand::SetAnisotropic16x(_)
+            | CouchCommand::SetDeband32Bit(_)
+            | CouchCommand::SetFloatPrecision(_)
+            | CouchCommand::SetRemasterLighting(_)
+            | CouchCommand::SetHudSpriteUpscale(_)
+            | CouchCommand::ConfirmCustomRelay(_) => return,
         }
         self.request_redraw_if_visible();
     }
@@ -2491,7 +2588,25 @@ impl WindowApp {
             }
         }
         // Shell chords, never game input, checked ahead of `pad.apply`.
+        if pressed
+            && self.remap_capture_hook.is_listening()
+            && self.remap_capture_hook.on_key_press(&mut self.config, code)
+        {
+            self.invalidate_present_cache();
+            self.request_redraw_if_visible();
+            return;
+        }
         if code == KeyCode::F2 && pressed {
+            self.save_screenshot();
+            return;
+        }
+        if pressed
+            && !self.overlay.open
+            && self
+                .auto_save_screenshot_hook
+                .on_screenshot_hotkey(&self.config, code)
+                == AutoSaveScreenshotAction::CaptureScreenshot
+        {
             self.save_screenshot();
             return;
         }
@@ -2709,9 +2824,20 @@ impl WindowApp {
         self.overlay.poll_gamepads(&mut self.gamepads);
         let pad_capture_active = matches!(self.overlay.capture, Some(Capture::Pad(_)));
         let pad_press = self.gamepads.take_pressed();
+        if self.remap_capture_hook.poll(Instant::now()) {
+            self.request_redraw_if_visible();
+        }
         if pad_capture_active {
             if let Some(button) = pad_press {
                 self.overlay.apply_pad_capture(&mut self.config, button);
+            }
+            let _ = self.gamepads.poll_ui_nav(Instant::now(), false);
+        } else if self.remap_capture_hook.is_listening() {
+            if let Some(button) = pad_press {
+                if self.remap_capture_hook.on_pad_press(&mut self.config, button) {
+                    self.invalidate_present_cache();
+                    self.request_redraw_if_visible();
+                }
             }
             let _ = self.gamepads.poll_ui_nav(Instant::now(), false);
         } else {
@@ -2801,6 +2927,13 @@ impl WindowApp {
             self.request_redraw_if_visible();
         }
         let now = Instant::now();
+        if self
+            .auto_save_screenshot_hook
+            .on_periodic_tick(now, self.netplay_active)
+            == AutoSaveScreenshotAction::CaptureScreenshot
+        {
+            self.save_screenshot();
+        }
         let mut next_wake = now + GAMEPAD_POLL;
         if self.video.is_auto_resolution() {
             if let Some(decision) = self.auto_scale.poll(now) {

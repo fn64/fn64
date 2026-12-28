@@ -1452,6 +1452,7 @@ impl RomDropApp {
                 .or(connecting.then_some("Connecting to the relay…"))
                 .or(self.status.as_deref()),
             error: self.error.as_deref(),
+            ..CouchHomeSnapshot::default()
         };
         let frame = self
             .couch

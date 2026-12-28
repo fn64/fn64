@@ -153,20 +153,24 @@ pub(super) fn draw_quick_drawer(
             }
             QuickSubview::Display => {
                 draw_solo_screen(ui, snapshot, commands);
-                draw_visuals_display_controls(ui, snapshot, commands);
+                if !super::enhancements_panel::draw(ui, snapshot, commands) {
+                    draw_visuals_display_controls(ui, snapshot, commands);
+                }
             }
             QuickSubview::ControllersAndPaks => {
-                if let Some(controls) = snapshot.controls {
-                    draw_controls_body(ui, controls, commands);
-                } else {
-                    ui.label(
-                        RichText::new("Controller settings are not available in this session.")
-                            .color(TEXT_MUTED),
-                    );
-                }
-                if let Some(accessories) = snapshot.accessories.as_ref() {
-                    ui.add_space(10.0);
-                    draw_accessories_body(ui, accessories, commands);
+                if !super::controller_panel::draw(ui, snapshot, commands) {
+                    if let Some(controls) = snapshot.controls {
+                        draw_controls_body(ui, controls, commands);
+                    } else {
+                        ui.label(
+                            RichText::new("Controller settings are not available in this session.")
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                    if let Some(accessories) = snapshot.accessories.as_ref() {
+                        ui.add_space(10.0);
+                        draw_accessories_body(ui, accessories, commands);
+                    }
                 }
             }
             QuickSubview::ModsAndTextures => {
@@ -1395,7 +1399,7 @@ fn draw_solo_screen(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec
         });
 }
 
-fn draw_visuals_display_controls(
+pub(super) fn draw_visuals_display_controls(
     ui: &mut Ui,
     snapshot: &GameSnapshot<'_>,
     commands: &mut Vec<CouchCommand>,
@@ -1552,7 +1556,7 @@ fn draw_visuals_display_controls(
     }
 }
 
-fn draw_smooth_motion_card(
+pub(super) fn draw_smooth_motion_card(
     ui: &mut Ui,
     sm: super::model::SmoothMotionState<'_>,
     commands: &mut Vec<CouchCommand>,
@@ -2156,7 +2160,7 @@ fn draw_controls_section(
     .show(ui, |ui| draw_controls_body(ui, controls, commands));
 }
 
-fn draw_controls_body(
+pub(super) fn draw_controls_body(
     ui: &mut Ui,
     controls: ControlsState<'_>,
     commands: &mut Vec<CouchCommand>,
@@ -2298,7 +2302,7 @@ fn draw_accessories_section(
     .show(ui, |ui| draw_accessories_body(ui, accessories, commands));
 }
 
-fn draw_accessories_body(
+pub(super) fn draw_accessories_body(
     ui: &mut Ui,
     accessories: &AccessoriesState<'_>,
     commands: &mut Vec<CouchCommand>,
