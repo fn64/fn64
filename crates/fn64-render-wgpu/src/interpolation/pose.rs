@@ -417,6 +417,14 @@ pub fn shortest_arc_slerp_f64(
     {
         return Err(InterpSkipReason::NonFiniteInput);
     }
+    let norm0 = (q0[0] * q0[0] + q0[1] * q0[1] + q0[2] * q0[2] + q0[3] * q0[3]).sqrt();
+    let norm1 = (q1[0] * q1[0] + q1[1] * q1[1] + q1[2] * q1[2] + q1[3] * q1[3]).sqrt();
+    if !norm0.is_finite() || !norm1.is_finite() {
+        return Err(InterpSkipReason::NonFiniteInput);
+    }
+    if (norm0 - 1.0).abs() > 1e-4 || (norm1 - 1.0).abs() > 1e-4 {
+        return Err(InterpSkipReason::SingularMatrix);
+    }
     let angle = quat_angular_distance_rad_f64(q0, q1);
     if !angle.is_finite() {
         return Err(InterpSkipReason::NonFiniteInput);
@@ -626,21 +634,35 @@ fn is_mat4_finite_f64(m: &[[f64; 4]; 4]) -> bool {
 }
 
 fn relative_max_entry_error(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> f64 {
-    let mut max_diff = 0.0f64;
-    let mut max_mag = 1.0f64;
-    for r in 0..4 {
-        for c in 0..4 {
-            let d = (a[r][c] - b[r][c]).abs();
-            if d > max_diff {
-                max_diff = d;
-            }
-            let mag = a[r][c].abs().max(b[r][c].abs());
-            if mag > max_mag {
-                max_mag = mag;
-            }
+    // Normalize the upper 3x3 linear basis independently of the translation
+    // column and projective bottom row so a large world translation can never
+    // dilute or mask rotation/scale/shear reconstruction residuals.
+    let mut upper_diff = 0.0f64;
+    let mut upper_mag = 1.0f64;
+    for r in 0..3 {
+        for c in 0..3 {
+            upper_diff = upper_diff.max((a[r][c] - b[r][c]).abs());
+            upper_mag = upper_mag.max(a[r][c].abs().max(b[r][c].abs()));
         }
     }
-    max_diff / max_mag
+
+    let mut trans_diff = 0.0f64;
+    let mut trans_mag = 1.0f64;
+    for r in 0..3 {
+        trans_diff = trans_diff.max((a[r][3] - b[r][3]).abs());
+        trans_mag = trans_mag.max(a[r][3].abs().max(b[r][3].abs()));
+    }
+
+    let mut bottom_diff = 0.0f64;
+    let mut bottom_mag = 1.0f64;
+    for c in 0..4 {
+        bottom_diff = bottom_diff.max((a[3][c] - b[3][c]).abs());
+        bottom_mag = bottom_mag.max(a[3][c].abs().max(b[3][c].abs()));
+    }
+
+    (upper_diff / upper_mag)
+        .max(trans_diff / trans_mag)
+        .max(bottom_diff / bottom_mag)
 }
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {

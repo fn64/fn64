@@ -329,6 +329,52 @@ pub fn plan_frame_pair(
     }
 }
 
+fn check_single_snapshot_hazards(
+    snap: &FrameSnapshot,
+    policy: &MotionGuardPolicy,
+) -> Result<(), InterpSkipReason> {
+    if snap.flags.device_lost_or_reset || snap.flags.rollback_or_state_load {
+        return Err(InterpSkipReason::RollbackOrDeviceReset);
+    }
+    if snap.flags.settings_or_texture_gen_changed {
+        return Err(InterpSkipReason::StaleEpochOrSettingsChanged);
+    }
+    if snap.flags.capture_limit_latched
+        || snap.source_triangle_count() > policy.max_source_triangles
+        || snap.loaded_vertex_count() > policy.max_loaded_vertices
+        || snap.draws.len() > policy.max_matrix_records
+        || snap.estimated_metadata_bytes > policy.max_metadata_bytes
+    {
+        return Err(InterpSkipReason::CaptureBudgetExceeded);
+    }
+    if snap.flags.fallback_or_lle_occurred {
+        return Err(InterpSkipReason::FallbackOrLleOccurred);
+    }
+    if snap.flags.is_interlaced_serrated || snap.flags.field_parity.is_some() {
+        return Err(InterpSkipReason::InterlacedFieldDeclined);
+    }
+    if !snap.flags.has_clear_seed
+        || snap.flags.has_previous_frame_dependency
+        || snap.flags.has_unmatched_writes
+        || snap.flags.has_partial_background
+    {
+        return Err(InterpSkipReason::MissingClearSeedOrPreviousFrameDep);
+    }
+    if snap.flags.has_sampled_render_target_feedback || snap.flags.has_read_after_write {
+        return Err(InterpSkipReason::FramebufferFeedbackOrReadAfterWrite);
+    }
+    if snap.flags.has_cpu_overlay_patch || snap.flags.has_translucent_or_mixed_order_hud {
+        return Err(InterpSkipReason::ProtectedOverlayHazard);
+    }
+    if !matches!(
+        snap.camera_key.depth_regime,
+        DepthRegime::FreshClearedZBuffer { .. }
+    ) {
+        return Err(InterpSkipReason::DepthRegimeUnsupportedOrChanged);
+    }
+    Ok(())
+}
+
 fn plan_frame_pair_inner(
     prev: Arc<FrameSnapshot>,
     curr: Arc<FrameSnapshot>,
@@ -363,42 +409,9 @@ fn plan_frame_pair_inner(
         return Err(InterpSkipReason::NonMonotonicTimestamp);
     }
 
-    // 2. Capture caps (triangles, vertices, matrix records, metadata bytes).
-    for snap in [&prev, &curr] {
-        if snap.source_triangle_count() > policy.max_source_triangles
-            || snap.loaded_vertex_count() > policy.max_loaded_vertices
-            || snap.draws.len() > policy.max_matrix_records
-            || snap.estimated_metadata_bytes > policy.max_metadata_bytes
-        {
-            return Err(InterpSkipReason::CaptureBudgetExceeded);
-        }
-    }
-
-    // 3. Interlaced / serration decline in V1.
-    if prev.flags.is_interlaced_serrated
-        || curr.flags.is_interlaced_serrated
-        || prev.flags.field_parity.is_some()
-        || curr.flags.field_parity.is_some()
-    {
-        return Err(InterpSkipReason::InterlacedFieldDeclined);
-    }
-
-    // 4. Pass seed, feedback, depth, and protected overlay hazards.
-    for snap in [&prev, &curr] {
-        if !snap.flags.has_clear_seed
-            || snap.flags.has_previous_frame_dependency
-            || snap.flags.has_unmatched_writes
-            || snap.flags.has_partial_background
-        {
-            return Err(InterpSkipReason::MissingClearSeedOrPreviousFrameDep);
-        }
-        if snap.flags.has_sampled_render_target_feedback || snap.flags.has_read_after_write {
-            return Err(InterpSkipReason::FramebufferFeedbackOrReadAfterWrite);
-        }
-        if snap.flags.has_cpu_overlay_patch || snap.flags.has_translucent_or_mixed_order_hud {
-            return Err(InterpSkipReason::ProtectedOverlayHazard);
-        }
-    }
+    // 2. Per-snapshot capture caps, interlace, seed, feedback, overlay, and depth hazards.
+    check_single_snapshot_hazards(&prev, policy)?;
+    check_single_snapshot_hazards(&curr, policy)?;
     match (prev.camera_key.depth_regime, curr.camera_key.depth_regime) {
         (
             DepthRegime::FreshClearedZBuffer { clear_value: a },
@@ -545,6 +558,15 @@ fn plan_frame_pair_inner(
                 {
                     return Err(InterpSkipReason::ProjectionChanged);
                 }
+                let (Some(prev_cam_view), Some(curr_cam_view)) =
+                    (prev.camera_view, curr.camera_view)
+                else {
+                    return Err(InterpSkipReason::PerspectiveDistortionOrOpaqueProduct);
+                };
+                if !mat4_exact_bits_eq(pv, prev_cam_view) || !mat4_exact_bits_eq(cv, curr_cam_view)
+                {
+                    return Err(InterpSkipReason::DrawViewMatrixMismatch);
+                }
                 if let Some(cap) = pcap {
                     verify_mvp_factorization(pp, pv, pm, cap, policy.mvp_verification_tol)?;
                 }
@@ -685,15 +707,18 @@ fn plan_frame_pair_inner(
         });
     }
 
-    // Verify no despawned draw was left unmatched in `prev` and check match ratio.
-    let total_unique = prev_active_count.max(curr_active_count);
-    if total_unique > 0 {
-        let ratio = (matched_count as f64) / (total_unique as f64);
-        if ratio < policy.min_match_ratio {
-            return Err(InterpSkipReason::MatchRatioBelowThreshold);
-        }
-    }
+    // Verify no despawned draw was left unmatched in `prev` (consistent with
+    // spawn handling: report `UnmatchedDraw` under V1 100% 1:1 policy, or
+    // `MatchRatioBelowThreshold` when a relaxed ratio threshold is breached).
     if matched_count != prev_active_count {
+        if policy.min_match_ratio < 1.0 {
+            let total_unique = prev_active_count.max(curr_active_count);
+            if total_unique > 0
+                && (matched_count as f64) / (total_unique as f64) < policy.min_match_ratio
+            {
+                return Err(InterpSkipReason::MatchRatioBelowThreshold);
+            }
+        }
         return Err(InterpSkipReason::UnmatchedDraw);
     }
 
@@ -881,18 +906,18 @@ impl MotionPlanner {
 
         self.latest_overlay_rev = snapshot.overlay_rev;
 
-        // Control / epoch break or explicit cut immediately invalidates history.
-        if snapshot.flags.device_lost_or_reset || snapshot.flags.rollback_or_state_load {
-            self.reset_with_reason(InterpSkipReason::RollbackOrDeviceReset);
-            return PlannerIngestOutcome::PairRejected {
-                reason: InterpSkipReason::RollbackOrDeviceReset,
-            };
+        // ALL per-field frame-level hazards and epoch breaks must run on EVERY
+        // ingested field BEFORE the duplicate-scene / HUD-only preservation path
+        // so an off-beat translucent HUD, CPU overlay patch, LLE fallback,
+        // capture cap, feedback/RAW, or interlace immediately drops `active_pair`.
+        if let Err(reason) = check_single_snapshot_hazards(&snapshot, &self.policy) {
+            self.reset_with_reason(reason);
+            return PlannerIngestOutcome::PairRejected { reason };
         }
-        if snapshot.flags.settings_or_texture_gen_changed
-            || self
-                .curr_scene
-                .as_ref()
-                .is_some_and(|c| c.epoch != snapshot.epoch)
+        if self
+            .curr_scene
+            .as_ref()
+            .is_some_and(|c| c.epoch != snapshot.epoch)
         {
             self.reset_with_reason(InterpSkipReason::StaleEpochOrSettingsChanged);
             self.curr_scene = Some(snapshot);

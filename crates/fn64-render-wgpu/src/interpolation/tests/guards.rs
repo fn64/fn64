@@ -249,36 +249,198 @@ fn camera_yaw_translated_camera_occluded_and_orbit_scenes_match_f64_oracle_and_g
                 }
             }
 
-            // Golden manifest determinism check: two independent renders produce
-            // identical pinned manifest digests.
-            let fb_a = script.oracle_render_framebuffer(0.5, true);
-            let fb_b = script.oracle_render_framebuffer(0.5, true);
+            // Pin exact literal golden manifest SHA-256 digests (spec §5.1/§5.2;
+            // never auto-bless a mismatch).
+            let fb = script.oracle_render_framebuffer(0.5, true);
             let canonical_verts: Vec<[i16; 3]> = script
                 .objects
                 .iter()
                 .flat_map(|o| o.local_vertices.iter().map(|v| v.position))
                 .collect();
-            let m_a = OracleManifest::compute(
+            let manifest = OracleManifest::compute(
                 SCENE_FORMAT_VERSION,
                 script.seed,
                 script.width,
                 script.height,
                 &canonical_verts,
-                &fb_a,
+                &fb,
             );
-            let m_b = OracleManifest::compute(
-                SCENE_FORMAT_VERSION,
-                script.seed,
-                script.width,
-                script.height,
-                &canonical_verts,
-                &fb_b,
-            );
-            assert_eq!(m_a, m_b);
-            assert_eq!(m_a.canonical_vertices_sha256.len(), 64);
-            assert_eq!(m_a.interior_sha256.len(), 64);
+            assert_golden_manifest(script.name, &manifest);
         }
     }
+
+    // Also verify pinned golden manifests for the two discriminating scenes across all 4 seeds.
+    for &seed in &ORACLE_SEEDS {
+        for script in [
+            scene_discriminating_translation_midpoint(seed),
+            scene_discriminating_rotation_arm(seed),
+        ] {
+            let fb = script.oracle_render_framebuffer(0.5, true);
+            let canonical_verts: Vec<[i16; 3]> = script
+                .objects
+                .iter()
+                .flat_map(|o| o.local_vertices.iter().map(|v| v.position))
+                .collect();
+            let manifest = OracleManifest::compute(
+                SCENE_FORMAT_VERSION,
+                script.seed,
+                script.width,
+                script.height,
+                &canonical_verts,
+                &fb,
+            );
+            assert_golden_manifest(script.name, &manifest);
+        }
+    }
+}
+
+/// Pinned literal golden SHA-256 manifests (`script_version = 1`, `oracle_version = 1`,
+/// `320x240`, `alpha = 0.5`) for all 5 synthetic scenes across fixed seeds `0, 1, 17, 65537`.
+const GOLDEN_ORACLE_MANIFESTS: &[(&str, u64, &str, &str)] = &[
+    (
+        "camera_only_yaw",
+        0,
+        "c006f0b38cf54bccbcf9899d6fa7853d8e685a958e5f22fba6edda2ac763b8e9",
+        "39f502b81f64947627034d56a9d19ba998025ed64b651978dc64fa7a289cc793",
+    ),
+    (
+        "camera_only_yaw",
+        1,
+        "117085ff90638e03a97ab4b0a2c91de8edd7ee58e283ad379f14b97d507dc938",
+        "39f502b81f64947627034d56a9d19ba998025ed64b651978dc64fa7a289cc793",
+    ),
+    (
+        "camera_only_yaw",
+        17,
+        "44248351c7c341de4950ebac217c052d4ce6537172e1846756114066a4260297",
+        "39f502b81f64947627034d56a9d19ba998025ed64b651978dc64fa7a289cc793",
+    ),
+    (
+        "camera_only_yaw",
+        65537,
+        "53e692d41316209e4ab9bceabc965cfb33acffdac7c4211f4e1b027290177450",
+        "39f502b81f64947627034d56a9d19ba998025ed64b651978dc64fa7a289cc793",
+    ),
+    (
+        "translated_camera_and_occluded_markers",
+        0,
+        "0ce17de1316c321b349034aedaf03b909ed1266466d0bfed7c22ad1c0398e8fb",
+        "373fde6e5d3d578716236ace6dd6b68d73f7570dd2ad9a502bac9b00396976d4",
+    ),
+    (
+        "translated_camera_and_occluded_markers",
+        1,
+        "2f318e1214425a30efa5b9ee547e58ee394bc1d8db964e04baccacf6d63f1fcb",
+        "373fde6e5d3d578716236ace6dd6b68d73f7570dd2ad9a502bac9b00396976d4",
+    ),
+    (
+        "translated_camera_and_occluded_markers",
+        17,
+        "ad70442ee0b3e0a1fc58508b6748ff03961f2375733b4c4257a185f68bf24e71",
+        "373fde6e5d3d578716236ace6dd6b68d73f7570dd2ad9a502bac9b00396976d4",
+    ),
+    (
+        "translated_camera_and_occluded_markers",
+        65537,
+        "99b993a65ff6898ff7b25062fc217ee40ad6453ff5b45d3a0bdbb6988bf75473",
+        "373fde6e5d3d578716236ace6dd6b68d73f7570dd2ad9a502bac9b00396976d4",
+    ),
+    (
+        "orbit_segment",
+        0,
+        "6d7207957a506ec8d203216dae3bdfceb5dfcc1f86a8cbdc2a580c77d637efca",
+        "e65e975ed407cf5dfecf0d86860595873abbfcadd698f3fb7a38aa0428da154c",
+    ),
+    (
+        "orbit_segment",
+        1,
+        "dbe4cd78319f54c8402e39af3e197302f4773bad671c4301f76b4a9e4b21d524",
+        "e65e975ed407cf5dfecf0d86860595873abbfcadd698f3fb7a38aa0428da154c",
+    ),
+    (
+        "orbit_segment",
+        17,
+        "96698bb9886c1f836e4f48f550dcf607c347b6f19b2f89ec991526bafb77277e",
+        "e65e975ed407cf5dfecf0d86860595873abbfcadd698f3fb7a38aa0428da154c",
+    ),
+    (
+        "orbit_segment",
+        65537,
+        "6673e8374f401d04e1633b6fb4711fcec967d89d750f6d6c8334dcf647bac6cc",
+        "e65e975ed407cf5dfecf0d86860595873abbfcadd698f3fb7a38aa0428da154c",
+    ),
+    (
+        "discriminating_translation_midpoint",
+        0,
+        "6e017d5de597c278000d15032197008fc70d0aa14629726bd2b626977f325f3b",
+        "e782f4c24488a588333fb8004f059742fb0135367a8e6176820923963a4b30ca",
+    ),
+    (
+        "discriminating_translation_midpoint",
+        1,
+        "1a6e11f5536d81d389cca00ab12b27313fea8f70c7681152caf950c8dbde05e9",
+        "e782f4c24488a588333fb8004f059742fb0135367a8e6176820923963a4b30ca",
+    ),
+    (
+        "discriminating_translation_midpoint",
+        17,
+        "baaafcc1f991fc540c5c34dc951b916717c71636818fe4d688aef2825a9b85d1",
+        "e782f4c24488a588333fb8004f059742fb0135367a8e6176820923963a4b30ca",
+    ),
+    (
+        "discriminating_translation_midpoint",
+        65537,
+        "4bae82448b34bd84ddf32ee56cddbf6897a8875386b398e8a45bc79795a9cc58",
+        "e782f4c24488a588333fb8004f059742fb0135367a8e6176820923963a4b30ca",
+    ),
+    (
+        "discriminating_rotation_arm",
+        0,
+        "828ae93bacd92411d1ae15f3c3c9f1fa81b8b3679f6aa09f83eff56728f7b9f2",
+        "e4d58eede78cf9a85b8d0bfa4a19d112d2a2125465f1390afae700cd20371f61",
+    ),
+    (
+        "discriminating_rotation_arm",
+        1,
+        "4cd33f387681ccc54d8083ffcd9d458436774627a072c83f71d4136883a33b0c",
+        "e4d58eede78cf9a85b8d0bfa4a19d112d2a2125465f1390afae700cd20371f61",
+    ),
+    (
+        "discriminating_rotation_arm",
+        17,
+        "126a953a17a804852445464660ac6752b1da073a2e70b7bd1bdf2ac6d3911902",
+        "e4d58eede78cf9a85b8d0bfa4a19d112d2a2125465f1390afae700cd20371f61",
+    ),
+    (
+        "discriminating_rotation_arm",
+        65537,
+        "710e6a6e0008a7722d49620469ca4df4e35a926967443be6d076c763a4c12982",
+        "e4d58eede78cf9a85b8d0bfa4a19d112d2a2125465f1390afae700cd20371f61",
+    ),
+];
+
+fn assert_golden_manifest(scene_name: &str, manifest: &OracleManifest) {
+    let &(_, _, exp_verts, exp_interior) = GOLDEN_ORACLE_MANIFESTS
+        .iter()
+        .find(|&&(name, seed, _, _)| name == scene_name && seed == manifest.seed)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing pinned golden manifest for ({scene_name}, seed={})",
+                manifest.seed
+            )
+        });
+    assert_eq!(manifest.script_version, SCENE_FORMAT_VERSION);
+    assert_eq!(manifest.oracle_version, super::oracle::ORACLE_VERSION);
+    assert_eq!(
+        manifest.canonical_vertices_sha256, exp_verts,
+        "canonical vertices SHA-256 drifted for ({scene_name}, seed={})",
+        manifest.seed
+    );
+    assert_eq!(
+        manifest.interior_sha256, exp_interior,
+        "flat-color interior SHA-256 drifted for ({scene_name}, seed={})",
+        manifest.seed
+    );
 }
 
 // ============================================================================
@@ -355,6 +517,26 @@ fn slerp_is_exact_at_endpoints_shortest_arc_antipodal_monotonic_and_rejects_near
         shortest_arc_slerp_f64([f64::NAN, 0.0, 0.0, 1.0], q0, 0.5, near_pi),
         Err(InterpSkipReason::NonFiniteInput)
     );
+
+    // Zero-norm or non-unit quaternions MUST fail closed even at alpha == 0.0 and alpha == 1.0!
+    for alpha in [0.0, 0.5, 1.0] {
+        assert_eq!(
+            shortest_arc_slerp_f64([0.0, 0.0, 0.0, 0.0], q0, alpha, near_pi),
+            Err(InterpSkipReason::SingularMatrix)
+        );
+        assert_eq!(
+            shortest_arc_slerp_f64(q0, [0.0, 0.0, 0.0, 0.0], alpha, near_pi),
+            Err(InterpSkipReason::SingularMatrix)
+        );
+        assert_eq!(
+            shortest_arc_slerp_f64([0.0, 0.0, 0.0, 2.0], q0, alpha, near_pi),
+            Err(InterpSkipReason::SingularMatrix)
+        );
+        assert_eq!(
+            shortest_arc_slerp_f64(q0, [0.0, 0.0, 0.0, 0.5], alpha, near_pi),
+            Err(InterpSkipReason::SingularMatrix)
+        );
+    }
 }
 
 // ============================================================================
@@ -424,6 +606,22 @@ fn degenerate_perspective_reflection_shear_and_billboard_matrices_fail_closed() 
     assert_eq!(
         decompose_affine_pose(sheared, &policy, false),
         Err(InterpSkipReason::ShearedMatrix)
+    );
+
+    // Large world translation MUST NOT dilute upper-3x3 TRS residual detection!
+    // Use a shear just below `max_shear_dot` (1e-3) -> 6e-4, which exceeds
+    // `max_trs_residual` (1e-4), paired with a huge translation (10_000.0).
+    // With unsplit matrix normalization, 6e-4 / 10_000 = 6e-8 would have slipped
+    // past `max_trs_residual`; with split upper-3x3 normalization it is caught!
+    let large_trans_perturbed = Mat4::from_rows([
+        Vec4::new(1.0, 6e-4, 0.0, 10_000.0),
+        Vec4::new(0.0, 1.0, 0.0, -5_000.0),
+        Vec4::new(0.0, 0.0, 1.0, 20_000.0),
+        Vec4::new(0.0, 0.0, 0.0, 1.0),
+    ]);
+    assert_eq!(
+        decompose_affine_pose(large_trans_perturbed, &policy, false),
+        Err(InterpSkipReason::TrsResidualExceeded)
     );
 
     // Camera view matrix with non-unit scale rejected.
@@ -705,7 +903,31 @@ fn guard_policy_v1_rejects_every_discontinuity_correspondence_and_hazard_rule() 
         InterpSkipReason::MvpFactorizationMismatch,
     );
 
-    // 11. Correspondence: duplicate ambiguous draw key, unmatched draw (spawn/despawn),
+    // B1: Per-draw view matrix diverging from snapshot `camera_view` MUST fail
+    // closed with `DrawViewMatrixMismatch` even when `snapshot.camera_view` is unchanged.
+    check_reject(
+        &|_| {},
+        &|c| {
+            let rogue_cam = oracle_compose_trs_d(
+                [0.25, 0.0, 0.0],
+                oracle_quat_from_axis_angle_d([0.0, 1.0, 0.0], 5.0_f64.to_radians()),
+                [1.0, 1.0, 1.0],
+            );
+            let rogue_view = mat4d_to_ir(mat4_inverse_d(rogue_cam).unwrap());
+            if let TransformFactorization::Separated {
+                view: ref mut dv,
+                captured_mvp: ref mut cap,
+                ..
+            } = c.draws[0].transform
+            {
+                *dv = rogue_view;
+                *cap = None;
+            }
+        },
+        InterpSkipReason::DrawViewMatrixMismatch,
+    );
+
+    // 11. Correspondence: duplicate ambiguous draw key, unmatched draw (spawn & despawn),
     //     vertex/topology hash collision with different payload, reordered draw without proof.
     check_reject(
         &|p| {
@@ -718,6 +940,7 @@ fn guard_policy_v1_rejects_every_discontinuity_correspondence_and_hazard_rule() 
         },
         InterpSkipReason::AmbiguousDuplicateDrawKey,
     );
+    // Spawn (new draw in curr missing from prev).
     check_reject(
         &|_| {},
         &|c| {
@@ -725,6 +948,16 @@ fn guard_policy_v1_rejects_every_discontinuity_correspondence_and_hazard_rule() 
             extra.id.call_site_hash ^= 0x9999;
             c.draws.push(extra);
         },
+        InterpSkipReason::UnmatchedDraw,
+    );
+    // Despawn (draw present in prev missing from curr).
+    check_reject(
+        &|p| {
+            let mut extra = p.draws[0].clone();
+            extra.id.call_site_hash ^= 0x8888;
+            p.draws.push(extra);
+        },
+        &|_| {},
         InterpSkipReason::UnmatchedDraw,
     );
     check_reject(
@@ -938,15 +1171,21 @@ fn cadence_state_machine_locks_at_20_30_60_ntsc_and_25_50_pal_handles_hud_only_h
     let policy = MotionGuardPolicy::v1();
 
     // Test NTSC 20/30/60 Hz (3/2/1 retraces per scene) and PAL 25/50 Hz (2/1).
+    // Over 1 locked second at 120 Hz host:
+    //   60 Hz -> 60 endpoints (gcd(120,60)=60), 60 interior
+    //   30 Hz -> 30 endpoints (gcd(120,30)=30), 90 interior
+    //   20 Hz -> 20 endpoints (gcd(120,20)=20), 100 interior
+    //   50 Hz -> 10 endpoints (gcd(120,50)=10), 110 interior
+    //   25 Hz -> 5 endpoints  (gcd(120,25)=5),  115 interior
     let cases = [
         (ViStandard::Ntsc60, 1u64, 16_666_667u64, 120u32, 60u32, 60usize),
         (ViStandard::Ntsc60, 2u64, 16_666_667u64, 120u32, 30u32, 90usize),
         (ViStandard::Ntsc60, 3u64, 16_666_667u64, 120u32, 20u32, 100usize),
-        (ViStandard::Pal50, 1u64, 20_000_000u64, 120u32, 50u32, 70usize),
-        (ViStandard::Pal50, 2u64, 20_000_000u64, 120u32, 25u32, 95usize),
+        (ViStandard::Pal50, 1u64, 20_000_000u64, 120u32, 50u32, 110usize),
+        (ViStandard::Pal50, 2u64, 20_000_000u64, 120u32, 25u32, 115usize),
     ];
 
-    for (std, stride, field_ns, host_hz, src_hz, expected_ntsc_interior) in cases {
+    for (std, stride, field_ns, host_hz, src_hz, expected_interior) in cases {
         let mut sm = CadenceStateMachine::new(true);
         let mut locked_at_field = None;
         for field in 1..=30u64 {
@@ -989,6 +1228,13 @@ fn cadence_state_machine_locks_at_20_30_60_ntsc_and_25_50_pal_handles_hud_only_h
             assert_eq!(got.alpha.denominator(), exp_den);
         }
 
+        // Verify exact interior slot count for EVERY rate (both NTSC integer and PAL rational).
+        let interior_count = emitted.iter().filter(|s| s.alpha.is_interior()).count();
+        assert_eq!(
+            interior_count, expected_interior,
+            "src_hz={src_hz} -> host_hz={host_hz} expected {expected_interior} interior slots, got {interior_count}"
+        );
+
         // Cross-check integer rates against existing `SubframeScheduler`.
         if host_hz % src_hz == 0 {
             let mut legacy = SubframeScheduler::try_new(FrameRateTarget::Hz120, src_hz).unwrap();
@@ -1001,8 +1247,6 @@ fn cadence_state_machine_locks_at_20_30_60_ntsc_and_25_50_pal_handles_hud_only_h
                     assert!((la.get() - sb.alpha.to_interpolation_alpha().get()).abs() <= 1e-6);
                 }
             }
-            let interior_count = emitted.iter().filter(|s| s.alpha.is_interior()).count();
-            assert_eq!(interior_count, expected_ntsc_interior);
         }
     }
 
@@ -1061,6 +1305,69 @@ fn cadence_state_machine_locks_at_20_30_60_ntsc_and_25_50_pal_handles_hud_only_h
         }
     );
     assert!(matches!(sm.state(), CadenceState::Priming { .. }));
+
+    // Direct test of `Locked -> CadenceNotLocked`: lock at 30 Hz (stride 2),
+    // then deliver an early scene change on stride 1 (while still Locked) and
+    // also test >2% duration jitter at the same stride -> both MUST return
+    // `ResetRequired { reason: CadenceNotLocked }` and transition to `Priming`.
+    let mut sm_short = CadenceStateMachine::new(true);
+    let mut f = 1u64;
+    for _ in 0..4 {
+        let _ = sm_short.observe_field(
+            RetraceOrdinal::new(f),
+            f * field_ns,
+            true,
+            ViStandard::Ntsc60,
+            &policy,
+        );
+        f += 1;
+        let _ = sm_short.observe_field(
+            RetraceOrdinal::new(f),
+            f * field_ns,
+            false,
+            ViStandard::Ntsc60,
+            &policy,
+        );
+        f += 1;
+    }
+    assert!(sm_short.is_locked());
+    // Scene change arrives on next field (stride 2 -> stride 1 jump from Locked!).
+    // First deliver a normal stride-2 commit to stay Locked, then immediate stride-1!
+    let locked_obs = sm_short.observe_field(
+        RetraceOrdinal::new(f),
+        f * field_ns,
+        true,
+        ViStandard::Ntsc60,
+        &policy,
+    );
+    assert!(matches!(
+        locked_obs,
+        CadenceObservation::LockedIntervalAccepted {
+            interval_retraces: 2,
+            ..
+        }
+    ));
+    f += 1;
+    let early_obs = sm_short.observe_field(
+        RetraceOrdinal::new(f),
+        f * field_ns,
+        true,
+        ViStandard::Ntsc60,
+        &policy,
+    );
+    assert_eq!(
+        early_obs,
+        CadenceObservation::ResetRequired {
+            reason: InterpSkipReason::CadenceNotLocked
+        }
+    );
+    assert_eq!(
+        sm_short.state(),
+        CadenceState::Priming {
+            consecutive_equal: 1,
+            candidate_retraces: Some(1)
+        }
+    );
 }
 
 #[test]
@@ -1431,6 +1738,171 @@ fn oracle_self_tests_kill_every_deliberate_bad_implementation() {
         },
         RawS15_16Matrix::from_column_mat4(mat4d_to_ir(mat4_identity_d())),
     );
+}
+
+#[test]
+fn duplicate_offbeat_field_with_latched_hazard_drops_active_pair_instead_of_preserving() {
+    let policy = MotionGuardPolicy::v1();
+    let script = scene_discriminating_translation_midpoint(0);
+    let field_ns = 16_666_667u64;
+
+    type HazardMutator = fn(&mut crate::interpolation::scene::FrameSnapshot);
+    let hazards: [(&str, HazardMutator, InterpSkipReason); 6] = [
+        (
+            "translucent_hud",
+            |s| s.flags.has_translucent_or_mixed_order_hud = true,
+            InterpSkipReason::ProtectedOverlayHazard,
+        ),
+        (
+            "cpu_overlay_patch",
+            |s| s.flags.has_cpu_overlay_patch = true,
+            InterpSkipReason::ProtectedOverlayHazard,
+        ),
+        (
+            "fallback_lle",
+            |s| s.flags.fallback_or_lle_occurred = true,
+            InterpSkipReason::FallbackOrLleOccurred,
+        ),
+        (
+            "capture_limit",
+            |s| s.flags.capture_limit_latched = true,
+            InterpSkipReason::CaptureBudgetExceeded,
+        ),
+        (
+            "read_after_write",
+            |s| s.flags.has_read_after_write = true,
+            InterpSkipReason::FramebufferFeedbackOrReadAfterWrite,
+        ),
+        (
+            "interlaced",
+            |s| s.flags.is_interlaced_serrated = true,
+            InterpSkipReason::InterlacedFieldDeclined,
+        ),
+    ];
+
+    for (label, mutate, expected_reason) in &hazards {
+        let mut planner = MotionPlanner::new(true, policy);
+        let mut retrace = 1u64;
+        let mut task_seq = 1u64;
+        // Lock at 30 Hz (stride 2) and establish an active pair on step 3.
+        for step in 0..4u64 {
+            let is_curr = step % 2 == 1;
+            let snap = Arc::new(script.build_snapshot_at_endpoint(
+                is_curr,
+                TaskSeq::new(task_seq),
+                RetraceOrdinal::new(retrace),
+                retrace * field_ns,
+                ViSwapCount::new(step + 1),
+                OverlayRevision::new(task_seq),
+                0x10_0000,
+                true,
+            ));
+            let _ = planner.ingest_snapshot(snap);
+            retrace += 1;
+            task_seq += 1;
+
+            if step < 3 {
+                let dup_clean = Arc::new(script.build_snapshot_at_endpoint(
+                    is_curr,
+                    TaskSeq::new(task_seq),
+                    RetraceOrdinal::new(retrace),
+                    retrace * field_ns,
+                    ViSwapCount::new(step + 1),
+                    OverlayRevision::new(task_seq),
+                    0x10_0000,
+                    true,
+                ));
+                assert!(matches!(
+                    planner.ingest_snapshot(dup_clean),
+                    PlannerIngestOutcome::PreservedActivePair { .. }
+                ));
+                retrace += 1;
+                task_seq += 1;
+            }
+        }
+        assert!(
+            planner.active_pair().is_some(),
+            "{label}: planner must have an active pair before off-beat hazard"
+        );
+
+        // Now deliver an off-beat duplicate 3D field (identical 3D pose!) with
+        // the newly latched hazard flag: MUST NOT return PreservedActivePair;
+        // MUST drop active_pair and return PairRejected { reason }!
+        let mut hazard_dup = script.build_snapshot_at_endpoint(
+            true,
+            TaskSeq::new(task_seq),
+            RetraceOrdinal::new(retrace),
+            retrace * field_ns,
+            ViSwapCount::new(4),
+            OverlayRevision::new(task_seq),
+            0x10_0000,
+            true,
+        );
+        mutate(&mut hazard_dup);
+        let outcome = planner.ingest_snapshot(Arc::new(hazard_dup));
+        assert_eq!(
+            outcome,
+            PlannerIngestOutcome::PairRejected {
+                reason: *expected_reason
+            },
+            "{label}: off-beat duplicate field with hazard MUST reject"
+        );
+        assert!(
+            planner.active_pair().is_none(),
+            "{label}: active_pair MUST be dropped immediately on hazard"
+        );
+        assert!(
+            planner
+                .evaluate_active(RationalAlpha::try_new(1, 2).unwrap())
+                .is_err(),
+            "{label}: evaluate_active MUST fail closed after hazard"
+        );
+    }
+}
+
+#[test]
+fn raw_s15_16_matrix_to_column_mat4_matches_row_vector_transform_point() {
+    // Non-trivial rotation + non-uniform scale + translation encoded in N64
+    // row-vector S15.16 convention (`v_row · M_row`, translation in row 3).
+    let q = oracle_quat_from_axis_angle_d([0.2, 0.9, -0.35], 37.5_f64.to_radians());
+    let col_expected_d = oracle_compose_trs_d([14.25, -8.5, -22.75], q, [1.25, 0.75, 2.0]);
+    let row_d = mat4_transpose_d(col_expected_d);
+
+    let mut raw_rows = [[0i32; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            raw_rows[r][c] = (row_d[r][c] * 65536.0).round() as i32;
+        }
+    }
+    let raw = RawS15_16Matrix { rows: raw_rows };
+    let col_mat = raw.to_column_mat4();
+
+    // Test multiple asymmetric 3D points: `col_mat.transform_point(v)` MUST
+    // match independent row-vector multiplication `v_row · M_row` computed
+    // directly from the S15.16 fixed-point entries.
+    let points = [
+        [0.0f32, 0.0, 0.0],
+        [10.0, -4.0, 7.0],
+        [-3.5, 12.25, -1.75],
+    ];
+    for p in points {
+        let got = col_mat.transform_point(Vec4::new(p[0], p[1], p[2], 1.0));
+        let v = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), 1.0];
+        let mut exp = [0.0f64; 4];
+        for c in 0..4 {
+            for r in 0..4 {
+                exp[c] += v[r] * ((raw_rows[r][c] as f64) / 65536.0);
+            }
+        }
+        assert!((f64::from(got.x) - exp[0]).abs() <= 1e-4, "x: {} vs {}", got.x, exp[0]);
+        assert!((f64::from(got.y) - exp[1]).abs() <= 1e-4, "y: {} vs {}", got.y, exp[1]);
+        assert!((f64::from(got.z) - exp[2]).abs() <= 1e-4, "z: {} vs {}", got.z, exp[2]);
+        assert!((f64::from(got.w) - exp[3]).abs() <= 1e-4, "w: {} vs {}", got.w, exp[3]);
+    }
+
+    // Round-trip `from_column_mat4` -> `to_column_mat4` preserves exact S15.16 entries.
+    let round_trip = RawS15_16Matrix::from_column_mat4(col_mat);
+    assert_eq!(round_trip, raw);
 }
 
 // ============================================================================

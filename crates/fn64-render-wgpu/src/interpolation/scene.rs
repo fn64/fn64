@@ -705,10 +705,11 @@ pub enum InterpSkipReason {
     FallbackOrLleOccurred = 46,
     CadenceNotLocked = 47,
     StationarySceneHold = 48,
+    DrawViewMatrixMismatch = 49,
 }
 
 impl InterpSkipReason {
-    pub const COUNT: usize = 49;
+    pub const COUNT: usize = 50;
 
     pub const fn as_index(self) -> usize {
         self as usize
@@ -765,6 +766,7 @@ impl InterpSkipReason {
             Self::FallbackOrLleOccurred => "fallback-or-lle-occurred",
             Self::CadenceNotLocked => "cadence-not-locked",
             Self::StationarySceneHold => "stationary-scene-hold",
+            Self::DrawViewMatrixMismatch => "draw-view-matrix-mismatch",
         }
     }
 }
