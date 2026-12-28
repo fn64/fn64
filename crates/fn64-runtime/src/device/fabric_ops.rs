@@ -689,7 +689,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     len,
                     sample_rate_hz: self.ai_sample_rate_hz()?,
                 };
-                let admission = self.accept_ai_dma(request)?;
+                // Hardware AI's 24-bit `AI_DRAM_ADDR` counter wraps modulo
+                // 0x0100_0000 as samples stream (`ares/n64/ai/ai.cpp:38-45`),
+                // whereas typed `start_ai_dma` still rejects 24-bit range
+                // overflow with `DeviceFault::AiDmaRangeOverflow`.
+                let admission = self.accept_ai_dma(request, true)?;
                 return Ok(DeviceMmioWriteEffect::AiDmaAccepted(admission));
             }
             AI_CONTROL_REG | AI_BITRATE_REG => {

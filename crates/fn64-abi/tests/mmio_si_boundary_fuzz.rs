@@ -1047,3 +1047,44 @@ proptest! {
         }
     }
 }
+
+/// Deterministic regression pinning the exact `abi_raw_mmio_boundary_fuzz`
+/// counterexample (`AI_DRAM_ADDR = 0x00FF_FFFF`, `AI_LEN = 16`) and multi-word
+/// 24-bit wraps across `0x0100_0000` through the live guest MMIO entrypoint.
+#[test]
+fn ai_dma_24bit_wrap_regression_never_panics() {
+    let mut session = CoroutineAbiSession::new(Some(CartridgeSaveType::Eeprom4k));
+
+    // Exact minimal failing input from the gate fuzz failure.
+    session
+        .run_guest_action(GuestAction::WriteW(0xA450_0000, 0x00FF_FFFF))
+        .expect("AI_DRAM_ADDR = 0x00FF_FFFF must not panic");
+    session
+        .run_guest_action(GuestAction::WriteW(0xA450_0004, 16))
+        .expect("AI_LEN = 16 at 0x00FF_FFF8 must wrap across 24-bit domain without panicking");
+    session
+        .run_guest_action(GuestAction::WriteW(0xA450_0008, 1))
+        .expect("enabling AI_CONTROL must not panic");
+    session
+        .advance(100_000)
+        .expect("advancing through wrapped AI DMA completion must not panic");
+
+    // Multi-word wrap across 0x0100_0000 with unaligned address and length bits,
+    // plus maximum 18-bit length wrap and delayed 8 KiB carry into 0x00FF_FFF8.
+    for (dram_addr, len) in [
+        (0x00FF_FFE8u32, 0x28u32),
+        (0xFFFF_FFFFu32, 0xFFFF_FFFFu32),
+        (0x00FF_FFF8u32, 0x0000_0008u32),
+        (0x00FF_DFF8u32, 0x0000_0016u32),
+    ] {
+        session
+            .run_guest_action(GuestAction::WriteW(0xA450_0000, dram_addr))
+            .expect("AI_DRAM_ADDR write must not panic");
+        session
+            .run_guest_action(GuestAction::WriteW(0xA450_0004, len))
+            .expect("AI_LEN write wrapping 24-bit domain must not panic");
+        session
+            .advance(100_000)
+            .expect("advancing wrapped AI DMA must not panic");
+    }
+}

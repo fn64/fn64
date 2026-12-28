@@ -4449,7 +4449,11 @@ batch counting loops.
   admits fn64's bounded 132..=16384 range without mutating state on rejection.
   Typed starts (`DeviceFabric::start_ai_dma`) reject zero (`ZeroLengthAiDma`),
   unaligned, or out-of-field DRAM/LEN values and 24-bit range overflow; raw
-  register writes apply their public masks first. As fn64's existing nonzero
+  register writes apply their public masks first and wrap the 24-bit
+  `AI_DRAM_ADDR` counter modulo `0x0100_0000` across the top of the 24-bit
+  physical domain (reading zero from unpopulated RDRAM above installed RAM and
+  wrapping into low RDRAM, matching ISC `ares/n64/ai/ai.cpp`'s 24-bit
+  `dmaAddress` counter). As fn64's existing nonzero
   completion policy, every completed nonzero AI DMA raises `MI_INTR_AI` and
   delivers `OS_EVENT_AI` whether or not a successor is queued behind it, so
   single-buffered `osAiSetNextBuffer` guests wake on their completion (whereas

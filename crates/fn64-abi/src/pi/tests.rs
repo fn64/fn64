@@ -4046,3 +4046,107 @@ fn hw2c_si_above_physical_ram_completes_both_directions() {
     }
     with_host(|host| assert_eq!(host.device_fabric.pif_ram(), &[0; 64]));
 }
+
+#[test]
+fn raw_ai_dma_24bit_wrap_reads_unpopulated_zero_and_wraps_into_low_rdram() {
+    crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
+    load_rom(vec![0; 128]);
+
+    // Allocate slightly past 8 MiB with nonzero sentinel bytes in host backing
+    // so the test proves unpopulated RDRAM above 8 MiB reads as silence (0)
+    // rather than exposing host backing.
+    let rdram = process_lifetime_rdram_with_len(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE + 0x100);
+    rdram.fill(0);
+    rdram[fn64_runtime::rdram::DEFAULT_RDRAM_SIZE..].fill(0x55);
+
+    let low_samples: [i16; 8] = [0x1111, -0x2222, 0x3333, -0x4444, 0x5555, -0x6666, 0x7777, -0x0888];
+    let top_samples: [i16; 4] = [0x1234, -0x2345, 0x3456, -0x4567];
+    {
+        let mut view = fn64_runtime::RdramViewMut::from_storage(rdram);
+        for (idx, &sample) in low_samples.iter().enumerate() {
+            view.write_u16(RdramAddr::from_offset((idx * 2) as u32), sample as u16);
+        }
+        for (idx, &sample) in top_samples.iter().enumerate() {
+            view.write_u16(
+                RdramAddr::from_offset(0x007f_fff8 + (idx * 2) as u32),
+                sample as u16,
+            );
+        }
+    }
+
+    unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+    crate::task_dispatch::set_audio_rdram_len(rdram.len());
+    crate::task_dispatch::set_audio_digest_capture(true);
+
+    assert!(write_raw_mmio_word(0xA450_0010, 0x08a4)); // AI_DACRATE
+    assert!(write_raw_mmio_word(0xA450_0014, 0x0f)); // AI_BITRATE
+    assert!(write_raw_mmio_word(0xA450_0008, 1)); // AI_CONTROL enable
+
+    // Case 1: Minimal counterexample — AI_DRAM_ADDR = 0x00FF_FFFF (masked to
+    // 0x00FF_FFF8) + AI_LEN = 16: 4 zero halfwords from unpopulated
+    // [0x00FF_FFF8, 0x0100_0000), then 4 wrapped halfwords from [0x0, 0x8).
+    assert!(write_raw_mmio_word(0xA450_0000, 0x00FF_FFFF));
+    assert!(write_raw_mmio_word(0xA450_0004, 16));
+    assert_eq!(live_ai_length(), 16);
+    assert_ne!(live_ai_status() & fn64_runtime::AI_STATUS_BUSY, 0);
+    let expected_case1: Vec<u8> = [0i16, 0, 0, 0, 0x1111, -0x2222, 0x3333, -0x4444]
+        .into_iter()
+        .flat_map(i16::to_le_bytes)
+        .collect();
+    assert_eq!(
+        crate::task_dispatch::copy_audio_digest_bytes().unwrap(),
+        expected_case1
+    );
+
+    // Advance through completion and confirm MI_INTR_AI fires cleanly.
+    let d1 = crate::next_device_deadline().unwrap();
+    advance_virtual_time(d1);
+    assert_ne!(
+        device_snapshot().mi_pending & fn64_runtime::InterruptSource::Ai.bit(),
+        0
+    );
+    assert!(write_raw_mmio_word(0xA450_000C, 0));
+
+    // Case 2: Multi-word wrap + 8-byte alignment masking — AI_DRAM_ADDR =
+    // 0xFFFF_FFFF (masked to 0x00FF_FFF8) + AI_LEN = 0x1F (masked to 0x18 = 24B).
+    crate::task_dispatch::set_audio_digest_capture(false);
+    crate::task_dispatch::set_audio_digest_capture(true);
+    assert!(write_raw_mmio_word(0xA450_0000, 0xFFFF_FFFF));
+    assert!(write_raw_mmio_word(0xA450_0004, 0x1F));
+    assert_eq!(live_ai_length(), 24);
+    let mut expected_case2: Vec<u8> = vec![0u8; 8];
+    expected_case2.extend(low_samples.into_iter().flat_map(i16::to_le_bytes));
+    assert_eq!(
+        crate::task_dispatch::copy_audio_digest_bytes().unwrap(),
+        expected_case2
+    );
+
+    let d2 = crate::next_device_deadline().unwrap();
+    advance_virtual_time(d2);
+
+    // Case 3: Crossing installed 8 MiB boundary (0x007F_FFF8 + 16) reads real
+    // RDRAM below 8 MiB and zero silence above 8 MiB (never host backing 0x55).
+    crate::task_dispatch::set_audio_digest_capture(false);
+    crate::task_dispatch::set_audio_digest_capture(true);
+    assert!(write_raw_mmio_word(0xA450_0000, 0x007F_FFF8));
+    assert!(write_raw_mmio_word(0xA450_0004, 16));
+    let expected_case3: Vec<u8> = [
+        top_samples[0],
+        top_samples[1],
+        top_samples[2],
+        top_samples[3],
+        0,
+        0,
+        0,
+        0,
+    ]
+    .into_iter()
+    .flat_map(i16::to_le_bytes)
+    .collect();
+    assert_eq!(
+        crate::task_dispatch::copy_audio_digest_bytes().unwrap(),
+        expected_case3
+    );
+
+    crate::task_dispatch::set_audio_digest_capture(false);
+}

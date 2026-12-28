@@ -166,16 +166,20 @@ pub(crate) unsafe fn deliver_ai_buffer(
     dma_id: Option<fn64_runtime::AiDmaId>,
 ) {
     assert_no_legacy_env_vars();
+    const AI_DRAM_DOMAIN_LEN: usize = 0x0100_0000;
+    const AI_DRAM_DOMAIN_MASK: usize = AI_DRAM_DOMAIN_LEN - 1;
     let rdram_len = AUDIO_RDRAM_LEN.with(Cell::get);
     let end = start.checked_add(byte_len);
     assert!(
         !rdram.is_null()
             && rdram_len.is_multiple_of(4)
-            && end.is_some_and(|end| end <= rdram_len)
+            && start < AI_DRAM_DOMAIN_LEN
+            && end.is_some()
             && start.is_multiple_of(2)
             && byte_len.is_multiple_of(2),
         "osAiSetNextBuffer: invalid AI PCM range start={start:#x} bytes={byte_len:#x} rdram_len={rdram_len:#x}"
     );
+    let populated_len = rdram_len.min(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE);
 
     // SAFETY: this function's own contract requires `rdram` to be valid for
     // the length registered through `set_audio_rdram_len`, which is the
@@ -183,18 +187,34 @@ pub(crate) unsafe fn deliver_ai_buffer(
     // does not outlive this call.
     let rdram_guard = unsafe { crate::rdram_view::ProcessRdram::new(rdram, rdram_len) };
     let view = rdram_guard.view();
-    let start_addr =
-        RdramAddr::from_offset(u32::try_from(start).expect("AI PCM RDRAM start exceeds u32"));
     let mut samples = AUDIO_SAMPLE_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
     samples.clear();
     samples.reserve(byte_len / 2);
-    samples.extend((0..byte_len).step_by(2).map(|guest_offset| {
-        view.read_i16(
-            start_addr
-                .checked_add(u32::try_from(guest_offset).expect("AI PCM buffer length exceeds u32"))
-                .expect("AI PCM logical address overflow"),
-        )
-    }));
+    if end.is_some_and(|end| end <= populated_len) {
+        let start_addr =
+            RdramAddr::from_offset(u32::try_from(start).expect("AI PCM RDRAM start exceeds u32"));
+        samples.extend((0..byte_len).step_by(2).map(|guest_offset| {
+            view.read_i16(
+                start_addr
+                    .checked_add(
+                        u32::try_from(guest_offset).expect("AI PCM buffer length exceeds u32"),
+                    )
+                    .expect("AI PCM logical address overflow"),
+            )
+        }));
+    } else {
+        // Hardware AI's 24-bit `AI_DRAM_ADDR` counter wraps modulo 0x0100_0000
+        // (`ares/n64/ai/ai.cpp:38-45`); unpopulated RDRAM above installed RAM
+        // reads as zero (silence) without exposing host backing past 8 MiB.
+        samples.extend((0..byte_len).step_by(2).map(|guest_offset| {
+            let physical = start.wrapping_add(guest_offset) & AI_DRAM_DOMAIN_MASK;
+            if physical < populated_len {
+                view.read_i16(RdramAddr::from_offset(physical as u32))
+            } else {
+                0
+            }
+        }));
+    }
 
     AUDIO_DIGEST_CAPTURE.with(|cell| {
         let mut capture = cell.borrow_mut();

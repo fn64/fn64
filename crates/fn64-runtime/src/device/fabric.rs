@@ -2186,12 +2186,13 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// nonempty buffer from completing early without feeding the truncated
     /// integer ABI playback rate back into the device clock.
     pub fn start_ai_dma(&mut self, request: AiDmaRequest) -> Result<(), DeviceFault> {
-        self.accept_ai_dma(request).map(|_| ())
+        self.accept_ai_dma(request, false).map(|_| ())
     }
 
     pub(crate) fn accept_ai_dma(
         &mut self,
         request: AiDmaRequest,
+        allow_24bit_wrap: bool,
     ) -> Result<AiDmaAdmission, DeviceFault> {
         let address = request.dram_addr.offset();
         if address & !AI_DRAM_ADDR_MASK != 0 {
@@ -2213,9 +2214,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         } else {
             0
         }) & AI_DRAM_ADDR_MASK;
-        if effective_address
-            .checked_add(request.len)
-            .is_none_or(|end| end > AI_DRAM_DOMAIN_END)
+        if !allow_24bit_wrap
+            && effective_address
+                .checked_add(request.len)
+                .is_none_or(|end| end > AI_DRAM_DOMAIN_END)
         {
             return Err(DeviceFault::AiDmaRangeOverflow {
                 address: effective_address,

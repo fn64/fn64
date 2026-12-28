@@ -303,3 +303,107 @@ fn raw_mmio_full_fifo_zero_len_ignores_without_clock_fault_or_state_mutation() {
     assert_eq!(fabric.ai_dram_addr().offset(), dram_before);
     assert_eq!(fabric.next_ai_dma_id, next_id_before);
 }
+
+#[test]
+fn raw_ai_dma_wraps_across_24bit_domain_and_preserves_carry_rules() {
+    let mut fabric = fabric();
+    fabric.configure_tv_type(TvType::Ntsc).unwrap();
+    fabric.write_mmio(AI_DACRATE_REG, 1_520).unwrap();
+    fabric.write_mmio(AI_BITRATE_REG, 0x0f).unwrap();
+    fabric.write_mmio(AI_CONTROL_REG, 1).unwrap();
+    let sample_rate_hz = fabric.ai_sample_rate_hz().unwrap();
+
+    // Exact minimal counterexample: AI_DRAM_ADDR = 0x00FF_FFFF (aligned to
+    // 0x00FF_FFF8) + AI_LEN = 16 wraps modulo 2^24 to 0x0000_0008.
+    fabric.write_mmio(AI_DRAM_ADDR_REG, 0x00ff_ffff).unwrap();
+    assert_eq!(fabric.ai_dram_addr().offset(), 0x00ff_fff8);
+    let wrapped = fabric.write_mmio(AI_LEN_REG, 16).unwrap();
+    let expected_first = AiDmaRequest {
+        dram_addr: RdramAddr::from_offset(0x00ff_fff8),
+        len: 16,
+        sample_rate_hz,
+    };
+    assert_eq!(
+        wrapped,
+        DeviceMmioWriteEffect::AiDmaAccepted(AiDmaAdmission {
+            id: AiDmaId(1),
+            request: expected_first,
+            start: Some(AiDmaStart {
+                id: AiDmaId(1),
+                request: expected_first,
+                started_at: crate::EmulatedInstant::ZERO,
+                dacrate: 1_520,
+            }),
+        })
+    );
+    assert!(!fabric.ai_dma_address_carry());
+
+    // Multi-word wrap ending on an exact 8 KiB page boundary (0x00FF_FFF8 +
+    // 0x2008 = 0x0100_2000 -> 0x0000_2000 mod 2^24) arms the delayed carry.
+    fabric.write_mmio(AI_DRAM_ADDR_REG, 0x00ff_ffff).unwrap();
+    let boundary_wrap = fabric.write_mmio(AI_LEN_REG, 0x200f).unwrap();
+    let expected_second = AiDmaRequest {
+        dram_addr: RdramAddr::from_offset(0x00ff_fff8),
+        len: 0x2008,
+        sample_rate_hz,
+    };
+    assert_eq!(
+        boundary_wrap,
+        DeviceMmioWriteEffect::AiDmaAccepted(AiDmaAdmission {
+            id: AiDmaId(2),
+            request: expected_second,
+            start: None,
+        })
+    );
+    assert!(fabric.ai_dma_address_carry());
+
+    // Drain slot 0, then verify delayed +0x2000 carry landing on 0x00FF_FFF8
+    // also wraps cleanly across 0x0100_0000 without faulting.
+    let mut rdram = Rdram::new(0);
+    let d1 = fabric.current_ai.unwrap().deadline;
+    let notes = fabric.advance_to(d1, &mut rdram).unwrap();
+    assert_eq!(
+        notes,
+        vec![
+            DeviceNotification::AiDmaStarted(AiDmaStart {
+                id: AiDmaId(2),
+                request: expected_second,
+                started_at: d1,
+                dacrate: 1_520,
+            }),
+            DeviceNotification::AiDmaComplete(expected_first),
+        ]
+    );
+    assert!(fabric.interrupt_pending(InterruptSource::Ai));
+
+    fabric.write_mmio(AI_DRAM_ADDR_REG, 0x00ff_dff8).unwrap();
+    let carried_wrap = fabric.write_mmio(AI_LEN_REG, 16).unwrap();
+    assert_eq!(
+        carried_wrap,
+        DeviceMmioWriteEffect::AiDmaAccepted(AiDmaAdmission {
+            id: AiDmaId(3),
+            request: AiDmaRequest {
+                dram_addr: RdramAddr::from_offset(0x00ff_fff8),
+                len: 16,
+                sample_rate_hz,
+            },
+            start: None,
+        })
+    );
+    assert!(!fabric.ai_dma_address_carry());
+
+    // Typed start_ai_dma continues to reject 24-bit range overflow.
+    let d2 = fabric.current_ai.unwrap().deadline;
+    fabric.advance_to(d2, &mut rdram).unwrap();
+    assert_eq!(
+        fabric.start_ai_dma(AiDmaRequest {
+            dram_addr: RdramAddr::from_offset(0x00ff_fff8),
+            len: 16,
+            sample_rate_hz,
+        }),
+        Err(DeviceFault::AiDmaRangeOverflow {
+            address: 0x00ff_fff8,
+            len: 16,
+        })
+    );
+}
