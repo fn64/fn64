@@ -306,6 +306,9 @@ pub(super) struct FixtureUpload {
     pages: Vec<FixturePage>,
     pool: TmemPool,
     scratch: Vec<u8>,
+    host_vertices: Option<wgpu::Buffer>,
+    host_vertex_ranges: Vec<Option<(u64, u32)>>,
+    host_vertex_scratch: Vec<u8>,
 }
 
 impl FixtureUpload {
@@ -314,6 +317,9 @@ impl FixtureUpload {
             pages: Vec::new(),
             pool: TmemPool::with_hash(content_hash),
             scratch: Vec::new(),
+            host_vertices: None,
+            host_vertex_ranges: Vec::new(),
+            host_vertex_scratch: Vec::new(),
         }
     }
 
@@ -335,7 +341,10 @@ impl FixtureUpload {
             .iter()
             .map(wgpu::Buffer::size)
             .fold(0u64, u64::saturating_add);
-        pages_bytes.saturating_add(pool_bytes)
+        let host_vb_bytes = self.host_vertices.as_ref().map_or(0, wgpu::Buffer::size);
+        pages_bytes
+            .saturating_add(pool_bytes)
+            .saturating_add(host_vb_bytes)
     }
 
     pub(super) fn upload(
@@ -396,11 +405,13 @@ impl FixtureUpload {
         self.pool.flush(layout, device, queue);
     }
 
-    /// Upload one host-replay block per draw of the last [`Self::upload`].
+    /// Upload one host-replay block per draw of the last [`Self::upload`], plus
+    /// packed multi-triangle vertex slices for tessellated `RawTriangle` draws.
     pub(super) fn upload_host(
         &mut self,
         layout: &FixtureLayout,
         gpu: &GpuDevice,
+        fixtures: &[TriangleFixture],
         states: &[HostDrawState],
     ) {
         let stride = layout.host_stride as usize;
@@ -424,6 +435,50 @@ impl FixtureUpload {
                 }
             }
             gpu.queue.write_buffer(&host.buffer, 0, &self.scratch);
+        }
+
+        self.host_vertex_ranges.clear();
+        self.host_vertex_ranges.reserve(states.len());
+        self.host_vertex_scratch.clear();
+        for (fixture, state) in fixtures.iter().zip(states) {
+            let extra = usize::from(state.extra_triangle_count);
+            if extra == 0 {
+                self.host_vertex_ranges.push(None);
+                continue;
+            }
+            debug_assert!(extra <= state.extra_triangles.len());
+            let offset = self.host_vertex_scratch.len() as u64;
+            let vertex_count = (1 + extra as u32) * 3;
+            for vertex in fixture.vertices {
+                self.host_vertex_scratch
+                    .extend_from_slice(&vertex.to_bytes());
+            }
+            for tri in &state.extra_triangles[..extra] {
+                for vertex in *tri {
+                    self.host_vertex_scratch
+                        .extend_from_slice(&vertex.to_bytes());
+                }
+            }
+            self.host_vertex_ranges.push(Some((offset, vertex_count)));
+        }
+        if !self.host_vertex_scratch.is_empty() {
+            let needed = (self.host_vertex_scratch.len() as u64).next_multiple_of(4);
+            if self
+                .host_vertices
+                .as_ref()
+                .is_none_or(|buf| buf.size() < needed)
+            {
+                let size = needed.next_power_of_two().max(4096);
+                self.host_vertices = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("fn64-host-replay-extra-vertices"),
+                    size,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            }
+            let buf = self.host_vertices.as_ref().expect("buffer ensured");
+            gpu.queue
+                .write_buffer(buf, 0, &self.host_vertex_scratch);
         }
     }
 
@@ -555,6 +610,13 @@ impl FixtureUpload {
         let page = &self.pages[index / DRAWS_PER_PAGE];
         let at = layout.stride * (index % DRAWS_PER_PAGE) as u64 + layout.offsets[VERTICES];
         page.buffer.slice(at..at + SIZES[VERTICES])
+    }
+
+    pub(super) fn host_extra_vertices(&self, index: usize) -> Option<(wgpu::BufferSlice<'_>, u32)> {
+        let (offset, vertex_count) = self.host_vertex_ranges.get(index).copied().flatten()?;
+        let buf = self.host_vertices.as_ref()?;
+        let byte_len = u64::from(vertex_count) * VERTEX_BYTES as u64;
+        Some((buf.slice(offset..offset + byte_len), vertex_count))
     }
 }
 

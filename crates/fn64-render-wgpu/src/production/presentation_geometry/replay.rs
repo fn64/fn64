@@ -228,6 +228,7 @@ pub(in crate::production) struct MemberPlan {
     pub(super) stamp: u64,
     steps: Vec<Step>,
     triangles: usize,
+    raw_triangles: Vec<Option<crate::raw_dpc::RawTriangle>>,
     /// Each target's guest bytes from before the packet, where it read them.
     backgrounds: Vec<(ColorTargetKey, Arc<Vec<u8>>)>,
 }
@@ -264,6 +265,7 @@ impl MemberPlan {
             stamp,
             steps: Vec::new(),
             triangles: 0,
+            raw_triangles: Vec::new(),
             backgrounds: Vec::new(),
         };
         for (index, command) in decoded.commands().iter().enumerate() {
@@ -381,8 +383,8 @@ impl MemberPlan {
                     }
                 }
                 Cmd::RawTriangle(_) | Cmd::TextureRectangle(_) => {
-                    let (count, tile, level) = match command.kind() {
-                        Cmd::RawTriangle(t) => (1, t.tile().array_index() as u8, t.level()),
+                    let (count, tile, level, raw_triangle) = match command.kind() {
+                        Cmd::RawTriangle(t) => (1, t.tile().array_index() as u8, t.level(), Some(t)),
                         Cmd::TextureRectangle(rect) => {
                             if crate::raw_dpc::texture_rectangle_vertices(rect, mode.cycle_type())
                                 .is_none()
@@ -393,12 +395,17 @@ impl MemberPlan {
                             {
                                 continue;
                             }
-                            (2, rect.tile(), 0)
+                            (2, rect.tile(), 0, None)
                         }
                         _ => unreachable!(),
                     };
                     let first = plan.triangles;
                     plan.triangles += count;
+                    if let Some(raw) = raw_triangle {
+                        plan.raw_triangles.push(Some(raw));
+                    } else {
+                        plan.raw_triangles.extend(std::iter::repeat_n(None, count));
+                    }
                     let Some(key) = target else { continue };
                     let covers = draw_scissor_covers(scissor, Rect::of(key));
                     let undecoded_format = matches!(
@@ -555,6 +562,12 @@ impl MemberPlan {
             }
         }
         all
+    }
+
+    /// Raw wire `RawTriangle` payloads parallel to `triangles`, `None` for
+    /// `TextureRectangle`-sourced triangles.
+    pub(super) fn raw_triangles(&self) -> Vec<Option<crate::raw_dpc::RawTriangle>> {
+        self.raw_triangles.clone()
     }
 }
 

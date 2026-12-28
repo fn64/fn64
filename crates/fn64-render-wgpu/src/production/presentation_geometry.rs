@@ -852,6 +852,7 @@ struct DrawInputs {
     images: Vec<TmemGpuProjection>,
     image: Vec<u32>,
     tiles: Vec<Option<Arc<DrawTiles>>>,
+    raw_triangles: Vec<Option<crate::raw_dpc::RawTriangle>>,
 }
 
 impl DrawInputs {
@@ -859,6 +860,7 @@ impl DrawInputs {
         triangles: Vec<RetrievedTriangleDraw>,
         tmem: &[TmemGpuProjection],
         tiles: Vec<Option<Arc<DrawTiles>>>,
+        raw_triangles: Vec<Option<crate::raw_dpc::RawTriangle>>,
     ) -> Self {
         let mut images: Vec<TmemGpuProjection> = Vec::new();
         let image = tmem
@@ -875,6 +877,7 @@ impl DrawInputs {
             images,
             image,
             tiles,
+            raw_triangles,
         }
     }
 
@@ -882,6 +885,7 @@ impl DrawInputs {
         Self {
             image: vec![0; triangles.len()],
             tiles: vec![None; triangles.len()],
+            raw_triangles: vec![None; triangles.len()],
             images: vec![host_draw::BLANK_TMEM],
             triangles,
         }
@@ -991,9 +995,14 @@ impl LiveGeometry {
                 );
                 return None;
             };
-            DrawInputs::new(triangles.into_owned(), &tmem, plan.tiles())
+            DrawInputs::new(
+                triangles.into_owned(),
+                &tmem,
+                plan.tiles(),
+                plan.raw_triangles(),
+            )
         } else {
-            DrawInputs::new(Vec::new(), &[], Vec::new())
+            DrawInputs::new(Vec::new(), &[], Vec::new(), Vec::new())
         };
         trace::producer(
             &submission,
@@ -1417,6 +1426,7 @@ fn published_geometry_from_hle_pass(
             std::mem::take(tris),
             tmems,
             std::mem::take(tiles),
+            vec![None; count],
         ));
         tmems.clear();
         ops.push(Op::Draws {

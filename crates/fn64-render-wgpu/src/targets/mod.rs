@@ -80,7 +80,7 @@ pub(crate) use triangle_pipeline::{
     admitted_triangle_fixture, ComputeHotColorBatch, ComputeHotColorDispatch, GeometrySpanSeed,
     MotionScratchSpan,
     HostDepthCompare, HostDrawState, HostReplay, PresentationStatusCheck, ReplaySpan,
-    ResolvedFragmentBlendParams, HOST_WORDS,
+    ResolvedFragmentBlendParams, EMPTY_EXTRA_TRIANGLES, HOST_WORDS,
 };
 pub use triangle_pipeline::{
     ComputeCoverageTriangle, RasterVertex, TriangleDrawOutput, TriangleFixture,

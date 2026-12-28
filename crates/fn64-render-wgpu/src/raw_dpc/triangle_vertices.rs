@@ -395,6 +395,255 @@ fn decode_depth(
     [v1_depth, v2_depth, v3_depth]
 }
 
+/// Exact RDP edge-faithful tessellation of one [`RawTriangle`] for
+/// host-resolution GPU replay (up to 4 non-overlapping triangles).
+///
+/// Hardware RDP (`raw_dpc::triangle_span::row_span`) rasterizes a `RawTriangle`
+/// as two vertically stacked horizontal trapezoids meeting at `ym`:
+/// - Upper band `y in [yh, ym.clamp(yh, yl)]`: major edge `H` vs upper minor `M`.
+/// - Lower band `y in [ym.clamp(yh, yl), yl]`: major edge `H` vs lower minor `L`.
+///
+/// RSP 16-bit reciprocal (`VRCP`) edge slopes frequently leave `x_H(yl) != x_L(yl)`,
+/// `x_M(ym) != xl`, or `x_M(yh) != x_H(yh)` by ~0.05–0.25 guest pixels even while
+/// adjacent triangles sharing a wire edge carry bit-identical Q16.16 slopes and
+/// intercepts along that shared edge. Collapsing to 3 vertices discards `M` and `L`
+/// and pulls shared edges apart, opening subpixel cracks at 2x/4x HD.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RawTriangleTessellation {
+    triangles: [[TriangleVertex; 3]; 4],
+    count: usize,
+}
+
+impl RawTriangleTessellation {
+    pub(crate) fn as_slice(&self) -> &[[TriangleVertex; 3]] {
+        &self.triangles[..self.count]
+    }
+}
+
+/// Tessellates one [`RawTriangle`] into 0..=4 exact RDP trapezoid triangles,
+/// evaluating shade, texture `(S, T, W)`, and depth along the command's linear
+/// attribute planes at each emitted corner.
+pub(crate) fn tessellate_raw_triangle(
+    triangle: &RawTriangle,
+    texture_perspective: bool,
+) -> RawTriangleTessellation {
+    const ZERO_VERTEX: TriangleVertex = TriangleVertex {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        w: 1.0,
+        color: [0.0; 4],
+        texcoord: [0.0; 2],
+    };
+    let mut out = RawTriangleTessellation {
+        triangles: [[ZERO_VERTEX; 3]; 4],
+        count: 0,
+    };
+
+    let yh = f64::from(triangle.yh()) * 0.25;
+    let ym = f64::from(triangle.ym()) * 0.25;
+    let yl = f64::from(triangle.yl()) * 0.25;
+    if yl <= yh {
+        return out;
+    }
+
+    // Matches `triangle_span::row_span`: XH and XM originate at `yh & !3`
+    // (the whole scanline at or above `yh`), XL originates at `ym`.
+    let y_floor = f64::from(triangle.yh() & !3) * 0.25;
+    let y_mid = ym.clamp(yh, yl);
+
+    const INV_Q16: f64 = 1.0 / 65536.0;
+    let xh = f64::from(triangle.xh()) * INV_Q16;
+    let dxhdy = f64::from(triangle.dxhdy()) * INV_Q16;
+    let xm = f64::from(triangle.xm()) * INV_Q16;
+    let dxmdy = f64::from(triangle.dxmdy()) * INV_Q16;
+    let xl = f64::from(triangle.xl()) * INV_Q16;
+    let dxldy = f64::from(triangle.dxldy()) * INV_Q16;
+    let left_major = super::triangle_span::left_major(triangle);
+
+    let x_h = |y: f64| xh + dxhdy * (y - y_floor);
+    let x_m = |y: f64| xm + dxmdy * (y - y_floor);
+    let x_l = |y: f64| xl + dxldy * (y - ym);
+
+    let signed_width = |hx: f64, mx: f64| if left_major { mx - hx } else { hx - mx };
+
+    // Pre-decode linear attribute planes in f64 once per RawTriangle.
+    let shade_plane = triangle.shade().map(|shade| {
+        let to_f64_4 = |w: [i32; 4]| {
+            [
+                f64::from(w[0]) * INV_Q16,
+                f64::from(w[1]) * INV_Q16,
+                f64::from(w[2]) * INV_Q16,
+                f64::from(w[3]) * INV_Q16,
+            ]
+        };
+        (
+            to_f64_4(interleave_words_pair(shade[0], shade[2])),
+            to_f64_4(interleave_words_pair(shade[1], shade[3])),
+            to_f64_4(interleave_words_pair(shade[4], shade[6])),
+        )
+    });
+    let texture_plane = triangle.texture().map(|texture| {
+        let to_f64_3 = |w: [i32; 4]| {
+            [
+                f64::from(w[0]) * INV_Q16,
+                f64::from(w[1]) * INV_Q16,
+                f64::from(w[2]) * INV_Q16,
+            ]
+        };
+        (
+            to_f64_3(interleave_words_pair(texture[0], texture[2])),
+            to_f64_3(interleave_words_pair(texture[1], texture[3])),
+            to_f64_3(interleave_words_pair(texture[4], texture[6])),
+        )
+    });
+    let depth_plane = triangle.depth().map(|depth| {
+        const DEPTH_SCALE: f64 = 1.0 / 65536.0 / 32768.0;
+        (
+            f64::from(depth[0].w0() as i32) * DEPTH_SCALE,
+            f64::from(depth[0].w1() as i32) * DEPTH_SCALE,
+            f64::from(depth[1].w0() as i32) * DEPTH_SCALE,
+        )
+    });
+
+    let eval_vertex = |x: f64, y: f64| -> TriangleVertex {
+        let dy = y - y_floor;
+        let dx = x - x_h(y);
+        let color = match shade_plane {
+            Some((base, dc_dx, dc_de)) => [
+                ((base[0] + dc_de[0] * dy + dc_dx[0] * dx) / 255.0) as f32,
+                ((base[1] + dc_de[1] * dy + dc_dx[1] * dx) / 255.0) as f32,
+                ((base[2] + dc_de[2] * dy + dc_dx[2] * dx) / 255.0) as f32,
+                ((base[3] + dc_de[3] * dy + dc_dx[3] * dx) / 255.0) as f32,
+            ],
+            None => [0.0; 4],
+        };
+        let (texcoord, w) = match texture_plane {
+            Some((base, dt_dx, dt_de)) => {
+                let s = base[0] + dt_de[0] * dy + dt_dx[0] * dx;
+                let t = base[1] + dt_de[1] * dy + dt_dx[1] * dx;
+                let w_rdp = base[2] + dt_de[2] * dy + dt_dx[2] * dx;
+                if texture_perspective {
+                    (
+                        [((s / w_rdp) * 1024.0) as f32, ((t / w_rdp) * 1024.0) as f32],
+                        (65536000.0 / w_rdp) as f32,
+                    )
+                } else {
+                    (
+                        [
+                            (s * (1024.0 / 16384.0)) as f32,
+                            (t * (1024.0 / 16384.0)) as f32,
+                        ],
+                        1.0,
+                    )
+                }
+            }
+            None => ([0.0, 0.0], 1.0),
+        };
+        let z = match depth_plane {
+            Some((base, dz_dx, dz_de)) => (base + dz_de * dy + dz_dx * dx) as f32,
+            None => 0.0,
+        };
+        TriangleVertex {
+            x: x as f32,
+            y: y as f32,
+            z,
+            w,
+            color,
+            texcoord,
+        }
+    };
+
+    // Fast single-triangle merge when both bands are active and all three
+    // wire edges already meet at exact corners.
+    if y_mid > yh && yl > y_mid {
+        let hx_h = x_h(yh);
+        let mx_h = x_m(yh);
+        let hx_m = x_h(y_mid);
+        let mx_m = x_m(y_mid);
+        let lx_m = x_l(y_mid);
+        let hx_l = x_h(yl);
+        let lx_l = x_l(yl);
+        if mx_h == hx_h
+            && lx_l == hx_l
+            && mx_m == lx_m
+            && signed_width(hx_m, lx_m) > 0.0
+        {
+            out.triangles[0] = [
+                eval_vertex(hx_h, yh),
+                eval_vertex(hx_l, yl),
+                eval_vertex(lx_m, y_mid),
+            ];
+            out.count = 1;
+            return out;
+        }
+    }
+
+    let mut emit_band = |y0: f64, y1: f64, hx0: f64, mx0: f64, hx1: f64, mx1: f64| {
+        if y1 <= y0 {
+            return;
+        }
+        let w0 = signed_width(hx0, mx0);
+        let w1 = signed_width(hx1, mx1);
+        if w0 <= 0.0 && w1 <= 0.0 {
+            return;
+        }
+        if w0 > 0.0 && w1 < 0.0 {
+            let t = w0 / (w0 - w1);
+            let yc = y0 + t * (y1 - y0);
+            let xc = hx0 + t * (hx1 - hx0);
+            out.triangles[out.count] = [
+                eval_vertex(hx0, y0),
+                eval_vertex(mx0, y0),
+                eval_vertex(xc, yc),
+            ];
+            out.count += 1;
+        } else if w0 < 0.0 && w1 > 0.0 {
+            let t = (-w0) / (w1 - w0);
+            let yc = y0 + t * (y1 - y0);
+            let xc = hx0 + t * (hx1 - hx0);
+            out.triangles[out.count] = [
+                eval_vertex(xc, yc),
+                eval_vertex(hx1, y1),
+                eval_vertex(mx1, y1),
+            ];
+            out.count += 1;
+        } else if w0 == 0.0 {
+            out.triangles[out.count] = [
+                eval_vertex(hx0, y0),
+                eval_vertex(hx1, y1),
+                eval_vertex(mx1, y1),
+            ];
+            out.count += 1;
+        } else if w1 == 0.0 {
+            out.triangles[out.count] = [
+                eval_vertex(hx0, y0),
+                eval_vertex(mx0, y0),
+                eval_vertex(hx1, y1),
+            ];
+            out.count += 1;
+        } else {
+            // Convex trapezoid with non-zero width on both horizontal caps.
+            let v_h0 = eval_vertex(hx0, y0);
+            let v_m0 = eval_vertex(mx0, y0);
+            let v_h1 = eval_vertex(hx1, y1);
+            let v_m1 = eval_vertex(mx1, y1);
+            out.triangles[out.count] = [v_h0, v_m0, v_h1];
+            out.count += 1;
+            out.triangles[out.count] = [v_m0, v_m1, v_h1];
+            out.count += 1;
+        }
+    };
+
+    if y_mid > yh {
+        emit_band(yh, y_mid, x_h(yh), x_m(yh), x_h(y_mid), x_m(y_mid));
+    }
+    if yl > y_mid {
+        emit_band(y_mid, yl, x_h(y_mid), x_l(y_mid), x_h(yl), x_l(yl));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1395,5 +1644,160 @@ mod tests {
         let _ = decode_triangle_vertices(&triangle, false);
         assert_eq!(triangle.tile(), TileIndex::try_new(0).unwrap());
         assert_eq!(triangle.level(), 0);
+    }
+
+    #[test]
+    fn tessellate_raw_triangle_preserves_vrcp_drifted_shared_edge_and_clips_crossings() {
+        use crate::wire_words::{coefficient_halves, EdgeWords};
+
+        let decode = |opcode: u8, edges: EdgeWords, tex: Option<[i32; 4]>| -> RawTriangle {
+            let mut words = edges.words(0, opcode).to_vec();
+            if let Some(base) = tex {
+                words.extend(coefficient_halves(
+                    base,
+                    [0x0000_1000, 0, 0, 0],
+                    [0, 0x0000_1000, 0, 0],
+                    [0; 4],
+                ));
+            }
+            RawTriangle::decode_u32_words(opcode, &words).expect("valid RawTriangle")
+        };
+
+        // Adjacent skybox-style pair where RSP 16-bit VRCP slope error on the
+        // left triangle's long major edge pulls x_H(yl) ~0.17 px left of
+        // x_L(yl), while its lower minor edge L matches the right triangle's
+        // upper minor edge M bit-for-bit.
+        let left_tri = decode(
+            0x0a,
+            EdgeWords {
+                lft: true,
+                yh: -80,  // -20.0
+                ym: 158,  // 39.50
+                yl: 593,  // 148.25
+                xh: -6_488_064, // -99.0
+                dxhdy: 48_138,  // ~0.734528 (VRCP-rounded; x_H(148.25) = 24.58427)
+                xm: -6_488_064,
+                dxmdy: 141_478,
+                xl: 1_933_312, // 29.50
+                dxldy: -2_860, // -0.043640 (x_L(148.25) = 24.75414)
+                ..EdgeWords::zeroed()
+            },
+            Some([0, 0, 0x0010_0000, 0]),
+        );
+
+        let right_tri = decode(
+            0x0a,
+            EdgeWords {
+                lft: false,
+                yh: 158, // 39.50
+                ym: 593, // 148.25
+                yl: 594, // 148.50
+                xh: 1_904_314,
+                dxhdy: 57_996,
+                xm: 1_934_742, // 29.50 - (-2860/65536)*0.5
+                dxmdy: -2_860, // exact same slope as left.dxldy!
+                xl: 1_622_016, // 24.75
+                dxldy: 26_541_877,
+                ..EdgeWords::zeroed()
+            },
+            Some([0, 0, 0x0010_0000, 0]),
+        );
+
+        // Confirm the 3-vertex collapse opens a ~0.17 px gap at y = 148.25.
+        let left_3v = decode_triangle_vertices(&left_tri, true);
+        let right_3v = decode_triangle_vertices(&right_tri, true);
+        assert!(
+            (right_3v.vertex(2).x() - left_3v.vertex(1).x()).abs() > 0.15,
+            "3-vertex decode must exhibit the VRCP gap"
+        );
+
+        // Exact trapezoid tessellation preserves the shared L/M edge to < 1e-4 px:
+        // left's lower band [39.50, 148.25] meets right's upper band [39.50, 148.25].
+        let left_tess = tessellate_raw_triangle(&left_tri, true);
+        let right_tess = tessellate_raw_triangle(&right_tri, true);
+        assert!(left_tess.as_slice().len() >= 2);
+        assert!(right_tess.as_slice().len() >= 2);
+        let band_edge_x = |tris: &[[TriangleVertex; 3]],
+                           y_lo: f32,
+                           y_hi: f32,
+                           target_y: f32,
+                           take_max: bool| {
+            let iter = tris
+                .iter()
+                .filter(|tri| tri.iter().all(|v| v.y() >= y_lo - 1e-4 && v.y() <= y_hi + 1e-4))
+                .flatten()
+                .filter(|v| (v.y() - target_y).abs() < 1e-4)
+                .map(|v| v.x());
+            if take_max {
+                iter.fold(f32::NEG_INFINITY, f32::max)
+            } else {
+                iter.fold(f32::INFINITY, f32::min)
+            }
+        };
+        let left_right_edge_bot = band_edge_x(left_tess.as_slice(), 39.50, 148.25, 148.25, true);
+        let right_left_edge_bot = band_edge_x(right_tess.as_slice(), 39.50, 148.25, 148.25, false);
+        assert!(
+            (left_right_edge_bot - right_left_edge_bot).abs() < 1e-4,
+            "shared edge bottom diverged: left={left_right_edge_bot} vs right={right_left_edge_bot}"
+        );
+        let left_right_edge_top = band_edge_x(left_tess.as_slice(), 39.50, 148.25, 39.50, true);
+        let right_left_edge_top = band_edge_x(right_tess.as_slice(), 39.50, 148.25, 39.50, false);
+        assert!(
+            (left_right_edge_top - right_left_edge_top).abs() < 1e-4,
+            "shared edge top diverged: left={left_right_edge_top} vs right={right_left_edge_top}"
+        );
+
+        // Exact-corner triangle merges to 1 single triangle.
+        let exact_tri = decode(
+            0x08,
+            EdgeWords {
+                lft: true,
+                yh: 0,
+                ym: 16, // 4.0
+                yl: 32, // 8.0
+                xh: 0,
+                dxhdy: 0,
+                xm: 0,
+                dxmdy: 1 << 16,
+                xl: 4 << 16,
+                dxldy: -(1 << 16),
+                ..EdgeWords::zeroed()
+            },
+            None,
+        );
+        assert_eq!(tessellate_raw_triangle(&exact_tri, false).as_slice().len(), 1);
+
+        // Crossing edges (w0 > 0, w1 < 0) clip cleanly to 1 non-inverted triangle.
+        let cross_edges = EdgeWords {
+            lft: true,
+            yh: 0,
+            ym: 0,
+            yl: 40, // 10.0
+            xh: 4 << 16,
+            dxhdy: 0,
+            xl: 14 << 16,
+            dxldy: -(2 << 16), // crosses x=4 at y=5.0
+            ..EdgeWords::zeroed()
+        };
+        let cross_tri = decode(0x08, cross_edges, None);
+        let cross_tess = tessellate_raw_triangle(&cross_tri, false);
+        assert_eq!(cross_tess.as_slice().len(), 1);
+        let apex = cross_tess.as_slice()[0][2];
+        assert_close(apex.x(), 4.0, "crossing apex x");
+        assert_close(apex.y(), 5.0, "crossing apex y");
+
+        // Inverted lft (w0 <= 0 && w1 <= 0) emits 0 triangles (hardware no-op).
+        let inv_tri = decode(
+            0x08,
+            EdgeWords {
+                lft: false,
+                xh: 0,
+                xl: 10 << 16,
+                dxldy: 0,
+                ..cross_edges
+            },
+            None,
+        );
+        assert!(tessellate_raw_triangle(&inv_tri, false).as_slice().is_empty());
     }
 }

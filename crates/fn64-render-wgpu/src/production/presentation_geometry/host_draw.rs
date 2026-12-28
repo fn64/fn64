@@ -11,7 +11,7 @@ use crate::state::{
 };
 use crate::targets::{
     HostDepthCompare, HostDrawState, HostReplay, RasterVertex, ResolvedFragmentBlendParams,
-    TriangleFixture, TriangleRasterParams, HOST_WORDS,
+    TriangleFixture, TriangleRasterParams, EMPTY_EXTRA_TRIANGLES, HOST_WORDS,
 };
 use crate::tmem::TileBindingParams;
 use crate::{
@@ -149,7 +149,16 @@ pub(super) fn append_triangle_draw(
         scale,
         sprite_filter,
     };
-    raster.draw_single(out, draw, tmem, tiles, false, vertices_override, solid_mask_rgba);
+    raster.draw_single(
+        out,
+        draw,
+        None,
+        tmem,
+        tiles,
+        false,
+        vertices_override,
+        solid_mask_rgba,
+    );
 }
 
 pub(super) fn collect(
@@ -310,6 +319,8 @@ impl Raster {
                 scissor: self.scissor(rect),
                 compare: HostDepthCompare::Always,
                 depth_write: depth.is_some(),
+                extra_triangle_count: 0,
+                extra_triangles: EMPTY_EXTRA_TRIANGLES,
                 words,
             });
         }
@@ -317,9 +328,19 @@ impl Raster {
 
     fn draw(&self, out: &mut HostReplay, inputs: &DrawInputs, index: usize, depth_only: bool) {
         let draw = &inputs.triangles[index];
+        let raw_triangle = inputs.raw_triangles.get(index).and_then(Option::as_ref);
         let tmem = inputs.images[inputs.image[index] as usize];
         let tiles = inputs.tiles[index].as_deref();
-        self.draw_single(out, draw, tmem, tiles, depth_only, None, None);
+        self.draw_single(
+            out,
+            draw,
+            raw_triangle,
+            tmem,
+            tiles,
+            depth_only,
+            None,
+            None,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -327,6 +348,7 @@ impl Raster {
         &self,
         out: &mut HostReplay,
         draw: &RetrievedTriangleDraw,
+        raw_triangle: Option<&crate::raw_dpc::RawTriangle>,
         tmem: TmemGpuProjection,
         tiles: Option<&DrawTiles>,
         depth_only: bool,
@@ -363,7 +385,8 @@ impl Raster {
             return;
         }
 
-        let vertices = if let Some(mut v) = vertices_override {
+        let (vertices, extra_triangle_count, extra_triangles) = if let Some(mut v) = vertices_override
+        {
             if let Some(pd) = primitive_depth {
                 for vertex in &mut v {
                     vertex.position[2] = pd.clamp(0.0, 1.0);
@@ -379,7 +402,79 @@ impl Raster {
             }) {
                 return;
             }
-            v
+            (v, 0u8, EMPTY_EXTRA_TRIANGLES)
+        } else if let Some(raw) = raw_triangle.filter(|_| !is_rect) {
+            let to_s10_5 = if !mode.texture_perspective() {
+                16.0
+            } else {
+                32.0
+            };
+            let tess = crate::raw_dpc::tessellate_raw_triangle(raw, mode.texture_perspective());
+            let tris = tess.as_slice();
+            if tris.is_empty() {
+                return;
+            }
+            let mut converted = EMPTY_EXTRA_TRIANGLES;
+            let to_rv = |v: crate::raw_dpc::TriangleVertex| RasterVertex {
+                position: [v.x(), v.y(), v.z(), v.w()],
+                uv: v.texcoord(),
+                color: v.color(),
+            };
+            let mut primary = tris[0].map(to_rv);
+            for (dst, src) in converted.iter_mut().zip(&tris[1..]) {
+                *dst = src.map(to_rv);
+            }
+            let extra_count = tris.len() - 1;
+            let all_iter = primary
+                .iter()
+                .chain(converted[..extra_count].iter().flatten());
+            let mut projective = all_iter
+                .clone()
+                .all(|v| v.position[3].is_finite() && v.position[3] > 0.0);
+            let w_min = if projective {
+                let min_w = all_iter
+                    .clone()
+                    .map(|v| v.position[3])
+                    .fold(f32::INFINITY, f32::min);
+                if !min_w.is_finite()
+                    || min_w <= 0.0
+                    || all_iter.clone().any(|v| {
+                        let inv = min_w / v.position[3];
+                        !inv.is_finite() || inv <= 1.0e-30
+                    })
+                {
+                    projective = false;
+                    1.0
+                } else {
+                    min_w
+                }
+            } else {
+                1.0
+            };
+            for vertex in primary
+                .iter_mut()
+                .chain(converted[..extra_count].iter_mut().flatten())
+            {
+                vertex.uv = vertex.uv.map(|coordinate| coordinate * to_s10_5);
+                vertex.position[2] = primitive_depth
+                    .unwrap_or(vertex.position[2])
+                    .clamp(0.0, 1.0);
+                vertex.position[3] = if projective {
+                    vertex.position[3] / w_min
+                } else {
+                    1.0
+                };
+                if vertex
+                    .position
+                    .iter()
+                    .chain(&vertex.uv)
+                    .chain(&vertex.color)
+                    .any(|value| !value.is_finite())
+                {
+                    return;
+                }
+            }
+            (primary, extra_count as u8, converted)
         } else {
             let to_s10_5 = if !is_rect && !mode.texture_perspective() {
                 16.0
@@ -441,7 +536,7 @@ impl Raster {
                     return;
                 }
             }
-            vertices
+            (vertices, 0u8, EMPTY_EXTRA_TRIANGLES)
         };
 
         if let Some(rgba) = solid_mask_rgba {
@@ -455,6 +550,8 @@ impl Raster {
                 scissor,
                 compare: HostDepthCompare::Always,
                 depth_write: false,
+                extra_triangle_count,
+                extra_triangles,
                 words,
             });
             return;
@@ -544,6 +641,8 @@ impl Raster {
             scissor,
             compare,
             depth_write,
+            extra_triangle_count,
+            extra_triangles,
             words,
         });
     }

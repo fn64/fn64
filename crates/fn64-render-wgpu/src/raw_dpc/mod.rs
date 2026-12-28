@@ -24,6 +24,7 @@ pub use triangle::{RawTriangle, TriangleDecodeError};
 pub use triangle_draw_data::{
     bound_tile_index, neutral_vertex_to_raster_vertex, tmem_load_tile_size, RetrievedTriangleDraw,
 };
+pub(crate) use triangle_vertices::tessellate_raw_triangle;
 pub use triangle_vertices::{decode_triangle_vertices, TriangleVertex, TriangleVertices};
 
 use core::fmt;

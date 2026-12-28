@@ -69,9 +69,19 @@ pub(crate) struct HostDrawState {
     pub(crate) scissor: [u32; 4],
     pub(crate) compare: HostDepthCompare,
     pub(crate) depth_write: bool,
+    /// Additional sub-triangles (beyond `TriangleFixture::vertices`) when an
+    /// RDP `RawTriangle` tessellates into 2..=4 exact trapezoid triangles.
+    pub(crate) extra_triangle_count: u8,
+    pub(crate) extra_triangles: [[RasterVertex; 3]; 3],
     /// The block `presentation_host_fragment.wgsl` reads.
     pub(crate) words: [u32; HOST_WORDS],
 }
+
+pub(crate) const EMPTY_EXTRA_TRIANGLES: [[RasterVertex; 3]; 3] = [[RasterVertex {
+    position: [0.0; 4],
+    uv: [0.0; 2],
+    color: [0.0; 4],
+}; 3]; 3];
 
 /// A replay ready to raster: `states` runs parallel to `fixtures`.
 #[derive(Default)]
@@ -182,13 +192,15 @@ impl TrianglePipelineRenderer {
     pub(super) fn encode_host_replay(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
+        fixtures: &[TriangleFixture],
         states: &[HostDrawState],
         layout: &FixtureLayout,
         targets: FixtureRunTargets<'_>,
         clear_color: Option<wgpu::Color>,
         store_status: bool,
     ) {
-        self.fixture_upload.upload_host(layout, &self.gpu, states);
+        self.fixture_upload
+            .upload_host(layout, &self.gpu, fixtures, states);
         let groups: Vec<_> = (0..states.len())
             .map(|index| {
                 self.fixture_upload.host_bind_group(
@@ -271,8 +283,13 @@ impl TrianglePipelineRenderer {
             if let HdBindGroups::PerDraw(per_draw) = hd_groups {
                 pass.set_bind_group(1, &per_draw[index], &[]);
             }
-            pass.set_vertex_buffer(0, self.fixture_upload.vertices(layout, index));
-            pass.draw(0..3, 0..1);
+            if let Some((slice, vertex_count)) = self.fixture_upload.host_extra_vertices(index) {
+                pass.set_vertex_buffer(0, slice);
+                pass.draw(0..vertex_count, 0..1);
+            } else {
+                pass.set_vertex_buffer(0, self.fixture_upload.vertices(layout, index));
+                pass.draw(0..3, 0..1);
+            }
         }
     }
 }

@@ -1186,3 +1186,145 @@ fn two_cycle_texrect_texel1_matches_texel0_without_wrap_seam() {
         }
     }
 }
+
+/// Reproduces the skybox vertical seam at 2x/4x HD (both MSAA Off and 4x MSAA)
+/// caused when RSP 16-bit `VRCP` reciprocal error on a long major diagonal edge
+/// (`dxhdy`) makes `x_H(yl)` diverge from `x_L(yl)` by ~0.17 guest pixels while
+/// adjacent faces share the exact Q16.16 minor edge (`dxldy == dxmdy`).
+///
+/// Collapsing each `RawTriangle` to 3 vertices discards `dxldy`/`xm`/`dxmdy`,
+/// pulling the shared edge apart and exposing the magenta clear color along the
+/// slanted seam at 2x/4x even though 1x hardware edge-walking is seamless.
+#[test]
+fn vrcp_drifted_adjacent_skybox_triangles_have_zero_seam_at_2x_and_4x() {
+    const TEX_ADDR: u32 = 0x2000;
+    const SKY_5551: u16 = 0x843f; // calm purple-blue sky
+    const MAGENTA_5551: u16 = 0xf83f; // high-contrast crack sentinel
+    const COMBINE_TEXEL0: [u32; 2] = [word(0x3c, 0x00ff_ffff), 0xfffc_f279];
+    const BILINEAR_HIGH: u32 = 2 << 12;
+
+    let (w, h) = (64u32, 64u32);
+    let build_sky_tri = |edges: crate::wire_words::EdgeWords| -> Vec<u32> {
+        let mut out = edges.words(0, 0x0a).to_vec();
+        // Constant perspective W = 4096 (0x1000 << 16) and linear S/T inside
+        // [1..6] texels of the 8x8 tile (mask=0 implicit clamp).
+        out.extend(crate::wire_words::coefficient_halves(
+            [16 << 16, 16 << 16, 4096 << 16, 0],
+            [0x0000_0200, 0, 0, 0],
+            [0, 0x0000_0200, 0, 0],
+            [0, 0x0000_0200, 0, 0],
+        ));
+        out
+    };
+
+    // Left skybox face (`lft = true`, `yh = 0`, `ym = 8`, `yl = 64`):
+    //   - Major edge H starts at (0, 0) and is VRCP-drifted so x_H(64) = 29.81
+    //     instead of 30.00 (0.19 guest-pixel drift, ~0.76 px at 4x HD!).
+    //   - Lower minor edge L carries the true slanted seam:
+    //     xl = 32.0 at ym = 8.0, dxldy = -2341 (~ -0.035721 px/line),
+    //     reaching x_L(64) = 32.0 - 0.035721 * 56 = 29.9996.
+    //   - Upper minor edge M runs from (0, 0) to (32.0, 8.0) with dxmdy = +4.0.
+    let left_face = crate::wire_words::EdgeWords {
+        lft: true,
+        yh: crate::wire_words::line(0),
+        ym: crate::wire_words::line(8),
+        yl: crate::wire_words::line(64),
+        xh: crate::wire_words::px(0),
+        dxhdy: 30_525, // 0.465775 * 64 = 29.8096 (0.19 px left of x_L(64))
+        xm: crate::wire_words::px(0),
+        dxmdy: crate::wire_words::px(4),
+        xl: crate::wire_words::px(32),
+        dxldy: -2_341,
+        ..crate::wire_words::EdgeWords::zeroed()
+    };
+    // Fill upper-left corner above left_face's M edge so the full strip x in 20..44, y in 8..64 is covered.
+    let right_face = crate::wire_words::EdgeWords {
+        lft: false,
+        yh: crate::wire_words::line(8),
+        ym: crate::wire_words::line(64),
+        yl: crate::wire_words::line(64),
+        xh: crate::wire_words::px(64),
+        dxhdy: 0,
+        xm: crate::wire_words::px(32),
+        dxmdy: -2_341, // exact same Q16.16 slanted seam as left_face.dxldy!
+        xl: crate::wire_words::px(30),
+        dxldy: 0,
+        ..crate::wire_words::EdgeWords::zeroed()
+    };
+    // Companion triangle covering the left half below left_face's H edge.
+    let left_fill = crate::wire_words::EdgeWords {
+        lft: true,
+        yh: crate::wire_words::line(0),
+        ym: crate::wire_words::line(64),
+        yl: crate::wire_words::line(64),
+        xh: crate::wire_words::px(0),
+        dxhdy: 0,
+        xm: crate::wire_words::px(0),
+        dxmdy: 30_525,
+        xl: crate::wire_words::px(0),
+        dxldy: 0,
+        ..crate::wire_words::EdgeWords::zeroed()
+    };
+
+    for scale in [PresentationGeometryScale::X2, PresentationGeometryScale::X4] {
+        for msaa in [PresentationMsaa::Off, PresentationMsaa::X4] {
+            let mut guest = CustomGuest::new(w, h, scale);
+            guest.backend.presentation_geometry_control().set_msaa(msaa);
+            for i in 0..64usize {
+                let off = TEX_ADDR as usize + i * 2;
+                guest.memory[off..off + 2].copy_from_slice(&SKY_5551.to_be_bytes());
+            }
+
+            let mut words = Vec::new();
+            words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), guest.fb_addr]);
+            words.extend(fill_cycle_other_mode(0));
+            words.extend(set_fill_color(
+                (u32::from(MAGENTA_5551) << 16) | u32::from(MAGENTA_5551),
+            ));
+            words.extend(fill_rectangle(0, 0, w - 1, h - 1));
+
+            // Load 8x8 RGBA16 sky texture into tile 0 with mask=0 (implicit clamp).
+            words.extend(set_texture_image(0, 2, 8, TEX_ADDR));
+            words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 7 << 24]);
+            words.extend(load_sync());
+            words.extend([word(0x34, 0), (7 << 24) | ((7 * 4) << 12) | (7 * 4)]);
+            words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 0]);
+            words.extend(set_tile_size_words(0, 7 * 4, 7 * 4));
+
+            words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), guest.fb_addr]);
+            // Disable RGB/alpha dither (`(3 << 6) | (3 << 4)`) so every sky
+            // pixel carries exact uniform RGBA8 and even a 1/4 MSAA magenta
+            // crack sample triggers an exact mismatch.
+            words.extend(crate::wire_words::set_other_mode_bits(
+                ONE_CYCLE,
+                crate::wire_words::OTHER_MODE_TEXTURE_PERSPECTIVE
+                    | BILINEAR_HIGH
+                    | (3 << 6)
+                    | (3 << 4),
+                0,
+            ));
+            words.extend(COMBINE_TEXEL0);
+            words.extend(build_sky_tri(left_fill));
+            words.extend(build_sky_tri(left_face));
+            words.extend(build_sky_tri(right_face));
+
+            guest.submit(words);
+            let (native, high) = guest.present();
+            let expected = native.at(10, 32);
+            assert!(expected[0] < 200 && expected[2] > 200, "sky baseline {expected:?}");
+
+            for (label, img) in [("1x", &native), ("upscaled", &high)] {
+                let s = img.width / w;
+                for y in (10 * s)..(62 * s) {
+                    for x in (20 * s)..(44 * s) {
+                        let px = img.at(x, y);
+                        assert_eq!(
+                            px, expected,
+                            "{label} {scale:?}/{msaa:?} VRCP skybox seam at ({x},{y}): got {px:?}, expected {expected:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

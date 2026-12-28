@@ -1293,6 +1293,7 @@ impl TrianglePipelineRenderer {
             };
             self.encode_host_replay(
                 &mut encoder,
+                &replay.fixtures,
                 &replay.states,
                 &layout,
                 targets,
@@ -1743,9 +1744,15 @@ impl TrianglePipelineRenderer {
         store_status: bool,
     ) {
         match host {
-            Some(states) => {
-                self.encode_host_replay(encoder, states, layout, targets, clear_color, store_status)
-            }
+            Some(states) => self.encode_host_replay(
+                encoder,
+                fixtures,
+                states,
+                layout,
+                targets,
+                clear_color,
+                store_status,
+            ),
             None => {
                 self.encode_fixture_runs(encoder, fixtures, layout, targets);
             }
