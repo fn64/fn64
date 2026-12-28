@@ -16,11 +16,15 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
-# The accessory table in the executable is ares data, whose license asks for its notice.
+# The accessory table in the executable is ares data, and fn64-ui embeds SIL OFL-1.1 fonts;
+# both licenses require distributing their notices alongside fn64.exe.
 NOTICES = {
     "LICENSE-MIT": "LICENSE-MIT",
     "LICENSE-APACHE": "LICENSE-APACHE",
     "LICENSE-ares": "crates/fn64-shell/data/cartridge-accessories.LICENSE",
+    "OFL-InstrumentSans.txt": "crates/fn64-ui/assets/fonts/LICENSES/OFL-InstrumentSans.txt",
+    "OFL-Inter.txt": "crates/fn64-ui/assets/fonts/LICENSES/OFL-Inter.txt",
+    "OFL-JetBrainsMono.txt": "crates/fn64-ui/assets/fonts/LICENSES/OFL-JetBrainsMono.txt",
 }
 FILES = ("fn64.exe", *NOTICES)
 

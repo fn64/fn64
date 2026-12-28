@@ -137,8 +137,21 @@ class WindowsPackageTests(unittest.TestCase):
         (self.root / "capture.png").write_bytes(b"synthetic")
         self.package()
         with zipfile.ZipFile(self.output) as archive:
-            self.assertEqual(archive.namelist(), ["fn64.exe", "LICENSE-MIT", "LICENSE-APACHE", "LICENSE-ares"])
+            self.assertEqual(
+                archive.namelist(),
+                [
+                    "fn64.exe",
+                    "LICENSE-MIT",
+                    "LICENSE-APACHE",
+                    "LICENSE-ares",
+                    "OFL-InstrumentSans.txt",
+                    "OFL-Inter.txt",
+                    "OFL-JetBrainsMono.txt",
+                ],
+            )
             self.assertIn(b"Copyright (c) 2004-2025 ares team", archive.read("LICENSE-ares"))
+            for ofl_name in ("OFL-InstrumentSans.txt", "OFL-Inter.txt", "OFL-JetBrainsMono.txt"):
+                self.assertIn(b"SIL OPEN FONT LICENSE Version 1.1", archive.read(ofl_name))
             self.assertEqual(archive.read("fn64.exe"), synthetic_pe())
         self.run.assert_called_once()
         self.assertEqual(self.run.call_args.args[0][1], "--print-build-info")

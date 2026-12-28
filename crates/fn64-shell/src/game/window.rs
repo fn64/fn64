@@ -116,6 +116,20 @@ pub(crate) fn resolve_save_state_bindings(
     }
 }
 
+/// Zero local pad input whenever either the legacy Settings overlay or the
+/// floating `F1` Quick Drawer is open so drawer navigation never leaks into gameplay.
+fn gate_game_pad_input(
+    overlay_open: bool,
+    quick_drawer_open: bool,
+    resolved: (u16, i8, i8),
+) -> (u16, i8, i8) {
+    if overlay_open || quick_drawer_open {
+        (0, 0, 0)
+    } else {
+        resolved
+    }
+}
+
 pub(super) struct WindowApp {
     session: Option<EmuSession>,
     joined: Option<std::thread::Result<ExitReport>>,
@@ -787,10 +801,18 @@ impl WindowApp {
         }
     }
 
+    fn quick_drawer_visible(&self) -> bool {
+        self.presenter
+            .as_ref()
+            .and_then(Presenter::dock)
+            .is_some_and(CouchDock::quick_visible)
+    }
+
+    fn ui_blocks_game_input(&self) -> bool {
+        self.overlay.open || self.quick_drawer_visible()
+    }
+
     fn merged_input(&self) -> (u16, i8, i8) {
-        if self.overlay.open {
-            return (0, 0, 0);
-        }
         let (kb_buttons, kb_x, kb_y) = self.pad.resolve();
         let (gp_buttons, gp_x, gp_y) = self.gamepads.resolve(&self.config);
         let (sx, sy) = if gp_x != 0 || gp_y != 0 {
@@ -798,7 +820,11 @@ impl WindowApp {
         } else {
             (kb_x, kb_y)
         };
-        (kb_buttons | gp_buttons, sx, sy)
+        gate_game_pad_input(
+            self.overlay.open,
+            self.quick_drawer_visible(),
+            (kb_buttons | gp_buttons, sx, sy),
+        )
     }
 
     /// Publish everything `fn64-emu` reads from this side after a handler
@@ -845,8 +871,9 @@ impl WindowApp {
                 .port_mask()
                 .store_mask(self.gamepads.connected_port_mask());
             session.pad().store_port(0, self.merged_input());
+            let ui_blocks = self.ui_blocks_game_input();
             for port in 1..4 {
-                let state = if self.overlay.open {
+                let state = if ui_blocks {
                     (0, 0, 0)
                 } else {
                     self.gamepads.resolve_port(port, &self.config)
@@ -2480,6 +2507,9 @@ impl WindowApp {
             }
             return;
         }
+        if self.quick_drawer_visible() {
+            return;
+        }
         if self.pad.apply(&self.config, code, pressed) {
             let (b, sx, sy) = self.pad.resolve();
             println!(
@@ -2519,24 +2549,58 @@ impl WindowApp {
             }
             let _ = self.gamepads.poll_ui_nav(Instant::now(), false);
         } else {
-            let was_open = self.overlay.open;
+            let was_overlay_open = self.overlay.open;
+            let was_quick_open = self.quick_drawer_visible();
             let mut nav_changed = false;
-            for ev in self.gamepads.poll_ui_nav(Instant::now(), self.overlay.open) {
+            for ev in self
+                .gamepads
+                .poll_ui_nav(Instant::now(), was_overlay_open || was_quick_open)
+            {
                 #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
-                if self.recording.strong_count() != 0 && matches!(ev, fn64_ui::GamepadNavEvent::ToggleOverlay) {
+                if self.recording.strong_count() != 0
+                    && matches!(ev, fn64_ui::GamepadNavEvent::ToggleOverlay)
+                {
                     continue;
                 }
-                if self.overlay.handle_gamepad_nav(ev) {
-                    nav_changed = true;
+                if self.overlay.open {
+                    if self.overlay.handle_gamepad_nav(ev) {
+                        nav_changed = true;
+                    }
+                } else if matches!(ev, fn64_ui::GamepadNavEvent::ToggleOverlay) {
+                    if let Some(dock) = self.presenter.as_mut().and_then(Presenter::dock_mut) {
+                        dock.toggle_quick_drawer();
+                        nav_changed = true;
+                    } else if self.overlay.handle_gamepad_nav(ev) {
+                        nav_changed = true;
+                    }
+                } else if let Some(dock) = self
+                    .presenter
+                    .as_mut()
+                    .and_then(Presenter::dock_mut)
+                    .filter(|dock| dock.quick_visible())
+                {
+                    if dock.handle_gamepad_nav(ev) {
+                        nav_changed = true;
+                    }
                 }
             }
             if nav_changed {
-                if !was_open && self.overlay.open {
+                let now_overlay_open = self.overlay.open;
+                let now_quick_open = self.quick_drawer_visible();
+                let opened_modal =
+                    (!was_overlay_open && now_overlay_open) || (!was_quick_open && now_quick_open);
+                let closed_modal =
+                    (was_overlay_open && !now_overlay_open) || (was_quick_open && !now_quick_open);
+                if opened_modal {
                     self.pad.clear();
-                } else if was_open && !self.overlay.open {
+                    self.set_fast_forward_held(false);
+                    if self.mouse_capture.on_drawer_visibility_changed(true) {
+                        self.release_mouse_capture();
+                    }
+                } else if closed_modal {
                     self.gamepads.suppress_p1_until_nav_release();
                 }
-                if was_open != self.overlay.open {
+                if was_overlay_open != now_overlay_open || was_quick_open != now_quick_open {
                     self.invalidate_present_cache();
                 }
                 if !self.surface_occluded {
@@ -3265,5 +3329,44 @@ mod tests {
         assert_eq!(resolved_b.save_key.as_deref(), Some("F5"));
         assert_eq!(resolved_b.load_key.as_deref(), Some("F9"));
         assert_eq!(resolved_b.note, None);
+    }
+
+    #[test]
+    fn f1_quick_drawer_isolates_local_pad_input_and_restores_on_close() {
+        use crate::input_map::{InputConfig, PadState, BTN_A};
+        use winit::keyboard::KeyCode;
+
+        let config = InputConfig::default();
+        let mut pad = PadState::new();
+        assert!(pad.apply(&config, KeyCode::KeyX, true));
+        let held = pad.resolve();
+        assert_eq!(held, (BTN_A, 0, 0));
+
+        let mut dock = crate::couch_dock::CouchDock::new(None);
+        assert!(!dock.quick_visible());
+        assert_eq!(
+            super::gate_game_pad_input(false, dock.quick_visible(), held),
+            held,
+            "local pad passes through to gameplay while Quick Drawer is closed"
+        );
+
+        // Opening the floating F1 Quick Drawer zeroes local pad input even when
+        // the legacy overlay is closed.
+        assert!(dock.toggle_quick_drawer());
+        assert!(dock.quick_visible());
+        assert_eq!(
+            super::gate_game_pad_input(false, dock.quick_visible(), held),
+            (0, 0, 0),
+            "floating F1 Quick Drawer must isolate local pad input from gameplay"
+        );
+
+        // Closing the Quick Drawer (via toggle or gamepad B) restores normal pad pass-through.
+        assert!(!dock.toggle_quick_drawer());
+        assert!(!dock.quick_visible());
+        assert_eq!(
+            super::gate_game_pad_input(false, dock.quick_visible(), held),
+            held,
+            "closing Quick Drawer must restore local pad input"
+        );
     }
 }

@@ -156,8 +156,10 @@ pub(super) fn draw_quick_save_strip(
             ui.vertical(|ui| {
                 ui.set_width(slot_w);
                 ui.spacing_mut().item_spacing.y = 3.0;
-                let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(slot_w, thumb_h), Sense::CLICK);
+                let (rect, resp) = ui.allocate_exact_size(
+                    Vec2::new(slot_w, thumb_h),
+                    Sense::CLICK | Sense::FOCUSABLE,
+                );
                 let radius = CornerRadius::same(7);
                 ui.painter().rect_filled(rect, radius, SURFACE_ELEVATED);
                 if let Some(tex) = thumb_id {
@@ -206,7 +208,7 @@ pub(super) fn draw_quick_save_strip(
                     if active { FOCUS_RING } else { TEXT_SECONDARY },
                 );
 
-                let stroke = if active {
+                let stroke = if active || resp.has_focus() {
                     Stroke::new(1.8, FOCUS_RING)
                 } else if resp.hovered() {
                     Stroke::new(1.0, HAIRLINE_STRONG)
@@ -216,7 +218,12 @@ pub(super) fn draw_quick_save_strip(
                 ui.painter()
                     .rect_stroke(rect, radius, stroke, StrokeKind::Inside);
 
-                if resp.clicked() && !active {
+                let activated = resp.clicked()
+                    || (resp.has_focus()
+                        && ui.input(|i| {
+                            i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)
+                        }));
+                if activated && !active {
                     commands.push(CouchCommand::SelectStateSlot(slot));
                 }
 

@@ -152,8 +152,9 @@ persistent `fn64-rdp` worker while the committed VI field remains available
 for presentation. Four `fn64-rdp-band-N` workers help rasterize large
 depth-free triangles.
 
-Keyboard and hot-plugged gamepads work out of the box. **F1** opens settings,
-including gamepad rebinding. **F2** saves the game viewport at its displayed
+Keyboard and hot-plugged gamepads work out of the box. **F1** opens the
+floating Quick Drawer (save states, display & latency, controllers, textures,
+online room, and full **Settings** including gamepad rebinding). **F2** saves the game viewport at its displayed
 pixel size, camera aspect, and filter. The screenshot includes the game's
 HUD and excludes the settings overlay, shell HUD, and surrounding black
 bars. **F3** toggles the stack/FPS HUD (a build with no
@@ -164,13 +165,13 @@ and **F9** loads it; the Couch Drawer (**Tab**) picks one of four slots. Loading
 also replaces the cartridge save, after copying the current file to
 `.pre-load.bak`. Builds with a linked game and netplay have no save states.
 **F6** cycles the host frame rate. **F11** toggles fullscreen and **Esc** exits.
-In settings, **F1**/**F2**/**F3** select Input/Video/Audio, and **Esc**
-cancels a key capture or closes settings. `--frame-dump` archives raw VI
+In full Settings, **F1**/**F2**/**F3** select Input/Video/Audio, and **Esc**
+cancels a key capture or closes the drawer/settings. `--frame-dump` archives raw VI
 samples for renderer comparisons.
 
 Run `./scripts/play-wm2000.sh --settings` to open the Video tab before
 the first game field. Choose **Play** to start. During play, press **F1** and
-select **Video** to change the same settings. **Display filter** controls how
+choose **Display & Latency** (or **Settings** → **Video**) to change the same settings. **Display filter** controls how
 the GPU scales the final game image to the window. **Sharp** preserves pixel
 edges and **Smooth** blends adjacent pixels when the image is enlarged. When
 the image is larger than the window, both filters average every source pixel
@@ -299,7 +300,8 @@ The app includes your ROM, its boot context and the linked runtime. You can
 move it to another folder. Finder and the Dock use the game's generated icon
 and title. The ROM keeps its filename so the app opens the same saves as the
 terminal launcher. Double-click the app to open Video settings, then choose
-**Play**. During a match, **F1** reopens settings. The WM2000 recipe and
+**Play**. During a match, **F1** opens the Quick Drawer (with full **Settings**
+inside). The WM2000 recipe and
 generic macOS packager both inherit the default banded rasterizer
 (`FN64_PARALLEL_RASTER=1`). Pass `--raw-raster inline` or
 `--raw-raster parallel` to `scripts/package-macos-game.py` to set the

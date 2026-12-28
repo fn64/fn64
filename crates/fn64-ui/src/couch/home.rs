@@ -1724,16 +1724,16 @@ fn draw_couch_bar(
         let mut content = child_at(ui, slot);
         content.horizontal_centered(|ui| {
             port_badge(ui, index, port);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.add_space(5.0);
-                if port.occupant == PortOccupant::Empty {
-                    if ui.small_button("Invite").clicked() {
-                        commands.push(CouchCommand::InvitePort {
-                            port: index as u8 + 1,
-                        });
-                    }
-                } else {
+            if port.occupant == PortOccupant::Empty {
+                if ui.small_button("Invite").clicked() {
+                    commands.push(CouchCommand::InvitePort {
+                        port: index as u8 + 1,
+                    });
+                }
+            } else {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add_space(5.0);
                     ui.add(
                         egui::Label::new(
                             RichText::new(port.name)
@@ -1750,8 +1750,8 @@ fn draw_couch_bar(
                         )
                         .truncate(),
                     );
-                }
-            });
+                });
+            }
         });
     }
 

@@ -54,6 +54,7 @@ pub(super) struct DrawerState {
     pub tab: DrawerTab,
     pub quick_subview: QuickSubview,
     pub quick_opened_at: Option<Instant>,
+    pub focus_resume_next_frame: bool,
     pub chat_input: String,
     pub save_cards: SaveCardsState,
 }
@@ -62,6 +63,12 @@ impl DrawerState {
     pub(super) fn on_quick_opened(&mut self) {
         self.quick_subview = QuickSubview::Root;
         self.quick_opened_at = Some(Instant::now());
+        self.focus_resume_next_frame = true;
+    }
+
+    pub(super) fn return_to_quick_root(&mut self) {
+        self.quick_subview = QuickSubview::Root;
+        self.focus_resume_next_frame = true;
     }
 
     pub(super) fn quick_wants_textures(&self) -> bool {
@@ -239,9 +246,9 @@ pub(super) fn draw_quick_drawer(
 
         ui.add_space(10.0);
 
-        // 2. Primary CTA: Full-width titanium-ivory Resume button.
-        let resume_resp = draw_resume_button(ui);
-        if resume_resp.clicked() {
+        // 2. Primary CTA: Full-width titanium-ivory Resume button (focused by default on open).
+        let focus_resume = std::mem::take(&mut state.focus_resume_next_frame);
+        if draw_resume_button(ui, focus_resume) {
             outcome.close_quick = true;
         }
 
@@ -513,23 +520,40 @@ fn draw_quick_subview_header(ui: &mut Ui, state: &mut DrawerState) {
     };
     ui.horizontal(|ui| {
         if secondary_button(ui, "← Back").clicked() {
-            state.quick_subview = QuickSubview::Root;
+            state.return_to_quick_root();
         }
         ui.add_space(6.0);
         ui.label(RichText::new(title).font(display_font(17.0)).color(TEXT));
     });
 }
 
-fn draw_resume_button(ui: &mut Ui) -> egui::Response {
+fn activated_by_click_or_gamepad(ui: &Ui, response: &egui::Response) -> bool {
+    response.clicked()
+        || (response.has_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)))
+}
+
+fn draw_resume_button(ui: &mut Ui, request_focus: bool) -> bool {
     let size = Vec2::new(ui.available_width(), 42.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::CLICK);
-    let fill = if response.hovered() {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::CLICK | Sense::FOCUSABLE);
+    if request_focus {
+        response.request_focus();
+    }
+    let fill = if response.hovered() || response.has_focus() {
         Color32::WHITE
     } else {
         FOCUS_RING
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(10), fill);
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(12),
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(244, 245, 247, 175)),
+            StrokeKind::Outside,
+        );
+    }
     let icon_rect = Rect::from_center_size(
         Pos2::new(rect.left() + 20.0, rect.center().y),
         Vec2::splat(13.0),
@@ -559,7 +583,7 @@ fn draw_resume_button(ui: &mut Ui) -> egui::Response {
         mono_medium(11.0),
         CANVAS,
     );
-    response
+    activated_by_click_or_gamepad(ui, &response)
 }
 
 fn draw_fullwidth_resolution_bar(
@@ -616,22 +640,24 @@ fn draw_quick_nav_row(
     dot: Option<Color32>,
 ) -> bool {
     let size = Vec2::new(ui.available_width(), 52.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::CLICK);
-    let fill = if response.hovered() {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::CLICK | Sense::FOCUSABLE);
+    let fill = if response.hovered() || response.has_focus() {
         RAISED
     } else {
         SURFACE_ELEVATED
     };
-    let stroke = if response.hovered() {
-        HAIRLINE_STRONG
+    let stroke = if response.has_focus() {
+        Stroke::new(1.5, FOCUS_RING)
+    } else if response.hovered() {
+        Stroke::new(1.0, HAIRLINE_STRONG)
     } else {
-        HAIRLINE
+        Stroke::new(1.0, HAIRLINE)
     };
     ui.painter().rect(
         rect,
         CornerRadius::same(10),
         fill,
-        Stroke::new(1.0, stroke),
+        stroke,
         StrokeKind::Inside,
     );
 
@@ -676,7 +702,7 @@ fn draw_quick_nav_row(
         Vec2::splat(14.0),
     );
     paint_icon(ui.painter(), chev, Icon::ChevronRight, TEXT_MUTED);
-    response.clicked()
+    activated_by_click_or_gamepad(ui, &response)
 }
 
 fn draw_quick_online_room(

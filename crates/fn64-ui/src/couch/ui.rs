@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use egui::{Pos2, Rect, Vec2};
 
-use super::drawer::{draw_drawer, draw_quick_drawer, DrawerState};
+use super::drawer::{draw_drawer, draw_quick_drawer, DrawerState, QuickSubview};
 use super::home::{draw_home, filtered_indices, resolve_selection, HomeState};
 use super::layout::{compute_drawer_rect, compute_floating_drawer_rect, ViewportRect};
 use super::model::{CouchCommand, CouchHomeSnapshot, DrawerTab, GameSnapshot, HomeTab, Toast};
@@ -312,6 +312,36 @@ impl CouchUi {
     pub fn handle_gamepad_nav(&mut self, event: GamepadNavEvent) -> bool {
         if self.view == View::Game && !self.drawer_open && !self.quick_drawer_open {
             return false;
+        }
+        // Floating F1 Quick Drawer takes gamepad navigation priority while open:
+        // ↑↓/←→ walk focus across controls, A activates, B backs out / resumes.
+        if self.view == View::Game && self.quick_drawer_open {
+            match event {
+                GamepadNavEvent::Up | GamepadNavEvent::Left => {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
+                }
+                GamepadNavEvent::Down | GamepadNavEvent::Right => {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
+                }
+                GamepadNavEvent::Activate => {
+                    self.push_key(egui::Key::Space, egui::Modifiers::NONE);
+                }
+                GamepadNavEvent::Back => {
+                    if self.wants_keyboard_input() {
+                        self.release_focus();
+                    } else if self.drawer.quick_subview != QuickSubview::Root {
+                        self.release_focus();
+                        self.drawer.return_to_quick_root();
+                    } else {
+                        self.set_quick_drawer_open(false);
+                    }
+                }
+                GamepadNavEvent::ToggleOverlay => {
+                    self.set_quick_drawer_open(false);
+                }
+                GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => {}
+            }
+            return true;
         }
         let focused = self.context().memory(|memory| memory.focused()).is_some();
         if self.view == View::Home && self.launching {

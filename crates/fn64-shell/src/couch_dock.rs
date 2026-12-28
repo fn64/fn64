@@ -355,6 +355,12 @@ impl CouchDock {
         self.ui.quick_drawer_open()
     }
 
+    /// Route a gamepad UI navigation event into the drawer (primarily the
+    /// floating `F1` Quick Drawer). Returns `true` when consumed.
+    pub fn handle_gamepad_nav(&mut self, event: fn64_ui::GamepadNavEvent) -> bool {
+        !self.suspended && self.ui.handle_gamepad_nav(event)
+    }
+
     /// True when either the docked drawer or floating `F1` Quick Drawer is visible.
     pub fn visible(&self) -> bool {
         !self.suspended && (self.ui.drawer_open() || self.ui.quick_drawer_open())

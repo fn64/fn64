@@ -729,6 +729,10 @@ impl Presenter {
         self.dock = Some(dock);
     }
 
+    pub(crate) fn dock(&self) -> Option<&crate::couch_dock::CouchDock> {
+        self.dock.as_ref()
+    }
+
     pub(crate) fn dock_mut(&mut self) -> Option<&mut crate::couch_dock::CouchDock> {
         self.dock.as_mut()
     }

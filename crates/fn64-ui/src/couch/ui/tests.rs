@@ -2263,3 +2263,126 @@ fn floating_f1_quick_drawer_works_and_coexists_cleanly_with_tab_docked_chat() {
     let scaled_frame = game_frame(&mut ui, &snap);
     assert!(label(&scaled_frame, "Couch").is_some());
 }
+
+#[test]
+fn floating_f1_quick_drawer_gamepad_nav_focuses_resume_activates_controls_and_closes_on_b() {
+    let mut ui = CouchUi::new();
+    ui.set_drawer_open(false);
+    let snap = GameSnapshot {
+        game_title: Some("Alpenglow GP"),
+        save_states: Some(SaveStates {
+            availability: SaveStatesAvailability::Available,
+            active: StateSlot::One,
+            cards: [
+                SlotCardState::Filled {
+                    thumbnail: None,
+                    relative_time: "2m ago",
+                    absolute_time: "2026-12-28 12:00:00 UTC",
+                    play_time: Some("01:14"),
+                    loadable: true,
+                },
+                SlotCardState::Empty,
+                SlotCardState::Empty,
+                SlotCardState::Empty,
+            ],
+            ..SaveStates::default()
+        }),
+        ..game()
+    };
+
+    // 1. Opening Quick Drawer focuses Resume by default; pressing Activate (A) closes/resumes.
+    ui.set_quick_drawer_open(true);
+    let opened = game_frame(&mut ui, &snap);
+    let resume_pos = label(&opened, "Resume").expect("Resume visible");
+    let focused_rect = ui
+        .context()
+        .memory(|m| m.focused())
+        .and_then(|id| ui.context().read_response(id))
+        .map(|resp| resp.rect);
+    assert!(
+        focused_rect.is_some_and(|rect| rect.contains(resume_pos)),
+        "Resume must be focused by default on Quick Drawer open"
+    );
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Activate));
+    game_frame(&mut ui, &snap);
+    assert!(
+        !ui.quick_drawer_open(),
+        "pressing A on default-focused Resume must close the Quick Drawer"
+    );
+
+    // 2. Pressing Back (B) immediately closes the Quick Drawer even while Resume is focused.
+    ui.set_quick_drawer_open(true);
+    game_frame(&mut ui, &snap);
+    assert!(ui.quick_drawer_open());
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+    assert!(
+        !ui.quick_drawer_open(),
+        "pressing B at Quick Drawer root must resume immediately"
+    );
+
+    // 3. Pressing Down navigates to Save Slot 1 and pressing Activate (A) emits SaveState(One).
+    ui.set_quick_drawer_open(true);
+    let frame = game_frame(&mut ui, &snap);
+    let save_pos = label(&frame, "Save Slot 1").expect("Save Slot 1 visible");
+    let mut reached_save = false;
+    for _ in 0..16 {
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Down));
+        game_frame(&mut ui, &snap);
+        let focused_rect = ui
+            .context()
+            .memory(|m| m.focused())
+            .and_then(|id| ui.context().read_response(id))
+            .map(|resp| resp.rect);
+        if focused_rect.is_some_and(|rect| rect.contains(save_pos)) {
+            reached_save = true;
+            break;
+        }
+    }
+    assert!(reached_save, "gamepad Down must move focus to Save Slot 1");
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Activate));
+    assert_eq!(
+        game_frame(&mut ui, &snap).commands,
+        [CouchCommand::SaveState(StateSlot::One)]
+    );
+
+    // 4. Navigating to Controllers & Paks and pressing A opens the sub-view; B returns to Root,
+    //    and a second B closes the Quick Drawer.
+    let frame = game_frame(&mut ui, &snap);
+    let ctrl_pos = label(&frame, "Controllers & Paks").expect("Controllers & Paks visible");
+    let mut reached_ctrl = false;
+    for _ in 0..20 {
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Down));
+        game_frame(&mut ui, &snap);
+        let focused_rect = ui
+            .context()
+            .memory(|m| m.focused())
+            .and_then(|id| ui.context().read_response(id))
+            .map(|resp| resp.rect);
+        if focused_rect.is_some_and(|rect| rect.contains(ctrl_pos)) {
+            reached_ctrl = true;
+            break;
+        }
+    }
+    assert!(
+        reached_ctrl,
+        "gamepad Down must move focus to Controllers & Paks row"
+    );
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Activate));
+    let sub_frame = game_frame(&mut ui, &snap);
+    assert!(
+        label(&sub_frame, "← Back").is_some(),
+        "activating Controllers & Paks must open sub-view"
+    );
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+    let root_frame = game_frame(&mut ui, &snap);
+    assert!(ui.quick_drawer_open());
+    assert!(
+        label(&root_frame, "Resume").is_some(),
+        "first B from sub-view returns to Quick Drawer root"
+    );
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+    assert!(
+        !ui.quick_drawer_open(),
+        "second B at root closes the Quick Drawer"
+    );
+}

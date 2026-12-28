@@ -233,7 +233,9 @@ pub(super) fn draw_lobby(
     let avail_w = ui.available_width();
     let seat_gap = 12.0;
     let cols = if avail_w >= 820.0 { 4 } else { 2 };
-    let tile_w = ((avail_w - seat_gap * (cols as f32 - 1.0)) / cols as f32).max(160.0);
+    let tile_w = ((avail_w - seat_gap * (cols as f32 - 1.0)) / cols as f32)
+        .floor()
+        .max(150.0);
 
     for row_start in (1..=4).step_by(cols) {
         ui.horizontal_top(|ui| {
@@ -295,7 +297,8 @@ fn draw_seat_tile(
     member: &RoomMember<'_>,
     commands: &mut Vec<CouchCommand>,
 ) {
-    let inner_w = (width - 28.0).max(120.0);
+    // Frame adds 2×14 inner margin + 2×1 stroke = 30 px total horizontal overhead.
+    let inner_w = (width - 30.0).max(0.0);
     egui::Frame::new()
         .fill(SURFACE_ELEVATED)
         .stroke(Stroke::new(1.0, HAIRLINE))
@@ -398,7 +401,8 @@ fn draw_empty_seat_tile(
     room: &RoomInfo<'_>,
     commands: &mut Vec<CouchCommand>,
 ) {
-    let inner_w = (width - 28.0).max(120.0);
+    // Frame adds 2×14 inner margin + 2×1 stroke = 30 px total horizontal overhead.
+    let inner_w = (width - 30.0).max(0.0);
     egui::Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, HAIRLINE))
