@@ -85,7 +85,7 @@ fn digest(lane: Lane) -> String {
 #[test]
 fn control_the_block_clock_keeps_its_traces() {
     let seen = [Lane::Dynamic, Lane::Dense, Lane::Sparse, Lane::Fixed].map(digest);
-    assert_eq!(seen, ["d510967bf5f8f44d"; 4]);
+    assert_eq!(seen, ["2aa1a8ee8ca5535c"; 4]);
 }
 
 /// `addiu t1,t1,1 / sw t1,-0x100(sp) / b -3 / nop`: four cycles a pass, and the
@@ -211,4 +211,161 @@ fn every_lane_ends_a_slice_at_the_deadline() {
         }
     }
     assert!(late > 0, "no deadline fell inside a pair");
+}
+
+/// A raw device DMA started inside an open 4,096-instruction block-clock slice
+/// (with no earlier deadline pending at slice entry) ends the slice right after
+/// the triggering MMIO store so the next slice clamps to the newly scheduled
+/// deadline instead of running thousands of cycles past completion.
+#[test]
+fn a_dma_started_inside_a_slice_ends_the_slice_and_completes_on_time() {
+    let program = program!(XDMA, xdma, xdma_sparse, xdma_fixed);
+    for due in [269u64, 500, 900] {
+        for lane in [Lane::Dynamic, Lane::Dense, Lane::Sparse, Lane::Fixed] {
+            let setup = Setup {
+                budget: 4_096,
+                status: IE | IM_RCP,
+                pi_latency: due,
+                stored: 7,
+                clock: TimingRevision::Block,
+                ..Setup::default()
+            };
+            let guest = Guest::boot(lane, &program, &setup).unwrap();
+            guest.put(0x8000_5000, OLD);
+            guest.aim_pi();
+            assert!(crate::run_one_step());
+            assert!(
+                crate::sim_time() < due,
+                "{lane:?} due={due}: slice ran to {} past newly scheduled DMA deadline",
+                crate::sim_time(),
+            );
+            assert!(
+                !with_host(|host| host.device_fabric.interrupt_pending(InterruptSource::Pi)),
+                "{lane:?} due={due}: DMA must not have fired yet at {}",
+                crate::sim_time(),
+            );
+            while !with_host(|host| host.device_fabric.interrupt_pending(InterruptSource::Pi)) {
+                assert!(crate::run_one_step());
+            }
+            assert!(
+                crate::sim_time() <= due + 1,
+                "{lane:?} due={due}: PI interrupt raised late at {}",
+                crate::sim_time(),
+            );
+            assert_eq!(guest.get(0x8000_5000), 0, "{lane:?}: DMA bytes must commit");
+            let taken = guest.taken().expect("guest exception handler must take PI interrupt");
+            assert_eq!(taken.code, 0, "{lane:?}: expected hardware interrupt (ExcCode 0)");
+        }
+    }
+}
+
+/// A raw MMIO write that does not schedule an earlier device deadline (either a
+/// non-trigger register write or a DMA whose completion falls after an already
+/// pending earlier deadline) must not prematurely shorten the open slice.
+#[test]
+fn a_device_write_without_an_earlier_deadline_does_not_shorten_the_slice() {
+    // `sw a1, 0(a0)` writes PI_DRAM_ADDR (non-trigger), then runs 40 NOPs and spins.
+    let mut words = vec![0; 8];
+    words.push(0xac85_0000);
+    words.extend([0; 40]);
+    words.extend([0x1000_ffff, 0]);
+    let program = Program {
+        words: words.leak(),
+        at: PC,
+        native: [None; 3],
+    };
+    let setup = Setup {
+        budget: 4_096,
+        status: 0,
+        pi_latency: 5_000,
+        stored: 0x5000,
+        clock: TimingRevision::Block,
+        ..Setup::default()
+    };
+    let _guest = Guest::boot(Lane::Dynamic, &program, &setup).unwrap();
+    assert!(crate::run_one_step());
+    assert!(
+        crate::sim_time() >= 4_096,
+        "non-trigger PI_DRAM_ADDR write must not cut a 4,096-instruction slice at {}",
+        crate::sim_time(),
+    );
+}
+
+/// The pure static catalog runner (`run_catalog_block_program`, without dynamic
+/// execution enabled) must also end the slice on an in-slice DMA trigger and
+/// clamp the follow-up slice to the newly scheduled device deadline.
+#[test]
+fn static_catalog_runner_ends_a_slice_on_an_in_slice_dma_and_completes_on_time() {
+    let program = program!(XDMA, xdma, xdma_sparse, xdma_fixed);
+    let due = 269u64;
+    let _clock = super::clock_oracle::ClockGuard::capture();
+    with_executor(|e| *e = fn64_runtime::Executor::new_with_kernel_authority(KernelAuthority::guest_kernel()));
+    with_host(|host| *host = crate::HostState::default());
+    cpi::reset_caches();
+    fn64_cpu_runtime::take_mmio_stall_cycles();
+    crate::load_rom_with_fixed_pi_latency(vec![0; 0x100], due);
+    crate::pi::set_mi_interrupt_mask(InterruptSource::Pi.bit());
+
+    let ram = Box::into_raw(vec![0u8; RAM].into_boxed_slice());
+    for (i, &word) in program.words.iter().enumerate() {
+        let offset = ((program.at + 4 * i as u32) & 0x1fff_ffff) as usize;
+        // SAFETY: `ram` is a live zeroed `RAM`-byte allocation and `offset + 4 <= RAM`.
+        unsafe { ram.cast::<u8>().add(offset).cast::<u32>().write(word) };
+    }
+    let start = ExecutionKey::new(INSTALL_BANK, GuestPc::new(program.at));
+    let mut blocks = BlockProgram::new();
+    blocks
+        .register(
+            CodeBank::new(INSTALL_BANK, GuestPc::new(program.at), program.words.to_vec()).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                INSTALL_BANK,
+                program.native[0].expect("dense XDMA runner"),
+                ProgramArtifactIdentity::new([0x87; 32]),
+            ),
+        )
+        .unwrap();
+    let install = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(blocks, start, InstructionBudget::new(4_096).unwrap()).unwrap(),
+        HostFunctionCatalogV1::new(vec![]).unwrap(),
+        ProgramArtifactIdentity::new([0x10; 32]),
+    );
+    let mut context = test_boot_context(start.pc);
+    context.cp0.registers[12] = 0; // keep interrupts masked; inspect MI_INTR_PI directly
+    context.gprs[4] = PI;
+    context.gprs[5] = 7;
+    let live = set_catalog_block_program(install, RAM);
+    assert!(!live.dynamic_execution_installed());
+    // SAFETY: `ram` stays allocated until after the executor is reset below.
+    unsafe {
+        boot_thread0_catalog_live_v1(ram.cast(), RAM, live, start, context, THREAD, 10);
+    }
+    select_clock(TimingRevision::Block);
+    with_executor(|e| e.restore_cp0_clock(0, u32::MAX, false));
+    warm_icache(
+        &(0..program.words.len() as u32)
+            .map(|i| GuestPc::new(program.at + 4 * i))
+            .collect::<Vec<_>>(),
+    );
+    assert!(crate::pi::write_raw_mmio_word(PI, 0x5000));
+    assert!(crate::pi::write_raw_mmio_word(PI + 4, 0x1000_0000));
+
+    assert!(crate::run_one_step());
+    assert!(
+        crate::sim_time() < due,
+        "static catalog runner must end slice after PI_WR_LEN instead of running to {}",
+        crate::sim_time(),
+    );
+    while !with_host(|host| host.device_fabric.interrupt_pending(InterruptSource::Pi)) {
+        assert!(crate::run_one_step());
+    }
+    assert!(
+        crate::sim_time() <= due + 1,
+        "static catalog runner raised PI interrupt late at {} (due {due})",
+        crate::sim_time(),
+    );
+
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+    // SAFETY: executor was reset above so no coroutine holds `ram`.
+    drop(unsafe { Box::from_raw(ram) });
 }

@@ -1228,12 +1228,25 @@ pub(super) fn read_raw_mmio(vaddr: u64) -> Option<u32> {
 
 pub(super) fn write_raw_mmio(vaddr: u64, value: u32) -> bool {
     let elapsed = fn64_runtime::Cycles::new(fn64_cpu_runtime::mmio_elapsed_cycles());
+    let deadline_before = crate::host::device_deadline();
     let handled = crate::pi::write_raw_mmio_word_at(vaddr, value, elapsed);
     if handled {
         fn64_cpu_runtime::charge_mmio_stall_cycles(crate::pi::mmio_access_cycles(
             vaddr,
             fn64_runtime::device::access_cost::MmioAccess::Write,
         ));
+        // Interleaving closed: a slice computes `event_horizon()` once on entry,
+        // so a raw device write inside the slice (e.g. a short PI/SI/SP/AI DMA)
+        // can schedule a completion deadline earlier than the open slice's
+        // budget. Ending the slice after the store commits the clock and lets
+        // the next slice clamp its budget to the new horizon instead of running
+        // thousands of instructions past the overdue device interrupt.
+        if in_translated_dispatch()
+            && crate::host::device_deadline()
+                .is_some_and(|after| deadline_before.is_none_or(|before| after < before))
+        {
+            fn64_cpu_runtime::request_interrupt_window_boundary();
+        }
     }
     handled
 }

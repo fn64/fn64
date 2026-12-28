@@ -476,7 +476,8 @@ pub use rom_image::{
 pub use runtime::CodePageStamp;
 pub use runtime::{
     call_host_or_recompiled, discard_executable_write_boundary,
-    discard_interrupt_window_boundary, guest_write_epoch, set_held_thread_switch,
+    discard_interrupt_window_boundary, guest_write_epoch, request_interrupt_window_boundary,
+    set_held_thread_switch,
     set_exception_return_observer, set_rcp_interrupt_line, take_interrupt_window_boundary,
     ExceptionReturnObserver, HeldThreadSwitch, RcpInterruptLine,
     take_post_instruction_boundaries, PostInstructionBoundaries,

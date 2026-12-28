@@ -2295,8 +2295,10 @@ fn undo_captures_write_once_latch_after_settlement_and_does_not_refire_on_undo()
         boot_with_eeprom();
         run_field();
 
-        // Install a WriteOnce rule (sequence 77) gated by trigger byte 0x8030_0004 == 0x01.
-        // While 0x8030_0004 == 0, it does not fire on VI boundaries.
+        // Install a WriteOnce rule (sequence 77) gated by trigger byte 0x8038_0004 == 0x01.
+        // Uses 0x8038_0000..0x8038_0008 (outside synthetic_kernel's 0xa030_0000..0xa030_1000
+        // xorshift scatter buffer and 0x0040_0000 PI DMA buffer).
+        // While 0x8038_0004 == 0, it does not fire on VI boundaries.
         let group = MemoryRuleGroup::new(
             "undo-write-once",
             "Undo WriteOnce",
@@ -2306,9 +2308,9 @@ fn undo_captures_write_once_latch_after_settlement_and_does_not_refire_on_undo()
                 enabled: true,
                 sequence_number: 77,
                 event: MemoryRuleEvent::OnViBoundary,
-                address: RdramRuleAddress::parse(0x8030_0000, MemoryRuleWidth::U16).unwrap(),
+                address: RdramRuleAddress::parse(0x8038_0000, MemoryRuleWidth::U16).unwrap(),
                 width: MemoryRuleWidth::U16,
-                predicate: MemoryRulePredicate::eq(0x8030_0004, MemoryRuleWidth::U8, 0x01)
+                predicate: MemoryRulePredicate::eq(0x8038_0004, MemoryRuleWidth::U8, 0x01)
                     .unwrap(),
                 action: MemoryRuleAction::WriteOnce { value: 0xCAFE },
             }],
@@ -2342,7 +2344,7 @@ fn undo_captures_write_once_latch_after_settlement_and_does_not_refire_on_undo()
             vi_before,
             "still inside the same VI field before latching EEPROM write"
         );
-        assert!(fn64_abi::recompiled::write_guest_physical(0x0030_0004, &[0x01]));
+        assert!(fn64_abi::recompiled::write_guest_physical(0x0038_0004, &[0x01]));
         write_eeprom_block(*b"settle99");
         assert!(
             fired_write_once_sequence_numbers().is_empty(),
@@ -2375,19 +2377,19 @@ fn undo_captures_write_once_latch_after_settlement_and_does_not_refire_on_undo()
             "undo must restore the fired WriteOnce latch from safety metadata"
         );
         assert_eq!(
-            fn64_abi::recompiled::read_guest_physical(0x0030_0000, 2).unwrap(),
+            fn64_abi::recompiled::read_guest_physical(0x0038_0000, 2).unwrap(),
             0xCAFEu16.to_be_bytes()
         );
 
         // Overwrite the target address to a sentinel value and advance another
         // VI boundary: WriteOnce must NOT fire a second time!
         assert!(fn64_abi::recompiled::write_guest_physical(
-            0x0030_0000,
+            0x0038_0000,
             &0x1111u16.to_be_bytes()
         ));
         run_field();
         assert_eq!(
-            fn64_abi::recompiled::read_guest_physical(0x0030_0000, 2).unwrap(),
+            fn64_abi::recompiled::read_guest_physical(0x0038_0000, 2).unwrap(),
             0x1111u16.to_be_bytes(),
             "WriteOnce rule must not re-fire after undoing to post-settlement snapshot"
         );

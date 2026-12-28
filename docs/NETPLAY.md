@@ -556,6 +556,16 @@ ignores the interlaced `VI_CURRENT` field bit during progressive (`SERRATE=0`)
 VI scanout, and refines clean-room boot-bank cartridge save-chip auto-detection.
 Save format 22 and digest v8 retain the same fields.
 
+Protocol 33 switches `simulation_state_digest` to `fn64-sim-state-digest-v9`
+(XXH3-128 over physical RDRAM folded into SHA-256) and negotiates cold Static
+AOT rooms (`ROOM_PROTOCOL_VERSION` 2).
+
+Protocol 34 ends an open block-clock slice right after a raw MMIO write that
+schedules an earlier `host::device_deadline` and clamps static catalog slices
+to `host::event_horizon`, so short in-slice device transfers commit and raise
+interrupts on time across both dynamic and static runners. Save format 22 and
+digest v9 retain the same fields.
+
 ### Bridge
 
 `fn64-net-bridge` stands between two runners. Each runner still speaks the

@@ -4136,8 +4136,12 @@ keeps both the rounding and the skip described above.
 
 Play uses the block clock. A slice ends at the next event the host can name when
 it begins (`host::event_horizon`), or one cycle behind if that falls between a
-branch and its slot. An event that the slice itself schedules does not shorten
-it, and MMIO stalls still come on top. At direct native turn exit, the runner passes the
+branch and its slot, in both the unified dynamic-mapped runner and the static
+catalog runner. When a raw MMIO write during the slice moves
+`host::device_deadline` earlier, the slice ends after that store so the next
+slice clamps to the new horizon instead of running past the newly scheduled
+device event; other events scheduled inside a slice do not shorten it, and MMIO
+stalls still come on top. At direct native turn exit, the runner passes the
 virtual entry PC to `cpi::charge_turn` for stalls and fetches.
 It assumes a contiguous physical span starting at the entry PC masked
 with `0x1fff_ffff`. Interlocks count only inside the turn. Matching the

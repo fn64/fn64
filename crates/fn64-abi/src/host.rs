@@ -51,7 +51,7 @@ pub struct VirtualTimeAdvance {
 }
 
 /// The earliest instant device state changes by itself.
-fn device_deadline() -> Option<u64> {
+pub(crate) fn device_deadline() -> Option<u64> {
     let fabric = with_host(|host| host.device_fabric.next_deadline().map(|at| at.get()));
     // A paced phase resumed late runs at the next committed boundary.
     let rsp = crate::task_dispatch::rsp_wait_deadline().map(|at| at.max(sim_time()));
@@ -88,7 +88,7 @@ pub(crate) fn idle_spin_horizon(thread: fn64_runtime::ThreadId) -> Option<u64> {
 
 /// The first instant anything outside the CPU changes by itself, or `None`
 /// when that cannot be named. See [`fn64_runtime::Executor::event_horizon`].
-#[cfg(feature = "dynamic-mapped-runtime")]
+#[cfg(feature = "recomp-rs")]
 pub(crate) fn event_horizon() -> Option<u64> {
     let executor = with_executor(|exec| exec.event_horizon())?.get();
     Some(with_device_deadline(executor))

@@ -1690,6 +1690,19 @@ fn refused_pair(slice: &Result<fn64_cpu_runtime::DispatchRun, RunnersDispatchErr
     )
 }
 
+/// Clamp a block-clock slice's budget to the earliest host event horizon so
+/// device completions and Compare matches commit on time instead of waiting for
+/// the full 4,096-instruction work limit.
+fn slice_budget_for_event_horizon(limit: InstructionBudget) -> InstructionBudget {
+    let next_event = crate::host::event_horizon().unwrap_or_else(|| {
+        with_executor(|executor| executor.cp0_compare_match_instant().get())
+    });
+    let horizon = u32::try_from(next_event.saturating_sub(crate::sim_time()))
+        .unwrap_or(u32::MAX)
+        .max(InstructionBudget::MIN);
+    InstructionBudget::new(limit.get().min(horizon)).expect("both dispatch limits are positive")
+}
+
 /// One slice of blocks on the block clock from `target`, or from the vector of
 /// an interrupt that is due there, charged and checkpointed.
 #[cfg(feature = "dynamic-mapped-runtime")]
@@ -1718,14 +1731,7 @@ fn run_block_slice(
     // cannot name an event while its compatibility retrace ticker is armed, but
     // Compare still ends the slice then.
     let limit = live.next_dispatch_budget();
-    let next_event = crate::host::event_horizon().unwrap_or_else(|| {
-        with_executor(|executor| executor.cp0_compare_match_instant().get())
-    });
-    let horizon = u32::try_from(next_event.saturating_sub(crate::sim_time()))
-        .unwrap_or(u32::MAX)
-        .max(InstructionBudget::MIN);
-    let mut budget = InstructionBudget::new(limit.get().min(horizon))
-        .expect("both dispatch limits are positive");
+    let mut budget = slice_budget_for_event_horizon(limit);
     let mut dispatched = match *target {
         UnifiedCatalogTargetV1::Wide(entry) => run_wide_slice(live, entry.bank, ctx, mem),
         _ => {
@@ -2010,7 +2016,8 @@ pub(super) fn run_catalog_block_program(
         clean_handoff::clear_proven_clean_for_next_reconcile();
         // After interrupt sampling, which can suspend this coroutine.
         let tlb_at_start = load_shared_tlb(ctx);
-        let budget = live.next_dispatch_budget();
+        let limit = live.next_dispatch_budget();
+        let mut budget = slice_budget_for_event_horizon(limit);
         let mut dispatched = live
             .dispatch_exposing_exceptions_at_budget(entry, budget, ctx, mem)
             .unwrap_or_else(|error| {
@@ -2018,6 +2025,24 @@ pub(super) fn run_catalog_block_program(
                     "canonical catalog dispatch failed at {entry}: {error}"
                 ))
             });
+        let pair = InstructionBudget::new(InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS)
+            .expect("a pair is a valid budget");
+        // One cycle before the event an ordinary word runs alone. A branch
+        // takes its slot along, unless the canonical work limit forbids it.
+        if budget.get() == InstructionBudget::MIN
+            && limit >= pair
+            && dispatched.instructions == 0
+            && matches!(dispatched.exit, BlockExit::Checkpoint(_))
+        {
+            budget = pair;
+            dispatched = live
+                .dispatch_exposing_exceptions_at_budget(entry, budget, ctx, mem)
+                .unwrap_or_else(|error| {
+                    recompiled_gap_panic(format!(
+                        "canonical catalog dispatch failed at {entry}: {error}"
+                    ))
+                });
+        }
         publish_shared_tlb(ctx, &tlb_at_start);
         // THE GUEST. Inclusive of every host shim the translated code called
         // synchronously -- graphics and audio reach `rsp_commit` from guest SP

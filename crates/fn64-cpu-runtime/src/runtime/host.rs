@@ -1072,7 +1072,7 @@ pub fn take_native_image_lookup() -> bool {
 /// End the slice before the next instruction when an interrupt becomes
 /// deliverable or an issue-clock write changes the next timer deadline.
 #[inline]
-pub(crate) fn request_interrupt_window_boundary() {
+pub fn request_interrupt_window_boundary() {
     request_boundary(PostInstructionBoundaries::INTERRUPT_WINDOW);
 }
 
