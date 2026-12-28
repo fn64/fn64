@@ -1169,6 +1169,31 @@ fn shelf_hero_surfaces_launch_route_and_play_dynamic_shortcut_only_when_waiting(
     .is_some());
     assert!(label(&frame, "Play on Dynamic").is_none());
 
+    // Failed build under automatic builds shows Retry-or-Dynamic route and
+    // offers direct Play on Dynamic shortcut matching `--no-build-first`.
+    let failed_games = [CouchGame {
+        native: NativeStatus::Failed {
+            reason: "compiler error",
+        },
+        launch_route: LaunchRoute::FailedPrompt {
+            reason: "compiler error",
+        },
+        ..GAMES[0]
+    }];
+    let failed_snap = CouchHomeSnapshot {
+        games: &failed_games,
+        automatic_native: Some(true),
+        ..home()
+    };
+    let frame = home_frame(&mut ui, &failed_snap);
+    assert!(label(&frame, "Launch: Native Failed — Retry or Dynamic").is_some());
+    assert!(label(&frame, "Play on Dynamic").is_some());
+    click(&mut ui, &frame, "Play on Dynamic");
+    assert_eq!(
+        home_frame(&mut ui, &failed_snap).commands,
+        [CouchCommand::PlayDynamic { id: "a".into() }]
+    );
+
     // Export tab never promises live migration while compiling in background.
     ui.select_drawer_tab(DrawerTab::Export);
     let compiling_game = GameSnapshot {
@@ -1387,4 +1412,91 @@ fn couch_tab_save_summary_uses_actual_bindings_without_hardcoded_f5_f9() {
     click(&mut ui, &frame, "All Slots");
     game_frame(&mut ui, &snap);
     assert_eq!(ui.drawer_tab(), DrawerTab::Saves);
+}
+
+#[test]
+fn filtered_selection_stays_stable_across_reorders_and_drives_multiplayer_host() {
+    let games = [
+        CouchGame {
+            id: "a",
+            title: "Alpha Racer",
+            detail: Some("Recently played"),
+            disambiguator: None,
+            content_hash: "01",
+            native: NativeStatus::Ready,
+            recent: true,
+            available: true,
+            launch_route: LaunchRoute::CachedNative,
+        },
+        CouchGame {
+            id: "b",
+            title: "Beta Quest",
+            detail: Some("Added by you"),
+            disambiguator: None,
+            content_hash: "02",
+            native: NativeStatus::InstantReady,
+            recent: false,
+            available: true,
+            launch_route: LaunchRoute::BuildAndWait,
+        },
+        CouchGame {
+            id: "c",
+            title: "Gamma Quest",
+            detail: Some("Added by you"),
+            disambiguator: None,
+            content_hash: "03",
+            native: NativeStatus::InstantReady,
+            recent: false,
+            available: true,
+            launch_route: LaunchRoute::BuildAndWait,
+        },
+    ];
+    let snap = CouchHomeSnapshot {
+        games: &games,
+        ..home()
+    };
+
+    let mut ui = CouchUi::new();
+    home_frame(&mut ui, &snap);
+    assert!(ui.select_game("a"));
+    home_frame(&mut ui, &snap);
+    assert_eq!(ui.selected_game_id(), Some("a"));
+
+    // Filter out A, leaving [B, C]. Visible active selection becomes B.
+    ui.set_search_query("quest");
+    home_frame(&mut ui, &snap);
+    assert_eq!(ui.selected_game_id(), Some("b"));
+
+    // Host reorders the shelf so C precedes B; active fallback must stay pinned to B.
+    let reordered = [games[0], games[2], games[1]];
+    let reordered_snap = CouchHomeSnapshot {
+        games: &reordered,
+        ..home()
+    };
+    home_frame(&mut ui, &reordered_snap);
+    assert_eq!(
+        ui.selected_game_id(),
+        Some("b"),
+        "visible fallback selection must follow game identity across reorders"
+    );
+
+    // Switching to Multiplayer must host the visible active game B, never the hidden A.
+    ui.select_home_tab(HomeTab::Multiplayer);
+    let mp_frame = home_frame(&mut ui, &reordered_snap);
+    assert!(label(&mp_frame, "Beta Quest").is_some());
+    assert!(label(&mp_frame, "Alpha Racer").is_none());
+    click(&mut ui, &mp_frame, "Host 4P Online");
+    assert_eq!(
+        home_frame(&mut ui, &reordered_snap).commands,
+        [CouchCommand::HostOnline {
+            id: "b".into(),
+            private: false,
+        }]
+    );
+
+    // Clearing the filter back in Library still restores the preferred game A.
+    ui.select_home_tab(HomeTab::Library);
+    ui.set_search_query("");
+    home_frame(&mut ui, &reordered_snap);
+    assert_eq!(ui.selected_game_id(), Some("a"));
 }

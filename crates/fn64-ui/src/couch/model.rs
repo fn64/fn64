@@ -28,6 +28,12 @@ pub enum LaunchRoute<'a> {
     /// A native build is compiled and awaiting its out-of-sight trial before
     /// native play (automatic builds on).
     TrialAndWait,
+    /// A previous native build failed while automatic builds are on: clicking
+    /// Play opens the retry/fallback prompt (`LaunchStage::Stopped`), or the
+    /// player can choose `Play on Dynamic` directly (`--no-build-first`).
+    FailedPrompt {
+        reason: &'a str,
+    },
     /// Play starts immediately on the dynamic engine (Instant Play).
     Dynamic {
         /// Why Play uses the dynamic engine (missing engine, automatic builds
@@ -55,7 +61,7 @@ impl LaunchRoute<'_> {
     /// Whether an explicit Play-on-Dynamic shortcut (`--no-build-first`) makes
     /// sense beside the default Play button.
     pub const fn can_play_dynamic_now(self) -> bool {
-        self.expects_wait()
+        self.expects_wait() || matches!(self, Self::FailedPrompt { .. })
     }
 
     pub const fn label(self) -> Option<&'static str> {
@@ -65,6 +71,7 @@ impl LaunchRoute<'_> {
             Self::BuildAndWait => Some("Launch: Build Native, then Play (wait)"),
             Self::BuildingAndWait => Some("Launch: Finish Native Build, then Play (wait)"),
             Self::TrialAndWait => Some("Launch: Test Native Build, then Play (brief wait)"),
+            Self::FailedPrompt { .. } => Some("Launch: Native Failed — Retry or Dynamic"),
             Self::Dynamic { .. } => Some("Launch: Dynamic (Instant Play)"),
             Self::InRoom => Some("In Online Room"),
         }
@@ -83,6 +90,7 @@ impl LaunchRoute<'_> {
             Self::TrialAndWait => Some(
                 "Built and awaiting a quick trial before play, or play on Dynamic now (trial runs after play).",
             ),
+            Self::FailedPrompt { reason } => Some(reason),
             Self::Dynamic { reason, .. } => Some(reason),
             Self::InRoom => {
                 Some("Leave the room to play solo. Native builds pause during matches.")
@@ -92,6 +100,9 @@ impl LaunchRoute<'_> {
 
     pub const fn background_note(&self) -> Option<&str> {
         match self {
+            Self::FailedPrompt { .. } => {
+                Some("Play Now opens Retry / Dynamic options, or choose Play on Dynamic directly.")
+            }
             Self::Dynamic {
                 background_note, ..
             } => *background_note,

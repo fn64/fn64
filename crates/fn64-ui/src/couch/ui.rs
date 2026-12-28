@@ -129,7 +129,8 @@ impl CouchUi {
             return false;
         };
         self.home.selected = index;
-        self.home.selected_id = Some(id.to_owned());
+        self.home.preferred_id = Some(id.to_owned());
+        self.home.active_id = Some(id.to_owned());
         self.home.reveal_selected = true;
         true
     }
@@ -320,7 +321,9 @@ impl CouchUi {
                     self.release_focus();
                     let step = if right { 1 } else { count - 1 };
                     self.home.selected = (self.home.selected + step) % count;
-                    self.home.selected_id = Some(self.visible_games[self.home.selected].0.clone());
+                    let id = self.visible_games[self.home.selected].0.clone();
+                    self.home.preferred_id = Some(id.clone());
+                    self.home.active_id = Some(id);
                     self.home.reveal_selected = true;
                 } else {
                     let key = if right {

@@ -27,8 +27,12 @@ pub(super) struct HomeState {
     pub tab: HomeTab,
     /// Selection index inside the currently filtered shelf slice.
     pub selected: usize,
-    /// Stable game identity so selection survives reorders and filter edits.
-    pub selected_id: Option<String>,
+    /// Player's preferred game identity, preserved across temporary filter hides
+    /// so clearing the filter restores the exact same game.
+    pub preferred_id: Option<String>,
+    /// Currently active visible game identity inside the filtered shelf slice,
+    /// used by Multiplayer Host and preserved across reorders while filtered.
+    pub active_id: Option<String>,
     /// Case-insensitive multi-term filter applied to the current shelf.
     pub search_query: String,
     /// Shortcut filter showing only recently played games.
@@ -92,31 +96,42 @@ pub(super) fn filtered_indices(
         .collect()
 }
 
-/// Keep selection pinned to `state.selected_id` when that game is visible;
-/// preserve `selected_id` while a filter temporarily hides it so clearing the
-/// filter restores the exact same game.
+/// Keep selection pinned to `state.preferred_id` when that game is visible;
+/// while a filter temporarily hides `preferred_id`, pin the visible fallback
+/// by `state.active_id` so host reorders never drift and Multiplayer Host
+/// always targets the displayed game.
 pub(super) fn resolve_selection(
     games: &[CouchGame<'_>],
     visible: &[usize],
     state: &mut HomeState,
 ) {
-    if let Some(id) = state.selected_id.as_deref() {
+    if let Some(id) = state.preferred_id.as_deref() {
         if let Some(pos) = visible.iter().position(|&idx| games[idx].id == id) {
             state.selected = pos;
+            state.active_id = Some(id.to_owned());
             return;
         }
         // Only forget the remembered id if the host removed it from the shelf.
         if !games.iter().any(|game| game.id == id) {
-            state.selected_id = None;
+            state.preferred_id = None;
         }
     }
     if visible.is_empty() {
         state.selected = 0;
+        state.active_id = None;
         return;
     }
+    if let Some(active) = state.active_id.as_deref() {
+        if let Some(pos) = visible.iter().position(|&idx| games[idx].id == active) {
+            state.selected = pos;
+            return;
+        }
+    }
     state.selected = state.selected.min(visible.len() - 1);
-    if state.selected_id.is_none() {
-        state.selected_id = Some(games[visible[state.selected]].id.to_owned());
+    let active = games[visible[state.selected]].id.to_owned();
+    state.active_id = Some(active.clone());
+    if state.preferred_id.is_none() {
+        state.preferred_id = Some(active);
     }
 }
 
@@ -441,7 +456,9 @@ fn draw_library(
                         }
                         if response.clicked() {
                             state.selected = vis_index;
-                            state.selected_id = Some(game.id.to_owned());
+                            let id = game.id.to_owned();
+                            state.preferred_id = Some(id.clone());
+                            state.active_id = Some(id);
                         }
                         if response.double_clicked() && game.available {
                             commands.push(CouchCommand::Play {
@@ -561,6 +578,7 @@ fn draw_hero(
     if let Some(route_label) = game.launch_route.label() {
         let route_color = match game.launch_route {
             LaunchRoute::CachedNative => EMERALD,
+            LaunchRoute::FailedPrompt { .. } => ALERT,
             LaunchRoute::BuildAndWait
             | LaunchRoute::BuildingAndWait
             | LaunchRoute::TrialAndWait
@@ -670,13 +688,17 @@ fn draw_multiplayer(
         ui.set_width(ui.available_width());
         ui.label(RichText::new("Host").strong());
         let selected_game = state
-            .selected_id
+            .active_id
             .as_deref()
             .and_then(|id| snapshot.games.iter().find(|game| game.id == id))
-            .or_else(|| snapshot.games.get(state.selected))
             .filter(|game| game.available);
         let Some(game) = selected_game else {
-            ui.label(RichText::new("Add a ROM to host a room.").color(TEXT_MUTED));
+            let message = if snapshot.games.is_empty() {
+                "Add a ROM to host a room."
+            } else {
+                "Select an available ROM in Library to host a room."
+            };
+            ui.label(RichText::new(message).color(TEXT_MUTED));
             return;
         };
         ui.label(RichText::new(game.title).color(TEXT_MUTED));

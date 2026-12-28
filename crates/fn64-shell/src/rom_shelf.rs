@@ -333,12 +333,37 @@ pub fn discover(paths: &ProfilePaths) -> Vec<ShelfRom> {
 }
 
 /// The games to consider for native builds: every reachable played or added
-/// game, however many the shelf shows, and the found ones it has room for.
+/// game, however many the shelf shows, and the reachable found ones it has
+/// room for. Disconnected paths and unshown played history past `RECENT_LIMIT`
+/// never consume the `SHELF_LIMIT` budget for reachable discovered games.
 pub fn build_candidates(paths: &ProfilePaths) -> Vec<Shelved> {
-    let games = library(paths, usize::MAX).into_iter().enumerate();
-    games
-        .filter(|(at, rom)| rom.available && (*at < SHELF_LIMIT || rom.source != Source::Found))
-        .map(|(_, rom)| Shelved {
+    let mut played_counted = 0usize;
+    let mut shelf_slots_used = 0usize;
+    library(paths, usize::MAX)
+        .into_iter()
+        .filter(|rom| rom.available)
+        .filter(|rom| match rom.source {
+            Source::Played => {
+                if played_counted < RECENT_LIMIT {
+                    played_counted += 1;
+                    shelf_slots_used += 1;
+                }
+                true
+            }
+            Source::Added => {
+                shelf_slots_used += 1;
+                true
+            }
+            Source::Found => {
+                if shelf_slots_used < SHELF_LIMIT {
+                    shelf_slots_used += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+        })
+        .map(|rom| Shelved {
             path: rom.path,
             source: rom.source,
         })
@@ -527,5 +552,54 @@ mod tests {
         let candidates = build_candidates(&paths);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].path, local_rom);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disconnected_history_does_not_starve_reachable_discovered_roms_past_shelf_limit() {
+        use crate::aot_manager::tests::{until, Bench};
+        use crate::before_play::{plan_launch, LaunchPlan};
+
+        let profile = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(profile.path()));
+        std::fs::create_dir_all(paths.roms_dir()).unwrap();
+
+        // Populate 260 (> SHELF_LIMIT) disconnected recent history entries.
+        let missing_history: Vec<PathBuf> = (0..SHELF_LIMIT + 4)
+            .map(|i| profile.path().join(format!("unmounted/missing_{i:03}.z64")))
+            .collect();
+        save_list(&recent_file(&paths), &missing_history).unwrap();
+
+        // Add one reachable discovered ROM in the profile's roms directory.
+        let bench = Bench::new("exit 0");
+        let found_rom = paths.roms_dir().join("reachable_found.z64");
+        let mut image = vec![0x11u8; 0x2000];
+        image[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        std::fs::write(&found_rom, image).unwrap();
+
+        let candidates = build_candidates(&paths);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].path, found_rom);
+        assert_eq!(candidates[0].source, Source::Found);
+
+        // Scanning build_candidates gives the reachable discovered ROM a real
+        // phase and non-Unknown LaunchPlan rather than starving it.
+        let native = bench.without_a_game();
+        native.set_automatic(false).unwrap();
+        native.shelve(candidates);
+        until("discovered ROM scanned", || native.phase(&found_rom).is_some());
+        let plan = plan_launch(
+            native.phase(&found_rom).as_ref(),
+            native.crashed_early(&found_rom),
+            native.automatic(),
+            native.unavailable(),
+            false,
+            true,
+        );
+        assert_ne!(
+            plan,
+            LaunchPlan::Unknown,
+            "reachable discovered ROM must not starve into LaunchPlan::Unknown"
+        );
     }
 }

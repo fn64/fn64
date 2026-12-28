@@ -62,6 +62,9 @@ pub enum LaunchPlan {
     BuildAndWait,
     BuildingAndWait,
     TrialAndWait,
+    FailedPrompt {
+        reason: String,
+    },
     Dynamic {
         reason: String,
         background_note: Option<String>,
@@ -77,6 +80,9 @@ impl LaunchPlan {
             Self::BuildAndWait => LaunchRoute::BuildAndWait,
             Self::BuildingAndWait => LaunchRoute::BuildingAndWait,
             Self::TrialAndWait => LaunchRoute::TrialAndWait,
+            Self::FailedPrompt { reason } => LaunchRoute::FailedPrompt {
+                reason: reason.as_str(),
+            },
             Self::Dynamic {
                 reason,
                 background_note,
@@ -119,10 +125,20 @@ pub fn plan_launch(
             reason: "Instant Play chosen for this game (cached native build kept ready).".to_owned(),
             background_note: Some("Use \"Use Native\" to launch natively next time.".to_owned()),
         },
-        Some(Phase::Failed(reason)) => LaunchPlan::Dynamic {
-            reason: format!("Native build unavailable ({reason}) — Dynamic fallback ready."),
-            background_note: Some("Use Compile Native to retry.".to_owned()),
-        },
+        Some(Phase::Failed(reason)) => {
+            if automatic == Some(true) {
+                LaunchPlan::FailedPrompt {
+                    reason: reason.clone(),
+                }
+            } else {
+                LaunchPlan::Dynamic {
+                    reason: format!("Native build failed ({reason}) — starts immediately on Dynamic."),
+                    background_note: engine_unavailable
+                        .is_none()
+                        .then(|| "Use Compile Native to retry.".to_owned()),
+                }
+            }
+        }
         _ if engine_unavailable.is_some() => LaunchPlan::Dynamic {
             reason: format!(
                 "Native engine unavailable ({}) — starts on Dynamic.",
@@ -709,6 +725,8 @@ mod tests {
         ));
 
         // Second early crash condemns the build -> Failed(CRASHED_TWICE).
+        // Under automatic builds, clicking Play stops at the Retry/Dynamic prompt
+        // (`FailedPrompt`), whereas with automatic off Play launches directly on Dynamic.
         let Start::Become(second_launch) = bench.start(&rom) else {
             panic!("launch after dynamic fallback should try native again");
         };
@@ -718,7 +736,7 @@ mod tests {
         until("scan after second early crash", || {
             matches!(after_second.phase(&rom), Some(Phase::Failed(_)))
         });
-        let second_plan = plan_launch(
+        let second_plan_auto = plan_launch(
             after_second.phase(&rom).as_ref(),
             after_second.crashed_early(&rom),
             after_second.automatic(),
@@ -728,10 +746,30 @@ mod tests {
         );
         assert!(
             matches!(
-                second_plan,
+                second_plan_auto,
+                LaunchPlan::FailedPrompt { ref reason } if reason.contains("crashed twice")
+            ),
+            "unexpected plan after second crash (automatic on): {second_plan_auto:?}"
+        );
+        assert!(
+            second_plan_auto.as_ui().can_play_dynamic_now(),
+            "failed build under automatic must offer direct Play on Dynamic shortcut"
+        );
+        let second_plan_manual = plan_launch(
+            after_second.phase(&rom).as_ref(),
+            after_second.crashed_early(&rom),
+            Some(false),
+            after_second.unavailable(),
+            false,
+            true,
+        );
+        assert!(
+            matches!(
+                second_plan_manual,
                 LaunchPlan::Dynamic { ref reason, .. } if reason.contains("crashed twice")
             ),
-            "unexpected plan after second crash: {second_plan:?}"
+            "unexpected plan after second crash (automatic off): {second_plan_manual:?}"
         );
+        assert!(!second_plan_manual.as_ui().can_play_dynamic_now());
     }
 }
