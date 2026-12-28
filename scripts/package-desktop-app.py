@@ -37,6 +37,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ICON_SVG = REPO_ROOT / "crates/fn64-shell/assets/fn64-app-icon.svg"
 DEFAULT_ICON_RGBA = REPO_ROOT / "crates/fn64-shell/assets/fn64-app-icon.rgba"
 ARES_LICENSE = REPO_ROOT / "crates/fn64-shell/data/cartridge-accessories.LICENSE"
+UI_FONT_LICENSES_DIR = REPO_ROOT / "crates/fn64-ui/assets/fonts/LICENSES"
 DEFAULT_MIN_MACOS = "13.0"
 BUNDLE_ID = "app.fn64.desktop"
 PER_GAME_BUNDLE_PREFIX = "org.fn64.game."
@@ -540,6 +541,11 @@ def package_desktop_app(args: argparse.Namespace) -> tuple[Path, Path]:
         make_icns(icon_png, resources / "fn64.icns", work)
         # The accessory table in the executable is ares data, whose license asks for its notice.
         shutil.copyfile(ARES_LICENSE, resources / "LICENSE-ares")
+        # SIL OFL-1.1 requires distributing the verbatim font license notices with bundled fonts.
+        font_licenses_dst = resources / "LICENSES"
+        font_licenses_dst.mkdir(parents=True, exist_ok=True)
+        for ofl_file in sorted(UI_FONT_LICENSES_DIR.glob("OFL-*.txt")):
+            shutil.copyfile(ofl_file, font_licenses_dst / ofl_file.name)
 
         plist_data = build_info_plist(
             short_version=short_version,

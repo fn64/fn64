@@ -19,7 +19,7 @@ impl ViewportRect {
     }
 }
 
-/// The docked drawer: the right 25% of the window, full height.
+/// The docked drawer (`Tab`): the right 25% of the window, full height.
 pub fn compute_drawer_rect(window_size: (u32, u32)) -> ViewportRect {
     let width = window_size.0 / 4;
     ViewportRect {
@@ -27,6 +27,43 @@ pub fn compute_drawer_rect(window_size: (u32, u32)) -> ViewportRect {
         y: 0,
         width,
         height: window_size.1,
+    }
+}
+
+/// The floating smoked-obsidian `F1` Quick Drawer, in physical pixels.
+///
+/// When the `Tab` docked drawer is closed, floats inset from the right edge so
+/// the full-bleed game frame stays unobstructed on the left. When `Tab` docked
+/// room chat is simultaneously open during an online match, floats immediately
+/// to the left of the docked panel so both coexist without overlapping.
+pub fn compute_floating_drawer_rect(
+    window_size: (u32, u32),
+    scale_factor: f32,
+    docked_open: bool,
+) -> ViewportRect {
+    let (win_w, win_h) = window_size;
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let margin = (16.0 * scale).round() as u32;
+    let right_limit = if docked_open {
+        compute_drawer_rect(window_size).x.saturating_sub(margin)
+    } else {
+        win_w.saturating_sub(margin)
+    };
+    let desired_w = ((win_w as f32 * 0.25).clamp(340.0 * scale, 440.0 * scale)).round() as u32;
+    let max_w = right_limit.saturating_sub(margin);
+    let width = desired_w.min(max_w);
+    let x = right_limit.saturating_sub(width);
+    let y = margin.min(win_h / 2);
+    let height = win_h.saturating_sub(y.saturating_mul(2));
+    ViewportRect {
+        x,
+        y,
+        width,
+        height,
     }
 }
 
@@ -92,6 +129,21 @@ mod tests {
             assert_eq!(drawer.width, window.0 / 4);
             assert_eq!(drawer.right(), window.0);
         }
+    }
+
+    #[test]
+    fn floating_drawer_coexists_with_docked_drawer_without_overlap() {
+        let docked = compute_drawer_rect((1920, 1080));
+        let floating_alone = compute_floating_drawer_rect((1920, 1080), 1.0, false);
+        assert!(floating_alone.right() <= 1920 - 16);
+        assert!(floating_alone.width >= 340 && floating_alone.width <= 440);
+
+        let floating_beside_dock = compute_floating_drawer_rect((1920, 1080), 1.0, true);
+        assert!(
+            floating_beside_dock.right() <= docked.x,
+            "floating drawer {floating_beside_dock:?} must not overlap docked drawer {docked:?}"
+        );
+        assert!(floating_beside_dock.x >= 16);
     }
 
     #[test]

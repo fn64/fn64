@@ -38,6 +38,7 @@ const STATS_REFRESH: Duration = Duration::from_millis(250);
 
 /// Host facts the drawer shows that the dock does not own.
 pub struct DockHost<'a> {
+    pub game_title: Option<&'a str>,
     pub video: &'a VideoConfig,
     pub presets: &'a crate::video_config::PresetHistory,
     pub textures: Option<fn64_ui::couch::LocalTextures<'a>>,
@@ -327,7 +328,9 @@ impl CouchDock {
     }
 
     pub fn showing_visuals(&self) -> bool {
-        self.visible() && self.ui.drawer_tab() == DrawerTab::VisualsAndMods
+        !self.suspended
+            && ((self.ui.drawer_open() && self.ui.drawer_tab() == DrawerTab::VisualsAndMods)
+                || self.ui.quick_subview_wants_textures())
     }
 
     pub fn open_visuals_tab(&mut self) {
@@ -335,13 +338,33 @@ impl CouchDock {
         self.ui.select_drawer_tab(DrawerTab::VisualsAndMods);
     }
 
-    pub fn visible(&self) -> bool {
+    /// True when the `Tab` docked drawer is visible and occupying the right 25%.
+    pub fn docked_visible(&self) -> bool {
         !self.suspended && self.ui.drawer_open()
     }
 
-    /// True only while the drawer is open and showing the Saves tab.
+    /// True when the floating smoked-obsidian `F1` Quick Drawer is visible.
+    pub fn quick_visible(&self) -> bool {
+        !self.suspended && self.ui.quick_drawer_open()
+    }
+
+    /// Toggle the floating `F1` Quick Drawer without disturbing `Tab` docked chat.
+    /// Returns the new open state.
+    pub fn toggle_quick_drawer(&mut self) -> bool {
+        self.ui.toggle_quick_drawer();
+        self.ui.quick_drawer_open()
+    }
+
+    /// True when either the docked drawer or floating `F1` Quick Drawer is visible.
+    pub fn visible(&self) -> bool {
+        !self.suspended && (self.ui.drawer_open() || self.ui.quick_drawer_open())
+    }
+
+    /// True only while a save-manager view with live preview is visible.
     pub fn wants_live_preview(&self) -> bool {
-        self.visible() && self.ui.drawer_tab() == DrawerTab::Saves
+        !self.suspended
+            && ((self.ui.drawer_open() && self.ui.drawer_tab() == DrawerTab::Saves)
+                || self.ui.quick_subview_wants_live_preview())
     }
 
     /// Sample the live "now" preview if the drawer is open on the Saves tab and
@@ -371,10 +394,11 @@ impl CouchDock {
         self.ui.set_drawer_open(open);
     }
 
-    /// The box the game is fitted into beside the drawer; `None` leaves the
-    /// whole window to the ordinary presentation policy.
+    /// The box the game is fitted into beside the `Tab` docked drawer; `None`
+    /// leaves the whole window to the ordinary presentation policy (including
+    /// when only the floating `F1` Quick Drawer is open).
     pub fn game_area(&self, surface: (u32, u32), shape: FrameShape) -> Option<ViewportRect> {
-        self.visible()
+        self.docked_visible()
             .then(|| compute_game_viewport_rect(surface, true, shape == FrameShape::Original))
     }
 
@@ -539,6 +563,7 @@ impl CouchDock {
                 .motion_readout(host.video.effective_frame_rate().presentation())
         });
         let snapshot = GameSnapshot {
+            game_title: host.game_title,
             save_states: Some(SaveStates {
                 availability,
                 active: host.state_slot,
@@ -1174,6 +1199,7 @@ mod tests {
 
         let video = VideoConfig::default();
         let host = DockHost {
+            game_title: Some("Test Game"),
             video: &video,
             presets: &Default::default(),
             textures: None,
@@ -1354,6 +1380,525 @@ mod tests {
                 &loading_rgba,
             )
             .expect("write loading drawer PNG");
+        }
+    }
+
+    /// Headless wgpu visual proof rendering real compiled `CouchUi` views
+    /// (Home Library, Floating `F1` Quick Drawer, `F1` + `Tab` Coexistence,
+    /// and De-Boxed 4P Online Room) to `1920×1080` PNGs when
+    /// `OBSIDIAN_UI_PROOF_DIR` is set.
+    #[test]
+    #[ignore = "requires a host graphics adapter"]
+    fn render_obsidian_ui_proof_pngs() {
+        use fn64_ui::couch::{
+            AccessoriesState, ControlsState, CouchGame, CouchHomeSnapshot, HomeTab, LaunchRoute,
+            LinkQuality, LocalTextures, MemberGame, P1AccessoryChoice, PortAccessoryStatus,
+            PortHapticCapability, RoomInfo, RoomMember, RoomPhase,
+        };
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = crate::present::pollster_block_on(instance.request_adapter(&Default::default()))
+            .expect("host graphics adapter");
+        let (device, queue) =
+            crate::present::pollster_block_on(adapter.request_device(&Default::default()))
+                .expect("host graphics device");
+
+        let (width, height) = (1920u32, 1080u32);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let out_dir = std::env::var("OBSIDIAN_UI_PROOF_DIR").ok();
+        if let Some(dir) = &out_dir {
+            std::fs::create_dir_all(dir).expect("create proof dir");
+        }
+
+        let make_target = |label: &str| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+
+        let save_png = |name: &str, rgba: &[u8]| {
+            if let Some(dir) = &out_dir {
+                let path = std::path::Path::new(dir).join(name);
+                fn64_render_reference::png_dump::write_png(&path, width, height, rgba)
+                    .expect("write obsidian proof PNG");
+            }
+        };
+
+        // Synthetic alpine-racing backdrop painted behind the in-game drawer proofs so
+        // the smoked-obsidian `rgba(10,11,15,0.92)` translucency is directly visible.
+        let mut game_backdrop = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            let fy = y as f32 / height as f32;
+            for x in 0..width {
+                let fx = x as f32 / width as f32;
+                let idx = ((y * width + x) * 4) as usize;
+                let (r, g, b) = if fy < 0.56 {
+                    // Alpine dusk sky gradient with bright sun glow.
+                    let dx = (fx - 0.27) * 1.77;
+                    let dy = fy - 0.30;
+                    let sun = (-(dx * dx + dy * dy) * 32.0).exp();
+                    let r = (36.0 + fy * 110.0 + sun * 220.0).min(255.0) as u8;
+                    let g = (72.0 + fy * 105.0 + sun * 195.0).min(255.0) as u8;
+                    let b = (138.0 + fy * 70.0 + sun * 130.0).min(255.0) as u8;
+                    (r, g, b)
+                } else {
+                    // Emerald hills + centered dark racing track with red/white curbs.
+                    let road_half = 0.04 + (fy - 0.56) * 0.62;
+                    let dist = (fx - 0.40).abs();
+                    if dist < road_half * 0.88 {
+                        let center_line = dist < 0.004 && ((y / 28) % 2 == 0);
+                        if center_line {
+                            (236, 198, 102)
+                        } else {
+                            (44, 48, 58)
+                        }
+                    } else if dist < road_half {
+                        if ((y / 22) % 2) == 0 {
+                            (210, 62, 54)
+                        } else {
+                            (236, 238, 244)
+                        }
+                    } else {
+                        let band = ((y / 24) % 2) as u8 * 10;
+                        (44 + band, 102 + band, 64 + band)
+                    }
+                };
+                game_backdrop[idx..idx + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        let games = [
+            CouchGame {
+                id: "alpenglow",
+                title: "Alpenglow GP",
+                detail: Some("Alpine Circuit · USA · EEPROM 16K · Last played 14 min ago"),
+                disambiguator: None,
+                content_hash: "alpenglow-gp-seed-2",
+                native: NativeStatus::Ready,
+                recent: true,
+                available: true,
+                launch_route: LaunchRoute::CachedNative,
+                favorite: true,
+                duplicate_count: 0,
+                custom_cover: None,
+                has_custom_cover: false,
+            },
+            CouchGame {
+                id: "aether",
+                title: "Aether Drift",
+                detail: Some("Orbital Vector · USA · SRAM"),
+                disambiguator: None,
+                content_hash: "aether-drift-seed-1",
+                native: NativeStatus::Compiling,
+                recent: true,
+                available: true,
+                launch_route: LaunchRoute::BuildingAndWait,
+                favorite: false,
+                duplicate_count: 0,
+                custom_cover: None,
+                has_custom_cover: false,
+            },
+            CouchGame {
+                id: "cinder",
+                title: "Cinder Vale",
+                detail: Some("Volcanic Keep · USA · FlashRAM"),
+                disambiguator: None,
+                content_hash: "cinder-vale-seed-3",
+                native: NativeStatus::Ready,
+                recent: true,
+                available: true,
+                launch_route: LaunchRoute::CachedNative,
+                favorite: false,
+                duplicate_count: 0,
+                custom_cover: None,
+                has_custom_cover: false,
+            },
+            CouchGame {
+                id: "vespera",
+                title: "Vespera Circuit",
+                detail: Some("Coastal Stage · JPN · EEPROM 4K"),
+                disambiguator: None,
+                content_hash: "vespera-circuit-seed-0",
+                native: NativeStatus::InstantReady,
+                recent: false,
+                available: true,
+                launch_route: LaunchRoute::Dynamic {
+                    reason: "Instant Play ready",
+                    background_note: None,
+                },
+                favorite: false,
+                duplicate_count: 0,
+                custom_cover: None,
+                has_custom_cover: false,
+            },
+            CouchGame {
+                id: "kestrel",
+                title: "Kestrel Spire",
+                detail: Some("Skyline Run · USA · Controller Pak"),
+                disambiguator: None,
+                content_hash: "kestrel-spire-seed-4",
+                native: NativeStatus::Ready,
+                recent: false,
+                available: true,
+                launch_route: LaunchRoute::CachedNative,
+                favorite: false,
+                duplicate_count: 0,
+                custom_cover: None,
+                has_custom_cover: false,
+            },
+            CouchGame {
+                id: "boreal",
+                title: "Boreal Harbor",
+                detail: Some("Northern Fjord · EUR · EEPROM 4K"),
+                disambiguator: None,
+                content_hash: "boreal-harbor-seed-5",
+                native: NativeStatus::Ready,
+                recent: false,
+                available: true,
+                launch_route: LaunchRoute::CachedNative,
+                favorite: false,
+                duplicate_count: 0,
+                custom_cover: None,
+                has_custom_cover: false,
+            },
+        ];
+
+        let home_ports = [
+            CouchPort {
+                occupant: PortOccupant::Local,
+                name: "Jeremy",
+                ready: true,
+                speaking: false,
+                ping_ms: None,
+            },
+            CouchPort::default(),
+            CouchPort::default(),
+            CouchPort::default(),
+        ];
+
+        // 1. Home Library Hero & Shelf (1920x1080)
+        {
+            let mut ui = CouchUi::new();
+            let snap = CouchHomeSnapshot {
+                games: &games,
+                ports: home_ports,
+                controller: Some("Wireless Controller"),
+                ..CouchHomeSnapshot::default()
+            };
+            let (tex, view) = make_target("proof-home");
+            for _ in 0..3 {
+                let frame = ui.run_home((width, height), 1.0, &snap);
+                let prepared =
+                    ui.prepare_gpu_frame(&device, &queue, format, frame.full_output, (width, height));
+                let mut encoder = device.create_command_encoder(&Default::default());
+                ui.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
+                queue.submit(std::iter::once(encoder.finish()));
+                ui.finish_gpu_frame(prepared);
+            }
+            let rgba = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
+                .expect("readback home");
+            save_png("01-home-library.png", &rgba);
+        }
+
+        // 2. Active 4P Online Room (1920x1080)
+        let members = [
+            RoomMember {
+                id: 0,
+                name: "Jeremy",
+                seat: Some(1),
+                game: MemberGame::Ready,
+                ping_ms: None,
+                me: true,
+                host: true,
+            },
+            RoomMember {
+                id: 1,
+                name: "Elena",
+                seat: Some(2),
+                game: MemberGame::Ready,
+                ping_ms: Some(18),
+                me: false,
+                host: false,
+            },
+            RoomMember {
+                id: 2,
+                name: "Marcus",
+                seat: Some(3),
+                game: MemberGame::Ready,
+                ping_ms: Some(24),
+                me: false,
+                host: false,
+            },
+            RoomMember {
+                id: 3,
+                name: "Nadia",
+                seat: None,
+                game: MemberGame::Ready,
+                ping_ms: Some(21),
+                me: false,
+                host: false,
+            },
+        ];
+        let room_chat = [
+            ChatLine {
+                author: "Elena",
+                text: "All set — let's start on Alpine Pass first.",
+            },
+            ChatLine {
+                author: "Marcus",
+                text: "Sounds good, ready whenever you launch.",
+            },
+            ChatLine {
+                author: "Nadia",
+                text: "Watching round one while I grab my controller, then hopping in P4!",
+            },
+            ChatLine {
+                author: "Jeremy",
+                text: "Launching 3-player Grand Prix now — see you on the grid.",
+            },
+        ];
+        let room_info = RoomInfo {
+            code: "K7M4P2",
+            is_host: true,
+            game: Some("Alpenglow GP"),
+            members: &members,
+            phase: RoomPhase::Lobby,
+            start_block: None,
+            link: Some(LinkQuality {
+                delay_ms: 33,
+                ping_ms: 24,
+            }),
+            notice: None,
+        };
+        {
+            let mut ui = CouchUi::new();
+            ui.select_home_tab(HomeTab::Multiplayer);
+            let snap = CouchHomeSnapshot {
+                games: &games,
+                ports: home_ports,
+                controller: Some("Wireless Controller"),
+                room: Some(room_info),
+                chat: &room_chat,
+                ..CouchHomeSnapshot::default()
+            };
+            let (tex, view) = make_target("proof-room");
+            for _ in 0..3 {
+                let frame = ui.run_home((width, height), 1.0, &snap);
+                let prepared =
+                    ui.prepare_gpu_frame(&device, &queue, format, frame.full_output, (width, height));
+                let mut encoder = device.create_command_encoder(&Default::default());
+                ui.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
+                queue.submit(std::iter::once(encoder.finish()));
+                ui.finish_gpu_frame(prepared);
+            }
+            let rgba = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
+                .expect("readback room");
+            save_png("03-online-room.png", &rgba);
+        }
+
+        // 3 & 4. Floating F1 Quick Drawer (solo) and F1 + Tab Coexistence (1920x1080)
+        let thumb1 = synthetic_scene_thumb(40);
+        let thumb2 = synthetic_scene_thumb(120);
+        let thumb3 = synthetic_scene_thumb(200);
+        let supported_modes = [PresentModeOption::Fifo, PresentModeOption::Mailbox];
+        let game_snap = GameSnapshot {
+            game_title: Some("Alpenglow GP"),
+            ports: [
+                CouchPort {
+                    occupant: PortOccupant::Local,
+                    name: "Jeremy",
+                    ready: true,
+                    speaking: false,
+                    ping_ms: None,
+                },
+                CouchPort {
+                    occupant: PortOccupant::Remote,
+                    name: "Elena",
+                    ready: true,
+                    speaking: false,
+                    ping_ms: Some(18),
+                },
+                CouchPort {
+                    occupant: PortOccupant::Remote,
+                    name: "Marcus",
+                    ready: true,
+                    speaking: false,
+                    ping_ms: Some(24),
+                },
+                CouchPort::default(),
+            ],
+            room: Some(RoomInfo {
+                phase: RoomPhase::Playing,
+                ..room_info
+            }),
+            chat: &room_chat,
+            save_chip: Some("EEPROM 16K"),
+            fps: Some(60.0),
+            engine: EngineMode::LocalNativeAot,
+            visuals: VisualsState {
+                resolution: InternalResolution::Quadruple,
+                aspect: GameAspect::Fill,
+                filter: ViewFilter::Clean,
+                vsync: true,
+                ..Default::default()
+            },
+            latency: Some(LatencyState {
+                preset: LatencyPresetChoice::Low,
+                audio_target_ms: 24,
+                audio_available: true,
+                audio_underrun_delta: Some(0),
+                negotiated_present_mode: "Mailbox",
+                max_frame_latency: 2,
+                selected_present_mode: PresentModeOption::Auto,
+                supported_present_modes: &supported_modes,
+            }),
+            textures: Some(LocalTextures {
+                folder: "/textures/alpenglow",
+                default_folder: true,
+                dumps: "/textures/alpenglow/dumps",
+                overrides_enabled: true,
+                indexed: Some(2),
+                loaded_on_gpu: 2,
+                ..Default::default()
+            }),
+            save_states: Some(SaveStates {
+                availability: SaveStatesAvailability::Available,
+                active: StateSlot::One,
+                bindings: SaveStateBindings {
+                    save_key: Some("F5"),
+                    load_key: Some("F9"),
+                    note: None,
+                },
+                cards: [
+                    SlotCardState::Filled {
+                        thumbnail: Some(thumb1.as_ui()),
+                        relative_time: "2m ago",
+                        absolute_time: "2026-12-28 13:40:00 UTC",
+                        play_time: Some("01:14"),
+                        loadable: true,
+                    },
+                    SlotCardState::Filled {
+                        thumbnail: Some(thumb2.as_ui()),
+                        relative_time: "18m ago",
+                        absolute_time: "2026-12-28 13:24:00 UTC",
+                        play_time: Some("00:48"),
+                        loadable: true,
+                    },
+                    SlotCardState::Filled {
+                        thumbnail: Some(thumb3.as_ui()),
+                        relative_time: "Yesterday",
+                        absolute_time: "2026-12-27 21:05:00 UTC",
+                        play_time: None,
+                        loadable: true,
+                    },
+                    SlotCardState::Empty,
+                ],
+                undo_banner: Some(UndoBanner {
+                    label: "Loaded slot 1",
+                    can_undo: true,
+                    can_redo: false,
+                    busy: false,
+                }),
+                undo_depth: 1,
+                redo_depth: 0,
+                ..SaveStates::default()
+            }),
+            controls: Some(ControlsState {
+                per_game_profile: false,
+                can_use_per_game: true,
+                right_stick_threshold: 0.5,
+                right_stick_hysteresis: 0.1,
+                ..Default::default()
+            }),
+            accessories: Some(AccessoriesState {
+                ports: [
+                    PortAccessoryStatus {
+                        port: 1,
+                        device_name: Some("Wireless Controller"),
+                        gamepad_connected: true,
+                        guest_connected: true,
+                        host_haptics: PortHapticCapability::Supported,
+                        ..Default::default()
+                    },
+                    PortAccessoryStatus::default(),
+                    PortAccessoryStatus::default(),
+                    PortAccessoryStatus::default(),
+                ],
+                active_p1: P1AccessoryChoice::RumblePak,
+                saved_p1: P1AccessoryChoice::RumblePak,
+                ..Default::default()
+            }),
+            live_stats: Some(LiveStats {
+                present_fps: Some(60.0),
+                vi_fps: Some(60.0),
+                frame_time_ms: Some(16.7),
+                requested_scale: 4,
+                actual_scale: 4,
+                negotiated_present_mode: Some("Mailbox"),
+                max_frame_latency: Some(2),
+                latency_preset_label: Some("Low"),
+                audio_underrun_delta: Some(0),
+                ..Default::default()
+            }),
+            ..GameSnapshot::default()
+        };
+
+        for (file_name, docked_open) in [
+            ("02-f1-quick-drawer.png", false),
+            ("02b-f1-and-tab-coexistence.png", true),
+        ] {
+            let mut ui = CouchUi::new();
+            ui.set_drawer_open(docked_open);
+            ui.set_quick_drawer_open(true);
+            // Let the 180 ms slide-in finish so the captured proof shows settled geometry.
+            std::thread::sleep(Duration::from_millis(200));
+            let (tex, view) = make_target(file_name);
+            for _ in 0..3 {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &game_backdrop,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: Some(height),
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let frame = ui.run_game((width, height), 1.0, &game_snap);
+                let prepared =
+                    ui.prepare_gpu_frame(&device, &queue, format, frame.full_output, (width, height));
+                let mut encoder = device.create_command_encoder(&Default::default());
+                ui.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
+                queue.submit(std::iter::once(encoder.finish()));
+                ui.finish_gpu_frame(prepared);
+            }
+            let rgba = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
+                .expect("readback quick drawer");
+            save_png(file_name, &rgba);
         }
     }
 }

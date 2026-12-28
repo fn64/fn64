@@ -1,5 +1,5 @@
-//! Desktop App v0.1: the "Couch Console" home view and the in-game "Couch
-//! Drawer" docked beside a 4:3 game viewport.
+//! Obsidian Cinema Desktop App UI: Home Library, De-Boxed 4P Online Room,
+//! `Tab` Docked Couch Drawer, and Floating Smoked-Obsidian `F1` Quick Drawer.
 //!
 //! Follows the crate's one-way boundary: the host builds an immutable snapshot,
 //! [`CouchUi`] renders it and returns typed [`CouchCommand`]s. The UI never
@@ -17,6 +17,7 @@
 mod cover;
 mod drawer;
 mod home;
+mod icons;
 mod layout;
 mod logo;
 mod model;
@@ -28,22 +29,27 @@ mod ui;
 mod widgets;
 
 pub use cover::{cover_art, CoverArt, CoverMotif};
-pub use layout::{compute_drawer_rect, compute_game_viewport_rect, ViewportRect};
-pub use logo::paint_controller_port;
+pub use layout::{
+    compute_drawer_rect, compute_floating_drawer_rect, compute_game_viewport_rect, ViewportRect,
+};
+pub use logo::{paint_app_mark, paint_controller_port};
 pub use model::{
     AccessoriesState, BuildCenterUi, BuildQueueRow, BuildTrialUi, ChatLine, ControlsState,
     CouchCommand, CouchGame, CouchHomeSnapshot, CouchPort, DrawerTab, EngineMode, ExportStatus,
     FastForwardHotkey, GameAspect, GameSnapshot, HdCoverageStats, HomeTab, InternalResolution,
     InvitePreflightUi, LatencyPresetChoice, LatencyState, LaunchCard, LaunchRoute, LaunchStage,
     LinkQuality, LiveStats, LocalTextures, MemberGame, ModProfilePackageUi, ModProfilePreviewUi,
-    MouseRouteMode, NativeStatus,
-    P1AccessoryChoice, PakBackupItem, PortAccessoryStatus, PortHapticCapability, PortOccupant,
-    PreflightCheckRow, PreflightCheckStatus, PresentModeOption, RoomInfo, RoomMember, RoomNotice,
-    RoomPhase, SaveStateBindings, SaveStates, SaveStatesAvailability, ScaleRecovery, SlotCardState,
-    StateSlot, TextureAction, TextureConflictItem, TextureImportAction, TextureImportNrmInfo,
-    TextureImportPreview, TextureImportRowItem, TextureInvalidItem, TextureMatchedItem,
-    ThumbnailImage, Toast, UndoBanner, ViewFilter, VisualPreset, VisualsState,
+    MouseRouteMode, NativeStatus, P1AccessoryChoice, PakBackupItem, PortAccessoryStatus,
+    PortHapticCapability, PortOccupant, PreflightCheckRow, PreflightCheckStatus, PresentModeOption,
+    RoomInfo, RoomMember, RoomNotice, RoomPhase, SaveStateBindings, SaveStates,
+    SaveStatesAvailability, ScaleRecovery, SlotCardState, StateSlot, TextureAction,
+    TextureConflictItem, TextureImportAction, TextureImportNrmInfo, TextureImportPreview,
+    TextureImportRowItem, TextureInvalidItem, TextureMatchedItem, ThumbnailImage, Toast,
+    UndoBanner, ViewFilter, VisualPreset, VisualsState,
 };
 pub use save_model::{THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH};
-pub use theme::{AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
+pub use theme::{
+    UiScaleMode, ALERT, AMBER, BUILDING, CANVAS, EMERALD, FOCUS_RING, GLASS, HAIRLINE,
+    HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY,
+};
 pub use ui::{CouchFrame, CouchUi, ROM_EXTENSIONS};

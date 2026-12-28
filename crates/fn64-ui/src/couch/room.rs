@@ -1,45 +1,69 @@
-//! Room views shared by the Multiplayer tab and the drawer.
+//! De-boxed Active 4P Online Room and shared room chat/notice controls.
 
-use egui::{CornerRadius, RichText, Stroke, Ui};
+use egui::{CornerRadius, RichText, Sense, Stroke, Ui, Vec2};
 
+use super::cover::{cover_art, paint_cover};
 use super::model::{
     ChatLine, CouchCommand, LinkQuality, MemberGame, RoomInfo, RoomMember, RoomNotice, RoomPhase,
 };
-use super::theme::{ALERT, AMBER, EMERALD, SURFACE, TEXT_MUTED};
-use super::widgets::{card_frame, primary_button};
+use super::theme::{
+    display_font, mono_medium, mono_semibold, ui_medium, ui_regular, ui_semibold, ALERT, BUILDING,
+    HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED,
+    TEXT_SECONDARY,
+};
+use super::widgets::{keycap, primary_button, secondary_button, status_dot};
 
 const CHAT_CHAR_LIMIT: usize = 280;
-const LOBBY_CHAT_HEIGHT: f32 = 140.0;
+const LOBBY_CHAT_HEIGHT: f32 = 220.0;
 /// Round trips a delay-based match hides well, and barely.
 const GOOD_PING_MS: u32 = 90;
 const FAIR_PING_MS: u32 = 180;
 
 pub(super) fn link_indicator(ui: &mut Ui, link: LinkQuality) {
-    let color = match link.ping_ms {
-        ..=GOOD_PING_MS => EMERALD,
-        ..=FAIR_PING_MS => AMBER,
+    let dot_color = match link.ping_ms {
+        ..=GOOD_PING_MS => READY,
+        ..=FAIR_PING_MS => BUILDING,
         _ => ALERT,
     };
     let text = format!("Delay {} ms · Ping {} ms", link.delay_ms, link.ping_ms);
-    ui.label(RichText::new(text).small().color(color));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        status_dot(ui, dot_color);
+        ui.label(
+            RichText::new(text)
+                .font(mono_medium(12.0))
+                .color(TEXT_SECONDARY),
+        );
+    });
 }
 
 /// What just ended or changed the match.
 pub(super) fn notice_card(ui: &mut Ui, notice: RoomNotice<'_>) {
-    let (color, title, detail) = match notice {
+    let (accent, title, detail) = match notice {
         RoomNotice::Desync { detail } => (ALERT, "Games went out of sync", detail),
-        RoomNotice::RunnerGone { title, detail } => (AMBER, title, detail),
-        RoomNotice::Refused { detail } => (AMBER, "The match did not start", detail),
+        RoomNotice::RunnerGone { title, detail } => (BUILDING, title, detail),
+        RoomNotice::Refused { detail } => (BUILDING, "The match did not start", detail),
     };
     egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, color))
+        .fill(SURFACE_ELEVATED)
+        .stroke(Stroke::new(1.0, accent.gamma_multiply(0.7)))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(10))
+        .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).strong().color(color));
-            ui.label(detail);
+            ui.horizontal(|ui| {
+                status_dot(ui, accent);
+                ui.label(
+                    RichText::new(title)
+                        .font(ui_semibold(13.0))
+                        .color(if accent == ALERT { ALERT } else { TEXT }),
+                );
+            });
+            ui.label(
+                RichText::new(detail)
+                    .font(ui_regular(12.5))
+                    .color(TEXT_SECONDARY),
+            );
         });
 }
 
@@ -50,13 +74,27 @@ pub(super) fn chat_lines(ui: &mut Ui, id: &str, chat: &[ChatLine<'_>], height: f
         .max_height(height)
         .stick_to_bottom(true)
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
             for line in chat {
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if line.author.is_empty() {
-                        ui.label(RichText::new(line.text).color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new(line.text)
+                                .font(ui_regular(13.0))
+                                .color(TEXT_MUTED),
+                        );
                     } else {
-                        ui.label(RichText::new(line.author).strong().color(EMERALD));
-                        ui.label(line.text);
+                        ui.label(
+                            RichText::new(line.author)
+                                .font(ui_semibold(13.0))
+                                .color(TEXT),
+                        );
+                        ui.label(
+                            RichText::new(line.text)
+                                .font(ui_regular(13.0))
+                                .color(TEXT_SECONDARY),
+                        );
                     }
                 });
             }
@@ -73,7 +111,7 @@ pub(super) fn chat_composer(
         enabled,
         egui::TextEdit::singleline(input)
             .hint_text("Message room...")
-            .margin(egui::Margin::symmetric(10, 7))
+            .margin(egui::Margin::symmetric(12, 8))
             .desired_width(f32::INFINITY)
             .char_limit(CHAT_CHAR_LIMIT),
     );
@@ -87,7 +125,9 @@ pub(super) fn chat_composer(
     }
 }
 
-/// The Multiplayer tab while in a room.
+/// De-boxed Full-Stage Active 4P Online Room (Comp `03`):
+/// 4 spacious horizontal seat tiles (`P1–P4`), hero 6-char room code +
+/// `Copy Room Link`, non-boxed Room Chat rail, and Match Setup + `Start Match`.
 pub(super) fn draw_lobby(
     ui: &mut Ui,
     room: &RoomInfo<'_>,
@@ -97,138 +137,455 @@ pub(super) fn draw_lobby(
 ) {
     if let Some(notice) = room.notice {
         notice_card(ui, notice);
+        ui.add_space(10.0);
     }
-    card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(room.code).monospace().size(24.0).color(AMBER));
-            if ui.button("Copy Room Link").clicked() {
-                commands.push(CouchCommand::CopyRoomLink);
-            }
-            if ui.button("Leave Room").clicked() {
-                commands.push(CouchCommand::LeaveRoom);
-            }
+
+    // 1. De-boxed Room Header: Game cover + title + readiness left, Code + actions right.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        let game_title = room.game.unwrap_or("Room Lobby");
+        let (thumb_rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+        paint_cover(ui.painter(), thumb_rect, cover_art("", game_title), game_title);
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.horizontal_wrapped(|ui| {
+                match room.game {
+                    Some(game) => {
+                        ui.label(RichText::new(game).font(display_font(26.0)).color(TEXT));
+                    }
+                    None if room.is_host => {
+                        ui.label(
+                            RichText::new("Pick a game in your library.")
+                                .font(display_font(22.0))
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("The host is picking a game.")
+                                .font(display_font(22.0))
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                }
+                if room.phase == RoomPhase::Lobby && room.start_block.is_none() && room.game.is_some()
+                {
+                    egui::Frame::new()
+                        .fill(SURFACE_ELEVATED)
+                        .stroke(Stroke::new(1.0, HAIRLINE))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(egui::Margin::symmetric(10, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                status_dot(ui, READY);
+                                ui.label(
+                                    RichText::new("Ready to Start")
+                                        .font(ui_medium(12.0))
+                                        .color(TEXT_SECONDARY),
+                                );
+                            });
+                        });
+                }
+            });
             if let Some(link) = room.link {
                 link_indicator(ui, link);
             }
         });
-        match room.game {
-            Some(game) => ui.label(RichText::new(game).strong()),
-            None if room.is_host => {
-                ui.label(RichText::new("Pick a game in your library.").color(TEXT_MUTED))
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if secondary_button(ui, "Leave Room").clicked() {
+                commands.push(CouchCommand::LeaveRoom);
             }
-            None => ui.label(RichText::new("The host is picking a game.").color(TEXT_MUTED)),
-        };
-        ui.add_space(4.0);
-        for port in 1..=4 {
-            match room.members.iter().find(|member| member.seat == Some(port)) {
-                Some(member) => member_row(ui, room, member, commands),
-                None => empty_seat_row(ui, room, port, commands),
+            if secondary_button(ui, "Copy Room Link").clicked() {
+                commands.push(CouchCommand::CopyRoomLink);
             }
-        }
-        for member in room.members.iter().filter(|member| member.seat.is_none()) {
-            member_row(ui, room, member, commands);
-        }
-        ui.add_space(4.0);
-        match_controls(ui, room, commands);
+            // Emit code then "Code" inside the right-to-left header so the badge
+            // shrinks tightly to content while reading `Code  K7M4P2` left-to-right.
+            egui::Frame::new()
+                .fill(SURFACE_ELEVATED)
+                .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(14, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            RichText::new(room.code)
+                                .font(mono_semibold(20.0))
+                                .color(TEXT),
+                        );
+                        ui.label(
+                            RichText::new("Code")
+                                .font(ui_regular(12.0))
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                });
+        });
     });
-    card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new("Room chat").strong());
-        chat_lines(ui, "fn64-lobby-chat", chat, LOBBY_CHAT_HEIGHT);
-        chat_composer(ui, true, chat_input, commands);
-    });
+
+    ui.add_space(16.0);
+
+    // 2. 4-Column Horizontal Seat Tile Grid (P1–P4).
+    let avail_w = ui.available_width();
+    let seat_gap = 12.0;
+    let cols = if avail_w >= 820.0 { 4 } else { 2 };
+    let tile_w = ((avail_w - seat_gap * (cols as f32 - 1.0)) / cols as f32).max(160.0);
+
+    for row_start in (1..=4).step_by(cols) {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = seat_gap;
+            for port in row_start..(row_start + cols).min(5) {
+                let port = port as u8;
+                match room.members.iter().find(|member| member.seat == Some(port)) {
+                    Some(member) => draw_seat_tile(ui, tile_w, port, room, member, commands),
+                    None => draw_empty_seat_tile(ui, tile_w, port, room, commands),
+                }
+            }
+        });
+        if cols < 4 && row_start == 1 {
+            ui.add_space(seat_gap);
+        }
+    }
+
+    ui.add_space(18.0);
+
+    // 3. Bottom Split Stage: Left ~64% De-Boxed Room Chat, Right ~36% Match Setup & Start Match.
+    let spectators: Vec<&RoomMember<'_>> = room
+        .members
+        .iter()
+        .filter(|member| member.seat.is_none())
+        .collect();
+    let seated_count = room
+        .members
+        .iter()
+        .filter(|member| member.seat.is_some())
+        .count();
+
+    if avail_w >= 780.0 {
+        let split_gap = 24.0;
+        let right_w = (avail_w * 0.34).clamp(260.0, 380.0);
+        let left_w = (avail_w - right_w - split_gap).max(320.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = split_gap;
+            ui.vertical(|ui| {
+                ui.set_width(left_w);
+                draw_room_chat_stage(ui, chat, chat_input, commands);
+            });
+            ui.vertical(|ui| {
+                ui.set_width(right_w);
+                draw_match_setup_column(ui, room, seated_count, &spectators, commands);
+            });
+        });
+    } else {
+        draw_match_setup_column(ui, room, seated_count, &spectators, commands);
+        ui.add_space(12.0);
+        draw_room_chat_stage(ui, chat, chat_input, commands);
+    }
 }
 
-fn seat_label(seat: Option<u8>) -> String {
-    seat.map_or_else(|| "Watching".to_owned(), |port| format!("P{port}"))
-}
-
-fn empty_seat_row(ui: &mut Ui, room: &RoomInfo<'_>, port: u8, commands: &mut Vec<CouchCommand>) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!("P{port}"))
-                .monospace()
-                .color(TEXT_MUTED),
-        );
-        ui.label(RichText::new("Open seat").color(TEXT_MUTED));
-        if room.phase == RoomPhase::Lobby && ui.small_button(format!("Sit in P{port}")).clicked() {
-            commands.push(CouchCommand::RequestSeat { seat: Some(port) });
-        }
-    });
-}
-
-fn member_row(
+fn draw_seat_tile(
     ui: &mut Ui,
+    width: f32,
+    port: u8,
     room: &RoomInfo<'_>,
     member: &RoomMember<'_>,
     commands: &mut Vec<CouchCommand>,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(seat_label(member.seat)).monospace());
-        ui.label(RichText::new(member.name).strong());
-        let role = match (member.me, member.host) {
-            (true, true) => Some("You · Host"),
-            (true, false) => Some("You"),
-            (false, true) => Some("Host"),
-            (false, false) => None,
-        };
-        if let Some(role) = role {
-            ui.label(RichText::new(role).small().color(TEXT_MUTED));
-        }
-        if room.game.is_some() {
-            let (text, color) = match member.game {
-                MemberGame::Checking => ("Checking…", TEXT_MUTED),
-                MemberGame::Ready => ("Has game", EMERALD),
-                MemberGame::DifferentVersion => ("Different version", ALERT),
-                MemberGame::Missing => ("Missing game", ALERT),
-            };
-            ui.label(RichText::new(text).small().color(color));
-        }
-        if let Some(ping) = member.ping_ms {
-            ui.label(
-                RichText::new(format!("{ping} ms"))
-                    .small()
-                    .color(TEXT_MUTED),
-            );
-        }
-        if room.phase != RoomPhase::Lobby {
-            return;
-        }
-        if member.me && member.seat.is_some() && ui.small_button("Watch").clicked() {
-            commands.push(CouchCommand::RequestSeat { seat: None });
-        }
-        if room.is_host && !member.me {
-            // Seating someone where another sits swaps the two.
-            for seat in (1..=4).filter(|&port| member.seat != Some(port)) {
-                if ui.small_button(format!("→ P{seat}")).clicked() {
-                    commands.push(CouchCommand::AssignSeat {
-                        member: member.id,
-                        seat: Some(seat),
+    let inner_w = (width - 28.0).max(120.0);
+    egui::Frame::new()
+        .fill(SURFACE_ELEVATED)
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            // Explicit vertical layout so seat rows stack top-to-bottom even
+            // when called inside the 4-column `horizontal_top` grid.
+            ui.vertical(|ui| {
+                ui.set_width(inner_w);
+                ui.set_min_height(112.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                // Top row: P1..P4 keycap + aligned ping readout.
+                ui.horizontal(|ui| {
+                    keycap(ui, &format!("P{port}"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ping_text = match member.ping_ms {
+                            Some(ping) => format!("{ping} ms"),
+                            None if member.me => "Local".to_owned(),
+                            None => "—".to_owned(),
+                        };
+                        ui.label(
+                            RichText::new(ping_text)
+                                .font(mono_medium(12.0))
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                });
+
+                // Name & role.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(member.name)
+                            .font(display_font(19.0))
+                            .color(TEXT),
+                    );
+                    let role = match (member.me, member.host) {
+                        (true, true) => Some("You · Host"),
+                        (true, false) => Some("You"),
+                        (false, true) => Some("Host"),
+                        (false, false) => None,
+                    };
+                    if let Some(role) = role {
+                        ui.label(
+                            RichText::new(role)
+                                .font(ui_regular(12.0))
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                });
+
+                // Game readiness row.
+                if room.game.is_some() {
+                    let (text, dot_color, text_color) = match member.game {
+                        MemberGame::Checking => ("Checking…", TEXT_MUTED, TEXT_MUTED),
+                        MemberGame::Ready => ("Has game", READY, TEXT_SECONDARY),
+                        MemberGame::DifferentVersion => ("Different version", ALERT, ALERT),
+                        MemberGame::Missing => ("Missing game", ALERT, ALERT),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        status_dot(ui, dot_color);
+                        ui.label(
+                            RichText::new(text)
+                                .font(ui_regular(12.5))
+                                .color(text_color),
+                        );
                     });
                 }
-            }
-        }
+
+                // Lobby seat controls (real shipped actions only — zero fake #1253 controls).
+                if room.phase == RoomPhase::Lobby {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if member.me && member.seat.is_some() && ui.small_button("Watch").clicked() {
+                            commands.push(CouchCommand::RequestSeat { seat: None });
+                        }
+                        if room.is_host && !member.me {
+                            for seat in (1..=4).filter(|&p| member.seat != Some(p)) {
+                                if ui.small_button(format!("→ P{seat}")).clicked() {
+                                    commands.push(CouchCommand::AssignSeat {
+                                        member: member.id,
+                                        seat: Some(seat),
+                                    });
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        });
+}
+
+fn draw_empty_seat_tile(
+    ui: &mut Ui,
+    width: f32,
+    port: u8,
+    room: &RoomInfo<'_>,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let inner_w = (width - 28.0).max(120.0);
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(inner_w);
+                ui.set_min_height(112.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                ui.horizontal(|ui| {
+                    keycap(ui, &format!("P{port}"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Open")
+                                .font(mono_medium(12.0))
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                });
+                ui.label(
+                    RichText::new("Open seat")
+                        .font(display_font(17.0))
+                        .color(TEXT_MUTED),
+                );
+                if room.phase == RoomPhase::Lobby
+                    && ui.small_button(format!("Sit in P{port}")).clicked()
+                {
+                    commands.push(CouchCommand::RequestSeat { seat: Some(port) });
+                }
+            });
+        });
+}
+
+fn draw_room_chat_stage(
+    ui: &mut Ui,
+    chat: &[ChatLine<'_>],
+    chat_input: &mut String,
+    commands: &mut Vec<CouchCommand>,
+) {
+    ui.label(
+        RichText::new("Room Chat")
+            .font(ui_semibold(15.0))
+            .color(TEXT),
+    );
+    ui.add_space(6.0);
+    if chat.is_empty() {
+        ui.label(
+            RichText::new("No messages yet.")
+                .font(ui_regular(13.0))
+                .color(TEXT_MUTED),
+        );
+    } else {
+        chat_lines(ui, "fn64-lobby-chat", chat, LOBBY_CHAT_HEIGHT);
+    }
+    ui.add_space(10.0);
+    chat_composer(ui, true, chat_input, commands);
+}
+
+fn draw_match_setup_column(
+    ui: &mut Ui,
+    room: &RoomInfo<'_>,
+    seated_count: usize,
+    spectators: &[&RoomMember<'_>],
+    commands: &mut Vec<CouchCommand>,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Match Setup")
+                .font(ui_semibold(15.0))
+                .color(TEXT),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::Frame::new()
+                .fill(RAISED)
+                .stroke(Stroke::new(1.0, HAIRLINE))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("{seated_count} / 4 seated"))
+                            .font(mono_medium(11.0))
+                            .color(TEXT_SECONDARY),
+                    );
+                });
+        });
     });
+
+    ui.add_space(8.0);
+
+    // Spectators (members with seat == None).
+    if !spectators.is_empty() {
+        ui.label(
+            RichText::new("Watching")
+                .font(ui_medium(12.5))
+                .color(TEXT_MUTED),
+        );
+        for member in spectators {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(member.name)
+                        .font(ui_semibold(13.0))
+                        .color(TEXT),
+                );
+                let role = match (member.me, member.host) {
+                    (true, true) => Some("You · Host"),
+                    (true, false) => Some("You"),
+                    (false, true) => Some("Host"),
+                    (false, false) => None,
+                };
+                if let Some(role) = role {
+                    ui.label(
+                        RichText::new(role)
+                            .font(ui_regular(11.5))
+                            .color(TEXT_MUTED),
+                    );
+                }
+                if room.game.is_some() {
+                    let (text, color) = match member.game {
+                        MemberGame::Checking => ("Checking…", TEXT_MUTED),
+                        MemberGame::Ready => ("Has game", READY),
+                        MemberGame::DifferentVersion => ("Different version", ALERT),
+                        MemberGame::Missing => ("Missing game", ALERT),
+                    };
+                    ui.label(RichText::new(text).font(ui_regular(11.5)).color(color));
+                }
+                if let Some(ping) = member.ping_ms {
+                    ui.label(
+                        RichText::new(format!("{ping} ms"))
+                            .font(mono_medium(11.5))
+                            .color(TEXT_MUTED),
+                    );
+                }
+                if room.phase == RoomPhase::Lobby && room.is_host && !member.me {
+                    for seat in 1..=4 {
+                        if ui.small_button(format!("→ P{seat}")).clicked() {
+                            commands.push(CouchCommand::AssignSeat {
+                                member: member.id,
+                                seat: Some(seat),
+                            });
+                        }
+                    }
+                }
+            });
+        }
+        ui.add_space(10.0);
+    }
+
+    match_controls(ui, room, commands);
 }
 
 fn match_controls(ui: &mut Ui, room: &RoomInfo<'_>, commands: &mut Vec<CouchCommand>) {
     let waiting = |ui: &mut Ui, text: &str| {
-        ui.label(RichText::new(text).color(TEXT_MUTED));
+        ui.label(
+            RichText::new(text)
+                .font(ui_regular(13.0))
+                .color(TEXT_MUTED),
+        );
     };
     match room.phase {
         RoomPhase::Lobby if room.is_host => {
-            ui.horizontal_wrapped(|ui| {
-                let start = ui.add_enabled_ui(room.start_block.is_none(), |ui| {
-                    primary_button(ui, "Start Match")
-                });
-                if start.inner.clicked() {
-                    commands.push(CouchCommand::StartMatch);
-                }
-                if let Some(reason) = room.start_block {
-                    waiting(ui, reason);
-                }
+            if let Some(reason) = room.start_block {
+                ui.label(
+                    RichText::new(reason)
+                        .font(ui_regular(12.5))
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(6.0);
+            }
+            let start = ui.add_enabled_ui(room.start_block.is_none(), |ui| {
+                ui.add_sized(
+                    Vec2::new(ui.available_width(), 40.0),
+                    egui::Button::new(
+                        RichText::new("Start Match")
+                            .font(ui_semibold(14.5))
+                            .color(super::theme::CANVAS),
+                    )
+                    .fill(super::theme::FOCUS_RING)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(10)),
+                )
             });
+            if start.inner.clicked() {
+                commands.push(CouchCommand::StartMatch);
+            }
         }
         RoomPhase::Lobby => waiting(ui, "Waiting for the host to start."),
         RoomPhase::Preparing => waiting(ui, "Starting everyone's game…"),
@@ -241,8 +598,11 @@ fn match_controls(ui: &mut Ui, room: &RoomInfo<'_>, commands: &mut Vec<CouchComm
         } else {
             ("Leave Match", room.phase != RoomPhase::OthersPlaying)
         };
-        if shown && ui.button(label).clicked() {
-            commands.push(CouchCommand::EndMatch);
+        if shown {
+            ui.add_space(8.0);
+            if primary_button(ui, label).clicked() {
+                commands.push(CouchCommand::EndMatch);
+            }
         }
     }
 }

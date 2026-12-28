@@ -1,51 +1,325 @@
-//! Obsidian palette and egui style shared by the home view and the drawer.
+//! Obsidian Cinema design tokens, bundled SIL OFL-1.1 typography, and
+//! desktop/TV scale density shared by the Home view, Floating `F1` Quick Drawer,
+//! Docked Couch Drawer, and 4P Online Room.
 
-use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Vec2};
+use std::sync::Arc;
 
-pub const CANVAS: Color32 = Color32::from_rgb(0x0D, 0x0F, 0x14);
-pub const SURFACE: Color32 = Color32::from_rgb(0x15, 0x18, 0x21);
-pub const HAIRLINE: Color32 = Color32::from_rgb(0x23, 0x26, 0x30);
-pub const TEXT: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x8B, 0x91, 0xA1);
-pub const AMBER: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
-pub const EMERALD: Color32 = Color32::from_rgb(0x22, 0xC5, 0x5E);
-pub(crate) const ALERT: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
-pub(crate) const RAISED: Color32 = Color32::from_rgb(0x1C, 0x20, 0x2C);
+use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Vec2};
+
+// ── Obsidian Cinema v1 Color Tokens ──────────────────────────────────────────
+
+pub const CANVAS: Color32 = Color32::from_rgb(0x06, 0x07, 0x0A);
+pub const SURFACE: Color32 = Color32::from_rgb(0x0E, 0x10, 0x16);
+pub const SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x14, 0x17, 0x20);
+pub const RAISED: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x2A);
+/// Honest no-blur `egui 0.36` smoked-obsidian glass fill (`rgba(10, 11, 15, 0.92)`).
+pub const GLASS: Color32 = Color32::from_rgba_premultiplied(9, 10, 14, 235);
+/// Quiet 1 px borders and dividers (`rgba(255, 255, 255, 0.08)`).
+pub const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
+/// Elevated panel strokes and drawer frame (`rgba(255, 255, 255, 0.14)`).
+pub const HAIRLINE_STRONG: Color32 = Color32::from_rgba_premultiplied(36, 36, 36, 36);
+/// Pure titanium-ivory focus ring, primary action fill, and active tab underline.
+pub const FOCUS_RING: Color32 = Color32::from_rgb(0xF4, 0xF5, 0xF7);
+pub const TEXT: Color32 = Color32::from_rgb(0xF5, 0xF6, 0xF8);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xB4, 0xBA, 0xC7);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x84, 0x8B, 0x9B);
+/// Semantic ready accent — strictly status dots and positive badges.
+pub const READY: Color32 = Color32::from_rgb(0x34, 0xC7, 0x7B);
+/// Semantic building accent — strictly 7 px status dots and 3 px progress hairlines.
+pub const BUILDING: Color32 = Color32::from_rgb(0xE5, 0xA9, 0x3C);
+/// Semantic alert accent — errors, desync banners, and destructive actions.
+pub const ALERT: Color32 = Color32::from_rgb(0xE5, 0x6B, 0x6F);
+
+/// Legacy token aliases preserved for callers outside `fn64-ui`.
+pub const AMBER: Color32 = BUILDING;
+pub const EMERALD: Color32 = READY;
+
+// ── Desktop (1.0×) vs Couch TV (1.5×) Density Scale ─────────────────────────
+
+/// Explicit UI density mode: `Desktop` (`1.0×` at monitor viewing distance)
+/// versus `CouchTv` (`1.5×` for 10-foot living-room legibility).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UiScaleMode {
+    #[default]
+    Desktop,
+    CouchTv,
+}
+
+impl UiScaleMode {
+    pub const fn factor(self) -> f32 {
+        match self {
+            Self::Desktop => 1.0,
+            Self::CouchTv => 1.5,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => "Desktop 1×",
+            Self::CouchTv => "Couch TV 1.5×",
+        }
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Desktop => Self::CouchTv,
+            Self::CouchTv => Self::Desktop,
+        }
+    }
+}
+
+// ── Bundled SIL OFL-1.1 Static Weights (Zero Reserved Font Names) ───────────
+
+const FONT_DISPLAY_SB: &[u8] = include_bytes!("../../assets/fonts/InstrumentSans-SemiBold.ttf");
+const FONT_UI_REG: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
+const FONT_UI_MED: &[u8] = include_bytes!("../../assets/fonts/Inter-Medium.ttf");
+const FONT_UI_SB: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold.ttf");
+const FONT_MONO_MED: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Medium.ttf");
+const FONT_MONO_SB: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-SemiBold.ttf");
+
+/// Named font family keys: egui treats each `FontFamily`'s `Vec<String>` as a
+/// glyph-fallback chain rather than a weight axis, so each static weight gets
+/// its own explicit `FontFamily::Name`.
+pub const FAMILY_DISPLAY_SB: &str = "display-sb";
+pub const FAMILY_UI_MED: &str = "ui-med";
+pub const FAMILY_UI_SB: &str = "ui-sb";
+pub const FAMILY_MONO_SB: &str = "mono-sb";
+
+pub(crate) fn display_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(FAMILY_DISPLAY_SB.into()))
+}
+
+pub(crate) fn ui_regular(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
+}
+
+pub(crate) fn ui_medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(FAMILY_UI_MED.into()))
+}
+
+pub(crate) fn ui_semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(FAMILY_UI_SB.into()))
+}
+
+pub(crate) fn mono_medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Monospace)
+}
+
+pub(crate) fn mono_semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(FAMILY_MONO_SB.into()))
+}
+
+fn build_font_definitions() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "instrument-sans-sb".to_owned(),
+        Arc::new(FontData::from_static(FONT_DISPLAY_SB)),
+    );
+    fonts.font_data.insert(
+        "inter-reg".to_owned(),
+        Arc::new(FontData::from_static(FONT_UI_REG)),
+    );
+    fonts.font_data.insert(
+        "inter-med".to_owned(),
+        Arc::new(FontData::from_static(FONT_UI_MED)),
+    );
+    fonts.font_data.insert(
+        "inter-sb".to_owned(),
+        Arc::new(FontData::from_static(FONT_UI_SB)),
+    );
+    fonts.font_data.insert(
+        "jetbrains-mono-med".to_owned(),
+        Arc::new(FontData::from_static(FONT_MONO_MED)),
+    );
+    fonts.font_data.insert(
+        "jetbrains-mono-sb".to_owned(),
+        Arc::new(FontData::from_static(FONT_MONO_SB)),
+    );
+
+    let default_prop = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let default_mono = fonts
+        .families
+        .get(&FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+
+    // Primary Proportional -> Inter Regular (with frozen tnum) + default fallback chain.
+    let mut prop = vec!["inter-reg".to_owned()];
+    prop.extend(default_prop.iter().cloned());
+    fonts.families.insert(FontFamily::Proportional, prop);
+
+    // Primary Monospace -> JetBrains Mono Medium + Inter Medium + default fallback.
+    let mut mono = vec!["jetbrains-mono-med".to_owned(), "inter-med".to_owned()];
+    mono.extend(default_mono.iter().cloned());
+    fonts.families.insert(FontFamily::Monospace, mono);
+
+    // Display SemiBold -> Instrument Sans SemiBold + Inter SemiBold + fallback.
+    let mut display_sb = vec!["instrument-sans-sb".to_owned(), "inter-sb".to_owned()];
+    display_sb.extend(default_prop.iter().cloned());
+    fonts
+        .families
+        .insert(FontFamily::Name(FAMILY_DISPLAY_SB.into()), display_sb);
+
+    // UI Medium -> Inter Medium + Inter Regular + fallback.
+    let mut ui_med = vec!["inter-med".to_owned(), "inter-reg".to_owned()];
+    ui_med.extend(default_prop.iter().cloned());
+    fonts
+        .families
+        .insert(FontFamily::Name(FAMILY_UI_MED.into()), ui_med);
+
+    // UI SemiBold -> Inter SemiBold + Inter Regular + fallback.
+    let mut ui_sb = vec!["inter-sb".to_owned(), "inter-reg".to_owned()];
+    ui_sb.extend(default_prop);
+    fonts
+        .families
+        .insert(FontFamily::Name(FAMILY_UI_SB.into()), ui_sb);
+
+    // Monospace SemiBold -> JetBrains Mono SemiBold + Medium + fallback.
+    let mut mono_sb = vec![
+        "jetbrains-mono-sb".to_owned(),
+        "jetbrains-mono-med".to_owned(),
+    ];
+    mono_sb.extend(default_mono);
+    fonts
+        .families
+        .insert(FontFamily::Name(FAMILY_MONO_SB.into()), mono_sb);
+
+    fonts
+}
 
 pub(crate) fn apply_couch_theme(ctx: &egui::Context) {
+    ctx.set_fonts(build_font_definitions());
+
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = CANVAS;
     visuals.window_fill = SURFACE;
-    visuals.extreme_bg_color = CANVAS;
+    visuals.extreme_bg_color = SURFACE;
+    visuals.faint_bg_color = SURFACE_ELEVATED;
     visuals.override_text_color = Some(TEXT);
-    visuals.selection.bg_fill = AMBER.gamma_multiply(0.35);
-    visuals.selection.stroke = Stroke::new(1.0, AMBER);
+    visuals.window_stroke = Stroke::new(1.0, HAIRLINE_STRONG);
+    visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(244, 245, 247, 38);
+    visuals.selection.stroke = Stroke::new(1.0, FOCUS_RING);
+    visuals.widgets.noninteractive.bg_fill = SURFACE;
+    visuals.widgets.noninteractive.weak_bg_fill = SURFACE;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, HAIRLINE);
-    for (widget, fill, stroke) in [
-        (&mut visuals.widgets.inactive, RAISED, HAIRLINE),
-        (&mut visuals.widgets.hovered, RAISED, TEXT_MUTED),
-        // egui styles keyboard/gamepad focus as `active`.
-        (&mut visuals.widgets.active, RAISED, AMBER),
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+
+    for (widget, fill, stroke, fg) in [
+        (&mut visuals.widgets.inactive, RAISED, HAIRLINE, TEXT),
+        (
+            &mut visuals.widgets.hovered,
+            Color32::from_rgb(0x22, 0x27, 0x36),
+            HAIRLINE_STRONG,
+            TEXT,
+        ),
+        // Keyboard/gamepad focus uses pure titanium-ivory FOCUS_RING.
+        (&mut visuals.widgets.active, RAISED, FOCUS_RING, TEXT),
+        (&mut visuals.widgets.open, RAISED, HAIRLINE_STRONG, TEXT),
     ] {
         widget.bg_fill = fill;
         widget.weak_bg_fill = fill;
         widget.bg_stroke = Stroke::new(1.0, stroke);
+        widget.fg_stroke = Stroke::new(1.0, fg);
         widget.corner_radius = CornerRadius::same(8);
     }
+
     ctx.set_visuals(visuals);
     ctx.all_styles_mut(|style| {
-        for (text_style, size, family) in [
-            (TextStyle::Small, 12.0, FontFamily::Proportional),
-            (TextStyle::Body, 14.0, FontFamily::Proportional),
-            (TextStyle::Button, 14.0, FontFamily::Proportional),
-            (TextStyle::Monospace, 12.5, FontFamily::Monospace),
-            (TextStyle::Heading, 22.0, FontFamily::Proportional),
+        for (text_style, font_id) in [
+            (TextStyle::Small, ui_regular(12.0)),
+            (TextStyle::Body, ui_regular(14.0)),
+            (TextStyle::Button, ui_medium(13.5)),
+            (TextStyle::Monospace, mono_medium(12.5)),
+            (TextStyle::Heading, display_font(22.0)),
         ] {
-            style
-                .text_styles
-                .insert(text_style, FontId::new(size, family));
+            style.text_styles.insert(text_style, font_id);
         }
         style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-        style.spacing.button_padding = Vec2::new(12.0, 6.0);
+        style.spacing.button_padding = Vec2::new(12.0, 6.5);
+        style.interaction.selectable_labels = false;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_ofl_licenses_exist_and_declare_zero_reserved_font_names() {
+        const LICENSES: [(&str, &str); 3] = [
+            (
+                "OFL-InstrumentSans.txt",
+                include_str!("../../assets/fonts/LICENSES/OFL-InstrumentSans.txt"),
+            ),
+            (
+                "OFL-Inter.txt",
+                include_str!("../../assets/fonts/LICENSES/OFL-Inter.txt"),
+            ),
+            (
+                "OFL-JetBrainsMono.txt",
+                include_str!("../../assets/fonts/LICENSES/OFL-JetBrainsMono.txt"),
+            ),
+        ];
+        for (name, text) in LICENSES {
+            assert!(
+                text.contains("SIL OPEN FONT LICENSE Version 1.1"),
+                "{name} must contain verbatim SIL OFL 1.1 text"
+            );
+            let preamble: String = text.lines().take(12).collect::<Vec<_>>().join("\n");
+            assert!(
+                !preamble.contains("Reserved Font Name"),
+                "{name} preamble unexpectedly declares a Reserved Font Name: {preamble}"
+            );
+        }
+    }
+
+    #[test]
+    fn font_definitions_register_distinct_named_families_per_weight() {
+        let defs = build_font_definitions();
+        for key in [
+            "instrument-sans-sb",
+            "inter-reg",
+            "inter-med",
+            "inter-sb",
+            "jetbrains-mono-med",
+            "jetbrains-mono-sb",
+        ] {
+            assert!(defs.font_data.contains_key(key), "missing font data {key}");
+        }
+        assert_eq!(
+            defs.families[&FontFamily::Name(FAMILY_DISPLAY_SB.into())][0],
+            "instrument-sans-sb"
+        );
+        assert_eq!(defs.families[&FontFamily::Proportional][0], "inter-reg");
+        assert_eq!(
+            defs.families[&FontFamily::Name(FAMILY_UI_MED.into())][0],
+            "inter-med"
+        );
+        assert_eq!(
+            defs.families[&FontFamily::Name(FAMILY_UI_SB.into())][0],
+            "inter-sb"
+        );
+        assert_eq!(
+            defs.families[&FontFamily::Monospace][0],
+            "jetbrains-mono-med"
+        );
+        assert_eq!(
+            defs.families[&FontFamily::Name(FAMILY_MONO_SB.into())][0],
+            "jetbrains-mono-sb"
+        );
+    }
+
+    #[test]
+    fn scale_modes_provide_desktop_1x_and_couch_tv_1_5x() {
+        assert!((UiScaleMode::Desktop.factor() - 1.0).abs() < f32::EPSILON);
+        assert!((UiScaleMode::CouchTv.factor() - 1.5).abs() < f32::EPSILON);
+        assert_eq!(UiScaleMode::Desktop.toggled(), UiScaleMode::CouchTv);
+        assert_eq!(UiScaleMode::CouchTv.toggled(), UiScaleMode::Desktop);
+    }
 }

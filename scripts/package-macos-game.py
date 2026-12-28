@@ -14,6 +14,8 @@ import sys
 import tempfile
 
 RAW_RASTER_MODES = ("default", "inline", "parallel")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+UI_FONT_LICENSES_DIR = REPO_ROOT / "crates/fn64-ui/assets/fonts/LICENSES"
 
 
 def read_boot_context(path: Path) -> bytes:
@@ -132,6 +134,11 @@ def build_app(args: argparse.Namespace) -> Path:
         if output.exists() or output.is_symlink():
             raise FileExistsError(f"destination already exists: {output}")
         make_icns(export / "icon.png", resources / "Game.icns", work)
+        # SIL OFL-1.1 requires distributing the verbatim font license notices with bundled fonts.
+        font_licenses_dst = resources / "LICENSES"
+        font_licenses_dst.mkdir(parents=True, exist_ok=True)
+        for ofl_file in sorted(UI_FONT_LICENSES_DIR.glob("OFL-*.txt")):
+            shutil.copyfile(ofl_file, font_licenses_dst / ofl_file.name)
         # Build the tiny entry point for the same architectures as the linked game.
         archs = subprocess.check_output(["lipo", "-archs", runtime], text=True).split()
         architectures = [arg for arch in archs for arg in ("-arch", arch)]

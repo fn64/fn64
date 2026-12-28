@@ -2146,3 +2146,120 @@ fn home_mod_profile_preview_renders_and_emits_approval_unmodified_and_dismiss() 
         [CouchCommand::DismissModProfilePreview]
     );
 }
+
+#[test]
+fn floating_f1_quick_drawer_works_and_coexists_cleanly_with_tab_docked_chat() {
+    use crate::couch::{
+        InternalResolution, LatencyPresetChoice, LatencyState, PresentModeOption, UiScaleMode,
+        VisualsState,
+    };
+
+    let mut ui = CouchUi::new();
+    // Close docked drawer first -> Floating F1 Quick Drawer alone leaves left game area unobstructed.
+    ui.set_drawer_open(false);
+    ui.set_quick_drawer_open(true);
+    let supported = [PresentModeOption::Fifo, PresentModeOption::Mailbox];
+    let snap = GameSnapshot {
+        game_title: Some("Alpenglow GP"),
+        engine: EngineMode::LocalNativeAot,
+        visuals: VisualsState {
+            resolution: InternalResolution::Quadruple,
+            ..Default::default()
+        },
+        latency: Some(LatencyState {
+            preset: LatencyPresetChoice::Low,
+            audio_target_ms: 24,
+            audio_available: true,
+            audio_underrun_delta: Some(0),
+            negotiated_present_mode: "Mailbox",
+            max_frame_latency: 2,
+            selected_present_mode: PresentModeOption::Auto,
+            supported_present_modes: &supported,
+        }),
+        save_states: Some(SaveStates {
+            availability: SaveStatesAvailability::Available,
+            active: StateSlot::One,
+            bindings: SaveStateBindings {
+                save_key: Some("F5"),
+                load_key: Some("F9"),
+                note: None,
+            },
+            cards: [
+                SlotCardState::Filled {
+                    thumbnail: None,
+                    relative_time: "2m ago",
+                    absolute_time: "2026-12-28 12:00:00 UTC",
+                    play_time: Some("01:14"),
+                    loadable: true,
+                },
+                SlotCardState::Empty,
+                SlotCardState::Empty,
+                SlotCardState::Empty,
+            ],
+            ..SaveStates::default()
+        }),
+        ..game()
+    };
+
+    let frame = game_frame(&mut ui, &snap);
+    for expected in [
+        "Alpenglow GP",
+        "Resume",
+        "Save States",
+        "Save Slot 1",
+        "Load Slot 1",
+        "Display & Latency",
+        "2× HD",
+        "4× HD",
+        "Latency Preset",
+        "Controllers & Paks",
+        "Mods & Textures",
+        "Online Room",
+        "Settings",
+        "Library",
+    ] {
+        assert!(label(&frame, expected).is_some(), "missing {expected:?}");
+    }
+
+    // Clicking 2× HD emits SetResolution(Double).
+    click(&mut ui, &frame, "2× HD");
+    assert_eq!(
+        game_frame(&mut ui, &snap).commands,
+        [CouchCommand::SetResolution(InternalResolution::Double)]
+    );
+
+    // Clicking Safe emits SetLatencyPreset(Safe).
+    let frame = game_frame(&mut ui, &snap);
+    click(&mut ui, &frame, "Safe");
+    assert_eq!(
+        game_frame(&mut ui, &snap).commands,
+        [CouchCommand::SetLatencyPreset(LatencyPresetChoice::Safe)]
+    );
+
+    // Coexistence: open Tab docked room chat while F1 Quick Drawer stays open!
+    ui.set_drawer_open(true);
+    let both = game_frame(&mut ui, &snap);
+    let docked_chat_pos = label(&both, "hello there").expect("docked room chat visible");
+    let quick_title_pos = label(&both, "Alpenglow GP").expect("floating quick drawer visible");
+    assert!(
+        quick_title_pos.x < 1200.0 && docked_chat_pos.x >= 1200.0,
+        "F1 Quick Drawer ({quick_title_pos:?}) must sit cleanly left of Tab docked chat ({docked_chat_pos:?})"
+    );
+
+    // Clicking Settings closes Quick Drawer and emits OpenAdvancedSettings.
+    click(&mut ui, &both, "Settings");
+    let after_settings = game_frame(&mut ui, &snap);
+    assert!(after_settings
+        .commands
+        .contains(&CouchCommand::OpenAdvancedSettings));
+    assert!(!ui.quick_drawer_open());
+    // Tab docked room chat remains open!
+    assert!(ui.drawer_open());
+
+    // Scale mode toggle between Desktop 1.0x and CouchTv 1.5x.
+    assert_eq!(ui.ui_scale_mode(), UiScaleMode::Desktop);
+    ui.set_ui_scale_mode(UiScaleMode::CouchTv);
+    assert_eq!(ui.ui_scale_mode(), UiScaleMode::CouchTv);
+    let scaled_frame = game_frame(&mut ui, &snap);
+    assert!(label(&scaled_frame, "Couch").is_some());
+}

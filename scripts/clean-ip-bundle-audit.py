@@ -43,6 +43,9 @@ CONTENT_FREE_BUNDLE_ALLOWLIST = frozenset({
     "Contents/Info.plist",
     "Contents/MacOS/fn64",
     "Contents/Resources/LICENSE-ares",
+    "Contents/Resources/LICENSES/OFL-InstrumentSans.txt",
+    "Contents/Resources/LICENSES/OFL-Inter.txt",
+    "Contents/Resources/LICENSES/OFL-JetBrainsMono.txt",
     "Contents/Resources/fn64.icns",
     "Contents/_CodeSignature/CodeResources",
     "Contents/CodeResources",
@@ -51,6 +54,9 @@ CONTENT_FREE_REQUIRED_FILES = (
     "Contents/Info.plist",
     "Contents/MacOS/fn64",
     "Contents/Resources/LICENSE-ares",
+    "Contents/Resources/LICENSES/OFL-InstrumentSans.txt",
+    "Contents/Resources/LICENSES/OFL-Inter.txt",
+    "Contents/Resources/LICENSES/OFL-JetBrainsMono.txt",
 )
 ANCHOR_STEP = 32
 ANCHOR_LEN = 8
@@ -297,6 +303,9 @@ def run_self_test() -> int:
         (cf_clean / "Contents/Resources/fn64.icns").write_bytes(b"icns")
         (cf_clean / "Contents/_CodeSignature/CodeResources").write_text("<plist/>", encoding="utf-8")
         (cf_clean / "Contents/Resources/LICENSE-ares").write_text("notice", encoding="utf-8")
+        (cf_clean / "Contents/Resources/LICENSES").mkdir(parents=True)
+        for ofl in ("OFL-InstrumentSans.txt", "OFL-Inter.txt", "OFL-JetBrainsMono.txt"):
+            (cf_clean / "Contents/Resources/LICENSES" / ofl).write_text("OFL 1.1", encoding="utf-8")
         ok, violations = scan_content_free_bundle(cf_clean)
         assert ok and not violations, f"content-free clean bundle failed: {violations}"
 

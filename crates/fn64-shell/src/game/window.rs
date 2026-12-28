@@ -1395,6 +1395,7 @@ impl WindowApp {
             (size.width.max(1), size.height.max(1)),
             scale,
             &DockHost {
+                game_title: Some(&self.title),
                 engine,
                 native,
                 automatic_native,
@@ -1506,6 +1507,23 @@ impl WindowApp {
                 }
                 #[cfg(fn64_game_linked)]
                 let _ = open;
+            }
+            CouchCommand::OpenAdvancedSettings => {
+                if !self.overlay.open {
+                    self.overlay.toggle();
+                    self.pad.clear();
+                    self.set_fast_forward_held(false);
+                    if self.mouse_capture.on_overlay_visibility_changed(true) {
+                        self.release_mouse_capture();
+                    }
+                    self.invalidate_present_cache();
+                }
+            }
+            CouchCommand::ReturnToLibrary => {
+                if !self.census_armed {
+                    self.close("return-to-library");
+                }
+                return;
             }
             CouchCommand::SetResolution(resolution) => {
                 let resolution = match resolution {
@@ -2368,15 +2386,28 @@ impl WindowApp {
             return;
         }
         if code == KeyCode::F1 && pressed {
-            self.overlay.toggle();
-            self.invalidate_present_cache();
-            self.request_redraw_if_visible();
-            if self.overlay.open {
-                // Keys held at open would otherwise stay latched into the game.
-                self.pad.clear();
-                self.set_fast_forward_held(false);
-                if self.mouse_capture.on_overlay_visibility_changed(true) {
-                    self.release_mouse_capture();
+            if let Some(dock) = self.presenter.as_mut().and_then(Presenter::dock_mut) {
+                let opened = dock.toggle_quick_drawer();
+                self.invalidate_present_cache();
+                self.request_redraw_if_visible();
+                if opened {
+                    // Keys held at open would otherwise stay latched into the game.
+                    self.pad.clear();
+                    self.set_fast_forward_held(false);
+                    if self.mouse_capture.on_drawer_visibility_changed(true) {
+                        self.release_mouse_capture();
+                    }
+                }
+            } else {
+                self.overlay.toggle();
+                self.invalidate_present_cache();
+                self.request_redraw_if_visible();
+                if self.overlay.open {
+                    self.pad.clear();
+                    self.set_fast_forward_held(false);
+                    if self.mouse_capture.on_overlay_visibility_changed(true) {
+                        self.release_mouse_capture();
+                    }
                 }
             }
             return;

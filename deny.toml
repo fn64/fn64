@@ -20,7 +20,8 @@ allow = [
     "MPL-2.0",
     "Unlicense",
     "CC0-1.0",
-    # epaint's bundled default fonts (font-only license, not code; permissive).
+    # epaint's bundled default fonts and fn64-ui's bundled SIL OFL-1.1 fonts
+    # (Instrument Sans, Inter, JetBrains Mono — font-only license, not code; permissive).
     "OFL-1.1",
     # epaint's bundled default fonts, Ubuntu Font License (font-only,
     # permissive). egui 0.36 moved the fonts into the separate

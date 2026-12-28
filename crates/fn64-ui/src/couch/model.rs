@@ -972,6 +972,8 @@ pub struct AccessoriesState<'a> {
 /// Immutable host state rendered by [`super::CouchUi::run_game`].
 #[derive(Debug, Clone, Default)]
 pub struct GameSnapshot<'a> {
+    /// Active game display title shown in the Floating `F1` Quick Drawer header.
+    pub game_title: Option<&'a str>,
     pub ports: [CouchPort<'a>; 4],
     /// `None` when not in a room; chat and link sharing are then disabled.
     pub room: Option<RoomInfo<'a>>,
@@ -1147,6 +1149,10 @@ pub enum CouchCommand {
     ExportStandaloneApp,
     /// Recompute the game viewport.
     SetDrawerOpen(bool),
+    /// Open the legacy full settings overlay (keybind capture, camera, audio, debug).
+    OpenAdvancedSettings,
+    /// Close the active game session and return to the Library home view.
+    ReturnToLibrary,
     /// Enable (`true`) or reset-to-global (`false`) the active game's controller profile.
     SetPerGameInputProfile(bool),
     /// Right-stick C-button threshold as a percentage (`15..=90`).

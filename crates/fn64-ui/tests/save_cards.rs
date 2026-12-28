@@ -1,7 +1,7 @@
 use egui::Pos2;
 use fn64_ui::couch::{
     CouchCommand, CouchFrame, CouchUi, DrawerTab, GameSnapshot, SaveStateBindings, SaveStates,
-    SaveStatesAvailability, SlotCardState, StateSlot, ThumbnailImage, UndoBanner, AMBER,
+    SaveStatesAvailability, SlotCardState, StateSlot, ThumbnailImage, UndoBanner, FOCUS_RING,
     THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH,
 };
 use fn64_ui::GamepadNavEvent;
@@ -66,7 +66,7 @@ fn visit_rect_shapes<'a>(shape: &'a egui::Shape, f: &mut impl FnMut(&'a egui::ep
     }
 }
 
-/// True when the painted button at `pos` uses the highlighted (`AMBER`) fill.
+/// True when the painted button at `pos` uses the primary titanium-ivory (`FOCUS_RING`) fill.
 fn button_is_highlighted(frame: &CouchFrame, pos: Pos2) -> bool {
     let mut best: Option<(f32, egui::Color32)> = None;
     for clipped in &frame.full_output.shapes {
@@ -79,15 +79,16 @@ fn button_is_highlighted(frame: &CouchFrame, pos: Pos2) -> bool {
             }
         });
     }
-    best.is_some_and(|(_, fill)| fill == AMBER)
+    best.is_some_and(|(_, fill)| fill == FOCUS_RING)
 }
 
-/// True when the card enclosing `pos` carries the active orange (`AMBER`) outline.
+/// True when the card enclosing `pos` carries the active titanium-ivory (`FOCUS_RING`) outline.
 fn card_has_active_outline(frame: &CouchFrame, pos: Pos2) -> bool {
     let mut found = false;
     for clipped in &frame.full_output.shapes {
         visit_rect_shapes(&clipped.shape, &mut |rect| {
-            if rect.rect.contains(pos) && rect.stroke.color == AMBER && rect.stroke.width >= 1.4 {
+            if rect.rect.contains(pos) && rect.stroke.color == FOCUS_RING && rect.stroke.width >= 1.4
+            {
                 found = true;
             }
         });

@@ -207,6 +207,15 @@ class PackageDesktopAppTests(unittest.TestCase):
                 app, _ = MOD.package_desktop_app(args)
             notice = (app / "Contents/Resources/LICENSE-ares").read_text(encoding="utf-8")
             self.assertIn("Copyright (c) 2004-2025 ares team", notice)
+            for font_license in (
+                "OFL-InstrumentSans.txt",
+                "OFL-Inter.txt",
+                "OFL-JetBrainsMono.txt",
+            ):
+                ofl_text = (app / "Contents/Resources/LICENSES" / font_license).read_text(
+                    encoding="utf-8"
+                )
+                self.assertIn("SIL OPEN FONT LICENSE Version 1.1", ofl_text)
             audit = [sys.executable, str(SCRIPT_PATH.with_name("clean-ip-bundle-audit.py"))]
             subprocess.run([*audit, "--content-free", "--bundle", str(app)], check=True, capture_output=True)
 

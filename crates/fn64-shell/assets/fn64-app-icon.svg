@@ -1,14 +1,43 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
   <!--
-    App-icon treatment of the fn64 controller-port mark published at
-    https://fn64.github.io/favicon.svg (retrieved 2026-08-23). The mark's
-    geometry is unchanged; only its scale and contrasting tile are new.
+    fn64 Machined Aperture app icon (Concept A, Obsidian Cinema v1):
+    solid titanium-ivory controller-port silhouette (~60% squircle fill)
+    with three milled dark vertical capsule cutouts, top specular chamfer,
+    and recessed obsidian dish depth.
   -->
-  <rect x="32" y="32" width="960" height="960" rx="220" fill="#0c0c0d"/>
-  <g transform="translate(192 192) scale(10)" fill="#f7f5ef">
-    <path fill-rule="evenodd" d="M32 1.333a30.667 30.667 0 1 0 0 61.334a30.667 30.667 0 1 0 0-61.334Z M12.305 41.918A2.345 2.345 0 0 1 10.116 40.414A23.446 23.446 0 1 1 53.884 40.414A2.345 2.345 0 0 1 51.695 41.918Z"/>
-    <circle cx="17.464" cy="32" r="5.627"/>
-    <circle cx="32" cy="32" r="5.627"/>
-    <circle cx="46.536" cy="32" r="5.627"/>
-  </g>
+  <defs>
+    <linearGradient id="bg" x1="512" y1="34" x2="512" y2="990" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#222734"/>
+      <stop offset="44%" stop-color="#0F1219"/>
+      <stop offset="100%" stop-color="#06070B"/>
+    </linearGradient>
+    <radialGradient id="topSheen" cx="512" cy="136" r="682" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="512" y1="34" x2="512" y2="990" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="42%" stop-color="#FFFFFF" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="metal" x1="512" y1="204" x2="512" y2="808" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#E4E8F0"/>
+      <stop offset="100%" stop-color="#A8B1C4"/>
+    </linearGradient>
+    <linearGradient id="cutout" x1="512" y1="386" x2="512" y2="672" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#050609"/>
+      <stop offset="100%" stop-color="#171B26"/>
+    </linearGradient>
+  </defs>
+  <rect x="34" y="34" width="956" height="956" rx="216" fill="url(#bg)"/>
+  <rect x="34" y="34" width="956" height="956" rx="216" fill="url(#topSheen)"/>
+  <rect x="42.5" y="42.5" width="939" height="939" rx="207.5" fill="none" stroke="url(#rim)" stroke-width="11.4"/>
+  <circle cx="512" cy="517.7" r="375.5" fill="#080A0F" fill-opacity="0.58" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="8.5"/>
+  <path d="M204.8 529.1C204.8 359.4 342.4 221.9 512 221.9C681.6 221.9 819.2 359.4 819.2 529.1C819.2 625.2 774.8 711.1 705.4 766.9H318.6C249.2 711.1 204.8 625.2 204.8 529.1Z" fill="url(#metal)"/>
+  <path d="M227.6 517.7C227.6 363.0 355.0 236.1 512 236.1C669.0 236.1 796.4 363.0 796.4 517.7" fill="none" stroke="#FFFFFF" stroke-opacity="0.7" stroke-width="11.4"/>
+  <rect x="324.3" y="409.6" width="85.3" height="204.8" rx="42.7" fill="url(#cutout)"/>
+  <rect x="469.3" y="375.5" width="85.3" height="238.9" rx="42.7" fill="url(#cutout)"/>
+  <rect x="614.4" y="409.6" width="85.3" height="204.8" rx="42.7" fill="url(#cutout)"/>
 </svg>

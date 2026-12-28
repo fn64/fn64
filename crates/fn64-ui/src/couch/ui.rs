@@ -1,15 +1,16 @@
-//! [`CouchUi`]: input, frame, and paint state for both Couch views.
+//! [`CouchUi`]: input, frame, and paint state for both Couch views
+//! (Home Library, 4P Online Room, `Tab` Docked Drawer, and Floating `F1` Quick Drawer).
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use egui::{Pos2, Rect, Vec2};
 
-use super::drawer::{draw_drawer, DrawerState};
+use super::drawer::{draw_drawer, draw_quick_drawer, DrawerState};
 use super::home::{draw_home, filtered_indices, resolve_selection, HomeState};
-use super::layout::{compute_drawer_rect, ViewportRect};
+use super::layout::{compute_drawer_rect, compute_floating_drawer_rect, ViewportRect};
 use super::model::{CouchCommand, CouchHomeSnapshot, DrawerTab, GameSnapshot, HomeTab, Toast};
-use super::theme::apply_couch_theme;
+use super::theme::{apply_couch_theme, UiScaleMode};
 use super::widgets::draw_toast;
 use crate::model::GamepadNavEvent;
 use crate::overlay::Overlay;
@@ -33,15 +34,22 @@ enum View {
     Game,
 }
 
-/// Host-neutral state for the Couch Console home view and Couch Drawer.
+/// Host-neutral state for the Obsidian Cinema home view, `Tab` docked drawer,
+/// and Floating `F1` Quick Drawer.
 pub struct CouchUi {
     /// A private [`Overlay`] supplies the egui context and GPU pipeline,
     /// including font-texture replay across surface format changes.
     painter: Overlay,
     view: View,
+    scale_mode: UiScaleMode,
     home: HomeState,
     drawer: DrawerState,
+    /// `Tab` 75/25 docked side drawer (for side-by-side online room chat).
     drawer_open: bool,
+    /// `F1` floating smoked-obsidian Quick Drawer (coexists cleanly with `Tab`).
+    quick_drawer_open: bool,
+    /// Cached floating drawer bounds in logical points for pointer hit-testing.
+    last_quick_rect: Option<Rect>,
     ptt_held: bool,
     /// Visible (filtered) game ids and availability from the last home frame,
     /// for gamepad navigation.
@@ -72,9 +80,12 @@ impl CouchUi {
         Self {
             painter,
             view: View::Home,
+            scale_mode: UiScaleMode::Desktop,
             home: HomeState::default(),
             drawer: DrawerState::default(),
             drawer_open: true,
+            quick_drawer_open: false,
+            last_quick_rect: None,
             ptt_held: false,
             visible_games: Vec::new(),
             launching: false,
@@ -92,6 +103,14 @@ impl CouchUi {
 
     pub fn context(&self) -> &egui::Context {
         self.painter.context()
+    }
+
+    pub fn ui_scale_mode(&self) -> UiScaleMode {
+        self.scale_mode
+    }
+
+    pub fn set_ui_scale_mode(&mut self, mode: UiScaleMode) {
+        self.scale_mode = mode;
     }
 
     pub fn home_tab(&self) -> HomeTab {
@@ -112,6 +131,43 @@ impl CouchUi {
 
     pub fn drawer_open(&self) -> bool {
         self.drawer_open
+    }
+
+    /// Whether the floating smoked-obsidian `F1` Quick Drawer is currently open.
+    pub fn quick_drawer_open(&self) -> bool {
+        self.quick_drawer_open
+    }
+
+    /// Open or close the floating `F1` Quick Drawer without disturbing the `Tab`
+    /// docked drawer's open state (they coexist cleanly during online matches).
+    pub fn set_quick_drawer_open(&mut self, open: bool) {
+        if self.quick_drawer_open == open {
+            return;
+        }
+        self.quick_drawer_open = open;
+        if open {
+            self.drawer.on_quick_opened();
+        } else {
+            self.last_quick_rect = None;
+            self.release_focus();
+            if !self.drawer_open {
+                self.release_push_to_talk();
+            }
+        }
+    }
+
+    pub fn toggle_quick_drawer(&mut self) {
+        self.set_quick_drawer_open(!self.quick_drawer_open);
+    }
+
+    /// True when the Quick Drawer is drilled into the Mods & Textures sub-view.
+    pub fn quick_subview_wants_textures(&self) -> bool {
+        self.quick_drawer_open && self.drawer.quick_wants_textures()
+    }
+
+    /// True when the Quick Drawer is drilled into the full Save Manager sub-view.
+    pub fn quick_subview_wants_live_preview(&self) -> bool {
+        self.quick_drawer_open && self.drawer.quick_wants_live_preview()
     }
 
     /// Number of save-card / live-preview thumbnail textures uploaded so far.
@@ -172,7 +228,7 @@ impl CouchUi {
         self.home.join_code = code.to_owned();
     }
 
-    /// Open or collapse the drawer, queuing [`CouchCommand::SetDrawerOpen`].
+    /// Open or collapse the `Tab` docked drawer, queuing [`CouchCommand::SetDrawerOpen`].
     pub fn set_drawer_open(&mut self, open: bool) {
         if self.drawer_open == open {
             return;
@@ -180,7 +236,9 @@ impl CouchUi {
         self.drawer_open = open;
         if !open {
             self.release_focus();
-            self.release_push_to_talk();
+            if !self.quick_drawer_open {
+                self.release_push_to_talk();
+            }
         }
         self.pending.push(CouchCommand::SetDrawerOpen(open));
     }
@@ -251,23 +309,13 @@ impl CouchUi {
     }
 
     /// Gamepad navigation. Returns whether the event was consumed.
-    ///
-    /// The drawer stays docked during play, so in game the host must call this
-    /// only after the player has directed the pad at the drawer; otherwise the
-    /// pad keeps driving the game.
-    ///
-    /// Home: left/right move the shelf, up/down walk the buttons, `Activate`
-    /// presses the focused button or else plays the selected game. Game: only
-    /// an open drawer consumes events; `ToggleOverlay` stays with the host's
-    /// settings overlay.
     pub fn handle_gamepad_nav(&mut self, event: GamepadNavEvent) -> bool {
-        if self.view == View::Game && !self.drawer_open {
+        if self.view == View::Game && !self.drawer_open && !self.quick_drawer_open {
             return false;
         }
         let focused = self.context().memory(|memory| memory.focused()).is_some();
         if self.view == View::Home && self.launching {
             match event {
-                // The shelf and its selected game are out of sight.
                 GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => return true,
                 GamepadNavEvent::Activate if !focused => return true,
                 GamepadNavEvent::Left => {
@@ -355,6 +403,8 @@ impl CouchUi {
             GamepadNavEvent::Back => {
                 if focused {
                     self.release_focus();
+                } else if self.view == View::Game && self.quick_drawer_open {
+                    self.set_quick_drawer_open(false);
                 } else if self.view == View::Game {
                     self.set_drawer_open(false);
                 } else if self.home.tab != HomeTab::Library {
@@ -372,8 +422,10 @@ impl CouchUi {
 
     /// Route one winit event. Returns `true` when the game must not see it.
     ///
-    /// In game, `Tab` toggles the drawer. Key releases are never consumed, so a
-    /// key held when chat gains focus cannot stick down in the game.
+    /// In game, `Tab` toggles the docked drawer while `F1` (handled by the
+    /// shell) toggles the floating Quick Drawer; `Escape` closes an open Quick
+    /// Drawer cleanly. Key releases are never consumed, so a key held when chat
+    /// gains focus cannot stick down in the game.
     #[cfg(feature = "winit")]
     pub fn on_window_event(
         &mut self,
@@ -383,6 +435,8 @@ impl CouchUi {
         use winit::event::{ElementState, WindowEvent};
         use winit::keyboard::{Key, NamedKey};
 
+        let effective_scale = self.effective_scale(scale_factor);
+
         match event {
             WindowEvent::HoveredFile(_) => self.file_hovered(),
             WindowEvent::HoveredFileCancelled => self.file_hover_cancelled(),
@@ -390,7 +444,6 @@ impl CouchUi {
                 self.file_dropped(path.clone());
             }
             WindowEvent::Focused(false) => {
-                // Lift the pointer too, or a held PTT button re-presses next frame.
                 if let Some(pos) = self.cursor {
                     self.events.push(egui::Event::PointerButton {
                         pos,
@@ -409,6 +462,16 @@ impl CouchUi {
                         self.toggle_drawer();
                     }
                     return pressed;
+                }
+                if self.view == View::Game
+                    && pressed
+                    && !key.repeat
+                    && key.logical_key == Key::Named(NamedKey::Escape)
+                    && self.quick_drawer_open
+                    && !typing
+                {
+                    self.set_quick_drawer_open(false);
+                    return true;
                 }
                 if self.view == View::Game && !typing {
                     return false;
@@ -436,22 +499,28 @@ impl CouchUi {
                     }
                 }
                 self.winit_input
-                    .translate(event, scale_factor, true, &mut self.events);
+                    .translate(event, effective_scale, true, &mut self.events);
                 return pressed;
             }
             _ => {
                 self.winit_input
-                    .translate(event, scale_factor, false, &mut self.events);
+                    .translate(event, effective_scale, false, &mut self.events);
                 if let Some(egui::Event::PointerMoved(pos)) = self.events.last() {
                     self.cursor = Some(*pos);
                 }
-                let over_drawer = self.view == View::Game
+                let over_docked = self.view == View::Game
                     && self.drawer_open
                     && self.cursor.is_some_and(|cursor| {
                         let width = self.context().content_rect().width();
                         cursor.x >= width * 0.75
                     });
-                return over_drawer
+                let over_quick = self.view == View::Game
+                    && self.quick_drawer_open
+                    && self
+                        .cursor
+                        .zip(self.last_quick_rect)
+                        .is_some_and(|(cursor, rect)| rect.contains(cursor));
+                return (over_docked || over_quick)
                     && matches!(
                         event,
                         WindowEvent::MouseInput {
@@ -487,12 +556,18 @@ impl CouchUi {
         let (raw, _) = self.raw_input(viewport_px, scale_factor);
         let mut commands = std::mem::take(&mut self.pending);
         let ctx = self.context().clone();
-        let (home, hovering, notice) = (&mut self.home, self.hovering_file, &self.notice);
+        let (home, scale_mode, hovering, notice) = (
+            &mut self.home,
+            &mut self.scale_mode,
+            self.hovering_file,
+            &self.notice,
+        );
         let full_output = ctx.run_ui(raw, |ui| {
             draw_home(
                 ui,
                 snapshot,
                 home,
+                scale_mode,
                 hovering,
                 notice.as_deref(),
                 &mut commands,
@@ -514,8 +589,9 @@ impl CouchUi {
         finish(full_output, commands)
     }
 
-    /// Run one in-game frame. Paints only the drawer, so the host's game image
-    /// stays visible; a collapsed drawer paints nothing.
+    /// Run one in-game frame. Paints the `Tab` docked drawer and/or the
+    /// Floating `F1` Quick Drawer over the host's game image; when both are
+    /// collapsed, paints nothing (except standing warnings / toasts).
     pub fn run_game(
         &mut self,
         viewport_px: (u32, u32),
@@ -528,17 +604,41 @@ impl CouchUi {
         }
         let (raw, scale) = self.raw_input(viewport_px, scale_factor);
         let drawer_rect = points(compute_drawer_rect(viewport_px), scale);
+        let quick_rect = points(
+            compute_floating_drawer_rect(viewport_px, scale, self.drawer_open),
+            scale,
+        );
         let mut commands = std::mem::take(&mut self.pending);
         let ctx = self.context().clone();
-        let open = self.drawer_open;
+        let docked_open = self.drawer_open;
+        let quick_open = self.quick_drawer_open;
         let drawer = &mut self.drawer;
         let mut ptt = false;
+        let mut close_quick = false;
+        let mut toggle_docked = false;
         let full_output = ctx.run_ui(raw, |ui| {
-            if open {
-                ptt = draw_drawer(ui, drawer_rect, snapshot, drawer, &mut commands);
+            if docked_open {
+                ptt |= draw_drawer(ui, drawer_rect, snapshot, drawer, &mut commands);
+            }
+            if quick_open {
+                let outcome = draw_quick_drawer(
+                    ui,
+                    quick_rect,
+                    snapshot,
+                    drawer,
+                    docked_open,
+                    &mut commands,
+                );
+                close_quick = outcome.close_quick;
+                toggle_docked = outcome.toggle_docked;
+                ptt |= outcome.ptt_held;
             }
             let screen = ui.max_rect();
-            let right = if open { drawer_rect.left() } else { screen.right() };
+            let right = if docked_open {
+                drawer_rect.left()
+            } else {
+                screen.right()
+            };
             let mut game = screen.with_max_x(right);
             if let Some(text) = snapshot.warning {
                 let warning = draw_toast(ui, game, &Toast { text, failed: true });
@@ -548,6 +648,14 @@ impl CouchUi {
                 draw_toast(ui, game, toast);
             }
         });
+        self.last_quick_rect = quick_open.then_some(quick_rect);
+        if close_quick {
+            self.set_quick_drawer_open(false);
+        }
+        if toggle_docked {
+            self.toggle_drawer();
+            commands.extend(std::mem::take(&mut self.pending));
+        }
         if ptt != self.ptt_held {
             self.ptt_held = ptt;
             commands.push(CouchCommand::SetPushToTalk(ptt));
@@ -555,12 +663,17 @@ impl CouchUi {
         finish(full_output, commands)
     }
 
-    fn raw_input(&mut self, viewport_px: (u32, u32), scale_factor: f32) -> (egui::RawInput, f32) {
-        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+    fn effective_scale(&self, scale_factor: f32) -> f32 {
+        let base = if scale_factor.is_finite() && scale_factor > 0.0 {
             scale_factor
         } else {
             1.0
         };
+        base * self.scale_mode.factor()
+    }
+
+    fn raw_input(&mut self, viewport_px: (u32, u32), scale_factor: f32) -> (egui::RawInput, f32) {
+        let scale = self.effective_scale(scale_factor);
         let size = Vec2::new(viewport_px.0.max(1) as f32, viewport_px.1.max(1) as f32) / scale;
         let mut raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
