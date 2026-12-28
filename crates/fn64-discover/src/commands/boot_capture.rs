@@ -1,11 +1,11 @@
 //! Recompile-time deterministic two-run early-boot capture CLI (`#765`).
 //!
 //! Usage:
-//!   `fn64-discover boot-capture --rom <path> --output <receipt.json> [--max-instructions <N>] [--rsp-tasks stop|model] [--input-schedule neutral|title_advance_v1|menu_confirm_v1|menu_navigate_v1] [--vi-cadence legacy33600|realistic250k]`
+//!   `fn64-discover boot-capture --rom <path> --output <receipt.json> [--max-instructions <N>] [--rsp-tasks stop|model|async-graphics-v1] [--input-schedule neutral|title_advance_v1|analog_menu_v1|menu_confirm_v1|menu_navigate_v1] [--vi-cadence legacy33600|realistic250k]`
 //!   `fn64-discover boot-capture --rom <path> --output <receipt.json> --ladder`
 //!
 //! `--ladder` tries `BOOT_CAPTURE_LADDER_V2` (all V1 neutral rungs first, then
-//! the `TitleAdvanceV1` rungs, then the `Realistic250k` rungs at the tail) in
+//! title advance, realistic cadence, analog and longer menu attempts) in
 //! order and keeps the first receipt; `--rsp-tasks model` enables the
 //! capture-only RSP task model.
 
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_ROM_BYTES: u64 = 128 * 1024 * 1024;
 const USAGE: &str = "usage: fn64-discover boot-capture --rom <path> --output <receipt.json> \
-     ([--max-instructions <N>] [--rsp-tasks stop|model] [--input-schedule neutral|title_advance_v1|menu_confirm_v1|menu_navigate_v1] \
+     ([--max-instructions <N>] [--rsp-tasks stop|model|async-graphics-v1] [--input-schedule neutral|title_advance_v1|analog_menu_v1|menu_confirm_v1|menu_navigate_v1] \
      [--vi-cadence legacy33600|realistic250k] | --ladder)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +165,12 @@ fn parse_args(args: Vec<OsString>) -> Result<BootCaptureCliArgs, String> {
                 rsp_tasks = Some(match raw_val.to_str() {
                     Some("stop") => RspLaunchPolicyV1::StopAtFirstLaunch,
                     Some("model") => RspLaunchPolicyV1::CompleteModeledTasks,
-                    _ => return Err(format!("--rsp-tasks must be stop or model ({USAGE})")),
+                    Some("async-graphics-v1") => RspLaunchPolicyV1::AsyncGraphicsV1,
+                    _ => {
+                        return Err(format!(
+                            "--rsp-tasks must be stop, model or async-graphics-v1 ({USAGE})"
+                        ))
+                    }
                 });
             }
             "--input-schedule" => {
@@ -177,6 +182,7 @@ fn parse_args(args: Vec<OsString>) -> Result<BootCaptureCliArgs, String> {
                     .ok_or_else(|| format!("missing value for --input-schedule ({USAGE})"))?;
                 input_schedule = Some(match raw_val.to_str() {
                     Some("neutral") => BootInputScheduleV1::Neutral,
+                    Some("analog_menu_v1" | "analog-menu-v1") => BootInputScheduleV1::AnalogMenuV1,
                     Some("title_advance_v1" | "title-advance-v1") => {
                         BootInputScheduleV1::TitleAdvanceV1
                     }
@@ -188,7 +194,7 @@ fn parse_args(args: Vec<OsString>) -> Result<BootCaptureCliArgs, String> {
                     }
                     _ => {
                         return Err(format!(
-                            "--input-schedule must be neutral, title_advance_v1, menu_confirm_v1 or menu_navigate_v1 ({USAGE})"
+                            "--input-schedule must be neutral, title_advance_v1, analog_menu_v1, menu_confirm_v1 or menu_navigate_v1 ({USAGE})"
                         ));
                     }
                 });
@@ -374,6 +380,27 @@ mod tests {
         }
         raw[0x2000..0x2000 + compressed.len()].copy_from_slice(&compressed);
         raw
+    }
+
+    #[test]
+    fn async_graphics_cli_matches_analog_menu_rung() {
+        let args = parse_args(os_args(&[
+            "--rom",
+            "in.z64",
+            "--output",
+            "out.json",
+            "--rsp-tasks",
+            "async-graphics-v1",
+            "--input-schedule",
+            "analog_menu_v1",
+            "--max-instructions",
+            "420000000",
+        ]))
+        .unwrap();
+        assert_eq!(
+            args.attempts,
+            CaptureAttempts::Single(BOOT_CAPTURE_LADDER_V2[8])
+        );
     }
 
     #[test]

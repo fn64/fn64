@@ -32,6 +32,8 @@ import cluster_packet_sources as blind
 POLICY = "stage-a-capture-v1"
 STOP = "stop_at_first_launch"
 MODELED = "complete_modeled_tasks"
+ASYNC_GRAPHICS = "async_graphics_v1"
+ANALOG_MENU = "analog_menu_v1"
 NEUTRAL = "neutral"
 TITLE_ADVANCE_V1 = "title_advance_v1"
 MENU_CONFIRM_V1 = "menu_confirm_v1"
@@ -42,18 +44,20 @@ NEUTRAL_LADDER = [(p, n, NEUTRAL, LEGACY33600)
                   for p in (STOP, MODELED) for n in (20_000_000, 200_000_000)]
 SCRIPTED_LADDER = [(MODELED, n, TITLE_ADVANCE_V1, LEGACY33600) for n in (20_000_000, 200_000_000)]
 CADENCE_LADDER = [(MODELED, 200_000_000, s, REALISTIC250K) for s in (NEUTRAL, TITLE_ADVANCE_V1)]
+ANALOG_LADDER = [(ASYNC_GRAPHICS, 420_000_000, ANALOG_MENU, LEGACY33600)]
 MENU_LADDER = [(MODELED, 800_000_000, MENU_CONFIRM_V1, REALISTIC250K),
                (MODELED, 1_200_000_000, MENU_NAVIGATE_V1, REALISTIC250K)]
-LADDER = NEUTRAL_LADDER + SCRIPTED_LADDER + CADENCE_LADDER + MENU_LADDER
+LADDER = NEUTRAL_LADDER + SCRIPTED_LADDER + CADENCE_LADDER + ANALOG_LADDER + MENU_LADDER
 # The selector may stop after any of these many attempts once one is scored.
 TAIL_STARTS = (len(NEUTRAL_LADDER), len(NEUTRAL_LADDER) + len(SCRIPTED_LADDER),
+               len(LADDER) - len(MENU_LADDER) - len(ANALOG_LADDER),
                len(LADDER) - len(MENU_LADDER))
 MIB = 1 << 20
 MAX_RECEIPT = 128 * MIB
 MAX_BANKS = 4096
 FLAGS = f"FN64_RECOMPILE_JOBS={cold.RECOMPILE_JOBS}"
 PROFILE = (
-    "v4-two-runs-first-zero-"
+    "v5-two-runs-first-zero-"
     + "-".join(f"{p}@{n}" + "".join(f"/{x}" for x in (s, c) if x not in (NEUTRAL, LEGACY33600))
                for p, n, s, c in LADDER)
     + f"-bytes{MAX_RECEIPT}-banks{MAX_BANKS}"
@@ -118,7 +122,7 @@ COUNTERS = {"banks", "emitted_banks", "pack_blocks", "pack_words", "emitted_code
 STUBS = {"impossible_target_stubs", "absent_device_target_stubs"}
 REPORT_FIELDS = COUNTERS | STUBS | {
     "schema", "schema_version", "gate_input", "boot_capture_rsp_modeled_tasks",
-    "boot_capture_input_schedule", "boot_capture_vi_cadence", "rustc_compiles", "harness_runs",
+    "boot_capture_rsp_launch_policy", "boot_capture_input_schedule", "boot_capture_vi_cadence", "rustc_compiles", "harness_runs",
     "runner_sha256",
     "unreached_overlay_banks", "normalized_rom_sha256", "internal_name",
     "unsupported_destination_reasons",
@@ -126,12 +130,16 @@ REPORT_FIELDS = COUNTERS | STUBS | {
 
 
 def check_report(g: dict, lane: str, tasks: int, input_schedule: str = NEUTRAL,
-                 vi_cadence: str = LEGACY33600) -> None:
+                 vi_cadence: str = LEGACY33600, policy: str = STOP) -> None:
     require(g["schema"] == cold.STAGE_A_ROW_SCHEMA and uint(g["schema_version"])
             and g["schema_version"] == 1 and g["gate_input"] == lane
             and uint(g["boot_capture_rsp_modeled_tasks"]) and g["boot_capture_rsp_modeled_tasks"] == tasks
             and g["rustc_compiles"] is True and g["harness_runs"] is True and digest(g["runner_sha256"]),
             "invalid gate evidence")
+    if lane == "capture" and policy == ASYNC_GRAPHICS:
+        require(g.get("boot_capture_rsp_launch_policy") == policy, "RSP policy mismatch")
+    else:
+        require("boot_capture_rsp_launch_policy" not in g, "unexpected RSP policy")
     if lane == "cold" or input_schedule == NEUTRAL:
         require("boot_capture_input_schedule" not in g, "unexpected input schedule")
     else:
@@ -297,7 +305,7 @@ def selection(report: dict, key: str, rc: int) -> tuple[int | None, int | None]:
         if status != "capture_refused":
             fields.add("rsp_modeled_tasks")
             tasks = a["rsp_modeled_tasks"]
-            require(uint(tasks) and tasks <= budget and (policy == MODELED or not tasks), "invalid tasks")
+            require(uint(tasks) and tasks <= budget and (policy in (MODELED, ASYNC_GRAPHICS) or not tasks), "invalid tasks")
         if status == "prepared":
             score = a["unsupported_destinations"]
             require(uint(score) and a.keys() == fields | {"unsupported_destinations"}, "invalid score")
@@ -328,9 +336,8 @@ def check_receipt(path: Path, key: str, attempt: dict) -> str:
     budget, tasks = r["instruction_budget"], r.get("rsp_modeled_tasks", 0)
     schedule = attempt.get("input_schedule", NEUTRAL)
     cadence = attempt.get("vi_cadence", LEGACY33600)
-    # A neutral schedule and the legacy cadence are spelled by omission, and a
-    # receipt naming neither is the byte-identical V1 one.
-    version = "v1" if (schedule, cadence) == (NEUTRAL, LEGACY33600) else "v2"
+    legacy = (schedule, cadence) == (NEUTRAL, LEGACY33600) and attempt["rsp_launch_policy"] != ASYNC_GRAPHICS
+    version = "v1" if legacy else "v2"
     schema_ok = (r["schema"] == f"fn64.boot-capture-receipt.{version}"
                  and (r.get("input_schedule") == schedule if schedule != NEUTRAL
                       else "input_schedule" not in r)
@@ -344,9 +351,20 @@ def check_receipt(path: Path, key: str, attempt: dict) -> str:
             and uint(r["retired_instructions"]) and tasks <= r["retired_instructions"] <= budget,
             "receipt provenance mismatch")
     banks = r["banks"]
-    require(isinstance(banks, list) and 0 < len(banks) <= MAX_BANKS
-            and sum(len(b["bytes"]) for b in banks) <= 8 * MIB
-            and sum(len(b["seed_roots"]) for b in banks) <= 2 * MIB, "receipt geometry limit")
+    require(isinstance(banks, list) and 0 < len(banks) <= MAX_BANKS, "receipt bank limit")
+    # Banks must fit together in RDRAM only within a generation. Superseded
+    # images reuse physical addresses but still cost JSON allocations.
+    sizes: dict[int, int] = {}
+    roots = 0
+    for bank in banks:
+        require(isinstance(bank, dict) and isinstance(bank.get("bytes"), list)
+                and isinstance(bank.get("seed_roots"), list), "invalid receipt bank")
+        generation = bank.get("generation", 0)
+        require(uint(generation) and generation < 1 << 32, "invalid receipt generation")
+        sizes[generation] = sizes.get(generation, 0) + len(bank["bytes"])
+        roots += len(bank["seed_roots"])
+    require(max(sizes.values()) <= 8 * MIB and roots <= 2 * MIB
+            and sum(sizes.values()) + roots <= 10 * MIB, "receipt geometry limit")
     return sha(data)
 
 
@@ -369,13 +387,13 @@ def invoke(cmd: list, env: dict, out: Path, label: str, deadline: float) -> int:
 
 def gate_evidence(
     out: Path, key: str, tasks: int, rc: int, input_schedule: str = NEUTRAL,
-    vi_cadence: str = LEGACY33600,
+    vi_cadence: str = LEGACY33600, policy: str = STOP,
 ) -> dict:
     report = out / "gate.json"
     require(rc == 0, "incomplete gate after zero selection")
     data = bounded(report)
     g = parse(data)
-    check_report(g, "capture", tasks, input_schedule, vi_cadence)
+    check_report(g, "capture", tasks, input_schedule, vi_cadence, policy)
     require(g["normalized_rom_sha256"] == key and g["unsupported_destinations"] == 0
             and "unsupported_destination_reasons" not in g, "gate mismatch")
     lines = bounded(out / "gate.stdout", 16 * MIB).decode().splitlines()
@@ -424,6 +442,8 @@ def retry(job: Pilot, out: Path, tmp: Path, deadline: float) -> dict:
     receipt.chmod(0o400)
     result.update(receipt_sha256=receipt_sha, receipt_fn64_sha=job.revision,
                   boot_capture_rsp_modeled_tasks=attempt["rsp_modeled_tasks"])
+    if attempt["rsp_launch_policy"] == ASYNC_GRAPHICS:
+        result["boot_capture_rsp_launch_policy"] = ASYNC_GRAPHICS
     if schedule != NEUTRAL:
         result["boot_capture_input_schedule"] = schedule
     if cadence != LEGACY33600:
@@ -440,7 +460,7 @@ def retry(job: Pilot, out: Path, tmp: Path, deadline: float) -> dict:
     job.check_build()
     require(nightly.file_sha256(source) == raw and nightly.file_sha256(receipt) == receipt_sha,
             "changed replay input")
-    return result | gate_evidence(out, key, attempt["rsp_modeled_tasks"], rc, schedule, cadence)
+    return result | gate_evidence(out, key, attempt["rsp_modeled_tasks"], rc, schedule, cadence, attempt["rsp_launch_policy"])
 
 
 def execute(job: Pilot, out: Path, start: float) -> int:

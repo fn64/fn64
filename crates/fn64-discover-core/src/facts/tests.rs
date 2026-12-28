@@ -1198,15 +1198,33 @@
         };
         let realistic = with_cadence(&v2_receipt);
         let realistic_neutral = with_cadence(&v2_neutral);
+        let mut asynchronous = v2_receipt.clone();
+        let MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
+            rsp_launch_policy, ..
+        } = &mut asynchronous.evaluator
+        else {
+            unreachable!()
+        };
+        *rsp_launch_policy = RspLaunchPolicyV1::AsyncGraphicsV1;
+        let mut analog = v2_receipt.clone();
+        let MaterializationEvaluatorV1::DeterministicBootCaptureV2 { input_schedule, .. } =
+            &mut analog.evaluator
+        else {
+            unreachable!()
+        };
+        *input_schedule = BootInputScheduleV1::AnalogMenuV1;
+        assert_eq!(input_schedule.identity_tag(), 4);
         let digests = [
             d_v1,
             d_v2,
             d_v2_neutral,
             evaluated_image_receipt_sha256_v1(&realistic),
             evaluated_image_receipt_sha256_v1(&realistic_neutral),
+            evaluated_image_receipt_sha256_v1(&asynchronous),
+            evaluated_image_receipt_sha256_v1(&analog),
         ];
         let distinct: std::collections::BTreeSet<_> = digests.iter().collect();
-        assert_eq!(distinct.len(), digests.len(), "cadence must bind identity");
+        assert_eq!(distinct.len(), digests.len(), "capture parameters must bind identity");
         let realistic_wire = serde_json::to_value(&realistic_neutral).unwrap();
         assert_eq!(realistic_wire["evaluator"]["vi_cadence"], "realistic250k");
         assert_eq!(

@@ -104,12 +104,7 @@ fn receipt_digest_hex(receipt: &BootCaptureReceiptV1) -> String {
     update_len_prefixed(&mut hasher, receipt.normalized_rom_sha256.as_bytes());
     hasher.update(receipt.instruction_budget.to_be_bytes());
     hasher.update(receipt.retired_instructions.to_be_bytes());
-    let policy_tag: u8 = if receipt.rsp_launch_policy.is_stop_at_first_launch() {
-        0
-    } else {
-        1
-    };
-    hasher.update([policy_tag]);
+    hasher.update([receipt.rsp_launch_policy.identity_tag()]);
     hasher.update(receipt.rsp_modeled_tasks.to_be_bytes());
     let schedule_tag = receipt.input_schedule.identity_tag();
     match receipt.vi_cadence {
@@ -1748,6 +1743,22 @@ mod tests {
         })
         .collect();
         assert_eq!(identities.len(), 6);
+        let mut identities = identities;
+        for policy in [
+            RspLaunchPolicyV1::CompleteModeledTasks,
+            RspLaunchPolicyV1::AsyncGraphicsV1,
+        ] {
+            for schedule in [
+                BootInputScheduleV1::TitleAdvanceV1,
+                BootInputScheduleV1::AnalogMenuV1,
+            ] {
+                assert!(identities.insert(receipt_digest_hex(&BootCaptureReceiptV1 {
+                    rsp_launch_policy: policy,
+                    input_schedule: schedule,
+                    ..receipt.clone()
+                })));
+            }
+        }
         assert!(identities.contains(&expected_digest));
         assert_eq!(record["cold"], json!({"unsupported": 7, "composed_banks": 2}));
         assert_eq!(record["capture_report"]["receipt_sha256"], expected_digest);

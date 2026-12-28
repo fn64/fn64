@@ -95,6 +95,8 @@ pub enum BootInputScheduleV1 {
     MenuConfirmV1,
     /// Also step down once per cycle, on the D-pad and analog stick together.
     MenuNavigateV1,
+    /// Advance the intro, dwell, then try different stick depths before confirming.
+    AnalogMenuV1,
 }
 
 impl BootInputScheduleV1 {
@@ -109,6 +111,7 @@ impl BootInputScheduleV1 {
             Self::TitleAdvanceV1 => 1,
             Self::MenuConfirmV1 => 2,
             Self::MenuNavigateV1 => 3,
+            Self::AnalogMenuV1 => 4,
         }
     }
 
@@ -135,6 +138,7 @@ impl BootInputScheduleV1 {
                 let [hi, lo] = buttons.to_be_bytes();
                 [hi, lo, 0, y as u8]
             }
+            Self::AnalogMenuV1 => analog_menu_v1_port0_response(vi_field),
         }
     }
 }
@@ -161,6 +165,56 @@ const fn title_advance_v1_port0_response(vi_field: u32) -> [u8; 4] {
     };
     let [bhi, blo] = button.to_be_bytes();
     [bhi, blo, 0, 0]
+}
+
+const fn analog_menu_v1_port0_response(vi_field: u32) -> [u8; 4] {
+    const WARMUP: u32 = 60;
+    const SLOT: u32 = 24;
+    const PULSE: u32 = 8;
+    const ADVANCE: u32 = 408;
+    const DWELL: u32 = 56;
+    const CONFIRM: [u8; 4] = [0x80, 0, 0, 0];
+    if vi_field < WARMUP || (vi_field - WARMUP) % SLOT >= PULSE {
+        return [0; 4];
+    }
+    let slot = (vi_field - WARMUP) / SLOT;
+    if slot < ADVANCE {
+        return match slot % 2 {
+            0 => [0x10, 0, 0, 0],
+            _ => CONFIRM,
+        };
+    }
+    if slot < ADVANCE + DWELL {
+        return [0; 4];
+    }
+    // Each trial ends with a fresh A edge and four idle slots for transitions.
+    const DEPTHS: [u32; 6] = [0, 4, 4, 3, 2, 1];
+    const CYCLE_SLOTS: u32 = {
+        let mut len = 0;
+        let mut i = 0;
+        while i < DEPTHS.len() {
+            len += DEPTHS[i] + 5;
+            i += 1;
+        }
+        len
+    };
+    let mut phase = (slot - ADVANCE - DWELL) % CYCLE_SLOTS;
+    let mut i = 0;
+    while i < DEPTHS.len() {
+        let depth = DEPTHS[i];
+        if phase < depth {
+            return [0, 0, 0, (-80i8) as u8];
+        }
+        if phase == depth {
+            return CONFIRM;
+        }
+        if phase < depth + 5 {
+            return [0; 4];
+        }
+        phase -= depth + 5;
+        i += 1;
+    }
+    unreachable!()
 }
 
 /// Closed capture clock: how many retired guest instructions make one VI field.
@@ -265,7 +319,9 @@ impl BootCaptureConfigV1 {
     /// Whether a receipt of this capture must use
     /// [`BOOT_CAPTURE_RECEIPT_SCHEMA_V2`].
     pub const fn requires_v2_receipt(&self) -> bool {
-        !self.input_schedule.is_neutral() || !self.vi_cadence.is_legacy()
+        matches!(self.rsp_launch_policy, RspLaunchPolicyV1::AsyncGraphicsV1)
+            || !self.input_schedule.is_neutral()
+            || !self.vi_cadence.is_legacy()
     }
 
     /// ` /TitleAdvanceV1/Realistic250k`-style suffix naming every non-default
@@ -299,9 +355,19 @@ pub enum RspLaunchPolicyV1 {
     /// Graphics and audio tasks complete through the capture-only RSP model
     /// (`#765e`); see `boot_capture/rsp_task_model.rs`.
     CompleteModeledTasks,
+    /// Separate SP and DP deadlines for graphics. Audio remains synchronous.
+    AsyncGraphicsV1,
 }
 
 impl RspLaunchPolicyV1 {
+    pub const fn identity_tag(self) -> u8 {
+        match self {
+            Self::StopAtFirstLaunch => 0,
+            Self::CompleteModeledTasks => 1,
+            Self::AsyncGraphicsV1 => 2,
+        }
+    }
+
     pub fn is_stop_at_first_launch(&self) -> bool {
         *self == Self::StopAtFirstLaunch
     }
@@ -338,7 +404,15 @@ pub const BOOT_CAPTURE_CADENCE_LADDER_V2: [BootCaptureConfigV1; 2] = [
         .with_vi_cadence(BootCaptureViCadenceV2::Realistic250k),
 ];
 
-/// Longer menu runs follow both cadence attempts. A repeating START and A
+/// Only after the shorter legacy attempts still leave unmapped transfers.
+pub const BOOT_CAPTURE_ANALOG_LADDER_V2: [BootCaptureConfigV1; 1] = [BootCaptureConfigV1 {
+    instruction_budget: 420_000_000,
+    rsp_launch_policy: RspLaunchPolicyV1::AsyncGraphicsV1,
+    input_schedule: BootInputScheduleV1::AnalogMenuV1,
+    vi_cadence: BootCaptureViCadenceV2::Legacy33600,
+}];
+
+/// Longer menu runs follow the analog attempt. A repeating START and A
 /// sequence can stay on the default item indefinitely.
 pub const BOOT_CAPTURE_MENU_LADDER_V2: [BootCaptureConfigV1; 2] = [
     BootCaptureConfigV1::complete_modeled_tasks(800_000_000)
@@ -350,7 +424,7 @@ pub const BOOT_CAPTURE_MENU_LADDER_V2: [BootCaptureConfigV1; 2] = [
 ];
 
 /// All V1 rungs, followed by scripted inputs, cadence changes and menu navigation.
-pub const BOOT_CAPTURE_LADDER_V2: [BootCaptureConfigV1; 10] = [
+pub const BOOT_CAPTURE_LADDER_V2: [BootCaptureConfigV1; 11] = [
     BOOT_CAPTURE_LADDER_V1[0],
     BOOT_CAPTURE_LADDER_V1[1],
     BOOT_CAPTURE_LADDER_V1[2],
@@ -359,6 +433,7 @@ pub const BOOT_CAPTURE_LADDER_V2: [BootCaptureConfigV1; 10] = [
     BOOT_CAPTURE_SCRIPTED_LADDER_V2[1],
     BOOT_CAPTURE_CADENCE_LADDER_V2[0],
     BOOT_CAPTURE_CADENCE_LADDER_V2[1],
+    BOOT_CAPTURE_ANALOG_LADDER_V2[0],
     BOOT_CAPTURE_MENU_LADDER_V2[0],
     BOOT_CAPTURE_MENU_LADDER_V2[1],
 ];
@@ -388,7 +463,7 @@ pub struct BootCaptureRunSnapshotV1 {
     pub retired_instructions: u32,
     #[serde(default, skip_serializing_if = "RspLaunchPolicyV1::is_stop_at_first_launch")]
     pub rsp_launch_policy: RspLaunchPolicyV1,
-    /// RSP tasks the capture-only model completed without running microcode.
+    /// Accepted modeled launches, including work still pending at the budget boundary.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub rsp_modeled_tasks: u32,
     /// Deterministic port-0 input schedule (omitted for V1 `Neutral`).
@@ -459,7 +534,7 @@ impl BootCaptureReceiptV1 {
     /// generational replacement (`is_generational()`), or because any V2
     /// parameter was used. A non-neutral input schedule loads banks only after
     /// live user input, and a non-legacy cadence reaches loads on a clock the
-    /// live runtime does not share.
+    /// live runtime does not share. Asynchronous graphics also uses a capture-only clock.
     pub fn requires_guarded_catalog_admission(&self) -> bool {
         self.is_generational() || self.config().requires_v2_receipt()
     }
@@ -471,9 +546,10 @@ pub enum BootCaptureError {
     NonDeterministicCapture { reason: String },
     #[error("unsupported boot-capture receipt schema {actual:?}; expected {BOOT_CAPTURE_RECEIPT_SCHEMA_V1:?} or {BOOT_CAPTURE_RECEIPT_SCHEMA_V2:?}")]
     UnsupportedSchema { actual: String },
-    #[error("boot-capture receipt schema {schema:?} is inconsistent with input schedule {input_schedule:?} and VI cadence {vi_cadence:?}")]
+    #[error("boot-capture receipt schema {schema:?} is inconsistent with RSP policy {rsp_launch_policy:?}, input schedule {input_schedule:?} and VI cadence {vi_cadence:?}")]
     InconsistentInputScheduleSchema {
         schema: String,
+        rsp_launch_policy: RspLaunchPolicyV1,
         input_schedule: BootInputScheduleV1,
         vi_cadence: BootCaptureViCadenceV2,
     },
@@ -772,7 +848,13 @@ pub fn verify_two_run_boot_capture(
     validate_captured_banks(&run1.banks)?;
     validate_superseded_bank_count(run1.superseded_banks, run1.banks.len())?;
 
-    let schema = if run1.input_schedule.is_neutral() && run1.vi_cadence.is_legacy() {
+    let config = BootCaptureConfigV1 {
+        instruction_budget: run1.instruction_budget,
+        rsp_launch_policy: run1.rsp_launch_policy,
+        input_schedule: run1.input_schedule,
+        vi_cadence: run1.vi_cadence,
+    };
+    let schema = if !config.requires_v2_receipt() {
         BOOT_CAPTURE_RECEIPT_SCHEMA_V1
     } else {
         BOOT_CAPTURE_RECEIPT_SCHEMA_V2
@@ -803,6 +885,7 @@ pub fn validate_boot_capture_receipt(
         (BOOT_CAPTURE_RECEIPT_SCHEMA_V1 | BOOT_CAPTURE_RECEIPT_SCHEMA_V2, _) => {
             return Err(BootCaptureError::InconsistentInputScheduleSchema {
                 schema: receipt.schema.clone(),
+                rsp_launch_policy: receipt.rsp_launch_policy,
                 input_schedule: receipt.input_schedule,
                 vi_cadence: receipt.vi_cadence,
             });
@@ -2467,6 +2550,18 @@ fn is_boot_capture_word_start(phys: u32) -> bool {
 }
 
 impl CaptureThreadState {
+    fn apply_sp_effect(&mut self, effect: rsp_task_model::SpStatusWriteEffect) {
+        if effect.clear_sp_interrupt {
+            self.mi_intr &= !MI_INTR_SP;
+        }
+        if effect.raise_sp_interrupt {
+            self.mi_intr |= MI_INTR_SP;
+        }
+        if effect.raise_dp_interrupt {
+            self.mi_intr |= MI_INTR_DP;
+        }
+    }
+
     fn device_profile(&mut self) -> BootDeviceProfile {
         let start = BOOT_COPY_ROM_START as usize;
         *self.device_profile.get_or_insert_with(|| {
@@ -2765,19 +2860,14 @@ impl CaptureThreadState {
                 self.hit_rsp_or_rdp_launch = true;
                 false
             }
-            // CompleteModeledTasks: SP_STATUS halt/interrupt/signal management; a
+            // Modeled policies: SP_STATUS halt/interrupt/signal management; a
             // task launch is completed by the capture-only RSP model or refused.
-            0x0404_0010 => match self.sp_regs.write_status(value, &mut self.sp_scratchpad) {
+            0x0404_0010 => match self
+                .sp_regs
+                .write_status(value, &mut self.sp_scratchpad, self.now)
+            {
                 Ok(effect) => {
-                    if effect.clear_sp_interrupt {
-                        self.mi_intr &= !MI_INTR_SP;
-                    }
-                    if effect.raise_sp_interrupt {
-                        self.mi_intr |= MI_INTR_SP;
-                    }
-                    if effect.raise_dp_interrupt {
-                        self.mi_intr |= MI_INTR_DP;
-                    }
+                    self.apply_sp_effect(effect);
                     true
                 }
                 Err(fault) => {
@@ -3310,7 +3400,7 @@ fn execute_boot_capture_run_isolated(
         vi_current: 0,
         sp_pc: 0,
         rsp_launch_policy: config.rsp_launch_policy,
-        sp_regs: SpRegisterFile::new(),
+        sp_regs: SpRegisterFile::for_capture(config),
         sp_scratchpad: SpScratchpad::for_boot(fn64_abi::post_ipl3_sp_banks(ipl3), fills.cold_sp),
         rsp_model_fault: None,
         pif_ram: [0; 64],
@@ -3420,6 +3510,8 @@ fn execute_boot_capture_run_isolated(
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     state.vi_current = vi_line;
                     state.now = u64::from(*retired);
+                    let effect = state.sp_regs.advance(state.now, &mut state.sp_scratchpad);
+                    state.apply_sp_effect(effect);
                     state.expire_cart_write();
                     state.advance_ai();
                     if vi_field_crossed {
@@ -8099,6 +8191,203 @@ mod tests {
             put_u32(&mut raw, 0x2000 + i * 4, w);
         }
         normalize(&raw).unwrap()
+    }
+
+    #[test]
+    fn analog_menu_releases_the_stick_before_each_confirmation() {
+        let pad = |field| BootInputScheduleV1::AnalogMenuV1.port0_read_data_response(field);
+        let idle = [0; 4];
+        let confirm = [0x80, 0, 0, 0];
+        let down = [0, 0, 0, 0xb0];
+        assert!((0..60).all(|f| pad(f) == idle));
+        let mut field = 60;
+        let mut slot = |response| {
+            for phase in 0..24 {
+                assert_eq!(pad(field), if phase < 8 { response } else { idle });
+                field += 1;
+            }
+        };
+        for _ in 0..204 {
+            slot([0x10, 0, 0, 0]);
+            slot(confirm);
+        }
+        for _ in 0..56 {
+            slot(idle);
+        }
+        for _ in 0..2 {
+            for depth in [0, 4, 4, 3, 2, 1] {
+                for _ in 0..depth {
+                    slot(down);
+                }
+                slot(confirm);
+                for _ in 0..4 {
+                    slot(idle);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn async_graphics_allocator_result_controls_pi_destination_and_reuse() {
+        let config = BootCaptureConfigV1 {
+            instruction_budget: 4096,
+            ..BOOT_CAPTURE_ANALOG_LADDER_V2[0]
+        };
+        // The guest uses the returned pointer for both the PI destination
+        // and the indirect call. A null result skips both.
+        let load = |ptr: u32, payload| {
+            let mut words = vec![
+                0x3c02_0000 | (ptr >> 16), // lui v0, allocation
+                0x1040_000b,               // beq v0, zero, skip
+                0,
+            ];
+            let mut body = load_and_call(payload);
+            body[1] = 0x0040_4825; // or t1, v0, zero
+            body[8] = 0x0040_f809; // jalr v0
+            words.extend(body);
+            words
+        };
+        let null = slot_rom(&[load(0, 0)]);
+        assert_eq!(
+            run_deterministic_boot_capture(&null, config),
+            Err(BootCaptureError::NoCapturedBanks)
+        );
+        let moved = slot_rom(&[load(SLOT + 0x10000, 0)]);
+        let receipt = run_deterministic_boot_capture(&moved, config).unwrap();
+        assert_eq!(receipt.banks[0].seed_roots, [SLOT + 0x10000]);
+        assert!(rederive_boot_capture_physical_span_v1(&moved, config, 0x0020_0000, 12, 0).is_err());
+        let free = vec![0x3c08_a020, 0xad00_0000, 0xad00_0004, 0xad00_0008];
+        let reused = slot_rom(&[load(SLOT, 0), free, load(SLOT, 1)]);
+        let receipt = run_deterministic_boot_capture(&reused, config).unwrap();
+        assert_eq!(receipt.banks.len(), 2);
+        assert_eq!(receipt.superseded_banks, 1);
+        assert_eq!(admit(&reused, &receipt), Ok(2));
+        let mut stale = receipt.clone();
+        stale.banks[1].bytes.clone_from(&receipt.banks[0].bytes);
+        stale.banks[1]
+            .bytes_sha256
+            .clone_from(&receipt.banks[0].bytes_sha256);
+        assert!(matches!(
+            admit(&reused, &stale),
+            Err(BootCaptureError::RederivationMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn async_graphics_masked_dp_latches_after_early_ack_and_delivers_on_unmask() {
+        let mut boot = install_exception_handler(&[
+            0x3c1a_a430,
+            0x341b_0800,
+            0xaf5b_0000, // acknowledge DP
+            0x3410_0001, // record delivery in s0
+            ERET,
+        ]);
+        boot.extend(rsp_task_launch_prefix(1));
+        boot.extend([0; 150]);
+        boot.extend([
+            0x3c0c_a430,
+            0x8d8d_0008, // t5 = MI_INTR
+            0x340e_0001,
+            0x11ae_0003,
+            0, // SP alone
+            0x03e0_0008,
+            0,
+            0x3409_0008,
+            0xad49_0010, // acknowledge SP
+            0x3409_0800,
+            0xad89_0000, // early DP acknowledgement
+        ]);
+        boot.extend([0; 150]);
+        boot.extend([
+            0x8d8d_0008,
+            0x340e_0020,
+            0x11ae_0003,
+            0, // masked DP alone
+            0x03e0_0008,
+            0,
+        ]);
+        boot.extend(enable_rcp_interrupt(0x0800));
+        boot.extend([0x1200_ffff, 0]); // wait for receiver
+        boot.extend(load_slot_payload_and_return());
+        let rom = rom_with_boot_and_payload(&boot, &SLOT_PAYLOAD);
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 4096,
+                ..BOOT_CAPTURE_ANALOG_LADDER_V2[0]
+            },
+        )
+        .unwrap();
+        assert_eq!(receipt.banks[0].seed_roots, [SLOT]);
+    }
+
+    #[test]
+    fn async_graphics_preempting_dp_receiver_clears_published_busy_word() {
+        let mut boot = install_exception_handler(&[
+            0x3c1a_a430, // lui k0, MI
+            0x341b_0800, // ori k1, zero, CLR_DP_INTR
+            0xaf5b_0000, // sw k1, MI_MODE(k0)
+            0xae00_0000, // sw zero, busy(s0)
+            ERET,
+        ]);
+        boot.extend([0x3c10_8010, 0x3411_0001]); // s0 = busy pointer, s1 = 1
+        boot.extend(enable_rcp_interrupt(0x0800)); // only DP may preempt
+        boot.extend(rsp_task_launch_prefix(1));
+        boot.extend([
+            0xae11_0000, // sw s1, busy(s0)
+            0x8e08_0000, // lw t0, busy(s0)
+            0x1500_fffe, // bne t0, zero, wait
+            0,
+        ]);
+        boot.extend(load_slot_payload_and_return());
+        let rom = rom_with_boot_and_payload(&boot, &SLOT_PAYLOAD);
+        let legacy = BootCaptureConfigV1::complete_modeled_tasks(4096);
+        assert!(matches!(
+            run_deterministic_boot_capture(&rom, legacy),
+            Err(BootCaptureError::NoCapturedBanks)
+        ));
+        let config = BootCaptureConfigV1 {
+            rsp_launch_policy: RspLaunchPolicyV1::AsyncGraphicsV1,
+            ..legacy
+        };
+        let receipt = run_deterministic_boot_capture(&rom, config).unwrap();
+        assert_eq!(receipt.schema, BOOT_CAPTURE_RECEIPT_SCHEMA_V2);
+        assert!(receipt.requires_guarded_catalog_admission());
+        assert_eq!(receipt.banks[0].seed_roots, [SLOT]);
+        let mut facts = FactDb::new();
+        seed_synthetic_boot_bank_facts(&mut facts);
+        let admitted = admit_boot_capture_receipt(&rom, &mut facts, &receipt).unwrap();
+        assert_eq!(admitted.len(), 1);
+        let evaluate = |evaluator| {
+            evaluate_materialized_image_with_cache_v1(
+                &rom,
+                &facts,
+                &admitted[0].source,
+                evaluator,
+                MaterializedImageLimitsV1::default(),
+                None,
+            )
+        };
+        assert!(evaluate(&admitted[0].evaluator).is_ok());
+        let invalid_v1 = MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
+            instruction_budget: config.instruction_budget,
+            rsp_launch_policy: config.rsp_launch_policy,
+            physical_start: 0x0020_0000,
+            byte_len: 12,
+            generation: 0,
+        };
+        assert!(evaluate(&invalid_v1).is_err());
+        let mut forged = receipt.clone();
+        forged.schema = BOOT_CAPTURE_RECEIPT_SCHEMA_V1.into();
+        assert!(matches!(
+            validate_boot_capture_receipt(&forged, &rom),
+            Err(BootCaptureError::InconsistentInputScheduleSchema { .. })
+        ));
+        forged.rsp_launch_policy = legacy.rsp_launch_policy;
+        assert!(matches!(
+            admit(&rom, &forged),
+            Err(BootCaptureError::NoCapturedBanks)
+        ));
     }
 
     #[test]

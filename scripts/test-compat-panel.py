@@ -164,6 +164,8 @@ class CompatPanelTests(unittest.TestCase):
         refused = dict(unsupported_destinations=1, rustc_compiles=False, harness_runs=False)
         for change in ({"gate_input": "other"}, {"gate_input": None},
                        {"gate_input": "cold", "boot_capture_rsp_modeled_tasks": 1},
+                       {"gate_input": "cold", "boot_capture_rsp_launch_policy": "async_graphics_v1"},
+                       {"gate_input": "capture", "boot_capture_rsp_launch_policy": "bad"},
                        {"gate_input": "cold", "boot_capture_input_schedule": "title_advance_v1"},
                        {"gate_input": "capture", "boot_capture_input_schedule": "neutral"},
                        {"gate_input": "capture", "boot_capture_input_schedule": "bad"},
@@ -182,11 +184,13 @@ class CompatPanelTests(unittest.TestCase):
         self.report("--gate", self.gate("alpha", boot_capture_input_schedule="title_advance_v1"), ok=False)
         self.report("--gate", self.gate("alpha", boot_capture_vi_cadence="realistic250k"), ok=False)
         public = self.report("--gate", self.gate("alpha", **current, gate_input="cold"),
-                             "--gate", self.gate("beta", **current, gate_input="capture"),
                              "--gate", self.gate("delta", **current, gate_input="capture",
                                                  boot_capture_input_schedule="title_advance_v1"),
                              "--gate", self.gate("epsilon", **current, gate_input="capture",
                                                  boot_capture_vi_cadence="realistic250k"),
+                             "--gate", self.gate("beta", **current, gate_input="capture",
+                                                 boot_capture_input_schedule="analog_menu_v1",
+                                                 boot_capture_rsp_launch_policy="async_graphics_v1"),
                              "--gate", self.gate("zeta", **current, gate_input="capture",
                                                  boot_capture_input_schedule="title_advance_v1",
                                                  boot_capture_vi_cadence="realistic250k"),

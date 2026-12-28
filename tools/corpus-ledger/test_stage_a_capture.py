@@ -60,7 +60,7 @@ def attempt(i, score):
         a["vi_cadence"] = cadence
     if score is None:
         return a | dict(status="capture_refused", error="private")
-    return a | dict(status="prepared", unsupported_destinations=score, rsp_modeled_tasks=int(policy == pilot.MODELED))
+    return a | dict(status="prepared", unsupported_destinations=score, rsp_modeled_tasks=int(policy != pilot.STOP))
 
 
 class PilotTests(unittest.TestCase):
@@ -118,8 +118,8 @@ class PilotTests(unittest.TestCase):
             self.receipt = dict(schema=schema, normalized_rom_sha256=self.raw,
                                 deterministic_runs=2, instruction_budget=budget,
                                 retired_instructions=4, banks=[dict(bytes=list(range(4)), seed_roots=[4])])
-            if policy == pilot.MODELED:
-                self.receipt.update(rsp_launch_policy=pilot.MODELED, rsp_modeled_tasks=1)
+            if policy != pilot.STOP:
+                self.receipt.update(rsp_launch_policy=policy, rsp_modeled_tasks=1)
             if schedule != pilot.NEUTRAL:
                 self.receipt["input_schedule"] = schedule
             if cadence != pilot.LEGACY33600:
@@ -234,17 +234,18 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(pilot.LADDER[6:8], [
             (pilot.MODELED, 200_000_000, pilot.NEUTRAL, pilot.REALISTIC250K),
             (pilot.MODELED, 200_000_000, pilot.TITLE_ADVANCE_V1, pilot.REALISTIC250K)])
-        self.assertEqual(len(pilot.LADDER), 10)
-        self.assertTrue(pilot.PROFILE.startswith("v4-two-runs-first-zero-stop_at_first_launch@20000000-"))
+        self.assertEqual(len(pilot.LADDER), 11)
+        self.assertTrue(pilot.PROFILE.startswith("v5-two-runs-first-zero-stop_at_first_launch@20000000-"))
         self.assertIn("-complete_modeled_tasks@200000000/title_advance_v1"
                       "-complete_modeled_tasks@200000000/realistic250k"
                       "-complete_modeled_tasks@200000000/title_advance_v1/realistic250k"
+                      "-async_graphics_v1@420000000/analog_menu_v1"
                       "-complete_modeled_tasks@800000000/menu_confirm_v1/realistic250k"
                       "-complete_modeled_tasks@1200000000/menu_navigate_v1/realistic250k-bytes", pilot.PROFILE)
 
         # Rung 6 is a neutral schedule on a V2 receipt: only the cadence is named.
         for winner, schedule in [(6, None), (7, pilot.TITLE_ADVANCE_V1),
-                                 (8, pilot.MENU_CONFIRM_V1), (9, pilot.MENU_NAVIGATE_V1)]:
+                                 (9, pilot.MENU_CONFIRM_V1), (10, pilot.MENU_NAVIGATE_V1)]:
             self.prepare([None] * winner + [0], winner)
             report = self.report | dict(boot_capture_vi_cadence=pilot.REALISTIC250K)
             if schedule:
@@ -302,7 +303,7 @@ class PilotTests(unittest.TestCase):
 
         # The search ends on zero, before a tail, or after the full ladder.
         for scores, winner, ok in [([3, 2, 2, 4, 2], 1, False), ([3, 2, 2, 4, 2, 5, 1], 6, False),
-                                   ([None] * 6, None, False), ([None] * 4 + [3, 3], 4, True),
+                                   ([None] * 8 + [1], 8, True), ([None] * 6, None, False), ([None] * 4 + [3, 3], 4, True),
                                    ([3, 2, 2, 4, 2, 5, 1, 0], 7, True), ([3, 2, 2, 4, 2, 5, 0, 0], 6, False)]:
             self.prepare(scores, winner)
             with self.subTest(scores=scores):
@@ -311,6 +312,24 @@ class PilotTests(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         pilot.selection(self.selection, self.raw, int(winner is None))
+
+    def test_async_graphics_analog_menu_requires_policy_in_attempt_receipt_and_gate(self):
+        self.prepare([None] * 8 + [0], 8)
+        report = self.report | dict(boot_capture_input_schedule=pilot.ANALOG_MENU,
+                                    boot_capture_rsp_launch_policy=pilot.ASYNC_GRAPHICS)
+        write(self.root / "report", report)
+        row = self.run_pilot(0)
+        self.assertEqual(row["selected_index"], 8)
+        self.assertEqual(row["boot_capture_rsp_launch_policy"], pilot.ASYNC_GRAPHICS)
+        self.assertEqual(pilot.stage_a.verdict(row, self.rev, "capture"), (True, True))
+        with self.assertRaises(ValueError):
+            pilot.check_report(self.report, "capture", 1, policy=pilot.ASYNC_GRAPHICS)
+        write(self.root / "receipt", self.receipt | dict(rsp_launch_policy=pilot.MODELED))
+        with self.assertRaises(ValueError):
+            pilot.check_receipt(self.root / "receipt", self.raw, self.selection["attempts"][8])
+        self.selection["attempts"][8]["rsp_launch_policy"] = pilot.MODELED
+        with self.assertRaises(ValueError):
+            pilot.selection(self.selection, self.raw, 0)
 
     def test_invalid_cold_and_mixed_reasons(self):
         for k, v in dict(fn64_sha="b"*40, sha256="b"*64, schema="bad", gate_input="capture",
@@ -384,7 +403,7 @@ class PilotTests(unittest.TestCase):
 
     def test_ladder_order_exhaustion_earliest_minimum_and_exit(self):
         for scores, winner in [([1], 0), ([0, 0], 0), ([2, 2, 3, 4], 1), ([1, 0], 0), ([None]*3, None), ([None]*5, None),
-                               ([None]*8, None), ([None]*9, None), ([None]*8 + [1], 8)]:
+                               ([None]*8, None), ([None]*9, None), ([None]*10, None), ([None]*9 + [1], 9)]:
             self.prepare(scores, winner)
             with self.assertRaises(ValueError):
                 pilot.selection(self.selection, self.raw, int(winner is None))
@@ -398,6 +417,21 @@ class PilotTests(unittest.TestCase):
             self.selection["attempts"][0][field] = v
             with self.assertRaises(ValueError):
                 pilot.selection(self.selection, self.raw, 0)
+
+    def test_receipt_rdram_limit_is_per_generation(self):
+        path = self.root / "receipt"
+        attempt = self.selection["attempts"][2]
+        bank = self.receipt["banks"][0]
+        # Scale the physical and aggregate limits down to 32 and 40 elements.
+        with patch.object(pilot, "MIB", 4):
+            first = bank | dict(bytes=[0] * 32)
+            write(path, self.receipt | dict(banks=[first, bank | dict(generation=1)]))
+            pilot.check_receipt(path, self.raw, attempt)
+            for second in (bank, bank | dict(generation=0), bank | dict(generation=True),
+                           bank | dict(generation=-1), bank | dict(generation=1, bytes=[0] * 8)):
+                write(path, self.receipt | dict(banks=[first, second]))
+                with self.subTest(second=second), self.assertRaises(ValueError):
+                    pilot.check_receipt(path, self.raw, attempt)
 
     def test_receipt_size_and_allocation_before_parse(self):
         path = self.root / "receipt"

@@ -64,7 +64,7 @@ use fn64_discover::block_pack::{
 use fn64_discover::boot_capture::admit_boot_capture_receipt_reconciled;
 use fn64_discover::boot_capture::{
     admit_boot_capture_with_pi_generations, validate_boot_capture_receipt, BootCaptureBankV1,
-    BootCaptureReceiptV1, BootCaptureViCadenceV2, BootInputScheduleV1,
+    BootCaptureReceiptV1, BootCaptureViCadenceV2, BootInputScheduleV1, RspLaunchPolicyV1,
 };
 use fn64_discover::catalog_transfer_fixed_point::{
     compose_catalog_bound_direct_transfer_fixed_point_v1,
@@ -220,6 +220,8 @@ struct RecompileReportV1 {
     /// RSP tasks completed by boot capture's capture-only model (`#765e`);
     /// Stage A reports these ROMs in a separate bucket.
     boot_capture_rsp_modeled_tasks: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot_capture_rsp_launch_policy: Option<RspLaunchPolicyV1>,
     /// Non-neutral deterministic port-0 input schedule used by V2 boot capture;
     /// omitted for cold runs and V1 neutral captures so V1 JSON stays identical.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -419,6 +421,10 @@ fn run_impl() -> Result<(), String> {
             total_destinations: board.total_destinations,
             gate_input,
             boot_capture_rsp_modeled_tasks,
+            boot_capture_rsp_launch_policy: boot_capture_receipt
+                .as_ref()
+                .map(|r| r.rsp_launch_policy)
+                .filter(|p| *p == RspLaunchPolicyV1::AsyncGraphicsV1),
             boot_capture_input_schedule,
             boot_capture_vi_cadence,
             runner_sha256,
@@ -5130,6 +5136,41 @@ mod tests {
                 matches!(err, GenerationLookupError::AotMiss(ref miss) if miss.va_start == GuestPc::new(SLOT)),
                 "expected AotMiss after mutation, got {err:?}"
             );
+        }
+
+        let pc = GuestPc::new(SLOT);
+        let mut mem = Rdram::new(&mut storage);
+        assert!(matches!(
+            catalog.activate_for_fetch(GuestPc::new(0), &mem),
+            Err(GenerationLookupError::UnmappedPc { .. })
+        ));
+        // Loading identical bytes elsewhere cannot validate a stale pointer.
+        for (i, &word) in payload_words.iter().enumerate() {
+            mem.store_w(u64::from(SLOT + 0x1000) + 4 * i as u64, word);
+        }
+        assert!(matches!(
+            catalog.activate_for_fetch(pc, &mem),
+            Err(GenerationLookupError::AotMiss(_))
+        ));
+        // Reuse requires the exact image, including the non-entry words.
+        for replacement in [0, payload_words[1] ^ 1] {
+            for (i, &word) in payload_words.iter().enumerate() {
+                mem.store_w(u64::from(SLOT) + 4 * i as u64, word);
+            }
+            assert_eq!(catalog.activate_for_fetch(pc, &mem).unwrap().entry.pc, pc);
+            mem.store_w(u64::from(SLOT | 0x2000_0000) + 4, replacement);
+            assert_eq!(
+                catalog
+                    .invalidate_physical_write(0x0020_0004, 0x0020_0008)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(catalog.resolve_active(pc).is_err());
+            assert!(matches!(
+                catalog.activate_for_fetch(pc, &mem),
+                Err(GenerationLookupError::AotMiss(_))
+            ));
         }
 
         // A `Realistic250k` receipt takes the same guarded route under a

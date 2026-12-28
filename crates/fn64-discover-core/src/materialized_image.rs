@@ -405,15 +405,25 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
                     vi_cadence,
                     ..
                 } => {
-                    if input_schedule.is_neutral() && vi_cadence.is_legacy() {
-                        return Err(MaterializedImageErrorV1::BootCapture {
-                            reason: "deterministic boot-capture V2 evaluator requires a non-neutral input schedule or a non-legacy VI cadence".to_owned(),
-                        });
-                    }
                     (*input_schedule, *vi_cadence)
                 }
                 _ => unreachable!(),
             };
+            let config = crate::boot_capture::BootCaptureConfigV1 {
+                instruction_budget: *instruction_budget,
+                rsp_launch_policy: *rsp_launch_policy,
+                input_schedule,
+                vi_cadence,
+            };
+            let is_v2 = matches!(
+                evaluator,
+                MaterializationEvaluatorV1::DeterministicBootCaptureV2 { .. }
+            );
+            if is_v2 != config.requires_v2_receipt() {
+                return Err(MaterializedImageErrorV1::BootCapture {
+                    reason: "deterministic boot-capture evaluator version disagrees with capture configuration".to_owned(),
+                });
+            }
             let expected_rom_end = narrow("normalized ROM length", rom.len())?;
             if source.rom_space != RomAddressSpace::Physical
                 || source.rom_start != 0
@@ -442,12 +452,6 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
                     ),
                 });
             }
-            let config = crate::boot_capture::BootCaptureConfigV1 {
-                instruction_budget: *instruction_budget,
-                rsp_launch_policy: *rsp_launch_policy,
-                input_schedule,
-                vi_cadence,
-            };
             let output = match cache {
                 Some(cache) => {
                     let key = (

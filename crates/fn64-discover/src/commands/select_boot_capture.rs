@@ -3,7 +3,7 @@
 use super::gate_rom_recompile::{capture_preparation_score, CapturePreparationScore};
 use fn64_discover::boot_capture::{
     run_deterministic_boot_capture, BootCaptureConfigV1, BootCaptureReceiptV1,
-    BootCaptureViCadenceV2, BootInputScheduleV1, RspLaunchPolicyV1,
+    BootCaptureViCadenceV2, BootInputScheduleV1, RspLaunchPolicyV1, BOOT_CAPTURE_ANALOG_LADDER_V2,
     BOOT_CAPTURE_CADENCE_LADDER_V2, BOOT_CAPTURE_LADDER_V1, BOOT_CAPTURE_MENU_LADDER_V2,
     BOOT_CAPTURE_SCRIPTED_LADDER_V2,
 };
@@ -109,6 +109,7 @@ fn select(
     for tail in [
         &BOOT_CAPTURE_SCRIPTED_LADDER_V2[..],
         &BOOT_CAPTURE_CADENCE_LADDER_V2[..],
+        &BOOT_CAPTURE_ANALOG_LADDER_V2[..],
         &BOOT_CAPTURE_MENU_LADDER_V2[..],
     ] {
         let should_try_tail = best.is_none_or(|score| score.outside_all_mappings > 0);
@@ -326,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_navigation_only_runs_after_unresolved_cadence_attempts() {
+    fn menu_navigation_only_runs_after_unresolved_analog_attempt() {
         for (index, &cfg) in BOOT_CAPTURE_MENU_LADDER_V2.iter().enumerate() {
             let result = select(receipt, |r| {
                 Ok(if r.input_schedule == cfg.input_schedule {
@@ -335,15 +336,43 @@ mod tests {
                     score(1, 1)
                 })
             });
-            assert_eq!(result.attempts.len(), 9 + index);
-            assert_eq!(result.selected, Some((8 + index, receipt(cfg).unwrap())));
+            assert_eq!(result.attempts.len(), 10 + index);
+            assert_eq!(result.selected, Some((9 + index, receipt(cfg).unwrap())));
         }
         let mut count = 0;
         let result = select(receipt, |_| {
             count += 1;
-            Ok(if count == 8 { score(1, 0) } else { score(2, 2) })
+            Ok(if count == 9 { score(1, 0) } else { score(2, 2) })
         });
-        assert_eq!(result.attempts.len(), 8);
+        assert_eq!(result.attempts.len(), 9);
+    }
+
+    #[test]
+    fn async_graphics_analog_menu_only_runs_after_unresolved_cadence_rungs() {
+        let result = select(receipt, |r| {
+            Ok(
+                if r.rsp_launch_policy == RspLaunchPolicyV1::AsyncGraphicsV1 {
+                    score(0, 0)
+                } else {
+                    score(2, 2)
+                },
+            )
+        });
+        assert_eq!(
+            result.selected,
+            Some((8, receipt(BOOT_CAPTURE_ANALOG_LADDER_V2[0]).unwrap()))
+        );
+        let wire = serde_json::to_value(&result.attempts[8]).unwrap();
+        assert_eq!(wire["input_schedule"], "analog_menu_v1");
+        assert_eq!(wire["rsp_launch_policy"], "async_graphics_v1");
+        let stopped = select(receipt, |r| {
+            Ok(if r.vi_cadence.is_legacy() {
+                score(2, 2)
+            } else {
+                score(1, 0)
+            })
+        });
+        assert_eq!(stopped.attempts.len(), 8);
     }
 
     #[test]
@@ -382,6 +411,7 @@ mod tests {
             score(5, 5),
             score(2, 2),
             score(6, 6),
+            score(2, 2),
             score(2, 2),
             score(2, 2),
         ]

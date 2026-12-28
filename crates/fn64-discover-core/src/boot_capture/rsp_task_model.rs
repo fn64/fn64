@@ -1,7 +1,7 @@
 //! Capture-only RSP task model (`#765e`).
 //!
 //! Boot capture executes no RSP microcode. A CPU-launched RSP task is modeled
-//! as completing at the launch instruction boundary with no RDRAM side effects,
+//! as completing on the capture instruction clock with no RDRAM side effects,
 //! so capture can continue into code the guest loads after its first RSP frame.
 //!
 //! This module is private to `boot_capture`, and `fn64-runtime`,
@@ -42,6 +42,7 @@ pub(super) enum ModeledRspTaskKind {
 pub(super) enum RspModelFault {
     /// The `OSTask` type word in DMEM was never loaded by the CPU.
     TaskHeaderUnloaded,
+    GraphicsTaskInFlight,
     /// `OSTask.type` names a task whose RDRAM effects are not modeled.
     UnsupportedTaskType { raw_type: u32 },
     /// SP DMA would move RSP-produced (unknown) scratchpad words into RDRAM.
@@ -56,6 +57,7 @@ pub(super) enum RspModelFault {
 impl std::fmt::Display for RspModelFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::GraphicsTaskInFlight => write!(f, "SP halt or launch during modeled graphics execution"),
             Self::TaskHeaderUnloaded => {
                 write!(f, "RSP task launched before its OSTask header was loaded into DMEM")
             }
@@ -245,6 +247,9 @@ pub(super) struct SpRegisterFile {
     pending_dma: Option<SpDmaRequest>,
     modeled_tasks: u32,
     modeled_graphics_task_ran: bool,
+    graphics_quantum: Option<u64>,
+    sp_due: Option<u64>,
+    dp_due: Option<u64>,
 }
 
 impl SpRegisterFile {
@@ -258,6 +263,9 @@ impl SpRegisterFile {
             pending_dma: None,
             modeled_tasks: 0,
             modeled_graphics_task_ran: false,
+            graphics_quantum: None,
+            sp_due: None,
+            dp_due: None,
         }
     }
 
@@ -319,17 +327,61 @@ impl SpRegisterFile {
         self.readback_dram_addr = Some(dram);
     }
 
-    /// Apply an `SP_STATUS` write. Clearing `HALT` without also setting it
-    /// launches the loaded task, which this model completes immediately:
-    /// `HALT | BROKE | TASKDONE`, the SP interrupt when `INTR_ON_BREAK` is
-    /// set, and the DP interrupt for graphics tasks whose display list the
-    /// RDP would have finished.
+    pub(super) fn for_capture(config: super::BootCaptureConfigV1) -> Self {
+        let mut regs = Self::new();
+        if config.rsp_launch_policy == super::RspLaunchPolicyV1::AsyncGraphicsV1 {
+            // Capture policy, not measured hardware latency (HARDWARE-AMBIGUITY §70).
+            regs.graphics_quantum =
+                Some(u64::from(config.vi_cadence.instructions_per_vi_field()).div_ceil(256));
+        }
+        regs
+    }
+
+    fn finish_sp(&mut self, effect: &mut SpStatusWriteEffect) {
+        self.status |= SP_STATUS_HALT | SP_STATUS_BROKE | SP_STATUS_TASKDONE;
+        effect.raise_sp_interrupt |= self.status & SP_STATUS_INTR_ON_BREAK != 0;
+    }
+
+    fn invalidate_sp_outputs(&mut self, scratchpad: &mut SpScratchpad) {
+        scratchpad.forget_all();
+        self.readback_mem_addr = None;
+        self.readback_dram_addr = None;
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        now: u64,
+        scratchpad: &mut SpScratchpad,
+    ) -> SpStatusWriteEffect {
+        let mut effect = SpStatusWriteEffect::default();
+        if self.dp_due.is_some_and(|due| now >= due) {
+            self.dp_due = None;
+            effect.raise_dp_interrupt = true;
+        }
+        if self.sp_due.is_some_and(|due| now >= due) {
+            self.sp_due = None;
+            // CPU stores and DMA can reestablish words and readbacks after
+            // launch, but unmodeled microcode may overwrite them before SP stops.
+            self.invalidate_sp_outputs(scratchpad);
+            self.finish_sp(&mut effect);
+            // Equal stages and one active SP guarantee the previous DP has
+            // retired by this boundary, even for back-to-back launches.
+            debug_assert!(self.dp_due.is_none());
+            self.dp_due = Some(now + self.graphics_quantum.expect("scheduled graphics task"));
+        }
+        effect
+    }
+
     pub(super) fn write_status(
         &mut self,
         value: u32,
         scratchpad: &mut SpScratchpad,
+        now: u64,
     ) -> Result<SpStatusWriteEffect, RspModelFault> {
         let launch = value & 0x03 == 0x01;
+        if self.sp_due.is_some() && clear_set_pair(value, 1, 2).is_some() {
+            return Err(RspModelFault::GraphicsTaskInFlight);
+        }
         let task = if launch {
             Some(classify_loaded_task(scratchpad)?)
         } else {
@@ -360,17 +412,18 @@ impl SpRegisterFile {
             );
         }
         if let Some(kind) = task {
-            self.status |= SP_STATUS_HALT | SP_STATUS_BROKE | SP_STATUS_TASKDONE;
-            if self.status & SP_STATUS_INTR_ON_BREAK != 0 {
-                effect.raise_sp_interrupt = true;
+            let graphics = kind == ModeledRspTaskKind::Graphics;
+            self.modeled_graphics_task_ran |= graphics;
+            if let Some(quantum) = self.graphics_quantum.filter(|_| graphics) {
+                // A launch-store DP interrupt lets a preempting receiver clear
+                // busy before the launcher publishes it, losing the completion.
+                self.status &= !(SP_STATUS_HALT | SP_STATUS_BROKE | SP_STATUS_TASKDONE);
+                self.sp_due = Some(now + quantum);
+            } else {
+                self.finish_sp(&mut effect);
+                effect.raise_dp_interrupt = graphics;
             }
-            if kind == ModeledRspTaskKind::Graphics {
-                effect.raise_dp_interrupt = true;
-                self.modeled_graphics_task_ran = true;
-            }
-            scratchpad.forget_all();
-            self.readback_mem_addr = None;
-            self.readback_dram_addr = None;
+            self.invalidate_sp_outputs(scratchpad);
             self.modeled_tasks += 1;
         }
         Ok(effect)
@@ -421,13 +474,101 @@ mod tests {
     }
 
     #[test]
+    fn async_graphics_completion_forgets_in_flight_stores_and_dma_readback() {
+        let config = super::super::BootCaptureConfigV1 {
+            rsp_launch_policy: super::super::RspLaunchPolicyV1::AsyncGraphicsV1,
+            vi_cadence: super::super::BootCaptureViCadenceV2::Realistic250k,
+            ..Default::default()
+        };
+        let mut regs = SpRegisterFile::for_capture(config);
+        let mut sp = loaded(M_GFXTASK);
+        regs.write_status(0x105, &mut sp, 0).unwrap();
+        sp.write(0, 42);
+        sp.write(0x1000 / 4, 43);
+        regs.set_mem_addr(0x40);
+        regs.set_dram_addr(0x2000);
+        regs.queue_dma(7, SpDmaDirection::RdramToSp).unwrap();
+        let dma = regs.take_pending_dma().unwrap();
+        regs.complete_dma(dma);
+
+        assert_eq!(regs.advance(976, &mut sp), SpStatusWriteEffect::default());
+        assert_eq!(sp.read(0), Some(42));
+        assert_eq!(sp.read(0x1000 / 4), Some(43));
+        assert_eq!(regs.readback_mem_addr(), Some(0x48));
+        assert_eq!(regs.readback_dram_addr(), Some(0x2008));
+
+        assert!(regs.advance(977, &mut sp).raise_sp_interrupt);
+        assert_eq!(sp.read(0), None);
+        assert_eq!(sp.read(0x1000 / 4), None);
+        assert_eq!(regs.readback_mem_addr(), None);
+        assert_eq!(regs.readback_dram_addr(), None);
+
+        sp.write(0, 44);
+        assert!(regs.advance(1954, &mut sp).raise_dp_interrupt);
+        assert_eq!(sp.read(0), Some(44));
+    }
+
+    #[test]
+    fn async_graphics_status_and_pending_dp_are_independent() {
+        let config = super::super::BootCaptureConfigV1 {
+            rsp_launch_policy: super::super::RspLaunchPolicyV1::AsyncGraphicsV1,
+            ..Default::default()
+        };
+        let mut regs = SpRegisterFile::for_capture(config);
+        let mut sp = loaded(M_GFXTASK);
+        let done = SP_STATUS_HALT | SP_STATUS_BROKE | SP_STATUS_TASKDONE;
+        let none = SpStatusWriteEffect::default();
+        assert_eq!(regs.write_status(0x105, &mut sp, 10), Ok(none));
+        assert_eq!(regs.status() & done, 0);
+        assert_eq!(
+            regs.write_status(1, &mut sp, 11),
+            Err(RspModelFault::GraphicsTaskInFlight)
+        );
+        assert_eq!(regs.advance(141, &mut sp), none);
+        assert!(
+            regs.write_status(0x88, &mut sp, 141)
+                .unwrap()
+                .clear_sp_interrupt
+        );
+        assert_eq!(regs.advance(142, &mut sp), none); // INTR_ON_BREAK cleared before completion
+        assert_eq!(regs.status() & done, done);
+        let mut sp = loaded(M_GFXTASK);
+        assert_eq!(regs.write_status(0x105, &mut sp, 143), Ok(none));
+        assert_eq!(regs.advance(273, &mut sp), none);
+        assert_eq!(
+            regs.advance(274, &mut sp),
+            SpStatusWriteEffect {
+                raise_dp_interrupt: true,
+                ..none
+            }
+        );
+        assert_eq!(regs.status() & done, 0);
+        assert_eq!(
+            regs.advance(275, &mut sp),
+            SpStatusWriteEffect {
+                raise_sp_interrupt: true,
+                ..none
+            }
+        );
+        assert!(
+            regs.write_status(8, &mut sp, 276)
+                .unwrap()
+                .clear_sp_interrupt
+        );
+        assert!(regs.advance(407, &mut sp).raise_dp_interrupt);
+        assert_eq!(regs.advance(408, &mut sp), none);
+        let effect = regs.write_status(5, &mut loaded(M_AUDTASK), 409).unwrap();
+        assert!(effect.raise_sp_interrupt && !effect.raise_dp_interrupt);
+    }
+
+    #[test]
     fn graphics_task_completes_with_sp_and_dp_interrupts_and_forgets_scratchpad() {
         let mut regs = SpRegisterFile::new();
         let mut sp = loaded(M_GFXTASK);
         sp.write(0, 0x1234_5678);
         assert!(!regs.modeled_graphics_task_ran());
-        regs.write_status(0x0100, &mut sp).unwrap();
-        let effect = regs.write_status(0x0001 | 0x0004, &mut sp).unwrap();
+        regs.write_status(0x0100, &mut sp, 0).unwrap();
+        let effect = regs.write_status(0x0001 | 0x0004, &mut sp, 0).unwrap();
         assert!(effect.raise_sp_interrupt && effect.raise_dp_interrupt);
         assert!(regs.modeled_graphics_task_ran());
         assert_eq!(
@@ -444,7 +585,7 @@ mod tests {
     fn audio_task_raises_no_dp_interrupt() {
         let mut regs = SpRegisterFile::new();
         let mut sp = loaded(M_AUDTASK);
-        let effect = regs.write_status(0x0001, &mut sp).unwrap();
+        let effect = regs.write_status(0x0001, &mut sp, 0).unwrap();
         assert!(!effect.raise_dp_interrupt && !effect.raise_sp_interrupt);
         assert!(!regs.modeled_graphics_task_ran());
         assert_eq!((regs.readback_mem_addr(), regs.readback_dram_addr()), (None, None));
@@ -456,12 +597,12 @@ mod tests {
         for raw_type in [0, 3, 4, 7, 0xffff_ffff] {
             let mut sp = loaded(raw_type);
             assert_eq!(
-                regs.write_status(0x0001, &mut sp),
+                regs.write_status(0x0001, &mut sp, 0),
                 Err(RspModelFault::UnsupportedTaskType { raw_type })
             );
         }
         assert_eq!(
-            regs.write_status(0x0001, &mut cold()),
+            regs.write_status(0x0001, &mut cold(), 0),
             Err(RspModelFault::TaskHeaderUnloaded)
         );
         assert_eq!(regs.modeled_tasks(), 0);
@@ -488,7 +629,7 @@ mod tests {
     fn clearing_and_setting_halt_together_is_not_a_launch() {
         let mut regs = SpRegisterFile::new();
         let mut sp = cold();
-        assert!(regs.write_status(0x0003, &mut sp).is_ok());
+        assert!(regs.write_status(0x0003, &mut sp, 0).is_ok());
         assert_eq!(regs.modeled_tasks(), 0);
     }
 
@@ -552,7 +693,7 @@ mod tests {
         );
         // A modeled task invalidates readback until the next CPU SP DMA commits.
         let mut sp = loaded(M_GFXTASK);
-        regs.write_status(0x0001, &mut sp).unwrap();
+        regs.write_status(0x0001, &mut sp, 0).unwrap();
         assert_eq!((regs.readback_mem_addr(), regs.readback_dram_addr()), (None, None));
         regs.set_mem_addr(0x0040);
         regs.set_dram_addr(0x0020_0000);
@@ -571,10 +712,14 @@ mod tests {
     fn status_clear_and_set_together_change_nothing() {
         let mut regs = SpRegisterFile::new();
         let mut sp = cold();
-        regs.write_status(0x0100 | (1 << 10), &mut sp).unwrap();
+        regs.write_status(0x0100 | (1 << 10), &mut sp, 0).unwrap();
         let before = regs.status();
         let effect = regs
-            .write_status(0x0008 | 0x0010 | 0x0080 | 0x0100 | (1 << 9) | (1 << 10), &mut sp)
+            .write_status(
+                0x0008 | 0x0010 | 0x0080 | 0x0100 | (1 << 9) | (1 << 10),
+                &mut sp,
+                0,
+            )
             .unwrap();
         assert_eq!(regs.status(), before);
         assert_eq!(effect, SpStatusWriteEffect::default());

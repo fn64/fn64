@@ -219,7 +219,7 @@ pub enum MaterializationEvaluatorV1 {
     },
     /// Deterministic two-run guest-CPU boot capture with a non-neutral
     /// [`crate::boot_capture::BootInputScheduleV1`] or a non-legacy
-    /// [`crate::boot_capture::BootCaptureViCadenceV2`], extracting
+    /// [`crate::boot_capture::BootCaptureViCadenceV2`] or asynchronous graphics, extracting
     /// `[physical_start, physical_start + byte_len)` for `generation` from
     /// RDRAM. Domain-separated from `DeterministicBootCaptureV1` so V1 and V2
     /// evaluators can never collide.
@@ -346,6 +346,8 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
                 (crate::boot_capture::RspLaunchPolicyV1::CompleteModeledTasks, 0) => 4,
                 (crate::boot_capture::RspLaunchPolicyV1::StopAtFirstLaunch, _) => 5,
                 (crate::boot_capture::RspLaunchPolicyV1::CompleteModeledTasks, _) => 6,
+                // Invalid V1 combinations still need a distinct digest before rejection.
+                (crate::boot_capture::RspLaunchPolicyV1::AsyncGraphicsV1, _) => 9,
             }]);
             hash_u32(&mut hasher, instruction_budget);
             hash_u32(&mut hasher, physical_start);
@@ -372,10 +374,7 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
                     hasher.update([8, 1]);
                 }
             }
-            hasher.update([match rsp_launch_policy {
-                crate::boot_capture::RspLaunchPolicyV1::StopAtFirstLaunch => 0,
-                crate::boot_capture::RspLaunchPolicyV1::CompleteModeledTasks => 1,
-            }]);
+            hasher.update([rsp_launch_policy.identity_tag()]);
             hasher.update([input_schedule.identity_tag()]);
             hash_u32(&mut hasher, instruction_budget);
             hash_u32(&mut hasher, physical_start);

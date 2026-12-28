@@ -213,12 +213,19 @@ class Results:
             if report["gate_input"] == "cold":
                 check(report["boot_capture_rsp_modeled_tasks"] == 0)
             expected_keys.add("gate_input")
+        if "boot_capture_rsp_launch_policy" in report:
+            check(
+                current
+                and report.get("gate_input") == "capture"
+                and report["boot_capture_rsp_launch_policy"] == "async_graphics_v1"
+            )
+            expected_keys.add("boot_capture_rsp_launch_policy")
         if "boot_capture_input_schedule" in report:
             check(
                 current
                 and report.get("gate_input") == "capture"
                 and report["boot_capture_input_schedule"] in (
-                    "title_advance_v1", "menu_confirm_v1", "menu_navigate_v1"
+                    "title_advance_v1", "analog_menu_v1", "menu_confirm_v1", "menu_navigate_v1"
                 )
             )
             expected_keys.add("boot_capture_input_schedule")

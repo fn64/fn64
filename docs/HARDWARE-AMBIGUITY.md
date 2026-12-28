@@ -2559,3 +2559,28 @@ that path.
 - **Capture.** Count retired instructions between consecutive VI interrupts on
   hardware across a boot and its title screen, with and without a software
   audio mixer running, and report the distribution, not one mean.
+
+## 70. When modeled graphics tasks complete during boot capture
+
+- **Decision.** The opt-in `AsyncGraphicsV1` policy in
+  `crates/fn64-discover-core/src/boot_capture/rsp_task_model.rs` gives SP and
+  DP one stage each. A stage lasts one 256th of a capture VI field rounded
+  up to whole instructions (132 or 977). SP starts on the launch store and
+  DP starts at the first execution boundary that retires SP. Only graphics
+  uses this timing. It leaves room for a short guest launch sequence to
+  publish its bookkeeping before the completion receiver can preempt it.
+- **Alternatives.** The original policy completes both stages on the store.
+  Delaying just the interrupts still exposes completion to status polling.
+  A single joint deadline cannot expose a finished SP with DP still pending.
+- **Sources and limits.** The libultra manual sections `osSpTaskLoad`,
+  `osSpTaskStartGo` and `osSetEventMesg` describe the launch and distinct
+  events. The capture clock in entry 69 supplies no microcode cost. Equal
+  stages and their duration are search parameters, with no hardware timing
+  claim. The synthetic preempting-receiver test and private capture traces
+  demonstrate the ordering difference.
+- **Affected boots.** A DP receiver may run before the launcher publishes
+  its busy flag under immediate completion. Only explicit asynchronous
+  captures change. Replay binds this choice and guards live executable bytes.
+- **Capture.** Record SP status and independently timestamp SP and DP
+  interrupts relative to launch and VI on hardware across display-list
+  sizes, including back-to-back submissions.
