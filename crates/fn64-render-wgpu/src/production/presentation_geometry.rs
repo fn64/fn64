@@ -4,7 +4,7 @@ mod detail;
 mod gpu_compose;
 mod host_draw;
 mod replay;
-mod trace;
+pub(super) mod trace;
 mod worker;
 
 pub use gpu_compose::GpuComposedImage;
@@ -847,6 +847,7 @@ struct PublishedGeometry {
     scale: PresentationGeometryScale,
     mode: PresentationComposeMode,
     seed: Arc<Vec<u8>>,
+    lineage: Arc<replay::Lineage>,
     draws: Arc<Vec<Op>>,
 }
 
@@ -922,17 +923,38 @@ impl LiveGeometry {
         let plan = plan?;
         let (stamp, _) = self.requested()?;
         if plan.stamp != stamp || plan.is_empty() {
+            let reason = if plan.stamp != stamp {
+                trace::Kind::StalePlan
+            } else {
+                trace::Kind::EmptyPlan
+            };
+            trace::producer(&submission, reason, None, plan.stamp, stamp);
             return None;
         }
         let inputs = if plan.draws() {
-            let tmem = tmem?;
-            if triangles.len() != plan.triangles() || tmem.len() != triangles.len() {
+            let Some(tmem) = tmem.filter(|tiles| {
+                triangles.len() == plan.triangles() && tiles.len() == triangles.len()
+            }) else {
+                trace::producer(
+                    &submission,
+                    trace::Kind::MissingInput,
+                    None,
+                    plan.triangles() as u64,
+                    triangles.len() as u64,
+                );
                 return None;
-            }
+            };
             DrawInputs::new(triangles.into_owned(), &tmem, plan.tiles())
         } else {
             DrawInputs::new(Vec::new(), &[], Vec::new())
         };
+        trace::producer(
+            &submission,
+            trace::Kind::Prepared,
+            None,
+            plan.triangles() as u64,
+            trace::NONE,
+        );
         Some(PreparedMember(
             submission,
             PreparedGeometry {
@@ -1017,6 +1039,7 @@ impl CommittedGeometry {
             })
             .collect();
         if let Err(loss) = self.histories.commit(
+            &submission,
             packet.as_ref().map(|packet| (&packet.plan, &packet.inputs)),
             targets,
         ) {
@@ -1031,6 +1054,13 @@ impl CommittedGeometry {
         preparation: &mut LiveGeometry,
         submission: SubmissionIdentity,
     ) {
+        trace::producer(
+            &submission,
+            trace::Kind::NoColorTarget,
+            None,
+            trace::NONE,
+            trace::NONE,
+        );
         preparation.pending.remove(&submission);
     }
 }
@@ -1097,7 +1127,6 @@ enum FramebufferMatch {
     },
 }
 
-#[cfg(test)]
 fn physical_bytes_match(
     key: ColorTargetKey,
     rows: std::ops::Range<u32>,
@@ -1133,7 +1162,7 @@ fn physical_bytes_match(
 ///   closed (`Changed`).
 fn classify_physical_framebuffer_match(
     key: ColorTargetKey,
-    rows: std::ops::Range<u32>,
+    rows: std::iter::StepBy<std::ops::Range<u32>>,
     cols: std::ops::Range<u32>,
     bytes: &[u8],
     memory: &fn64_runtime::PhysicalRdramRead<'_>,
@@ -1149,30 +1178,20 @@ fn classify_physical_framebuffer_match(
     let bpp = key.format().bytes_per_pixel();
     let row_stride = width * bpp;
     let base = key.address().get();
-    let sampled_rows = rows.end.saturating_sub(rows.start);
+    let sampled_rows = rows.len() as u32;
     let sampled_cols = cols.end.saturating_sub(cols.start);
     let sampled_pixels = sampled_rows.saturating_mul(sampled_cols);
     if sampled_pixels == 0 {
         return FramebufferMatch::Exact;
     }
 
-    // Fast path: full-width 4-byte-aligned scan with zero allocations.
-    if cols.start == 0 && cols.end == width {
-        let start = base + rows.start * row_stride;
-        let slice = &bytes[(rows.start * row_stride) as usize..(rows.end * row_stride) as usize];
-        let exact = if start.is_multiple_of(4) && slice.len().is_multiple_of(4) {
-            slice.chunks_exact(4).enumerate().all(|(i, b)| {
-                memory.read_u32(fn64_runtime::RdramAddr::from_offset(start + i as u32 * 4))
-                    == u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-            })
-        } else {
-            slice.iter().enumerate().all(|(i, b)| {
-                memory.read_u8(fn64_runtime::RdramAddr::from_offset(start + i as u32)) == *b
-            })
-        };
-        if exact {
-            return FramebufferMatch::Exact;
-        }
+    if cols.start == 0
+        && cols.end == width
+        && rows
+            .clone()
+            .all(|row| physical_bytes_match(key, row..row + 1, bytes, memory))
+    {
+        return FramebufferMatch::Exact;
     }
 
     // Slow path: pixel-exact diff over the sampled rectangle with early exit
@@ -1249,41 +1268,33 @@ impl CommittedGeometry {
             return Err(PresentationFallbackDiagnostic::ScanoutBlanked);
         }
         let banks = self.histories.banks_mut();
-        trace::record_scanout(field, regs, banks.len());
+        let mode = stamp_mode(stamp);
+        trace::record_scanout(field, regs, banks, scale, mode);
         let bank = banks
             .iter_mut()
             .filter(|bank| {
                 bank.key.address().get() <= regs.origin()
                     && regs.origin() < bank.key.range().end()
-                    && bank.key.extent().width() == regs.width()
+                    && detail::row_step(regs, bank.key.extent().width()).is_some()
             })
             // Declared extents can overlap; the nearest base owns the origin.
             .max_by_key(|bank| bank.key.address().get())
             .ok_or(self.last_diagnostic)?;
         bank.presented = true;
-        trace::record_target(vi.noise_seed, bank.key, bank.ops.len());
-        let mode = stamp_mode(stamp);
+        let geometry = bank.snapshot(scale, mode);
+        trace::record_target(vi.noise_seed, bank.key, geometry.draws.len());
         extents(bank.key, scale).ok_or(PresentationFallbackDiagnostic::ScanoutExtentTooLarge)?;
-        if let Err(rejection) = detail::check_support(field, bank.key, scale.factor(), mode) {
-            return Err(PresentationFallbackDiagnostic::from_scanout(rejection));
-        }
+        let mapping = detail::check_support(field, bank.key, scale.factor(), mode)
+            .map_err(PresentationFallbackDiagnostic::from_scanout)?;
         // Nothing the RDP drew is on screen: guest pixels are the image.
-        if bank.ops.is_empty() {
+        if geometry.draws.is_empty() {
             return Err(PresentationFallbackDiagnostic::HistoryEmpty);
         }
-        let geometry = PublishedGeometry {
-            key: bank.key,
-            generation: bank.generation,
-            scale,
-            mode,
-            seed: Arc::clone(&bank.seed),
-            draws: Arc::clone(&bank.ops),
-        };
         let resident = self
             .histories
             .published(geometry.key)
             .ok_or(PresentationFallbackDiagnostic::AwaitingPublishedTarget)?;
-        let rows = detail::source_rows(field, geometry.key);
+        let rows = mapping.source_rows();
         let cols = detail::source_cols(field, geometry.key);
         let cpu_overlay_dirty = match classify_physical_framebuffer_match(
             geometry.key,
@@ -1419,14 +1430,88 @@ fn open_worker_pipeline(
     }
 }
 
-/// The last raster, resident in the pipeline's retained span color. A later
-/// field of the same scene composes against it without rasterizing again.
-struct CachedRaster {
-    stamp: u64,
-    key: ColorTargetKey,
+// RGBA8 + Depth32Float, one single-sample pair and optionally four
+// unresolved samples. Include the active bank in both limits.
+const MAX_REPLAY_BANKS: usize = 2;
+const MAX_ATTACHMENT_BYTES: u64 = 384 * 1024 * 1024;
+const _: () = assert!(MAX_RASTER_PIXELS * 40 <= MAX_ATTACHMENT_BYTES);
+
+fn attachment_bytes(extent: TriangleTargetExtent, msaa: PresentationMsaa) -> u64 {
+    let samples = if msaa == PresentationMsaa::X4 { 5 } else { 1 };
+    u64::from(extent.width) * u64::from(extent.height) * 8 * samples
+}
+
+struct RasterPrefix {
     generation: u64,
-    draws: Arc<Vec<Op>>,
-    color: wgpu::Texture,
+    lineage: Arc<replay::Lineage>,
+    seed: Arc<Vec<u8>>,
+    ops: usize,
+}
+
+impl RasterPrefix {
+    fn new(geometry: &PublishedGeometry) -> Self {
+        Self {
+            generation: geometry.generation,
+            lineage: Arc::clone(&geometry.lineage),
+            seed: Arc::clone(&geometry.seed),
+            ops: geometry.draws.len(),
+        }
+    }
+
+    fn matches(&self, geometry: &PublishedGeometry) -> bool {
+        // Generation gaps between worker jobs are normal. Publication
+        // replaces the lineage on any gap in the actual target writes.
+        self.generation <= geometry.generation
+            && self.ops <= geometry.draws.len()
+            && Arc::ptr_eq(&self.lineage, &geometry.lineage)
+            && Arc::ptr_eq(&self.seed, &geometry.seed)
+    }
+}
+
+struct CachedRaster {
+    epoch: worker::Epoch,
+    key: ColorTargetKey,
+    bytes: u64,
+    prefix: Option<RasterPrefix>,
+    span: crate::targets::ReplaySpan,
+}
+
+#[derive(Default)]
+struct RasterCache(Vec<CachedRaster>);
+
+impl RasterCache {
+    fn fits(banks: usize, allocated: u64, incoming: u64) -> bool {
+        banks < MAX_REPLAY_BANKS && allocated + incoming <= MAX_ATTACHMENT_BYTES
+    }
+
+    fn store(&mut self, bank: CachedRaster) {
+        debug_assert!(Self::fits(
+            self.0.len(),
+            self.0.iter().map(|bank| bank.bytes).sum(),
+            bank.bytes
+        ));
+        self.0.push(bank);
+    }
+
+    fn take(
+        &mut self,
+        epoch: worker::Epoch,
+        key: ColorTargetKey,
+        bytes: u64,
+    ) -> Option<CachedRaster> {
+        self.0.retain(|bank| bank.epoch == epoch);
+        if let Some(index) = self.0.iter().position(|bank| bank.key == key) {
+            return Some(self.0.remove(index));
+        }
+        while !Self::fits(
+            self.0.len(),
+            self.0.iter().map(|bank| bank.bytes).sum(),
+            bytes,
+        ) {
+            self.0.remove(0);
+        }
+        None
+    }
 }
 
 fn worker_renderer(
@@ -1434,7 +1519,7 @@ fn worker_renderer(
 ) -> impl FnMut(worker::Job) -> (fn64_render::PresentedPostViField, Option<gpu_compose::Submission>) {
     let mut pipe: Option<Result<Box<crate::TrianglePipelineRenderer>, Refusal>> = None;
     let mut composer: Option<gpu_compose::GpuComposer> = None;
-    let mut cached: Option<CachedRaster> = None;
+    let mut cache = RasterCache::default();
     move |job| {
         let worker::Job {
             epoch,
@@ -1448,7 +1533,7 @@ fn worker_renderer(
                 .get_or_insert_with(|| open_worker_pipeline(&shared))
                 .as_mut()
                 .map_err(|err| *err)?;
-            let (_, extent) =
+            let (guest, extent) =
                 extents(geometry.key, geometry.scale).ok_or(Refusal::UnsupportedScanout)?;
             if pipeline.geometry_span_key().is_some()
                 || !pipeline.supports_geometry_replay_extent(extent)
@@ -1504,43 +1589,51 @@ fn worker_renderer(
                 visible,
                 native_overlay_mask.as_deref(),
             );
-            let reuse = !shared.raster_reuse_disabled.load(Ordering::Acquire)
-                && cached.as_ref().is_some_and(|cached| {
-                    cached.stamp == epoch.scale
-                        && cached.key == geometry.key
-                        && cached.generation == geometry.generation
-                        && Arc::ptr_eq(&cached.draws, &geometry.draws)
-                });
-            if reuse {
-                trace::record(trace::Kind::Raster, native.presentation().noise_seed, 0, 1);
+            let msaa = stamp_msaa(epoch.scale);
+            let bytes = attachment_bytes(extent, msaa);
+            let cached = cache.take(epoch, geometry.key, bytes);
+            let allow_reuse = cpu_overlay_dirty.is_none()
+                && !shared.raster_reuse_disabled.load(Ordering::Acquire);
+            let first = cached
+                .as_ref()
+                .and_then(|bank| bank.prefix.as_ref())
+                .filter(|prefix| allow_reuse && prefix.matches(&geometry))
+                .map_or(0, |prefix| prefix.ops);
+            let suffix = &geometry.draws[first..];
+            #[cfg(all(test, feature = "host-gpu-tests"))]
+            shared
+                .replayed_ops
+                .fetch_add(suffix.len() as u64, Ordering::Relaxed);
+            let draws = host_draw::collect(suffix, guest, scale, stamp_sprite_filter(epoch.scale));
+            let tick = native.presentation().noise_seed;
+            let span = if draws.fixtures.is_empty() && first != 0 {
+                let span = cached.expect("prefix has a resident span").span;
+                trace::record(trace::Kind::Raster, tick, 0, 1);
                 if pipeline.poisoned().is_some() {
                     return Err(Refusal::GpuRenderFailed);
                 }
-                submission = Some(composer.submit(&cached.as_ref().unwrap().color, &prepared));
+                submission = Some(composer.submit(span.color(), &prepared));
+                span
             } else {
-                // The next raster overwrites the retained span color in place.
-                cached = None;
-                let guest = extents(geometry.key, geometry.scale)
-                    .map(|(guest, _)| guest)
-                    .ok_or(Refusal::UnsupportedScanout)?;
-                // Only this host-resolution raster resamples sprites.
-                let draws = host_draw::collect(
-                    &geometry.draws,
-                    guest,
-                    scale,
-                    stamp_sprite_filter(epoch.scale),
-                );
-                let expanded;
-                let seed = match uniform_seed(&geometry) {
-                    Some(rgba) => crate::targets::GeometrySpanSeed::Uniform(rgba),
-                    None => {
-                        expanded = expand_seed(&geometry, scale);
-                        crate::targets::GeometrySpanSeed::Pixels(&expanded)
-                    }
-                };
-                pipeline.begin_geometry_span(geometry.key, extent, seed);
+                if draws.fixtures.is_empty() {
+                    return Err(Refusal::AwaitingPublishedTarget);
+                }
+                if let Some(bank) = cached {
+                    pipeline.resume_replay(bank.span);
+                }
+                if first == 0 {
+                    pipeline.reset_geometry_span();
+                    let expanded;
+                    let seed = match uniform_seed(&geometry) {
+                        Some(rgba) => crate::targets::GeometrySpanSeed::Uniform(rgba),
+                        None => {
+                            expanded = expand_seed(&geometry, scale);
+                            crate::targets::GeometrySpanSeed::Pixels(&expanded)
+                        }
+                    };
+                    pipeline.begin_geometry_span(geometry.key, extent, seed);
+                }
                 let raster_started = trace::armed().then(std::time::Instant::now);
-                let msaa = stamp_msaa(epoch.scale);
                 let result = WgpuBackend::submit_presentation_geometry_resident(
                     pipeline,
                     &draws,
@@ -1552,30 +1645,31 @@ fn worker_renderer(
                         submission = Some(composer.encode(encoder, color, &prepared));
                     },
                 );
-                pipeline.reset_geometry_span();
+                let span = pipeline.suspend_replay();
                 if let Some(started) = raster_started {
                     trace::record(
                         trace::Kind::Raster,
-                        native.presentation().noise_seed,
+                        tick,
                         started.elapsed().as_nanos() as u64,
-                        0,
+                        if first == 0 { 0 } else { 2 },
                     );
                 }
-                let color = result.map_err(|error| {
+                result.map_err(|error| {
                     if trace::armed() {
                         eprintln!("[fn64-geometry-trace] raster refused: {error}");
                     }
                     shared.record_fallback(PresentationFallbackDiagnostic::GpuRenderFailed);
                     Refusal::GpuRenderFailed
                 })?;
-                cached = Some(CachedRaster {
-                    stamp: epoch.scale,
-                    key: geometry.key,
-                    generation: geometry.generation,
-                    draws: Arc::clone(&geometry.draws),
-                    color,
-                });
-            }
+                span
+            };
+            cache.store(CachedRaster {
+                epoch,
+                key: geometry.key,
+                bytes,
+                span,
+                prefix: allow_reuse.then(|| RasterPrefix::new(&geometry)),
+            });
             fn64_render::PresentationGeometry::resident(
                 tables.origin,
                 scale,
@@ -1593,6 +1687,28 @@ fn worker_renderer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replay_attachment_budget_counts_both_banks_and_unresolved_samples() {
+        let extent = TriangleTargetExtent {
+            width: 2560,
+            height: 1920,
+        };
+        let single = attachment_bytes(extent, PresentationMsaa::Off);
+        let sampled = attachment_bytes(extent, PresentationMsaa::X4);
+        assert_eq!(sampled, single * 5);
+        assert!(RasterCache::fits(1, sampled, sampled));
+        assert!(!RasterCache::fits(2, 2 * single, single));
+        let largest = attachment_bytes(
+            TriangleTargetExtent {
+                width: 4096,
+                height: 2048,
+            },
+            PresentationMsaa::X4,
+        );
+        assert!(RasterCache::fits(0, 0, largest));
+        assert!(!RasterCache::fits(1, sampled, largest));
+    }
+
     #[test]
     fn toggling_back_invalidates_the_previous_field() {
         let state = LiveGeometry::default();
@@ -1856,7 +1972,7 @@ mod tests {
         assert!(matches!(
             classify_physical_framebuffer_match(
                 key,
-                0..3,
+                (0..3).step_by(1),
                 0..8,
                 &bytes,
                 &fn64_runtime::PhysicalRdramRead::from_storage(&storage)
@@ -1868,7 +1984,7 @@ mod tests {
         assert!(matches!(
             classify_physical_framebuffer_match(
                 key,
-                0..3,
+                (0..3).step_by(1),
                 0..7,
                 &bytes,
                 &fn64_runtime::PhysicalRdramRead::from_storage(&storage)
@@ -1880,7 +1996,7 @@ mod tests {
         storage[(0x100 + 16 + 4) ^ 3] ^= 0xff; // (x=2, y=1) -> idx 10
         match classify_physical_framebuffer_match(
             key,
-            0..3,
+            (0..3).step_by(1),
             0..7,
             &bytes,
             &fn64_runtime::PhysicalRdramRead::from_storage(&storage),
@@ -1901,7 +2017,7 @@ mod tests {
         assert!(matches!(
             classify_physical_framebuffer_match(
                 key,
-                0..3,
+                (0..3).step_by(1),
                 0..7,
                 &bytes,
                 &fn64_runtime::PhysicalRdramRead::from_storage(&storage)

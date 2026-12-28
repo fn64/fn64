@@ -1011,7 +1011,7 @@ note = "Defaults-on kill switch for the fused sparse-checkpoint path (env_defaul
 
 [FN64_GEOMETRY_TRACE]
 class = "diagnostic"
-note = "Path for an opt-in per-field TSV of scanout, target, queue, GPU retirement, playback selection and recovery events joined on the VI tick. When unset, each probe costs one OnceLock read. See fn64-render-wgpu presentation_geometry/trace.rs for columns."
+note = "Path for an opt-in TSV of producer decisions by submission and scanout candidates, targets, queue, GPU retirement, playback selection and recovery by VI tick. When unset, each probe costs one OnceLock read. See fn64-render-wgpu presentation_geometry/trace.rs for columns."
 
 [FN64_GPU_TRIANGLE_DRAW]
 class = "diagnostic"

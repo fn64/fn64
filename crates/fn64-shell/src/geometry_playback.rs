@@ -168,6 +168,7 @@ impl Recovery {
 }
 
 struct QueuedField {
+    ordinal: u64,
     native: PresentedPostViField,
     refusal: Option<PresentationGeometryUnavailable>,
 }
@@ -270,7 +271,7 @@ impl GeometryPlayback {
 
     pub fn select(
         &mut self,
-        current: Option<&PresentedPostViField>,
+        current: Option<(&PresentedPostViField, u64)>,
         completed: Option<PresentedPostViField>,
         scale: u32,
         crop: u32,
@@ -283,7 +284,7 @@ impl GeometryPlayback {
         let tick = |field: &PresentedPostViField| field.presentation().noise_seed;
         let none = u64::MAX;
         let prior_tick = self.pending.as_ref().map_or(none, |q| tick(&q.native));
-        let current_tick = current.map_or(none, tick);
+        let current_tick = current.map_or(none, |(field, _)| tick(field));
         let completed_tick = completed.as_ref().map_or(none, tick);
         let mut completion = if completed.is_some() { 7 } else { 0 };
         let choice = self.select_traced(
@@ -332,7 +333,7 @@ impl GeometryPlayback {
     #[allow(clippy::too_many_arguments)]
     fn select_traced(
         &mut self,
-        current: Option<&PresentedPostViField>,
+        current: Option<(&PresentedPostViField, u64)>,
         completed: Option<PresentedPostViField>,
         scale: u32,
         crop: u32,
@@ -351,7 +352,7 @@ impl GeometryPlayback {
             self.mode = Some(mode);
         }
         use PresentationGeometryUnavailable as Reason;
-        let Some(current) = current else {
+        let Some((current, ordinal)) = current else {
             if self.pending.is_some() {
                 self.held += 1;
                 return FrameChoice::Hold;
@@ -361,6 +362,7 @@ impl GeometryPlayback {
 
         let tick = |field: &PresentedPostViField| field.presentation().noise_seed;
         let next = QueuedField {
+            ordinal,
             native: current.share_native_field(),
             refusal: current
                 .presentation_geometry()
@@ -371,6 +373,7 @@ impl GeometryPlayback {
             self.eligible += 1;
         }
         let Some(QueuedField {
+            ordinal: prior,
             native: due,
             refusal,
         }) = self.pending.replace(next)
@@ -393,9 +396,10 @@ impl GeometryPlayback {
 
         // Keep exactly one offered field, including its original pixels. A
         // resize or skipped retrace must never stage the old size or timeline.
-        let elapsed = tick(current).checked_sub(tick(&due));
+        // The interlaced comparator can alternate long and short fields.
         if (current.width(), current.height()) != (due.width(), due.height())
-            || elapsed.is_none_or(|d| d == 0 || d > interval.saturating_mul(MAX_LAG_FIELDS as u64))
+            || tick(current) <= tick(&due)
+            || ordinal.checked_sub(prior) != Some(MAX_LAG_FIELDS as u64)
         {
             let current_tick = tick(current);
             self.displayed_tick = Some(current_tick);
@@ -519,7 +523,14 @@ pub(crate) mod tests {
                     PresentationGeometryUnavailable::UnsupportedTask,
                 ));
             }
-            let choice = buffer.select(Some(&current), ready, 2, 1, CameraAspect::Original, 10);
+            let choice = buffer.select(
+                Some((&current, i as u64)),
+                ready,
+                2,
+                1,
+                CameraAspect::Original,
+                10,
+            );
             if !matches!(choice, FrameChoice::Hold) {
                 switches += usize::from(last != enhanced(&choice));
                 last = enhanced(&choice);
@@ -527,6 +538,67 @@ pub(crate) mod tests {
             ready = (kind == b'G').then(|| complete(&current));
         }
         switches
+    }
+
+    #[test]
+    fn alternating_interlaced_deadlines_prime_without_extending_the_queue() {
+        let mut buffer = GeometryPlayback::default();
+        let mut tick = 0;
+        let mut previous = None;
+        for i in 0..=8 {
+            let current = field(tick);
+            let choice = buffer.select(
+                Some((&current, i)),
+                previous.as_ref().map(complete),
+                2,
+                1,
+                CameraAspect::Original,
+                1_564_063,
+            );
+            assert_eq!(enhanced(&choice), i == 8);
+            assert_eq!(buffer.recovery.consecutive, i as u16);
+            previous = Some(current);
+            tick += if i % 2 == 0 { 1_570_011 } else { 1_558_115 };
+        }
+    }
+
+    #[test]
+    fn retrace_discontinuities_discard_matching_completions() {
+        for (ordinal, tick, resize, interval) in [
+            (4, 30, false, 10),
+            (2, 30, false, 10),
+            (3, 20, false, 10),
+            (3, 19, false, 10),
+            (3, 30, true, 10),
+            (3, 30, false, 11),
+        ] {
+            let mut playback = GeometryPlayback::default();
+            let a = field(10);
+            let b = field(20);
+            choose(&mut playback, &a, None);
+            choose(&mut playback, &b, Some(complete(&a)));
+            assert_eq!(playback.recovery.consecutive, 1);
+            let c = if resize {
+                let mut presentation = field(tick).presentation();
+                let mut words = presentation.scanout.registers().unwrap().words();
+                words[9] = 4;
+                presentation.scanout =
+                    ViScanoutState::Registers(ViScanoutRegisters::from_words(words));
+                PresentedPostViField::rgba8888(presentation, 4, 2, vec![0; 32]).unwrap()
+            } else {
+                field(tick)
+            };
+            let choice = playback.select(
+                Some((&c, ordinal)),
+                Some(complete(&b)),
+                2,
+                1,
+                CameraAspect::Original,
+                interval,
+            );
+            assert!(matches!(choice, FrameChoice::Current));
+            assert_eq!(playback.recovery.consecutive, 0);
+        }
     }
 
     #[test]
@@ -544,7 +616,14 @@ pub(crate) mod tests {
         current: &PresentedPostViField,
         result: Option<PresentedPostViField>,
     ) -> FrameChoice {
-        buffer.select(Some(current), result, 2, 1, CameraAspect::Original, 10)
+        buffer.select(
+            Some((current, current.presentation().noise_seed / 10)),
+            result,
+            2,
+            1,
+            CameraAspect::Original,
+            10,
+        )
     }
 
     #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
@@ -689,7 +768,7 @@ pub(crate) mod tests {
         choose(&mut buffer, &old, None);
         assert!(matches!(
             buffer.select(
-                Some(&now),
+                Some((&now, 2)),
                 Some(complete(&old)),
                 2,
                 1,
@@ -700,7 +779,7 @@ pub(crate) mod tests {
         ));
         assert!(matches!(
             buffer.select(
-                Some(&field(50)),
+                Some((&field(50), 5)),
                 Some(complete(&now)),
                 2,
                 1,
@@ -779,7 +858,7 @@ pub(crate) mod tests {
                       code: &mut u8| {
             *code = if result.is_some() { 7 } else { 0 };
             buffer.select_traced(
-                Some(&frames[i]),
+                Some((&frames[i], i as u64)),
                 result,
                 2,
                 1,

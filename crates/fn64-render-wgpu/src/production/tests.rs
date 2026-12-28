@@ -876,7 +876,7 @@ fn assert_close_rgba8_channels(observed: [u8; 4], expected: [u8; 4], tolerance: 
 /// module doc) rather than a wire-decoded fixture -- this test only
 /// needs two draws with disjoint, independently-checkable pixel
 /// coverage, not a real command-stream decode.
-fn half_covering_triangle(left: f32, right: f32, shade: f32) -> RetrievedTriangleDraw {
+pub(super) fn half_covering_triangle(left: f32, right: f32, shade: f32) -> RetrievedTriangleDraw {
     RetrievedTriangleDraw {
         combiner_constants: Default::default(),
         vertices: [

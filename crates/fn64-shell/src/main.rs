@@ -3807,7 +3807,9 @@ mod game {
                             .take_completed_for_within(due, std::time::Duration::from_millis(2))
                     });
                 self.geometry_playback.select(
-                    presented_post_vi.as_ref(),
+                    presented_post_vi.as_ref().map(|field| {
+                        (field, self.last_presented_post_vi_generation.unwrap().get())
+                    }),
                     completed,
                     requested,
                     self.video.overscan,

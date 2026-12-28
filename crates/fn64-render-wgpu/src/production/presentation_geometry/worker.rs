@@ -49,6 +49,8 @@ pub(super) struct Shared {
     changed: Condvar,
     thread: OnceLock<thread::Thread>,
     pub raster_reuse_disabled: AtomicBool,
+    #[cfg(all(test, feature = "host-gpu-tests"))]
+    pub replayed_ops: AtomicU64,
     pub vi_edge_blanking: AtomicBool,
     pub shared_device: Mutex<super::DeviceSlot>,
     pub last_fallback: Mutex<Option<PresentationFallbackDiagnostic>>,
@@ -461,6 +463,7 @@ mod tests {
                 mode: super::super::PresentationComposeMode::Direct,
                 seed: Default::default(),
                 draws: Default::default(),
+                lineage: Default::default(),
             },
             cpu_overlay_dirty: None,
         }

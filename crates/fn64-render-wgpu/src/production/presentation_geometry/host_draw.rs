@@ -502,6 +502,68 @@ mod tests {
     }
 
     #[test]
+    fn shared_diagonal_probe_preserves_stw_depth_blend_and_scissor() {
+        let mut a = crate::production::tests::half_covering_triangle(0., 320., 0.5);
+        a.other_mode = crate::OtherMode::from_wire(1 << 19, (1 << 22) | 0x4030);
+        a.scissor = Some(crate::targets::RdpScissorRect::from_wire_quarter_pixels(
+            0, 1, 2, 1279, 958,
+        ));
+        let vertex = |x, y, w| fn64_render::NeutralTriangleVertex {
+            x,
+            y,
+            z: 0.375,
+            w,
+            texcoord: [x, y],
+            color: [0.5; 4],
+        };
+        let top = vertex(320., 0., 2.);
+        let bottom = vertex(0., 240., 4.);
+        a.vertices = [vertex(0., 0., 1.), bottom, top];
+        let mut b = a.clone();
+        b.vertices = [top, bottom, vertex(320., 240., 1.)];
+        b.vertices[1].x = 320. - (87_381. / 65_536.) * 240.;
+        assert_ne!(a.vertices[1].x, b.vertices[1].x);
+        let inputs = DrawInputs::untextured(vec![a, b]);
+        for scale in [2, 4] {
+            let raster = Raster {
+                guest: TriangleTargetExtent {
+                    width: 320,
+                    height: 240,
+                },
+                scale,
+                sprite_filter: PresentationSpriteFilter::Off,
+            };
+            let mut output = HostReplay::default();
+            for i in 0..2 {
+                raster.draw(&mut output, &inputs, i, false);
+                let state = &output.states[i];
+                let fixture = &output.fixtures[i];
+                assert_eq!(
+                    Some(state.scissor),
+                    raster.draw_scissor(inputs.triangles[i].scissor)
+                );
+                assert!(state.depth_write);
+                assert_eq!(state.compare, HostDepthCompare::Nearer);
+                assert_ne!(state.words[0] & FORCE_BLEND, 0);
+                assert_eq!(
+                    fixture.blend_params.cycle0.m,
+                    crate::BlendColorInput::Framebuffer
+                );
+                for (pre, post) in inputs.triangles[i].vertices.iter().zip(&fixture.vertices) {
+                    assert_eq!(post.position, [pre.x.round(), pre.y, pre.z, pre.w]);
+                    assert_eq!(post.uv, pre.texcoord.map(|v| v * 32.));
+                }
+            }
+            for (left, right) in [(1, 1), (2, 0)] {
+                let a = output.fixtures[0].vertices[left];
+                let b = output.fixtures[1].vertices[right];
+                assert_eq!(a.position, b.position);
+                assert_eq!(a.uv, b.uv);
+            }
+        }
+    }
+
+    #[test]
     fn draw_scissor_preserves_quarter_pixel_boundaries_at_2x_and_4x() {
         let raster_4x = Raster {
             guest: TriangleTargetExtent {

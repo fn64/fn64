@@ -1194,6 +1194,7 @@ fn task_compute_preserves_published_presentation_geometry() {
     };
     let cpu = render(false);
     assert_eq!(render(true), cpu);
+    crate::PresentationGeometryControl::trace_flush();
 }
 
 #[cfg(feature = "host-gpu-tests")]

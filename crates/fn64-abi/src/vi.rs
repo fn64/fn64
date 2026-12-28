@@ -351,8 +351,8 @@ pub fn take_presented_source_field() -> Option<PresentedSourceFieldDelivery> {
     crate::task_dispatch::PENDING_PRESENTED_SOURCE_FIELD.with(|pending| pending.borrow_mut().take())
 }
 
-/// Process-monotonic identity minted after one successful backend post-VI
-/// presentation. Source and post-VI deliveries use distinct identities so a
+/// Post-VI retrace ordinal within a session, including skipped joins.
+/// Source and post-VI deliveries use distinct identities so a
 /// host cannot relabel one stage as the other while retaining old pixels.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PresentedPostViFieldGeneration(pub(crate) std::num::NonZeroU64);
@@ -1575,6 +1575,9 @@ mod tests {
             fn64_runtime::EmulatedInstant::new(base + 40),
             "the delivered source identity retains its exact typed VI edge"
         );
+        let latest = take_presented_post_vi_field().unwrap();
+        assert_eq!(latest.retrace_at(), delivery.retrace_at());
+        assert_eq!(latest.generation().get(), 4);
         drop(captured);
 
         assert_eq!(
@@ -1593,6 +1596,27 @@ mod tests {
             crate::pi::read_live_device_mmio(0xFFFF_FFFF_A440_0034),
             Some(0x0200_0400)
         );
+
+        // Even VI_INTR on an interlaced beam fires a line early on odd fields.
+        for offset in [56, 76] {
+            fn64_runtime::RdramViewMut::from_storage(&mut rdram)
+                .write_u32(mode.checked_add(offset).unwrap(), 2);
+        }
+        unsafe { osViSetMode_recomp(rdram.as_mut_ptr(), &mut mode_ctx) };
+        arm_vi_retrace(1_564_063);
+        let mut edges = Vec::new();
+        for i in 1..=10 {
+            let edge = crate::next_vi_deadline().unwrap();
+            crate::advance_virtual_time(edge);
+            let post = take_presented_post_vi_field().unwrap();
+            assert_eq!(post.retrace_at().get(), edge);
+            assert_eq!(post.generation().get(), latest.generation().get() + i);
+            edges.push(edge);
+        }
+        for pair in edges.windows(3).skip(1) {
+            assert_eq!(pair[2] - pair[0], 2 * 1_564_063);
+            assert!(matches!(pair[1] - pair[0], 1_570_011 | 1_558_115));
+        }
     }
 
     #[test]

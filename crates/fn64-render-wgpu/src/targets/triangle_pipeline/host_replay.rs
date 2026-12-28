@@ -1,6 +1,6 @@
 //! Pipelines and pass encoding for the host-resolution replay.
 //!
-//! A replay draws a whole target history in one render pass: scissor and
+//! A replay draws an ordered slice of a target history in one render pass: scissor and
 //! depth mode are per-draw state, and `presentation_host_fragment.wgsl`
 //! reduces every blender program to one fixed-function blend, so no draw
 //! needs a snapshot of the attachment or a pass of its own.
@@ -178,10 +178,7 @@ impl TrianglePipelineRenderer {
     ///
     /// When `clear_color` is `Some(color)`, the pass clears its color
     /// attachment directly instead of opening a separate seed-clear pass.
-    /// When `targets.resolve_view` is `Some`, the transient 4x MSAA color
-    /// attachment uses `StoreOp::Discard` (resolved directly to `color_view`
-    /// on-chip, avoiding MSAA tile writeback on TBDR GPUs), matching the
-    /// existing `StoreOp::Discard` on `depth_view`.
+    /// Continuations need both the unresolved samples and their depth.
     pub(super) fn encode_host_replay(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -211,11 +208,6 @@ impl TrianglePipelineRenderer {
             .expect("presentation resources build their pipelines")
             .host(targets.resolve_view.is_some());
         let color_load = clear_color.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear);
-        let color_store = if targets.resolve_view.is_some() {
-            wgpu::StoreOp::Discard
-        } else {
-            wgpu::StoreOp::Store
-        };
         let status_store = if store_status {
             wgpu::StoreOp::Store
         } else {
@@ -230,7 +222,7 @@ impl TrianglePipelineRenderer {
                     depth_slice: None,
                     ops: wgpu::Operations {
                         load: color_load,
-                        store: color_store,
+                        store: wgpu::StoreOp::Store,
                     },
                 }),
                 Some(wgpu::RenderPassColorAttachment {
@@ -246,8 +238,12 @@ impl TrianglePipelineRenderer {
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: targets.depth_view,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Discard,
+                    load: if targets.clear_depth {
+                        wgpu::LoadOp::Clear(1.0)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
             }),

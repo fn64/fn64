@@ -3,9 +3,8 @@
 //! `FN64_GEOMETRY_TRACE=<path>` arms it for the process. Unarmed, each probe is one
 //! `OnceLock` read and a branch. Armed, events append to a preallocated buffer under an
 //! uncontended mutex; a writer thread drains it off the render, worker and shell threads,
-//! and `flush` drains the rest synchronously at shell exit. Every row carries the VI tick
-//! (`ViPresentation::noise_seed`) of the native field it concerns, so worker and shell rows
-//! join on the same identity.
+//! and `flush` drains the rest synchronously at shell exit. Producer rows carry the
+//! submission digest. Field rows join on the VI tick (`ViPresentation::noise_seed`).
 
 use std::io::Write as _;
 use std::sync::{Mutex, OnceLock};
@@ -22,6 +21,10 @@ pub enum Kind {
     SubmitRefused,
     /// VI origin, stride, field width and height, X and Y scale registers, bank count.
     Scanout,
+    /// Raw VI status and field bit, including scans with zero candidates.
+    ViStatus,
+    /// Base, exclusive end, physical width, height, bytes/pixel, rejection bits, generation.
+    Candidate,
     /// Bank base, extent height and operation count.
     Target,
     /// Render thread: `prepare_field` refused. a = refusal discriminant.
@@ -30,7 +33,7 @@ pub enum Kind {
     HistoryLost,
     /// Worker: job taken from pending. a = 1 when its epoch is already stale.
     JobStart,
-    /// Worker: GPU raster submitted. a = raster ns, b = 1 when the cached raster was reused.
+    /// Worker: GPU raster submitted. a = raster ns, b = 0 full, 1 reused, 2 appended.
     Raster,
     /// Worker: job finished. a = service ns, b = 0 published, 1 discarded, 2 refused image.
     JobEnd,
@@ -45,6 +48,20 @@ pub enum Kind {
     /// Selected density, run, required, last refusal, last blocker was
     /// resync, prior field tick and expected field interval.
     Recovery,
+    // Producer rows: v0..3 = big-endian submission digest, v4 = target base.
+    MissingPlan,
+    EmptyPlan,
+    StalePlan,
+    MissingInput,
+    Prepared,
+    Nonresident,
+    NoColorTarget,
+    Unprepared,
+    GenerationGap,
+    ChangedBackground,
+    OverlappingWrite,
+    LostStep,
+    Published,
 }
 
 #[derive(Clone, Copy)]
@@ -182,10 +199,35 @@ pub fn record(kind: Kind, tick: u64, a: u64, b: u64) {
     }
 }
 
+#[inline]
+pub(in crate::production) fn producer(
+    submission: &fn64_render_ir::SubmissionIdentity,
+    kind: Kind,
+    key: Option<crate::ColorTargetKey>,
+    detail: u64,
+    extra: u64,
+) {
+    if let Some(recorder) = recorder() {
+        let mut values = [NONE; 7];
+        for (word, bytes) in values
+            .iter_mut()
+            .zip(submission.digest().as_bytes().chunks_exact(8))
+        {
+            *word = u64::from_be_bytes(bytes.try_into().unwrap());
+        }
+        values[4] = key.map_or(NONE, |key| u64::from(key.address().get()));
+        values[5] = detail;
+        values[6] = extra;
+        recorder.push(kind, NONE, values);
+    }
+}
+
 pub(super) fn record_scanout(
     field: &fn64_render::PresentedPostViField,
     regs: fn64_render::ViScanoutRegisters,
-    banks: usize,
+    banks: &[super::replay::Bank],
+    scale: super::PresentationGeometryScale,
+    mode: super::PresentationComposeMode,
 ) {
     if let Some(recorder) = recorder() {
         recorder.push(
@@ -198,9 +240,49 @@ pub(super) fn record_scanout(
                 field.height().into(),
                 regs.x_scale_register().into(),
                 regs.y_scale_register().into(),
-                banks as u64,
+                banks.len() as u64,
             ],
         );
+        let tick = field.presentation().noise_seed;
+        recorder.push(
+            Kind::ViStatus,
+            tick,
+            [
+                regs.status().into(),
+                (regs.words()[4] & 1).into(),
+                NONE,
+                NONE,
+                NONE,
+                NONE,
+                NONE,
+            ],
+        );
+        for bank in banks {
+            let key = bank.key;
+            let base = key.address().get();
+            let end = key.range().end();
+            let width = key.extent().width();
+            let mut bits = u64::from(regs.origin() < base)
+                | (u64::from(regs.origin() >= end) << 1)
+                | (u64::from(super::detail::row_step(regs, width).is_none()) << 2)
+                | (u64::from(super::extents(key, scale).is_none()) << 3);
+            if let Err(reason) = super::detail::check_support(field, key, scale.factor(), mode) {
+                bits |= 1 << (4 + reason as u32);
+            }
+            recorder.push(
+                Kind::Candidate,
+                tick,
+                [
+                    base.into(),
+                    end.into(),
+                    width.into(),
+                    key.extent().height().into(),
+                    key.format().bytes_per_pixel().into(),
+                    bits,
+                    bank.generation,
+                ],
+            );
+        }
     }
 }
 

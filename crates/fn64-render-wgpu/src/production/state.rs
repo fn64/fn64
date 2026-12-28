@@ -1,3 +1,4 @@
+use super::presentation_geometry::trace::{self as geometry_trace, Kind as GeometryEvent};
 use super::*;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -3265,6 +3266,14 @@ impl RawDpcBackend for WgpuBackend {
                     .or_else(|| fallback.map(Cow::Owned)),
             );
             self.geometry.accept(member);
+        } else if geometry_trace::armed() && self.geometry.requested().is_some() {
+            geometry_trace::producer(
+                &prepared.submission(),
+                GeometryEvent::MissingPlan,
+                None,
+                geometry_trace::NONE,
+                geometry_trace::NONE,
+            );
         }
         self.compute_raster_probe_receipt = None;
         self.compute_raster_replace_receipt = replacement_receipt;
@@ -3501,7 +3510,16 @@ impl RawDpcBackend for WgpuBackend {
                 .iter()
                 .zip(&planned_batch.members)
                 .filter_map(|(bound, member)| {
-                    let mut plan = member.geometry.clone()?;
+                    let Some(mut plan) = member.geometry.clone() else {
+                        geometry_trace::producer(
+                            &bound.submission(),
+                            GeometryEvent::MissingPlan,
+                            None,
+                            geometry_trace::NONE,
+                            geometry_trace::NONE,
+                        );
+                        return None;
+                    };
                     plan.capture_backgrounds(|plan, view| {
                         execute::PhysicalExecutionCoordinator::execution_view(
                             &self.coordinator,
@@ -3711,6 +3729,14 @@ impl RawDpcBackend for WgpuBackend {
                                 Cow::Borrowed(&[]),
                                 None,
                             ));
+                        } else if let Some(plan) = geometry_plan {
+                            geometry_trace::producer(
+                                &submission,
+                                GeometryEvent::MissingInput,
+                                None,
+                                plan.triangles() as u64,
+                                geometry_trace::NONE,
+                            );
                         }
                         pending_publications.push_back(completed.pending);
                         // The compute checkpoint already rasterized this member.
@@ -4700,7 +4726,19 @@ impl RawDpcBackend for WgpuBackend {
                         .map_or(0, |at| published.remove(at).1);
                     published.push((key, advanced + 1));
                 }
-                published.retain(|(key, _)| registry.residents().iter().any(|r| r.key() == *key));
+                published.retain(|(key, _)| {
+                    let resident = registry.residents().iter().any(|r| r.key() == *key);
+                    if !resident {
+                        geometry_trace::producer(
+                            &submission,
+                            GeometryEvent::Nonresident,
+                            Some(*key),
+                            geometry_trace::NONE,
+                            geometry_trace::NONE,
+                        );
+                    }
+                    resident
+                });
                 for &(key, _) in &published {
                     let Some(expected_sg) = registry
                         .residents()

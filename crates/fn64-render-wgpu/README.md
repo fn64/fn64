@@ -181,13 +181,27 @@ The guest raster never reads the result.
   that window presentation needs. Pending fields coalesce during this time.
   A callback timeout closes the worker for the lifetime of that control.
   The shell continues with native fields.
+- **Incremental replay.** The worker keeps the two most recently used banks
+  within a 384 MiB attachment budget, including the active bank. RGBA8 and
+  Depth32Float cost 8 bytes per scaled pixel plus 32 bytes with 4× MSAA.
+  Status, uploads and compose outputs remain separate. A bank can continue
+  only with the same target, settings and scene epoch, seed allocation and
+  append-only history identity. A scene cut or replacement mints a new
+  identity. Skipping a queued job leaves its draws in the next suffix.
+  A partial CPU overlay forces fresh replay and prevents continuation from
+  that field. The previous submission still retires before the next job.
 - **Shared edges.** Quarter-pixel snapping uses one tolerance per target
   height. Two triangles with the same endpoints make the same decision
   even when their third vertices give them different heights.
 - **Direct scanout.** A VI center inside the replay target uses edge-clamped
   geometry taps. Beyond its right or bottom boundary the entire scaled pixel
   comes from the native VI image. A disjoint axis still refuses replay.
-  Native Match requires every center to be inside.
+  Native Match requires every center to be inside. Direct also admits the
+  interlaced layout where VI_WIDTH is twice the physical width, field zero
+  starts one row in and field one two rows in (plus an even vertical crop).
+  This lane requires row-aligned origins and all vertical centers in bounds.
+  Compose taps and guest-byte comparison walk the same alternate rows.
+  Other doubled-stride layouts stay native as a presentation lane limit.
 
 - **Depth.** A fill of a Z image starts a depth history and later depth writes
   extend it. A target that binds the Z image replays the depth it lacks with
@@ -210,6 +224,20 @@ The guest raster never reads the result.
   first.
   `FN64_GEOMETRY_TRACE` records each refusal and lost history. These are lane
   limits, not reference refusals.
+
+The trace retains the original seven value columns. `ViStatus` carries status
+and the field bit. `Candidate` records base, exclusive end, physical width,
+height, bytes per pixel, rejection mask and generation. Mask bits 0–3 mark
+an origin before the base, an origin at or beyond the end, unsupported stride
+and excessive extent. Bit 4 plus the `detail::ScanoutRejection` discriminant
+marks the first failed mapping check. `Raster.v1` distinguishes full (0),
+unchanged (1) and appended (2) work. Producer rows use `v0..v3` for the
+submission digest in big-endian words and `v4` for the target base when
+available. `Prepared`, `MissingPlan`, `EmptyPlan`, `StalePlan`, `MissingInput`,
+`NoColorTarget`, `Nonresident` and `Unprepared` describe the packet path.
+`GenerationGap`, `ChangedBackground`, `OverlappingWrite` and `LostStep`
+explain history loss or reseeding. `Published` adds generation and operation
+count in `v5` and `v6`.
 
 Interlaced scissors draw every line, and noise is per guest pixel
 (`docs/HARDWARE-AMBIGUITY.md` entry 11).

@@ -565,6 +565,18 @@ pub(crate) fn present_render_backend(
             }
         })
     };
+    // A missed join still consumes a retrace. Playback detects the gap in
+    // the next delivery even when the two fields have unequal durations.
+    let post_vi_generation = NEXT_PRESENTED_POST_VI_FIELD_GENERATION.with(|next| {
+        let value = next
+            .get()
+            .checked_add(1)
+            .expect("presented post-VI field generation overflow");
+        next.set(value);
+        crate::vi::PresentedPostViFieldGeneration(
+            std::num::NonZeroU64::new(value).expect("incremented generation is nonzero"),
+        )
+    });
     let Some((source_availability, post_vi_availability)) = presented else {
         crate::task_dispatch::note_vi_join_skip();
         note_vi_attempt(started);
@@ -629,16 +641,6 @@ pub(crate) fn present_render_backend(
         }
     };
     PENDING_PRESENTED_SOURCE_FIELD.with(|pending| pending.replace(Some(delivery)));
-    let post_vi_generation = NEXT_PRESENTED_POST_VI_FIELD_GENERATION.with(|next| {
-        let value = next
-            .get()
-            .checked_add(1)
-            .expect("presented post-VI field generation overflow");
-        next.set(value);
-        crate::vi::PresentedPostViFieldGeneration(
-            std::num::NonZeroU64::new(value).expect("incremented generation is nonzero"),
-        )
-    });
     let post_vi_delivery = match post_vi_availability {
         fn64_render::PresentedPostViFieldAvailability::Ready(field) => {
             assert_eq!(

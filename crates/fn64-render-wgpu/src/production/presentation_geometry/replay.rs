@@ -12,6 +12,7 @@
 //! packet restarts it from the target's published guest bytes, so a CPU-drawn
 //! effect costs resolution, never correctness.
 
+use super::trace::{self, Kind};
 use super::DrawInputs;
 use crate::state::CycleType;
 use crate::tmem::{TileBindingParams, TmemLoadKind};
@@ -20,6 +21,7 @@ use crate::{
     RdpState, RetrievedTriangleDraw, TriangleTargetExtent,
 };
 use fn64_render::{NeutralTriangleVertex, RectViewportPixels, TriangleSource};
+use fn64_render_ir::SubmissionIdentity;
 use std::{collections::HashMap, sync::Arc};
 
 /// Draws one bank or lineage may hold. A 4x raster of this many draws is still
@@ -538,7 +540,7 @@ impl MemberPlan {
         self.steps.is_empty()
     }
 
-    pub(super) const fn triangles(&self) -> usize {
+    pub(in crate::production) const fn triangles(&self) -> usize {
         self.triangles
     }
 
@@ -642,12 +644,18 @@ struct DepthLineage {
     used: u64,
 }
 
+/// Only Bank::push can extend this prefix. Replacing or cutting the bank
+/// issues a new identity even when the seed allocation is unchanged.
+#[derive(Default)]
+pub(super) struct Lineage;
+
 /// One color target's published host-resolution history.
 pub(super) struct Bank {
     pub key: ColorTargetKey,
     pub generation: u64,
-    pub seed: Arc<Vec<u8>>,
-    pub ops: Arc<Vec<Op>>,
+    seed: Arc<Vec<u8>>,
+    lineage: Arc<Lineage>,
+    ops: Arc<Vec<Op>>,
     /// A retrace offered this bank since its last draw.
     pub presented: bool,
     count: usize,
@@ -705,6 +713,7 @@ impl Histories {
     /// Returns whether every step was represented.
     pub(super) fn commit(
         &mut self,
+        submission: &SubmissionIdentity,
         packet: Option<(&MemberPlan, &Arc<DrawInputs>)>,
         targets: Vec<(ColorTargetKey, u64, u64, Arc<Vec<u8>>)>,
     ) -> Result<(), Option<Loss>> {
@@ -712,8 +721,19 @@ impl Histories {
             let continues = |held: u64| held.checked_add(*advanced) == Some(*generation);
             self.banks
                 .retain(|bank| bank.key != *key || continues(bank.generation));
-            self.published
-                .retain(|held, last| held != key || continues(last.generation));
+            self.published.retain(|held, last| {
+                if held == key && !continues(last.generation) {
+                    trace::producer(
+                        submission,
+                        Kind::GenerationGap,
+                        Some(*key),
+                        last.generation,
+                        *generation,
+                    );
+                    return false;
+                }
+                true
+            });
         }
         // Guest memory that differs from the last publication was written by
         // the guest itself: that image is the target's new background.
@@ -723,6 +743,13 @@ impl Histories {
                 .get(key)
                 .is_none_or(|last| last.bytes != *before)
             {
+                trace::producer(
+                    submission,
+                    Kind::ChangedBackground,
+                    Some(*key),
+                    trace::NONE,
+                    trace::NONE,
+                );
                 self.drop_bank(*key);
                 self.published.insert(
                     *key,
@@ -739,7 +766,7 @@ impl Histories {
                 Some((plan, _)) => plan.written_rows(*key),
                 None => 0..key.extent().height(),
             };
-            self.overwrite(*key, rows, bytes);
+            self.overwrite(*key, rows, bytes, Some(submission));
         }
         let mut last_loss: Option<Option<Loss>> = packet.is_none().then_some(None);
         match packet {
@@ -763,6 +790,13 @@ impl Histories {
                         self.apply(step, inputs)
                     };
                     if let Err(loss) = applied {
+                        trace::producer(
+                            submission,
+                            Kind::LostStep,
+                            Some(step.key),
+                            loss as u64,
+                            trace::NONE,
+                        );
                         super::trace::record(
                             super::trace::Kind::HistoryLost,
                             super::trace::NONE,
@@ -784,6 +818,13 @@ impl Histories {
             }
             None => {
                 for (key, ..) in &targets {
+                    trace::producer(
+                        submission,
+                        Kind::Unprepared,
+                        Some(*key),
+                        trace::NONE,
+                        trace::NONE,
+                    );
                     self.drop_bank(*key);
                     self.depth.remove(&key.address().get());
                 }
@@ -792,6 +833,13 @@ impl Histories {
         for (key, generation, _, bytes) in targets {
             if let Some(bank) = self.banks.iter_mut().find(|bank| bank.key == key) {
                 bank.generation = generation;
+                trace::producer(
+                    submission,
+                    Kind::Published,
+                    Some(key),
+                    generation,
+                    bank.ops.len() as u64,
+                );
             }
             self.commits += 1;
             let commit = self.commits;
@@ -823,7 +871,13 @@ impl Histories {
     /// `rows` of `writer` now hold `bytes`. Declared extents of neighboring
     /// framebuffers can overlap, so only the bytes written count: a history
     /// that drew them is over, and any other sees them as its own background.
-    fn overwrite(&mut self, writer: ColorTargetKey, rows: std::ops::Range<u32>, bytes: &[u8]) {
+    fn overwrite(
+        &mut self,
+        writer: ColorTargetKey,
+        rows: std::ops::Range<u32>,
+        bytes: &[u8],
+        submission: Option<&SubmissionIdentity>,
+    ) {
         let written = byte_rows(writer, rows);
         let base = writer.address().get();
         let patch = |other: ColorTargetKey, held: &mut Arc<Vec<u8>>| {
@@ -840,6 +894,19 @@ impl Histories {
                 return true;
             }
             let drawn = byte_rows(bank.key, bank.touched.y0..bank.touched.y1);
+            if let Some(id) = submission.filter(|_| {
+                trace::armed()
+                    && bank.key.address().get() < written.end
+                    && written.start < bank.key.range().end()
+            }) {
+                trace::producer(
+                    id,
+                    Kind::OverlappingWrite,
+                    Some(bank.key),
+                    written.start.into(),
+                    written.end.into(),
+                );
+            }
             if drawn.start < written.end && written.start < drawn.end {
                 return false;
             }
@@ -1060,11 +1127,28 @@ impl Histories {
 }
 
 impl Bank {
+    pub(super) fn snapshot(
+        &self,
+        scale: super::PresentationGeometryScale,
+        mode: super::PresentationComposeMode,
+    ) -> super::PublishedGeometry {
+        super::PublishedGeometry {
+            key: self.key,
+            generation: self.generation,
+            scale,
+            mode,
+            seed: Arc::clone(&self.seed),
+            lineage: Arc::clone(&self.lineage),
+            draws: Arc::clone(&self.ops),
+        }
+    }
+
     fn new(key: ColorTargetKey, seed: Arc<Vec<u8>>) -> Self {
         Self {
             key,
             generation: 0,
             seed,
+            lineage: Arc::default(),
             ops: Arc::default(),
             presented: false,
             count: 0,
@@ -1076,6 +1160,7 @@ impl Bank {
 
     /// Forget everything drawn before `scene`.
     fn cut(&mut self, scene: Scene) {
+        self.lineage = Arc::default();
         self.seed = scene.seed;
         Arc::make_mut(&mut self.ops).drain(..scene.first);
         self.count -= scene.count;
@@ -1165,6 +1250,244 @@ mod tests {
 
     fn clear(histories: &mut Histories, address: u32, rect: Rect) {
         histories.fill_depth(image(address), rect, FillColor::from_wire(0xfffc_fffc));
+    }
+
+    #[test]
+    fn doubled_stride_selection_offers_both_fields_of_a_published_bank() {
+        use super::super::{LiveGeometry, PresentationGeometryScale};
+        use fn64_render::{
+            PresentedPostViField, ViPresentation, ViScanoutRegisters, ViScanoutState,
+        };
+        let live = LiveGeometry::default();
+        live.control()
+            .set_scale(Some(PresentationGeometryScale::X4));
+        let mut committed = live.committed();
+        committed.sync().unwrap();
+        let key = ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalAddress::try_new(4096).unwrap(),
+            crate::ColorTargetExtent::try_new(640, 480).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let bytes = Arc::new(vec![0; 640 * 480 * 2]);
+        let mut bank = Bank::new(key, Arc::clone(&bytes));
+        bank.push(Op::Fill {
+            rect: Rect::of(key),
+            rgba: [12; 4],
+        });
+        committed.histories.banks.push(bank);
+        committed.histories.published.insert(
+            key,
+            Published {
+                generation: 0,
+                bytes,
+                commit: 0,
+            },
+        );
+        let storage = vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+        let memory = fn64_runtime::PhysicalRdramRead::from_storage(&storage);
+        for parity in [0, 1] {
+            let mut regs = [0; 14];
+            regs[0] = 0x42;
+            regs[1] = 4096 + (parity + 1) * 1280;
+            regs[2] = 1280;
+            regs[4] = parity;
+            regs[9] = 640;
+            regs[10] = 474;
+            regs[12] = 1024;
+            regs[13] = 1024;
+            let field = PresentedPostViField::rgba8888(
+                ViPresentation {
+                    noise_seed: u64::from(parity),
+                    scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(regs)),
+                    ..Default::default()
+                },
+                640,
+                237,
+                vec![255; 640 * 237 * 4],
+            )
+            .unwrap();
+            let job = committed.prepare_field(&field, &memory).unwrap();
+            assert_eq!(job.geometry.key, key);
+            assert!(job.cpu_overlay_dirty.is_none());
+        }
+        trace::flush();
+    }
+
+    #[test]
+    fn replay_prefix_expires_on_scene_cut_seed_patch_and_overlapping_draw() {
+        use super::super::{PresentationComposeMode, PresentationGeometryScale, RasterPrefix};
+        let key = image(0x1000);
+        let mut histories = Histories::default();
+        let mut bank = Bank::new(key, Arc::new(vec![0; 256]));
+        let snapshot = |bank: &Bank| {
+            bank.snapshot(
+                PresentationGeometryScale::X4,
+                PresentationComposeMode::Direct,
+            )
+        };
+        let rect = Rect {
+            y1: 1,
+            ..Rect::of(key)
+        };
+        let fill = Op::Fill {
+            rect,
+            rgba: [13; 4],
+        };
+        bank.push(fill.clone());
+        bank.touched = rect;
+        let prefix = RasterPrefix::new(&snapshot(&bank));
+        bank.push(fill.clone());
+        assert!(prefix.matches(&snapshot(&bank)));
+        bank.cut(Scene {
+            seed: Arc::clone(&bank.seed),
+            first: 1,
+            count: 2,
+        });
+        assert!(!prefix.matches(&snapshot(&bank)));
+        let prefix = RasterPrefix::new(&snapshot(&bank));
+        histories.banks.push(bank);
+        histories.overwrite(image(0x1080), 0..1, &[3; 256], None);
+        assert!(!prefix.matches(&snapshot(&histories.banks[0])));
+        histories.overwrite(image(0xfe0), 1..2, &[4; 256], None);
+        assert!(histories.banks.is_empty());
+    }
+
+    #[cfg(feature = "host-gpu-tests")]
+    #[test]
+    fn required_host_alternating_replay_matches_full_at_every_publication() {
+        use super::super::{
+            worker, worker_renderer, PresentationComposeMode, PresentationGeometryControl,
+            PresentationGeometryScale,
+        };
+        use fn64_render::{
+            PresentedPostViField, ViPresentation, ViScanoutRegisters, ViScanoutState,
+        };
+        use std::sync::atomic::Ordering;
+        let fast = PresentationGeometryControl::default();
+        let full = PresentationGeometryControl::default();
+        full.disable_raster_reuse();
+        let mut incremental = worker_renderer(Arc::clone(&fast.0));
+        let mut reference = worker_renderer(Arc::clone(&full.0));
+        for (scale, msaa) in [
+            (PresentationGeometryScale::X2, crate::PresentationMsaa::Off),
+            (PresentationGeometryScale::X4, crate::PresentationMsaa::X4),
+        ] {
+            for control in [&full, &fast] {
+                control.set_scale(Some(scale));
+                control.set_msaa(msaa);
+            }
+            let mut banks =
+                [0x1000, 0x2000].map(|base| Bank::new(image(base), Arc::new(vec![0; 256])));
+            let mut last = [0; 2];
+            for round in 1..=85 {
+                for (index, bank) in banks.iter_mut().enumerate() {
+                    let key = bank.key;
+                    let whole = Rect::of(key);
+                    if round == 81 {
+                        *bank = Bank::new(
+                            key,
+                            clear_seed(key, FillColor::from_wire(0xf801_f801))
+                                .unwrap()
+                                .into(),
+                        );
+                        last[index] = 0;
+                    }
+                    if round == 82 {
+                        Arc::make_mut(&mut bank.seed)[31] ^= 0xf8;
+                        last[index] = 0;
+                    }
+                    bank.generation += 1;
+                    let x = (round + index) % 8;
+                    if round % 5 == 1 {
+                        bank.push(Op::DepthFill {
+                            rect: whole,
+                            depth: 1.0,
+                        });
+                    } else {
+                        bank.push(Op::Fill {
+                            rect: Rect {
+                                x0: x as u32,
+                                x1: x as u32 + 1,
+                                ..whole
+                            },
+                            rgba: [round as u8, 0, 127, 255],
+                        });
+                    }
+                    let mut draw =
+                        crate::production::tests::half_covering_triangle(0.25, 15.5, 0.75);
+                    draw.other_mode = crate::OtherMode::from_wire(0, (1 << 22) | 0x4030);
+                    for v in &mut draw.vertices {
+                        v.color = [0.35, (round % 9) as f32 / 9., index as f32, 0.5];
+                        v.z = if round % 2 == 0 { 0.8 } else { 0.3 };
+                    }
+                    bank.push(Op::Draws {
+                        inputs: Arc::new(DrawInputs::untextured(vec![draw])),
+                        first: 0,
+                        count: 1,
+                        depth_only: false,
+                    });
+                    // Pending jobs coalesce while the previous submission retires.
+                    if round % 13 == 0 {
+                        continue;
+                    }
+                    let overlay = round == 83;
+                    let job = |control: &PresentationGeometryControl| {
+                        let mut words = [0; 14];
+                        words[0] = 2;
+                        words[1] = key.address().get();
+                        words[2] = 16;
+                        words[9] = 16;
+                        words[10] = 16;
+                        words[12] = 1024;
+                        words[13] = 1024;
+                        worker::Job {
+                            epoch: control.0.epoch(),
+                            native: PresentedPostViField::rgba8888(
+                                ViPresentation {
+                                    scanout: ViScanoutState::Registers(
+                                        ViScanoutRegisters::from_words(words),
+                                    ),
+                                    noise_seed: bank.generation,
+                                    ..Default::default()
+                                },
+                                16,
+                                8,
+                                vec![231; 512],
+                            )
+                            .unwrap(),
+                            geometry: bank.snapshot(scale, PresentationComposeMode::Direct),
+                            cpu_overlay_dirty: overlay.then(|| Arc::new(vec![1, 0, 0, 0])),
+                        }
+                    };
+                    let before = fast.0.replayed_ops.load(Ordering::Relaxed);
+                    let (actual, submission) = incremental(job(&fast));
+                    submission
+                        .expect("incremental submission")
+                        .retire()
+                        .unwrap();
+                    let (expected, submission) = reference(job(&full));
+                    submission.expect("full submission").retire().unwrap();
+                    let got = actual.presentation_geometry().unwrap().rgba8();
+                    let want = expected.presentation_geometry().unwrap().rgba8();
+                    assert_eq!(
+                        got.iter().zip(want).position(|(a, b)| a != b),
+                        None,
+                        "{scale:?} round {round} bank {index}"
+                    );
+                    assert_eq!(got.len(), want.len());
+                    if overlay {
+                        assert_eq!(&got[..3], &[231; 3]);
+                    }
+                    let from = if overlay { 0 } else { last[index] };
+                    assert_eq!(
+                        fast.0.replayed_ops.load(Ordering::Relaxed) - before,
+                        (bank.ops.len() - from) as u64
+                    );
+                    last[index] = if overlay { 0 } else { bank.ops.len() };
+                }
+            }
+        }
     }
 
     #[test]

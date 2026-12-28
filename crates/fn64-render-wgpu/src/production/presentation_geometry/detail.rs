@@ -17,7 +17,7 @@ use rayon::prelude::*;
 
 #[derive(Clone, Copy)]
 enum VerticalMapping {
-    Axis(Axis),
+    Axis(Axis, SourceLines),
     /// `osViRepeatLine`: every output row samples `source_y`.
     RepeatLine {
         count: u32,
@@ -38,7 +38,14 @@ enum VerticalMapping {
 impl VerticalMapping {
     fn taps(self) -> Vec<Tap> {
         match self {
-            Self::Axis(axis) => axis.taps(),
+            Self::Axis(axis, lines) => {
+                let mut taps = axis.taps();
+                for tap in &mut taps {
+                    tap.lo = lines.physical(tap.lo, axis.scale as usize);
+                    tap.hi = lines.physical(tap.hi, axis.scale as usize);
+                }
+                taps
+            }
             Self::RepeatLine {
                 count,
                 source_y,
@@ -74,13 +81,53 @@ impl VerticalMapping {
 
     fn samples(self) -> Option<Vec<usize>> {
         match self {
-            Self::Axis(axis) => Some(axis.samples()),
+            Self::Axis(axis, lines) => Some(
+                axis.samples()
+                    .into_iter()
+                    .map(|y| lines.physical(y, axis.scale as usize))
+                    .collect(),
+            ),
             Self::RepeatLine { .. } | Self::Fade { .. } => None,
         }
     }
 }
 
-struct Mapping {
+/// VI_WIDTH counts pixels between field lines. The replay target keeps
+/// physical rows, including the other field between consecutive lines.
+#[derive(Clone, Copy)]
+struct SourceLines {
+    first: u32,
+    step: u32,
+    count: u32,
+    output: u32,
+    axis: ViScaleAxis,
+}
+
+impl SourceLines {
+    fn physical(self, y: usize, scale: usize) -> usize {
+        if self.step == 1 {
+            return self.first as usize * scale + y;
+        }
+        (self.first as usize + (y / scale) * self.step as usize) * scale + y % scale
+    }
+
+    fn rows(self, range: std::ops::Range<u32>) -> std::iter::StepBy<std::ops::Range<u32>> {
+        (self.first + range.start * self.step..self.first + range.end * self.step)
+            .step_by(self.step as usize)
+    }
+}
+
+pub(super) fn row_step(regs: fn64_render::ViScanoutRegisters, width: u32) -> Option<u32> {
+    if regs.width() == width {
+        Some(1)
+    } else if regs.resample().field.interlaced() && width.checked_mul(2) == Some(regs.width()) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+pub(super) struct Mapping {
     x: Axis,
     y: VerticalMapping,
     origin: u32,
@@ -100,26 +147,17 @@ pub(super) enum ScanoutRejection {
     AxisOutOfBounds,
 }
 
-pub(super) fn check_support(
-    field: &PresentedPostViField,
-    key: ColorTargetKey,
-    scale: u32,
-    mode: PresentationComposeMode,
-) -> Result<(), ScanoutRejection> {
-    mapping_detailed(field, key, scale, mode).map(|_| ())
-}
-
 fn mapping(
     field: &PresentedPostViField,
     key: ColorTargetKey,
     scale: u32,
     mode: PresentationComposeMode,
 ) -> Result<Mapping, PresentationGeometryUnavailable> {
-    mapping_detailed(field, key, scale, mode)
+    check_support(field, key, scale, mode)
         .map_err(|_| PresentationGeometryUnavailable::UnsupportedScanout)
 }
 
-fn mapping_detailed(
+pub(super) fn check_support(
     field: &PresentedPostViField,
     key: ColorTargetKey,
     scale: u32,
@@ -163,9 +201,7 @@ fn mapping_detailed(
     if mode == PresentationComposeMode::NativeMean && !plain {
         return Err(ScanoutRejection::NativeMeanFiltered);
     }
-    if regs.width() != extent.width() {
-        return Err(ScanoutRejection::WidthMismatch);
-    }
+    let step = row_step(regs, extent.width()).ok_or(ScanoutRejection::WidthMismatch)?;
     let stride = extent.width();
     let bytes_per_pixel = key.format().bytes_per_pixel();
     let bytes_offset = regs
@@ -181,6 +217,22 @@ fn mapping_detailed(
     if source_y >= extent.height() {
         return Err(ScanoutRejection::OriginOutOfBounds);
     }
+    // The supported doubled-stride VI mode starts field zero one row
+    // into the target and field one two rows in (or an even crop of it).
+    if step == 2
+        && (source_x != 0
+            || source_y == 0
+            || source_y % 2 != u32::from(axes.field == ViScanoutField::InterlacedEven))
+    {
+        return Err(ScanoutRejection::OriginOutOfBounds);
+    }
+    let lines = SourceLines {
+        first: source_y,
+        step,
+        count: (extent.height() - source_y).div_ceil(step),
+        output: height,
+        axis: axes.y,
+    };
     let geometry_width = stride
         .checked_mul(scale)
         .ok_or(ScanoutRejection::AxisOutOfBounds)?;
@@ -198,7 +250,10 @@ fn mapping_detailed(
         let count = height
             .checked_mul(scale)
             .ok_or(ScanoutRejection::AxisOutOfBounds)?;
-        let next_y = (source_y + 1).min(extent.height().saturating_sub(1));
+        if step == 2 && lines.count < 2 {
+            return Err(ScanoutRejection::AxisOutOfBounds);
+        }
+        let next_y = (source_y + step).min(extent.height().saturating_sub(1));
         VerticalMapping::Fade {
             count,
             source_y,
@@ -216,10 +271,12 @@ fn mapping_detailed(
             scale,
         }
     } else {
-        VerticalMapping::Axis(
-            Axis::new(height, extent.height(), source_y, scale, axes.y, mode)
-                .ok_or(ScanoutRejection::AxisOutOfBounds)?,
-        )
+        let axis = Axis::new(height, lines.count, 0, scale, axes.y, mode)
+            .ok_or(ScanoutRejection::AxisOutOfBounds)?;
+        if step == 2 && axis.replay_count != axis.count {
+            return Err(ScanoutRejection::AxisOutOfBounds);
+        }
+        VerticalMapping::Axis(axis, lines)
     };
     Ok(Mapping {
         x,
@@ -258,26 +315,18 @@ fn axis_source_range(
     start.min(limit)..limit
 }
 
-/// The rows of `key` the VI samples for `field`, clamped to the target.
-pub(super) fn source_rows(
-    field: &PresentedPostViField,
-    key: ColorTargetKey,
-) -> std::ops::Range<u32> {
-    let height = key.extent().height();
-    let Some(regs) = field.presentation().scanout.registers() else {
-        return 0..height;
-    };
-    let stride = key.extent().width() * key.format().bytes_per_pixel();
-    let first = regs.origin().saturating_sub(key.address().get()) / stride;
-    if field.presentation().fade.is_some() {
-        let limit = (first + 2).min(height);
-        return first.min(limit)..limit;
+impl Mapping {
+    pub(super) fn source_rows(&self) -> std::iter::StepBy<std::ops::Range<u32>> {
+        match self.y {
+            VerticalMapping::Axis(_, lines) => {
+                lines.rows(axis_source_range(0, lines.output, lines.count, lines.axis))
+            }
+            VerticalMapping::Fade {
+                source_y, next_y, ..
+            } => (source_y..next_y + 1).step_by((next_y - source_y).max(1) as usize),
+            VerticalMapping::RepeatLine { source_y, .. } => (source_y..source_y + 1).step_by(1),
+        }
     }
-    if field.presentation().repeat_line {
-        let limit = (first + 1).min(height);
-        return first.min(limit)..limit;
-    }
-    axis_source_range(first, field.height(), height, regs.resample().y)
 }
 
 /// The columns of `key` the VI samples for `field`, clamped to the target.
@@ -1386,6 +1435,94 @@ mod tests {
     }
 
     #[test]
+    fn doubled_stride_interlaced_scanout_preserves_physical_row_parity() {
+        let key = ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalMemoryLayout::try_new(1 << 20)
+                .unwrap()
+                .address(4096)
+                .unwrap(),
+            crate::ColorTargetExtent::try_new(640, 480).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let scan = |status, parity, stride, offset| {
+            let mut words = [0; 14];
+            words[0] = status;
+            words[1] = 4096 + offset;
+            words[2] = stride;
+            words[4] = parity;
+            words[9] = 640;
+            words[10] = 474;
+            words[12] = 1024;
+            words[13] = 1024;
+            PresentedPostViField::rgba8888(
+                ViPresentation {
+                    scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(words)),
+                    ..Default::default()
+                },
+                640,
+                237,
+                vec![255; 640 * 237 * 4],
+            )
+            .unwrap()
+        };
+        let mut pixels = vec![0; 1280 * 960 * 4];
+        for (row, line) in pixels.chunks_exact_mut(1280 * 4).enumerate() {
+            line.fill(row as u8);
+        }
+        for parity in 0..=1 {
+            let first = 1 + parity;
+            let native = scan(0x42, parity, 1280, 1280 * first);
+            let map = check_support(&native, key, 2, PresentationComposeMode::Direct).unwrap();
+            assert!(map.source_rows().eq((0..237).map(|y| first + 2 * y)));
+            let published = vec![0; 640 * 480 * 2];
+            let mut storage = vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+            for row in (parity..480).step_by(2) {
+                let offset = 4096 + row as usize * 1280;
+                storage[offset..offset + 1280].fill(1);
+            }
+            let verify = |bytes: &[u8]| {
+                super::super::classify_physical_framebuffer_match(
+                    key,
+                    map.source_rows(),
+                    0..640,
+                    &published,
+                    &fn64_runtime::PhysicalRdramRead::from_storage(bytes),
+                )
+            };
+            assert!(matches!(
+                verify(&storage),
+                super::super::FramebufferMatch::Exact
+            ));
+            storage[4096 + first as usize * 1280 + 3] = 1;
+            let super::super::FramebufferMatch::PartialCpuOverlay { dirty_words } =
+                verify(&storage)
+            else {
+                panic!("sampled write missing")
+            };
+            let tables = tables(&native, key, 2, PresentationComposeMode::Direct).unwrap();
+            let mask = build_native_overlay_mask(&tables, 2, 640, &dirty_words);
+            assert_eq!(mask[0], 1);
+            assert!(mask[1..].iter().all(|&word| word == 0));
+            let output = compose_direct(&native, key, 2, &pixels).unwrap();
+            for (y, line) in output.rgba8().chunks_exact(1280 * 4).enumerate() {
+                let row = first as usize * 2 + (y / 2) * 4 + y % 2;
+                assert!(line.chunks_exact(4).all(|p| p[..3] == [row as u8; 3]));
+            }
+        }
+        for other in [
+            scan(0x43, 0, 1280, 1280),
+            scan(2, 0, 1280, 1280),
+            scan(0x42, 0, 1280, 1282),
+            scan(0x42, 1, 1280, 1280),
+            scan(0x42, 0, 1920, 1280),
+            scan(0x42, 0, 1280, 1280 * 9),
+        ] {
+            assert!(check_support(&other, key, 2, PresentationComposeMode::Direct).is_err());
+        }
+    }
+
+    #[test]
     fn direct_compose_supports_subrect_horizontal_origin_repeat_line_and_fade() {
         let key = ColorTargetKey::try_new(
             fn64_render_ir::PhysicalMemoryLayout::try_new(8192)
@@ -1418,7 +1555,12 @@ mod tests {
             vec![255; 3 * 2 * 4],
         )
         .unwrap();
-        assert_eq!(source_rows(&subrect, key), 1..3);
+        assert!(
+            check_support(&subrect, key, 2, PresentationComposeMode::Direct)
+                .unwrap()
+                .source_rows()
+                .eq(1..3)
+        );
         assert_eq!(source_cols(&subrect, key), 2..5);
         for scale in [2u32, 4] {
             let t = tables(&subrect, key, scale, PresentationComposeMode::Direct).unwrap();
@@ -1431,7 +1573,12 @@ mod tests {
         repeat_pres.repeat_line = true;
         let repeat_field =
             PresentedPostViField::rgba8888(repeat_pres, 3, 2, vec![255; 3 * 2 * 4]).unwrap();
-        assert_eq!(source_rows(&repeat_field, key), 1..2);
+        assert!(
+            check_support(&repeat_field, key, 2, PresentationComposeMode::Direct)
+                .unwrap()
+                .source_rows()
+                .eq(1..2)
+        );
         let t = tables(&repeat_field, key, 2, PresentationComposeMode::Direct).unwrap();
         assert_eq!(t.ys.len(), 2 * 2 * 2);
         assert_eq!(t.ys[0] & 0xffff, 2);
@@ -1448,7 +1595,12 @@ mod tests {
         fade_pres.fade = Some(512);
         let fade_field =
             PresentedPostViField::rgba8888(fade_pres, 3, 2, vec![255; 3 * 2 * 4]).unwrap();
-        assert_eq!(source_rows(&fade_field, key), 1..3);
+        assert!(
+            check_support(&fade_field, key, 2, PresentationComposeMode::Direct)
+                .unwrap()
+                .source_rows()
+                .eq(1..3)
+        );
         let t = tables(&fade_field, key, 2, PresentationComposeMode::Direct).unwrap();
         assert_eq!(t.ys[0] & 0xffff, 2);
         assert_eq!(t.ys[0] >> 16, 4);

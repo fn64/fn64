@@ -155,7 +155,7 @@ pub(crate) use host_replay::{HostDepthCompare, HostDrawState, HostReplay, HOST_W
 pub use params::fixed_fixture_other_mode;
 pub(crate) use params::{admitted_triangle_fixture, ResolvedFragmentBlendParams};
 pub use params::{RasterVertex, TriangleFixture, TriangleRasterParams, TriangleTargetExtent};
-pub(crate) use presentation::GeometrySpanSeed;
+pub(crate) use presentation::{GeometrySpanSeed, ReplaySpan};
 pub use readback::{InFlightTriangleDraw, TriangleDrawOutput};
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
