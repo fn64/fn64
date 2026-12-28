@@ -295,6 +295,15 @@ A single dynamic run is never accepted as authority. `run_deterministic_boot_cap
 - Enforces identical `rsp_launch_policy`, `rsp_modeled_tasks`, `input_schedule`, and `vi_cadence`.
 - Emits `BootCaptureReceiptV1` with `deterministic_runs = 2` and `schema = "fn64.boot-capture-receipt.v1"` for `BootInputScheduleV1::Neutral` at `BootCaptureViCadenceV2::Legacy33600` with either original launch policy, or `schema = "fn64.boot-capture-receipt.v2"` (binding `rsp_launch_policy`, `input_schedule` and `vi_cadence`) for scripted input, realistic cadence or asynchronous graphics.
 
+Each attempt uses at most two scoped workers. The canonical pair runs
+concurrently with private RDRAM, CPU state, device state and thread-local
+hooks. Both workers join before the caller checks run 1 and then run 2.
+Fill contrasts run in pairs when two subsets are already required. After
+each comparison the caller checks the ordered subset list again, deferring
+the second result if a newly discovered input takes priority. This keeps
+refusals, diagnostic attribution and trimming in serial order. Selector
+rungs remain sequential and share no capture results.
+
 ## 4. Discovery Ingestion and Static Rust Compilation Pipeline
 
 Captured banks enter `fn64-discover-core` through the existing typed evaluated-image architecture rather than a parallel codegen path:
@@ -315,6 +324,12 @@ NormalizedRom (.z64)
         ├─► materialize_block_pack_with_facts (re-verifies per-block SHA-256)
         └─► fn64-cpu-runtime-codegen dense shards ─► rustc ─► 100% static Rust
 ```
+
+Within one gate preparation, pack emission reuses the backing-span cache
+populated by admission's fresh two-run replay after exact receipt equality.
+The input receipt cannot populate that cache. Emission still checks each
+span against its validated snapshot, and final pack materialization
+independently re-derives the backing and verifies block hashes.
 
 1. **Content-free `FactDb` and `BlockPackV1`:** `MaterializationEvaluatorV1::DeterministicBootCaptureV1 { instruction_budget, rsp_launch_policy, physical_start, byte_len, generation }` (for V1 `Neutral` captures) and `MaterializationEvaluatorV1::DeterministicBootCaptureV2 { instruction_budget, rsp_launch_policy, input_schedule, vi_cadence, physical_start, byte_len, generation }` (for V2 captures, rejecting configurations that require V1) let `evaluate_materialized_image_v1` and `rederive_materialized_image_v1` (`crates/fn64-discover-core/src/materialized_image.rs`) deterministically re-derive each generation's captured bank bytes (and reconciled same-generation sub-spans) directly from `NormalizedRom`. Containment slicing is strictly confined to the requested `generation` so a trimmed sub-span can never pull bytes from a different generation. Consequently, neither `FactDb` (`Fact::EvaluatedImage`) nor `BlockPackV1` (`BLOCK_PACK_SCHEMA_V3` `BankBackingSpanV1::Materialized`) embeds raw captured bytes, and tampering with `bytes`, `bytes_sha256`, `generation`, `superseded_banks`, `schema`, `input_schedule`, or `vi_cadence` in a receipt JSON is caught by validation and re-derivation mismatch during admission and snapshot composition.
 2. **Cross-bank closure to zero `unsupported`:** For V1 `Neutral` legacy-cadence non-generational receipts, `BOOT_BANK` and the reconciled admitted captured bank(s) compose through `compose_materialized_banks_validated_v2_with_limits`; for generational receipts (`BootCaptureReceiptV1::is_generational()`) and ALL V2 receipts (`BootCaptureReceiptV1::requires_guarded_catalog_admission()`) with published captured banks, `BOOT_BANK` and the reconciled admitted captured generations compose exclusively through `build_generation_topology_with_boot_captures_v1` + `build_backed_dense_generation_catalog_with_boot_captures_v1` + `compose_catalog_bound_direct_transfer_fixed_point_with_boot_captures_v1`, isolating conflicting generations while resolving unambiguous or physically-compatible transfers and driving `unsupported` destinations to `0`.

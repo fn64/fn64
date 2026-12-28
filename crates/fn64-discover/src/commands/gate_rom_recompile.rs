@@ -63,8 +63,9 @@ use fn64_discover::block_pack::{
 #[cfg(test)]
 use fn64_discover::boot_capture::admit_boot_capture_receipt_reconciled;
 use fn64_discover::boot_capture::{
-    admit_boot_capture_with_pi_generations, validate_boot_capture_receipt, BootCaptureBankV1,
-    BootCaptureReceiptV1, BootCaptureViCadenceV2, BootInputScheduleV1, RspLaunchPolicyV1,
+    admit_boot_capture_with_pi_generations_and_cache, validate_boot_capture_receipt,
+    BootCaptureBankV1, BootCaptureReceiptV1, BootCaptureViCadenceV2, BootInputScheduleV1,
+    RspLaunchPolicyV1,
 };
 use fn64_discover::catalog_transfer_fixed_point::{
     compose_catalog_bound_direct_transfer_fixed_point_v1,
@@ -494,11 +495,11 @@ fn collect_whole_rom_block_pack(
     composed: &ValidatedComposedSnapshotsV2,
     rom: &fn64_discover::rom::NormalizedRom,
     resident_bank: &str,
+    mut materialized_cache: MaterializedBackingSpanCacheV1,
 ) -> Result<CollectedWholeRomPack, String> {
     let snapshots = composed.snapshots();
     let mut emitted_pairs = Vec::with_capacity(snapshots.len());
     let mut unreached_overlay_banks = Vec::new();
-    let mut materialized_cache = MaterializedBackingSpanCacheV1::default();
 
     for (index, snapshot) in snapshots.iter().enumerate() {
         if snapshot.banks.len() != 1 {
@@ -663,6 +664,7 @@ fn prepare_rom_recompile(
         other => (other.into_facts(), None, None),
     };
     let mut pi_recipes = Vec::new();
+    let mut pack_cache = MaterializedBackingSpanCacheV1::default();
     let (
         admitted_capture_banks,
         capture_boot_trim_va_end,
@@ -672,8 +674,10 @@ fn prepare_rom_recompile(
         if let Some(receipt) = boot_capture_receipt {
             validate_boot_capture_receipt(receipt, rom)
                 .map_err(|error| format!("validating boot-capture receipt: {error}"))?;
-            let admission = admit_boot_capture_with_pi_generations(rom, &mut facts, receipt)
-                .map_err(|error| format!("admitting boot-capture receipt: {error}"))?;
+            let (admission, cache) =
+                admit_boot_capture_with_pi_generations_and_cache(rom, &mut facts, receipt)
+                    .map_err(|error| format!("admitting boot-capture receipt: {error}"))?;
+            pack_cache = cache;
             pi_recipes = admission.pi_generations;
             (
                 admission
@@ -991,7 +995,7 @@ fn prepare_rom_recompile(
         whole_pack,
         emitted_bank_snapshot_indices,
         unreached_overlay_banks,
-    } = collect_whole_rom_block_pack(&composed, rom, &resident)?;
+    } = collect_whole_rom_block_pack(&composed, rom, &resident, pack_cache)?;
     let materialized = materialize_block_pack_with_facts(&whole_pack, rom, Some(&facts))
         .map_err(|error| format!("materializing whole-ROM BlockPack: {error}"))?;
     let pack_and_materialize_secs = pack_start.elapsed().as_secs_f64();
@@ -4167,7 +4171,8 @@ mod tests {
             MultiBankCompositionLimits::default(),
         )
         .unwrap();
-        let collected = collect_whole_rom_block_pack(&composed, &rom, BOOT_BANK).unwrap();
+        let collected =
+            collect_whole_rom_block_pack(&composed, &rom, BOOT_BANK, Default::default()).unwrap();
         let emitted_names: Vec<&str> = collected
             .whole_pack
             .banks
@@ -4214,9 +4219,14 @@ mod tests {
             MultiBankCompositionLimits::default(),
         )
         .unwrap();
-        let err = collect_whole_rom_block_pack(&empty_boot_composed, &rom, BOOT_BANK)
-            .err()
-            .expect("empty boot bank must fail loudly");
+        let err = collect_whole_rom_block_pack(
+            &empty_boot_composed,
+            &rom,
+            BOOT_BANK,
+            Default::default(),
+        )
+        .err()
+        .expect("empty boot bank must fail loudly");
         assert!(
             err.contains("NoProvenBlocks"),
             "unexpected error for empty boot bank: {err}"
@@ -4441,6 +4451,17 @@ mod tests {
         )
         .unwrap();
         assert!(load_validated_boot_capture_receipt(tampered_path.to_str().unwrap(), &rom).is_err());
+
+        // A self-consistent forgery must fail before any cache or bank escapes.
+        tampered.banks[0].bytes_sha256 = sha256_hex(&tampered.banks[0].bytes);
+        validate_boot_capture_receipt(&tampered, &rom).unwrap();
+        let mut facts = make_boot_facts();
+        let original_images = facts.proven_bank_images();
+        assert!(matches!(
+            admit_boot_capture_with_pi_generations_and_cache(&rom, &mut facts, &tampered),
+            Err(BootCaptureError::RederivationMismatch { .. })
+        ));
+        assert_eq!(facts.proven_bank_images(), original_images);
 
         // (d) Multi-bank composition + V3 block packing + shard & driver Rust codegen
         //     succeeds with `0` unsupported destinations!

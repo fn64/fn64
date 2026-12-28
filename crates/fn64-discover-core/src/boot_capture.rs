@@ -1112,18 +1112,47 @@ fn require_fill_independence(
 ) -> Result<bool, BootCaptureError> {
     let mut read = canonical.read;
     let mut done = Vec::new();
+    let mut pending = None;
     let mut accumulated_diffs: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
     let mut first_diff_vary: BTreeMap<String, Unestablished> = BTreeMap::new();
     // A contrast run can take a path that reads another unestablished input,
     // so check again after each run. Every contrast run compares against the
     // original untrimmed `canonical` while accumulating differing non-code
     // words; trimming happens once after all required subsets pass.
-    while let Some(vary) = Unestablished::CONTRASTS
-        .into_iter()
-        .find(|vary| read.covers(*vary) && !done.contains(vary))
-    {
+    loop {
+        let mut required = Unestablished::CONTRASTS
+            .into_iter()
+            .filter(|vary| read.covers(*vary) && !done.contains(vary));
+        let Some(vary) = required.next() else {
+            break;
+        };
+        // A newly discovered single can precede an already finished pair.
+        // Keep at most one result in reserve, including its possible failure.
+        let result = match pending.take() {
+            Some((axis, result)) if axis == vary => result,
+            Some(deferred) => {
+                pending = Some(deferred);
+                let [one] = capture_workers(rom, config, [vary.contrast_fills()]);
+                one
+            }
+            None => match required.next() {
+                Some(next) => {
+                    let [one, two] = capture_workers(
+                        rom,
+                        config,
+                        [vary.contrast_fills(), next.contrast_fills()],
+                    );
+                    pending = Some((next, two));
+                    one
+                }
+                None => {
+                    let [one] = capture_workers(rom, config, [vary.contrast_fills()]);
+                    one
+                }
+            },
+        };
         done.push(vary);
-        let contrast = match execute_on_fresh_thread(rom, config, vary.contrast_fills()) {
+        let contrast = match worker_result(result) {
             Ok(run) => run,
             Err(error) => {
                 contrast::emit_contrast_run_error_diagnostic(canonical, vary, &error);
@@ -1180,8 +1209,9 @@ fn two_run_boot_capture_with_trace(
     rom: &NormalizedRom,
     config: BootCaptureConfigV1,
 ) -> Result<(BootCaptureReceiptV1, IsolatedRun), BootCaptureError> {
-    let mut run1 = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
-    let run2 = execute_on_fresh_thread(rom, config, RunFills::CANONICAL)?;
+    let [first, second] = capture_workers(rom, config, [RunFills::CANONICAL; 2]);
+    let mut run1 = worker_result(first)?;
+    let run2 = worker_result(second)?;
     let receipt = verify_two_run_boot_capture(&run1.snapshot, &run2.snapshot)?;
     if run1.executed_vas_by_bank != run2.executed_vas_by_bank
         || run1.vector_saves != run2.vector_saves
@@ -1277,7 +1307,7 @@ pub fn admit_boot_capture_receipt_reconciled(
     facts: &mut FactDb,
     receipt: &BootCaptureReceiptV1,
 ) -> Result<BootCaptureAdmissionV1, BootCaptureError> {
-    admit_with_pi(rom, facts, receipt, false)
+    admit_with_pi(rom, facts, receipt, false).map(|(admission, _)| admission)
 }
 
 /// Replay a capture before deriving complementary physical PI generations.
@@ -1287,6 +1317,16 @@ pub fn admit_boot_capture_with_pi_generations(
     facts: &mut FactDb,
     receipt: &BootCaptureReceiptV1,
 ) -> Result<BootCaptureAdmissionV1, BootCaptureError> {
+    admit_with_pi(rom, facts, receipt, true).map(|(admission, _)| admission)
+}
+
+/// Retain the verified replay for pack emission in this preparation only.
+/// The cache is populated from the fresh replay, never from the input receipt.
+pub fn admit_boot_capture_with_pi_generations_and_cache(
+    rom: &NormalizedRom,
+    facts: &mut FactDb,
+    receipt: &BootCaptureReceiptV1,
+) -> Result<(BootCaptureAdmissionV1, MaterializedBackingSpanCacheV1), BootCaptureError> {
     admit_with_pi(rom, facts, receipt, true)
 }
 
@@ -1295,7 +1335,7 @@ fn admit_with_pi(
     facts: &mut FactDb,
     receipt: &BootCaptureReceiptV1,
     finite_pi: bool,
-) -> Result<BootCaptureAdmissionV1, BootCaptureError> {
+) -> Result<(BootCaptureAdmissionV1, MaterializedBackingSpanCacheV1), BootCaptureError> {
     validate_boot_capture_receipt(receipt, rom)?;
 
     let requires_catalog_admission = receipt.requires_guarded_catalog_admission();
@@ -1643,7 +1683,7 @@ fn admit_with_pi(
         });
     }
 
-    Ok(BootCaptureAdmissionV1 {
+    let admission = BootCaptureAdmissionV1 {
         pi_generations: generation
             .into_iter()
             .map(|proof| proof.publish(facts))
@@ -1653,7 +1693,8 @@ fn admit_with_pi(
         boot_trim_va_end,
         boot_executed_max_pa: replay_run.boot_executed_max_pa,
         requires_guarded_catalog,
-    })
+    };
+    Ok((admission, cache))
 }
 
 pub(crate) fn run_verified_boot_capture_snapshot_v1(
@@ -3242,25 +3283,43 @@ fn execute_on_fresh_thread(
     config: BootCaptureConfigV1,
     fills: RunFills,
 ) -> Result<IsolatedRun, BootCaptureError> {
-    let instruction_budget = config.instruction_budget;
-    if instruction_budget == 0 {
-        return Err(BootCaptureError::InvalidInstructionBudget {
-            instruction_budget,
-            retired_instructions: 0,
-        });
-    }
-    std::thread::scope(|scope| {
-        match scope
-            .spawn(|| {
-                let ipl3 = Ipl3Build::identify(&rom.bytes);
-                execute_boot_capture_run_isolated(rom, config, ipl3, fills)
-            })
-            .join()
-        {
-            Ok(result) => result,
-            Err(panic) => std::panic::resume_unwind(panic),
+    let [run] = capture_workers(rom, config, [fills]);
+    worker_result(run)
+}
+
+fn capture_workers<const N: usize>(
+    rom: &NormalizedRom,
+    config: BootCaptureConfigV1,
+    fills: [RunFills; N],
+) -> [std::thread::Result<Result<IsolatedRun, BootCaptureError>>; N] {
+    run_scoped(fills, |fill| {
+        if config.instruction_budget == 0 {
+            return Err(BootCaptureError::InvalidInstructionBudget {
+                instruction_budget: 0,
+                retired_instructions: 0,
+            });
         }
+        let ipl3 = Ipl3Build::identify(&rom.bytes);
+        execute_boot_capture_run_isolated(rom, config, ipl3, fill)
     })
+}
+
+// Join every worker before inspecting either result. A faster second error
+// or panic must never displace the first run's refusal.
+fn run_scoped<T: Send, const N: usize>(
+    fills: [RunFills; N],
+    run: impl Fn(RunFills) -> T + Sync,
+) -> [std::thread::Result<T>; N] {
+    const { assert!(N == 1 || N == 2) };
+    std::thread::scope(|scope| {
+        let run = &run;
+        let workers = fills.map(|fill| scope.spawn(move || run(fill)));
+        workers.map(|worker| worker.join())
+    })
+}
+
+fn worker_result<T>(result: std::thread::Result<T>) -> T {
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 fn resolve_initial_boot_geometry(rom: &NormalizedRom) -> Result<(u32, u32, u32), BootCaptureError> {
@@ -6292,6 +6351,101 @@ mod tests {
                 matches!(err, BootCaptureError::ExecutionFault { .. }),
                 "{address:#x}: got {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn parallel_capture_workers_overlap_with_private_hooks_and_ordered_errors() {
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+
+        let (send, recv) = mpsc::sync_channel(0);
+        let recv = Mutex::new(Some(recv));
+        let other = Unestablished::from_mask(1).contrast_fills();
+        let [first, second] = run_scoped([RunFills::CANONICAL, other], |fill| {
+            assert!(set_write_observer(Some(boot_capture_write_observer)).is_none());
+            let id = std::thread::current().id();
+            let error = if fill == RunFills::CANONICAL {
+                let receiver = recv.lock().unwrap().take().unwrap();
+                let peer = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_ne!(id, peer);
+                "canonical"
+            } else {
+                send.send(id).unwrap();
+                "contrast"
+            };
+            assert!(set_write_observer(None).is_some());
+            Err::<(), _>(error)
+        });
+        assert_eq!(worker_result(first), Err("canonical"));
+        assert_eq!(worker_result(second), Err("contrast"));
+    }
+
+    #[test]
+    fn parallel_capture_contrasts_keep_the_first_refusal() {
+        // Both single-axis contrasts independently change the same instruction.
+        let mut boot = load_word_into(11, 0xa400_0000).to_vec();
+        boot.extend_from_slice(&load_word_into(12, 0xa800_0000));
+        boot.extend_from_slice(&PAYLOAD_DMA);
+        boot.extend_from_slice(&[
+            0x016c_5826, // xor $t3, $t3, $t4
+            0x3c0c_8020, // lui $t4, 0x8020
+            0xa18b_0003, // sb  $t3, 3($t4)
+        ]);
+        boot.extend_from_slice(&ENTER_PAYLOAD);
+        let rom = rom_with_boot_and_payload(&boot, &RETURNING_PAYLOAD);
+        let config = BootCaptureConfigV1::stop_at_first_launch(4_096);
+        let canonical = execute_on_fresh_thread(&rom, config, RunFills::CANONICAL).unwrap();
+        for axis in [1, 2] {
+            let fills = Unestablished::from_mask(axis).contrast_fills();
+            let contrast = execute_on_fresh_thread(&rom, config, fills).unwrap();
+            assert_ne!(contrast.snapshot.banks, canonical.snapshot.banks);
+        }
+        let error = run_deterministic_boot_capture(&rom, config).unwrap_err();
+        assert!(
+            matches!(error, BootCaptureError::ColdSpDependentCapture { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn parallel_capture_contrasts_rescan_before_consuming_a_pending_result() {
+        // Only the save contrast reads cold SP. Discover that axis while the
+        // DPC contrast is pending, then check the newly required combination.
+        let mut prefix = vec![
+            0x3c08_a800, // lui $t0, 0xa800
+            0x9109_0000, // lbu $t1, 0($t0)
+            0x340a_00ff, // ori $t2, $zero, 0xff
+            0x112a_0003, // beq $t1, $t2, skip
+            0x0000_5821, // move $t3, $zero
+        ];
+        prefix.extend_from_slice(&load_word_into(11, 0xa400_0000));
+        prefix.extend_from_slice(&rsp_task_launch_prefix(1));
+        prefix.extend_from_slice(&load_word_into(12, 0xa410_0000));
+        prefix.extend_from_slice(&PAYLOAD_DMA);
+        let config = BootCaptureConfigV1::complete_modeled_tasks(4_096);
+        for patch in [false, true] {
+            let mut boot = prefix.clone();
+            if patch {
+                boot.extend_from_slice(&[0x3c0c_8020, 0xa18b_0003]); // sb $t3 into payload
+            }
+            boot.extend_from_slice(&ENTER_PAYLOAD);
+            let rom = rom_with_boot_and_payload(&boot, &RETURNING_PAYLOAD);
+            let canonical = execute_on_fresh_thread(&rom, config, RunFills::CANONICAL).unwrap();
+            assert_eq!(canonical.read, Unestablished::from_mask(0b0110));
+            let save = Unestablished::from_mask(2).contrast_fills();
+            let contrast = execute_on_fresh_thread(&rom, config, save).unwrap();
+            assert_eq!(contrast.read, Unestablished::from_mask(0b0111));
+            assert_eq!(canonical.snapshot.banks, contrast.snapshot.banks);
+            let result = run_deterministic_boot_capture(&rom, config);
+            if patch {
+                assert!(
+                    matches!(result, Err(BootCaptureError::SaveDependentCapture { .. })),
+                    "{result:?}"
+                );
+            } else {
+                assert_eq!(result.unwrap().banks, canonical.snapshot.banks);
+            }
         }
     }
 
