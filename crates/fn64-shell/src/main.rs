@@ -175,6 +175,8 @@ mod intake;
 /// Title A -> Library -> Title B switch proof.
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
 mod library;
+#[allow(dead_code)]
+mod memory_rules;
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
 mod netplay;
 /// What a player who leaves has read about saves that would be lost.
@@ -335,6 +337,22 @@ fn launch_knobs() -> Option<cli::Knobs> {
         eprintln!("[fn64-shell] {conflict}");
         std::process::exit(2);
     }
+    #[cfg(fn64_game_linked)]
+    if knobs.memory_rules.is_some() {
+        eprintln!(
+            "[fn64-shell] --memory-rules is not supported in linked game builds; \
+             use an unlinked offline runtime-ROM launch"
+        );
+        std::process::exit(2);
+    }
+    #[cfg(all(not(fn64_game_linked), not(fn64_runtime_rom)))]
+    if knobs.memory_rules.is_some() {
+        eprintln!(
+            "[fn64-shell] --memory-rules requires the runtime-rom feature; {}",
+            intake::contract_notice()
+        );
+        std::process::exit(2);
+    }
     #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
     if knobs.debug.record_flight.is_some() {
         eprintln!(
@@ -407,6 +425,12 @@ fn enter_native_build(knobs: &mut cli::Knobs) -> Option<before_play::VettedRom> 
     }
     #[cfg(feature = "play-recording")]
     if knobs.debug.record_flight.is_some() {
+        return None;
+    }
+    // Cached unpatched AOT native builds are bypassed when memory rules are
+    // supplied so the dynamic-mapped runtime can enforce data-only coherence.
+    if knobs.memory_rules.is_some() {
+        knobs.no_native = true;
         return None;
     }
     let rom = knobs.rom.clone().filter(|_| !knobs.no_native)?;
@@ -2313,9 +2337,16 @@ mod game {
                 crate::cli::RecompLane::Rs => ExecutionLane::LinkedRust,
             };
             #[cfg(not(fn64_game_linked))]
+            let parsed_memory_rules = knobs.memory_rules.as_deref().map(|path| {
+                crate::memory_rules::load_memory_rules_file(path).unwrap_or_else(|error| {
+                    eprintln!("[fn64-shell] {error}");
+                    std::process::exit(2);
+                })
+            });
+            #[cfg(not(fn64_game_linked))]
             let (generated, lane) = crate::native_program::select(
                 identity.id(),
-                !knobs.no_native && knobs.patch.is_none(),
+                !knobs.no_native && knobs.patch.is_none() && parsed_memory_rules.is_none(),
             );
             #[cfg(not(fn64_game_linked))]
             if let (Some(_), Some(program)) = (&knobs.netplay, &generated) {
@@ -2342,10 +2373,37 @@ mod game {
                     panic!("fn64-shell: cannot start {}: {error}", rom_path.display())
                 });
             #[cfg(not(fn64_game_linked))]
+            if let Some(group) = parsed_memory_rules {
+                let group_label = group.label().to_owned();
+                let rule_count = group.rules().len();
+                let digest = fn64_abi::memory_rules::install_rule_group(group).unwrap_or_else(
+                    |error| {
+                        eprintln!("[fn64-shell] memory rules activation refused: {error}");
+                        std::process::exit(2);
+                    },
+                );
+                match digest {
+                    Some(bytes) => {
+                        let hex = crate::flight_recorder::encode_hex(&bytes);
+                        println!(
+                            "[fn64-shell] memory-rules: active group={group_label:?} \
+                             rules={rule_count} manifest_sha256={hex}"
+                        );
+                    }
+                    None => {
+                        println!(
+                            "[fn64-shell] memory-rules: loaded group={group_label:?} \
+                             rules={rule_count} (no active simulation mutations; zero delta)"
+                        );
+                    }
+                }
+            }
+            #[cfg(not(fn64_game_linked))]
             let observed_store_dir = if knobs.is_attended()
                 && knobs.patch.is_none()
                 && !knobs.trial_start
                 && knobs.netplay.is_none()
+                && knobs.memory_rules.is_none()
                 && (!cfg!(feature = "play-recording") || knobs.debug.record_flight.is_none())
             {
                 fn64_session::enable_observed_code_recording();
@@ -2361,6 +2419,7 @@ mod game {
             };
             #[cfg(not(fn64_game_linked))]
             if let Some(states) = &save_states {
+                states.refresh_slots();
                 states.check_runtime_availability();
             }
 
@@ -2388,13 +2447,19 @@ mod game {
                 } else {
                     active_renderer.to_owned()
                 };
+                let mut boot_policy = netplay_boot_policy.clone();
+                if let Some(rules_digest) =
+                    fn64_abi::memory_rules::active_simulation_rules_digest()
+                {
+                    boot_policy.extend_from_slice(&rules_digest);
+                }
                 let settings = crate::netplay::SimulationSettings {
                     title_digest: Some(digest),
                     ports,
                     controller_pak: enable_controller_pak,
                     lane,
                     renderer: &renderer,
-                    boot_policy: &netplay_boot_policy,
+                    boot_policy: &boot_policy,
                     rdp_retirement: fn64_abi::rdp_retirement_policy(),
                 };
                 settings.digest()
@@ -2502,6 +2567,8 @@ mod game {
                     },
                     simulation_settings_digest_sha256: sim_digest,
                     widescreen_profile_id: crate::widescreen::profile_id().map(str::to_owned),
+                    memory_rules_digest_sha256:
+                        fn64_abi::memory_rules::active_simulation_rules_digest_hex(),
                 };
                 Some(crate::flight_recorder::FlightRecorderSession::new(
                     manifest,

@@ -527,6 +527,7 @@ pub fn run(knobs: &crate::cli::Knobs) {
                     audio_policy: "disabled".to_owned(),
                     simulation_settings_digest_sha256: "0".repeat(64),
                     widescreen_profile_id: None,
+                    memory_rules_digest_sha256: None,
                 },
                 None,
                 fn64_runtime::NetplaySessionId::from_bytes(*b"FN64DEMOFLIGHT01"),

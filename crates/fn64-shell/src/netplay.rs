@@ -597,6 +597,8 @@ pub enum NetplayError {
     OrdinalExhausted,
     #[error("netplay session has already stopped")]
     Stopped,
+    #[error("netplay cannot start while memory rules are active")]
+    MemoryRulesActive,
 }
 
 impl NetplayError {
@@ -676,19 +678,33 @@ impl NetplaySession {
         {
             return Err(NetplayError::HandshakeConfig);
         }
-        let (transport, source) = LoopbackUdpTransport::connect_with_retry_policy(
+        fn64_abi::memory_rules::set_netplay_session_active(true)
+            .map_err(|_| NetplayError::MemoryRulesActive)?;
+        let (transport, source) = match LoopbackUdpTransport::connect_with_retry_policy(
             socket,
             config.peer,
             config.role,
             handshake,
             config.retry_policy(),
-        )?;
-        let input = AuthoritativeControllerInput::install(
+        ) {
+            Ok(pair) => pair,
+            Err(error) => {
+                let _ = fn64_abi::memory_rules::set_netplay_session_active(false);
+                return Err(error.into());
+            }
+        };
+        let input = match AuthoritativeControllerInput::install(
             Box::new(source),
             handshake.session,
             handshake.ports,
             ControllerPollOrdinal::ZERO,
-        )?;
+        ) {
+            Ok(input) => input,
+            Err(error) => {
+                let _ = fn64_abi::memory_rules::set_netplay_session_active(false);
+                return Err(error.into());
+            }
+        };
         for port in ControllerPort::ALL {
             let state = if handshake.ports.contains(port) {
                 PortState::StandardControllerNoPak
@@ -1109,6 +1125,7 @@ impl NetplaySession {
 impl Drop for NetplaySession {
     fn drop(&mut self) {
         self.shutdown(DisconnectReason::Finished);
+        let _ = fn64_abi::memory_rules::set_netplay_session_active(false);
     }
 }
 

@@ -571,11 +571,12 @@ impl UndoRing {
         while let Some(idx) = older.checked_sub(1) {
             older = idx;
             let mut seq = self.stack(source)[idx].entry.seq;
-            let (target, checksum) = match self.read_state(source, seq) {
+            let (meta, target, checksum) = match self.read_state(source, seq) {
                 Ok(read) => read,
                 Err(error) => {
                     match error {
-                        StateFileError::OtherFormat { .. } => unrestorable += 1,
+                        StateFileError::OtherFormat { .. }
+                        | StateFileError::MemoryRulesMismatch => unrestorable += 1,
                         _ => damaged += 1,
                     }
                     reason = error.to_string();
@@ -626,6 +627,9 @@ impl UndoRing {
             // The replaced state is on disk and the restored one is live. The
             // restored file is the only durable copy of its saves until
             // `persist` succeeds.
+            fn64_abi::memory_rules::restore_fired_write_once_sequence_numbers(
+                &meta.memory_rules_fired_sequences,
+            );
             let not_persisted = save_files.persist(&restored_saves).err();
             self.stack_mut(source).truncate(older);
             let restored = SeenFile {
@@ -942,12 +946,13 @@ impl UndoRing {
         &self,
         kind: StackKind,
         seq: u64,
-    ) -> Result<(LoadableState, [u8; 32]), StateFileError> {
+    ) -> Result<(SlotMeta, LoadableState, [u8; 32]), StateFileError> {
         let bytes = read_regular_file(&self.path_for_kind(kind, seq))?;
-        let (_, payload) = decode_file_with_meta(self.rom_sha256, &bytes)?;
+        let (meta, payload) = decode_file_with_meta(self.rom_sha256, &bytes)?;
+        super::check_memory_rules_compatibility(&meta)?;
         let checksum = state_checksum(&bytes).ok_or(StateFileError::Damaged)?;
         let state = LoadableState::decode(&payload).map_err(|_| StateFileError::Damaged)?;
-        Ok((state, checksum))
+        Ok((meta, state, checksum))
     }
 
     /// What the entry holds on disk at this moment, or `None` if the file is
@@ -963,7 +968,7 @@ impl UndoRing {
             }
         }
         let read = self.read_state(kind, seq).ok();
-        let contents = read.map(|(state, state_checksum)| Contents {
+        let contents = read.map(|(_, state, state_checksum)| Contents {
             state_checksum,
             in_game_saves: InGameSaves::of(&state).digest(),
         });

@@ -122,6 +122,21 @@ fn clear_executable_write_ranges() {
     fn64_cpu_runtime::take_native_image_lookup();
 }
 
+/// True when `[start, end)` overlaps any watched executable range or native
+/// overlay backing image on this thread.
+pub(crate) fn is_executable_physical_range(start: u32, end: u32) -> bool {
+    if start >= end {
+        return false;
+    }
+    EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow().overlaps(start, end))
+        || NATIVE_IMAGE_RANGES.with(|ranges| ranges.borrow().overlaps(start, end))
+}
+
+#[cfg(test)]
+pub(crate) fn push_test_executable_write_range(start: u32, end: u32) {
+    EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow_mut().extend([(start, end)]));
+}
+
 /// Clear every `recomp-rs` thread-local slot and `fn64-cpu-runtime` host hook
 /// on the calling thread during in-process session teardown.
 pub(crate) fn reset_for_session() {

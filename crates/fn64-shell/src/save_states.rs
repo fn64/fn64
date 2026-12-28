@@ -440,6 +440,15 @@ mod session {
             self.board.clone()
         }
 
+        /// Re-scan slot headers against the currently installed simulation
+        /// policy (such as active memory rules installed after `open`).
+        pub fn refresh_slots(&self) {
+            let slots = summaries_to_board_slots(self.slots.slot_summaries());
+            for (slot, entry) in StateSlot::ALL.into_iter().zip(slots) {
+                self.board.set_slot(slot, entry);
+            }
+        }
+
         /// After boot, surface any permanent lane blocker (host-kernel,
         /// unsupported peripheral) directly in the drawer.
         pub fn check_runtime_availability(&self) {
@@ -468,7 +477,8 @@ mod session {
                         saved_at,
                         play_time_secs,
                         thumbnail.as_ref().map(Thumbnail::to_slot_thumbnail),
-                    );
+                    )
+                    .with_live_memory_rules();
                     let board_slot = BoardSlot {
                         saved_at,
                         play_time_secs,
@@ -715,7 +725,9 @@ mod session {
             slot: StateSlot,
             safety_thumbnail: Option<Thumbnail>,
         ) -> Result<Option<String>, Box<dyn Error>> {
-            let state = LoadableState::decode(&self.slots.read(session_slot(slot))?)?;
+            let (meta, raw) = self.slots.read_with_meta(session_slot(slot))?;
+            fn64_session::save_states::check_memory_rules_compatibility(&meta)?;
+            let state = LoadableState::decode(&raw)?;
             let loaded_saves = InGameSaves::of(&state);
             let mut files = self.player_save_files();
             state.check()?;
@@ -724,6 +736,9 @@ mod session {
                 .load_with_undo(state, safety_meta(safety_thumbnail), |next| {
                     files.back_up(next)
                 })?;
+            fn64_abi::memory_rules::restore_fired_write_once_sequence_numbers(
+                &meta.memory_rules_fired_sequences,
+            );
             let not_persisted = files.persist(&loaded_saves).err();
             Ok(not_persisted.map(|error| error.to_string()))
         }
@@ -779,7 +794,9 @@ mod session {
             saved_at_unix_ms: None,
             play_time_secs: None,
             thumbnail: thumbnail.as_ref().map(Thumbnail::to_slot_thumbnail),
+            ..SlotMeta::default()
         }
+        .with_live_memory_rules()
     }
 
     /// The cartridge `.sav` and, unless the game runs without one, the port 1
@@ -927,6 +944,7 @@ mod session {
                 StateFileError::NotAState
                     | StateFileError::OtherFormat { .. }
                     | StateFileError::OtherRom
+                    | StateFileError::MemoryRulesMismatch
                     | StateFileError::Damaged
             );
         }

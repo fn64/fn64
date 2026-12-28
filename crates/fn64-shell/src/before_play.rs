@@ -34,7 +34,12 @@ pub enum Next {
 }
 
 pub fn next(knobs: &Knobs, why: &NotNative, engine: Result<(), String>) -> Next {
-    if !knobs.is_attended() || knobs.no_native || knobs.patch.is_some() || !knobs.native.automatic {
+    if !knobs.is_attended()
+        || knobs.no_native
+        || knobs.patch.is_some()
+        || knobs.memory_rules.is_some()
+        || !knobs.native.automatic
+    {
         return Next::Dynamic(None);
     }
     let note = |why: &str| Next::Dynamic(Some(format!("Playing on the dynamic engine: {why}.")));
@@ -338,6 +343,7 @@ mod tests {
         for args in [
             &["--no-native"][..],
             &["--no-build-first"],
+            &["--memory-rules=/tmp/rules.gs"],
             &["--input-probe=KeyA"],
             &["--perf-report=/x"],
             &["--perf-probe=off"],

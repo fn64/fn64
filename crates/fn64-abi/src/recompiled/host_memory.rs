@@ -39,6 +39,11 @@ pub fn read_guest_physical(physical_start: u32, len: u32) -> Option<Vec<u8>> {
     if physical_end as usize > rdram_len {
         return None;
     }
+    if len > 0 && crate::task_dispatch::has_gpu_resident_ranges() {
+        if let Ok(range) = fn64_render::ir::PhysicalRange::try_new(physical_start, physical_end) {
+            let _ = crate::task_dispatch::sync_gpu_resident_rdram_range(range);
+        }
+    }
     // SAFETY: the process RDRAM allocation is stable for the run, and this
     // borrow ends before returning. The bounds are checked immediately above.
     let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
@@ -104,6 +109,11 @@ fn write_guest_physical_inner(
     }
     if len == 0 {
         return true;
+    }
+    if !allow_post_yield_span_only && crate::task_dispatch::has_gpu_resident_ranges() {
+        if let Ok(range) = fn64_render::ir::PhysicalRange::try_new(physical_start, physical_end) {
+            crate::task_dispatch::sync_and_invalidate_gpu_resident_rdram_range(range);
+        }
     }
 
     let live = with_host(|host| host.canonical_recompiled_program.clone());

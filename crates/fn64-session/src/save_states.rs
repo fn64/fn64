@@ -72,10 +72,34 @@ pub enum StateFileError {
     OtherFormat { found: u32 },
     #[error("this save state belongs to another game")]
     OtherRom,
+    #[error("this save state was made with different active memory rules")]
+    MemoryRulesMismatch,
     #[error("this save state is damaged")]
     Damaged,
     #[error("save state file: {0}")]
     Io(#[from] io::Error),
+}
+
+/// Verify that a save-state header's active memory-rules manifest digest
+/// matches the live session's active simulation rules digest.
+pub fn validate_memory_rules_digest(
+    saved: Option<[u8; 32]>,
+    live: Option<[u8; 32]>,
+) -> Result<(), StateFileError> {
+    if saved == live {
+        Ok(())
+    } else {
+        Err(StateFileError::MemoryRulesMismatch)
+    }
+}
+
+/// Verify that `meta` matches the calling thread's active simulation memory
+/// rules before restoring a save state.
+pub fn check_memory_rules_compatibility(meta: &SlotMeta) -> Result<(), StateFileError> {
+    validate_memory_rules_digest(
+        meta.memory_rules_digest,
+        fn64_abi::memory_rules::active_simulation_rules_digest(),
+    )
 }
 
 /// Wrap a captured session for `rom_sha256`.
@@ -182,13 +206,15 @@ impl StateSlots {
     /// `Some` with `loadable: false` so the card stays visible without
     /// highlighting Load.
     pub fn slot_summaries(&self) -> [Option<SlotSummary>; 4] {
+        let live_rules = fn64_abi::memory_rules::active_simulation_rules_digest();
         StateSlot::ALL.map(|slot| {
             let path = self.path(slot);
             match meta::verify_file_integrity_and_meta(self.rom_sha256, &path) {
-                Ok((meta, _)) => Some(SlotSummary {
-                    meta,
-                    loadable: true,
-                }),
+                Ok((meta, _)) => {
+                    let loadable =
+                        validate_memory_rules_digest(meta.memory_rules_digest, live_rules).is_ok();
+                    Some(SlotSummary { meta, loadable })
+                }
                 Err(StateFileError::Empty) => None,
                 Err(_) => {
                     let saved_at_unix_ms = std::fs::metadata(&path)
@@ -196,7 +222,13 @@ impl StateSlots {
                         .and_then(|m| m.modified().ok())
                         .and_then(meta::system_time_to_unix_ms);
                     Some(SlotSummary {
-                        meta: SlotMeta { saved_at_unix_ms, play_time_secs: None, thumbnail: None },
+                        meta: SlotMeta {
+                            saved_at_unix_ms,
+                            play_time_secs: None,
+                            thumbnail: None,
+                            memory_rules_digest: None,
+                            memory_rules_fired_sequences: Vec::new(),
+                        },
                         loadable: false,
                     })
                 }

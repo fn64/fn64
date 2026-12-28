@@ -86,6 +86,7 @@ pub enum LaunchConflict {
     CaptureWithDemo,
     CaptureWithInputProbe,
     NetplayWith(&'static str),
+    MemoryRulesWith(&'static str),
     RecordAndReplayFlight,
     ExportVideoWithoutReplayFlight,
     ExportVideoOptionWithoutExportVideo(&'static str),
@@ -104,6 +105,12 @@ impl std::fmt::Display for LaunchConflict {
             Self::CaptureWithInputProbe => "--input-probe (FN64_INPUT_PROBE / input-probe)",
             Self::NetplayWith(other) => {
                 return write!(f, "--netplay-* cannot be combined with {other}")
+            }
+            Self::MemoryRulesWith(other) => {
+                return write!(
+                    f,
+                    "--memory-rules is offline-only and cannot be combined with {other}"
+                )
             }
             Self::RecordAndReplayFlight => {
                 return write!(
@@ -235,6 +242,12 @@ pub struct Cli {
     /// lane; ignored by the C lane. (`FN64_BOOT_CONTEXT`)
     #[arg(long, value_name = "PATH")]
     pub boot_context: Option<PathBuf>,
+
+    /// Local user-supplied memory rules file (`.toml` IR or GameShark / Action
+    /// Replay code text). Offline-only and unlinked runtime-ROM builds only;
+    /// bypasses cached AOT native builds and is refused during netplay.
+    #[arg(long, value_name = "PATH")]
+    pub memory_rules: Option<PathBuf>,
 
     /// Recompiler lane this binary was BUILT with -- `rs` (fn64-cpu-runtime)
     /// or `c` (N64Recomp bodies). Assert-only: the lane is fixed at compile
@@ -528,6 +541,8 @@ pub struct FileConfig {
     pub shard_root: Option<PathBuf>,
     #[serde(default)]
     pub boot_context: Option<PathBuf>,
+    #[serde(default)]
+    pub memory_rules: Option<PathBuf>,
     #[serde(default)]
     pub recomp: Option<RecompLane>,
     #[serde(default)]
@@ -910,6 +925,8 @@ pub struct Knobs {
     pub shard_root: Option<PathBuf>,
     /// Identity-checked IPL3 boot context. Required by the rs lane.
     pub boot_context: Option<PathBuf>,
+    /// Local user-supplied memory rules file (`--memory-rules` / `fn64.toml`).
+    pub memory_rules: Option<PathBuf>,
     pub recomp: RecompLane,
     pub render: RenderKnobs,
     pub audio: AudioKnobs,
@@ -965,6 +982,7 @@ impl PartialEq for Knobs {
             && self.patch == other.patch
             && self.shard_root == other.shard_root
             && self.boot_context == other.boot_context
+            && self.memory_rules == other.memory_rules
             && self.recomp == other.recomp
             && self.render == other.render
             && self.audio == other.audio
@@ -1221,6 +1239,7 @@ impl Default for Knobs {
             patch: None,
             shard_root: None,
             boot_context: None,
+            memory_rules: None,
             // Not `RecompLane::default()`: the lane is whatever this binary
             // was compiled with, and there is no such thing as a "default"
             // that differs from it.
@@ -1785,6 +1804,7 @@ impl Knobs {
             patch,
             shard_root,
             boot_context,
+            memory_rules: cli.memory_rules.or(file.memory_rules),
             recomp,
             render: RenderKnobs { backend, wgpu },
             audio: AudioKnobs {
@@ -2184,6 +2204,7 @@ impl Knobs {
         if self.netplay.is_some() {
             for (enabled, flag) in [
                 (self.patch.is_some(), "--patch"),
+                (self.memory_rules.is_some(), "--memory-rules"),
                 (self.controller_replay.is_some(), "--controller-replay"),
                 (self.debug.ui, "--debug-ui"),
                 (self.debug.record_flight.is_some(), "--record-flight"),
@@ -2197,6 +2218,20 @@ impl Knobs {
             ] {
                 if enabled {
                     return Err(LaunchConflict::NetplayWith(flag));
+                }
+            }
+        }
+        if self.memory_rules.is_some() {
+            for (enabled, flag) in [
+                (self.room_link.is_some(), "--room-link"),
+                (self.demo, "--demo"),
+                (self.diagnostics.input_probe.is_some(), "--input-probe"),
+                (self.export_app_identity.is_some(), "--export-app-identity"),
+                (self.field_replay.is_some(), "--field-replay"),
+                capture,
+            ] {
+                if enabled {
+                    return Err(LaunchConflict::MemoryRulesWith(flag));
                 }
             }
         }
@@ -2289,6 +2324,12 @@ impl Knobs {
         out.push_str(&path_line("patch", &self.patch));
         out.push_str(&path_line("shard-root", &self.shard_root));
         out.push_str(&path_line("boot-context", &self.boot_context));
+        if let Some(path) = &self.memory_rules {
+            out.push_str(&format!(
+                "memory-rules = {:?}\n",
+                path.display().to_string()
+            ));
+        }
         out.push_str(&format!("recomp = {:?}\n", self.recomp.as_str()));
         out.push_str(&format!("render = {:?}\n", self.render.backend.as_str()));
 
@@ -4561,6 +4602,66 @@ session = \"0123456789abcdef0123456789abcdef\"
         assert!(
             Cli::try_parse_from(["fn64", "--rom", "a.z64", "--patch", "a.bps", "--no-patch"])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn memory_rules_resolves_cli_over_toml_round_trips_and_refuses_netplay() {
+        let file: FileConfig = toml::from_str("memory-rules = \"/tmp/from-toml.gs\"\n").unwrap();
+        let from_file = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None);
+        assert_eq!(
+            from_file.memory_rules.as_deref(),
+            Some(Path::new("/tmp/from-toml.gs"))
+        );
+        let printed = from_file.to_toml();
+        assert!(printed.contains("memory-rules = \"/tmp/from-toml.gs\""), "{printed}");
+        let reparsed: FileConfig = toml::from_str(&printed).unwrap();
+        let roundtrip = Knobs::resolve(Cli::parse_from(["fn64"]), Some(reparsed), |_| None);
+        assert_eq!(roundtrip.memory_rules, from_file.memory_rules);
+
+        let file: FileConfig = toml::from_str("memory-rules = \"/tmp/from-toml.gs\"\n").unwrap();
+        let from_cli = Knobs::resolve(
+            Cli::parse_from(["fn64", "--memory-rules", "/tmp/from-cli.toml"]),
+            Some(file),
+            |_| None,
+        );
+        assert_eq!(
+            from_cli.memory_rules.as_deref(),
+            Some(Path::new("/tmp/from-cli.toml"))
+        );
+
+        // Netplay + memory rules must fail closed
+        let netplay_conflict = Knobs::resolve(
+            Cli::parse_from([
+                "fn64",
+                "--memory-rules",
+                "/tmp/rules.gs",
+                "--netplay-role",
+                "host",
+                "--netplay-bind",
+                "127.0.0.1:7000",
+                "--netplay-peer",
+                "127.0.0.1:7001",
+                "--netplay-session",
+                "0123456789abcdef0123456789abcdef",
+            ]),
+            None,
+            |_| None,
+        );
+        assert_eq!(
+            netplay_conflict.check_launch_mode(),
+            Err(LaunchConflict::NetplayWith("--memory-rules"))
+        );
+
+        // Demo + memory rules must fail closed
+        let demo_conflict = Knobs::resolve(
+            Cli::parse_from(["fn64", "--memory-rules", "/tmp/rules.gs", "--demo"]),
+            None,
+            |_| None,
+        );
+        assert_eq!(
+            demo_conflict.check_launch_mode(),
+            Err(LaunchConflict::MemoryRulesWith("--demo"))
         );
     }
 }

@@ -255,6 +255,20 @@
       "trigger": "backend rejected unlisted microcode at RDRAM offset"
     },
     {
+      "operation": "abi.memory-rules.unsupported-ir-version",
+      "subsystem": "abi",
+      "disposition": "returned_error",
+      "path": "crates/fn64-abi/src/memory_rules/mod.rs",
+      "trigger": "memory rule IR version {version} is unsupported; expected {MEMORY_RULE_IR_VERSION}"
+    },
+    {
+      "operation": "abi.memory-rules.unsupported-gameshark-opcode",
+      "subsystem": "abi",
+      "disposition": "returned_error",
+      "path": "crates/fn64-abi/src/memory_rules/gameshark.rs",
+      "trigger": "GameShark/Action Replay opcode 0x{opcode:02X} at line {line_no} is unsupported"
+    },
+    {
       "operation": "render.hle-ucode.needs-lle",
       "subsystem": "render",
       "disposition": "needs_lle",

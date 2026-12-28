@@ -1339,6 +1339,7 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
         crate::vi::note_retrace_ticks(vi_ticks);
         for (presentation, retrace_at) in presentations {
             crate::task_dispatch::present_render_backend(presentation, retrace_at);
+            crate::memory_rules::execute_on_vi_boundary(retrace_at);
         }
     }
     committed_vi_ticks

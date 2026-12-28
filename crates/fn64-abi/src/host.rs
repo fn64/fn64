@@ -1249,6 +1249,7 @@ pub fn teardown_and_reset_session() -> fn64_runtime::SessionTeardownSummary {
     crate::ai::reset_for_session();
     crate::ai_stages::reset_for_session();
     crate::vi::reset_for_session();
+    crate::memory_rules::reset_for_session();
     crate::system::reset_for_session();
     crate::pi::reset_device_advance_census_for_session();
     fn64_runtime::timing_census::reset_for_session();
@@ -2401,6 +2402,12 @@ mod simulation_digest {
         // every other digest keeps its encoding.
         if let Some(drawing) = crate::task_dispatch::rdp_work::charged_drawing_state() {
             state.field(&drawing.registers());
+        }
+        // The fields exist only when simulation-mutating memory rules are active;
+        // every rule-free or disabled run keeps the exact byte-identical encoding.
+        if let Some(rules_digest) = crate::memory_rules::active_simulation_rules_digest() {
+            state.field(&rules_digest);
+            state.field(&crate::memory_rules::fired_write_once_sequence_numbers());
         }
         // The next fetch can stall on a tag, and `CACHE` Index Load Tag reads it.
         #[cfg(feature = "recomp-rs")]

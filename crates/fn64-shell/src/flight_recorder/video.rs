@@ -2691,6 +2691,7 @@ mod tests {
                     },
                     simulation_settings_digest_sha256: "c".repeat(64),
                     widescreen_profile_id: Some("synthetic".to_owned()),
+                    memory_rules_digest_sha256: None,
                 },
                 save_cloned.as_deref(),
                 changes,

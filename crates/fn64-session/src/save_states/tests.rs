@@ -923,6 +923,7 @@ fn metadata_envelope_round_trips_and_old_v1_slot_files_still_load() {
         saved_at_unix_ms: Some(1_766_500_000_123),
         play_time_secs: Some(845),
         thumbnail: Some(thumb.clone()),
+        ..SlotMeta::default()
     };
 
     // Write a legacy v1 file to Slot 1 and a v2 metadata file to Slot 2.
@@ -1105,6 +1106,7 @@ fn undo_ring_evicts_oldest_at_capacity_body() {
             saved_at_unix_ms: Some(1_700_000_000_000 + seq * 1_000),
             play_time_secs: Some(seq * 10),
             thumbnail: None,
+            ..SlotMeta::default()
         };
         ring.push(meta, payload).expect("push");
     }
@@ -2218,4 +2220,61 @@ fn a_changed_safety_entry_stops_the_load_and_is_not_removed() {
             assert!(ring.is_empty());
         }
     });
+}
+
+#[test]
+fn memory_rules_save_state_header_has_zero_delta_when_inactive_and_enforces_match() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let slots = StateSlots::new(root.path(), ROM);
+
+    // Inactive / rule-free metadata emits only version + flags=0 (2 bytes),
+    // identical to pre-memory-rules headers.
+    let plain_meta = SlotMeta::default();
+    assert_eq!(meta::encode_meta(&plain_meta), vec![1u8, 0u8]);
+
+    // Active memory-rules metadata round-trips digest and fired sequences.
+    let digest_a = [0xAA; 32];
+    let digest_b = [0xBB; 32];
+    let ruled_meta = SlotMeta {
+        saved_at_unix_ms: Some(1_766_500_000_000),
+        play_time_secs: Some(42),
+        thumbnail: None,
+        memory_rules_digest: Some(digest_a),
+        memory_rules_fired_sequences: vec![1, 5],
+    };
+    slots
+        .write_with_meta(StateSlot::One, &plain_meta, b"plain-payload")
+        .expect("write plain");
+    slots
+        .write_with_meta(StateSlot::Two, &ruled_meta, b"ruled-payload")
+        .expect("write ruled");
+
+    let (decoded_meta, decoded_payload) = slots.read_with_meta(StateSlot::Two).expect("read ruled");
+    assert_eq!(decoded_meta, ruled_meta);
+    assert_eq!(decoded_payload, b"ruled-payload");
+    assert_eq!(
+        slots.read_meta(StateSlot::Two).expect("read meta only"),
+        ruled_meta
+    );
+
+    // Compatibility checks reject mismatches and accept exact matches.
+    assert!(validate_memory_rules_digest(None, None).is_ok());
+    assert!(validate_memory_rules_digest(Some(digest_a), Some(digest_a)).is_ok());
+    assert!(matches!(
+        validate_memory_rules_digest(Some(digest_a), None),
+        Err(StateFileError::MemoryRulesMismatch)
+    ));
+    assert!(matches!(
+        validate_memory_rules_digest(None, Some(digest_a)),
+        Err(StateFileError::MemoryRulesMismatch)
+    ));
+    assert!(matches!(
+        validate_memory_rules_digest(Some(digest_a), Some(digest_b)),
+        Err(StateFileError::MemoryRulesMismatch)
+    ));
+
+    // In a rule-free session, slot 1 is loadable and slot 2 (with active rules) is not.
+    let summaries = slots.slot_summaries();
+    assert!(summaries[0].as_ref().expect("slot 1").loadable);
+    assert!(!summaries[1].as_ref().expect("slot 2").loadable);
 }

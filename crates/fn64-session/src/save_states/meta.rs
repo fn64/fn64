@@ -29,7 +29,13 @@ const META_FORMAT_VERSION: u8 = 1;
 const FLAG_SAVED_AT: u8 = 1 << 0;
 const FLAG_PLAY_TIME: u8 = 1 << 1;
 const FLAG_THUMBNAIL: u8 = 1 << 2;
-const KNOWN_FLAGS: u8 = FLAG_SAVED_AT | FLAG_PLAY_TIME | FLAG_THUMBNAIL;
+const FLAG_MEMORY_RULES_DIGEST: u8 = 1 << 3;
+const FLAG_MEMORY_RULES_FIRED: u8 = 1 << 4;
+const KNOWN_FLAGS: u8 = FLAG_SAVED_AT
+    | FLAG_PLAY_TIME
+    | FLAG_THUMBNAIL
+    | FLAG_MEMORY_RULES_DIGEST
+    | FLAG_MEMORY_RULES_FIRED;
 
 /// Bounds what a damaged file can make metadata scanning read or allocate.
 const MAX_META_BYTES: u32 = 256 * 1024;
@@ -74,12 +80,20 @@ impl SlotThumbnail {
     }
 }
 
-/// Optional metadata carried alongside a save state for card display.
+/// Optional metadata carried alongside a save state for card display and
+/// simulation-policy compatibility checks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SlotMeta {
     pub saved_at_unix_ms: Option<u64>,
     pub play_time_secs: Option<u64>,
     pub thumbnail: Option<SlotThumbnail>,
+    /// Canonical SHA-256 of active simulation memory rules at capture time.
+    /// `None` for rule-free or disabled sessions (omitted from the wire header
+    /// for zero delta).
+    pub memory_rules_digest: Option<[u8; 32]>,
+    /// Sequence numbers of `WriteOnce` rules that had already fired at capture
+    /// time (omitted when empty).
+    pub memory_rules_fired_sequences: Vec<u64>,
 }
 
 impl SlotMeta {
@@ -92,7 +106,23 @@ impl SlotMeta {
             saved_at_unix_ms: system_time_to_unix_ms(saved_at),
             play_time_secs,
             thumbnail,
+            memory_rules_digest: None,
+            memory_rules_fired_sequences: Vec::new(),
         }
+    }
+
+    /// Attach the calling thread's active simulation memory-rule manifest
+    /// digest and fired `WriteOnce` sequence numbers, if any. Leaves both empty
+    /// when no simulation rules are active.
+    pub fn with_live_memory_rules(mut self) -> Self {
+        let digest = fn64_abi::memory_rules::active_simulation_rules_digest();
+        self.memory_rules_digest = digest;
+        self.memory_rules_fired_sequences = if digest.is_some() {
+            fn64_abi::memory_rules::fired_write_once_sequence_numbers()
+        } else {
+            Vec::new()
+        };
+        self
     }
 
     pub fn saved_at(&self) -> Option<SystemTime> {
@@ -121,6 +151,12 @@ pub(super) fn encode_meta(meta: &SlotMeta) -> Vec<u8> {
     if meta.thumbnail.is_some() {
         flags |= FLAG_THUMBNAIL;
     }
+    if meta.memory_rules_digest.is_some() {
+        flags |= FLAG_MEMORY_RULES_DIGEST;
+    }
+    if !meta.memory_rules_fired_sequences.is_empty() {
+        flags |= FLAG_MEMORY_RULES_FIRED;
+    }
     let mut out = Vec::new();
     out.push(META_FORMAT_VERSION);
     out.push(flags);
@@ -140,6 +176,17 @@ pub(super) fn encode_meta(meta: &SlotMeta) -> Vec<u8> {
         out.extend_from_slice(&(thumb.height() as u16).to_le_bytes());
         out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
         out.extend_from_slice(&compressed);
+    }
+    if let Some(digest) = meta.memory_rules_digest {
+        out.extend_from_slice(&digest);
+    }
+    if !meta.memory_rules_fired_sequences.is_empty() {
+        let count = u32::try_from(meta.memory_rules_fired_sequences.len())
+            .expect("fired sequence count fits u32");
+        out.extend_from_slice(&count.to_le_bytes());
+        for &seq in &meta.memory_rules_fired_sequences {
+            out.extend_from_slice(&seq.to_le_bytes());
+        }
     }
     out
 }
@@ -194,10 +241,42 @@ pub(super) fn decode_meta(mut bytes: &[u8]) -> Result<SlotMeta, StateFileError> 
         None
     };
 
+    let memory_rules_digest = if flags & FLAG_MEMORY_RULES_DIGEST != 0 {
+        let (raw, rest) = bytes.split_first_chunk::<32>().ok_or(StateFileError::Damaged)?;
+        bytes = rest;
+        Some(*raw)
+    } else {
+        None
+    };
+
+    let memory_rules_fired_sequences = if flags & FLAG_MEMORY_RULES_FIRED != 0 {
+        let (count_raw, mut rest) = bytes.split_first_chunk::<4>().ok_or(StateFileError::Damaged)?;
+        let count = u32::from_le_bytes(*count_raw) as usize;
+        if count > fn64_abi::memory_rules::MAX_RULES_PER_GROUP {
+            return Err(StateFileError::Damaged);
+        }
+        let mut seqs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (seq_raw, tail) = rest.split_first_chunk::<8>().ok_or(StateFileError::Damaged)?;
+            seqs.push(u64::from_le_bytes(*seq_raw));
+            rest = tail;
+        }
+        bytes = rest;
+        seqs
+    } else {
+        Vec::new()
+    };
+
     if !bytes.is_empty() {
         return Err(StateFileError::Damaged);
     }
-    Ok(SlotMeta { saved_at_unix_ms, play_time_secs, thumbnail })
+    Ok(SlotMeta {
+        saved_at_unix_ms,
+        play_time_secs,
+        thumbnail,
+        memory_rules_digest,
+        memory_rules_fired_sequences,
+    })
 }
 
 /// Wrap a captured session and its card metadata for `rom_sha256`.
@@ -348,6 +427,8 @@ pub fn read_file_meta(rom_sha256: [u8; 32], path: &Path) -> Result<SlotMeta, Sta
             saved_at_unix_ms: mtime_ms,
             play_time_secs: None,
             thumbnail: None,
+            memory_rules_digest: None,
+            memory_rules_fired_sequences: Vec::new(),
         });
     }
     Err(StateFileError::NotAState)
@@ -432,6 +513,8 @@ pub(super) fn verify_file_integrity_and_meta(
             saved_at_unix_ms: mtime_ms,
             play_time_secs: None,
             thumbnail: None,
+            memory_rules_digest: None,
+            memory_rules_fired_sequences: Vec::new(),
         };
         return Ok((meta, state_checksum));
     }

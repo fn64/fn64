@@ -2868,6 +2868,7 @@ mod gbpak;
 mod guest_crash;
 mod guest_read_capture;
 mod host;
+pub mod memory_rules;
 mod mesgqueue;
 mod pfs;
 mod pi;

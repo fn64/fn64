@@ -39,6 +39,10 @@ pub struct FlightPolicyIds {
     pub audio_policy: String,
     pub simulation_settings_digest_sha256: String,
     pub widescreen_profile_id: Option<String>,
+    /// Canonical SHA-256 of active simulation memory rules, omitted when no
+    /// simulation-mutating rules are active (zero JSON delta).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_rules_digest_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -586,6 +590,7 @@ mod tests {
             audio_policy: "lle-deterministic-v1".to_owned(),
             simulation_settings_digest_sha256: "c".repeat(64),
             widescreen_profile_id: Some("synthetic".to_owned()),
+            memory_rules_digest_sha256: None,
         }
     }
 
@@ -1142,5 +1147,26 @@ mod tests {
             replayed_checkpoints, bundle.state_digests,
             "fresh-process replay diverged from recorded SimulationStateDigest checkpoints"
         );
+    }
+
+    #[test]
+    fn flight_policy_ids_omit_memory_rules_digest_when_inactive_and_round_trip_when_active() {
+        let inactive = sample_policies();
+        let inactive_json = serde_json::to_string(&inactive).expect("serialize inactive");
+        assert!(
+            !inactive_json.contains("memory_rules_digest_sha256"),
+            "inactive memory rules must produce zero JSON delta: {inactive_json}"
+        );
+        let decoded_inactive: FlightPolicyIds =
+            serde_json::from_str(&inactive_json).expect("deserialize legacy shape");
+        assert_eq!(decoded_inactive, inactive);
+
+        let mut active = sample_policies();
+        active.memory_rules_digest_sha256 = Some("d".repeat(64));
+        let active_json = serde_json::to_string(&active).expect("serialize active");
+        assert!(active_json.contains("memory_rules_digest_sha256"));
+        let decoded_active: FlightPolicyIds =
+            serde_json::from_str(&active_json).expect("deserialize active");
+        assert_eq!(decoded_active, active);
     }
 }
