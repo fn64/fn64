@@ -1350,6 +1350,15 @@ mod tests {
         let err = vet_patched_rom(&rom_path, &bad_patch, &paths).unwrap_err();
         assert!(err.contains("unsupported patch format"), "{err}");
 
+        // Identity-preserving (no-op) patch must be refused before any save path opens.
+        let noop_patch = dir.path().join("noop.ips");
+        std::fs::write(&noop_patch, b"PATCHEOF").unwrap();
+        let noop_err = vet_patched_to_play(&rom_path, &noop_patch, &paths).unwrap_err();
+        assert!(
+            noop_err.contains("identical to the unpatched source"),
+            "{noop_err}"
+        );
+
         let vetted = vet_patched_to_play(&rom_path, &patch_path, &paths).unwrap();
         assert_eq!(vetted.preview.derived_header_title, "PATCHED ELF");
         assert!(vetted.preview.provenance.is_identity_changed());

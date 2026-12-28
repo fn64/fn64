@@ -76,6 +76,20 @@ pub const PLAYERS_GAME_FLAG: &str = "--players-game";
 /// same game keeps it; another game is another question.
 pub const NO_BUILD_FIRST_FLAG: &str = "--no-build-first";
 
+/// Suppress any `patch` configured in `fn64.toml` when launching an unpatched
+/// ROM (shelf pick, dropped ROM, or online room match).
+pub const NO_PATCH_FLAG: &str = "--no-patch";
+
+/// Strip any `--patch` and add `--no-patch` once so a non-patched relaunch
+/// never inherits a `patch` configured in `fn64.toml`.
+pub fn with_no_patch_flag(argv: Vec<OsString>) -> Vec<OsString> {
+    let mut argv = without_option(&argv, "--patch");
+    if !argv.iter().any(|arg| arg == NO_PATCH_FLAG) {
+        argv.push(NO_PATCH_FLAG.into());
+    }
+    argv
+}
+
 /// Relaunch into a ROM the player picked on the shelf or dropped on a window.
 pub fn start_players_game(rom: &Path) -> io::Error {
     start_from_home(rom, StartedBy::Player, true)
@@ -90,21 +104,42 @@ pub enum StartedBy {
     CommandLine,
 }
 
+/// Build the argv for relaunching into an unpatched ROM from the home window
+/// or a dropped ROM: replaces `--rom`, strips `--patch`, and adds `--no-patch`
+/// so a `patch` configured in `fn64.toml` never leaks onto the new game.
+pub fn build_unpatched_home_argv(
+    current_args: &[OsString],
+    rom: &Path,
+    started_by: StartedBy,
+    build_first: bool,
+) -> Vec<OsString> {
+    let args = build_relaunch_argv(current_args, Some(rom));
+    let args = with_no_patch_flag(args);
+    home_argv(args, started_by, build_first)
+}
+
 /// Relaunch into a ROM from the home window (stripping any stale `--patch`
-/// from a prior patched session).
+/// and passing `--no-patch` so `fn64.toml` `patch` cannot leak onto it).
 pub fn start_from_home(rom: &Path, started_by: StartedBy, build_first: bool) -> io::Error {
     match std::env::current_exe() {
         Ok(exe) => {
-            let args = without_option(&relaunch_args(&exe, Some(rom)), "--patch");
-            exec_args(&exe, home_argv(args, started_by, build_first))
+            let current_args: Vec<OsString> = std::env::args_os().collect();
+            let mut argv = build_unpatched_home_argv(&current_args, rom, started_by, build_first);
+            if argv.is_empty() {
+                argv.push(exe.as_os_str().to_os_string());
+            } else {
+                argv[0] = exe.as_os_str().to_os_string();
+            }
+            exec_args(&exe, argv)
         }
         Err(error) => error,
     }
 }
 
 /// Construct the argv list for launching a soft-patched ROM on the isolated
-/// offline dynamic runtime: replaces `--rom` and `--patch`, forces
-/// `--no-native`, and strips any stale `--netplay-*` options.
+/// offline dynamic runtime: replaces `--rom` and `--patch`, strips any prior
+/// `--no-patch`, forces `--no-native`, and strips any stale `--netplay-*`
+/// options.
 pub fn build_patched_relaunch_argv(
     current_args: &[OsString],
     rom: &Path,
@@ -112,6 +147,7 @@ pub fn build_patched_relaunch_argv(
 ) -> Vec<OsString> {
     let mut argv = build_relaunch_argv(current_args, Some(rom));
     argv = without_option(&argv, "--patch");
+    argv.retain(|arg| arg != NO_PATCH_FLAG);
     for opt in [
         "--netplay-role",
         "--netplay-bind",
@@ -371,6 +407,7 @@ mod tests {
             "/tmp/p1",
             "--rom",
             "/old.z64",
+            "--no-patch",
             "--patch=/old.bps",
             "--netplay-role",
             "host",
@@ -389,8 +426,21 @@ mod tests {
                 "--no-native",
             ])
         );
-        // Switching back to an unpatched ROM drops `--patch`.
-        let unpatched = without_option(&build_relaunch_argv(&next, Some(Path::new("/clean.z64"))), "--patch");
+        // Switching back to an unpatched ROM drops `--patch` and adds `--no-patch`
+        // once so a configured TOML `patch` cannot leak onto the new ROM.
+        let unpatched =
+            build_unpatched_home_argv(&next, Path::new("/clean.z64"), StartedBy::Player, true);
         assert!(!unpatched.iter().any(|arg| arg == "--patch" || arg == "/mod.bps"));
+        assert_eq!(
+            unpatched.iter().filter(|arg| *arg == NO_PATCH_FLAG).count(),
+            1
+        );
+        // Switching again does not duplicate `--no-patch`.
+        let unpatched2 =
+            build_unpatched_home_argv(&unpatched, Path::new("/other.z64"), StartedBy::Player, true);
+        assert_eq!(
+            unpatched2.iter().filter(|arg| *arg == NO_PATCH_FLAG).count(),
+            1
+        );
     }
 }

@@ -161,6 +161,10 @@ impl PreparedRom {
             provenance.derived_sha256,
             "patch provenance derived_sha256 must match PreparedRom image digest"
         );
+        assert_ne!(
+            provenance.derived_sha256, provenance.source_sha256,
+            "patch provenance must represent a distinct derived ROM identity"
+        );
         self.patch_provenance = Some(provenance);
         self
     }

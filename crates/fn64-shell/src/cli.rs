@@ -222,6 +222,10 @@ pub struct Cli {
     #[arg(long, value_name = "PATH")]
     pub patch: Option<PathBuf>,
 
+    /// Suppress any `patch` configured in `fn64.toml` for this launch.
+    #[arg(long, conflicts_with = "patch")]
+    pub no_patch: bool,
+
     /// Extracted game-package shard root. Also where `fn64.toml` is looked for
     /// first. (`FN64_SHARD_ROOT`)
     #[arg(long, value_name = "PATH")]
@@ -1374,6 +1378,12 @@ impl Knobs {
         // aborting a run that never asked for it.
         let env_str = |name: &str| env(name).filter(|value| !value.is_empty());
 
+        let cli_switches_configured_rom = cli
+            .rom
+            .as_ref()
+            .zip(file.rom.as_ref())
+            .is_some_and(|(cli_rom, file_rom)| cli_rom != file_rom);
+
         // The bare `ROM` is the LAST rung, after `FN64_ROM`: it is what the
         // build-time intake contract has always used (build.rs,
         // examples/oot-boot, every runner script), so dropping it would break
@@ -1387,7 +1397,19 @@ impl Knobs {
             .or(default.rom);
 
         // Strictly CLI > fn64.toml > default (zero new FN64_* env vars).
-        let patch = cli.patch.or(file.patch).or(default.patch);
+        // `--no-patch` suppresses any `patch` in `fn64.toml` (used by
+        // non-patched game switches and room runners), and overriding a
+        // configured `file.rom` with a different CLI `--rom` also drops
+        // `file.patch` so a TOML patch never leaks onto an unrelated ROM.
+        let patch = if cli.no_patch {
+            None
+        } else if cli.patch.is_some() {
+            cli.patch
+        } else if cli_switches_configured_rom {
+            None
+        } else {
+            file.patch.or(default.patch)
+        };
 
         let shard_root = cli
             .shard_root
@@ -4479,6 +4501,66 @@ session = \"0123456789abcdef0123456789abcdef\"
         assert_eq!(
             demo_knobs.check_launch_mode(),
             Err(LaunchConflict::PatchWith("--demo"))
+        );
+    }
+
+    #[test]
+    fn configured_toml_patch_does_not_leak_onto_switched_or_no_patch_launches() {
+        // 1. `fn64.toml` with only `patch = ...` (no `rom`): `--no-patch` suppresses it.
+        let patch_only: FileConfig = toml::from_str("patch = \"title-a.ips\"\n").unwrap();
+        let switched_argv = crate::relaunch::build_unpatched_home_argv(
+            &[
+                std::ffi::OsString::from("fn64"),
+                std::ffi::OsString::from("--rom"),
+                std::ffi::OsString::from("title-a.z64"),
+                std::ffi::OsString::from("--patch"),
+                std::ffi::OsString::from("title-a.ips"),
+            ],
+            Path::new("title-b.z64"),
+            crate::relaunch::StartedBy::Player,
+            true,
+        );
+        let switched = Knobs::resolve(Cli::parse_from(&switched_argv), Some(patch_only), |_| None);
+        assert_eq!(switched.rom, Some(PathBuf::from("title-b.z64")));
+        assert_eq!(
+            switched.patch, None,
+            "switching to another ROM must not inherit `patch` from fn64.toml"
+        );
+
+        // 2. `fn64.toml` pairing `rom = "title-a.z64"` + `patch = "title-a.ips"`:
+        //    passing a different `--rom title-b.z64` drops `file.patch`, while
+        //    passing the same `--rom title-a.z64` preserves it.
+        let paired_toml = "rom = \"title-a.z64\"\npatch = \"title-a.ips\"\n";
+        let same_rom = Knobs::resolve(
+            Cli::parse_from(["fn64", "--rom", "title-a.z64"]),
+            Some(toml::from_str(paired_toml).unwrap()),
+            |_| None,
+        );
+        assert_eq!(same_rom.patch, Some(PathBuf::from("title-a.ips")));
+
+        let other_rom = Knobs::resolve(
+            Cli::parse_from(["fn64", "--rom", "title-b.z64"]),
+            Some(toml::from_str(paired_toml).unwrap()),
+            |_| None,
+        );
+        assert_eq!(other_rom.rom, Some(PathBuf::from("title-b.z64")));
+        assert_eq!(
+            other_rom.patch, None,
+            "overriding configured `rom` with a different `--rom` must drop `fn64.toml` `patch`"
+        );
+
+        // Explicit `--no-patch` even suppresses `file.patch` for the same ROM.
+        let explicit_unpatched = Knobs::resolve(
+            Cli::parse_from(["fn64", "--rom", "title-a.z64", "--no-patch"]),
+            Some(toml::from_str(paired_toml).unwrap()),
+            |_| None,
+        );
+        assert_eq!(explicit_unpatched.patch, None);
+
+        // `--no-patch` conflicts with `--patch` at CLI parse time.
+        assert!(
+            Cli::try_parse_from(["fn64", "--rom", "a.z64", "--patch", "a.bps", "--no-patch"])
+                .is_err()
         );
     }
 }

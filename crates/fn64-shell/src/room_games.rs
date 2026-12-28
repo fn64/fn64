@@ -166,8 +166,9 @@ fn runner_args(
 ) -> Vec<OsString> {
     let mut args = crate::relaunch::build_relaunch_argv(own, Some(rom));
     args.drain(..args.len().min(1));
-    // Soft-patched launches are offline-only until M2 online patch identities exist.
-    args = crate::relaunch::without_option(&args, "--patch");
+    // Soft-patched launches are offline-only until M2 online patch identities exist;
+    // suppress both CLI `--patch` and any `patch` configured in `fn64.toml`.
+    args = crate::relaunch::with_no_patch_flag(args);
     if let Some(dir) = match_dir {
         args = crate::relaunch::without_option(&args, "--profile-dir");
         args.extend(["--profile-dir".into(), dir.into()]);
@@ -447,8 +448,14 @@ mod tests {
             assert_eq!(cli.profile_dir.as_deref(), Some(Path::new(expected)));
             assert_eq!(cli.rom.as_deref(), Some(Path::new("/g.z64")));
             assert!(cli.no_native);
+            assert!(cli.no_patch);
             assert_eq!(cli.room_link, Some("127.0.0.1:7200".parse().unwrap()));
-            let netplay = cli.netplay.resolve(None).unwrap().unwrap();
+            let toml_with_patch: crate::cli::FileConfig =
+                toml::from_str("patch = \"offline-mod.ips\"\n").unwrap();
+            let resolved = crate::cli::Knobs::resolve(cli, Some(toml_with_patch), |_| None);
+            assert_eq!(resolved.patch, None);
+            assert_eq!(resolved.check_launch_mode(), Ok(()));
+            let netplay = resolved.netplay.unwrap();
             assert_eq!(netplay.local_ports().bits(), 1 << me);
             assert_eq!(netplay.ports().bits(), 0b11);
         }

@@ -543,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn discover_patched_rejects_bad_patch_loudly() {
+    fn discover_patched_rejects_bad_and_noop_patches_loudly() {
         let mut rom = vec![0u8; 4096];
         rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
         let err = PreparedRom::discover_patched(&rom, b"NOTAPATCH", DiscoverOptions::default())
@@ -552,6 +552,17 @@ mod tests {
         assert!(matches!(
             err,
             SessionError::Patch(fn64_rom_intake::PatchError::UnsupportedFormat { .. })
+        ));
+
+        let noop_err = PreparedRom::discover_patched(&rom, b"PATCHEOF", DiscoverOptions::default())
+            .err()
+            .expect("no-op patch must fail");
+        assert!(matches!(
+            noop_err,
+            SessionError::Patch(fn64_rom_intake::PatchError::NoOpPatch {
+                format: fn64_rom_intake::PatchFormat::Ips,
+                ..
+            })
         ));
     }
 }

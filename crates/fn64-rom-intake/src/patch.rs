@@ -120,6 +120,11 @@ pub enum PatchError {
     MalformedPatch { format: PatchFormat, detail: String },
     #[error("patched ROM failed canonical .z64 validation: {source}")]
     InvalidDerivedRom { source: RomIntakeError },
+    #[error(
+        "{format} patch produced a derived ROM identical to the unpatched source ({sha256}); \
+         refusing launch so unpatched save storage cannot be overwritten"
+    )]
+    NoOpPatch { format: PatchFormat, sha256: String },
 }
 
 /// Immutable provenance receipt recording how a derived ROM image was produced
@@ -703,6 +708,13 @@ pub fn apply_soft_patch_to_image(
     let derived = normalize_rom_bytes(derived_raw)
         .map_err(|source| PatchError::InvalidDerivedRom { source })?;
 
+    if derived.sha256 == source.sha256 {
+        return Err(PatchError::NoOpPatch {
+            format: patch_format,
+            sha256: source.sha256.clone(),
+        });
+    }
+
     let provenance = PatchProvenance {
         source_order: source.source_order,
         source_sha256: source.sha256.clone(),
@@ -1282,6 +1294,54 @@ mod tests {
             Err(PatchError::InvalidDerivedRom {
                 source: RomIntakeError::NotWordAligned { len: 4095 }
             })
+        ));
+    }
+
+    #[test]
+    fn no_op_ips_and_bps_patches_are_rejected_to_protect_unpatched_save_storage() {
+        let base_z64 = make_synthetic_z64(b"NOOP GUARD", 0x33, 4096);
+        let source = normalize_rom_bytes(base_z64.clone()).unwrap();
+        let source_sha = source.sha256.clone();
+
+        // 1. Empty IPS patch (`PATCHEOF`).
+        let empty_ips = build_ips(&[], None);
+        assert!(matches!(
+            apply_soft_patch_to_image(&source, &empty_ips),
+            Err(PatchError::NoOpPatch {
+                format: PatchFormat::Ips,
+                ref sha256,
+            }) if sha256 == &source_sha
+        ));
+
+        // 2. IPS patch writing byte-identical values at an offset.
+        let identical_ips = build_ips(
+            &[IpsRecord::Standard {
+                offset: 0x20,
+                data: &base_z64[0x20..0x2A],
+            }],
+            None,
+        );
+        assert!(matches!(
+            apply_soft_patch_to_image(&source, &identical_ips),
+            Err(PatchError::NoOpPatch {
+                format: PatchFormat::Ips,
+                ref sha256,
+            }) if sha256 == &source_sha
+        ));
+
+        // 3. Byte-identical BPS patch (`SourceRead` over the entire ROM).
+        let identical_bps = build_bps(
+            &base_z64,
+            &base_z64,
+            b"",
+            &[BpsAction::SourceRead(base_z64.len())],
+        );
+        assert!(matches!(
+            apply_soft_patch_to_image(&source, &identical_bps),
+            Err(PatchError::NoOpPatch {
+                format: PatchFormat::Bps,
+                ref sha256,
+            }) if sha256 == &source_sha
         ));
     }
 
