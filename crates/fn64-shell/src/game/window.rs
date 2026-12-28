@@ -117,18 +117,174 @@ pub(crate) fn resolve_save_state_bindings(
     }
 }
 
+/// Pointer movement threshold (physical pixels) before cursor motion switches
+/// the active UI glyph family back to `KeyboardMouse`.
+const GLYPH_POINTER_MOVE_THRESHOLD_PX: f64 = 2.0;
+
+/// Analog stick deflection threshold above which gamepad activity switches the
+/// active UI glyph family away from `KeyboardMouse`.
+const GLYPH_STICK_ACTIVITY_THRESHOLD: f32 = 0.35;
+
+/// Complete isolation predicate describing every UI state that must prevent
+/// keyboard, gamepad, or raw mouse inputs from leaking into the N64 guest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GameInputIsolationState {
+    pub overlay_open: bool,
+    pub quick_drawer_open: bool,
+    pub modal_or_ftue_open: bool,
+    pub chat_text_focused: bool,
+    pub remap_listening: bool,
+}
+
+impl GameInputIsolationState {
+    /// True when keyboard inputs must not reach the emulated N64 controller.
+    pub const fn blocks_keyboard(self) -> bool {
+        self.overlay_open
+            || self.quick_drawer_open
+            || self.modal_or_ftue_open
+            || self.chat_text_focused
+            || self.remap_listening
+    }
+
+    /// True when gamepad inputs must not reach the emulated N64 controllers.
+    pub const fn blocks_gamepad(self) -> bool {
+        self.overlay_open
+            || self.quick_drawer_open
+            || self.modal_or_ftue_open
+            || self.remap_listening
+    }
+
+    /// True when raw mouse capture deltas must not reach the emulated guest.
+    pub const fn blocks_mouse_capture(self) -> bool {
+        self.blocks_keyboard()
+    }
+
+    pub const fn gate_keyboard(self, kb: (u16, i8, i8)) -> (u16, i8, i8) {
+        if self.blocks_keyboard() {
+            (0, 0, 0)
+        } else {
+            kb
+        }
+    }
+
+    pub const fn gate_gamepad(self, gp: (u16, i8, i8)) -> (u16, i8, i8) {
+        if self.blocks_gamepad() {
+            (0, 0, 0)
+        } else {
+            gp
+        }
+    }
+
+    /// Merge keyboard and P1 gamepad inputs after enforcing UI isolation.
+    pub const fn merge(self, kb: (u16, i8, i8), gp: (u16, i8, i8)) -> (u16, i8, i8) {
+        let (kb_buttons, kb_x, kb_y) = self.gate_keyboard(kb);
+        let (gp_buttons, gp_x, gp_y) = self.gate_gamepad(gp);
+        let (sx, sy) = if gp_x != 0 || gp_y != 0 {
+            (gp_x, gp_y)
+        } else {
+            (kb_x, kb_y)
+        };
+        (kb_buttons | gp_buttons, sx, sy)
+    }
+}
+
+/// Last input modality interacted with by the user, driving single-device-pure
+/// dynamic UI glyphs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum LastInputDevice {
+    #[default]
+    KeyboardMouse,
+    Gamepad,
+}
+
+/// Tracks the last-touched input device and connected P1 hardware family so the
+/// active UI glyph set switches dynamically without ever mixing glyph families.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct ActiveInputDeviceTracker {
+    last_device: LastInputDevice,
+    p1_family: Option<crate::gamepad::database::ControllerFamily>,
+    last_pointer_px: Option<(f64, f64)>,
+}
+
+impl ActiveInputDeviceTracker {
+    pub fn on_keyboard_or_pointer(&mut self) {
+        self.last_device = LastInputDevice::KeyboardMouse;
+    }
+
+    /// Switch to `KeyboardMouse` only when cursor motion exceeds sub-pixel jitter.
+    pub fn on_cursor_moved(&mut self, x: f64, y: f64) -> bool {
+        let moved = match self.last_pointer_px {
+            Some((px, py)) => {
+                let dx = x - px;
+                let dy = y - py;
+                (dx * dx + dy * dy).sqrt() >= GLYPH_POINTER_MOVE_THRESHOLD_PX
+            }
+            None => true,
+        };
+        if moved {
+            self.last_pointer_px = Some((x, y));
+            self.last_device = LastInputDevice::KeyboardMouse;
+        }
+        moved
+    }
+
+    pub fn sync_p1_family(
+        &mut self,
+        family: Option<crate::gamepad::database::ControllerFamily>,
+    ) {
+        self.p1_family = family;
+        if family.is_none() && self.last_device == LastInputDevice::Gamepad {
+            self.last_device = LastInputDevice::KeyboardMouse;
+        }
+    }
+
+    pub fn on_gamepad_activity(
+        &mut self,
+        family: Option<crate::gamepad::database::ControllerFamily>,
+    ) {
+        self.p1_family = family;
+        if family.is_some() {
+            self.last_device = LastInputDevice::Gamepad;
+        }
+    }
+
+    #[cfg(test)]
+    pub const fn last_device(&self) -> LastInputDevice {
+        self.last_device
+    }
+
+    /// Single active glyph family for the current frame.
+    pub const fn active_glyph_set(&self) -> fn64_ui::couch::InputGlyphSet {
+        match (self.last_device, self.p1_family) {
+            (LastInputDevice::Gamepad, Some(family)) => family.glyph_set(),
+            _ => fn64_ui::couch::InputGlyphSet::KeyboardMouse,
+        }
+    }
+}
+
+/// Whether a raw gamepad button press should toggle the floating Quick Drawer
+/// (`Guide`/`Home` = `Button::Mode`), respecting flight-recording locks.
+pub(crate) fn should_toggle_quick_drawer_for_pad_press(
+    pad_press: Option<gilrs::Button>,
+    recording_active: bool,
+) -> bool {
+    !recording_active && pad_press == Some(gilrs::Button::Mode)
+}
+
 /// Zero local pad input whenever either the legacy Settings overlay or the
 /// floating `F1` Quick Drawer is open so drawer navigation never leaks into gameplay.
+#[cfg(test)]
 fn gate_game_pad_input(
     overlay_open: bool,
     quick_drawer_open: bool,
     resolved: (u16, i8, i8),
 ) -> (u16, i8, i8) {
-    if overlay_open || quick_drawer_open {
-        (0, 0, 0)
-    } else {
-        resolved
-    }
+    let isolation = GameInputIsolationState {
+        overlay_open,
+        quick_drawer_open,
+        ..GameInputIsolationState::default()
+    };
+    isolation.gate_gamepad(resolved)
 }
 
 /// Minimal delegation seam allowing the controller studio to
@@ -240,6 +396,9 @@ pub(super) struct WindowApp {
     screenshot_dir: std::path::PathBuf,
     remap_capture_hook: Box<dyn RemapCaptureHook>,
     auto_save_screenshot_hook: Box<dyn AutoSaveScreenshotHook>,
+    input_device: ActiveInputDeviceTracker,
+    last_quick_drawer_open: bool,
+    dock_chat_keyboard_active: bool,
     /// Taken from the mailbox, not yet presented.
     pending: Option<FramePayload>,
     /// Presentation-only host display pacer (`Native` / `30` / `60` / `120` Hz)
@@ -478,6 +637,9 @@ impl WindowApp {
             screenshot_dir: ready.screenshot_dir,
             remap_capture_hook: Box::new(NoopRemapCaptureHook),
             auto_save_screenshot_hook: Box::new(NoopAutoSaveScreenshotHook),
+            input_device: ActiveInputDeviceTracker::default(),
+            last_quick_drawer_open: false,
+            dock_chat_keyboard_active: false,
             pending: None,
             display_pacer,
             motion: motion::WindowMotionController::new(),
@@ -817,6 +979,7 @@ impl WindowApp {
 
     fn reconcile_mouse_capture(&mut self) {
         let drawer_visible = self.drawer_visible();
+        let isolation = self.input_isolation();
         let target = self.config.effective_mouse_routing().target;
         let live_allowed = self.live_mouse_input_allowed();
         if self
@@ -824,7 +987,7 @@ impl WindowApp {
             .reconcile(
                 target,
                 self.window_focused,
-                self.overlay.open,
+                isolation.blocks_mouse_capture(),
                 drawer_visible,
                 live_allowed,
             )
@@ -886,28 +1049,60 @@ impl WindowApp {
             .is_some_and(CouchDock::quick_visible)
     }
 
+    fn input_isolation(&self) -> GameInputIsolationState {
+        let docked_open = self
+            .presenter
+            .as_ref()
+            .and_then(Presenter::dock)
+            .is_some_and(CouchDock::docked_visible);
+        GameInputIsolationState {
+            overlay_open: self.overlay.open,
+            quick_drawer_open: self.quick_drawer_visible(),
+            modal_or_ftue_open: self.overlay.before_game,
+            chat_text_focused: docked_open && self.dock_chat_keyboard_active,
+            remap_listening: self.remap_capture_hook.is_listening(),
+        }
+    }
+
+    fn reconcile_quick_drawer_transition(&mut self) {
+        let now_open = self.quick_drawer_visible();
+        if now_open == self.last_quick_drawer_open {
+            return;
+        }
+        self.last_quick_drawer_open = now_open;
+        if now_open {
+            // Clear held keys and cursor capture so nothing latches into the game.
+            self.pad.clear();
+            self.set_fast_forward_held(false);
+            if self.mouse_capture.on_drawer_visibility_changed(true) {
+                self.release_mouse_capture();
+            }
+        } else {
+            // Suppress P1 until UI nav buttons release so closing via B/Guide/F1
+            // never leaks an accidental button edge into gameplay.
+            self.gamepads.suppress_p1_until_nav_release();
+        }
+        self.invalidate_present_cache();
+    }
+
+    fn ui_owns_input(&self) -> bool {
+        self.input_isolation().blocks_keyboard()
+    }
+
     fn ui_blocks_game_input(&self) -> bool {
-        self.overlay.open || self.quick_drawer_visible()
+        self.input_isolation().blocks_gamepad()
     }
 
     fn merged_input(&self) -> (u16, i8, i8) {
-        let (kb_buttons, kb_x, kb_y) = self.pad.resolve();
-        let (gp_buttons, gp_x, gp_y) = self.gamepads.resolve(&self.config);
-        let (sx, sy) = if gp_x != 0 || gp_y != 0 {
-            (gp_x, gp_y)
-        } else {
-            (kb_x, kb_y)
-        };
-        gate_game_pad_input(
-            self.overlay.open,
-            self.quick_drawer_visible(),
-            (kb_buttons | gp_buttons, sx, sy),
-        )
+        let kb = self.pad.resolve();
+        let gp = self.gamepads.resolve(&self.config);
+        self.input_isolation().merge(kb, gp)
     }
 
     /// Publish everything `fn64-emu` reads from this side after a handler
     /// may have changed it: the pad level, the UI state, the video settings.
     fn sync(&mut self) {
+        self.reconcile_quick_drawer_transition();
         self.reconcile_mouse_capture();
         if self.fast_forward_held
             && (self.overlay.open
@@ -1634,13 +1829,17 @@ impl WindowApp {
                 controller_studio: None,
                 auto_save_enabled: false,
                 auto_save_card: None,
-                glyph_set: fn64_ui::couch::InputGlyphSet::default(),
+                glyph_set: self.input_device.active_glyph_set(),
             },
         );
         if repaint {
             window.request_redraw();
         }
+        self.reconcile_quick_drawer_transition();
         for command in commands {
+            if matches!(command, CouchCommand::SendChat(_)) {
+                self.dock_chat_keyboard_active = false;
+            }
             let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);
             if !dock.is_some_and(|dock| dock.send_to_room(&command)) {
                 self.apply_couch_command(command);
@@ -2344,6 +2543,24 @@ impl WindowApp {
         if event_loop.exiting() {
             return;
         }
+        match &event {
+            WindowEvent::KeyboardInput {
+                event: key_ev, ..
+            } if key_ev.state == ElementState::Pressed => {
+                self.input_device.on_keyboard_or_pointer();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            }
+            | WindowEvent::MouseWheel { .. } => {
+                self.input_device.on_keyboard_or_pointer();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let _ = self.input_device.on_cursor_moved(position.x, position.y);
+            }
+            _ => {}
+        }
         if let Some(window) = self.window.as_ref() {
             self.overlay.on_window_event(
                 &event,
@@ -2401,6 +2618,36 @@ impl WindowApp {
                 }
             }
             let consumed = dock.on_window_event(&event, window.scale_factor() as f32);
+            let quick_now = dock.quick_visible();
+            let docked_now = dock.docked_visible();
+            match &event {
+                WindowEvent::KeyboardInput { event: key_ev, .. } => {
+                    use winit::keyboard::{Key, NamedKey};
+                    let is_tab = key_ev.logical_key == Key::Named(NamedKey::Tab);
+                    let ends_chat = matches!(
+                        key_ev.logical_key,
+                        Key::Named(NamedKey::Escape | NamedKey::Enter)
+                    );
+                    if consumed && key_ev.state == ElementState::Pressed && !is_tab {
+                        self.pad.clear();
+                        if !quick_now && docked_now {
+                            self.dock_chat_keyboard_active = !ends_chat;
+                        }
+                    } else if !consumed || is_tab || !docked_now {
+                        self.dock_chat_keyboard_active = false;
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                } if !consumed => {
+                    self.dock_chat_keyboard_active = false;
+                }
+                _ if !docked_now => {
+                    self.dock_chat_keyboard_active = false;
+                }
+                _ => {}
+            }
             if (dock.visible() || consumed)
                 && matches!(
                     event,
@@ -2417,8 +2664,10 @@ impl WindowApp {
             }
             // With a drawer, drops arrive as its `RomDropped` command.
             if consumed || matches!(event, WindowEvent::DroppedFile(_)) {
+                self.reconcile_quick_drawer_transition();
                 return;
             }
+            self.reconcile_quick_drawer_transition();
         }
         match event {
             WindowEvent::CloseRequested => {
@@ -2454,6 +2703,9 @@ impl WindowApp {
             WindowEvent::DroppedFile(path) => self.switch_rom(path),
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
+                if !focused {
+                    self.dock_chat_keyboard_active = false;
+                }
                 if self.mouse_capture.on_focus_changed(focused) {
                     self.release_mouse_capture();
                 }
@@ -2693,18 +2945,11 @@ impl WindowApp {
         }
         if code == KeyCode::F1 && pressed {
             if let Some(dock) = self.presenter.as_mut().and_then(Presenter::dock_mut) {
-                let opened = dock.toggle_quick_drawer();
-                self.invalidate_present_cache();
+                let _ = dock.toggle_quick_drawer();
+                self.reconcile_quick_drawer_transition();
                 self.request_redraw_if_visible();
-                if opened {
-                    // Keys held at open would otherwise stay latched into the game.
-                    self.pad.clear();
-                    self.set_fast_forward_held(false);
-                    if self.mouse_capture.on_drawer_visibility_changed(true) {
-                        self.release_mouse_capture();
-                    }
-                }
             } else {
+                let was_open = self.overlay.open;
                 self.overlay.toggle();
                 self.invalidate_present_cache();
                 self.request_redraw_if_visible();
@@ -2714,6 +2959,8 @@ impl WindowApp {
                     if self.mouse_capture.on_overlay_visibility_changed(true) {
                         self.release_mouse_capture();
                     }
+                } else if was_open {
+                    self.gamepads.suppress_p1_until_nav_release();
                 }
             }
             return;
@@ -2786,7 +3033,7 @@ impl WindowApp {
             }
             return;
         }
-        if self.quick_drawer_visible() {
+        if self.ui_owns_input() {
             return;
         }
         if self.pad.apply(&self.config, code, pressed) {
@@ -2822,8 +3069,17 @@ impl WindowApp {
             self.request_redraw_if_visible();
         }
         self.overlay.poll_gamepads(&mut self.gamepads);
+        let p1_family = crate::gamepad::database::detect_p1_family(&self.gamepads);
+        self.input_device.sync_p1_family(p1_family);
         let pad_capture_active = matches!(self.overlay.capture, Some(Capture::Pad(_)));
         let pad_press = self.gamepads.take_pressed();
+        let (raw_sx, raw_sy) = self.gamepads.raw_stick();
+        if pad_press.is_some()
+            || raw_sx.abs() > GLYPH_STICK_ACTIVITY_THRESHOLD
+            || raw_sy.abs() > GLYPH_STICK_ACTIVITY_THRESHOLD
+        {
+            self.input_device.on_gamepad_activity(p1_family);
+        }
         if self.remap_capture_hook.poll(Instant::now()) {
             self.request_redraw_if_visible();
         }
@@ -2843,15 +3099,23 @@ impl WindowApp {
         } else {
             let was_overlay_open = self.overlay.open;
             let was_quick_open = self.quick_drawer_visible();
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            let recording_active = self.recording.strong_count() != 0;
+            #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
+            let recording_active = false;
             let mut nav_changed = false;
-            for ev in self
+            let mut nav_events = self
                 .gamepads
-                .poll_ui_nav(Instant::now(), was_overlay_open || was_quick_open)
+                .poll_ui_nav(Instant::now(), was_overlay_open || was_quick_open);
+            // Guide / Home button toggles the Quick Drawer consistently alongside F1.
+            if should_toggle_quick_drawer_for_pad_press(pad_press, recording_active)
+                && !nav_events.contains(&fn64_ui::GamepadNavEvent::ToggleOverlay)
             {
-                #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
-                if self.recording.strong_count() != 0
-                    && matches!(ev, fn64_ui::GamepadNavEvent::ToggleOverlay)
-                {
+                nav_events.push(fn64_ui::GamepadNavEvent::ToggleOverlay);
+            }
+            for ev in nav_events {
+                self.input_device.on_gamepad_activity(p1_family);
+                if recording_active && matches!(ev, fn64_ui::GamepadNavEvent::ToggleOverlay) {
                     continue;
                 }
                 if self.overlay.open {
@@ -2892,6 +3156,7 @@ impl WindowApp {
                 } else if closed_modal {
                     self.gamepads.suppress_p1_until_nav_release();
                 }
+                self.reconcile_quick_drawer_transition();
                 if was_overlay_open != now_overlay_open || was_quick_open != now_quick_open {
                     self.invalidate_present_cache();
                 }
@@ -3187,7 +3452,10 @@ impl ApplicationHandler<SessionEvent> for WindowApp {
         event: DeviceEvent,
     ) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
-            if self.mouse_capture.is_captured() && self.window_focused && !self.overlay.open {
+            if self.mouse_capture.is_captured()
+                && self.window_focused
+                && !self.input_isolation().blocks_mouse_capture()
+            {
                 if let Some(session) = &self.session {
                     session.mouse().push_raw_delta(dx, dy);
                 }
@@ -3709,6 +3977,152 @@ mod tests {
             super::gate_game_pad_input(false, dock.quick_visible(), held),
             held,
             "closing Quick Drawer must restore local pad input"
+        );
+    }
+}
+
+#[cfg(test)]
+mod dual_input_isolation_tests {
+    use super::{
+        should_toggle_quick_drawer_for_pad_press, ActiveInputDeviceTracker,
+        AutoSaveScreenshotAction, AutoSaveScreenshotHook, GameInputIsolationState, LastInputDevice,
+        NoopAutoSaveScreenshotHook, NoopRemapCaptureHook, RemapCaptureHook,
+    };
+    use crate::gamepad::database::ControllerFamily;
+    use crate::input_map::{InputConfig, BTN_A, BTN_B, BTN_Z};
+    use fn64_ui::couch::InputGlyphSet;
+    use std::time::Instant;
+    use winit::keyboard::KeyCode;
+
+    #[test]
+    fn isolation_gate_blocks_all_leaks_across_modals_drawers_chat_and_remap_then_restores() {
+        let kb = (BTN_A | BTN_Z, 40, -20);
+        let gp = (BTN_B, -68, 68);
+
+        // Clean gameplay: both keyboard and gamepad pass through.
+        let clean = GameInputIsolationState::default();
+        assert!(!clean.blocks_keyboard());
+        assert!(!clean.blocks_gamepad());
+        assert!(!clean.blocks_mouse_capture());
+        assert_eq!(clean.merge(kb, gp), (BTN_A | BTN_Z | BTN_B, -68, 68));
+
+        // Legacy settings overlay, Quick Drawer, FTUE/Join modal, and remap capture
+        // block BOTH keyboard and gamepad inputs completely.
+        for state in [
+            GameInputIsolationState {
+                overlay_open: true,
+                ..Default::default()
+            },
+            GameInputIsolationState {
+                quick_drawer_open: true,
+                ..Default::default()
+            },
+            GameInputIsolationState {
+                modal_or_ftue_open: true,
+                ..Default::default()
+            },
+            GameInputIsolationState {
+                remap_listening: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(state.blocks_keyboard(), "{state:?}");
+            assert!(state.blocks_gamepad(), "{state:?}");
+            assert!(state.blocks_mouse_capture(), "{state:?}");
+            assert_eq!(state.merge(kb, gp), (0, 0, 0), "{state:?}");
+        }
+
+        // Focused chat TextEdit inside docked drawer blocks keyboard and mouse capture
+        // without leaking keystrokes into the N64 guest.
+        let chat = GameInputIsolationState {
+            chat_text_focused: true,
+            ..Default::default()
+        };
+        assert!(chat.blocks_keyboard());
+        assert!(chat.blocks_mouse_capture());
+        assert_eq!(chat.gate_keyboard(kb), (0, 0, 0));
+        assert_eq!(chat.merge(kb, (0, 0, 0)), (0, 0, 0));
+
+        // Closing all UI restores clean pass-through immediately.
+        assert_eq!(clean.merge(kb, (0, 0, 0)), kb);
+    }
+
+    #[test]
+    fn active_input_device_tracker_switches_single_device_glyph_sets_dynamically() {
+        let mut tracker = ActiveInputDeviceTracker::default();
+        assert_eq!(tracker.last_device(), LastInputDevice::KeyboardMouse);
+        assert_eq!(tracker.active_glyph_set(), InputGlyphSet::KeyboardMouse);
+
+        // Connecting P1 without pressing anything keeps KeyboardMouse active.
+        tracker.sync_p1_family(Some(ControllerFamily::ClassicSixButton));
+        assert_eq!(tracker.active_glyph_set(), InputGlyphSet::KeyboardMouse);
+
+        // Gamepad activity switches immediately to P1's hardware glyph set.
+        for (family, expected) in [
+            (ControllerFamily::ClassicSixButton, InputGlyphSet::ClassicSixButton),
+            (ControllerFamily::ShapeButtons, InputGlyphSet::ShapeButtons),
+            (ControllerFamily::StandardAbxy, InputGlyphSet::StandardAbxy),
+            (ControllerFamily::DualStickInvertedAbxy, InputGlyphSet::StandardAbxy),
+            (ControllerFamily::Generic, InputGlyphSet::StandardAbxy),
+        ] {
+            tracker.on_gamepad_activity(Some(family));
+            assert_eq!(tracker.last_device(), LastInputDevice::Gamepad);
+            assert_eq!(tracker.active_glyph_set(), expected);
+        }
+
+        // Real pointer movement switches immediately back to KeyboardMouse,
+        // while sub-pixel jitter does not flip device mode.
+        assert!(tracker.on_cursor_moved(100.0, 100.0));
+        assert_eq!(tracker.active_glyph_set(), InputGlyphSet::KeyboardMouse);
+
+        tracker.on_gamepad_activity(Some(ControllerFamily::ShapeButtons));
+        assert_eq!(tracker.active_glyph_set(), InputGlyphSet::ShapeButtons);
+        assert!(!tracker.on_cursor_moved(100.5, 100.5));
+        assert_eq!(tracker.active_glyph_set(), InputGlyphSet::ShapeButtons);
+        assert!(tracker.on_cursor_moved(105.0, 100.0));
+        assert_eq!(tracker.active_glyph_set(), InputGlyphSet::KeyboardMouse);
+
+        // Disconnecting P1 while in Gamepad mode falls back cleanly to KeyboardMouse.
+        tracker.on_gamepad_activity(Some(ControllerFamily::ClassicSixButton));
+        assert_eq!(tracker.active_glyph_set(), InputGlyphSet::ClassicSixButton);
+        tracker.sync_p1_family(None);
+        assert_eq!(tracker.last_device(), LastInputDevice::KeyboardMouse);
+        assert_eq!(tracker.active_glyph_set(), InputGlyphSet::KeyboardMouse);
+    }
+
+    #[test]
+    fn guide_button_toggles_quick_drawer_except_during_recording_and_hooks_stay_intact() {
+        assert!(should_toggle_quick_drawer_for_pad_press(
+            Some(gilrs::Button::Mode),
+            false
+        ));
+        assert!(!should_toggle_quick_drawer_for_pad_press(
+            Some(gilrs::Button::Mode),
+            true
+        ));
+        assert!(!should_toggle_quick_drawer_for_pad_press(
+            Some(gilrs::Button::South),
+            false
+        ));
+        assert!(!should_toggle_quick_drawer_for_pad_press(None, false));
+
+        // Verify RemapCaptureHook & AutoSaveScreenshotHook seams remain intact.
+        let mut cfg = InputConfig::default();
+        let mut remap = NoopRemapCaptureHook;
+        assert!(!remap.is_listening());
+        assert!(!remap.on_key_press(&mut cfg, KeyCode::KeyA));
+        assert!(!remap.on_pad_press(&mut cfg, gilrs::Button::South));
+        assert!(!remap.poll(Instant::now()));
+
+        let mut autosave = NoopAutoSaveScreenshotHook;
+        assert_eq!(
+            autosave.on_periodic_tick(Instant::now(), false),
+            AutoSaveScreenshotAction::None
+        );
+        assert_eq!(autosave.on_exit(false), AutoSaveScreenshotAction::None);
+        assert_eq!(
+            autosave.on_screenshot_hotkey(&cfg, KeyCode::F12),
+            AutoSaveScreenshotAction::None
         );
     }
 }

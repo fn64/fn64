@@ -1,5 +1,6 @@
-//! [`CouchUi`]: input, frame, and paint state for both Couch views
-//! (Home Library, 4P Online Room, `Tab` Docked Drawer, and Floating `F1` Quick Drawer).
+//! [`CouchUi`]: input, frame, and paint state for all Couch views
+//! (FTUE, Home Library, Join Modal, 4P Online Room, `Tab` Docked Drawer,
+//! and Floating `F1` Quick Drawer with all sub-views).
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -7,9 +8,17 @@ use std::time::Instant;
 use egui::{Pos2, Rect, Vec2};
 
 use super::drawer::{draw_drawer, draw_quick_drawer, DrawerState, QuickSubview};
+use super::focus::{
+    FocusDirection, FocusGraph, FocusInputMode, FocusViewScope, FocusZone, FocusZoneId, ZoneLayout,
+    SCROLL_INTO_VIEW_MARGIN_PT,
+};
+use super::ftue::FtueViewState;
 use super::home::{draw_home, filtered_indices, resolve_selection, HomeState};
+use super::join_modal::JoinModalState;
 use super::layout::{compute_drawer_rect, compute_floating_drawer_rect, ViewportRect};
-use super::model::{CouchCommand, CouchHomeSnapshot, DrawerTab, GameSnapshot, HomeTab, Toast};
+use super::model::{
+    CouchCommand, CouchHomeSnapshot, DrawerTab, GameSnapshot, HomeTab, InputGlyphSet, Toast,
+};
 use super::theme::{apply_couch_theme, UiScaleMode};
 use super::widgets::draw_toast;
 use crate::model::GamepadNavEvent;
@@ -20,6 +29,21 @@ use crate::overlay::PreparedOverlayPaint;
 
 /// ROM filename extensions accepted by drag-and-drop, case-insensitively.
 pub const ROM_EXTENSIONS: [&str; 3] = ["z64", "n64", "v64"];
+
+/// Top bar and bottom couch bar heights in `home.rs`, used to bound modal
+/// body focus harvesting without touching Home's layout module.
+const HOME_TOP_BAR_PT: f32 = 56.0;
+const HOME_COUCH_BAR_PT: f32 = 58.0;
+
+const QUICK_SUBVIEWS: [QuickSubview; 7] = [
+    QuickSubview::Root,
+    QuickSubview::SaveManager,
+    QuickSubview::Display,
+    QuickSubview::ControllersAndPaks,
+    QuickSubview::ModsAndTextures,
+    QuickSubview::OnlineRoom,
+    QuickSubview::ExportAndEngine,
+];
 
 /// Output of one Couch frame.
 pub struct CouchFrame {
@@ -34,8 +58,8 @@ enum View {
     Game,
 }
 
-/// Host-neutral state for the Obsidian Cinema home view, `Tab` docked drawer,
-/// and Floating `F1` Quick Drawer.
+/// Host-neutral state for the Obsidian Cinema home view, FTUE, Join Modal,
+/// `Tab` docked drawer, and Floating `F1` Quick Drawer.
 pub struct CouchUi {
     /// A private [`Overlay`] supplies the egui context and GPU pipeline,
     /// including font-texture replay across surface format changes.
@@ -43,19 +67,44 @@ pub struct CouchUi {
     view: View,
     scale_mode: UiScaleMode,
     home: HomeState,
+    ftue_view: FtueViewState,
+    join_modal: JoinModalState,
     drawer: DrawerState,
+    focus: FocusGraph,
+    /// Remembered focusable widget id preserved across pointer-mode suppression
+    /// and pointer hover so resuming directional input never snaps back to top.
+    saved_focus_anchor: Option<egui::Id>,
+    /// True when [`FocusGraph`] directly chose a focus target that must be
+    /// applied to `egui::Memory` on the next sync.
+    focus_nav_sync_pending: bool,
+    /// Single active glyph family reflecting the last-touched input device.
+    active_glyph_set: InputGlyphSet,
+    /// Most recent gamepad glyph family advertised by the host or caller.
+    last_gamepad_glyph_set: Option<InputGlyphSet>,
+    /// Last glyph set received in a host snapshot, to detect host-side switches.
+    last_host_glyph_set: Option<InputGlyphSet>,
     /// `Tab` 75/25 docked side drawer (for side-by-side online room chat).
     drawer_open: bool,
     /// `F1` floating smoked-obsidian Quick Drawer (coexists cleanly with `Tab`).
     quick_drawer_open: bool,
     /// Cached floating drawer bounds in logical points for pointer hit-testing.
     last_quick_rect: Option<Rect>,
+    /// Cached foreground Join Modal layer id for strict modal focus harvesting.
+    last_join_modal_layer: Option<egui::LayerId>,
     ptt_held: bool,
     /// Visible (filtered) game ids and availability from the last home frame,
     /// for gamepad navigation.
     visible_games: Vec<(String, bool)>,
-    /// That frame showed a [`super::LaunchCard`], not the tabs.
+    /// Last home frame showed a [`super::LaunchCard`], not the tabs.
     launching: bool,
+    /// Last home frame showed the 3-step FTUE onboarding screen.
+    ftue_active: bool,
+    /// Last home frame showed the Frictionless Join Room modal.
+    join_modal_open: bool,
+    /// Last home frame showed the pre-launch mod profile preview card.
+    mod_preview_open: bool,
+    /// Last home frame had an active online room lobby.
+    in_room_lobby: bool,
     events: Vec<egui::Event>,
     pending: Vec<CouchCommand>,
     hovering_file: bool,
@@ -82,13 +131,26 @@ impl CouchUi {
             view: View::Home,
             scale_mode: UiScaleMode::Desktop,
             home: HomeState::default(),
+            ftue_view: FtueViewState::default(),
+            join_modal: JoinModalState::default(),
             drawer: DrawerState::default(),
+            focus: FocusGraph::new(),
+            saved_focus_anchor: None,
+            focus_nav_sync_pending: false,
+            active_glyph_set: InputGlyphSet::KeyboardMouse,
+            last_gamepad_glyph_set: None,
+            last_host_glyph_set: None,
             drawer_open: true,
             quick_drawer_open: false,
             last_quick_rect: None,
+            last_join_modal_layer: None,
             ptt_held: false,
             visible_games: Vec::new(),
             launching: false,
+            ftue_active: false,
+            join_modal_open: false,
+            mod_preview_open: false,
+            in_room_lobby: false,
             events: Vec::new(),
             pending: Vec::new(),
             hovering_file: false,
@@ -105,6 +167,62 @@ impl CouchUi {
         self.painter.context()
     }
 
+    pub fn focus_graph(&self) -> &FocusGraph {
+        &self.focus
+    }
+
+    pub fn focus_graph_mut(&mut self) -> &mut FocusGraph {
+        &mut self.focus
+    }
+
+    /// Single active input glyph set based on the last-touched input device.
+    pub fn active_glyph_set(&self) -> InputGlyphSet {
+        self.active_glyph_set
+    }
+
+    /// Explicitly update the active input glyph set (for host synchronization
+    /// or controller hotplug detection).
+    pub fn set_active_glyph_set(&mut self, glyph_set: InputGlyphSet) {
+        self.active_glyph_set = glyph_set;
+        if glyph_set.is_gamepad() {
+            self.last_gamepad_glyph_set = Some(glyph_set);
+        }
+    }
+
+    /// Current pointer vs directional focus handoff mode.
+    pub fn focus_input_mode(&self) -> FocusInputMode {
+        self.focus.input_mode()
+    }
+
+    /// True when directional navigation owns focus and focus rings should be visible.
+    pub fn is_focus_ring_visible(&self) -> bool {
+        self.focus.input_mode() == FocusInputMode::Directional
+    }
+
+    pub fn ftue_active(&self) -> bool {
+        self.ftue_active
+    }
+
+    pub fn join_modal_open(&self) -> bool {
+        self.join_modal_open
+    }
+
+    pub fn in_quick_subview(&self) -> bool {
+        self.quick_drawer_open && self.drawer.quick_subview != QuickSubview::Root
+    }
+
+    /// True whenever an interactive Couch screen, modal, Quick Drawer, or
+    /// focused text field owns user input and must block gameplay passthrough.
+    pub fn ui_owns_input(&self) -> bool {
+        self.view == View::Home
+            || self.quick_drawer_open
+            || self.ftue_active
+            || self.join_modal_open
+            || self.mod_preview_open
+            || self.wants_keyboard_input()
+            || self.focus.trap_guard().is_editing()
+    }
+
     pub fn ui_scale_mode(&self) -> UiScaleMode {
         self.scale_mode
     }
@@ -118,7 +236,11 @@ impl CouchUi {
     }
 
     pub fn select_home_tab(&mut self, tab: HomeTab) {
-        self.home.tab = tab;
+        if self.home.tab != tab {
+            self.home.tab = tab;
+            self.release_focus();
+            self.sync_home_scope();
+        }
     }
 
     pub fn drawer_tab(&self) -> DrawerTab {
@@ -126,7 +248,10 @@ impl CouchUi {
     }
 
     pub fn select_drawer_tab(&mut self, tab: DrawerTab) {
-        self.drawer.tab = tab;
+        if self.drawer.tab != tab {
+            self.drawer.tab = tab;
+            self.release_focus();
+        }
     }
 
     pub fn drawer_open(&self) -> bool {
@@ -146,10 +271,18 @@ impl CouchUi {
         }
         self.quick_drawer_open = open;
         if open {
+            if self.view == View::Game && self.focus.active_scope().is_none() {
+                self.focus
+                    .transition_to_scope(FocusViewScope::DockedDrawer);
+            }
             self.drawer.on_quick_opened();
+            self.saved_focus_anchor = None;
+            self.focus.push_modal_scope(FocusViewScope::QuickDrawerRoot);
         } else {
             self.last_quick_rect = None;
             self.release_focus();
+            self.focus.pop_modal_scope();
+            self.saved_focus_anchor = self.focus.active_control();
             if !self.drawer_open {
                 self.release_push_to_talk();
             }
@@ -249,15 +382,87 @@ impl CouchUi {
 
     /// True while a text field has focus; keystrokes must not reach the game.
     pub fn wants_keyboard_input(&self) -> bool {
-        self.context().text_edit_focused()
+        self.context().text_edit_focused() || self.focus.trap_guard().is_editing()
     }
 
     /// Queue a raw `egui::Event` (non-winit hosts, paste support, tests).
     pub fn push_event(&mut self, event: egui::Event) {
+        match &event {
+            egui::Event::PointerMoved(pos) => {
+                self.note_pointer_handoff(*pos);
+            }
+            egui::Event::PointerButton {
+                pos, pressed: true, ..
+            } => {
+                self.active_glyph_set = InputGlyphSet::KeyboardMouse;
+                let _ = self.focus.on_pointer_motion(*pos);
+            }
+            egui::Event::Key { pressed: true, .. } | egui::Event::Text(_) => {
+                self.active_glyph_set = InputGlyphSet::KeyboardMouse;
+            }
+            _ => {}
+        }
         self.events.push(event);
     }
 
-    fn release_focus(&self) {
+    fn note_pointer_handoff(&mut self, pos: Pos2) {
+        if self.focus.on_pointer_motion(pos) {
+            self.active_glyph_set = InputGlyphSet::KeyboardMouse;
+            if !self.wants_keyboard_input() {
+                if let Some(focused) = self.context().memory(|m| m.focused()) {
+                    self.saved_focus_anchor = Some(focused);
+                }
+                // Suppress stale visual focus ring in pointer mode WITHOUT
+                // clearing FocusGraph's remembered active_control or anchor.
+                self.focus.sync_egui_focus(self.context());
+            }
+        }
+    }
+
+    fn sync_host_glyph_set(&mut self, host_glyph_set: InputGlyphSet) {
+        if host_glyph_set.is_gamepad() {
+            self.last_gamepad_glyph_set = Some(host_glyph_set);
+        }
+        if self.last_host_glyph_set != Some(host_glyph_set) {
+            self.last_host_glyph_set = Some(host_glyph_set);
+            self.active_glyph_set = host_glyph_set;
+        }
+    }
+
+    fn sync_home_scope(&mut self) {
+        if self.join_modal_open {
+            self.focus.push_modal_scope(FocusViewScope::JoinModal);
+            return;
+        }
+        if self.focus.active_scope() == Some(FocusViewScope::JoinModal) {
+            self.focus.pop_modal_scope();
+        }
+        let scope = if self.ftue_active {
+            FocusViewScope::Ftue
+        } else if self.launching {
+            FocusViewScope::HomeLaunch
+        } else if self.mod_preview_open {
+            FocusViewScope::HomeModPreview
+        } else if self.home.tab == HomeTab::Multiplayer && self.in_room_lobby {
+            FocusViewScope::HomeRoomLobby
+        } else {
+            match self.home.tab {
+                HomeTab::Library => FocusViewScope::HomeLibrary,
+                HomeTab::Multiplayer => FocusViewScope::HomeMultiplayer,
+                HomeTab::AddRom => FocusViewScope::HomeAddRom,
+            }
+        };
+        let prev = self.focus.active_scope();
+        self.focus.transition_to_scope(scope);
+        if prev != Some(scope) {
+            self.saved_focus_anchor = None;
+        }
+    }
+
+    fn release_focus(&mut self) {
+        self.saved_focus_anchor = None;
+        self.focus_nav_sync_pending = false;
+        self.focus.trap_guard_mut().clear();
         self.context().memory_mut(|memory| {
             if let Some(id) = memory.focused() {
                 memory.surrender_focus(id);
@@ -310,11 +515,128 @@ impl CouchUi {
 
     /// Gamepad navigation. Returns whether the event was consumed.
     pub fn handle_gamepad_nav(&mut self, event: GamepadNavEvent) -> bool {
+        self.handle_nav_internal(event, true)
+    }
+
+    fn cycle_quick_subview(&mut self, forward: bool) {
+        let cur = QUICK_SUBVIEWS
+            .iter()
+            .position(|&view| view == self.drawer.quick_subview)
+            .unwrap_or(0);
+        let step = if forward { 1 } else { QUICK_SUBVIEWS.len() - 1 };
+        let next = QUICK_SUBVIEWS[(cur + step) % QUICK_SUBVIEWS.len()];
+        self.release_focus();
+        self.drawer.quick_subview = next;
+        self.drawer.focus_resume_next_frame = next == QuickSubview::Root;
+        let sub_idx = quick_subview_index(next);
+        if next == QuickSubview::Root {
+            self.focus
+                .replace_top_scope(FocusViewScope::QuickDrawerRoot);
+        } else {
+            self.focus
+                .replace_top_scope(FocusViewScope::QuickDrawerSubview(sub_idx));
+        }
+    }
+
+    fn restore_pointer_anchor_for_directional(&mut self, hovered_before: Option<(FocusZoneId, egui::Id)>) -> bool {
+        // 1. If the pointer hovered a concrete enabled control, land directly
+        //    on that hovered item so mouse -> gamepad/keyboard handoff feels seamless.
+        if let Some((hz, hc)) = hovered_before {
+            if self.focus.set_active(hz, hc) {
+                self.saved_focus_anchor = Some(hc);
+                self.focus.sync_egui_focus(self.context());
+                self.focus_nav_sync_pending = true;
+                return true;
+            }
+        }
+        // 2. Otherwise restore the remembered focus anchor into egui memory so
+        //    the directional step continues right from where the user left off
+        //    instead of jumping back to the top bar.
+        let anchor = self
+            .saved_focus_anchor
+            .or_else(|| self.focus.active_control());
+        if let Some(id) = anchor {
+            let valid_in_graph = self.focus.zones().is_empty()
+                || self
+                    .focus
+                    .zones()
+                    .iter()
+                    .any(|z| z.enabled_controls().any(|c| c.id == id));
+            if valid_in_graph {
+                self.context().memory_mut(|m| m.request_focus(id));
+            }
+        }
+        false
+    }
+
+    fn handle_nav_internal(&mut self, event: GamepadNavEvent, from_gamepad: bool) -> bool {
         if self.view == View::Game && !self.drawer_open && !self.quick_drawer_open {
             return false;
         }
-        // Floating F1 Quick Drawer takes gamepad navigation priority while open:
-        // ↑↓/←→ walk focus across controls, A activates, B backs out / resumes.
+        let was_pointer = self.focus.input_mode() == FocusInputMode::Pointer;
+        let hovered_before = self.focus.hovered_target();
+        self.focus.on_directional_input();
+        if from_gamepad {
+            if let Some(pad_set) = self.last_gamepad_glyph_set {
+                self.active_glyph_set = pad_set;
+            }
+        } else {
+            self.active_glyph_set = InputGlyphSet::KeyboardMouse;
+        }
+
+        let is_directional = matches!(
+            event,
+            GamepadNavEvent::Up
+                | GamepadNavEvent::Down
+                | GamepadNavEvent::Left
+                | GamepadNavEvent::Right
+        );
+
+        // Smooth pointer -> directional handoff: land on hovered control, or
+        // restore the remembered anchor so stepping never jumps back to top.
+        if was_pointer && is_directional {
+            if self.restore_pointer_anchor_for_directional(hovered_before) {
+                return true;
+            }
+        }
+
+        // Mirror directional step into the live FocusGraph when zones are populated.
+        if !self.focus.zones().is_empty() {
+            match event {
+                GamepadNavEvent::Up => {
+                    let _ = self.focus.navigate(FocusDirection::Up);
+                }
+                GamepadNavEvent::Down => {
+                    let _ = self.focus.navigate(FocusDirection::Down);
+                }
+                GamepadNavEvent::Left => {
+                    let _ = self.focus.navigate(FocusDirection::Left);
+                }
+                GamepadNavEvent::Right => {
+                    let _ = self.focus.navigate(FocusDirection::Right);
+                }
+                GamepadNavEvent::Activate => {
+                    let _ = self.focus.activate();
+                }
+                GamepadNavEvent::Back => {
+                    if matches!(
+                        self.focus.back(),
+                        super::focus::FocusBackOutcome::BlurredTextEdit(_)
+                    ) {
+                        self.release_focus();
+                        return true;
+                    }
+                }
+                GamepadNavEvent::PrevTab
+                | GamepadNavEvent::NextTab
+                | GamepadNavEvent::ToggleOverlay => {}
+            }
+        }
+
+        // 1. Floating F1 Quick Drawer takes navigation priority while open in-game:
+        //    D-pad/arrows walk controls strictly inside the Quick Drawer, A/Enter
+        //    activates, LB/RB cycle sub-views in place on the modal stack, and
+        //    B/Esc unwinds TextEdit -> sub-view -> Quick Drawer close.
         if self.view == View::Game && self.quick_drawer_open {
             match event {
                 GamepadNavEvent::Up | GamepadNavEvent::Left => {
@@ -324,7 +646,9 @@ impl CouchUi {
                     self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
                 }
                 GamepadNavEvent::Activate => {
-                    self.push_key(egui::Key::Space, egui::Modifiers::NONE);
+                    if !self.wants_keyboard_input() {
+                        self.push_key(egui::Key::Space, egui::Modifiers::NONE);
+                    }
                 }
                 GamepadNavEvent::Back => {
                     if self.wants_keyboard_input() {
@@ -332,6 +656,8 @@ impl CouchUi {
                     } else if self.drawer.quick_subview != QuickSubview::Root {
                         self.release_focus();
                         self.drawer.return_to_quick_root();
+                        self.focus
+                            .replace_top_scope(FocusViewScope::QuickDrawerRoot);
                     } else {
                         self.set_quick_drawer_open(false);
                     }
@@ -339,20 +665,78 @@ impl CouchUi {
                 GamepadNavEvent::ToggleOverlay => {
                     self.set_quick_drawer_open(false);
                 }
-                GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => {}
+                GamepadNavEvent::PrevTab => self.cycle_quick_subview(false),
+                GamepadNavEvent::NextTab => self.cycle_quick_subview(true),
             }
             return true;
         }
+
         let focused = self.context().memory(|memory| memory.focused()).is_some();
+
+        // 2. Frictionless Join Room modal (highest priority overlay on Home;
+        //    Home/FTUE underneath is disabled so focus cannot escape).
+        if self.view == View::Home && self.join_modal_open {
+            match event {
+                GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => return true,
+                GamepadNavEvent::Up | GamepadNavEvent::Left => {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
+                }
+                GamepadNavEvent::Down | GamepadNavEvent::Right => {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
+                }
+                GamepadNavEvent::Activate => {
+                    if !self.wants_keyboard_input() {
+                        self.push_key(egui::Key::Space, egui::Modifiers::NONE);
+                    }
+                }
+                GamepadNavEvent::Back | GamepadNavEvent::ToggleOverlay => {
+                    if self.wants_keyboard_input() {
+                        self.release_focus();
+                    } else {
+                        self.release_focus();
+                        self.pending.push(CouchCommand::CloseJoinModal);
+                    }
+                }
+            }
+            return true;
+        }
+
+        // 3. 3-Step FTUE onboarding screen (never leaks to Home tabs behind it).
+        if self.view == View::Home && self.ftue_active {
+            match event {
+                GamepadNavEvent::Up | GamepadNavEvent::Left | GamepadNavEvent::PrevTab => {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
+                }
+                GamepadNavEvent::Down | GamepadNavEvent::Right | GamepadNavEvent::NextTab => {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
+                }
+                GamepadNavEvent::Activate => {
+                    if !self.wants_keyboard_input() {
+                        self.push_key(egui::Key::Space, egui::Modifiers::NONE);
+                    }
+                }
+                GamepadNavEvent::Back | GamepadNavEvent::ToggleOverlay => {
+                    if self.wants_keyboard_input() {
+                        self.release_focus();
+                    } else {
+                        self.release_focus();
+                        self.pending.push(CouchCommand::SkipFtue);
+                    }
+                }
+            }
+            return true;
+        }
+
+        // 4. Waiting launch card on Home.
         if self.view == View::Home && self.launching {
             match event {
                 GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => return true,
                 GamepadNavEvent::Activate if !focused => return true,
-                GamepadNavEvent::Left => {
+                GamepadNavEvent::Left | GamepadNavEvent::Up => {
                     self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
                     return true;
                 }
-                GamepadNavEvent::Right => {
+                GamepadNavEvent::Right | GamepadNavEvent::Down => {
                     self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
                     return true;
                 }
@@ -363,6 +747,40 @@ impl CouchUi {
                 _ => {}
             }
         }
+
+        // 5. Pre-launch mod profile preview modal on Home: drive focus strictly
+        //    through FocusZoneId::MOD_PREVIEW so focus never escapes into Home's
+        //    top-bar tabs or bottom couch bar.
+        if self.view == View::Home && self.mod_preview_open {
+            match event {
+                GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => return true,
+                GamepadNavEvent::Left
+                | GamepadNavEvent::Up
+                | GamepadNavEvent::Right
+                | GamepadNavEvent::Down => {
+                    let _ = self.focus.ensure_valid_focus();
+                    self.focus.sync_egui_focus(self.context());
+                    self.saved_focus_anchor = self.focus.active_control();
+                    self.focus_nav_sync_pending = true;
+                }
+                GamepadNavEvent::Activate => {
+                    if self.context().memory(|m| m.focused()).is_none() {
+                        let _ = self.focus.ensure_valid_focus();
+                        self.focus.sync_egui_focus(self.context());
+                    }
+                    self.push_key(egui::Key::Space, egui::Modifiers::NONE);
+                }
+                GamepadNavEvent::Back => {
+                    self.release_focus();
+                    self.pending.push(CouchCommand::DismissModProfilePreview);
+                }
+                GamepadNavEvent::ToggleOverlay => return false,
+            }
+            return true;
+        }
+
+        // 6. Standard Home tabs (Library / Multiplayer & Room Lobby / Add ROM)
+        //    and Tab Docked Drawer.
         match event {
             GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => {
                 self.release_focus();
@@ -377,6 +795,7 @@ impl CouchUi {
                         };
                         let at = TABS.iter().position(|&t| t == self.home.tab).unwrap_or(0);
                         self.home.tab = TABS[(at + step) % TABS.len()];
+                        self.sync_home_scope();
                     }
                     View::Game => {
                         const TABS: [DrawerTab; 4] = [
@@ -400,7 +819,11 @@ impl CouchUi {
             GamepadNavEvent::Left | GamepadNavEvent::Right => {
                 let right = event == GamepadNavEvent::Right;
                 let count = self.visible_games.len();
-                if self.view == View::Home && self.home.tab == HomeTab::Library && count > 0 {
+                if self.view == View::Home
+                    && self.home.tab == HomeTab::Library
+                    && count > 0
+                    && !self.wants_keyboard_input()
+                {
                     self.release_focus();
                     let step = if right { 1 } else { count - 1 };
                     self.home.selected = (self.home.selected + step) % count;
@@ -426,12 +849,12 @@ impl CouchUi {
                             self.pending.push(CouchCommand::Play { id: id.clone() });
                         }
                     }
-                } else {
+                } else if !self.wants_keyboard_input() {
                     self.push_key(egui::Key::Space, egui::Modifiers::NONE);
                 }
             }
             GamepadNavEvent::Back => {
-                if focused {
+                if self.wants_keyboard_input() || focused {
                     self.release_focus();
                 } else if self.view == View::Game && self.quick_drawer_open {
                     self.set_quick_drawer_open(false);
@@ -439,6 +862,7 @@ impl CouchUi {
                     self.set_drawer_open(false);
                 } else if self.home.tab != HomeTab::Library {
                     self.home.tab = HomeTab::Library;
+                    self.sync_home_scope();
                 } else if self.home.has_active_filter() {
                     self.home.clear_filter();
                 } else {
@@ -453,9 +877,10 @@ impl CouchUi {
     /// Route one winit event. Returns `true` when the game must not see it.
     ///
     /// In game, `Tab` toggles the docked drawer while `F1` (handled by the
-    /// shell) toggles the floating Quick Drawer; `Escape` closes an open Quick
-    /// Drawer cleanly. Key releases are never consumed, so a key held when chat
-    /// gains focus cannot stick down in the game.
+    /// shell) toggles the floating Quick Drawer; arrows / Enter / Space / Esc
+    /// traverse the Quick Drawer and unwind sub-views cleanly without leaking
+    /// keys to the game. Key releases are never consumed, so a key held when
+    /// chat gains focus cannot stick down in the game.
     #[cfg(feature = "winit")]
     pub fn on_window_event(
         &mut self,
@@ -487,21 +912,53 @@ impl CouchUi {
             WindowEvent::KeyboardInput { event: key, .. } => {
                 let pressed = key.state == ElementState::Pressed;
                 let typing = self.wants_keyboard_input();
+                if pressed {
+                    self.active_glyph_set = InputGlyphSet::KeyboardMouse;
+                }
                 if self.view == View::Game && key.logical_key == Key::Named(NamedKey::Tab) {
                     if pressed && !key.repeat {
                         self.toggle_drawer();
                     }
                     return pressed;
                 }
-                if self.view == View::Game
-                    && pressed
-                    && !key.repeat
-                    && key.logical_key == Key::Named(NamedKey::Escape)
-                    && self.quick_drawer_open
-                    && !typing
-                {
-                    self.set_quick_drawer_open(false);
-                    return true;
+                if self.view == View::Game && self.quick_drawer_open {
+                    // Preserve shell function keys (F1 Quick Drawer toggle, F2/F12
+                    // screenshots, F3 HUD, F11 fullscreen) for WindowApp::handle_key.
+                    if is_shell_function_key(&key.logical_key) {
+                        return false;
+                    }
+                    if typing {
+                        if pressed && key.logical_key == Key::Named(NamedKey::Escape) {
+                            self.release_focus();
+                            return true;
+                        }
+                        self.winit_input
+                            .translate(event, effective_scale, true, &mut self.events);
+                        return pressed;
+                    }
+                    if pressed {
+                        let nav = match key.logical_key {
+                            Key::Named(NamedKey::ArrowUp) => Some(GamepadNavEvent::Up),
+                            Key::Named(NamedKey::ArrowDown) => Some(GamepadNavEvent::Down),
+                            Key::Named(NamedKey::ArrowLeft) => Some(GamepadNavEvent::Left),
+                            Key::Named(NamedKey::ArrowRight) => Some(GamepadNavEvent::Right),
+                            Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                                Some(GamepadNavEvent::Activate)
+                            }
+                            Key::Named(NamedKey::Escape) if !key.repeat => {
+                                Some(GamepadNavEvent::Back)
+                            }
+                            Key::Named(NamedKey::PageUp) => Some(GamepadNavEvent::PrevTab),
+                            Key::Named(NamedKey::PageDown) => Some(GamepadNavEvent::NextTab),
+                            _ => None,
+                        };
+                        if let Some(nav) = nav {
+                            self.handle_nav_internal(nav, false);
+                        }
+                        // Consume every non-function key press while Quick Drawer is open.
+                        return true;
+                    }
+                    return false;
                 }
                 if self.view == View::Game && !typing {
                     return false;
@@ -511,12 +968,22 @@ impl CouchUi {
                     return true;
                 }
                 if self.view == View::Home && !typing && pressed {
+                    let focused = self.context().memory(|memory| memory.focused()).is_some();
                     let nav = match key.logical_key {
+                        Key::Named(NamedKey::ArrowUp) => Some(GamepadNavEvent::Up),
+                        Key::Named(NamedKey::ArrowDown) => Some(GamepadNavEvent::Down),
                         Key::Named(NamedKey::ArrowLeft) => Some(GamepadNavEvent::Left),
                         Key::Named(NamedKey::ArrowRight) => Some(GamepadNavEvent::Right),
                         Key::Named(NamedKey::Enter) => Some(GamepadNavEvent::Activate),
+                        Key::Named(NamedKey::PageUp) => Some(GamepadNavEvent::PrevTab),
+                        Key::Named(NamedKey::PageDown) => Some(GamepadNavEvent::NextTab),
                         Key::Named(NamedKey::Escape)
-                            if self.launching
+                            if self.join_modal_open
+                                || self.ftue_active
+                                || self.launching
+                                || self.mod_preview_open
+                                || focused
+                                || self.home.tab != HomeTab::Library
                                 || (self.home.tab == HomeTab::Library
                                     && self.home.has_active_filter()) =>
                         {
@@ -525,7 +992,10 @@ impl CouchUi {
                         _ => None,
                     };
                     if let Some(nav) = nav {
-                        return self.handle_gamepad_nav(nav);
+                        return self.handle_nav_internal(nav, false);
+                    }
+                    if matches!(key.logical_key, Key::Named(NamedKey::Tab)) {
+                        self.focus.on_directional_input();
                     }
                 }
                 self.winit_input
@@ -535,8 +1005,17 @@ impl CouchUi {
             _ => {
                 self.winit_input
                     .translate(event, effective_scale, false, &mut self.events);
-                if let Some(egui::Event::PointerMoved(pos)) = self.events.last() {
-                    self.cursor = Some(*pos);
+                if let Some(&egui::Event::PointerMoved(pos)) = self.events.last() {
+                    self.cursor = Some(pos);
+                    self.note_pointer_handoff(pos);
+                } else if matches!(
+                    event,
+                    WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        ..
+                    }
+                ) {
+                    self.active_glyph_set = InputGlyphSet::KeyboardMouse;
                 }
                 let over_docked = self.view == View::Game
                     && self.drawer_open
@@ -563,6 +1042,77 @@ impl CouchUi {
         false
     }
 
+    /// Harvest enabled focusable widgets from the just-painted `egui` pass into
+    /// [`FocusGraph`], track pointer hover anchors, and enforce strict modal
+    /// focus trapping so focus can never escape an active modal or Quick Drawer.
+    fn sync_live_focus_graph(
+        &mut self,
+        zone_id: FocusZoneId,
+        layout: ZoneLayout,
+        bounds: Option<Rect>,
+        layer_filter: Option<egui::LayerId>,
+        strict_modal: bool,
+    ) {
+        let ctx = self.context().clone();
+        self.focus.begin_frame();
+        let (zone, hovered_id) =
+            harvest_focus_zone_from_pass(&ctx, zone_id, layout, bounds, layer_filter);
+        let zone_has_controls = zone.has_enabled_controls();
+        self.focus.register_zone(zone);
+
+        if self.focus.input_mode() == FocusInputMode::Pointer {
+            if let Some(hid) = hovered_id {
+                self.focus.on_pointer_hover(zone_id, hid);
+                self.saved_focus_anchor = Some(hid);
+            }
+            if !self.wants_keyboard_input() {
+                self.focus.sync_egui_focus(&ctx);
+            }
+            self.focus_nav_sync_pending = false;
+            return;
+        }
+
+        let focused = ctx.memory(|m| m.focused());
+        let focused_in_zone = focused.is_some_and(|fid| {
+            self.focus
+                .zones()
+                .iter()
+                .any(|z| z.enabled_controls().any(|c| c.id == fid))
+        });
+
+        if strict_modal {
+            if focused_in_zone {
+                if let Some(fid) = focused {
+                    let _ = self.focus.set_active(zone_id, fid);
+                    self.saved_focus_anchor = Some(fid);
+                }
+            } else if zone_has_controls && (focused.is_some() || self.focus_nav_sync_pending) {
+                // Clamp escaped focus back inside the active modal zone.
+                let _ = self.focus.ensure_valid_focus();
+                self.focus.sync_egui_focus(&ctx);
+                self.saved_focus_anchor = self.focus.active_control();
+            } else if !zone_has_controls && focused.is_some() {
+                // Empty/stubbed modal still traps focus: never let underlying
+                // Home controls keep focus behind it.
+                ctx.memory_mut(|m| {
+                    if let Some(fid) = m.focused() {
+                        m.surrender_focus(fid);
+                    }
+                });
+            }
+        } else if focused_in_zone {
+            if let Some(fid) = focused {
+                let _ = self.focus.set_active(zone_id, fid);
+                self.saved_focus_anchor = Some(fid);
+            }
+        } else if self.focus_nav_sync_pending && zone_has_controls {
+            let _ = self.focus.ensure_valid_focus();
+            self.focus.sync_egui_focus(&ctx);
+            self.saved_focus_anchor = self.focus.active_control();
+        }
+        self.focus_nav_sync_pending = false;
+    }
+
     /// Run one home-view frame.
     pub fn run_home(
         &mut self,
@@ -575,7 +1125,14 @@ impl CouchUi {
             self.release_focus();
             self.view = View::Home;
         }
+        self.sync_host_glyph_set(snapshot.glyph_set);
         self.launching = snapshot.launch.is_some();
+        self.ftue_active = snapshot.ftue.as_ref().is_some_and(|ftue| ftue.visible);
+        self.join_modal_open = snapshot.join_modal_open;
+        self.mod_preview_open = snapshot.mod_profile_preview.is_some();
+        self.in_room_lobby = snapshot.room.is_some();
+        self.sync_home_scope();
+
         let visible = filtered_indices(
             snapshot.games,
             &self.home.search_query,
@@ -584,30 +1141,115 @@ impl CouchUi {
         resolve_selection(snapshot.games, &visible, &mut self.home);
 
         let (raw, _) = self.raw_input(viewport_px, scale_factor);
+        let screen_rect = raw.screen_rect.unwrap_or(Rect::ZERO);
         let mut commands = std::mem::take(&mut self.pending);
         let ctx = self.context().clone();
-        let (home, scale_mode, hovering, notice) = (
+        let (home, ftue_view, join_modal, focus, scale_mode, hovering, notice) = (
             &mut self.home,
+            &mut self.ftue_view,
+            &mut self.join_modal,
+            &mut self.focus,
             &mut self.scale_mode,
             self.hovering_file,
             &self.notice,
         );
         let mut ptt = false;
+        let mut join_modal_layer = None;
         let full_output = ctx.run_ui(raw, |ui| {
-            ptt = draw_home(
-                ui,
-                snapshot,
-                home,
-                scale_mode,
-                hovering,
-                notice.as_deref(),
-                &mut commands,
-            );
+            let mut draw_base = |ui: &mut egui::Ui, commands: &mut Vec<CouchCommand>| {
+                let drew_ftue = snapshot
+                    .ftue
+                    .as_ref()
+                    .filter(|ftue| ftue.visible)
+                    .is_some_and(|ftue| super::ftue::draw(ui, ftue, ftue_view, commands));
+                if !drew_ftue {
+                    ptt = draw_home(
+                        ui,
+                        snapshot,
+                        home,
+                        scale_mode,
+                        hovering,
+                        notice.as_deref(),
+                        commands,
+                    );
+                }
+            };
+            if snapshot.join_modal_open {
+                // Disable underlying Home/FTUE layer so focus and pointer clicks
+                // cannot escape beneath the Join Room modal.
+                ui.add_enabled_ui(false, |ui| draw_base(ui, &mut commands));
+                let area = egui::Area::new(egui::Id::new("fn64-join-modal-layer"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(screen_rect.min)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_min_size(screen_rect.size());
+                        let _ = super::join_modal::draw(ui, snapshot, join_modal, &mut commands);
+                        let _ = focus.apply_scroll_into_view(ui, SCROLL_INTO_VIEW_MARGIN_PT);
+                    });
+                let layer_id = area.response.layer_id;
+                ui.ctx().memory_mut(|m| m.set_modal_layer(layer_id));
+                join_modal_layer = Some(layer_id);
+            } else {
+                draw_base(ui, &mut commands);
+                let _ = focus.apply_scroll_into_view(ui, SCROLL_INTO_VIEW_MARGIN_PT);
+            }
         });
         if ptt != self.ptt_held {
             self.ptt_held = ptt;
             commands.push(CouchCommand::SetPushToTalk(ptt));
         }
+        self.last_join_modal_layer = join_modal_layer;
+
+        let (zone_id, layout, bounds, layer_filter, strict_modal) = if snapshot.join_modal_open {
+            (
+                FocusZoneId::JOIN_MODAL,
+                ZoneLayout::VerticalList,
+                None,
+                join_modal_layer,
+                true,
+            )
+        } else if self.mod_preview_open {
+            let body_rect = Rect::from_min_max(
+                Pos2::new(screen_rect.left(), screen_rect.top() + HOME_TOP_BAR_PT),
+                Pos2::new(
+                    screen_rect.right(),
+                    (screen_rect.bottom() - HOME_COUCH_BAR_PT).max(screen_rect.top() + HOME_TOP_BAR_PT),
+                ),
+            );
+            (
+                FocusZoneId::MOD_PREVIEW,
+                ZoneLayout::HorizontalRow,
+                Some(body_rect),
+                None,
+                true,
+            )
+        } else if self.ftue_active {
+            (
+                FocusZoneId::FTUE_STEP_1,
+                ZoneLayout::VerticalList,
+                None,
+                None,
+                false,
+            )
+        } else if self.launching {
+            (
+                FocusZoneId::HOME_LAUNCH,
+                ZoneLayout::HorizontalRow,
+                None,
+                None,
+                false,
+            )
+        } else {
+            let zid = match self.home.tab {
+                HomeTab::Library => FocusZoneId::HOME_LIBRARY,
+                HomeTab::Multiplayer if self.in_room_lobby => FocusZoneId::HOME_ROOM,
+                HomeTab::Multiplayer => FocusZoneId::HOME_MULTIPLAYER,
+                HomeTab::AddRom => FocusZoneId::HOME_ADD_ROM,
+            };
+            (zid, ZoneLayout::VerticalList, None, None, false)
+        };
+        self.sync_live_focus_graph(zone_id, layout, bounds, layer_filter, strict_modal);
+
         let post_visible = filtered_indices(
             snapshot.games,
             &self.home.search_query,
@@ -635,8 +1277,19 @@ impl CouchUi {
     ) -> CouchFrame {
         if self.view == View::Home {
             self.release_focus();
+            self.ftue_active = false;
+            self.join_modal_open = false;
+            self.mod_preview_open = false;
+            self.in_room_lobby = false;
             self.view = View::Game;
+            self.focus
+                .transition_to_scope(FocusViewScope::DockedDrawer);
+            if self.quick_drawer_open {
+                self.focus.push_modal_scope(FocusViewScope::QuickDrawerRoot);
+            }
         }
+        self.sync_host_glyph_set(snapshot.glyph_set);
+
         let (raw, scale) = self.raw_input(viewport_px, scale_factor);
         let drawer_rect = points(compute_drawer_rect(viewport_px), scale);
         let quick_rect = points(
@@ -647,13 +1300,24 @@ impl CouchUi {
         let ctx = self.context().clone();
         let docked_open = self.drawer_open;
         let quick_open = self.quick_drawer_open;
-        let drawer = &mut self.drawer;
+        let (drawer, focus) = (&mut self.drawer, &mut self.focus);
         let mut ptt = false;
         let mut close_quick = false;
         let mut toggle_docked = false;
         let full_output = ctx.run_ui(raw, |ui| {
             if docked_open {
-                ptt |= draw_drawer(ui, drawer_rect, snapshot, drawer, &mut commands);
+                // When the Floating Quick Drawer is open, keep the docked Tab
+                // drawer visible beside it but disable its interactive widgets
+                // so focus and pointer clicks stay trapped in Quick Drawer.
+                let docked_ptt = ui
+                    .add_enabled_ui(!quick_open, |ui| {
+                        draw_drawer(ui, drawer_rect, snapshot, drawer, &mut commands)
+                    })
+                    .inner;
+                if !quick_open {
+                    ptt |= docked_ptt;
+                    let _ = focus.apply_scroll_into_view(ui, SCROLL_INTO_VIEW_MARGIN_PT);
+                }
             }
             if quick_open {
                 let outcome = draw_quick_drawer(
@@ -664,6 +1328,7 @@ impl CouchUi {
                     docked_open,
                     &mut commands,
                 );
+                let _ = focus.apply_scroll_into_view(ui, SCROLL_INTO_VIEW_MARGIN_PT);
                 close_quick = outcome.close_quick;
                 toggle_docked = outcome.toggle_docked;
                 ptt |= outcome.ptt_held;
@@ -684,6 +1349,28 @@ impl CouchUi {
             }
         });
         self.last_quick_rect = quick_open.then_some(quick_rect);
+
+        if quick_open {
+            let zone_id = quick_subview_zone_id(self.drawer.quick_subview);
+            self.sync_live_focus_graph(
+                zone_id,
+                ZoneLayout::VerticalList,
+                Some(quick_rect),
+                None,
+                true,
+            );
+        } else if docked_open {
+            self.sync_live_focus_graph(
+                FocusZoneId::DRAWER_DOCKED,
+                ZoneLayout::VerticalList,
+                Some(drawer_rect),
+                None,
+                false,
+            );
+        } else {
+            self.focus.begin_frame();
+        }
+
         if close_quick {
             self.set_quick_drawer_open(false);
         }
@@ -758,6 +1445,122 @@ impl CouchUi {
     }
 }
 
+fn harvest_focus_zone_from_pass(
+    ctx: &egui::Context,
+    zone_id: FocusZoneId,
+    layout: ZoneLayout,
+    bounds: Option<Rect>,
+    layer_filter: Option<egui::LayerId>,
+) -> (FocusZone, Option<egui::Id>) {
+    let mut zone = FocusZone::new(zone_id).with_layout(layout);
+    let mut hovered_id = None;
+    let pointer_pos = ctx.input(|i| i.pointer.latest_pos());
+    let mut candidates: Vec<(egui::Order, i32, i32, egui::Id, Rect, Rect, bool)> = Vec::new();
+
+    ctx.viewport(|vp| {
+        for (&layer_id, widgets) in vp.prev_pass.widgets.layers() {
+            if let Some(required) = layer_filter {
+                if layer_id != required {
+                    continue;
+                }
+            }
+            for w in widgets {
+                if !w.enabled || !w.sense.is_focusable() || !w.rect.is_positive() {
+                    continue;
+                }
+                if let Some(limit) = bounds {
+                    if !limit.contains(w.rect.center()) {
+                        continue;
+                    }
+                }
+                let is_text = vp
+                    .prev_pass
+                    .widgets
+                    .info(w.id)
+                    .is_some_and(|info| matches!(info.typ, egui::WidgetType::TextEdit));
+                candidates.push((
+                    layer_id.order,
+                    (w.rect.min.y * 10.0).round() as i32,
+                    (w.rect.min.x * 10.0).round() as i32,
+                    w.id,
+                    w.rect,
+                    w.interact_rect,
+                    is_text,
+                ));
+            }
+        }
+    });
+
+    // Deterministic ordering independent of HashMap layer iteration order.
+    candidates.sort_by_key(|&(order, y, x, _, _, _, _)| (order, y, x));
+
+    let mut seen: Vec<egui::Id> = Vec::with_capacity(candidates.len());
+    for (_, _, _, id, rect, interact_rect, is_text) in candidates {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        if is_text {
+            zone.register_text_edit_with_rect(id, true, rect);
+        } else {
+            zone.register_enabled_with_rect(id, true, rect);
+        }
+        if let Some(pos) = pointer_pos {
+            if interact_rect.contains(pos) {
+                hovered_id = Some(id);
+            }
+        }
+    }
+
+    (zone, hovered_id)
+}
+
+fn quick_subview_zone_id(subview: QuickSubview) -> FocusZoneId {
+    match subview {
+        QuickSubview::Root => FocusZoneId::QUICK_ROOT,
+        QuickSubview::SaveManager => FocusZoneId::SAVES,
+        QuickSubview::Display => FocusZoneId::ENHANCEMENTS,
+        QuickSubview::ControllersAndPaks => FocusZoneId::CONTROLLERS,
+        QuickSubview::ModsAndTextures => FocusZoneId::QUICK_MODS,
+        QuickSubview::OnlineRoom => FocusZoneId::QUICK_ROOM,
+        QuickSubview::ExportAndEngine => FocusZoneId::QUICK_EXPORT,
+    }
+}
+
+fn quick_subview_index(subview: QuickSubview) -> u8 {
+    match subview {
+        QuickSubview::Root => 0,
+        QuickSubview::SaveManager => 1,
+        QuickSubview::Display => 2,
+        QuickSubview::ControllersAndPaks => 3,
+        QuickSubview::ModsAndTextures => 4,
+        QuickSubview::OnlineRoom => 5,
+        QuickSubview::ExportAndEngine => 6,
+    }
+}
+
+#[cfg(feature = "winit")]
+fn is_shell_function_key(key: &winit::keyboard::Key) -> bool {
+    use winit::keyboard::{Key, NamedKey};
+    matches!(
+        key,
+        Key::Named(
+            NamedKey::F1
+                | NamedKey::F2
+                | NamedKey::F3
+                | NamedKey::F4
+                | NamedKey::F5
+                | NamedKey::F6
+                | NamedKey::F7
+                | NamedKey::F8
+                | NamedKey::F9
+                | NamedKey::F10
+                | NamedKey::F11
+                | NamedKey::F12
+        )
+    )
+}
+
 fn finish(full_output: egui::FullOutput, commands: Vec<CouchCommand>) -> CouchFrame {
     let needs_immediate_repaint = full_output.viewport_output[&egui::ViewportId::ROOT]
         .repaint_delay
@@ -788,3 +1591,457 @@ fn is_rom_path(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod dual_input_nav_tests {
+    use super::*;
+    use crate::couch::model::{
+        ChatLine, CouchGame, CouchPort, FtueState, LaunchRoute, ModProfilePreviewUi, NativeStatus,
+        PortOccupant, RoomInfo,
+    };
+
+    const VP: (u32, u32) = (1600, 900);
+
+    const SAMPLE_GAMES: [CouchGame<'static>; 2] = [
+        CouchGame {
+            id: "alpenglow",
+            title: "Alpenglow GP",
+            detail: Some("NTSC"),
+            disambiguator: None,
+            content_hash: "aa01",
+            native: NativeStatus::InstantReady,
+            recent: true,
+            available: true,
+            launch_route: LaunchRoute::Unknown,
+            favorite: false,
+            duplicate_count: 0,
+            custom_cover: None,
+            has_custom_cover: false,
+        },
+        CouchGame {
+            id: "starlight",
+            title: "Starlight Harbor",
+            detail: Some("NTSC"),
+            disambiguator: None,
+            content_hash: "bb02",
+            native: NativeStatus::InstantReady,
+            recent: false,
+            available: true,
+            launch_route: LaunchRoute::Unknown,
+            favorite: false,
+            duplicate_count: 0,
+            custom_cover: None,
+            has_custom_cover: false,
+        },
+    ];
+
+    fn sample_home(glyph_set: InputGlyphSet) -> CouchHomeSnapshot<'static> {
+        CouchHomeSnapshot {
+            games: &SAMPLE_GAMES,
+            glyph_set,
+            ports: [
+                CouchPort {
+                    occupant: PortOccupant::Local,
+                    name: "Player 1",
+                    ready: true,
+                    speaking: false,
+                    ping_ms: None,
+                },
+                CouchPort::default(),
+                CouchPort::default(),
+                CouchPort::default(),
+            ],
+            ..CouchHomeSnapshot::default()
+        }
+    }
+
+    fn sample_game(glyph_set: InputGlyphSet) -> GameSnapshot<'static> {
+        GameSnapshot {
+            game_title: Some("Alpenglow GP"),
+            glyph_set,
+            room: Some(RoomInfo {
+                code: "ABCDEF",
+                ..RoomInfo::default()
+            }),
+            chat: &[ChatLine {
+                author: "Host",
+                text: "ready up",
+            }],
+            ..GameSnapshot::default()
+        }
+    }
+
+    fn step_home(ui: &mut CouchUi, snap: &CouchHomeSnapshot<'_>) -> CouchFrame {
+        let mut first = ui.run_home(VP, 1.0, snap);
+        first.full_output.textures_delta.clear();
+        let mut frame = ui.run_home(VP, 1.0, snap);
+        frame.full_output.textures_delta.clear();
+        frame.commands.splice(0..0, first.commands);
+        frame
+    }
+
+    fn step_game(ui: &mut CouchUi, snap: &GameSnapshot<'_>) -> CouchFrame {
+        let mut first = ui.run_game(VP, 1.0, snap);
+        first.full_output.textures_delta.clear();
+        let mut frame = ui.run_game(VP, 1.0, snap);
+        frame.full_output.textures_delta.clear();
+        frame.commands.splice(0..0, first.commands);
+        frame
+    }
+
+    fn focused_rect(ui: &CouchUi) -> Option<Rect> {
+        ui.context()
+            .memory(|m| m.focused())
+            .and_then(|id| ui.context().read_response(id))
+            .map(|resp| resp.rect)
+    }
+
+    #[test]
+    fn pure_gamepad_traversal_covers_ftue_join_modal_home_tabs_and_all_quick_subviews() {
+        let mut ui = CouchUi::new();
+
+        // 1. FTUE onboarding: directional & tab nav stay trapped safely inside FTUE;
+        //    Back / Skip emits SkipFtue without switching Home tabs behind it.
+        let mut ftue_snap = sample_home(InputGlyphSet::ClassicSixButton);
+        ftue_snap.ftue = Some(FtueState {
+            visible: true,
+            completed: false,
+            indexed_game_count: 0,
+            pad_preview: None,
+            auto_save_on_exit: true,
+            glyph_set: InputGlyphSet::ClassicSixButton,
+        });
+        step_home(&mut ui, &ftue_snap);
+        assert!(ui.ftue_active());
+        assert!(ui.ui_owns_input());
+        assert_eq!(ui.active_glyph_set(), InputGlyphSet::ClassicSixButton);
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Right));
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        assert_eq!(ui.home_tab(), HomeTab::Library);
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        assert_eq!(
+            step_home(&mut ui, &ftue_snap).commands,
+            [CouchCommand::SkipFtue]
+        );
+
+        // 2. Join Modal: consumes LB/RB without switching Home tabs; Back emits CloseJoinModal.
+        let mut modal_snap = sample_home(InputGlyphSet::StandardAbxy);
+        modal_snap.join_modal_open = true;
+        step_home(&mut ui, &modal_snap);
+        assert!(ui.join_modal_open());
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        assert_eq!(ui.home_tab(), HomeTab::Library);
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Down));
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        assert_eq!(
+            step_home(&mut ui, &modal_snap).commands,
+            [CouchCommand::CloseJoinModal]
+        );
+
+        // 3. Mod profile preview modal: Back dismisses cleanly, LB/RB do not leak.
+        let mut mod_snap = sample_home(InputGlyphSet::ShapeButtons);
+        mod_snap.mod_profile_preview = Some(ModProfilePreviewUi {
+            profile_id: "profile-1",
+            ..ModProfilePreviewUi::default()
+        });
+        step_home(&mut ui, &mod_snap);
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        assert_eq!(ui.home_tab(), HomeTab::Library);
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        assert_eq!(
+            step_home(&mut ui, &mod_snap).commands,
+            [CouchCommand::DismissModProfilePreview]
+        );
+
+        // 4. Home Library -> Multiplayer (Room Lobby) -> Add ROM -> Back unwinds cleanly.
+        let mut room_snap = sample_home(InputGlyphSet::StandardAbxy);
+        room_snap.room = Some(RoomInfo {
+            code: "ROOM42",
+            ..RoomInfo::default()
+        });
+        step_home(&mut ui, &room_snap);
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        assert_eq!(ui.home_tab(), HomeTab::Multiplayer);
+        step_home(&mut ui, &room_snap);
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        assert_eq!(ui.home_tab(), HomeTab::AddRom);
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        assert_eq!(ui.home_tab(), HomeTab::Library);
+
+        // 5. In-game Floating Quick Drawer: LB/RB cycle all 7 sub-views, B returns
+        //    from any sub-view to Root, and a second B closes Quick Drawer cleanly
+        //    while restoring FocusViewScope::DockedDrawer.
+        let game_snap = sample_game(InputGlyphSet::ClassicSixButton);
+        ui.set_drawer_open(false);
+        step_game(&mut ui, &game_snap);
+        ui.set_quick_drawer_open(true);
+        step_game(&mut ui, &game_snap);
+        assert!(ui.quick_drawer_open());
+        assert!(!ui.in_quick_subview());
+
+        for expected_subview in 1..QUICK_SUBVIEWS.len() {
+            assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+            step_game(&mut ui, &game_snap);
+            assert!(
+                ui.in_quick_subview(),
+                "NextTab step {expected_subview} should enter a Quick Drawer sub-view"
+            );
+            assert!(ui.handle_gamepad_nav(GamepadNavEvent::Down));
+            step_game(&mut ui, &game_snap);
+        }
+        // One more NextTab wraps cleanly back to Root.
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        step_game(&mut ui, &game_snap);
+        assert!(!ui.in_quick_subview());
+
+        // Enter a sub-view via PrevTab, unwind with two B presses, and confirm
+        // modal stack restored DockedDrawer cleanly.
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::PrevTab));
+        assert!(ui.in_quick_subview());
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        assert!(ui.quick_drawer_open());
+        assert!(!ui.in_quick_subview());
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        assert!(!ui.quick_drawer_open());
+        assert_eq!(
+            ui.focus_graph().active_scope(),
+            Some(FocusViewScope::DockedDrawer),
+            "closing Quick Drawer after cycling sub-views must restore DockedDrawer scope"
+        );
+    }
+
+    #[test]
+    fn mod_preview_traps_focus_inside_modal_body_never_escaping_to_top_or_couch_bar() {
+        let mut ui = CouchUi::new();
+        let mut snap = sample_home(InputGlyphSet::StandardAbxy);
+        snap.mod_profile_preview = Some(ModProfilePreviewUi {
+            profile_id: "isolated-preview",
+            source_summary: "base.z64",
+            derived_summary: "derived.z64",
+            receipt_prefix: "abcd1234",
+            sim_policy_prefix: "ef567890",
+            effects_summary: "Visual adjustments",
+            permissions_summary: "Read-only",
+            save_location: "/saves/isolated",
+            ..ModProfilePreviewUi::default()
+        });
+        step_home(&mut ui, &snap);
+
+        assert!(
+            !ui.focus_graph().zones().is_empty(),
+            "live FocusGraph must harvest Mod Preview controls"
+        );
+        let body_top = HOME_TOP_BAR_PT;
+        let body_bottom = VP.1 as f32 - HOME_COUCH_BAR_PT;
+
+        // Walk forward and backward across 20 steps: focus must NEVER escape
+        // into Home's top-bar tabs (y < 56) or bottom couch bar (y > 842).
+        for step in 0..20 {
+            let dir = if step < 10 {
+                GamepadNavEvent::Right
+            } else {
+                GamepadNavEvent::Left
+            };
+            assert!(ui.handle_gamepad_nav(dir));
+            step_home(&mut ui, &snap);
+            let rect = focused_rect(&ui).expect("Mod Preview must hold an active focused control");
+            assert!(
+                rect.center().y >= body_top && rect.center().y <= body_bottom,
+                "step {step}: focus escaped Mod Preview into {rect:?} (allowed y in {body_top}..={body_bottom})"
+            );
+        }
+    }
+
+    #[test]
+    fn join_modal_disables_underlying_home_so_focus_cannot_escape_underneath() {
+        let mut ui = CouchUi::new();
+        let mut snap = sample_home(InputGlyphSet::StandardAbxy);
+        snap.join_modal_open = true;
+        step_home(&mut ui, &snap);
+
+        for step in 0..16 {
+            let dir = if step < 8 {
+                GamepadNavEvent::Down
+            } else {
+                GamepadNavEvent::Up
+            };
+            assert!(ui.handle_gamepad_nav(dir));
+            step_home(&mut ui, &snap);
+            assert_eq!(
+                ui.context().memory(|m| m.focused()),
+                None,
+                "step {step}: Join Modal must disable Home underneath so zero Home widgets take focus"
+            );
+        }
+    }
+
+    #[test]
+    fn quick_drawer_traps_focus_inside_floating_panel_even_when_docked_drawer_is_open() {
+        let mut ui = CouchUi::new();
+        let snap = sample_game(InputGlyphSet::StandardAbxy);
+        // Open BOTH Tab docked drawer (right quarter x >= 1200) and Floating Quick Drawer.
+        ui.set_drawer_open(true);
+        ui.set_quick_drawer_open(true);
+        step_game(&mut ui, &snap);
+
+        let quick_rect = ui.last_quick_rect.expect("Quick Drawer rect cached");
+        assert!(
+            quick_rect.right() <= 1200.0,
+            "Quick Drawer {quick_rect:?} sits left of docked drawer"
+        );
+        assert!(
+            !ui.focus_graph().zones().is_empty(),
+            "live FocusGraph must harvest Quick Drawer controls"
+        );
+
+        // Step forward 24 times and backward 24 times: every focused widget must
+        // remain strictly inside `quick_rect` and never jump into docked chat/tabs.
+        for step in 0..48 {
+            let dir = if step < 24 {
+                GamepadNavEvent::Down
+            } else {
+                GamepadNavEvent::Up
+            };
+            assert!(ui.handle_gamepad_nav(dir));
+            step_game(&mut ui, &snap);
+            if let Some(rect) = focused_rect(&ui) {
+                assert!(
+                    quick_rect.contains(rect.center()),
+                    "step {step}: focus escaped Quick Drawer ({quick_rect:?}) into docked widget at {rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pointer_motion_and_gamepad_nav_handoff_preserves_anchor_and_switches_glyph_sets() {
+        let mut ui = CouchUi::new();
+        let all_pad_sets = [
+            InputGlyphSet::StandardAbxy,
+            InputGlyphSet::ShapeButtons,
+            InputGlyphSet::ClassicSixButton,
+        ];
+
+        for (idx, pad_set) in all_pad_sets.into_iter().enumerate() {
+            let snap = sample_home(pad_set);
+            step_home(&mut ui, &snap);
+            assert_eq!(ui.active_glyph_set(), pad_set);
+
+            // Step onto a non-TextEdit button deeper than the very first top-bar control.
+            let mut first_id = None;
+            let mut anchor_id = None;
+            for step in 0..8 {
+                assert!(ui.handle_gamepad_nav(GamepadNavEvent::Down));
+                step_home(&mut ui, &snap);
+                let cur = ui.context().memory(|m| m.focused());
+                if step == 0 {
+                    first_id = cur;
+                }
+                if step >= 2 && cur.is_some() && cur != first_id && !ui.wants_keyboard_input() {
+                    anchor_id = cur;
+                    break;
+                }
+            }
+            assert!(ui.is_focus_ring_visible());
+            assert_eq!(ui.focus_input_mode(), FocusInputMode::Directional);
+            assert_eq!(ui.active_glyph_set(), pad_set);
+            assert!(anchor_id.is_some(), "expected a non-TextEdit anchor deeper than first control");
+            assert_ne!(anchor_id, first_id, "must move deeper than the first control");
+
+            // Real pointer motion over empty space suppresses stale focus ring &
+            // switches to KeyboardMouse while remembering `anchor_id`.
+            let moved_pos = Pos2::new(240.0 + idx as f32 * 40.0, 180.0);
+            ui.push_event(egui::Event::PointerMoved(moved_pos));
+            step_home(&mut ui, &snap);
+            assert!(!ui.is_focus_ring_visible());
+            assert_eq!(ui.focus_input_mode(), FocusInputMode::Pointer);
+            assert_eq!(ui.active_glyph_set(), InputGlyphSet::KeyboardMouse);
+            assert_eq!(
+                ui.context().memory(|m| m.focused()),
+                None,
+                "pointer motion must suppress stale directional focus ring"
+            );
+
+            // Resuming gamepad nav restores focus ring & pad glyph set and
+            // continues from the remembered anchor rather than snapping to top bar.
+            assert!(ui.handle_gamepad_nav(GamepadNavEvent::Down));
+            step_home(&mut ui, &snap);
+            assert!(ui.is_focus_ring_visible());
+            assert_eq!(ui.focus_input_mode(), FocusInputMode::Directional);
+            assert_eq!(ui.active_glyph_set(), pad_set);
+            let resumed = ui.context().memory(|m| m.focused());
+            assert!(resumed.is_some());
+            assert_ne!(
+                resumed, first_id,
+                "resuming directional input after pointer move must not snap back to the first top-bar control"
+            );
+
+            // Sub-threshold pointer jitter does not break directional focus mode.
+            ui.push_event(egui::Event::PointerMoved(Pos2::new(
+                moved_pos.x + 0.5,
+                moved_pos.y + 0.5,
+            )));
+            assert!(ui.is_focus_ring_visible());
+            assert_eq!(ui.active_glyph_set(), pad_set);
+        }
+    }
+
+    #[test]
+    fn pure_keyboard_nav_unwinds_quick_drawer_subviews_and_blocks_gameplay_keys() {
+        let mut ui = CouchUi::new();
+        let snap = sample_game(InputGlyphSet::KeyboardMouse);
+        ui.set_drawer_open(false);
+        step_game(&mut ui, &snap);
+        ui.set_quick_drawer_open(true);
+        step_game(&mut ui, &snap);
+
+        // Simulate pure-keyboard traversal via handle_nav_internal(..., false).
+        assert!(ui.handle_nav_internal(GamepadNavEvent::NextTab, false));
+        assert!(ui.in_quick_subview());
+        assert_eq!(ui.active_glyph_set(), InputGlyphSet::KeyboardMouse);
+        assert!(ui.is_focus_ring_visible());
+        assert!(ui.ui_owns_input());
+
+        // First Esc/Back unwinds sub-view back to Quick Drawer Root.
+        assert!(ui.handle_nav_internal(GamepadNavEvent::Back, false));
+        assert!(ui.quick_drawer_open());
+        assert!(!ui.in_quick_subview());
+
+        // Second Esc/Back closes Quick Drawer cleanly and restores DockedDrawer scope.
+        assert!(ui.handle_nav_internal(GamepadNavEvent::Back, false));
+        assert!(!ui.quick_drawer_open());
+        assert!(!ui.ui_owns_input());
+        assert_eq!(
+            ui.focus_graph().active_scope(),
+            Some(FocusViewScope::DockedDrawer)
+        );
+    }
+
+    #[cfg(feature = "winit")]
+    #[test]
+    fn shell_function_keys_pass_through_while_gameplay_and_nav_keys_do_not() {
+        use winit::keyboard::{Key, NamedKey};
+
+        for fk in [
+            NamedKey::F1,
+            NamedKey::F2,
+            NamedKey::F3,
+            NamedKey::F5,
+            NamedKey::F9,
+            NamedKey::F11,
+            NamedKey::F12,
+        ] {
+            assert!(is_shell_function_key(&Key::Named(fk)), "{fk:?}");
+        }
+        for non_fk in [
+            Key::Named(NamedKey::ArrowUp),
+            Key::Named(NamedKey::ArrowDown),
+            Key::Named(NamedKey::Enter),
+            Key::Named(NamedKey::Escape),
+            Key::Named(NamedKey::Tab),
+            Key::Character("x".into()),
+        ] {
+            assert!(!is_shell_function_key(&non_fk), "{non_fk:?}");
+        }
+    }
+}
