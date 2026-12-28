@@ -24,6 +24,8 @@ use std::ops::Range;
 /// The AI FIFO holds two DMAs; the slack covers a completion that the fabric
 /// has retired but whose notification has not been delivered yet.
 const MAX_PENDING: usize = 4;
+const AI_DRAM_DOMAIN_LEN: usize = 0x0100_0000;
+const AI_DRAM_DOMAIN_MASK: usize = AI_DRAM_DOMAIN_LEN - 1;
 
 macro_rules! stage_counts {
     ($($(#[$doc:meta])* $field:ident),+ $(,)?) => {
@@ -103,6 +105,16 @@ fn in_physical_rdram(bytes: &Range<usize>) -> Range<usize> {
     bytes.start.min(DEFAULT_RDRAM_SIZE)..bytes.end.min(DEFAULT_RDRAM_SIZE)
 }
 
+/// Split an AI DMA byte range into up to two contiguous 24-bit physical
+/// address spans, matching the hardware AI counter wrapping modulo `2^24`.
+fn wrapped_ai_spans(bytes: &Range<usize>) -> [Range<usize>; 2] {
+    let start = bytes.start & AI_DRAM_DOMAIN_MASK;
+    let len = bytes.len().min(AI_DRAM_DOMAIN_LEN);
+    let first_len = len.min(AI_DRAM_DOMAIN_LEN - start);
+    let second_len = len - first_len;
+    [start..start + first_len, 0..second_len]
+}
+
 fn is_nonzero(bytes: &[u8]) -> bool {
     bytes.iter().any(|&byte| byte != 0)
 }
@@ -118,17 +130,31 @@ struct PendingDma {
 impl PendingDma {
     /// Whether the buffer holds a nonzero sample now, or `None` when the
     /// registered allocation is not the one it was admitted from or does not
-    /// cover it.
+    /// cover the buffer's populated physical RDRAM spans.
     fn is_nonzero_now(&self, host: &HostState) -> Option<bool> {
         let base = host.runtime_rdram.cast_const();
-        if base.is_null() || base != self.allocation || self.bytes.end > host.runtime_rdram_len {
+        let populated_len = host.runtime_rdram_len.min(DEFAULT_RDRAM_SIZE);
+        if base.is_null() || base != self.allocation || populated_len == 0 {
+            return None;
+        }
+        let populated_spans = wrapped_ai_spans(&self.bytes).map(|span| in_physical_rdram(&span));
+        if populated_spans
+            .iter()
+            .any(|span| !span.is_empty() && span.end > populated_len)
+        {
             return None;
         }
         // SAFETY: `register_process_rdram` requires `base` to address
-        // `runtime_rdram_len` live bytes, and the range ends inside them. Guest
-        // code is suspended during device notifications. Reading through the
-        // pointer forms no reference to RDRAM.
-        Some(self.bytes.clone().any(|byte| unsafe { base.add(byte).read() } != 0))
+        // `runtime_rdram_len` live bytes, and every non-empty populated span
+        // ends within `populated_len <= runtime_rdram_len`. Guest code is
+        // suspended during device notifications. Reading through the pointer
+        // forms no reference to RDRAM.
+        Some(
+            populated_spans
+                .into_iter()
+                .flatten()
+                .any(|byte| unsafe { base.add(byte).read() } != 0),
+        )
     }
 }
 
@@ -169,11 +195,13 @@ impl Census {
 
     fn admitted(&mut self, dma: PendingDma) {
         let (mut wrote, mut nonzero) = (0usize, 0usize);
-        for byte in in_physical_rdram(&dma.bytes) {
-            wrote += usize::from(self.rsp_wrote.get(byte));
-            nonzero += usize::from(self.rsp_nonzero.get(byte));
-            self.rsp_wrote.set(byte, false);
-            self.rsp_nonzero.set(byte, false);
+        for span in wrapped_ai_spans(&dma.bytes) {
+            for byte in in_physical_rdram(&span) {
+                wrote += usize::from(self.rsp_wrote.get(byte));
+                nonzero += usize::from(self.rsp_nonzero.get(byte));
+                self.rsp_wrote.set(byte, false);
+                self.rsp_nonzero.set(byte, false);
+            }
         }
         let counts = &mut self.counts;
         *match (dma.silent, wrote) {
@@ -823,5 +851,123 @@ mod tests {
         assert_eq!(counts.row().len(), AudioStageCounts::COLUMNS.len());
         assert_eq!(counts.row().last(), Some(&7));
         assert_eq!(AudioStageCounts::COLUMNS.last(), Some(&"dropped_dmas"));
+    }
+
+    #[test]
+    fn ai_stage_census_wraps_24bit_provenance_and_caps_oversized_host_backing() {
+        crate::teardown_and_reset_session();
+        crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
+        crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
+
+        let rdram =
+            crate::test_support::process_lifetime_rdram_with_len(DEFAULT_RDRAM_SIZE + 0x100);
+        rdram[..DEFAULT_RDRAM_SIZE].fill(0);
+        rdram[DEFAULT_RDRAM_SIZE..].fill(0x55);
+        crate::set_audio_backend(Box::new(NullBackend), rdram.len());
+        // SAFETY: `process_lifetime_rdram_with_len` leaks the allocation.
+        unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+        assert!(write_raw_mmio_word(0xA450_0010, 1_520));
+        assert!(write_raw_mmio_word(0xA450_0008, 1));
+
+        // Part 1: wrapped 0x00FF_FFF8 + 16 tracks RSP provenance in wrapped
+        // low RDRAM [0..8) and rechecks wrapped [0..8) on start/completion.
+        set_audio_stage_census_enabled(true);
+        {
+            let mut view = fn64_runtime::RdramViewMut::from_storage(rdram);
+            view.write_u16(fn64_runtime::RdramAddr::from_offset(0), 0x1234);
+        }
+        note_rsp_writes(rdram, &[(0, 8)], true);
+        submit_bytes(0x00FF_FFF8, 16);
+        finish_next_dma();
+        let loud_counts = audio_stage_counts().unwrap();
+        assert_eq!(
+            (loud_counts.loud_rsp, loud_counts.loud_not_rsp),
+            (1, 0),
+            "wrapped 0x00FF_FFF8 + 16 must attribute low-RDRAM [0..8) RSP writes to loud_rsp"
+        );
+
+        // Silent wrapped DMA admitted while [0..8) is zero, then filled while
+        // queued in slot 1: start and completion rechecks must see the fill.
+        set_audio_stage_census_enabled(true);
+        rdram[..8].fill(0);
+        submit_bytes(PCM, 16);
+        submit_bytes(0x00FF_FFF8, 16);
+        {
+            let mut view = fn64_runtime::RdramViewMut::from_storage(rdram);
+            view.write_u16(fn64_runtime::RdramAddr::from_offset(0), 0x2345);
+        }
+        finish_next_dma();
+        finish_next_dma();
+        let wrapped_recheck = audio_stage_counts().unwrap();
+        assert_eq!(
+            (
+                wrapped_recheck.silent_not_rsp,
+                wrapped_recheck.silent_rechecked_at_start,
+                wrapped_recheck.filled_by_start,
+                wrapped_recheck.silent_rechecked_at_complete,
+                wrapped_recheck.filled_by_complete,
+            ),
+            (2, 2, 1, 2, 1),
+            "wrapped 0x00FF_FFF8 + 16 must recheck wrapped [0..8) on start and completion"
+        );
+
+        // Part 2: oversized host backing past 8 MiB (0x55 sentinel at 0x0080_0000..)
+        // must not cause 0x0080_0000 + 8 (or 0x007F_FFF8 + 16) to falsely count as filled.
+        set_audio_stage_census_enabled(true);
+        submit_bytes(DEFAULT_RDRAM_SIZE, 8);
+        finish_next_dma();
+        let unpop_counts = audio_stage_counts().unwrap();
+        assert_eq!(
+            (
+                unpop_counts.silent_not_rsp,
+                unpop_counts.silent_rechecked_at_start,
+                unpop_counts.filled_by_start,
+                unpop_counts.silent_rechecked_at_complete,
+                unpop_counts.filled_by_complete,
+            ),
+            (1, 1, 0, 1, 0),
+            "0x0080_0000 + 8 must ignore oversized host backing past 8 MiB"
+        );
+
+        set_audio_stage_census_enabled(true);
+        submit_bytes(DEFAULT_RDRAM_SIZE - 8, 16);
+        finish_next_dma();
+        let edge_counts = audio_stage_counts().unwrap();
+        assert_eq!(
+            (
+                edge_counts.silent_not_rsp,
+                edge_counts.silent_rechecked_at_start,
+                edge_counts.filled_by_start,
+                edge_counts.silent_rechecked_at_complete,
+                edge_counts.filled_by_complete,
+            ),
+            (1, 1, 0, 1, 0),
+            "0x007F_FFF8 + 16 must clamp rechecks to 8 MiB and ignore host backing"
+        );
+
+        // Allocation validation still skips rechecks when the registered
+        // allocation does not cover the wrapped low-RDRAM span [0..8).
+        let mut truncated = Census::new();
+        truncated.admitted(PendingDma {
+            id: AiDmaId::new(1),
+            allocation: rdram.as_ptr(),
+            bytes: 0x00FF_FFF8..0x0100_0008,
+            silent: true,
+        });
+        crate::with_host(|host| {
+            let saved = (host.runtime_rdram, host.runtime_rdram_len);
+            (host.runtime_rdram, host.runtime_rdram_len) = (rdram.as_mut_ptr(), 4);
+            truncated.started(host, AiDmaId::new(1));
+            truncated.completed(host, 0x00FF_FFF8..0x0100_0008);
+            (host.runtime_rdram, host.runtime_rdram_len) = saved;
+        });
+        assert_eq!(
+            (
+                truncated.counts.silent_rechecked_at_start,
+                truncated.counts.silent_rechecked_at_complete,
+            ),
+            (0, 0),
+            "truncated allocation shorter than wrapped [0..8) must skip rechecks"
+        );
     }
 }
