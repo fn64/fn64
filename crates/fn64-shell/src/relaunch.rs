@@ -58,10 +58,13 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
     let rom_changed = rom_override.is_some_and(|new_rom| {
         existing_rom_arg(current_args).is_none_or(|old| Path::new(&old) != new_rom)
     });
+    let explicit_rom_changed = rom_override.is_some_and(|new_rom| {
+        existing_rom_arg(current_args).is_some_and(|old| Path::new(&old) != new_rom)
+    });
     let had_patch = current_args.iter().any(|arg| {
         arg == "--patch" || arg.to_str().is_some_and(|s| s.starts_with("--patch="))
     });
-    let strip_patch = rom_changed && had_patch;
+    let strip_patch = explicit_rom_changed && had_patch;
     let had_memory_rules = current_args.iter().any(|arg| {
         arg == "--memory-rules"
             || arg
@@ -500,6 +503,28 @@ mod tests {
             home.iter().filter(|arg| *arg == NO_MEMORY_RULES_FLAG).count(),
             1
         );
+    }
+
+    #[test]
+    fn implicit_rom_restart_preserves_cli_patch_without_no_patch() {
+        // When the ROM came from `ROM`/`FN64_ROM`/`fn64.toml` rather than an
+        // explicit CLI `--rom`, an in-game restart passing `Some(effective_rom)`
+        // must preserve CLI `--patch` and must not emit `--no-patch`.
+        let implicit_rom = os(&["fn64", "--patch", "mod.bps"]);
+        let restarted = build_relaunch_argv(&implicit_rom, Some(Path::new("game.z64")));
+        assert_eq!(
+            restarted,
+            os(&["fn64", "--patch", "mod.bps", "--rom", "game.z64"])
+        );
+        assert!(!restarted.iter().any(|arg| arg == NO_PATCH_FLAG));
+
+        let implicit_rom_eq = os(&["fn64", "--patch=mod.bps"]);
+        let restarted_eq = build_relaunch_argv(&implicit_rom_eq, Some(Path::new("game.z64")));
+        assert_eq!(
+            restarted_eq,
+            os(&["fn64", "--patch=mod.bps", "--rom", "game.z64"])
+        );
+        assert!(!restarted_eq.iter().any(|arg| arg == NO_PATCH_FLAG));
     }
 
     #[test]
