@@ -10,8 +10,8 @@ use fn64_net::room::{RoomLinkClient, RoomStatus, RoomView};
 use fn64_ui::couch::{
     compute_game_viewport_rect, ChatLine, CouchCommand, CouchPort, CouchUi, DrawerTab, EngineMode,
     GameAspect, GameSnapshot, InternalResolution, LiveStats, NativeStatus, PortOccupant,
-    SaveStates, SaveStatesAvailability, SlotCardState, StateSlot, Toast, UndoBanner, ViewFilter,
-    ViewportRect, VisualsState,
+    SaveStateBindings, SaveStates, SaveStatesAvailability, SlotCardState, StateSlot, Toast,
+    UndoBanner, ViewFilter, ViewportRect, VisualsState,
 };
 use fn64_ui::PreparedOverlayPaint;
 
@@ -42,6 +42,7 @@ pub struct DockHost<'a> {
     pub in_match: bool,
     pub save_states: &'a SaveStateBoard,
     pub state_slot: StateSlot,
+    pub save_bindings: SaveStateBindings<'a>,
     pub timing_sample: Option<HudSample>,
     pub actual_scale: u32,
     pub scale_fallback: Option<ScaleFallbackReason>,
@@ -422,6 +423,7 @@ impl CouchDock {
             save_states: Some(SaveStates {
                 availability,
                 active: host.state_slot,
+                bindings: host.save_bindings,
                 live_preview: self.preview.current().map(Thumbnail::as_ui),
                 live_play_time: live_play_time.as_deref(),
                 cards,
@@ -893,6 +895,11 @@ mod tests {
             in_match: false,
             save_states: &board,
             state_slot: StateSlot::One,
+            save_bindings: SaveStateBindings {
+                save_key: Some("F5"),
+                load_key: Some("F9"),
+                note: None,
+            },
             timing_sample: None,
             actual_scale: 1,
             scale_fallback: None,

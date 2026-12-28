@@ -74,12 +74,28 @@ impl Default for SaveStatesAvailability<'_> {
     }
 }
 
+/// Effective save-state hotkey bindings reported by the host.
+///
+/// `None` means the shortcut is currently inactive (for example, rebound to an
+/// N64 controller input or blocked by flight recording).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SaveStateBindings<'a> {
+    /// Active key label for quick-saving the selected slot (e.g. `"F5"`).
+    pub save_key: Option<&'a str>,
+    /// Active key label for quick-loading the selected slot (e.g. `"F9"`).
+    pub load_key: Option<&'a str>,
+    /// Optional explanation when one or both hotkeys are currently inactive.
+    pub note: Option<&'a str>,
+}
+
 /// Host snapshot for the Couch Drawer's Saves tab.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SaveStates<'a> {
     pub availability: SaveStatesAvailability<'a>,
-    /// The slot F5 and F9 act on.
+    /// The slot quick-save and quick-load act on.
     pub active: StateSlot,
+    /// Actual currently-bound save/load hotkeys (never hardcoded by the UI).
+    pub bindings: SaveStateBindings<'a>,
     /// Live `"now"` preview above the cards, refreshed at most 2 Hz while open.
     pub live_preview: Option<ThumbnailImage<'a>>,
     /// Current session play time, shown beside the `"now"` preview if known.

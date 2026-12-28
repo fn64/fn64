@@ -1,8 +1,9 @@
 use super::*;
 use crate::couch::{
-    ChatLine, CouchGame, CouchPort, EngineMode, ExportStatus, LaunchCard, LaunchStage, LinkQuality,
-    LiveStats, MemberGame, NativeStatus, PortOccupant, RoomInfo, RoomMember, RoomNotice, RoomPhase,
-    SaveStates, SaveStatesAvailability, SlotCardState, StateSlot, Toast,
+    ChatLine, CouchGame, CouchPort, EngineMode, ExportStatus, LaunchCard, LaunchRoute, LaunchStage,
+    LinkQuality, LiveStats, MemberGame, NativeStatus, PortOccupant, RoomInfo, RoomMember,
+    RoomNotice, RoomPhase, SaveStateBindings, SaveStates, SaveStatesAvailability, SlotCardState,
+    StateSlot, Toast,
 };
 
 const WINDOW: (u32, u32) = (1600, 900);
@@ -12,15 +13,23 @@ const GAMES: [CouchGame<'static>; 2] = [
         id: "a",
         title: "Alpha Racer",
         detail: Some("NTSC"),
+        disambiguator: None,
         content_hash: "01",
         native: NativeStatus::InstantReady,
+        recent: true,
+        available: true,
+        launch_route: LaunchRoute::Unknown,
     },
     CouchGame {
         id: "b",
         title: "Beta Quest",
         detail: None,
+        disambiguator: None,
         content_hash: "02",
         native: NativeStatus::Unavailable,
+        recent: false,
+        available: true,
+        launch_route: LaunchRoute::Unknown,
     },
 ];
 
@@ -1096,4 +1105,286 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
     assert!(label(&collapsed, "LIVE STATS · SRAM").is_none());
     assert!(label(&collapsed, "Dynamic").is_none());
     assert!(label(&collapsed, "4x -> 1x (fallback: unsupported scene)").is_none());
+}
+
+#[test]
+fn shelf_hero_surfaces_launch_route_and_play_dynamic_shortcut_only_when_waiting() {
+    let mut ui = CouchUi::new();
+
+    // Cold build waiting route exposes explicit Play on Dynamic shortcut.
+    let cold_games = [CouchGame {
+        launch_route: LaunchRoute::BuildAndWait,
+        ..GAMES[0]
+    }];
+    let cold_snap = CouchHomeSnapshot {
+        games: &cold_games,
+        automatic_native: Some(true),
+        ..home()
+    };
+    let frame = home_frame(&mut ui, &cold_snap);
+    assert!(label(&frame, "Launch: Build Native, then Play (wait)").is_some());
+    assert!(label(&frame, "Play on Dynamic").is_some());
+    click(&mut ui, &frame, "Play on Dynamic");
+    assert_eq!(
+        home_frame(&mut ui, &cold_snap).commands,
+        [CouchCommand::PlayDynamic { id: "a".into() }]
+    );
+
+    // Cached native route launches directly with no Play on Dynamic shortcut.
+    let cached_games = [CouchGame {
+        native: NativeStatus::Ready,
+        launch_route: LaunchRoute::CachedNative,
+        ..GAMES[0]
+    }];
+    let cached_snap = CouchHomeSnapshot {
+        games: &cached_games,
+        automatic_native: Some(true),
+        ..home()
+    };
+    let frame = home_frame(&mut ui, &cached_snap);
+    assert!(label(&frame, "Launch: Cached Native").is_some());
+    assert!(label(&frame, "Starts immediately with your cached native binary.").is_some());
+    assert!(label(&frame, "Play on Dynamic").is_none());
+
+    // Early-crash / dynamic fallback route surfaces reason honestly with no wait button.
+    let crash_games = [CouchGame {
+        native: NativeStatus::Ready,
+        launch_route: LaunchRoute::Dynamic {
+            reason: "Native build crashed early last time — next launch uses Dynamic, then tries Native again.",
+            background_note: None,
+        },
+        ..GAMES[0]
+    }];
+    let crash_snap = CouchHomeSnapshot {
+        games: &crash_games,
+        automatic_native: Some(true),
+        ..home()
+    };
+    let frame = home_frame(&mut ui, &crash_snap);
+    assert!(label(&frame, "Launch: Dynamic (Instant Play)").is_some());
+    assert!(label(
+        &frame,
+        "Native build crashed early last time — next launch uses Dynamic, then tries Native again."
+    )
+    .is_some());
+    assert!(label(&frame, "Play on Dynamic").is_none());
+
+    // Export tab never promises live migration while compiling in background.
+    ui.select_drawer_tab(DrawerTab::Export);
+    let compiling_game = GameSnapshot {
+        engine: EngineMode::InstantPlay,
+        native: NativeStatus::Compiling,
+        ..game()
+    };
+    let frame = game_frame(&mut ui, &compiling_game);
+    assert!(
+        label(
+            &frame,
+            "Native builds apply after a restart, not mid-session."
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn shelf_filter_recent_toggle_duplicates_disconnected_paths_and_stable_identity() {
+    let shelf = [
+        CouchGame {
+            id: "/roms/us/alpha.z64",
+            title: "Alpha Racer",
+            detail: Some("Recently played · us/alpha.z64"),
+            disambiguator: Some("us/alpha.z64"),
+            content_hash: "01",
+            native: NativeStatus::Ready,
+            recent: true,
+            available: true,
+            launch_route: LaunchRoute::CachedNative,
+        },
+        CouchGame {
+            id: "/roms/eu/alpha.z64",
+            title: "Alpha Racer",
+            detail: Some("Found on this Mac · eu/alpha.z64"),
+            disambiguator: Some("eu/alpha.z64"),
+            content_hash: "02",
+            native: NativeStatus::InstantReady,
+            recent: false,
+            available: true,
+            launch_route: LaunchRoute::BuildAndWait,
+        },
+        CouchGame {
+            id: "/Volumes/External/gamma.z64",
+            title: "Gamma Drift",
+            detail: Some("Recently played · Path unavailable"),
+            disambiguator: None,
+            content_hash: "03",
+            native: NativeStatus::Unavailable,
+            recent: true,
+            available: false,
+            launch_route: LaunchRoute::Unknown,
+        },
+    ];
+    let snap = CouchHomeSnapshot {
+        games: &shelf,
+        ..home()
+    };
+    let mut ui = CouchUi::new();
+    let frame = home_frame(&mut ui, &snap);
+
+    // Duplicate titles show their distinct disambiguators and disconnected path shows status.
+    assert!(label(&frame, "us/alpha.z64").is_some());
+    assert!(label(&frame, "eu/alpha.z64").is_some());
+    assert!(label(&frame, "Path unavailable").is_some());
+
+    // Select the second duplicate by its unique path id.
+    assert!(ui.select_game("/roms/eu/alpha.z64"));
+    home_frame(&mut ui, &snap);
+    assert_eq!(ui.selected_game_id(), Some("/roms/eu/alpha.z64"));
+
+    // Filtering by text matching the disambiguator keeps selection glued to that exact copy.
+    click(&mut ui, &frame, "Filter library…");
+    home_frame(&mut ui, &snap);
+    assert!(ui.wants_keyboard_input(), "focused search captures keyboard");
+    ui.push_event(egui::Event::Text("eu".into()));
+    let filtered = home_frame(&mut ui, &snap);
+    assert_eq!(ui.search_query(), "eu");
+    assert_eq!(ui.selected_game_id(), Some("/roms/eu/alpha.z64"));
+    assert!(label(&filtered, "1 of 3").is_some());
+    assert!(label(&filtered, "Gamma Drift").is_none());
+
+    // Empty filter match shows clear recovery without forgetting the remembered id.
+    ui.set_search_query("nonexistent");
+    let empty = home_frame(&mut ui, &snap);
+    assert!(label(&empty, "No matching games.").is_some());
+    assert_eq!(ui.selected_game_id(), None);
+    click(&mut ui, &empty, "Show All");
+    home_frame(&mut ui, &snap);
+    assert_eq!(ui.search_query(), "");
+    assert_eq!(
+        ui.selected_game_id(),
+        Some("/roms/eu/alpha.z64"),
+        "clearing the filter restores selection to the exact same game identity"
+    );
+
+    // Recent-only toggle filters strictly to recent games and hides non-recent duplicate.
+    let frame = home_frame(&mut ui, &snap);
+    click(&mut ui, &frame, "Recent");
+    let recent_frame = home_frame(&mut ui, &snap);
+    assert!(ui.recent_only());
+    assert!(label(&recent_frame, "2 of 3").is_some());
+    assert!(label(&recent_frame, "eu/alpha.z64").is_none());
+    assert!(label(&recent_frame, "Gamma Drift").is_some());
+
+    // Disconnected path cannot be launched via Play Now or gamepad Activate.
+    assert!(ui.select_game("/Volumes/External/gamma.z64"));
+    let disconnected_frame = home_frame(&mut ui, &snap);
+    assert!(label(
+        &disconnected_frame,
+        "Reconnect the drive or re-add this ROM to play."
+    )
+    .is_some());
+    click(&mut ui, &disconnected_frame, "Play Now");
+    assert!(home_frame(&mut ui, &snap).commands.is_empty());
+    ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+    assert!(home_frame(&mut ui, &snap).commands.is_empty());
+}
+
+#[test]
+fn controller_only_navigation_toggles_recent_navigates_filtered_shelf_and_clears_on_back() {
+    let mut ui = CouchUi::new();
+    let snap = home();
+    let frame = home_frame(&mut ui, &snap);
+    let recent_pos = label(&frame, "Recent").expect("Recent toggle label");
+
+    // Tab via controller Down only (no keyboard/mouse) until focus reaches Recent,
+    // then Activate to toggle the Recent-only filter.
+    let mut reached_recent = false;
+    for _ in 0..24 {
+        ui.handle_gamepad_nav(GamepadNavEvent::Down);
+        home_frame(&mut ui, &snap);
+        let focused_id = ui.context().memory(|m| m.focused());
+        let focused_rect = focused_id
+            .and_then(|id| ui.context().read_response(id))
+            .map(|resp| resp.rect);
+        if focused_rect.is_some_and(|rect| rect.contains(recent_pos)) {
+            ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+            home_frame(&mut ui, &snap);
+            reached_recent = true;
+            break;
+        }
+    }
+    assert!(
+        reached_recent && ui.recent_only(),
+        "controller-only navigation must reach and toggle Recent"
+    );
+    // Only GAMES[0] ("a") is recent.
+    assert_eq!(ui.selected_game_id(), Some("a"));
+
+    // Pressing Down moves into and cleanly past the search field without trapping focus.
+    ui.handle_gamepad_nav(GamepadNavEvent::Down);
+    home_frame(&mut ui, &snap);
+    ui.handle_gamepad_nav(GamepadNavEvent::Down);
+    home_frame(&mut ui, &snap);
+    assert!(
+        !ui.wants_keyboard_input(),
+        "controller Down must tab cleanly past the search field"
+    );
+
+    // Left/Right releases button focus and stays within the filtered recent shelf.
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Right));
+    home_frame(&mut ui, &snap);
+    assert_eq!(ui.selected_game_id(), Some("a"));
+
+    // Activate on shelf plays the visible recent game.
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Activate));
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::Play { id: "a".into() }]
+    );
+
+    // Back clears the active filter (returning true), then a second Back returns false.
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+    assert!(!ui.recent_only());
+    home_frame(&mut ui, &snap);
+    assert!(!ui.handle_gamepad_nav(GamepadNavEvent::Back));
+}
+
+#[test]
+fn couch_tab_save_summary_uses_actual_bindings_without_hardcoded_f5_f9() {
+    let mut ui = CouchUi::new();
+    let custom_bindings = SaveStateBindings {
+        save_key: Some("F7"),
+        load_key: Some("F8"),
+        note: None,
+    };
+    let snap = GameSnapshot {
+        save_states: Some(SaveStates {
+            availability: SaveStatesAvailability::Available,
+            active: StateSlot::Two,
+            bindings: custom_bindings,
+            cards: [
+                SlotCardState::Empty,
+                SlotCardState::Filled {
+                    thumbnail: None,
+                    relative_time: "2 min ago",
+                    absolute_time: "2026-12-27 12:00:00 UTC",
+                    play_time: Some("03m 10s"),
+                    loadable: true,
+                },
+                SlotCardState::Empty,
+                SlotCardState::Empty,
+            ],
+            ..SaveStates::default()
+        }),
+        ..game()
+    };
+    let frame = game_frame(&mut ui, &snap);
+    assert!(label(&frame, "ACTIVE SAVE").is_some());
+    assert!(label(&frame, "Slot 2").is_some());
+    assert!(label(&frame, "F7 Save · F8 Load").is_some());
+    assert!(label(&frame, "F5 Save · F9 Load").is_none());
+
+    // Clicking "All Slots" jumps straight to the Saves tab.
+    click(&mut ui, &frame, "All Slots");
+    game_frame(&mut ui, &snap);
+    assert_eq!(ui.drawer_tab(), DrawerTab::Saves);
 }

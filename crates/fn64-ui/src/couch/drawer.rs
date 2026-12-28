@@ -7,7 +7,7 @@ use super::model::{
     InternalResolution, LiveStats, PortOccupant, RoomPhase, ViewFilter,
 };
 use super::room::{chat_composer, chat_lines, link_indicator, notice_card};
-use super::save_cards::{draw_saves_tab, SaveCardsState};
+use super::save_cards::{draw_active_save_summary, draw_saves_tab, SaveCardsState};
 use super::theme::{ALERT, AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
 use super::widgets::{
     automatic_native_switch, card_frame, child_at, drop_zone, hline, native_status, port_badge, port_status, primary_button,
@@ -138,6 +138,7 @@ fn draw_couch_tab(
     let lower = Rect::from_min_max(egui::pos2(available.left(), split), available.max);
 
     let mut ptt_held = false;
+    let mut open_saves = false;
     let mut upper_ui = child_at(ui, upper);
     egui::ScrollArea::vertical()
         .id_salt("fn64-drawer-couch")
@@ -213,6 +214,12 @@ fn draw_couch_tab(
                 );
                 ptt_held = ptt.is_pointer_button_down_on() && ptt.enabled();
             });
+            if let Some(states) = snapshot.save_states.as_ref() {
+                ui.add_space(6.0);
+                if draw_active_save_summary(ui, states, &mut state.save_cards, commands) {
+                    open_saves = true;
+                }
+            }
             ui.add_space(8.0);
             ui.label(
                 RichText::new("ROOM CHAT")
@@ -232,6 +239,9 @@ fn draw_couch_tab(
             let height = ui.available_height().max(CHAT_MIN_HEIGHT);
             chat_lines(ui, "fn64-drawer-chat", snapshot.chat, height);
         });
+    if open_saves {
+        state.tab = DrawerTab::Saves;
+    }
 
     let mut lower_ui = child_at(ui, lower);
     let ui = &mut lower_ui;
@@ -479,6 +489,13 @@ fn draw_export_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<
     });
     if snapshot.engine == EngineMode::InstantPlay {
         native_status(ui, snapshot.native, true);
+        if snapshot.native.in_progress() {
+            ui.label(
+                RichText::new("Native builds apply after a restart, not mid-session.")
+                    .small()
+                    .color(TEXT_MUTED),
+            );
+        }
         let action = if match_first {
             ui.label(RichText::new("Leave the match to restart in native.").color(TEXT_MUTED));
             None

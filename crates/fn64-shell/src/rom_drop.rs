@@ -37,7 +37,7 @@ use winit::window::{Window, WindowId};
 
 use crate::aot_manager::{AotManager, Phase};
 use crate::aot_policy::Play;
-use crate::before_play::{VettedRom, Waiting};
+use crate::before_play::{plan_launch, LaunchPlan, VettedRom, Waiting};
 use crate::cli::Knobs;
 use crate::gamepad::Gamepads;
 use crate::present::Presenter;
@@ -194,6 +194,11 @@ fn pick_rom() -> Result<Option<PathBuf>, String> {
     Ok((!path.is_empty()).then(|| PathBuf::from(path)))
 }
 
+struct Vetting {
+    message: String,
+    build_first: bool,
+}
+
 struct RomDropApp {
     paths: ProfilePaths,
     native: AotManager,
@@ -206,7 +211,7 @@ struct RomDropApp {
     gamepads: Gamepads,
     window: Option<Arc<Window>>,
     presenter: Option<Presenter>,
-    vetting: Option<String>,
+    vetting: Option<Vetting>,
     /// The game that starts once its native build is ready.
     waiting: Option<Waiting>,
     error: Option<String>,
@@ -277,13 +282,16 @@ impl RomDropApp {
         }
     }
 
-    fn vet(&mut self, path: PathBuf) {
+    fn vet(&mut self, path: PathBuf, build_first: bool) {
         if self.vetting.is_some() {
             return;
         }
         self.error = None;
         self.status = None;
-        self.vetting = Some(format!("Checking {}…", title_from_path(&path)));
+        self.vetting = Some(Vetting {
+            message: format!("Checking {}…", title_from_path(&path)),
+            build_first,
+        });
         let (proxy, saves) = (self.proxy.clone(), self.paths.saves_dir().to_owned());
         let spawned = std::thread::Builder::new()
             .name("fn64-rom-vet".into())
@@ -311,7 +319,7 @@ impl RomDropApp {
         match (drops.as_slice(), roms.len()) {
             ([], _) => return,
             ([only], 1) if *only == roms[0] && self.room.is_none() => {
-                self.vet(roms.remove(0));
+                self.vet(roms.remove(0), true);
                 return;
             }
             ([only], 0) if only.is_dir() => {
@@ -339,6 +347,7 @@ impl RomDropApp {
         self.shelf = crate::rom_shelf::discover(&self.paths);
         self.shelf_ids = shelf_ids(&self.shelf);
         self.native.shelve(crate::rom_shelf::build_candidates(&self.paths));
+        self.native.recheck_ready_soon();
         if let Some(room) = &mut self.room {
             room.searched = None;
         }
@@ -358,9 +367,21 @@ impl RomDropApp {
         }
     }
 
-    fn shelf_path(&self, id: &str) -> Option<PathBuf> {
+    fn shelf_entry(&self, id: &str) -> Option<&ShelfRom> {
         let index = self.shelf_ids.iter().position(|known| known == id)?;
-        Some(self.shelf[index].path.clone())
+        self.shelf.get(index)
+    }
+
+    fn available_shelf_path(&mut self, id: &str) -> Option<PathBuf> {
+        let rom = self.shelf_entry(id)?;
+        if !rom.available {
+            self.error = Some(format!(
+                "Path unavailable: {} (reconnect the drive or re-add the ROM).",
+                rom.path.display()
+            ));
+            return None;
+        }
+        Some(rom.path.clone())
     }
 
     fn open_dialog(&mut self) {
@@ -394,16 +415,18 @@ impl RomDropApp {
                 }
             }
             CouchCommand::CompileNative { id } => {
-                let rom = self.shelf_path(&id);
-                self.compile(rom.into_iter().collect());
+                let rom = self.available_shelf_path(&id);
+                if let Some(rom) = rom {
+                    self.compile(vec![rom]);
+                }
             }
             CouchCommand::StopNative { id } => {
-                if let Some(rom) = self.shelf_path(&id) {
+                if let Some(rom) = self.shelf_entry(&id).map(|rom| rom.path.clone()) {
                     self.native.stop(&rom);
                 }
             }
             CouchCommand::ChooseEngine { id, mode } => {
-                if let Some(rom) = self.shelf_path(&id) {
+                if let Some(rom) = self.available_shelf_path(&id) {
                     if let Err(error) = self.native.prefer(&rom, mode) {
                         self.error = Some(error);
                     }
@@ -413,23 +436,31 @@ impl RomDropApp {
                 let roms = self
                     .shelf
                     .iter()
+                    .filter(|rom| rom.available)
                     .map(|rom| rom.path.clone())
                     .filter(|rom| self.native.phase(rom) == Some(Phase::InstantReady))
                     .collect();
                 self.compile(roms);
             }
             CouchCommand::SetAutomaticNative(on) => self.set_automatic_native(on),
-            CouchCommand::Play { .. } if self.room.is_some() => {
+            CouchCommand::Play { .. } | CouchCommand::PlayDynamic { .. }
+                if self.room.is_some() =>
+            {
                 self.status = Some(LEAVE_THE_ROOM.to_owned());
             }
             CouchCommand::Play { id } => {
-                if let Some(path) = self.shelf_path(&id) {
-                    self.vet(path);
+                if let Some(path) = self.available_shelf_path(&id) {
+                    self.vet(path, true);
+                }
+            }
+            CouchCommand::PlayDynamic { id } => {
+                if let Some(path) = self.available_shelf_path(&id) {
+                    self.vet(path, false);
                 }
             }
             CouchCommand::OpenRomDialog => self.open_dialog(),
             CouchCommand::HostOnline { id, private } => {
-                if let Some(path) = self.shelf_path(&id) {
+                if let Some(path) = self.available_shelf_path(&id) {
                     self.identify(path, private);
                 }
             }
@@ -465,7 +496,10 @@ impl RomDropApp {
         self.error = None;
         self.status = None;
         let title = title_from_path(&rom);
-        self.vetting = Some(format!("Checking {title}…"));
+        self.vetting = Some(Vetting {
+            message: format!("Checking {title}…"),
+            build_first: true,
+        });
         let known = self.known.clone();
         self.spawn("fn64-rom-identify", move || {
             let game = std::panic::catch_unwind(|| vet_rom(&rom))
@@ -563,7 +597,12 @@ impl RomDropApp {
         if let Some(game) = view.game.clone() {
             let rom_sha256 = game.rom_sha256.0;
             if room.searched.replace(rom_sha256) != Some(rom_sha256) {
-                let roms: Vec<PathBuf> = self.shelf.iter().map(|rom| rom.path.clone()).collect();
+                let roms: Vec<PathBuf> = self
+                    .shelf
+                    .iter()
+                    .filter(|rom| rom.available)
+                    .map(|rom| rom.path.clone())
+                    .collect();
                 let known = self.known.clone();
                 self.spawn("fn64-rom-search", move || Wake::Searched {
                     rom_sha256,
@@ -601,19 +640,46 @@ impl RomDropApp {
         let phases: Vec<Option<Phase>> = self
             .shelf
             .iter()
-            .map(|rom| self.native.phase(&rom.path))
+            .map(|rom| rom.available.then(|| self.native.phase(&rom.path)).flatten())
+            .collect();
+        let details: Vec<std::borrow::Cow<'static, str>> =
+            self.shelf.iter().map(ShelfRom::detail).collect();
+        let automatic = self.native.automatic();
+        let unavailable = self.native.unavailable();
+        let in_room = self.room.is_some();
+        let routes: Vec<LaunchPlan> = self
+            .shelf
+            .iter()
+            .zip(&phases)
+            .map(|(rom, phase)| {
+                let crashed_early = rom.available && self.native.crashed_early(&rom.path);
+                plan_launch(
+                    phase.as_ref(),
+                    crashed_early,
+                    automatic,
+                    unavailable,
+                    in_room,
+                    rom.available,
+                )
+            })
             .collect();
         let games: Vec<CouchGame<'_>> = self
             .shelf
             .iter()
             .zip(&self.shelf_ids)
             .zip(&phases)
-            .map(|((rom, id), phase)| CouchGame {
+            .zip(&details)
+            .zip(&routes)
+            .map(|((((rom, id), phase), detail), route)| CouchGame {
                 id,
                 title: &rom.title,
-                detail: Some(rom.detail()),
+                detail: Some(detail.as_ref()),
+                disambiguator: rom.disambiguator.as_deref(),
                 content_hash: "",
                 native: phase.as_ref().map(Phase::to_ui).unwrap_or_default(),
+                recent: rom.is_recent(),
+                available: rom.available,
+                launch_route: route.as_ui(),
             })
             .collect();
         let view = self.room.as_ref().map(|room| room.client.view());
@@ -651,7 +717,8 @@ impl RomDropApp {
             chat: &chat,
             status: self
                 .vetting
-                .as_deref()
+                .as_ref()
+                .map(|vetting| vetting.message.as_str())
                 .or(connecting.then_some("Connecting to the relay…"))
                 .or(self.status.as_deref()),
             error: self.error.as_deref(),
@@ -735,8 +802,19 @@ impl ApplicationHandler<Wake> for RomDropApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, wake: Wake) {
         match wake {
             Wake::Vetted(Ok(rom)) => {
-                self.vetting = None;
+                let build_first = self
+                    .vetting
+                    .take()
+                    .is_none_or(|vetting| vetting.build_first);
                 match vetted(rom, self.room.is_some()) {
+                    Ok(rom) if !build_first => {
+                        let boot = Boot {
+                            rom: rom.path,
+                            started_by: StartedBy::Player,
+                            build_first: false,
+                        };
+                        self.finish(event_loop, Outcome::Boot(boot));
+                    }
                     Ok(rom) => self.start(event_loop, rom),
                     Err(status) => {
                         self.status = Some(status.to_owned());

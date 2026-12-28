@@ -29,7 +29,7 @@
 //! The executable contains code derived from the user's own ROM: these
 //! directories are private and nothing here may be distributed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
@@ -1036,6 +1036,47 @@ impl Cache {
         Ok((standing, refusal.map(str::to_owned)))
     }
 
+    /// Inspect `sha`'s standing plus whether its active build crashed early once
+    /// (meaning the next launch uses Dynamic before trying Native again).
+    ///
+    /// Uses non-blocking `try_lock` on `PUBLISH_LOCK` so a background shelf scan
+    /// never blocks or deadlocks against an in-flight `Launch` handle holding
+    /// `PUBLISH_LOCK` on another thread.
+    fn scan_standing(&self, sha: &str) -> (Standing, bool) {
+        let standing = self.standing(sha);
+        if matches!(
+            standing,
+            Standing::Current
+                | Standing::RefreshObserved
+                | Standing::RefreshUntried
+                | Standing::Declined
+        ) {
+            let checked = (|| -> std::io::Result<Option<(Standing, bool)>> {
+                let lock = self.lock_file(sha, PUBLISH_LOCK)?;
+                if lock.try_lock().is_err() {
+                    return Ok(None);
+                }
+                let standing = self.standing(sha);
+                let Some(build) = self.read_receipt(sha) else {
+                    return Ok(Some((standing, false)));
+                };
+                let refusal = native_start::refusal(&self.dir(sha), &build.executable_sha256)?;
+                let crashed_early = refusal == Some(native_start::CRASHED_ONCE);
+                let standing = match refusal {
+                    Some(native_start::CRASHED_TWICE) => {
+                        Standing::Failed(native_start::CRASHED_TWICE.to_owned())
+                    }
+                    _ => standing,
+                };
+                Ok(Some((standing, crashed_early)))
+            })();
+            if let Ok(Some(result)) = checked {
+                return result;
+            }
+        }
+        (standing, false)
+    }
+
     /// [`Self::start`] for a ROM file.
     fn start_rom(&self, rom: &Path, installed: Option<&str>, current_exe: Option<&Path>) -> Start {
         let Ok(sha) = rom_sha256(rom) else {
@@ -1475,6 +1516,9 @@ struct Running {
 struct State {
     phases: HashMap<PathBuf, Phase>,
     standings: HashMap<PathBuf, Standing>,
+    /// Ready native builds whose last launch crashed early once, so the next
+    /// launch will fall back to Dynamic (`NotNative::CrashedEarly`).
+    early_crashes: HashSet<PathBuf>,
     shelf: Vec<Shelved>,
     waiting: Vec<Job<PathBuf>>,
     running: Vec<Running>,
@@ -1842,6 +1886,7 @@ impl Shared {
                 if let Some(phase) = phase {
                     state.phases.insert(rom.to_path_buf(), phase);
                     state.standings.insert(rom.to_path_buf(), standing);
+                    state.early_crashes.remove(rom);
                 }
             }
         }
@@ -1855,10 +1900,16 @@ impl Shared {
     fn recheck(self: &Arc<Self>, rom: &Path) -> Result<(), String> {
         let looked = self.cache.before_restart(&rom_sha256(rom)?);
         let (standing, refusal) = looked.map_err(io("cannot read its earlier starts"))?;
+        let crashed_early = refusal.as_deref() == Some(native_start::CRASHED_ONCE);
         let mut state = self.state();
         if state.phases.get(rom).is_some_and(Phase::is_ready) {
             state.phases.insert(rom.to_path_buf(), (&standing).into());
             state.standings.insert(rom.to_path_buf(), standing);
+            if crashed_early {
+                state.early_crashes.insert(rom.to_path_buf());
+            } else {
+                state.early_crashes.remove(rom);
+            }
             self.advance(&mut state);
         }
         drop(state);
@@ -2764,9 +2815,9 @@ impl AotManager {
                 if shared.state().closing {
                     break;
                 }
-                let standing = match rom_sha256(&rom) {
-                    Ok(sha) => shared.cache.standing(&sha),
-                    Err(reason) => Standing::Failed(reason),
+                let (standing, crashed_early) = match rom_sha256(&rom) {
+                    Ok(sha) => shared.cache.scan_standing(&sha),
+                    Err(reason) => (Standing::Failed(reason), false),
                 };
                 let mut state = shared.state();
                 // Without a compiler there is nothing to say about the others.
@@ -2784,6 +2835,11 @@ impl AotManager {
                         .phases
                         .entry(rom.clone())
                         .or_insert_with(|| (&standing).into());
+                }
+                if crashed_early {
+                    state.early_crashes.insert(rom.clone());
+                } else {
+                    state.early_crashes.remove(&rom);
                 }
                 state.standings.entry(rom).or_insert(standing);
                 shared.advance(&mut state);
@@ -2862,6 +2918,12 @@ impl AotManager {
         self.shared.state().phases.get(rom).cloned()
     }
 
+    /// Whether `rom`'s cached native build crashed early on its previous launch,
+    /// meaning the next launch will fall back to Dynamic (`NotNative::CrashedEarly`).
+    pub fn crashed_early(&self, rom: &Path) -> bool {
+        self.shared.state().early_crashes.contains(rom)
+    }
+
     /// Look again whether `rom` can still be restarted into its native
     /// version, which another window may have ruled out or replaced since this
     /// one last looked. `Err` says why not. Changes only an offer that is
@@ -2878,6 +2940,30 @@ impl AotManager {
         let (shared, rom) = (Arc::clone(&self.shared), rom.to_path_buf());
         // Reported by `spawn`; the click asks again.
         let _ = spawn("fn64-aot-recheck", move || drop(shared.recheck(&rom)));
+    }
+
+    /// Recheck every currently ready shelf build sequentially off the UI thread
+    /// (for example when the home window regains focus after a game exited).
+    pub fn recheck_ready_soon(&self) {
+        let ready: Vec<PathBuf> = self
+            .shared
+            .state()
+            .phases
+            .iter()
+            .filter_map(|(rom, phase)| phase.is_ready().then(|| rom.clone()))
+            .collect();
+        if ready.is_empty() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let _ = spawn("fn64-aot-recheck-shelf", move || {
+            for rom in ready {
+                if shared.state().closing {
+                    break;
+                }
+                let _ = shared.recheck(&rom);
+            }
+        });
     }
 
     /// Remember which engine the player wants for `rom`, which has a native

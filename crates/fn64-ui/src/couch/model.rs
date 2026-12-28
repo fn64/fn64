@@ -5,17 +5,120 @@ use std::time::Duration;
 
 use crate::model::FrameRateTarget;
 
+/// Expected launch route shown on the selected shelf card before clicking Play.
+///
+/// Surfaces what clicking Play will do (cached native binary, wait for a cold
+/// or in-progress native build/trial, or immediate dynamic play) without ever
+/// promising live mid-session migration from dynamic to native.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LaunchRoute<'a> {
+    /// Still scanning or not supplied by the host.
+    #[default]
+    Unknown,
+    /// A cached, trial-passed native binary launches immediately.
+    CachedNative,
+    /// No native build yet and automatic builds are on: Play waits for a
+    /// one-time compile and trial, or the player can play on Dynamic now while
+    /// it builds for a future restart.
+    BuildAndWait,
+    /// A native build is already queued or compiling and automatic builds are
+    /// on: Play waits for it, or the player can play on Dynamic now while it
+    /// finishes for a future restart.
+    BuildingAndWait,
+    /// A native build is compiled and awaiting its out-of-sight trial before
+    /// native play (automatic builds on).
+    TrialAndWait,
+    /// Play starts immediately on the dynamic engine (Instant Play).
+    Dynamic {
+        /// Why Play uses the dynamic engine (missing engine, automatic builds
+        /// off, Instant Play chosen, crashed early last time, or build failed).
+        reason: &'a str,
+        /// Optional note explaining when a background build can be used (on a
+        /// later restart once tested — never switched live mid-session).
+        background_note: Option<&'a str>,
+    },
+    /// Player is in an online room; solo Play is blocked and native builds
+    /// pause during matches.
+    InRoom,
+}
+
+impl LaunchRoute<'_> {
+    /// Whether clicking the default Play action is expected to hold on the
+    /// waiting screen before launching.
+    pub const fn expects_wait(self) -> bool {
+        matches!(
+            self,
+            Self::BuildAndWait | Self::BuildingAndWait | Self::TrialAndWait
+        )
+    }
+
+    /// Whether an explicit Play-on-Dynamic shortcut (`--no-build-first`) makes
+    /// sense beside the default Play button.
+    pub const fn can_play_dynamic_now(self) -> bool {
+        self.expects_wait()
+    }
+
+    pub const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Unknown => None,
+            Self::CachedNative => Some("Launch: Cached Native"),
+            Self::BuildAndWait => Some("Launch: Build Native, then Play (wait)"),
+            Self::BuildingAndWait => Some("Launch: Finish Native Build, then Play (wait)"),
+            Self::TrialAndWait => Some("Launch: Test Native Build, then Play (brief wait)"),
+            Self::Dynamic { .. } => Some("Launch: Dynamic (Instant Play)"),
+            Self::InRoom => Some("In Online Room"),
+        }
+    }
+
+    pub const fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Unknown => None,
+            Self::CachedNative => Some("Starts immediately with your cached native binary."),
+            Self::BuildAndWait => Some(
+                "One-time compile and trial before play, or play on Dynamic now (native applies after a restart).",
+            ),
+            Self::BuildingAndWait => Some(
+                "Waits for the in-progress build and trial, or play on Dynamic now (native applies after a restart).",
+            ),
+            Self::TrialAndWait => Some(
+                "Built and awaiting a quick trial before play, or play on Dynamic now (trial runs after play).",
+            ),
+            Self::Dynamic { reason, .. } => Some(reason),
+            Self::InRoom => {
+                Some("Leave the room to play solo. Native builds pause during matches.")
+            }
+        }
+    }
+
+    pub const fn background_note(&self) -> Option<&str> {
+        match self {
+            Self::Dynamic {
+                background_note, ..
+            } => *background_note,
+            _ => None,
+        }
+    }
+}
+
 /// One discovered or recent local ROM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CouchGame<'a> {
     /// Stable host identity, echoed back in commands.
     pub id: &'a str,
     pub title: &'a str,
-    /// Short line such as region and save chip.
+    /// Short line such as source, region, or path context.
     pub detail: Option<&'a str>,
+    /// Extra path label shown on the card when another shelf entry shares `title`.
+    pub disambiguator: Option<&'a str>,
     /// Content hash seeding the placeholder cover; the title seeds it if empty.
     pub content_hash: &'a str,
     pub native: NativeStatus<'a>,
+    /// Whether this game belongs to the recently played list.
+    pub recent: bool,
+    /// `false` when a remembered or added ROM path is currently unreachable.
+    pub available: bool,
+    /// Expected launch route shown on the selected shelf card before Play.
+    pub launch_route: LaunchRoute<'a>,
 }
 
 /// Where a game stands on its way to native code compiled on this machine.
@@ -353,7 +456,8 @@ impl StateSlot {
 }
 
 pub use super::save_model::{
-    SaveStates, SaveStatesAvailability, SlotCardState, ThumbnailImage, UndoBanner,
+    SaveStateBindings, SaveStates, SaveStatesAvailability, SlotCardState, ThumbnailImage,
+    UndoBanner,
 };
 
 /// A short message over the game. The host decides how long it stays.
@@ -407,6 +511,11 @@ pub enum CouchCommand {
     /// host decides what it is.
     PathDropped(PathBuf),
     Play {
+        id: String,
+    },
+    /// Start this shelf game immediately on the dynamic engine (`--no-build-first`)
+    /// rather than waiting for its native build.
+    PlayDynamic {
         id: String,
     },
     /// Go back to the library instead of waiting for the [`LaunchCard`]'s game.

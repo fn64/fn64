@@ -69,10 +69,13 @@ pub fn refusal(game: &Path, build: &str) -> io::Result<Option<&'static str>> {
     let dead = dead_starts(game, build)?.len();
     Ok(match (dead, exists(&crashed_marker(game, build))?) {
         (0, _) => None,
-        (1, false) => Some("it crashed early last time, so the next start uses Instant Play"),
+        (1, false) => Some(CRASHED_ONCE),
         _ => Some(CRASHED_TWICE),
     })
 }
+
+/// Why [`Next::Dynamic`]: one early crash falls back to Dynamic for the next launch.
+pub const CRASHED_ONCE: &str = "it crashed early last time, so the next start uses Instant Play";
 
 /// Why [`Next::Never`].
 pub const CRASHED_TWICE: &str = "it crashed twice in the first minute of play";

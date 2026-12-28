@@ -5,8 +5,8 @@ use egui::{CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 use super::cover::{cover_art, paint_cover};
 use super::logo::paint_controller_port;
 use super::model::{
-    CouchCommand, CouchGame, CouchHomeSnapshot, EngineMode, HomeTab, LaunchCard, LaunchStage,
-    NativeStatus, PortOccupant,
+    CouchCommand, CouchGame, CouchHomeSnapshot, EngineMode, HomeTab, LaunchCard, LaunchRoute,
+    LaunchStage, NativeStatus, PortOccupant,
 };
 use super::room::draw_lobby;
 use super::theme::{ALERT, AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
@@ -25,7 +25,14 @@ const RING: f32 = 6.0;
 #[derive(Debug, Default)]
 pub(super) struct HomeState {
     pub tab: HomeTab,
+    /// Selection index inside the currently filtered shelf slice.
     pub selected: usize,
+    /// Stable game identity so selection survives reorders and filter edits.
+    pub selected_id: Option<String>,
+    /// Case-insensitive multi-term filter applied to the current shelf.
+    pub search_query: String,
+    /// Shortcut filter showing only recently played games.
+    pub recent_only: bool,
     /// Set when the selection moved without the pointer.
     pub reveal_selected: bool,
     pub join_code: String,
@@ -34,6 +41,86 @@ pub(super) struct HomeState {
     pub private: bool,
     pub chat_input: String,
 }
+
+impl HomeState {
+    pub(super) fn has_active_filter(&self) -> bool {
+        self.recent_only || !self.search_query.trim().is_empty()
+    }
+
+    pub(super) fn clear_filter(&mut self) {
+        self.search_query.clear();
+        self.recent_only = false;
+    }
+}
+
+/// Whether `game` matches the shelf's text query and Recent-only shortcut.
+pub(super) fn matches_shelf_filter(
+    game: &CouchGame<'_>,
+    query: &str,
+    recent_only: bool,
+) -> bool {
+    if recent_only && !game.recent {
+        return false;
+    }
+    let query = query.trim();
+    if query.is_empty() {
+        return true;
+    }
+    let title = game.title.to_ascii_lowercase();
+    let disambiguator = game.disambiguator.map(str::to_ascii_lowercase);
+    let detail = game.detail.map(str::to_ascii_lowercase);
+    query.split_whitespace().all(|term| {
+        let term = term.to_ascii_lowercase();
+        title.contains(&term)
+            || disambiguator
+                .as_ref()
+                .is_some_and(|text| text.contains(&term))
+            || detail.as_ref().is_some_and(|text| text.contains(&term))
+    })
+}
+
+/// Indices into `games` that match the current shelf filter, preserving order.
+pub(super) fn filtered_indices(
+    games: &[CouchGame<'_>],
+    query: &str,
+    recent_only: bool,
+) -> Vec<usize> {
+    games
+        .iter()
+        .enumerate()
+        .filter_map(|(index, game)| matches_shelf_filter(game, query, recent_only).then_some(index))
+        .collect()
+}
+
+/// Keep selection pinned to `state.selected_id` when that game is visible;
+/// preserve `selected_id` while a filter temporarily hides it so clearing the
+/// filter restores the exact same game.
+pub(super) fn resolve_selection(
+    games: &[CouchGame<'_>],
+    visible: &[usize],
+    state: &mut HomeState,
+) {
+    if let Some(id) = state.selected_id.as_deref() {
+        if let Some(pos) = visible.iter().position(|&idx| games[idx].id == id) {
+            state.selected = pos;
+            return;
+        }
+        // Only forget the remembered id if the host removed it from the shelf.
+        if !games.iter().any(|game| game.id == id) {
+            state.selected_id = None;
+        }
+    }
+    if visible.is_empty() {
+        state.selected = 0;
+        return;
+    }
+    state.selected = state.selected.min(visible.len() - 1);
+    if state.selected_id.is_none() {
+        state.selected_id = Some(games[visible[state.selected]].id.to_owned());
+    }
+}
+
+const SEARCH_CHAR_LIMIT: usize = 80;
 
 /// A room link holds the relay URL and a join key besides the code.
 const JOIN_CHAR_LIMIT: usize = 512;
@@ -170,9 +257,9 @@ fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCom
                     });
                     let text = match step {
                         NativeStatus::TrialQueued => {
-                            "The build is done. fn64 tests it once no other game is running, then starts it."
+                            "The build is done. fn64 tests it once no other game is running, then starts it. Playing on Dynamic uses it after a restart."
                         }
-                        _ => "The game starts when this is done. It is needed once, and again after an fn64 update.",
+                        _ => "The game starts when this is done. Playing on Dynamic now compiles beside play for a later restart (never switched mid-session).",
                     };
                     ui.label(RichText::new(text).color(TEXT_MUTED));
                     ui.add_space(8.0);
@@ -216,7 +303,11 @@ fn draw_library(
     hovering_file: bool,
     commands: &mut Vec<CouchCommand>,
 ) {
-    let selected = snapshot.games.get(state.selected);
+    let mut visible = filtered_indices(snapshot.games, &state.search_query, state.recent_only);
+    resolve_selection(snapshot.games, &visible, state);
+    let selected = visible
+        .get(state.selected)
+        .map(|&index| &snapshot.games[index]);
     // Short windows shrink the hero and covers so the shelf stays on screen.
     let body_height = ui.available_height();
     let hero_height = (body_height * 0.45).clamp(148.0, 210.0);
@@ -247,13 +338,37 @@ fn draw_library(
         }
     }
     ui.add_space(6.0);
+    let mut filter_changed = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new("LIBRARY").color(TEXT_MUTED).small().strong());
+        if !snapshot.games.is_empty() {
+            if ui.selectable_label(state.recent_only, "Recent").clicked() {
+                state.recent_only = !state.recent_only;
+                filter_changed = true;
+            }
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut state.search_query)
+                    .hint_text("Filter library…")
+                    .desired_width(148.0)
+                    .char_limit(SEARCH_CHAR_LIMIT),
+            );
+            if search.changed() {
+                filter_changed = true;
+            }
+            if state.has_active_filter() {
+                let count_text = format!("{} of {}", visible.len(), snapshot.games.len());
+                ui.label(RichText::new(count_text).small().color(TEXT_MUTED));
+                if ui.small_button("Clear").clicked() {
+                    state.clear_filter();
+                    filter_changed = true;
+                }
+            }
+        }
         let count = |test: fn(NativeStatus<'_>) -> bool| {
             snapshot
                 .games
                 .iter()
-                .filter(|game| test(game.native))
+                .filter(|game| game.available && test(game.native))
                 .count()
         };
         let building = count(|status| status.in_progress());
@@ -267,8 +382,28 @@ fn draw_library(
         }
         automatic_native_switch(ui, snapshot.automatic_native, commands);
     });
+    if filter_changed {
+        visible = filtered_indices(snapshot.games, &state.search_query, state.recent_only);
+        resolve_selection(snapshot.games, &visible, state);
+        ui.ctx().request_repaint();
+    }
     if snapshot.games.is_empty() {
         ui.label(RichText::new("No ROMs yet. Drop one above to begin.").color(TEXT_MUTED));
+        return;
+    }
+    if visible.is_empty() {
+        let message = if state.recent_only && state.search_query.trim().is_empty() {
+            "No recently played games yet."
+        } else {
+            "No matching games."
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(message).color(TEXT_MUTED));
+            if ui.small_button("Show All").clicked() {
+                state.clear_filter();
+                ui.ctx().request_repaint();
+            }
+        });
         return;
     }
     let reveal = std::mem::take(&mut state.reveal_selected);
@@ -278,7 +413,8 @@ fn draw_library(
             ui.add_space(RING);
             ui.horizontal_top(|ui| {
                 ui.add_space(RING);
-                for (index, game) in snapshot.games.iter().enumerate() {
+                for (vis_index, &raw_index) in visible.iter().enumerate() {
+                    let game = &snapshot.games[raw_index];
                     ui.vertical(|ui| {
                         ui.set_width(card.x);
                         // Clickable but not focusable: the shelf has its own
@@ -290,7 +426,7 @@ fn draw_library(
                             cover_art(game.content_hash, game.title),
                             game.title,
                         );
-                        let is_selected = index == state.selected;
+                        let is_selected = vis_index == state.selected;
                         if is_selected || response.hovered() {
                             let color = if is_selected { AMBER } else { TEXT_MUTED };
                             ui.painter().rect_stroke(
@@ -304,15 +440,31 @@ fn draw_library(
                             ui.scroll_to_rect(rect.expand(8.0), None);
                         }
                         if response.clicked() {
-                            state.selected = index;
+                            state.selected = vis_index;
+                            state.selected_id = Some(game.id.to_owned());
                         }
-                        if response.double_clicked() {
+                        if response.double_clicked() && game.available {
                             commands.push(CouchCommand::Play {
                                 id: game.id.to_owned(),
                             });
                         }
                         ui.add(egui::Label::new(game.title).truncate());
-                        native_status(ui, game.native, false);
+                        if !game.available {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("Path unavailable").small().color(AMBER),
+                                )
+                                .truncate(),
+                            );
+                        } else {
+                            if let Some(tag) = game.disambiguator {
+                                ui.add(
+                                    egui::Label::new(RichText::new(tag).small().color(TEXT_MUTED))
+                                        .truncate(),
+                                );
+                            }
+                            native_status(ui, game.native, false);
+                        }
                     });
                     ui.add_space(8.0);
                 }
@@ -377,10 +529,59 @@ fn draw_hero(
     );
     let text = Rect::from_min_max(egui::pos2(art.right() + 18.0, inner.top()), inner.max);
     let mut content = child_at(ui, text);
-    content.add_space((inner.height() * 0.1).min(18.0));
+    content.spacing_mut().item_spacing.y = 4.0;
+    content.add_space((inner.height() * 0.04).min(8.0));
     content.add(egui::Label::new(RichText::new(game.title).heading().strong()).truncate());
     if let Some(detail) = game.detail {
         content.add(egui::Label::new(RichText::new(detail).color(TEXT_MUTED)).truncate());
+    }
+    if !game.available {
+        content.label(RichText::new("Path unavailable").small().strong().color(AMBER));
+        content.add(
+            egui::Label::new(
+                RichText::new("Reconnect the drive or re-add this ROM to play.")
+                    .small()
+                    .color(TEXT_MUTED),
+            )
+            .truncate(),
+        );
+        content.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(false, |ui| {
+                let _ = primary_button(ui, "Play Now");
+                let host = if hosting {
+                    "Use in Room"
+                } else {
+                    "Host 4P Online"
+                };
+                let _ = ui.button(host);
+            });
+        });
+        return;
+    }
+    if let Some(route_label) = game.launch_route.label() {
+        let route_color = match game.launch_route {
+            LaunchRoute::CachedNative => EMERALD,
+            LaunchRoute::BuildAndWait
+            | LaunchRoute::BuildingAndWait
+            | LaunchRoute::TrialAndWait
+            | LaunchRoute::InRoom => AMBER,
+            LaunchRoute::Dynamic { .. } | LaunchRoute::Unknown => TEXT,
+        };
+        let mut route_line = content.add(
+            egui::Label::new(RichText::new(route_label).small().strong().color(route_color))
+                .truncate(),
+        );
+        if let Some(detail) = game.launch_route.detail() {
+            let hover = match game.launch_route.background_note() {
+                Some(note) => format!("{detail} {note}"),
+                None => detail.to_owned(),
+            };
+            route_line = route_line.on_hover_text(hover.clone());
+            let _ = route_line;
+            content.add(
+                egui::Label::new(RichText::new(hover).small().color(TEXT_MUTED)).truncate(),
+            );
+        }
     }
     content.horizontal(|ui| {
         if game.native.can_compile() && ui.small_button(COMPILE_NATIVE).clicked() {
@@ -414,6 +615,18 @@ fn draw_hero(
             commands.push(CouchCommand::Play {
                 id: game.id.to_owned(),
             });
+        }
+        if game.launch_route.can_play_dynamic_now() {
+            let dynamic = ui
+                .button("Play on Dynamic")
+                .on_hover_text(
+                    "Start on Dynamic now without waiting (--no-build-first); native build applies after a restart.",
+                );
+            if dynamic.clicked() {
+                commands.push(CouchCommand::PlayDynamic {
+                    id: game.id.to_owned(),
+                });
+            }
         }
         let host = if hosting {
             "Use in Room"
@@ -456,7 +669,13 @@ fn draw_multiplayer(
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new("Host").strong());
-        let Some(game) = snapshot.games.get(state.selected) else {
+        let selected_game = state
+            .selected_id
+            .as_deref()
+            .and_then(|id| snapshot.games.iter().find(|game| game.id == id))
+            .or_else(|| snapshot.games.get(state.selected))
+            .filter(|game| game.available);
+        let Some(game) = selected_game else {
             ui.label(RichText::new("Add a ROM to host a room.").color(TEXT_MUTED));
             return;
         };

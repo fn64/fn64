@@ -5,8 +5,8 @@ use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke,
 
 use super::model::{CouchCommand, StateSlot};
 use super::save_model::{
-    SaveStates, SaveStatesAvailability, SlotCardState, ThumbnailImage, UndoBanner,
-    THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH,
+    SaveStateBindings, SaveStates, SaveStatesAvailability, SlotCardState, ThumbnailImage,
+    UndoBanner, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH,
 };
 use super::theme::{AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
 use super::widgets::{card_frame, primary_button};
@@ -40,6 +40,193 @@ impl SaveCardsState {
     pub(super) fn texture_uploads(&self) -> u64 {
         self.texture_uploads
     }
+}
+
+fn format_bindings_summary(bindings: SaveStateBindings<'_>) -> String {
+    match (bindings.save_key, bindings.load_key) {
+        (Some(save), Some(load)) => format!("{save} Save · {load} Load"),
+        (Some(save), None) => format!("{save} Save · Load unbound"),
+        (None, Some(load)) => format!("Save unbound · {load} Load"),
+        (None, None) => "No save/load hotkeys".to_owned(),
+    }
+}
+
+fn format_bindings_badge(bindings: SaveStateBindings<'_>) -> String {
+    match (bindings.save_key, bindings.load_key) {
+        (Some(save), Some(load)) => format!("{save} / {load}"),
+        (Some(save), None) => format!("{save} / —"),
+        (None, Some(load)) => format!("— / {load}"),
+        (None, None) => "No hotkeys".to_owned(),
+    }
+}
+
+fn save_hotkey_tooltip(bindings: SaveStateBindings<'_>) -> String {
+    bindings
+        .save_key
+        .map(str::to_owned)
+        .unwrap_or_else(|| bindings.note.unwrap_or("No save hotkey").to_owned())
+}
+
+fn load_hotkey_tooltip(bindings: SaveStateBindings<'_>) -> String {
+    bindings
+        .load_key
+        .map(str::to_owned)
+        .unwrap_or_else(|| bindings.note.unwrap_or("No load hotkey").to_owned())
+}
+
+/// Compact active save-state summary card shown inside the Couch tab so the
+/// active slot, its thumbnail, actual hotkeys, and restriction state stay
+/// visible without leaving the default drawer view. Never uploads `live_preview`.
+/// Returns `true` when the player clicked to jump to the full Saves tab.
+pub(super) fn draw_active_save_summary(
+    ui: &mut Ui,
+    states: &SaveStates<'_>,
+    state: &mut SaveCardsState,
+    commands: &mut Vec<CouchCommand>,
+) -> bool {
+    let mut open_saves = false;
+    if let SaveStatesAvailability::Unavailable { reason } = states.availability {
+        card_frame()
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Save states unavailable")
+                        .small()
+                        .strong()
+                        .color(AMBER),
+                );
+                ui.label(RichText::new(reason).small().color(TEXT_MUTED));
+            });
+        return false;
+    }
+
+    let slot = states.active;
+    let index = slot.index();
+    let card = states.cards[index];
+    let thumb = match card {
+        SlotCardState::Filled { thumbnail, .. } | SlotCardState::Loading { thumbnail, .. } => {
+            thumbnail
+        }
+        SlotCardState::Empty | SlotCardState::Unavailable { .. } => None,
+    };
+    let tex_name = format!("fn64-save-slot-{}", slot.label());
+    let thumb_id = sync_texture(
+        ui.ctx(),
+        &mut state.slot_textures[index],
+        &tex_name,
+        thumb,
+        &mut state.texture_uploads,
+    );
+    let transition_busy = states.undo_banner.is_some_and(|banner| banner.busy)
+        || states
+            .cards
+            .iter()
+            .any(|card| matches!(card, SlotCardState::Loading { .. }));
+
+    ui.push_id(("fn64-couch-active-save", index), |ui| {
+        card_frame()
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("ACTIVE SAVE")
+                            .small()
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
+                    ui.label(
+                        RichText::new(format!("Slot {}", slot.label()))
+                            .small()
+                            .strong()
+                            .color(AMBER),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("All Slots").clicked() {
+                            open_saves = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let (placeholder, dimmed) = match card {
+                        SlotCardState::Empty => ("Empty", false),
+                        SlotCardState::Filled { .. } => ("No preview", false),
+                        SlotCardState::Loading { status, .. } => (status, true),
+                        SlotCardState::Unavailable { .. } => ("Unavailable", true),
+                    };
+                    paint_thumbnail_box(
+                        ui,
+                        Vec2::new(72.0, 54.0),
+                        thumb_id,
+                        placeholder,
+                        dimmed,
+                    );
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        match card {
+                            SlotCardState::Empty => {
+                                ui.label(RichText::new("Empty").small().color(TEXT_MUTED));
+                            }
+                            SlotCardState::Filled {
+                                relative_time,
+                                absolute_time,
+                                ..
+                            } => {
+                                ui.label(RichText::new(relative_time).small().color(TEXT))
+                                    .on_hover_text(absolute_time);
+                            }
+                            SlotCardState::Loading { status, .. } => {
+                                ui.label(RichText::new(status).small().color(AMBER));
+                            }
+                            SlotCardState::Unavailable { reason } => {
+                                ui.label(
+                                    RichText::new("Unavailable")
+                                        .small()
+                                        .strong()
+                                        .color(AMBER),
+                                );
+                                ui.label(RichText::new(reason).small().color(TEXT_MUTED));
+                            }
+                        }
+                        ui.label(
+                            RichText::new(format_bindings_summary(states.bindings))
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                        if let Some(note) = states.bindings.note {
+                            ui.label(RichText::new(note).small().color(AMBER));
+                        }
+                        let (primary, can_save, can_load) = match card {
+                            SlotCardState::Empty => (PrimaryAction::Save, true, false),
+                            SlotCardState::Filled { loadable, .. } => (
+                                if loadable {
+                                    PrimaryAction::Load
+                                } else {
+                                    PrimaryAction::None
+                                },
+                                true,
+                                !transition_busy,
+                            ),
+                            SlotCardState::Loading { .. } | SlotCardState::Unavailable { .. } => {
+                                (PrimaryAction::None, false, false)
+                            }
+                        };
+                        slot_actions(
+                            ui,
+                            slot,
+                            primary,
+                            can_save,
+                            can_load,
+                            states.bindings,
+                            commands,
+                        );
+                    });
+                });
+            });
+    });
+    open_saves
 }
 
 pub(super) fn draw_saves_tab(
@@ -85,6 +272,7 @@ pub(super) fn draw_saves_tab(
             active,
             transition_busy,
             states.cards[index],
+            states.bindings,
             &mut state.slot_textures[index],
             &mut state.texture_uploads,
             commands,
@@ -133,7 +321,14 @@ fn draw_now_preview(ui: &mut Ui, states: &SaveStates<'_>, state: &mut SaveCardsS
                         .color(TEXT),
                 );
                 ui.label(RichText::new("Live preview").small().color(TEXT_MUTED));
-                ui.label(RichText::new("F5 Save · F9 Load").small().color(TEXT_MUTED));
+                ui.label(
+                    RichText::new(format_bindings_summary(states.bindings))
+                        .small()
+                        .color(TEXT_MUTED),
+                );
+                if let Some(note) = states.bindings.note {
+                    ui.label(RichText::new(note).small().color(AMBER));
+                }
             });
         });
     });
@@ -211,6 +406,7 @@ fn draw_slot_card(
     active: bool,
     transition_busy: bool,
     card: SlotCardState<'_>,
+    bindings: SaveStateBindings<'_>,
     cached_tex: &mut Option<(u64, egui::TextureHandle)>,
     uploads: &mut u64,
     commands: &mut Vec<CouchCommand>,
@@ -250,7 +446,14 @@ fn draw_slot_card(
                     }
                     if active {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new("F5 / F9").small().color(AMBER));
+                            let badge = format_bindings_badge(bindings);
+                            let color = if bindings.save_key.is_some() || bindings.load_key.is_some()
+                            {
+                                AMBER
+                            } else {
+                                TEXT_MUTED
+                            };
+                            ui.label(RichText::new(badge).small().color(color));
                         });
                     }
                 });
@@ -269,7 +472,15 @@ fn draw_slot_card(
                         match card {
                             SlotCardState::Empty => {
                                 ui.label(RichText::new("Empty").color(TEXT_MUTED));
-                                slot_actions(ui, slot, PrimaryAction::Save, true, false, commands);
+                                slot_actions(
+                                    ui,
+                                    slot,
+                                    PrimaryAction::Save,
+                                    true,
+                                    false,
+                                    bindings,
+                                    commands,
+                                );
                             }
                             SlotCardState::Filled {
                                 relative_time,
@@ -299,6 +510,7 @@ fn draw_slot_card(
                                     primary,
                                     true,
                                     !transition_busy,
+                                    bindings,
                                     commands,
                                 );
                             }
@@ -307,12 +519,28 @@ fn draw_slot_card(
                                     ui.spinner();
                                     ui.label(RichText::new(status).color(AMBER));
                                 });
-                                slot_actions(ui, slot, PrimaryAction::None, false, false, commands);
+                                slot_actions(
+                                    ui,
+                                    slot,
+                                    PrimaryAction::None,
+                                    false,
+                                    false,
+                                    bindings,
+                                    commands,
+                                );
                             }
                             SlotCardState::Unavailable { reason } => {
                                 ui.label(RichText::new("Unavailable").strong().color(TEXT_MUTED));
                                 ui.label(RichText::new(reason).small().color(TEXT_MUTED));
-                                slot_actions(ui, slot, PrimaryAction::None, false, false, commands);
+                                slot_actions(
+                                    ui,
+                                    slot,
+                                    PrimaryAction::None,
+                                    false,
+                                    false,
+                                    bindings,
+                                    commands,
+                                );
                             }
                         }
                     });
@@ -334,6 +562,7 @@ fn slot_actions(
     primary: PrimaryAction,
     can_save: bool,
     can_load: bool,
+    bindings: SaveStateBindings<'_>,
     commands: &mut Vec<CouchCommand>,
 ) {
     ui.horizontal_wrapped(|ui| {
@@ -347,7 +576,7 @@ fn slot_actions(
                 }
             })
             .inner;
-        if save.on_hover_text("F5").clicked() {
+        if save.on_hover_text(save_hotkey_tooltip(bindings)).clicked() {
             commands.push(CouchCommand::SaveState(slot));
         }
         let load = ui
@@ -359,7 +588,7 @@ fn slot_actions(
                 }
             })
             .inner;
-        if load.on_hover_text("F9").clicked() {
+        if load.on_hover_text(load_hotkey_tooltip(bindings)).clicked() {
             commands.push(CouchCommand::LoadState(slot));
         }
     });

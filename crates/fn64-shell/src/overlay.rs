@@ -514,7 +514,7 @@ pub fn camera_readout(field: CameraAspect, selected: Option<CameraAspect>) -> St
 }
 
 /// Compact display of a keyboard binding ("KeyX" -> "X", "Digit4" -> "4").
-fn key_label(key: KeyCode) -> String {
+pub(crate) fn key_label(key: KeyCode) -> String {
     let name = format!("{key:?}");
     name.strip_prefix("Key")
         .or_else(|| name.strip_prefix("Digit"))

@@ -6,7 +6,7 @@ use std::time::Instant;
 use egui::{Pos2, Rect, Vec2};
 
 use super::drawer::{draw_drawer, DrawerState};
-use super::home::{draw_home, HomeState};
+use super::home::{draw_home, filtered_indices, resolve_selection, HomeState};
 use super::layout::{compute_drawer_rect, ViewportRect};
 use super::model::{CouchCommand, CouchHomeSnapshot, DrawerTab, GameSnapshot, HomeTab, Toast};
 use super::theme::apply_couch_theme;
@@ -43,8 +43,9 @@ pub struct CouchUi {
     drawer: DrawerState,
     drawer_open: bool,
     ptt_held: bool,
-    /// Game ids from the last home frame, for gamepad navigation.
-    game_ids: Vec<String>,
+    /// Visible (filtered) game ids and availability from the last home frame,
+    /// for gamepad navigation.
+    visible_games: Vec<(String, bool)>,
     /// That frame showed a [`super::LaunchCard`], not the tabs.
     launching: bool,
     events: Vec<egui::Event>,
@@ -75,7 +76,7 @@ impl CouchUi {
             drawer: DrawerState::default(),
             drawer_open: true,
             ptt_held: false,
-            game_ids: Vec::new(),
+            visible_games: Vec::new(),
             launching: false,
             events: Vec::new(),
             pending: Vec::new(),
@@ -118,14 +119,41 @@ impl CouchUi {
         self.drawer.save_cards.texture_uploads()
     }
 
-    /// Focus the shelf on the game with this id; `false` if it is not listed.
+    /// Focus the shelf on the game with this id; `false` if it is not visible.
     pub fn select_game(&mut self, id: &str) -> bool {
-        let Some(index) = self.game_ids.iter().position(|known| known == id) else {
+        let Some(index) = self
+            .visible_games
+            .iter()
+            .position(|(known, _)| known == id)
+        else {
             return false;
         };
         self.home.selected = index;
+        self.home.selected_id = Some(id.to_owned());
         self.home.reveal_selected = true;
         true
+    }
+
+    pub fn selected_game_id(&self) -> Option<&str> {
+        self.visible_games
+            .get(self.home.selected)
+            .map(|(id, _)| id.as_str())
+    }
+
+    pub fn search_query(&self) -> &str {
+        &self.home.search_query
+    }
+
+    pub fn set_search_query(&mut self, query: impl Into<String>) {
+        self.home.search_query = query.into();
+    }
+
+    pub fn recent_only(&self) -> bool {
+        self.home.recent_only
+    }
+
+    pub fn set_recent_only(&mut self, recent_only: bool) {
+        self.home.recent_only = recent_only;
     }
 
     /// Prefill the name shown to other room members.
@@ -287,11 +315,12 @@ impl CouchUi {
             GamepadNavEvent::Down => self.push_key(egui::Key::Tab, egui::Modifiers::NONE),
             GamepadNavEvent::Left | GamepadNavEvent::Right => {
                 let right = event == GamepadNavEvent::Right;
-                let count = self.game_ids.len();
+                let count = self.visible_games.len();
                 if self.view == View::Home && self.home.tab == HomeTab::Library && count > 0 {
                     self.release_focus();
                     let step = if right { 1 } else { count - 1 };
                     self.home.selected = (self.home.selected + step) % count;
+                    self.home.selected_id = Some(self.visible_games[self.home.selected].0.clone());
                     self.home.reveal_selected = true;
                 } else {
                     let key = if right {
@@ -306,8 +335,10 @@ impl CouchUi {
                 let on_shelf =
                     self.view == View::Home && self.home.tab == HomeTab::Library && !focused;
                 if on_shelf {
-                    if let Some(id) = self.game_ids.get(self.home.selected) {
-                        self.pending.push(CouchCommand::Play { id: id.clone() });
+                    if let Some((id, available)) = self.visible_games.get(self.home.selected) {
+                        if *available {
+                            self.pending.push(CouchCommand::Play { id: id.clone() });
+                        }
                     }
                 } else {
                     self.push_key(egui::Key::Space, egui::Modifiers::NONE);
@@ -320,6 +351,8 @@ impl CouchUi {
                     self.set_drawer_open(false);
                 } else if self.home.tab != HomeTab::Library {
                     self.home.tab = HomeTab::Library;
+                } else if self.home.has_active_filter() {
+                    self.home.clear_filter();
                 } else {
                     return false;
                 }
@@ -381,7 +414,11 @@ impl CouchUi {
                         Key::Named(NamedKey::ArrowLeft) => Some(GamepadNavEvent::Left),
                         Key::Named(NamedKey::ArrowRight) => Some(GamepadNavEvent::Right),
                         Key::Named(NamedKey::Enter) => Some(GamepadNavEvent::Activate),
-                        Key::Named(NamedKey::Escape) if self.launching => {
+                        Key::Named(NamedKey::Escape)
+                            if self.launching
+                                || (self.home.tab == HomeTab::Library
+                                    && self.home.has_active_filter()) =>
+                        {
                             Some(GamepadNavEvent::Back)
                         }
                         _ => None,
@@ -432,16 +469,12 @@ impl CouchUi {
             self.view = View::Home;
         }
         self.launching = snapshot.launch.is_some();
-        // Follow the selected game by id when the host reorders the list.
-        let selected_id = self.game_ids.get(self.home.selected).cloned();
-        self.game_ids = snapshot.games.iter().map(|g| g.id.to_owned()).collect();
-        self.home.selected = selected_id
-            .and_then(|id| self.game_ids.iter().position(|known| *known == id))
-            .unwrap_or_else(|| {
-                self.home
-                    .selected
-                    .min(snapshot.games.len().saturating_sub(1))
-            });
+        let visible = filtered_indices(
+            snapshot.games,
+            &self.home.search_query,
+            self.home.recent_only,
+        );
+        resolve_selection(snapshot.games, &visible, &mut self.home);
 
         let (raw, _) = self.raw_input(viewport_px, scale_factor);
         let mut commands = std::mem::take(&mut self.pending);
@@ -457,6 +490,19 @@ impl CouchUi {
                 &mut commands,
             );
         });
+        let post_visible = filtered_indices(
+            snapshot.games,
+            &self.home.search_query,
+            self.home.recent_only,
+        );
+        resolve_selection(snapshot.games, &post_visible, &mut self.home);
+        self.visible_games = post_visible
+            .into_iter()
+            .map(|idx| {
+                let game = &snapshot.games[idx];
+                (game.id.to_owned(), game.available)
+            })
+            .collect();
         finish(full_output, commands)
     }
 

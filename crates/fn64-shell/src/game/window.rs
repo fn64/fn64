@@ -41,6 +41,77 @@ pub(super) type EmuSession = EmulationSession<ReadyInfo, FramePayload, EmuComman
 /// winit event source, so the idle window wakes at this cadence to poll it.
 const GAMEPAD_POLL: Duration = Duration::from_millis(8);
 
+/// Single source of truth for the shell's quick-save / quick-load hotkeys,
+/// shared between `handle_key` and the Couch Drawer's binding readout.
+pub(crate) const SAVE_STATE_KEY: KeyCode = KeyCode::F5;
+pub(crate) const LOAD_STATE_KEY: KeyCode = KeyCode::F9;
+
+/// Owned resolution of the active save/load hotkeys for the Couch Drawer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedSaveBindings {
+    pub save_key: Option<String>,
+    pub load_key: Option<String>,
+    pub note: Option<String>,
+}
+
+impl ResolvedSaveBindings {
+    pub(crate) fn as_ui(&self) -> fn64_ui::couch::SaveStateBindings<'_> {
+        fn64_ui::couch::SaveStateBindings {
+            save_key: self.save_key.as_deref(),
+            load_key: self.load_key.as_deref(),
+            note: self.note.as_deref(),
+        }
+    }
+}
+
+fn bound_control_label(config: &InputConfig, code: KeyCode) -> Option<&'static str> {
+    if let Some(button) = config
+        .keyboard
+        .iter()
+        .find_map(|(button, &bound)| (bound == code).then_some(button.label()))
+    {
+        return Some(button);
+    }
+    config
+        .keyboard_stick
+        .iter()
+        .find_map(|(dir, &bound)| (bound == code).then_some(dir.label()))
+}
+
+/// Resolve the actual currently-active save/load hotkeys from `config` and
+/// session recording state, matching the exact gating in `WindowApp::handle_key`.
+pub(crate) fn resolve_save_state_bindings(
+    config: &InputConfig,
+    recording_active: bool,
+) -> ResolvedSaveBindings {
+    if recording_active {
+        return ResolvedSaveBindings {
+            save_key: None,
+            load_key: None,
+            note: Some("Save/load hotkeys disabled while recording.".to_owned()),
+        };
+    }
+    let mut conflicts = Vec::new();
+    let resolve_one = |code: KeyCode, conflicts: &mut Vec<String>| -> Option<String> {
+        let label = crate::overlay::key_label(code);
+        if crate::overlay::shortcut_unbound(config, code) {
+            Some(label)
+        } else {
+            let target = bound_control_label(config, code).unwrap_or("controller input");
+            conflicts.push(format!("{label} is bound to {target}"));
+            None
+        }
+    };
+    let save_key = resolve_one(SAVE_STATE_KEY, &mut conflicts);
+    let load_key = resolve_one(LOAD_STATE_KEY, &mut conflicts);
+    let note = (!conflicts.is_empty()).then(|| conflicts.join("; "));
+    ResolvedSaveBindings {
+        save_key,
+        load_key,
+        note,
+    }
+}
+
 pub(super) struct WindowApp {
     session: Option<EmuSession>,
     joined: Option<std::thread::Result<ExitReport>>,
@@ -176,12 +247,12 @@ impl NativeBuild {
                 }
                 match phase {
                     Some(Phase::Untried | Phase::TrialQueued) => {
-                        Build("The native version is built. fn64 tests it when you stop playing.")
+                        Build("The native version is built. fn64 tests it when you stop playing; restart to use it.")
                     }
                     _ if self.in_match => {
                         Build("The native version will be built after this match.")
                     }
-                    _ => Build("Building in the background; keep playing."),
+                    _ => Build("Building in the background. Restart into Native after play once it passes testing."),
                 }
             }
             _ => EngineChoice::Nothing,
@@ -996,6 +1067,11 @@ impl WindowApp {
         let in_match = self.native.as_ref().is_some_and(|native| native.in_match);
         #[cfg(fn64_game_linked)]
         let in_match = false;
+        #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+        let recording_active = self.recording.strong_count() != 0;
+        #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
+        let recording_active = false;
+        let save_bindings = resolve_save_state_bindings(&self.config, recording_active);
         let (commands, repaint) = presenter.run_dock(
             (size.width.max(1), size.height.max(1)),
             scale,
@@ -1009,6 +1085,7 @@ impl WindowApp {
                 save_chip: Some(&self.save_chip),
                 save_states: &self.save_states,
                 state_slot: self.state_slot,
+                save_bindings: save_bindings.as_ui(),
                 timing_sample: self.staged_timing_sample,
                 actual_scale: self.staged_render_scale,
                 scale_fallback: self.staged_scale_fallback,
@@ -1175,6 +1252,7 @@ impl WindowApp {
             | CouchCommand::ChooseEngine { .. }
             | CouchCommand::CompileAllNative
             | CouchCommand::Play { .. }
+            | CouchCommand::PlayDynamic { .. }
             | CouchCommand::HostOnline { .. }
             | CouchCommand::JoinRoom { .. }
             | CouchCommand::LeaveRoom
@@ -1565,14 +1643,14 @@ impl WindowApp {
                 return;
             }
         }
-        if matches!(code, KeyCode::F5 | KeyCode::F9)
+        if matches!(code, SAVE_STATE_KEY | LOAD_STATE_KEY)
             && !self.overlay.open
             && crate::overlay::shortcut_unbound(&self.config, code)
         {
             if pressed {
                 let slot = self.state_slot;
                 match code {
-                    KeyCode::F5 => self.dispatch_save_state(slot),
+                    SAVE_STATE_KEY => self.dispatch_save_state(slot),
                     _ => self.dispatch_load_state(slot),
                 }
             }
@@ -2122,5 +2200,48 @@ mod tests {
             Some("modifiers-synced")
         );
         assert_eq!(pad.resolve(), (0, 0, 0));
+    }
+
+    #[test]
+    fn save_state_bindings_reflect_live_input_config_conflicts_and_recording_lock() {
+        use crate::input_map::{InputConfig, N64Button, StickDir};
+        use winit::keyboard::KeyCode;
+
+        // Default config: both save/load hotkeys are active with no conflict note.
+        let default = InputConfig::default();
+        let resolved = super::resolve_save_state_bindings(&default, false);
+        assert_eq!(resolved.save_key.as_deref(), Some("F5"));
+        assert_eq!(resolved.load_key.as_deref(), Some("F9"));
+        assert_eq!(resolved.note, None);
+
+        // Rebinding F5 to an N64 button unbinds Save hotkey and names the owning control.
+        let mut rebound_save = default.clone();
+        rebound_save.keyboard.insert(N64Button::A, KeyCode::F5);
+        let resolved = super::resolve_save_state_bindings(&rebound_save, false);
+        assert_eq!(resolved.save_key, None);
+        assert_eq!(resolved.load_key.as_deref(), Some("F9"));
+        assert_eq!(resolved.note.as_deref(), Some("F5 is bound to A"));
+
+        // Rebinding F9 to a stick direction unbinds Load hotkey too.
+        let mut rebound_both = rebound_save;
+        rebound_both
+            .keyboard_stick
+            .insert(StickDir::Up, KeyCode::F9);
+        let resolved = super::resolve_save_state_bindings(&rebound_both, false);
+        assert_eq!(resolved.save_key, None);
+        assert_eq!(resolved.load_key, None);
+        assert_eq!(
+            resolved.note.as_deref(),
+            Some("F5 is bound to A; F9 is bound to Stick Up")
+        );
+
+        // Active flight recording disables both hotkeys honestly.
+        let recording = super::resolve_save_state_bindings(&default, true);
+        assert_eq!(recording.save_key, None);
+        assert_eq!(recording.load_key, None);
+        assert_eq!(
+            recording.note.as_deref(),
+            Some("Save/load hotkeys disabled while recording.")
+        );
     }
 }

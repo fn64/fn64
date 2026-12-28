@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use fn64_ui::couch::{LaunchCard, LaunchStage};
+use fn64_ui::couch::{LaunchCard, LaunchRoute, LaunchStage};
 
 use crate::aot_manager::{AotManager, NotNative, Phase};
 use crate::cli::Knobs;
@@ -52,6 +52,124 @@ pub fn next(knobs: &Knobs, why: &NotNative, engine: Result<(), String>) -> Next 
 /// native build: it is then compiled beside the game.
 pub fn builds_beside(knobs: &Knobs) -> bool {
     knobs.no_build_first && knobs.native.automatic && knobs.is_attended()
+}
+
+/// Owned launch route preview computed for one shelf card before clicking Play.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchPlan {
+    Unknown,
+    CachedNative,
+    BuildAndWait,
+    BuildingAndWait,
+    TrialAndWait,
+    Dynamic {
+        reason: String,
+        background_note: Option<String>,
+    },
+    InRoom,
+}
+
+impl LaunchPlan {
+    pub fn as_ui(&self) -> LaunchRoute<'_> {
+        match self {
+            Self::Unknown => LaunchRoute::Unknown,
+            Self::CachedNative => LaunchRoute::CachedNative,
+            Self::BuildAndWait => LaunchRoute::BuildAndWait,
+            Self::BuildingAndWait => LaunchRoute::BuildingAndWait,
+            Self::TrialAndWait => LaunchRoute::TrialAndWait,
+            Self::Dynamic {
+                reason,
+                background_note,
+            } => LaunchRoute::Dynamic {
+                reason: reason.as_str(),
+                background_note: background_note.as_deref(),
+            },
+            Self::InRoom => LaunchRoute::InRoom,
+        }
+    }
+}
+
+/// Compute the expected launch route for a shelf entry before clicking Play.
+///
+/// Mirrors [`next`], [`crate::aot_manager::choose_start`], and
+/// [`crate::rom_drop`]'s start policy so the shelf card accurately tells the
+/// player whether a cached native binary, a compile/trial wait, or dynamic
+/// fallback will happen—and never promises live migration mid-session.
+pub fn plan_launch(
+    phase: Option<&Phase>,
+    crashed_early: bool,
+    automatic: Option<bool>,
+    engine_unavailable: Option<&str>,
+    in_room: bool,
+    available: bool,
+) -> LaunchPlan {
+    if !available {
+        return LaunchPlan::Unknown;
+    }
+    if in_room {
+        return LaunchPlan::InRoom;
+    }
+    match phase {
+        Some(Phase::Ready) if crashed_early => LaunchPlan::Dynamic {
+            reason: "Native build crashed early last time — next launch uses Dynamic, then tries Native again.".to_owned(),
+            background_note: None,
+        },
+        Some(Phase::Ready) => LaunchPlan::CachedNative,
+        Some(Phase::Declined) => LaunchPlan::Dynamic {
+            reason: "Instant Play chosen for this game (cached native build kept ready).".to_owned(),
+            background_note: Some("Use \"Use Native\" to launch natively next time.".to_owned()),
+        },
+        Some(Phase::Failed(reason)) => LaunchPlan::Dynamic {
+            reason: format!("Native build unavailable ({reason}) — Dynamic fallback ready."),
+            background_note: Some("Use Compile Native to retry.".to_owned()),
+        },
+        _ if engine_unavailable.is_some() => LaunchPlan::Dynamic {
+            reason: format!(
+                "Native engine unavailable ({}) — starts on Dynamic.",
+                engine_unavailable.unwrap_or_default()
+            ),
+            background_note: None,
+        },
+        Some(Phase::Queued | Phase::Discovering | Phase::Compiling) => {
+            if automatic == Some(true) {
+                LaunchPlan::BuildingAndWait
+            } else {
+                LaunchPlan::Dynamic {
+                    reason: "Native build in progress — starts on Dynamic now.".to_owned(),
+                    background_note: Some(
+                        "Applies after a restart once compiled and tested (never switched mid-session)."
+                            .to_owned(),
+                    ),
+                }
+            }
+        }
+        Some(Phase::Untried | Phase::TrialQueued | Phase::Trying) => {
+            if automatic == Some(true) {
+                LaunchPlan::TrialAndWait
+            } else {
+                LaunchPlan::Dynamic {
+                    reason: "Native build awaits testing — starts on Dynamic now.".to_owned(),
+                    background_note: Some(
+                        "Tests run when no game is playing; applies after a restart.".to_owned(),
+                    ),
+                }
+            }
+        }
+        Some(Phase::InstantReady) => {
+            if automatic == Some(true) {
+                LaunchPlan::BuildAndWait
+            } else {
+                LaunchPlan::Dynamic {
+                    reason: "Automatic native builds are off — starts immediately on Dynamic."
+                        .to_owned(),
+                    background_note: Some(
+                        "Use Compile Native to build for a future restart.".to_owned(),
+                    ),
+                }
+            }
+        }
+        None => LaunchPlan::Unknown,
+    }
 }
 
 /// A game that starts by itself once its native build is ready.
@@ -425,5 +543,195 @@ mod tests {
         assert!(waiting.take_tick(start));
         assert!(!waiting.take_tick(soon));
         assert!(waiting.take_tick(later));
+    }
+
+    #[test]
+    fn launch_route_plan_covers_missing_engine_cold_build_cached_hit_and_early_crash() {
+        use crate::aot_manager::Shelved;
+        use crate::aot_policy::Source;
+
+        // 1. Missing engine without a cached build -> Dynamic fallback citing reason.
+        let missing = plan_launch(
+            None,
+            false,
+            None,
+            Some("the native engine is not installed"),
+            false,
+            true,
+        );
+        assert!(matches!(
+            missing,
+            LaunchPlan::Dynamic {
+                ref reason,
+                background_note: None
+            } if reason.contains("not installed")
+        ));
+        assert!(!missing.as_ui().expects_wait());
+
+        // 2. Cold build: automatic ON waits with Play-on-Dynamic option; OFF goes Dynamic now.
+        let cold_auto = plan_launch(
+            Some(&Phase::InstantReady),
+            false,
+            Some(true),
+            None,
+            false,
+            true,
+        );
+        assert_eq!(cold_auto, LaunchPlan::BuildAndWait);
+        assert!(cold_auto.as_ui().expects_wait());
+        assert!(cold_auto.as_ui().can_play_dynamic_now());
+
+        let cold_manual = plan_launch(
+            Some(&Phase::InstantReady),
+            false,
+            Some(false),
+            None,
+            false,
+            true,
+        );
+        assert!(matches!(
+            cold_manual,
+            LaunchPlan::Dynamic {
+                background_note: Some(_),
+                ..
+            }
+        ));
+        assert!(!cold_manual.as_ui().expects_wait());
+
+        // 3. In-progress build & untried build respect automatic and never promise live migration.
+        assert_eq!(
+            plan_launch(Some(&Phase::Compiling), false, Some(true), None, false, true),
+            LaunchPlan::BuildingAndWait
+        );
+        assert_eq!(
+            plan_launch(Some(&Phase::TrialQueued), false, Some(true), None, false, true),
+            LaunchPlan::TrialAndWait
+        );
+        let manual_building = plan_launch(
+            Some(&Phase::Compiling),
+            false,
+            Some(false),
+            None,
+            false,
+            true,
+        );
+        assert!(matches!(
+            manual_building,
+            LaunchPlan::Dynamic {
+                background_note: Some(ref note),
+                ..
+            } if note.contains("restart")
+        ));
+
+        // 4. Online room restriction takes precedence over solo launch routes.
+        assert_eq!(
+            plan_launch(Some(&Phase::Ready), false, Some(true), None, true, true),
+            LaunchPlan::InRoom
+        );
+
+        // 5. Real fake-build end-to-end verification: cold -> cached hit -> missing compiler
+        //    still cached -> single early crash -> second early crash ruled out.
+        let bench = Bench::new(&format!("game native\n{BUILT}"));
+        let rom = bench.rom("route_test.z64", 7);
+        let shelved = vec![Shelved {
+            path: rom.clone(),
+            source: Source::Played,
+        }];
+
+        // Cold build with automatic ON -> finishes to Ready (cached hit).
+        let native = bench.without_a_game();
+        native.shelve(shelved.clone());
+        until("cached ready", || native.phase(&rom) == Some(Phase::Ready));
+        assert!(!native.crashed_early(&rom));
+        assert_eq!(
+            plan_launch(
+                native.phase(&rom).as_ref(),
+                native.crashed_early(&rom),
+                native.automatic(),
+                native.unavailable(),
+                false,
+                true,
+            ),
+            LaunchPlan::CachedNative
+        );
+
+        // Even when the compiler engine is later missing, the cached native build still launches.
+        let no_compiler = bench.without_a_compiler();
+        no_compiler.shelve(shelved.clone());
+        until("cached without compiler", || {
+            no_compiler.phase(&rom) == Some(Phase::Ready)
+        });
+        assert_eq!(
+            plan_launch(
+                no_compiler.phase(&rom).as_ref(),
+                no_compiler.crashed_early(&rom),
+                no_compiler.automatic(),
+                no_compiler.unavailable(),
+                false,
+                true,
+            ),
+            LaunchPlan::CachedNative
+        );
+
+        // Simulate a single early crash: start the cached build, then drop its marker lock
+        // without removing the marker file (mimicking a process killed/crashed in minute 1).
+        let Start::Become(launch) = bench.start(&rom) else {
+            panic!("expected cached native launch");
+        };
+        drop(launch);
+
+        // Fresh shelf scan sees the early crash without mutating cache state.
+        let after_crash = bench.without_a_game();
+        after_crash.shelve(shelved.clone());
+        until("scan after first early crash", || {
+            after_crash.phase(&rom) == Some(Phase::Ready) && after_crash.crashed_early(&rom)
+        });
+        let crash_plan = plan_launch(
+            after_crash.phase(&rom).as_ref(),
+            after_crash.crashed_early(&rom),
+            after_crash.automatic(),
+            after_crash.unavailable(),
+            false,
+            true,
+        );
+        assert!(
+            matches!(
+                crash_plan,
+                LaunchPlan::Dynamic { ref reason, .. } if reason.contains("crashed early")
+            ),
+            "unexpected plan after early crash: {crash_plan:?}"
+        );
+
+        // Consuming that next launch indeed falls back to Dynamic(CrashedEarly).
+        assert!(matches!(
+            bench.start(&rom),
+            Start::Dynamic(crate::aot_manager::NotNative::CrashedEarly)
+        ));
+
+        // Second early crash condemns the build -> Failed(CRASHED_TWICE).
+        let Start::Become(second_launch) = bench.start(&rom) else {
+            panic!("launch after dynamic fallback should try native again");
+        };
+        drop(second_launch);
+        let after_second = bench.without_a_game();
+        after_second.shelve(shelved);
+        until("scan after second early crash", || {
+            matches!(after_second.phase(&rom), Some(Phase::Failed(_)))
+        });
+        let second_plan = plan_launch(
+            after_second.phase(&rom).as_ref(),
+            after_second.crashed_early(&rom),
+            after_second.automatic(),
+            after_second.unavailable(),
+            false,
+            true,
+        );
+        assert!(
+            matches!(
+                second_plan,
+                LaunchPlan::Dynamic { ref reason, .. } if reason.contains("crashed twice")
+            ),
+            "unexpected plan after second crash: {second_plan:?}"
+        );
     }
 }

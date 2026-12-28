@@ -2,7 +2,8 @@
 //! player dropped on it, then ROMs found in the profile's `roms` folder, `~/ROMs` and its immediate subfolders. Nothing
 //! deeper is searched.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::aot_manager::Shelved;
@@ -18,14 +19,33 @@ pub struct ShelfRom {
     pub path: PathBuf,
     pub title: String,
     pub source: Source,
+    /// Minimal path context added when another shelf entry shares `title`.
+    pub disambiguator: Option<String>,
+    /// `false` when a remembered or explicitly added ROM path is currently
+    /// unreachable (e.g. disconnected external drive or moved file).
+    pub available: bool,
 }
 
 impl ShelfRom {
-    pub fn detail(&self) -> &'static str {
+    pub fn source_label(&self) -> &'static str {
         match self.source {
             Source::Played => "Recently played",
             Source::Added => "Added by you",
             Source::Found => "Found on this Mac",
+        }
+    }
+
+    pub fn is_recent(&self) -> bool {
+        self.source == Source::Played
+    }
+
+    pub fn detail(&self) -> Cow<'static, str> {
+        let base = self.source_label();
+        match (self.disambiguator.as_deref(), self.available) {
+            (None, true) => Cow::Borrowed(base),
+            (Some(tag), true) => Cow::Owned(format!("{base} · {tag}")),
+            (None, false) => Cow::Owned(format!("{base} · Path unavailable")),
+            (Some(tag), false) => Cow::Owned(format!("{base} · {tag} · Path unavailable")),
         }
     }
 }
@@ -174,35 +194,123 @@ fn with_subfolders(folder: &Path) -> Vec<PathBuf> {
     folders
 }
 
-fn entry(path: PathBuf, source: Source) -> ShelfRom {
+fn entry(path: PathBuf, source: Source, available: bool) -> ShelfRom {
     let title = crate::display_title::title_from_path(&path);
     ShelfRom {
         path,
         title,
         source,
+        disambiguator: None,
+        available,
     }
 }
 
+/// Assign minimal unique path tags to shelf entries that share a cleaned title
+/// (case-insensitively), so duplicate names remain distinguishable without
+/// cluttering unique titles.
+fn disambiguate(shelf: &mut [ShelfRom]) {
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, rom) in shelf.iter().enumerate() {
+        groups
+            .entry(rom.title.to_ascii_lowercase())
+            .or_default()
+            .push(index);
+    }
+    for indices in groups.into_values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        // Check if file names alone distinguish every entry in this duplicate group.
+        let file_names: Vec<String> = indices
+            .iter()
+            .map(|&idx| {
+                shelf[idx]
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| shelf[idx].path.display().to_string())
+            })
+            .collect();
+        let unique_names: HashSet<String> = file_names
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        if unique_names.len() == indices.len() {
+            for (&idx, name) in indices.iter().zip(file_names) {
+                shelf[idx].disambiguator = Some(name);
+            }
+            continue;
+        }
+        // Otherwise include the shortest trailing path suffix that is unique.
+        let components: Vec<Vec<String>> = indices
+            .iter()
+            .map(|&idx| {
+                shelf[idx]
+                    .path
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .collect();
+        let max_depth = components.iter().map(Vec::len).max().unwrap_or(1);
+        for (slot, &idx) in indices.iter().enumerate() {
+            let comps = &components[slot];
+            let mut chosen = None;
+            for depth in 2..=max_depth.min(comps.len()) {
+                let candidate = comps[comps.len() - depth..].join("/");
+                let collides = components.iter().enumerate().any(|(other_slot, other)| {
+                    other_slot != slot
+                        && other.len() >= depth
+                        && other[other.len() - depth..]
+                            .join("/")
+                            .eq_ignore_ascii_case(&candidate)
+                });
+                if !collides {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            shelf[idx].disambiguator =
+                Some(chosen.unwrap_or_else(|| shelf[idx].path.display().to_string()));
+        }
+    }
+}
+
+fn added_entries(path: &Path) -> Vec<ShelfRom> {
+    if path.is_dir() {
+        return with_subfolders(path)
+            .iter()
+            .flat_map(|folder| roms_in(folder))
+            .map(|rom| entry(rom, Source::Added, true))
+            .collect();
+    }
+    if is_rom(path) {
+        return vec![entry(path.to_path_buf(), Source::Added, path.is_file())];
+    }
+    // A disconnected folder path cannot be enumerated, so skip it cleanly.
+    Vec::new()
+}
+
 fn collect(recent: Vec<PathBuf>, added: Vec<PathBuf>, folders: &[PathBuf]) -> Vec<ShelfRom> {
-    let mut shelf: Vec<ShelfRom> = recent
-        .into_iter()
-        .filter(|path| path.is_file())
-        .map(|path| entry(path, Source::Played))
-        .collect();
-    let added = added
-        .iter()
-        .flat_map(|path| roms_at(path))
-        .map(|path| entry(path, Source::Added));
+    let mut shelf: Vec<ShelfRom> = Vec::new();
+    let mut known: HashSet<PathBuf> = HashSet::new();
+    for path in recent {
+        if known.insert(path.clone()) {
+            let available = path.is_file();
+            shelf.push(entry(path, Source::Played, available));
+        }
+    }
+    let added = added.iter().flat_map(|path| added_entries(path));
     let found = folders
         .iter()
         .flat_map(|folder| roms_in(folder))
-        .map(|path| entry(path, Source::Found));
-    let mut known: HashSet<PathBuf> = shelf.iter().map(|rom| rom.path.clone()).collect();
+        .map(|path| entry(path, Source::Found, true));
     for rom in added.chain(found) {
         if known.insert(rom.path.clone()) {
             shelf.push(rom);
         }
     }
+    disambiguate(&mut shelf);
     shelf
 }
 
@@ -215,15 +323,21 @@ fn library(paths: &ProfilePaths, played: usize) -> Vec<ShelfRom> {
 pub fn discover(paths: &ProfilePaths) -> Vec<ShelfRom> {
     let mut shelf = library(paths, RECENT_LIMIT);
     shelf.truncate(SHELF_LIMIT);
+    // Re-run disambiguation after truncation so a truncated entry never leaves
+    // a surviving unique title with an unnecessary disambiguator.
+    for rom in &mut shelf {
+        rom.disambiguator = None;
+    }
+    disambiguate(&mut shelf);
     shelf
 }
 
-/// The games to consider for native builds: every one played or added, however
-/// many the shelf shows, and the found ones it has room for.
+/// The games to consider for native builds: every reachable played or added
+/// game, however many the shelf shows, and the found ones it has room for.
 pub fn build_candidates(paths: &ProfilePaths) -> Vec<Shelved> {
     let games = library(paths, usize::MAX).into_iter().enumerate();
     games
-        .filter(|(at, rom)| *at < SHELF_LIMIT || rom.source != Source::Found)
+        .filter(|(at, rom)| rom.available && (*at < SHELF_LIMIT || rom.source != Source::Found))
         .map(|(_, rom)| Shelved {
             path: rom.path,
             source: rom.source,
@@ -334,5 +448,84 @@ mod tests {
         assert_eq!(paths_of(Source::Played), latest_first);
         assert_eq!(paths_of(Source::Added), added);
         assert_eq!(paths_of(Source::Found), [PathBuf::new(); 0], "{found:?}");
+    }
+
+    #[test]
+    fn duplicate_titles_receive_minimal_unique_disambiguators() {
+        let profile = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(profile.path()));
+        let dir = tempfile::tempdir().unwrap();
+        let [us_dir, eu_dir] = ["us", "eu"].map(|sub| dir.path().join(sub));
+        std::fs::create_dir_all(&us_dir).unwrap();
+        std::fs::create_dir_all(&eu_dir).unwrap();
+
+        // Case 1: identical filename across folders -> disambiguated by parent folder + filename.
+        let copy_a = us_dir.join("alpha.z64");
+        let copy_b = eu_dir.join("alpha.z64");
+        // Case 2: distinct filenames cleaning to the same title -> disambiguated by filename.
+        let rev_a = dir.path().join("Beta Quest (U) [!].z64");
+        let rev_b = dir.path().join("Beta Quest (E).z64");
+        // Case 3: unique title -> no disambiguator.
+        let unique = dir.path().join("Solo Track.z64");
+        for file in [&copy_a, &copy_b, &rev_a, &rev_b, &unique] {
+            std::fs::write(file, b"rom").unwrap();
+        }
+        add(&paths, &[dir.path().to_path_buf()]).unwrap();
+
+        let shelf = discover(&paths);
+        let by_path = |p: &Path| shelf.iter().find(|rom| rom.path == p).unwrap();
+        assert_eq!(by_path(&copy_a).disambiguator.as_deref(), Some("us/alpha.z64"));
+        assert_eq!(by_path(&copy_b).disambiguator.as_deref(), Some("eu/alpha.z64"));
+        assert_eq!(
+            by_path(&rev_a).disambiguator.as_deref(),
+            Some("Beta Quest (U) [!].z64")
+        );
+        assert_eq!(
+            by_path(&rev_b).disambiguator.as_deref(),
+            Some("Beta Quest (E).z64")
+        );
+        assert_eq!(by_path(&unique).disambiguator, None);
+        assert!(by_path(&copy_a).detail().contains("us/alpha.z64"));
+    }
+
+    #[test]
+    fn disconnected_recent_and_added_paths_stay_visible_as_unavailable_and_skip_builds() {
+        let profile = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(profile.path()));
+        let drive = tempfile::tempdir().unwrap();
+        let recent_rom = drive.path().join("missing_recent.z64");
+        let added_rom = drive.path().join("missing_added.z64");
+        let local_rom = paths.roms_dir().join("local_ok.z64");
+        std::fs::create_dir_all(paths.roms_dir()).unwrap();
+        std::fs::write(&recent_rom, b"rom").unwrap();
+        std::fs::write(&added_rom, b"rom").unwrap();
+        std::fs::write(&local_rom, b"rom").unwrap();
+
+        remember(&paths, &recent_rom).unwrap();
+        add(&paths, &[added_rom.clone(), drive.path().join("unmounted_folder")]).unwrap();
+
+        // Simulate disconnecting the external drive by removing those files.
+        std::fs::remove_file(&recent_rom).unwrap();
+        std::fs::remove_file(&added_rom).unwrap();
+
+        let shelf = discover(&paths);
+        assert_eq!(shelf.len(), 3);
+        assert_eq!(shelf[0].path, recent_rom);
+        assert!(!shelf[0].available);
+        assert!(shelf[0].is_recent());
+        assert!(shelf[0].detail().contains("Path unavailable"));
+
+        assert_eq!(shelf[1].path, added_rom);
+        assert!(!shelf[1].available);
+        assert!(!shelf[1].is_recent());
+        assert!(shelf[1].detail().contains("Path unavailable"));
+
+        assert_eq!(shelf[2].path, local_rom);
+        assert!(shelf[2].available);
+
+        // Build candidates must strictly exclude unreachable paths.
+        let candidates = build_candidates(&paths);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].path, local_rom);
     }
 }

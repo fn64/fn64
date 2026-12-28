@@ -1,6 +1,6 @@
 use egui::Pos2;
 use fn64_ui::couch::{
-    CouchCommand, CouchFrame, CouchUi, DrawerTab, GameSnapshot, SaveStates,
+    CouchCommand, CouchFrame, CouchUi, DrawerTab, GameSnapshot, SaveStateBindings, SaveStates,
     SaveStatesAvailability, SlotCardState, StateSlot, ThumbnailImage, UndoBanner, AMBER,
     THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH,
 };
@@ -901,4 +901,93 @@ fn history_note_is_shown_without_an_undo_banner() {
     states.history_note = None;
     let hidden = game_with_saves(Some(states));
     assert!(label(&game_frame(&mut ui, &hidden), note).is_none());
+}
+
+#[test]
+fn active_slot_thumbnail_actual_bindings_and_restrictions_surface_in_couch_and_saves_tabs() {
+    let mut ui = CouchUi::new();
+    ui.context().all_styles_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+
+    let pixels = [0x3A_u8; THUMB_BYTES];
+    let rebound_note = "F5 is bound to A";
+    let snapshot = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        active: StateSlot::Three,
+        bindings: SaveStateBindings {
+            save_key: None,
+            load_key: Some("F9"),
+            note: Some(rebound_note),
+        },
+        cards: [
+            SlotCardState::Empty,
+            SlotCardState::Empty,
+            SlotCardState::Filled {
+                thumbnail: Some(thumb(33, &pixels)),
+                relative_time: "5 min ago",
+                absolute_time: "2026-12-27 10:00:00 UTC",
+                play_time: Some("12m 00s"),
+                loadable: true,
+            },
+            SlotCardState::Empty,
+        ],
+        ..SaveStates::default()
+    }));
+
+    // Default Couch tab renders active slot, its thumbnail, and exact bound keys + conflict note.
+    let couch = game_frame(&mut ui, &snapshot);
+    assert_eq!(ui.drawer_tab(), DrawerTab::Couch);
+    assert_eq!(
+        ui.thumbnail_uploads(),
+        1,
+        "only the active slot thumbnail is uploaded on Couch tab"
+    );
+    assert!(label(&couch, "ACTIVE SAVE").is_some());
+    assert!(label(&couch, "Slot 3").is_some());
+    assert!(label(&couch, "5 min ago").is_some());
+    assert!(label(&couch, "Save unbound · F9 Load").is_some());
+    assert!(label(&couch, rebound_note).is_some());
+    assert!(
+        label(&couch, "F5 Save · F9 Load").is_none(),
+        "must not hardcode F5 when F5 is rebound to controller input"
+    );
+
+    // Quick Load on Couch tab acts on active slot 3.
+    click(&mut ui, &couch, "Load");
+    assert_eq!(
+        game_frame(&mut ui, &snapshot).commands,
+        [CouchCommand::LoadState(StateSlot::Three)]
+    );
+
+    // Switching to Saves tab reuses the cached slot 3 thumbnail (zero extra uploads)
+    // and shows the exact same active bindings without hardcoded F5 / F9.
+    ui.select_drawer_tab(DrawerTab::Saves);
+    let saves = game_frame(&mut ui, &snapshot);
+    assert_eq!(ui.thumbnail_uploads(), 1);
+    assert!(label(&saves, "Save unbound · F9 Load").is_some());
+    assert!(label(&saves, "— / F9").is_some());
+    assert!(label(&saves, "F5 / F9").is_none());
+    assert!(label(&saves, rebound_note).is_some());
+
+    // Hovering Save on Saves tab surfaces the conflict note instead of hardcoded "F5".
+    let save_pos = slot_action_pos(&saves, StateSlot::Three, "Save");
+    ui.push_event(egui::Event::PointerMoved(save_pos));
+    let hovered = game_frame(&mut ui, &snapshot);
+    assert!(label(&hovered, rebound_note).is_some());
+
+    // Unavailable save states (e.g. netplay or linked builds) show honest restriction on Couch tab too.
+    ui.select_drawer_tab(DrawerTab::Couch);
+    let netplay_reason = "Save states are disabled during netplay.";
+    let restricted = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Unavailable {
+            reason: netplay_reason,
+        },
+        ..SaveStates::default()
+    }));
+    let restricted_frame = game_frame(&mut ui, &restricted);
+    assert!(label(&restricted_frame, "Save states unavailable").is_some());
+    assert!(label(&restricted_frame, netplay_reason).is_some());
+    assert!(label(&restricted_frame, "ACTIVE SAVE").is_none());
 }
