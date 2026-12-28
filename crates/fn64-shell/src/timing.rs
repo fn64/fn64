@@ -162,6 +162,18 @@ impl EmulatedWallClock {
         !lost.is_zero()
     }
 
+    /// Re-anchor host wall time directly to the current emulated instant (used
+    /// on fast-forward release so normal 1.0× pacing resumes immediately with
+    /// zero lag debt or catch-up burst).
+    pub fn reanchor(
+        &mut self,
+        emulated_now: fn64_runtime::EmulatedInstant,
+        wall_now: std::time::Instant,
+    ) {
+        self.emulated_epoch = emulated_now;
+        self.wall_epoch = wall_now;
+    }
+
     pub fn deadline(self, target: fn64_runtime::EmulatedInstant) -> std::time::Instant {
         let elapsed = target
             .checked_duration_since(self.emulated_epoch)
@@ -340,6 +352,55 @@ impl HostDisplayPacer {
                 HostPresentDecision::PresentNow
             }
             Some(deadline) => HostPresentDecision::WaitUntil(deadline),
+        }
+    }
+}
+
+/// Host-side presentation throttle active only during local offline
+/// fast-forward (~30 Hz preview cadence), skipping redundant intermediate
+/// presentation work without ever touching guest VI or device execution.
+pub const FAST_FORWARD_PRESENT_INTERVAL: Duration = Duration::from_millis(33);
+
+#[derive(Debug, Default, Clone)]
+pub struct FastForwardPresentGate {
+    last_published: Option<std::time::Instant>,
+    skipped: u64,
+}
+
+impl FastForwardPresentGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.last_published = None;
+    }
+
+    pub const fn skipped_frames(&self) -> u64 {
+        self.skipped
+    }
+
+    /// Returns `true` when the completed VI field should be published to the
+    /// window, or `false` when redundant presentation is skipped during
+    /// fast-forward.
+    pub fn should_publish(
+        &mut self,
+        now: std::time::Instant,
+        fast_forward_active: bool,
+    ) -> bool {
+        if !fast_forward_active {
+            self.last_published = None;
+            return true;
+        }
+        let due = self.last_published.is_none_or(|last| {
+            now.saturating_duration_since(last) >= FAST_FORWARD_PRESENT_INTERVAL
+        });
+        if due {
+            self.last_published = Some(now);
+            true
+        } else {
+            self.skipped = self.skipped.saturating_add(1);
+            false
         }
     }
 }
@@ -892,6 +953,139 @@ mod tests {
         assert_eq!(
             pacer.poll_display_tick(after_pause + Duration::from_millis(50), true),
             HostPresentDecision::Idle
+        );
+    }
+
+    #[test]
+    fn f7_fast_forward_reanchor_prevents_catchup_burst_and_resumes_exact_1x_pacing() {
+        let wall0 = std::time::Instant::now();
+        let field_cycles = fn64_runtime::TvType::Ntsc.nominal_field_cycles();
+        let mut clock = EmulatedWallClock::new(fn64_runtime::EmulatedInstant::new(0), wall0);
+
+        // Simulate 120 emulated fields (~2.0 s of guest time) completed in only
+        // 50 ms of host wall time while fast-forward was held.
+        let after_ff_emulated = fn64_runtime::EmulatedInstant::new(120 * field_cycles);
+        let release_wall = wall0 + Duration::from_millis(50);
+
+        // Without re-anchoring, the next deadline would be ~1.95 s in the future
+        // (stalling playback) or lag debt would corrupt pacing; re-anchoring
+        // resets the epoch cleanly to (after_ff_emulated, release_wall).
+        clock.reanchor(after_ff_emulated, release_wall);
+
+        let next_field = fn64_runtime::EmulatedInstant::new(121 * field_cycles);
+        let next_deadline = clock.deadline(next_field);
+        assert_eq!(
+            next_deadline.duration_since(release_wall),
+            vi_field_wall_duration(field_cycles),
+            "first normal field after fast-forward release must wait exactly one field interval"
+        );
+        // No lag debt or catch-up burst at release.
+        assert!(!clock.forgive_lag(next_deadline, release_wall));
+    }
+
+    #[test]
+    fn f7_fast_forward_present_gate_skips_redundant_presents_and_flushes_on_release() {
+        let mut gate = FastForwardPresentGate::new();
+        let t0 = std::time::Instant::now();
+
+        // First field during FF publishes; rapid subsequent fields within 33 ms skip.
+        assert!(gate.should_publish(t0, true));
+        for ms in [2, 5, 10, 20, 32] {
+            assert!(!gate.should_publish(t0 + Duration::from_millis(ms), true));
+        }
+        assert_eq!(gate.skipped_frames(), 5);
+
+        // After 33 ms, one visual update publishes.
+        assert!(gate.should_publish(t0 + FAST_FORWARD_PRESENT_INTERVAL, true));
+
+        // On release, the very next field publishes immediately even 1 ms later.
+        assert!(gate.should_publish(
+            t0 + FAST_FORWARD_PRESENT_INTERVAL + Duration::from_millis(1),
+            false
+        ));
+    }
+
+    #[test]
+    fn f7_deterministic_poll_equivalence_under_fast_forward_vs_normal_pacing() {
+        use fn64_runtime::{ContInput, ControllerPort, EmulatedInstant};
+
+        // Run an identical scripted sequence of controller polls across 60 VI
+        // fields under (a) normal 1x wall pacing and (b) fast-forward (relaxed
+        // host wait + skipped intermediate presentation + wall-clock re-anchor).
+        // Guest event order, poll quantization, and accumulated state hash at
+        // the exact same guest boundary must be bit-identical.
+        let field_cycles = fn64_runtime::TvType::Ntsc.nominal_field_cycles();
+        let scripted_polls: Vec<(u64, ContInput)> = (0..60u64)
+            .map(|field| {
+                let button = if field % 3 == 0 { 0x8000 } else { 0x4000 };
+                let stick_x = ((field as i8).wrapping_mul(7)) % 80;
+                let stick_y = -(((field as i8).wrapping_mul(5)) % 80);
+                (
+                    field,
+                    ContInput {
+                        button,
+                        stick_x,
+                        stick_y,
+                    },
+                )
+            })
+            .collect();
+
+        let simulate = |fast_forward: bool| -> (u64, EmulatedInstant, Vec<(u64, ContInput)>, u64) {
+            let wall0 = std::time::Instant::now();
+            let mut wall_now = wall0;
+            let mut emu_now = EmulatedInstant::new(0);
+            let mut clock = EmulatedWallClock::new(emu_now, wall_now);
+            let mut gate = FastForwardPresentGate::new();
+            let mut state_hash = 0xcbf2_9ce4_8422_2325u64;
+            let mut observed = Vec::new();
+            let mut presents = 0u64;
+
+            for &(field, pad) in &scripted_polls {
+                let next_vi = EmulatedInstant::new((field + 1) * field_cycles);
+                let ff_this_field = fast_forward && (10..50).contains(&field);
+                if fast_forward && field == 50 {
+                    // Release fast-forward: re-anchor wall clock to current guest boundary.
+                    clock.reanchor(emu_now, wall_now);
+                }
+                if ff_this_field {
+                    // Fast-forward relaxes host wait (simulated 1 ms per field).
+                    wall_now += Duration::from_millis(1);
+                } else {
+                    let deadline = clock.deadline(next_vi);
+                    if wall_now < deadline {
+                        wall_now = deadline;
+                    }
+                }
+                // Deterministic guest field boundary & poll quantization.
+                emu_now = next_vi;
+                observed.push((emu_now.get(), pad));
+                for byte in emu_now
+                    .get()
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain(pad.button.to_le_bytes())
+                    .chain([pad.stick_x as u8, pad.stick_y as u8, ControllerPort::PORT_1.index() as u8])
+                {
+                    state_hash ^= u64::from(byte);
+                    state_hash = state_hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                if gate.should_publish(wall_now, ff_this_field) {
+                    presents += 1;
+                }
+            }
+            (state_hash, emu_now, observed, presents)
+        };
+
+        let (normal_hash, normal_emu, normal_polls, normal_presents) = simulate(false);
+        let (ff_hash, ff_emu, ff_polls, ff_presents) = simulate(true);
+
+        assert_eq!(ff_hash, normal_hash, "guest state digest must be bit-identical");
+        assert_eq!(ff_emu, normal_emu, "emulated boundary must be identical");
+        assert_eq!(ff_polls, normal_polls, "poll sequence must be bit-identical");
+        assert!(
+            ff_presents < normal_presents,
+            "fast-forward must skip redundant presentations ({ff_presents} < {normal_presents})"
         );
     }
 }

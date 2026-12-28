@@ -16,11 +16,15 @@
 //! mailbox lock is held only for a pointer swap, wakes are fire-and-forget,
 //! and commands are received with a deadline.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
+
+use crate::input_map::{
+    MouseRoutingConfig, MouseRoutingTarget, BTN_CDOWN, BTN_CLEFT, BTN_CRIGHT, BTN_CUP, STICK_FULL,
+};
 
 pub const EMU_THREAD_NAME: &str = "fn64-emu";
 
@@ -124,6 +128,371 @@ impl ControllerPortMask {
 }
 
 pub use fn64_boot_harness::sync_pif_ports;
+
+/// Fixed-point sub-pixel scale for deterministic integer mouse quantization.
+pub const MOUSE_DELTA_SCALE: i32 = 16;
+
+/// Nominal per-field mouse travel (in host pixels at `1.0` sensitivity) that
+/// maps to full N64 stick deflection (`±STICK_FULL`).
+const MOUSE_FULL_STICK_PX: i64 = 24;
+
+#[derive(Debug)]
+struct MouseLatchInner {
+    dx_q: AtomicI32,
+    dy_q: AtomicI32,
+    target: AtomicU8,
+    sensitivity_milli: AtomicU32,
+    deadzone_q: AtomicU32,
+    invert_flags: AtomicU8,
+}
+
+impl Default for MouseLatchInner {
+    fn default() -> Self {
+        let cfg = MouseRoutingConfig::default();
+        Self {
+            dx_q: AtomicI32::new(0),
+            dy_q: AtomicI32::new(0),
+            target: AtomicU8::new(encode_mouse_target(cfg.target)),
+            sensitivity_milli: AtomicU32::new((cfg.sensitivity * 1000.0).round() as u32),
+            deadzone_q: AtomicU32::new((cfg.deadzone_px * MOUSE_DELTA_SCALE as f32).round() as u32),
+            invert_flags: AtomicU8::new(encode_mouse_inverts(cfg.invert_x, cfg.invert_y)),
+        }
+    }
+}
+
+fn encode_mouse_target(target: MouseRoutingTarget) -> u8 {
+    match target {
+        MouseRoutingTarget::Off => 0,
+        MouseRoutingTarget::CButtons => 1,
+        MouseRoutingTarget::AnalogStick => 2,
+    }
+}
+
+fn decode_mouse_target(raw: u8) -> MouseRoutingTarget {
+    match raw {
+        1 => MouseRoutingTarget::CButtons,
+        2 => MouseRoutingTarget::AnalogStick,
+        _ => MouseRoutingTarget::Off,
+    }
+}
+
+fn encode_mouse_inverts(invert_x: bool, invert_y: bool) -> u8 {
+    u8::from(invert_x) | (u8::from(invert_y) << 1)
+}
+
+/// Lock-free mouse relative-delta accumulator and routing config shared across
+/// the window -> `fn64-emu` input seam.
+///
+/// The window quantizes OS motion deltas into fixed-point integer units
+/// (`1/16` px) only while mouse capture is active, and clears on any release;
+/// `fn64-emu` drains once per VI field and maps them deterministically onto P1
+/// C-buttons or the N64 analog stick.
+#[derive(Clone, Debug, Default)]
+pub struct MouseDeltaLatch(Arc<MouseLatchInner>);
+
+impl MouseDeltaLatch {
+    pub fn store_config(&self, cfg: MouseRoutingConfig) {
+        let clean = cfg.sanitized();
+        self.0
+            .target
+            .store(encode_mouse_target(clean.target), Ordering::Release);
+        self.0.sensitivity_milli.store(
+            (clean.sensitivity * 1000.0).round() as u32,
+            Ordering::Relaxed,
+        );
+        self.0.deadzone_q.store(
+            (clean.deadzone_px * MOUSE_DELTA_SCALE as f32).round() as u32,
+            Ordering::Relaxed,
+        );
+        self.0.invert_flags.store(
+            encode_mouse_inverts(clean.invert_x, clean.invert_y),
+            Ordering::Relaxed,
+        );
+        if clean.target == MouseRoutingTarget::Off {
+            self.clear();
+        }
+    }
+
+    pub fn load_config(&self) -> MouseRoutingConfig {
+        let target = decode_mouse_target(self.0.target.load(Ordering::Acquire));
+        let sensitivity = self.0.sensitivity_milli.load(Ordering::Relaxed) as f32 / 1000.0;
+        let deadzone_px =
+            self.0.deadzone_q.load(Ordering::Relaxed) as f32 / MOUSE_DELTA_SCALE as f32;
+        let flags = self.0.invert_flags.load(Ordering::Relaxed);
+        MouseRoutingConfig {
+            target,
+            sensitivity,
+            invert_x: (flags & 1) != 0,
+            invert_y: (flags & 2) != 0,
+            deadzone_px,
+        }
+        .sanitized()
+    }
+
+    /// Accumulate one raw OS relative motion delta into integer fixed-point units.
+    pub fn push_raw_delta(&self, dx: f64, dy: f64) {
+        let quantize = |v: f64| -> i32 {
+            if !v.is_finite() {
+                return 0;
+            }
+            let scaled = (v * f64::from(MOUSE_DELTA_SCALE)).round();
+            scaled.clamp(-1_000_000.0, 1_000_000.0) as i32
+        };
+        let qx = quantize(dx);
+        let qy = quantize(dy);
+        if qx != 0 {
+            let _ = self
+                .0
+                .dx_q
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_add(qx))
+                });
+        }
+        if qy != 0 {
+            let _ = self
+                .0
+                .dy_q
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_add(qy))
+                });
+        }
+    }
+
+    /// Drain the accumulated fixed-point delta at one deterministic guest field seam.
+    pub fn take_quantized_delta(&self) -> (i32, i32) {
+        let dx = self.0.dx_q.swap(0, Ordering::AcqRel);
+        let dy = self.0.dy_q.swap(0, Ordering::AcqRel);
+        (dx, dy)
+    }
+
+    /// Discard any queued mouse motion immediately (used on capture release).
+    pub fn clear(&self) {
+        self.0.dx_q.store(0, Ordering::Release);
+        self.0.dy_q.store(0, Ordering::Release);
+    }
+}
+
+/// Pure, bit-deterministic mapping from fixed-point integer mouse deltas
+/// `(dx_q, dy_q)` (in `1/16` px units) to N64 `(buttons, stick_x, stick_y)`.
+pub fn quantize_mouse_input(dx_q: i32, dy_q: i32, config: MouseRoutingConfig) -> (u16, i8, i8) {
+    let cfg = config.sanitized();
+    if cfg.target == MouseRoutingTarget::Off || (dx_q == 0 && dy_q == 0) {
+        return (0, 0, 0);
+    }
+    let sens_milli = (cfg.sensitivity * 1000.0).round() as i64;
+    let deadzone_q = (cfg.deadzone_px * MOUSE_DELTA_SCALE as f32).round() as i64;
+
+    // Host mouse +Y is downward; N64 +Y (Stick Up / C-Up) is upward.
+    let raw_x = if cfg.invert_x {
+        -i64::from(dx_q)
+    } else {
+        i64::from(dx_q)
+    };
+    let raw_y = if cfg.invert_y {
+        i64::from(dy_q)
+    } else {
+        -i64::from(dy_q)
+    };
+
+    match cfg.target {
+        MouseRoutingTarget::Off => (0, 0, 0),
+        MouseRoutingTarget::CButtons => {
+            let scaled_x = raw_x.saturating_mul(sens_milli) / 1000;
+            let scaled_y = raw_y.saturating_mul(sens_milli) / 1000;
+            let mut buttons = 0u16;
+            if scaled_x > deadzone_q {
+                buttons |= BTN_CRIGHT;
+            } else if scaled_x < -deadzone_q {
+                buttons |= BTN_CLEFT;
+            }
+            if scaled_y > deadzone_q {
+                buttons |= BTN_CUP;
+            } else if scaled_y < -deadzone_q {
+                buttons |= BTN_CDOWN;
+            }
+            (buttons, 0, 0)
+        }
+        MouseRoutingTarget::AnalogStick => {
+            let full_q = MOUSE_FULL_STICK_PX * i64::from(MOUSE_DELTA_SCALE);
+            let map_axis = |v: i64| -> i8 {
+                let mag = v.abs();
+                if mag <= deadzone_q {
+                    return 0;
+                }
+                let effective = mag - deadzone_q;
+                let numerator = effective
+                    .saturating_mul(sens_milli)
+                    .saturating_mul(i64::from(STICK_FULL));
+                let denom = full_q * 1000;
+                let rounded = (numerator + denom / 2) / denom;
+                let clamped = rounded.min(i64::from(STICK_FULL)) as i8;
+                if v < 0 {
+                    -clamped
+                } else {
+                    clamped
+                }
+            };
+            (0, map_axis(raw_x), map_axis(raw_y))
+        }
+    }
+}
+
+/// Merge base P1 controller state with quantized mouse output cleanly without
+/// integer wraparound.
+pub fn merge_pad_and_mouse(pad: (u16, i8, i8), mouse: (u16, i8, i8)) -> (u16, i8, i8) {
+    let buttons = pad.0 | mouse.0;
+    let limit = i16::from(STICK_FULL);
+    let sx = (i16::from(pad.1) + i16::from(mouse.1)).clamp(-limit, limit) as i8;
+    let sy = (i16::from(pad.2) + i16::from(mouse.2)).clamp(-limit, limit) as i8;
+    (buttons, sx, sy)
+}
+
+/// Why local hold-to-fast-forward is blocked in the current session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FastForwardBlockReason {
+    #[default]
+    Eligible = 0,
+    Netplay = 1,
+    Recording = 2,
+    Diagnostics = 3,
+}
+
+impl FastForwardBlockReason {
+    fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::Netplay,
+            2 => Self::Recording,
+            3 => Self::Diagnostics,
+            _ => Self::Eligible,
+        }
+    }
+
+    pub const fn is_eligible(self) -> bool {
+        matches!(self, Self::Eligible)
+    }
+
+    pub const fn reason_text(self) -> Option<&'static str> {
+        match self {
+            Self::Eligible => None,
+            Self::Netplay => {
+                Some("Fast-forward is unavailable during online netplay or multiplayer rooms.")
+            }
+            Self::Recording => Some("Fast-forward is unavailable while recording gameplay."),
+            Self::Diagnostics => {
+                Some("Fast-forward is unavailable during deterministic capture or replay.")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct FastForwardLatchInner {
+    requested: AtomicBool,
+    active: AtomicBool,
+    block_reason: AtomicU8,
+}
+
+/// Lock-free hold-to-fast-forward state shared between the window thread and
+/// `fn64-emu`. Ineligible sessions (netplay, recording, deterministic
+/// diagnostics) reject fast-forward unconditionally.
+#[derive(Clone, Debug, Default)]
+pub struct FastForwardLatch(Arc<FastForwardLatchInner>);
+
+impl FastForwardLatch {
+    pub fn set_block_reason(&self, reason: FastForwardBlockReason) {
+        self.0.block_reason.store(reason as u8, Ordering::Release);
+        if !reason.is_eligible() {
+            self.0.active.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn block_reason(&self) -> FastForwardBlockReason {
+        FastForwardBlockReason::from_raw(self.0.block_reason.load(Ordering::Acquire))
+    }
+
+    pub fn set_requested(&self, requested: bool) {
+        self.0.requested.store(requested, Ordering::Release);
+    }
+
+    pub fn is_requested(&self) -> bool {
+        self.0.requested.load(Ordering::Acquire)
+    }
+
+    pub fn is_requested_and_eligible(&self) -> bool {
+        self.is_requested() && self.block_reason().is_eligible()
+    }
+
+    pub fn set_active(&self, active: bool) {
+        let allowed = active && self.block_reason().is_eligible();
+        self.0.active.store(allowed, Ordering::Release);
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.0.active.load(Ordering::Acquire)
+    }
+}
+
+/// Encoded active P1 accessory + live P1 Controller Pak backup restore bridge
+/// shared between the window thread and `fn64-emu`.
+#[derive(Debug, Default)]
+struct AccessoryBridgeInner {
+    /// `0` = Rumble Pak, `1` = Controller Pak, `2` = None.
+    active_p1_accessory: AtomicU8,
+    pak_mounted: AtomicBool,
+    restore_request: Mutex<Option<String>>,
+    restore_result: Mutex<Option<Result<String, String>>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AccessoryBridge(Arc<AccessoryBridgeInner>);
+
+impl AccessoryBridge {
+    pub fn set_active_p1(&self, code: u8, pak_mounted: bool) {
+        self.0.active_p1_accessory.store(code, Ordering::Release);
+        self.0.pak_mounted.store(pak_mounted, Ordering::Release);
+    }
+
+    pub fn active_p1_code(&self) -> u8 {
+        self.0.active_p1_accessory.load(Ordering::Acquire)
+    }
+
+    pub fn is_pak_mounted(&self) -> bool {
+        self.0.pak_mounted.load(Ordering::Acquire)
+    }
+
+    pub fn request_pak_restore(&self, file_name: String) {
+        *self
+            .0
+            .restore_request
+            .lock()
+            .expect("accessory restore request poisoned") = Some(file_name);
+    }
+
+    pub fn take_pak_restore_request(&self) -> Option<String> {
+        self.0
+            .restore_request
+            .lock()
+            .expect("accessory restore request poisoned")
+            .take()
+    }
+
+    pub fn publish_pak_restore_result(&self, result: Result<String, String>) {
+        *self
+            .0
+            .restore_result
+            .lock()
+            .expect("accessory restore result poisoned") = Some(result);
+    }
+
+    pub fn take_pak_restore_result(&self) -> Option<Result<String, String>> {
+        self.0
+            .restore_result
+            .lock()
+            .expect("accessory restore result poisoned")
+            .take()
+    }
+}
 
 /// Single-slot latest-wins handoff.
 pub struct FrameMailbox<T> {
@@ -247,8 +616,11 @@ pub struct EmulationEndpoint<R, F, C> {
     ready: Option<SyncSender<R>>,
     frames: Arc<FrameMailbox<F>>,
     pad: PadLatch,
+    mouse: MouseDeltaLatch,
     port_mask: ControllerPortMask,
     rumble: RumbleLatch,
+    fast_forward: FastForwardLatch,
+    accessories: AccessoryBridge,
     waker: Waker,
 }
 
@@ -298,12 +670,24 @@ impl<R, F, C> EmulationEndpoint<R, F, C> {
         self.pad.clone()
     }
 
+    pub fn mouse(&self) -> MouseDeltaLatch {
+        self.mouse.clone()
+    }
+
     pub fn port_mask(&self) -> ControllerPortMask {
         self.port_mask.clone()
     }
 
     pub fn rumble(&self) -> RumbleLatch {
         self.rumble.clone()
+    }
+
+    pub fn fast_forward(&self) -> FastForwardLatch {
+        self.fast_forward.clone()
+    }
+
+    pub fn accessories(&self) -> AccessoryBridge {
+        self.accessories.clone()
     }
 
     pub fn try_command(&self) -> CommandPoll<C> {
@@ -438,8 +822,11 @@ pub struct EmulationSession<R, F, C, X> {
     ready: Receiver<R>,
     frames: Arc<FrameMailbox<F>>,
     pad: PadLatch,
+    mouse: MouseDeltaLatch,
     port_mask: ControllerPortMask,
     rumble: RumbleLatch,
+    fast_forward: FastForwardLatch,
+    accessories: AccessoryBridge,
     thread: JoinHandle<X>,
 }
 
@@ -461,15 +848,21 @@ where
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let frames = Arc::new(FrameMailbox::default());
         let pad = PadLatch::default();
+        let mouse = MouseDeltaLatch::default();
         let port_mask = ControllerPortMask::default();
         let rumble = RumbleLatch::default();
+        let fast_forward = FastForwardLatch::default();
+        let accessories = AccessoryBridge::default();
         let endpoint = EmulationEndpoint {
             commands: command_rx,
             ready: Some(ready_tx),
             frames: Arc::clone(&frames),
             pad: pad.clone(),
+            mouse: mouse.clone(),
             port_mask: port_mask.clone(),
             rumble: rumble.clone(),
+            fast_forward: fast_forward.clone(),
+            accessories: accessories.clone(),
             waker: Arc::clone(&waker),
         };
         let thread = std::thread::Builder::new()
@@ -491,8 +884,11 @@ where
             ready: ready_rx,
             frames,
             pad,
+            mouse,
             port_mask,
             rumble,
+            fast_forward,
+            accessories,
             thread,
         })
     }
@@ -520,12 +916,24 @@ where
         &self.pad
     }
 
+    pub fn mouse(&self) -> &MouseDeltaLatch {
+        &self.mouse
+    }
+
     pub fn port_mask(&self) -> &ControllerPortMask {
         &self.port_mask
     }
 
     pub fn rumble_mask(&self) -> u8 {
         self.rumble.load_mask()
+    }
+
+    pub fn fast_forward(&self) -> &FastForwardLatch {
+        &self.fast_forward
+    }
+
+    pub fn accessories(&self) -> &AccessoryBridge {
+        &self.accessories
     }
 
     pub fn is_finished(&self) -> bool {
@@ -1094,5 +1502,88 @@ mod tests {
         assert_eq!(pif.port_state(1), PortState::Absent);
         assert!(!pif.rumble_active(1));
         assert!(pif.rumble_active(0));
+    }
+
+    #[test]
+    fn f3_mouse_quantization_is_deterministic_across_split_deltas_and_respects_targets() {
+        let latch = MouseDeltaLatch::default();
+        let stick_cfg = MouseRoutingConfig {
+            target: MouseRoutingTarget::AnalogStick,
+            sensitivity: 1.0,
+            invert_x: false,
+            invert_y: false,
+            deadzone_px: 0.0,
+        };
+        latch.store_config(stick_cfg);
+
+        // One 24px right + 12px up move in a single event vs four 6px / 3px micro-events
+        // produces the exact same quantized delta and N64 stick output.
+        latch.push_raw_delta(24.0, -12.0);
+        let single = latch.take_quantized_delta();
+        for _ in 0..4 {
+            latch.push_raw_delta(6.0, -3.0);
+        }
+        let split = latch.take_quantized_delta();
+        assert_eq!(single, split);
+        assert_eq!(
+            quantize_mouse_input(single.0, single.1, stick_cfg),
+            (0, STICK_FULL, STICK_FULL / 2)
+        );
+        // Draining again with no motion returns neutral.
+        assert_eq!(latch.take_quantized_delta(), (0, 0));
+
+        // C-button routing respects deadzone, sensitivity, and axis invert.
+        let c_cfg = MouseRoutingConfig {
+            target: MouseRoutingTarget::CButtons,
+            sensitivity: 1.0,
+            invert_x: true,
+            invert_y: false,
+            deadzone_px: 2.0,
+        };
+        assert_eq!(
+            quantize_mouse_input(2 * MOUSE_DELTA_SCALE, 0, c_cfg),
+            (0, 0, 0),
+            "motion within deadzone produces no C-button"
+        );
+        assert_eq!(
+            quantize_mouse_input(5 * MOUSE_DELTA_SCALE, -5 * MOUSE_DELTA_SCALE, c_cfg),
+            (BTN_CLEFT | BTN_CUP, 0, 0)
+        );
+
+        // Clearing on capture release drops pending motion immediately.
+        latch.push_raw_delta(50.0, 50.0);
+        latch.clear();
+        assert_eq!(latch.take_quantized_delta(), (0, 0));
+
+        // Merging saturates within N64 +/-STICK_FULL bounds.
+        assert_eq!(
+            merge_pad_and_mouse((0x8000, 60, -60), (BTN_CUP, 50, -50)),
+            (0x8000 | BTN_CUP, STICK_FULL, -STICK_FULL)
+        );
+    }
+
+    #[test]
+    fn f7_fast_forward_latch_blocks_netplay_recording_and_diagnostics() {
+        let ff = FastForwardLatch::default();
+        assert!(ff.block_reason().is_eligible());
+
+        ff.set_requested(true);
+        assert!(ff.is_requested_and_eligible());
+        ff.set_active(true);
+        assert!(ff.is_active());
+
+        // Switching into a blocked mode clears active immediately and refuses activation.
+        for reason in [
+            FastForwardBlockReason::Netplay,
+            FastForwardBlockReason::Recording,
+            FastForwardBlockReason::Diagnostics,
+        ] {
+            ff.set_block_reason(reason);
+            assert!(!ff.is_active());
+            assert!(!ff.is_requested_and_eligible());
+            ff.set_active(true);
+            assert!(!ff.is_active());
+            assert!(reason.reason_text().is_some());
+        }
     }
 }

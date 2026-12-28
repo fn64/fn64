@@ -3,8 +3,9 @@
 use egui::{CornerRadius, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::model::{
-    CouchCommand, DrawerTab, EngineMode, ExportStatus, GameAspect, GameSnapshot,
-    InternalResolution, LatencyPresetChoice, LiveStats, PortOccupant, PresentModeOption, RoomPhase,
+    AccessoriesState, ControlsState, CouchCommand, DrawerTab, EngineMode, ExportStatus,
+    FastForwardHotkey, GameAspect, GameSnapshot, InternalResolution, LatencyPresetChoice,
+    LiveStats, MouseRouteMode, P1AccessoryChoice, PortOccupant, PresentModeOption, RoomPhase,
     TextureAction, ViewFilter, VisualPreset,
 };
 use super::room::{chat_composer, chat_lines, link_indicator, notice_card};
@@ -229,6 +230,14 @@ fn draw_couch_tab(
                 if draw_active_save_summary(ui, states, &mut state.save_cards, commands) {
                     open_saves = true;
                 }
+            }
+            if let Some(controls) = snapshot.controls {
+                ui.add_space(6.0);
+                draw_controls_section(ui, controls, commands);
+            }
+            if let Some(accessories) = snapshot.accessories.as_ref() {
+                ui.add_space(6.0);
+                draw_accessories_section(ui, accessories, commands);
             }
             ui.add_space(8.0);
             ui.label(
@@ -893,4 +902,379 @@ fn draw_export_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<
         };
         ui.label(RichText::new(text).color(color));
     });
+}
+
+fn draw_controls_section(
+    ui: &mut Ui,
+    controls: ControlsState<'_>,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let header = if controls.per_game_profile {
+        "CONTROLS · Per-Game"
+    } else {
+        "CONTROLS · Global"
+    };
+    egui::CollapsingHeader::new(RichText::new(header).small().strong().color(TEXT_MUTED))
+        .id_salt("fn64-drawer-controls")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let mut per_game = controls.per_game_profile;
+                if ui
+                    .add_enabled(
+                        controls.can_use_per_game,
+                        egui::Checkbox::new(&mut per_game, "Per-game profile"),
+                    )
+                    .changed()
+                {
+                    commands.push(CouchCommand::SetPerGameInputProfile(per_game));
+                }
+                if controls.per_game_profile && ui.small_button("Reset to Global").clicked() {
+                    commands.push(CouchCommand::SetPerGameInputProfile(false));
+                }
+            });
+            ui.small(if controls.per_game_profile {
+                "Overrides layer over global input.toml; omitted controls inherit global."
+            } else {
+                "Inheriting global input.toml."
+            });
+
+            section(ui, "RIGHT STICK -> C-BUTTONS");
+            let mut thresh_pct = (controls.right_stick_threshold * 100.0).round() as u8;
+            if ui
+                .add(egui::Slider::new(&mut thresh_pct, 15..=90).text("Threshold %"))
+                .changed()
+            {
+                commands.push(CouchCommand::SetRightStickThresholdPercent(thresh_pct));
+            }
+            let mut hyst_pct = (controls.right_stick_hysteresis * 100.0).round() as u8;
+            if ui
+                .add(egui::Slider::new(&mut hyst_pct, 0..=40).text("Hysteresis %"))
+                .changed()
+            {
+                commands.push(CouchCommand::SetRightStickHysteresisPercent(hyst_pct));
+            }
+            ui.horizontal_wrapped(|ui| {
+                let mut inv_x = controls.right_stick_invert_x;
+                if ui.checkbox(&mut inv_x, "Invert X").changed() {
+                    commands.push(CouchCommand::SetRightStickInvertX(inv_x));
+                }
+                let mut inv_y = controls.right_stick_invert_y;
+                if ui.checkbox(&mut inv_y, "Invert Y").changed() {
+                    commands.push(CouchCommand::SetRightStickInvertY(inv_y));
+                }
+            });
+
+            section(ui, "MOUSE ROUTING (OPT-IN)");
+            if let Some(mode) = segmented(
+                ui,
+                controls.mouse_mode,
+                &[
+                    (MouseRouteMode::Off, "Off"),
+                    (MouseRouteMode::CButtons, "C-Btns"),
+                    (MouseRouteMode::AnalogStick, "Stick"),
+                ],
+            ) {
+                commands.push(CouchCommand::SetMouseRouteMode(mode));
+            }
+            if controls.mouse_mode != MouseRouteMode::Off {
+                let mut sens_pct = (controls.mouse_sensitivity * 100.0).round() as u16;
+                if ui
+                    .add(egui::Slider::new(&mut sens_pct, 10..=500).text("Sensitivity %"))
+                    .changed()
+                {
+                    commands.push(CouchCommand::SetMouseSensitivityPercent(sens_pct));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let mut inv_x = controls.mouse_invert_x;
+                    if ui.checkbox(&mut inv_x, "Invert X").changed() {
+                        commands.push(CouchCommand::SetMouseInvertX(inv_x));
+                    }
+                    let mut inv_y = controls.mouse_invert_y;
+                    if ui.checkbox(&mut inv_y, "Invert Y").changed() {
+                        commands.push(CouchCommand::SetMouseInvertY(inv_y));
+                    }
+                });
+                let cap_note = if controls.mouse_captured {
+                    "Mouse captured (Esc, Tab, or focus loss releases)."
+                } else {
+                    "Close drawer (Tab) and click game to capture. Esc or focus loss releases."
+                };
+                ui.small(cap_note);
+            }
+
+            section(ui, "FAST-FORWARD (HOLD)");
+            if let Some(hotkey) = segmented(
+                ui,
+                controls.fast_forward_hotkey,
+                &[
+                    (FastForwardHotkey::Space, FastForwardHotkey::Space.label()),
+                    (
+                        FastForwardHotkey::Backquote,
+                        FastForwardHotkey::Backquote.label(),
+                    ),
+                    (FastForwardHotkey::F8, FastForwardHotkey::F8.label()),
+                    (
+                        FastForwardHotkey::Disabled,
+                        FastForwardHotkey::Disabled.label(),
+                    ),
+                ],
+            ) {
+                commands.push(CouchCommand::SetFastForwardHotkey(hotkey));
+            }
+            if let Some(reason) = controls.fast_forward_blocked {
+                ui.label(RichText::new(reason).small().color(AMBER));
+            } else if controls.fast_forward_active {
+                ui.label(
+                    RichText::new("Fast-forward active (audio muted).")
+                        .small()
+                        .color(EMERALD),
+                );
+            } else {
+                ui.small("Hold key to accelerate eligible offline play.");
+            }
+        });
+}
+
+fn draw_accessories_section(
+    ui: &mut Ui,
+    accessories: &AccessoriesState<'_>,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let header = format!("ACCESSORIES · P1 {}", accessories.active_p1.label());
+    egui::CollapsingHeader::new(RichText::new(header).small().strong().color(TEXT_MUTED))
+        .id_salt("fn64-drawer-accessories")
+        .default_open(false)
+        .show(ui, |ui| {
+            section(ui, "P1-P4 PORT MAP & RUMBLE");
+            for port in &accessories.ports {
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let dev = port.device_name.unwrap_or("Disconnected");
+                        ui.label(RichText::new(format!("P{}: {dev}", port.port)).strong());
+                    });
+                    let guest_motor = if port.guest_motor_active {
+                        "Guest motor: ON"
+                    } else {
+                        "Guest motor: Off"
+                    };
+                    let host_haptics = port.host_haptics.label();
+                    ui.label(
+                        RichText::new(format!("{guest_motor} · {host_haptics}"))
+                            .small()
+                            .color(if port.guest_motor_active {
+                                EMERALD
+                            } else {
+                                TEXT_MUTED
+                            }),
+                    );
+                    let test_label = if port.test_rumble_active {
+                        "Testing…"
+                    } else {
+                        "Test Rumble"
+                    };
+                    if ui
+                        .add_enabled(
+                            port.host_haptics.can_test() && !port.test_rumble_active,
+                            egui::Button::new(test_label).small(),
+                        )
+                        .clicked()
+                    {
+                        commands.push(CouchCommand::TestPortRumble { port: port.port });
+                    }
+                });
+            }
+
+            section(ui, "PORT 1 ACCESSORY (RESTART-SAFE)");
+            let locked = accessories.p1_locked_reason.is_some();
+            ui.add_enabled_ui(!locked, |ui| {
+                if let Some(choice) = segmented(
+                    ui,
+                    accessories.saved_p1,
+                    &[
+                        (
+                            P1AccessoryChoice::RumblePak,
+                            P1AccessoryChoice::RumblePak.label(),
+                        ),
+                        (
+                            P1AccessoryChoice::ControllerPak,
+                            P1AccessoryChoice::ControllerPak.label(),
+                        ),
+                        (P1AccessoryChoice::None, P1AccessoryChoice::None.label()),
+                    ],
+                ) {
+                    commands.push(CouchCommand::SetP1Accessory(choice));
+                }
+            });
+            if let Some(reason) = accessories.p1_locked_reason {
+                ui.label(RichText::new(reason).small().color(AMBER));
+            } else if accessories.p1_restart_required {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Active: {}. Restart to switch to {}.",
+                            accessories.active_p1.label(),
+                            accessories.saved_p1.label()
+                        ))
+                        .small()
+                        .color(AMBER),
+                    );
+                    if ui.small_button("Restart Now").clicked() {
+                        commands.push(CouchCommand::RestartForAccessory);
+                    }
+                });
+            }
+            ui.small("Transfer Pak hot-swapping is not available in this build.");
+
+            section(ui, "P1 CONTROLLER PAK BACKUPS");
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !accessories.pak_restore_busy,
+                        egui::Button::new("Refresh").small(),
+                    )
+                    .clicked()
+                {
+                    commands.push(CouchCommand::RefreshPakBackups);
+                }
+            });
+            if accessories.pak_backups.is_empty() {
+                ui.small("No Controller Pak recovery copies found for this game yet.");
+            } else {
+                for item in accessories.pak_backups {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} ({} KiB)", item.label, item.size_kib))
+                                .small(),
+                        );
+                        if ui
+                            .add_enabled(
+                                !accessories.pak_restore_busy && !locked,
+                                egui::Button::new("Restore").small(),
+                            )
+                            .clicked()
+                        {
+                            commands.push(CouchCommand::RestorePakBackup {
+                                file_name: item.file_name.to_owned(),
+                            });
+                        }
+                    });
+                }
+            }
+            if let Some(status) = accessories.pak_status {
+                ui.label(RichText::new(status).small().color(TEXT_MUTED));
+            }
+        });
+}
+
+#[cfg(test)]
+mod controls_and_accessories_tests {
+    use super::super::model::{
+        AccessoriesState, ControlsState, CouchCommand, FastForwardHotkey, GameSnapshot,
+        MouseRouteMode, P1AccessoryChoice, PakBackupItem, PortAccessoryStatus,
+        PortHapticCapability,
+    };
+    use super::super::ui::CouchUi;
+
+    fn extract_texts(frame: &super::super::ui::CouchFrame) -> Vec<String> {
+        let mut out = Vec::new();
+        for clipped in &frame.full_output.shapes {
+            collect_shape_text(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn collect_shape_text(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::epaint::Shape::Vec(list) => {
+                for s in list {
+                    collect_shape_text(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn f3_f7_f10_drawer_renders_controls_fast_forward_and_accessories_honestly() {
+        let mut ui = CouchUi::new();
+        let backups = [PakBackupItem {
+            file_name: "before-last-save.mpk",
+            label: "Before last save",
+            size_kib: 32,
+        }];
+        let snapshot = GameSnapshot {
+            controls: Some(ControlsState {
+                per_game_profile: true,
+                can_use_per_game: true,
+                right_stick_threshold: 0.55,
+                right_stick_hysteresis: 0.12,
+                right_stick_invert_x: false,
+                right_stick_invert_y: true,
+                mouse_mode: MouseRouteMode::CButtons,
+                mouse_sensitivity: 1.5,
+                mouse_invert_x: false,
+                mouse_invert_y: false,
+                mouse_captured: false,
+                fast_forward_hotkey: FastForwardHotkey::Space,
+                fast_forward_active: false,
+                fast_forward_blocked: Some("Fast-forward is unavailable during online netplay."),
+            }),
+            accessories: Some(AccessoriesState {
+                ports: [
+                    PortAccessoryStatus {
+                        port: 1,
+                        device_name: Some("Keyboard"),
+                        gamepad_connected: false,
+                        guest_connected: true,
+                        guest_motor_active: true,
+                        host_haptics: PortHapticCapability::NoGamepad,
+                        test_rumble_active: false,
+                    },
+                    PortAccessoryStatus {
+                        port: 2,
+                        device_name: Some("USB Pad"),
+                        gamepad_connected: true,
+                        guest_connected: true,
+                        guest_motor_active: false,
+                        host_haptics: PortHapticCapability::Supported,
+                        test_rumble_active: false,
+                    },
+                    PortAccessoryStatus {
+                        port: 3,
+                        device_name: None,
+                        ..Default::default()
+                    },
+                    PortAccessoryStatus {
+                        port: 4,
+                        device_name: None,
+                        ..Default::default()
+                    },
+                ],
+                active_p1: P1AccessoryChoice::RumblePak,
+                saved_p1: P1AccessoryChoice::ControllerPak,
+                p1_restart_required: true,
+                p1_locked_reason: None,
+                pak_backups: &backups,
+                pak_status: None,
+                pak_restore_busy: false,
+            }),
+            ..GameSnapshot::default()
+        };
+
+        let mut frame = ui.run_game((1280, 720), 1.0, &snapshot);
+        let texts = extract_texts(&frame);
+        frame.full_output.textures_delta.clear();
+        assert!(
+            texts.iter().any(|t| t.contains("CONTROLS · Per-Game")),
+            "expected controls header in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("ACCESSORIES · P1 Rumble Pak")),
+            "expected accessories header in {texts:?}"
+        );
+        assert!(frame.commands.is_empty() || frame.commands.iter().all(|c| !matches!(c, CouchCommand::RestorePakBackup { .. })));
+    }
 }

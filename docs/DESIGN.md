@@ -1101,7 +1101,49 @@ audio queue and FIFO `desired_maximum_frame_latency = 2` baseline verbatim) and
 concrete present modes reported by the active surface — never advertising VRR).
 V-Sync stays locked when the surface reports only V-Sync modes, and toggles
 `Immediate` only when actually supported. Standalone export remains unavailable
-in this build. The save chip is a guess unless
+in this build.
+
+**Per-game controls, right-stick tuning, and opt-in mouse routing (`input_map.rs`, `gamepad.rs`, `emulation_session.rs`).**
+Global input mappings remain in `input.toml`; optional sparse per-game profiles
+under `game_profiles."<rom-sha256>"` layer above global mappings by canonical
+normalized ROM SHA-256 identity, inherit every omitted field live from global,
+stay isolated across ROMs, and support one-click reset to global. Right-stick
+to C-button translation uses a per-port Schmitt trigger (`RightStickTracker`)
+with configurable activation threshold, release hysteresis, and X/Y axis
+inversion so diagonals stay crisp without boundary chatter. Opt-in relative
+mouse routing (`Off`, `C-Buttons`, or `Analog Stick`) quantizes raw motion
+deltas into fixed-point integer units (`1/16` px) inside `MouseDeltaLatch` and
+drains once per guest VI field at the existing input seam; capture
+(`MouseCaptureController`) strictly releases on window focus loss, Couch Drawer
+open, settings overlay open, `Escape`, or disabling mouse routing.
+
+**Local offline hold-to-fast-forward (`timing.rs`, `emulation_session.rs`, `main.rs`).**
+Eligible offline sessions accept a configurable hold-to-fast-forward hotkey
+(default `Space`, yielding automatically if bound to an N64 control). While
+held, guest execution order, `EmulatedInstant` advancement, and controller poll
+quantization remain unchanged while `fn64-emu` relaxes host wall-clock waits
+(`Schedule::Now`), throttles redundant presentation (`FastForwardPresentGate`),
+mutes host output gain, and drops/drains host PCM (`FastForwardAudioBackend`).
+Netplay / multiplayer rooms, active recordings, and deterministic capture or
+replay modes strictly refuse fast-forward with an explicit reason. Releasing
+fast-forward re-anchors `EmulatedWallClock` to `(emulated_now, wall_now)` and
+restarts the host audio ring so normal `1.0×` pacing resumes without catch-up
+bursts or stale audio.
+
+**Explicit accessory setup (`gamepad.rs`, `controller_pak.rs`, `cartridge_accessories.rs`).**
+The Couch Drawer's Accessories section exposes an explicit P1–P4 port map
+showing connected controller identity, live guest Rumble Pak motor state
+separately from host force-feedback capability (`HostHapticSupport`), and a
+host-only rumble test pulse per port. Port 1 accessory selection
+(`Rumble Pak`, `Controller Pak`, or `None`) persists restart-safely in
+`fn64.toml` (`p1-accessory` synchronized with `controller-pak`); live Transfer
+Pak hot-swapping is intentionally not exposed. A P1 Controller Pak backup
+browser lists fn64-managed recovery copies under `<sha256>.p1.copies/` and
+restores selected copies under the exclusive writer lock after validating the
+image, preserving the current pak as a new session copy, and read-back
+verifying so existing backups survive any failed operation.
+
+The save chip is a guess unless
 `fn64.toml` names one, so the save file is created on the guest's first write
 and a file of another device's size is refused (`cartridge_file.rs`). One window
 at a time plays a game that has a save file (`save_lock.rs`).

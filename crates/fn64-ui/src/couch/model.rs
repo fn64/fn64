@@ -642,6 +642,136 @@ pub struct Toast<'a> {
     pub failed: bool,
 }
 
+/// Destination for opt-in relative mouse routing on Port 1.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MouseRouteMode {
+    #[default]
+    Off,
+    CButtons,
+    AnalogStick,
+}
+
+/// Selectable hold-to-fast-forward keyboard hotkey presets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FastForwardHotkey {
+    #[default]
+    Space,
+    Backquote,
+    F8,
+    Disabled,
+}
+
+impl FastForwardHotkey {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Space => "Space",
+            Self::Backquote => "`",
+            Self::F8 => "F8",
+            Self::Disabled => "Off",
+        }
+    }
+}
+
+/// Per-game input profile, right-stick tuning, mouse routing, and fast-forward
+/// snapshot rendered in the Couch Drawer's Controls section.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ControlsState<'a> {
+    pub per_game_profile: bool,
+    pub can_use_per_game: bool,
+    pub right_stick_threshold: f32,
+    pub right_stick_hysteresis: f32,
+    pub right_stick_invert_x: bool,
+    pub right_stick_invert_y: bool,
+    pub mouse_mode: MouseRouteMode,
+    pub mouse_sensitivity: f32,
+    pub mouse_invert_x: bool,
+    pub mouse_invert_y: bool,
+    pub mouse_captured: bool,
+    pub fast_forward_hotkey: FastForwardHotkey,
+    pub fast_forward_active: bool,
+    pub fast_forward_blocked: Option<&'a str>,
+}
+
+/// Honest host physical haptic support on one controller port, strictly
+/// separate from guest N64 Rumble Pak motor state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PortHapticCapability {
+    #[default]
+    NoGamepad,
+    Supported,
+    Unsupported,
+    Failed,
+}
+
+impl PortHapticCapability {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NoGamepad => "No haptic device",
+            Self::Supported => "Host haptics ready",
+            Self::Unsupported => "No host haptics",
+            Self::Failed => "Host haptics failed",
+        }
+    }
+
+    pub const fn can_test(self) -> bool {
+        matches!(self, Self::Supported)
+    }
+}
+
+/// Explicit per-port hardware & rumble status in the Accessories port map.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PortAccessoryStatus<'a> {
+    pub port: u8,
+    pub device_name: Option<&'a str>,
+    pub gamepad_connected: bool,
+    pub guest_connected: bool,
+    pub guest_motor_active: bool,
+    pub host_haptics: PortHapticCapability,
+    pub test_rumble_active: bool,
+}
+
+/// Restart-safe Port 1 accessory selection (Transfer Pak hot-swapping is not
+/// exposed here).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum P1AccessoryChoice {
+    #[default]
+    RumblePak,
+    ControllerPak,
+    None,
+}
+
+impl P1AccessoryChoice {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RumblePak => "Rumble Pak",
+            Self::ControllerPak => "Controller Pak",
+            Self::None => "None",
+        }
+    }
+}
+
+/// One P1 Controller Pak recovery copy shown in the backup browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PakBackupItem<'a> {
+    pub file_name: &'a str,
+    pub label: &'a str,
+    pub size_kib: u32,
+}
+
+/// Explicit P1–P4 port map, P1 restart-safe accessory selector, and P1
+/// Controller Pak backup browser snapshot.
+#[derive(Debug, Clone, Default)]
+pub struct AccessoriesState<'a> {
+    pub ports: [PortAccessoryStatus<'a>; 4],
+    pub active_p1: P1AccessoryChoice,
+    pub saved_p1: P1AccessoryChoice,
+    pub p1_restart_required: bool,
+    pub p1_locked_reason: Option<&'a str>,
+    pub pak_backups: &'a [PakBackupItem<'a>],
+    pub pak_status: Option<&'a str>,
+    pub pak_restore_busy: bool,
+}
+
 /// Immutable host state rendered by [`super::CouchUi::run_game`].
 #[derive(Debug, Clone, Default)]
 pub struct GameSnapshot<'a> {
@@ -675,6 +805,10 @@ pub struct GameSnapshot<'a> {
     /// Live performance & presentation-scale telemetry pinned in the side panel.
     /// When `None`, the Couch tab renders the legacy single-line telemetry pill.
     pub live_stats: Option<LiveStats<'a>>,
+    /// Per-game controls, right-stick tuning, mouse routing, and fast-forward.
+    pub controls: Option<ControlsState<'a>>,
+    /// Explicit P1–P4 port map, rumble tests, P1 accessory choice, and pak backups.
+    pub accessories: Option<AccessoriesState<'a>>,
 }
 
 /// Typed user actions from either Couch view.
@@ -770,4 +904,30 @@ pub enum CouchCommand {
     ExportStandaloneApp,
     /// Recompute the game viewport.
     SetDrawerOpen(bool),
+    /// Enable (`true`) or reset-to-global (`false`) the active game's controller profile.
+    SetPerGameInputProfile(bool),
+    /// Right-stick C-button threshold as a percentage (`15..=90`).
+    SetRightStickThresholdPercent(u8),
+    /// Right-stick C-button release hysteresis as a percentage (`0..=40`).
+    SetRightStickHysteresisPercent(u8),
+    SetRightStickInvertX(bool),
+    SetRightStickInvertY(bool),
+    SetMouseRouteMode(MouseRouteMode),
+    /// Mouse routing sensitivity as a percentage (`10..=500`, `100` = 1.0×).
+    SetMouseSensitivityPercent(u16),
+    SetMouseInvertX(bool),
+    SetMouseInvertY(bool),
+    SetFastForwardHotkey(FastForwardHotkey),
+    /// Trigger a short host-only haptic test pulse on 1-based port `1..=4`.
+    TestPortRumble {
+        port: u8,
+    },
+    /// Persist restart-safe Port 1 accessory selection (`Rumble Pak` / `Controller Pak` / `None`).
+    SetP1Accessory(P1AccessoryChoice),
+    /// Restart the session to apply a pending Port 1 accessory or restored pak.
+    RestartForAccessory,
+    RefreshPakBackups,
+    RestorePakBackup {
+        file_name: String,
+    },
 }

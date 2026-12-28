@@ -24,16 +24,18 @@ use crate::save_lock::{in_use, IN_USE};
 use crate::save_states::SaveStateBoard;
 use crate::video_config::RenderResolution;
 use fn64_ui::couch::{
-    CouchCommand, EngineMode, GameAspect, InternalResolution, NativeStatus, StateSlot,
+    AccessoriesState, ControlsState, CouchCommand, EngineMode, FastForwardHotkey, GameAspect,
+    InternalResolution, MouseRouteMode, NativeStatus, P1AccessoryChoice, PakBackupItem,
+    PortAccessoryStatus, PortHapticCapability, StateSlot,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::KeyCode;
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 mod textures;
 
@@ -124,6 +126,15 @@ pub(super) struct WindowApp {
     needs_every_presentation: bool,
     pad: PadState,
     config: InputConfig,
+    mouse_capture: crate::input_map::MouseCaptureController,
+    fast_forward_held: bool,
+    fast_forward_block_notified: bool,
+    config_dir_override: Option<std::path::PathBuf>,
+    active_p1_accessory: crate::cartridge_accessories::PortOneAccessory,
+    saved_p1_accessory: crate::cartridge_accessories::PortOneAccessory,
+    pak_backups: Vec<crate::controller_pak::PakBackupEntry>,
+    pak_backup_status: Option<String>,
+    pak_restore_busy: bool,
     video: crate::video_config::VideoConfig,
     presets: crate::video_config::PresetHistory,
     textures: Option<textures::TextureFolder>,
@@ -308,7 +319,23 @@ impl WindowApp {
         if let Some(controls) = ready.audio_controls.as_ref() {
             audio.apply_to(controls, true);
         }
-        let config = InputConfig::load_in(ready.config_dir_override.as_deref());
+        let mut config = InputConfig::load_in(ready.config_dir_override.as_deref());
+        config.set_active_game(ready.video.rom_sha.clone());
+        session
+            .mouse()
+            .store_config(config.effective_mouse_routing());
+        let active_p1_accessory = crate::cartridge_accessories::PortOneAccessory::decode(
+            session.accessories().active_p1_code(),
+        );
+        let profile_paths = crate::profile_paths::ProfilePaths::from_config_override(
+            ready.config_dir_override.as_deref(),
+        );
+        let pak_backups = ready
+            .video
+            .rom_sha
+            .as_deref()
+            .and_then(|sha| crate::controller_pak::list_backups(profile_paths.saves_dir(), sha).ok())
+            .unwrap_or_default();
         #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
         let recording = checked_pads.is_some();
         #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
@@ -327,13 +354,17 @@ impl WindowApp {
             needs_every_presentation: ready.needs_every_presentation,
             pad: PadState::new(),
             config,
+            mouse_capture: crate::input_map::MouseCaptureController::new(),
+            fast_forward_held: false,
+            fast_forward_block_notified: false,
+            config_dir_override: ready.config_dir_override.clone(),
+            active_p1_accessory,
+            saved_p1_accessory: active_p1_accessory,
+            pak_backups,
+            pak_backup_status: None,
+            pak_restore_busy: false,
             presets: Default::default(),
-            textures: textures::TextureFolder::new(
-                &ready.video,
-                &crate::profile_paths::ProfilePaths::from_config_override(
-                    ready.config_dir_override.as_deref(),
-                ),
-            ),
+            textures: textures::TextureFolder::new(&ready.video, &profile_paths),
             video: ready.video,
             audio,
             audio_controls: ready.audio_controls,
@@ -638,6 +669,99 @@ impl WindowApp {
         }
     }
 
+    fn drawer_visible(&mut self) -> bool {
+        self.presenter
+            .as_mut()
+            .and_then(Presenter::dock_mut)
+            .as_deref()
+            .is_some_and(CouchDock::visible)
+    }
+
+    fn apply_cursor_capture_to_window(&self, captured: bool) -> bool {
+        let Some(window) = self.window.as_ref() else {
+            return false;
+        };
+        if captured {
+            let grabbed = window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
+            if grabbed.is_ok() {
+                window.set_cursor_visible(false);
+                true
+            } else {
+                false
+            }
+        } else {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            window.set_cursor_visible(true);
+            false
+        }
+    }
+
+    fn release_mouse_capture(&mut self) {
+        self.apply_cursor_capture_to_window(false);
+        if let Some(session) = &self.session {
+            session.mouse().clear();
+        }
+    }
+
+    fn reconcile_mouse_capture(&mut self) {
+        let drawer_visible = self.drawer_visible();
+        let target = self.config.effective_mouse_routing().target;
+        if self
+            .mouse_capture
+            .reconcile(target, self.window_focused, self.overlay.open, drawer_visible)
+            .is_some()
+        {
+            self.release_mouse_capture();
+        }
+    }
+
+    fn effective_fast_forward_block_reason(&mut self) -> Option<&'static str> {
+        let in_room = self
+            .presenter
+            .as_mut()
+            .and_then(Presenter::dock_mut)
+            .as_deref()
+            .is_some_and(CouchDock::in_room);
+        if in_room {
+            return crate::emulation_session::FastForwardBlockReason::Netplay.reason_text();
+        }
+        self.session
+            .as_ref()
+            .and_then(|s| s.fast_forward().block_reason().reason_text())
+    }
+
+    fn set_fast_forward_held(&mut self, held: bool) {
+        let allowed = held && self.effective_fast_forward_block_reason().is_none();
+        if self.fast_forward_held == allowed {
+            return;
+        }
+        self.fast_forward_held = allowed;
+        if let Some(session) = &self.session {
+            session.fast_forward().set_requested(allowed);
+        }
+        // Wake fn64-emu immediately if it is sleeping on a normal field deadline.
+        self.invalidate_present_cache();
+        self.request_redraw_if_visible();
+    }
+
+    fn refresh_pak_backups(&mut self) {
+        let Some(sha) = self.video.rom_sha.as_deref() else {
+            self.pak_backups.clear();
+            return;
+        };
+        let paths = crate::profile_paths::ProfilePaths::from_config_override(
+            self.config_dir_override.as_deref(),
+        );
+        match crate::controller_pak::list_backups(paths.saves_dir(), sha) {
+            Ok(list) => self.pak_backups = list,
+            Err(err) => {
+                self.pak_backup_status = Some(format!("Cannot list backups: {err}"));
+            }
+        }
+    }
+
     fn merged_input(&self) -> (u16, i8, i8) {
         if self.overlay.open {
             return (0, 0, 0);
@@ -655,7 +779,38 @@ impl WindowApp {
     /// Publish everything `fn64-emu` reads from this side after a handler
     /// may have changed it: the pad level, the UI state, the video settings.
     fn sync(&mut self) {
+        self.reconcile_mouse_capture();
+        if self.fast_forward_held && self.effective_fast_forward_block_reason().is_some() {
+            self.set_fast_forward_held(false);
+        }
+        let restore_done = self
+            .session
+            .as_ref()
+            .and_then(|session| session.accessories().take_pak_restore_result());
+        if let Some(result) = restore_done {
+            self.pak_restore_busy = false;
+            match result {
+                Ok(name) => {
+                    self.refresh_pak_backups();
+                    let msg = format!("Restored backup {name}. Restart to reload cleanly.");
+                    self.pak_backup_status = Some(msg.clone());
+                    self.save_states.post(msg, false);
+                }
+                Err(err) => {
+                    let msg = format!("Controller Pak restore failed: {err}");
+                    self.pak_backup_status = Some(msg.clone());
+                    self.save_states.post(msg, true);
+                }
+            }
+            self.request_redraw_if_visible();
+        }
         if let Some(session) = &self.session {
+            session
+                .mouse()
+                .store_config(self.config.effective_mouse_routing());
+            session
+                .fast_forward()
+                .set_requested(self.fast_forward_held);
             session
                 .port_mask()
                 .store_mask(self.gamepads.connected_port_mask());
@@ -1073,6 +1228,7 @@ impl WindowApp {
             return;
         };
         dock.set_suspended(self.overlay.open);
+        let dock_in_room = dock.in_room();
         let textures_snap = self
             .textures
             .as_mut()
@@ -1124,6 +1280,87 @@ impl WindowApp {
             .audio_controls
             .as_ref()
             .map(fn64_audio::AudioPresentationControls::underrun_events);
+        let rs = self.config.effective_right_stick();
+        let mr = self.config.effective_mouse_routing();
+        let ff_blocked = if dock_in_room {
+            crate::emulation_session::FastForwardBlockReason::Netplay.reason_text()
+        } else {
+            self.session
+                .as_ref()
+                .and_then(|s| s.fast_forward().block_reason().reason_text())
+        };
+        let ff_active = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.fast_forward().is_active());
+        let controls = ControlsState {
+            per_game_profile: self.config.has_active_game_profile(),
+            can_use_per_game: self.config.active_game_id().is_some(),
+            right_stick_threshold: rs.threshold,
+            right_stick_hysteresis: rs.hysteresis,
+            right_stick_invert_x: rs.invert_x,
+            right_stick_invert_y: rs.invert_y,
+            mouse_mode: match mr.target {
+                crate::input_map::MouseRoutingTarget::Off => MouseRouteMode::Off,
+                crate::input_map::MouseRoutingTarget::CButtons => MouseRouteMode::CButtons,
+                crate::input_map::MouseRoutingTarget::AnalogStick => MouseRouteMode::AnalogStick,
+            },
+            mouse_sensitivity: mr.sensitivity,
+            mouse_invert_x: mr.invert_x,
+            mouse_invert_y: mr.invert_y,
+            mouse_captured: self.mouse_capture.is_captured(),
+            fast_forward_hotkey: key_to_fast_forward_hotkey(self.config.fast_forward_key),
+            fast_forward_active: ff_active,
+            fast_forward_blocked: ff_blocked,
+        };
+        let port_reports = self.gamepads.port_hardware_reports(Instant::now());
+        let ui_ports = std::array::from_fn(|i| {
+            let r = &port_reports[i];
+            PortAccessoryStatus {
+                port: r.port,
+                device_name: r.device_name.as_deref(),
+                gamepad_connected: r.gamepad_connected,
+                guest_connected: r.guest_connected,
+                guest_motor_active: r.guest_motor_active,
+                host_haptics: match r.host_haptic_support {
+                    crate::gamepad::HostHapticSupport::NoGamepad => PortHapticCapability::NoGamepad,
+                    crate::gamepad::HostHapticSupport::Supported => PortHapticCapability::Supported,
+                    crate::gamepad::HostHapticSupport::Unsupported => {
+                        PortHapticCapability::Unsupported
+                    }
+                    crate::gamepad::HostHapticSupport::Failed => PortHapticCapability::Failed,
+                },
+                test_rumble_active: r.test_rumble_active,
+            }
+        });
+        let pak_items: Vec<PakBackupItem<'_>> = self
+            .pak_backups
+            .iter()
+            .map(|entry| PakBackupItem {
+                file_name: entry.file_name.as_str(),
+                label: entry.label.as_str(),
+                size_kib: entry.size_bytes.div_ceil(1024) as u32,
+            })
+            .collect();
+        let p1_locked_reason = if in_match || dock_in_room {
+            Some("Leave the online match to change Port 1 accessories.")
+        } else if recording_active {
+            Some("Port 1 accessory changes are disabled while recording.")
+        } else if self.video.rom_sha.is_none() {
+            Some("Per-game accessory settings need a ROM identity.")
+        } else {
+            None
+        };
+        let accessories = AccessoriesState {
+            ports: ui_ports,
+            active_p1: to_ui_p1_accessory(self.active_p1_accessory),
+            saved_p1: to_ui_p1_accessory(self.saved_p1_accessory),
+            p1_restart_required: self.saved_p1_accessory != self.active_p1_accessory,
+            p1_locked_reason,
+            pak_backups: &pak_items,
+            pak_status: self.pak_backup_status.as_deref(),
+            pak_restore_busy: self.pak_restore_busy,
+        };
         let (commands, repaint) = presenter.run_dock(
             (size.width.max(1), size.height.max(1)),
             scale,
@@ -1154,6 +1391,8 @@ impl WindowApp {
                 negotiated_present_mode,
                 max_frame_latency,
                 supported_present_modes: &supported_present_modes,
+                controls: Some(controls),
+                accessories: Some(accessories),
             },
         );
         if repaint {
@@ -1223,6 +1462,12 @@ impl WindowApp {
                 return;
             }
             CouchCommand::SetDrawerOpen(open) => {
+                if open && self.mouse_capture.on_drawer_visibility_changed(true) {
+                    self.release_mouse_capture();
+                }
+                if open {
+                    self.set_fast_forward_held(false);
+                }
                 self.invalidate_present_cache();
                 self.note_auto_scale_viewport(Instant::now());
                 #[cfg(not(fn64_game_linked))]
@@ -1396,6 +1641,162 @@ impl WindowApp {
             CouchCommand::RedoLoad => self.dispatch_redo_load(),
             CouchCommand::ExportStandaloneApp => {
                 self.couch_note("Standalone export is not available yet.");
+            }
+            CouchCommand::SetPerGameInputProfile(enabled) => {
+                if enabled {
+                    self.config.enable_active_game_profile();
+                } else {
+                    self.config.reset_active_game_profile();
+                }
+                self.config.save();
+                self.reconcile_mouse_capture();
+            }
+            CouchCommand::SetRightStickThresholdPercent(pct) => {
+                let mut rs = self.config.effective_right_stick();
+                rs.threshold = f32::from(pct) / 100.0;
+                self.config.set_right_stick(rs);
+                self.config.save();
+            }
+            CouchCommand::SetRightStickHysteresisPercent(pct) => {
+                let mut rs = self.config.effective_right_stick();
+                rs.hysteresis = f32::from(pct) / 100.0;
+                self.config.set_right_stick(rs);
+                self.config.save();
+            }
+            CouchCommand::SetRightStickInvertX(inv) => {
+                let mut rs = self.config.effective_right_stick();
+                rs.invert_x = inv;
+                self.config.set_right_stick(rs);
+                self.config.save();
+            }
+            CouchCommand::SetRightStickInvertY(inv) => {
+                let mut rs = self.config.effective_right_stick();
+                rs.invert_y = inv;
+                self.config.set_right_stick(rs);
+                self.config.save();
+            }
+            CouchCommand::SetMouseRouteMode(mode) => {
+                let mut mr = self.config.effective_mouse_routing();
+                mr.target = match mode {
+                    MouseRouteMode::Off => crate::input_map::MouseRoutingTarget::Off,
+                    MouseRouteMode::CButtons => crate::input_map::MouseRoutingTarget::CButtons,
+                    MouseRouteMode::AnalogStick => crate::input_map::MouseRoutingTarget::AnalogStick,
+                };
+                self.config.set_mouse_routing(mr);
+                self.config.save();
+                self.reconcile_mouse_capture();
+            }
+            CouchCommand::SetMouseSensitivityPercent(pct) => {
+                let mut mr = self.config.effective_mouse_routing();
+                mr.sensitivity = f32::from(pct) / 100.0;
+                self.config.set_mouse_routing(mr);
+                self.config.save();
+            }
+            CouchCommand::SetMouseInvertX(inv) => {
+                let mut mr = self.config.effective_mouse_routing();
+                mr.invert_x = inv;
+                self.config.set_mouse_routing(mr);
+                self.config.save();
+            }
+            CouchCommand::SetMouseInvertY(inv) => {
+                let mut mr = self.config.effective_mouse_routing();
+                mr.invert_y = inv;
+                self.config.set_mouse_routing(mr);
+                self.config.save();
+            }
+            CouchCommand::SetFastForwardHotkey(hotkey) => {
+                self.set_fast_forward_held(false);
+                self.config.fast_forward_key = fast_forward_hotkey_to_key(hotkey);
+                self.config.save();
+            }
+            CouchCommand::TestPortRumble { port } => {
+                if let Some(index) = port.checked_sub(1).map(usize::from) {
+                    let outcome = self.gamepads.trigger_rumble_test(index, Instant::now());
+                    self.couch_note(&outcome.message(port));
+                }
+            }
+            CouchCommand::SetP1Accessory(choice) => {
+                let accessory = from_ui_p1_accessory(choice);
+                let Some(sha) = self.video.rom_sha.clone() else {
+                    self.couch_note("Port 1 accessory choice requires a ROM identity.");
+                    return;
+                };
+                match crate::cartridge_accessories::save_p1_accessory(
+                    self.config_dir_override.as_deref(),
+                    &sha,
+                    accessory,
+                ) {
+                    Ok(()) => {
+                        self.saved_p1_accessory = accessory;
+                        if let Some(ts) = self.title_settings.as_mut() {
+                            ts.set_and_apply(
+                                "controller-pak",
+                                fn64_ui::SettingValue::Bool(
+                                    accessory
+                                        == crate::cartridge_accessories::PortOneAccessory::ControllerPak,
+                                ),
+                                &mut self.video,
+                                false,
+                            );
+                        }
+                        if accessory != self.active_p1_accessory {
+                            self.couch_note(&format!(
+                                "Saved Port 1 accessory ({}). Restart to apply.",
+                                accessory.label()
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        self.couch_note(&format!("Cannot save Port 1 accessory: {err}"));
+                    }
+                }
+            }
+            CouchCommand::RestartForAccessory => {
+                self.restart("restart-accessory", None);
+            }
+            CouchCommand::RefreshPakBackups => {
+                self.refresh_pak_backups();
+            }
+            CouchCommand::RestorePakBackup { file_name } => {
+                let Some(sha) = self.video.rom_sha.clone() else {
+                    self.pak_backup_status = Some("No ROM identity for backup restore.".to_owned());
+                    return;
+                };
+                let mounted = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.accessories().is_pak_mounted());
+                if mounted {
+                    if let Some(session) = &self.session {
+                        self.pak_restore_busy = true;
+                        self.pak_backup_status = Some(format!("Restoring {file_name}…"));
+                        session.accessories().request_pak_restore(file_name);
+                        self.invalidate_present_cache();
+                    }
+                } else {
+                    let paths = crate::profile_paths::ProfilePaths::from_config_override(
+                        self.config_dir_override.as_deref(),
+                    );
+                    match crate::controller_pak::restore_backup_offline(
+                        paths.saves_dir(),
+                        &sha,
+                        &file_name,
+                    ) {
+                        Ok(_) => {
+                            self.refresh_pak_backups();
+                            let msg = format!(
+                                "Restored {file_name}. Select Controller Pak and restart to use it."
+                            );
+                            self.pak_backup_status = Some(msg.clone());
+                            self.save_states.post(msg, false);
+                        }
+                        Err(err) => {
+                            let msg = format!("Controller Pak restore failed: {err}");
+                            self.pak_backup_status = Some(msg.clone());
+                            self.save_states.post(msg, true);
+                        }
+                    }
+                }
             }
             // Mute state lives in the dock (there is no voice chat to mute);
             // the rest are home-view commands.
@@ -1704,6 +2105,12 @@ impl WindowApp {
             WindowEvent::DroppedFile(path) => self.switch_rom(path),
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
+                if self.mouse_capture.on_focus_changed(focused) {
+                    self.release_mouse_capture();
+                }
+                if !focused {
+                    self.set_fast_forward_held(false);
+                }
                 if let Some(reason) = reconcile_pad_for_window_event(&mut self.pad, &self.config, &event) {
                     let (b, sx, sy) = self.pad.resolve();
                     println!(
@@ -1712,6 +2119,26 @@ impl WindowApp {
                 }
                 if let Some(controls) = self.audio_controls.as_ref() {
                     self.audio.apply_to(controls, focused);
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let drawer_visible = self.drawer_visible();
+                let target = self.config.effective_mouse_routing().target;
+                if self.mouse_capture.try_engage(
+                    target,
+                    self.window_focused,
+                    self.overlay.open,
+                    drawer_visible,
+                ) && !self.apply_cursor_capture_to_window(true)
+                {
+                    let _ = self
+                        .mouse_capture
+                        .on_routing_target_changed(crate::input_map::MouseRoutingTarget::Off);
+                    self.release_mouse_capture();
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -1892,6 +2319,10 @@ impl WindowApp {
             if self.overlay.open {
                 // Keys held at open would otherwise stay latched into the game.
                 self.pad.clear();
+                self.set_fast_forward_held(false);
+                if self.mouse_capture.on_overlay_visibility_changed(true) {
+                    self.release_mouse_capture();
+                }
             }
             return;
         }
@@ -1924,6 +2355,11 @@ impl WindowApp {
             return;
         }
         if code == KeyCode::Escape && pressed {
+            if self.mouse_capture.on_escape_pressed() {
+                self.release_mouse_capture();
+                self.request_redraw_if_visible();
+                return;
+            }
             // A bounded census run must end at its pump budget and nowhere
             // else: a keystroke typed at a terminal once truncated four runs
             // of a measurement matrix into plausible short logs.
@@ -1936,6 +2372,26 @@ impl WindowApp {
             }
             println!("[fn64-shell] Esc pressed -- exiting");
             self.close("escape-key");
+            return;
+        }
+        if !self.overlay.open && self.config.effective_fast_forward_key() == Some(code) {
+            if pressed {
+                if let Some(reason) = self.effective_fast_forward_block_reason() {
+                    self.set_fast_forward_held(false);
+                    if !self.fast_forward_block_notified {
+                        self.fast_forward_block_notified = true;
+                        self.save_states.post(reason.to_owned(), true);
+                        self.couch_note(reason);
+                        self.request_redraw_if_visible();
+                    }
+                } else {
+                    self.fast_forward_block_notified = false;
+                    self.set_fast_forward_held(true);
+                }
+            } else {
+                self.fast_forward_block_notified = false;
+                self.set_fast_forward_held(false);
+            }
             return;
         }
         if self.pad.apply(&self.config, code, pressed) {
@@ -2197,6 +2653,48 @@ fn initially_occluded(window: &Window) -> bool {
     window.is_visible() == Some(false) || window.is_minimized() == Some(true)
 }
 
+fn key_to_fast_forward_hotkey(key: Option<KeyCode>) -> FastForwardHotkey {
+    match key {
+        Some(KeyCode::Space) => FastForwardHotkey::Space,
+        Some(KeyCode::Backquote) => FastForwardHotkey::Backquote,
+        Some(KeyCode::F8) => FastForwardHotkey::F8,
+        _ => FastForwardHotkey::Disabled,
+    }
+}
+
+fn fast_forward_hotkey_to_key(hotkey: FastForwardHotkey) -> Option<KeyCode> {
+    match hotkey {
+        FastForwardHotkey::Space => Some(KeyCode::Space),
+        FastForwardHotkey::Backquote => Some(KeyCode::Backquote),
+        FastForwardHotkey::F8 => Some(KeyCode::F8),
+        FastForwardHotkey::Disabled => None,
+    }
+}
+
+fn to_ui_p1_accessory(
+    accessory: crate::cartridge_accessories::PortOneAccessory,
+) -> P1AccessoryChoice {
+    match accessory {
+        crate::cartridge_accessories::PortOneAccessory::RumblePak => P1AccessoryChoice::RumblePak,
+        crate::cartridge_accessories::PortOneAccessory::ControllerPak => {
+            P1AccessoryChoice::ControllerPak
+        }
+        crate::cartridge_accessories::PortOneAccessory::None => P1AccessoryChoice::None,
+    }
+}
+
+fn from_ui_p1_accessory(
+    choice: P1AccessoryChoice,
+) -> crate::cartridge_accessories::PortOneAccessory {
+    match choice {
+        P1AccessoryChoice::RumblePak => crate::cartridge_accessories::PortOneAccessory::RumblePak,
+        P1AccessoryChoice::ControllerPak => {
+            crate::cartridge_accessories::PortOneAccessory::ControllerPak
+        }
+        P1AccessoryChoice::None => crate::cartridge_accessories::PortOneAccessory::None,
+    }
+}
+
 impl ApplicationHandler<SessionEvent> for WindowApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.handle_resumed(event_loop);
@@ -2210,6 +2708,21 @@ impl ApplicationHandler<SessionEvent> for WindowApp {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         self.handle_window_event(event_loop, event);
         self.sync();
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            if self.mouse_capture.is_captured() && self.window_focused && !self.overlay.open {
+                if let Some(session) = &self.session {
+                    session.mouse().push_raw_delta(dx, dy);
+                }
+            }
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {

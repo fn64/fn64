@@ -2,11 +2,122 @@
 //! starts with. The table is data taken from ares; see its header.
 
 use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
 
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
 use sha2::{Digest, Sha256};
 
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
 const TABLE: &str = include_str!("../data/cartridge-accessories.txt");
 
+/// Restart-safe accessory configuration for controller port 1.
+///
+/// Transfer Pak hot-swapping is intentionally not exposed here (deferred to M7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PortOneAccessory {
+    RumblePak,
+    ControllerPak,
+    None,
+}
+
+impl PortOneAccessory {
+    pub const fn as_toml_str(self) -> &'static str {
+        match self {
+            Self::RumblePak => "rumble-pak",
+            Self::ControllerPak => "controller-pak",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse_toml_str(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "rumble-pak" => Some(Self::RumblePak),
+            "controller-pak" => Some(Self::ControllerPak),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RumblePak => "Rumble Pak",
+            Self::ControllerPak => "Controller Pak",
+            Self::None => "None",
+        }
+    }
+
+    pub const fn encode(self) -> u8 {
+        match self {
+            Self::RumblePak => 0,
+            Self::ControllerPak => 1,
+            Self::None => 2,
+        }
+    }
+
+    pub const fn decode(code: u8) -> Self {
+        match code {
+            1 => Self::ControllerPak,
+            2 => Self::None,
+            _ => Self::RumblePak,
+        }
+    }
+}
+
+/// Optional `p1-accessory` in `[game."<sha256>".settings]` selecting Rumble Pak,
+/// Controller Pak, or None for port 1 on boot (restart-safe). Consumed before
+/// declarative title settings validation.
+pub fn take_p1_accessory(settings: &mut BTreeMap<String, toml::Value>) -> Option<PortOneAccessory> {
+    settings.remove("p1-accessory").map(|value| {
+        value
+            .as_str()
+            .and_then(PortOneAccessory::parse_toml_str)
+            .unwrap_or_else(|| {
+                panic!(
+                    "fn64: p1-accessory must be \"rumble-pak\", \"controller-pak\", or \"none\", got {value}"
+                )
+            })
+    })
+}
+
+/// Resolve the active port 1 accessory from an optional explicit `p1-accessory`
+/// setting and the effective `controller-pak` boolean setting.
+pub const fn resolve_p1_accessory(
+    explicit: Option<PortOneAccessory>,
+    controller_pak_enabled: bool,
+) -> PortOneAccessory {
+    if controller_pak_enabled {
+        PortOneAccessory::ControllerPak
+    } else if matches!(explicit, Some(PortOneAccessory::None)) {
+        PortOneAccessory::None
+    } else {
+        PortOneAccessory::RumblePak
+    }
+}
+
+/// Persist a restart-safe port 1 accessory choice into `fn64.toml` under
+/// `[game.<rom_sha256>.settings]`, keeping `p1-accessory` and `controller-pak`
+/// synchronized for netplay admission and legacy settings consumers.
+pub fn save_p1_accessory(
+    config_dir: Option<&Path>,
+    rom_sha256: &str,
+    accessory: PortOneAccessory,
+) -> io::Result<()> {
+    crate::video_config::save_title_setting(
+        config_dir,
+        rom_sha256,
+        "p1-accessory",
+        &fn64_ui::SettingValue::Enum(accessory.as_toml_str().to_owned()),
+    )?;
+    crate::video_config::save_title_setting(
+        config_dir,
+        rom_sha256,
+        "controller-pak",
+        &fn64_ui::SettingValue::Bool(accessory == PortOneAccessory::ControllerPak),
+    )
+}
+
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Accessories {
     pub controller_pak: bool,
@@ -14,12 +125,14 @@ pub struct Accessories {
 }
 
 /// The accessory in port 1 when nobody has chosen one.
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartingAccessory {
     ControllerPak,
     RumblePak,
 }
 
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
 impl StartingAccessory {
     /// Prefer storage when the game can use either pak.
     pub fn for_cartridge(accessories: Option<Accessories>) -> Self {
@@ -35,6 +148,7 @@ impl StartingAccessory {
 
 /// Whether this launch gives port 1 a Controller Pak nobody asked for. A saved
 /// `controller-pak` choice always wins, either way.
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
 pub fn starts_with_controller_pak(
     knobs: &crate::cli::Knobs,
     saved_settings: &BTreeMap<String, toml::Value>,
@@ -46,6 +160,7 @@ pub fn starts_with_controller_pak(
 }
 
 /// A ROM header's cartridge code, region and revision.
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
 #[derive(Clone, Copy)]
 struct Cartridge {
     code: [u8; 3],
@@ -53,6 +168,7 @@ struct Cartridge {
     revision: u8,
 }
 
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
 impl Cartridge {
     fn read(rom: &[u8]) -> Option<Self> {
         let &[a, b, c, region, revision] = rom.get(0x3B..0x40)? else {
@@ -75,10 +191,12 @@ impl Cartridge {
 
 /// Look up a ROM image in native (z64) byte order. `None` is a cartridge the
 /// table does not list.
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
 pub fn for_rom(rom: &[u8]) -> Option<Accessories> {
     look_up(TABLE, &Cartridge::read(rom)?)
 }
 
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
 fn look_up(table: &str, cartridge: &Cartridge) -> Option<Accessories> {
     let key = cartridge.key();
     let mut best: Option<(usize, Accessories)> = None;
@@ -94,6 +212,7 @@ fn look_up(table: &str, cartridge: &Cartridge) -> Option<Accessories> {
     best.map(|(_, accessories)| accessories)
 }
 
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
 fn rows(table: &str) -> impl Iterator<Item = (&str, Option<u8>, Option<u8>, Accessories)> {
     table
         .lines()
@@ -103,6 +222,7 @@ fn rows(table: &str) -> impl Iterator<Item = (&str, Option<u8>, Option<u8>, Acce
         })
 }
 
+#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
 fn parse_row(line: &str) -> Option<(&str, Option<u8>, Option<u8>, Accessories)> {
     let mut fields = line.split(' ');
     let key = fields.next()?;
@@ -256,5 +376,49 @@ mod tests {
             assert!(!text.contains("fn64-shell"), "{}", manifest.display());
         }
         assert!(seen >= 3, "only {seen} tool manifests");
+    }
+
+    #[test]
+    fn f10_p1_accessory_selection_roundtrips_and_keeps_controller_pak_flag_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = "2".repeat(64);
+
+        for accessory in [
+            PortOneAccessory::ControllerPak,
+            PortOneAccessory::None,
+            PortOneAccessory::RumblePak,
+        ] {
+            save_p1_accessory(Some(dir.path()), &sha, accessory).unwrap();
+            let text = std::fs::read_to_string(dir.path().join("fn64.toml")).unwrap();
+            let root: toml::Table = toml::from_str(&text).unwrap();
+            let settings_table = root["game"][&sha]["settings"].as_table().unwrap();
+            let mut raw: BTreeMap<String, toml::Value> = settings_table
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+
+            let explicit = take_p1_accessory(&mut raw);
+            assert_eq!(explicit, Some(accessory));
+            let cpak = raw
+                .get("controller-pak")
+                .and_then(toml::Value::as_bool)
+                .unwrap();
+            assert_eq!(cpak, accessory == PortOneAccessory::ControllerPak);
+            assert_eq!(resolve_p1_accessory(explicit, cpak), accessory);
+        }
+
+        // Legacy configs with only `controller-pak` resolve cleanly.
+        assert_eq!(
+            resolve_p1_accessory(None, true),
+            PortOneAccessory::ControllerPak
+        );
+        assert_eq!(
+            resolve_p1_accessory(None, false),
+            PortOneAccessory::RumblePak
+        );
+        assert_eq!(
+            PortOneAccessory::decode(PortOneAccessory::None.encode()),
+            PortOneAccessory::None
+        );
     }
 }

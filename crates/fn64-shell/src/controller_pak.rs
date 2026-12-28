@@ -46,6 +46,90 @@ const BURST_END: Cycles = Cycles::new(2 * fn64_runtime::CPU_CLOCK_HZ);
 const BEFORE_LAST_SAVE: &str = "before-last-save.mpk";
 const BEFORE_LAST_SAVE_EARLIER_SESSION: &str = "before-last-save-earlier-session.mpk";
 
+/// Category of one fn64-managed recovery copy inside `<sha256>.p1.copies/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PakBackupKind {
+    BeforeLastSave,
+    BeforeLastSaveEarlierSession,
+    SessionStart(u32),
+}
+
+/// Metadata for one verified recovery copy shown in the P1 Controller Pak
+/// backup browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PakBackupEntry {
+    pub file_name: String,
+    pub kind: PakBackupKind,
+    pub label: String,
+    pub size_bytes: u64,
+    pub modified_at: Option<SystemTime>,
+}
+
+/// List existing fn64-managed P1 Controller Pak recovery copies for
+/// `rom_sha256` under `saves_dir`, newest / most recent first. Missing copies
+/// folder is not an error and returns an empty list. Foreign files are ignored.
+pub fn list_backups(saves_dir: &Path, rom_sha256: &str) -> io::Result<Vec<PakBackupEntry>> {
+    if !fn64_boot_harness::is_valid_sha256_hex(rom_sha256) {
+        return Ok(Vec::new());
+    }
+    let copies_path = saves_dir.join(format!("{rom_sha256}.p1.copies"));
+    if !copies_path.exists() {
+        return Ok(Vec::new());
+    }
+    let dir = PinnedDir::open(&copies_path)?;
+    let mut entries = Vec::new();
+    for name in dir.names()? {
+        if !is_copy_name(&name) {
+            continue;
+        }
+        let Some(file_name) = name.to_str().map(str::to_owned) else {
+            continue;
+        };
+        let (kind, label) = if file_name == BEFORE_LAST_SAVE {
+            (PakBackupKind::BeforeLastSave, "Before last save".to_owned())
+        } else if file_name == BEFORE_LAST_SAVE_EARLIER_SESSION {
+            (
+                PakBackupKind::BeforeLastSaveEarlierSession,
+                "Before earlier session save".to_owned(),
+            )
+        } else if let Some(n) = session_number(&name) {
+            (PakBackupKind::SessionStart(n), format!("Session #{n}"))
+        } else {
+            continue;
+        };
+        let meta = fs::metadata(copies_path.join(&name)).ok();
+        let size_bytes = meta.as_ref().map_or(0, fs::Metadata::len);
+        let modified_at = meta.and_then(|m| m.modified().ok());
+        entries.push(PakBackupEntry {
+            file_name,
+            kind,
+            label,
+            size_bytes,
+            modified_at,
+        });
+    }
+    entries.sort_by(|a, b| {
+        let rank = |k: PakBackupKind| match k {
+            PakBackupKind::BeforeLastSave => (0u8, u32::MAX),
+            PakBackupKind::BeforeLastSaveEarlierSession => (1u8, u32::MAX),
+            PakBackupKind::SessionStart(n) => (2u8, u32::MAX - n),
+        };
+        rank(a.kind).cmp(&rank(b.kind))
+    });
+    Ok(entries)
+}
+
+/// Safely restore one named recovery copy when no live session holds the
+/// Controller Pak open (e.g. while Rumble Pak or None is equipped).
+pub fn restore_backup_offline(
+    saves_dir: &Path,
+    rom_sha256: &str,
+    file_name: &str,
+) -> io::Result<fn64_runtime::ControllerPak> {
+    let (file, _) = ControllerPakFile::open(saves_dir, rom_sha256)?;
+    file.restore_backup(file_name)
+}
+
 /// What port 1 gets in a session whose Controller Pak is turned on.
 pub enum PortOnePak {
     Mounted(ControllerPakFile, fn64_runtime::ControllerPak),
@@ -288,6 +372,64 @@ impl ControllerPakFile {
 
     pub fn write_image(&self, image: &[u8]) -> io::Result<()> {
         self.write_image_at(image, fn64_abi::emulated_now())
+    }
+
+    /// Safely restore a named recovery copy from `<sha256>.p1.copies/` into
+    /// the active P1 Controller Pak file under this handle's exclusive lock.
+    ///
+    /// Safety invariants:
+    /// 1. Only recognized fn64 copy names (`is_copy_name`) are accepted.
+    /// 2. The backup image is validated with [`fn64_runtime::ControllerPak::from_raw_image`]
+    ///    before anything on disk is modified.
+    /// 3. The current pak image (if different) is first saved as a new session
+    ///    copy without overwriting or pruning the chosen backup or any other
+    ///    existing recovery copy.
+    /// 4. If staging, read-back verification, or the final atomic write fails,
+    ///    the live pak file AND every backup copy remain intact.
+    pub fn restore_backup(&self, file_name: &str) -> io::Result<fn64_runtime::ControllerPak> {
+        if !is_copy_name(OsStr::new(file_name)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not a recognized Controller Pak backup: {file_name}"),
+            ));
+        }
+        self.file.require_lock_in_place()?;
+        let copies = Copies::open(&self.file, &self.copies, self.read_back)?;
+        let backup_bytes = copies.read(file_name)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Controller Pak backup not found: {file_name}"),
+            )
+        })?;
+        let restored_pak = fn64_runtime::ControllerPak::from_raw_image(
+            backup_bytes.clone().into_boxed_slice(),
+        )
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Controller Pak backup {file_name} is damaged or invalid"),
+            )
+        })?;
+
+        let current = self.file.read_image()?;
+        if let Some(current_bytes) = current.as_deref() {
+            if current_bytes != backup_bytes.as_slice() {
+                let newest = copies.session_copies()?.last().copied();
+                let newest_bytes = match newest {
+                    Some(number) => copies.read(&session_name(number))?,
+                    None => None,
+                };
+                if newest_bytes.as_deref() != Some(current_bytes) {
+                    copies.add_session_copy(current_bytes, newest.unwrap_or(0))?;
+                }
+            }
+        }
+        // Verify read-back through the checked staging seam before touching the
+        // live pak file so a failing medium leaves both pak and backups intact.
+        let _verified_stage = copies.stage(&backup_bytes, ".restore-verify.mpk")?;
+        drop(_verified_stage);
+        self.file.write_image(&backup_bytes)?;
+        Ok(restored_pak)
     }
 
     fn write_image_at(&self, image: &[u8], now: EmulatedInstant) -> io::Result<()> {
@@ -622,3 +764,126 @@ fn annotate(action: &str, path: &Path, error: &io::Error) -> io::Error {
 #[cfg(test)]
 #[path = "controller_pak/tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod backup_browser_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    const SHA: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+    fn pak_image(tag: u8) -> Vec<u8> {
+        let mut bytes = fn64_runtime::ControllerPak::new().raw_image().to_vec();
+        bytes[0x4000] = tag;
+        bytes
+    }
+
+    fn emu_ms(ms: u64) -> EmulatedInstant {
+        EmulatedInstant::new(ms * fn64_runtime::CPU_CLOCK_HZ / 1000)
+    }
+
+    thread_local! {
+        static FAIL_AFTER: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+
+    fn failing_read_back(staged: &Staged) -> io::Result<Vec<u8>> {
+        let left = FAIL_AFTER.get();
+        FAIL_AFTER.set(left.saturating_sub(1));
+        if left == 0 {
+            return Err(io::Error::other("simulated disk verification failure"));
+        }
+        staged.read()
+    }
+
+    #[test]
+    fn f10_backup_browser_lists_copies_and_restores_while_preserving_all_backups_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Empty saves dir returns an empty backup list without error.
+        assert!(list_backups(dir.path(), SHA).unwrap().is_empty());
+
+        // Session 1: write tag 1, then tag 2 in a second burst.
+        {
+            let (file, _) = ControllerPakFile::open(dir.path(), SHA).unwrap();
+            file.write_image_at(&pak_image(1), emu_ms(0)).unwrap();
+            file.write_image_at(&pak_image(2), emu_ms(5_000)).unwrap();
+        }
+        // Session 2: write tag 3 so session copy + before-last-save + earlier-session exist.
+        {
+            let (file, _) = ControllerPakFile::open(dir.path(), SHA).unwrap();
+            file.write_image_at(&pak_image(3), emu_ms(0)).unwrap();
+        }
+
+        // Foreign file inside .p1.copies is ignored by the backup browser.
+        let copies_dir = dir.path().join(format!("{SHA}.p1.copies"));
+        fs::write(copies_dir.join("notes.txt"), b"keep me").unwrap();
+
+        let listed = list_backups(dir.path(), SHA).unwrap();
+        assert!(listed.iter().any(|e| e.file_name == BEFORE_LAST_SAVE));
+        assert!(listed
+            .iter()
+            .any(|e| e.file_name == BEFORE_LAST_SAVE_EARLIER_SESSION));
+        assert!(listed
+            .iter()
+            .any(|e| matches!(e.kind, PakBackupKind::SessionStart(_))));
+        assert!(!listed.iter().any(|e| e.file_name == "notes.txt"));
+
+        // Reject path traversal / non-copy names loudly.
+        assert_eq!(
+            restore_backup_offline(dir.path(), SHA, "../escape.mpk")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Snapshot all backups before injecting failures at every read-back stage.
+        let pre_fail_files: Vec<(String, Vec<u8>)> = listed
+            .iter()
+            .map(|e| {
+                (
+                    e.file_name.clone(),
+                    fs::read(copies_dir.join(&e.file_name)).unwrap(),
+                )
+            })
+            .collect();
+
+        for fail_step in 0..2 {
+            let (mut file, _) = ControllerPakFile::open(dir.path(), SHA).unwrap();
+            file.read_back = failing_read_back;
+            FAIL_AFTER.set(fail_step);
+            let res = file.restore_backup(BEFORE_LAST_SAVE);
+            FAIL_AFTER.set(usize::MAX);
+            assert!(res.is_err(), "step {fail_step} must fail");
+            // Live pak stays untouched at tag 3.
+            assert_eq!(file.read_image().unwrap().unwrap()[0x4000], 3);
+            // Every pre-existing backup copy survives bit-for-bit intact!
+            for (name, expected) in &pre_fail_files {
+                assert_eq!(
+                    fs::read(copies_dir.join(name)).unwrap(),
+                    *expected,
+                    "backup {name} must survive failed restore at step {fail_step}"
+                );
+            }
+        }
+
+        // Now perform a real restore of `before-last-save-earlier-session.mpk` (tag 1).
+        let restored = restore_backup_offline(dir.path(), SHA, BEFORE_LAST_SAVE_EARLIER_SESSION)
+            .expect("valid backup restores");
+        assert_eq!(restored.raw_image()[0x4000], 1);
+
+        // Live pak holds tag 1, every original backup still exists, and pre-restore tag 3 was saved!
+        let (file, _) = ControllerPakFile::open(dir.path(), SHA).unwrap();
+        assert_eq!(file.read_image().unwrap().unwrap()[0x4000], 1);
+        for (name, expected) in &pre_fail_files {
+            assert_eq!(fs::read(copies_dir.join(name)).unwrap(), *expected);
+        }
+        let after_list = list_backups(dir.path(), SHA).unwrap();
+        assert!(
+            after_list.iter().any(|e| {
+                matches!(e.kind, PakBackupKind::SessionStart(_))
+                    && fs::read(copies_dir.join(&e.file_name)).unwrap()[0x4000] == 3
+            }),
+            "pre-restore pak (tag 3) must be preserved as a recovery copy"
+        );
+    }
+}

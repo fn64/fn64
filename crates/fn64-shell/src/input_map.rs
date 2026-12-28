@@ -14,7 +14,8 @@
 //! always shipped.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use winit::event::Modifiers;
 use winit::keyboard::{KeyCode, ModifiersKeyState, ModifiersState};
 
@@ -181,6 +182,326 @@ impl PlayerPort {
     }
 }
 
+/// Right-stick-to-C-buttons digital mapping tuning: activation threshold,
+/// release hysteresis band, and per-axis inversion.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RightStickConfig {
+    /// Deflection (`0.15..=0.90`) at which a C-button asserts.
+    pub threshold: f32,
+    /// Release hysteresis (`0.0..=0.40`): a held C-button releases only when
+    /// the axis falls below `(threshold - hysteresis).max(0.05)`.
+    pub hysteresis: f32,
+    pub invert_x: bool,
+    pub invert_y: bool,
+}
+
+impl Default for RightStickConfig {
+    fn default() -> Self {
+        Self {
+            threshold: 0.50,
+            hysteresis: 0.10,
+            invert_x: false,
+            invert_y: false,
+        }
+    }
+}
+
+impl RightStickConfig {
+    pub const MIN_THRESHOLD: f32 = 0.15;
+    pub const MAX_THRESHOLD: f32 = 0.90;
+    pub const MAX_HYSTERESIS: f32 = 0.40;
+    pub const MIN_RELEASE: f32 = 0.05;
+
+    pub fn sanitized(self) -> Self {
+        let threshold = if self.threshold.is_finite() {
+            self.threshold
+                .clamp(Self::MIN_THRESHOLD, Self::MAX_THRESHOLD)
+        } else {
+            Self::default().threshold
+        };
+        let hysteresis = if self.hysteresis.is_finite() {
+            self.hysteresis.clamp(0.0, Self::MAX_HYSTERESIS)
+        } else {
+            Self::default().hysteresis
+        };
+        Self {
+            threshold,
+            hysteresis,
+            invert_x: self.invert_x,
+            invert_y: self.invert_y,
+        }
+    }
+
+    /// Axis deflection magnitude below which an asserted C-button releases.
+    pub fn release_threshold(self) -> f32 {
+        let clean = self.sanitized();
+        (clean.threshold - clean.hysteresis).max(Self::MIN_RELEASE)
+    }
+}
+
+/// Destination for opt-in relative mouse motion routing on controller port 1.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MouseRoutingTarget {
+    #[default]
+    Off,
+    CButtons,
+    AnalogStick,
+}
+
+impl MouseRoutingTarget {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::CButtons => "C-Buttons",
+            Self::AnalogStick => "Analog Stick",
+        }
+    }
+}
+
+/// Opt-in mouse capture and relative-motion routing configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MouseRoutingConfig {
+    pub target: MouseRoutingTarget,
+    /// Relative motion sensitivity (`0.1..=5.0`, `1.0` = nominal).
+    pub sensitivity: f32,
+    pub invert_x: bool,
+    pub invert_y: bool,
+    /// Per-field motion deadzone in host pixels (`0.0..=32.0`) below which
+    /// micro-jitter produces neutral output.
+    pub deadzone_px: f32,
+}
+
+impl Default for MouseRoutingConfig {
+    fn default() -> Self {
+        Self {
+            target: MouseRoutingTarget::Off,
+            sensitivity: 1.0,
+            invert_x: false,
+            invert_y: false,
+            deadzone_px: 2.0,
+        }
+    }
+}
+
+impl MouseRoutingConfig {
+    pub const MIN_SENSITIVITY: f32 = 0.1;
+    pub const MAX_SENSITIVITY: f32 = 5.0;
+    pub const MAX_DEADZONE_PX: f32 = 32.0;
+
+    pub fn sanitized(self) -> Self {
+        let sensitivity = if self.sensitivity.is_finite() {
+            self.sensitivity
+                .clamp(Self::MIN_SENSITIVITY, Self::MAX_SENSITIVITY)
+        } else {
+            Self::default().sensitivity
+        };
+        let deadzone_px = if self.deadzone_px.is_finite() {
+            self.deadzone_px.clamp(0.0, Self::MAX_DEADZONE_PX)
+        } else {
+            Self::default().deadzone_px
+        };
+        Self {
+            target: self.target,
+            sensitivity,
+            invert_x: self.invert_x,
+            invert_y: self.invert_y,
+            deadzone_px,
+        }
+    }
+}
+
+/// Why active mouse capture was released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseReleaseReason {
+    FocusLost,
+    DrawerOpened,
+    OverlayOpened,
+    EscapePressed,
+    RoutingDisabled,
+}
+
+/// Pure opt-in mouse capture state machine enforcing strict release on window
+/// focus loss, Couch Drawer open, settings overlay open, Escape, or disabling
+/// mouse routing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MouseCaptureController {
+    captured: bool,
+    last_release: Option<MouseReleaseReason>,
+}
+
+impl MouseCaptureController {
+    pub const fn new() -> Self {
+        Self {
+            captured: false,
+            last_release: None,
+        }
+    }
+
+    pub const fn is_captured(&self) -> bool {
+        self.captured
+    }
+
+    pub const fn last_release_reason(&self) -> Option<MouseReleaseReason> {
+        self.last_release
+    }
+
+    /// Engage capture only when opt-in routing is active and the game canvas
+    /// has exclusive interactive focus. Returns `true` when capture transitions
+    /// from released to active.
+    pub fn try_engage(
+        &mut self,
+        target: MouseRoutingTarget,
+        focused: bool,
+        overlay_open: bool,
+        drawer_visible: bool,
+    ) -> bool {
+        if self.captured
+            || target == MouseRoutingTarget::Off
+            || !focused
+            || overlay_open
+            || drawer_visible
+        {
+            return false;
+        }
+        self.captured = true;
+        self.last_release = None;
+        true
+    }
+
+    fn release(&mut self, reason: MouseReleaseReason) -> bool {
+        if !self.captured {
+            return false;
+        }
+        self.captured = false;
+        self.last_release = Some(reason);
+        true
+    }
+
+    /// Reconcile capture against live window/UI state. Returns the release
+    /// reason if capture had to be dropped.
+    pub fn reconcile(
+        &mut self,
+        target: MouseRoutingTarget,
+        focused: bool,
+        overlay_open: bool,
+        drawer_visible: bool,
+    ) -> Option<MouseReleaseReason> {
+        let reason = if target == MouseRoutingTarget::Off {
+            MouseReleaseReason::RoutingDisabled
+        } else if !focused {
+            MouseReleaseReason::FocusLost
+        } else if overlay_open {
+            MouseReleaseReason::OverlayOpened
+        } else if drawer_visible {
+            MouseReleaseReason::DrawerOpened
+        } else {
+            return None;
+        };
+        self.release(reason).then_some(reason)
+    }
+
+    pub fn on_focus_changed(&mut self, focused: bool) -> bool {
+        !focused && self.release(MouseReleaseReason::FocusLost)
+    }
+
+    pub fn on_drawer_visibility_changed(&mut self, visible: bool) -> bool {
+        visible && self.release(MouseReleaseReason::DrawerOpened)
+    }
+
+    pub fn on_overlay_visibility_changed(&mut self, open: bool) -> bool {
+        open && self.release(MouseReleaseReason::OverlayOpened)
+    }
+
+    pub fn on_routing_target_changed(&mut self, target: MouseRoutingTarget) -> bool {
+        target == MouseRoutingTarget::Off && self.release(MouseReleaseReason::RoutingDisabled)
+    }
+
+    /// Release capture when Escape is pressed. Returns `true` when Escape was
+    /// consumed solely to release mouse capture (so the shell does not also
+    /// quit the game on the same keystroke).
+    pub fn on_escape_pressed(&mut self) -> bool {
+        self.release(MouseReleaseReason::EscapePressed)
+    }
+}
+
+/// Sparse per-game controller profile layered on top of global `input.toml`
+/// settings and keyed by canonical normalized ROM SHA-256 identity.
+///
+/// Any omitted field inherits live from global [`InputConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GameInputProfile {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keyboard: BTreeMap<N64Button, KeyCode>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub keyboard_unbound: BTreeSet<N64Button>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keyboard_stick: BTreeMap<StickDir, KeyCode>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub keyboard_stick_unbound: BTreeSet<StickDir>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gamepad: BTreeMap<N64Button, gilrs::Button>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub gamepad_unbound: BTreeSet<N64Button>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadzone: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stick_sensitivity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub octagonal_gate: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_stick: Option<RightStickConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse_routing: Option<MouseRoutingConfig>,
+}
+
+impl GameInputProfile {
+    pub fn sanitized(mut self) -> Self {
+        if let Some(dz) = self.deadzone {
+            self.deadzone = Some(if dz.is_finite() {
+                dz.clamp(0.0, 0.5)
+            } else {
+                0.15
+            });
+        }
+        if let Some(sens) = self.stick_sensitivity {
+            self.stick_sensitivity = Some(if sens.is_finite() {
+                sens.clamp(0.5, 2.0)
+            } else {
+                default_stick_sensitivity()
+            });
+        }
+        if let Some(rs) = self.right_stick {
+            self.right_stick = Some(rs.sanitized());
+        }
+        if let Some(mr) = self.mouse_routing {
+            self.mouse_routing = Some(mr.sanitized());
+        }
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keyboard.is_empty()
+            && self.keyboard_unbound.is_empty()
+            && self.keyboard_stick.is_empty()
+            && self.keyboard_stick_unbound.is_empty()
+            && self.gamepad.is_empty()
+            && self.gamepad_unbound.is_empty()
+            && self.deadzone.is_none()
+            && self.stick_sensitivity.is_none()
+            && self.octagonal_gate.is_none()
+            && self.right_stick.is_none()
+            && self.mouse_routing.is_none()
+    }
+}
+
+pub(crate) fn default_fast_forward_key() -> Option<KeyCode> {
+    Some(KeyCode::Space)
+}
+
 /// User-editable input bindings + tuning. One binding per control
 /// (ponytail: no alternate bindings; add a second map if anyone asks).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,6 +533,23 @@ pub struct InputConfig {
     /// (cardinals ±80, 45° diagonals ±68 instead of the circular ±57 deficit).
     #[serde(default = "crate::input_map::default_octagonal_gate")]
     pub octagonal_gate: bool,
+    /// Global right-stick-to-C-buttons threshold, hysteresis, and axis invert.
+    #[serde(default)]
+    pub right_stick: RightStickConfig,
+    /// Global opt-in relative mouse capture & routing settings.
+    #[serde(default)]
+    pub mouse_routing: MouseRoutingConfig,
+    /// Hold-to-fast-forward keyboard hotkey for eligible offline sessions.
+    #[serde(default = "crate::input_map::default_fast_forward_key")]
+    pub fast_forward_key: Option<KeyCode>,
+    /// Sparse per-game controller profiles layered over global settings, keyed
+    /// by canonical normalized ROM SHA-256 hex digest.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub game_profiles: BTreeMap<String, GameInputProfile>,
+    /// Canonical normalized ROM SHA-256 of the running game, used to resolve
+    /// per-game profile inheritance in memory. Never persisted.
+    #[serde(skip)]
+    pub active_game_id: Option<String>,
     /// When false, [`InputConfig::save`] is a no-op. Not persisted: it is a
     /// property of THIS in-memory copy, not of the user's settings.
     ///
@@ -292,6 +630,11 @@ impl Default for InputConfig {
             stick_calibrations: Vec::new(),
             stick_sensitivity: default_stick_sensitivity(),
             octagonal_gate: default_octagonal_gate(),
+            right_stick: RightStickConfig::default(),
+            mouse_routing: MouseRoutingConfig::default(),
+            fast_forward_key: default_fast_forward_key(),
+            game_profiles: BTreeMap::new(),
+            active_game_id: None,
             persist: true,
             config_dir_override: None,
         }
@@ -306,6 +649,191 @@ impl InputConfig {
         PlayerPort::from_zero_based(port)
             .and_then(|p| self.port_gamepads.get(&p))
             .unwrap_or(&self.gamepad)
+    }
+
+    /// Select the running game's canonical ROM identity (`64` lowercase hex
+    /// SHA-256) for per-game profile resolution.
+    pub fn set_active_game(&mut self, rom_sha256: Option<String>) {
+        self.active_game_id = rom_sha256.filter(|id| fn64_boot_harness::is_valid_sha256_hex(id));
+    }
+
+    pub fn active_game_id(&self) -> Option<&str> {
+        self.active_game_id.as_deref()
+    }
+
+    pub fn active_game_profile(&self) -> Option<&GameInputProfile> {
+        let id = self.active_game_id.as_deref()?;
+        self.game_profiles.get(id)
+    }
+
+    pub fn has_active_game_profile(&self) -> bool {
+        self.active_game_profile().is_some()
+    }
+
+    /// Create (or retrieve) a sparse per-game profile for the active ROM,
+    /// initially inheriting every setting from global `input.toml`.
+    pub fn enable_active_game_profile(&mut self) -> Option<&mut GameInputProfile> {
+        let id = self.active_game_id.clone()?;
+        Some(self.game_profiles.entry(id).or_default())
+    }
+
+    /// Remove the active game's per-game profile so it inherits purely from
+    /// global `input.toml` again, leaving all other games' profiles untouched.
+    pub fn reset_active_game_profile(&mut self) -> bool {
+        let Some(id) = self.active_game_id.as_deref() else {
+            return false;
+        };
+        self.game_profiles.remove(id).is_some()
+    }
+
+    /// Effective keyboard button map with any active per-game overrides
+    /// layered over global `input.toml`.
+    pub fn effective_keyboard(&self) -> Cow<'_, BTreeMap<N64Button, KeyCode>> {
+        let Some(profile) = self.active_game_profile() else {
+            return Cow::Borrowed(&self.keyboard);
+        };
+        if profile.keyboard.is_empty()
+            && profile.keyboard_unbound.is_empty()
+            && profile.keyboard_stick.is_empty()
+        {
+            return Cow::Borrowed(&self.keyboard);
+        }
+        let mut map = self.keyboard.clone();
+        for button in &profile.keyboard_unbound {
+            map.remove(button);
+        }
+        for &key in profile.keyboard_stick.values() {
+            map.retain(|_, &mut k| k != key);
+        }
+        for (&button, &key) in &profile.keyboard {
+            map.retain(|_, &mut k| k != key);
+            map.insert(button, key);
+        }
+        Cow::Owned(map)
+    }
+
+    /// Effective keyboard stick map with any active per-game overrides layered
+    /// over global `input.toml`.
+    pub fn effective_keyboard_stick(&self) -> Cow<'_, BTreeMap<StickDir, KeyCode>> {
+        let Some(profile) = self.active_game_profile() else {
+            return Cow::Borrowed(&self.keyboard_stick);
+        };
+        if profile.keyboard_stick.is_empty()
+            && profile.keyboard_stick_unbound.is_empty()
+            && profile.keyboard.is_empty()
+        {
+            return Cow::Borrowed(&self.keyboard_stick);
+        }
+        let mut map = self.keyboard_stick.clone();
+        for dir in &profile.keyboard_stick_unbound {
+            map.remove(dir);
+        }
+        for &key in profile.keyboard.values() {
+            map.retain(|_, &mut k| k != key);
+        }
+        for (&dir, &key) in &profile.keyboard_stick {
+            map.retain(|_, &mut k| k != key);
+            map.insert(dir, key);
+        }
+        Cow::Owned(map)
+    }
+
+    /// Effective gamepad button map for 0-based N64 port `port in 0..4`.
+    /// Per-game gamepad overrides layer on top of port 0 (P1); ports P2–P4
+    /// inherit per-port overrides or global P1 as before.
+    pub fn effective_gamepad_map_for_port(
+        &self,
+        port: usize,
+    ) -> Cow<'_, BTreeMap<N64Button, gilrs::Button>> {
+        let base = self.gamepad_map_for_port(port);
+        if port != 0 {
+            return Cow::Borrowed(base);
+        }
+        let Some(profile) = self.active_game_profile() else {
+            return Cow::Borrowed(base);
+        };
+        if profile.gamepad.is_empty() && profile.gamepad_unbound.is_empty() {
+            return Cow::Borrowed(base);
+        }
+        let mut map = base.clone();
+        for button in &profile.gamepad_unbound {
+            map.remove(button);
+        }
+        for (&n64, &pad_button) in &profile.gamepad {
+            map.retain(|_, &mut b| b != pad_button);
+            map.insert(n64, pad_button);
+        }
+        Cow::Owned(map)
+    }
+
+    pub fn effective_deadzone(&self) -> f32 {
+        self.active_game_profile()
+            .and_then(|p| p.deadzone)
+            .unwrap_or(self.deadzone)
+            .clamp(0.0, 0.5)
+    }
+
+    pub fn effective_stick_sensitivity(&self) -> f32 {
+        self.active_game_profile()
+            .and_then(|p| p.stick_sensitivity)
+            .unwrap_or(self.stick_sensitivity)
+            .clamp(0.5, 2.0)
+    }
+
+    pub fn effective_octagonal_gate(&self) -> bool {
+        self.active_game_profile()
+            .and_then(|p| p.octagonal_gate)
+            .unwrap_or(self.octagonal_gate)
+    }
+
+    pub fn effective_right_stick(&self) -> RightStickConfig {
+        self.active_game_profile()
+            .and_then(|p| p.right_stick)
+            .unwrap_or(self.right_stick)
+            .sanitized()
+    }
+
+    pub fn effective_mouse_routing(&self) -> MouseRoutingConfig {
+        self.active_game_profile()
+            .and_then(|p| p.mouse_routing)
+            .unwrap_or(self.mouse_routing)
+            .sanitized()
+    }
+
+    /// Update right-stick tuning in the active per-game profile when enabled,
+    /// otherwise in global `input.toml`.
+    pub fn set_right_stick(&mut self, cfg: RightStickConfig) {
+        let clean = cfg.sanitized();
+        if let Some(id) = self.active_game_id.as_deref() {
+            if let Some(profile) = self.game_profiles.get_mut(id) {
+                profile.right_stick = Some(clean);
+                return;
+            }
+        }
+        self.right_stick = clean;
+    }
+
+    /// Update opt-in mouse routing in the active per-game profile when enabled,
+    /// otherwise in global `input.toml`.
+    pub fn set_mouse_routing(&mut self, cfg: MouseRoutingConfig) {
+        let clean = cfg.sanitized();
+        if let Some(id) = self.active_game_id.as_deref() {
+            if let Some(profile) = self.game_profiles.get_mut(id) {
+                profile.mouse_routing = Some(clean);
+                return;
+            }
+        }
+        self.mouse_routing = clean;
+    }
+
+    /// Active hold-to-fast-forward keyboard hotkey, yielding `None` if the
+    /// configured key is currently bound to an N64 button or stick direction.
+    pub fn effective_fast_forward_key(&self) -> Option<KeyCode> {
+        let key = self.fast_forward_key?;
+        if self.button_for_key(key).is_some() || self.stick_axis(key).is_some() {
+            return None;
+        }
+        Some(key)
     }
     /// `~/.config/fn64/input.toml` (platform equivalent via `dirs`).
     pub fn path() -> Option<std::path::PathBuf> {
@@ -363,6 +891,14 @@ impl InputConfig {
                         );
                         default_stick_sensitivity()
                     };
+                    config.right_stick = config.right_stick.sanitized();
+                    config.mouse_routing = config.mouse_routing.sanitized();
+                    config.game_profiles = config
+                        .game_profiles
+                        .into_iter()
+                        .filter(|(id, _)| fn64_boot_harness::is_valid_sha256_hex(id))
+                        .map(|(id, profile)| (id, profile.sanitized()))
+                        .collect();
                     println!("[fn64-shell] input config loaded from {}", path.display());
                     config
                 }
@@ -410,25 +946,65 @@ impl InputConfig {
     }
 
     /// The N64 button a keyboard key drives, or `None` if the key is a
-    /// stick key or unbound.
+    /// stick key or unbound. Resolves active per-game profile overrides first.
     pub fn button_for_key(&self, key: KeyCode) -> Option<u16> {
-        self.keyboard
+        self.effective_keyboard()
             .iter()
             .find(|&(_, &k)| k == key)
             .map(|(&b, _)| b.bit())
     }
 
     /// The stick delta a keyboard key drives, or `None` for non-stick keys.
+    /// Resolves active per-game profile overrides first.
     pub fn stick_axis(&self, key: KeyCode) -> Option<(i8, i8)> {
-        self.keyboard_stick
+        self.effective_keyboard_stick()
             .iter()
             .find(|&(_, &k)| k == key)
             .map(|(&d, _)| d.delta())
     }
 
     /// Bind `key` to a control, clearing any other control that key was
-    /// bound to (a key drives at most one control).
+    /// bound to (a key drives at most one control). When a per-game profile is
+    /// active for the running ROM, writes to that profile without mutating
+    /// global `input.toml`.
     pub fn bind_key(&mut self, target: BindTarget, key: KeyCode) {
+        if let Some(id) = self.active_game_id.clone() {
+            if self.game_profiles.contains_key(&id) {
+                let global_button_conflict: Vec<N64Button> = self
+                    .keyboard
+                    .iter()
+                    .filter_map(|(&b, &k)| (k == key).then_some(b))
+                    .collect();
+                let global_stick_conflict: Vec<StickDir> = self
+                    .keyboard_stick
+                    .iter()
+                    .filter_map(|(&d, &k)| (k == key).then_some(d))
+                    .collect();
+                let profile = self
+                    .game_profiles
+                    .get_mut(&id)
+                    .expect("active game profile checked above");
+                profile.keyboard.retain(|_, &mut k| k != key);
+                profile.keyboard_stick.retain(|_, &mut k| k != key);
+                for b in global_button_conflict {
+                    profile.keyboard_unbound.insert(b);
+                }
+                for d in global_stick_conflict {
+                    profile.keyboard_stick_unbound.insert(d);
+                }
+                match target {
+                    BindTarget::Button(b) => {
+                        profile.keyboard_unbound.remove(&b);
+                        profile.keyboard.insert(b, key);
+                    }
+                    BindTarget::Stick(d) => {
+                        profile.keyboard_stick_unbound.remove(&d);
+                        profile.keyboard_stick.insert(d, key);
+                    }
+                }
+                return;
+            }
+        }
         self.keyboard.retain(|_, &mut k| k != key);
         self.keyboard_stick.retain(|_, &mut k| k != key);
         match target {
@@ -443,6 +1019,21 @@ impl InputConfig {
 
     /// Remove the keyboard binding for one exact UI slot.
     pub fn unbind_key(&mut self, target: BindTarget) {
+        if let Some(id) = self.active_game_id.as_deref() {
+            if let Some(profile) = self.game_profiles.get_mut(id) {
+                match target {
+                    BindTarget::Button(button) => {
+                        profile.keyboard.remove(&button);
+                        profile.keyboard_unbound.insert(button);
+                    }
+                    BindTarget::Stick(direction) => {
+                        profile.keyboard_stick.remove(&direction);
+                        profile.keyboard_stick_unbound.insert(direction);
+                    }
+                }
+                return;
+            }
+        }
         match target {
             BindTarget::Button(button) => {
                 self.keyboard.remove(&button);
@@ -457,12 +1048,39 @@ impl InputConfig {
     /// button it was bound to. (The analog stick isn't a gamepad-bind
     /// target: it's always the physical left stick.)
     pub fn bind_pad(&mut self, target: N64Button, button: gilrs::Button) {
+        if let Some(id) = self.active_game_id.clone() {
+            if self.game_profiles.contains_key(&id) {
+                let global_conflict: Vec<N64Button> = self
+                    .gamepad
+                    .iter()
+                    .filter_map(|(&n64, &b)| (b == button).then_some(n64))
+                    .collect();
+                let profile = self
+                    .game_profiles
+                    .get_mut(&id)
+                    .expect("active game profile checked above");
+                profile.gamepad.retain(|_, &mut b| b != button);
+                for n64 in global_conflict {
+                    profile.gamepad_unbound.insert(n64);
+                }
+                profile.gamepad_unbound.remove(&target);
+                profile.gamepad.insert(target, button);
+                return;
+            }
+        }
         self.gamepad.retain(|_, &mut b| b != button);
         self.gamepad.insert(target, button);
     }
 
     /// Remove the gamepad binding for one exact N64 button.
     pub fn unbind_pad(&mut self, target: N64Button) {
+        if let Some(id) = self.active_game_id.as_deref() {
+            if let Some(profile) = self.game_profiles.get_mut(id) {
+                profile.gamepad.remove(&target);
+                profile.gamepad_unbound.insert(target);
+                return;
+            }
+        }
         self.gamepad.remove(&target);
     }
 
@@ -473,9 +1091,11 @@ impl InputConfig {
     pub fn restore_defaults(&mut self) {
         let persist = self.persist;
         let config_dir_override = self.config_dir_override.clone();
+        let active_game_id = self.active_game_id.clone();
         *self = Self {
             persist,
             config_dir_override,
+            active_game_id,
             ..Self::default()
         };
     }
@@ -1012,5 +1632,165 @@ mod tests {
         // Drop Control, Alt, Super: only non-modifier A remains.
         assert!(pad.sync_modifiers(&c, ModifiersState::empty().into()));
         assert_eq!(pad.resolve(), (BTN_A, 0, 0));
+    }
+
+    #[test]
+    fn f3_per_game_profile_inherits_global_isolates_across_roms_and_resets_cleanly() {
+        let rom_a = "a".repeat(64);
+        let rom_b = "b".repeat(64);
+
+        let mut cfg = InputConfig::default();
+        cfg.set_active_game(Some(rom_a.clone()));
+        assert!(!cfg.has_active_game_profile());
+
+        // Enable a per-game profile for ROM A and override only A, deadzone, right-stick, and mouse.
+        cfg.enable_active_game_profile();
+        assert!(cfg.has_active_game_profile());
+        cfg.bind_key(BindTarget::Button(N64Button::A), KeyCode::KeyC);
+        cfg.bind_pad(N64Button::Start, gilrs::Button::East);
+        cfg.set_right_stick(RightStickConfig {
+            threshold: 0.65,
+            hysteresis: 0.15,
+            invert_x: true,
+            invert_y: false,
+        });
+        cfg.set_mouse_routing(MouseRoutingConfig {
+            target: MouseRoutingTarget::CButtons,
+            sensitivity: 1.75,
+            invert_x: false,
+            invert_y: true,
+            deadzone_px: 3.0,
+        });
+        cfg.game_profiles.get_mut(&rom_a).unwrap().deadzone = Some(0.28);
+
+        // ROM A sees its overrides AND inherits unmodified global bindings (B -> KeyZ, Stick Up -> KeyW).
+        assert_eq!(cfg.button_for_key(KeyCode::KeyC), Some(BTN_A));
+        assert_eq!(cfg.button_for_key(KeyCode::KeyX), None);
+        assert_eq!(cfg.button_for_key(KeyCode::KeyZ), Some(BTN_B));
+        assert_eq!(cfg.stick_axis(KeyCode::KeyW), Some((0, STICK_FULL)));
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::Start),
+            Some(&gilrs::Button::East)
+        );
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::A),
+            Some(&gilrs::Button::South)
+        );
+        assert!((cfg.effective_deadzone() - 0.28).abs() < 1e-6);
+        assert!(cfg.effective_right_stick().invert_x);
+        assert_eq!(
+            cfg.effective_mouse_routing().target,
+            MouseRoutingTarget::CButtons
+        );
+
+        // Updating a global binding propagates automatically into ROM A's inherited keys.
+        cfg.keyboard.insert(N64Button::B, KeyCode::KeyV);
+        assert_eq!(cfg.button_for_key(KeyCode::KeyV), Some(BTN_B));
+
+        // Round-trip through TOML: ROM A keeps overrides; ROM B stays completely isolated on global.
+        let toml_text = toml::to_string_pretty(&cfg).expect("serialize with game_profiles");
+        let mut reloaded: InputConfig = toml::from_str(&toml_text).expect("deserialize");
+        reloaded.set_active_game(Some(rom_b.clone()));
+        assert!(!reloaded.has_active_game_profile());
+        assert_eq!(reloaded.button_for_key(KeyCode::KeyX), Some(BTN_A));
+        assert_eq!(reloaded.button_for_key(KeyCode::KeyC), None);
+        assert!((reloaded.effective_deadzone() - 0.15).abs() < 1e-6);
+        assert!(!reloaded.effective_right_stick().invert_x);
+        assert_eq!(
+            reloaded.effective_mouse_routing().target,
+            MouseRoutingTarget::Off
+        );
+
+        // Switch back to ROM A and reset to global: inherits global cleanly without touching other entries.
+        reloaded.game_profiles.insert(
+            rom_b.clone(),
+            GameInputProfile {
+                deadzone: Some(0.35),
+                ..Default::default()
+            },
+        );
+        reloaded.set_active_game(Some(rom_a.clone()));
+        assert!(reloaded.has_active_game_profile());
+        assert!(reloaded.reset_active_game_profile());
+        assert!(!reloaded.has_active_game_profile());
+        assert_eq!(reloaded.button_for_key(KeyCode::KeyX), Some(BTN_A));
+        assert!((reloaded.effective_deadzone() - 0.15).abs() < 1e-6);
+        assert_eq!(
+            reloaded.effective_mouse_routing().target,
+            MouseRoutingTarget::Off
+        );
+        // ROM B's profile remained untouched.
+        reloaded.set_active_game(Some(rom_b));
+        assert!((reloaded.effective_deadzone() - 0.35).abs() < 1e-6);
+    }
+
+    #[test]
+    fn f3_mouse_capture_strictly_releases_on_focus_loss_drawer_overlay_and_escape() {
+        let mut cap = MouseCaptureController::new();
+
+        // Off target cannot capture.
+        assert!(!cap.try_engage(MouseRoutingTarget::Off, true, false, false));
+        assert!(!cap.is_captured());
+
+        // Unfocused, drawer open, or overlay open cannot capture.
+        assert!(!cap.try_engage(MouseRoutingTarget::AnalogStick, false, false, false));
+        assert!(!cap.try_engage(MouseRoutingTarget::AnalogStick, true, true, false));
+        assert!(!cap.try_engage(MouseRoutingTarget::AnalogStick, true, false, true));
+        assert!(!cap.is_captured());
+
+        // Opt-in engage succeeds when focused and UI closed.
+        assert!(cap.try_engage(MouseRoutingTarget::AnalogStick, true, false, false));
+        assert!(cap.is_captured());
+
+        // Focus loss strictly releases capture.
+        assert!(cap.on_focus_changed(false));
+        assert!(!cap.is_captured());
+        assert_eq!(cap.last_release_reason(), Some(MouseReleaseReason::FocusLost));
+
+        // Re-engage, then drawer open strictly releases capture.
+        assert!(cap.try_engage(MouseRoutingTarget::CButtons, true, false, false));
+        assert!(cap.on_drawer_visibility_changed(true));
+        assert!(!cap.is_captured());
+        assert_eq!(
+            cap.last_release_reason(),
+            Some(MouseReleaseReason::DrawerOpened)
+        );
+
+        // Re-engage, then overlay open strictly releases capture.
+        assert!(cap.try_engage(MouseRoutingTarget::CButtons, true, false, false));
+        assert!(cap.on_overlay_visibility_changed(true));
+        assert!(!cap.is_captured());
+        assert_eq!(
+            cap.last_release_reason(),
+            Some(MouseReleaseReason::OverlayOpened)
+        );
+
+        // Re-engage, then Escape strictly releases capture (consuming the first Escape only).
+        assert!(cap.try_engage(MouseRoutingTarget::CButtons, true, false, false));
+        assert!(cap.on_escape_pressed());
+        assert!(!cap.is_captured());
+        assert_eq!(
+            cap.last_release_reason(),
+            Some(MouseReleaseReason::EscapePressed)
+        );
+        assert!(!cap.on_escape_pressed());
+
+        // Switching mouse routing off while captured releases immediately.
+        assert!(cap.try_engage(MouseRoutingTarget::AnalogStick, true, false, false));
+        assert_eq!(
+            cap.reconcile(MouseRoutingTarget::Off, true, false, false),
+            Some(MouseReleaseReason::RoutingDisabled)
+        );
+        assert!(!cap.is_captured());
+    }
+
+    #[test]
+    fn f7_fast_forward_key_yields_when_rebound_to_n64_control() {
+        let mut cfg = InputConfig::default();
+        assert_eq!(cfg.effective_fast_forward_key(), Some(KeyCode::Space));
+        cfg.bind_key(BindTarget::Button(N64Button::A), KeyCode::Space);
+        assert_eq!(cfg.effective_fast_forward_key(), None);
+        cfg.fast_forward_key = Some(KeyCode::F8);
+        assert_eq!(cfg.effective_fast_forward_key(), Some(KeyCode::F8));
     }
 }

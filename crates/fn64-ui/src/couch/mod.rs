@@ -31,14 +31,15 @@ pub use cover::{cover_art, CoverArt, CoverMotif};
 pub use layout::{compute_drawer_rect, compute_game_viewport_rect, ViewportRect};
 pub use logo::paint_controller_port;
 pub use model::{
-    ChatLine, CouchCommand, CouchGame, CouchHomeSnapshot, CouchPort, DrawerTab, EngineMode,
-    ExportStatus, GameAspect, GameSnapshot, HdCoverageStats, HomeTab, InternalResolution,
-    LatencyPresetChoice, LatencyState, LaunchCard, LaunchRoute, LaunchStage, LinkQuality,
-    LiveStats, LocalTextures, MemberGame, NativeStatus, PortOccupant, PresentModeOption, RoomInfo,
-    RoomMember, RoomNotice, RoomPhase, SaveStateBindings, SaveStates, SaveStatesAvailability,
-    ScaleRecovery, SlotCardState, StateSlot, TextureAction, TextureConflictItem,
-    TextureInvalidItem, TextureMatchedItem, ThumbnailImage, Toast, UndoBanner, ViewFilter,
-    VisualPreset, VisualsState,
+    AccessoriesState, ChatLine, ControlsState, CouchCommand, CouchGame, CouchHomeSnapshot,
+    CouchPort, DrawerTab, EngineMode, ExportStatus, FastForwardHotkey, GameAspect, GameSnapshot,
+    HdCoverageStats, HomeTab, InternalResolution, LatencyPresetChoice, LatencyState, LaunchCard,
+    LaunchRoute, LaunchStage, LinkQuality, LiveStats, LocalTextures, MemberGame, MouseRouteMode,
+    NativeStatus, P1AccessoryChoice, PakBackupItem, PortAccessoryStatus, PortHapticCapability,
+    PortOccupant, PresentModeOption, RoomInfo, RoomMember, RoomNotice, RoomPhase,
+    SaveStateBindings, SaveStates, SaveStatesAvailability, ScaleRecovery, SlotCardState, StateSlot,
+    TextureAction, TextureConflictItem, TextureInvalidItem, TextureMatchedItem, ThumbnailImage,
+    Toast, UndoBanner, ViewFilter, VisualPreset, VisualsState,
 };
 pub use save_model::{THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH};
 pub use theme::{AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};

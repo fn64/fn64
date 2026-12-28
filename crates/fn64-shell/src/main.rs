@@ -235,9 +235,10 @@ mod room_ui;
 /// Recent and discovered ROMs for the home view.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod rom_shelf;
-/// Which controller accessories each cartridge uses. Not in a linked game: its
-/// package carries no notice for the table.
-#[cfg(any(all(fn64_runtime_rom, not(fn64_game_linked)), test))]
+/// Which controller accessories each cartridge uses, plus restart-safe P1
+/// accessory selection (`Rumble Pak` / `Controller Pak` / `None`). The ares
+/// cartridge table inside stays gated out of linked-game packages.
+#[allow(dead_code)]
 mod cartridge_accessories;
 /// The player's Controller Pak file and the copies kept of it.
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
@@ -888,8 +889,10 @@ mod game {
     #[cfg(fn64_game_linked)]
     mod wm2000_capture;
     use crate::emulation_session::{
-        run_paced, sync_pif_ports, ControllerPortMask, EmulationEndpoint, Flow, PacedEmulator,
-        PadLatch, RumbleLatch, Schedule, SessionEvent, TeardownGuard, TerminalTeardown, Waker,
+        merge_pad_and_mouse, quantize_mouse_input, run_paced, sync_pif_ports, AccessoryBridge,
+        ControllerPortMask, EmulationEndpoint, FastForwardBlockReason, FastForwardLatch, Flow,
+        MouseDeltaLatch, PacedEmulator, PadLatch, RumbleLatch, Schedule, SessionEvent,
+        TeardownGuard, TerminalTeardown, Waker,
     };
     use crate::framebuffer::{self, FB_BYTES, FB_HEIGHT, FB_WIDTH};
     use crate::heartbeat::{
@@ -1045,6 +1048,10 @@ mod game {
         rdram: GuestRdram,
         /// The controller level the window last published.
         pad_latch: PadLatch,
+        /// Lock-free relative mouse delta accumulator and routing config.
+        mouse_latch: MouseDeltaLatch,
+        /// Quantized mouse contribution sampled once per VI field boundary.
+        field_mouse_input: (u16, i8, i8),
         /// 4-bit controller port presence mask published by the window thread.
         port_mask: ControllerPortMask,
         /// Maximum controller ports declared by the linked TitleManifest (1..=4).
@@ -1055,6 +1062,18 @@ mod game {
         last_pushed_pads: [(u16, i8, i8); 4],
         /// 4-bit Rumble Pak motor mask published to the window's gamepad haptics.
         rumble_latch: RumbleLatch,
+        /// Shared hold-to-fast-forward eligibility & request latch.
+        fast_forward_latch: FastForwardLatch,
+        /// Whether fast-forward is currently active on `fn64-emu`.
+        fast_forward_active: bool,
+        /// Throttles redundant presentations during local offline fast-forward.
+        fast_forward_present_gate: crate::timing::FastForwardPresentGate,
+        /// Host audio drain/flush toggle synced with local offline fast-forward.
+        fast_forward_audio: Option<FastForwardAudioControl>,
+        /// True when booted in headless capture/offline-replay mode.
+        capture_mode: bool,
+        /// Active P1 accessory code and live P1 pak backup restore bridge.
+        accessories: AccessoryBridge,
         /// Loaded host audio presentation preferences handed once to the window.
         audio: crate::audio_config::AudioConfig,
         /// Lock-free host audio presentation controls shared with the window/UI.
@@ -1297,12 +1316,37 @@ mod game {
             port_mask: ControllerPortMask,
             rumble_latch: RumbleLatch,
         ) -> (BootedShell, AbiTeardown) {
+            Self::boot_with_session(
+                knobs,
+                capture,
+                pad_latch,
+                MouseDeltaLatch::default(),
+                port_mask,
+                rumble_latch,
+                FastForwardLatch::default(),
+                AccessoryBridge::default(),
+            )
+        }
+
+        fn boot_with_session(
+            knobs: &crate::cli::Knobs,
+            capture: bool,
+            pad_latch: PadLatch,
+            mouse_latch: MouseDeltaLatch,
+            port_mask: ControllerPortMask,
+            rumble_latch: RumbleLatch,
+            fast_forward_latch: FastForwardLatch,
+            accessories: AccessoryBridge,
+        ) -> (BootedShell, AbiTeardown) {
             let (shell, abi, _) = Self::boot_inner(
                 knobs,
                 capture,
                 pad_latch,
+                mouse_latch,
                 port_mask,
                 rumble_latch,
+                fast_forward_latch,
+                accessories,
                 None,
             )
             .expect("interactive Shell::boot cannot return an offline-video error");
@@ -1327,8 +1371,11 @@ mod game {
                 knobs,
                 true,
                 PadLatch::default(),
+                MouseDeltaLatch::default(),
                 ControllerPortMask::default(),
                 RumbleLatch::default(),
+                FastForwardLatch::default(),
+                AccessoryBridge::default(),
                 Some((bundle, audio_backend)),
             )?;
             let (gate, handle) =
@@ -1340,8 +1387,11 @@ mod game {
             knobs: &crate::cli::Knobs,
             capture: bool,
             pad_latch: PadLatch,
+            mouse_latch: MouseDeltaLatch,
             port_mask: ControllerPortMask,
             rumble_latch: RumbleLatch,
+            fast_forward_latch: FastForwardLatch,
+            accessories: AccessoryBridge,
             mut offline_flight: Option<(
                 &crate::flight_recorder::FlightRecorderBundle,
                 crate::flight_recorder::video::OfflineAudioCaptureBackend,
@@ -1572,12 +1622,15 @@ mod game {
                 .get("flash-handle-vram")
                 .and_then(toml::Value::as_integer);
             let flash_handle = crate::title::FlashHandleVram::take_from(&mut raw_title_settings);
+            let explicit_p1_accessory =
+                crate::cartridge_accessories::take_p1_accessory(&mut raw_title_settings);
             let plugin = manifest
                 .map(crate::title::LinkedTitlePlugin::new)
                 .expect("fn64-shell: linked build must declare a title manifest");
             // A choice saved for this game replaces the default, either way.
             #[cfg(not(fn64_game_linked))]
             let plugin = if !capture
+                && explicit_p1_accessory.is_none()
                 && crate::cartridge_accessories::starts_with_controller_pak(
                     knobs,
                     &raw_title_settings,
@@ -1608,6 +1661,10 @@ mod game {
                         .ports()
                         .contains(fn64_runtime::ControllerPort::PORT_1)
                 });
+            let active_p1_accessory = crate::cartridge_accessories::resolve_p1_accessory(
+                explicit_p1_accessory,
+                enable_controller_pak,
+            );
             if let Some(id) = crate::widescreen::profile_id() {
                 let setting_camera = title_settings.effective("camera").and_then(|v| match v {
                     fn64_ui::SettingValue::Enum(s) => {
@@ -2128,29 +2185,30 @@ mod game {
                 knobs.session_audio_overrides(profile_paths.config_dir()),
             );
             let offline_bundle_for_input = offline_flight.as_ref().map(|(bundle, _)| *bundle);
-            let audio_controls = if let Some((_, mut offline_audio)) = offline_flight.take() {
-                use fn64_audio::AudioBackend as _;
-                offline_audio
-                    .create(&fn64_audio::AudioConfig::new(
-                        crate::flight_recorder::video::DEFAULT_OUTPUT_AUDIO_SAMPLE_RATE_HZ,
-                        2,
-                    ))
-                    .map_err(|err| {
-                        crate::flight_recorder::video::OfflineVideoError::AudioBackendError(
-                            err.to_string(),
-                        )
-                    })?;
-                fn64_abi::set_audio_backend(Box::new(offline_audio), rdram_len);
-                None
-            } else {
-                wire_audio(
-                    knobs.audio.enabled,
-                    rdram_len,
-                    presentation_trace.is_enabled(),
-                    audio_underrun_seq.is_enabled(),
-                    &audio,
-                )
-            };
+            let (audio_controls, fast_forward_audio) =
+                if let Some((_, mut offline_audio)) = offline_flight.take() {
+                    use fn64_audio::AudioBackend as _;
+                    offline_audio
+                        .create(&fn64_audio::AudioConfig::new(
+                            crate::flight_recorder::video::DEFAULT_OUTPUT_AUDIO_SAMPLE_RATE_HZ,
+                            2,
+                        ))
+                        .map_err(|err| {
+                            crate::flight_recorder::video::OfflineVideoError::AudioBackendError(
+                                err.to_string(),
+                            )
+                        })?;
+                    fn64_abi::set_audio_backend(Box::new(offline_audio), rdram_len);
+                    (None, None)
+                } else {
+                    wire_audio(
+                        knobs.audio.enabled,
+                        rdram_len,
+                        presentation_trace.is_enabled(),
+                        audio_underrun_seq.is_enabled(),
+                        &audio,
+                    )
+                };
             let audio_pack_hook = title_settings.audio_pack_hook();
             let rich_presence_hook = title_settings.rich_presence_hook();
             let achievement_hook = title_settings.achievement_hook();
@@ -2518,7 +2576,21 @@ mod game {
             // Live port synchronization keeps P1 connected after startup.
             if let Some(pak) = controller_pak {
                 fn64_abi::attach_controller_pak(0, pak);
+            } else if active_p1_accessory
+                == crate::cartridge_accessories::PortOneAccessory::None
+                && controller_replay.is_none()
+                && netplay.is_none()
+                && offline_replay.is_none()
+            {
+                fn64_abi::set_controller_port_state(
+                    0,
+                    fn64_runtime::PortState::StandardControllerNoPak,
+                );
             }
+            accessories.set_active_p1(
+                active_p1_accessory.encode(),
+                controller_pak_file.is_some(),
+            );
 
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             let recording = knobs.debug.record_flight.as_ref().map(|path| {
@@ -2587,7 +2659,8 @@ mod game {
                 None
             };
 
-            let shell = BootedShell::new(Shell {
+            let capture_mode = capture || offline_replay.is_some();
+            let mut shell = BootedShell::new(Shell {
                 #[cfg(fn64_game_linked)]
                 replay_identity,
                 save_chip,
@@ -2626,11 +2699,19 @@ mod game {
                 #[cfg(not(fn64_game_linked))]
                 rdram: GuestRdram::abi_owned(),
                 pad_latch,
+                mouse_latch,
+                field_mouse_input: (0, 0, 0),
                 port_mask,
                 port_count,
                 applied_port_mask,
                 last_pushed_pads: [(0, 0, 0); 4],
                 rumble_latch,
+                fast_forward_latch,
+                fast_forward_active: false,
+                fast_forward_present_gate: crate::timing::FastForwardPresentGate::new(),
+                fast_forward_audio,
+                capture_mode,
+                accessories,
                 audio,
                 audio_controls,
                 audio_pack_driver,
@@ -2712,6 +2793,7 @@ mod game {
                 active_renderer,
                 hud_timing: crate::stack::HudTiming::default(),
             });
+            shell.sync_fast_forward(std::time::Instant::now());
             let abi = AbiTeardown::arm(LiveAbiTeardown {
                 controller_pak_file,
             });
@@ -2843,6 +2925,11 @@ mod game {
                         self.port_count,
                         fn64_abi::set_controller_port_state,
                     );
+                    let (dx_q, dy_q) = self.mouse_latch.take_quantized_delta();
+                    self.field_mouse_input =
+                        quantize_mouse_input(dx_q, dy_q, self.mouse_latch.load_config());
+                } else {
+                    self.field_mouse_input = (0, 0, 0);
                 }
                 InFlightFieldPump {
                     drain: RetraceDrain::new(fn64_abi::vi_swap_count()),
@@ -2926,7 +3013,10 @@ mod game {
                 return;
             }
             for port in 0..4 {
-                let state = self.pad_latch.load_port(port);
+                let mut state = self.pad_latch.load_port(port);
+                if port == 0 {
+                    state = merge_pad_and_mouse(state, self.field_mouse_input);
+                }
                 if state != self.last_pushed_pads[port] {
                     self.last_pushed_pads[port] = state;
                     fn64_abi::set_controller_state(port, state.0, state.1, state.2);
@@ -4460,10 +4550,92 @@ mod game {
             }
         }
 
+        fn sync_fast_forward(&mut self, now: std::time::Instant) -> bool {
+            let block = if self.netplay.is_some() {
+                FastForwardBlockReason::Netplay
+            } else if {
+                #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+                let rec = self.recording.is_some();
+                #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
+                let rec = false;
+                rec || self
+                    .flight_recorder
+                    .as_ref()
+                    .is_some_and(|fr| fr.is_recording())
+            } {
+                FastForwardBlockReason::Recording
+            } else if self.capture_mode
+                || self.pump_census.armed()
+                || self.needs_every_presentation()
+                || self.controller_replay.is_some()
+            {
+                FastForwardBlockReason::Diagnostics
+            } else {
+                FastForwardBlockReason::Eligible
+            };
+            self.fast_forward_latch.set_block_reason(block);
+            let want = self.fast_forward_latch.is_requested_and_eligible();
+            if want != self.fast_forward_active {
+                self.fast_forward_active = want;
+                self.fast_forward_latch.set_active(want);
+                if want {
+                    if let Some(controls) = &self.audio_controls {
+                        controls.set_stall_gain(0.0);
+                    }
+                    if let Some(ff_audio) = &self.fast_forward_audio {
+                        ff_audio.set_active(true);
+                    }
+                    self.fast_forward_present_gate.reset();
+                } else {
+                    if let Some(clock) = &mut self.emulated_wall_clock {
+                        clock.reanchor(fn64_abi::emulated_now(), now);
+                    }
+                    self.last_pump_started = None;
+                    if let Some(ff_audio) = &self.fast_forward_audio {
+                        ff_audio.set_active(false);
+                    }
+                    if let Some(controls) = &self.audio_controls {
+                        controls.set_stall_gain(1.0);
+                    }
+                    self.fast_forward_present_gate.reset();
+                    self.invalidate_present_cache();
+                }
+            }
+            self.fast_forward_active
+        }
+
+        fn poll_pak_restore(&mut self) {
+            let Some(file_name) = self.accessories.take_pak_restore_request() else {
+                return;
+            };
+            if self.netplay.is_some() {
+                self.accessories.publish_pak_restore_result(Err(
+                    "Leave the match to restore a Controller Pak backup.".to_owned(),
+                ));
+                return;
+            }
+            let Some(file) = self.controller_pak_file.upgrade() else {
+                self.accessories.publish_pak_restore_result(Err(
+                    "Controller Pak is not mounted in this session.".to_owned(),
+                ));
+                return;
+            };
+            let result = match file.restore_backup(&file_name) {
+                Ok(restored_pak) => {
+                    fn64_abi::attach_controller_pak(0, restored_pak);
+                    Ok(file_name)
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            self.accessories.publish_pak_restore_result(result);
+        }
+
         /// One real-time VI pump: drive UDP even when the next VI edge is
         /// still in the future, then advance or resume one field.
         fn emu_pump(&mut self, endpoint: &Endpoint) -> Flow {
             let now_t = std::time::Instant::now();
+            self.poll_pak_restore();
+            let fast_forward = self.sync_fast_forward(now_t);
             if let Some(netplay) = &mut self.netplay {
                 let config = *netplay.config();
                 let status = netplay.poll_network(now_t, |port| {
@@ -4513,12 +4685,16 @@ mod game {
             let wall_clock = self.emulated_wall_clock.get_or_insert_with(|| {
                 crate::timing::EmulatedWallClock::new(fn64_abi::emulated_now(), now_t)
             });
-            let scheduled_deadline = fn64_abi::next_vi_instant()
-                .map_or(now_t, |edge| wall_clock.deadline(edge));
-            if self.in_flight_field.is_none() && now_t < scheduled_deadline {
+            let scheduled_deadline = if fast_forward {
+                now_t
+            } else {
+                fn64_abi::next_vi_instant().map_or(now_t, |edge| wall_clock.deadline(edge))
+            };
+            if !fast_forward && self.in_flight_field.is_none() && now_t < scheduled_deadline {
                 return Flow::Continue;
             }
-            let reanchored = self.in_flight_field.is_none()
+            let reanchored = !fast_forward
+                && self.in_flight_field.is_none()
                 && wall_clock.forgive_lag(scheduled_deadline, now_t);
             if self.in_flight_field.is_none() {
                 self.pump_census.before_pump(now_t, scheduled_deadline);
@@ -4621,7 +4797,11 @@ mod game {
                 if self.needs_every_presentation() {
                     self.publish_frame(endpoint);
                 }
-            } else if !suppress_pump_redraw {
+            } else if !suppress_pump_redraw
+                && self
+                    .fast_forward_present_gate
+                    .should_publish(std::time::Instant::now(), fast_forward)
+            {
                 self.publish_frame(endpoint);
             }
             #[cfg(not(fn64_game_linked))]
@@ -4944,6 +5124,8 @@ mod game {
                 return Schedule::Idle;
             }
             let now = std::time::Instant::now();
+            self.poll_pak_restore();
+            let fast_forward = self.sync_fast_forward(now);
             let network_deadline = self
                 .netplay
                 .as_ref()
@@ -4953,7 +5135,7 @@ mod game {
                     return Schedule::At(netplay.next_poll_deadline(now));
                 }
             }
-            if self.in_flight_field.is_some() || self.boot_held_advance.is_some() {
+            if fast_forward || self.in_flight_field.is_some() || self.boot_held_advance.is_some() {
                 return Schedule::Now;
             }
             let Some(next_vi) = fn64_abi::next_vi_instant() else {
@@ -5270,12 +5452,15 @@ mod game {
     /// same thread before its TLS drops -- by the guard when anything after
     /// boot panics.
     fn emulation_thread(knobs: crate::cli::Knobs, mut endpoint: Endpoint) -> ExitReport {
-        let (mut shell, mut abi) = Shell::boot(
+        let (mut shell, mut abi) = Shell::boot_with_session(
             &knobs,
             false,
             endpoint.pad(),
+            endpoint.mouse(),
             endpoint.port_mask(),
             endpoint.rumble(),
+            endpoint.fast_forward(),
+            endpoint.accessories(),
         );
         let ready = shell.ready_info(&knobs);
         // The only place the chords are announced to a player who never opens
@@ -5862,6 +6047,224 @@ mod game {
         );
     }
 
+    /// Lock-free host audio drain/flush control for local offline fast-forward.
+    /// Never alters guest AI DMA registers or emulation determinism.
+    #[derive(Clone, Debug, Default)]
+    struct FastForwardAudioControl {
+        active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        flush_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl FastForwardAudioControl {
+        fn set_active(&self, active: bool) {
+            self.active
+                .store(active, std::sync::atomic::Ordering::Release);
+            self.flush_pending
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+
+        fn is_active(&self) -> bool {
+            self.active.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn take_flush_pending(&self) -> bool {
+            self.flush_pending
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+        }
+    }
+
+    /// Wraps the host `AudioBackend` so fast-forward drops intermediate host PCM
+    /// cleanly and restarts the host audio timeline/ring on both entry and
+    /// release without modifying guest AI DMA state.
+    struct FastForwardAudioBackend<B> {
+        inner: B,
+        control: FastForwardAudioControl,
+    }
+
+    impl<B> FastForwardAudioBackend<B> {
+        fn new(inner: B, control: FastForwardAudioControl) -> Self {
+            Self { inner, control }
+        }
+    }
+
+    impl<B: fn64_audio::AudioBackend> fn64_audio::AudioBackend for FastForwardAudioBackend<B> {
+        fn create(&mut self, cfg: &fn64_audio::AudioConfig) -> Result<(), fn64_audio::AudioError> {
+            self.inner.create(cfg)
+        }
+
+        fn queue_samples(
+            &mut self,
+            pcm: fn64_audio::GuestPcm16<'_>,
+        ) -> Result<(), fn64_audio::AudioError> {
+            if self.control.take_flush_pending() {
+                self.inner.restart_timeline();
+            }
+            if self.control.is_active() {
+                return Ok(());
+            }
+            self.inner.queue_samples(pcm)
+        }
+
+        fn queue_dma(
+            &mut self,
+            id: fn64_runtime::AiDmaId,
+            pcm: fn64_audio::GuestPcm16<'_>,
+        ) -> Result<(), fn64_audio::AudioError> {
+            if self.control.take_flush_pending() {
+                self.inner.restart_timeline();
+            }
+            if self.control.is_active() {
+                return Ok(());
+            }
+            self.inner.queue_dma(id, pcm)
+        }
+
+        fn notify_dma_started(
+            &mut self,
+            start: fn64_runtime::AiDmaStart,
+        ) -> Result<(), fn64_audio::AudioError> {
+            if self.control.take_flush_pending() {
+                self.inner.restart_timeline();
+            }
+            if self.control.is_active() {
+                return Ok(());
+            }
+            self.inner.notify_dma_started(start)
+        }
+
+        fn notify_dma_retimed(&mut self, id: fn64_runtime::AiDmaId) {
+            self.inner.notify_dma_retimed(id);
+        }
+
+        fn restart_timeline(&mut self) {
+            self.inner.restart_timeline();
+        }
+
+        fn sync_landmark(&self) -> Option<fn64_audio::AudioSyncLandmark> {
+            self.inner.sync_landmark()
+        }
+
+        fn presentation_state(&self) -> Option<fn64_audio::AudioPresentationState> {
+            self.inner.presentation_state()
+        }
+
+        fn stream_start_landmark(&self) -> Option<fn64_audio::AudioStreamStartLandmark> {
+            self.inner.stream_start_landmark()
+        }
+
+        fn frames_remaining(&self) -> Result<fn64_audio::HostFrameCount, fn64_audio::AudioError> {
+            self.inner.frames_remaining()
+        }
+
+        fn set_frequency(&mut self, sample_rate_hz: fn64_audio::GuestSampleRateHz) {
+            self.inner.set_frequency(sample_rate_hz);
+        }
+
+        fn set_sample_period(&mut self, period: fn64_runtime::device::AiSamplePeriod) {
+            self.inner.set_sample_period(period);
+        }
+
+        fn stream_rate_hz(&self) -> Option<fn64_audio::HostSampleRateHz> {
+            self.inner.stream_rate_hz()
+        }
+
+        fn current_dma_bytes_remaining(&self) -> Option<fn64_audio::GuestDmaByteCount> {
+            self.inner.current_dma_bytes_remaining()
+        }
+
+        fn stream_health(&self) -> Option<fn64_audio::AudioStreamHealth> {
+            self.inner.stream_health()
+        }
+
+        fn set_host_execution_phase(
+            &self,
+            phase: fn64_audio::HostExecutionPhase,
+        ) -> Option<fn64_audio::HostExecutionPhase> {
+            self.inner.set_host_execution_phase(phase)
+        }
+
+        fn host_execution_probe_enabled(&self) -> bool {
+            self.inner.host_execution_probe_enabled()
+        }
+
+        fn drain_underrun_observations(
+            &self,
+            output: &mut Vec<fn64_audio::AudioUnderrunObservation>,
+        ) -> u64 {
+            self.inner.drain_underrun_observations(output)
+        }
+
+        fn drain_buffer_observations(
+            &self,
+            output: &mut Vec<fn64_audio::AudioBufferObservation>,
+        ) -> u64 {
+            self.inner.drain_buffer_observations(output)
+        }
+
+        fn buffer_probe(&self) -> Option<fn64_audio::AudioBufferProbe> {
+            self.inner.buffer_probe()
+        }
+
+        fn host_execution_probe(&self) -> Option<fn64_audio::HostExecutionProbe> {
+            self.inner.host_execution_probe()
+        }
+    }
+
+    #[cfg(test)]
+    mod fast_forward_audio_tests {
+        use super::{FastForwardAudioBackend, FastForwardAudioControl};
+        use fn64_audio::{AudioBackend, AudioConfig, AudioError, GuestPcm16, GuestSampleRateHz, HostFrameCount};
+
+        #[derive(Default)]
+        struct FakeAudio {
+            queued_batches: usize,
+            restarts: usize,
+        }
+
+        impl AudioBackend for FakeAudio {
+            fn create(&mut self, _: &AudioConfig) -> Result<(), AudioError> {
+                Ok(())
+            }
+            fn queue_samples(&mut self, _: GuestPcm16<'_>) -> Result<(), AudioError> {
+                self.queued_batches += 1;
+                Ok(())
+            }
+            fn restart_timeline(&mut self) {
+                self.restarts += 1;
+            }
+            fn frames_remaining(&self) -> Result<HostFrameCount, AudioError> {
+                Ok(HostFrameCount::ZERO)
+            }
+            fn set_frequency(&mut self, _: GuestSampleRateHz) {}
+        }
+
+        #[test]
+        fn f7_fast_forward_audio_drains_during_ff_and_restarts_cleanly_on_release() {
+            let control = FastForwardAudioControl::default();
+            let mut backend = FastForwardAudioBackend::new(FakeAudio::default(), control.clone());
+            let samples = [0i16; 8];
+            let pcm = GuestPcm16::new(&samples, fn64_audio::ChannelCount::STEREO);
+
+            // Normal playback queues PCM directly with zero restarts.
+            backend.queue_samples(pcm).unwrap();
+            assert_eq!(backend.inner.queued_batches, 1);
+            assert_eq!(backend.inner.restarts, 0);
+
+            // Entering fast-forward restarts the host ring once and drops PCM cleanly.
+            control.set_active(true);
+            backend.queue_samples(pcm).unwrap();
+            backend.queue_samples(pcm).unwrap();
+            assert_eq!(backend.inner.queued_batches, 1);
+            assert_eq!(backend.inner.restarts, 1);
+
+            // Releasing fast-forward flushes stale ring state before queueing fresh PCM.
+            control.set_active(false);
+            backend.queue_samples(pcm).unwrap();
+            assert_eq!(backend.inner.queued_batches, 2);
+            assert_eq!(backend.inner.restarts, 2);
+        }
+    }
+
     /// Register the cpal output stream as the audio backend. A create()
     /// failure (no device, headless CI) is logged, not fatal -- the game
     /// still runs and presents; only sound is unavailable. The negotiated
@@ -5872,10 +6275,13 @@ mod game {
         host_trace_enabled: bool,
         underrun_seq_enabled: bool,
         saved_audio: &crate::audio_config::AudioConfig,
-    ) -> Option<fn64_audio::AudioPresentationControls> {
+    ) -> (
+        Option<fn64_audio::AudioPresentationControls>,
+        Option<FastForwardAudioControl>,
+    ) {
         if !enabled {
             println!("[fn64-shell] --no-audio -- audio output disabled");
-            return None;
+            return (None, None);
         }
         use fn64_audio::{AudioBackend as _, AudioConfig, CpalBackend};
         // Request the guest's own rate; `CpalBackend::create` negotiates
@@ -5905,7 +6311,9 @@ mod game {
                 let stream_rate = backend
                     .stream_rate_hz()
                     .unwrap_or_else(|| fn64_audio::HostSampleRateHz::new(N64_BOOT_AI_RATE_HZ));
-                fn64_abi::set_audio_backend(Box::new(backend), rdram_len);
+                let ff_audio = FastForwardAudioControl::default();
+                let wrapped = FastForwardAudioBackend::new(backend, ff_audio.clone());
+                fn64_abi::set_audio_backend(Box::new(wrapped), rdram_len);
                 let mute_note = if saved_audio.muted {
                     " [MUTED by saved audio config]"
                 } else {
@@ -5916,14 +6324,14 @@ mod game {
                      {N64_BOOT_AI_RATE_HZ} Hz -> stream {stream_rate} Hz stereo, volume {:.0}%){mute_note}",
                     saved_audio.master_volume * 100.0
                 );
-                Some(controls)
+                (Some(controls), Some(ff_audio))
             }
             Err(e) => {
                 eprintln!(
                     "[fn64-shell] audio output unavailable ({e}) -- continuing SILENT \
                      (window/input unaffected). Set FN64_NO_AUDIO to silence this."
                 );
-                None
+                (None, None)
             }
         }
     }

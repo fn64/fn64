@@ -13,6 +13,7 @@
 //!   `(0, ±1)`, and `(±d, ±d)` restores authentic diagonal travel without
 //!   pinning cardinal axes across a wide wedge.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use fn64_ui::GamepadNavEvent;
@@ -20,16 +21,195 @@ use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Repla
 use gilrs::{Axis, Button, Event, EventType, GamepadId, Gilrs};
 
 use crate::input_map::{
-    InputConfig, N64Button, BTN_CDOWN, BTN_CLEFT, BTN_CRIGHT, BTN_CUP, BTN_START, STICK_FULL,
+    InputConfig, N64Button, RightStickConfig, BTN_CDOWN, BTN_CLEFT, BTN_CRIGHT, BTN_CUP, BTN_START,
+    STICK_FULL,
 };
 
-/// Right-stick deflection past which a C-button registers. Fixed: C-buttons
-/// are digital, 0.5 is the conventional half-travel threshold.
+/// Default right-stick deflection past which a C-button registers.
 const C_STICK_THRESHOLD: f32 = 0.5;
+
+/// Duration of a manual host rumble test pulse triggered from the Accessories UI.
+pub const RUMBLE_TEST_DURATION: Duration = Duration::from_millis(350);
 
 pub(crate) mod calibration;
 #[cfg(test)]
 mod database;
+
+/// Stateful per-port Schmitt-trigger tracker converting right-stick axes into
+/// digital N64 C-buttons with configurable threshold, hysteresis, and axis
+/// inversion (preserving clean diagonals without boundary chatter).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RightStickTracker {
+    up: bool,
+    down: bool,
+    left: bool,
+    right: bool,
+}
+
+impl RightStickTracker {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn update(&mut self, raw_x: f32, raw_y: f32, config: RightStickConfig) -> u16 {
+        if !raw_x.is_finite() || !raw_y.is_finite() {
+            self.reset();
+            return 0;
+        }
+        let cfg = config.sanitized();
+        let on = cfg.threshold;
+        let off = cfg.release_threshold();
+        let cx = if cfg.invert_x { -raw_x } else { raw_x };
+        let cy = if cfg.invert_y { -raw_y } else { raw_y };
+
+        if cy > on {
+            self.up = true;
+        } else if cy < off {
+            self.up = false;
+        }
+        if cy < -on {
+            self.down = true;
+        } else if cy > -off {
+            self.down = false;
+        }
+        if cx < -on {
+            self.left = true;
+        } else if cx > -off {
+            self.left = false;
+        }
+        if cx > on {
+            self.right = true;
+        } else if cx < off {
+            self.right = false;
+        }
+
+        let mut buttons = 0u16;
+        if self.up {
+            buttons |= BTN_CUP;
+        }
+        if self.down {
+            buttons |= BTN_CDOWN;
+        }
+        if self.left {
+            buttons |= BTN_CLEFT;
+        }
+        if self.right {
+            buttons |= BTN_CRIGHT;
+        }
+        buttons
+    }
+}
+
+/// Honest host force-feedback capability on one controller port, strictly
+/// separate from guest N64 Rumble Pak motor state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostHapticSupport {
+    /// No physical gamepad is connected to this port (P1 may still be keyboard).
+    NoGamepad,
+    /// Physical gamepad reports force-feedback capability and has not failed.
+    Supported,
+    /// Physical gamepad is connected, but OS/driver reports no force feedback.
+    Unsupported,
+    /// Force-feedback upload or playback failed on this pad at runtime.
+    Failed,
+}
+
+impl HostHapticSupport {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NoGamepad => "No haptic device",
+            Self::Supported => "Host haptics ready",
+            Self::Unsupported => "No host haptics",
+            Self::Failed => "Host haptics failed",
+        }
+    }
+
+    pub const fn can_test(self) -> bool {
+        matches!(self, Self::Supported)
+    }
+}
+
+/// Result of attempting a manual host-only rumble test pulse on a port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RumbleTestOutcome {
+    Started,
+    NoGamepad,
+    Unsupported,
+    Failed,
+}
+
+impl RumbleTestOutcome {
+    pub fn message(self, port_one_based: u8) -> String {
+        match self {
+            Self::Started => format!("Testing host rumble on Port {port_one_based}…"),
+            Self::NoGamepad => format!("Port {port_one_based} has no physical gamepad connected."),
+            Self::Unsupported => {
+                format!("Port {port_one_based}'s controller does not report host rumble support.")
+            }
+            Self::Failed => {
+                format!("Port {port_one_based}'s controller failed force-feedback playback.")
+            }
+        }
+    }
+}
+
+/// Explicit per-port hardware status surfaced to the Accessories UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortHardwareReport {
+    pub port: u8,
+    pub gamepad_connected: bool,
+    pub guest_connected: bool,
+    pub device_name: Option<String>,
+    /// True when guest N64 software currently has the Rumble Pak motor on.
+    pub guest_motor_active: bool,
+    /// Honest host physical haptic actuator capability.
+    pub host_haptic_support: HostHapticSupport,
+    /// True while a manual host rumble test pulse is actively running.
+    pub test_rumble_active: bool,
+}
+
+/// Pure classifier combining live port connection, guest Rumble Pak motor bit,
+/// and physical host force-feedback support without conflating guest motor
+/// state with host haptic capability.
+pub fn evaluate_port_hardware_report(
+    port_index: usize,
+    gamepad_name: Option<String>,
+    ff_supported: bool,
+    ff_failed: bool,
+    guest_motor_active: bool,
+    test_rumble_active: bool,
+) -> PortHardwareReport {
+    let gamepad_connected = gamepad_name.is_some();
+    let guest_connected = port_index == 0 || gamepad_connected;
+    let host_haptic_support = if !gamepad_connected {
+        HostHapticSupport::NoGamepad
+    } else if ff_failed {
+        HostHapticSupport::Failed
+    } else if ff_supported {
+        HostHapticSupport::Supported
+    } else {
+        HostHapticSupport::Unsupported
+    };
+    let device_name = gamepad_name.or_else(|| (port_index == 0).then(|| "Keyboard".to_owned()));
+    PortHardwareReport {
+        port: (port_index + 1) as u8,
+        gamepad_connected,
+        guest_connected,
+        device_name,
+        guest_motor_active,
+        host_haptic_support,
+        test_rumble_active: test_rumble_active && host_haptic_support.can_test(),
+    }
+}
+
+pub fn evaluate_rumble_test(support: HostHapticSupport) -> RumbleTestOutcome {
+    match support {
+        HostHapticSupport::Supported => RumbleTestOutcome::Started,
+        HostHapticSupport::NoGamepad => RumbleTestOutcome::NoGamepad,
+        HostHapticSupport::Unsupported => RumbleTestOutcome::Unsupported,
+        HostHapticSupport::Failed => RumbleTestOutcome::Failed,
+    }
+}
 
 fn stick_buttons(cx: f32, cy: f32) -> u16 {
     let mut buttons = 0;
@@ -315,6 +495,12 @@ pub struct Gamepads {
     suppress_p1_until_nav_release: bool,
     /// Last applied 4-bit rumble mask + cached infinite-repeat FF effects per port.
     last_rumble_mask: u8,
+    /// Last observed guest 4-bit Rumble Pak motor mask (separate from manual test pulses).
+    guest_rumble_mask: u8,
+    /// Active manual host rumble test pulse deadlines per port.
+    test_rumble_until: [Option<Instant>; 4],
+    /// Per-port right-stick Schmitt-trigger state for C-button hysteresis.
+    right_sticks: [Cell<RightStickTracker>; 4],
     rumble_effects: [Option<Effect>; 4],
     rumble_failed: [bool; 4],
 }
@@ -358,6 +544,9 @@ impl Gamepads {
             nav_tracker: UiNavTracker::default(),
             suppress_p1_until_nav_release: false,
             last_rumble_mask: 0,
+            guest_rumble_mask: 0,
+            test_rumble_until: [None; 4],
+            right_sticks: std::array::from_fn(|_| Cell::new(RightStickTracker::default())),
             rumble_effects: [None, None, None, None],
             rumble_failed: [false; 4],
         }
@@ -401,6 +590,10 @@ impl Gamepads {
                         }
                         self.rumble_failed[0] = false;
                         self.rumble_failed[old_slot] = false;
+                        self.test_rumble_until[0] = None;
+                        self.test_rumble_until[old_slot] = None;
+                        self.right_sticks[0].set(RightStickTracker::default());
+                        self.right_sticks[old_slot].set(RightStickTracker::default());
                         self.last_rumble_mask &= !(1u8 | (1u8 << old_slot));
                     }
                     self.last_pressed = Some(button);
@@ -429,6 +622,8 @@ impl Gamepads {
                             let _ = effect.stop();
                         }
                         self.rumble_failed[port] = false;
+                        self.test_rumble_until[port] = None;
+                        self.right_sticks[port].set(RightStickTracker::default());
                         self.last_rumble_mask &= !(1u8 << port);
                     } else {
                         println!("[fn64-shell] gamepad disconnected");
@@ -486,12 +681,28 @@ impl Gamepads {
         out
     }
 
-    /// Synchronize the guest's 4-bit Rumble Pak motor mask onto connected pads'
+    /// Synchronize the guest's 4-bit Rumble Pak motor mask (ORed with any
+    /// active manual host rumble test pulses) onto connected pads'
     /// force-feedback actuators. Caches one infinite-repeat `Effect` per port
     /// and reuses `play()`/`stop()` across rapid motor pulses so FF upload
     /// slots are never thrashed and sustained motors never expire.
-    pub fn sync_rumble(&mut self, mask: u8) {
-        let mask = mask & 0x0F;
+    pub fn sync_rumble(&mut self, guest_mask: u8) {
+        self.sync_rumble_at(guest_mask, Instant::now());
+    }
+
+    pub fn sync_rumble_at(&mut self, guest_mask: u8, now: Instant) {
+        self.guest_rumble_mask = guest_mask & 0x0F;
+        let mut test_mask = 0u8;
+        for (port, deadline) in self.test_rumble_until.iter_mut().enumerate() {
+            if let Some(until) = *deadline {
+                if now < until {
+                    test_mask |= 1u8 << port;
+                } else {
+                    *deadline = None;
+                }
+            }
+        }
+        let mask = (self.guest_rumble_mask | test_mask) & 0x0F;
         if mask == self.last_rumble_mask {
             return;
         }
@@ -572,6 +783,52 @@ impl Gamepads {
         self.last_rumble_mask = mask;
     }
 
+    /// Trigger a short host-only rumble test pulse on 0-based port `port in 0..4`.
+    /// Never modifies guest N64 Rumble Pak state.
+    pub fn trigger_rumble_test(&mut self, port: usize, now: Instant) -> RumbleTestOutcome {
+        if port >= 4 {
+            return RumbleTestOutcome::NoGamepad;
+        }
+        let report = self.port_hardware_report(port, now);
+        let outcome = evaluate_rumble_test(report.host_haptic_support);
+        if outcome == RumbleTestOutcome::Started {
+            self.test_rumble_until[port] = Some(now + RUMBLE_TEST_DURATION);
+            self.sync_rumble_at(self.guest_rumble_mask, now);
+            if self.rumble_failed[port] {
+                self.test_rumble_until[port] = None;
+                return RumbleTestOutcome::Failed;
+            }
+        }
+        outcome
+    }
+
+    /// Build honest hardware/haptic status reports for all four controller ports.
+    pub fn port_hardware_reports(&self, now: Instant) -> [PortHardwareReport; 4] {
+        std::array::from_fn(|port| self.port_hardware_report(port, now))
+    }
+
+    fn port_hardware_report(&self, port: usize, now: Instant) -> PortHardwareReport {
+        let pad = if port == 0 {
+            self.p1_pad()
+        } else {
+            self.pad_for_port(port)
+        };
+        let (name, ff_supported) = match pad {
+            Some(pad) => (Some(pad.name().to_string()), pad.is_ff_supported()),
+            None => (None, false),
+        };
+        let guest_motor_active = (self.guest_rumble_mask & (1u8 << port)) != 0;
+        let test_rumble_active = self.test_rumble_until[port].is_some_and(|until| now < until);
+        evaluate_port_hardware_report(
+            port,
+            name,
+            ff_supported,
+            self.rumble_failed[port],
+            guest_motor_active,
+            test_rumble_active,
+        )
+    }
+
     /// The most recent button press since the last call (capture mode).
     pub fn take_pressed(&mut self) -> Option<Button> {
         self.last_pressed.take()
@@ -609,25 +866,26 @@ impl Gamepads {
 
         let suppress_start = port == 0 && pad.is_pressed(Button::Select);
         let layout = Layout::detect(pad.map_name(), |b| pad.button_code(b).is_some());
-        let mut buttons = mapped_buttons(layout, config.gamepad_map_for_port(port), |b| {
-            pad.is_pressed(b)
-        });
+        let effective_map = config.effective_gamepad_map_for_port(port);
+        let mut buttons = mapped_buttons(layout, &effective_map, |b| pad.is_pressed(b));
         if suppress_start {
             buttons &= !BTN_START;
         }
 
-        // Right stick -> C-buttons (digital, fixed threshold). Additive with
-        // any C bindings in the map, same as keyboard/gamepad merging.
+        // Right stick -> C-buttons with configurable threshold, hysteresis, and
+        // axis invert. Additive with any C bindings in the map.
         let cx = pad.value(Axis::RightStickX);
         let cy = pad.value(Axis::RightStickY);
-        buttons |= stick_buttons(cx, cy);
+        let mut tracker = self.right_sticks[port].get();
+        buttons |= tracker.update(cx, cy, config.effective_right_stick());
+        self.right_sticks[port].set(tracker);
 
         let (sx, sy) = map_n64_stick(
             pad.value(Axis::LeftStickX),
             pad.value(Axis::LeftStickY),
-            config.deadzone,
-            config.stick_sensitivity,
-            config.octagonal_gate,
+            config.effective_deadzone(),
+            config.effective_stick_sensitivity(),
+            config.effective_octagonal_gate(),
         );
         (buttons, sx, sy)
     }
@@ -893,5 +1151,97 @@ mod tests {
         assert!(!tracker.update_chord(false, true, t0 + Duration::from_secs(3)));
         assert!(!tracker.update_chord(true, true, t0 + Duration::from_secs(4)));
         assert!(tracker.update_chord(true, true, t0 + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn f3_right_stick_hysteresis_diagonals_and_axis_invert_prevent_chatter() {
+        let mut tracker = RightStickTracker::default();
+        let cfg = RightStickConfig {
+            threshold: 0.60,
+            hysteresis: 0.20, // release below 0.40
+            invert_x: false,
+            invert_y: false,
+        };
+
+        // Below activation threshold -> stays neutral.
+        assert_eq!(tracker.update(0.55, 0.55, cfg), 0);
+
+        // Diagonal past threshold asserts both C-Right and C-Up cleanly.
+        assert_eq!(tracker.update(0.70, 0.70, cfg), BTN_CRIGHT | BTN_CUP);
+
+        // Wobble inside the hysteresis band (0.45 is between 0.40 and 0.60):
+        // both directions remain latched without chatter.
+        assert_eq!(tracker.update(0.45, 0.45, cfg), BTN_CRIGHT | BTN_CUP);
+
+        // Drop X below release threshold (0.35 < 0.40) while Y stays in band ->
+        // C-Right releases cleanly, C-Up stays held.
+        assert_eq!(tracker.update(0.35, 0.45, cfg), BTN_CUP);
+
+        // Drop Y below release threshold -> returns to neutral.
+        assert_eq!(tracker.update(0.0, 0.35, cfg), 0);
+
+        // Axis inversion flips X and Y independently.
+        let inverted = RightStickConfig {
+            threshold: 0.50,
+            hysteresis: 0.10,
+            invert_x: true,
+            invert_y: true,
+        };
+        assert_eq!(tracker.update(0.80, 0.80, inverted), BTN_CLEFT | BTN_CDOWN);
+        assert_eq!(tracker.update(-0.80, -0.80, inverted), BTN_CRIGHT | BTN_CUP);
+
+        // Non-finite input resets cleanly to neutral.
+        assert_eq!(tracker.update(f32::NAN, 0.80, inverted), 0);
+    }
+
+    #[test]
+    fn f10_port_hardware_report_honestly_distinguishes_guest_motor_from_host_haptics() {
+        // P1 keyboard-only with guest rumble motor ON: guest motor is active,
+        // host haptics honestly report NoGamepad and test refuses.
+        let p1_kb = evaluate_port_hardware_report(0, None, false, false, true, false);
+        assert!(p1_kb.guest_connected);
+        assert!(!p1_kb.gamepad_connected);
+        assert_eq!(p1_kb.device_name.as_deref(), Some("Keyboard"));
+        assert!(p1_kb.guest_motor_active);
+        assert_eq!(p1_kb.host_haptic_support, HostHapticSupport::NoGamepad);
+        assert!(!p1_kb.test_rumble_active);
+        assert_eq!(
+            evaluate_rumble_test(p1_kb.host_haptic_support),
+            RumbleTestOutcome::NoGamepad
+        );
+
+        // P2 gamepad connected without host FF support while guest motor is ON.
+        let p2_no_ff =
+            evaluate_port_hardware_report(1, Some("USB Pad".into()), false, false, true, true);
+        assert!(p2_no_ff.guest_connected);
+        assert!(p2_no_ff.gamepad_connected);
+        assert!(p2_no_ff.guest_motor_active);
+        assert_eq!(p2_no_ff.host_haptic_support, HostHapticSupport::Unsupported);
+        assert!(!p2_no_ff.test_rumble_active);
+        assert_eq!(
+            evaluate_rumble_test(p2_no_ff.host_haptic_support),
+            RumbleTestOutcome::Unsupported
+        );
+
+        // P3 gamepad with host FF support, guest motor OFF, manual test ON.
+        let p3_ff =
+            evaluate_port_hardware_report(2, Some("Rumble Pad".into()), true, false, false, true);
+        assert!(!p3_ff.guest_motor_active);
+        assert_eq!(p3_ff.host_haptic_support, HostHapticSupport::Supported);
+        assert!(p3_ff.test_rumble_active);
+        assert_eq!(
+            evaluate_rumble_test(p3_ff.host_haptic_support),
+            RumbleTestOutcome::Started
+        );
+
+        // P4 gamepad whose FF upload failed: reports Failed honestly even if FF flag was true.
+        let p4_failed =
+            evaluate_port_hardware_report(3, Some("Broken FF Pad".into()), true, true, true, false);
+        assert!(p4_failed.guest_motor_active);
+        assert_eq!(p4_failed.host_haptic_support, HostHapticSupport::Failed);
+        assert_eq!(
+            evaluate_rumble_test(p4_failed.host_haptic_support),
+            RumbleTestOutcome::Failed
+        );
     }
 }

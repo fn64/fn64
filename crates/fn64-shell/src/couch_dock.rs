@@ -8,11 +8,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use fn64_net::room::{RoomLinkClient, RoomStatus, RoomView};
 use fn64_ui::couch::{
-    compute_game_viewport_rect, ChatLine, CouchCommand, CouchPort, CouchUi, DrawerTab, EngineMode,
-    GameAspect, GameSnapshot, HdCoverageStats, InternalResolution, LatencyPresetChoice,
-    LatencyState, LiveStats, NativeStatus, PortOccupant, PresentModeOption, SaveStateBindings,
-    SaveStates, SaveStatesAvailability, SlotCardState, StateSlot, Toast, UndoBanner, ViewFilter,
-    ViewportRect, VisualsState,
+    compute_game_viewport_rect, AccessoriesState, ChatLine, ControlsState, CouchCommand, CouchPort,
+    CouchUi, DrawerTab, EngineMode, GameAspect, GameSnapshot, HdCoverageStats, InternalResolution,
+    LatencyPresetChoice, LatencyState, LiveStats, NativeStatus, PortOccupant, PresentModeOption,
+    SaveStateBindings, SaveStates, SaveStatesAvailability, SlotCardState, StateSlot, Toast,
+    UndoBanner, ViewFilter, ViewportRect, VisualsState,
 };
 use fn64_ui::PreparedOverlayPaint;
 
@@ -62,6 +62,8 @@ pub struct DockHost<'a> {
     pub negotiated_present_mode: NegotiatedPresentMode,
     pub max_frame_latency: u32,
     pub supported_present_modes: &'a [NegotiatedPresentMode],
+    pub controls: Option<ControlsState<'a>>,
+    pub accessories: Option<AccessoriesState<'a>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -578,6 +580,8 @@ impl CouchDock {
                 reason: "This build has no standalone app packager.",
             },
             live_stats: Some(live_stats),
+            controls: host.controls,
+            accessories: host.accessories.clone(),
             ..GameSnapshot::default()
         };
         let frame = self.ui.run_game(size, scale, &snapshot);
@@ -1198,6 +1202,8 @@ mod tests {
             negotiated_present_mode: NegotiatedPresentMode::Fifo,
             max_frame_latency: 2,
             supported_present_modes: &[NegotiatedPresentMode::Fifo],
+            controls: None,
+            accessories: None,
         };
 
         // Run two frames so egui finishes layout measurement and texture uploads.
