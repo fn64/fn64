@@ -16,9 +16,9 @@ use std::collections::HashSet;
 
 use sha2::{Digest, Sha256};
 
+use crate::patch::{apply_soft_patch_to_image_with_cap, VcdiffReason};
 use crate::{
-    apply_soft_patch_to_image, detect_patch_format, NormalizedRomImage, PatchError, PatchFormat,
-    RomByteOrder,
+    detect_patch_format, NormalizedRomImage, PatchError, PatchFormat, RomByteOrder, MAX_ROM_BYTES,
 };
 
 /// Default M2 limit: maximum number of patch steps in one ordered stack.
@@ -205,6 +205,238 @@ fn encode_hex(bytes: &[u8; 32]) -> String {
     out
 }
 
+/// Stateful ordered patch-stack runner that validates and executes one step at
+/// a time without retaining previous patch payloads in memory, enforcing
+/// remaining cumulative patch and output budgets BEFORE decoding each step.
+pub struct PatchStackRunner {
+    source_order: RomByteOrder,
+    source_sha256: [u8; 32],
+    source_len: usize,
+    limits: PatchStackLimits,
+    current_image: NormalizedRomImage,
+    current_sha256: [u8; 32],
+    seen_patches: HashSet<[u8; 32]>,
+    seen_images: HashSet<[u8; 32]>,
+    total_patch_bytes: u64,
+    total_output_bytes: u64,
+    receipts: Vec<PatchStackStepReceipt>,
+}
+
+impl PatchStackRunner {
+    pub fn new(
+        source: &NormalizedRomImage,
+        expected_source_sha256: [u8; 32],
+        limits: PatchStackLimits,
+    ) -> Result<Self, PatchStackError> {
+        let source_sha256 = sha256_bytes(&source.bytes);
+        if source_sha256 != expected_source_sha256 {
+            return Err(PatchStackError::SourceDigestMismatch {
+                expected: expected_source_sha256,
+                actual: source_sha256,
+            });
+        }
+        let mut seen_images = HashSet::new();
+        seen_images.insert(source_sha256);
+        Ok(Self {
+            source_order: source.source_order,
+            source_sha256,
+            source_len: source.bytes.len(),
+            limits,
+            current_image: source.clone(),
+            current_sha256: source_sha256,
+            seen_patches: HashSet::new(),
+            seen_images,
+            total_patch_bytes: 0,
+            total_output_bytes: 0,
+            receipts: Vec::new(),
+        })
+    }
+
+    /// Remaining cumulative patch payload budget in bytes before the next step.
+    pub fn remaining_patch_bytes(&self) -> u64 {
+        self.limits
+            .max_total_patch_bytes
+            .saturating_sub(self.total_patch_bytes)
+    }
+
+    /// Remaining cumulative decoded output budget in bytes before the next step.
+    pub fn remaining_output_bytes(&self) -> u64 {
+        self.limits
+            .max_total_output_bytes
+            .saturating_sub(self.total_output_bytes)
+    }
+
+    /// Current step count executed so far.
+    pub fn completed_steps(&self) -> usize {
+        self.receipts.len()
+    }
+
+    /// Execute one patch step, enforcing step cap, input digest, patch cap,
+    /// patch digest, duplicate check, format match, and remaining output cap
+    /// BEFORE decoding the step.
+    pub fn apply_step(
+        &mut self,
+        step: PatchStackStep<'_>,
+    ) -> Result<&PatchStackStepReceipt, PatchStackError> {
+        let step_index = self.receipts.len();
+        if step_index >= self.limits.max_steps {
+            return Err(PatchStackError::TooManySteps {
+                count: step_index + 1,
+                limit: self.limits.max_steps,
+            });
+        }
+
+        if self.current_sha256 != step.expected_input_sha256 {
+            return Err(PatchStackError::StepInputDigestMismatch {
+                step_index,
+                expected: step.expected_input_sha256,
+                actual: self.current_sha256,
+            });
+        }
+
+        let next_patch_total = self
+            .total_patch_bytes
+            .saturating_add(step.patch_bytes.len() as u64);
+        if next_patch_total > self.limits.max_total_patch_bytes {
+            return Err(PatchStackError::CumulativePatchBytesExceeded {
+                step_index,
+                total_bytes: next_patch_total,
+                limit_bytes: self.limits.max_total_patch_bytes,
+            });
+        }
+        self.total_patch_bytes = next_patch_total;
+
+        let actual_patch_sha256 = sha256_bytes(step.patch_bytes);
+        if actual_patch_sha256 != step.expected_patch_sha256 {
+            return Err(PatchStackError::PatchPayloadDigestMismatch {
+                step_index,
+                expected: step.expected_patch_sha256,
+                actual: actual_patch_sha256,
+            });
+        }
+
+        if !self.seen_patches.insert(actual_patch_sha256) {
+            return Err(PatchStackError::DuplicatePatchDigest {
+                step_index,
+                patch_sha256: actual_patch_sha256,
+            });
+        }
+
+        let detected = detect_patch_format(step.patch_bytes)
+            .map_err(|source| PatchStackError::StepApplyFailed { step_index, source })?;
+        if detected != step.format {
+            return Err(PatchStackError::FormatMismatch {
+                step_index,
+                declared: step.format,
+                detected,
+            });
+        }
+
+        let remaining_output = self.remaining_output_bytes();
+        if remaining_output == 0 {
+            return Err(PatchStackError::CumulativeOutputBytesExceeded {
+                step_index,
+                total_bytes: self.total_output_bytes.saturating_add(1),
+                limit_bytes: self.limits.max_total_output_bytes,
+            });
+        }
+        let step_output_cap = remaining_output.min(MAX_ROM_BYTES as u64) as usize;
+
+        let input_len = self.current_image.bytes.len();
+        let patched =
+            apply_soft_patch_to_image_with_cap(&self.current_image, step.patch_bytes, step_output_cap)
+                .map_err(|source| match &source {
+                    PatchError::OutputExceedsLimit { target_bytes, .. }
+                        if self.total_output_bytes.saturating_add(*target_bytes)
+                            > self.limits.max_total_output_bytes =>
+                    {
+                        PatchStackError::CumulativeOutputBytesExceeded {
+                            step_index,
+                            total_bytes: self.total_output_bytes.saturating_add(*target_bytes),
+                            limit_bytes: self.limits.max_total_output_bytes,
+                        }
+                    }
+                    PatchError::Vcdiff(detail)
+                        if detail.reason == VcdiffReason::SummedOutputExceedsLimit
+                            && step_output_cap < MAX_ROM_BYTES =>
+                    {
+                        PatchStackError::CumulativeOutputBytesExceeded {
+                            step_index,
+                            total_bytes: self.limits.max_total_output_bytes.saturating_add(1),
+                            limit_bytes: self.limits.max_total_output_bytes,
+                        }
+                    }
+                    _ => PatchStackError::StepApplyFailed { step_index, source },
+                })?;
+
+        let output_len = patched.image.bytes.len();
+        let next_output_total = self.total_output_bytes.saturating_add(output_len as u64);
+        if next_output_total > self.limits.max_total_output_bytes {
+            return Err(PatchStackError::CumulativeOutputBytesExceeded {
+                step_index,
+                total_bytes: next_output_total,
+                limit_bytes: self.limits.max_total_output_bytes,
+            });
+        }
+        self.total_output_bytes = next_output_total;
+
+        let derived_sha256 = sha256_bytes(&patched.image.bytes);
+        if derived_sha256 != step.expected_output_sha256 {
+            return Err(PatchStackError::StepOutputDigestMismatch {
+                step_index,
+                expected: step.expected_output_sha256,
+                actual: derived_sha256,
+            });
+        }
+
+        if !self.seen_images.insert(derived_sha256) {
+            return Err(PatchStackError::ReturnedToEarlierImage {
+                step_index,
+                image_sha256: derived_sha256,
+            });
+        }
+
+        self.receipts.push(PatchStackStepReceipt {
+            step_index,
+            format: detected,
+            input_sha256: self.current_sha256,
+            input_len,
+            patch_sha256: actual_patch_sha256,
+            patch_len: step.patch_bytes.len(),
+            output_sha256: derived_sha256,
+            output_len,
+            source_verified_by_patch: patched.provenance.source_verified_by_patch,
+        });
+
+        self.current_image = patched.image;
+        self.current_sha256 = derived_sha256;
+        Ok(self.receipts.last().expect("just pushed receipt"))
+    }
+
+    pub fn finish(self, expected_final_sha256: [u8; 32]) -> Result<PatchStackResult, PatchStackError> {
+        if self.receipts.is_empty() && expected_final_sha256 != self.source_sha256 {
+            return Err(PatchStackError::EmptyStackOutputMismatch {
+                source_sha256: self.source_sha256,
+                expected_output: expected_final_sha256,
+            });
+        }
+        if self.current_sha256 != expected_final_sha256 {
+            return Err(PatchStackError::FinalDigestMismatch {
+                expected: expected_final_sha256,
+                actual: self.current_sha256,
+            });
+        }
+        Ok(PatchStackResult {
+            source_order: self.source_order,
+            source_sha256: self.source_sha256,
+            source_len: self.source_len,
+            image: self.current_image,
+            final_sha256: self.current_sha256,
+            steps: self.receipts,
+        })
+    }
+}
+
 /// Apply an ordered, digest-pinned patch stack against `source`, validating
 /// every step precondition, payload digest, declared magic, cumulative cap,
 /// non-revisitation invariant, and final output digest.
@@ -222,150 +454,17 @@ pub fn apply_patch_stack(
         });
     }
 
-    let source_sha256 = sha256_bytes(&source.bytes);
-    if source_sha256 != expected_source_sha256 {
-        return Err(PatchStackError::SourceDigestMismatch {
-            expected: expected_source_sha256,
-            actual: source_sha256,
-        });
-    }
-
-    if steps.is_empty() {
-        if expected_final_sha256 != source_sha256 {
-            return Err(PatchStackError::EmptyStackOutputMismatch {
-                source_sha256,
-                expected_output: expected_final_sha256,
-            });
-        }
-        return Ok(PatchStackResult {
-            source_order: source.source_order,
-            source_sha256,
-            source_len: source.bytes.len(),
-            image: source.clone(),
-            final_sha256: source_sha256,
-            steps: Vec::new(),
-        });
-    }
-
-    let mut current_image = source.clone();
-    let mut current_sha256 = source_sha256;
-    let mut seen_patches: HashSet<[u8; 32]> = HashSet::with_capacity(steps.len());
-    let mut seen_images: HashSet<[u8; 32]> = HashSet::with_capacity(steps.len() + 1);
-    seen_images.insert(source_sha256);
-
-    let mut total_patch_bytes: u64 = 0;
-    let mut total_output_bytes: u64 = 0;
-    let mut receipts = Vec::with_capacity(steps.len());
-
-    for (step_index, step) in steps.iter().enumerate() {
-        if current_sha256 != step.expected_input_sha256 {
-            return Err(PatchStackError::StepInputDigestMismatch {
-                step_index,
-                expected: step.expected_input_sha256,
-                actual: current_sha256,
-            });
-        }
-
-        let next_patch_total = total_patch_bytes.saturating_add(step.patch_bytes.len() as u64);
-        if next_patch_total > limits.max_total_patch_bytes {
-            return Err(PatchStackError::CumulativePatchBytesExceeded {
-                step_index,
-                total_bytes: next_patch_total,
-                limit_bytes: limits.max_total_patch_bytes,
-            });
-        }
-        total_patch_bytes = next_patch_total;
-
-        let actual_patch_sha256 = sha256_bytes(step.patch_bytes);
-        if actual_patch_sha256 != step.expected_patch_sha256 {
-            return Err(PatchStackError::PatchPayloadDigestMismatch {
-                step_index,
-                expected: step.expected_patch_sha256,
-                actual: actual_patch_sha256,
-            });
-        }
-
-        if !seen_patches.insert(actual_patch_sha256) {
-            return Err(PatchStackError::DuplicatePatchDigest {
-                step_index,
-                patch_sha256: actual_patch_sha256,
-            });
-        }
-
-        let detected = detect_patch_format(step.patch_bytes).map_err(|source| {
-            PatchStackError::StepApplyFailed { step_index, source }
+    let mut runner = PatchStackRunner::new(source, expected_source_sha256, limits)?;
+    for step in steps {
+        runner.apply_step(PatchStackStep {
+            format: step.format,
+            patch_bytes: step.patch_bytes,
+            expected_patch_sha256: step.expected_patch_sha256,
+            expected_input_sha256: step.expected_input_sha256,
+            expected_output_sha256: step.expected_output_sha256,
         })?;
-        if detected != step.format {
-            return Err(PatchStackError::FormatMismatch {
-                step_index,
-                declared: step.format,
-                detected,
-            });
-        }
-
-        let input_len = current_image.bytes.len();
-        let patched = apply_soft_patch_to_image(&current_image, step.patch_bytes).map_err(
-            |source| PatchStackError::StepApplyFailed { step_index, source },
-        )?;
-
-        let output_len = patched.image.bytes.len();
-        let next_output_total = total_output_bytes.saturating_add(output_len as u64);
-        if next_output_total > limits.max_total_output_bytes {
-            return Err(PatchStackError::CumulativeOutputBytesExceeded {
-                step_index,
-                total_bytes: next_output_total,
-                limit_bytes: limits.max_total_output_bytes,
-            });
-        }
-        total_output_bytes = next_output_total;
-
-        let derived_sha256 = sha256_bytes(&patched.image.bytes);
-        if derived_sha256 != step.expected_output_sha256 {
-            return Err(PatchStackError::StepOutputDigestMismatch {
-                step_index,
-                expected: step.expected_output_sha256,
-                actual: derived_sha256,
-            });
-        }
-
-        if !seen_images.insert(derived_sha256) {
-            return Err(PatchStackError::ReturnedToEarlierImage {
-                step_index,
-                image_sha256: derived_sha256,
-            });
-        }
-
-        receipts.push(PatchStackStepReceipt {
-            step_index,
-            format: detected,
-            input_sha256: current_sha256,
-            input_len,
-            patch_sha256: actual_patch_sha256,
-            patch_len: step.patch_bytes.len(),
-            output_sha256: derived_sha256,
-            output_len,
-            source_verified_by_patch: patched.provenance.source_verified_by_patch,
-        });
-
-        current_image = patched.image;
-        current_sha256 = derived_sha256;
     }
-
-    if current_sha256 != expected_final_sha256 {
-        return Err(PatchStackError::FinalDigestMismatch {
-            expected: expected_final_sha256,
-            actual: current_sha256,
-        });
-    }
-
-    Ok(PatchStackResult {
-        source_order: source.source_order,
-        source_sha256,
-        source_len: source.bytes.len(),
-        image: current_image,
-        final_sha256: current_sha256,
-        steps: receipts,
-    })
+    runner.finish(expected_final_sha256)
 }
 
 #[cfg(test)]

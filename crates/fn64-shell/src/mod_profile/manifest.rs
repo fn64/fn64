@@ -315,103 +315,563 @@ pub(crate) fn is_windows_device_name(stem: &str) -> bool {
     )
 }
 
-/// Walk `rel` beneath `root_dir` component-by-component without following
-/// symlinks, rejecting case-fold aliases, non-directories on intermediate
-/// segments, and non-regular final targets.
-pub(crate) fn resolve_confined_path(
-    root_dir: &Path,
-    rel: &RelPath,
-    expect_dir: bool,
-) -> Result<PathBuf, ManifestError> {
-    let root_meta = fs::symlink_metadata(root_dir).map_err(|source| ManifestError::Confinement {
-        path: rel.as_str().to_owned(),
-        detail: format!("manifest root inaccessible: {source}"),
-    })?;
-    if !root_meta.file_type().is_dir() {
+/// Pinned directory handle used to walk relative profile paths component by
+/// component without ever reopening a validated pathname.
+///
+/// On Unix this holds an `O_RDONLY | O_DIRECTORY | O_CLOEXEC` file descriptor
+/// and traverses exclusively via `openat(..., O_NOFOLLOW)` and `fdopendir(dup(fd))`.
+/// On Windows it rejects reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`) on
+/// every component and on opened handles.
+pub(crate) struct PinnedDirHandle {
+    #[cfg(unix)]
+    fd: std::os::unix::io::OwnedFd,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(unix)]
+fn c_string_component(comp: &str, label: &str) -> Result<std::ffi::CString, ManifestError> {
+    if comp.is_empty() || comp == "." || comp == ".." || comp.contains('/') || comp.contains('\0') {
         return Err(ManifestError::Confinement {
-            path: rel.as_str().to_owned(),
-            detail: "manifest root is not a real directory".into(),
+            path: label.to_owned(),
+            detail: format!("invalid path component `{comp}`"),
         });
     }
+    std::ffi::CString::new(comp).map_err(|_| ManifestError::Confinement {
+        path: label.to_owned(),
+        detail: "component contains interior NUL byte".into(),
+    })
+}
 
-    let mut cur = root_dir.to_path_buf();
-    let total = rel.components.len();
-    for (idx, comp) in rel.components.iter().enumerate() {
-        // Check directory entries for exact case match AND absence of
-        // case-fold aliases within this directory.
+impl PinnedDirHandle {
+    /// Open an existing directory as a pinned handle. On Unix, uses
+    /// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` so the final component
+    /// cannot be a symlink.
+    pub(crate) fn open_root(root_dir: &Path, label: &str) -> Result<Self, ManifestError> {
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::io::{FromRawFd as _, OwnedFd};
+
+            let c_path = CString::new(root_dir.as_os_str().as_bytes()).map_err(|_| {
+                ManifestError::Confinement {
+                    path: label.to_owned(),
+                    detail: "root directory path contains interior NUL".into(),
+                }
+            })?;
+            let fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let err = io::Error::last_os_error();
+                let detail = if err.raw_os_error() == Some(libc::ELOOP) {
+                    "root directory is a symlink (forbidden)".into()
+                } else {
+                    format!("cannot open root directory: {err}")
+                };
+                return Err(ManifestError::Confinement {
+                    path: label.to_owned(),
+                    detail,
+                });
+            }
+            // SAFETY: `fd` is a freshly opened owned file descriptor >= 0.
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            Ok(Self { fd: owned })
+        }
+        #[cfg(not(unix))]
+        {
+            let sym = fs::symlink_metadata(root_dir).map_err(|source| ManifestError::Confinement {
+                path: label.to_owned(),
+                detail: format!("root directory inaccessible: {source}"),
+            })?;
+            #[cfg(windows)]
+            if is_reparse_point(&sym) {
+                return Err(ManifestError::Confinement {
+                    path: label.to_owned(),
+                    detail: "root directory is a reparse point (forbidden)".into(),
+                });
+            }
+            if sym.file_type().is_symlink() || !sym.file_type().is_dir() {
+                return Err(ManifestError::Confinement {
+                    path: label.to_owned(),
+                    detail: "root directory is not a real non-symlink directory".into(),
+                });
+            }
+            Ok(Self {
+                path: root_dir.to_path_buf(),
+            })
+        }
+    }
+
+    /// Return `fstat`-backed metadata for this pinned directory handle.
+    pub(crate) fn metadata(&self, label: &str) -> Result<fs::Metadata, ManifestError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
+            let dup_fd = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if dup_fd < 0 {
+                return Err(ManifestError::Io {
+                    path: PathBuf::from(label),
+                    source: io::Error::last_os_error(),
+                });
+            }
+            // SAFETY: `dup_fd` is a newly duplicated owned fd.
+            let file = File::from(unsafe { OwnedFd::from_raw_fd(dup_fd) });
+            file.metadata().map_err(|source| ManifestError::Io {
+                path: PathBuf::from(label),
+                source,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            fs::symlink_metadata(&self.path).map_err(|source| ManifestError::Io {
+                path: PathBuf::from(label),
+                source,
+            })
+        }
+    }
+
+    /// Scan this pinned directory directly via its handle to confirm `comp`
+    /// exists with exact case and has no case-fold alias in this directory.
+    fn check_exact_no_case_alias(&self, comp: &str, label: &str) -> Result<(), ManifestError> {
+        let target_lower = comp.to_ascii_lowercase();
         let mut exact_found = false;
         let mut lower_matches = 0usize;
-        let target_lower = comp.to_ascii_lowercase();
-        let entries = fs::read_dir(&cur).map_err(|source| ManifestError::Confinement {
-            path: rel.as_str().to_owned(),
-            detail: format!("cannot scan parent directory: {source}"),
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|source| ManifestError::Confinement {
-                path: rel.as_str().to_owned(),
-                detail: format!("cannot read directory entry: {source}"),
-            })?;
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if name_str.to_ascii_lowercase() == target_lower {
+        self.visit_entry_names(label, |name| {
+            if name.to_ascii_lowercase() == target_lower {
                 lower_matches += 1;
-                if name_str == comp.as_str() {
+                if name == comp {
                     exact_found = true;
                 }
             }
-        }
+            Ok(true)
+        })?;
         if lower_matches > 1 {
             return Err(ManifestError::Confinement {
-                path: rel.as_str().to_owned(),
+                path: label.to_owned(),
                 detail: format!("case-fold alias collision for component `{comp}`"),
             });
         }
         if !exact_found {
             return Err(ManifestError::Confinement {
-                path: rel.as_str().to_owned(),
+                path: label.to_owned(),
                 detail: format!("missing or case-mismatched entry `{comp}`"),
             });
         }
+        Ok(())
+    }
 
-        cur.push(comp);
-        let meta = fs::symlink_metadata(&cur).map_err(|source| ManifestError::Confinement {
-            path: rel.as_str().to_owned(),
-            detail: format!("cannot stat component `{comp}`: {source}"),
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(ManifestError::Confinement {
-                path: rel.as_str().to_owned(),
-                detail: format!("symlink `{comp}` is forbidden"),
-            });
-        }
-        let is_last = idx + 1 == total;
-        if !is_last || expect_dir {
-            if !meta.file_type().is_dir() {
+    /// Enumerate entry names directly from this pinned directory handle,
+    /// stopping immediately when `visit` returns `Ok(false)` or `Err(_)`.
+    fn visit_entry_names(
+        &self,
+        label: &str,
+        mut visit: impl FnMut(&str) -> Result<bool, ManifestError>,
+    ) -> Result<(), ManifestError> {
+        #[cfg(unix)]
+        {
+            use std::ffi::CStr;
+            use std::os::unix::io::AsRawFd as _;
+
+            let dup_fd = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if dup_fd < 0 {
                 return Err(ManifestError::Confinement {
-                    path: rel.as_str().to_owned(),
-                    detail: format!("`{comp}` is not a directory"),
+                    path: label.to_owned(),
+                    detail: format!("cannot dup directory handle: {}", io::Error::last_os_error()),
                 });
             }
-        } else if !meta.file_type().is_file() {
-            return Err(ManifestError::Confinement {
-                path: rel.as_str().to_owned(),
-                detail: format!("`{comp}` is not a regular file"),
-            });
+            // SAFETY: `dup_fd` is owned exclusively by `fdopendir` on success.
+            let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+            if dir_ptr.is_null() {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::close(dup_fd);
+                }
+                return Err(ManifestError::Confinement {
+                    path: label.to_owned(),
+                    detail: format!("cannot enumerate pinned directory: {err}"),
+                });
+            }
+
+            struct DirGuard(*mut libc::DIR);
+            impl Drop for DirGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        libc::closedir(self.0);
+                    }
+                }
+            }
+            let _guard = DirGuard(dir_ptr);
+
+            // Reset offset to start of directory because `dup` shares the file description offset.
+            unsafe {
+                libc::rewinddir(dir_ptr);
+            }
+
+            loop {
+                // SAFETY: POSIX requires clearing errno before readdir to distinguish EOF vs error.
+                #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+                unsafe {
+                    *libc::__error() = 0;
+                }
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    *libc::__errno_location() = 0;
+                }
+
+                let entry = unsafe { libc::readdir(dir_ptr) };
+                if entry.is_null() {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error().unwrap_or(0) != 0 {
+                        return Err(ManifestError::Confinement {
+                            path: label.to_owned(),
+                            detail: format!("cannot read directory entry: {err}"),
+                        });
+                    }
+                    break;
+                }
+                // SAFETY: `d_name` is a NUL-terminated C string inside the dirent.
+                let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+                let bytes = c_name.to_bytes();
+                if bytes == b"." || bytes == b".." {
+                    continue;
+                }
+                let name = std::str::from_utf8(bytes).map_err(|_| ManifestError::Confinement {
+                    path: label.to_owned(),
+                    detail: "non-UTF-8 filename in confined directory".into(),
+                })?;
+                if !visit(name)? {
+                    break;
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let entries = fs::read_dir(&self.path).map_err(|source| ManifestError::Confinement {
+                path: label.to_owned(),
+                detail: format!("cannot scan parent directory: {source}"),
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|source| ManifestError::Confinement {
+                    path: label.to_owned(),
+                    detail: format!("cannot read directory entry: {source}"),
+                })?;
+                let os_name = entry.file_name();
+                let Some(name) = os_name.to_str() else {
+                    return Err(ManifestError::Confinement {
+                        path: label.to_owned(),
+                        detail: "non-UTF-8 filename in confined directory".into(),
+                    });
+                };
+                if !visit(name)? {
+                    break;
+                }
+            }
+            Ok(())
         }
     }
-    Ok(cur)
+
+    /// Bounded enumeration of immediate child names directly from this pinned
+    /// directory handle. Aborts immediately if more than `max_entries` entries
+    /// exist (never collecting an unbounded directory), rejects non-UTF-8 names,
+    /// and rejects case-fold filename aliases.
+    pub(crate) fn list_entries_bounded(
+        &self,
+        label: &str,
+        max_entries: usize,
+    ) -> Result<Vec<String>, ManifestError> {
+        let mut names: Vec<String> = Vec::new();
+        let mut seen_lower: BTreeSet<String> = BTreeSet::new();
+        self.visit_entry_names(label, |name| {
+            if names.len() >= max_entries {
+                return Err(ManifestError::LimitExceeded {
+                    item: label.to_owned(),
+                    constraint: format!("directory exceeds maximum {max_entries} entries"),
+                });
+            }
+            if !seen_lower.insert(name.to_ascii_lowercase()) {
+                return Err(ManifestError::Confinement {
+                    path: label.to_owned(),
+                    detail: format!("case-fold filename alias `{name}`"),
+                });
+            }
+            names.push(name.to_owned());
+            Ok(true)
+        })?;
+        names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        Ok(names)
+    }
+
+    /// Open a direct child directory with exact-case + case-fold alias check,
+    /// refusing symlinks and non-directories via pinned `openat`.
+    pub(crate) fn open_subdir_exact(&self, comp: &str, label: &str) -> Result<Self, ManifestError> {
+        self.check_exact_no_case_alias(comp, label)?;
+        match self.open_subdir_component(comp, label)? {
+            Some(dir) => Ok(dir),
+            None => Err(ManifestError::Confinement {
+                path: label.to_owned(),
+                detail: format!("missing directory `{comp}`"),
+            }),
+        }
+    }
+
+    /// Open a direct child directory via `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+    /// without a case-fold scan. Returns `Ok(None)` iff the entry does not exist.
+    pub(crate) fn open_subdir_component(
+        &self,
+        comp: &str,
+        label: &str,
+    ) -> Result<Option<Self>, ManifestError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
+            let c_name = c_string_component(comp, label)?;
+            let fd = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                let detail = match err.raw_os_error() {
+                    Some(libc::ELOOP) => format!("symlink `{comp}` is forbidden"),
+                    Some(libc::ENOTDIR) => format!("`{comp}` is not a directory"),
+                    _ => format!("cannot open directory `{comp}`: {err}"),
+                };
+                return Err(ManifestError::Confinement {
+                    path: label.to_owned(),
+                    detail,
+                });
+            }
+            // SAFETY: `fd` is a freshly opened owned file descriptor >= 0.
+            Ok(Some(Self {
+                fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let child = self.path.join(comp);
+            match fs::symlink_metadata(&child) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(source) => Err(ManifestError::Confinement {
+                    path: label.to_owned(),
+                    detail: format!("cannot stat `{comp}`: {source}"),
+                }),
+                Ok(meta) => {
+                    #[cfg(windows)]
+                    if is_reparse_point(&meta) {
+                        return Err(ManifestError::Confinement {
+                            path: label.to_owned(),
+                            detail: format!("reparse point `{comp}` is forbidden"),
+                        });
+                    }
+                    if meta.file_type().is_symlink() {
+                        return Err(ManifestError::Confinement {
+                            path: label.to_owned(),
+                            detail: format!("symlink `{comp}` is forbidden"),
+                        });
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Err(ManifestError::Confinement {
+                            path: label.to_owned(),
+                            detail: format!("`{comp}` is not a directory"),
+                        });
+                    }
+                    Ok(Some(Self { path: child }))
+                }
+            }
+        }
+    }
+
+    /// Open a direct child regular file with exact-case + case-fold alias check,
+    /// refusing symlinks and special files via pinned `openat`.
+    pub(crate) fn open_regular_file_exact(
+        &self,
+        comp: &str,
+        label: &str,
+    ) -> Result<File, ManifestError> {
+        self.check_exact_no_case_alias(comp, label)?;
+        match self.open_regular_file_component(comp, label)? {
+            Some(file) => Ok(file),
+            None => Err(ManifestError::Confinement {
+                path: label.to_owned(),
+                detail: format!("missing regular file `{comp}`"),
+            }),
+        }
+    }
+
+    /// Open a direct child regular file via pinned `openat(O_NOFOLLOW | O_NONBLOCK | O_NOCTTY)`
+    /// and verify `fstat` reports a regular file. Returns `Ok(None)` iff not found.
+    pub(crate) fn open_regular_file_component(
+        &self,
+        comp: &str,
+        label: &str,
+    ) -> Result<Option<File>, ManifestError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
+            let c_name = c_string_component(comp, label)?;
+            let fd = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY
+                        | libc::O_NOFOLLOW
+                        | libc::O_NONBLOCK
+                        | libc::O_NOCTTY
+                        | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                let detail = if err.raw_os_error() == Some(libc::ELOOP) {
+                    format!("symlink `{comp}` is forbidden")
+                } else {
+                    format!("cannot open file `{comp}`: {err}")
+                };
+                return Err(ManifestError::Confinement {
+                    path: label.to_owned(),
+                    detail,
+                });
+            }
+            // SAFETY: `fd` is a freshly opened owned file descriptor >= 0.
+            let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+            let meta = file.metadata().map_err(|source| ManifestError::Io {
+                path: PathBuf::from(label),
+                source,
+            })?;
+            if !meta.file_type().is_file() {
+                return Err(ManifestError::Confinement {
+                    path: label.to_owned(),
+                    detail: format!("`{comp}` is not a regular file"),
+                });
+            }
+            Ok(Some(file))
+        }
+        #[cfg(not(unix))]
+        {
+            let child = self.path.join(comp);
+            match fs::symlink_metadata(&child) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(source) => Err(ManifestError::Confinement {
+                    path: label.to_owned(),
+                    detail: format!("cannot stat `{comp}`: {source}"),
+                }),
+                Ok(sym) => {
+                    #[cfg(windows)]
+                    if is_reparse_point(&sym) {
+                        return Err(ManifestError::Confinement {
+                            path: label.to_owned(),
+                            detail: format!("reparse point `{comp}` is forbidden"),
+                        });
+                    }
+                    if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+                        return Err(ManifestError::Confinement {
+                            path: label.to_owned(),
+                            detail: format!("`{comp}` is not a regular non-symlink file"),
+                        });
+                    }
+                    let file = File::open(&child).map_err(|source| ManifestError::Io {
+                        path: PathBuf::from(label),
+                        source,
+                    })?;
+                    let meta = file.metadata().map_err(|source| ManifestError::Io {
+                        path: PathBuf::from(label),
+                        source,
+                    })?;
+                    #[cfg(windows)]
+                    if is_reparse_point(&meta) {
+                        return Err(ManifestError::Confinement {
+                            path: label.to_owned(),
+                            detail: format!("opened handle `{comp}` is a reparse point"),
+                        });
+                    }
+                    if !meta.file_type().is_file() {
+                        return Err(ManifestError::Confinement {
+                            path: label.to_owned(),
+                            detail: format!("opened handle `{comp}` is not a regular file"),
+                        });
+                    }
+                    Ok(Some(file))
+                }
+            }
+        }
+    }
 }
 
-/// Open a confined regular file (non-blocking on Unix, rejecting symlinks and
-/// special files) and read at most `max_bytes` bytes once.
-pub(crate) fn read_confined_file_once(
-    path: &Path,
+/// Walk `rel` beneath `root_dir` strictly through pinned directory handles and
+/// return the pinned handle of the target directory.
+pub(crate) fn open_confined_rel_dir(
+    root_dir: &Path,
+    rel: &RelPath,
+) -> Result<PinnedDirHandle, ManifestError> {
+    let mut dir = PinnedDirHandle::open_root(root_dir, rel.as_str())?;
+    for comp in &rel.components {
+        dir = dir.open_subdir_exact(comp, rel.as_str())?;
+    }
+    Ok(dir)
+}
+
+/// Walk `rel` beneath `root_dir` strictly through pinned directory handles,
+/// open the target regular file through `openat(..., O_NOFOLLOW)`, and read at
+/// most `max_bytes` bytes once from that opened handle.
+pub(crate) fn read_confined_rel_file_once(
+    root_dir: &Path,
+    rel: &RelPath,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ManifestError> {
+    let mut dir = PinnedDirHandle::open_root(root_dir, rel.as_str())?;
+    let total = rel.components.len();
+    for comp in &rel.components[..total - 1] {
+        dir = dir.open_subdir_exact(comp, rel.as_str())?;
+    }
+    let file = dir.open_regular_file_exact(&rel.components[total - 1], rel.as_str())?;
+    read_file_bounded(file, rel.as_str(), max_bytes)
+}
+
+/// Read at most `max_bytes` from an already-opened regular `File` handle,
+/// rejecting oversized files before allocating beyond the cap.
+pub(crate) fn read_file_bounded(
+    file: File,
     label: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, ManifestError> {
-    let file = open_regular_no_follow(path, label)?;
+    let meta = file.metadata().map_err(|source| ManifestError::Io {
+        path: PathBuf::from(label),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(ManifestError::Confinement {
+            path: label.to_owned(),
+            detail: "opened handle is not a regular file".into(),
+        });
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(ManifestError::LimitExceeded {
+            item: label.to_owned(),
+            constraint: format!("file exceeds {max_bytes}-byte limit"),
+        });
+    }
     let mut out = Vec::new();
     let limit = (max_bytes as u64).saturating_add(1);
     file.take(limit)
@@ -429,40 +889,75 @@ pub(crate) fn read_confined_file_once(
     Ok(out)
 }
 
-fn open_regular_no_follow(path: &Path, label: &str) -> Result<File, ManifestError> {
-    let sym = fs::symlink_metadata(path).map_err(|source| ManifestError::Io {
-        path: PathBuf::from(label),
-        source,
-    })?;
-    if sym.file_type().is_symlink() || !sym.file_type().is_file() {
-        return Err(ManifestError::Confinement {
-            path: label.to_owned(),
-            detail: "target is not a regular non-symlink file".into(),
-        });
-    }
+/// Open a standalone regular file (such as the top-level profile manifest)
+/// without following a final symlink and read at most `max_bytes` bytes once.
+pub(crate) fn read_confined_file_once(
+    path: &Path,
+    label: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ManifestError> {
+    let file = open_regular_no_follow(path, label)?;
+    read_file_bounded(file, label, max_bytes)
+}
 
+fn open_regular_no_follow(path: &Path, label: &str) -> Result<File, ManifestError> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt as _;
         fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)
-            .map_err(|source| ManifestError::Io {
-                path: PathBuf::from(label),
-                source,
+            .map_err(|source| {
+                if source.raw_os_error() == Some(libc::ELOOP) {
+                    ManifestError::Confinement {
+                        path: label.to_owned(),
+                        detail: "target is a symlink (forbidden)".into(),
+                    }
+                } else {
+                    ManifestError::Io {
+                        path: PathBuf::from(label),
+                        source,
+                    }
+                }
             })?
     };
     #[cfg(not(unix))]
-    let file = File::open(path).map_err(|source| ManifestError::Io {
-        path: PathBuf::from(label),
-        source,
-    })?;
+    let file = {
+        let sym = fs::symlink_metadata(path).map_err(|source| ManifestError::Io {
+            path: PathBuf::from(label),
+            source,
+        })?;
+        #[cfg(windows)]
+        if is_reparse_point(&sym) {
+            return Err(ManifestError::Confinement {
+                path: label.to_owned(),
+                detail: "target is a reparse point (forbidden)".into(),
+            });
+        }
+        if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+            return Err(ManifestError::Confinement {
+                path: label.to_owned(),
+                detail: "target is not a regular non-symlink file".into(),
+            });
+        }
+        File::open(path).map_err(|source| ManifestError::Io {
+            path: PathBuf::from(label),
+            source,
+        })?
+    };
 
     let meta = file.metadata().map_err(|source| ManifestError::Io {
         path: PathBuf::from(label),
         source,
     })?;
+    #[cfg(windows)]
+    if is_reparse_point(&meta) {
+        return Err(ManifestError::Confinement {
+            path: label.to_owned(),
+            detail: "opened handle is a reparse point".into(),
+        });
+    }
     if !meta.file_type().is_file() {
         return Err(ManifestError::Confinement {
             path: label.to_owned(),

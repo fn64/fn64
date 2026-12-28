@@ -288,13 +288,20 @@ fn hold_test_forks() -> std::sync::RwLockReadGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn should_check_launch_mode_early(knobs: &cli::Knobs) -> bool {
+    knobs.netplay.is_some()
+        || ((knobs.patch.is_some()
+            || knobs.mod_profile.is_some()
+            || knobs.approved_mod_receipt.is_some())
+            && !knobs.print_config
+            && !knobs.print_build_info)
+}
+
 fn launch_knobs() -> Option<cli::Knobs> {
     #[cfg(windows)]
     windows_startup::initialize();
     let knobs = cli::Knobs::from_process();
-    if knobs.netplay.is_some()
-        || (knobs.patch.is_some() && !knobs.print_config && !knobs.print_build_info)
-    {
+    if should_check_launch_mode_early(&knobs) {
         if let Err(conflict) = knobs.check_launch_mode() {
             eprintln!("[fn64-shell] {conflict}");
             std::process::exit(2);
@@ -957,6 +964,28 @@ mod game {
     // config file, and the variable, and whose failure message names all
     // three.
 
+    /// Whether the legacy flight recorder may initialize for this session.
+    /// Profiled sessions never initialize the legacy flight recorder even when
+    /// `--debug-ui` is enabled.
+    fn should_init_flight_recorder(knobs: &crate::cli::Knobs, mod_profile_pinned: bool) -> bool {
+        !mod_profile_pinned
+            && (knobs.debug.ui
+                || (!cfg!(feature = "play-recording") && knobs.debug.record_flight.is_some()))
+    }
+
+    /// Whether a debug command may trigger flight recording or bundle export.
+    fn allows_debug_flight_command(
+        mod_profile_pinned: bool,
+        cmd: &crate::overlay::DebugCommand,
+    ) -> bool {
+        !(mod_profile_pinned
+            && matches!(
+                cmd,
+                crate::overlay::DebugCommand::ExportBugReportBundle
+                    | crate::overlay::DebugCommand::ToggleFlightRecording
+            ))
+    }
+
     /// The right to write this game's save, or `None` if there is no way to lock
     /// it. Ends the process if another window has it. `acquire` gets the path.
     fn lock_save(
@@ -991,15 +1020,26 @@ mod game {
     fn save_storage_for_rom(
         lock: &SaveLock,
         save_type: fn64_runtime::SaveType,
+        confined_root: Option<&std::path::Path>,
     ) -> Option<crate::cartridge_file::CartridgeFile> {
         let path = lock.save();
         let open = || {
             // A linked game declares its device, so a shorter file is filled up.
             #[cfg(fn64_game_linked)]
-            if path.exists() {
-                fn64_runtime::FileSaveStorage::open_for_device(path, save_type)?;
+            {
+                let _ = confined_root;
+                if path.exists() {
+                    fn64_runtime::FileSaveStorage::open_for_device(path, save_type)?;
+                }
+                crate::cartridge_file::CartridgeFile::open(path, save_type)
             }
-            crate::cartridge_file::CartridgeFile::open(path, save_type)
+            #[cfg(not(fn64_game_linked))]
+            match confined_root {
+                Some(root) => {
+                    crate::cartridge_file::CartridgeFile::open_confined(root, path, save_type)
+                }
+                None => crate::cartridge_file::CartridgeFile::open(path, save_type),
+            }
         };
         match open() {
             Ok(storage) => {
@@ -1650,7 +1690,7 @@ mod game {
                 (None, None, knobs.profile_paths(), ingested, patch_provenance)
             };
             #[cfg(fn64_game_linked)]
-            let (profile_paths, ingested, patch_provenance) = {
+            let (profile_paths, ingested, _patch_provenance) = {
                 let source_ingested = fn64_rom_intake::read_rom_file(&rom_path)
                     .and_then(|raw| {
                         if knobs.field_replay.is_some() {
@@ -1856,8 +1896,17 @@ mod game {
                 .expect("fn64-shell: linked build must declare a title manifest");
             // A choice saved for this game replaces the default, either way.
             #[cfg(not(fn64_game_linked))]
-            let plugin = if !mod_profile_pinned
-                && !capture
+            let plugin = if mod_profile_pinned {
+                let chip = manifest.map_or(
+                    fn64_boot_harness::CartridgeSaveChip::SramBanked,
+                    |m| m.save_chip,
+                );
+                if crate::mod_profile::mod_profile_controller_pak_default(chip) {
+                    plugin.with_controller_pak_by_default()
+                } else {
+                    plugin
+                }
+            } else if !capture
                 && explicit_p1_accessory.is_none()
                 && crate::cartridge_accessories::starts_with_controller_pak(
                     knobs,
@@ -1933,6 +1982,17 @@ mod game {
             }
             title_settings.apply_all();
             if mod_profile_pinned {
+                #[cfg(not(fn64_game_linked))]
+                if let Some(resolved) = resolved_mod_profile.as_ref() {
+                    if title_settings.simulation_digest() != resolved.active_title_simulation_digest
+                    {
+                        eprintln!(
+                            "[fn64-shell] mod-profile booted title simulation settings digest \
+                             diverged from verified receipt S; aborting launch"
+                        );
+                        std::process::exit(2);
+                    }
+                }
                 title_settings.freeze();
             }
             let digest = title_settings.simulation_digest();
@@ -2039,7 +2099,16 @@ mod game {
                     }
                     Some(save_type) => {
                         #[cfg(not(fn64_game_linked))]
-                        let acquire = SaveLock::acquire;
+                        let confined_save_root = resolved_mod_profile
+                            .as_ref()
+                            .map(|p| p.child_profile_root.clone());
+                        #[cfg(fn64_game_linked)]
+                        let confined_save_root: Option<std::path::PathBuf> = None;
+                        #[cfg(not(fn64_game_linked))]
+                        let acquire = |path: &std::path::Path| match confined_save_root.as_deref() {
+                            Some(root) => SaveLock::acquire_confined(root, path),
+                            None => SaveLock::acquire(path),
+                        };
                         #[cfg(fn64_game_linked)]
                         let acquire = |_: &std::path::Path| {
                             let saves_dir = profile_paths.saves_dir();
@@ -2051,9 +2120,9 @@ mod game {
                             )
                         };
                         save_lock = lock_save(&profile_paths, knobs, identity.id(), acquire);
-                        let file = save_lock
-                            .as_ref()
-                            .and_then(|lock| save_storage_for_rom(lock, save_type));
+                        let file = save_lock.as_ref().and_then(|lock| {
+                            save_storage_for_rom(lock, save_type, confined_save_root.as_deref())
+                        });
                         let storage: Box<dyn fn64_runtime::SaveStorage> = match file {
                             Some(file) => {
                                 cartridge_flush.has_file(file.behind());
@@ -2632,7 +2701,7 @@ mod game {
                 })
             });
             #[cfg(not(fn64_game_linked))]
-            let (save_states, save_state_board) = match states_lock {
+            let (mut save_states, save_state_board) = match states_lock {
                 Ok(lock) => {
                     let digest = crate::netplay::parse_hex(identity.id())
                         .expect("a game identity is its ROM's SHA-256");
@@ -2819,7 +2888,7 @@ mod game {
                 None
             };
             #[cfg(not(fn64_game_linked))]
-            if let Some(states) = &save_states {
+            if let Some(states) = &mut save_states {
                 states.refresh_slots();
                 states.check_runtime_availability();
             }
@@ -2952,9 +3021,7 @@ mod game {
                     std::process::exit(2)
                 })
             });
-            let flight_recorder = if knobs.debug.ui
-                || (!cfg!(feature = "play-recording") && knobs.debug.record_flight.is_some())
-            {
+            let flight_recorder = if should_init_flight_recorder(knobs, mod_profile_pinned) {
                 let export_dir = profile_paths.bug_reports_dir();
                 let sim_digest =
                     crate::flight_recorder::encode_hex(&title_settings.simulation_digest());
@@ -5590,6 +5657,12 @@ mod game {
                 }
                 EmuCommand::Presented(report) => self.on_present_report(report),
                 EmuCommand::Debug(cmd) => {
+                    if !allows_debug_flight_command(self.mod_profile_pinned, &cmd) {
+                        eprintln!(
+                            "[fn64-shell] flight recording and bundle export are disabled during mod-profile sessions"
+                        );
+                        return Flow::Continue;
+                    }
                     if let Some(fr) = self.flight_recorder.as_mut() {
                         match cmd {
                             crate::overlay::DebugCommand::ToggleFlightRecording => {
@@ -5608,7 +5681,11 @@ mod game {
                                 }
                             }
                             crate::overlay::DebugCommand::ExportBugReportBundle => {
-                                if let Err(err) = fr.export_bundle() {
+                                if self.mod_profile_pinned {
+                                    let msg = "Flight bundle export is disabled during mod-profile sessions";
+                                    eprintln!("[fn64-shell] {msg}");
+                                    fr.set_status_message(msg);
+                                } else if let Err(err) = fr.export_bundle() {
                                     eprintln!("[fn64-shell] flight bundle export failed: {err}");
                                     fr.set_status_message(format!("Export failed: {err}"));
                                 }
@@ -7162,6 +7239,56 @@ mod cold_running_thread_tests {
             .expect("cold build expected verified running-thread global");
         assert_eq!(global.vram() & 0x1fff_ffff, RUNNING_THREAD_OFFSET);
         exercise_synthetic_boot_rs_session(Some(RUNNING_THREAD_OFFSET), CHILD_HANDLE_VRAM);
+    }
+
+    #[test]
+    fn mod_profile_excludes_early_app_identity_export_and_debug_flight_recorder() {
+        use clap::Parser as _;
+        let knobs = crate::cli::Knobs::resolve(
+            crate::cli::Cli::parse_from([
+                "fn64",
+                "--rom",
+                "/tmp/base.z64",
+                "--mod-profile",
+                "/tmp/profile.toml",
+                "--export-app-identity",
+                "/tmp/out.json",
+            ]),
+            None,
+            |_| None,
+        );
+        // Must trigger early launch-mode check BEFORE app_identity::export runs.
+        assert!(crate::should_check_launch_mode_early(&knobs));
+        assert_eq!(
+            knobs.check_launch_mode(),
+            Err(crate::cli::LaunchConflict::ModProfileWith(
+                "--export-app-identity"
+            ))
+        );
+
+        let mut debug_knobs = crate::cli::Knobs::default();
+        debug_knobs.debug.ui = true;
+        assert!(should_init_flight_recorder(&debug_knobs, false));
+        assert!(
+            !should_init_flight_recorder(&debug_knobs, true),
+            "profiled --debug-ui session must not initialize legacy flight recorder"
+        );
+        assert!(allows_debug_flight_command(
+            false,
+            &crate::overlay::DebugCommand::ExportBugReportBundle
+        ));
+        assert!(!allows_debug_flight_command(
+            true,
+            &crate::overlay::DebugCommand::ExportBugReportBundle
+        ));
+        assert!(!allows_debug_flight_command(
+            true,
+            &crate::overlay::DebugCommand::ToggleFlightRecording
+        ));
+        assert!(allows_debug_flight_command(
+            true,
+            &crate::overlay::DebugCommand::ToggleTextureDump
+        ));
     }
 
     #[test]

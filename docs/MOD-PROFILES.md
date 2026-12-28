@@ -9,11 +9,11 @@ repository.
 
 ## Dependency-Free RFC 3284 VCDIFF & Ordered Patch Stacks (`fn64-rom-intake`)
 
-- **Pure-Rust VCDIFF decoder (`apply_vcdiff`):** implements RFC 3284 §§2–5
-  (deriving the 256-entry default code table from §5.6) plus RFC 1950 §2.2
-  Adler-32 and xdelta3's documented opaque application header (`hdr_indicator`
-  flag `0x04`, up to 64 KiB, skipped without interpreting embedded filenames)
-  and per-window Adler-32 checksum (`win_indicator` flag `0x04`).
+- **Pure-Rust VCDIFF decoder (`apply_vcdiff`):** implements RFC 3284 Sections 2–5
+  (deriving the 256-entry default code table from Section 5.6) plus RFC 1950
+  Section 2.2 Adler-32 and xdelta3's documented opaque application header
+  (`hdr_indicator` flag `0x04`, up to 64 KiB, skipped without interpreting
+  embedded filenames) and per-window Adler-32 checksum (`win_indicator` flag `0x04`).
   - Enforces strict bounds: source `<= 64 MiB`, patch `<= 65 MiB`, checked
     MSB-first base-128 integers (`<= 10` bytes, rejecting leading `0x80`
     overlong encodings, overflow, and truncation), header flags `0` or `4` only
@@ -45,23 +45,22 @@ interpolation):
 ```toml
 schema = "fn64.mod-profile.v1"
 id = "synthetic-example"
-name = "Synthetic Local Profile"
-version = "1.0.0"
-
-[source]
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+source_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+output_sha256 = "2222222222222222222222222222222222222222222222222222222222222222"
 
 [[packages]]
 id = "core-patch"
 version = "1.0.0"
-name = "Core Patch"
+dependencies = []
 permissions = ["image.patch"]
+settings = []
+memory_rules = []
 
 [[packages.patches]]
-format = "vcdiff"
 path = "patches/step1.vcdiff"
+sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+format = "vcdiff"
 input_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-patch_sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
 output_sha256 = "2222222222222222222222222222222222222222222222222222222222222222"
 ```
 

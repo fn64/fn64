@@ -7,7 +7,24 @@
 use std::path::PathBuf;
 
 use super::manifest::Permission;
-use super::receipt::{DerivedRomDigest, ProfileReceiptDigest, ProfileSimPolicyDigest, SourceRomDigest};
+use super::receipt::{
+    encode_hex_32, DerivedRomDigest, ProfileReceiptDigest, ProfileSimPolicyDigest, SourceRomDigest,
+};
+use fn64_rom_intake::PatchFormat;
+
+/// Ordered receipt for one patch step shown in the pre-launch preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModProfilePatchPreview {
+    pub step_index: usize,
+    pub format: PatchFormat,
+    pub path: String,
+    pub input_sha256: [u8; 32],
+    pub patch_sha256: [u8; 32],
+    pub output_sha256: [u8; 32],
+    pub patch_len: usize,
+    pub output_len: usize,
+    pub source_verified_by_patch: bool,
+}
 
 /// Structured preview snapshot produced before any child profile folder is
 /// materialized or any save lock is taken.
@@ -36,6 +53,7 @@ pub struct ModProfilePackagePreview {
     pub id: String,
     pub version: String,
     pub permissions: Vec<Permission>,
+    pub patches: Vec<ModProfilePatchPreview>,
     pub patch_count: usize,
     pub setting_count: usize,
     pub rule_file_count: usize,
@@ -87,6 +105,18 @@ impl ModProfilePreview {
                 if pkg.has_texture_pack { "yes" } else { "no" },
                 pkg_perms.join(", "),
             ));
+            for patch in &pkg.patches {
+                let p_hex = encode_hex_32(&patch.patch_sha256);
+                let out_hex = encode_hex_32(&patch.output_sha256);
+                out.push_str(&format!(
+                    "       - step {} [{}] {} (patch {} -> out {})\n",
+                    patch.step_index + 1,
+                    patch.format.token(),
+                    patch.path,
+                    &p_hex[..16],
+                    &out_hex[..16],
+                ));
+            }
         }
         if !self.conflicts.is_empty() {
             out.push_str(&format!("  Conflicts  : {}\n", self.conflicts.join("; ")));

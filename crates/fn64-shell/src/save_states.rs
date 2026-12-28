@@ -473,13 +473,30 @@ mod session {
             self.refresh_slots();
         }
 
-        /// Re-scan slot headers against the currently installed simulation
-        /// policy (such as active memory rules installed after `open`).
-        pub fn refresh_slots(&self) {
+        /// Re-scan slot headers and undo/redo history against the currently
+        /// installed simulation policy (such as active M1 memory rules
+        /// installed after `open`), updating the UI board with surviving undo
+        /// and redo entries.
+        pub fn refresh_slots(&mut self) {
+            self.undo.reload_from_disk();
             let slots = summaries_to_board_slots(self.slots.slot_summaries());
-            for (slot, entry) in StateSlot::ALL.into_iter().zip(slots) {
-                self.board.set_slot(slot, entry);
-            }
+            let banner = (!self.undo.is_empty() || self.undo.has_redo()).then(|| {
+                let label = if !self.undo.is_empty() {
+                    "Before your last load"
+                } else {
+                    "Back to pre-load state"
+                };
+                BoardUndoBanner {
+                    label: label.to_owned(),
+                    can_undo: !self.undo.is_empty(),
+                    can_redo: self.undo.has_redo(),
+                    busy: false,
+                }
+            });
+            self.board
+                .set_available_slots(slots, banner, self.undo.len(), self.undo.redo_len());
+            self.board
+                .set_history_note(other_versions_note(self.undo.other_versions()));
         }
 
         /// After boot, surface any permanent lane blocker (host-kernel,

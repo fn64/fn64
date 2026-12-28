@@ -49,9 +49,95 @@ impl From<io::Error> for Refused {
 /// it, or something may have moved it, and a write to the old one would be lost
 /// without an error.
 struct SaveFile {
-    /// Without any link in it: see [`destination`].
+    /// Without any link in it: see [`destination`] / [`confined_destination`].
     path: PathBuf,
     len: usize,
+    /// When `Some`, every open/create enforces non-symlink confinement inside
+    /// this canonical child profile root.
+    confined_root: Option<PathBuf>,
+}
+
+/// Resolve `path` strictly within `confined_root` without creating any missing
+/// directory or following any symlink along the relative subpath or final file.
+///
+/// Used by isolated M2 mod profiles so child saves under `mods/v1/<B>/<R>` can
+/// never escape via symlinks into outer saves or recreate deleted child folders.
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+pub fn confined_destination(confined_root: &Path, path: &Path) -> io::Result<PathBuf> {
+    let root_sym = fs::symlink_metadata(confined_root)?;
+    if root_sym.file_type().is_symlink() || !root_sym.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "confined save root is a symlink or not a directory",
+        ));
+    }
+    let canonical_root = fs::canonicalize(confined_root)?;
+    let rel = path.strip_prefix(confined_root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "save path is outside its confined child profile root",
+        )
+    })?;
+    let mut comps = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(s) => comps.push(s.to_os_string()),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "confined save path contains non-normal component",
+                ));
+            }
+        }
+    }
+    if comps.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "confined save path missing filename",
+        ));
+    }
+
+    let mut cur = canonical_root.clone();
+    let last_idx = comps.len() - 1;
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "confined save path traverses a symlink",
+                    ));
+                }
+                if idx < last_idx {
+                    if !meta.file_type().is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotADirectory,
+                            "confined save parent component is not a directory",
+                        ));
+                    }
+                } else if !meta.file_type().is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "confined save file is not a regular file",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound && idx == last_idx => {
+                // First-write save file need not exist yet, but every parent
+                // directory must already exist.
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    if !cur.starts_with(&canonical_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "resolved confined save path escapes child profile root",
+        ));
+    }
+    Ok(cur)
 }
 
 /// Where a save at `path` really is, or would be made. Only its own folder is
@@ -95,10 +181,32 @@ fn still_leads_here(path: &Path) -> io::Result<()> {
 
 impl SaveFile {
     fn open(&self) -> io::Result<File> {
-        let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        #[cfg(unix)]
+        if self.confined_root.is_some() {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts.open(&self.path)?;
         // After opening, so that it holds for the file that was opened.
         still_leads_here(&self.path)?;
-        let held = file.metadata()?.len();
+        if let Some(root) = &self.confined_root {
+            if !self.path.starts_with(root) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "save file escaped confined child profile root",
+                ));
+            }
+        }
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "save handle is not a regular file",
+            ));
+        }
+        let held = meta.len();
         if held != self.len as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -153,10 +261,22 @@ impl Disk for SaveFile {
 
     fn create(&self, bytes: &[u8]) -> io::Result<()> {
         still_leads_here(folder(&self.path))?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&self.path)?;
+        if let Some(root) = &self.confined_root {
+            if !folder(&self.path).starts_with(root) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "save folder escaped confined child profile root",
+                ));
+            }
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if self.confined_root.is_some() {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&self.path)?;
         if let Err(error) = file.write_all(bytes) {
             drop(file);
             // No window has stored anything in a file that is too short.
@@ -205,7 +325,31 @@ impl CartridgeFile {
         let disk = SaveFile {
             path: destination(path)?,
             len,
+            confined_root: None,
         };
+        Self::open_with_disk(disk, save_type)
+    }
+
+    /// Open a cartridge save strictly confined inside `confined_root` (no
+    /// symlink traversal, no directory creation, `O_NOFOLLOW` on Unix).
+    #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+    pub fn open_confined(
+        confined_root: &Path,
+        path: &Path,
+        save_type: fn64_runtime::SaveType,
+    ) -> io::Result<Self> {
+        let len = save_type.byte_len();
+        let canonical_root = fs::canonicalize(confined_root)?;
+        let disk = SaveFile {
+            path: confined_destination(confined_root, path)?,
+            len,
+            confined_root: Some(canonical_root),
+        };
+        Self::open_with_disk(disk, save_type)
+    }
+
+    fn open_with_disk(disk: SaveFile, save_type: fn64_runtime::SaveType) -> io::Result<Self> {
+        let len = disk.len;
         let mut image = vec![0xFF; len];
         match disk.read_at(0, &mut image) {
             Ok(()) => {}
@@ -806,6 +950,7 @@ mod tests {
         let file = SaveFile {
             path: path.clone(),
             len: 512,
+            confined_root: None,
         };
         let disk = Box::new(SecondWindow { file, wrote });
         (path, CartridgeFile::new(disk, vec![0xFF; 512]))

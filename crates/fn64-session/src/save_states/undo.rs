@@ -326,17 +326,30 @@ impl UndoRing {
         policy: SaveStatePolicy,
     ) -> Self {
         let mut ring = Self::new_with_policy(directory, rom_sha256, policy);
+        ring.reload_from_disk();
+        ring
+    }
+
+    /// Re-scan the undo/redo directory against the current live M1 memory-rule
+    /// digest and [`SaveStatePolicy`], preserving any persisted undo/redo
+    /// entries that become valid once profile/standalone memory rules are
+    /// installed after `open_with_policy`.
+    pub fn reload_from_disk(&mut self) {
+        self.undo_entries.clear();
+        self.redo_entries.clear();
+        self.other_versions = 0;
+
         let mut found = [(StackKind::Undo, Vec::new()), (StackKind::Redo, Vec::new())];
-        if let Ok(read_dir) = std::fs::read_dir(&ring.directory) {
+        if let Ok(read_dir) = std::fs::read_dir(&self.directory) {
             for item in read_dir.flatten() {
                 let path = item.path();
                 for (kind, entries) in &mut found {
                     let Some(seq) = parse_seq(&path, *kind) else {
                         continue;
                     };
-                    match ring.verify(*kind, seq) {
+                    match self.verify(*kind, seq) {
                         Ok((meta, _)) => entries.push(UndoEntry { seq, meta }),
-                        Err(StateFileError::OtherFormat { .. }) => ring.other_versions += 1,
+                        Err(StateFileError::OtherFormat { .. }) => self.other_versions += 1,
                         Err(_) => {}
                     }
                 }
@@ -349,16 +362,15 @@ impl UndoRing {
                 contents: None,
                 stored_by_this_run: None,
             });
-            ring.stack_mut(kind).extend(entries);
-            while let Some(newest) = ring.stack(kind).len().checked_sub(1) {
-                if ring.usable_now(kind, newest).is_some() {
+            self.stack_mut(kind).extend(entries);
+            while let Some(newest) = self.stack(kind).len().checked_sub(1) {
+                if self.usable_now(kind, newest).is_some() {
                     break;
                 }
-                ring.stack_mut(kind).pop_back();
+                self.stack_mut(kind).pop_back();
             }
         }
-        ring.next_seq = ring.highest_seq() + 1;
-        ring
+        self.next_seq = self.highest_seq() + 1;
     }
 
     pub fn set_policy(&mut self, policy: SaveStatePolicy) {

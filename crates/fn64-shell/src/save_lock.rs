@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::cartridge_file::destination;
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
-use crate::cartridge_file::follow;
+use crate::cartridge_file::{confined_destination, follow};
 #[cfg(any(fn64_game_linked, test))]
 use crate::save_file::{
     legacy_save_to_migrate, prepare_save_path, save_path_for_sha, SavePathOutcome,
@@ -51,6 +51,19 @@ impl SaveLock {
     /// For the save at `path`, which may be a link and need not exist.
     pub fn acquire(path: &Path) -> Result<Self, SaveLockError> {
         Self::acquire_within(path, PATIENCE)
+    }
+
+    /// For an isolated mod-profile save at `path`, which MUST remain strictly
+    /// inside `confined_root` with zero symlinks on any component, save file,
+    /// or `.lock` file, and without creating missing folders.
+    #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+    pub fn acquire_confined(confined_root: &Path, path: &Path) -> Result<Self, SaveLockError> {
+        let mut lock = Self {
+            save: PathBuf::new(),
+            held: Vec::new(),
+        };
+        lock.hold_confined(confined_root, path, PATIENCE)?;
+        Ok(lock)
     }
 
     /// For the save of a linked game, which this migrates once from
@@ -122,19 +135,55 @@ impl SaveLock {
                 self.save = save;
                 return Ok(());
             }
-            let file = lock_by(&save, deadline)?;
+            let file = lock_by(&save, deadline, false)?;
             self.held.push((save, file));
         }
     }
+
+    #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+    fn hold_confined(
+        &mut self,
+        confined_root: &Path,
+        path: &Path,
+        patience: Duration,
+    ) -> Result<(), SaveLockError> {
+        let deadline = Instant::now() + patience;
+        let save = confined_destination(confined_root, path)?;
+        let lock_path = lock_file(&save);
+        if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(SaveLockError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "confined save lock file is a symlink or non-regular file",
+                )));
+            }
+        }
+        let file = lock_by(&save, deadline, true)?;
+        // Re-verify confinement while holding the lock.
+        let verified = confined_destination(confined_root, path)?;
+        if verified != save {
+            return Err(SaveLockError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "confined save path changed while acquiring lock",
+            )));
+        }
+        self.save = save.clone();
+        self.held.push((save, file));
+        Ok(())
+    }
 }
 
-fn lock_by(save: &Path, deadline: Instant) -> Result<File, SaveLockError> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_file(save))?;
+fn lock_by(save: &Path, deadline: Instant, no_follow: bool) -> Result<File, SaveLockError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    if no_follow {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    let _ = no_follow;
+    let file = opts.open(lock_file(save))?;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),

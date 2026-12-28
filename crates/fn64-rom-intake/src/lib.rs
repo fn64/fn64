@@ -45,9 +45,9 @@ pub use patch::{
     MAX_PATCH_BYTES,
 };
 pub use stack::{
-    apply_patch_stack, PatchStackError, PatchStackLimits, PatchStackResult, PatchStackStep,
-    PatchStackStepReceipt, DEFAULT_MAX_STACK_OUTPUT_BYTES, DEFAULT_MAX_STACK_PATCHES,
-    DEFAULT_MAX_STACK_PATCH_BYTES,
+    apply_patch_stack, PatchStackError, PatchStackLimits, PatchStackResult, PatchStackRunner,
+    PatchStackStep, PatchStackStepReceipt, DEFAULT_MAX_STACK_OUTPUT_BYTES,
+    DEFAULT_MAX_STACK_PATCHES, DEFAULT_MAX_STACK_PATCH_BYTES,
 };
 
 /// Hard decompressed ceiling: 64 MiB (largest commercial N64 cartridge).
@@ -116,7 +116,7 @@ pub enum RomIntakeError {
     TooSmall { len: usize },
     #[error("ROM length ({len} bytes) is not 4-byte word aligned")]
     NotWordAligned { len: usize },
-    #[error("unrecognized N64 ROM magic {magic:02x?} (expected .z64, .v64, or .n64 header)")]
+    #[error("unrecognized N64 ROM magic (expected .z64, .v64, or .n64 header)")]
     UnknownMagic { magic: [u8; 4] },
     #[error("archive is empty (no ROM file found inside)")]
     ArchiveEmpty,

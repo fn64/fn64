@@ -737,8 +737,16 @@ pub fn apply_soft_patch_to_image(
     source: &NormalizedRomImage,
     patch_bytes: &[u8],
 ) -> Result<PatchedRomImage, PatchError> {
-    let (patch_format, derived_raw) =
-        apply_patch_bytes(&source.bytes, patch_bytes, MAX_ROM_BYTES)?;
+    apply_soft_patch_to_image_with_cap(source, patch_bytes, MAX_ROM_BYTES)
+}
+
+pub(crate) fn apply_soft_patch_to_image_with_cap(
+    source: &NormalizedRomImage,
+    patch_bytes: &[u8],
+    max_output_bytes: usize,
+) -> Result<PatchedRomImage, PatchError> {
+    let cap = max_output_bytes.min(MAX_ROM_BYTES);
+    let (patch_format, derived_raw) = apply_patch_bytes(&source.bytes, patch_bytes, cap)?;
 
     // Reject patches that corrupt the canonical big-endian `.z64` header magic
     // before `normalize_rom_bytes` could reinterpret it as `.v64` or `.n64`.
@@ -1350,12 +1358,19 @@ mod tests {
             }],
             None,
         );
+        let corrupt_err = apply_soft_patch_to_image(&source, &corrupt_magic).unwrap_err();
         assert!(matches!(
-            apply_soft_patch_to_image(&source, &corrupt_magic),
-            Err(PatchError::InvalidDerivedRom {
+            corrupt_err,
+            PatchError::InvalidDerivedRom {
                 source: RomIntakeError::UnknownMagic { .. }
-            })
+            }
         ));
+        let rendered = format!("{corrupt_err}");
+        // Diagnostics must never expose raw payload bytes from UnknownMagic.
+        assert!(
+            !rendered.contains("37") && !rendered.contains("80") && !rendered.contains("40"),
+            "diagnostic leaked raw magic bytes: {rendered}"
+        );
 
         // IPS truncation to non-4-byte-aligned size must fail revalidation.
         let unaligned = build_ips(&[], Some(4095));

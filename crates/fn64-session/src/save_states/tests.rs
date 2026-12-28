@@ -2489,3 +2489,79 @@ fn mod_profile_save_state_bit5_enforces_receipt_sim_policy_and_zero_unprofiled_d
         Err(StateFileError::MemoryRulesMismatch)
     ));
 }
+
+#[test]
+fn undo_ring_reload_from_disk_recovers_profiled_history_after_m1_rules_install() {
+    use fn64_abi::memory_rules::{
+        MemoryRule, MemoryRuleAction, MemoryRuleEvent, MemoryRuleGroup, MemoryRulePredicate,
+        MemoryRuleWidth, RdramRuleAddress,
+    };
+
+    on_session_thread(|| {
+        boot_with_eeprom();
+        run_field();
+        let captured = capture_session().expect("capture real session payload");
+        let dir = tempfile::tempdir().unwrap();
+        let rom_sha = [0x42u8; 32];
+        let profile_policy = ModProfileStatePolicy {
+            receipt_sha256: [0x11u8; 32],
+            simulation_policy_sha256: [0x22u8; 32],
+        };
+
+        let make_group = || {
+            MemoryRuleGroup::new(
+                "mod-profile",
+                "undo-relaunch",
+                vec![MemoryRule {
+                    rule_id: "pkg/0/r1".into(),
+                    label: "freeze".into(),
+                    enabled: true,
+                    sequence_number: 1,
+                    event: MemoryRuleEvent::OnViBoundary,
+                    address: RdramRuleAddress::parse(0x8010_0000, MemoryRuleWidth::U8).unwrap(),
+                    width: MemoryRuleWidth::U8,
+                    predicate: MemoryRulePredicate::Always,
+                    action: MemoryRuleAction::Freeze { value: 0x77 },
+                }],
+            )
+            .unwrap()
+        };
+
+        // Session 1: M1 rules active, record an undo entry on disk.
+        let active_digest = fn64_abi::memory_rules::install_rule_group(make_group())
+            .unwrap()
+            .expect("active mutator digest");
+        let policy = SaveStatePolicy::default().with_mod_profile(profile_policy);
+        let mut ring1 =
+            UndoRing::open_with_policy(dir.path().to_path_buf(), rom_sha, policy.clone());
+        let meta = SlotMeta::from_system_time(SystemTime::now(), Some(30), None)
+            .with_live_memory_rules()
+            .with_mod_profile(Some(profile_policy));
+        assert_eq!(meta.memory_rules_digest, Some(active_digest));
+        ring1.push(meta, &captured).unwrap();
+        assert_eq!(ring1.len(), 1);
+        drop(ring1);
+
+        // Session 2 relaunch: UndoRing opens BEFORE M1 rules are installed (simulating boot_inner).
+        fn64_abi::memory_rules::clear_rule_group();
+        let mut ring2 = UndoRing::open_with_policy(dir.path().to_path_buf(), rom_sha, policy);
+        assert_eq!(
+            ring2.len(),
+            0,
+            "pre-install scan cannot admit entries whose M1 rules are not active yet"
+        );
+
+        // Install the matching M1 rules, then reload_from_disk -> undo history survives!
+        fn64_abi::memory_rules::install_rule_group(make_group()).unwrap();
+        ring2.reload_from_disk();
+        assert_eq!(
+            ring2.len(),
+            1,
+            "relaunch reload must preserve valid undo history"
+        );
+        let (_, payload) = ring2.read_newest().expect("undo entry readable");
+        assert_eq!(payload, captured);
+
+        fn64_abi::memory_rules::clear_rule_group();
+    });
+}

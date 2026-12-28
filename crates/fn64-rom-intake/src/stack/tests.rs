@@ -341,7 +341,7 @@ fn rejects_wrong_base_duplicate_patch_noop_swapped_magic_cycle_and_caps() {
         Err(PatchStackError::EmptyStackOutputMismatch { .. })
     ));
 
-    // 7. Cumulative output cap checked.
+    // 7. Cumulative output cap checked BEFORE decoding step expansion.
     assert!(matches!(
         apply_patch_stack(
             &base_img,
@@ -356,4 +356,39 @@ fn rejects_wrong_base_duplicate_patch_noop_swapped_magic_cycle_and_caps() {
         ),
         Err(PatchStackError::CumulativeOutputBytesExceeded { step_index: 0, .. })
     ));
+
+    // 8. Step-by-step PatchStackRunner enforces remaining output budget on step 2
+    //    before decoding step 2, and rejects oversized VCDIFF target windows early.
+    let mut mid1_bytes = base_img.bytes.clone();
+    mid1_bytes[64] = 0x99;
+    let (vcdiff2, mid2) = build_vcdiff_copy_prefix_replace_suffix(&mid1_bytes, &[0x77, 0x88, 0x99, 0xAA]);
+    let sha_mid2 = sha256_bytes(&mid2);
+    let mut runner = PatchStackRunner::new(
+        &base_img,
+        base_sha,
+        PatchStackLimits {
+            max_steps: 32,
+            max_total_patch_bytes: 1024 * 1024,
+            max_total_output_bytes: base_img.bytes.len() as u64 + 1024,
+        },
+    )
+    .unwrap();
+    runner.apply_step(step1).unwrap();
+    assert_eq!(runner.remaining_output_bytes(), 1024);
+    let err = runner
+        .apply_step(PatchStackStep {
+            format: PatchFormat::Vcdiff,
+            patch_bytes: &vcdiff2,
+            expected_patch_sha256: sha256_bytes(&vcdiff2),
+            expected_input_sha256: sha1,
+            expected_output_sha256: sha_mid2,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PatchStackError::CumulativeOutputBytesExceeded { step_index: 1, .. }
+        ),
+        "expected pre-decode CumulativeOutputBytesExceeded on step 1, got {err:?}"
+    );
 }

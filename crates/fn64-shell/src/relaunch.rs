@@ -336,7 +336,7 @@ pub fn build_mod_profile_relaunch_argv(
             && arg != NO_BUILD_FIRST_FLAG
             && arg != "--finish-native-build"
             && arg != "--trial-start"
-            && arg != "--force-build-first"
+            && arg != "--build-first"
     });
     argv = with_no_patch_flag(argv);
     argv = without_memory_rules(argv);
@@ -780,6 +780,7 @@ mod tests {
             "--memory-rules=/old.gs",
             "--no-mod-profile",
             "--finish-native-build",
+            "--build-first",
             "--netplay-role",
             "host",
         ]);
@@ -805,13 +806,29 @@ mod tests {
         assert!(launched.iter().any(|a| a == "--no-native"));
         assert!(!launched.iter().any(|a| a == NO_MOD_PROFILE_FLAG));
         assert!(!launched.iter().any(|a| a == "--finish-native-build"));
+        assert!(!launched.iter().any(|a| a == "--build-first"));
         assert!(!launched.iter().any(|a| a == "--netplay-role"));
 
-        // Same-ROM restart preserves `--mod-profile` and `--approved-mod-receipt`.
-        let restarted = build_relaunch_argv(&launched, Some(Path::new("/source.z64")));
-        assert!(restarted.iter().any(|a| a == "--mod-profile"));
-        assert!(restarted.iter().any(|a| a == APPROVED_MOD_RECEIPT_FLAG));
-        assert!(!restarted.iter().any(|a| a == NO_MOD_PROFILE_FLAG));
+        // Same-ROM restart preserves `--mod-profile` and `--approved-mod-receipt`
+        // (both with explicit same path and with `None` for RestartNow).
+        for restarted in [
+            build_relaunch_argv(&launched, Some(Path::new("/source.z64"))),
+            build_relaunch_argv(&launched, None),
+        ] {
+            assert_eq!(
+                restarted.iter().filter(|a| *a == "--mod-profile").count(),
+                1
+            );
+            assert_eq!(
+                restarted
+                    .iter()
+                    .filter(|a| *a == APPROVED_MOD_RECEIPT_FLAG)
+                    .count(),
+                1
+            );
+            assert!(restarted.iter().any(|a| a == receipt.as_str()));
+            assert!(!restarted.iter().any(|a| a == NO_MOD_PROFILE_FLAG));
+        }
 
         // Switching to a different ROM strips both and emits `--no-mod-profile` once.
         let switched = build_relaunch_argv(&launched, Some(Path::new("/other.z64")));

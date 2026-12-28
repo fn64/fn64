@@ -76,6 +76,20 @@ fn sha_arr(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
+fn make_synthetic_z64(seed: u8) -> Vec<u8> {
+    make_z64(seed)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    sha_hex(bytes)
+}
+
+fn make_ips_single_byte(source: &[u8], offset: usize, byte: u8) -> (Vec<u8>, Vec<u8>) {
+    let mut derived = source.to_vec();
+    derived[offset] = byte;
+    (build_ips(offset, &[byte]), derived)
+}
+
 fn build_ips(offset: usize, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::from(&b"PATCH"[..]);
     out.push((offset >> 16) as u8);
@@ -736,4 +750,550 @@ fn golden_tokens_for_save_chip_tv_and_setting_scope_produce_distinct_sim_policie
         }
     }
     assert_eq!(seen.len(), 15);
+}
+
+#[cfg(unix)]
+#[test]
+fn b1_pinned_dir_handles_reject_symlinked_intermediate_directory() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let rom = make_synthetic_z64(0x10);
+    let src = normalize_rom_bytes(rom.clone()).unwrap();
+    let b_hex = sha256_hex(&src.bytes);
+    let (p1, derived) = make_ips_single_byte(&src.bytes, 0x100, 0xAB);
+    let d_hex = sha256_hex(&derived);
+    let p1_hex = sha256_hex(&p1);
+
+    let real_patches = outside.path().join("real-patches");
+    fs::create_dir_all(&real_patches).unwrap();
+    fs::write(real_patches.join("step1.ips"), &p1).unwrap();
+
+    // Symlinked intermediate directory inside manifest root pointing outside.
+    symlink(&real_patches, tmp.path().join("patches")).unwrap();
+
+    let manifest_text = format!(
+        r#"
+schema = "fn64.mod-profile.v1"
+id = "sym-intermediate"
+source_sha256 = "{b_hex}"
+output_sha256 = "{d_hex}"
+
+[[packages]]
+id = "core"
+version = "1.0.0"
+dependencies = []
+permissions = ["image.patch"]
+settings = []
+memory_rules = []
+
+[[packages.patches]]
+path = "patches/step1.ips"
+sha256 = "{p1_hex}"
+format = "ips"
+input_sha256 = "{b_hex}"
+output_sha256 = "{d_hex}"
+"#
+    );
+    let manifest = parse_manifest_bytes(manifest_text.as_bytes()).unwrap();
+    let outer = ProfilePaths::resolve(Some(&tmp.path().join("outer")));
+    let err = resolve_mod_profile_with(
+        manifest,
+        tmp.path(),
+        &tmp.path().join("base.z64"),
+        &tmp.path().join("profile.toml"),
+        src,
+        &outer,
+        RenderBackendKind::Wgpu,
+        synthetic_discover(CartridgeSaveChip::None, TvType::Ntsc),
+    )
+    .err()
+    .expect("symlinked intermediate directory must be rejected");
+    assert!(
+        matches!(err, ModProfileError::Manifest(ManifestError::Confinement { .. })),
+        "expected ManifestError::Confinement, got {err:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn b2_child_profile_and_save_lock_reject_symlink_escape_and_missing_folders() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rom = make_synthetic_z64(0x21);
+    let src = normalize_rom_bytes(rom).unwrap();
+    let b_hex = sha256_hex(&src.bytes);
+    let manifest_text = format!(
+        r#"
+schema = "fn64.mod-profile.v1"
+id = "child-confine"
+source_sha256 = "{b_hex}"
+output_sha256 = "{b_hex}"
+
+[[packages]]
+id = "cfg"
+version = "1.0.0"
+dependencies = []
+permissions = ["settings.simulation"]
+patches = []
+memory_rules = []
+
+[[packages.settings]]
+key = "controller-pak"
+kind = "bool"
+value = true
+"#
+    );
+    let manifest = parse_manifest_bytes(manifest_text.as_bytes()).unwrap();
+    let outer = ProfilePaths::resolve(Some(&tmp.path().join("outer")));
+    fs::create_dir_all(outer.saves_dir()).unwrap();
+    let resolved = resolve_mod_profile_with(
+        manifest,
+        tmp.path(),
+        &tmp.path().join("base.z64"),
+        &tmp.path().join("profile.toml"),
+        src,
+        &outer,
+        RenderBackendKind::Wgpu,
+        synthetic_discover(CartridgeSaveChip::SramBanked, TvType::Ntsc),
+    )
+    .unwrap();
+
+    record_receipt_approval(&outer, resolved.receipt_sha256, &resolved.canonical_receipt_bytes)
+        .unwrap();
+    materialize_approved_child_profile(&resolved, &outer).unwrap();
+
+    let child_root = &resolved.child_profile_root;
+    let d_hex = resolved.derived_sha256.to_hex();
+    let child_saves = resolved.child_profile_paths.saves_dir();
+    let child_save_file = child_saves.join(format!("{d_hex}.sav"));
+
+    // 1. Symlinked child `<D>.sav` pointing to outer save must be rejected by
+    //    materialize_approved_child_profile, SaveLock::acquire_confined, AND
+    //    CartridgeFile::open_confined.
+    let outer_save = outer.saves_dir().join(format!("{d_hex}.sav"));
+    fs::write(&outer_save, vec![0xAA; 32 * 1024]).unwrap();
+    symlink(&outer_save, &child_save_file).unwrap();
+
+    assert!(matches!(
+        materialize_approved_child_profile(&resolved, &outer),
+        Err(ModProfileError::CorruptStoredArtifact { .. })
+    ));
+    assert!(crate::save_lock::SaveLock::acquire_confined(child_root, &child_save_file).is_err());
+    assert!(crate::cartridge_file::CartridgeFile::open_confined(
+        child_root,
+        &child_save_file,
+        fn64_runtime::SaveType::SramBanked
+    )
+    .is_err());
+    fs::remove_file(&child_save_file).unwrap();
+
+    // 2. Replacing existing child `saves/` with a symlink to outer `saves/` must fail closed.
+    fs::remove_dir_all(child_saves).unwrap();
+    symlink(outer.saves_dir(), child_saves).unwrap();
+    assert!(matches!(
+        materialize_approved_child_profile(&resolved, &outer),
+        Err(ModProfileError::CorruptStoredArtifact { .. })
+    ));
+    assert!(crate::save_lock::SaveLock::acquire_confined(child_root, &child_save_file).is_err());
+    fs::remove_file(child_saves).unwrap();
+
+    // 3. Existing child profile with missing `saves/` must NOT silently recreate it.
+    assert!(matches!(
+        materialize_approved_child_profile(&resolved, &outer),
+        Err(ModProfileError::CorruptStoredArtifact { .. })
+    ));
+    assert!(!child_saves.exists());
+    fs::create_dir_all(child_saves).unwrap();
+
+    // 4. Existing child profile with deleted `receipt.bin` must fail closed.
+    fs::remove_file(child_root.join("receipt.bin")).unwrap();
+    assert!(matches!(
+        materialize_approved_child_profile(&resolved, &outer),
+        Err(ModProfileError::CorruptStoredArtifact { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn b3_approval_checks_opened_handle_permissions_and_rejects_permissive_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let outer = ProfilePaths::resolve(Some(&tmp.path().join("outer")));
+    let receipt = ProfileReceiptDigest::from_bytes([0xAB; 32]);
+    let mut canonical = Vec::new();
+    canonical.extend_from_slice(b"fn64.mod.receipt.v1\0");
+    canonical.extend_from_slice(b"payload");
+    let recomputed = recompute_receipt_digest(&canonical).unwrap();
+
+    let path = record_receipt_approval(&outer, recomputed, &canonical).unwrap();
+    assert!(check_receipt_approved(&outer, recomputed, &canonical).unwrap());
+
+    // Widening file permissions to 0644 must fail closed on opened fstat handle.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(
+        check_receipt_approved(&outer, recomputed, &canonical),
+        Err(ModProfileError::CorruptStoredArtifact { .. })
+    ));
+
+    // Restoring file mode 0600 but widening approvals dir to 0755 must also fail closed.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        check_receipt_approved(&outer, recomputed, &canonical),
+        Err(ModProfileError::CorruptStoredArtifact { .. })
+    ));
+    let _ = receipt;
+}
+
+#[test]
+fn b4_resolve_and_runtime_boot_agree_on_controller_pak_default_and_sim_digest() {
+    use crate::title::{LinkedTitlePlugin, TitleSettingsState};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rom = make_synthetic_z64(0x33);
+    let src = normalize_rom_bytes(rom).unwrap();
+    let b_hex = sha256_hex(&src.bytes);
+    let outer = ProfilePaths::resolve(Some(&tmp.path().join("outer")));
+
+    for chip in [CartridgeSaveChip::None, CartridgeSaveChip::SramBanked] {
+        // Profile touching only a read-only watch rule (no explicit controller-pak override),
+        // exercising the default accessory policy in both resolve and runtime boot.
+        let rules_text = "version = 1\ngroup-id = \"w\"\nlabel = \"w\"\n[[rules]]\nrule-id = \"w0\"\nsequence-number = 1\naddress = \"0x80100000\"\nwidth = \"u8\"\naction = \"watch\"\n";
+        fs::write(tmp.path().join("w.toml"), rules_text).unwrap();
+        let r_sha = sha256_hex(rules_text.as_bytes());
+        let manifest_text = format!(
+            r#"
+schema = "fn64.mod-profile.v1"
+id = "b4-default-check"
+source_sha256 = "{b_hex}"
+output_sha256 = "{b_hex}"
+
+[[packages]]
+id = "watch-pkg"
+version = "1.0.0"
+dependencies = []
+permissions = ["memory.read"]
+patches = []
+settings = []
+
+[[packages.memory_rules]]
+path = "w.toml"
+sha256 = "{r_sha}"
+format = "toml"
+target_sha256 = "{b_hex}"
+"#
+        );
+        let manifest = parse_manifest_bytes(manifest_text.as_bytes()).unwrap();
+        let resolved = resolve_mod_profile_with(
+            manifest,
+            tmp.path(),
+            &tmp.path().join("base.z64"),
+            &tmp.path().join("profile.toml"),
+            src.clone(),
+            &outer,
+            RenderBackendKind::Wgpu,
+            move |_derived| {
+                Ok(DiscoveredDerivedRom {
+                    save_chip: chip,
+                    tv_type: TvType::Ntsc,
+                    setting_decls: super::resolve::runtime_derived_setting_decls(chip),
+                    #[cfg(fn64_runtime_rom)]
+                    prepared_rom: None,
+                })
+            },
+        )
+        .unwrap();
+
+        // Simulate `Shell::boot_inner`'s plugin + TitleSettingsState construction.
+        let title_manifest = fn64_boot_harness::TitleManifest {
+            title: "runtime-mod-profile",
+            normalized_rom_sha256:
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            boot_context_sha256: None,
+            video_profile_id: None,
+            save_chip: chip,
+            cart_handle_vram: None,
+            resident_sections: None,
+            tv_standard: TvType::Ntsc,
+            port_count: 4,
+            accepted_inputs: &[],
+        };
+        let leaked_manifest: &'static fn64_boot_harness::TitleManifest =
+            Box::leak(Box::new(title_manifest));
+        let mut plugin = LinkedTitlePlugin::new(leaked_manifest);
+        if mod_profile_controller_pak_default(chip) {
+            plugin = plugin.with_controller_pak_by_default();
+        }
+        let raw_map = resolved.title_settings_toml_map();
+        let state = TitleSettingsState::new(Box::new(plugin), Some(&raw_map), b_hex.clone());
+        assert_eq!(
+            state.effective("controller-pak"),
+            Some(SettingValue::Bool(chip == CartridgeSaveChip::None)),
+            "chip={chip:?}"
+        );
+        assert_eq!(
+            state.simulation_digest(),
+            resolved.active_title_simulation_digest,
+            "resolved S title digest must match booted TitleSettingsState for chip={chip:?}"
+        );
+    }
+}
+
+#[test]
+fn b6_pack_preflight_rejects_oversized_png_dimensions_before_full_decode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rom = make_synthetic_z64(0x44);
+    let src = normalize_rom_bytes(rom).unwrap();
+    let b_hex = sha256_hex(&src.bytes);
+    let pack_dir = tmp.path().join("pack");
+    fs::create_dir_all(&pack_dir).unwrap();
+
+    // Craft minimal 33-byte PNG header declaring 4096x4096 (each full mip chain
+    // is ~89.4 MiB decoded) repeated 7 times (> 512 MiB cumulative budget) with
+    // NO valid IDAT payload: header preflight must hit the 512 MiB cap before
+    // decode_png rejects the missing IDAT!
+    let mut hdr_png = Vec::new();
+    hdr_png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    hdr_png.extend_from_slice(&13u32.to_be_bytes());
+    hdr_png.extend_from_slice(b"IHDR");
+    hdr_png.extend_from_slice(&4096u32.to_be_bytes());
+    hdr_png.extend_from_slice(&4096u32.to_be_bytes());
+    hdr_png.extend_from_slice(&[8, 6, 0, 0, 0]);
+    hdr_png.extend_from_slice(&[0u8; 4]); // dummy CRC
+
+    // Even a single truncated 4096x4096 PNG with no IDAT fails decode_png,
+    // whereas 8x1 PNG with 5000x1 dimensions fails preflight immediately.
+    let mut huge_hdr = hdr_png.clone();
+    huge_hdr[16..20].copy_from_slice(&5000u32.to_be_bytes());
+    let name = format!("{:032x}.png", 1u128);
+    fs::write(pack_dir.join(&name), &huge_hdr).unwrap();
+
+    let manifest_text = format!(
+        r#"
+schema = "fn64.mod-profile.v1"
+id = "b6-preflight"
+source_sha256 = "{b_hex}"
+output_sha256 = "{b_hex}"
+
+[[packages]]
+id = "tex"
+version = "1.0.0"
+dependencies = []
+permissions = ["textures.present"]
+patches = []
+settings = []
+memory_rules = []
+
+[packages.texture_pack]
+path = "pack"
+tree_sha256 = "{b_hex}"
+target_sha256 = "{b_hex}"
+"#
+    );
+    let manifest = parse_manifest_bytes(manifest_text.as_bytes()).unwrap();
+    let outer = ProfilePaths::resolve(Some(&tmp.path().join("outer")));
+    let err = resolve_mod_profile_with(
+        manifest,
+        tmp.path(),
+        &tmp.path().join("base.z64"),
+        &tmp.path().join("profile.toml"),
+        src,
+        &outer,
+        RenderBackendKind::Wgpu,
+        synthetic_discover(CartridgeSaveChip::None, TvType::Ntsc),
+    )
+    .err()
+    .expect("oversized PNG header must be rejected at preflight");
+    let msg = err.to_string();
+    assert!(msg.contains("exceed limit"), "{msg}");
+}
+
+#[test]
+fn b8_adding_watch_rule_before_enabled_writer_keeps_sim_policy_s_bit_identical() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rom = make_synthetic_z64(0x55);
+    let src = normalize_rom_bytes(rom).unwrap();
+    let b_hex = sha256_hex(&src.bytes);
+    let outer = ProfilePaths::resolve(Some(&tmp.path().join("outer")));
+
+    let rules_only_writer = r#"
+version = 1
+group-id = "wr"
+label = "wr"
+
+[[rules]]
+rule-id = "freeze-1"
+sequence-number = 10
+address = "0x80100000"
+width = "u16"
+action = "freeze"
+value = "0x1234"
+"#;
+    let rules_with_preceding_watch = r#"
+version = 1
+group-id = "wr"
+label = "wr"
+
+[[rules]]
+rule-id = "watch-0"
+sequence-number = 1
+address = "0x80100004"
+width = "u8"
+action = "watch"
+
+[[rules]]
+rule-id = "freeze-1"
+sequence-number = 10
+address = "0x80100000"
+width = "u16"
+action = "freeze"
+value = "0x1234"
+"#;
+
+    let run_with = |file_name: &str, body: &str| {
+        fs::write(tmp.path().join(file_name), body).unwrap();
+        let sha = sha256_hex(body.as_bytes());
+        let manifest_text = format!(
+            r#"
+schema = "fn64.mod-profile.v1"
+id = "b8-watch-stability"
+source_sha256 = "{b_hex}"
+output_sha256 = "{b_hex}"
+
+[[packages]]
+id = "rules-pkg"
+version = "1.0.0"
+dependencies = []
+permissions = ["memory.read", "memory.write"]
+patches = []
+settings = []
+
+[[packages.memory_rules]]
+path = "{file_name}"
+sha256 = "{sha}"
+format = "toml"
+target_sha256 = "{b_hex}"
+"#
+        );
+        let manifest = parse_manifest_bytes(manifest_text.as_bytes()).unwrap();
+        resolve_mod_profile_with(
+            manifest,
+            tmp.path(),
+            &tmp.path().join("base.z64"),
+            &tmp.path().join("profile.toml"),
+            src.clone(),
+            &outer,
+            RenderBackendKind::Wgpu,
+            synthetic_discover(CartridgeSaveChip::None, TvType::Ntsc),
+        )
+        .unwrap()
+    };
+
+    let res_without_watch = run_with("r1.toml", rules_only_writer);
+    let res_with_watch = run_with("r2.toml", rules_with_preceding_watch);
+
+    assert_eq!(
+        res_without_watch.expected_m1_rules_digest, res_with_watch.expected_m1_rules_digest,
+        "watch-only edit must not alter M1 simulation rules digest"
+    );
+    assert_eq!(
+        res_without_watch.sim_policy_sha256, res_with_watch.sim_policy_sha256,
+        "watch-only edit before an enabled writer must keep S bit-identical"
+    );
+    assert_ne!(
+        res_without_watch.receipt_sha256, res_with_watch.receipt_sha256,
+        "R must still change when rule file bytes change"
+    );
+}
+
+#[test]
+fn polish_docs_example_parses_and_preview_exposes_ordered_patch_receipts() {
+    // Polish 11: verify the TOML example in docs/MOD-PROFILES.md parses cleanly.
+    let doc_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/MOD-PROFILES.md");
+    let doc = fs::read_to_string(&doc_path).expect("docs/MOD-PROFILES.md readable");
+    let start = doc
+        .find("```toml\nschema = \"fn64.mod-profile.v1\"")
+        .expect("doc example fence start");
+    let body_start = start + "```toml\n".len();
+    let body_end = body_start
+        + doc[body_start..]
+            .find("\n```")
+            .expect("doc example fence end");
+    let example_toml = &doc[body_start..body_end];
+    let parsed = parse_manifest_bytes(example_toml.as_bytes())
+        .expect("docs/MOD-PROFILES.md example must parse under closed fn64.mod-profile.v1 schema");
+    assert_eq!(parsed.id.as_str(), "synthetic-example");
+    assert_eq!(parsed.packages.len(), 1);
+
+    // Polish 13: preview exposes ordered individual patch receipts.
+    let tmp = tempfile::tempdir().unwrap();
+    let rom = make_synthetic_z64(0x66);
+    let src = normalize_rom_bytes(rom).unwrap();
+    let b_hex = sha256_hex(&src.bytes);
+    let (p1, img1) = make_ips_single_byte(&src.bytes, 0x100, 0x11);
+    let (p2, img2) = make_ips_single_byte(&img1, 0x104, 0x22);
+    let img1_hex = sha256_hex(&img1);
+    let img2_hex = sha256_hex(&img2);
+    let p1_hex = sha256_hex(&p1);
+    let p2_hex = sha256_hex(&p2);
+    fs::write(tmp.path().join("p1.ips"), &p1).unwrap();
+    fs::write(tmp.path().join("p2.ips"), &p2).unwrap();
+
+    let manifest_text = format!(
+        r#"
+schema = "fn64.mod-profile.v1"
+id = "preview-patches"
+source_sha256 = "{b_hex}"
+output_sha256 = "{img2_hex}"
+
+[[packages]]
+id = "stack"
+version = "1.0.0"
+dependencies = []
+permissions = ["image.patch"]
+settings = []
+memory_rules = []
+
+[[packages.patches]]
+path = "p1.ips"
+sha256 = "{p1_hex}"
+format = "ips"
+input_sha256 = "{b_hex}"
+output_sha256 = "{img1_hex}"
+
+[[packages.patches]]
+path = "p2.ips"
+sha256 = "{p2_hex}"
+format = "ips"
+input_sha256 = "{img1_hex}"
+output_sha256 = "{img2_hex}"
+"#
+    );
+    let manifest = parse_manifest_bytes(manifest_text.as_bytes()).unwrap();
+    let outer = ProfilePaths::resolve(Some(&tmp.path().join("outer")));
+    let resolved = resolve_mod_profile_with(
+        manifest,
+        tmp.path(),
+        &tmp.path().join("base.z64"),
+        &tmp.path().join("profile.toml"),
+        src,
+        &outer,
+        RenderBackendKind::Wgpu,
+        synthetic_discover(CartridgeSaveChip::None, TvType::Ntsc),
+    )
+    .unwrap();
+
+    let pkg_prev = &resolved.preview.packages[0];
+    assert_eq!(pkg_prev.patches.len(), 2);
+    assert_eq!(pkg_prev.patches[0].step_index, 0);
+    assert_eq!(pkg_prev.patches[0].path, "p1.ips");
+    assert_eq!(pkg_prev.patches[1].step_index, 1);
+    assert_eq!(pkg_prev.patches[1].path, "p2.ips");
+    let summary = resolved.preview.format_cli_summary();
+    assert!(summary.contains("step 1 [ips] p1.ips"), "{summary}");
+    assert!(summary.contains("step 2 [ips] p2.ips"), "{summary}");
 }

@@ -16,11 +16,12 @@ use fn64_boot_harness::{CartridgeSaveChip, TvType};
 use fn64_render_wgpu::texture_pack::{
     decode_ktx2, decode_png, StagedTexturePack, TextureHash, TextureOverrideFormat,
     TextureOverrideSource, TexturePackError, VerifiedTexturePackEntry, MAX_OVERRIDE_FILE_BYTES,
+    MAX_OVERRIDE_TEXTURE_DIM,
 };
 #[cfg(fn64_runtime_rom)]
 use fn64_rom_intake::ingest_rom_file;
 use fn64_rom_intake::{
-    apply_patch_stack, NormalizedRomImage, PatchStackError, PatchStackLimits, PatchStackStep,
+    NormalizedRomImage, PatchStackError, PatchStackLimits, PatchStackRunner, PatchStackStep,
     PatchStackStepReceipt, RomIntakeError, MAX_PATCH_BYTES,
 };
 use fn64_ui::{
@@ -31,10 +32,11 @@ use sha2::{Digest, Sha256};
 #[cfg(fn64_runtime_rom)]
 use super::manifest::load_manifest_file;
 use super::manifest::{
-    parse_manifest_bytes, read_confined_file_once, resolve_confined_path, ManifestError,
-    ModProfileManifest, Permission, ProfileSettingValue, RelPath, MAX_MANIFEST_BYTES,
+    open_confined_rel_dir, parse_manifest_bytes, read_confined_rel_file_once, read_file_bounded,
+    ManifestError, ModProfileManifest, Permission, PinnedDirHandle, ProfileSettingValue, RelPath,
+    MAX_MANIFEST_BYTES,
 };
-use super::preview::{ModProfilePackagePreview, ModProfilePreview};
+use super::preview::{ModProfilePackagePreview, ModProfilePatchPreview, ModProfilePreview};
 use super::receipt::{
     compute_pack_tree_digest, compute_profile_receipt, compute_sim_policy_digest, encode_hex_32,
     recompute_receipt_digest, CanonicalPatchTuple, DerivedRomDigest, PackTreeDigest, PackTreeEntry,
@@ -50,6 +52,11 @@ use crate::save_file::save_path_for_sha;
 pub const MAX_PACK_FILES: usize = 4_096;
 pub const MAX_PACK_ENCODED_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_PACK_DECODED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Disjoint sequence-number base for read-only `Watch` rules so adding,
+/// removing, or reordering watch-only rules never shifts the dense sequence
+/// numbers (`1..`) of simulation-mutating rules hashed into M1's digest and `S`.
+const WATCH_RULE_SEQUENCE_BASE: u64 = 1u64 << 32;
 
 /// Loud, deterministic errors for M2 mod profile resolution and activation.
 #[derive(Debug, thiserror::Error)]
@@ -185,24 +192,26 @@ impl ResolvedTexturePack {
             .map(|e| e.canonical_filename.as_str())
             .collect();
 
-        // Fail closed if any unexpected file sits inside a warm cache directory.
-        let dir_entries = fs::read_dir(&cache_dir).map_err(|source| ModProfileError::StorageIo {
-            path: cache_dir.clone(),
-            source,
-        })?;
-        for item in dir_entries {
-            let item = item.map_err(|source| ModProfileError::StorageIo {
+        let cache_handle =
+            PinnedDirHandle::open_root(&cache_dir, &cache_dir.display().to_string()).map_err(
+                |e| ModProfileError::CorruptStoredArtifact {
+                    path: cache_dir.clone(),
+                    detail: e.to_string(),
+                },
+            )?;
+        let cache_names = cache_handle
+            .list_entries_bounded(&cache_dir.display().to_string(), MAX_PACK_FILES + 16)
+            .map_err(|e| ModProfileError::CorruptStoredArtifact {
                 path: cache_dir.clone(),
-                source,
+                detail: e.to_string(),
             })?;
-            let name = item.file_name();
-            let name_str = name.to_string_lossy();
+        for name_str in &cache_names {
             if name_str.starts_with('.') {
                 continue;
             }
-            if !expected_names.contains(name_str.as_ref()) {
+            if !expected_names.contains(name_str.as_str()) {
                 return Err(ModProfileError::CorruptStoredArtifact {
-                    path: item.path(),
+                    path: cache_dir.join(name_str),
                     detail: "unexpected file in content-addressed pack cache".into(),
                 });
             }
@@ -211,12 +220,15 @@ impl ResolvedTexturePack {
         let mut staged_entries = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
             let dst = cache_dir.join(&entry.canonical_filename);
-            if dst.try_exists().map_err(|source| ModProfileError::StorageIo {
-                path: dst.clone(),
-                source,
-            })? {
-                let existing = read_confined_file_once(
-                    &dst,
+            if let Some(file) = cache_handle
+                .open_regular_file_component(&entry.canonical_filename, &dst.display().to_string())
+                .map_err(|e| ModProfileError::CorruptStoredArtifact {
+                    path: dst.clone(),
+                    detail: e.to_string(),
+                })?
+            {
+                let existing = read_file_bounded(
+                    file,
                     &dst.display().to_string(),
                     MAX_OVERRIDE_FILE_BYTES as usize,
                 )
@@ -361,38 +373,114 @@ pub fn approval_file_path(outer_paths: &ProfilePaths, receipt_sha256: ProfileRec
         .join(receipt_sha256.to_hex())
 }
 
+/// Verify owner-only ownership (`uid == geteuid()`) and permissions
+/// (`mode & 0o077 == 0`) directly on an opened handle's `fstat` metadata.
+/// Fails closed on non-Unix platforms where owner-only DACL verification is
+/// unavailable without external platform crates.
+fn verify_owner_only_metadata(meta: &fs::Metadata, path: &Path, kind: &str) -> Result<(), ModProfileError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(ModProfileError::CorruptStoredArtifact {
+                path: path.to_path_buf(),
+                detail: format!("{kind} is not owned by the current user"),
+            });
+        }
+        if (meta.mode() & 0o077) != 0 {
+            return Err(ModProfileError::CorruptStoredArtifact {
+                path: path.to_path_buf(),
+                detail: format!("{kind} permissions must be owner-only (no group/other access)"),
+            });
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Err(ModProfileError::CorruptStoredArtifact {
+            path: path.to_path_buf(),
+            detail: format!("cannot verify owner-only {kind} ownership/permissions on this platform"),
+        })
+    }
+}
+
 /// Verify whether `receipt_sha256` has an intact, owner-only local approval
-/// matching `expected_canonical_bytes`. Fails closed if the approval file
-/// exists but is corrupted, a symlink, overly permissive, or mismatched.
+/// matching `expected_canonical_bytes`. Walks `mods/approvals/<R>` strictly
+/// through pinned directory handles (`openat(..., O_NOFOLLOW)`) and validates
+/// ownership + permissions on the opened `fstat` handles themselves.
 pub fn check_receipt_approved(
     outer_paths: &ProfilePaths,
     receipt_sha256: ProfileReceiptDigest,
     expected_canonical_bytes: &[u8],
 ) -> Result<bool, ModProfileError> {
+    let data_root = outer_data_root(outer_paths);
     let path = approval_file_path(outer_paths, receipt_sha256);
-    match fs::symlink_metadata(&path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(source) => return Err(ModProfileError::StorageIo { path, source }),
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(ModProfileError::CorruptStoredArtifact {
-                    path,
-                    detail: "approval entry is not a regular non-symlink file".into(),
-                });
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                if (meta.permissions().mode() & 0o077) != 0 {
-                    return Err(ModProfileError::CorruptStoredArtifact {
-                        path,
-                        detail: "approval file permissions must be owner-only (0600)".into(),
-                    });
-                }
-            }
-        }
+    if !data_root.exists() {
+        return Ok(false);
     }
-    let stored = read_confined_file_once(&path, &path.display().to_string(), MAX_MANIFEST_BYTES * 4)
+    let root_handle =
+        PinnedDirHandle::open_root(&data_root, &data_root.display().to_string()).map_err(|e| {
+            ModProfileError::CorruptStoredArtifact {
+                path: data_root.clone(),
+                detail: e.to_string(),
+            }
+        })?;
+    let Some(mods_handle) = root_handle
+        .open_subdir_component("mods", &data_root.join("mods").display().to_string())
+        .map_err(|e| ModProfileError::CorruptStoredArtifact {
+            path: data_root.join("mods"),
+            detail: e.to_string(),
+        })?
+    else {
+        return Ok(false);
+    };
+    let approvals_dir = data_root.join("mods").join("approvals");
+    let Some(approvals_handle) = mods_handle
+        .open_subdir_component("approvals", &approvals_dir.display().to_string())
+        .map_err(|e| ModProfileError::CorruptStoredArtifact {
+            path: approvals_dir.clone(),
+            detail: e.to_string(),
+        })?
+    else {
+        return Ok(false);
+    };
+
+    let receipt_hex = receipt_sha256.to_hex();
+    let Some(file) = approvals_handle
+        .open_regular_file_component(&receipt_hex, &path.display().to_string())
+        .map_err(|e| ModProfileError::CorruptStoredArtifact {
+            path: path.clone(),
+            detail: e.to_string(),
+        })?
+    else {
+        return Ok(false);
+    };
+
+    // Verify ownership & permissions on BOTH the opened approvals directory fd
+    // and the opened approval file handle (`fstat`).
+    let dir_meta = approvals_handle
+        .metadata(&approvals_dir.display().to_string())
+        .map_err(|e| ModProfileError::CorruptStoredArtifact {
+            path: approvals_dir.clone(),
+            detail: e.to_string(),
+        })?;
+    verify_owner_only_metadata(&dir_meta, &approvals_dir, "approval directory")?;
+
+    let file_meta = file.metadata().map_err(|source| ModProfileError::StorageIo {
+        path: path.clone(),
+        source,
+    })?;
+    if !file_meta.file_type().is_file() {
+        return Err(ModProfileError::CorruptStoredArtifact {
+            path,
+            detail: "approval entry is not a regular file".into(),
+        });
+    }
+    verify_owner_only_metadata(&file_meta, &path, "approval file")?;
+
+    let stored = read_file_bounded(file, &path.display().to_string(), MAX_MANIFEST_BYTES * 4)
         .map_err(|e| ModProfileError::CorruptStoredArtifact {
             path: path.clone(),
             detail: e.to_string(),
@@ -419,9 +507,23 @@ pub fn record_receipt_approval(
     canonical_bytes: &[u8],
 ) -> Result<PathBuf, ModProfileError> {
     let path = approval_file_path(outer_paths, receipt_sha256);
-    if let Some(parent) = path.parent() {
-        create_dir_owner_only(parent)?;
+    let data_root = outer_data_root(outer_paths);
+    let mods_dir = data_root.join("mods");
+    let approvals_dir = mods_dir.join("approvals");
+    if mods_dir.exists() {
+        let root_h = PinnedDirHandle::open_root(&data_root, &data_root.display().to_string())
+            .map_err(|e| ModProfileError::CorruptStoredArtifact {
+                path: data_root.clone(),
+                detail: e.to_string(),
+            })?;
+        let _ = root_h
+            .open_subdir_component("mods", &mods_dir.display().to_string())
+            .map_err(|e| ModProfileError::CorruptStoredArtifact {
+                path: mods_dir.clone(),
+                detail: e.to_string(),
+            })?;
     }
+    create_dir_owner_only(&approvals_dir)?;
     write_file_atomic(&path, canonical_bytes, true)?;
     Ok(path)
 }
@@ -429,6 +531,15 @@ pub fn record_receipt_approval(
 /// Materialize the child profile directory structure (`saves/`, `states/`,
 /// `config/`, `textures/<D>/`), verify/write `receipt.bin`, and stage any
 /// verified texture pack copy. Must ONLY be called after explicit approval.
+///
+/// Confinement & missing-folder invariants:
+/// - Rejects symlinks or non-directory escapes at `mods/`, `mods/v1/`,
+///   `mods/v1/<B>/`, `mods/v1/<B>/<R>/`, and every child folder (`saves/`,
+///   `states/`, `config/`, `textures/`, `textures/<D>/`).
+/// - First launch creates all child directories explicitly.
+/// - Subsequent launches require every child directory and `receipt.bin` to
+///   already exist intact (never recreating missing folders) and reject any
+///   symlinked `<D>.sav` or `<D>.p1.mpk` inside `saves/`.
 pub fn materialize_approved_child_profile(
     resolved: &ResolvedModProfile,
     outer_paths: &ProfilePaths,
@@ -444,8 +555,57 @@ pub fn materialize_approved_child_profile(
         });
     }
 
+    let data_root = outer_data_root(outer_paths);
     let root = &resolved.child_profile_root;
-    let first_launch = !root.exists();
+    let source_hex = resolved.source_sha256.to_hex();
+    let receipt_hex = resolved.receipt_sha256.to_hex();
+    let derived_hex = resolved.derived_sha256.to_hex();
+
+    // Ensure every existing ancestor between `data_root` and `root` is a real
+    // non-symlink directory BEFORE creating or opening anything inside `root`.
+    let mut walk_path = data_root.clone();
+    if walk_path.exists() {
+        let mut handle =
+            PinnedDirHandle::open_root(&walk_path, &walk_path.display().to_string()).map_err(
+                |e| ModProfileError::CorruptStoredArtifact {
+                    path: walk_path.clone(),
+                    detail: e.to_string(),
+                },
+            )?;
+        for seg in ["mods", "v1", source_hex.as_str(), receipt_hex.as_str()] {
+            walk_path.push(seg);
+            match handle.open_subdir_component(seg, &walk_path.display().to_string()) {
+                Ok(Some(next)) => handle = next,
+                Ok(None) => break,
+                Err(e) => {
+                    return Err(ModProfileError::CorruptStoredArtifact {
+                        path: walk_path,
+                        detail: e.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    let first_launch = match fs::symlink_metadata(root) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+        Err(source) => {
+            return Err(ModProfileError::StorageIo {
+                path: root.clone(),
+                source,
+            })
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(ModProfileError::CorruptStoredArtifact {
+                    path: root.clone(),
+                    detail: "child profile root is a symlink or non-directory".into(),
+                });
+            }
+            false
+        }
+    };
+
     if first_launch {
         fs::create_dir_all(root).map_err(|source| ModProfileError::StorageIo {
             path: root.clone(),
@@ -462,7 +622,7 @@ pub fn materialize_approved_child_profile(
             resolved
                 .child_profile_paths
                 .textures_dir()
-                .join(resolved.derived_sha256.to_hex()),
+                .join(&derived_hex),
         ] {
             fs::create_dir_all(&dir).map_err(|source| ModProfileError::StorageIo {
                 path: dir,
@@ -471,39 +631,137 @@ pub fn materialize_approved_child_profile(
         }
     }
 
-    let receipt_bin = root.join("receipt.bin");
-    if receipt_bin
-        .try_exists()
-        .map_err(|source| ModProfileError::StorageIo {
-            path: receipt_bin.clone(),
-            source,
+    // Re-walk the full child profile hierarchy through pinned directory handles
+    // to enforce confinement and verify all required subfolders exist on reuse.
+    let data_handle =
+        PinnedDirHandle::open_root(&data_root, &data_root.display().to_string()).map_err(|e| {
+            ModProfileError::CorruptStoredArtifact {
+                path: data_root.clone(),
+                detail: e.to_string(),
+            }
+        })?;
+    let mut child_handle = data_handle;
+    let mut cur_path = data_root;
+    for seg in ["mods", "v1", source_hex.as_str(), receipt_hex.as_str()] {
+        cur_path.push(seg);
+        child_handle = child_handle
+            .open_subdir_component(seg, &cur_path.display().to_string())
+            .map_err(|e| ModProfileError::CorruptStoredArtifact {
+                path: cur_path.clone(),
+                detail: e.to_string(),
+            })?
+            .ok_or_else(|| ModProfileError::CorruptStoredArtifact {
+                path: cur_path.clone(),
+                detail: format!("child profile directory `{seg}` missing"),
+            })?;
+    }
+
+    let saves_handle = child_handle
+        .open_subdir_component("saves", &root.join("saves").display().to_string())
+        .map_err(|e| ModProfileError::CorruptStoredArtifact {
+            path: root.join("saves"),
+            detail: e.to_string(),
         })?
-    {
-        let existing = read_confined_file_once(
-            &receipt_bin,
-            &receipt_bin.display().to_string(),
-            MAX_MANIFEST_BYTES * 4,
-        )
+        .ok_or_else(|| ModProfileError::CorruptStoredArtifact {
+            path: root.join("saves"),
+            detail: "existing child profile is missing required `saves/` directory".into(),
+        })?;
+    for required_dir in ["states", "config"] {
+        let dir_path = root.join(required_dir);
+        child_handle
+            .open_subdir_component(required_dir, &dir_path.display().to_string())
+            .map_err(|e| ModProfileError::CorruptStoredArtifact {
+                path: dir_path.clone(),
+                detail: e.to_string(),
+            })?
+            .ok_or_else(|| ModProfileError::CorruptStoredArtifact {
+                path: dir_path,
+                detail: format!(
+                    "existing child profile is missing required `{required_dir}/` directory"
+                ),
+            })?;
+    }
+    let textures_handle = child_handle
+        .open_subdir_component("textures", &root.join("textures").display().to_string())
+        .map_err(|e| ModProfileError::CorruptStoredArtifact {
+            path: root.join("textures"),
+            detail: e.to_string(),
+        })?
+        .ok_or_else(|| ModProfileError::CorruptStoredArtifact {
+            path: root.join("textures"),
+            detail: "existing child profile is missing required `textures/` directory".into(),
+        })?;
+    let derived_tex_path = root.join("textures").join(&derived_hex);
+    textures_handle
+        .open_subdir_component(&derived_hex, &derived_tex_path.display().to_string())
+        .map_err(|e| ModProfileError::CorruptStoredArtifact {
+            path: derived_tex_path.clone(),
+            detail: e.to_string(),
+        })?
+        .ok_or_else(|| ModProfileError::CorruptStoredArtifact {
+            path: derived_tex_path,
+            detail: format!(
+                "existing child profile is missing required `textures/{derived_hex}/` directory"
+            ),
+        })?;
+
+    // Reject symlinked or non-regular child cartridge save / Controller Pak files.
+    for save_name in [
+        format!("{derived_hex}.sav"),
+        format!("{derived_hex}.sav.lock"),
+        format!("{derived_hex}.p1.mpk"),
+        format!("{derived_hex}.p1.mpk.lock"),
+    ] {
+        let save_path = root.join("saves").join(&save_name);
+        let _ = saves_handle
+            .open_regular_file_component(&save_name, &save_path.display().to_string())
+            .map_err(|e| ModProfileError::CorruptStoredArtifact {
+                path: save_path,
+                detail: e.to_string(),
+            })?;
+    }
+
+    let receipt_bin = root.join("receipt.bin");
+    match child_handle
+        .open_regular_file_component("receipt.bin", &receipt_bin.display().to_string())
         .map_err(|e| ModProfileError::CorruptStoredArtifact {
             path: receipt_bin.clone(),
             detail: e.to_string(),
-        })?;
-        let recomputed = recompute_receipt_digest(&existing).ok_or_else(|| {
-            ModProfileError::CorruptStoredArtifact {
+        })? {
+        Some(file) => {
+            let existing = read_file_bounded(
+                file,
+                &receipt_bin.display().to_string(),
+                MAX_MANIFEST_BYTES * 4,
+            )
+            .map_err(|e| ModProfileError::CorruptStoredArtifact {
                 path: receipt_bin.clone(),
-                detail: "receipt.bin missing canonical receipt domain".into(),
+                detail: e.to_string(),
+            })?;
+            let recomputed = recompute_receipt_digest(&existing).ok_or_else(|| {
+                ModProfileError::CorruptStoredArtifact {
+                    path: receipt_bin.clone(),
+                    detail: "receipt.bin missing canonical receipt domain".into(),
+                }
+            })?;
+            if recomputed != resolved.receipt_sha256
+                || existing.as_slice() != resolved.canonical_receipt_bytes.as_slice()
+            {
+                return Err(ModProfileError::CorruptStoredArtifact {
+                    path: receipt_bin,
+                    detail: "receipt.bin does not match current recomputed profile receipt".into(),
+                });
             }
-        })?;
-        if recomputed != resolved.receipt_sha256
-            || existing.as_slice() != resolved.canonical_receipt_bytes.as_slice()
-        {
+        }
+        None if first_launch => {
+            write_file_atomic(&receipt_bin, &resolved.canonical_receipt_bytes, false)?;
+        }
+        None => {
             return Err(ModProfileError::CorruptStoredArtifact {
                 path: receipt_bin,
-                detail: "receipt.bin does not match current recomputed profile receipt".into(),
+                detail: "existing child profile is missing receipt.bin".into(),
             });
         }
-    } else {
-        write_file_atomic(&receipt_bin, &resolved.canonical_receipt_bytes, false)?;
     }
 
     let staged_pack = match &resolved.texture_pack {
@@ -573,9 +831,18 @@ fn inferred_chip_from_prepared(rom: &fn64_session::PreparedRom) -> CartridgeSave
     }
 }
 
+/// Shared Controller Pak default rule for profiled derived cartridges: both
+/// `resolve_mod_profile` (which computes `S`) and `Shell::boot_inner` (which
+/// constructs `TitleSettingsState` and boots the session) MUST call this helper
+/// so `S` and the live booted accessory configuration always agree identically.
+pub const fn mod_profile_controller_pak_default(save_chip: CartridgeSaveChip) -> bool {
+    matches!(save_chip, CartridgeSaveChip::None)
+}
+
 /// Declarative settings exposed for a runtime-discovered ROM image (matches
 /// `LinkedTitlePlugin::settings()` for a runtime manifest without a video
-/// profile, where `controller-pak` defaults to `true` iff `save_chip == None`).
+/// profile, where `controller-pak` defaults to
+/// [`mod_profile_controller_pak_default`]).
 pub(crate) fn runtime_derived_setting_decls(save_chip: CartridgeSaveChip) -> &'static [SettingDecl] {
     use crate::title::TitlePlugin as _;
     static MANIFEST_WITH_SAVE: fn64_boot_harness::TitleManifest = fn64_boot_harness::TitleManifest {
@@ -590,7 +857,7 @@ pub(crate) fn runtime_derived_setting_decls(save_chip: CartridgeSaveChip) -> &'s
         port_count: 4,
         accepted_inputs: &[],
     };
-    let plugin = if save_chip == CartridgeSaveChip::None {
+    let plugin = if mod_profile_controller_pak_default(save_chip) {
         crate::title::LinkedTitlePlugin::new(&MANIFEST_WITH_SAVE).with_controller_pak_by_default()
     } else {
         crate::title::LinkedTitlePlugin::new(&MANIFEST_WITH_SAVE)
@@ -640,49 +907,53 @@ pub fn resolve_mod_profile_with(
     let source_sha256 = SourceRomDigest::from_bytes(source_bytes_sha);
     let source_len = source.bytes.len();
 
-    // Step 3: Read declared patch files in execution order (package order then patch order)
-    // and execute the ordered patch stack.
-    let mut patch_payloads: Vec<Vec<u8>> = Vec::new();
-    let mut patch_decls_flat: Vec<(usize, &super::manifest::PatchDecl)> = Vec::new();
-    let mut cumulative_patch_read: u64 = 0;
-    for (pkg_idx, pkg) in manifest.packages.iter().enumerate() {
+    // Step 3: Stream, validate, and apply declared patch files one step at a
+    // time in execution order (package order then patch order), enforcing
+    // remaining patch and decoded-output budgets BEFORE opening/decoding each
+    // step and dropping each patch buffer immediately after its step finishes.
+    let limits = PatchStackLimits::default();
+    let mut runner = PatchStackRunner::new(&source, manifest.source_sha256, limits)?;
+    for pkg in &manifest.packages {
         for patch in &pkg.patches {
-            let resolved_path = resolve_confined_path(manifest_dir, &patch.path, false)?;
-            let bytes = read_confined_file_once(&resolved_path, patch.path.as_str(), MAX_PATCH_BYTES)?;
-            cumulative_patch_read = cumulative_patch_read.saturating_add(bytes.len() as u64);
-            if cumulative_patch_read > PatchStackLimits::default().max_total_patch_bytes {
+            let remaining_patch = runner.remaining_patch_bytes();
+            let step_index = runner.completed_steps();
+            if remaining_patch == 0 {
                 return Err(ModProfileError::PatchStack(
                     PatchStackError::CumulativePatchBytesExceeded {
-                        step_index: patch_payloads.len(),
-                        total_bytes: cumulative_patch_read,
-                        limit_bytes: PatchStackLimits::default().max_total_patch_bytes,
+                        step_index,
+                        total_bytes: limits.max_total_patch_bytes.saturating_add(1),
+                        limit_bytes: limits.max_total_patch_bytes,
                     },
                 ));
             }
-            patch_payloads.push(bytes);
-            patch_decls_flat.push((pkg_idx, patch));
+            let max_step_read = remaining_patch.min(MAX_PATCH_BYTES as u64) as usize;
+            let bytes = match read_confined_rel_file_once(manifest_dir, &patch.path, max_step_read)
+            {
+                Ok(b) => b,
+                Err(ManifestError::LimitExceeded { .. })
+                    if max_step_read < MAX_PATCH_BYTES =>
+                {
+                    return Err(ModProfileError::PatchStack(
+                        PatchStackError::CumulativePatchBytesExceeded {
+                            step_index,
+                            total_bytes: limits.max_total_patch_bytes.saturating_add(1),
+                            limit_bytes: limits.max_total_patch_bytes,
+                        },
+                    ));
+                }
+                Err(err) => return Err(ModProfileError::Manifest(err)),
+            };
+            runner.apply_step(PatchStackStep {
+                format: patch.format,
+                patch_bytes: bytes.as_slice(),
+                expected_patch_sha256: patch.sha256,
+                expected_input_sha256: patch.input_sha256,
+                expected_output_sha256: patch.output_sha256,
+            })?;
         }
     }
 
-    let stack_steps: Vec<PatchStackStep<'_>> = patch_decls_flat
-        .iter()
-        .zip(patch_payloads.iter())
-        .map(|((_, decl), bytes)| PatchStackStep {
-            format: decl.format,
-            patch_bytes: bytes.as_slice(),
-            expected_patch_sha256: decl.sha256,
-            expected_input_sha256: decl.input_sha256,
-            expected_output_sha256: decl.output_sha256,
-        })
-        .collect();
-
-    let stack_result = apply_patch_stack(
-        &source,
-        manifest.source_sha256,
-        manifest.output_sha256,
-        &stack_steps,
-        PatchStackLimits::default(),
-    )?;
+    let stack_result = runner.finish(manifest.output_sha256)?;
 
     let derived_sha256 = DerivedRomDigest::from_bytes(stack_result.final_sha256);
     let derived_image = stack_result.image;
@@ -780,17 +1051,21 @@ pub fn resolve_mod_profile_with(
         simulation_settings_digest(discovered.setting_decls, &setting_store);
 
     // Step 6: Resolve and merge memory rules into ONE `MemoryRuleGroup`.
+    // Mutating rules receive dense global sequence numbers `1..` while
+    // read-only `Watch` rules receive disjoint global sequence numbers starting
+    // at `WATCH_RULE_SEQUENCE_BASE`, so adding/removing/reordering watch-only
+    // rules never shifts any mutator's sequence number or alters M1's digest / `S`.
     let mut merged_rules: Vec<MemoryRule> = Vec::new();
     let mut rule_sequence_map: Vec<RuleSequenceMapping> = Vec::new();
-    let mut next_global_seq: u64 = 1;
+    let mut next_mutator_seq: u64 = 1;
+    let mut next_watch_seq: u64 = WATCH_RULE_SEQUENCE_BASE;
 
     for (pkg_idx, pkg) in manifest.packages.iter().enumerate() {
         for (file_idx, rule_decl) in pkg.memory_rules.iter().enumerate() {
             pkg_required_perms[pkg_idx].insert(Permission::MemoryRead);
-            let resolved_path = resolve_confined_path(manifest_dir, &rule_decl.path, false)?;
-            let bytes = read_confined_file_once(
-                &resolved_path,
-                rule_decl.path.as_str(),
+            let bytes = read_confined_rel_file_once(
+                manifest_dir,
+                &rule_decl.path,
                 MAX_RULE_FILE_BYTES as usize,
             )?;
             let actual_sha: [u8; 32] = Sha256::digest(&bytes).into();
@@ -833,15 +1108,23 @@ pub fn resolve_mod_profile_with(
             }
 
             for mut rule in file_rules {
-                if !matches!(rule.action, MemoryRuleAction::Watch) {
+                let is_watch = matches!(rule.action, MemoryRuleAction::Watch);
+                if !is_watch {
                     // Any mutator (even when disabled) requires `memory.write`.
                     pkg_required_perms[pkg_idx].insert(Permission::MemoryWrite);
                 }
                 let orig_id = rule.rule_id.clone();
                 let orig_seq = rule.sequence_number;
                 let final_id = format!("{}/{file_idx}/{orig_id}", pkg.id.as_str());
-                let final_seq = next_global_seq;
-                next_global_seq += 1;
+                let final_seq = if is_watch {
+                    let s = next_watch_seq;
+                    next_watch_seq += 1;
+                    s
+                } else {
+                    let s = next_mutator_seq;
+                    next_mutator_seq += 1;
+                    s
+                };
 
                 rule.rule_id = final_id.clone();
                 rule.sequence_number = final_seq;
@@ -944,9 +1227,21 @@ pub fn resolve_mod_profile_with(
 
     for (pkg_idx, pkg) in manifest.packages.iter().enumerate() {
         let mut pkg_patches = Vec::with_capacity(pkg.patches.len());
-        for _ in 0..pkg.patches.len() {
+        let mut pkg_patch_previews = Vec::with_capacity(pkg.patches.len());
+        for decl in &pkg.patches {
             let step = &patch_steps[step_cursor];
             step_cursor += 1;
+            pkg_patch_previews.push(ModProfilePatchPreview {
+                step_index: step.step_index,
+                format: step.format,
+                path: decl.path.as_str().to_owned(),
+                input_sha256: step.input_sha256,
+                patch_sha256: step.patch_sha256,
+                output_sha256: step.output_sha256,
+                patch_len: step.patch_len,
+                output_len: step.output_len,
+                source_verified_by_patch: step.source_verified_by_patch,
+            });
             pkg_patches.push(ReceiptPatchRecord {
                 tuple: CanonicalPatchTuple {
                     format: step.format,
@@ -978,6 +1273,7 @@ pub fn resolve_mod_profile_with(
             id: pkg.id.to_string(),
             version: pkg.version.canonical_string(),
             permissions: pkg_perms.clone(),
+            patches: pkg_patch_previews,
             patch_count: pkg.patches.len(),
             setting_count: pkg.settings.len(),
             rule_file_count: pkg.memory_rules.len(),
@@ -1132,47 +1428,27 @@ fn resolve_strict_f1_pack(
         detail,
     };
 
-    let pack_dir = resolve_confined_path(manifest_dir, rel, true)?;
-    let read_dir = fs::read_dir(&pack_dir).map_err(|e| err(format!("cannot read directory: {e}")))?;
-
-    let mut raw_entries: Vec<(String, PathBuf)> = Vec::new();
-    let mut seen_lower: BTreeSet<String> = BTreeSet::new();
-    for item in read_dir {
-        let item = item.map_err(|e| err(format!("cannot read directory entry: {e}")))?;
-        let name_os = item.file_name();
-        let Some(name_str) = name_os.to_str() else {
-            return Err(err("non-UTF-8 filename in flat F1 texture pack".into()));
-        };
-        if !seen_lower.insert(name_str.to_ascii_lowercase()) {
-            return Err(err(format!("case-fold filename alias `{name_str}`")));
-        }
-        raw_entries.push((name_str.to_owned(), item.path()));
-    }
-    if raw_entries.len() > MAX_PACK_FILES {
-        return Err(err(format!(
-            "pack contains {} files, exceeding limit {MAX_PACK_FILES}",
-            raw_entries.len()
-        )));
-    }
-    raw_entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    // Walk and pin the pack directory strictly through pinned directory handles,
+    // and enumerate at most MAX_PACK_FILES entries during the directory walk.
+    let pack_handle = open_confined_rel_dir(manifest_dir, rel)?;
+    let entry_names = pack_handle
+        .list_entries_bounded(rel.as_str(), MAX_PACK_FILES)
+        .map_err(|e| err(e.to_string()))?;
 
     let mut seen_hashes: BTreeMap<TextureHash, String> = BTreeMap::new();
-    let mut entries = Vec::with_capacity(raw_entries.len());
-    let mut tree_entries = Vec::with_capacity(raw_entries.len());
+    let mut entries = Vec::with_capacity(entry_names.len());
+    let mut tree_entries = Vec::with_capacity(entry_names.len());
     let mut cumulative_encoded: u64 = 0;
     let mut cumulative_decoded: u64 = 0;
 
-    for (file_name, path) in raw_entries {
-        let sym = fs::symlink_metadata(&path)
-            .map_err(|e| err(format!("cannot stat `{file_name}`: {e}")))?;
-        if sym.file_type().is_symlink() {
-            return Err(err(format!("symlink `{file_name}` is forbidden in F1 pack")));
-        }
-        if !sym.file_type().is_file() {
-            return Err(err(format!(
-                "non-regular entry `{file_name}` is forbidden in flat F1 pack"
-            )));
-        }
+    for file_name in entry_names {
+        let label = format!("{}/{file_name}", rel.as_str());
+        // Open directly via pinned `openat(..., O_NOFOLLOW)` so symlinks and
+        // non-regular files fail closed without reopening a pathname.
+        let file = pack_handle
+            .open_regular_file_component(&file_name, &label)
+            .map_err(|e| err(e.to_string()))?
+            .ok_or_else(|| err(format!("entry `{file_name}` disappeared during scan")))?;
 
         // Strict canonical native PNG/KTX2 filename: `<32-lowercase-hex>.(png|ktx2)`.
         let (stem, format) = if let Some(s) = file_name.strip_suffix(".png") {
@@ -1195,28 +1471,43 @@ fn resolve_strict_f1_pack(
             )));
         }
 
-        let file_len = sym.len();
+        let meta = file
+            .metadata()
+            .map_err(|e| err(format!("cannot stat `{file_name}`: {e}")))?;
+        let file_len = meta.len();
         if file_len == 0 || file_len > MAX_OVERRIDE_FILE_BYTES {
             return Err(err(format!(
                 "file `{file_name}` size {file_len} outside 1..={MAX_OVERRIDE_FILE_BYTES}"
             )));
         }
-        cumulative_encoded = cumulative_encoded.saturating_add(file_len);
-        if cumulative_encoded > MAX_PACK_ENCODED_BYTES {
+        let remaining_encoded = MAX_PACK_ENCODED_BYTES.saturating_sub(cumulative_encoded);
+        if file_len > remaining_encoded {
             return Err(err(format!(
                 "cumulative encoded pack size exceeds {MAX_PACK_ENCODED_BYTES} bytes"
             )));
         }
 
-        let bytes = read_confined_file_once(
-            &path,
-            &format!("{}/{file_name}", rel.as_str()),
-            MAX_OVERRIDE_FILE_BYTES as usize,
-        )?;
+        let max_read = remaining_encoded.min(MAX_OVERRIDE_FILE_BYTES) as usize;
+        let bytes = read_file_bounded(file, &label, max_read).map_err(|e| err(e.to_string()))?;
         if bytes.len() as u64 != file_len {
             return Err(err(format!("file `{file_name}` changed size during read")));
         }
+        cumulative_encoded = cumulative_encoded.saturating_add(bytes.len() as u64);
         let file_sha256: [u8; 32] = Sha256::digest(&bytes).into();
+
+        // Preflight PNG/KTX2 headers against the remaining 512 MiB decoded
+        // pixel budget BEFORE running full image decompression.
+        let preflight_decoded = match format {
+            TextureOverrideFormat::Png => preflight_png_decoded_bytes(&bytes)
+                .map_err(|detail| err(format!("invalid PNG `{file_name}`: {detail}")))?,
+            TextureOverrideFormat::Ktx2 => preflight_ktx2_decoded_bytes(&bytes)
+                .map_err(|detail| err(format!("invalid KTX2 `{file_name}`: {detail}")))?,
+        };
+        if cumulative_decoded.saturating_add(preflight_decoded) > MAX_PACK_DECODED_BYTES {
+            return Err(err(format!(
+                "cumulative decoded pack pixel bytes exceed {MAX_PACK_DECODED_BYTES} bytes"
+            )));
+        }
 
         let (width, height, mip_levels, decoded_bytes) = match format {
             TextureOverrideFormat::Png => {
@@ -1277,6 +1568,65 @@ fn resolve_strict_f1_pack(
     })
 }
 
+fn preflight_png_decoded_bytes(bytes: &[u8]) -> Result<u64, String> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.len() < 33 || bytes[..8] != PNG_SIG {
+        return Err("missing or truncated PNG header".into());
+    }
+    let ihdr_len = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+    if ihdr_len != 13 || &bytes[12..16] != b"IHDR" {
+        return Err("first PNG chunk is not a 13-byte IHDR".into());
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    if width == 0 || height == 0 {
+        return Err(format!("invalid zero PNG dimensions {width}x{height}"));
+    }
+    if width > MAX_OVERRIDE_TEXTURE_DIM || height > MAX_OVERRIDE_TEXTURE_DIM {
+        return Err(format!(
+            "PNG dimensions {width}x{height} exceed limit {MAX_OVERRIDE_TEXTURE_DIM}"
+        ));
+    }
+    let (_, total_bytes) = full_mip_chain_rgba8_bytes(width, height);
+    Ok(total_bytes)
+}
+
+fn preflight_ktx2_decoded_bytes(bytes: &[u8]) -> Result<u64, String> {
+    const KTX2_SIG: [u8; 12] = [
+        0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
+    ];
+    if bytes.len() < 80 || bytes[..12] != KTX2_SIG {
+        return Err("missing or truncated KTX2 header".into());
+    }
+    let width = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+    let height = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+    let raw_levels = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+    if width == 0 || height == 0 {
+        return Err(format!("invalid zero KTX2 dimensions {width}x{height}"));
+    }
+    if width > MAX_OVERRIDE_TEXTURE_DIM || height > MAX_OVERRIDE_TEXTURE_DIM {
+        return Err(format!(
+            "KTX2 dimensions {width}x{height} exceed limit {MAX_OVERRIDE_TEXTURE_DIM}"
+        ));
+    }
+    let level_count = raw_levels.max(1);
+    let max_possible_levels = 32 - width.max(height).leading_zeros();
+    if level_count > max_possible_levels {
+        return Err(format!(
+            "KTX2 level_count {level_count} exceeds mip chain bound {max_possible_levels}"
+        ));
+    }
+    let mut w = u64::from(width);
+    let mut h = u64::from(height);
+    let mut total = 0u64;
+    for _ in 0..level_count {
+        total = total.saturating_add(w.saturating_mul(h).saturating_mul(4));
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    Ok(total)
+}
+
 fn full_mip_chain_rgba8_bytes(width: u32, height: u32) -> (u32, u64) {
     let mut w = u64::from(width);
     let mut h = u64::from(height);
@@ -1295,16 +1645,42 @@ fn full_mip_chain_rgba8_bytes(width: u32, height: u32) -> (u32, u64) {
 }
 
 fn create_dir_owner_only(dir: &Path) -> Result<(), ModProfileError> {
-    fs::create_dir_all(dir).map_err(|source| ModProfileError::StorageIo {
-        path: dir.to_path_buf(),
-        source,
-    })?;
+    #[cfg(not(unix))]
+    {
+        return Err(ModProfileError::CorruptStoredArtifact {
+            path: dir.to_path_buf(),
+            detail: "cannot enforce owner-only approval directory permissions on this platform"
+                .into(),
+        });
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        fs::create_dir_all(dir).map_err(|source| ModProfileError::StorageIo {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
+            ModProfileError::StorageIo {
+                path: dir.to_path_buf(),
+                source,
+            }
+        })?;
+        let handle = PinnedDirHandle::open_root(dir, &dir.display().to_string()).map_err(|e| {
+            ModProfileError::CorruptStoredArtifact {
+                path: dir.to_path_buf(),
+                detail: e.to_string(),
+            }
+        })?;
+        let meta = handle
+            .metadata(&dir.display().to_string())
+            .map_err(|e| ModProfileError::CorruptStoredArtifact {
+                path: dir.to_path_buf(),
+                detail: e.to_string(),
+            })?;
+        verify_owner_only_metadata(&meta, dir, "approval directory")?;
+        Ok(())
     }
-    Ok(())
 }
 
 fn write_file_atomic(
