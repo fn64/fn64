@@ -13,6 +13,7 @@ mod edge_blanking;
 mod execute;
 #[cfg(feature = "host-gpu-tests")]
 mod host_replay;
+mod motion;
 mod plan;
 mod raw_triangle_lod;
 mod rgba32_block;

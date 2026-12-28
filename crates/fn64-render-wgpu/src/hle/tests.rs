@@ -3243,3 +3243,123 @@ fn wgpu_backend_hle_legacy_tri1_flag_rotates_provoking_vertex_and_rejects_invali
         }
     );
 }
+
+#[test]
+fn synthetic_f3dex2_perspective_motion_scenes_match_independent_f64_oracle() {
+    use crate::interpolation::tests::oracle::OracleFramebuffer;
+    use crate::interpolation::tests::scenes::{
+        rgba8_to_rgba5551, scene_discriminating_rotation_arm,
+        scene_discriminating_translation_midpoint, write_synthetic_f3dex2_scene_to_rdram,
+        SyntheticF3dex2Layout,
+    };
+
+    let decode_rgba5551_to_rgba8 = |fb_logical: &[u8]| -> Vec<[u8; 4]> {
+        fb_logical
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                let px = u16::from_be_bytes([c[0], c[1]]);
+                let r5 = ((px >> 11) & 0x1f) as u8;
+                let g5 = ((px >> 6) & 0x1f) as u8;
+                let b5 = ((px >> 1) & 0x1f) as u8;
+                let a = if (px & 1) != 0 { 255u8 } else { 0u8 };
+                // Match N64 5->8 expansion used in exact RGBA16 scenes (full 0/31 ends -> 0/255).
+                let exp5 = |v: u8| (v << 3) | (v >> 2);
+                [exp5(r5), exp5(g5), exp5(b5), a]
+            })
+            .collect()
+    };
+
+    let imem_bytes = [0x7au8; RSP_MEMORY_BANK_SIZE];
+    let mut rsp_mem = make_rsp_memory(&imem_bytes);
+    let (mut backend, _session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = backend.create(&RenderConfig {
+        width: 320,
+        height: 240,
+        tv_type: TvType::Ntsc,
+    });
+    backend.admit_hle_imem_text(&imem_bytes, KnownGraphicsUcode::F3dEx2);
+
+    let layout = SyntheticF3dex2Layout::default();
+    let trans_script = scene_discriminating_translation_midpoint(0);
+    let expected_cx = [(0.0, 120.0), (0.5, 160.0), (1.0, 180.0)];
+
+    for (alpha, exp_x) in expected_cx {
+        let mut rdram = vec![0u8; 1024 * 1024];
+        write_synthetic_f3dex2_scene_to_rdram(&mut rdram, &trans_script, alpha, true, layout);
+        let status = backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, layout.dl_addr), 0)
+            .expect("process_task ok");
+        assert_eq!(
+            status,
+            FrameStatus::Complete,
+            "alpha={alpha} outcome={:?}",
+            backend.last_hle_outcome()
+        );
+        assert_eq!(backend.last_dp_full_sync(), DpFullSyncStatus::Reached);
+
+        let mut fb_logical = vec![0u8; 320 * 240 * 2];
+        RdramView::from_storage(&rdram)
+            .copy_logical_bytes(RdramAddr::from_offset(layout.fb_addr), &mut fb_logical);
+        let rgba = decode_rgba5551_to_rgba8(&fb_logical);
+
+        // Verify marker centroid against discriminating midpoint truth (120, 160, 180 px).
+        let truth_fb = trans_script.oracle_render_framebuffer(alpha, true);
+        truth_fb
+            .verify_candidate_against_truth(&rgba, trans_script.clear_rgba)
+            .unwrap_or_else(|e| panic!("translation alpha={alpha}: {e}"));
+
+        // Find green marker pixels in actual HLE output and verify centroid <= 0.5 px.
+        let mut cand_fb = OracleFramebuffer::cleared(320, 240, trans_script.clear_rgba);
+        cand_fb.rgba = rgba;
+        let (cx, cy, count) = cand_fb
+            .centroid_of_color([0, 255, 0, 255])
+            .expect("green marker must be rendered");
+        assert!(count >= 16, "marker pixel count={count}");
+        assert!(
+            (cx - exp_x).abs() <= 0.5,
+            "HLE rendered centroid x={cx} expected {exp_x} at alpha={alpha}"
+        );
+        assert!(
+            (cy - 120.0).abs() <= 0.5,
+            "HLE rendered centroid y={cy} expected 120.0 at alpha={alpha}"
+        );
+
+        // Verify protected HUD suffix (8..40, 8..24) carries exact current yellow RGBA5551.
+        let expected_hud16 = rgba8_to_rgba5551([255, 255, 0, 255]);
+        for py in 8..24usize {
+            for px in 8..40usize {
+                let off = (py * 320 + px) * 2;
+                let got16 = u16::from_be_bytes([fb_logical[off], fb_logical[off + 1]]);
+                assert_eq!(got16, expected_hud16, "HUD pixel ({px},{py}) mismatch");
+            }
+        }
+    }
+
+    // Verify discriminating rotation arm scene renders cleanly through HLE at alpha = 0.5.
+    let rot_script = scene_discriminating_rotation_arm(0);
+    let mut rdram = vec![0u8; 1024 * 1024];
+    write_synthetic_f3dex2_scene_to_rdram(&mut rdram, &rot_script, 0.5, true, layout);
+    let status = backend
+        .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, layout.dl_addr), 0)
+        .expect("rotation arm process_task ok");
+    assert_eq!(status, FrameStatus::Complete);
+    let mut fb_logical = vec![0u8; 320 * 240 * 2];
+    RdramView::from_storage(&rdram)
+        .copy_logical_bytes(RdramAddr::from_offset(layout.fb_addr), &mut fb_logical);
+    let rgba = decode_rgba5551_to_rgba8(&fb_logical);
+    let truth_rot = rot_script.oracle_render_framebuffer(0.5, true);
+    let (exp_cx, exp_cy, _) = truth_rot.centroid_of_object(2).unwrap();
+    let expected_color = decode_rgba5551_to_rgba8(&rgba8_to_rgba5551([0, 200, 255, 255]).to_be_bytes())[0];
+    let mut cand_rot = OracleFramebuffer::cleared(320, 240, rot_script.clear_rgba);
+    cand_rot.rgba = rgba;
+    let (got_cx, got_cy, count) = cand_rot
+        .centroid_of_color(expected_color)
+        .expect("rotation arm marker must be rendered");
+    assert!(count >= 8);
+    assert!(
+        (got_cx - exp_cx).abs() <= 0.5 && (got_cy - exp_cy).abs() <= 0.5,
+        "rotation arm HLE centroid ({got_cx}, {got_cy}) vs oracle ({exp_cx}, {exp_cy})"
+    );
+}

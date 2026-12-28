@@ -22,8 +22,36 @@
 //! [`decode_n64_mtx_as_column_transform`] are provided so per-title hooks
 //! convert explicitly without silent transpose errors.
 
+pub mod cadence;
+pub mod matching;
+pub mod pose;
+pub mod scene;
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+
+pub use cadence::{
+    ActivePairTimeline, CadenceObservation, CadenceState, CadenceStateMachine, HostPhasePacer,
+    RationalAlpha, SceneIntervalSample, ScheduledHostSlot,
+};
+pub use matching::{
+    plan_frame_pair, EndpointSelection, MotionPlanner, PlannedDrawSample, PlannedFrameSample,
+    PlannedPair, PlannerIngestOutcome, PlannerScratch,
+};
+pub use pose::{
+    decompose_affine_pose, decompose_affine_pose_f64, decompose_camera_pose_from_view,
+    distance3_f64, f64_mat4_to_ir, interpolate_pose_mat4_f64, ir_mat4_to_f64, mat4_inverse_f64,
+    mat4_mul_f64, mat4_transform_vec4_f64, project_local_vertex, quat_angular_distance_rad_f64,
+    shortest_arc_slerp_f64, signed_screen_area_2x, validate_pose_pair, verify_mvp_factorization,
+    verify_perspective_projection, DecomposedPose, ProjectedVertex,
+};
+pub use scene::{
+    CameraKey, CapturedDrawRecord, DepthRegime, DrawSurfaceFlags, DrawTransformId, FieldParity,
+    FramePassFlags, FrameSnapshot, InterpSkipReason, InterpTelemetryCounters, LocalVertex,
+    MatrixStackRole, MotionGuardPolicy, OverlayRevision, ProjectionKind, RawS15_16Matrix,
+    RetraceOrdinal, SceneEpoch, ScissorRect, TaskSeq, TransformFactorization, TriangleWinding,
+    ViewId, ViewportBounds,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
