@@ -55,9 +55,15 @@ pub fn next(knobs: &Knobs, why: &NotNative, engine: Result<(), String>) -> Next 
 
 /// Whether the player plays `--rom` instead of waiting, and still wants its
 /// native build: it is then compiled beside the game.
+///
+/// Uses `explicit_no_native` rather than `no_native` because
+/// `main.rs::enter_native_build` sets `knobs.no_native = true` once a cold
+/// launch falls back to Dynamic, and that process must still compile beside
+/// play when `--no-build-first` or `[native] play-while-building = true` was
+/// active.
 pub fn builds_beside(knobs: &Knobs) -> bool {
     knobs.effective_play_while_building()
-        && !knobs.no_native
+        && !knobs.explicit_no_native
         && knobs.patch.is_none()
         && knobs.memory_rules.is_none()
         && knobs.native.automatic
@@ -904,6 +910,61 @@ mod tests {
             true,
         );
         assert_eq!(cached_play_now, LaunchPlan::CachedNative);
+    }
+
+    #[test]
+    fn f5_b1_cold_launch_dynamic_fallback_preserves_builds_beside_and_honors_explicit_no_native() {
+        // Mirrors `main.rs::enter_native_build` lines 458-467 on a cold launch
+        // (`Start::Dynamic(NotNative::NoBuild)` -> `dynamic = true`):
+        // `knobs.no_native |= dynamic && held.is_none();`
+        // followed by `game/window.rs:457`: `before_play::builds_beside(&knobs)`.
+        let run_cold_enter = |args: &[&str], toml_text: &str| -> (Knobs, bool) {
+            let mut k = knobs(args, toml_text);
+            let dynamic = true;
+            let held = match next(&k, &NotNative::NoBuild, Ok(())) {
+                Next::Dynamic(note) => {
+                    k.dynamic_note = note;
+                    false
+                }
+                Next::BuildFirst => true,
+            };
+            k.no_native |= dynamic && !held;
+            let beside = builds_beside(&k);
+            (k, beside)
+        };
+
+        // 1. CLI `--no-build-first`: enters Dynamic (sets runtime `no_native = true`)
+        //    and MUST still compile beside play.
+        let (k_nbf, beside_nbf) = run_cold_enter(&["--no-build-first"], "");
+        assert!(k_nbf.no_native);
+        assert!(!k_nbf.explicit_no_native);
+        assert!(beside_nbf, "--no-build-first must still build beside after dynamic fallback");
+
+        // 2. Persistent `[native] play-while-building = true`: enters Dynamic
+        //    (sets runtime `no_native = true`) and MUST still compile beside play.
+        let (k_pwb, beside_pwb) = run_cold_enter(&[], "[native]\nplay-while-building = true\n");
+        assert!(k_pwb.no_native);
+        assert!(!k_pwb.explicit_no_native);
+        assert!(
+            beside_pwb,
+            "play-while-building = true must still build beside after dynamic fallback"
+        );
+
+        // 3. Explicit CLI `--no-native`: suppresses both wait-first and beside builds.
+        let (k_nn, beside_nn) = run_cold_enter(&["--no-native"], "[native]\nplay-while-building = true\n");
+        assert!(k_nn.explicit_no_native);
+        assert!(!beside_nn, "explicit --no-native must never build beside");
+
+        let (_, beside_nn_nbf) = run_cold_enter(
+            &["--no-native", "--no-build-first"],
+            "[native]\nplay-while-building = true\n",
+        );
+        assert!(!beside_nn_nbf, "explicit --no-native overrides --no-build-first");
+
+        // 4. Explicit CLI `--build-first`: holds on BuildFirst, not beside.
+        let (k_bf, beside_bf) = run_cold_enter(&["--build-first"], "[native]\nplay-while-building = true\n");
+        assert!(!k_bf.no_native);
+        assert!(!beside_bf);
     }
 
     #[test]

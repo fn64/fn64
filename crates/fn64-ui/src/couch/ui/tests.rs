@@ -1929,12 +1929,20 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
         "Join Room Now must stay disabled while any preflight check fails"
     );
 
-    let pass_checks = [PreflightCheckRow {
-        label: "Relay & latency",
-        status: PreflightCheckStatus::Pass,
-        summary: "Relay reachable (24 ms)",
-        remedy: None,
-    }];
+    let pass_checks = [
+        PreflightCheckRow {
+            label: "Build & protocol",
+            status: PreflightCheckStatus::Pending,
+            summary: "Verified on lobby connect",
+            remedy: None,
+        },
+        PreflightCheckRow {
+            label: "Relay & latency",
+            status: PreflightCheckStatus::Pass,
+            summary: "Relay reachable (24 ms)",
+            remedy: None,
+        },
+    ];
     let pass_snap = CouchHomeSnapshot {
         invite_preflight: Some(InvitePreflightUi {
             invite_code: "ABC234",
@@ -1947,6 +1955,7 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
         ..snap
     };
     let pass_frame = home_frame(&mut ui, &pass_snap);
+    assert!(label(&pass_frame, "PENDING").is_some());
     click(&mut ui, &pass_frame, "Join Room Now");
     assert_eq!(
         home_frame(&mut ui, &pass_snap).commands,

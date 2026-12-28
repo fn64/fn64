@@ -54,8 +54,19 @@ impl CoverTextureCache {
     }
 }
 
-/// Paint either an opt-in local custom cover raster or fall back cleanly to
-/// deterministic procedural cover art.
+/// Compute an aspect-preserving (`contain`) destination rect inside `bounds`
+/// so square, landscape, or portrait local covers never stretch.
+pub(crate) fn aspect_fit_rect(bounds: Rect, img_w: u32, img_h: u32) -> Rect {
+    if img_w == 0 || img_h == 0 || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+        return bounds;
+    }
+    let scale = (bounds.width() / img_w as f32).min(bounds.height() / img_h as f32);
+    let fitted = egui::vec2(img_w as f32 * scale, img_h as f32 * scale);
+    Rect::from_center_size(bounds.center(), fitted)
+}
+
+/// Paint either an opt-in local custom cover raster (aspect-fit inside the card)
+/// or fall back cleanly to deterministic procedural cover art.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_game_cover(
     ctx: &egui::Context,
@@ -71,9 +82,10 @@ pub(super) fn paint_game_cover(
         if let Some(tex_id) = cache.resolve(ctx, key, image) {
             let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
             painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(18, 20, 26));
+            let dest = aspect_fit_rect(rect, image.width, image.height);
             painter.image(
                 tex_id,
-                rect,
+                dest,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
@@ -197,5 +209,21 @@ mod tests {
         assert_ne!(cover_art("", "One"), cover_art("", "Two"));
         assert_eq!(initials("super cool racer"), "SC");
         assert_eq!(initials("  "), "");
+    }
+
+    #[test]
+    fn f8_aspect_fit_rect_preserves_image_aspect_without_stretching() {
+        let card = Rect::from_min_size(Pos2::ZERO, egui::vec2(132.0, 176.0));
+        let wide = aspect_fit_rect(card, 200, 100);
+        assert!((wide.width() - 132.0).abs() < 0.01);
+        assert!((wide.height() - 66.0).abs() < 0.01);
+        assert!((wide.center().x - card.center().x).abs() < 0.01);
+        assert!((wide.center().y - card.center().y).abs() < 0.01);
+
+        let tall = aspect_fit_rect(card, 100, 200);
+        assert!((tall.height() - 176.0).abs() < 0.01);
+        assert!((tall.width() - 88.0).abs() < 0.01);
+        assert!((tall.center().x - card.center().x).abs() < 0.01);
+        assert!((tall.center().y - card.center().y).abs() < 0.01);
     }
 }

@@ -994,8 +994,12 @@ pub struct Knobs {
     pub debug: DebugKnobs,
     pub netplay_relay_url: String,
     pub native: NativeKnobs,
-    /// Ignore a cached native build of `rom`.
+    /// Ignore a cached native build of `rom`. May also be set at runtime when a
+    /// cold launch falls back to Dynamic (`main.rs::enter_native_build`).
     pub no_native: bool,
+    /// True only when the user explicitly passed `--no-native` on the CLI
+    /// (distinct from dynamic fallback for a cold launch with no cached build).
+    pub explicit_no_native: bool,
     /// Do not hold `rom` back until its native build is there.
     pub no_build_first: bool,
     /// Wait for a cold native build, overriding `[native] play-while-building`.
@@ -1055,6 +1059,7 @@ impl PartialEq for Knobs {
             && self.netplay_relay_url == other.netplay_relay_url
             && self.native == other.native
             && self.no_native == other.no_native
+            && self.explicit_no_native == other.explicit_no_native
             && self.no_build_first == other.no_build_first
             && self.force_build_first == other.force_build_first
             && self.dynamic_note == other.dynamic_note
@@ -1367,6 +1372,7 @@ impl Default for Knobs {
             netplay_relay_url: DEFAULT_RELAY_URL.to_owned(),
             native: NativeKnobs::default(),
             no_native: false,
+            explicit_no_native: false,
             no_build_first: false,
             force_build_first: false,
             dynamic_note: None,
@@ -1968,6 +1974,7 @@ impl Knobs {
                     .unwrap_or(default.native.play_while_building),
             },
             no_native: cli.no_native,
+            explicit_no_native: cli.no_native,
             no_build_first: cli.no_build_first,
             force_build_first: cli.build_first,
             dynamic_note: None,
@@ -2139,17 +2146,17 @@ impl Knobs {
         })
     }
 
-    /// Whether this launch may start with defaults meant for a player: a game
-    /// picked in the app, offline, whose input is not recorded or scripted and
-    /// whose picture is not dumped for a comparison.
     /// Whether an attended cold launch should start on Dynamic immediately and
     /// compile beside play rather than waiting on the build screen.
     ///
-    /// Precedence: `--no-native` (disables native & beside-builds) >
+    /// Precedence: explicit `--no-native` (disables native & beside-builds) >
     /// `--no-build-first` (play now) > `--build-first` (wait) >
     /// `[native] play-while-building` in `fn64.toml` > default (`false`).
+    /// Note: checks `explicit_no_native` rather than runtime `no_native` so a
+    /// cold launch that falls back to Dynamic in `main.rs::enter_native_build`
+    /// still compiles beside play.
     pub fn effective_play_while_building(&self) -> bool {
-        if self.no_native {
+        if self.explicit_no_native {
             return false;
         }
         if self.no_build_first {
@@ -2161,6 +2168,9 @@ impl Knobs {
         self.native.play_while_building
     }
 
+    /// Whether this launch may start with defaults meant for a player: a game
+    /// picked in the app, offline, whose input is not recorded or scripted and
+    /// whose picture is not dumped for a comparison.
     pub fn is_players_own_game(&self) -> bool {
         self.players_game && !self.is_scripted()
     }
@@ -2990,6 +3000,10 @@ pub fn build_info_json() -> String {
 
     #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
     features.push("play-recording");
+    #[cfg_attr(
+        not(all(fn64_runtime_rom, not(fn64_game_linked))),
+        allow(unused_mut)
+    )]
     let mut payload = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "engine_revision": engine_revision,

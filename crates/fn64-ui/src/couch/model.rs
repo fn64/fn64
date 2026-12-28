@@ -195,6 +195,8 @@ pub struct BuildCenterUi<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreflightCheckStatus {
     Pass,
+    /// Requires host/room state not carried in the invite link; verified on lobby connect.
+    Pending,
     Warning,
     Fail,
 }

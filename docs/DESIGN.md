@@ -1398,11 +1398,14 @@ code (`room_ui.rs`, `room_games.rs`, `rom_drop.rs`, `home.rs`), pre-join
 preflight evaluates six domains — build/wire/simulation protocol & semantic
 fingerprint compatibility (`fn64-net/src/fingerprint.rs`, `admission.rs`), local
 ROM identity match (by SHA-256 only; ROM bytes are never transmitted),
-simulation settings digest and offline-only modifier blockers (`--patch`,
-`--memory-rules`), 2-seat/4-seat port availability and seat-loss idle policy,
+simulation settings digest and non-blocking disclosure for locally configured
+offline modifiers (`--patch`, `--memory-rules`, which `runner_args` strips
+automatically), 2-seat/4-seat port availability and seat-loss idle policy,
 explicit host-save isolation disclosure, and off-thread relay reachability /
-estimated lockstep delay — pairing every failed check with one concrete
-actionable remedy before enabling room entry.
+estimated lockstep delay. Checks requiring remote room state not carried in a
+bare invite link report `Pending` (verified on lobby connect) rather than
+fabricating a pass, and every failed check pairs with one concrete actionable
+remedy before enabling room entry.
 
 The typed-Rust windowed shell requires `FN64_BOOT_CONTEXT` to name the
 out-of-tree header-handoff observation for the exact ROM. It resolves thread

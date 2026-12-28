@@ -51,9 +51,10 @@ use crate::relaunch::StartedBy;
 use crate::rom_shelf::{LibraryIndexer, ShelfRom};
 use crate::room_games::{KnownGames, ShellGames};
 use crate::room_ui::{
-    evaluate_invite_preflight, parse_invite_target, room_command, BuildCompatInput,
-    HostSavePolicyPreflight, InvitePreflightInput, InvitePreflightReport, LocalRomPreflight,
-    PortAvailabilityPreflight, PreflightStatus, RoomScreen, SimulationSettingsPreflight,
+    evaluate_invite_preflight, parse_invite_target, preflight_from_room_view, room_command,
+    BuildCompatInput, HostSavePolicyPreflight, InvitePreflightInput, InvitePreflightReport,
+    LocalRomPreflight, PortAvailabilityPreflight, PreflightStatus, RoomScreen,
+    SimulationSettingsPreflight,
 };
 use crate::save_file::save_path_for_sha;
 use crate::save_lock::{in_use, IN_USE};
@@ -247,8 +248,21 @@ enum Wake {
     },
     /// Background library folder index pass finished.
     LibraryIndexed,
-    /// Pre-join invite preflight completed off the UI thread.
+    /// Off-thread local custom cover PNG validation/decode completed.
+    CoverUpdated {
+        pref_key: String,
+        title: String,
+        result: Result<LocalCoverImage, String>,
+    },
+    /// Off-thread missing-ROM identity-checked relink completed.
+    RomRelinked {
+        title: String,
+        result: Result<String, String>,
+    },
+    /// Pre-join invite preflight completed off the UI thread (versioned by `seq`
+    /// so stale responses never reopen a dismissed card or overwrite a newer check).
     PreflightDone {
+        seq: u64,
         raw_code: String,
         report: InvitePreflightReport,
     },
@@ -380,6 +394,9 @@ struct RomDropApp {
     shelf_ids: Vec<String>,
     covers: HashMap<String, LocalCoverImage>,
     library_indexing: bool,
+    /// Shallow folder/file signature from the last started index pass so
+    /// `Focused(true)` never cancels an unchanged in-progress scan.
+    last_index_signature: Vec<PathBuf>,
     status: Option<String>,
     picking: bool,
     gamepads: Gamepads,
@@ -390,6 +407,8 @@ struct RomDropApp {
     waiting: Option<Waiting>,
     /// Pre-join netplay invite preflight card state.
     invite_preflight: Option<PreflightUiState>,
+    /// Monotonic generation for invite preflight requests (discards stale replies).
+    preflight_seq: u64,
     error: Option<String>,
     /// Set once this window is to close.
     outcome: Option<Outcome>,
@@ -528,6 +547,7 @@ impl RomDropApp {
     }
 
     fn refresh_shelf(&mut self) {
+        self.last_index_signature = crate::rom_shelf::shallow_folder_signature(&self.paths);
         self.shelf = crate::rom_shelf::discover(&self.paths);
         self.shelf_ids = shelf_ids(&self.shelf);
         self.native.shelve(crate::rom_shelf::build_candidates(&self.paths));
@@ -544,6 +564,16 @@ impl RomDropApp {
             room.searched = None;
         }
         self.follow_room();
+    }
+
+    /// On window focus regain, avoid cancelling an in-progress library index
+    /// pass when the watched folder/file set has not changed.
+    fn refresh_shelf_on_focus(&mut self) {
+        self.native.recheck_ready_soon();
+        let current_sig = crate::rom_shelf::shallow_folder_signature(&self.paths);
+        if current_sig != self.last_index_signature {
+            self.refresh_shelf();
+        }
     }
 
     fn apply_indexed_library(&mut self) {
@@ -582,40 +612,61 @@ impl RomDropApp {
                 return;
             }
         };
+        self.preflight_seq = self.preflight_seq.wrapping_add(1);
+        let seq = self.preflight_seq;
         let invite_code = invite.code.clone();
         self.invite_preflight = Some(PreflightUiState::Checking {
             invite_code: invite_code.clone(),
             relay_url: relay_url.clone(),
         });
-        let local_gamepads = self.gamepads.connected_port_mask().count_ones() as u8;
+        // Count actual physical gamepads (never the always-set P1 keyboard bit).
+        let local_gamepads = self
+            .gamepads
+            .port_hardware_reports(Instant::now())
+            .iter()
+            .filter(|report| report.gamepad_connected)
+            .count() as u8;
         let local_patch_active = self.local_patch_active;
         let local_memory_rules_active = self.local_memory_rules_active;
         let requires_join_key = invite.join_key.is_some();
+        let active_room_view = self
+            .room
+            .as_ref()
+            .map(|room| room.client.view())
+            .filter(|view| view.is_open() && view.code == invite_code);
         self.spawn("fn64-invite-preflight", move || {
-            let relay = crate::room_games::probe_relay_endpoint(
-                &relay_url,
-                Duration::from_millis(1500),
-            );
-            let input = InvitePreflightInput {
-                invite_code,
-                relay_url,
-                requires_join_key,
-                build: BuildCompatInput::default(),
-                rom: LocalRomPreflight::PendingHostSelection,
-                settings: SimulationSettingsPreflight {
-                    local_patch_active,
-                    local_memory_rules_active,
-                    ..SimulationSettingsPreflight::default()
-                },
-                ports: PortAvailabilityPreflight {
-                    local_gamepads,
-                    ..PortAvailabilityPreflight::default()
-                },
-                host_save: HostSavePolicyPreflight::default(),
-                relay,
+            let report = if let Some(view) = active_room_view {
+                preflight_from_room_view(&view, &relay_url, local_gamepads)
+            } else {
+                let relay = crate::room_games::probe_relay_endpoint(
+                    &relay_url,
+                    Duration::from_millis(1500),
+                );
+                let input = InvitePreflightInput {
+                    invite_code,
+                    relay_url,
+                    requires_join_key,
+                    build: BuildCompatInput::default(),
+                    rom: LocalRomPreflight::PendingHostSelection,
+                    settings: SimulationSettingsPreflight {
+                        local_patch_active,
+                        local_memory_rules_active,
+                        ..SimulationSettingsPreflight::default()
+                    },
+                    ports: PortAvailabilityPreflight {
+                        local_gamepads,
+                        ..PortAvailabilityPreflight::default()
+                    },
+                    host_save: HostSavePolicyPreflight::default(),
+                    relay,
+                };
+                evaluate_invite_preflight(&input)
             };
-            let report = evaluate_invite_preflight(&input);
-            Wake::PreflightDone { raw_code, report }
+            Wake::PreflightDone {
+                seq,
+                raw_code,
+                report,
+            }
         });
     }
 
@@ -803,6 +854,7 @@ impl RomDropApp {
                     }
                     _ => code,
                 };
+                self.preflight_seq = self.preflight_seq.wrapping_add(1);
                 self.invite_preflight = None;
                 match Invite::parse(&raw) {
                     Some(invite) => self.enter_room(RoomTarget::Join(invite)),
@@ -812,6 +864,7 @@ impl RomDropApp {
                 }
             }
             CouchCommand::DismissInvitePreflight => {
+                self.preflight_seq = self.preflight_seq.wrapping_add(1);
                 self.invite_preflight = None;
             }
             CouchCommand::CopyRoomLink | CouchCommand::InvitePort { .. } => self.copy_invite(),
@@ -1075,6 +1128,7 @@ impl RomDropApp {
                     label: check.kind.label(),
                     status: match check.status {
                         PreflightStatus::Pass => PreflightCheckStatus::Pass,
+                        PreflightStatus::Pending => PreflightCheckStatus::Pending,
                         PreflightStatus::Warning => PreflightCheckStatus::Warning,
                         PreflightStatus::Fail => PreflightCheckStatus::Fail,
                     },
@@ -1282,9 +1336,44 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 self.apply_indexed_library();
                 self.request_redraw();
             }
-            Wake::PreflightDone { raw_code, report } => {
-                self.invite_preflight = Some(PreflightUiState::Ready { raw_code, report });
+            Wake::CoverUpdated {
+                pref_key,
+                title,
+                result,
+            } => {
+                match result {
+                    Ok(image) => {
+                        self.covers.insert(pref_key, image);
+                        self.status = Some(format!("Updated local cover for {title}."));
+                        self.refresh_shelf();
+                    }
+                    Err(error) => self.error = Some(error),
+                }
                 self.request_redraw();
+            }
+            Wake::RomRelinked { title, result } => {
+                match result {
+                    Ok(_) => {
+                        self.status = Some(format!("Relinked {title}."));
+                        self.refresh_shelf();
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+                self.request_redraw();
+            }
+            Wake::PreflightDone {
+                seq,
+                raw_code,
+                report,
+            } => {
+                if accept_preflight_completion(
+                    seq,
+                    self.preflight_seq,
+                    self.invite_preflight.is_some(),
+                ) {
+                    self.invite_preflight = Some(PreflightUiState::Ready { raw_code, report });
+                    self.request_redraw();
+                }
             }
             Wake::Picked { purpose, result } => {
                 self.picking = false;
@@ -1293,32 +1382,30 @@ impl ApplicationHandler<Wake> for RomDropApp {
                     (PickerPurpose::AddFolder, Ok(Some(folder))) => self.take_drops(vec![folder]),
                     (PickerPurpose::ChooseCover { id }, Ok(Some(png_path))) => {
                         if let Some(rom) = self.shelf_entry(&id).cloned() {
-                            match crate::rom_shelf::set_custom_cover(&self.paths, &rom, &png_path) {
-                                Ok(image) => {
-                                    self.covers.insert(rom.preference_key(), image);
-                                    self.status = Some(format!(
-                                        "Updated local cover for {}.",
-                                        rom.title
-                                    ));
-                                    self.refresh_shelf();
-                                }
-                                Err(error) => self.error = Some(error),
-                            }
+                            let paths = self.paths.clone();
+                            let pref_key = rom.preference_key();
+                            let title = rom.title.clone();
+                            self.status = Some(format!("Decoding local cover for {title}…"));
+                            self.spawn("fn64-cover-decode", move || Wake::CoverUpdated {
+                                pref_key,
+                                title,
+                                result: crate::rom_shelf::set_custom_cover(&paths, &rom, &png_path),
+                            });
                         }
                     }
                     (PickerPurpose::RepairMissing { id }, Ok(Some(replacement))) => {
                         if let Some(rom) = self.shelf_entry(&id).cloned() {
-                            match crate::rom_shelf::relink_missing_rom(
-                                &self.paths,
-                                &rom.path,
-                                &replacement,
-                            ) {
-                                Ok(_) => {
-                                    self.status = Some(format!("Relinked {}.", rom.title));
-                                    self.refresh_shelf();
-                                }
-                                Err(error) => self.error = Some(error),
-                            }
+                            let paths = self.paths.clone();
+                            let title = rom.title.clone();
+                            self.status = Some(format!("Verifying moved ROM for {title}…"));
+                            self.spawn("fn64-rom-relink", move || Wake::RomRelinked {
+                                title,
+                                result: crate::rom_shelf::relink_missing_rom(
+                                    &paths,
+                                    &rom.path,
+                                    &replacement,
+                                ),
+                            });
                         }
                     }
                     (_, Ok(None)) => {}
@@ -1369,9 +1456,9 @@ impl ApplicationHandler<Wake> for RomDropApp {
             }
             other => {
                 if other == WindowEvent::Focused(true) {
-                    // A game started elsewhere may have been played and be
-                    // building since.
-                    self.refresh_shelf();
+                    // Check for updated builds without cancelling an unchanged
+                    // in-progress library folder index pass.
+                    self.refresh_shelf_on_focus();
                 }
                 let Some(window) = &self.window else { return };
                 let consumed = self
@@ -1410,6 +1497,12 @@ impl ApplicationHandler<Wake> for RomDropApp {
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + GAMEPAD_POLL));
     }
+}
+
+/// Whether an off-thread `PreflightDone` result belongs to the active
+/// preflight request (discards completions after Dismiss or a newer request).
+fn accept_preflight_completion(response_seq: u64, active_seq: u64, panel_open: bool) -> bool {
+    panel_open && response_seq == active_seq
 }
 
 /// Paths, so a game keeps its identity and selection when the shelf reorders.
@@ -1630,6 +1723,7 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
         shelf_ids: Vec::new(),
         covers: HashMap::new(),
         library_indexing: false,
+        last_index_signature: Vec::new(),
         status: None,
         picking: false,
         gamepads: Gamepads::new(),
@@ -1638,6 +1732,7 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
         vetting: None,
         waiting: None,
         invite_preflight: None,
+        preflight_seq: 0,
         error: None,
         outcome: None,
         relay_url: knobs.netplay_relay_url.clone(),
@@ -1886,6 +1981,19 @@ mod tests {
         assert_eq!(
             vet_patched_to_play(&rom_path, &patch_path, &paths).unwrap_err(),
             IN_USE
+        );
+    }
+
+    #[test]
+    fn f9_stale_preflight_completion_is_discarded_after_dismiss_or_recheck() {
+        assert!(accept_preflight_completion(3, 3, true));
+        assert!(
+            !accept_preflight_completion(2, 3, true),
+            "stale completion from an earlier request must be discarded"
+        );
+        assert!(
+            !accept_preflight_completion(3, 3, false),
+            "completion arriving after Dismiss must not reopen the preflight panel"
         );
     }
 }

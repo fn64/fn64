@@ -1038,6 +1038,7 @@ fn draw_invite_preflight(
         for check in preflight.checks {
             let (tag, color) = match check.status {
                 PreflightCheckStatus::Pass => ("PASS", EMERALD),
+                PreflightCheckStatus::Pending => ("PENDING", TEXT_MUTED),
                 PreflightCheckStatus::Warning => ("WARN", AMBER),
                 PreflightCheckStatus::Fail => ("FAIL", ALERT),
             };

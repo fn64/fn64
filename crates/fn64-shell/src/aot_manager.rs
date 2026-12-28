@@ -2141,18 +2141,15 @@ impl Shared {
         (self.notify)();
     }
 
-    /// See [`AotManager::recheck`].
+    /// See [`AotManager::recheck`]. Keeps the synchronous path fast (used by
+    /// `game/window.rs` on the window thread) and refreshes cache footprint and
+    /// metadata asynchronously on a background worker.
     fn recheck(self: &Arc<Self>, rom: &Path) -> Result<(), String> {
         let sha = rom_sha256(rom)?;
         let looked = self.cache.before_restart(&sha);
         let (standing, refusal) = looked.map_err(io("cannot read its earlier starts"))?;
-        let meta = self.cache.inspect_meta(&sha);
-        let (cache_total_bytes, cache_entry_count) = self.cache.footprint();
         let crashed_early = refusal.as_deref() == Some(native_start::CRASHED_ONCE);
         let mut state = self.state();
-        state.meta.insert(rom.to_path_buf(), meta);
-        state.cache_total_bytes = cache_total_bytes;
-        state.cache_entry_count = cache_entry_count;
         if state.phases.get(rom).is_some_and(Phase::is_ready) {
             state.phases.insert(rom.to_path_buf(), (&standing).into());
             state.standings.insert(rom.to_path_buf(), standing);
@@ -2165,6 +2162,18 @@ impl Shared {
         }
         drop(state);
         (self.notify)();
+        let shared = Arc::clone(self);
+        let rom_path = rom.to_path_buf();
+        let _ = spawn("fn64-aot-recheck-meta", move || {
+            let meta = shared.cache.inspect_meta(&sha);
+            let (cache_total_bytes, cache_entry_count) = shared.cache.footprint();
+            let mut state = shared.state();
+            state.meta.insert(rom_path, meta);
+            state.cache_total_bytes = cache_total_bytes;
+            state.cache_entry_count = cache_entry_count;
+            drop(state);
+            (shared.notify)();
+        });
         refusal.map_or(Ok(()), Err)
     }
 
