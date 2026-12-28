@@ -27,8 +27,13 @@ pub(crate) mod provenance;
 pub(crate) mod s2dex;
 #[cfg(test)]
 mod tests;
+pub(crate) mod widescreen;
 
 pub use provenance::HleViewSample;
+pub use widescreen::{
+    classify_column_vector_projection, classify_row_vector_projection, PresentationWidescreenMode,
+    WidescreenCanvasLayout, WidescreenProjectionClass,
+};
 
 /// Maximum GBI `G_DL` call-stack depth (matching standard N64 RSP 18-level stack).
 const MAX_DL_CALL_DEPTH: usize = 18;
@@ -240,6 +245,7 @@ pub struct LoweredDisplayList {
     dp_full_sync: DpFullSyncStatus,
     active_3d_matrix_count: u32,
     provenance: Option<provenance::LoweredProvenance>,
+    widescreen: Option<widescreen::LoweredWidescreenGeometry>,
 }
 
 impl LoweredDisplayList {
@@ -263,6 +269,10 @@ impl LoweredDisplayList {
 
     pub(crate) fn provenance(&self) -> Option<&provenance::LoweredProvenance> {
         self.provenance.as_ref()
+    }
+
+    pub(crate) fn widescreen(&self) -> Option<&widescreen::LoweredWidescreenGeometry> {
+        self.widescreen.as_ref()
     }
 }
 
@@ -304,7 +314,28 @@ pub(crate) fn lower_display_list_with_carry_in_and_provenance(
     rdram: &[u8],
     task: &OsTask,
     initial_other_mode: crate::state::OtherMode,
+    observer: Option<provenance::HleProvenanceObserver>,
+) -> Result<LoweredDisplayList, HleFallbackReason> {
+    lower_display_list_with_presentation_hooks(
+        ucode,
+        rdram,
+        task,
+        initial_other_mode,
+        observer,
+        None,
+    )
+}
+
+/// Same as [`lower_display_list_with_carry_in`], accepting optional
+/// Presentation-only provenance and widescreen 3D geometry recorders. Passing
+/// `(None, None)` runs the exact zero-overhead baseline path.
+pub(crate) fn lower_display_list_with_presentation_hooks(
+    ucode: KnownGraphicsUcode,
+    rdram: &[u8],
+    task: &OsTask,
+    initial_other_mode: crate::state::OtherMode,
     mut observer: Option<provenance::HleProvenanceObserver>,
+    mut widescreen: Option<widescreen::HleWidescreenRecorder>,
 ) -> Result<LoweredDisplayList, HleFallbackReason> {
     let mut pc = task.data_ptr & 0x00ff_ffff;
     let mut segments = SegmentTable::default();
@@ -522,6 +553,7 @@ pub(crate) fn lower_display_list_with_carry_in_and_provenance(
             texture_perspective,
             &mut rdp_words,
             observer.as_mut(),
+            widescreen.as_mut(),
         )? {
             gbi::GbiCommandEffect::Continue => continue,
             gbi::GbiCommandEffect::EndDisplayList => {
@@ -556,5 +588,6 @@ pub(crate) fn lower_display_list_with_carry_in_and_provenance(
         dp_full_sync,
         active_3d_matrix_count: gbi_state.active_3d_matrix_count(),
         provenance: observer.map(provenance::HleProvenanceObserver::finish),
+        widescreen: widescreen.map(widescreen::HleWidescreenRecorder::finish),
     })
 }

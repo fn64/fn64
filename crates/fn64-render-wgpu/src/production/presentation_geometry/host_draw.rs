@@ -116,7 +116,7 @@ pub(super) fn projected_vertex_to_raster_vertex(
 
 /// Append one solid color or depth-only rectangle to `out`, sharing exact
 /// `Raster::solid` conventions for HLE clear/HUD and HUD coverage mask passes.
-pub(super) fn append_solid_rect(
+pub(crate) fn append_solid_rect(
     out: &mut HostReplay,
     guest: TriangleTargetExtent,
     scale: u32,
@@ -138,7 +138,7 @@ pub(super) fn append_solid_rect(
 /// interpolated [`RasterVertex`]es while reusing exact `HostReplay` draw state,
 /// combiner, blender, depth, scissor, tile, and TMEM infrastructure (§2.3).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn append_triangle_draw(
+pub(crate) fn append_triangle_draw(
     out: &mut HostReplay,
     guest: TriangleTargetExtent,
     scale: u32,

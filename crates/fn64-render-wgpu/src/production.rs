@@ -90,7 +90,7 @@ mod color;
 mod convert;
 mod execute;
 mod plan;
-mod presentation_geometry;
+pub(crate) mod presentation_geometry;
 mod state;
 
 pub use presentation_geometry::{

@@ -294,6 +294,10 @@ pub use interpolation::{
     SubframeScheduler, Transform3D, TransformInterpolationHook, TransformInterpolationPolicy,
     TransformInterpolator, VertexChurnPercent, ViStandard, ViSwapCount,
 };
+pub use hle::{
+    classify_column_vector_projection, classify_row_vector_projection, PresentationWidescreenMode,
+    WidescreenCanvasLayout, WidescreenProjectionClass,
+};
 pub use knobs::{DpcReadbackMode, WgpuKnobs};
 pub use post_process::{
     presentation_viewport, presentation_viewport_for_config, select_surface_config,

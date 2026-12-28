@@ -711,10 +711,16 @@ fn visuals(
             .then(|| video.effective_scale_factor()),
         predicted_raster,
         raster_budget_capped,
-        aspect: if video.frame_shape() == FrameShape::Stretch {
-            GameAspect::Fill
-        } else {
-            GameAspect::FourThree
+        aspect: match video.effective_widescreen_mode() {
+            crate::video_config::WidescreenMode::Wide16x9 => GameAspect::Wide16x9,
+            crate::video_config::WidescreenMode::Ultra21x9 => GameAspect::Ultra21x9,
+            crate::video_config::WidescreenMode::Classic => {
+                if video.frame_shape() == FrameShape::Stretch {
+                    GameAspect::Fill
+                } else {
+                    GameAspect::FourThree
+                }
+            }
         },
         camera: match video.frame_shape() {
             FrameShape::Widescreen => Some("16:9 camera active"),

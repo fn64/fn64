@@ -147,6 +147,7 @@ impl CommittedViState {
             !crate::targets::physical_ranges_overlap(existing_key.range(), range)
         });
         self.geometry.invalidate_hle_overlapping(range);
+        self.geometry.invalidate_hle_widescreen_overlapping(range);
     }
 
     /// Used exclusively inside HLE's own atomic commit loop: evicts overlapping
@@ -167,6 +168,7 @@ impl CommittedViState {
         self.gpu_device_queue = None;
         self.gpu_vi_scanout = None;
         self.geometry.clear_hle_provenance();
+        self.geometry.clear_hle_widescreen();
     }
 
     #[cfg(all(test, feature = "host-gpu-tests"))]

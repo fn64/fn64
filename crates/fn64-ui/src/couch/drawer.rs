@@ -278,6 +278,8 @@ pub(super) fn draw_quick_drawer(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let aspect_str = match snapshot.visuals.aspect {
                     GameAspect::FourThree => "4:3",
+                    GameAspect::Wide16x9 => "16:9",
+                    GameAspect::Ultra21x9 => "21:9",
                     GameAspect::Fill => "Fill",
                 };
                 let filter_str = match snapshot.visuals.filter {
@@ -1376,11 +1378,24 @@ fn draw_visuals_display_controls(
         if let Some(value) = segmented(
             ui,
             visuals.aspect,
-            &[(GameAspect::FourThree, "4:3"), (GameAspect::Fill, "Fill")],
+            &[
+                (GameAspect::FourThree, "4:3"),
+                (GameAspect::Wide16x9, "16:9"),
+                (GameAspect::Ultra21x9, "21:9"),
+                (GameAspect::Fill, "Fill"),
+            ],
         ) {
             commands.push(CouchCommand::SetAspect(value));
         }
-        ui.small("No camera profile. Fill stretches the image without changing the view.");
+        ui.small(match visuals.aspect {
+            GameAspect::Wide16x9 | GameAspect::Ultra21x9 => {
+                "True widescreen 3D widens HLE perspective scenes (uses 2× minimum internal scale; 2D HUD stays centered; LLE/2D falls back to 4:3)."
+            }
+            GameAspect::Fill => "Fill stretches the image without changing the view.",
+            GameAspect::FourThree => {
+                "Original 4:3 framing. 16:9 and 21:9 widen HLE 3D scenes at 2× minimum scale."
+            }
+        });
     }
     section(ui, "FILTER");
     if let Some(value) = segmented(

@@ -51,6 +51,7 @@ use crate::tmem::{
 use crate::{Coverage, FillRectangle, ImageFormat, PixelSize, TextureFilter};
 
 use super::provenance::{PendingHlePass, ProvenanceBatchJoiner};
+use super::widescreen::{PendingWidescreenPass, WidescreenBatchJoiner};
 use super::{HleFallbackReason, LoweredDisplayList};
 
 /// Hard upper bound on task-local HLE staged framebuffer + depth bytes
@@ -99,6 +100,7 @@ pub(crate) struct CommittedHleExecution {
     pub(crate) tmem_shadow: HlePhysicalTmemShadow,
     pub(crate) staged_writes: Vec<StagedHleWrite>,
     pub(crate) pending_provenance: Option<PendingHlePass>,
+    pub(crate) pending_widescreen: Option<PendingWidescreenPass>,
 }
 
 struct TargetBatchRun {
@@ -208,6 +210,7 @@ fn push_draw_command(
 /// Phase 1 (pure, read-only): validate and lower all raw RDP words into
 /// strongly-typed per-target [`RdpDrawBatch`] runs while updating a forked
 /// [`RdpState`] and task-local [`HlePhysicalTmemShadow`].
+#[allow(clippy::type_complexity)]
 fn build_hle_rdp_batches(
     lowered: &LoweredDisplayList,
     rdram: &[u8],
@@ -220,6 +223,7 @@ fn build_hle_rdp_batches(
         RdpState,
         HlePhysicalTmemShadow,
         Option<PendingHlePass>,
+        Option<PendingWidescreenPass>,
     ),
     HleFallbackReason,
 > {
@@ -255,12 +259,22 @@ fn build_hle_rdp_batches(
     let mut runs: Vec<(ColorTargetKey, Option<ZBufferKey>, Vec<RdpDrawCommand>)> = Vec::new();
     let mut touched_write_ranges: Vec<PhysicalRange> = Vec::new();
     let mut prov_joiner = lowered.provenance().map(ProvenanceBatchJoiner::new);
+    let mut ws_joiner = lowered.widescreen().map(WidescreenBatchJoiner::new);
 
     let rdram_view = RdramView::from_storage(rdram);
 
     let mut idx = 0usize;
     while idx < words.len() {
         let cmd_start = idx;
+        if let Some(ws) = ws_joiner.as_mut() {
+            ws.flush_zero_word_triangles_at(
+                cmd_start,
+                current_key,
+                &working_state,
+                &working_physical_tmem,
+                current_scissor,
+            );
+        }
         let w0 = words[idx];
         let w1 = words[idx + 1];
         idx += 2;
@@ -399,10 +413,36 @@ fn build_hle_rdp_batches(
                             true,
                         );
                     }
+                    if let Some(ws) = ws_joiner.as_mut() {
+                        ws.on_raw_triangle(
+                            cmd_start,
+                            cmd_end,
+                            key,
+                            cmd_z_key,
+                            &triangle,
+                            &working_state,
+                            &working_physical_tmem,
+                            scissor,
+                            true,
+                        );
+                    }
                     continue;
                 };
                 if let Some(joiner) = prov_joiner.as_mut() {
                     joiner.on_raw_triangle(
+                        cmd_start,
+                        cmd_end,
+                        key,
+                        cmd_z_key,
+                        &triangle,
+                        &working_state,
+                        &working_physical_tmem,
+                        scissor,
+                        false,
+                    );
+                }
+                if let Some(ws) = ws_joiner.as_mut() {
+                    ws.on_raw_triangle(
                         cmd_start,
                         cmd_end,
                         key,
@@ -509,6 +549,16 @@ fn build_hle_rdp_batches(
                             true,
                         );
                     }
+                    if let Some(ws) = ws_joiner.as_mut() {
+                        ws.on_texrect(
+                            key,
+                            &raw_rect,
+                            &working_state,
+                            &working_physical_tmem,
+                            scissor,
+                            true,
+                        );
+                    }
                     continue;
                 }
 
@@ -559,6 +609,16 @@ fn build_hle_rdp_batches(
                 };
                 if let Some(joiner) = prov_joiner.as_mut() {
                     joiner.on_texrect(
+                        key,
+                        &raw_rect,
+                        &working_state,
+                        &working_physical_tmem,
+                        scissor,
+                        false,
+                    );
+                }
+                if let Some(ws) = ws_joiner.as_mut() {
+                    ws.on_texrect(
                         key,
                         &raw_rect,
                         &working_state,
@@ -620,6 +680,9 @@ fn build_hle_rdp_batches(
                     cached_tmem_snapshot = None;
                     if let Some(joiner) = prov_joiner.as_mut() {
                         joiner.invalidate_tmem_cache();
+                    }
+                    if let Some(ws) = ws_joiner.as_mut() {
+                        ws.invalidate_tmem_cache();
                     }
                 }
             }
@@ -696,10 +759,16 @@ fn build_hle_rdp_batches(
                     if let Some(joiner) = prov_joiner.as_mut() {
                         joiner.on_fill_rect(key, current_other_mode, fill_color, fill, scissor, true);
                     }
+                    if let Some(ws) = ws_joiner.as_mut() {
+                        ws.on_fill_rect(key, current_other_mode, fill_color, fill, scissor, true);
+                    }
                     continue;
                 };
                 if let Some(joiner) = prov_joiner.as_mut() {
                     joiner.on_fill_rect(key, current_other_mode, fill_color, fill, scissor, false);
+                }
+                if let Some(ws) = ws_joiner.as_mut() {
+                    ws.on_fill_rect(key, current_other_mode, fill_color, fill, scissor, false);
                 }
                 push_draw_command(
                     &mut runs,
@@ -800,6 +869,16 @@ fn build_hle_rdp_batches(
         }
     }
 
+    if let Some(ws) = ws_joiner.as_mut() {
+        ws.flush_zero_word_triangles_at(
+            words.len(),
+            current_key,
+            &working_state,
+            &working_physical_tmem,
+            current_scissor,
+        );
+    }
+
     let mut batches = Vec::with_capacity(runs.len());
     for (key, z_key, cmds) in runs {
         let batch = RdpDrawBatch::try_new(key, cmds)
@@ -808,7 +887,14 @@ fn build_hle_rdp_batches(
     }
     let pending_provenance = prov_joiner
         .and_then(|joiner| joiner.finish(lowered.active_3d_matrix_count(), batches.len()));
-    Ok((batches, working_state, working_physical_tmem, pending_provenance))
+    let pending_widescreen = ws_joiner.and_then(WidescreenBatchJoiner::finish);
+    Ok((
+        batches,
+        working_state,
+        working_physical_tmem,
+        pending_provenance,
+        pending_widescreen,
+    ))
 }
 
 fn seed_coverage_from_visible_bits(key: ColorTargetKey, bytes: &[u8]) -> ColorCoverageState {
@@ -947,13 +1033,14 @@ pub(crate) fn execute_lowered_display_list_inner(
     fail_on_run_index: Option<usize>,
     max_staged_bytes: usize,
 ) -> Result<CommittedHleExecution, HleFallbackReason> {
-    let (runs, working_rdp_state, working_tmem_shadow, pending_provenance) = build_hle_rdp_batches(
-        lowered,
-        rdram,
-        durable_rdp_state,
-        durable_tmem,
-        configured_extent,
-    )?;
+    let (runs, working_rdp_state, working_tmem_shadow, pending_provenance, pending_widescreen) =
+        build_hle_rdp_batches(
+            lowered,
+            rdram,
+            durable_rdp_state,
+            durable_tmem,
+            configured_extent,
+        )?;
 
     let hidden_coverage = color_targets.map(|registry| registry.hidden_coverage_ref());
     let mut staged_writes: Vec<StagedHleWrite> = Vec::new();
@@ -1188,5 +1275,6 @@ pub(crate) fn execute_lowered_display_list_inner(
         tmem_shadow: working_tmem_shadow,
         staged_writes,
         pending_provenance,
+        pending_widescreen,
     })
 }

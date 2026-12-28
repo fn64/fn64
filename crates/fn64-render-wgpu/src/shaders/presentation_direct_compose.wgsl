@@ -16,6 +16,12 @@ struct ComposeParams {
     // active in `cpu_overlay_mask`. Bit 24: 32-bit color precision mode (float
     // bilinear + smooth gamma + sub-LSB TPDF dither).
     output: u32,
+    // Native 4:3 VI field width (equals `width` when `native_pad == 0`).
+    native_width: u32,
+    // Symmetric horizontal widescreen wing columns per side (0 in Classic 4:3).
+    native_pad: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: ComposeParams;
@@ -63,17 +69,25 @@ fn compose_direct(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let column = x / s;
-    let native_idx = (y / s) * params.width + column;
-    let native_word = native_field[native_idx];
-    let alpha = native_word >> 24u;
-    if column < ((params.output >> 1u) & 0x7ffu) || column >= ((params.output >> 12u) & 0x7ffu) {
-        textureStore(composed, vec2<u32>(x, y), vec4<f32>(vec4<u32>(0u, 0u, 0u, alpha)) / 255.0);
-        return;
+    let pad = params.native_pad;
+    let in_native = column >= pad && column < (pad + params.native_width);
+    var alpha = 255u;
+    var native_word = 0u;
+    var native_idx = 0u;
+    if in_native {
+        let native_col = column - pad;
+        native_idx = (y / s) * params.native_width + native_col;
+        native_word = native_field[native_idx];
+        alpha = native_word >> 24u;
+        if pad == 0u && (native_col < ((params.output >> 1u) & 0x7ffu) || native_col >= ((params.output >> 12u) & 0x7ffu)) {
+            textureStore(composed, vec2<u32>(x, y), vec4<f32>(vec4<u32>(0u, 0u, 0u, alpha)) / 255.0);
+            return;
+        }
     }
     let wx = axis_x[2u * x + 1u];
     let wy = axis_y[2u * y + 1u];
-    if wx == NATIVE_TAP || wy == NATIVE_TAP || ((params.output & HAS_CPU_OVERLAY) != 0u
-        && (cpu_overlay_mask[native_idx >> 5u] & (1u << (native_idx & 31u))) != 0u) {
+    if in_native && (wx == NATIVE_TAP || wy == NATIVE_TAP || ((params.output & HAS_CPU_OVERLAY) != 0u
+        && (cpu_overlay_mask[native_idx >> 5u] & (1u << (native_idx & 31u))) != 0u)) {
         let rgb = vec3<u32>(
             native_word & 0xffu,
             (native_word >> 8u) & 0xffu,

@@ -313,12 +313,25 @@ fn chat_sends_on_enter_and_only_inside_a_room() {
 }
 
 #[test]
-fn drawer_visuals_label_fill_without_a_camera_profile() {
+fn drawer_visuals_aspect_selector_exposes_true_widescreen_and_fill_without_camera_profile() {
     let mut ui = CouchUi::new();
     ui.select_drawer_tab(DrawerTab::VisualsAndMods);
     let frame = game_frame(&mut ui, &game());
+    assert!(label(&frame, "4:3").is_some());
+    assert!(label(&frame, "16:9").is_some());
+    assert!(label(&frame, "21:9").is_some());
     assert!(label(&frame, "Fill").is_some());
-    assert!(label(&frame, "16:9").is_none());
+    click(&mut ui, &frame, "16:9");
+    assert_eq!(
+        game_frame(&mut ui, &game()).commands,
+        [CouchCommand::SetAspect(crate::couch::GameAspect::Wide16x9)]
+    );
+    let frame2 = game_frame(&mut ui, &game());
+    click(&mut ui, &frame2, "21:9");
+    assert_eq!(
+        game_frame(&mut ui, &game()).commands,
+        [CouchCommand::SetAspect(crate::couch::GameAspect::Ultra21x9)]
+    );
 }
 
 #[test]

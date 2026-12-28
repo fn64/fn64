@@ -24,6 +24,10 @@ use crate::interpolation::scene::{LocalVertex, RawS15_16Matrix, ViewportBounds};
 use crate::tmem::TileIndex;
 
 use super::provenance::HleProvenanceObserver;
+use super::widescreen::{
+    classify_row_vector_projection, HleWidescreenRecorder, WidescreenGbiTriangle,
+    WidescreenSourceVertex, WidescreenViewport,
+};
 use super::{
     HleFallbackReason, KnownGraphicsUcode, SegmentIndex, SegmentTable, SegmentedAddress,
 };
@@ -648,6 +652,10 @@ pub(crate) enum MatrixPushPolicy {
 pub(crate) struct Mat4([[f32; 4]; 4]);
 
 impl Mat4 {
+    pub(crate) const fn rows(self) -> [[f32; 4]; 4] {
+        self.0
+    }
+
     pub(crate) const fn identity() -> Self {
         Self([
             [1.0, 0.0, 0.0, 0.0],
@@ -754,6 +762,10 @@ impl MatrixStack {
             .last()
             .expect("modelview stack always has at least one entry");
         self.mvp = mv.mul(self.projection);
+    }
+
+    pub(crate) const fn projection(&self) -> Mat4 {
+        self.projection
     }
 
     pub(crate) fn apply(
@@ -1169,6 +1181,7 @@ impl GbiGeometryState {
         texture_perspective: bool,
         rdp_words: &mut Vec<u32>,
         mut observer: Option<&mut HleProvenanceObserver>,
+        mut widescreen: Option<&mut HleWidescreenRecorder>,
     ) -> Result<GbiCommandEffect, HleFallbackReason> {
         let f3dex2 = self.ucode.uses_f3dex2_encoding();
         if matches!(
@@ -1216,7 +1229,14 @@ impl GbiGeometryState {
                 // G_TRI1 (F3DEX2 0x05)
                 0x05 => {
                     let tri = self.decode_tri_indices_div2(w0, opcode)?;
-                    self.emit_triangle(tri, texture_perspective, rdp_words, opcode, observer)?;
+                    self.emit_triangle(
+                        tri,
+                        texture_perspective,
+                        rdp_words,
+                        opcode,
+                        observer,
+                        widescreen,
+                    )?;
                     Ok(GbiCommandEffect::Continue)
                 }
                 // G_TRI2 (F3DEX2 0x06) and G_QUAD (F3DEX2 0x07, identical wire layout)
@@ -1229,8 +1249,16 @@ impl GbiGeometryState {
                         rdp_words,
                         opcode,
                         observer.as_deref_mut(),
+                        widescreen.as_deref_mut(),
                     )?;
-                    self.emit_triangle(tri2, texture_perspective, rdp_words, opcode, observer)?;
+                    self.emit_triangle(
+                        tri2,
+                        texture_perspective,
+                        rdp_words,
+                        opcode,
+                        observer,
+                        widescreen,
+                    )?;
                     Ok(GbiCommandEffect::Continue)
                 }
                 // G_TEXTURE (F3DEX2 0xd7)
@@ -1477,8 +1505,16 @@ impl GbiGeometryState {
                         rdp_words,
                         opcode,
                         observer.as_deref_mut(),
+                        widescreen.as_deref_mut(),
                     )?;
-                    self.emit_triangle(tri2, texture_perspective, rdp_words, opcode, observer)?;
+                    self.emit_triangle(
+                        tri2,
+                        texture_perspective,
+                        rdp_words,
+                        opcode,
+                        observer,
+                        widescreen,
+                    )?;
                     Ok(GbiCommandEffect::Continue)
                 }
                 // G_CLEARGEOMETRYMODE (0xb6)
@@ -1583,7 +1619,14 @@ impl GbiGeometryState {
                             opcode,
                         });
                     };
-                    self.emit_triangle(tri, texture_perspective, rdp_words, opcode, observer)?;
+                    self.emit_triangle(
+                        tri,
+                        texture_perspective,
+                        rdp_words,
+                        opcode,
+                        observer,
+                        widescreen,
+                    )?;
                     Ok(GbiCommandEffect::Continue)
                 }
                 _ => Ok(GbiCommandEffect::Unhandled),
@@ -1813,7 +1856,77 @@ impl GbiGeometryState {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_triangle(
+        &self,
+        tri: TriangleVertexTriple,
+        texture_perspective: bool,
+        rdp_words: &mut Vec<u32>,
+        opcode: u8,
+        observer: Option<&mut HleProvenanceObserver>,
+        widescreen: Option<&mut HleWidescreenRecorder>,
+    ) -> Result<(), HleFallbackReason> {
+        let rdp_start = rdp_words.len();
+        let result =
+            self.emit_triangle_inner(tri, texture_perspective, rdp_words, opcode, observer);
+        if result.is_ok() {
+            if let Some(rec) = widescreen {
+                if let (Some(v0), Some(v1), Some(v2), Some(vp)) = (
+                    self.vertices[tri.0.index()],
+                    self.vertices[tri.1.index()],
+                    self.vertices[tri.2.index()],
+                    self.viewport,
+                ) {
+                    let f3dex2 = self.ucode.uses_f3dex2_encoding();
+                    let flat_rgba = if self.geometry_mode.shade()
+                        && !self.geometry_mode.smooth_shading(f3dex2)
+                    {
+                        Some(v0.rgba)
+                    } else {
+                        None
+                    };
+                    let mk = |v: TransformedVertex| WidescreenSourceVertex {
+                        clip: v.clip,
+                        s_texel_q5: v.s_texel_q5,
+                        t_texel_q5: v.t_texel_q5,
+                        rgba: v.rgba,
+                    };
+                    rec.record_triangle(WidescreenGbiTriangle {
+                        rdp_word_start: rdp_start,
+                        rdp_word_end: rdp_words.len(),
+                        verts: [mk(v0), mk(v1), mk(v2)],
+                        flat_rgba,
+                        viewport: WidescreenViewport {
+                            sx: vp.sx,
+                            sy: vp.sy,
+                            sz: vp.sz,
+                            tx: vp.tx,
+                            ty: vp.ty,
+                            tz: vp.tz,
+                        },
+                        projection_class: classify_row_vector_projection(
+                            self.matrices.projection().rows(),
+                        ),
+                        fog: self.fog,
+                        fog_enabled: self.geometry_mode.fog(),
+                        cull_front: self.geometry_mode.cull_front(f3dex2),
+                        cull_back: self.geometry_mode.cull_back(f3dex2),
+                        textured: self.texture.enabled,
+                        texture_perspective,
+                        tile: self.texture.tile.get(),
+                        max_level: self.texture.max_level,
+                        texture_scale: [
+                            f32::from(self.texture.scale_s) / 65536.0,
+                            f32::from(self.texture.scale_t) / 65536.0,
+                        ],
+                    });
+                }
+            }
+        }
+        result
+    }
+
+    fn emit_triangle_inner(
         &self,
         tri: TriangleVertexTriple,
         texture_perspective: bool,

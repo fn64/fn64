@@ -43,15 +43,27 @@ impl FieldHistory {
         camera: CameraAspect,
         interval: u64,
     ) -> WindowField {
-        let scale = field
-            .presentation_geometry()
-            .map_or(1, |image| image.scale());
+        let (scale, staged_width) = match field.presentation_geometry() {
+            Ok(image) => {
+                let scale = image.scale();
+                // Widened widescreen 3D geometry already carries the exact
+                // expanded width without stale overscan columns; preserve it
+                // instead of truncating to the 4:3 width.
+                let w = if image.width() > field.width().saturating_mul(scale) {
+                    image.width()
+                } else {
+                    width * scale
+                };
+                (scale, w)
+            }
+            Err(_) => (1, width),
+        };
         let layout = self
             .pair(&field, width, camera, interval, scale)
             .unwrap_or(Layout::Direct);
         WindowField {
             field,
-            width: width * scale,
+            width: staged_width,
             layout,
         }
     }
@@ -440,5 +452,38 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn widened_presentation_geometry_preserves_full_widescreen_width() {
+        let mut words = [0; ViScanoutRegisters::WORD_COUNT];
+        words[0] = 0x0000_0202;
+        words[1] = 0x1000;
+        words[2] = 320;
+        words[9] = 320;
+        words[10] = 240 * 2;
+        words[12] = 1024;
+        words[13] = 1024;
+        let vi = ViPresentation {
+            scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(words)),
+            ..Default::default()
+        };
+        let mut field =
+            PresentedPostViField::rgba8888(vi, 320, 240, vec![0; 320 * 240 * 4]).unwrap();
+        let wide_w = 426 * 2;
+        let wide_h = 240 * 2;
+        field.set_presentation_geometry(Ok(PresentationGeometry::rgba8888(
+            0x1000,
+            2,
+            wide_w,
+            wide_h,
+            vec![255; (wide_w * wide_h * 4) as usize],
+        )
+        .unwrap()));
+        let mut history = FieldHistory::default();
+        // Overscan-cropped width is 319, but widened geometry keeps full 852 px width.
+        let prepared = history.prepare(field, 319, CameraAspect::Widescreen, 10);
+        assert_eq!(prepared.width, wide_w);
+        assert_eq!(prepared.height(), wide_h);
     }
 }

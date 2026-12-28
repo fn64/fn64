@@ -1687,7 +1687,25 @@ impl WindowApp {
                 if crate::widescreen::profile_id().is_some() {
                     self.couch_note("This title's camera is set in settings (F1).");
                 } else {
-                    self.video.zoom_fill = aspect == GameAspect::Fill;
+                    use crate::video_config::WidescreenMode;
+                    match aspect {
+                        GameAspect::FourThree => {
+                            self.video.zoom_fill = false;
+                            self.video.set_widescreen_mode(WidescreenMode::Classic);
+                        }
+                        GameAspect::Wide16x9 => {
+                            self.video.zoom_fill = false;
+                            self.video.set_widescreen_mode(WidescreenMode::Wide16x9);
+                        }
+                        GameAspect::Ultra21x9 => {
+                            self.video.zoom_fill = false;
+                            self.video.set_widescreen_mode(WidescreenMode::Ultra21x9);
+                        }
+                        GameAspect::Fill => {
+                            self.video.zoom_fill = true;
+                            self.video.set_widescreen_mode(WidescreenMode::Classic);
+                        }
+                    }
                     self.video.save();
                     self.note_auto_scale_viewport(Instant::now());
                     self.invalidate_present_cache();

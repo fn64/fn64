@@ -1807,13 +1807,20 @@ impl WgpuBackend {
         let imem = rsp_memory.bank(fn64_runtime::RspMemoryBank::Imem);
         let (digest, maybe_ucode) = self.hle_catalog.identify_imem(imem);
         let capture_enabled = self.geometry.control().hle_capture_needed();
+        let widescreen_enabled = self.geometry.control().widescreen_mode().is_widened();
         if !capture_enabled {
             // Clear any stale HLE provenance immediately when capture toggles off.
             self.committed_vi.lock().geometry.sync_capture_generation();
         }
+        if !widescreen_enabled && self.geometry.control().has_hle_widescreen_entries() {
+            self.committed_vi.lock().geometry.clear_hle_widescreen();
+        }
         let Some(ucode) = maybe_ucode else {
             if capture_enabled {
                 self.committed_vi.lock().geometry.record_hle_fallback(true);
+            }
+            if widescreen_enabled {
+                self.committed_vi.lock().geometry.clear_hle_widescreen();
             }
             self.geometry
                 .control()
@@ -1862,17 +1869,23 @@ impl WgpuBackend {
         } else {
             None
         };
-        let lowered = match crate::hle::lower_display_list_with_carry_in_and_provenance(
+        let widescreen_recorder = widescreen_enabled
+            .then(crate::hle::widescreen::HleWidescreenRecorder::new);
+        let lowered = match crate::hle::lower_display_list_with_presentation_hooks(
             ucode,
             rdram,
             task,
             self.rdp_state.other_mode(),
             observer,
+            widescreen_recorder,
         ) {
             Ok(lowered) => lowered,
             Err(reason) => {
                 if capture_enabled {
                     self.committed_vi.lock().geometry.record_hle_fallback(true);
+                }
+                if widescreen_enabled {
+                    self.committed_vi.lock().geometry.clear_hle_widescreen();
                 }
                 self.geometry
                     .control()
@@ -1972,6 +1985,26 @@ impl WgpuBackend {
                 }
                 let dp_full_sync = lowered.dp_full_sync();
                 self.last_dp_full_sync = dp_full_sync;
+                if let Some(pending_ws) = committed.pending_widescreen {
+                    let ws_bytes = committed
+                        .staged_writes
+                        .iter()
+                        .rev()
+                        .find_map(|w| match w {
+                            crate::hle::execute::StagedHleWrite::Color(c)
+                                if c.key == pending_ws.target_key =>
+                            {
+                                Some(Arc::new(c.bytes.clone()))
+                            }
+                            _ => None,
+                        });
+                    if let Some(bytes) = ws_bytes {
+                        self.committed_vi
+                            .lock()
+                            .geometry
+                            .publish_hle_widescreen_pass(pending_ws, bytes);
+                    }
+                }
                 let pipeline_obs = if let Some(pending) = committed.pending_provenance {
                     let obs = pending.pipeline_observation.into_scene_pipeline();
                     // Publish provenance atomically ONLY AFTER the entire HLE
@@ -2027,6 +2060,9 @@ impl WgpuBackend {
                 // invalidated so stale passes never bridge an LLE handoff.
                 if capture_enabled {
                     self.committed_vi.lock().geometry.record_hle_fallback(true);
+                }
+                if widescreen_enabled {
+                    self.committed_vi.lock().geometry.clear_hle_widescreen();
                 }
                 self.geometry
                     .control()

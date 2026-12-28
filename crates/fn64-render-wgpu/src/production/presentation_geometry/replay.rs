@@ -37,7 +37,7 @@ const MAX_DEPTH_IMAGES: usize = 2 * MAX_TARGETS;
 
 /// Half-open guest pixel rectangle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Rect {
+pub(crate) struct Rect {
     pub x0: u32,
     pub y0: u32,
     pub x1: u32,
@@ -168,7 +168,7 @@ fn draw_scissor_covers(scissor: Option<crate::targets::RdpScissorRect>, whole: R
 
 /// The tile table and level count one textured draw selects from.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DrawTiles {
+pub(crate) struct DrawTiles {
     pub table: [TileBindingParams; 8],
     pub base: u8,
     pub max_level: u8,
@@ -1171,6 +1171,7 @@ impl Bank {
             seed: Arc::clone(&self.seed),
             lineage: Arc::clone(&self.lineage),
             draws: Arc::clone(&self.ops),
+            widescreen: None,
         }
     }
 

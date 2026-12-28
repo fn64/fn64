@@ -185,34 +185,37 @@ pub(super) struct ExitReport {
 
 /// The window-owned settings of [`VideoConfig`] the emulation side reads.
 /// `field_camera` is excluded: `fn64-emu` derives it per field.
-pub(super) type VideoKey = (
-    u32,
-    bool,
-    crate::video_config::DisplayFilter,
-    bool,
-    bool,
-    crate::video_config::RenderResolution,
-    crate::video_config::ResolvedScale,
-    crate::video_config::UpscaleStyle,
-    crate::video_config::SpriteFilter,
-    crate::video_config::AntiAliasing,
-    crate::video_config::FrameRateTarget,
-    crate::video_config::MotionInterpolation,
-);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct VideoKey {
+    overscan: u32,
+    zoom_fill: bool,
+    widescreen_mode: crate::video_config::WidescreenMode,
+    display_filter: crate::video_config::DisplayFilter,
+    hud_visible: bool,
+    input_overlay_visible: bool,
+    game_resolution: crate::video_config::RenderResolution,
+    effective_scale: crate::video_config::ResolvedScale,
+    upscale_style: crate::video_config::UpscaleStyle,
+    sprite_filter: crate::video_config::SpriteFilter,
+    anti_aliasing: crate::video_config::AntiAliasing,
+    frame_rate: crate::video_config::FrameRateTarget,
+    motion_interpolation: crate::video_config::MotionInterpolation,
+}
 
 pub(super) fn video_key(video: &VideoConfig) -> VideoKey {
-    (
-        video.overscan,
-        video.zoom_fill,
-        video.display_filter,
-        video.hud_visible(),
-        video.input_overlay_visible(),
-        video.game_resolution(),
-        video.effective_scale(),
-        video.effective_upscale_style(),
-        video.effective_sprite_filter(),
-        video.effective_anti_aliasing(),
-        video.effective_frame_rate(),
-        video.effective_motion_interpolation(),
-    )
+    VideoKey {
+        overscan: video.overscan,
+        zoom_fill: video.zoom_fill,
+        widescreen_mode: video.effective_widescreen_mode(),
+        display_filter: video.display_filter,
+        hud_visible: video.hud_visible(),
+        input_overlay_visible: video.input_overlay_visible(),
+        game_resolution: video.game_resolution(),
+        effective_scale: video.effective_scale(),
+        upscale_style: video.effective_upscale_style(),
+        sprite_filter: video.effective_sprite_filter(),
+        anti_aliasing: video.effective_anti_aliasing(),
+        frame_rate: video.effective_frame_rate(),
+        motion_interpolation: video.effective_motion_interpolation(),
+    }
 }

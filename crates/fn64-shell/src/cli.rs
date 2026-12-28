@@ -49,7 +49,7 @@ use crate::video_config::{
     AnisotropicFiltering, AntiAliasing, CameraAspect, Color32BitMode, CrtMode, DisplayFilter,
     FrameRateTarget, GeometryPrecision, HdrMode, MotionInterpolation, MsaaMode,
     PresentModePreference, RemasterLightingMode, RenderResolution, SpriteFilter,
-    TextureFilterMode, UpscaleStyle,
+    TextureFilterMode, UpscaleStyle, WidescreenMode,
 };
 use clap::Parser;
 
@@ -430,6 +430,12 @@ pub struct Cli {
     #[arg(long, value_enum, value_name = "MODE")]
     pub motion_interpolation: Option<MotionInterpolation>,
 
+    /// Presentation-only True Widescreen 3D mode (`classic`, `16:9`, or `21:9`).
+    /// Widens HLE perspective 3D scenes using a 2x minimum internal scale while
+    /// keeping 2D HUD overlays centered and guest RDRAM / netplay untouched.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub widescreen_mode: Option<WidescreenMode>,
+
     /// Isolate the cost of the pump clocks in a same-build experiment.
     #[arg(long, value_enum, hide = true, conflicts_with = "perf_report")]
     pub perf_probe: Option<PerfProbe>,
@@ -783,6 +789,8 @@ pub struct FileGameConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion_interpolation: Option<MotionInterpolation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widescreen_mode: Option<WidescreenMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overscan: Option<u32>,
     /// Declarative per-title `SettingDecl` overrides (`key = value`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -808,6 +816,7 @@ impl FileGameConfig {
             && self.remaster_lighting.is_none()
             && self.frame_rate.is_none()
             && self.motion_interpolation.is_none()
+            && self.widescreen_mode.is_none()
             && self.overscan.is_none()
             && self.settings.is_empty()
     }
@@ -851,6 +860,8 @@ pub struct FileVideo {
     pub overscan: Option<u32>,
     #[serde(default)]
     pub zoom_fill: Option<bool>,
+    #[serde(default)]
+    pub widescreen_mode: Option<crate::video_config::WidescreenMode>,
     #[serde(default)]
     pub display_filter: Option<DisplayFilter>,
     #[serde(default)]
@@ -1392,6 +1403,8 @@ pub struct VideoKnobs {
     pub frame_rate: Option<FrameRateTarget>,
     /// A session override for opt-in guarded 3D motion interpolation.
     pub motion_interpolation: Option<MotionInterpolation>,
+    /// A session override for presentation-only True Widescreen 3D.
+    pub widescreen_mode: Option<WidescreenMode>,
     /// A session override for the swapchain present mode preference.
     pub present_mode: Option<PresentModePreference>,
     /// `None` means `screenshot::resolve_dir`'s own default.
@@ -1583,6 +1596,7 @@ impl Default for Knobs {
                 remaster_lighting: None,
                 frame_rate: None,
                 motion_interpolation: None,
+                widescreen_mode: None,
                 present_mode: None,
                 screenshot_dir: None,
             },
@@ -1647,6 +1661,7 @@ impl Default for Knobs {
                 remaster_lighting: None,
                 frame_rate: None,
                 motion_interpolation: None,
+                widescreen_mode: None,
                 present_mode: None,
                 screenshot_dir: None,
             },
@@ -2135,6 +2150,9 @@ impl Knobs {
             if cli.motion_interpolation.is_some() {
                 entry.motion_interpolation = None;
             }
+            if cli.widescreen_mode.is_some() {
+                entry.widescreen_mode = None;
+            }
             if cli.overscan.is_some() {
                 entry.overscan = None;
             }
@@ -2215,6 +2233,7 @@ impl Knobs {
                 motion_interpolation: cli
                     .motion_interpolation
                     .or(file.video.motion_interpolation),
+                widescreen_mode: cli.widescreen_mode.or(file.video.widescreen_mode),
                 present_mode: cli.present_mode.or(file.video.present_mode),
                 screenshot_dir,
             },
@@ -2309,6 +2328,7 @@ impl Knobs {
                 remaster_lighting: cli.remaster_lighting,
                 frame_rate: cli.frame_rate,
                 motion_interpolation: cli.motion_interpolation,
+                widescreen_mode: cli.widescreen_mode,
                 present_mode: cli.present_mode,
                 screenshot_dir: cli_screenshot_dir,
             },
@@ -2375,6 +2395,7 @@ impl Knobs {
             motion_interpolation: game
                 .motion_interpolation
                 .or(self.video.motion_interpolation),
+            widescreen_mode: game.widescreen_mode.or(self.video.widescreen_mode),
             present_mode: self.video.present_mode,
             screenshot_dir: self.video.screenshot_dir.clone(),
         }
@@ -2431,6 +2452,7 @@ impl Knobs {
                 overrides.motion_interpolation = overrides
                     .motion_interpolation
                     .or(game.motion_interpolation);
+                overrides.widescreen_mode = overrides.widescreen_mode.or(game.widescreen_mode);
                 overrides.overscan = overrides.overscan.or(game.overscan);
             }
             overrides
@@ -2975,6 +2997,10 @@ impl Knobs {
                 toml::Value::try_from(motion).expect("serialize motion-interpolation");
             out.push_str(&format!("motion-interpolation = {motion}\n"));
         }
+        if let Some(ws) = self.video.widescreen_mode {
+            let ws = toml::Value::try_from(ws).expect("serialize widescreen-mode");
+            out.push_str(&format!("widescreen-mode = {ws}\n"));
+        }
         if let Some(present_mode) = self.video.present_mode {
             let present_mode =
                 toml::Value::try_from(present_mode).expect("serialize present-mode");
@@ -3120,6 +3146,10 @@ impl Knobs {
                 let v = toml::Value::try_from(motion)
                     .expect("serialize game motion-interpolation");
                 out.push_str(&format!("motion-interpolation = {v}\n"));
+            }
+            if let Some(ws) = game.widescreen_mode {
+                let v = toml::Value::try_from(ws).expect("serialize game widescreen-mode");
+                out.push_str(&format!("widescreen-mode = {v}\n"));
             }
             if let Some(px) = game.overscan {
                 out.push_str(&format!("overscan = {px}\n"));
@@ -3343,6 +3373,10 @@ pub fn import_legacy_configs_once_checked(
             "motion-interpolation".into(),
             toml::Value::try_from(legacy.motion_interpolation)
                 .expect("serialize motion-interpolation"),
+        );
+        v.insert(
+            "widescreen-mode".into(),
+            toml::Value::try_from(legacy.widescreen_mode).expect("serialize widescreen-mode"),
         );
         root.insert("video".into(), toml::Value::Table(v));
         for (sha, cam) in legacy.game_cameras {
@@ -5714,6 +5748,47 @@ present-mode = "mailbox"
         assert_eq!(
             cli_wins.video_for_game(&sha).motion_interpolation,
             Some(crate::video_config::MotionInterpolation::Off)
+        );
+    }
+
+    #[test]
+    fn widescreen_mode_cli_flag_and_toml_precedence() {
+        for (arg, expected) in [
+            ("classic", WidescreenMode::Classic),
+            ("16:9", WidescreenMode::Wide16x9),
+            ("21:9", WidescreenMode::Ultra21x9),
+        ] {
+            let resolved = Knobs::resolve(
+                Cli::parse_from(["fn64", "--widescreen-mode", arg]),
+                None,
+                |_| None,
+            );
+            assert_eq!(resolved.video.widescreen_mode, Some(expected));
+            assert_eq!(resolved.video_cli_overrides.widescreen_mode, Some(expected));
+        }
+
+        let sha = "b".repeat(64);
+        let toml_text = format!(
+            "[video]\nwidescreen-mode = \"16:9\"\n\
+             [game.\"{sha}\"]\nwidescreen-mode = \"21:9\"\n"
+        );
+        let file: FileConfig = toml::from_str(&toml_text).expect("parse fn64.toml");
+        let from_file = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None);
+        assert_eq!(from_file.video.widescreen_mode, Some(WidescreenMode::Wide16x9));
+        assert_eq!(
+            from_file.video_for_game(&sha).widescreen_mode,
+            Some(WidescreenMode::Ultra21x9)
+        );
+
+        let file2: FileConfig = toml::from_str(&toml_text).expect("parse fn64.toml");
+        let cli_wins = Knobs::resolve(
+            Cli::parse_from(["fn64", "--widescreen-mode", "classic"]),
+            Some(file2),
+            |_| None,
+        );
+        assert_eq!(
+            cli_wins.video_for_game(&sha).widescreen_mode,
+            Some(WidescreenMode::Classic)
         );
     }
 }

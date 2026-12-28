@@ -1921,6 +1921,7 @@ mod game {
             video.remaster_lighting_override = session_video.remaster_lighting;
             video.frame_rate_override = session_video.frame_rate;
             video.motion_interpolation_override = session_video.motion_interpolation;
+            video.widescreen_mode_override = session_video.widescreen_mode;
             video.present_mode_override = session_video.present_mode;
             crate::widescreen::initialize(identity.id());
             let flash_handle_setting = raw_title_settings
@@ -4356,11 +4357,11 @@ mod game {
                     .interlaced()
                     .then(|| field.share_native_field())
             });
-            let mut post_vi = |field| {
+            let mut post_vi = |field, camera| {
                 Stage::PostVi(self.field_history.prepare(
                     field,
                     self.fb_width as u32,
-                    self.video.field_camera,
+                    camera,
                     fn64_abi::vi_field_interval().unwrap_or(0),
                 ))
             };
@@ -4387,7 +4388,29 @@ mod game {
             let stage = match selection {
                 FrameChoice::Buffered(field) => {
                     if let Ok(image) = field.presentation_geometry() {
-                        let width = self.fb_width as u32 * image.scale();
+                        let inferred_ws = fn64_render_wgpu::PresentationWidescreenMode::infer_from_geometry_width(
+                            field.width(),
+                            image.scale(),
+                            image.width(),
+                        );
+                        if crate::widescreen::profile_id().is_none() {
+                            self.video.field_camera = match inferred_ws {
+                                fn64_render_wgpu::PresentationWidescreenMode::Classic => {
+                                    crate::video_config::CameraAspect::Original
+                                }
+                                fn64_render_wgpu::PresentationWidescreenMode::Wide16x9 => {
+                                    crate::video_config::CameraAspect::Widescreen
+                                }
+                                fn64_render_wgpu::PresentationWidescreenMode::Ultra21x9 => {
+                                    crate::video_config::CameraAspect::Ultrawide
+                                }
+                            };
+                        }
+                        let width = if inferred_ws.is_widened() {
+                            image.width()
+                        } else {
+                            self.fb_width as u32 * image.scale()
+                        };
                         if self.staged_render_scale != requested
                             && self.geometry_submitted[geometry_scale_slot(requested)] == 0
                         {
@@ -4400,6 +4423,9 @@ mod game {
                         self.staged_scale_fallback = None;
                         self.staged_geometry_field = Some(field.share_native_field());
                     } else {
+                        if crate::widescreen::profile_id().is_none() {
+                            self.video.field_camera = crate::video_config::CameraAspect::Original;
+                        }
                         self.staged_render_scale = 1;
                         self.staged_scale_fallback = resolve_fallback(
                             &self.geometry_playback,
@@ -4410,12 +4436,15 @@ mod game {
                         );
                         self.staged_geometry_field = None;
                     }
-                    post_vi(field)
+                    post_vi(field, self.video.field_camera)
                 }
                 FrameChoice::Current
                     if current_field.is_some()
                         && (!reuse_resident_post_vi || self.staged_render_scale != 1) =>
                 {
+                    if crate::widescreen::profile_id().is_none() {
+                        self.video.field_camera = crate::video_config::CameraAspect::Original;
+                    }
                     self.staged_render_scale = 1;
                     self.staged_scale_fallback = resolve_fallback(
                         &self.geometry_playback,
@@ -4425,12 +4454,18 @@ mod game {
                         native_diagnostic,
                     );
                     self.staged_geometry_field = None;
-                    post_vi(current_field.take().expect("checked is_some above"))
+                    post_vi(
+                        current_field.take().expect("checked is_some above"),
+                        self.video.field_camera,
+                    )
                 }
                 FrameChoice::Current
                     if current_field.is_none()
                         && (!reuse_owned_rgba || self.staged_render_scale != 1) =>
                 {
+                    if crate::widescreen::profile_id().is_none() {
+                        self.video.field_camera = crate::video_config::CameraAspect::Original;
+                    }
                     self.staged_render_scale = 1;
                     self.staged_scale_fallback = resolve_fallback(
                         &self.geometry_playback,

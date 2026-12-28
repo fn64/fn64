@@ -2,9 +2,9 @@
 
 mod detail;
 mod gpu_compose;
-mod host_draw;
+pub(crate) mod host_draw;
 pub(crate) mod motion;
-mod replay;
+pub(crate) mod replay;
 pub(super) mod trace;
 mod worker;
 
@@ -432,7 +432,8 @@ pub(crate) struct PresentationFidelity {
 // - bits 9..11: texture filter mode (0 = Authentic, 1 = Nearest, 2 = Bilinear)
 // - bit 11: 32-bit color output / full-precision blend & compose (0 = off, 1 = on)
 // - bit 12: high-precision HLE geometry (0 = Standard, 1 = FloatVertex32BitZ)
-// - bits 13..64: monotonic generation counter. Any setting change bumps the
+// - bits 13..15: widescreen mode (Classic, Wide, Ultra)
+// - bits 15..64: monotonic generation counter. Any setting change bumps the
 //   generation, so a value that toggles away and back never equals a stamp
 //   captured before.
 const STAMP_SCALE_MASK: u64 = 0b000_0011;
@@ -444,6 +445,8 @@ const STAMP_MSAA_SHIFT: u32 = 5;
 const STAMP_MSAA_MASK: u64 = 1 << STAMP_MSAA_SHIFT;
 const STAMP_VI_DEBLUR_SHIFT: u32 = 6;
 const STAMP_VI_DEBLUR_MASK: u64 = 1 << STAMP_VI_DEBLUR_SHIFT;
+const STAMP_WIDESCREEN_SHIFT: u32 = 13;
+const STAMP_WIDESCREEN_MASK: u64 = 0b11 << STAMP_WIDESCREEN_SHIFT;
 const STAMP_ANISO_SHIFT: u32 = 7;
 const STAMP_ANISO_MASK: u64 = 0b11 << STAMP_ANISO_SHIFT;
 const STAMP_TEX_FILTER_SHIFT: u32 = 9;
@@ -460,9 +463,10 @@ const STAMP_SETTINGS_MASK: u64 = STAMP_SCALE_MASK
     | STAMP_ANISO_MASK
     | STAMP_TEX_FILTER_MASK
     | STAMP_COLOR_32BIT_MASK
-    | STAMP_GEOM_PRECISION_MASK;
+    | STAMP_GEOM_PRECISION_MASK
+    | STAMP_WIDESCREEN_MASK;
 const STAMP_GENERATION: u64 = STAMP_SETTINGS_MASK + 1;
-const _: () = assert!(STAMP_SETTINGS_MASK == 0x1fff);
+const _: () = assert!(STAMP_SETTINGS_MASK == 0x7fff);
 
 #[derive(Clone)]
 pub struct PresentationGeometryControl(Arc<worker::Shared>);
@@ -739,6 +743,30 @@ impl PresentationGeometryControl {
             && stamp_geometry_precision(stamp) == PresentationGeometryPrecision::FloatVertex32BitZ
     }
 
+    /// Presentation-only True Widescreen 3D aspect policy (`4:3 Classic`,
+    /// `16:9 Wide`, `21:9 Ultra`). Changing this bumps the stamp generation so
+    /// cached presentation rasters from the previous aspect mode are discarded
+    /// immediately with zero leaked GPU targets and zero simulation coupling.
+    pub fn set_widescreen_mode(&self, mode: crate::hle::widescreen::PresentationWidescreenMode) {
+        self.update_settings(
+            STAMP_WIDESCREEN_MASK,
+            (mode as u64) << STAMP_WIDESCREEN_SHIFT,
+        );
+        if mode.is_widened() {
+            // Invalidate any queued/ready 4:3 motion interpolation slots so
+            // widened presentation never collides with 120 Hz scratch endpoints.
+            let _ = self.0.invalidate_motion();
+        }
+    }
+
+    pub fn widescreen_mode(&self) -> crate::hle::widescreen::PresentationWidescreenMode {
+        stamp_widescreen(self.0.stamp.load(Ordering::Acquire))
+    }
+
+    pub(in crate::production) fn has_hle_widescreen_entries(&self) -> bool {
+        self.0.hle_widescreen_nonempty.load(Ordering::Acquire)
+    }
+
     /// Blank the VI's horizontal guard bands in delivered post-VI fields and
     /// composed images. Guest memory, source fields and diagnostic fields
     /// keep every column.
@@ -822,6 +850,9 @@ impl PresentationGeometryControl {
         &self,
         request: MotionSlotRequest,
     ) -> Result<(), MotionRenderRefusal> {
+        if self.widescreen_mode().is_widened() {
+            return Err(MotionRenderRefusal::UnsupportedScaleOrMode);
+        }
         let current_epoch = self.0.epoch();
         if request.slot_key.epoch != self.0.scene_epoch() {
             return Err(MotionRenderRefusal::StaleEpoch);
@@ -1144,6 +1175,12 @@ fn stamp_fidelity(stamp: u64) -> PresentationFidelity {
     }
 }
 
+fn stamp_widescreen(stamp: u64) -> crate::hle::widescreen::PresentationWidescreenMode {
+    crate::hle::widescreen::PresentationWidescreenMode::from_code(
+        (stamp & STAMP_WIDESCREEN_MASK) >> STAMP_WIDESCREEN_SHIFT,
+    )
+}
+
 pub(super) struct SharedDevice {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1178,6 +1215,7 @@ pub(super) struct CommittedGeometry {
     stamp: Option<u64>,
     histories: Histories,
     hle_provenance: crate::hle::provenance::HleProvenanceStore,
+    hle_widescreen: crate::hle::widescreen::HleWidescreenStore,
     /// True monotonic VI field/retrace ordinal advanced on EVERY VI retrace
     /// (including blanked, skipped, Source-mode, and unassociated fields).
     vi_retrace_ordinal: u64,
@@ -1216,6 +1254,7 @@ impl LiveGeometry {
             stamp: None,
             histories: Histories::default(),
             hle_provenance: crate::hle::provenance::HleProvenanceStore::new(),
+            hle_widescreen: crate::hle::widescreen::HleWidescreenStore::new(),
             vi_retrace_ordinal: 0,
             observed_capture_generation: self
                 .control
@@ -1300,6 +1339,11 @@ impl DrawInputs {
     }
 }
 
+struct WidescreenJobPayload {
+    aspect: crate::hle::widescreen::PresentationWidescreenMode,
+    pass: Arc<crate::hle::widescreen::WidescreenReplayPass>,
+}
+
 struct PublishedGeometry {
     key: ColorTargetKey,
     generation: u64,
@@ -1309,6 +1353,7 @@ struct PublishedGeometry {
     seed: Arc<Vec<u8>>,
     lineage: Arc<replay::Lineage>,
     draws: Arc<Vec<Op>>,
+    widescreen: Option<WidescreenJobPayload>,
 }
 
 /// 8x of a 480x240 target is 3840x1920. The presentation status reduce
@@ -1480,6 +1525,42 @@ impl CommittedGeometry {
             .publish_committed(pending, committed_target_bytes)
     }
 
+    pub(in crate::production) fn publish_hle_widescreen_pass(
+        &mut self,
+        pending: crate::hle::widescreen::PendingWidescreenPass,
+        committed_target_bytes: Arc<Vec<u8>>,
+    ) {
+        let _ = self.sync();
+        for range in &pending.touched_ranges {
+            self.histories.invalidate_overlapping(*range);
+        }
+        self.hle_widescreen
+            .publish_committed(pending, committed_target_bytes);
+        self.control
+            .0
+            .hle_widescreen_nonempty
+            .store(!self.hle_widescreen.is_empty(), Ordering::Release);
+    }
+
+    pub(in crate::production) fn invalidate_hle_widescreen_overlapping(
+        &mut self,
+        range: fn64_render_ir::PhysicalRange,
+    ) {
+        self.hle_widescreen.invalidate_overlapping_range(range);
+        self.control
+            .0
+            .hle_widescreen_nonempty
+            .store(!self.hle_widescreen.is_empty(), Ordering::Release);
+    }
+
+    pub(in crate::production) fn clear_hle_widescreen(&mut self) {
+        self.hle_widescreen.clear();
+        self.control
+            .0
+            .hle_widescreen_nonempty
+            .store(false, Ordering::Release);
+    }
+
     pub(in crate::production) fn sync_capture_generation(&mut self) {
         let shared_epoch = self.control.0.scene_epoch();
         let gen = self
@@ -1632,6 +1713,48 @@ fn uniform_seed(bank: &PublishedGeometry) -> Option<[u8; 4]> {
         }
         crate::ColorTargetFormat::Rgba32 => [first[0], first[1], first[2], first[3]],
     })
+}
+
+fn expand_widescreen_seed(
+    bank: &PublishedGeometry,
+    layout: crate::hle::widescreen::WidescreenCanvasLayout,
+    scale: u32,
+) -> Vec<u8> {
+    let key = bank.key;
+    let bpp = key.format().bytes_per_pixel() as usize;
+    let guest_w = key.extent().width() as usize;
+    let guest_h = key.extent().height() as usize;
+    let wide_w = layout.wide_width as usize;
+    let pad_px = layout.pad_left as usize * scale as usize;
+    let wide_row_bytes = wide_w * scale as usize * 4;
+    let mut seed = vec![0u8; wide_row_bytes * guest_h * scale as usize];
+    for (gy, row) in bank.seed.chunks_exact(guest_w * bpp).enumerate() {
+        let base_row = gy * scale as usize * wide_row_bytes;
+        // Fill opaque black alpha across the extended wings so unseeded wing
+        // pixels stay cleanly black with alpha 255.
+        for x in 0..(wide_w * scale as usize) {
+            seed[base_row + x * 4 + 3] = 255;
+        }
+        for (gx, px) in row.chunks_exact(bpp).enumerate() {
+            let color = match key.format() {
+                crate::ColorTargetFormat::Index8 => [px[0], px[0], px[0], 255],
+                crate::ColorTargetFormat::Rgba16 => {
+                    fn64_render::presented_rgba5551_to_rgba8888(u16::from_be_bytes([px[0], px[1]]))
+                }
+                crate::ColorTargetFormat::Rgba32 => [px[0], px[1], px[2], px[3]],
+            };
+            let dst_x = pad_px + gx * scale as usize;
+            for sx in 0..scale as usize {
+                let off = base_row + (dst_x + sx) * 4;
+                seed[off..off + 4].copy_from_slice(&color);
+            }
+        }
+        for sy in 1..scale as usize {
+            let dst_row = base_row + sy * wide_row_bytes;
+            seed.copy_within(base_row..base_row + wide_row_bytes, dst_row);
+        }
+    }
+    seed
 }
 
 fn expand_seed(bank: &PublishedGeometry, scale: u32) -> Vec<u8> {
@@ -1962,6 +2085,7 @@ fn published_geometry_from_hle_pass(
         seed,
         lineage: Arc::new(replay::Lineage),
         draws: Arc::new(ops),
+        widescreen: None,
     }
 }
 
@@ -2081,6 +2205,92 @@ impl CommittedGeometry {
             return Err(PresentationFallbackDiagnostic::ScanoutBlanked);
         }
         let mode = stamp_mode(stamp);
+        let widescreen_mode = stamp_widescreen(stamp);
+
+        // True Widescreen 3D (`16:9 Wide` / `21:9 Ultra`): serve a committed
+        // HLE perspective 3D pass widened cleanly onto the expanded host canvas.
+        // Pure 2D / orthographic scenes (zero perspective draws) and LLE /
+        // raw-RDP-only scenes have no entry here and fall through gracefully to
+        // pillarboxed 4:3 with zero stretching or glitches.
+        if widescreen_mode.is_widened() {
+            if let Some(ws_pass) = self
+                .hle_widescreen
+                .committed_pass_for_origin(regs.origin(), |key| {
+                    detail::row_step(regs, key.extent().width()).is_some()
+                })
+                .cloned()
+            {
+                let layout = crate::hle::widescreen::WidescreenCanvasLayout::new(
+                    widescreen_mode,
+                    ws_pass.target_key.extent().width(),
+                    ws_pass.target_key.extent().height(),
+                );
+                let factor = scale.factor();
+                let wide_pixels = u64::from(layout.wide_width)
+                    .saturating_mul(u64::from(factor))
+                    .saturating_mul(u64::from(layout.guest_height))
+                    .saturating_mul(u64::from(factor));
+                if wide_pixels <= MAX_RASTER_PIXELS {
+                    if let Ok(mapping) = detail::check_support(
+                        field,
+                        ws_pass.target_key,
+                        factor,
+                        PresentationComposeMode::Direct,
+                    ) {
+                        let rows = mapping.source_rows();
+                        let cols = detail::source_cols(field, ws_pass.target_key);
+                        let cpu_overlay_dirty = match classify_physical_framebuffer_match(
+                            ws_pass.target_key,
+                            rows,
+                            cols,
+                            &ws_pass.committed_target_bytes,
+                            memory,
+                        ) {
+                            FramebufferMatch::Exact => Some(None),
+                            FramebufferMatch::PartialCpuOverlay { dirty_words } => {
+                                Some(Some(dirty_words))
+                            }
+                            FramebufferMatch::Changed { .. } => None,
+                        };
+                        if let Some(cpu_overlay_dirty) = cpu_overlay_dirty {
+                            let seed = match ws_pass.replay_pass.clear_rgba {
+                                Some(rgba) => Arc::new(uniform_seed_bytes_for_rgba(
+                                    ws_pass.target_key,
+                                    rgba,
+                                )),
+                                None => Arc::clone(&ws_pass.committed_target_bytes),
+                            };
+                            let geometry = PublishedGeometry {
+                                key: ws_pass.target_key,
+                                generation: ws_pass.write_generation,
+                                endpoint_key: worker::MotionEndpointKey::Hle(
+                                    ws_pass.write_generation,
+                                ),
+                                scale,
+                                mode: PresentationComposeMode::Direct,
+                                seed,
+                                lineage: Arc::new(replay::Lineage),
+                                draws: Arc::new(Vec::new()),
+                                widescreen: Some(WidescreenJobPayload {
+                                    aspect: widescreen_mode,
+                                    pass: Arc::clone(&ws_pass.replay_pass),
+                                }),
+                            };
+                            let epoch = self.control().0.epoch();
+                            if epoch.scale != stamp {
+                                return Err(PresentationFallbackDiagnostic::SettingChanged);
+                            }
+                            return Ok(worker::Job {
+                                epoch,
+                                native: field.share_native_field(),
+                                geometry,
+                                cpu_overlay_dirty,
+                            });
+                        }
+                    }
+                }
+            }
+        }
 
         // Resolve committed HLE provenance BEFORE raw-bank-only early rejection
         // so HLE targets associate their VI samples sharing the exact same
@@ -2430,6 +2640,9 @@ fn worker_renderer(
             let mut submission = None;
             motion_endpoints.retain(|(ep, _, _)| *ep == mjob.epoch);
             let result = (|| -> Result<Arc<GpuComposedImage>, motion::MotionRenderRefusal> {
+                if stamp_widescreen(mjob.epoch.scale).is_widened() {
+                    return Err(motion::MotionRenderRefusal::UnsupportedScaleOrMode);
+                }
                 let pipeline = pipe
                     .get_or_insert_with(|| open_worker_pipeline(&shared))
                     .as_mut()
@@ -2529,16 +2742,42 @@ fn worker_renderer(
                 .get_or_insert_with(|| open_worker_pipeline(&shared))
                 .as_mut()
                 .map_err(|err| *err)?;
-            let (guest, extent) =
-                extents(geometry.key, geometry.scale).ok_or(Refusal::UnsupportedScanout)?;
+            let scale = geometry.scale.factor();
+            let ws_layout = geometry.widescreen.as_ref().map(|ws| {
+                crate::hle::widescreen::WidescreenCanvasLayout::new(
+                    ws.aspect,
+                    geometry.key.extent().width(),
+                    geometry.key.extent().height(),
+                )
+            });
+            let (guest, extent) = match ws_layout {
+                Some(layout) => {
+                    let guest = layout.wide_extent();
+                    let width = guest
+                        .width
+                        .checked_mul(scale)
+                        .ok_or(Refusal::UnsupportedScanout)?;
+                    let height = guest
+                        .height
+                        .checked_mul(scale)
+                        .ok_or(Refusal::UnsupportedScanout)?;
+                    if u64::from(width) * u64::from(height) > MAX_RASTER_PIXELS {
+                        return Err(Refusal::UnsupportedScanout);
+                    }
+                    (guest, TriangleTargetExtent { width, height })
+                }
+                None => extents(geometry.key, geometry.scale).ok_or(Refusal::UnsupportedScanout)?,
+            };
             if pipeline.geometry_span_key().is_some()
                 || !pipeline.supports_geometry_replay_extent(extent)
             {
                 shared.record_fallback(PresentationFallbackDiagnostic::GpuRenderFailed);
                 return Err(Refusal::GpuRenderFailed);
             }
-            let scale = geometry.scale.factor();
-            let tables = detail::tables(&native, geometry.key, scale, geometry.mode)?;
+            let tables = match &geometry.widescreen {
+                Some(ws) => detail::tables_widescreen(&native, geometry.key, scale, ws.aspect)?,
+                None => detail::tables(&native, geometry.key, scale, geometry.mode)?,
+            };
             let visible = shared
                 .vi_edge_blanking
                 .load(Ordering::Acquire)
@@ -2603,26 +2842,42 @@ fn worker_renderer(
                 scratch_bytes = 0;
             }
             let cached = cache.take(epoch, geometry.key, bytes, scratch_bytes);
-            let allow_reuse = cpu_overlay_dirty.is_none()
+            let allow_reuse = geometry.widescreen.is_none()
+                && cpu_overlay_dirty.is_none()
                 && !shared.raster_reuse_disabled.load(Ordering::Acquire);
             let first = cached
                 .as_ref()
                 .and_then(|bank| bank.prefix.as_ref())
                 .filter(|prefix| allow_reuse && prefix.matches(&geometry))
                 .map_or(0, |prefix| prefix.ops);
-            let suffix = &geometry.draws[first..];
-            #[cfg(all(test, feature = "host-gpu-tests"))]
-            shared
-                .replayed_ops
-                .fetch_add(suffix.len() as u64, Ordering::Relaxed);
-            let draws = host_draw::collect(
-                suffix,
-                guest,
-                scale,
-                stamp_sprite_filter(epoch.scale),
-                fidelity,
-                pipeline.max_anisotropy(),
-            );
+            let draws = if let (Some(ws), Some(layout)) = (&geometry.widescreen, ws_layout) {
+                #[cfg(all(test, feature = "host-gpu-tests"))]
+                shared
+                    .replayed_ops
+                    .fetch_add(ws.pass.ops.len() as u64, Ordering::Relaxed);
+                crate::hle::widescreen::build_widescreen_host_replay(
+                    &ws.pass,
+                    layout,
+                    scale,
+                    stamp_sprite_filter(epoch.scale),
+                    fidelity,
+                    pipeline.max_anisotropy(),
+                )
+            } else {
+                let suffix = &geometry.draws[first..];
+                #[cfg(all(test, feature = "host-gpu-tests"))]
+                shared
+                    .replayed_ops
+                    .fetch_add(suffix.len() as u64, Ordering::Relaxed);
+                host_draw::collect(
+                    suffix,
+                    guest,
+                    scale,
+                    stamp_sprite_filter(epoch.scale),
+                    fidelity,
+                    pipeline.max_anisotropy(),
+                )
+            };
             let tick = native.presentation().noise_seed;
             let span = if draws.fixtures.is_empty() && first != 0 {
                 let span = cached.expect("prefix has a resident span").span;
@@ -2642,9 +2897,13 @@ fn worker_renderer(
                 if first == 0 {
                     pipeline.reset_geometry_span();
                     let expanded;
-                    let seed = match uniform_seed(&geometry) {
-                        Some(rgba) => crate::targets::GeometrySpanSeed::Uniform(rgba),
-                        None => {
+                    let seed = match (ws_layout, uniform_seed(&geometry)) {
+                        (_, Some(rgba)) => crate::targets::GeometrySpanSeed::Uniform(rgba),
+                        (Some(layout), None) => {
+                            expanded = expand_widescreen_seed(&geometry, layout, scale);
+                            crate::targets::GeometrySpanSeed::Pixels(&expanded)
+                        }
+                        (None, None) => {
                             expanded = expand_seed(&geometry, scale);
                             crate::targets::GeometrySpanSeed::Pixels(&expanded)
                         }
@@ -2689,7 +2948,8 @@ fn worker_renderer(
                 span,
                 prefix: allow_reuse.then(|| RasterPrefix::new(&geometry)),
             });
-            if shared.motion_capture_enabled.load(Ordering::Acquire)
+            if geometry.widescreen.is_none()
+                && shared.motion_capture_enabled.load(Ordering::Acquire)
                 && geometry.scale == PresentationGeometryScale::X2
                 && geometry.mode == PresentationComposeMode::Direct
             {
@@ -2715,7 +2975,7 @@ fn worker_renderer(
             fn64_render::PresentationGeometry::resident(
                 tables.origin,
                 scale,
-                tables.native_width * scale,
+                tables.output_width * scale,
                 tables.native_height * scale,
                 prepared.output,
             )
@@ -2847,6 +3107,26 @@ mod tests {
         control.set_frame_rate_target(crate::FrameRateTarget::Native);
         assert_eq!(control.frame_rate_target(), crate::FrameRateTarget::Native);
         assert_eq!(state.requested().unwrap().0, s3);
+
+        // True Widescreen 3D mode shares the stamp and bumps generation on every
+        // transition so 4:3 -> 16:9 -> 21:9 -> 4:3 never collides with prior stamps.
+        use crate::PresentationWidescreenMode::{Classic, Ultra21x9, Wide16x9};
+        assert_eq!(control.widescreen_mode(), Classic);
+        control.set_widescreen_mode(Wide16x9);
+        let ws1 = state.requested().unwrap().0;
+        assert_ne!(ws1, s3);
+        assert_eq!(control.widescreen_mode(), Wide16x9);
+        assert_eq!(stamp_widescreen(ws1), Wide16x9);
+        control.set_widescreen_mode(Ultra21x9);
+        let ws2 = state.requested().unwrap().0;
+        assert_ne!(ws2, ws1);
+        assert_eq!(control.widescreen_mode(), Ultra21x9);
+        assert_eq!(stamp_widescreen(ws2), Ultra21x9);
+        control.set_widescreen_mode(Classic);
+        let ws3 = state.requested().unwrap().0;
+        assert_ne!(ws3, s3);
+        assert_eq!(control.widescreen_mode(), Classic);
+        assert_eq!(stamp_widescreen(ws3), Classic);
     }
 
     #[test]

@@ -551,6 +551,8 @@ pub struct LatencyState<'a> {
 pub enum GameAspect {
     #[default]
     FourThree,
+    Wide16x9,
+    Ultra21x9,
     Fill,
 }
 

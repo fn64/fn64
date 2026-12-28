@@ -364,12 +364,13 @@ pub(super) fn build_native_overlay_mask(
     };
     let s = scale as usize;
     let guest_x_range = |nx: usize| -> (u32, u32) {
+        let ox = nx + tables.native_pad as usize;
         match tables.mode {
             PresentationComposeMode::NativeMean => {
                 let mut lo = u32::MAX;
                 let mut hi = 0u32;
                 for dx in 0..s {
-                    let gx = tables.xs[nx * s + dx] / scale;
+                    let gx = (tables.xs[ox * s + dx] / scale).saturating_sub(tables.guest_pad);
                     lo = lo.min(gx);
                     hi = hi.max(gx);
                 }
@@ -379,13 +380,13 @@ pub(super) fn build_native_overlay_mask(
                 let mut lo = u32::MAX;
                 let mut hi = 0u32;
                 for dx in 0..s {
-                    let packed = tables.xs[2 * (nx * s + dx)];
-                    let weight = tables.xs[2 * (nx * s + dx) + 1];
-                    let x0 = (packed & 0xffff) / scale;
+                    let packed = tables.xs[2 * (ox * s + dx)];
+                    let weight = tables.xs[2 * (ox * s + dx) + 1];
+                    let x0 = ((packed & 0xffff) / scale).saturating_sub(tables.guest_pad);
                     lo = lo.min(x0);
                     hi = hi.max(x0);
                     if weight != 0 {
-                        let x1 = (packed >> 16) / scale;
+                        let x1 = ((packed >> 16) / scale).saturating_sub(tables.guest_pad);
                         lo = lo.min(x1);
                         hi = hi.max(x1);
                     }
@@ -458,6 +459,13 @@ pub(crate) struct ComposeTables {
     pub origin: u32,
     pub native_width: u32,
     pub native_height: u32,
+    /// Output logical width (`native_width` in 4:3, or `native_width + 2 * native_pad`
+    /// in widescreen Direct compose).
+    pub output_width: u32,
+    /// Symmetric horizontal widescreen wing columns per side in native-VI pixels (`0` in 4:3).
+    pub native_pad: u32,
+    /// Symmetric horizontal widescreen wing columns per side in guest pixels (`0` in 4:3).
+    pub guest_pad: u32,
     /// The required geometry raster extent.
     pub geometry_width: u32,
     pub geometry_height: u32,
@@ -503,10 +511,83 @@ pub(super) fn tables(
         origin: map.origin,
         native_width: field.width(),
         native_height: field.height(),
+        output_width: field.width(),
+        native_pad: 0,
+        guest_pad: 0,
         geometry_width,
         gamma: field.presentation().scanout.filters().gamma,
         geometry_height: u32::try_from(map.bytes / 4 / map.stride)
             .map_err(|_| UnsupportedScanout)?,
+    })
+}
+
+/// Build Direct-compose scanout tables for a widened widescreen HLE 3D
+/// geometry raster (`(guest_width + 2 * guest_pad) * scale` wide) mapped onto
+/// an expanded `(native_width + 2 * native_pad) * scale` output image.
+///
+/// The horizontal tap generator continues the exact VI `step`/`offset` slope
+/// seamlessly across both 4:3 seams into the left and right extended wings so
+/// there is zero aspect distortion or boundary discontinuity.
+pub(super) fn tables_widescreen(
+    field: &PresentedPostViField,
+    key: ColorTargetKey,
+    scale: u32,
+    aspect: crate::hle::widescreen::PresentationWidescreenMode,
+) -> Result<ComposeTables, PresentationGeometryUnavailable> {
+    use PresentationGeometryUnavailable::UnsupportedScanout;
+    if !aspect.is_widened() {
+        return tables(field, key, scale, PresentationComposeMode::Direct);
+    }
+    let map = mapping(field, key, scale, PresentationComposeMode::Direct)?;
+    let (guest_pad, wide_guest_w) = aspect.expanded_width(key.extent().width());
+    let (native_pad, output_width) = aspect.expanded_width(field.width());
+    let wide_geom_w = wide_guest_w.checked_mul(scale).ok_or(UnsupportedScanout)?;
+    let wide_geom_h = key
+        .extent()
+        .height()
+        .checked_mul(scale)
+        .ok_or(UnsupportedScanout)?;
+    let out_samples_x = output_width.checked_mul(scale).ok_or(UnsupportedScanout)?;
+    let s = i64::from(scale);
+    let wide_limit = i64::from(wide_geom_w) - 1;
+    let pad_geom_origin = map.x.origin + i64::from(guest_pad) * s;
+    let pad_out = i64::from(native_pad) * s;
+
+    let mut xs = Vec::with_capacity(out_samples_x as usize * 2);
+    for i_wide in 0..out_samples_x {
+        let i_rel = i64::from(i_wide) - pad_out;
+        let position = 2 * s * map.x.offset + s * 1024 + (2 * i_rel + 1 - s) * map.x.step;
+        let centered = position - 1024;
+        let texel = centered.div_euclid(2048);
+        let lo_i = (pad_geom_origin + texel).clamp(0, wide_limit);
+        let hi_i = (pad_geom_origin + texel + 1).clamp(0, wide_limit);
+        let lo = u16::try_from(lo_i).map_err(|_| UnsupportedScanout)?;
+        let hi = u16::try_from(hi_i).map_err(|_| UnsupportedScanout)?;
+        let weight = centered.rem_euclid(2048) as u32;
+        xs.extend([u32::from(lo) | u32::from(hi) << 16, weight]);
+    }
+
+    let y_taps = map.y.taps();
+    let mut ys = Vec::with_capacity(y_taps.len() * 2);
+    for tap in y_taps {
+        let lo = u16::try_from(tap.lo).map_err(|_| UnsupportedScanout)?;
+        let hi = u16::try_from(tap.hi).map_err(|_| UnsupportedScanout)?;
+        ys.extend([u32::from(lo) | u32::from(hi) << 16, tap.weight]);
+    }
+
+    Ok(ComposeTables {
+        mode: PresentationComposeMode::Direct,
+        xs,
+        ys,
+        origin: map.origin,
+        native_width: field.width(),
+        native_height: field.height(),
+        output_width,
+        native_pad,
+        guest_pad,
+        geometry_width: wide_geom_w,
+        geometry_height: wide_geom_h,
+        gamma: field.presentation().scanout.filters().gamma,
     })
 }
 

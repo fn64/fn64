@@ -93,6 +93,47 @@ impl CameraAspect {
     }
 }
 
+/// Presentation-only True Widescreen 3D aspect policy (`4:3 Classic`,
+/// `16:9 Wide`, `21:9 Ultra`). Strictly presentation-scoped: never modifies
+/// RDRAM, guest CPU/RSP state, save states, or lockstep simulation digests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+pub enum WidescreenMode {
+    #[default]
+    #[serde(rename = "classic", alias = "4:3", alias = "original")]
+    #[value(name = "classic", alias = "4:3")]
+    Classic,
+    #[serde(rename = "16:9", alias = "wide", alias = "widescreen")]
+    #[value(name = "16:9", alias = "wide")]
+    Wide16x9,
+    #[serde(rename = "21:9", alias = "ultra", alias = "ultrawide")]
+    #[value(name = "21:9", alias = "ultra")]
+    Ultra21x9,
+}
+
+impl WidescreenMode {
+    pub const ALL: [Self; 3] = [Self::Classic, Self::Wide16x9, Self::Ultra21x9];
+
+    pub const fn is_widened(self) -> bool {
+        !matches!(self, Self::Classic)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "4:3 Classic",
+            Self::Wide16x9 => "16:9 Wide",
+            Self::Ultra21x9 => "21:9 Ultra",
+        }
+    }
+
+    pub const fn presentation(self) -> fn64_render_wgpu::PresentationWidescreenMode {
+        match self {
+            Self::Classic => fn64_render_wgpu::PresentationWidescreenMode::Classic,
+            Self::Wide16x9 => fn64_render_wgpu::PresentationWidescreenMode::Wide16x9,
+            Self::Ultra21x9 => fn64_render_wgpu::PresentationWidescreenMode::Ultra21x9,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameShape {
     Original,
@@ -574,6 +615,11 @@ pub struct VideoConfig {
     /// matte), sacrificing the original display aspect. When false (default),
     /// the game is centered at the N64's original 4:3 aspect with a matte.
     pub zoom_fill: bool,
+    /// Presentation-only True Widescreen 3D toggle (`4:3 Classic`, `16:9 Wide`,
+    /// `21:9 Ultra`). Never modifies guest RDRAM or simulation state.
+    pub widescreen_mode: WidescreenMode,
+    #[serde(skip)]
+    pub widescreen_mode_override: Option<WidescreenMode>,
     pub display_filter: DisplayFilter,
     pub hud: bool,
     #[serde(skip)]
@@ -691,6 +737,8 @@ impl Default for VideoConfig {
             overscan: DEFAULT_OVERSCAN,
             saved_overscan: None,
             zoom_fill: false,
+            widescreen_mode: WidescreenMode::Classic,
+            widescreen_mode_override: None,
             display_filter: DisplayFilter::Sharp,
             hud: false,
             hud_override: None,
@@ -798,9 +846,44 @@ impl VideoConfig {
     }
 
     pub fn effective_scale(&self) -> ResolvedScale {
-        self.game_resolution()
+        let base = self
+            .game_resolution()
             .fixed_scale()
-            .unwrap_or(self.auto_resolved_scale)
+            .unwrap_or(self.auto_resolved_scale);
+        if self.geometry_control.is_some() && self.effective_widescreen_mode().is_widened() {
+            base.max(ResolvedScale::X2)
+        } else {
+            base
+        }
+    }
+
+    pub fn effective_widescreen_mode(&self) -> WidescreenMode {
+        self.effective_widescreen_mode_for_profile(crate::widescreen::profile_id().is_some())
+    }
+
+    pub(crate) fn effective_widescreen_mode_for_profile(
+        &self,
+        has_title_profile: bool,
+    ) -> WidescreenMode {
+        if has_title_profile {
+            return WidescreenMode::Classic;
+        }
+        self.widescreen_mode_override
+            .unwrap_or(self.widescreen_mode)
+    }
+
+    pub fn set_widescreen_mode(&mut self, mode: WidescreenMode) {
+        self.widescreen_mode_override = None;
+        self.widescreen_mode = mode;
+        if self.effective_widescreen_mode().is_widened() {
+            if let Some(control) = &self.geometry_control {
+                control.set_motion_capture_enabled(false);
+                control.set_subframe_interpolation_state(
+                    fn64_render_wgpu::SubframeInterpolationState::Inactive,
+                );
+            }
+        }
+        self.apply_resolution();
     }
 
     pub fn effective_scale_factor(&self) -> u32 {
@@ -986,6 +1069,9 @@ impl VideoConfig {
     }
 
     pub fn effective_motion_interpolation(&self) -> MotionInterpolation {
+        if self.effective_widescreen_mode().is_widened() {
+            return MotionInterpolation::Off;
+        }
         self.motion_interpolation_override
             .unwrap_or(self.motion_interpolation)
     }
@@ -1052,6 +1138,7 @@ impl VideoConfig {
             control.set_geometry_precision(self.effective_geometry_precision().presentation());
             control.set_msaa(self.effective_msaa().presentation());
             control.set_vi_deblur(self.effective_vi_deblur());
+            control.set_widescreen_mode(self.effective_widescreen_mode().presentation());
             control.set_frame_rate_target(self.effective_frame_rate().presentation());
             control.set_scale(self.effective_scale().geometry_scale());
         }
@@ -1147,6 +1234,9 @@ impl VideoConfig {
                         }
                         if let Some(zoom_fill) = file.video.zoom_fill {
                             config.zoom_fill = zoom_fill;
+                        }
+                        if let Some(widescreen_mode) = file.video.widescreen_mode {
+                            config.widescreen_mode = widescreen_mode;
                         }
                         if let Some(display_filter) = file.video.display_filter {
                             config.display_filter = display_filter;
@@ -1295,6 +1385,10 @@ impl VideoConfig {
             toml::Value::Integer(i64::from(saved_overscan)),
         );
         video_table.insert("zoom-fill".into(), toml::Value::Boolean(self.zoom_fill));
+        video_table.insert(
+            "widescreen-mode".into(),
+            toml::Value::try_from(self.widescreen_mode).expect("serialize widescreen_mode"),
+        );
         video_table.insert(
             "display-filter".into(),
             toml::Value::try_from(self.display_filter).expect("serialize display_filter"),
@@ -1554,6 +1648,8 @@ mod tests {
             overscan: 4,
             saved_overscan: None,
             zoom_fill: true,
+            widescreen_mode: WidescreenMode::Ultra21x9,
+            widescreen_mode_override: Some(WidescreenMode::Wide16x9),
             display_filter: DisplayFilter::Smooth,
             hud: true,
             hud_override: Some(false),
@@ -2014,5 +2110,87 @@ mod tests {
         assert_eq!(reloaded.texture_filter, TextureFilterMode::Bilinear);
         assert_eq!(reloaded.color_32bit, Color32BitMode::On);
         assert_eq!(reloaded.geometry_precision, GeometryPrecision::HighPrecision);
+    }
+
+    #[test]
+    fn widescreen_mode_propagates_to_geometry_control_and_roundtrips_fn64_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = fn64_render_wgpu::PresentationGeometryControl::default();
+        let mut video = VideoConfig {
+            config_dir_override: Some(dir.path().to_path_buf()),
+            geometry_control: Some(control.clone()),
+            ..VideoConfig::default()
+        };
+        assert_eq!(video.effective_widescreen_mode(), WidescreenMode::Classic);
+        assert_eq!(video.effective_scale(), ResolvedScale::X1);
+
+        // Live switching 4:3 -> 16:9 -> 21:9 -> 4:3 promotes native 1x to 2x while
+        // widened and restores 1x cleanly on Classic without altering saved resolution.
+        video.set_widescreen_mode(WidescreenMode::Wide16x9);
+        assert_eq!(
+            control.widescreen_mode(),
+            fn64_render_wgpu::PresentationWidescreenMode::Wide16x9
+        );
+        assert_eq!(video.effective_scale(), ResolvedScale::X2);
+
+        video.set_widescreen_mode(WidescreenMode::Ultra21x9);
+        assert_eq!(
+            control.widescreen_mode(),
+            fn64_render_wgpu::PresentationWidescreenMode::Ultra21x9
+        );
+        assert_eq!(video.effective_scale(), ResolvedScale::X2);
+
+        video.save();
+        let reloaded = VideoConfig::load_in(Some(dir.path()), None);
+        assert_eq!(reloaded.effective_widescreen_mode(), WidescreenMode::Ultra21x9);
+
+        video.set_widescreen_mode(WidescreenMode::Classic);
+        assert_eq!(
+            control.widescreen_mode(),
+            fn64_render_wgpu::PresentationWidescreenMode::Classic
+        );
+        assert_eq!(video.effective_scale(), ResolvedScale::X1);
+    }
+
+    #[test]
+    fn widescreen_mode_guards_per_title_profiles_and_suppresses_motion_interpolation() {
+        let control = fn64_render_wgpu::PresentationGeometryControl::default();
+        control.set_motion_capture_enabled(true);
+        let mut video = VideoConfig {
+            geometry_control: Some(control.clone()),
+            widescreen_mode: WidescreenMode::Wide16x9,
+            widescreen_mode_override: Some(WidescreenMode::Ultra21x9),
+            motion_interpolation: MotionInterpolation::Guarded3d,
+            ..VideoConfig::default()
+        };
+
+        // Per-title widescreen profile MUST force Classic so projection is never double-widened.
+        assert_eq!(
+            video.effective_widescreen_mode_for_profile(true),
+            WidescreenMode::Classic
+        );
+        assert_eq!(
+            video.effective_widescreen_mode_for_profile(false),
+            WidescreenMode::Ultra21x9
+        );
+
+        // Widened presentation suppresses 120 Hz motion interpolation to prevent endpoint width mismatch.
+        assert_eq!(
+            video.effective_motion_interpolation(),
+            MotionInterpolation::Off
+        );
+        video.set_widescreen_mode(WidescreenMode::Wide16x9);
+        assert!(!control.motion_capture_enabled());
+        assert_eq!(
+            video.effective_motion_interpolation(),
+            MotionInterpolation::Off
+        );
+
+        // Returning to Classic restores the saved motion interpolation preference cleanly.
+        video.set_widescreen_mode(WidescreenMode::Classic);
+        assert_eq!(
+            video.effective_motion_interpolation(),
+            MotionInterpolation::Guarded3d
+        );
     }
 }

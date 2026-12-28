@@ -126,6 +126,7 @@ pub(super) struct Shared {
     #[cfg(all(test, feature = "host-gpu-tests"))]
     pub replayed_ops: AtomicU64,
     pub vi_edge_blanking: AtomicBool,
+    pub hle_widescreen_nonempty: AtomicBool,
     pub motion_capture_enabled: AtomicBool,
     pub motion_capture_generation: AtomicU64,
     pub shared_device: Mutex<super::DeviceSlot>,
@@ -895,6 +896,7 @@ mod tests {
                 seed: Default::default(),
                 draws: Default::default(),
                 lineage: Default::default(),
+                widescreen: None,
             },
             cpu_overlay_dirty: None,
         }

@@ -273,7 +273,7 @@ impl GpuComposer {
         );
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fn64-presentation-detail-compose-params"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -410,7 +410,7 @@ impl GpuComposer {
         aux_budget_cap: u64,
     ) -> Result<PreparedCompose, ComposePoolError> {
         let out_w = tables
-            .native_width
+            .output_width
             .checked_mul(scale)
             .ok_or(ComposePoolError::AdapterLimitExceeded)?;
         let out_h = tables
@@ -428,7 +428,7 @@ impl GpuComposer {
         };
         assert_eq!(
             tables.xs.len(),
-            (tables.native_width * scale * words) as usize
+            (tables.output_width * scale * words) as usize
         );
         assert_eq!(
             tables.ys.len(),
@@ -440,11 +440,13 @@ impl GpuComposer {
             | visible.end << 12
             | u32::from(has_overlay) << 23
             | u32::from(color_32bit) << 24;
-        let mut params = [0u8; 16];
-        params[0..4].copy_from_slice(&tables.native_width.to_le_bytes());
+        let mut params = [0u8; 32];
+        params[0..4].copy_from_slice(&tables.output_width.to_le_bytes());
         params[4..8].copy_from_slice(&tables.native_height.to_le_bytes());
         params[8..12].copy_from_slice(&scale.to_le_bytes());
         params[12..16].copy_from_slice(&output_flags.to_le_bytes());
+        params[16..20].copy_from_slice(&tables.native_width.to_le_bytes());
+        params[20..24].copy_from_slice(&tables.native_pad.to_le_bytes());
         self.queue.write_buffer(&self.params, 0, &params);
         let (native, native_copy) = match native_input {
             NativeComposeInput::HostBytes(native_rgba8) => {
@@ -669,7 +671,7 @@ impl GpuComposer {
         };
         assert_eq!(
             tables.xs.len(),
-            (tables.native_width * scale * words) as usize
+            (tables.output_width * scale * words) as usize
         );
         assert_eq!(
             tables.ys.len(),
@@ -684,11 +686,13 @@ impl GpuComposer {
             | visible.end << 12
             | u32::from(has_overlay) << 23
             | u32::from(color_32bit) << 24;
-        let mut params = [0u8; 16];
-        params[0..4].copy_from_slice(&tables.native_width.to_le_bytes());
+        let mut params = [0u8; 32];
+        params[0..4].copy_from_slice(&tables.output_width.to_le_bytes());
         params[4..8].copy_from_slice(&tables.native_height.to_le_bytes());
         params[8..12].copy_from_slice(&scale.to_le_bytes());
         params[12..16].copy_from_slice(&output.to_le_bytes());
+        params[16..20].copy_from_slice(&tables.native_width.to_le_bytes());
+        params[20..24].copy_from_slice(&tables.native_pad.to_le_bytes());
         #[cfg(feature = "field-costs")]
         let _upload = fn64_runtime::field_costs::upload(params.len());
         self.queue.write_buffer(&self.params, 0, &params);
@@ -760,11 +764,11 @@ impl GpuComposer {
             }
             None => self.dummy_overlay_mask.clone(),
         };
-        let output = self.acquire(tables.native_width * scale, tables.native_height * scale);
+        let output = self.acquire(tables.output_width * scale, tables.native_height * scale);
         let dispatch = match tables.mode {
             PresentationComposeMode::NativeMean => (tables.native_width, tables.native_height),
             PresentationComposeMode::Direct => {
-                (tables.native_width * scale, tables.native_height * scale)
+                (tables.output_width * scale, tables.native_height * scale)
             }
         };
         PreparedCompose {

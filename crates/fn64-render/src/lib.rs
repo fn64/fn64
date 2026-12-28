@@ -982,13 +982,24 @@ impl PresentedPostViField {
         &mut self,
         geometry: Result<PresentationGeometry, PresentationGeometryUnavailable>,
     ) {
+        let valid_width = |native_w: u32, scale: u32, geom_w: u32| -> bool {
+            let expanded = |extra: u64, den: u64| -> Option<u32> {
+                let pad = ((u64::from(native_w) * extra + den) / (2 * den)) as u32;
+                native_w
+                    .checked_add(pad.checked_mul(2)?)?
+                    .checked_mul(scale)
+            };
+            native_w.checked_mul(scale) == Some(geom_w)
+                || expanded(1, 3) == Some(geom_w)
+                || expanded(3, 4) == Some(geom_w)
+        };
         self.geometry = geometry.and_then(|image| {
             if self
                 .presentation
                 .scanout
                 .registers()
                 .is_some_and(|regs| regs.origin() == image.origin())
-                && self.width.checked_mul(image.scale()) == Some(image.width())
+                && valid_width(self.width, image.scale(), image.width())
                 && self.height.checked_mul(image.scale()) == Some(image.height())
             {
                 Ok(image)

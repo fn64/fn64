@@ -18,6 +18,7 @@ mod plan;
 mod raw_triangle_lod;
 mod rgba32_block;
 mod triangle_draw_state;
+mod widescreen;
 
 fn completed_cpu_accumulator(
     candidate: crate::targets::CandidateColorTarget,

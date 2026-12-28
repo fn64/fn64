@@ -229,6 +229,8 @@ geometry untouched),
 `--crt off|scanlines|aperture-grille|studio-monitor`, `--integer-scale true|false`,
 `--hdr off|auto`, and `--remaster-lighting off|subtle`, or the matching keys
 under `[video]` in `fn64.toml`.
+`--widescreen-mode classic|16:9|21:9` (or `[video] widescreen-mode = "classic" | "16:9" | "21:9"` in `fn64.toml`, also live-switchable from the Visuals drawer's **Aspect** control) enables presentation-only True Widescreen 3D on the HLE host HD path without modifying guest RDRAM, CPU/RSP state, save states, or netplay simulation digests. When `16:9` or `21:9` is active, genuine 3D perspective projections widen cleanly into the extended side regions using a `2×` minimum internal geometry scale, 2D HUD / `TextureRectangle` / `FillRectangle` / orthographic overlays stay unstretched and centered in the 4:3 safe region, and pure 2D/orthographic or LLE/raw-RDP scenes fall back gracefully to pillarboxed 4:3. Per-title camera profiles ignore `widescreen-mode` to prevent double-widening.
+
 `--frame-rate native|60hz|120hz` (or `[video] frame-rate`) configures the
 presentation-only `FrameRateTarget` transform-interpolation hook target in
 `fn64-render-wgpu`; no linked title supplies a `TransformInterpolationHook` and
@@ -459,7 +461,7 @@ demo-zoom-fill = false
 Commented-out settings are unset. The dump includes `input-overlay`,
 `render-scale`, `upscale-style`, `sprite-filter`, `anisotropic-filtering`,
 `texture-filter`, `color-32bit`, `geometry-precision`, `msaa`, `anti-aliasing`,
-`vi-deblur`, `crt`, `integer-scale`, `hdr`, `remaster-lighting`, and
+`vi-deblur`, `crt`, `integer-scale`, `hdr`, `remaster-lighting`, `widescreen-mode`, and
 `frame-rate` only when set on
 the command line or in `fn64.toml`.
 Otherwise the saved video settings apply.
