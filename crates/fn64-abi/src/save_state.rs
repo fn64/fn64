@@ -534,6 +534,9 @@ pub fn blocker() -> Option<SaveBlocker> {
     if si::held_controller_time_target().is_some() {
         return Some(SaveBlocker::Busy("the last step waited for controller input"));
     }
+    if let Some(reason) = crate::extension::save_blocker_reason() {
+        return Some(SaveBlocker::Busy(reason));
+    }
     if with_host(|host| host.runtime_rdram_len != DEFAULT_RDRAM_SIZE) {
         return Some(SaveBlocker::Unsupported("this program does not run in the catalog lane"));
     }
@@ -576,11 +579,38 @@ pub fn load_blocker() -> Option<SaveBlocker> {
 /// Encode the session, then continue it from the encoded state, so this
 /// timeline and a later [`LoadableState::restore`] start from the same
 /// machine: anything left out of the format is reset in both.
+///
+/// Refuses when a WASM extension is armed so callers cannot silently omit the
+/// 340-byte extension checkpoint; use [`capture_with_extension`] instead.
 pub fn capture() -> Result<Vec<u8>, SaveStateError> {
+    if crate::extension::has_installed_extension() {
+        return Err(SaveStateError::Incompatible(
+            "an active WASM extension requires the extension-aware save-state transaction",
+        ));
+    }
     let state = read_session()?;
     let bytes = encode_state(&state);
     apply(state)?;
     Ok(bytes)
+}
+
+/// Extension-aware session capture. Captures both the machine bytes (format
+/// version 22) and, when a WASM extension is armed, its deterministic 340-byte
+/// [`crate::extension::ExtensionCheckpoint`].
+pub fn capture_with_extension(
+) -> Result<(Vec<u8>, Option<crate::extension::ExtensionCheckpoint>), SaveStateError> {
+    let checkpoint = if crate::extension::has_installed_extension() {
+        let Some(cp) = crate::extension::current_checkpoint() else {
+            return Err(SaveStateError::Busy("a WASM extension event is running"));
+        };
+        Some(cp)
+    } else {
+        None
+    };
+    let state = read_session()?;
+    let bytes = encode_state(&state);
+    apply(state)?;
+    Ok((bytes, checkpoint))
 }
 
 /// A decoded [`capture`], not yet installed.
@@ -629,7 +659,51 @@ impl LoadableState {
 
     /// Replace the session, which must run the cartridge the state was
     /// captured from. An error leaves the session unchanged.
+    ///
+    /// Refuses when a WASM extension is armed; use [`Self::restore_with_extension`]
+    /// with a validated [`crate::extension::PreparedExtensionRestore`] instead.
     pub fn restore(self) -> Result<(), SaveStateError> {
+        if crate::extension::has_installed_extension() {
+            return Err(SaveStateError::Incompatible(
+                "an active WASM extension requires the extension-aware save-state restore",
+            ));
+        }
+        self.restore_inner(None)
+    }
+
+    /// Replace the session together with a pre-validated extension checkpoint.
+    ///
+    /// Checks extension policy and live range/executable eligibility BEFORE
+    /// mutating the machine, and publishes the prepared extension checkpoint
+    /// infallibly strictly after machine restore succeeds and before guest
+    /// code resumes.
+    pub fn restore_with_extension(
+        self,
+        prepared: Option<crate::extension::PreparedExtensionRestore>,
+    ) -> Result<(), SaveStateError> {
+        let armed = crate::extension::has_installed_extension();
+        match (armed, &prepared) {
+            (true, None) | (false, Some(_)) => {
+                return Err(SaveStateError::Incompatible(
+                    "extension checkpoint presence does not match the live session",
+                ));
+            }
+            (true, Some(prep)) => {
+                if crate::extension::validate_checkpoint_for_live(prep.checkpoint()).is_err() {
+                    return Err(SaveStateError::Incompatible(
+                        "the extension checkpoint is incompatible with the live extension or memory ranges",
+                    ));
+                }
+            }
+            (false, None) => {}
+        }
+        self.restore_inner(prepared)
+    }
+
+    fn restore_inner(
+        self,
+        prepared: Option<crate::extension::PreparedExtensionRestore>,
+    ) -> Result<(), SaveStateError> {
         if let Some(blocker) = diagnostics_blocker().or_else(blocker) {
             return Err(blocker.into());
         }
@@ -640,6 +714,9 @@ impl LoadableState {
         task_dispatch::rdp_cost_shadow::save_state_loaded();
         drop(vi::take_presented_source_field());
         drop(vi::take_presented_post_vi_field());
+        if let Some(prep) = prepared {
+            crate::extension::publish_prepared_restore(prep);
+        }
         restart_audio();
         Ok(())
     }

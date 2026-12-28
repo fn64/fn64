@@ -110,6 +110,7 @@ One workspace, separate crates, each publishable alone:
 | `fn64-app` | Platform-agnostic multi-title app core: title registry, standalone-vs-library launch policy, and the gamepad-navigable AppFlow switch state machine |
 | `fn64-ui` | Host-neutral in-game settings overlay, HUD, and typed `UiSnapshot`/`UiCommand` UI state machine (`egui` 0.36) |
 | `fn64-session` | Boots any recognized ROM at runtime, with no linked title, through the dynamic-mapped lane |
+| `fn64-extension-host` | Optional pure-Rust capability-scoped, fuel-metered WebAssembly extension validator and deterministic interpreter (`fn64_v1` ABI; zero dependencies in default shell builds) |
 | `fn64-shell` | The executable: window, input, audio out, ROM intake, and guest emulation on a dedicated `fn64-emu` thread |
 | `fn64-render-ir` | GPU/runtime-independent render semantics: bounded command streams, resource effects, replay records, and move-only completion ownership |
 | `fn64-render-conformance` | Rust-decoded replay fixtures, verifier-private authority evaluation, and the fail-closed RT64/Rust parity denominator |

@@ -2864,6 +2864,7 @@ pub mod dpc_copy_census;
 /// for the "guaranteed 60fps" bar; see the module docs for why both the
 /// frame-budget ratio and the wall-versus-virtual ratio are always reported.
 pub mod frame_census;
+pub mod extension;
 mod gbpak;
 mod guest_crash;
 mod guest_read_capture;

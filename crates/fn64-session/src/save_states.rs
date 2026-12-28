@@ -4,11 +4,18 @@
 //! header that refuses another game, another format or a damaged file before
 //! any of it is decoded, and waits for an instant the session can be saved at.
 
+mod extension;
 mod files;
 mod lock;
 mod meta;
 mod profile;
 mod undo;
+
+pub use extension::{
+    prepare_extension_restore_from_meta, validate_extension_checkpoint_policy,
+    ExtensionCheckpoint, ExtensionCheckpointError, PreparedExtensionRestore,
+    EXTENSION_CHECKPOINT_LEN, EXTENSION_CHECKPOINT_VERSION,
+};
 
 use fn64_abi::save_state::{blocker, load_blocker, FORMAT_VERSION};
 pub use fn64_abi::save_state::{LoadableState, SaveBlocker, SaveStateError};
@@ -79,6 +86,8 @@ pub enum StateFileError {
     MemoryRulesMismatch,
     #[error("this save state belongs to another mod profile or simulation policy")]
     ModProfileMismatch,
+    #[error("this save state belongs to another WASM extension or incompatible memory range")]
+    ExtensionMismatch,
     #[error("this save state is damaged")]
     Damaged,
     #[error("save state file: {0}")]
@@ -99,7 +108,8 @@ pub fn validate_memory_rules_digest(
 }
 
 /// Verify that `meta` matches the calling thread's active simulation memory
-/// rules and explicit [`SaveStatePolicy`] before restoring a save state.
+/// rules, live WASM extension (if any), and explicit [`SaveStatePolicy`]
+/// before restoring a save state.
 pub fn check_save_state_policy(
     meta: &SlotMeta,
     policy: &SaveStatePolicy,
@@ -108,6 +118,11 @@ pub fn check_save_state_policy(
         meta,
         fn64_abi::memory_rules::active_simulation_rules_digest(),
         policy,
+    )?;
+    validate_extension_checkpoint_policy(
+        meta.extension_checkpoint.as_ref(),
+        policy.extension_digest,
+        true,
     )
 }
 
@@ -311,7 +326,13 @@ impl StateSlots {
             match verify_res {
                 Ok((meta, _)) => {
                     let loadable =
-                        validate_slot_meta_policy(&meta, live_rules, &self.policy).is_ok();
+                        validate_slot_meta_policy(&meta, live_rules, &self.policy).is_ok()
+                            && validate_extension_checkpoint_policy(
+                                meta.extension_checkpoint.as_ref(),
+                                self.policy.extension_digest,
+                                true,
+                            )
+                            .is_ok();
                     Some(SlotSummary { meta, loadable })
                 }
                 Err(StateFileError::Empty) => None,
@@ -330,6 +351,7 @@ impl StateSlots {
                             memory_rules_digest: None,
                             memory_rules_fired_sequences: Vec::new(),
                             mod_profile: None,
+                            extension_checkpoint: None,
                         },
                         loadable: false,
                     })
@@ -400,18 +422,50 @@ fn settle(blocker: fn() -> Option<SaveBlocker>) -> Result<(), SaveStateError> {
 }
 
 /// Capture this thread's session, stepping it first if it is mid-work.
+/// Refuses if a WASM extension is armed; use [`capture_session_with_extension`].
 pub fn capture_session() -> Result<Vec<u8>, SaveStateError> {
     settle(blocker)?;
     fn64_abi::save_state::capture()
 }
 
+/// Capture this thread's settled session along with its deterministic 340-byte
+/// [`ExtensionCheckpoint`] when a WASM extension is armed.
+pub fn capture_session_with_extension(
+) -> Result<(Vec<u8>, Option<ExtensionCheckpoint>), SaveStateError> {
+    settle(blocker)?;
+    fn64_abi::save_state::capture_with_extension()
+}
+
 /// Step the session to an instant `state` can replace it at. A state that does
 /// not fit is refused before the guest runs, and again if the host has changed
 /// the session since.
-fn settle_for(state: &LoadableState) -> Result<(), SaveStateError> {
+fn settle_for_with_extension(
+    state: &LoadableState,
+    prepared_extension: Option<&PreparedExtensionRestore>,
+) -> Result<(), SaveStateError> {
+    check_extension_for_restore(prepared_extension)?;
     state.check()?;
     settle(load_blocker)?;
+    check_extension_for_restore(prepared_extension)?;
     state.check()
+}
+
+fn check_extension_for_restore(
+    prepared_extension: Option<&PreparedExtensionRestore>,
+) -> Result<(), SaveStateError> {
+    let armed = fn64_abi::extension::has_installed_extension();
+    match (armed, prepared_extension) {
+        (true, None) | (false, Some(_)) => Err(SaveStateError::Incompatible(
+            "extension checkpoint presence does not match the live session",
+        )),
+        (true, Some(prep)) => fn64_abi::extension::validate_checkpoint_for_live(prep.checkpoint())
+            .map_err(|_| {
+                SaveStateError::Incompatible(
+                    "extension checkpoint is incompatible with live extension or memory ranges",
+                )
+            }),
+        (false, None) => Ok(()),
+    }
 }
 
 /// Replace this thread's session. An error leaves it running where it was.
@@ -424,9 +478,20 @@ pub fn restore_session<E: From<SaveStateError>>(
     state: LoadableState,
     before_apply: impl FnOnce(&LoadableState) -> Result<(), E>,
 ) -> Result<(), E> {
-    settle_for(&state)?;
+    restore_session_with_extension(state, None, before_apply)
+}
+
+/// Extension-aware session restore: verifies `prepared_extension` both before
+/// and after settlement, runs `before_apply`, applies machine state, and
+/// publishes `prepared_extension` infallibly after machine restore succeeds.
+pub fn restore_session_with_extension<E: From<SaveStateError>>(
+    state: LoadableState,
+    prepared_extension: Option<PreparedExtensionRestore>,
+    before_apply: impl FnOnce(&LoadableState) -> Result<(), E>,
+) -> Result<(), E> {
+    settle_for_with_extension(&state, prepared_extension.as_ref())?;
     before_apply(&state)?;
-    Ok(state.restore()?)
+    Ok(state.restore_with_extension(prepared_extension)?)
 }
 
 #[cfg(test)]

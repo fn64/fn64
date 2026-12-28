@@ -32,6 +32,8 @@ field-costs = ["fn64-abi/field-costs", "fn64-render-wgpu/field-costs", "fn64-run
 default = ["runtime-rom", "play-recording"]
 # Required: this library exists to boot a runtime ROM with native code.
 runtime-rom = []
+# Mirror optional feature name for cfg checking; native play lane never enables the interpreter.
+wasm-extensions = []
 
 [build-dependencies]
 cc = "1"

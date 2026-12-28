@@ -1422,3 +1422,403 @@ output_sha256 = "{img2_hex}"
     assert!(summary.contains("step 1 [ips] p1.ips"), "{summary}");
     assert!(summary.contains("step 2 [ips] p2.ips"), "{summary}");
 }
+
+/// Minimal valid `fn64_v1` WASM module exporting `on_event(i32,i64,i64)->i32`
+/// that increments `state[0]` via `get`/`put` and returns 0.
+fn synthetic_counter_wasm() -> Vec<u8> {
+    fn sec(id: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![id, payload.len() as u8];
+        out.extend_from_slice(payload);
+        out
+    }
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    // Type section: 0=(i32)->i32, 1=(i32,i32)->(), 2=(i32,i64,i64)->i32
+    wasm.extend(sec(
+        1,
+        &[
+            0x03,
+            0x60, 0x01, 0x7F, 0x01, 0x7F,
+            0x60, 0x02, 0x7F, 0x7F, 0x00,
+            0x60, 0x03, 0x7F, 0x7E, 0x7E, 0x01, 0x7F,
+        ],
+    ));
+    // Import section: fn64_v1.get (type 0), fn64_v1.put (type 1)
+    wasm.extend(sec(
+        2,
+        &[
+            0x02,
+            0x07, b'f', b'n', b'6', b'4', b'_', b'v', b'1', 0x03, b'g', b'e', b't', 0x00, 0x00,
+            0x07, b'f', b'n', b'6', b'4', b'_', b'v', b'1', 0x03, b'p', b'u', b't', 0x00, 0x01,
+        ],
+    ));
+    // Function section: func 2 has type 2
+    wasm.extend(sec(3, &[0x01, 0x02]));
+    // Export section: "on_event" -> func 2
+    wasm.extend(sec(
+        7,
+        &[0x01, 0x08, b'o', b'n', b'_', b'e', b'v', b'e', b'n', b't', 0x00, 0x02],
+    ));
+    // Code section: local 3 = get(0) + 1; put(0, local 3); return 0
+    let body: &[u8] = &[
+        0x01, 0x01, 0x7F, // 1 local i32 (index 3)
+        0x41, 0x00, 0x10, 0x00, // get(0)
+        0x41, 0x01, 0x6A, // + 1
+        0x21, 0x03, // local.set 3
+        0x41, 0x00, 0x20, 0x03, 0x10, 0x01, // put(0, local 3)
+        0x41, 0x00, // return 0
+        0x0B, // end
+    ];
+    let mut code_sec = vec![0x01, body.len() as u8];
+    code_sec.extend_from_slice(body);
+    wasm.extend(sec(10, &code_sec));
+    wasm
+}
+
+#[test]
+fn m4_v1_rejects_extension_and_v2_validates_schema_invariants() {
+    let rom = make_synthetic_z64(0x61);
+    let src = normalize_rom_bytes(rom).unwrap();
+    let b_hex = sha256_hex(&src.bytes);
+    let wasm = synthetic_counter_wasm();
+    let w_hex = sha256_hex(&wasm);
+
+    // 1. v1 strictly rejects `extension` field.
+    let v1_with_ext = format!(
+        r#"
+schema = "fn64.mod-profile.v1"
+id = "v1-bad"
+source_sha256 = "{b_hex}"
+output_sha256 = "{b_hex}"
+
+[[packages]]
+id = "ext"
+version = "1.0.0"
+dependencies = []
+permissions = ["event.vi"]
+patches = []
+settings = []
+memory_rules = []
+
+[packages.extension]
+abi = "fn64.ext.v1"
+path = "mod.wasm"
+sha256 = "{w_hex}"
+target_sha256 = "{b_hex}"
+events = ["vi"]
+cells = []
+effects = []
+"#
+    );
+    assert!(
+        parse_manifest_bytes(v1_with_ext.as_bytes()).is_err(),
+        "v1 must reject extension block"
+    );
+
+    // 2. v1 strictly rejects v2 permission tokens even without an extension block.
+    let v1_with_v2_perm = format!(
+        r#"
+schema = "fn64.mod-profile.v1"
+id = "v1-bad-perm"
+source_sha256 = "{b_hex}"
+output_sha256 = "{b_hex}"
+
+[[packages]]
+id = "ext"
+version = "1.0.0"
+dependencies = []
+permissions = ["event.vi"]
+patches = []
+settings = [{{ key = "controller-pak", kind = "bool", value = true }}]
+memory_rules = []
+"#
+    );
+    assert!(
+        parse_manifest_bytes(v1_with_v2_perm.as_bytes()).is_err(),
+        "v1 must reject v2 permission tokens"
+    );
+
+    // 3. v2 rejects unsorted events (`["poll", "vi"]`).
+    let v2_unsorted = format!(
+        r#"
+schema = "fn64.mod-profile.v2"
+id = "v2-unsorted"
+source_sha256 = "{b_hex}"
+output_sha256 = "{b_hex}"
+
+[[packages]]
+id = "ext"
+version = "1.0.0"
+dependencies = []
+permissions = ["event.vi", "event.poll"]
+patches = []
+settings = []
+memory_rules = []
+
+[packages.extension]
+abi = "fn64.ext.v1"
+path = "mod.wasm"
+sha256 = "{w_hex}"
+target_sha256 = "{b_hex}"
+events = ["poll", "vi"]
+cells = []
+effects = []
+"#
+    );
+    assert!(parse_manifest_bytes(v2_unsorted.as_bytes()).is_err());
+
+    // 4. v2 rejects effects without `vi` event.
+    let v2_poll_effect = format!(
+        r#"
+schema = "fn64.mod-profile.v2"
+id = "v2-poll-effect"
+source_sha256 = "{b_hex}"
+output_sha256 = "{b_hex}"
+
+[[packages]]
+id = "ext"
+version = "1.0.0"
+dependencies = []
+permissions = ["event.poll", "snapshot.cells", "effect.write"]
+patches = []
+settings = []
+memory_rules = []
+
+[packages.extension]
+abi = "fn64.ext.v1"
+path = "mod.wasm"
+sha256 = "{w_hex}"
+target_sha256 = "{b_hex}"
+events = ["poll"]
+cells = [{{ id = 0, address = 2148532224, width = "u16" }}]
+effects = [{{ id = 0, cell = 0, action = "write-once" }}]
+"#
+    );
+    assert!(parse_manifest_bytes(v2_poll_effect.as_bytes()).is_err());
+
+    // 5. v2 rejects MMIO cell addresses before normalization.
+    let v2_mmio = format!(
+        r#"
+schema = "fn64.mod-profile.v2"
+id = "v2-mmio"
+source_sha256 = "{b_hex}"
+output_sha256 = "{b_hex}"
+
+[[packages]]
+id = "ext"
+version = "1.0.0"
+dependencies = []
+permissions = ["event.vi", "snapshot.cells"]
+patches = []
+settings = []
+memory_rules = []
+
+[packages.extension]
+abi = "fn64.ext.v1"
+path = "mod.wasm"
+sha256 = "{w_hex}"
+target_sha256 = "{b_hex}"
+events = ["vi"]
+cells = [{{ id = 0, address = 2755657728, width = "u16" }}]
+effects = []
+"#
+    );
+    assert!(parse_manifest_bytes(v2_mmio.as_bytes()).is_err());
+
+    // 6. Valid v2 event-only manifest parses cleanly.
+    let v2_valid = format!(
+        r#"
+schema = "fn64.mod-profile.v2"
+id = "v2-valid"
+source_sha256 = "{b_hex}"
+output_sha256 = "{b_hex}"
+
+[[packages]]
+id = "ext"
+version = "1.0.0"
+dependencies = []
+permissions = ["event.vi"]
+patches = []
+settings = []
+memory_rules = []
+
+[packages.extension]
+abi = "fn64.ext.v1"
+path = "mod.wasm"
+sha256 = "{w_hex}"
+target_sha256 = "{b_hex}"
+events = ["vi"]
+cells = []
+effects = []
+"#
+    );
+    let parsed = parse_manifest_bytes(v2_valid.as_bytes()).expect("valid v2 manifest parses");
+    assert_eq!(parsed.schema, super::MOD_PROFILE_SCHEMA_V2);
+    assert!(parsed.packages[0].extension.is_some());
+}
+
+#[test]
+fn m4_v2_resolution_honors_feature_gate_receipt_binding_and_execution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rom = make_synthetic_z64(0x62);
+    let src = normalize_rom_bytes(rom).unwrap();
+    let b_hex = sha256_hex(&src.bytes);
+    let wasm = synthetic_counter_wasm();
+    let w_hex = sha256_hex(&wasm);
+    fs::write(tmp.path().join("mod.wasm"), &wasm).unwrap();
+
+    let v2_manifest_text = format!(
+        r#"
+schema = "fn64.mod-profile.v2"
+id = "v2-counter"
+source_sha256 = "{b_hex}"
+output_sha256 = "{b_hex}"
+
+[[packages]]
+id = "counter-pkg"
+version = "1.0.0"
+dependencies = []
+permissions = ["event.vi"]
+patches = []
+settings = []
+memory_rules = []
+
+[packages.extension]
+abi = "fn64.ext.v1"
+path = "mod.wasm"
+sha256 = "{w_hex}"
+target_sha256 = "{b_hex}"
+events = ["vi"]
+cells = []
+effects = []
+"#
+    );
+    let manifest = parse_manifest_bytes(v2_manifest_text.as_bytes()).unwrap();
+    let outer = ProfilePaths::resolve(Some(&tmp.path().join("outer")));
+    let result = resolve_mod_profile_with(
+        manifest,
+        tmp.path(),
+        &tmp.path().join("base.z64"),
+        &tmp.path().join("profile.toml"),
+        src.clone(),
+        &outer,
+        RenderBackendKind::Wgpu,
+        synthetic_discover(CartridgeSaveChip::None, TvType::Ntsc),
+    );
+
+    #[cfg(not(feature = "wasm-extensions"))]
+    {
+        assert!(matches!(
+            result,
+            Err(ModProfileError::WasmExtensionsFeatureDisabled)
+        ));
+    }
+
+    #[cfg(feature = "wasm-extensions")]
+    {
+        let mut resolved = result.expect("v2 profile resolves when wasm-extensions is enabled");
+        assert!(resolved.extension_digest.is_some());
+        assert!(resolved
+            .canonical_receipt_bytes
+            .starts_with(super::extension::DOMAIN_MOD_RECEIPT_V2));
+        assert_eq!(
+            recompute_receipt_digest(&resolved.canonical_receipt_bytes),
+            Some(resolved.receipt_sha256)
+        );
+        let summary = resolved.preview.format_cli_summary();
+        assert!(summary.contains("Extension  : owner=counter-pkg"), "{summary}");
+        assert!(summary.contains("fuel=50000/event"), "{summary}");
+
+        // Approve, materialize, install adapter into fn64-abi, and step 2 VI boundaries.
+        record_receipt_approval(
+            &outer,
+            resolved.receipt_sha256,
+            &resolved.canonical_receipt_bytes,
+        )
+        .unwrap();
+        let _ = materialize_approved_child_profile(&resolved, &outer).unwrap();
+
+        fn64_abi::extension::clear_extension();
+        let ext = resolved.extension.take().expect("resolved extension");
+        let (driver_cfg, adapter) = ext.into_runtime_parts();
+        fn64_abi::extension::install_extension(driver_cfg, adapter).unwrap();
+        fn64_abi::extension::try_execute_on_vi_boundary(fn64_runtime::EmulatedInstant::new(
+            1_562_500,
+        ))
+        .unwrap();
+        fn64_abi::extension::try_execute_on_vi_boundary(fn64_runtime::EmulatedInstant::new(
+            3_125_000,
+        ))
+        .unwrap();
+        let cp = fn64_abi::extension::current_checkpoint().unwrap();
+        assert_eq!(cp.vi_ordinal, 2);
+        assert_eq!(cp.state_words[0], 2);
+        fn64_abi::extension::clear_extension();
+
+        // Confirm cell-bearing v2 profile refuses unconfirmed ranges and
+        // succeeds when host-confirmed data ranges cover every declared cell.
+        let v2_with_cell = format!(
+            r#"
+schema = "fn64.mod-profile.v2"
+id = "v2-cell-check"
+source_sha256 = "{b_hex}"
+output_sha256 = "{b_hex}"
+
+[[packages]]
+id = "counter-pkg"
+version = "1.0.0"
+dependencies = []
+permissions = ["event.vi", "snapshot.cells"]
+patches = []
+settings = []
+memory_rules = []
+
+[packages.extension]
+abi = "fn64.ext.v1"
+path = "mod.wasm"
+sha256 = "{w_hex}"
+target_sha256 = "{b_hex}"
+events = ["vi"]
+cells = [{{ id = 0, address = 2148532224, width = "u16" }}]
+effects = []
+"#
+        );
+        let m_cell = parse_manifest_bytes(v2_with_cell.as_bytes()).unwrap();
+        assert!(
+            resolve_mod_profile_with(
+                m_cell.clone(),
+                tmp.path(),
+                &tmp.path().join("base.z64"),
+                &tmp.path().join("profile.toml"),
+                src.clone(),
+                &outer,
+                RenderBackendKind::Wgpu,
+                synthetic_discover(CartridgeSaveChip::None, TvType::Ntsc),
+            )
+            .is_err(),
+            "cells without host-confirmed data ranges must be refused"
+        );
+        let range =
+            fn64_abi::extension::HostConfirmedDataRange::try_new(0x10_0000, 0x10_1000, "test-data")
+                .unwrap();
+        let resolved_cell = resolve_mod_profile_with_ranges(
+            m_cell,
+            tmp.path(),
+            &tmp.path().join("base.z64"),
+            &tmp.path().join("profile.toml"),
+            src,
+            &outer,
+            RenderBackendKind::Wgpu,
+            &[range],
+            synthetic_discover(CartridgeSaveChip::None, TvType::Ntsc),
+        )
+        .expect("cells inside host-confirmed data ranges resolve cleanly");
+        assert_ne!(
+            resolved_cell.extension_digest, resolved.extension_digest,
+            "adding cells + ranges must change E"
+        );
+        assert_ne!(
+            resolved_cell.receipt_sha256, resolved.receipt_sha256,
+            "changing E must change v2 R"
+        );
+    }
+}

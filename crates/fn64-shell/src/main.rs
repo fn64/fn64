@@ -2729,12 +2729,19 @@ mod game {
                             .as_ref()
                             .map(|p| p.active_write_once_sequences.clone())
                             .unwrap_or_default();
-                        fn64_session::save_states::SaveStatePolicy::default()
+                        let mut policy = fn64_session::save_states::SaveStatePolicy::default()
                             .with_mod_profile(fn64_session::save_states::ModProfileStatePolicy {
                                 receipt_sha256: receipt,
                                 simulation_policy_sha256: sim,
                             })
-                            .with_active_write_once_sequences(active_write_once)
+                            .with_active_write_once_sequences(active_write_once);
+                        if let Some(ext_digest) = resolved_mod_profile
+                            .as_ref()
+                            .and_then(|p| p.extension_digest)
+                        {
+                            policy = policy.with_extension_digest(*ext_digest.as_bytes());
+                        }
+                        policy
                     } else {
                         fn64_session::save_states::SaveStatePolicy::default()
                     };
@@ -2887,6 +2894,24 @@ mod game {
                         );
                     }
                 }
+            }
+            #[cfg(all(feature = "wasm-extensions", not(fn64_game_linked)))]
+            if let Some(ext) = resolved_mod_profile
+                .as_mut()
+                .and_then(|resolved| resolved.extension.take())
+            {
+                let ext_prefix = ext.extension_digest.short_prefix();
+                let ext_owner = ext.owner_package.clone();
+                let (driver_config, adapter) = ext.into_runtime_parts();
+                fn64_abi::extension::install_extension(driver_config, adapter).unwrap_or_else(
+                    |error| {
+                        eprintln!("[fn64-shell] WASM extension activation refused: {error}");
+                        std::process::exit(2);
+                    },
+                );
+                println!(
+                    "[fn64-shell] wasm-extension: active owner={ext_owner} digest={ext_prefix}"
+                );
             }
             #[cfg(not(fn64_game_linked))]
             let observed_store_dir = if knobs.is_attended()

@@ -13,6 +13,7 @@ use fn64_rom_intake::PatchFormat;
 use fn64_ui::SettingScope;
 use sha2::{Digest, Sha256};
 
+use super::extension::{ExtensionDigest, DOMAIN_MOD_RECEIPT_V2, DOMAIN_MOD_SIM_V2};
 use super::manifest::{Permission, ProfileSettingValue, SemVerTriple};
 use crate::memory_rules::MemoryRulesFormat;
 
@@ -139,6 +140,14 @@ impl CanonicalEncoder {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
 
+    pub fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    pub fn write_u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
     pub fn write_i64(&mut self, v: i64) {
         self.buf.extend_from_slice(&v.to_be_bytes());
     }
@@ -217,7 +226,21 @@ pub struct SimPolicyInput<'a> {
 
 /// Compute `S` (`fn64.mod.sim.v1`).
 pub fn compute_sim_policy_digest(input: &SimPolicyInput<'_>) -> ProfileSimPolicyDigest {
-    let mut enc = CanonicalEncoder::new(DOMAIN_MOD_SIM_V1);
+    compute_sim_policy_digest_with_extension(input, None)
+}
+
+/// Compute `S` (`fn64.mod.sim.v1` when `extension_digest` is `None`, or
+/// `fn64.mod.sim.v2` with `E` appended when `Some`). Never alters v1 hashes.
+pub fn compute_sim_policy_digest_with_extension(
+    input: &SimPolicyInput<'_>,
+    extension_digest: Option<ExtensionDigest>,
+) -> ProfileSimPolicyDigest {
+    let domain = if extension_digest.is_some() {
+        DOMAIN_MOD_SIM_V2
+    } else {
+        DOMAIN_MOD_SIM_V1
+    };
+    let mut enc = CanonicalEncoder::new(domain);
     enc.write_digest(input.source_sha256.as_bytes());
     enc.write_digest(input.derived_sha256.as_bytes());
     enc.write_array_len(input.patch_tuples.len());
@@ -237,6 +260,9 @@ pub fn compute_sim_policy_digest(input: &SimPolicyInput<'_>) -> ProfileSimPolicy
     }
     enc.write_str(save_chip_token(input.save_chip));
     enc.write_str(tv_type_token(input.tv_type));
+    if let Some(ext) = extension_digest {
+        enc.write_digest(ext.as_bytes());
+    }
     let (hash, _) = enc.finish_sha256();
     ProfileSimPolicyDigest::from_bytes(hash)
 }
@@ -293,7 +319,21 @@ pub struct ReceiptInput<'a> {
 
 /// Compute `R` (`fn64.mod.receipt.v1`) and return `(R, canonical_receipt_bytes)`.
 pub fn compute_profile_receipt(input: &ReceiptInput<'_>) -> (ProfileReceiptDigest, Vec<u8>) {
-    let mut enc = CanonicalEncoder::new(DOMAIN_MOD_RECEIPT_V1);
+    compute_profile_receipt_with_extension(input, None)
+}
+
+/// Compute `R` (`fn64.mod.receipt.v1` when `extension_digest` is `None`, or
+/// `fn64.mod.receipt.v2` with `E` appended when `Some`). Never alters v1 hashes.
+pub fn compute_profile_receipt_with_extension(
+    input: &ReceiptInput<'_>,
+    extension_digest: Option<ExtensionDigest>,
+) -> (ProfileReceiptDigest, Vec<u8>) {
+    let domain = if extension_digest.is_some() {
+        DOMAIN_MOD_RECEIPT_V2
+    } else {
+        DOMAIN_MOD_RECEIPT_V1
+    };
+    let mut enc = CanonicalEncoder::new(domain);
     enc.write_str(input.schema);
     enc.write_str(input.id);
     enc.write_digest(input.source_sha256.as_bytes());
@@ -364,13 +404,19 @@ pub fn compute_profile_receipt(input: &ReceiptInput<'_>) -> (ProfileReceiptDiges
         }
     }
 
+    if let Some(ext) = extension_digest {
+        enc.write_digest(ext.as_bytes());
+    }
+
     let (hash, bytes) = enc.finish_sha256();
     (ProfileReceiptDigest::from_bytes(hash), bytes)
 }
 
 /// Recompute `R` directly from stored `receipt.bin` / approval bytes.
 pub fn recompute_receipt_digest(canonical_bytes: &[u8]) -> Option<ProfileReceiptDigest> {
-    if !canonical_bytes.starts_with(DOMAIN_MOD_RECEIPT_V1) {
+    if !canonical_bytes.starts_with(DOMAIN_MOD_RECEIPT_V1)
+        && !canonical_bytes.starts_with(DOMAIN_MOD_RECEIPT_V2)
+    {
         return None;
     }
     let digest: [u8; 32] = Sha256::digest(canonical_bytes).into();

@@ -47,8 +47,9 @@ use super::meta::{
 };
 use super::profile::SaveStatePolicy;
 use super::{
-    files, restore_session, settle_for, LoadableState, SaveStateError, StateFileError,
-    MAX_FILE_BYTES,
+    files, prepare_extension_restore_from_meta, restore_session_with_extension,
+    settle_for_with_extension, ExtensionCheckpoint, LoadableState, PreparedExtensionRestore,
+    SaveStateError, StateFileError, MAX_FILE_BYTES,
 };
 use fn64_runtime::multiplayer::CONTROLLER_PORT_COUNT;
 use sha2::{Digest, Sha256};
@@ -576,12 +577,33 @@ impl UndoRing {
         safety_meta: SlotMeta,
         before_apply_backup: impl FnOnce(&LoadableState) -> Result<(), E>,
     ) -> Result<UndoEntry, UndoLoadError<E>> {
-        self.load_with_capture(
+        self.load_with_undo_and_extension(target, None, safety_meta, before_apply_backup)
+    }
+
+    /// Extension-aware [`Self::load_with_undo`] carrying a pre-validated
+    /// [`PreparedExtensionRestore`] for the target state and capturing the
+    /// live extension checkpoint alongside the post-settlement safety snapshot.
+    pub fn load_with_undo_and_extension<E>(
+        &mut self,
+        target: LoadableState,
+        target_extension: Option<PreparedExtensionRestore>,
+        safety_meta: SlotMeta,
+        before_apply_backup: impl FnOnce(&LoadableState) -> Result<(), E>,
+    ) -> Result<UndoEntry, UndoLoadError<E>> {
+        settle_for_with_extension(&target, target_extension.as_ref())
+            .map_err(UndoLoadError::Restore)?;
+        self.renumber_if_needed();
+        let staged = self.run_restore_transaction(
             target,
+            target_extension,
+            StackKind::Undo,
             safety_meta,
-            fn64_abi::save_state::capture,
+            fn64_abi::save_state::capture_with_extension,
             before_apply_backup,
-        )
+        )?;
+        let entry = staged.entry.clone();
+        self.commit_load(staged);
+        Ok(entry)
     }
 
     /// Same as [`Self::load_with_undo`] with an injectable safety-capture
@@ -593,13 +615,16 @@ impl UndoRing {
         capture_safety: impl FnOnce() -> Result<Vec<u8>, SaveStateError>,
         before_apply_backup: impl FnOnce(&LoadableState) -> Result<(), E>,
     ) -> Result<UndoEntry, UndoLoadError<E>> {
-        settle_for(&target).map_err(UndoLoadError::Restore)?;
+        settle_for_with_extension(&target, None).map_err(UndoLoadError::Restore)?;
         self.renumber_if_needed();
         let staged = self.run_restore_transaction(
             target,
+            None,
             StackKind::Undo,
             safety_meta,
-            capture_safety,
+            move || {
+                capture_safety().map(|bytes| (bytes, fn64_abi::extension::current_checkpoint()))
+            },
             before_apply_backup,
         )?;
         let entry = staged.entry.clone();
@@ -615,7 +640,12 @@ impl UndoRing {
         safety_meta: SlotMeta,
         save_files: impl SaveFiles<Error = E>,
     ) -> Result<UndoOutcome, UndoLoadError<E>> {
-        self.undo_load_with_capture(safety_meta, fn64_abi::save_state::capture, save_files)
+        self.step_history(
+            StackKind::Undo,
+            safety_meta,
+            fn64_abi::save_state::capture_with_extension,
+            save_files,
+        )
     }
 
     /// Same as [`Self::undo_load`] with an injectable safety-capture function
@@ -623,10 +653,17 @@ impl UndoRing {
     pub fn undo_load_with_capture<E>(
         &mut self,
         safety_meta: SlotMeta,
-        capture_safety: impl FnMut() -> Result<Vec<u8>, SaveStateError>,
+        mut capture_safety: impl FnMut() -> Result<Vec<u8>, SaveStateError>,
         save_files: impl SaveFiles<Error = E>,
     ) -> Result<UndoOutcome, UndoLoadError<E>> {
-        self.step_history(StackKind::Undo, safety_meta, capture_safety, save_files)
+        self.step_history(
+            StackKind::Undo,
+            safety_meta,
+            move || {
+                capture_safety().map(|bytes| (bytes, fn64_abi::extension::current_checkpoint()))
+            },
+            save_files,
+        )
     }
 
     /// Step forward to the newest redo entry this session can take, moving the replaced live
@@ -636,7 +673,12 @@ impl UndoRing {
         safety_meta: SlotMeta,
         save_files: impl SaveFiles<Error = E>,
     ) -> Result<UndoOutcome, UndoLoadError<E>> {
-        self.redo_load_with_capture(safety_meta, fn64_abi::save_state::capture, save_files)
+        self.step_history(
+            StackKind::Redo,
+            safety_meta,
+            fn64_abi::save_state::capture_with_extension,
+            save_files,
+        )
     }
 
     /// Same as [`Self::redo_load`] with an injectable safety-capture function
@@ -644,10 +686,17 @@ impl UndoRing {
     pub fn redo_load_with_capture<E>(
         &mut self,
         safety_meta: SlotMeta,
-        capture_safety: impl FnMut() -> Result<Vec<u8>, SaveStateError>,
+        mut capture_safety: impl FnMut() -> Result<Vec<u8>, SaveStateError>,
         save_files: impl SaveFiles<Error = E>,
     ) -> Result<UndoOutcome, UndoLoadError<E>> {
-        self.step_history(StackKind::Redo, safety_meta, capture_safety, save_files)
+        self.step_history(
+            StackKind::Redo,
+            safety_meta,
+            move || {
+                capture_safety().map(|bytes| (bytes, fn64_abi::extension::current_checkpoint()))
+            },
+            save_files,
+        )
     }
 
     /// Step along `source` (`Undo` -> store replaced on `Redo`, or `Redo` ->
@@ -657,7 +706,7 @@ impl UndoRing {
         &mut self,
         source: StackKind,
         safety_meta: SlotMeta,
-        mut capture_safety: impl FnMut() -> Result<Vec<u8>, SaveStateError>,
+        mut capture_safety: impl FnMut() -> Result<(Vec<u8>, Option<ExtensionCheckpoint>), SaveStateError>,
         mut save_files: impl SaveFiles<Error = E>,
     ) -> Result<UndoOutcome, UndoLoadError<E>> {
         let dest = match source {
@@ -684,9 +733,18 @@ impl UndoRing {
                     match error {
                         StateFileError::OtherFormat { .. }
                         | StateFileError::MemoryRulesMismatch
-                        | StateFileError::ModProfileMismatch => unrestorable += 1,
+                        | StateFileError::ModProfileMismatch
+                        | StateFileError::ExtensionMismatch => unrestorable += 1,
                         _ => damaged += 1,
                     }
+                    reason = error.to_string();
+                    continue;
+                }
+            };
+            let prepared_extension = match prepare_extension_restore_from_meta(&meta, &self.policy) {
+                Ok(prep) => prep,
+                Err(error) => {
+                    unrestorable += 1;
                     reason = error.to_string();
                     continue;
                 }
@@ -700,7 +758,10 @@ impl UndoRing {
                         .check(&target)
                         .map_err(UndoLoadError::BeforeApply)
                 })
-                .and_then(|()| settle_for(&target).map_err(UndoLoadError::Restore));
+                .and_then(|()| {
+                    settle_for_with_extension(&target, prepared_extension.as_ref())
+                        .map_err(UndoLoadError::Restore)
+                });
             let attempt = ready.and_then(|()| {
                 // Entries keep their order but not always their number, and one
                 // that went bad leaves the stack.
@@ -712,6 +773,7 @@ impl UndoRing {
                 }
                 self.run_restore_transaction(
                     target,
+                    prepared_extension,
                     dest,
                     safety_meta.clone(),
                     &mut capture_safety,
@@ -778,14 +840,16 @@ impl UndoRing {
     fn run_restore_transaction<E>(
         &mut self,
         target: LoadableState,
+        target_extension: Option<PreparedExtensionRestore>,
         dest: StackKind,
         mut safety_meta: SlotMeta,
-        capture_safety: impl FnOnce() -> Result<Vec<u8>, SaveStateError>,
+        capture_safety: impl FnOnce() -> Result<(Vec<u8>, Option<ExtensionCheckpoint>), SaveStateError>,
         before_apply_backup: impl FnOnce(&LoadableState) -> Result<(), E>,
     ) -> Result<StagedEntry, UndoLoadError<E>> {
         let mut staged: Option<StagedEntry> = None;
-        let result = restore_session(target, |state| {
-            let captured = capture_safety().map_err(HookError::SafetyCapture)?;
+        let result = restore_session_with_extension(target, target_extension, |state| {
+            let (captured, captured_extension) =
+                capture_safety().map_err(HookError::SafetyCapture)?;
             if safety_meta.saved_at_unix_ms.is_none() {
                 safety_meta.saved_at_unix_ms = now_unix_ms();
             }
@@ -793,13 +857,14 @@ impl UndoRing {
                 safety_meta.play_time_secs = Some(fn64_abi::sim_time() / MASTER_CLOCK_HZ);
             }
             // Capture the active memory-rules manifest digest, WriteOnce
-            // fired latches, and mod-profile policy AFTER settlement, at the
-            // exact instant `captured` was snapshotted, so any WriteOnce that
-            // fired during settlement is recorded in the safety entry and will
-            // not re-fire on undo.
+            // fired latches, mod-profile policy, and 340-byte extension
+            // checkpoint AFTER settlement, at the exact instant `captured` was
+            // snapshotted, so any WriteOnce or extension event that fired during
+            // settlement is recorded in the safety entry.
             safety_meta = safety_meta
                 .with_live_memory_rules()
-                .with_mod_profile(self.policy.mod_profile);
+                .with_mod_profile(self.policy.mod_profile)
+                .with_extension_checkpoint(captured_extension);
             let written = self
                 .stage_write(dest, safety_meta, &captured)
                 .map_err(HookError::SafetyStore)?;

@@ -1,0 +1,17 @@
+[package]
+name = "fn64-extension-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust capability-scoped, metered WebAssembly extension validator and deterministic interpreter (Tier 3 M4)."
+
+[dependencies]
+# Pinned release with defaults off: eager validation + translation, integer
+# core only, deterministic mode, portable loop dispatch, no WAT/WASI/SIMD/memory64.
+wasmi = { version = "=2.0.6", default-features = false, features = ["stable", "std", "validate", "deterministic", "portable-dispatch"] }
+# Matching wasmparser pin shared with wasmi 2.0.6 for pre-allocation structural
+# admission before compilation or instantiation.
+wasmparser = { version = "=0.228.0", default-features = false, features = ["std", "validate", "features"] }
+sha2 = "0.10"
+thiserror.workspace = true

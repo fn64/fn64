@@ -1250,6 +1250,7 @@ pub fn teardown_and_reset_session() -> fn64_runtime::SessionTeardownSummary {
     crate::ai_stages::reset_for_session();
     crate::vi::reset_for_session();
     crate::memory_rules::reset_for_session();
+    crate::extension::reset_for_session();
     crate::system::reset_for_session();
     crate::pi::reset_device_advance_census_for_session();
     fn64_runtime::timing_census::reset_for_session();
@@ -2408,6 +2409,11 @@ mod simulation_digest {
         if let Some(rules_digest) = crate::memory_rules::active_simulation_rules_digest() {
             state.field(&rules_digest);
             state.field(&crate::memory_rules::fired_write_once_sequence_numbers());
+        }
+        // Complete 340-byte extension checkpoint exists ONLY when a WASM
+        // extension is armed; unarmed runs keep the exact byte-identical digest.
+        if let Some(ext_checkpoint) = crate::extension::capture_checkpoint_bytes_if_armed() {
+            state.field(&ext_checkpoint);
         }
         // The next fetch can stall on a tag, and `CACHE` Index Load Tag reads it.
         #[cfg(feature = "recomp-rs")]

@@ -887,7 +887,7 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
 
     let pending_vi_framebuffer =
         with_executor(|exec| exec.vi().next_framebuffer.map(RdramAddr::offset));
-    let (events, overlays) = with_host(|host| {
+    let (events, overlays, committed_polls) = with_host(|host| {
         let pending_pi = host.pending_pi_completions.front().copied();
         let pending_si = host.pending_si_completion;
         let sp_memory = host
@@ -921,6 +921,7 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
         );
         let mut raw_save_operations = Vec::new();
         let mut raw_controller_operations = Vec::new();
+        let mut raw_committed_polls = Vec::new();
         let fabric = &mut host.device_fabric;
         let sections = &mut host.sections;
         let pending_pi_completions = &host.pending_pi_completions;
@@ -988,6 +989,7 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                         );
                         raw_save_operations.extend(observations.save_operations);
                         raw_controller_operations.extend(observations.controller_operations);
+                        raw_committed_polls.extend(observations.committed_polls);
                         raw_save_operations.extend(pi_dma.take_save_operations());
                     },
                     |_, image| crate::si::gate_pif_execution(image),
@@ -1011,6 +1013,7 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                         );
                         raw_save_operations.extend(observations.save_operations);
                         raw_controller_operations.extend(observations.controller_operations);
+                        raw_committed_polls.extend(observations.committed_polls);
                         raw_save_operations.extend(pi_dma.take_save_operations());
                     },
                     |_, image| crate::si::gate_pif_execution(image),
@@ -1229,7 +1232,7 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                 }
             }
         }
-        (events, overlays)
+        (events, overlays, raw_committed_polls)
     });
 
     #[cfg(feature = "recomp-rs")]
@@ -1239,8 +1242,9 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
         note_dma_overlay_load(rom_start, dest_vram, len);
     }
     let mut committed_vi_ticks = 0u32;
+    let mut presentations = Vec::new();
     if !events.is_empty() {
-        let (vi_ticks, presentations) = with_executor(|exec| {
+        let (vi_ticks, collected_presentations) = with_executor(|exec| {
             // Interleaving closed here: checkpoint suspend -> PI/SI byte
             // commit, AI drain, or VI mode/framebuffer latch -> device state
             // current -> MI source -> OS message -> later coroutine resume.
@@ -1337,9 +1341,36 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
         });
         committed_vi_ticks = vi_ticks;
         crate::vi::note_retrace_ticks(vi_ticks);
+        presentations = collected_presentations;
+    }
+
+    if !crate::extension::has_installed_extension() {
         for (presentation, retrace_at) in presentations {
             crate::task_dispatch::present_render_backend(presentation, retrace_at);
             crate::memory_rules::execute_on_vi_boundary(retrace_at);
+        }
+    } else if !presentations.is_empty() || !committed_polls.is_empty() {
+        // Dispatch after all host, fabric, and executor borrows are released.
+        // Merge committed polls and VI presentations by emulated cycle, stable
+        // within kind, with poll strictly before VI on same-cycle ties.
+        let mut poll_iter = committed_polls.into_iter().peekable();
+        let mut vi_iter = presentations.into_iter().peekable();
+        loop {
+            let take_poll = match (poll_iter.peek(), vi_iter.peek()) {
+                (Some(poll), Some((_, retrace_at))) => poll.at.get() <= retrace_at.get(),
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if take_poll {
+                if let Some(poll) = poll_iter.next() {
+                    crate::extension::execute_on_poll_boundary(poll.at, poll.pads);
+                }
+            } else if let Some((presentation, retrace_at)) = vi_iter.next() {
+                crate::task_dispatch::present_render_backend(presentation, retrace_at);
+                crate::memory_rules::execute_on_vi_boundary(retrace_at);
+                crate::extension::execute_on_vi_boundary(retrace_at);
+            }
         }
     }
     committed_vi_ticks

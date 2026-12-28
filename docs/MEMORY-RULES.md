@@ -140,8 +140,16 @@ value = "0x0001"
 ### Offline-Only & Lane Restrictions
 
 - **Refused in netplay and online rooms:** combining `--memory-rules` with
-  `--netplay-*` or `--room-link` fails closed at startup, and the ABI refuses
-  activating memory rules and netplay simultaneously.
+  `--netplay-*` or `--room-link` fails closed at startup, and the ABI enforces
+  a bidirectional netplay interlock covering both M1 memory rules and M4 WASM
+  extensions (`fn64_abi::memory_rules::set_netplay_session_active` <->
+  `fn64_abi::extension::install_extension`).
+- **Shared coherent snapshot/commit helpers (Tier 3 M4):** M1 exposes
+  crate-private coherent RDRAM snapshot and single-effect write helpers plus
+  mutator span overlap checks to `fn64_abi::extension` so VI-boundary extension
+  snapshots run strictly after M1 rules and extension writes share the same
+  GPU sync/invalidation and `WriterChannel::HostAbi` journal path (see
+  [WASM-EXTENSIONS](WASM-EXTENSIONS.md)).
 - **Refused in linked builds:** `--memory-rules` requires an unlinked
   `runtime-rom` build.
 - **Bypasses cached unpatched AOT builds:** launches with `--memory-rules`

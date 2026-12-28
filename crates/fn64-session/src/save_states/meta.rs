@@ -6,6 +6,7 @@
 //! so the drawer can scan all four cards without inflating RDRAM. Legacy
 //! `fn64stat` files written before metadata existed still decode cleanly.
 
+use super::extension::{ExtensionCheckpoint, EXTENSION_CHECKPOINT_LEN};
 use super::profile::ModProfileStatePolicy;
 use super::{
     decode_v1_payload, StateFileError, FORMAT_VERSION, MAGIC, MAX_FILE_BYTES, MAX_PAYLOAD_BYTES,
@@ -33,12 +34,14 @@ const FLAG_THUMBNAIL: u8 = 1 << 2;
 const FLAG_MEMORY_RULES_DIGEST: u8 = 1 << 3;
 const FLAG_MEMORY_RULES_FIRED: u8 = 1 << 4;
 const FLAG_MOD_PROFILE: u8 = 1 << 5;
+const FLAG_EXTENSION_CHECKPOINT: u8 = 1 << 6;
 const KNOWN_FLAGS: u8 = FLAG_SAVED_AT
     | FLAG_PLAY_TIME
     | FLAG_THUMBNAIL
     | FLAG_MEMORY_RULES_DIGEST
     | FLAG_MEMORY_RULES_FIRED
-    | FLAG_MOD_PROFILE;
+    | FLAG_MOD_PROFILE
+    | FLAG_EXTENSION_CHECKPOINT;
 
 /// Bounds what a damaged file can make metadata scanning read or allocate.
 const MAX_META_BYTES: u32 = 256 * 1024;
@@ -101,6 +104,9 @@ pub struct SlotMeta {
     /// bit 5 when a mod profile is active (`None` for unprofiled sessions for
     /// zero wire delta).
     pub mod_profile: Option<ModProfileStatePolicy>,
+    /// Deterministic 340-byte WASM extension checkpoint carried in flag bit 6
+    /// (legal only alongside bit 5; omitted when unarmed for zero wire delta).
+    pub extension_checkpoint: Option<ExtensionCheckpoint>,
 }
 
 impl SlotMeta {
@@ -116,11 +122,20 @@ impl SlotMeta {
             memory_rules_digest: None,
             memory_rules_fired_sequences: Vec::new(),
             mod_profile: None,
+            extension_checkpoint: None,
         }
     }
 
     pub fn with_mod_profile(mut self, mod_profile: Option<ModProfileStatePolicy>) -> Self {
         self.mod_profile = mod_profile;
+        self
+    }
+
+    pub fn with_extension_checkpoint(
+        mut self,
+        checkpoint: Option<ExtensionCheckpoint>,
+    ) -> Self {
+        self.extension_checkpoint = checkpoint;
         self
     }
 
@@ -173,6 +188,13 @@ pub(super) fn encode_meta(meta: &SlotMeta) -> Vec<u8> {
     if meta.mod_profile.is_some() {
         flags |= FLAG_MOD_PROFILE;
     }
+    if meta.extension_checkpoint.is_some() {
+        assert!(
+            meta.mod_profile.is_some(),
+            "extension checkpoint flag bit 6 requires mod_profile flag bit 5"
+        );
+        flags |= FLAG_EXTENSION_CHECKPOINT;
+    }
     let mut out = Vec::new();
     out.push(META_FORMAT_VERSION);
     out.push(flags);
@@ -207,6 +229,9 @@ pub(super) fn encode_meta(meta: &SlotMeta) -> Vec<u8> {
     if let Some(profile) = meta.mod_profile {
         out.extend_from_slice(&profile.receipt_sha256);
         out.extend_from_slice(&profile.simulation_policy_sha256);
+    }
+    if let Some(cp) = meta.extension_checkpoint {
+        out.extend_from_slice(&cp.encode());
     }
     out
 }
@@ -299,6 +324,20 @@ pub(super) fn decode_meta(mut bytes: &[u8]) -> Result<SlotMeta, StateFileError> 
         None
     };
 
+    let extension_checkpoint = if flags & FLAG_EXTENSION_CHECKPOINT != 0 {
+        if flags & FLAG_MOD_PROFILE == 0 {
+            return Err(StateFileError::Damaged);
+        }
+        let (raw, rest) = bytes
+            .split_first_chunk::<EXTENSION_CHECKPOINT_LEN>()
+            .ok_or(StateFileError::Damaged)?;
+        bytes = rest;
+        let cp = ExtensionCheckpoint::decode(raw).map_err(|_| StateFileError::Damaged)?;
+        Some(cp)
+    } else {
+        None
+    };
+
     if !bytes.is_empty() {
         return Err(StateFileError::Damaged);
     }
@@ -309,6 +348,7 @@ pub(super) fn decode_meta(mut bytes: &[u8]) -> Result<SlotMeta, StateFileError> 
         memory_rules_digest,
         memory_rules_fired_sequences,
         mod_profile,
+        extension_checkpoint,
     })
 }
 
@@ -470,6 +510,7 @@ pub(super) fn read_opened_file_meta(
             memory_rules_digest: None,
             memory_rules_fired_sequences: Vec::new(),
             mod_profile: None,
+            extension_checkpoint: None,
         });
     }
     Err(StateFileError::NotAState)
@@ -564,6 +605,7 @@ pub(super) fn verify_opened_file_integrity_and_meta(
             memory_rules_digest: None,
             memory_rules_fired_sequences: Vec::new(),
             mod_profile: None,
+            extension_checkpoint: None,
         };
         return Ok((meta, state_checksum));
     }

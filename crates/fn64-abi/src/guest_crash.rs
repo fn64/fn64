@@ -90,6 +90,40 @@ pub(crate) fn reset_for_session() {
     LAST_PANIC_SITE.with(|site| site.borrow_mut().take());
 }
 
+/// Record a non-coroutine host-side fatal fault (such as a trapped WASM
+/// extension event) into `SESSION_CRASH` so no subsequent step or virtual-time
+/// advance can resume the guest with a silently disabled module.
+pub(crate) fn record_session_fault(export: &'static str, message: String) {
+    let (device_time, vi_field) = crate::HOST
+        .try_with(|host| {
+            host.try_borrow()
+                .ok()
+                .map(|host| (host.device_fabric.now(), host.device_fabric.vi_field()))
+        })
+        .ok()
+        .flatten()
+        .map_or((None, None), |(time, field)| (Some(time), Some(field)));
+    let report = GuestCrashReport {
+        export,
+        message,
+        location: None,
+        backtrace: None,
+        guest_thread: crate::ACTIVE_THREAD_ID
+            .try_with(std::cell::Cell::get)
+            .ok()
+            .flatten(),
+        device_time,
+        vi_field,
+    };
+    let _ = SESSION_CRASH.try_with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            if slot.is_none() {
+                *slot = Some(report);
+            }
+        }
+    });
+}
+
 /// Record panic locations and backtraces for [`GuestCrashReport`]. Opt-in:
 /// a host that owns its own panic hook (corpus-reel exits from inside its
 /// hook) keeps full control. The previous hook still runs after recording.

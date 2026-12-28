@@ -26,6 +26,9 @@ pub struct SaveStatePolicy {
     /// to the active enabled `WriteOnce` rule sequence numbers in the live
     /// rule group.
     pub active_write_once_sequences: Option<BTreeSet<u64>>,
+    /// Present only when a WASM extension (`fn64.mod-profile.v2`) is armed.
+    /// Unarmed sessions leave this `None` and omit bit 6 for zero wire delta.
+    pub extension_digest: Option<[u8; 32]>,
 }
 
 impl SaveStatePolicy {
@@ -36,6 +39,11 @@ impl SaveStatePolicy {
 
     pub fn with_active_write_once_sequences(mut self, seqs: BTreeSet<u64>) -> Self {
         self.active_write_once_sequences = Some(seqs);
+        self
+    }
+
+    pub fn with_extension_digest(mut self, extension_digest: [u8; 32]) -> Self {
+        self.extension_digest = Some(extension_digest);
         self
     }
 }
@@ -77,5 +85,10 @@ pub fn validate_slot_meta_policy(
             return Err(StateFileError::MemoryRulesMismatch);
         }
     }
+    super::extension::validate_extension_checkpoint_policy(
+        meta.extension_checkpoint.as_ref(),
+        policy.extension_digest,
+        false,
+    )?;
     Ok(())
 }

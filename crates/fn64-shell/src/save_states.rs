@@ -332,11 +332,14 @@ mod session {
     use super::*;
     use crate::save_file::ControllerPakFile;
     use fn64_boot_harness::pinned_dir::{Access, PinnedDir, Staged};
+    #[cfg(test)]
+    use fn64_session::save_states::capture_session;
     use fn64_session::save_states::{
-        capture_session, check_save_state_policy, InGameSaves, LoadableState,
-        ModProfileStatePolicy, SaveBlocker, SaveFiles, SaveStateError, SaveStatePolicy, SlotMeta,
-        SlotSummary, StateFileError, StateSlots, StatesLock, StatesLockError, UndoOutcome,
-        UndoRing, MASTER_CLOCK_HZ,
+        capture_session_with_extension, check_save_state_policy,
+        prepare_extension_restore_from_meta, InGameSaves, LoadableState, ModProfileStatePolicy,
+        SaveBlocker, SaveFiles, SaveStateError, SaveStatePolicy, SlotMeta, SlotSummary,
+        StateFileError, StateSlots, StatesLock, StatesLockError, UndoOutcome, UndoRing,
+        MASTER_CLOCK_HZ,
     };
     use std::error::Error;
     use std::ffi::{OsStr, OsString};
@@ -531,8 +534,8 @@ mod session {
             self.finish();
             self.board
                 .set_pending_slot(Some((slot, PendingSlotOp::Saving)));
-            match capture_session() {
-                Ok(payload) => {
+            match capture_session_with_extension() {
+                Ok((payload, extension_checkpoint)) => {
                     let saved_at = SystemTime::now();
                     let play_time_secs = Some(fn64_abi::sim_time() / MASTER_CLOCK_HZ);
                     let meta = SlotMeta::from_system_time(
@@ -541,7 +544,8 @@ mod session {
                         thumbnail.as_ref().map(Thumbnail::to_slot_thumbnail),
                     )
                     .with_live_memory_rules()
-                    .with_mod_profile(self.slots.policy().mod_profile);
+                    .with_mod_profile(self.slots.policy().mod_profile)
+                    .with_extension_checkpoint(extension_checkpoint);
                     let board_slot = BoardSlot {
                         saved_at,
                         play_time_secs,
@@ -790,14 +794,17 @@ mod session {
         ) -> Result<Option<String>, Box<dyn Error>> {
             let (meta, raw) = self.slots.read_with_meta(session_slot(slot))?;
             check_save_state_policy(&meta, self.slots.policy())?;
+            let prepared_extension =
+                prepare_extension_restore_from_meta(&meta, self.slots.policy())?;
             let state = LoadableState::decode(&raw)?;
             let loaded_saves = InGameSaves::of(&state);
             let mut files = self.player_save_files();
             state.check()?;
             files.check(&state)?;
             let mod_profile = self.slots.policy().mod_profile;
-            self.undo.load_with_undo(
+            self.undo.load_with_undo_and_extension(
                 state,
+                prepared_extension,
                 safety_meta(safety_thumbnail, mod_profile),
                 |next| files.back_up(next),
             )?;
@@ -1020,6 +1027,8 @@ mod session {
                     | StateFileError::OtherFormat { .. }
                     | StateFileError::OtherRom
                     | StateFileError::MemoryRulesMismatch
+                    | StateFileError::ModProfileMismatch
+                    | StateFileError::ExtensionMismatch
                     | StateFileError::Damaged
             );
         }

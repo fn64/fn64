@@ -777,9 +777,13 @@ fn sync_armed_flag(engine: &MemoryRuleEngine) {
 
 /// Mark whether this thread is running an online netplay session.
 ///
-/// Refuses to enter netplay if any memory rule group is installed, and while
-/// active prevents any memory rule group from being installed or enabled.
+/// Refuses to enter netplay if any memory rule group or WASM extension is
+/// installed, and while active prevents any memory rule group or WASM
+/// extension from being installed or enabled.
 pub fn set_netplay_session_active(active: bool) -> Result<(), MemoryRuleError> {
+    if active && crate::extension::has_installed_extension() {
+        return Err(MemoryRuleError::DisallowedInNetplay);
+    }
     MEMORY_RULES_ENGINE.with(|cell| {
         let mut engine = cell.borrow_mut();
         if active && engine.group.is_some() {
@@ -787,6 +791,33 @@ pub fn set_netplay_session_active(active: bool) -> Result<(), MemoryRuleError> {
         }
         engine.netplay_active = active;
         Ok(())
+    })
+}
+
+/// Whether this thread is currently marked as an online netplay session.
+pub(crate) fn is_netplay_session_active() -> bool {
+    MEMORY_RULES_ENGINE.with(|cell| cell.borrow().netplay_active)
+}
+
+/// Whether `[start, end)` overlaps any installed M1 mutating rule span
+/// (including disabled, predicated, or KSEG-aliased rules).
+pub(crate) fn writer_spans_overlap_m1(start: u32, end: u32) -> bool {
+    if start >= end {
+        return false;
+    }
+    MEMORY_RULES_ENGINE.with(|cell| {
+        let engine = cell.borrow();
+        let Some(group) = engine.group.as_ref() else {
+            return false;
+        };
+        group.rules().iter().any(|rule| {
+            if !rule.action.mutates_simulation() {
+                return false;
+            }
+            let r_start = rule.address.physical();
+            let r_end = rule.address.end_physical(rule.width);
+            start < r_end && r_start < end
+        })
     })
 }
 
@@ -855,7 +886,9 @@ fn validate_group_against_live_session(group: &MemoryRuleGroup) -> Result<(), Me
         }
         let start = rule.address.physical();
         let end = rule.address.end_physical(rule.width);
-        if is_executable_physical_range(start, end) {
+        if is_executable_physical_range(start, end)
+            || crate::extension::effect_writers_overlap(start, end)
+        {
             return Err(MemoryRuleError::ExecutableAddressNotAllowed {
                 rule_id: rule.rule_id.clone(),
                 physical_start: start,
@@ -1012,6 +1045,26 @@ pub fn last_execution_report() -> Option<ViBoundaryExecutionReport> {
 pub(crate) fn reset_for_session() {
     MEMORY_RULES_ARMED.with(|flag| flag.set(false));
     MEMORY_RULES_ENGINE.with(|cell| *cell.borrow_mut() = MemoryRuleEngine::default());
+}
+
+/// Crate-private typed coherent RDRAM snapshot shared by M1 rules and M4
+/// extension VI cell snapshots.
+pub(crate) fn snapshot_coherent_rdram(
+    address: RdramRuleAddress,
+    width: MemoryRuleWidth,
+) -> Result<u16, MemoryRuleError> {
+    read_coherent_rdram(address, width)
+}
+
+/// Crate-private single-effect coherent RDRAM commit shared by M1 rules and M4
+/// extension VI effect writes.
+pub(crate) fn commit_single_coherent_rdram_write(
+    owner_id: &str,
+    address: RdramRuleAddress,
+    width: MemoryRuleWidth,
+    value: u16,
+) -> Result<(), MemoryRuleError> {
+    write_coherent_rdram(owner_id, address, width, value)
 }
 
 fn read_coherent_rdram(

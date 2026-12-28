@@ -1446,6 +1446,21 @@ save-state metadata bit 5 (`FLAG_MOD_PROFILE`) enforcing exact `D`/`R`/`S` and
 M1 latch compatibility without altering unprofiled save-state bytes, netplay
 fingerprints, ROM shelf entries, or AOT native builds.
 
+**Capability-scoped metered WASM extensions (Tier 3 M4).** Opt-in shell builds
+(`--features wasm-extensions`; zero new dependencies in default builds; see
+[WASM-EXTENSIONS](WASM-EXTENSIONS.md)) add `fn64-extension-host` (pure-Rust
+pinned `wasmi` + `wasmparser` integer-core validator and metered interpreter)
+and `fn64.mod-profile.v2`, binding canonical extension digest `E`
+(`fn64.extension.v1`) into v2 `S`/`R`. `fn64-abi::extension` owns a
+simulation-thread-only typed driver slot (zero `extern "C"` additions) that
+runs committed live controller polls and VI boundaries strictly after M1 rules
+with `50,000` fuel/event, `128` host calls, `64` cells, `16` effects, and
+host-confirmed non-executable data ranges. Armed save states carry exact
+340-byte checkpoints in `SlotMeta` bit 6 (`FLAG_EXTENSION_CHECKPOINT`, legal
+only with bit 5, keeping ABI `FORMAT_VERSION` unchanged while refusing bare
+capture/restore), fold the checkpoint into `simulation_state_digest()` only
+when armed, and enforce a bidirectional offline-only netplay interlock.
+
 The typed-Rust windowed shell requires `FN64_BOOT_CONTEXT` to name the
 out-of-tree header-handoff observation for the exact ROM. It resolves thread
 0 from that context's entry PC rather than from section-table position and

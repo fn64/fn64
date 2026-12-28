@@ -163,10 +163,22 @@ fn mark_timeout(pif_ram: &mut [u8; 64], cursor: usize) {
     pif_ram[cursor + 1] |= PIF_CHANNEL_TIMEOUT;
 }
 
+/// One committed live standard-controller PIF read walk captured after
+/// `commit_authoritative_poll` succeeds.
+///
+/// Each port slot is `0` when absent from this poll, or `(1 << 32) | word_be`
+/// where `word_be` is the four actual Joybus response bytes in big-endian order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommittedControllerPollObservation {
+    pub(crate) at: Cycles,
+    pub(crate) pads: [u64; 4],
+}
+
 #[derive(Default)]
 pub(crate) struct PifExecutionObservations {
     pub(crate) save_operations: Vec<fn64_runtime::SaveOperationEvent>,
     pub(crate) controller_operations: Vec<fn64_runtime::ControllerOperationEvent>,
+    pub(crate) committed_polls: Vec<CommittedControllerPollObservation>,
 }
 
 impl PifExecutionObservations {
@@ -540,6 +552,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
         return;
     }
     let mut executed_reads = fn64_runtime::ControllerPortSet::empty();
+    let mut poll_pads = [0u64; 4];
     let mut port = 0usize;
     let mut cursor = 0usize;
     while cursor < PIF_CONTROLLER_CONTROL && port < PIF_JOYBUS_CHANNELS {
@@ -645,6 +658,10 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                             },
                         };
                         pif_ram[rx_off..next].copy_from_slice(&response);
+                        if !input.is_boot_capture() {
+                            poll_pads[port] =
+                                (1u64 << 32) | u64::from(u32::from_be_bytes(response));
+                        }
                         observations.record_controller(
                             now,
                             port,
@@ -1003,6 +1020,14 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
         u64::from(executed_reads.bits().count_ones()),
     );
     commit_authoritative_poll(executed_reads, now);
+    if !executed_reads.is_empty() {
+        observations
+            .committed_polls
+            .push(CommittedControllerPollObservation {
+                at: now,
+                pads: poll_pads,
+            });
+    }
 }
 
 pub(crate) fn execute_controller_pif<R: fn64_runtime::RomStorage>(
@@ -1452,7 +1477,6 @@ pub(crate) fn take_hle_stepped_before_wait() -> bool {
 }
 
 /// True when an authoritative controller input source is currently installed.
-#[cfg(feature = "recomp-rs")]
 pub(crate) fn authoritative_controller_input_installed() -> bool {
     AUTHORITATIVE_POLLS.with_borrow(Option::is_some)
 }

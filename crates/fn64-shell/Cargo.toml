@@ -18,6 +18,9 @@ default = ["runtime-rom"]
 # linked build never calls it; `--no-default-features` also keeps
 # `fn64-session` (and the `fn64-abi` features it needs) out of that build.
 runtime-rom = ["dep:fn64-session", "dep:fn64-cpu-runtime"]
+# Opt-in capability-scoped, fuel-metered WebAssembly extension host (Tier 3 M4).
+# Zero dependencies in the default build.
+wasm-extensions = ["runtime-rom", "dep:fn64-extension-host"]
 # RT64 static backend passthrough (FN64_RENDER=rt64 at runtime needs the
 # backend compiled in). Same shape as oot-boot's feature.
 rt64 = ["fn64-render-rt64/rt64"]
@@ -44,6 +47,7 @@ fn64-abi = { path = "../fn64-abi" }
 fn64-boot-harness = { path = "../fn64-boot-harness", default-features = false }
 fn64-rom-intake = { path = "../fn64-rom-intake" }
 fn64-session = { path = "../fn64-session", optional = true }
+fn64-extension-host = { path = "../fn64-extension-host", optional = true }
 # Counts the compiled blocks a trial start entered (src/game/trial.rs).
 fn64-cpu-runtime = { path = "../fn64-cpu-runtime", default-features = false, features = ["aot-runtime"], optional = true }
 # Platform-agnostic multi-title app core: title registry, standalone-vs-library

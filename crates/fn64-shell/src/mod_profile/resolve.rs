@@ -9,6 +9,7 @@ use std::str::FromStr as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use fn64_abi::extension::HostConfirmedDataRange;
 use fn64_abi::memory_rules::{
     MemoryRule, MemoryRuleAction, MemoryRuleError, MemoryRuleGroup, MAX_RULES_PER_GROUP,
 };
@@ -29,6 +30,9 @@ use fn64_ui::{
 };
 use sha2::{Digest, Sha256};
 
+use super::extension::{
+    find_manifest_extension, resolve_extension, ExtensionDigest, ResolvedExtension,
+};
 #[cfg(fn64_runtime_rom)]
 use super::manifest::load_manifest_with_dir;
 use super::manifest::{
@@ -38,11 +42,11 @@ use super::manifest::{
 };
 use super::preview::{ModProfilePackagePreview, ModProfilePatchPreview, ModProfilePreview};
 use super::receipt::{
-    compute_pack_tree_digest, compute_profile_receipt, compute_sim_policy_digest, encode_hex_32,
-    recompute_receipt_digest, CanonicalPatchTuple, DerivedRomDigest, PackTreeDigest, PackTreeEntry,
-    ProfileReceiptDigest, ProfileSimPolicyDigest, ReceiptInput, ReceiptPackRecord,
-    ReceiptPackageRecord, ReceiptPatchRecord, ReceiptRulesRecord, ReceiptSettingRecord,
-    SimPolicyInput, SourceRomDigest,
+    compute_pack_tree_digest, compute_profile_receipt_with_extension,
+    compute_sim_policy_digest_with_extension, encode_hex_32, recompute_receipt_digest,
+    CanonicalPatchTuple, DerivedRomDigest, PackTreeDigest, PackTreeEntry, ProfileReceiptDigest,
+    ProfileSimPolicyDigest, ReceiptInput, ReceiptPackRecord, ReceiptPackageRecord,
+    ReceiptPatchRecord, ReceiptRulesRecord, ReceiptSettingRecord, SimPolicyInput, SourceRomDigest,
 };
 use crate::cli::RenderBackendKind;
 use crate::memory_rules::{parse_memory_rules_bytes, MemoryRulesFileError, MAX_RULE_FILE_BYTES};
@@ -96,6 +100,14 @@ pub enum ModProfileError {
     },
     #[error("mod profile declares a texture pack, which requires the wgpu renderer (active/requested: `{renderer}`)")]
     TexturePackRequiresWgpu { renderer: &'static str },
+    #[error("mod profile declares a WASM extension, but this build was compiled without `--features wasm-extensions`")]
+    WasmExtensionsFeatureDisabled,
+    #[error("package `{package}` WASM extension `{path}`: {detail}")]
+    Extension {
+        package: String,
+        path: String,
+        detail: String,
+    },
     #[error("package `{package}` permission mismatch: declared [{declared}], required [{required}]")]
     PermissionMismatch {
         package: String,
@@ -295,6 +307,8 @@ pub struct ResolvedModProfile {
     pub expected_m1_rules_digest: Option<[u8; 32]>,
     pub rule_sequence_map: Vec<RuleSequenceMapping>,
     pub texture_pack: Option<ResolvedTexturePack>,
+    pub extension: Option<ResolvedExtension>,
+    pub extension_digest: Option<ExtensionDigest>,
     pub sim_policy_sha256: ProfileSimPolicyDigest,
     pub receipt_sha256: ProfileReceiptDigest,
     pub canonical_receipt_bytes: Vec<u8>,
@@ -838,6 +852,7 @@ pub fn resolve_mod_profile(
         source,
         outer_paths,
         render_backend,
+        &[],
         |derived| {
             let prepared = fn64_session::PreparedRom::discover(
                 &derived.bytes,
@@ -927,6 +942,33 @@ pub fn resolve_mod_profile_with(
     render_backend: RenderBackendKind,
     discover: impl FnOnce(&NormalizedRomImage) -> Result<DiscoveredDerivedRom, ModProfileError>,
 ) -> Result<ResolvedModProfile, ModProfileError> {
+    resolve_mod_profile_with_ranges(
+        manifest,
+        manifest_dir,
+        rom_path,
+        profile_path,
+        source,
+        outer_paths,
+        render_backend,
+        &[],
+        discover,
+    )
+}
+
+/// Same as [`resolve_mod_profile_with`], supplying explicit host-confirmed
+/// non-executable RDRAM data ranges for `fn64.mod-profile.v2` extension cells.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_mod_profile_with_ranges(
+    manifest: ModProfileManifest,
+    manifest_dir: &Path,
+    rom_path: &Path,
+    profile_path: &Path,
+    source: NormalizedRomImage,
+    outer_paths: &ProfilePaths,
+    render_backend: RenderBackendKind,
+    confirmed_data_ranges: &[HostConfirmedDataRange],
+    discover: impl FnOnce(&NormalizedRomImage) -> Result<DiscoveredDerivedRom, ModProfileError>,
+) -> Result<ResolvedModProfile, ModProfileError> {
     let manifest_dir_handle =
         PinnedDirHandle::open_root(manifest_dir, &manifest_dir.display().to_string())?;
     resolve_mod_profile_with_handle(
@@ -937,6 +979,7 @@ pub fn resolve_mod_profile_with(
         source,
         outer_paths,
         render_backend,
+        confirmed_data_ranges,
         discover,
     )
 }
@@ -950,8 +993,15 @@ fn resolve_mod_profile_with_handle(
     source: NormalizedRomImage,
     outer_paths: &ProfilePaths,
     render_backend: RenderBackendKind,
+    confirmed_data_ranges: &[HostConfirmedDataRange],
     discover: impl FnOnce(&NormalizedRomImage) -> Result<DiscoveredDerivedRom, ModProfileError>,
 ) -> Result<ResolvedModProfile, ModProfileError> {
+    // Mode check: if any package declares an extension and the feature is off,
+    // reject immediately at preview before opening any payload.
+    if find_manifest_extension(&manifest).is_some() && !cfg!(feature = "wasm-extensions") {
+        return Err(ModProfileError::WasmExtensionsFeatureDisabled);
+    }
+
     // Mode check: if any package declares a texture pack, wgpu must be selected.
     let has_texture_pack = manifest.packages.iter().any(|p| p.texture_pack.is_some());
     if has_texture_pack && render_backend != RenderBackendKind::Wgpu {
@@ -1248,6 +1298,28 @@ fn resolve_mod_profile_with_handle(
         resolved_pack = Some(pack);
     }
 
+    // Step 7b: Resolve optional v2 WASM extension (feature-gated, admitted,
+    // compiled eagerly without instantiation, range-verified).
+    let resolved_extension =
+        if let Some((ext_pkg_idx, ext_pkg, ext_decl)) = find_manifest_extension(&manifest) {
+            pkg_required_perms[ext_pkg_idx].extend(ext_decl.required_permissions());
+            let m1_slice = memory_rules
+                .as_ref()
+                .map(MemoryRuleGroup::rules)
+                .unwrap_or(&[]);
+            Some(resolve_extension(
+                manifest_dir_handle,
+                ext_pkg,
+                ext_decl,
+                derived_sha256,
+                m1_slice,
+                confirmed_data_ranges,
+            )?)
+        } else {
+            None
+        };
+    let extension_digest = resolved_extension.as_ref().map(|e| e.extension_digest);
+
     // Step 8: Enforce exact permission set equality per package (no missing or surplus grants).
     for (pkg_idx, pkg) in manifest.packages.iter().enumerate() {
         if pkg.permissions != pkg_required_perms[pkg_idx] {
@@ -1276,15 +1348,18 @@ fn resolve_mod_profile_with_handle(
         })
         .collect();
 
-    let sim_policy_sha256 = compute_sim_policy_digest(&SimPolicyInput {
-        source_sha256,
-        derived_sha256,
-        patch_tuples: &patch_tuples,
-        active_title_simulation_digest,
-        active_m1_rules_digest: expected_m1_rules_digest,
-        save_chip: discovered.save_chip,
-        tv_type: discovered.tv_type,
-    });
+    let sim_policy_sha256 = compute_sim_policy_digest_with_extension(
+        &SimPolicyInput {
+            source_sha256,
+            derived_sha256,
+            patch_tuples: &patch_tuples,
+            active_title_simulation_digest,
+            active_m1_rules_digest: expected_m1_rules_digest,
+            save_chip: discovered.save_chip,
+            tv_type: discovered.tv_type,
+        },
+        extension_digest,
+    );
 
     let mut receipt_packages = Vec::with_capacity(manifest.packages.len());
     let mut step_cursor = 0usize;
@@ -1362,16 +1437,19 @@ fn resolve_mod_profile_with_handle(
         });
     }
 
-    let (receipt_sha256, canonical_receipt_bytes) = compute_profile_receipt(&ReceiptInput {
-        schema: &manifest.schema,
-        id: manifest.id.as_str(),
-        source_sha256,
-        source_len: source_len as u64,
-        derived_sha256,
-        derived_len: derived_image.bytes.len() as u64,
-        sim_policy_sha256,
-        packages: &receipt_packages,
-    });
+    let (receipt_sha256, canonical_receipt_bytes) = compute_profile_receipt_with_extension(
+        &ReceiptInput {
+            schema: &manifest.schema,
+            id: manifest.id.as_str(),
+            source_sha256,
+            source_len: source_len as u64,
+            derived_sha256,
+            derived_len: derived_image.bytes.len() as u64,
+            sim_policy_sha256,
+            packages: &receipt_packages,
+        },
+        extension_digest,
+    );
 
     let child_root = child_profile_root(outer_paths, source_sha256, receipt_sha256);
     let child_paths = ProfilePaths::resolve(Some(&child_root));
@@ -1398,9 +1476,16 @@ fn resolve_mod_profile_with_handle(
     if resolved_pack.is_some() {
         effect_classes.push("hd-textures(presentation)");
     }
+    if all_permissions.contains(&Permission::EffectWrite) {
+        effect_classes.push("wasm-extension(write)");
+    } else if resolved_extension.is_some() {
+        effect_classes.push("wasm-extension(observe)");
+    }
 
     let already_approved =
         check_receipt_approved(outer_paths, receipt_sha256, &canonical_receipt_bytes)?;
+
+    let extension_preview = resolved_extension.as_ref().map(|e| e.preview.clone());
 
     let preview = ModProfilePreview {
         profile_id: manifest.id.to_string(),
@@ -1418,6 +1503,7 @@ fn resolve_mod_profile_with_handle(
         isolated_profile_root: child_root.clone(),
         isolated_save_path: save_path_for_sha(child_paths.saves_dir(), &derived_sha256.to_hex()),
         isolated_states_dir: child_paths.states_dir().join(derived_sha256.to_hex()),
+        extension: extension_preview,
         already_approved,
     };
 
@@ -1440,6 +1526,8 @@ fn resolve_mod_profile_with_handle(
         expected_m1_rules_digest,
         rule_sequence_map,
         texture_pack: resolved_pack,
+        extension: resolved_extension,
+        extension_digest,
         sim_policy_sha256,
         receipt_sha256,
         canonical_receipt_bytes,

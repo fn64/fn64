@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use fn64_rom_intake::PatchFormat;
 use serde::Deserialize;
 
+use super::extension::{
+    parse_extension_decl, ExtensionDecl, RawExtension, MOD_PROFILE_SCHEMA_V2,
+};
 use crate::memory_rules::MemoryRulesFormat;
 
 pub const MOD_PROFILE_SCHEMA_V1: &str = "fn64.mod-profile.v1";
@@ -26,7 +29,10 @@ pub const MAX_TEXTURE_PACKS: usize = 1;
 pub const MAX_REL_PATH_BYTES: usize = 240;
 pub const MAX_REL_PATH_COMPONENTS: usize = 8;
 
-/// Closed permission capability token for v1 mod profiles.
+/// Closed permission capability token for v1 and v2 mod profiles.
+///
+/// The four extension permissions (`event.vi`, `event.poll`, `snapshot.cells`,
+/// `effect.write`) are admitted ONLY in `fn64.mod-profile.v2` manifests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Permission {
     ImagePatch,
@@ -35,6 +41,10 @@ pub enum Permission {
     MemoryRead,
     MemoryWrite,
     TexturesPresent,
+    EventVi,
+    EventPoll,
+    SnapshotCells,
+    EffectWrite,
 }
 
 impl Permission {
@@ -46,7 +56,23 @@ impl Permission {
             Self::MemoryRead => "memory.read",
             Self::MemoryWrite => "memory.write",
             Self::TexturesPresent => "textures.present",
+            Self::EventVi => "event.vi",
+            Self::EventPoll => "event.poll",
+            Self::SnapshotCells => "snapshot.cells",
+            Self::EffectWrite => "effect.write",
         }
+    }
+
+    pub const fn is_v1_allowed(self) -> bool {
+        matches!(
+            self,
+            Self::ImagePatch
+                | Self::SettingsSimulation
+                | Self::SettingsPresentation
+                | Self::MemoryRead
+                | Self::MemoryWrite
+                | Self::TexturesPresent
+        )
     }
 
     pub fn from_token(token: &str) -> Option<Self> {
@@ -57,6 +83,10 @@ impl Permission {
             "memory.read" => Some(Self::MemoryRead),
             "memory.write" => Some(Self::MemoryWrite),
             "textures.present" => Some(Self::TexturesPresent),
+            "event.vi" => Some(Self::EventVi),
+            "event.poll" => Some(Self::EventPoll),
+            "snapshot.cells" => Some(Self::SnapshotCells),
+            "effect.write" => Some(Self::EffectWrite),
             _ => None,
         }
     }
@@ -963,6 +993,7 @@ pub struct PackageDecl {
     pub settings: Vec<SettingOverrideDecl>,
     pub memory_rules: Vec<RulesDecl>,
     pub texture_pack: Option<TexturePackDecl>,
+    pub extension: Option<ExtensionDecl>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -987,7 +1018,9 @@ pub enum ManifestError {
     InvalidUtf8(#[from] std::str::Utf8Error),
     #[error("mod profile TOML parse error: {0}")]
     Toml(#[from] toml::de::Error),
-    #[error("unsupported mod profile schema `{found}` (expected `{MOD_PROFILE_SCHEMA_V1}`)")]
+    #[error(
+        "unsupported mod profile schema `{found}` (expected `{MOD_PROFILE_SCHEMA_V1}` or `{MOD_PROFILE_SCHEMA_V2}`)"
+    )]
     UnsupportedSchema { found: String },
     #[error("invalid identifier `{raw}` (must match ^[a-z][a-z0-9._-]{{0,63}}$)")]
     InvalidId { raw: String },
@@ -1059,6 +1092,30 @@ struct RawPackage {
     settings: Vec<RawSetting>,
     memory_rules: Vec<RawRules>,
     texture_pack: Option<RawPack>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProfileV2 {
+    schema: String,
+    id: String,
+    source_sha256: String,
+    output_sha256: String,
+    packages: Vec<RawPackageV2>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPackageV2 {
+    id: String,
+    version: String,
+    dependencies: Vec<RawDep>,
+    permissions: Vec<String>,
+    patches: Vec<RawPatch>,
+    settings: Vec<RawSetting>,
+    memory_rules: Vec<RawRules>,
+    texture_pack: Option<RawPack>,
+    extension: Option<RawExtension>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1163,7 +1220,12 @@ pub fn load_manifest_file(path: &Path) -> Result<ModProfileManifest, ManifestErr
     load_manifest_with_dir(path).map(|(manifest, _)| manifest)
 }
 
-/// Strictly parse and validate a `fn64.mod-profile.v1` manifest from UTF-8 bytes.
+/// Strictly parse and validate a `fn64.mod-profile.v1` or `fn64.mod-profile.v2`
+/// manifest from UTF-8 bytes.
+///
+/// Inspects `schema` first so v1 strictly rejects `extension` and v2
+/// permissions via closed `RawProfile`, while v2 deserializes via strict
+/// `RawProfileV2` requiring exactly one package owning one `extension`.
 pub fn parse_manifest_bytes(bytes: &[u8]) -> Result<ModProfileManifest, ManifestError> {
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(ManifestError::LimitExceeded {
@@ -1178,21 +1240,77 @@ pub fn parse_manifest_bytes(bytes: &[u8]) -> Result<ModProfileManifest, Manifest
     let value: toml::Value = toml::from_str(text)?;
     check_toml_nesting(&value, 1)?;
 
-    let raw: RawProfile = toml::from_str(text)?;
-    if raw.schema != MOD_PROFILE_SCHEMA_V1 {
-        return Err(ManifestError::UnsupportedSchema { found: raw.schema });
-    }
-    let id = ProfileId::parse(&raw.id)?;
-    let source_sha256 = parse_sha256_hex(&raw.source_sha256)?;
-    let output_sha256 = parse_sha256_hex(&raw.output_sha256)?;
+    let schema = value
+        .as_table()
+        .and_then(|t| t.get("schema"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or("");
 
-    if raw.packages.is_empty() {
+    let (is_v2, raw_schema, raw_id, raw_source, raw_output, raw_packages): (
+        bool,
+        String,
+        String,
+        String,
+        String,
+        Vec<RawPackageV2>,
+    ) = if schema == MOD_PROFILE_SCHEMA_V2 {
+        let raw: RawProfileV2 = toml::from_str(text)?;
+        (
+            true,
+            raw.schema,
+            raw.id,
+            raw.source_sha256,
+            raw.output_sha256,
+            raw.packages,
+        )
+    } else if schema == MOD_PROFILE_SCHEMA_V1 {
+        let raw: RawProfile = toml::from_str(text)?;
+        let projected = raw
+            .packages
+            .into_iter()
+            .map(|p| RawPackageV2 {
+                id: p.id,
+                version: p.version,
+                dependencies: p.dependencies,
+                permissions: p.permissions,
+                patches: p.patches,
+                settings: p.settings,
+                memory_rules: p.memory_rules,
+                texture_pack: p.texture_pack,
+                extension: None,
+            })
+            .collect();
+        (
+            false,
+            raw.schema,
+            raw.id,
+            raw.source_sha256,
+            raw.output_sha256,
+            projected,
+        )
+    } else {
+        // Still validate full TOML structure when `schema` is missing/wrong type
+        // so malformed manifests report clean parse errors or UnsupportedSchema.
+        let _: RawProfile = toml::from_str(text)?;
+        return Err(ManifestError::UnsupportedSchema {
+            found: schema.to_owned(),
+        });
+    };
+
+    let id = ProfileId::parse(&raw_id)?;
+    let source_sha256 = parse_sha256_hex(&raw_source)?;
+    let output_sha256 = parse_sha256_hex(&raw_output)?;
+
+    if raw_packages.is_empty() {
         return Err(ManifestError::EmptyPackages);
     }
-    if raw.packages.len() > MAX_PACKAGES {
+    if raw_packages.len() > MAX_PACKAGES {
         return Err(ManifestError::LimitExceeded {
             item: "packages".into(),
-            constraint: format!("package count {} exceeds limit {MAX_PACKAGES}", raw.packages.len()),
+            constraint: format!(
+                "package count {} exceeds limit {MAX_PACKAGES}",
+                raw_packages.len()
+            ),
         });
     }
 
@@ -1201,9 +1319,10 @@ pub fn parse_manifest_bytes(bytes: &[u8]) -> Result<ModProfileManifest, Manifest
     let mut total_settings = 0usize;
     let mut total_rules = 0usize;
     let mut total_packs = 0usize;
+    let mut total_extensions = 0usize;
 
-    let mut packages = Vec::with_capacity(raw.packages.len());
-    for raw_pkg in raw.packages {
+    let mut packages = Vec::with_capacity(raw_packages.len());
+    for raw_pkg in raw_packages {
         let pkg_id = ProfileId::parse(&raw_pkg.id)?;
         let pkg_id_str = pkg_id.as_str().to_owned();
         let version = SemVerTriple::parse(&raw_pkg.version)?;
@@ -1239,13 +1358,13 @@ pub fn parse_manifest_bytes(bytes: &[u8]) -> Result<ModProfileManifest, Manifest
 
         let mut permissions = BTreeSet::new();
         for perm_str in raw_pkg.permissions {
-            let perm = Permission::from_token(&perm_str).ok_or_else(|| {
-                ManifestError::InvalidItem {
+            let perm = Permission::from_token(&perm_str)
+                .filter(|p| is_v2 || p.is_v1_allowed())
+                .ok_or_else(|| ManifestError::InvalidItem {
                     package: pkg_id_str.clone(),
                     item: format!("permissions.{perm_str}"),
                     constraint: "unknown permission token".into(),
-                }
-            })?;
+                })?;
             if !permissions.insert(perm) {
                 return Err(ManifestError::InvalidItem {
                     package: pkg_id_str.clone(),
@@ -1374,6 +1493,20 @@ pub fn parse_manifest_bytes(bytes: &[u8]) -> Result<ModProfileManifest, Manifest
             }
         };
 
+        let extension = match raw_pkg.extension {
+            None => None,
+            Some(raw_ext) => {
+                total_extensions += 1;
+                if total_extensions > 1 {
+                    return Err(ManifestError::LimitExceeded {
+                        item: pkg_id_str,
+                        constraint: "fn64.mod-profile.v2 allows at most one package owning an extension".into(),
+                    });
+                }
+                Some(parse_extension_decl(&pkg_id, output_sha256, raw_ext)?)
+            }
+        };
+
         packages.push(PackageDecl {
             id: pkg_id,
             version,
@@ -1383,10 +1516,24 @@ pub fn parse_manifest_bytes(bytes: &[u8]) -> Result<ModProfileManifest, Manifest
             settings,
             memory_rules,
             texture_pack,
+            extension,
         });
     }
 
-    if total_patches == 0 && total_settings == 0 && total_rules == 0 && total_packs == 0 {
+    if is_v2 && total_extensions != 1 {
+        return Err(ManifestError::InvalidItem {
+            package: id.to_string(),
+            item: "extension".into(),
+            constraint: "fn64.mod-profile.v2 requires exactly one package owning one extension".into(),
+        });
+    }
+
+    if total_patches == 0
+        && total_settings == 0
+        && total_rules == 0
+        && total_packs == 0
+        && total_extensions == 0
+    {
         return Err(ManifestError::EmptyProfile);
     }
     if total_patches == 0 && source_sha256 != output_sha256 {
@@ -1396,7 +1543,7 @@ pub fn parse_manifest_bytes(bytes: &[u8]) -> Result<ModProfileManifest, Manifest
     validate_package_graph(&packages)?;
 
     Ok(ModProfileManifest {
-        schema: raw.schema,
+        schema: raw_schema,
         id,
         source_sha256,
         output_sha256,

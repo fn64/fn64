@@ -2242,6 +2242,7 @@ fn memory_rules_save_state_header_has_zero_delta_when_inactive_and_enforces_matc
         memory_rules_digest: Some(digest_a),
         memory_rules_fired_sequences: vec![1, 5],
         mod_profile: None,
+        extension_checkpoint: None,
     };
     slots
         .write_with_meta(StateSlot::One, &plain_meta, b"plain-payload")
@@ -2406,6 +2407,7 @@ fn mod_profile_save_state_bit5_enforces_receipt_sim_policy_and_zero_unprofiled_d
         memory_rules_digest: None,
         memory_rules_fired_sequences: Vec::new(),
         mod_profile: None,
+        extension_checkpoint: None,
     };
 
     // Unprofiled encoding must keep bit 5 clear and omit R/S bytes completely.
@@ -2678,5 +2680,191 @@ fn confined_undo_reload_enumerates_and_reads_from_same_pinned_dir_after_path_swa
             assert_eq!(entry.seq, 1);
             assert_eq!(payload, state_1);
         }
+    });
+}
+
+#[test]
+fn extension_checkpoint_bit6_wire_encoding_and_policy_gates() {
+    let profile = ModProfileStatePolicy {
+        receipt_sha256: [0x11; 32],
+        simulation_policy_sha256: [0x22; 32],
+    };
+    let mut cp = ExtensionCheckpoint::initial([0x33; 32]);
+    cp.vi_ordinal = 9;
+    cp.poll_ordinal = 12;
+    cp.polls_since_vi = 2;
+    cp.event_digest = [0x44; 32];
+    cp.fired_effect_mask = 0x0001;
+    cp.state_words[0] = 0x1234_5678;
+
+    // 1. Round-trip bit 5 + bit 6 metadata.
+    let meta = SlotMeta::from_system_time(SystemTime::now(), Some(42), None)
+        .with_mod_profile(Some(profile))
+        .with_extension_checkpoint(Some(cp));
+    let encoded = encode_file_with_meta(ROM, &meta, b"payload");
+    let (decoded_meta, payload) = decode_file_with_meta(ROM, &encoded).expect("decode v2 + bit 6");
+    assert_eq!(payload, b"payload");
+    assert_eq!(decoded_meta.mod_profile, Some(profile));
+    assert_eq!(decoded_meta.extension_checkpoint, Some(cp));
+
+    // 2. Unarmed meta omits bit 6 and stays byte-identical to M2 encoding.
+    let unarmed = SlotMeta::from_system_time(SystemTime::now(), Some(42), None)
+        .with_mod_profile(Some(profile));
+    let unarmed_bytes = meta::encode_meta(&unarmed);
+    assert_eq!(unarmed_bytes[1] & (1 << 6), 0);
+    let armed_bytes = meta::encode_meta(&meta);
+    assert_eq!(armed_bytes.len(), unarmed_bytes.len() + EXTENSION_CHECKPOINT_LEN);
+    assert_eq!(armed_bytes[1] & (1 << 6), 1 << 6);
+
+    // 3. Bit 6 without bit 5 must be rejected as Damaged.
+    let mut orphan_bit6 = Vec::new();
+    orphan_bit6.push(1u8); // META_FORMAT_VERSION
+    orphan_bit6.push(1u8 << 6); // bit 6 without bit 5
+    orphan_bit6.extend_from_slice(&cp.encode());
+    assert!(matches!(
+        meta::decode_meta(&orphan_bit6),
+        Err(StateFileError::Damaged)
+    ));
+
+    // 4. Policy mismatch checks (both-sided presence and digest E equality).
+    let policy_armed = SaveStatePolicy::default()
+        .with_mod_profile(profile)
+        .with_extension_digest([0x33; 32]);
+    let policy_unarmed = SaveStatePolicy::default().with_mod_profile(profile);
+    let policy_wrong_e = SaveStatePolicy::default()
+        .with_mod_profile(profile)
+        .with_extension_digest([0x99; 32]);
+
+    assert!(validate_slot_meta_policy(&decoded_meta, None, &policy_armed).is_ok());
+    assert!(matches!(
+        validate_slot_meta_policy(&decoded_meta, None, &policy_unarmed),
+        Err(StateFileError::ExtensionMismatch)
+    ));
+    assert!(matches!(
+        validate_slot_meta_policy(&unarmed, None, &policy_armed),
+        Err(StateFileError::ExtensionMismatch)
+    ));
+    assert!(matches!(
+        validate_slot_meta_policy(&decoded_meta, None, &policy_wrong_e),
+        Err(StateFileError::ExtensionMismatch)
+    ));
+}
+
+#[test]
+fn extension_armed_session_capture_restore_undo_redo_and_bare_refusal() {
+    use fn64_abi::extension::{
+        install_extension, ExtensionAdapterFault, ExtensionDriverConfig, ExtensionEventInput,
+        ExtensionEventOutput, ExtensionRuntimeAdapter,
+    };
+
+    struct CounterExt;
+    impl ExtensionRuntimeAdapter for CounterExt {
+        fn on_event(
+            &mut self,
+            input: &ExtensionEventInput<'_>,
+        ) -> Result<ExtensionEventOutput, ExtensionAdapterFault> {
+            let mut next = input.state;
+            next[0] = next[0].wrapping_add(1);
+            Ok(ExtensionEventOutput {
+                next_state: next,
+                emitted_effect: None,
+            })
+        }
+    }
+
+    on_session_thread(|| {
+        boot_with_eeprom();
+        let ext_digest = [0x77; 32];
+        let profile = ModProfileStatePolicy {
+            receipt_sha256: [0x11; 32],
+            simulation_policy_sha256: [0x22; 32],
+        };
+        let cfg = ExtensionDriverConfig {
+            extension_digest: ext_digest,
+            module_sha256: [0x88; 32],
+            allow_vi: true,
+            allow_poll: false,
+            allow_snapshot_cells: false,
+            allow_effect_write: false,
+            cells: Vec::new(),
+            effects: Vec::new(),
+            confirmed_data_ranges: Vec::new(),
+        };
+        install_extension(cfg, Box::new(CounterExt)).unwrap();
+
+        // Bare capture_session() MUST refuse when an extension is armed.
+        assert!(matches!(
+            capture_session(),
+            Err(SaveStateError::Incompatible(_))
+        ));
+
+        // Advance one VI so state[0] == 1, capture A.
+        fn64_abi::extension::try_execute_on_vi_boundary(fn64_runtime::EmulatedInstant::new(
+            1_562_500,
+        ))
+        .unwrap();
+        let (state_a, cp_a) = capture_session_with_extension().expect("capture A with extension");
+        let cp_a = cp_a.expect("armed capture returns checkpoint");
+        assert_eq!(cp_a.vi_ordinal, 1);
+        assert_eq!(cp_a.state_words[0], 1);
+
+        // Bare LoadableState::restore() MUST refuse when armed.
+        let bare = LoadableState::decode(&state_a).unwrap();
+        assert!(matches!(
+            bare.restore(),
+            Err(SaveStateError::Incompatible(_))
+        ));
+
+        // Advance two more VIs so state[0] == 3.
+        fn64_abi::extension::try_execute_on_vi_boundary(fn64_runtime::EmulatedInstant::new(
+            3_125_000,
+        ))
+        .unwrap();
+        fn64_abi::extension::try_execute_on_vi_boundary(fn64_runtime::EmulatedInstant::new(
+            4_687_500,
+        ))
+        .unwrap();
+        let cp_b = fn64_abi::extension::current_checkpoint().unwrap();
+        assert_eq!(cp_b.vi_ordinal, 3);
+        assert_eq!(cp_b.state_words[0], 3);
+
+        // Load A through UndoRing::load_with_undo_and_extension, then Undo -> B, Redo -> A!
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = SaveStatePolicy::default()
+            .with_mod_profile(profile)
+            .with_extension_digest(ext_digest);
+        let mut ring = UndoRing::open_with_policy(tmp.path().join("undo"), ROM, policy.clone());
+        let meta_a = SlotMeta::from_system_time(SystemTime::now(), Some(1), None)
+            .with_mod_profile(Some(profile))
+            .with_extension_checkpoint(Some(cp_a));
+        let prep_a = prepare_extension_restore_from_meta(&meta_a, &policy).unwrap();
+        let load_a = LoadableState::decode(&state_a).unwrap();
+        ring.load_with_undo_and_extension(
+            load_a,
+            prep_a,
+            SlotMeta::default().with_mod_profile(Some(profile)),
+            |_| Ok::<(), std::io::Error>(()),
+        )
+        .expect("extension-aware load_with_undo succeeds");
+
+        assert_eq!(
+            fn64_abi::extension::current_checkpoint().unwrap(),
+            cp_a,
+            "checkpoint restored to A"
+        );
+
+        let ok_saves = |_: &LoadableState| Ok::<(), std::io::Error>(());
+        ring.undo_load(SlotMeta::default().with_mod_profile(Some(profile)), ok_saves)
+            .expect("undo restores pre-load extension checkpoint B");
+        let after_undo = fn64_abi::extension::current_checkpoint().unwrap();
+        assert_eq!(after_undo.vi_ordinal, 3);
+        assert_eq!(after_undo.state_words[0], 3);
+        assert_eq!(after_undo.event_digest, cp_b.event_digest);
+
+        ring.redo_load(SlotMeta::default().with_mod_profile(Some(profile)), ok_saves)
+            .expect("redo restores extension checkpoint A");
+        assert_eq!(fn64_abi::extension::current_checkpoint().unwrap(), cp_a);
+
+        fn64_abi::extension::clear_extension();
     });
 }

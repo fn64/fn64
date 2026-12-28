@@ -176,6 +176,7 @@ pub(super) fn note_dynamic_executed_block(
     }
     if !dynamic.disposition().is_newly_admitted()
         && !crate::memory_rules::has_installed_rules()
+        && !crate::extension::has_installed_extension()
     {
         return;
     }

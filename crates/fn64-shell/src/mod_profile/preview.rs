@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use super::extension::ModProfileExtensionPreview;
 use super::manifest::Permission;
 use super::receipt::{
     encode_hex_32, DerivedRomDigest, ProfileReceiptDigest, ProfileSimPolicyDigest, SourceRomDigest,
@@ -45,6 +46,7 @@ pub struct ModProfilePreview {
     pub isolated_profile_root: PathBuf,
     pub isolated_save_path: PathBuf,
     pub isolated_states_dir: PathBuf,
+    pub extension: Option<ModProfileExtensionPreview>,
     pub already_approved: bool,
 }
 
@@ -120,6 +122,45 @@ impl ModProfilePreview {
         }
         if !self.conflicts.is_empty() {
             out.push_str(&format!("  Conflicts  : {}\n", self.conflicts.join("; ")));
+        }
+        if let Some(ext) = &self.extension {
+            let mod_hex = encode_hex_32(&ext.module_sha256);
+            out.push_str(&format!(
+                "  Extension  : owner={} abi={} module={} ({}) E={} runtime={} policy=v{}\n",
+                ext.owner_package,
+                ext.abi,
+                &mod_hex[..12],
+                ext.path,
+                ext.extension_digest.short_prefix(),
+                ext.runtime_version,
+                ext.policy_version,
+            ));
+            out.push_str(&format!(
+                "    Events   : [{}]\n",
+                ext.events.join(", ")
+            ));
+            out.push_str(&format!(
+                "    Budgets  : fuel={}/event host_calls<={} puts<={} polls/VI<={}\n",
+                ext.fuel_per_event, ext.max_host_calls, ext.max_puts, ext.max_polls_per_vi
+            ));
+            if !ext.cell_spans.is_empty() {
+                let spans: Vec<String> = ext
+                    .cell_spans
+                    .iter()
+                    .map(|(id, start, end, w)| format!("#{id}:{start:#010x}..{end:#010x}({w})"))
+                    .collect();
+                out.push_str(&format!("    Cells    : {}\n", spans.join(", ")));
+            }
+            if !ext.effect_actions.is_empty() {
+                let actions: Vec<String> = ext
+                    .effect_actions
+                    .iter()
+                    .map(|(id, cell, start, end, act)| {
+                        format!("#{id}->cell#{cell}({start:#010x}..{end:#010x},{act})")
+                    })
+                    .collect();
+                out.push_str(&format!("    Effects  : {}\n", actions.join(", ")));
+            }
         }
         out.push_str(&format!(
             "  Save file  : {}\n",
