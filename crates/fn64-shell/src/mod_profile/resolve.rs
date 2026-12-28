@@ -700,15 +700,19 @@ pub fn materialize_approved_child_profile(
             path: states_path.clone(),
             detail: "existing child profile is missing required `states/` directory".into(),
         })?;
-    // Verify `states/profile.lock` (if present), `states/<D>/`, and
-    // `states/<D>/undo/` through pinned handles so symlinks cannot escape.
-    let states_lock_path = states_path.join("profile.lock");
-    let _ = states_handle
-        .open_regular_file_component("profile.lock", &states_lock_path.display().to_string())
-        .map_err(|e| ModProfileError::CorruptStoredArtifact {
-            path: states_lock_path,
-            detail: e.to_string(),
-        })?;
+    // Verify `states/<D>.lock` and legacy `states/profile.lock` (if present),
+    // `states/<D>/`, and `states/<D>/undo/` through pinned handles so symlinks
+    // cannot escape.
+    let per_game_lock_name = format!("{derived_hex}.lock");
+    for lock_name in [per_game_lock_name.as_str(), "profile.lock"] {
+        let states_lock_path = states_path.join(lock_name);
+        let _ = states_handle
+            .open_regular_file_component(lock_name, &states_lock_path.display().to_string())
+            .map_err(|e| ModProfileError::CorruptStoredArtifact {
+                path: states_lock_path,
+                detail: e.to_string(),
+            })?;
+    }
     let derived_states_path = states_path.join(&derived_hex);
     if let Some(derived_states_handle) = states_handle
         .open_subdir_component(&derived_hex, &derived_states_path.display().to_string())

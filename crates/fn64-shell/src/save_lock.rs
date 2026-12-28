@@ -413,4 +413,222 @@ mod tests {
         ));
         assert!(!in_use(&save));
     }
+
+    #[cfg(fn64_runtime_rom)]
+    mod per_game_profile_tests {
+        use super::*;
+        use crate::controller_pak::{open_for_session, ControllerPakFile, PortOnePak};
+        use crate::profile_paths::ProfilePaths;
+        use crate::save_file::save_path_for_sha;
+        use crate::save_states::locked_out;
+        use fn64_session::save_states::{StateSlot, StatesLock, StatesLockError};
+        use std::io::{BufRead as _, BufReader, Read as _};
+        use std::process::{Command, Stdio};
+
+        const ROM_A_BYTES: [u8; 32] = [0xAA; 32];
+        const ROM_B_BYTES: [u8; 32] = [0xBB; 32];
+        const ROM_A_HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const ROM_B_HEX: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        #[test]
+        fn two_instances_same_game_cannot_overwrite_save_and_report_clear_explanation() {
+            for save_type in [
+                SaveType::Eeprom4k,
+                SaveType::Eeprom16k,
+                SaveType::SramBanked,
+                SaveType::FlashRam,
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let profile = ProfilePaths::resolve(Some(root.path()));
+                std::fs::create_dir_all(profile.saves_dir()).unwrap();
+
+                let save_path = save_path_for_sha(profile.saves_dir(), ROM_A_HEX);
+                let lock_a = acquire(&save_path);
+                let mut cart_a = CartridgeFile::open(lock_a.save(), save_type).unwrap();
+                cart_a.write_from(0, b"FIRST123");
+                cart_a.flush().unwrap();
+
+                let (pak_a, mut pak_mem) =
+                    ControllerPakFile::open(profile.saves_dir(), ROM_A_HEX).unwrap();
+                let mut pak_img = pak_mem.raw_image().to_vec();
+                pak_img[0x4000] = 0x5A;
+                pak_a.write_image(&pak_img).unwrap();
+                pak_mem = fn64_runtime::ControllerPak::from_raw_image(pak_img.into_boxed_slice())
+                    .unwrap();
+                let _ = pak_mem.active_bank();
+
+                let states_a = StatesLock::acquire(&profile.states_dir(), ROM_A_BYTES).unwrap();
+
+                // Second copy targeting the SAME game on the SAME profile is refused on all three
+                // save surfaces with clear user-facing messages and never touches the first copy's data.
+                let cart_err = SaveLock::acquire_within(&save_path, Duration::ZERO).unwrap_err();
+                assert!(matches!(cart_err, SaveLockError::InUse));
+                assert_eq!(cart_err.to_string(), IN_USE);
+                assert!(in_use(&save_path));
+
+                let Ok(PortOnePak::PlayWithout { warning, .. }) =
+                    open_for_session(profile.saves_dir(), ROM_A_HEX, false)
+                else {
+                    panic!("second copy of same game must not mount locked Controller Pak");
+                };
+                assert!(warning.contains("another copy of fn64"), "{warning}");
+
+                let states_err =
+                    StatesLock::acquire(&profile.states_dir(), ROM_A_BYTES).unwrap_err();
+                assert!(matches!(states_err, StatesLockError::InUse));
+                let banner = locked_out(&states_err);
+                assert!(
+                    banner.contains("Another fn64 window is already running this game")
+                        && banner.contains("disabled here to protect your progress"),
+                    "{banner}"
+                );
+
+                // First copy's on-disk .sav and .p1.mpk remain byte-for-byte intact.
+                assert_eq!(&std::fs::read(&save_path).unwrap()[..8], b"FIRST123");
+                assert_eq!(std::fs::read(pak_a.path()).unwrap()[0x4000], 0x5A);
+
+                drop((states_a, pak_a, cart_a, lock_a));
+            }
+        }
+
+        #[test]
+        fn two_instances_different_games_on_one_profile_save_in_game_and_states_cleanly() {
+            let root = tempfile::tempdir().unwrap();
+            let profile = ProfilePaths::resolve(Some(root.path()));
+            std::fs::create_dir_all(profile.saves_dir()).unwrap();
+
+            let save_a_path = save_path_for_sha(profile.saves_dir(), ROM_A_HEX);
+            let save_b_path = save_path_for_sha(profile.saves_dir(), ROM_B_HEX);
+
+            // Both games open concurrently on the SAME profile.
+            let lock_a = acquire(&save_a_path);
+            let lock_b = acquire(&save_b_path);
+            let mut cart_a = CartridgeFile::open(lock_a.save(), SaveType::SramBanked).unwrap();
+            let mut cart_b = CartridgeFile::open(lock_b.save(), SaveType::FlashRam).unwrap();
+            let (pak_a, pak_a_mem) =
+                ControllerPakFile::open(profile.saves_dir(), ROM_A_HEX).unwrap();
+            let (pak_b, pak_b_mem) =
+                ControllerPakFile::open(profile.saves_dir(), ROM_B_HEX).unwrap();
+            let states_a = StatesLock::acquire(&profile.states_dir(), ROM_A_BYTES).unwrap();
+            let states_b = StatesLock::acquire(&profile.states_dir(), ROM_B_BYTES).unwrap();
+
+            // Both write cartridge saves, Controller Paks, and save-state slots while both are live.
+            cart_a.write_from(0, b"GAME_A!!");
+            cart_a.flush().unwrap();
+            cart_b.write_from(0, b"GAME_B!!");
+            cart_b.flush().unwrap();
+
+            let mut img_a = pak_a_mem.raw_image().to_vec();
+            img_a[0x4000] = 0x11;
+            pak_a.write_image(&img_a).unwrap();
+            let mut img_b = pak_b_mem.raw_image().to_vec();
+            img_b[0x4000] = 0x22;
+            pak_b.write_image(&img_b).unwrap();
+
+            let slots_a = states_a.slots();
+            let slots_b = states_b.slots();
+            slots_a.write(StateSlot::One, b"state-payload-A").unwrap();
+            slots_b.write(StateSlot::One, b"state-payload-B").unwrap();
+
+            assert_eq!(&std::fs::read(&save_a_path).unwrap()[..8], b"GAME_A!!");
+            assert_eq!(&std::fs::read(&save_b_path).unwrap()[..8], b"GAME_B!!");
+            assert_eq!(std::fs::read(pak_a.path()).unwrap()[0x4000], 0x11);
+            assert_eq!(std::fs::read(pak_b.path()).unwrap()[0x4000], 0x22);
+            assert_eq!(slots_a.read(StateSlot::One).unwrap(), b"state-payload-A");
+            assert_eq!(slots_b.read(StateSlot::One).unwrap(), b"state-payload-B");
+
+            drop((states_a, states_b, pak_a, pak_b, cart_a, cart_b, lock_a, lock_b));
+        }
+
+        const CRASH_PROFILE: &str = "SAVE_LOCK_CRASH_PROFILE";
+
+        #[test]
+        #[ignore = "child process for killed_first_holder_immediately_releases_per_game_os_locks"]
+        fn crash_holder_child() {
+            let Some(dir) = std::env::var_os(CRASH_PROFILE) else {
+                return;
+            };
+            let profile = ProfilePaths::resolve(Some(Path::new(&dir)));
+            let save_path = save_path_for_sha(profile.saves_dir(), ROM_A_HEX);
+            let lock = SaveLock::acquire(&save_path).expect("child save lock");
+            let mut cart = CartridgeFile::open(lock.save(), SaveType::Eeprom4k).expect("cart");
+            cart.write_from(0, b"HOLDER01");
+            cart.flush().expect("flush");
+            let _pak = ControllerPakFile::open(profile.saves_dir(), ROM_A_HEX).expect("child pak");
+            let _states =
+                StatesLock::acquire(&profile.states_dir(), ROM_A_BYTES).expect("child states");
+            println!("\nLOCKED");
+            let _ = std::io::stdin().read(&mut [0]);
+            unreachable!("parent kills child to simulate crash");
+        }
+
+        #[test]
+        fn killed_first_holder_immediately_releases_per_game_os_locks() {
+            let root = tempfile::tempdir().unwrap();
+            let profile = ProfilePaths::resolve(Some(root.path()));
+            std::fs::create_dir_all(profile.saves_dir()).unwrap();
+
+            let mut child = {
+                let _forks = crate::hold_test_forks();
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "save_lock::tests::per_game_profile_tests::crash_holder_child",
+                        "--ignored",
+                        "--nocapture",
+                    ])
+                    .env(CRASH_PROFILE, root.path())
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("spawn crash holder child")
+            };
+
+            let stdout = BufReader::new(child.stdout.take().unwrap());
+            let locked = stdout.lines().any(|line| line.unwrap() == "LOCKED");
+            assert!(locked, "child never signaled LOCKED");
+
+            let save_a = save_path_for_sha(profile.saves_dir(), ROM_A_HEX);
+            let save_b = save_path_for_sha(profile.saves_dir(), ROM_B_HEX);
+
+            // While child is alive: ROM A is locked on every surface; ROM B saves cleanly.
+            assert!(refused(&save_a));
+            assert!(matches!(
+                open_for_session(profile.saves_dir(), ROM_A_HEX, false),
+                Ok(PortOnePak::PlayWithout { .. })
+            ));
+            assert!(matches!(
+                StatesLock::acquire(&profile.states_dir(), ROM_A_BYTES),
+                Err(StatesLockError::InUse)
+            ));
+
+            let lock_b = acquire(&save_b);
+            let mut cart_b = CartridgeFile::open(lock_b.save(), SaveType::Eeprom4k).unwrap();
+            cart_b.write_from(0, b"OTHER_OK");
+            cart_b.flush().unwrap();
+            let states_b = StatesLock::acquire(&profile.states_dir(), ROM_B_BYTES).unwrap();
+            drop((states_b, cart_b, lock_b));
+
+            // Kill child hard (simulated crash): OS kernel releases every lock immediately.
+            child.kill().unwrap();
+            child.wait().unwrap();
+
+            let lock_a = acquire(&save_a);
+            let mut cart_a = CartridgeFile::open(lock_a.save(), SaveType::Eeprom4k).unwrap();
+            let mut prev = [0u8; 8];
+            cart_a.read_into(0, &mut prev);
+            assert_eq!(&prev, b"HOLDER01", "crashed holder's flushed save persists");
+            cart_a.write_from(0, b"NEXT_OK!");
+            cart_a.flush().unwrap();
+            let (_pak_a, _) = ControllerPakFile::open(profile.saves_dir(), ROM_A_HEX).unwrap();
+            let states_a = StatesLock::acquire(&profile.states_dir(), ROM_A_BYTES).unwrap();
+            states_a.slots().write(StateSlot::One, b"after-crash").unwrap();
+
+            assert_eq!(&std::fs::read(&save_a).unwrap()[..8], b"NEXT_OK!");
+            assert_eq!(
+                states_a.slots().read(StateSlot::One).unwrap(),
+                b"after-crash"
+            );
+        }
+    }
 }

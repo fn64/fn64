@@ -376,32 +376,30 @@ mod session {
 
     /// What the player reads when this copy may not write save states.
     pub fn locked_out(error: &StatesLockError) -> String {
-        const OFF: &str = "Load, Undo, Redo and slot saves are off";
+        const OFF: &str = "Load, Undo, Redo and slot saves are disabled";
         match error {
             StatesLockError::InUse => format!(
-                "Another copy of fn64 is using this profile, so {OFF} in this one. To use them \
-                 here, close the other copy and start this game again."
+                "Another fn64 window is already running this game — {OFF} here to protect your \
+                 progress. Close the other window and start this game again to use them."
             ),
             StatesLockError::Io(error) => {
-                format!("fn64 couldn't lock its save-state folder, so {OFF}: {error}.")
+                format!("fn64 couldn't lock this game's save-state folder, so {OFF}: {error}.")
             }
         }
     }
 
     impl SaveStates {
         /// `cartridge_save` and `controller_pak` are the player's save files,
-        /// backed up before a load replaces what they hold. The lock is held as
-        /// long as the result.
+        /// backed up before a load replaces what they hold. The per-game lock
+        /// carries the ROM digest and is held as long as the result.
         #[allow(dead_code)]
         pub fn open(
             lock: StatesLock,
-            rom_sha256: [u8; 32],
             cartridge_save: PathBuf,
             controller_pak: Weak<ControllerPakFile>,
         ) -> Self {
             Self::open_with_policy(
                 lock,
-                rom_sha256,
                 cartridge_save,
                 controller_pak,
                 SaveStatePolicy::default(),
@@ -412,12 +410,11 @@ mod session {
         /// profile receipt `R`/`S` and active `WriteOnce` sequences when active).
         pub fn open_with_policy(
             lock: StatesLock,
-            rom_sha256: [u8; 32],
             cartridge_save: PathBuf,
             controller_pak: Weak<ControllerPakFile>,
             policy: SaveStatePolicy,
         ) -> Self {
-            let slots = lock.slots(rom_sha256).with_policy(policy);
+            let slots = lock.slots().with_policy(policy);
             Self {
                 _lock: Some(lock),
                 ..Self::new(slots, cartridge_save, controller_pak)
@@ -428,12 +425,11 @@ mod session {
         /// directory handles for `states/<D>` and `states/<D>/undo`.
         pub fn open_confined_with_policy(
             lock: StatesLock,
-            rom_sha256: [u8; 32],
             cartridge_save: PathBuf,
             controller_pak: Weak<ControllerPakFile>,
             policy: SaveStatePolicy,
         ) -> Result<Self, StatesLockError> {
-            let slots = lock.slots_confined(rom_sha256)?.with_policy(policy);
+            let slots = lock.slots_confined()?.with_policy(policy);
             Ok(Self {
                 _lock: Some(lock),
                 ..Self::new(slots, cartridge_save, controller_pak)

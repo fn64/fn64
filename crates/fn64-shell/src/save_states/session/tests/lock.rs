@@ -1,18 +1,20 @@
-//! A second copy of fn64 on the same profile.
+//! Per-game save-state locking when two copies of fn64 share one profile.
 
 use super::*;
 
-/// The first copy writes; the second gets a reason instead of `SaveStates`, for
-/// this game and any other, until the first one is gone.
+/// The first copy writes; a second copy of the SAME game gets save states
+/// disabled with a clear plain-English explanation until the first one exits,
+/// while a copy of a DIFFERENT game on the same profile saves normally.
 #[test]
-fn only_one_copy_per_profile_gets_save_states() {
+fn one_copy_per_game_within_a_profile_gets_save_states() {
     on_shell_session_thread(|| {
         let rig = Rig::new(0xc0);
         let states_dir = rig._dir.path().join("states");
         let open = |tag: u8| {
-            let lock = StatesLock::acquire(&states_dir).map_err(|error| locked_out(&error))?;
+            let lock = StatesLock::acquire(&states_dir, [tag; 32])
+                .map_err(|error| locked_out(&error))?;
             let pak = Rc::downgrade(&rig.pak);
-            Ok::<_, String>(SaveStates::open(lock, [tag; 32], rig.save.clone(), pak))
+            Ok::<_, String>(SaveStates::open(lock, rig.save.clone(), pak))
         };
         let mut first = open(rig.tag).expect("first copy");
         rig.save_in_game((*b"slotAAAA", 1));
@@ -21,18 +23,30 @@ fn only_one_copy_per_profile_gets_save_states() {
         rig.save_in_game((*b"BESTsave", 2));
         assert!(first.load(StateSlot::One, None));
 
-        for tag in [rig.tag, 0xc1] {
-            let Err(reason) = open(tag) else {
-                panic!("a second copy may write save states");
-            };
-            assert_eq!(
-                reason,
-                "Another copy of fn64 is using this profile, so Load, Undo, Redo and slot \
-                 saves are off in this one. To use them here, close the other copy and start \
-                 this game again."
-            );
-        }
+        // Second copy of the SAME game is locked out with a clear explanation.
+        let Err(reason) = open(rig.tag) else {
+            panic!("a second copy of the same game may write save states");
+        };
+        assert_eq!(
+            reason,
+            "Another fn64 window is already running this game — Load, Undo, Redo and slot saves \
+             are disabled here to protect your progress. Close the other window and start this \
+             game again to use them."
+        );
 
+        // A DIFFERENT game on the SAME profile acquires its own lock and saves
+        // cleanly without blocking or interfering with the first game.
+        let other_tag = 0xc1;
+        let mut other = open(other_tag).expect("different game on same profile");
+        other.save(StateSlot::One, None);
+        other.finish();
+        assert!(
+            other.board().snapshot().slots[StateSlot::One.index()].is_some(),
+            "second game must save its own slot while first game is running"
+        );
+        drop(other);
+
+        // Dropping the first copy releases its OS lock immediately.
         drop(first);
         let mut second = open(rig.tag).expect("after the first copy closed");
         assert!(second.undo_load(None));
@@ -42,13 +56,14 @@ fn only_one_copy_per_profile_gets_save_states() {
 
 #[test]
 fn a_refused_action_gives_the_reason_and_frees_the_buttons() {
-    let board = SaveStateBoard::unavailable("Another copy is using this profile.");
+    let board = SaveStateBoard::unavailable("Another fn64 window is already running this game.");
     assert!(board.try_begin_transition(None));
     board.refuse("undo load");
     assert_eq!(
         board.take_notice(),
         Some(Notice {
-            text: "Couldn't undo load. Another copy is using this profile.".to_owned(),
+            text: "Couldn't undo load. Another fn64 window is already running this game."
+                .to_owned(),
             failed: true,
         })
     );

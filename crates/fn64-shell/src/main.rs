@@ -2675,6 +2675,8 @@ mod game {
             let states_lock = if knobs.netplay.is_some() {
                 Err("Save states are disabled during netplay.".to_owned())
             } else {
+                let rom_digest = crate::netplay::parse_hex(identity.id())
+                    .expect("a game identity is its ROM's SHA-256");
                 profile_paths
                     .has_saves_dir(knobs)
                     .map_err(Into::into)
@@ -2683,10 +2685,12 @@ mod game {
                             fn64_session::save_states::StatesLock::acquire_confined(
                                 &resolved.child_profile_root,
                                 &profile_paths.states_dir(),
+                                rom_digest,
                             )
                         } else {
                             fn64_session::save_states::StatesLock::acquire(
                                 &profile_paths.states_dir(),
+                                rom_digest,
                             )
                         }
                     })
@@ -2745,8 +2749,6 @@ mod game {
             #[cfg(not(fn64_game_linked))]
             let (mut save_states, save_state_board) = match states_lock {
                 Ok(lock) => {
-                    let digest = crate::netplay::parse_hex(identity.id())
-                        .expect("a game identity is its ROM's SHA-256");
                     let save = crate::save_file::save_path_for_sha(
                         profile_paths.saves_dir(),
                         identity.id(),
@@ -2780,7 +2782,7 @@ mod game {
                     };
                     let states = if mod_profile_pinned {
                         crate::save_states::SaveStates::open_confined_with_policy(
-                            lock, digest, save, pak, policy,
+                            lock, save, pak, policy,
                         )
                         .unwrap_or_else(|error| {
                             eprintln!(
@@ -2789,9 +2791,7 @@ mod game {
                             std::process::exit(1);
                         })
                     } else {
-                        crate::save_states::SaveStates::open_with_policy(
-                            lock, digest, save, pak, policy,
-                        )
+                        crate::save_states::SaveStates::open_with_policy(lock, save, pak, policy)
                     };
                     let board = states.board();
                     (Some(states), board)

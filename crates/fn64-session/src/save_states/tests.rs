@@ -2594,13 +2594,24 @@ fn confined_states_lock_rejects_symlinked_states_rom_dir_and_undo_dir() {
     std::fs::create_dir_all(&outside).unwrap();
 
     let rom_sha = [0xAAu8; 32];
+    let other_rom_sha = [0xBBu8; 32];
     let rom_hex: String = rom_sha.iter().map(|b| format!("{b:02x}")).collect();
+
+    // 0. Symlinked `states/<D>.lock` must fail closed at `acquire_confined`.
+    let outside_lock = outside.join("escaped.lock");
+    std::fs::write(&outside_lock, b"").unwrap();
+    symlink(&outside_lock, states_dir.join(format!("{rom_hex}.lock"))).unwrap();
+    assert!(
+        StatesLock::acquire_confined(&child_root, &states_dir, rom_sha).is_err(),
+        "symlinked states/<D>.lock must fail closed"
+    );
+    std::fs::remove_file(states_dir.join(format!("{rom_hex}.lock"))).unwrap();
 
     // 1. Symlinked `states/<D>/` must be rejected by `slots_confined`.
     symlink(&outside, states_dir.join(&rom_hex)).unwrap();
-    let lock = StatesLock::acquire_confined(&child_root, &states_dir).unwrap();
+    let lock = StatesLock::acquire_confined(&child_root, &states_dir, rom_sha).unwrap();
     assert!(
-        lock.slots_confined(rom_sha).is_err(),
+        lock.slots_confined().is_err(),
         "symlinked states/<D> must fail closed"
     );
     drop(lock);
@@ -2609,17 +2620,24 @@ fn confined_states_lock_rejects_symlinked_states_rom_dir_and_undo_dir() {
     // 2. Real `states/<D>/` with symlinked `states/<D>/undo` must fail closed.
     std::fs::create_dir_all(states_dir.join(&rom_hex)).unwrap();
     symlink(&outside, states_dir.join(&rom_hex).join("undo")).unwrap();
-    let lock = StatesLock::acquire_confined(&child_root, &states_dir).unwrap();
+    let lock = StatesLock::acquire_confined(&child_root, &states_dir, rom_sha).unwrap();
     assert!(
-        lock.slots_confined(rom_sha).is_err(),
+        lock.slots_confined().is_err(),
         "symlinked states/<D>/undo must fail closed"
     );
     drop(lock);
     std::fs::remove_file(states_dir.join(&rom_hex).join("undo")).unwrap();
 
-    // 3. Clean real dirs succeed and write/read strictly inside pinned handles.
-    let lock = StatesLock::acquire_confined(&child_root, &states_dir).unwrap();
-    let slots = lock.slots_confined(rom_sha).unwrap();
+    // 3. Clean real dirs succeed, reject duplicate same-ROM locks, allow
+    //    different-ROM locks concurrently, and write/read strictly inside pinned handles.
+    let lock = StatesLock::acquire_confined(&child_root, &states_dir, rom_sha).unwrap();
+    assert!(matches!(
+        StatesLock::acquire_confined(&child_root, &states_dir, rom_sha),
+        Err(StatesLockError::InUse)
+    ));
+    let _other_lock =
+        StatesLock::acquire_confined(&child_root, &states_dir, other_rom_sha).unwrap();
+    let slots = lock.slots_confined().unwrap();
     slots.write(StateSlot::One, b"confined-slot-bytes").unwrap();
     assert_eq!(slots.read(StateSlot::One).unwrap(), b"confined-slot-bytes");
     let mut undo = slots.open_undo_ring();
@@ -2654,8 +2672,8 @@ fn confined_undo_reload_enumerates_and_reads_from_same_pinned_dir_after_path_swa
         let rom_hex: String = ROM.iter().map(|b| format!("{b:02x}")).collect();
         let undo_path = states_dir.join(&rom_hex).join("undo");
 
-        let lock = StatesLock::acquire_confined(&child_root, &states_dir).unwrap();
-        let slots = lock.slots_confined(ROM).unwrap();
+        let lock = StatesLock::acquire_confined(&child_root, &states_dir, ROM).unwrap();
+        let slots = lock.slots_confined().unwrap();
         let mut undo = slots.open_undo_ring();
         let pushed = undo.push(SlotMeta::default(), &state_1).unwrap();
         assert_eq!(pushed.seq, 1);

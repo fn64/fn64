@@ -2059,15 +2059,18 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   stopped renumbering of 3, 4, 5 can read 3, 4, 3, 4, 5. A `Load` that finds a
   name taken leaves that undone state on the redo stack. Directories are synced
   where the host can; Windows has no such call here.
-- **One writer per profile:** the app locks `states/profile.lock`
-  (`std::fs::File::try_lock`: `flock` on Unix, `LockFileEx` on Windows) before it
-  opens slots or history, and holds it until it exits. The operating system
-  releases it however the process ends. A second copy of fn64 on the same
-  profile, whatever game it runs, opens and plays with Load, Undo, Redo and slot
-  saves off; the Saves tab and each refused hotkey say why. If the first copy
-  also holds that game's Controller Pak file, the second one plays without a Pak
-  and says so. If the folder cannot be locked, save states are off too. A match
-  takes no lock.
+- **One writer per game within a profile:** the app locks
+  `states/<rom-digest>.lock` (`std::fs::File::try_lock`: `flock` on Unix,
+  `LockFileEx` on Windows, following any symlinks on `states/` or
+  `states/<rom-digest>` in non-confined profiles) before it opens slots or
+  history, and holds it until it exits. The operating system releases it
+  however the process ends. Two copies of different games on the same profile
+  acquire independent locks and both save in-game saves and save states
+  normally. A second copy of the same game opens and plays with Load, Undo,
+  Redo and slot saves disabled; the Saves tab and each refused hotkey say why.
+  If the first copy also holds that game's Controller Pak file, the second one
+  plays without a Pak and says so. If the folder cannot be locked, save states
+  are disabled too. A match takes no lock.
 - **Other programs:** every deletion of a history file hashes the file, and the
   one that replaces it, right before; if either changed, nothing is deleted. The
   instant between that check and the deletion of the name stays open to a program
