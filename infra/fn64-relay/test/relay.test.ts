@@ -31,10 +31,12 @@ const { CHALLENGE_TTL_MS, countLeadingZeroBits, parsePowHeader, solvePow, verify
 class MockWebSocket {
   sent: Uint8Array[] = [];
   closed: { code: number; reason: string } | null = null;
+  /** Mirrors Cloudflare Hibernation runtime: server close leaves socket CLOSING until handshake finishes. */
+  readyState: "OPEN" | "CLOSING" | "CLOSED" = "OPEN";
   private attachment: unknown = null;
 
   send(data: Uint8Array | ArrayBuffer | string): void {
-    if (this.closed) throw new Error("socket closed");
+    if (this.readyState !== "OPEN") throw new Error("socket not open");
     if (data instanceof Uint8Array) {
       this.sent.push(new Uint8Array(data));
     } else if (data instanceof ArrayBuffer) {
@@ -47,7 +49,14 @@ class MockWebSocket {
   close(code = 1000, reason = ""): void {
     if (!this.closed) {
       this.closed = { code, reason };
+      if (this.readyState === "OPEN") {
+        this.readyState = "CLOSING";
+      }
     }
+  }
+
+  finishClose(): void {
+    this.readyState = "CLOSED";
   }
 
   serializeAttachment(value: unknown): void {
@@ -125,7 +134,12 @@ class MockDurableObjectState {
   }
 
   getWebSockets(): MockWebSocket[] {
-    return this.sockets.filter((ws) => ws.closed === null);
+    // Cloudflare Hibernation retains CLOSING sockets in getWebSockets() until CLOSED.
+    return this.sockets.filter((ws) => ws.readyState !== "CLOSED");
+  }
+
+  openWebSockets(): MockWebSocket[] {
+    return this.sockets.filter((ws) => ws.readyState === "OPEN");
   }
 }
 
@@ -451,15 +465,165 @@ describe("RelayRoom alarm throttling and WebSocket hibernation", () => {
     // Alarm fires early while room had recent activity: must reschedule, NOT kick peers.
     const alarmCallsBefore = ctx.storage.setAlarmCalls;
     await room.alarm();
-    assert.equal(ctx.getWebSockets().length, 2);
+    assert.equal(ctx.openWebSockets().length, 2);
     assert.equal(ctx.storage.setAlarmCalls, alarmCallsBefore + 1);
 
     // Advance past idle TTL and fire alarm: all remaining sockets closed & storage deleted.
     mockNowMs += 600_001;
     await room.alarm();
-    assert.equal(ctx.getWebSockets().length, 0);
+    assert.equal(ctx.openWebSockets().length, 0);
     assert.equal(ctx.storage.keys().length, 0);
     assert.equal(ctx.storage.alarmAt, null);
+  });
+
+  it("tombstones kicked CLOSING sockets so late frames are dropped and hydrate never resurrects them", async () => {
+    installMocks();
+    const ctx = new MockDurableObjectState();
+    const env = {
+      ROOM_IDLE_TTL_MS: "600000",
+      MAX_CONNS_PER_IP: "2",
+      MAX_PEERS_PER_ROOM: "4",
+      MAX_MSGS_PER_SEC: "10",
+    } as never;
+
+    let room = new RelayRoom(ctx as never, env);
+    await ctx.ready();
+
+    // Host creates room from IP A.
+    const createResp = await room.fetch(
+      makeRoomRequest({
+        "x-fn64-action": "create",
+        "x-fn64-room-code": "TMB234",
+        "x-fn64-private": "0",
+        "x-fn64-ip-bucket": "198.51.100.1",
+      }),
+    );
+    assert.equal(createResp.status, 101);
+    const host1Ws = ctx.openWebSockets()[0];
+    const { hostSecret } = parseRoomCreated(host1Ws);
+
+    // Guest 1 joins from IP B.
+    const g1Resp = await room.fetch(
+      makeRoomRequest({
+        "x-fn64-action": "join",
+        "x-fn64-ip-bucket": "198.51.100.2",
+      }),
+    );
+    assert.equal(g1Resp.status, 101);
+    const guest1Ws = ctx.openWebSockets()[1];
+
+    // (a) Rate-limit kick guest 1 (11 msgs > 10/sec): socket stays CLOSING in getWebSockets().
+    for (let i = 0; i < 11; i++) {
+      await room.webSocketMessage(guest1Ws as never, new Uint8Array([0xf7, 0, i]).buffer);
+    }
+    assert.equal(guest1Ws.readyState, "CLOSING");
+    assert.equal(guest1Ws.closed?.code, 1008);
+    assert.ok(ctx.getWebSockets().includes(guest1Ws));
+
+    // Advance past 60s throttle so any resurrection + touchActivity would trigger a storage write.
+    mockNowMs += ALARM_THROTTLE_MS + 5_000;
+    const hostSentBefore = host1Ws.sent.length;
+    const putsBefore = ctx.storage.putCalls;
+    const alarmsBefore = ctx.storage.setAlarmCalls;
+
+    // Malicious client ignores 1008 close and keeps sending frames on the CLOSING socket.
+    await room.webSocketMessage(guest1Ws as never, new Uint8Array([0xf7, 0, 0xde, 0xad]).buffer);
+    await room.webSocketMessage(guest1Ws as never, new Uint8Array([0xf7, 0xff, 0xbe, 0xef]).buffer);
+    assert.equal(host1Ws.sent.length, hostSentBefore, "tombstoned CLOSING socket must not forward frames");
+    assert.equal(ctx.storage.putCalls, putsBefore, "tombstoned CLOSING socket must not write storage");
+    assert.equal(ctx.storage.setAlarmCalls, alarmsBefore, "tombstoned CLOSING socket must not touch alarm");
+
+    // (b) Kick host 1 (stays CLOSING in getWebSockets()!), join guest 2 first so room stays alive.
+    const g2Resp = await room.fetch(
+      makeRoomRequest({
+        "x-fn64-action": "join",
+        "x-fn64-ip-bucket": "198.51.100.3",
+      }),
+    );
+    assert.equal(g2Resp.status, 101);
+    const guest2Ws = ctx.openWebSockets().find((ws) => ws !== host1Ws)!;
+
+    // Trigger non-binary kick on host 1 so it stays CLOSING in getWebSockets().
+    await room.webSocketMessage(host1Ws as never, "text-frame-kicks-host");
+    assert.equal(host1Ws.readyState, "CLOSING");
+    assert.ok(ctx.getWebSockets().includes(host1Ws));
+
+    // Host 2 reconnects with hostSecret from the same IP A.
+    const host2Resp = await room.fetch(
+      makeRoomRequest({
+        "x-fn64-action": "host",
+        "x-fn64-secret": hostSecret,
+        "x-fn64-ip-bucket": "198.51.100.1",
+      }),
+    );
+    assert.equal(host2Resp.status, 101);
+    const host2Ws = ctx.openWebSockets().find((ws) => ws !== guest2Ws)!;
+
+    // Simulate hibernation WHILE tombstoned CLOSING host1Ws & guest1Ws are still in getWebSockets().
+    room = new RelayRoom(ctx as never, env);
+    await ctx.ready();
+
+    // Message from guest 2 to peer 0 must go to host2Ws, NOT overwritten by tombstoned host1Ws!
+    const host2SentBefore = host2Ws.sent.length;
+    await room.webSocketMessage(guest2Ws as never, new Uint8Array([0xf7, 0, 0x42]).buffer);
+    assert.deepEqual(host2Ws.sent[host2SentBefore], new Uint8Array([0xf7, 2, 0x42]));
+
+    // Late frame from tombstoned host1Ws after hibernation is dropped without touching guest 2.
+    const g2SentBefore = guest2Ws.sent.length;
+    await room.webSocketMessage(host1Ws as never, new Uint8Array([0xf7, 2, 0x99]).buffer);
+    assert.equal(guest2Ws.sent.length, g2SentBefore);
+
+    // IP A count must be 1 (only host2Ws), NOT 2 (tombstoned host1Ws skipped), so 2nd conn from IP A succeeds.
+    const secondFromIpA = await room.fetch(
+      makeRoomRequest({
+        "x-fn64-action": "join",
+        "x-fn64-ip-bucket": "198.51.100.1",
+      }),
+    );
+    assert.equal(secondFromIpA.status, 101);
+  });
+
+  it("re-armed alarm does not throttle subsequent post-wake traffic into premature idle close", async () => {
+    installMocks();
+    const ctx = new MockDurableObjectState();
+    const env = { ROOM_IDLE_TTL_MS: "600000" } as never;
+    let room = new RelayRoom(ctx as never, env);
+    await ctx.ready();
+
+    // Create at t = 0 (alarm scheduled at t = 600s).
+    const t0 = mockNowMs;
+    await room.fetch(
+      makeRoomRequest({
+        "x-fn64-action": "create",
+        "x-fn64-room-code": "ARM234",
+        "x-fn64-private": "0",
+        "x-fn64-ip-bucket": "127.0.0.1",
+      }),
+    );
+    const hostWs = ctx.openWebSockets()[0];
+    assert.equal(ctx.storage.alarmAt, t0 + 600_000);
+
+    // Activity at t = 50s is within the 60s throttle: lastActivityMs advances in memory, alarm stays at t0 + 600s.
+    mockNowMs = t0 + 50_000;
+    await room.webSocketMessage(hostWs as never, new Uint8Array([0xf7, 0xff, 1]).buffer);
+    assert.equal(ctx.storage.alarmAt, t0 + 600_000);
+
+    // Alarm fires at t = 600s: re-arms to t0 + 650s without stamping lastAlarmSetMs = 600s.
+    mockNowMs = t0 + 600_000;
+    await room.alarm();
+    assert.equal(ctx.storage.alarmAt, t0 + 650_000);
+
+    // Traffic arrives 10s later (t = 610s): must immediately refresh alarm to t0 + 1210s and persist!
+    mockNowMs = t0 + 610_000;
+    await room.webSocketMessage(hostWs as never, new Uint8Array([0xf7, 0xff, 2]).buffer);
+    assert.equal(ctx.storage.alarmAt, t0 + 1_210_000);
+
+    // Hibernate and wake at the old t0 + 650s deadline: room MUST stay alive.
+    room = new RelayRoom(ctx as never, env);
+    await ctx.ready();
+    mockNowMs = t0 + 650_000;
+    await room.alarm();
+    assert.equal(ctx.openWebSockets().length, 1);
   });
 
   it("cleans up DO storage and alarm when the last peer disconnects", async () => {
@@ -519,10 +683,13 @@ describe("JoinLimiter create rate limit and PoW challenges", () => {
     assert.equal(await limiter.beginCreate(null, 0), "ok");
   });
 
-  it("caps pending PoW challenges per IP bucket and enforces single-use + expiry", async () => {
+  it("caps pending PoW challenges per IP bucket and enforces single-use, metering, and expiry", async () => {
     installMocks();
     const ctx = new MockDurableObjectState();
-    const limiter = new JoinLimiter(ctx as never, { MAX_CREATES_PER_WINDOW: "30" } as never);
+    const limiter = new JoinLimiter(
+      ctx as never,
+      { MAX_CREATES_PER_WINDOW: "30", MAX_CHALLENGES_PER_WINDOW: "12" } as never,
+    );
 
     const issued: string[] = [];
     for (let i = 0; i < MAX_PENDING_CHALLENGES + 3; i++) {
@@ -531,9 +698,13 @@ describe("JoinLimiter create rate limit and PoW challenges", () => {
       issued.push(res.challenge);
     }
 
-    // Oldest 3 were evicted to keep storage bounded.
+    // 12th challenge succeeds; 13th hits MAX_CHALLENGES_PER_WINDOW = 12 -> rate_limited.
+    assert.equal((await limiter.issueChallenge(12)).status, "ok");
+    assert.equal((await limiter.issueChallenge(12)).status, "rate_limited");
+
+    // Oldest 4 were evicted to keep storage bounded.
     assert.equal(await limiter.beginCreate(issued[0], 12), "pow_invalid");
-    // Latest challenge works exactly once; replay is rejected.
+    // Latest from `issued` works exactly once; replay is rejected.
     const newest = issued[issued.length - 1];
     assert.equal(await limiter.beginCreate(newest, 12), "ok");
     assert.equal(await limiter.beginCreate(newest, 12), "pow_invalid");
@@ -544,22 +715,30 @@ describe("JoinLimiter create rate limit and PoW challenges", () => {
     assert.equal(await limiter.beginCreate(previous, 12), "pow_invalid");
     await limiter.alarm();
     assert.equal(ctx.storage.keys().includes("challenges"), false);
+    assert.equal(ctx.storage.keys().includes("challenge_count"), true);
+
+    // After full 10-min window, challenge_count resets cleanly.
+    mockNowMs += WINDOW_MS;
+    await limiter.alarm();
+    assert.equal(ctx.storage.keys().length, 0);
+    assert.equal((await limiter.issueChallenge(12)).status, "ok");
   });
 });
 
 describe("Worker fetch integration (create cap + PoW + IPv6 /64)", () => {
-  it("enforces PoW 428/403/101, rejects replays and cross-IP solutions, and enforces create cap 429", async () => {
+  it("rejects missing/bad PoW at the edge without waking JoinLimiter, and enforces replay/cross-IP/create cap", async () => {
     installMocks();
-    const { env } = makeHarnessEnv({
+    const { env, limiters } = makeHarnessEnv({
       CREATE_POW_BITS: "12",
       MAX_CREATES_PER_WINDOW: "2",
+      MAX_CHALLENGES_PER_WINDOW: "10",
     });
 
     const ipA = "2001:db8:abcd:0012::1";
     const ipASame64 = "2001:db8:abcd:0012::ffff";
     const ipB = "2001:db8:abcd:0013::1";
 
-    // Missing PoW -> 428 (and does NOT consume create quota).
+    // Missing PoW -> 428 at the Worker edge WITHOUT touching JoinLimiter DO!
     const missing = await worker.fetch(
       new Request("https://relay.fn64.app/room?role=host", {
         headers: { upgrade: "websocket", "cf-connecting-ip": ipA },
@@ -568,8 +747,9 @@ describe("Worker fetch integration (create cap + PoW + IPv6 /64)", () => {
     );
     assert.equal(missing.status, 428);
     assert.equal(missing.headers.get("x-fn64-pow-bits"), "12");
+    assert.equal(limiters.size, 0, "428 must not wake JoinLimiter DO");
 
-    // Malformed PoW -> 403.
+    // Malformed PoW -> 403 at the Worker edge WITHOUT touching JoinLimiter DO!
     const malformed = await worker.fetch(
       new Request("https://relay.fn64.app/room?role=host", {
         headers: {
@@ -581,6 +761,7 @@ describe("Worker fetch integration (create cap + PoW + IPv6 /64)", () => {
       env as never,
     );
     assert.equal(malformed.status, 403);
+    assert.equal(limiters.size, 0, "malformed 403 must not wake JoinLimiter DO");
 
     // Fetch challenge for IP A.
     const chalResp = await worker.fetch(
@@ -660,7 +841,10 @@ describe("Worker fetch integration (create cap + PoW + IPv6 /64)", () => {
     );
     assert.equal(ok2.status, 101);
 
-    // 3rd attempt in same /64 hits MAX_CREATES_PER_WINDOW=2 -> 429 on both /challenge and /room!
+    // 3rd attempt in same /64 hits MAX_CREATES_PER_WINDOW=2:
+    // - GET /challenge returns 429
+    // - GET /room?role=host with valid-hash X-Fn64-Pow returns 429
+    // - GET /room?role=host without X-Fn64-Pow returns 428 at edge (no DO wakeup)
     const cappedChal = await worker.fetch(
       new Request("https://relay.fn64.app/challenge", {
         headers: { "cf-connecting-ip": ipA },
@@ -668,13 +852,24 @@ describe("Worker fetch integration (create cap + PoW + IPv6 /64)", () => {
       env as never,
     );
     assert.equal(cappedChal.status, 429);
-    const cappedRoom = await worker.fetch(
+    const cappedWithPow = await worker.fetch(
+      new Request("https://relay.fn64.app/room?role=host", {
+        headers: {
+          upgrade: "websocket",
+          "cf-connecting-ip": ipA,
+          "x-fn64-pow": solved2,
+        },
+      }),
+      env as never,
+    );
+    assert.equal(cappedWithPow.status, 429);
+    const cappedNoPow = await worker.fetch(
       new Request("https://relay.fn64.app/room?role=host", {
         headers: { upgrade: "websocket", "cf-connecting-ip": ipA },
       }),
       env as never,
     );
-    assert.equal(cappedRoom.status, 429);
+    assert.equal(cappedNoPow.status, 428);
 
     // Window passes -> IP A can create again.
     mockNowMs += WINDOW_MS + 1;

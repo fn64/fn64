@@ -14,6 +14,7 @@ export interface Env {
   MAX_MSGS_PER_SEC?: string;
   MAX_FAILED_JOINS?: string;
   MAX_CREATES_PER_WINDOW?: string;
+  MAX_CHALLENGES_PER_WINDOW?: string;
   CREATE_POW_BITS?: string;
 }
 
@@ -67,16 +68,16 @@ export default {
     }
 
     const ipBucket = normalizeIpBucket(request.headers.get("cf-connecting-ip") ?? "127.0.0.1");
-    const limiter = env.JOIN_LIMITS.get(env.JOIN_LIMITS.idFromName(ipBucket));
+    const getLimiter = () => env.JOIN_LIMITS.get(env.JOIN_LIMITS.idFromName(ipBucket));
 
     if (url.pathname === "/challenge") {
       if (request.method !== "GET") {
         return new Response("Method Not Allowed", { status: 405 });
       }
       const powBits = parsePowBits(env.CREATE_POW_BITS);
-      const issued = await limiter.issueChallenge(powBits);
+      const issued = await getLimiter().issueChallenge(powBits);
       if (issued.status === "rate_limited") {
-        return new Response("Too many rooms created", { status: 429 });
+        return new Response("Too many requests", { status: 429 });
       }
       return new Response(
         JSON.stringify({
@@ -119,7 +120,14 @@ export default {
       const powBits = parsePowBits(env.CREATE_POW_BITS);
       const powHeader = request.headers.get("x-fn64-pow")?.trim() ?? "";
       let powChallenge: string | null = null;
-      if (powBits > 0 && powHeader !== "") {
+      if (powBits > 0) {
+        if (powHeader === "") {
+          // Reject unauthenticated create probes at the edge with zero DO wakeups.
+          return new Response("Proof of work required", {
+            status: 428,
+            headers: { "x-fn64-pow-bits": String(powBits) },
+          });
+        }
         const parsed = parsePowHeader(powHeader);
         if (!parsed || !(await verifyPowHash(parsed.challenge, parsed.nonce, powBits))) {
           return new Response("Invalid proof of work", { status: 403 });
@@ -127,6 +135,7 @@ export default {
         powChallenge = parsed.challenge;
       }
 
+      const limiter = getLimiter();
       const decision = await limiter.beginCreate(powChallenge, powBits);
       if (decision === "rate_limited") {
         return new Response("Too many rooms created", { status: 429 });
@@ -171,6 +180,7 @@ export default {
 
     // Count the attempt before trying it, so parallel guesses cannot all pass
     // the check first; take the count back unless the attempt was a wrong guess.
+    const limiter = getLimiter();
     if (!(await limiter.begin())) {
       return new Response("Too many failed joins", { status: 429 });
     }

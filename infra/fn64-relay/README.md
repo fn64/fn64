@@ -49,19 +49,20 @@ Object storage rehydration of `hostSecret`, `joinKey`, `lastGuestId`, `lastActiv
 `lastAlarmSetMs`) so idle lobbies hibernate at zero wall-clock duration cost and resume cleanly
 without losing peer IDs, reconnect secrets, join keys, or per-IP counts. Alarm updates in
 `touchActivity` are throttled to at most once per `60 s`, avoiding per-frame Durable Object
-storage writes during active 240 msg/s gameplay while preserving 10-minute idle teardown and
+storage writes during active 240 msg/s gameplay while preserving 9–10 minute idle teardown and
 full storage cleanup when rooms go idle or empty.
 
 | Cap | Default | Notes |
 |---|---|---|
 | Max peers per room | `4` | Host (`0`) + up to 3 guests |
 | Max frame payload | `140 KiB` (`143360 B`) | Covers match frames + one host save |
-| Room idle TTL | `10 min` (`600000 ms`) | Enforced by Durable Object alarm (throttled to `60 s` refresh) |
+| Room idle TTL | `10 min` (`600000 ms`) | Enforced by Durable Object alarm (throttled to `60 s` refresh, 9–10 minute idle teardown) |
 | Max concurrent conns / IP bucket | `16` | IPv6 addresses normalized to `/64` prefix |
 | Max messages / second / peer | `240` | Fixed 1-second window |
 | Failed joins / IP bucket | `20` in 10 min | `MAX_FAILED_JOINS`. Wrong codes and wrong secrets count. Then every join from the bucket gets `429`, right or wrong |
 | Room creations / IP bucket | `30` in 10 min | `MAX_CREATES_PER_WINDOW`. Tracked separately from failed joins in `JoinLimiter` and evicted by alarm |
-| Room-create proof-of-work | `16` bits (`wrangler.toml`) / `0` (`fn64-relay-local`) | `CREATE_POW_BITS` (`0..=24`). Single-use IP-bound 120 s challenges stored in `JoinLimiter` (capped at `8` pending per IP bucket); solved silently by `WsRelayTransport` on `428` with zero CAPTCHA UI and zero manual Worker secrets |
+| PoW challenges / IP bucket | `60` in 10 min | `MAX_CHALLENGES_PER_WINDOW`. Meters `GET /challenge` per IP bucket (`429` when exceeded) so challenge issuance cannot spam storage or flush a neighbor's pending nonce |
+| Room-create proof-of-work | `16` bits (`wrangler.toml`) / `0` (`fn64-relay-local`) | `CREATE_POW_BITS` (`0..=24`). Missing `X-Fn64-Pow` returns `428` at the edge without waking `JoinLimiter`; single-use IP-bound 120 s challenges stored in `JoinLimiter` (capped at `8` pending per IP bucket); solved silently by `WsRelayTransport` on `428` with zero CAPTCHA UI and zero manual Worker secrets |
 
 The failed-join count, room-creation count, and pending PoW challenges live in one `JoinLimiter`
 object per IP bucket. They are kept in storage so idle eviction cannot reset limits, and expired

@@ -44,7 +44,8 @@ pub const DEFAULT_MAX_FAILED_JOINS: u32 = 20;
 /// How long an IP's failed joins count against it, from the first one.
 pub const FAILED_JOIN_WINDOW: Duration = Duration::from_secs(600);
 pub const DEFAULT_MAX_CREATES_PER_WINDOW: u32 = 30;
-/// How long an IP's room creations count against it, from the first one.
+pub const DEFAULT_MAX_CHALLENGES_PER_WINDOW: u32 = 60;
+/// How long an IP's room creations and challenge requests count against it, from the first one.
 pub const CREATE_WINDOW: Duration = Duration::from_secs(600);
 
 const ROOM_CODE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -62,6 +63,7 @@ pub struct RelayConfig {
     pub idle_room_ttl: Duration,
     pub max_failed_joins: u32,
     pub max_creates_per_window: u32,
+    pub max_challenges_per_window: u32,
     /// Leading zero bits required on `X-Fn64-Pow` for room creation (`0` disables PoW).
     pub create_pow_bits: u8,
     /// Take client addresses from `X-Forwarded-For`. Only safe behind a proxy
@@ -80,6 +82,7 @@ impl Default for RelayConfig {
             idle_room_ttl: DEFAULT_IDLE_ROOM_TTL,
             max_failed_joins: DEFAULT_MAX_FAILED_JOINS,
             max_creates_per_window: DEFAULT_MAX_CREATES_PER_WINDOW,
+            max_challenges_per_window: DEFAULT_MAX_CHALLENGES_PER_WINDOW,
             create_pow_bits: DEFAULT_CREATE_POW_BITS,
             trust_forwarded_for: false,
         }
@@ -257,6 +260,7 @@ struct RelayState {
     ip_counts: HashMap<String, usize>,
     failed_joins: HashMap<String, WindowCount>,
     room_creates: HashMap<String, WindowCount>,
+    challenge_requests: HashMap<String, WindowCount>,
     pow_challenges: HashMap<String, Vec<PendingChallenge>>,
 }
 
@@ -268,6 +272,8 @@ impl RelayState {
             .retain(|_, failed| now.saturating_duration_since(failed.since) < FAILED_JOIN_WINDOW);
         self.room_creates
             .retain(|_, creates| now.saturating_duration_since(creates.since) < CREATE_WINDOW);
+        self.challenge_requests
+            .retain(|_, issued| now.saturating_duration_since(issued.since) < CREATE_WINDOW);
         self.pow_challenges.retain(|_, pending| {
             pending.retain(|entry| now < entry.expires_at);
             !pending.is_empty()
@@ -310,11 +316,27 @@ impl RelayState {
             .count += 1;
     }
 
+    fn count_challenge_request(&mut self, ip_bucket: &str) {
+        let now = self.clock.now();
+        self.challenge_requests
+            .entry(ip_bucket.to_owned())
+            .or_insert(WindowCount {
+                count: 0,
+                since: now,
+            })
+            .count += 1;
+    }
+
     fn issue_challenge(&mut self, ip_bucket: &str) -> Result<PowChallenge, Refusal> {
         let creates = self.room_creates.get(ip_bucket).map_or(0, |w| w.count);
         if creates >= self.config.max_creates_per_window.max(1) {
-            return Err(Refusal::new(429, "Too many rooms created"));
+            return Err(Refusal::new(429, "Too many requests"));
         }
+        let issued = self.challenge_requests.get(ip_bucket).map_or(0, |w| w.count);
+        if issued >= self.config.max_challenges_per_window.max(1) {
+            return Err(Refusal::new(429, "Too many requests"));
+        }
+        self.count_challenge_request(ip_bucket);
         let bits = self.config.create_pow_bits.min(MAX_POW_BITS);
         if bits == 0 {
             return Ok(PowChallenge {
@@ -392,18 +414,19 @@ impl RelayState {
         ip_bucket: &str,
     ) -> Result<(String, u8), Refusal> {
         let pow_bits = self.config.create_pow_bits.min(MAX_POW_BITS);
+        // Mirror Worker edge fast-path: reject missing/malformed/unsolved PoW
+        // before consulting the per-IP create rate limit.
         let offered_challenge = if pow_bits > 0 {
-            if let Some(raw) = pow.map(str::trim).filter(|s| !s.is_empty()) {
-                let Some((challenge, nonce)) = parse_pow_header(raw) else {
-                    return Err(Refusal::new(403, "Invalid proof of work"));
-                };
-                if !verify_pow_hash(challenge, nonce, pow_bits) {
-                    return Err(Refusal::new(403, "Invalid proof of work"));
-                }
-                Some(challenge)
-            } else {
-                None
+            let Some(raw) = pow.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(Refusal::pow_required(pow_bits));
+            };
+            let Some((challenge, nonce)) = parse_pow_header(raw) else {
+                return Err(Refusal::new(403, "Invalid proof of work"));
+            };
+            if !verify_pow_hash(challenge, nonce, pow_bits) {
+                return Err(Refusal::new(403, "Invalid proof of work"));
             }
+            Some(challenge)
         } else {
             None
         };
@@ -413,10 +436,7 @@ impl RelayState {
             return Err(Refusal::new(429, "Too many rooms created"));
         }
 
-        if pow_bits > 0 {
-            let Some(challenge) = offered_challenge else {
-                return Err(Refusal::pow_required(pow_bits));
-            };
+        if let Some(challenge) = offered_challenge {
             let now = self.clock.now();
             let consumed = if let Some(pending) = self.pow_challenges.get_mut(ip_bucket) {
                 pending.retain(|entry| now < entry.expires_at);
@@ -562,6 +582,7 @@ impl LocalRelayServer {
             ip_counts: HashMap::new(),
             failed_joins: HashMap::new(),
             room_creates: HashMap::new(),
+            challenge_requests: HashMap::new(),
             pow_challenges: HashMap::new(),
         }));
 

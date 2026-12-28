@@ -4,8 +4,8 @@ use fn64_relay_local::stream::tls_config;
 use fn64_relay_local::ws::{client_handshake, client_http_get};
 use fn64_relay_local::{
     solve_pow, LocalRelayServer, ManualClock, PowChallenge, RelayConfig, RelayEvent, RoomEntry,
-    TransportError, WsRelayTransport, DEFAULT_MAX_CREATES_PER_WINDOW, DEFAULT_MAX_FAILED_JOINS,
-    POW_CHALLENGE_TTL,
+    TransportError, WsRelayTransport, DEFAULT_MAX_CHALLENGES_PER_WINDOW,
+    DEFAULT_MAX_CREATES_PER_WINDOW, DEFAULT_MAX_FAILED_JOINS, POW_CHALLENGE_TTL,
 };
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{RootCertStore, ServerConfig, ServerConnection};
@@ -457,6 +457,9 @@ fn room_create_pow_enforces_428_403_replay_and_auto_solves_16_bits() {
 
     // Create #4 succeeds; create #5 hits max_creates_per_window = 4 -> 429.
     let _host4 = create(&relay, false);
+    // Raw unauthenticated create returns 428 first (matching Worker edge fast-path),
+    // while GET /challenge and WsRelayTransport::connect both return 429.
+    assert_eq!(raw_create(None), Err(428));
     assert_eq!(
         status(WsRelayTransport::connect(
             &relay.ws_base_url(),
@@ -464,6 +467,35 @@ fn room_create_pow_enforces_428_403_replay_and_auto_solves_16_bits() {
         )),
         429
     );
+}
+
+#[test]
+fn challenge_issuance_is_metered_per_ip_window() {
+    assert_eq!(DEFAULT_MAX_CHALLENGES_PER_WINDOW, 60);
+    let clock = ManualClock::new();
+    let relay = relay_with(
+        RelayConfig {
+            create_pow_bits: 16,
+            max_challenges_per_window: 3,
+            ..RelayConfig::default()
+        },
+        &clock,
+    );
+    let addr = relay.local_addr();
+    let get_chal = || {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let mut r = s.try_clone().unwrap();
+        client_http_get(&mut r, &mut s, &addr.to_string(), "/challenge")
+            .unwrap()
+            .0
+    };
+    assert_eq!(get_chal(), 200);
+    assert_eq!(get_chal(), 200);
+    assert_eq!(get_chal(), 200);
+    assert_eq!(get_chal(), 429);
+
+    clock.advance(Duration::from_secs(601));
+    assert_eq!(get_chal(), 200);
 }
 
 /// The Worker in `infra/fn64-relay` must follow the rules tested above:

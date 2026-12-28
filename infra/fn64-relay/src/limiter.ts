@@ -10,6 +10,7 @@ export const MAX_PENDING_CHALLENGES = 8;
 const KEY_FAILED = "failed";
 const KEY_CREATES = "creates";
 const KEY_CHALLENGES = "challenges";
+const KEY_CHALLENGE_COUNT = "challenge_count";
 
 interface WindowCounter {
   count: number;
@@ -45,6 +46,10 @@ export class JoinLimiter extends DurableObject<Env> {
 
   private createLimit(): number {
     return Math.max(1, Number(this.env.MAX_CREATES_PER_WINDOW ?? "30"));
+  }
+
+  private challengeLimit(): number {
+    return Math.max(1, Number(this.env.MAX_CHALLENGES_PER_WINDOW ?? "60"));
   }
 
   private async currentCounter(key: string, now: number): Promise<WindowCounter> {
@@ -91,6 +96,13 @@ export class JoinLimiter extends DurableObject<Env> {
     if (creates.count >= this.createLimit()) {
       return { status: "rate_limited" };
     }
+    const issued = await this.currentCounter(KEY_CHALLENGE_COUNT, now);
+    if (issued.count >= this.challengeLimit()) {
+      return { status: "rate_limited" };
+    }
+    await this.ctx.storage.put(KEY_CHALLENGE_COUNT, { ...issued, count: issued.count + 1 });
+    await this.ensureAlarmBy(issued.sinceMs + WINDOW_MS);
+
     const bits = Math.max(0, Math.min(MAX_POW_BITS, Math.floor(rawBits)));
     if (bits === 0) {
       return { status: "ok", challenge: "", bits: 0, expiresInMs: 0 };
@@ -179,6 +191,16 @@ export class JoinLimiter extends DurableObject<Env> {
       const expiry = creates.sinceMs + WINDOW_MS;
       if (now >= expiry || creates.count === 0) {
         await this.ctx.storage.delete(KEY_CREATES);
+      } else {
+        track(expiry);
+      }
+    }
+
+    const challengeCount = await this.ctx.storage.get<WindowCounter>(KEY_CHALLENGE_COUNT);
+    if (challengeCount) {
+      const expiry = challengeCount.sinceMs + WINDOW_MS;
+      if (now >= expiry || challengeCount.count === 0) {
+        await this.ctx.storage.delete(KEY_CHALLENGE_COUNT);
       } else {
         track(expiry);
       }

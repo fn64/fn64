@@ -16,6 +16,7 @@ export const ALARM_THROTTLE_MS = 60_000;
 interface PeerAttachment {
   peerId: number;
   ipBucket: string;
+  removed?: boolean;
 }
 
 interface PeerState {
@@ -66,7 +67,31 @@ function roomCreatedFrame(code: string, hostSecret: string, joinKey: string): Ui
 function isPeerAttachment(value: unknown): value is PeerAttachment {
   if (typeof value !== "object" || value === null) return false;
   const candidate = value as Record<string, unknown>;
-  return typeof candidate.peerId === "number" && typeof candidate.ipBucket === "string";
+  return (
+    typeof candidate.peerId === "number" &&
+    typeof candidate.ipBucket === "string" &&
+    (candidate.removed === undefined || typeof candidate.removed === "boolean")
+  );
+}
+
+function isTombstoned(ws: WebSocket): boolean {
+  const attachment = ws.deserializeAttachment();
+  return isPeerAttachment(attachment) && attachment.removed === true;
+}
+
+function tombstoneSocket(ws: WebSocket, fallback?: { peerId: number; ipBucket: string }): void {
+  const attachment = ws.deserializeAttachment();
+  const base = isPeerAttachment(attachment) ? attachment : fallback;
+  if (!base || (isPeerAttachment(attachment) && attachment.removed === true)) return;
+  try {
+    ws.serializeAttachment({
+      peerId: base.peerId,
+      ipBucket: base.ipBucket,
+      removed: true,
+    } satisfies PeerAttachment);
+  } catch {
+    // Socket may already be fully closed.
+  }
 }
 
 function safeSend(ws: WebSocket, payload: Uint8Array): void {
@@ -128,12 +153,19 @@ export class RelayRoom extends DurableObject<Env> {
     return Math.max(10, Number(this.env.MAX_MSGS_PER_SEC ?? "240"));
   }
 
+  private activeSockets(): WebSocket[] {
+    return this.ctx.getWebSockets().filter((ws) => {
+      const attachment = ws.deserializeAttachment();
+      return isPeerAttachment(attachment) && attachment.removed !== true;
+    });
+  }
+
   private async hydrate(): Promise<void> {
     this.peers.clear();
     this.wsToPeer.clear();
     this.ipCounts.clear();
 
-    const sockets = this.ctx.getWebSockets();
+    const sockets = this.activeSockets();
     const meta = await this.ctx.storage.get<RoomMeta>(ROOM_META_KEY);
     const now = Date.now();
 
@@ -160,7 +192,7 @@ export class RelayRoom extends DurableObject<Env> {
 
     for (const ws of sockets) {
       const attachment = ws.deserializeAttachment();
-      if (!isPeerAttachment(attachment)) continue;
+      if (!isPeerAttachment(attachment) || attachment.removed === true) continue;
       const peer: PeerState = {
         peerId: attachment.peerId,
         ipBucket: attachment.ipBucket,
@@ -305,7 +337,7 @@ export class RelayRoom extends DurableObject<Env> {
     const cached = this.wsToPeer.get(ws);
     if (cached) return cached;
     const attachment = ws.deserializeAttachment();
-    if (!isPeerAttachment(attachment)) return null;
+    if (!isPeerAttachment(attachment) || attachment.removed === true) return null;
     const peer: PeerState = {
       peerId: attachment.peerId,
       ipBucket: attachment.ipBucket,
@@ -322,7 +354,10 @@ export class RelayRoom extends DurableObject<Env> {
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
     const sender = this.resolvePeer(ws);
     if (!sender) {
-      safeClose(ws, 1011, "missing peer attachment");
+      // Tombstoned CLOSING socket: drop immediately with zero forwarding or storage work.
+      if (!isTombstoned(ws)) {
+        safeClose(ws, 1011, "missing peer attachment");
+      }
       return;
     }
 
@@ -394,7 +429,13 @@ export class RelayRoom extends DurableObject<Env> {
 
   private async removePeer(ws: WebSocket): Promise<void> {
     const peer = this.wsToPeer.get(ws);
-    if (!peer) return;
+    if (!peer) {
+      tombstoneSocket(ws);
+      return;
+    }
+    // Tombstone before removing from in-memory maps so a CLOSING socket can
+    // never be resurrected by resolvePeer() or hydrate().
+    tombstoneSocket(ws, peer);
     this.wsToPeer.delete(ws);
     if (this.peers.get(peer.peerId)?.ws === ws) {
       this.peers.delete(peer.peerId);
@@ -443,14 +484,18 @@ export class RelayRoom extends DurableObject<Env> {
   async alarm(): Promise<void> {
     const now = Date.now();
     const ttl = this.idleTtlMs();
-    const sockets = this.ctx.getWebSockets();
-    if (sockets.length > 0 && now - this.lastActivityMs < ttl) {
-      this.lastAlarmSetMs = now;
+    const active = this.activeSockets();
+    if (active.length > 0 && now - this.lastActivityMs < ttl) {
+      // Keep lastAlarmSetMs anchored to lastActivityMs (never `now`) so traffic
+      // arriving after wake refreshes the re-armed deadline instead of being
+      // throttled into a stale idle eviction.
+      this.lastAlarmSetMs = this.lastActivityMs;
       await this.ctx.storage.setAlarm(this.lastActivityMs + ttl);
       await this.saveMeta();
       return;
     }
-    for (const ws of sockets) {
+    for (const ws of this.ctx.getWebSockets()) {
+      tombstoneSocket(ws);
       safeClose(ws, 1001, "room idle timeout");
     }
     this.peers.clear();
