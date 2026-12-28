@@ -338,6 +338,7 @@ fn child() {
         "record flight aot" => record_flight_scene(&dir, false),
         #[cfg(feature = "play-recording")]
         "record flight dynamic" => record_flight_scene(&dir, true),
+        "soft patch isolated" => run_soft_patch_isolated_scene(&dir),
         other => panic!("no scene {other}"),
     }
     // Guest threads outlive the shell; see `BootedShell`.
@@ -1288,3 +1289,170 @@ mod flight_aot_tests {
 
 #[cfg(feature = "play-recording")]
 use flight_aot_tests::record_flight_scene;
+
+fn test_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn encode_test_bps_vlq(mut data: u64, out: &mut Vec<u8>) {
+    loop {
+        let x = (data & 0x7f) as u8;
+        data >>= 7;
+        if data == 0 {
+            out.push(0x80 | x);
+            break;
+        }
+        out.push(x);
+        data -= 1;
+    }
+}
+
+fn build_test_bps_target_read(source: &[u8], target: &[u8]) -> Vec<u8> {
+    let mut out = Vec::from(&b"BPS1"[..]);
+    encode_test_bps_vlq(source.len() as u64, &mut out);
+    encode_test_bps_vlq(target.len() as u64, &mut out);
+    encode_test_bps_vlq(0, &mut out);
+    encode_test_bps_vlq(((target.len() as u64 - 1) << 2) | 1, &mut out);
+    out.extend_from_slice(target);
+    out.extend_from_slice(&test_crc32(source).to_le_bytes());
+    out.extend_from_slice(&test_crc32(target).to_le_bytes());
+    let patch_crc = test_crc32(&out);
+    out.extend_from_slice(&patch_crc.to_le_bytes());
+    out
+}
+
+fn run_soft_patch_isolated_scene(dir: &Path) {
+    let source_z64 = Game {
+        colour: RED,
+        spot: None,
+        saves: Some("sram"),
+    }
+    .rom();
+    let source_digest: [u8; 32] = sha2::Sha256::digest(&source_z64).into();
+    // Simulate a cached native binary bound to the UNPATCHED base ROM.
+    install_native(source_digest);
+
+    let derived_sha = std::fs::read_to_string(dir.join("derived-sha")).unwrap();
+    let mut knobs = Knobs {
+        rom: Some(dir.join("base.v64")),
+        patch: Some(dir.join("mod.bps")),
+        profile_dir: Some(dir.join("profile")),
+        ..Knobs::default()
+    };
+    knobs.audio.enabled = false;
+    knobs.render.backend = RenderBackendKind::Reference;
+    knobs
+        .games
+        .entry(derived_sha.trim().to_owned())
+        .or_default()
+        .settings
+        .insert("save-type".to_owned(), "sram".into());
+
+    assert!(knobs.check_launch_mode().is_ok());
+    // Must refuse the cached native binary and force isolated dynamic launch.
+    assert!(crate::enter_native_build(&mut knobs).is_none());
+    assert!(knobs.no_native);
+
+    let (mut shell, mut abi) = boot(&knobs);
+    assert!(
+        !native_program::running(),
+        "soft-patched session must never execute cached unpatched native code"
+    );
+    for _ in 0..3 {
+        shell.pump_one_frame();
+        let _ = shell.prepare_frame();
+    }
+    super::prepare_clean_exit(&mut shell, "soft-patch-test", &mut abi);
+}
+
+#[test]
+fn soft_patch_boots_v64_source_immutably_isolates_saves_and_refuses_unpatched_native_cache() {
+    const GREEN: u16 = 0x07c1;
+    let base_game = Game {
+        colour: RED,
+        spot: None,
+        saves: Some("sram"),
+    };
+    let patched_game = Game {
+        colour: GREEN,
+        spot: None,
+        saves: Some("sram"),
+    };
+
+    let base_z64 = base_game.rom();
+    let patched_z64 = patched_game.rom();
+    let source_sha = format!("{:x}", sha2::Sha256::digest(&base_z64));
+    let derived_sha = format!("{:x}", sha2::Sha256::digest(&patched_z64));
+    assert_ne!(source_sha, derived_sha);
+
+    // Byte-swap base ROM to .v64 to prove normalization runs before patching.
+    let mut base_v64 = base_z64.clone();
+    for pair in base_v64.as_chunks_mut::<2>().0 {
+        pair.swap(0, 1);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let rom_path = dir.path().join("base.v64");
+    let patch_path = dir.path().join("mod.bps");
+    std::fs::write(&rom_path, &base_v64).unwrap();
+    std::fs::write(&patch_path, build_test_bps_target_read(&base_z64, &patched_z64)).unwrap();
+    std::fs::write(dir.path().join("derived-sha"), &derived_sha).unwrap();
+    // Placeholder game.z64 for `knobs(&dir)` in `child()`.
+    std::fs::write(dir.path().join("game.z64"), &base_z64).unwrap();
+
+    // Pre-populate the UNPATCHED game's save file to verify it is never touched.
+    let profile_paths = crate::profile_paths::ProfilePaths::resolve(Some(&dir.path().join("profile")));
+    let unpatched_save = crate::save_file::save_path_for_sha(profile_paths.saves_dir(), &source_sha);
+    let derived_save = crate::save_file::save_path_for_sha(profile_paths.saves_dir(), &derived_sha);
+    std::fs::create_dir_all(profile_paths.saves_dir()).unwrap();
+    let sentinel_save = vec![0xAAu8; 32 * 1024];
+    std::fs::write(&unpatched_save, &sentinel_save).unwrap();
+
+    let _forks = crate::hold_test_forks();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "game::test_game::child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(SCENE, "soft patch isolated")
+        .env(FOLDER, dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "soft patch child failed:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    // Pre-launch identity preview printed source -> derived digests and dynamic lane.
+    assert!(stdout.contains(&source_sha), "missing source digest in stdout:\n{stdout}");
+    assert!(stdout.contains(&derived_sha), "missing derived digest in stdout:\n{stdout}");
+    assert!(stdout.contains("engine: dynamic"), "must boot dynamic lane:\n{stdout}");
+    assert!(
+        stderr.contains("refusing cached native binary"),
+        "expected refusal of installed unpatched native binary in stderr:\n{stderr}"
+    );
+
+    // Original byte-swapped ROM file on disk is 100% unchanged.
+    assert_eq!(std::fs::read(&rom_path).unwrap(), base_v64);
+    // Unpatched save file is 100% untouched.
+    assert_eq!(std::fs::read(&unpatched_save).unwrap(), sentinel_save);
+    // Derived save file exists under derived SHA-256 and contains the patched GREEN SRAM bytes!
+    let derived_bytes = std::fs::read(&derived_save).expect("derived save file must be created");
+    assert_eq!(derived_bytes.len(), 32 * 1024);
+    assert_eq!(
+        &derived_bytes[..4],
+        &[0x07, 0xc1, 0x07, 0xc1],
+        "derived SRAM must contain the patched game's GREEN color words"
+    );
+}

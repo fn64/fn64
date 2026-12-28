@@ -1129,6 +1129,7 @@ dependencies = [
  "fn64-discover-core",
  "fn64-render",
  "fn64-render-wgpu",
+ "fn64-rom-intake",
  "fn64-runtime",
  "sha2",
  "thiserror 2.0.18",

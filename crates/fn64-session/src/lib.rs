@@ -32,6 +32,7 @@ mod synthetic_kernel;
 pub use context::default_entry_count;
 pub use discover::{DiscoverOptions, PreparedRom, SessionError};
 pub use elf_boot::ElfBootError;
+pub use fn64_rom_intake::PatchProvenance;
 pub use observed::{
     disable_observed_code_recording, enable_observed_code_recording,
     flush_observed_code_to_store, ObservedFlushReport,

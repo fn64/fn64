@@ -18,6 +18,7 @@
 
 mod archive;
 mod header;
+mod patch;
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -30,6 +31,11 @@ use fn64_title::{
 };
 
 pub use header::decode_n64_header_title;
+pub use patch::{
+    apply_bps, apply_ips, apply_patch_bytes, apply_soft_patch_to_image, detect_patch_format,
+    ingest_patched_rom_files, read_patch_file, PatchError, PatchFormat, PatchProvenance,
+    PatchedRomImage, MAX_PATCH_BYTES,
+};
 
 /// Hard decompressed ceiling: 64 MiB (largest commercial N64 cartridge).
 pub const MAX_ROM_BYTES: usize = 64 * 1024 * 1024;

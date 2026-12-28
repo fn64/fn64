@@ -287,7 +287,9 @@ fn launch_knobs() -> Option<cli::Knobs> {
     #[cfg(windows)]
     windows_startup::initialize();
     let knobs = cli::Knobs::from_process();
-    if knobs.netplay.is_some() {
+    if knobs.netplay.is_some()
+        || (knobs.patch.is_some() && !knobs.print_config && !knobs.print_build_info)
+    {
         if let Err(conflict) = knobs.check_launch_mode() {
             eprintln!("[fn64-shell] {conflict}");
             std::process::exit(2);
@@ -393,6 +395,16 @@ pub fn run_native(rom_digest: [u8; 32], code: NativeCode, program: fn() -> Gener
 fn enter_native_build(knobs: &mut cli::Knobs) -> Option<before_play::VettedRom> {
     use aot_manager::{NotNative, Start};
     use before_play::Next;
+    if knobs.patch.is_some() {
+        if let Some(installed) = native_program::installed() {
+            eprintln!(
+                "[fn64-shell] refusing cached native binary (bound to {installed}) for \
+                 soft-patched launch; running isolated dynamic engine"
+            );
+        }
+        knobs.no_native = true;
+        return None;
+    }
     #[cfg(feature = "play-recording")]
     if knobs.debug.record_flight.is_some() {
         return None;
@@ -534,6 +546,13 @@ fn main() {
     let Some(knobs) = launch_knobs() else {
         return;
     };
+    if knobs.patch.is_some() {
+        eprintln!(
+            "[fn64-shell] --patch is only supported on the runtime dynamic engine \
+             (linked native builds are bound to a fixed unpatched TitleManifest)"
+        );
+        std::process::exit(2);
+    }
     // Before the ROM loads and before any backend is constructed: the two
     // facts that are already fixed (lane, linked game) are printed here so
     // even a run that dies during boot leaves its cell in the log.
@@ -1346,7 +1365,7 @@ mod game {
             let mut recorded_file = None;
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             let capture = capture || knobs.debug.record_flight.is_some();
-            let ingested = fn64_rom_intake::read_rom_file(&rom_path)
+            let source_ingested = fn64_rom_intake::read_rom_file(&rom_path)
                 .and_then(|raw| {
                     #[cfg(fn64_game_linked)]
                     if knobs.field_replay.is_some() {
@@ -1372,6 +1391,45 @@ mod game {
                         rom_path.display()
                     )
                 });
+            #[cfg_attr(fn64_game_linked, allow(unused_variables))]
+            let (ingested, patch_provenance) = if let Some(patch_path) = &knobs.patch {
+                let patched = fn64_rom_intake::read_patch_file(patch_path)
+                    .and_then(|patch_bytes| {
+                        fn64_rom_intake::apply_soft_patch_to_image(&source_ingested, &patch_bytes)
+                    })
+                    .unwrap_or_else(|e| {
+                        if crate::stack::RUNTIME_ROM {
+                            #[cfg(windows)]
+                            crate::windows_startup::rom_rejected();
+                            eprintln!(
+                                "[fn64-shell] cannot apply soft-patch {} to {}: {e}",
+                                patch_path.display(),
+                                rom_path.display()
+                            );
+                            std::process::exit(1);
+                        }
+                        panic!(
+                            "fn64-shell: failed to apply soft-patch {} to {}: {e}",
+                            patch_path.display(),
+                            rom_path.display()
+                        )
+                    });
+                #[cfg(not(fn64_game_linked))]
+                {
+                    let preview = crate::rom_drop::PatchedLaunchPreview::from_patched(
+                        &rom_path,
+                        patch_path,
+                        &patched,
+                        &knobs.profile_paths(),
+                    );
+                    println!("[fn64-shell] {}", preview.summary_line());
+                }
+                #[cfg(fn64_game_linked)]
+                println!("[fn64-shell] {}", patched.provenance.identity_preview());
+                (patched.image, Some(patched.provenance))
+            } else {
+                (source_ingested, None)
+            };
             let rom_bytes = ingested.bytes;
             println!(
                 "[fn64-shell] ROM size: {} bytes (source order: {})",
@@ -1422,6 +1480,10 @@ mod game {
                     eprintln!("[fn64-shell] cannot boot {}: {error}", rom_path.display());
                     std::process::exit(1)
                 });
+                let prepared = match patch_provenance {
+                    Some(provenance) => prepared.with_patch_provenance(provenance),
+                    None => prepared,
+                };
                 let explicit_save_chip = crate::title::take_save_type(&mut raw_title_settings);
                 let save_inference = prepared.save_inference();
                 let resolved_save_chip = explicit_save_chip
@@ -2251,8 +2313,10 @@ mod game {
                 crate::cli::RecompLane::Rs => ExecutionLane::LinkedRust,
             };
             #[cfg(not(fn64_game_linked))]
-            let (generated, lane) =
-                crate::native_program::select(identity.id(), !knobs.no_native);
+            let (generated, lane) = crate::native_program::select(
+                identity.id(),
+                !knobs.no_native && knobs.patch.is_none(),
+            );
             #[cfg(not(fn64_game_linked))]
             if let (Some(_), Some(program)) = (&knobs.netplay, &generated) {
                 netplay_boot_policy.extend(program.artifact.bytes());
@@ -2279,6 +2343,7 @@ mod game {
                 });
             #[cfg(not(fn64_game_linked))]
             let observed_store_dir = if knobs.is_attended()
+                && knobs.patch.is_none()
                 && !knobs.trial_start
                 && knobs.netplay.is_none()
                 && (!cfg!(feature = "play-recording") || knobs.debug.record_flight.is_none())
@@ -5407,9 +5472,11 @@ mod game {
             }
         };
         #[cfg(not(fn64_game_linked))]
-        if let Some(rom) = &effective_knobs.rom {
-            if let Err(error) = crate::rom_shelf::remember(&effective_knobs.profile_paths(), rom) {
-                eprintln!("[fn64-shell] cannot record the recent ROM: {error}");
+        if effective_knobs.patch.is_none() {
+            if let Some(rom) = &effective_knobs.rom {
+                if let Err(error) = crate::rom_shelf::remember(&effective_knobs.profile_paths(), rom) {
+                    eprintln!("[fn64-shell] cannot record the recent ROM: {error}");
+                }
             }
         }
         if let Some(note) = &effective_knobs.dynamic_note {
@@ -5436,7 +5503,8 @@ mod game {
         );
         #[cfg(not(fn64_game_linked))]
         if let Some(rom) = effective_knobs.rom.as_ref().filter(|_| {
-            !cfg!(feature = "play-recording") || effective_knobs.debug.record_flight.is_none()
+            effective_knobs.patch.is_none()
+                && (!cfg!(feature = "play-recording") || effective_knobs.debug.record_flight.is_none())
         }) {
             let running = crate::native_program::running();
             app.offer_native_build(&effective_knobs, rom, running);

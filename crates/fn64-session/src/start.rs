@@ -132,6 +132,7 @@ impl InstalledRom {
             tv_type,
             kernel,
             log_tag,
+            patch_provenance,
             ..
         } = self.rom;
         let log = |line: std::fmt::Arguments<'_>| {
@@ -140,6 +141,9 @@ impl InstalledRom {
             }
         };
         if let Some(image) = &generated {
+            if patch_provenance.is_some() {
+                return Err(SessionError::PatchedGeneratedProgramUnsupported);
+            }
             if image.rom_digest != sha256 {
                 return Err(SessionError::GeneratedProgramMismatch);
             }
@@ -458,6 +462,96 @@ mod tests {
         assert!(matches!(
             discover(&unknown_ipl3),
             Some(SessionError::BootBankOpen(_))
+        ));
+    }
+
+    #[test]
+    fn soft_patched_session_refuses_generated_native_runner_and_boots_dynamically() {
+        crate::on_session_thread(|| {
+            let base = synthetic_kernel();
+            let base_bytes = base.rom.clone();
+            let base_image = fn64_rom_intake::normalize_rom_bytes(base_bytes).unwrap();
+            // IPS patch modifying the header title (offset 0x20) without touching boot code.
+            let mut ips = Vec::from(&b"PATCH"[..]);
+            ips.extend_from_slice(&[0x00, 0x00, 0x20, 0x00, 0x07]);
+            ips.extend_from_slice(b"PATCHED");
+            ips.extend_from_slice(b"EOF");
+            let patched =
+                fn64_rom_intake::apply_soft_patch_to_image(&base_image, &ips).unwrap();
+            assert!(patched.provenance.is_identity_changed());
+            let derived_sha_hex = patched.provenance.derived_sha256.clone();
+
+            let make_prepared = || {
+                PreparedRom::from_boot_bank_for_test(
+                    patched.image.bytes.clone(),
+                    base.bank.rom_start,
+                    base.bank.rom_end,
+                    base.bank.va_start,
+                    DiscoverOptions::default(),
+                )
+                .with_patch_provenance(patched.provenance.clone())
+            };
+
+            let prepared = make_prepared();
+            assert!(prepared.is_soft_patched());
+            assert_eq!(prepared.sha256_hex(), derived_sha_hex);
+            assert_ne!(prepared.sha256(), base.sha256());
+
+            // Refuses GeneratedProgram even when rom_digest matches the derived ROM!
+            let generated = GeneratedProgram {
+                timing_revision: fn64_runtime::TimingRevision::PLAY,
+                rom_digest: prepared.sha256(),
+                code: CodeBank::new(
+                    BankId::new(1),
+                    GuestPc::new(IPL3_COPY_VA_START),
+                    vec![prepared.entry_word()],
+                )
+                .unwrap(),
+                runner: withheld_entry_runner,
+                artifact: ProgramArtifactIdentity::new([1; 32]),
+            };
+            let err = prepared
+                .install()
+                .start(StartOptions {
+                    generated: Some(generated),
+                    ..StartOptions::default()
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, SessionError::PatchedGeneratedProgramUnsupported),
+                "{err:?}"
+            );
+
+            // Reset thread-local ABI state after refused start, then boot dynamically.
+            let _ = fn64_abi::teardown_and_reset_session();
+            let installed = make_prepared().install();
+            configure_interactive_observation();
+            installed.start(StartOptions::default()).expect("dynamic start");
+            let stored = || {
+                fn64_abi::with_registered_physical_rdram_read(|rdram| {
+                    rdram.read_u32(fn64_runtime::RdramAddr::from_offset(FIRST_STORE.0 & 0xff_ffff))
+                })
+                .expect("ABI owns guest RDRAM")
+            };
+            for _ in 0..8 {
+                if stored() == 0 {
+                    assert!(fn64_abi::run_one_step());
+                }
+            }
+            assert_eq!(stored(), FIRST_STORE.1);
+        });
+    }
+
+    #[test]
+    fn discover_patched_rejects_bad_patch_loudly() {
+        let mut rom = vec![0u8; 4096];
+        rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        let err = PreparedRom::discover_patched(&rom, b"NOTAPATCH", DiscoverOptions::default())
+            .err()
+            .expect("invalid patch must fail");
+        assert!(matches!(
+            err,
+            SessionError::Patch(fn64_rom_intake::PatchError::UnsupportedFormat { .. })
         ));
     }
 }

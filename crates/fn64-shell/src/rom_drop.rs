@@ -54,6 +54,115 @@ use crate::save_lock::{in_use, IN_USE};
 /// gilrs is not a winit event source, so an idle window wakes to poll it.
 const GAMEPAD_POLL: Duration = Duration::from_millis(32);
 
+/// Pre-launch identity preview for a soft-patched ROM image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchedLaunchPreview {
+    /// Absolute path to the immutable original source ROM on disk.
+    pub rom_path: PathBuf,
+    /// Absolute path to the BPS/IPS patch file on disk.
+    pub patch_path: PathBuf,
+    /// Source -> patch -> derived provenance receipt.
+    pub provenance: fn64_rom_intake::PatchProvenance,
+    /// Decoded header title of the derived canonical `.z64` image.
+    pub derived_header_title: String,
+    /// Isolated cartridge save path for the derived image (`<saves>/<derived_sha>.sav`).
+    pub derived_save_path: PathBuf,
+    /// Cartridge save path of the unpatched source ROM (`<saves>/<source_sha>.sav`),
+    /// kept completely separate and untouched.
+    pub unpatched_save_path: PathBuf,
+    /// Isolated save-states directory for the derived image (`<states>/<derived_sha>`).
+    pub derived_states_dir: PathBuf,
+}
+
+impl PatchedLaunchPreview {
+    /// Build a pre-launch identity preview from an already-applied
+    /// [`fn64_rom_intake::PatchedRomImage`] and active [`ProfilePaths`].
+    pub fn from_patched(
+        rom_path: &Path,
+        patch_path: &Path,
+        patched: &fn64_rom_intake::PatchedRomImage,
+        paths: &ProfilePaths,
+    ) -> Self {
+        let abs_rom = std::path::absolute(rom_path).unwrap_or_else(|_| rom_path.to_path_buf());
+        let abs_patch =
+            std::path::absolute(patch_path).unwrap_or_else(|_| patch_path.to_path_buf());
+        let derived_save_path =
+            save_path_for_sha(paths.saves_dir(), &patched.provenance.derived_sha256);
+        let unpatched_save_path =
+            save_path_for_sha(paths.saves_dir(), &patched.provenance.source_sha256);
+        let derived_states_dir = paths
+            .states_dir()
+            .join(&patched.provenance.derived_sha256);
+        Self {
+            rom_path: abs_rom,
+            patch_path: abs_patch,
+            provenance: patched.provenance.clone(),
+            derived_header_title: patched.image.header_title.clone(),
+            derived_save_path,
+            unpatched_save_path,
+            derived_states_dir,
+        }
+    }
+
+    /// Human-readable pre-launch identity preview (`source -> derived`) for CLI
+    /// and home-window diagnostics.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "{} | save: {} | mode: isolated offline dynamic runtime",
+            self.provenance.identity_preview(),
+            self.derived_save_path.display(),
+        )
+    }
+}
+
+/// A vetted soft-patched ROM ready for isolated offline dynamic launch.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VettedPatchedRom {
+    pub preview: PatchedLaunchPreview,
+    pub image: fn64_rom_intake::PatchedRomImage,
+}
+
+/// Vet a source ROM + BPS/IPS patch pair without modifying the source ROM on
+/// disk: normalize source to canonical `.z64`, apply and validate the patch in
+/// memory, prove the derived image bootable via `fn64_session::PreparedRom`,
+/// and build the isolated pre-launch identity preview.
+#[allow(dead_code)]
+pub fn vet_patched_rom(
+    rom_path: &Path,
+    patch_path: &Path,
+    paths: &ProfilePaths,
+) -> Result<VettedPatchedRom, String> {
+    let describe = |error: &dyn std::fmt::Display| {
+        format!("{} + {}: {error}", rom_path.display(), patch_path.display())
+    };
+    let patched = fn64_rom_intake::ingest_patched_rom_files(rom_path, patch_path)
+        .map_err(|error| describe(&error))?;
+    fn64_session::PreparedRom::discover(&patched.image.bytes, Default::default())
+        .map_err(|error| describe(&error))?;
+    let preview = PatchedLaunchPreview::from_patched(rom_path, patch_path, &patched, paths);
+    Ok(VettedPatchedRom {
+        preview,
+        image: patched,
+    })
+}
+
+/// [`vet_patched_rom`], and verify no other window currently plays the derived
+/// image (checked strictly against the derived save lock, never blocking on the
+/// unpatched base ROM's save lock).
+#[allow(dead_code)]
+pub fn vet_patched_to_play(
+    rom_path: &Path,
+    patch_path: &Path,
+    paths: &ProfilePaths,
+) -> Result<VettedPatchedRom, String> {
+    let vetted = vet_patched_rom(rom_path, patch_path, paths)?;
+    if in_use(&vetted.preview.derived_save_path) {
+        return Err(IN_USE.to_owned());
+    }
+    Ok(vetted)
+}
+
 /// Check that `path` holds a ROM this build can boot.
 pub fn vet_rom(path: &Path) -> Result<VettedRom, String> {
     let describe = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
@@ -83,6 +192,7 @@ fn free_to_play(rom: VettedRom, saves: &Path) -> Result<VettedRom, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Boot {
     rom: PathBuf,
+    patch: Option<PathBuf>,
     started_by: StartedBy,
     /// The next process may hold the game back, should its build be gone.
     build_first: bool,
@@ -153,6 +263,7 @@ fn boot(waiting: &Waiting, saves: &Path, build_first: bool) -> Result<Boot, Stri
     let rom = free_to_play(waiting.rom.clone(), saves)?;
     Ok(Boot {
         rom: rom.path,
+        patch: None,
         started_by: waiting.started_by,
         build_first,
     })
@@ -244,6 +355,7 @@ impl RomDropApp {
             // The next process says so if the player did not choose this.
             let boot = Boot {
                 rom: rom.path,
+                patch: None,
                 started_by: StartedBy::Player,
                 build_first: true,
             };
@@ -810,6 +922,7 @@ impl ApplicationHandler<Wake> for RomDropApp {
                     Ok(rom) if !build_first => {
                         let boot = Boot {
                             rom: rom.path,
+                            patch: None,
                             started_by: StartedBy::Player,
                             build_first: false,
                         };
@@ -1054,7 +1167,12 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
         Outcome::Quit => std::process::exit(0),
         Outcome::Boot(boot) => {
             let path = &boot.rom;
-            let error = crate::relaunch::start_from_home(path, boot.started_by, boot.build_first);
+            let error = match &boot.patch {
+                Some(patch) => {
+                    crate::relaunch::start_patched_from_home(path, patch, boot.started_by)
+                }
+                None => crate::relaunch::start_from_home(path, boot.started_by, boot.build_first),
+            };
             eprintln!(
                 "[fn64-shell] FATAL: cannot relaunch into {}: {error}",
                 path.display()
@@ -1090,6 +1208,7 @@ mod tests {
         let boot = || {
             Outcome::Boot(Boot {
                 rom: "game.z64".into(),
+                patch: None,
                 started_by: StartedBy::Player,
                 build_first: true,
             })
@@ -1141,6 +1260,7 @@ mod tests {
             let started = |build_first| {
                 Ok(Boot {
                     rom: rom.path.clone(),
+                    patch: None,
                     started_by,
                     build_first,
                 })
@@ -1172,5 +1292,89 @@ mod tests {
         std::fs::write(&unknown_boot_code, image).unwrap();
         let error = vet_rom(&unknown_boot_code).unwrap_err();
         assert!(error.contains("boot bank open"), "{error}");
+    }
+
+    #[test]
+    fn vet_patched_rom_reports_patch_errors_and_isolates_save_lock_from_base_rom() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+
+        // Minimal synthetic ELF-bootable N64 ROM (so PreparedRom::discover passes
+        // without needing any retail IPL3 bytes).
+        let mut z64 = vec![0u8; 0x4000];
+        z64[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        z64[0x20..0x34].fill(b' ');
+        z64[0x20..0x29].copy_from_slice(b"BASE ELF ");
+        z64[0x3b..0x3f].copy_from_slice(b"NTSE");
+        // Embed a tiny valid 32-bit big-endian MIPS ELF at offset 0x1000.
+        let elf_off = 0x1000usize;
+        z64[elf_off..elf_off + 4].copy_from_slice(b"\x7fELF");
+        z64[elf_off + 4] = 1; // ELFCLASS32
+        z64[elf_off + 5] = 2; // ELFDATA2MSB
+        z64[elf_off + 6] = 1; // EV_CURRENT
+        z64[elf_off + 16..elf_off + 18].copy_from_slice(&2u16.to_be_bytes()); // ET_EXEC
+        z64[elf_off + 18..elf_off + 20].copy_from_slice(&8u16.to_be_bytes()); // EM_MIPS
+        z64[elf_off + 20..elf_off + 24].copy_from_slice(&1u32.to_be_bytes()); // version
+        z64[elf_off + 24..elf_off + 28].copy_from_slice(&0x8000_0400u32.to_be_bytes()); // e_entry
+        z64[elf_off + 28..elf_off + 32].copy_from_slice(&52u32.to_be_bytes()); // e_phoff
+        z64[elf_off + 42..elf_off + 44].copy_from_slice(&32u16.to_be_bytes()); // e_phentsize
+        z64[elf_off + 44..elf_off + 46].copy_from_slice(&1u16.to_be_bytes()); // e_phnum
+        // Program header at elf_off + 52 (PT_LOAD)
+        let ph = elf_off + 52;
+        z64[ph..ph + 4].copy_from_slice(&1u32.to_be_bytes()); // PT_LOAD
+        z64[ph + 4..ph + 8].copy_from_slice(&0x100u32.to_be_bytes()); // p_offset
+        z64[ph + 8..ph + 12].copy_from_slice(&0x8000_0400u32.to_be_bytes()); // p_vaddr
+        z64[ph + 12..ph + 16].copy_from_slice(&0x8000_0400u32.to_be_bytes()); // p_paddr
+        z64[ph + 16..ph + 20].copy_from_slice(&0x100u32.to_be_bytes()); // p_filesz
+        z64[ph + 20..ph + 24].copy_from_slice(&0x100u32.to_be_bytes()); // p_memsz
+        z64[ph + 24..ph + 28].copy_from_slice(&0x5u32.to_be_bytes()); // p_flags = PF_R | PF_X
+
+        // Store source as byte-swapped .v64 to prove normalization before patching.
+        let mut v64 = z64.clone();
+        for pair in v64.as_chunks_mut::<2>().0 {
+            pair.swap(0, 1);
+        }
+        let rom_path = dir.path().join("base.v64");
+        std::fs::write(&rom_path, &v64).unwrap();
+
+        // IPS patch updating header title to "PATCHED ELF".
+        let mut ips = Vec::from(&b"PATCH"[..]);
+        ips.extend_from_slice(&[0x00, 0x00, 0x20, 0x00, 0x0B]);
+        ips.extend_from_slice(b"PATCHED ELF");
+        ips.extend_from_slice(b"EOF");
+        let patch_path = dir.path().join("mod.ips");
+        std::fs::write(&patch_path, &ips).unwrap();
+
+        let bad_patch = dir.path().join("bad.patch");
+        std::fs::write(&bad_patch, b"GARBAGE").unwrap();
+        let err = vet_patched_rom(&rom_path, &bad_patch, &paths).unwrap_err();
+        assert!(err.contains("unsupported patch format"), "{err}");
+
+        let vetted = vet_patched_to_play(&rom_path, &patch_path, &paths).unwrap();
+        assert_eq!(vetted.preview.derived_header_title, "PATCHED ELF");
+        assert!(vetted.preview.provenance.is_identity_changed());
+        assert_ne!(
+            vetted.preview.derived_save_path,
+            vetted.preview.unpatched_save_path
+        );
+        let summary = vetted.preview.summary_line();
+        assert!(summary.contains(&vetted.preview.provenance.source_sha256), "{summary}");
+        assert!(summary.contains(&vetted.preview.provenance.derived_sha256), "{summary}");
+        assert!(summary.contains("isolated offline dynamic runtime"), "{summary}");
+        // Original byte-swapped ROM file on disk stays untouched.
+        assert_eq!(std::fs::read(&rom_path).unwrap(), v64);
+
+        // Locking the UNPATCHED base save must NOT block launching the patched derived image!
+        let _base_lock =
+            crate::save_lock::SaveLock::acquire(&vetted.preview.unpatched_save_path).unwrap();
+        assert!(vet_patched_to_play(&rom_path, &patch_path, &paths).is_ok());
+
+        // Locking the DERIVED save DOES block a second launch of the same derived image.
+        let _derived_lock =
+            crate::save_lock::SaveLock::acquire(&vetted.preview.derived_save_path).unwrap();
+        assert_eq!(
+            vet_patched_to_play(&rom_path, &patch_path, &paths).unwrap_err(),
+            IN_USE
+        );
     }
 }

@@ -133,6 +133,9 @@ pub fn banner(knobs: &crate::cli::Knobs, active_renderer: Option<&str>) -> Strin
         }
     }
     out.push_str(&format!("[fn64-stack] game       : {GAME_LINK}\n"));
+    if let Some(patch) = &knobs.patch {
+        out.push_str(&format!("[fn64-stack] soft patch : {}\n", patch.display()));
+    }
     if let Some(source) = GAME_SOURCE {
         out.push_str(&format!("[fn64-stack] built from : {source}\n"));
     }

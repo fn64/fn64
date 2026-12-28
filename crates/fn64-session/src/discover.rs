@@ -19,6 +19,8 @@ use sha2::{Digest, Sha256};
 pub enum SessionError {
     #[error("normalize rom: {0}")]
     Rom(#[from] RomRejectReason),
+    #[error("soft-patch rom: {0}")]
+    Patch(#[from] fn64_rom_intake::PatchError),
     /// The image's IPL3 or boot copy is not one discovery can prove.
     #[error("boot bank open: {0}")]
     BootBankOpen(String),
@@ -27,6 +29,11 @@ pub enum SessionError {
     Elf(#[from] ElfBootError),
     #[error("generated runner belongs to another ROM")]
     GeneratedProgramMismatch,
+    #[error(
+        "generated native runners are not yet supported for soft-patched ROMs; \
+         run on the isolated dynamic runtime"
+    )]
+    PatchedGeneratedProgramUnsupported,
     #[error("generated runner clock {artifact:?} differs from engine clock {engine:?}")]
     GeneratedClockMismatch {
         artifact: fn64_runtime::TimingRevision,
@@ -73,6 +80,7 @@ pub struct PreparedRom {
     pub(crate) save_inference: CartridgeSaveInference,
     pub(crate) profile: fn64_abi::BootDeviceProfile,
     pub(crate) log_tag: Option<&'static str>,
+    pub(crate) patch_provenance: Option<fn64_rom_intake::PatchProvenance>,
 }
 
 impl PreparedRom {
@@ -114,6 +122,47 @@ impl PreparedRom {
             })
             .expect("a proven boot bank publishes its mapping");
         Ok(Self::from_boot_bank(rom.bytes, bank, options))
+    }
+
+    /// Normalize `raw_rom` (in any byte order or supported archive), apply
+    /// `raw_patch` (BPS v1 or IPS) in memory, revalidate the derived `.z64`
+    /// image, and run pure boot discovery on the derived image.
+    pub fn discover_patched(
+        raw_rom: &[u8],
+        raw_patch: &[u8],
+        options: DiscoverOptions,
+    ) -> Result<Self, SessionError> {
+        let source = fn64_rom_intake::ingest_rom_payload(raw_rom.to_vec())
+            .map_err(fn64_rom_intake::PatchError::from)?;
+        let patched = fn64_rom_intake::apply_soft_patch_to_image(&source, raw_patch)?;
+        Self::from_patched_image(patched, options)
+    }
+
+    /// Run pure boot discovery on an already-patched canonical `.z64` image,
+    /// retaining its [`fn64_rom_intake::PatchProvenance`] receipt.
+    pub fn from_patched_image(
+        patched: fn64_rom_intake::PatchedRomImage,
+        options: DiscoverOptions,
+    ) -> Result<Self, SessionError> {
+        if let Some(tag) = options.log_tag {
+            eprintln!("[{tag}] {}", patched.provenance.identity_preview());
+        }
+        let prepared = Self::discover(&patched.image.bytes, options)?;
+        Ok(prepared.with_patch_provenance(patched.provenance))
+    }
+
+    /// Attach soft-patch provenance to a discovered ROM image.
+    pub fn with_patch_provenance(
+        mut self,
+        provenance: fn64_rom_intake::PatchProvenance,
+    ) -> Self {
+        assert_eq!(
+            self.sha256_hex(),
+            provenance.derived_sha256,
+            "patch provenance derived_sha256 must match PreparedRom image digest"
+        );
+        self.patch_provenance = Some(provenance);
+        self
     }
 
     /// Construct a `PreparedRom` directly from a synthetic boot bank for
@@ -195,6 +244,7 @@ impl PreparedRom {
                 save_inference.chip.save_type(),
             ),
             log_tag,
+            patch_provenance: None,
         }
     }
 
@@ -246,6 +296,16 @@ impl PreparedRom {
     /// Whether the diagnostic host-kernel arm was elected.
     pub fn uses_host_kernel(&self) -> bool {
         matches!(self.kernel, KernelPlan::Host { .. })
+    }
+
+    /// Soft-patch provenance receipt if this session boots a derived image.
+    pub fn patch_provenance(&self) -> Option<&fn64_rom_intake::PatchProvenance> {
+        self.patch_provenance.as_ref()
+    }
+
+    /// True when this session boots a soft-patched derived ROM image.
+    pub fn is_soft_patched(&self) -> bool {
+        self.patch_provenance.is_some()
     }
 }
 

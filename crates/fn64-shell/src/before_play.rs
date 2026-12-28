@@ -34,7 +34,7 @@ pub enum Next {
 }
 
 pub fn next(knobs: &Knobs, why: &NotNative, engine: Result<(), String>) -> Next {
-    if !knobs.is_attended() || knobs.no_native || !knobs.native.automatic {
+    if !knobs.is_attended() || knobs.no_native || knobs.patch.is_some() || !knobs.native.automatic {
         return Next::Dynamic(None);
     }
     let note = |why: &str| Next::Dynamic(Some(format!("Playing on the dynamic engine: {why}.")));
@@ -51,7 +51,7 @@ pub fn next(knobs: &Knobs, why: &NotNative, engine: Result<(), String>) -> Next 
 /// Whether the player plays `--rom` instead of waiting, and still wants its
 /// native build: it is then compiled beside the game.
 pub fn builds_beside(knobs: &Knobs) -> bool {
-    knobs.no_build_first && knobs.native.automatic && knobs.is_attended()
+    knobs.no_build_first && knobs.patch.is_none() && knobs.native.automatic && knobs.is_attended()
 }
 
 /// Owned launch route preview computed for one shelf card before clicking Play.
@@ -376,6 +376,11 @@ mod tests {
             &[now],
             "[native]\nautomatic = false"
         )));
+        assert!(!builds_beside(&knobs(&[now, "--patch", "mod.bps"], "")));
+        assert_eq!(
+            next(&knobs(&["--patch", "mod.bps"], ""), &NotNative::NoBuild, Ok(())),
+            Next::Dynamic(None)
+        );
     }
 
     #[test]

@@ -552,6 +552,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fn64-rom-intake"
+version = "0.0.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "fn64-title",
+ "libc",
+ "sha2",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "fn64-runtime"
 version = "0.0.0"
 dependencies = [
@@ -572,6 +584,7 @@ dependencies = [
  "fn64-discover-core",
  "fn64-render",
  "fn64-render-wgpu",
+ "fn64-rom-intake",
  "fn64-runtime",
  "sha2",
  "thiserror 2.0.18",

@@ -90,6 +90,8 @@ pub enum LaunchConflict {
     ExportVideoWithoutReplayFlight,
     ExportVideoOptionWithoutExportVideo(&'static str),
     ExportVideoWith(&'static str),
+    PatchWithoutRom,
+    PatchWith(&'static str),
 }
 
 impl std::fmt::Display for LaunchConflict {
@@ -120,6 +122,12 @@ impl std::fmt::Display for LaunchConflict {
             }
             Self::ExportVideoWith(other) => {
                 return write!(f, "--export-video cannot be combined with {other}");
+            }
+            Self::PatchWithoutRom => {
+                return write!(f, "--patch <PATH> requires --rom <PATH>");
+            }
+            Self::PatchWith(other) => {
+                return write!(f, "--patch cannot be combined with {other}");
             }
         };
         write!(
@@ -207,6 +215,12 @@ pub struct Cli {
     /// ROM image to boot. Overrides the `ROM` environment variable.
     #[arg(long, value_name = "PATH")]
     pub rom: Option<PathBuf>,
+
+    /// Optional BPS or IPS soft-patch applied in memory to the normalized ROM
+    /// before boot without modifying the original ROM file on disk. Forces an
+    /// isolated offline dynamic runtime launch with separate derived-image saves.
+    #[arg(long, value_name = "PATH")]
+    pub patch: Option<PathBuf>,
 
     /// Extracted game-package shard root. Also where `fn64.toml` is looked for
     /// first. (`FN64_SHARD_ROOT`)
@@ -504,6 +518,8 @@ pub struct Cli {
 pub struct FileConfig {
     #[serde(default)]
     pub rom: Option<PathBuf>,
+    #[serde(default)]
+    pub patch: Option<PathBuf>,
     #[serde(default)]
     pub shard_root: Option<PathBuf>,
     #[serde(default)]
@@ -884,6 +900,8 @@ pub struct Knobs {
     /// ROM image to boot. `None` means "the `ROM` environment variable", which
     /// is what the build-time intake contract has always used.
     pub rom: Option<PathBuf>,
+    /// Optional BPS or IPS soft-patch applied in memory to the normalized ROM.
+    pub patch: Option<PathBuf>,
     /// Extracted game-package shard root.
     pub shard_root: Option<PathBuf>,
     /// Identity-checked IPL3 boot context. Required by the rs lane.
@@ -940,6 +958,7 @@ impl PartialEq for Knobs {
         // (`video_cli_overrides`, `config_source_path`) records *where* a
         // value came from rather than *what* the run resolved to.
         self.rom == other.rom
+            && self.patch == other.patch
             && self.shard_root == other.shard_root
             && self.boot_context == other.boot_context
             && self.recomp == other.recomp
@@ -1195,6 +1214,7 @@ impl Default for Knobs {
     fn default() -> Self {
         Knobs {
             rom: None,
+            patch: None,
             shard_root: None,
             boot_context: None,
             // Not `RecompLane::default()`: the lane is whatever this binary
@@ -1365,6 +1385,9 @@ impl Knobs {
             .or_else(|| env_str("FN64_ROM").map(PathBuf::from))
             .or_else(|| env_str("ROM").map(PathBuf::from))
             .or(default.rom);
+
+        // Strictly CLI > fn64.toml > default (zero new FN64_* env vars).
+        let patch = cli.patch.or(file.patch).or(default.patch);
 
         let shard_root = cli
             .shard_root
@@ -1737,6 +1760,7 @@ impl Knobs {
 
         Ok(Knobs {
             rom,
+            patch,
             shard_root,
             boot_context,
             recomp,
@@ -2122,6 +2146,7 @@ impl Knobs {
             for (enabled, flag) in [
                 (self.controller_replay.is_some(), "--controller-replay"),
                 (self.netplay.is_some(), "--netplay-*"),
+                (self.patch.is_some(), "--patch"),
                 (self.debug.record_flight.is_some(), "--record-flight"),
                 (self.debug.replay_flight.is_some(), "--replay-flight"),
                 (self.demo, "--demo"),
@@ -2136,6 +2161,7 @@ impl Knobs {
         }
         if self.netplay.is_some() {
             for (enabled, flag) in [
+                (self.patch.is_some(), "--patch"),
                 (self.controller_replay.is_some(), "--controller-replay"),
                 (self.debug.ui, "--debug-ui"),
                 (self.debug.record_flight.is_some(), "--record-flight"),
@@ -2172,6 +2198,7 @@ impl Knobs {
                 return Err(LaunchConflict::ExportVideoWithoutReplayFlight);
             }
             for (enabled, flag) in [
+                (self.patch.is_some(), "--patch"),
                 (self.debug.record_flight.is_some(), "--record-flight"),
                 (self.controller_replay.is_some(), "--controller-replay"),
                 (self.demo, "--demo"),
@@ -2182,6 +2209,27 @@ impl Knobs {
             ] {
                 if enabled {
                     return Err(LaunchConflict::ExportVideoWith(flag));
+                }
+            }
+        }
+        if self.patch.is_some() {
+            if self.rom.is_none() {
+                return Err(LaunchConflict::PatchWithoutRom);
+            }
+            for (enabled, flag) in [
+                (self.controller_replay.is_some(), "--controller-replay"),
+                (self.debug.record_flight.is_some(), "--record-flight"),
+                (self.debug.replay_flight.is_some(), "--replay-flight"),
+                (self.debug.export_video.is_some(), "--export-video"),
+                (self.demo, "--demo"),
+                (self.finish_native_build, "--finish-native-build"),
+                (self.trial_start, "--trial-start"),
+                (self.diagnostics.input_probe.is_some(), "--input-probe"),
+                capture,
+                (self.export_app_identity.is_some(), "--export-app-identity"),
+            ] {
+                if enabled {
+                    return Err(LaunchConflict::PatchWith(flag));
                 }
             }
         }
@@ -2216,6 +2264,7 @@ impl Knobs {
         out.push_str("# fn64 configuration. Save as `fn64.toml` next to the shard root, or at\n");
         out.push_str("# `$XDG_CONFIG_HOME/fn64/fn64.toml`. A command-line flag still wins.\n\n");
         out.push_str(&path_line("rom", &self.rom));
+        out.push_str(&path_line("patch", &self.patch));
         out.push_str(&path_line("shard-root", &self.shard_root));
         out.push_str(&path_line("boot-context", &self.boot_context));
         out.push_str(&format!("recomp = {:?}\n", self.recomp.as_str()));
@@ -4351,5 +4400,85 @@ frame-rate = \"120hz\"
         if cfg!(feature = "runtime-rom") {
             assert!(features.iter().any(|v| v == "runtime-rom"));
         }
+    }
+
+    #[test]
+    fn patch_flag_resolves_cli_over_toml_without_env_vars_and_enforces_conflicts() {
+        let file: FileConfig = toml::from_str("rom = \"base.z64\"\npatch = \"from-file.bps\"\n").unwrap();
+        let from_file = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |name| {
+            assert!(
+                !name.contains("PATCH"),
+                "patch option must not read any FN64_* env var (saw {name})"
+            );
+            None
+        });
+        assert_eq!(from_file.patch, Some(PathBuf::from("from-file.bps")));
+        assert_eq!(from_file.check_launch_mode(), Ok(()));
+
+        let printed = from_file.to_toml();
+        assert!(printed.contains("patch = \"from-file.bps\""), "{printed}");
+        let reparsed: FileConfig = toml::from_str(&printed).unwrap();
+        let roundtrip = Knobs::resolve(Cli::parse_from(["fn64"]), Some(reparsed), |_| None);
+        assert_eq!(roundtrip.patch, Some(PathBuf::from("from-file.bps")));
+
+        let file: FileConfig = toml::from_str("rom = \"base.z64\"\npatch = \"from-file.bps\"\n").unwrap();
+        let from_cli = Knobs::resolve(
+            Cli::parse_from(["fn64", "--patch", "from-cli.ips"]),
+            Some(file),
+            |_| None,
+        );
+        assert_eq!(from_cli.patch, Some(PathBuf::from("from-cli.ips")));
+
+        // `--patch` without `--rom` is rejected loudly.
+        let orphan = Knobs::resolve(
+            Cli::parse_from(["fn64", "--patch", "only.bps"]),
+            None,
+            |_| None,
+        );
+        assert_eq!(orphan.check_launch_mode(), Err(LaunchConflict::PatchWithoutRom));
+
+        // `--patch` with netplay is explicitly refused until M2 online patch identities.
+        let netplay_toml = "\
+rom = \"base.z64\"
+patch = \"mod.bps\"
+[netplay]
+role = \"host\"
+bind = \"127.0.0.1:7000\"
+peer = \"127.0.0.1:7001\"
+session = \"0123456789abcdef0123456789abcdef\"
+";
+        let netplay_file: FileConfig = toml::from_str(netplay_toml).unwrap();
+        let netplay_knobs = Knobs::resolve(Cli::parse_from(["fn64"]), Some(netplay_file), |_| None);
+        assert_eq!(
+            netplay_knobs.check_launch_mode(),
+            Err(LaunchConflict::NetplayWith("--patch"))
+        );
+
+        // `--patch` with `--finish-native-build` or `--demo` is refused.
+        let finish_knobs = Knobs::resolve(
+            Cli::parse_from([
+                "fn64",
+                "--rom",
+                "base.z64",
+                "--patch",
+                "mod.bps",
+                "--finish-native-build",
+            ]),
+            None,
+            |_| None,
+        );
+        assert_eq!(
+            finish_knobs.check_launch_mode(),
+            Err(LaunchConflict::PatchWith("--finish-native-build"))
+        );
+        let demo_knobs = Knobs::resolve(
+            Cli::parse_from(["fn64", "--rom", "base.z64", "--patch", "mod.bps", "--demo"]),
+            None,
+            |_| None,
+        );
+        assert_eq!(
+            demo_knobs.check_launch_mode(),
+            Err(LaunchConflict::PatchWith("--demo"))
+        );
     }
 }

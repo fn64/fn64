@@ -166,6 +166,8 @@ fn runner_args(
 ) -> Vec<OsString> {
     let mut args = crate::relaunch::build_relaunch_argv(own, Some(rom));
     args.drain(..args.len().min(1));
+    // Soft-patched launches are offline-only until M2 online patch identities exist.
+    args = crate::relaunch::without_option(&args, "--patch");
     if let Some(dir) = match_dir {
         args = crate::relaunch::without_option(&args, "--profile-dir");
         args.extend(["--profile-dir".into(), dir.into()]);

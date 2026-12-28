@@ -90,12 +90,62 @@ pub enum StartedBy {
     CommandLine,
 }
 
-/// Relaunch into a ROM from the home window.
+/// Relaunch into a ROM from the home window (stripping any stale `--patch`
+/// from a prior patched session).
 pub fn start_from_home(rom: &Path, started_by: StartedBy, build_first: bool) -> io::Error {
     match std::env::current_exe() {
         Ok(exe) => {
-            let args = relaunch_args(&exe, Some(rom));
+            let args = without_option(&relaunch_args(&exe, Some(rom)), "--patch");
             exec_args(&exe, home_argv(args, started_by, build_first))
+        }
+        Err(error) => error,
+    }
+}
+
+/// Construct the argv list for launching a soft-patched ROM on the isolated
+/// offline dynamic runtime: replaces `--rom` and `--patch`, forces
+/// `--no-native`, and strips any stale `--netplay-*` options.
+pub fn build_patched_relaunch_argv(
+    current_args: &[OsString],
+    rom: &Path,
+    patch: &Path,
+) -> Vec<OsString> {
+    let mut argv = build_relaunch_argv(current_args, Some(rom));
+    argv = without_option(&argv, "--patch");
+    for opt in [
+        "--netplay-role",
+        "--netplay-bind",
+        "--netplay-peer",
+        "--netplay-session",
+        "--netplay-delay",
+        "--netplay-ports",
+        "--netplay-soak-fields",
+    ] {
+        argv = without_option(&argv, opt);
+    }
+    argv.push(OsString::from("--patch"));
+    argv.push(patch.as_os_str().to_os_string());
+    argv.push(OsString::from("--no-native"));
+    argv
+}
+
+/// Relaunch into a soft-patched ROM from the home window on the isolated
+/// offline dynamic engine.
+pub fn start_patched_from_home(rom: &Path, patch: &Path, started_by: StartedBy) -> io::Error {
+    match std::env::current_exe() {
+        Ok(exe) => {
+            let current_args: Vec<OsString> = std::env::args_os().collect();
+            let mut argv = build_patched_relaunch_argv(&current_args, rom, patch);
+            if argv.is_empty() {
+                argv.push(exe.as_os_str().to_os_string());
+            } else {
+                argv[0] = exe.as_os_str().to_os_string();
+            }
+            let argv = match started_by {
+                StartedBy::Player => with_players_game_flag(argv),
+                StartedBy::CommandLine => argv,
+            };
+            exec_args(&exe, argv)
         }
         Err(error) => error,
     }
@@ -311,5 +361,36 @@ mod tests {
             build_relaunch_argv(&once, None),
             os(&["/app/fn64", "--rom", "/a.z64"])
         );
+    }
+
+    #[test]
+    fn patched_relaunch_sets_rom_patch_and_no_native_and_strips_stale_flags() {
+        let base = os(&[
+            "/app/fn64",
+            "--profile-dir",
+            "/tmp/p1",
+            "--rom",
+            "/old.z64",
+            "--patch=/old.bps",
+            "--netplay-role",
+            "host",
+        ]);
+        let next = build_patched_relaunch_argv(&base, Path::new("/base.v64"), Path::new("/mod.bps"));
+        assert_eq!(
+            next,
+            os(&[
+                "/app/fn64",
+                "--profile-dir",
+                "/tmp/p1",
+                "--rom",
+                "/base.v64",
+                "--patch",
+                "/mod.bps",
+                "--no-native",
+            ])
+        );
+        // Switching back to an unpatched ROM drops `--patch`.
+        let unpatched = without_option(&build_relaunch_argv(&next, Some(Path::new("/clean.z64"))), "--patch");
+        assert!(!unpatched.iter().any(|arg| arg == "--patch" || arg == "/mod.bps"));
     }
 }
