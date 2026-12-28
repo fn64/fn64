@@ -25,7 +25,7 @@ mod service;
 mod view;
 
 pub use client::{GameHost, RoomClient, RoomConfig, RoomSupervisor, RoomTarget};
-pub use crypto::{CryptoError, CryptoEvent, ENVELOPE_MAGIC, RoomCipher};
+pub use crypto::{CryptoError, CryptoEvent, ENVELOPE_MAGIC, PREVIOUS_EPOCH_GRACE, RoomCipher};
 pub use invite::Invite;
 pub use link::RoomLinkClient;
 pub use lockstep::{Lockstep, StateReport};

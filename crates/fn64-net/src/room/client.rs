@@ -1,7 +1,7 @@
 //! The room supervisor: one thread that owns the relay connection and, during
 //! a match, the runner process.
 
-use super::crypto::{CryptoEvent, RoomCipher};
+use super::crypto::{CryptoError, CryptoEvent, RoomCipher};
 use super::invite::Invite;
 use super::link::RoomLinkServer;
 use super::message::{
@@ -30,6 +30,8 @@ const VIEW_INTERVAL: Duration = Duration::from_millis(30);
 const STOP_GRACE: Duration = Duration::from_secs(3);
 /// Maximum outbound messages queued on a guest while awaiting the X25519 key grant.
 const MAX_PENDING_OUTBOUND: usize = 64;
+/// Maximum future-epoch frames buffered on a guest while a host KeyRekey is in flight.
+const MAX_PENDING_FUTURE: usize = 64;
 
 pub enum RoomTarget {
     /// Host a new room. A `private` one opens only with its invite link.
@@ -172,7 +174,11 @@ fn run(
     };
     let me = MemberId(transport.local_peer_id());
     let cipher = if me == MemberId::HOST {
-        match RoomCipher::new_host(invite.code.clone(), invite.join_key.clone()) {
+        match RoomCipher::new_host(
+            invite.code.clone(),
+            invite.join_key.clone(),
+            invite.e2ee_secret,
+        ) {
             Ok(cipher) => cipher,
             Err(error) => {
                 return publish(RoomView {
@@ -182,7 +188,12 @@ fn run(
             }
         }
     } else {
-        match RoomCipher::new_guest(me, invite.code.clone(), invite.join_key.clone()) {
+        match RoomCipher::new_guest(
+            me,
+            invite.code.clone(),
+            invite.join_key.clone(),
+            invite.e2ee_secret,
+        ) {
             Ok((cipher, hello)) => {
                 if transport.send_to(Some(MemberId::HOST.0), &hello).is_err() {
                     return publish(RoomView {
@@ -211,6 +222,7 @@ fn run(
         transport,
         cipher,
         pending_outbound: VecDeque::new(),
+        pending_future: VecDeque::new(),
         service,
         games,
         runner: None,
@@ -243,10 +255,19 @@ fn enter(
             let transport =
                 WsRelayTransport::connect_with_client_id(&config.relay_url, entry, client_id)?;
             let room = transport.credentials().ok_or(TransportError::NotAdmitted)?;
+            let e2ee_secret = if *private {
+                let mut secret = [0u8; 32];
+                getrandom::fill(&mut secret)
+                    .map_err(|e| TransportError::Io(io::Error::other(e.to_string())))?;
+                Some(secret)
+            } else {
+                None
+            };
             let invite = Invite {
                 code: room.code.clone(),
                 join_key: room.join_key.clone(),
                 relay_url: Some(config.relay_url.clone()),
+                e2ee_secret,
             };
             Ok((transport, invite))
         }
@@ -335,6 +356,7 @@ struct Supervisor {
     transport: WsRelayTransport,
     cipher: RoomCipher,
     pending_outbound: VecDeque<(Option<MemberId>, Vec<u8>)>,
+    pending_future: VecDeque<(MemberId, Vec<u8>)>,
     service: RoomService,
     games: Box<dyn GameHost>,
     runner: Option<Runner>,
@@ -346,6 +368,7 @@ struct Supervisor {
 impl Supervisor {
     fn step(&mut self, inbox: &Receiver<Request>, publish: &dyn Fn(RoomView)) {
         let now = Instant::now();
+        self.cipher.expire_previous(now);
         self.receive_relay(now);
         self.receive_requests(inbox, now);
         self.pump_runner(now);
@@ -380,7 +403,10 @@ impl Supervisor {
             match event {
                 RelayEvent::PeerJoined(id) => self.service.peer_joined(MemberId(id), now),
                 RelayEvent::PeerLeft(id) => {
-                    self.cipher.drop_peer(MemberId(id));
+                    let was_member = self.cipher.drop_peer(MemberId(id));
+                    if self.service.is_host() && was_member {
+                        self.rotate_after_departure(now);
+                    }
                     self.service.peer_left(MemberId(id), now);
                 }
                 RelayEvent::Removed(RemovalReason::KickedByHost) => {
@@ -392,41 +418,8 @@ impl Supervisor {
                         .close("You were banned from this room (banned_from_room).");
                 }
                 RelayEvent::Data { from, payload } => {
-                    match self.cipher.receive(MemberId(from), &payload) {
-                        Ok(CryptoEvent::SendHandshake { to, bytes }) => {
-                            if self.transport.send_to(Some(to.0), &bytes).is_err()
-                                || self.transport.is_closed()
-                            {
-                                self.service.close("Lost the connection to the relay.");
-                                return;
-                            }
-                            continue;
-                        }
-                        Ok(CryptoEvent::KeyEstablished) => {
-                            self.flush_pending_outbound();
-                            continue;
-                        }
-                        Ok(CryptoEvent::Rekeyed { .. }) => continue,
-                        Ok(CryptoEvent::VersionMismatch { protocol }) => {
-                            self.service.close(&format!(
-                                "The host runs another version of fn64 (room protocol {protocol}, \
-                                 yours is {ROOM_PROTOCOL_VERSION})."
-                            ));
-                        }
-                        Ok(CryptoEvent::Plaintext(plain)) => match RoomMessage::decode(&plain) {
-                            Ok(message) => {
-                                let is_frame = matches!(message, RoomMessage::Frame { .. });
-                                self.service.receive(MemberId(from), message, now);
-                                if is_frame {
-                                    continue;
-                                }
-                            }
-                            Err(error) => eprintln!("[fn64-net] ignoring member {from}: {error}"),
-                        },
-                        Err(error) => {
-                            eprintln!("[fn64-net] ignoring encrypted packet from member {from}: {error}");
-                            continue;
-                        }
+                    if !self.handle_cipher_payload(MemberId(from), &payload, now) {
+                        continue;
                     }
                 }
             }
@@ -434,9 +427,79 @@ impl Supervisor {
         }
     }
 
-    fn flush_pending_outbound(&mut self) {
+    /// Returns `true` when the view should be marked changed.
+    fn handle_cipher_payload(&mut self, from: MemberId, payload: &[u8], now: Instant) -> bool {
+        match self.cipher.receive(from, payload, now) {
+            Ok(CryptoEvent::SendHandshakes(packets)) => {
+                for (to, bytes) in packets {
+                    if self.transport.send_to(Some(to.0), &bytes).is_err()
+                        || self.transport.is_closed()
+                    {
+                        self.service.close("Lost the connection to the relay.");
+                        return true;
+                    }
+                }
+                false
+            }
+            Ok(CryptoEvent::KeyEstablished) => {
+                self.flush_pending_outbound(now);
+                self.flush_pending_future(now);
+                false
+            }
+            Ok(CryptoEvent::Rekeyed { .. }) => {
+                self.flush_pending_future(now);
+                false
+            }
+            Ok(CryptoEvent::VersionMismatch { protocol }) => {
+                self.service.close(&format!(
+                    "The host runs another version of fn64 (room protocol {protocol}, \
+                     yours is {ROOM_PROTOCOL_VERSION})."
+                ));
+                true
+            }
+            Ok(CryptoEvent::Plaintext(plain)) => match RoomMessage::decode(&plain) {
+                Ok(message) => {
+                    let is_frame = matches!(message, RoomMessage::Frame { .. });
+                    self.service.receive(from, message, now);
+                    !is_frame
+                }
+                Err(error) => {
+                    eprintln!("[fn64-net] ignoring member {}: {error}", from.0);
+                    false
+                }
+            },
+            Err(CryptoError::FutureEpoch(_)) => {
+                if self.pending_future.len() == MAX_PENDING_FUTURE {
+                    self.pending_future.pop_front();
+                }
+                self.pending_future.push_back((from, payload.to_vec()));
+                false
+            }
+            Err(error) => {
+                eprintln!(
+                    "[fn64-net] ignoring encrypted packet from member {}: {error}",
+                    from.0
+                );
+                false
+            }
+        }
+    }
+
+    fn flush_pending_outbound(&mut self, now: Instant) {
         while let Some((to, plain)) = self.pending_outbound.pop_front() {
-            self.transmit_bytes(to, &plain);
+            self.transmit_bytes(to, &plain, now);
+            if self.service.is_closed() {
+                break;
+            }
+        }
+    }
+
+    fn flush_pending_future(&mut self, now: Instant) {
+        let queued = std::mem::take(&mut self.pending_future);
+        for (from, payload) in queued {
+            if self.handle_cipher_payload(from, &payload, now) {
+                self.mark_changed(now);
+            }
             if self.service.is_closed() {
                 break;
             }
@@ -528,22 +591,24 @@ impl Supervisor {
                     let copies = self.service.match_frame_copies() as u32;
                     self.next_frame = now + FRAME_INTERVAL * copies;
                 }
-                self.transmit(Some(to), &message);
+                self.transmit(Some(to), &message, now);
             }
-            Output::Announce(message) => self.transmit(None, &RoomMessage::Control(message)),
+            Output::Announce(message) => self.transmit(None, &RoomMessage::Control(message), now),
             Output::KickPeer { member } => {
                 if self.transport.kick_peer(member.0).is_err() || self.transport.is_closed() {
                     self.service.close("Lost the connection to the relay.");
                     return;
                 }
-                self.rotate_after_removal(member);
+                self.cipher.drop_peer(member);
+                self.rotate_after_departure(now);
             }
             Output::BanPeer { member } => {
                 if self.transport.ban_peer(member.0).is_err() || self.transport.is_closed() {
                     self.service.close("Lost the connection to the relay.");
                     return;
                 }
-                self.rotate_after_removal(member);
+                self.cipher.drop_peer(member);
+                self.rotate_after_departure(now);
             }
             Output::ReadSaves => self.propose(now),
             Output::LaunchRunner { plan, saves } => {
@@ -568,9 +633,8 @@ impl Supervisor {
         }
     }
 
-    fn rotate_after_removal(&mut self, removed: MemberId) {
-        self.cipher.drop_peer(removed);
-        if let Ok(rekeys) = self.cipher.rotate_room_key() {
+    fn rotate_after_departure(&mut self, now: Instant) {
+        if let Ok(rekeys) = self.cipher.rotate_room_key(now) {
             for (to, bytes) in rekeys {
                 if self.transport.send_to(Some(to.0), &bytes).is_err() || self.transport.is_closed()
                 {
@@ -581,19 +645,19 @@ impl Supervisor {
         }
     }
 
-    fn transmit(&mut self, to: Option<MemberId>, message: &RoomMessage) {
+    fn transmit(&mut self, to: Option<MemberId>, message: &RoomMessage, now: Instant) {
         let plain = message.encode();
-        self.transmit_bytes(to, &plain);
+        self.transmit_bytes(to, &plain, now);
     }
 
-    fn transmit_bytes(&mut self, to: Option<MemberId>, plain: &[u8]) {
+    fn transmit_bytes(&mut self, to: Option<MemberId>, plain: &[u8], now: Instant) {
         if !self.cipher.is_established() {
             if self.pending_outbound.len() < MAX_PENDING_OUTBOUND {
                 self.pending_outbound.push_back((to, plain.to_vec()));
             }
             return;
         }
-        let Ok(sealed) = self.cipher.seal(plain) else {
+        let Ok(sealed) = self.cipher.seal(plain, now) else {
             self.service.close("Room encryption failed.");
             return;
         };

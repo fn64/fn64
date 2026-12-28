@@ -643,20 +643,27 @@ Inside the encrypted envelope, a `RoomMessage` is `FN6R`, version byte `1`, a ki
 | 3 | Boot save | Match ID, save kind, and exactly 512, 2,048, 32,768 or 131,072 bytes (cartridge) or 32,768 bytes (Controller Pak) |
 
 Every `RoomMessage` (control, chat, match frames, and boot saves) is encrypted and authenticated
-end-to-end with **ChaCha20-Poly1305 AEAD** inside an `FN6E\x01` envelope before crossing the relay,
-keeping the relay strictly ciphertext-blind and game-blind:
+end-to-end with **ChaCha20-Poly1305 AEAD** inside an `FN6E\x01` envelope before crossing the relay:
 
-- The host generates a fresh random 256-bit `room_key` at epoch `1`.
-- Each guest completes an ephemeral **X25519** key exchange (`KeyHello` / `KeyGrant`) with the host;
-  HKDF-SHA256 binds the pairwise wrap key to `room_code`, `join_key`, `guest_id`, and both handshake
-  nonces, and wraps `room_key` under ChaCha20-Poly1305.
-- Each `(epoch, sender_id)` derives a distinct 256-bit directional sender subkey via HKDF-SHA256,
-  paired with a 96-bit nonce `[epoch_le(4) || counter_le(8)]` (`counter >= 1`, strictly monotonic
-  per sender) and AAD binding `room_code`, `sender_id`, `epoch`, and `counter`. Plaintext `FN6R\x01`
-  frames, tampered bytes, spoofed sender IDs, and replayed counters are rejected fail-closed.
-- When the host kicks or bans a peer, `RoomCipher::rotate_room_key()` installs `epoch + 1` with a
-  fresh `room_key` distributed to remaining peers over their pairwise keys while retaining the prior
-  epoch briefly for in-flight lockstep frames from surviving peers.
+- **Private invite rooms (`#key=<64-hex>` / `e2ee_secret`):** the host generates a random 256-bit
+  client-side pre-shared key carried only in the invite link's `#key=<64-hex>` fragment (never sent
+  to the relay) and mixes it into HKDF-SHA256 alongside the ephemeral X25519 shared secret. This
+  authenticates the handshake against an active relay MITM (true ciphertext-blind E2EE).
+- **Code-only / public rooms (no client PSK):** peers perform an unauthenticated ephemeral **X25519**
+  handshake (`KeyHello` / `KeyGrant`) over TLS, providing forward-secret encryption against passive
+  or logging relays without an out-of-band client secret.
+- Each peer join carries a unique 32-byte handshake-transcript binding (`join_binding`) stored in
+  the epoch's explicit `allowed_senders` map. Each `(epoch, sender_id, join_binding)` derives a
+  distinct 256-bit directional sender subkey via HKDF-SHA256, paired with a 96-bit nonce
+  `[epoch_le(4) || counter_le(8)]` (`counter >= 1`, strictly monotonic per sender) and AAD binding
+  `room_code`, `sender_id`, `join_binding`, `epoch`, and `counter`. Plaintext `FN6R\x01` frames,
+  unlisted senders, tampered bytes, spoofed sender IDs, duplicate `KeyHello` handshakes for a live
+  peer, and replayed counters are rejected fail-closed.
+- The host rotates to `epoch + 1` with a fresh 256-bit `room_key` on every peer join and every
+  departure/kick/ban (`PeerLeft`, `KickPeer`, `BanPeer`), preventing `(key, nonce)` reuse even if a
+  relay reassigns a departed peer ID. Dropping or evicting a peer strips it immediately from both
+  `current` and `previous` epoch `allowed_senders` (blocking old-epoch injection after eviction),
+  and the `previous` epoch expires automatically after `PREVIOUS_EPOCH_GRACE` (`5 s`).
 
 **No message carries a ROM, a patch, generated code or an asset.** A room names its game by SHA-256,
 header game code and title. Each app looks for that game in its own library and reports one of: has
@@ -724,8 +731,9 @@ presentation only; guest audio timing is unaffected.
 
 ### Entering a room
 
-The relay issues a code of six characters and a host secret. A room can also require a join key, which
-only its link contains: `fn64://room/<CODE>?key=<KEY>&relay=<URL>`. The Join field accepts a code or a
+The relay issues a code of six characters and a host secret. A private room also requires a join key
+and generates a client-side 256-bit E2EE secret in the link fragment (never sent to the relay):
+`fn64://room/<CODE>?key=<KEY>&relay=<URL>#key=<64-hex>`. The Join field accepts a code or a
 link. Creating a room is capped at 30 per ten minutes per IP bucket (`429`), and relays with
 `CREATE_POW_BITS > 0` (16 bits on the public Worker) return `428` so `WsRelayTransport` silently
 fetches a single-use `GET /challenge` nonce and retries with `X-Fn64-Pow` (~20–50 ms, no CAPTCHA

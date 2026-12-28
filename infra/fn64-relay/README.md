@@ -45,8 +45,11 @@ hold them. Clients may also send an optional room-scoped identity token in `X-Fn
 - Data frames (binary, prefixed with `0xF7`):
   - Client sends: `0xF7 <dest_peer_id_or_0xFF_broadcast> <opaque_payload...>`
   - Server forwards: `0xF7 <src_peer_id> <opaque_payload...>`
-  - Room clients wrap every `RoomMessage` in end-to-end ChaCha20-Poly1305 AEAD (`FN6E\x01`), so
-    the relay sees only opaque ciphertext.
+  - Room clients wrap every `RoomMessage` in ChaCha20-Poly1305 AEAD (`FN6E\x01`). Private invite
+    rooms carry a 256-bit client-side PSK in the invite URL fragment (`#key=<64-hex>`, never sent
+    to the relay) that authenticates the X25519 handshake against active relay MITM; code-only
+    public rooms use unauthenticated ephemeral X25519 over TLS for forward-secret protection
+    against passive or logging relays.
 
 | Refusal | Meaning |
 |---|---|
