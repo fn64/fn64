@@ -725,6 +725,7 @@ fn visuals(
             _ => None,
         },
         filter: match video.effective_crt() {
+            CrtMode::StudioMonitor => ViewFilter::StudioMonitorCrt,
             CrtMode::ApertureGrille => ViewFilter::ApertureGrille,
             CrtMode::Scanlines => ViewFilter::CrtScanlines,
             CrtMode::Off if video.display_filter == DisplayFilter::Smooth => ViewFilter::N64Blur,
@@ -739,6 +740,7 @@ fn visuals(
 pub fn apply_filter(video: &mut VideoConfig, filter: ViewFilter) {
     let (display, crt) = match filter {
         ViewFilter::Clean => (DisplayFilter::Sharp, CrtMode::Off),
+        ViewFilter::StudioMonitorCrt => (DisplayFilter::Sharp, CrtMode::StudioMonitor),
         ViewFilter::ApertureGrille => (DisplayFilter::Sharp, CrtMode::ApertureGrille),
         ViewFilter::CrtScanlines => (DisplayFilter::Sharp, CrtMode::Scanlines),
         ViewFilter::N64Blur => (DisplayFilter::Smooth, CrtMode::Off),
@@ -941,6 +943,7 @@ mod tests {
         for filter in [
             ViewFilter::CrtScanlines,
             ViewFilter::ApertureGrille,
+            ViewFilter::StudioMonitorCrt,
             ViewFilter::N64Blur,
             ViewFilter::Clean,
         ] {

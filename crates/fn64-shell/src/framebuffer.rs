@@ -1380,6 +1380,8 @@ mod tests {
         check_invalidates(&|v| v.set_anti_aliasing(crate::video_config::AntiAliasing::Off));
         check_invalidates(&|v| v.set_vi_deblur(true));
         check_invalidates(&|v| v.set_crt(crate::video_config::CrtMode::ApertureGrille));
+        check_invalidates(&|v| v.set_crt(crate::video_config::CrtMode::StudioMonitor));
+        check_invalidates(&|v| v.set_crt(crate::video_config::CrtMode::Off));
         check_invalidates(&|v| v.set_integer_scale(true));
         check_invalidates(&|v| v.set_hdr(crate::video_config::HdrMode::Auto));
     }

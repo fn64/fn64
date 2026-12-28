@@ -398,7 +398,7 @@ impl GeometryPrecision {
     }
 }
 
-/// Optional CRT scanline / aperture-grille presentation shader.
+/// Optional CRT scanline / aperture-grille / studio-monitor presentation shader.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum CrtMode {
@@ -406,14 +406,25 @@ pub enum CrtMode {
     Off,
     Scanlines,
     ApertureGrille,
+    StudioMonitor,
 }
 
 impl CrtMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Scanlines => "Scanlines",
+            Self::ApertureGrille => "Aperture Grille",
+            Self::StudioMonitor => "Studio Monitor CRT",
+        }
+    }
+
     pub fn presentation(self) -> fn64_render_wgpu::PresentationCrtMode {
         match self {
             Self::Off => fn64_render_wgpu::PresentationCrtMode::Off,
             Self::Scanlines => fn64_render_wgpu::PresentationCrtMode::Scanlines,
             Self::ApertureGrille => fn64_render_wgpu::PresentationCrtMode::ApertureGrille,
+            Self::StudioMonitor => fn64_render_wgpu::PresentationCrtMode::StudioMonitor,
         }
     }
 }
@@ -1590,6 +1601,39 @@ mod tests {
         assert_eq!(hz30_cfg.frame_rate, FrameRateTarget::Hz30);
         let hz30_text = toml::to_string_pretty(&hz30_cfg).expect("30hz serializes");
         assert!(hz30_text.contains("frame_rate = \"30hz\""), "{hz30_text}");
+
+        let studio_crt: VideoConfig =
+            toml::from_str("crt = \"studio-monitor\"\n").expect("studio-monitor deserializes");
+        assert_eq!(studio_crt.crt, CrtMode::StudioMonitor);
+        assert_eq!(studio_crt.crt.label(), "Studio Monitor CRT");
+        assert_eq!(
+            studio_crt.post_process_config().crt,
+            fn64_render_wgpu::PresentationCrtMode::StudioMonitor
+        );
+        let studio_crt_text =
+            toml::to_string_pretty(&studio_crt).expect("studio-monitor serializes");
+        assert!(
+            studio_crt_text.contains("crt = \"studio-monitor\""),
+            "{studio_crt_text}"
+        );
+
+        let mut toggled = VideoConfig {
+            crt_override: Some(CrtMode::Scanlines),
+            ..VideoConfig::default()
+        };
+        assert_eq!(toggled.effective_crt(), CrtMode::Scanlines);
+        toggled.set_crt(CrtMode::StudioMonitor);
+        assert_eq!(toggled.effective_crt(), CrtMode::StudioMonitor);
+        assert_eq!(
+            toggled.post_process_config().crt,
+            fn64_render_wgpu::PresentationCrtMode::StudioMonitor
+        );
+        toggled.set_crt(CrtMode::Off);
+        assert_eq!(toggled.effective_crt(), CrtMode::Off);
+        assert_eq!(
+            toggled.post_process_config().crt,
+            fn64_render_wgpu::PresentationCrtMode::Off
+        );
 
         // Live frame-rate updates propagate through `interpolation_control` even
         // on unprofiled titles where `geometry_control` is `None`.

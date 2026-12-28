@@ -1152,13 +1152,14 @@ fn draw_video_tab(
         }
     });
     ui.horizontal(|ui| {
-        use CrtMode::{ApertureGrille, Off, Scanlines};
+        use CrtMode::{ApertureGrille, Off, Scanlines, StudioMonitor};
         ui.label("CRT shader");
         let mut mode = video.crt_mode;
         for (value, name) in [
             (Off, "Off"),
             (Scanlines, "Scanlines"),
             (ApertureGrille, "Aperture Grille"),
+            (StudioMonitor, "Studio Monitor CRT"),
         ] {
             if ui.selectable_value(&mut mode, value, name).changed() {
                 commands.push(UiCommand::SetCrtMode(value));
@@ -2756,6 +2757,14 @@ mod tests {
             vec![UiCommand::SetCrtMode(CrtMode::ApertureGrille)]
         );
         video.crt_mode = CrtMode::ApertureGrille;
+        let studio_crt_pos =
+            label_center(&after.full_output, "Studio Monitor CRT").expect("Studio Monitor CRT");
+        let after = step(&mut overlay, &video, click(studio_crt_pos));
+        assert_eq!(
+            after.commands,
+            vec![UiCommand::SetCrtMode(CrtMode::StudioMonitor)]
+        );
+        video.crt_mode = CrtMode::StudioMonitor;
 
         // Integer scaling toggle
         let int_pos = label_center(&after.full_output, "Integer scaling").expect("Integer scaling");

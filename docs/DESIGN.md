@@ -217,7 +217,8 @@ Measurements live in the
   MSAA edges are never re-sharpened), luma-edge FXAA
   (`post_fxaa.wgsl`), analytic-box / Sharp / Smooth viewport resampling
   with optional integer scaling (`post_present.wgsl`), optional CRT
-  scanlines / aperture-grille phosphor mask (`post_crt.wgsl`), and SDR/HDR
+  scanlines / aperture-grille / Studio Monitor CRT phosphor preset
+  (`post_crt.wgsl`), and SDR/HDR
   surface output transfer (scRGB linear, BT.2100 PQ, or extended sRGB,
   with linear-light offscreen sRGB UI composition in `post_hdr_overlay.wgsl`
   and 1.5× game highlight lift while UI white stays at SDR reference).
@@ -292,9 +293,10 @@ Measurements live in the
 - **Drawer visual presets.** `crates/fn64-shell/src/video_config/presets.rs`
   composes existing presentation settings. Original selects 1×, 4:3 with
   Fill off, raw overscan and sharp sampling without smoothing, FXAA, MSAA,
-  VI deblur, integer scaling, HDR or CRT. CRT adds the aperture grille and
-  scanlines to that baseline. Crisp HD requests 2× Direct with Edge Smooth,
-  FXAA and 4× MSAA. The drawer explains when 2× requires switching to wgpu.
+  VI deblur, integer scaling, HDR or CRT. CRT adds the Studio Monitor CRT
+  aperture-grille phosphor preset and Gaussian scanlines to that baseline.
+  Crisp HD requests 2× Direct with Edge Smooth, FXAA and 4× MSAA. The drawer
+  explains when 2× requires switching to wgpu.
   Resolution belongs to the current game. Other preset preferences are shared.
   Restore returns to the settings from before the first preset in a sequence
   during this session. Session overrides retain precedence and profiled

@@ -1,14 +1,16 @@
-// Presentation-only CRT scanline & aperture-grille shader pass.
+// Presentation-only CRT scanline, aperture-grille, and studio-monitor shader pass.
 //
 // Reads a linear-light viewport-resolution intermediate texture and applies:
-//   - Luminance-modulated horizontal scanline beam profile anchored to the
-//     source field's scanline count (brighter pixels bloom wider like a CRT
-//     electron beam; unit average gain for unclipped midtones, while SDR
-//     highlights clip at 1.0).
-//   - Optional vertical RGB aperture-grille phosphor triad mask at physical
-//     output pixel pitch (mode == 2; unit average gain per channel across 3
-//     columns for unclipped midtones).
-//   - Subtle corner vignette (intentionally darkens screen corners slightly).
+//   - Mode 1 (Scanlines): luminance-modulated cosine horizontal scanlines plus
+//     subtle corner vignette.
+//   - Mode 2 (ApertureGrille): Mode 1 plus vertical RGB aperture-grille triad
+//     mask at physical output pixel pitch.
+//   - Mode 3 (StudioMonitor): 2.4->2.2 CRT gamma with 1.06 linear midtone
+//     compensation, unit-average luminance-modulated Gaussian scanlines with
+//     low-ratio attenuation, integer-aligned vertical RGB aperture-grille
+//     triads (1 px < 1600p, 2 px 1600p..2999p, 3 px >= 3000p), bright-only
+//     single-pass phosphor halation, and rectilinear 0.96..1.0 corner
+//     uniformity (no geometric warp).
 //   - Matching SDR / HDR output transfer encoding.
 
 struct VertexOutput {
@@ -34,7 +36,7 @@ struct CrtParams {
     viewport: vec2<u32>,
     // Virtual scanline count (source field height capped to CRT range).
     scanlines: u32,
-    // 1 = Scanlines, 2 = ApertureGrille
+    // 1 = Scanlines, 2 = ApertureGrille, 3 = StudioMonitor
     crt_mode: u32,
     // 0 = SdrSrgb, 1 = HdrScRgbLinear, 2 = HdrExtendedSrgb, 3 = HdrBt2100Pq
     output_encoding: u32,
@@ -47,18 +49,139 @@ struct CrtParams {
 @group(0) @binding(1) var<uniform> params: CrtParams;
 
 const PI: f32 = 3.14159265359;
+const LUMA_BT709: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 const CRT_APERTURE_GRILLE: u32 = 2u;
+const CRT_STUDIO_MONITOR: u32 = 3u;
+
+// Calibrated broadcast CRT 2.4 -> sRGB/OLED 2.2 gamma exponent ratio and
+// matching midtone brightness compensation.
+const STUDIO_CRT_GAMMA_RATIO: f32 = 1.0909091;
+const STUDIO_BRIGHTNESS_COMP: f32 = 1.06;
+const STUDIO_HALATION_STRENGTH: f32 = 0.075;
 
 const ENC_HDR_SCRGB_LINEAR: u32 = 1u;
 const ENC_HDR_EXTENDED_SRGB: u32 = 2u;
 const ENC_HDR_BT2100_PQ: u32 = 3u;
+
+fn safe_pow3(rgb: vec3<f32>, exponent: f32) -> vec3<f32> {
+    let positive = max(rgb, vec3<f32>(1.0e-7));
+    let powered = pow(positive, vec3<f32>(exponent));
+    return select(powered, vec3<f32>(0.0), rgb <= vec3<f32>(0.0));
+}
+
+// 4-point Gauss-Legendre quadrature of integral_0^1 exp(-alpha * u^2) du.
+// Gives the exact spatial mean of the symmetric Gaussian beam over [-1, 1]
+// to < 1e-4 across alpha in [0.5, 4.0] so scanlines conserve midtone energy.
+fn gaussian_scanline_avg(alpha: f32) -> f32 {
+    return 0.1739274226 * exp(-alpha * 0.0048207810)
+        + 0.3260725774 * exp(-alpha * 0.1089062557)
+        + 0.3260725774 * exp(-alpha * 0.4488872993)
+        + 0.1739274226 * exp(-alpha * 0.8659570926);
+}
+
+fn bright_extract(rgb: vec3<f32>) -> vec3<f32> {
+    let clamped = max(rgb, vec3<f32>(0.0));
+    let lum = dot(clamped, LUMA_BT709);
+    let weight = smoothstep(0.35, 1.0, lum);
+    return clamped * weight;
+}
+
+fn load_clamped_rgb(coord: vec2<i32>, max_coord: vec2<i32>) -> vec3<f32> {
+    let clamped = clamp(coord, vec2<i32>(0), max_coord);
+    return max(textureLoad(intermediate, clamped, 0).rgb, vec3<f32>(0.0));
+}
+
+// 7-tap bright-only phosphor halation scaled to scanline pitch.
+// `bright_extract` zeroes pixels below 0.35 linear luma so darks and midtones
+// receive no halo contribution.
+fn sample_studio_halation(coord: vec2<i32>, max_coord: vec2<i32>, pitch_px: f32) -> vec3<f32> {
+    let sx1 = max(1, i32(round(pitch_px * 0.75)));
+    let sx2 = max(2, i32(round(pitch_px * 1.5)));
+    let sy1 = max(1, i32(round(pitch_px * 0.65)));
+
+    let c0 = bright_extract(load_clamped_rgb(coord, max_coord));
+    let lx1 = bright_extract(load_clamped_rgb(coord + vec2<i32>(-sx1, 0), max_coord));
+    let rx1 = bright_extract(load_clamped_rgb(coord + vec2<i32>(sx1, 0), max_coord));
+    let lx2 = bright_extract(load_clamped_rgb(coord + vec2<i32>(-sx2, 0), max_coord));
+    let rx2 = bright_extract(load_clamped_rgb(coord + vec2<i32>(sx2, 0), max_coord));
+    let uy1 = bright_extract(load_clamped_rgb(coord + vec2<i32>(0, -sy1), max_coord));
+    let dy1 = bright_extract(load_clamped_rgb(coord + vec2<i32>(0, sy1), max_coord));
+
+    return c0 * 0.08
+        + (lx1 + rx1) * 0.24
+        + (lx2 + rx2) * 0.08
+        + (uy1 + dy1) * 0.14;
+}
+
+// Integer physical pixel width per RGB phosphor stripe so the 3-stripe triad
+// scales cleanly across 1080p, 1440p, 4K, and Retina displays without moire.
+fn studio_grille_stripe_px(viewport_height: u32) -> u32 {
+    if viewport_height >= 3000u {
+        return 3u;
+    }
+    if viewport_height >= 1600u {
+        return 2u;
+    }
+    return 1u;
+}
+
+fn apply_studio_monitor_crt(
+    coord: vec2<i32>,
+    max_coord: vec2<i32>,
+    vp: vec2<f32>,
+    uv: vec2<f32>,
+    sample_rgb: vec3<f32>,
+) -> vec3<f32> {
+    // 1. Calibrated 2.4 -> 2.2 CRT transfer contrast with balanced gain.
+    var rgb = safe_pow3(sample_rgb, STUDIO_CRT_GAMMA_RATIO) * STUDIO_BRIGHTNESS_COMP;
+
+    // 2. Soft luminance-modulated Gaussian scanlines with unit spatial mean.
+    //    Brighter pixels widen the electron beam so highlights bloom gently
+    //    into inter-line gaps instead of crushing brightness.
+    let scanlines = f32(max(params.scanlines, 1u));
+    let px_per_line = vp.y / scanlines;
+    let scan_strength = smoothstep(1.5, 3.0, px_per_line);
+    let phase = fract(uv.y * scanlines);
+    let u = (phase - 0.5) * 2.0;
+    let lum = clamp(dot(sample_rgb, LUMA_BT709), 0.0, 1.0);
+    let alpha = mix(2.6, 0.90, lum);
+    let avg = max(gaussian_scanline_avg(alpha), 1.0e-4);
+    let beam = exp(-alpha * u * u) / avg;
+    let scan_mask = mix(1.0, beam, scan_strength);
+    rgb *= scan_mask;
+
+    // 3. Moire-free integer-aligned RGB vertical aperture-grille phosphor triads.
+    //    Each channel averages ((1 + 2d) + (1 - d) + (1 - d)) / 3 = 1.0 across
+    //    every triad, with gentle highlight softening so whites stay neutral.
+    let stripe_px = studio_grille_stripe_px(params.viewport.y);
+    let triad = (u32(coord.x) / stripe_px) % 3u;
+    let mask_depth = mix(0.12, 0.07, lum);
+    let hi = 1.0 + 2.0 * mask_depth;
+    let lo = 1.0 - mask_depth;
+    var mask = vec3<f32>(lo, lo, hi);
+    if triad == 0u {
+        mask = vec3<f32>(hi, lo, lo);
+    } else if triad == 1u {
+        mask = vec3<f32>(lo, hi, lo);
+    }
+    rgb *= mask;
+
+    // 4. Subtle bright-only phosphor halation across glass faceplate.
+    let halation = sample_studio_halation(coord, max_coord, clamp(px_per_line, 1.0, 12.0));
+    rgb += halation * STUDIO_HALATION_STRENGTH;
+
+    // 5. Flat studio-monitor screen uniformity (no fishbowl curvature).
+    let centered = uv * 2.0 - vec2<f32>(1.0);
+    let uniformity = clamp(1.0 - dot(centered, centered) * 0.02, 0.96, 1.0);
+    return rgb * uniformity;
+}
 
 fn expand_hdr_linear(rgb: vec3<f32>, peak: f32) -> vec3<f32> {
     let clamped = max(rgb, vec3<f32>(0.0));
     if peak <= 1.0 {
         return clamped;
     }
-    let lum = dot(clamped, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let lum = dot(clamped, LUMA_BT709);
     let knee = smoothstep(0.5, 1.0, clamp(lum, 0.0, 1.0));
     let gain = mix(1.0, peak, knee * knee);
     return clamped * gain;
@@ -123,17 +246,23 @@ fn encode_output(color: vec4<f32>) -> vec4<f32> {
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let size = vec2<i32>(textureDimensions(intermediate));
+    let max_coord = max(size - vec2<i32>(1), vec2<i32>(0));
     let vp = vec2<f32>(max(params.viewport, vec2<u32>(1u)));
-    let coord = clamp(vec2<i32>(floor(input.uv * vp)), vec2<i32>(0), size - vec2<i32>(1));
+    let coord = clamp(vec2<i32>(floor(input.uv * vp)), vec2<i32>(0), max_coord);
     let sample_color = textureLoad(intermediate, coord, 0);
     var rgb = max(sample_color.rgb, vec3<f32>(0.0));
+
+    if params.crt_mode == CRT_STUDIO_MONITOR {
+        rgb = apply_studio_monitor_crt(coord, max_coord, vp, input.uv, rgb);
+        return encode_output(vec4<f32>(rgb, sample_color.a));
+    }
 
     // Luminance-modulated horizontal scanline profile.
     // Phase 0.5 is scanline center (brightest); 0.0 / 1.0 are dark gaps.
     let scanlines = f32(max(params.scanlines, 1u));
     let phase = fract(input.uv.y * scanlines);
     let dist = abs(phase - 0.5) * 2.0; // 0 at beam center, 1 at inter-line gap
-    let lum = clamp(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    let lum = clamp(dot(rgb, LUMA_BT709), 0.0, 1.0);
     // Brighter phosphors bloom wider, softening scanline depth slightly.
     // `wave` averages 0.5 over a scanline, so `mix(1 - depth, 1 + depth, wave)`
     // has unit average gain (preserving midtone brightness).

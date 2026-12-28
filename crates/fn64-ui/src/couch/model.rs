@@ -560,6 +560,7 @@ pub enum ViewFilter {
     Clean,
     CrtScanlines,
     ApertureGrille,
+    StudioMonitorCrt,
     N64Blur,
 }
 

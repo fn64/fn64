@@ -58,7 +58,7 @@ impl Look {
         match preset {
             VisualPreset::Original => original,
             VisualPreset::Crt => Self {
-                crt: CrtMode::ApertureGrille,
+                crt: CrtMode::StudioMonitor,
                 ..original
             },
             VisualPreset::CrispHd => Self {
@@ -289,7 +289,7 @@ controller-pak = true
                     assert_eq!(control.msaa(), MsaaMode::Off.presentation());
                     assert_eq!(control.sprite_filter(), SpriteFilter::Off.presentation());
                     if choice == VisualPreset::Crt {
-                        assert_eq!(video.effective_crt(), CrtMode::ApertureGrille);
+                        assert_eq!(video.effective_crt(), CrtMode::StudioMonitor);
                         assert_eq!(plan.passes, [PostPassKind::Present, PostPassKind::Crt]);
                     } else {
                         assert_eq!(plan.passes, [PostPassKind::Present]);
@@ -394,7 +394,7 @@ controller-pak = true
         history.select(&mut video, Some(VisualPreset::Original));
         assert_eq!(video.overscan, 0);
         history.select(&mut video, Some(VisualPreset::Crt));
-        assert_eq!(video.crt, CrtMode::ApertureGrille);
+        assert_eq!(video.crt, CrtMode::StudioMonitor);
         history.select(&mut video, None);
         assert!(!history.can_restore());
         assert_eq!(Look::current(&video, &id), before);

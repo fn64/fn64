@@ -330,6 +330,7 @@ pub enum CrtMode {
     Off,
     Scanlines,
     ApertureGrille,
+    StudioMonitor,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

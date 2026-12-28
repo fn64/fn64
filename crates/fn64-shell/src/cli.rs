@@ -398,7 +398,7 @@ pub struct Cli {
     pub vi_deblur: Option<bool>,
 
     /// Optional CRT post-processing shader for this session: `off`,
-    /// `scanlines`, or `aperture-grille`.
+    /// `scanlines`, `aperture-grille`, or `studio-monitor`.
     #[arg(long, value_enum, value_name = "MODE")]
     pub crt: Option<CrtMode>,
 
@@ -5077,6 +5077,23 @@ frame-rate = \"120hz\"
         let reparsed: FileConfig = toml::from_str(&printed).unwrap();
         let roundtrip = Knobs::resolve(Cli::parse_from(["fn64"]), Some(reparsed), |_| None);
         assert_eq!(roundtrip.video_for_game(&sha), game_video);
+
+        // Studio Monitor CRT parses cleanly from both CLI and fn64.toml.
+        let cli_studio = Knobs::resolve(
+            Cli::parse_from(["fn64", "--crt", "studio-monitor"]),
+            None,
+            |_| None,
+        );
+        assert_eq!(cli_studio.video.crt, Some(CrtMode::StudioMonitor));
+        let printed_studio = cli_studio.to_toml();
+        assert!(
+            printed_studio.contains("crt = \"studio-monitor\""),
+            "{printed_studio}"
+        );
+        let file_studio: FileConfig = toml::from_str(&printed_studio).unwrap();
+        let roundtrip_studio =
+            Knobs::resolve(Cli::parse_from(["fn64"]), Some(file_studio), |_| None);
+        assert_eq!(roundtrip_studio.video.crt, Some(CrtMode::StudioMonitor));
     }
 
     #[test]

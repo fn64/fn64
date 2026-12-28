@@ -594,6 +594,10 @@ fn visuals_and_export_controls_emit_commands() {
             "Scanlines",
             CouchCommand::SetFilter(crate::couch::ViewFilter::CrtScanlines),
         ),
+        (
+            "Studio Monitor CRT",
+            CouchCommand::SetFilter(crate::couch::ViewFilter::StudioMonitorCrt),
+        ),
         ("V-Sync", CouchCommand::SetVsync(true)),
     ] {
         click(&mut ui, &frame, text);

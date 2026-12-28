@@ -284,6 +284,7 @@ pub(super) fn draw_quick_drawer(
                     ViewFilter::Clean => "Clean",
                     ViewFilter::CrtScanlines => "Scanlines",
                     ViewFilter::ApertureGrille => "Grille",
+                    ViewFilter::StudioMonitorCrt => "Studio CRT",
                     ViewFilter::N64Blur => "N64 Blur",
                 };
                 if ui
@@ -1389,6 +1390,7 @@ fn draw_visuals_display_controls(
             (ViewFilter::Clean, "Clean"),
             (ViewFilter::CrtScanlines, "Scanlines"),
             (ViewFilter::ApertureGrille, "Grille"),
+            (ViewFilter::StudioMonitorCrt, "Studio Monitor CRT"),
             (ViewFilter::N64Blur, "N64 Blur"),
         ],
     ) {

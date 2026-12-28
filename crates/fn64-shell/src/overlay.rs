@@ -1017,6 +1017,7 @@ fn crt_mode_to_ui(mode: CrtMode) -> fn64_ui::CrtMode {
         CrtMode::Off => fn64_ui::CrtMode::Off,
         CrtMode::Scanlines => fn64_ui::CrtMode::Scanlines,
         CrtMode::ApertureGrille => fn64_ui::CrtMode::ApertureGrille,
+        CrtMode::StudioMonitor => fn64_ui::CrtMode::StudioMonitor,
     }
 }
 
@@ -1025,6 +1026,7 @@ fn crt_mode_from_ui(mode: fn64_ui::CrtMode) -> CrtMode {
         fn64_ui::CrtMode::Off => CrtMode::Off,
         fn64_ui::CrtMode::Scanlines => CrtMode::Scanlines,
         fn64_ui::CrtMode::ApertureGrille => CrtMode::ApertureGrille,
+        fn64_ui::CrtMode::StudioMonitor => CrtMode::StudioMonitor,
     }
 }
 

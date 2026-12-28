@@ -199,8 +199,11 @@ blur, dither restore, divot, and VI edge anti-aliasing (so raw 16-bit dither
 can be visible); on other native 1× fields it sharpens blurred horizontal
 transitions in a post-pass. Enhanced 2× and 4× fields keep their MSAA edges
 untouched. **CRT shader** adds optional **Scanlines** anchored to the game's
-vertical line grid, or **Aperture Grille**, which adds a vertical RGB phosphor
-mask at display pixel resolution. **Integer scaling** locks the viewport height
+vertical line grid, **Aperture Grille** (vertical RGB phosphor mask at display
+pixel resolution), or **Studio Monitor CRT** (calibrated 2.4→2.2 CRT gamma,
+luminance-modulated Gaussian scanlines, HiDPI integer-aligned aperture-grille
+triads, and subtle bright-only phosphor halation; also selected by the drawer's
+**CRT** preset). **Integer scaling** locks the viewport height
 to the largest whole-number multiple of the source field height that fits the
 window, falling back to the normal aspect fit when 1× does not fit.
 **HDR output** (**Auto** or **Off**) uses an HDR display surface when supported
@@ -212,7 +215,7 @@ A single launch accepts `--sprite-filter off|smooth|edge-smooth`,
 `--texture-filter authentic|nearest|bilinear`, `--color-32bit off|auto|on`,
 `--geometry-precision standard|high-precision`, `--msaa off|4x`,
 `--anti-aliasing off|fxaa`, `--vi-deblur true|false`,
-`--crt off|scanlines|aperture-grille`, `--integer-scale true|false`, and
+`--crt off|scanlines|aperture-grille|studio-monitor`, `--integer-scale true|false`, and
 `--hdr off|auto`, or the matching keys under `[video]` in `fn64.toml`.
 `--frame-rate native|60hz|120hz` (or `[video] frame-rate`) configures the
 presentation-only `FrameRateTarget` transform-interpolation hook target in

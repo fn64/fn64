@@ -18,8 +18,11 @@
 //! 4. **CRT** (`PostPassKind::Crt`, viewport resolution, optional):
 //!    luminance-modulated horizontal scanlines and optional RGB aperture-grille
 //!    triad mask (unit average gain across unclipped midtones; SDR highlights
-//!    clip at 1.0) plus a subtle corner vignette, reading a cached `Rgba16Float`
-//!    linear intermediate from pass 3.
+//!    clip at 1.0) plus a subtle corner vignette (`Scanlines`,
+//!    `ApertureGrille`), or the `StudioMonitor` preset (Gaussian beam scanlines,
+//!    integer-aligned HiDPI aperture grille, bright-only halation, and 2.4->2.2
+//!    gamma with 1.06 linear midtone compensation), reading a cached
+//!    `Rgba16Float` linear intermediate from pass 3.
 //! 5. **Output transfer** (applied by the final active pass — pass 3 when CRT
 //!    is off, pass 4 when CRT is on, or the HDR overlay compositor when an
 //!    egui overlay is drawn over an HDR swapchain): encodes linear BT.709 into
@@ -65,13 +68,16 @@ pub enum PresentationAntiAliasing {
     Fxaa,
 }
 
-/// Optional CRT scanline / aperture-grille shader stage.
+/// Optional CRT scanline / aperture-grille / studio-monitor shader stage.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum PresentationCrtMode {
     #[default]
     Off,
     Scanlines,
     ApertureGrille,
+    /// Calibrated broadcast studio-monitor aperture-grille phosphor preset for
+    /// crisp 1× authentic presentation on modern HiDPI/OLED displays.
+    StudioMonitor,
 }
 
 /// HDR swapchain negotiation policy.
@@ -464,6 +470,7 @@ impl CrtUniformKey {
             PresentationCrtMode::Off => 0,
             PresentationCrtMode::Scanlines => 1,
             PresentationCrtMode::ApertureGrille => 2,
+            PresentationCrtMode::StudioMonitor => 3,
         };
         let mut bytes = [0u8; 32];
         bytes[0..4].copy_from_slice(&self.viewport.0.to_le_bytes());
@@ -2018,6 +2025,47 @@ mod tests {
         assert_eq!(effective_crt_scanlines(960, 1080), 240);
         assert_eq!(effective_crt_scanlines(480, 2160), 480);
     }
+
+    #[test]
+    fn studio_monitor_crt_plan_and_uniform_encoding() {
+        use PostPassKind::*;
+        let authentic_off = PostProcessConfig {
+            anti_aliasing: PresentationAntiAliasing::Off,
+            vi_deblur: false,
+            crt: PresentationCrtMode::Off,
+            ..PostProcessConfig::default()
+        };
+        assert_eq!(
+            PostProcessPlan::build(authentic_off, PostOutputEncoding::SdrSrgb).passes,
+            vec![Present]
+        );
+
+        let authentic_studio = PostProcessConfig {
+            crt: PresentationCrtMode::StudioMonitor,
+            ..authentic_off
+        };
+        assert_eq!(
+            PostProcessPlan::build(authentic_studio, PostOutputEncoding::SdrSrgb).passes,
+            vec![Present, Crt]
+        );
+
+        let mode_word = |mode: PresentationCrtMode| -> u32 {
+            let bytes = CrtUniformKey::new(
+                (1280, 960),
+                240,
+                mode,
+                PostOutputEncoding::SdrSrgb,
+                DEFAULT_HDR_PEAK_SCALE,
+                DEFAULT_HDR_SDR_WHITE_NITS,
+            )
+            .to_bytes();
+            u32::from_le_bytes(bytes[12..16].try_into().unwrap())
+        };
+        assert_eq!(mode_word(PresentationCrtMode::Off), 0);
+        assert_eq!(mode_word(PresentationCrtMode::Scanlines), 1);
+        assert_eq!(mode_word(PresentationCrtMode::ApertureGrille), 2);
+        assert_eq!(mode_word(PresentationCrtMode::StudioMonitor), 3);
+    }
 }
 
 #[cfg(all(test, feature = "host-gpu-tests"))]
@@ -2655,6 +2703,418 @@ mod gpu_tests {
         assert!(
             game_pq > ui_pq && game_pq < 700,
             "BT.2100 PQ HDR game white (304.5 nits) must exceed UI white ({ui_pq}) without clipping; got {game_pq}"
+        );
+    }
+
+    #[test]
+    fn studio_monitor_crt_live_toggle_keeps_off_bit_identical_to_baseline() {
+        let (device, queue, timeout) = gpu_device();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let (sw, sh) = (32u32, 24u32);
+        let (tw, th) = (128u32, 96u32);
+        let mut src = Vec::with_capacity((sw * sh * 4) as usize);
+        for y in 0..sh {
+            for x in 0..sw {
+                let r = ((x * 8) & 0xff) as u8;
+                let g = ((y * 10) & 0xff) as u8;
+                let b = (((x + y) * 5) & 0xff) as u8;
+                src.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        let field = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: sw,
+                height: sh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            field.as_image_copy(),
+            &src,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(sw * 4),
+                rows_per_image: Some(sh),
+            },
+            field.size(),
+        );
+        let output = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: tw,
+                height: th,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let pitch = (tw * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(pitch) * u64::from(th),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut chain = PostProcessChain::new(&device, &queue, &field, format);
+        let vp = PresentationViewport {
+            x: 0,
+            y: 0,
+            width: tw,
+            height: th,
+        };
+        let mut run_frame = |crt: PresentationCrtMode| -> Vec<u8> {
+            let cfg = PostProcessConfig {
+                anti_aliasing: PresentationAntiAliasing::Off,
+                crt,
+                ..PostProcessConfig::default()
+            };
+            let mut encoder = device.create_command_encoder(&Default::default());
+            chain.encode(
+                &mut encoder,
+                &output.create_view(&Default::default()),
+                vp,
+                cfg,
+                PostOutputEncoding::SdrSrgb,
+            );
+            encoder.copy_texture_to_buffer(
+                output.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(pitch),
+                        rows_per_image: Some(th),
+                    },
+                },
+                output.size(),
+            );
+            let submission = queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            readback
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(timeout),
+                })
+                .unwrap();
+            rx.recv_timeout(timeout).unwrap().unwrap();
+            let pixels = {
+                let data = readback.slice(..).get_mapped_range().unwrap();
+                data.chunks_exact(pitch as usize)
+                    .flat_map(|row| row[..tw as usize * 4].to_vec())
+                    .collect()
+            };
+            readback.unmap();
+            pixels
+        };
+
+        let baseline_off = run_frame(PresentationCrtMode::Off);
+        let studio_on = run_frame(PresentationCrtMode::StudioMonitor);
+        let toggled_back_off = run_frame(PresentationCrtMode::Off);
+
+        assert_eq!(
+            baseline_off, toggled_back_off,
+            "Off mode must stay bit-identical to baseline before and after live Studio Monitor CRT toggle"
+        );
+        assert_ne!(
+            studio_on, baseline_off,
+            "Studio Monitor CRT must visibly modulate the presented frame"
+        );
+    }
+
+    #[test]
+    fn studio_monitor_crt_modulates_scanlines_grille_halation_and_brightness_across_4_3_and_16_9() {
+        // 64x48 source field with four distinct quadrants:
+        //   TL: mid-gray (180)
+        //   TR: bright highlight (245)
+        //   BL: pure black (0) with a bright white (255) patch in its center
+        //   BR: darker midtone (96)
+        let (sw, sh) = (64u32, 48u32);
+        let mut field_rgba = vec![0u8; (sw * sh * 4) as usize];
+        for y in 0..sh {
+            for x in 0..sw {
+                let v = if y < sh / 2 && x < sw / 2 {
+                    180u8
+                } else if y < sh / 2 {
+                    245u8
+                } else if x < sw / 2 {
+                    if (12..20).contains(&x) && (32..40).contains(&y) {
+                        255u8
+                    } else {
+                        0u8
+                    }
+                } else {
+                    96u8
+                };
+                let i = ((y * sw + x) * 4) as usize;
+                field_rgba[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+
+        let cfg = PostProcessConfig {
+            anti_aliasing: PresentationAntiAliasing::Off,
+            crt: PresentationCrtMode::StudioMonitor,
+            ..PostProcessConfig::default()
+        };
+
+        // Test both 4:3 (256x192, 4 px/scanline) and 16:9 (384x216, 4.5 px/scanline).
+        for (label, target) in [("4:3", (256u32, 192u32)), ("16:9", (384u32, 216u32))] {
+            let (tw, th) = (target.0 as usize, target.1 as usize);
+            let out = render_chain_rgba8((sw, sh, &field_rgba), target, cfg);
+            let px = |x: usize, y: usize| -> [u8; 3] {
+                let i = (y * tw + x) * 4;
+                [out[i], out[i + 1], out[i + 2]]
+            };
+            let row_luma = |x: usize, y: usize| -> f32 {
+                let p = px(x, y);
+                0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2])
+            };
+
+            // 1. Mid-gray quadrant (TL) preserves balanced brightness (not dimmed by 50%).
+            let tl_x0 = tw / 8;
+            let tl_x1 = (tw * 3) / 8;
+            let tl_y0 = th / 8;
+            let tl_y1 = (th * 3) / 8;
+            let mut sum = 0.0f64;
+            let mut count = 0usize;
+            for y in tl_y0..tl_y1 {
+                for x in tl_x0..tl_x1 {
+                    sum += f64::from(row_luma(x, y));
+                    count += 1;
+                }
+            }
+            let mean_tl = sum / count as f64;
+            assert!(
+                (165.0..=190.0).contains(&mean_tl),
+                "{label}: Studio Monitor CRT midtone brightness must stay balanced near 180, got {mean_tl:.1}"
+            );
+
+            // 2. Gaussian scanlines modulate rows and beam blooms wider in highlights than darks.
+            let sample_x_mid = (tl_x0 / 3) * 3;
+            let mid_min = (tl_y0..tl_y0 + 12)
+                .map(|y| row_luma(sample_x_mid, y))
+                .fold(f32::INFINITY, f32::min);
+            let mid_max = (tl_y0..tl_y0 + 12)
+                .map(|y| row_luma(sample_x_mid, y))
+                .fold(0.0f32, f32::max);
+            assert!(
+                mid_max > mid_min + 20.0,
+                "{label}: expected clear Gaussian scanline modulation in midtones (min={mid_min:.1}, max={mid_max:.1})"
+            );
+
+            let sample_x_hi = (((tw * 3) / 4) / 3) * 3;
+            let hi_min = (tl_y0..tl_y0 + 12)
+                .map(|y| row_luma(sample_x_hi, y))
+                .fold(f32::INFINITY, f32::min);
+            let hi_max = (tl_y0..tl_y0 + 12)
+                .map(|y| row_luma(sample_x_hi, y))
+                .fold(0.0f32, f32::max);
+            let sample_x_dark = (((tw * 3) / 4) / 3) * 3;
+            let dark_y0 = (th * 5) / 8;
+            let dark_min = (dark_y0..dark_y0 + 12)
+                .map(|y| row_luma(sample_x_dark, y))
+                .fold(f32::INFINITY, f32::min);
+            let dark_max = (dark_y0..dark_y0 + 12)
+                .map(|y| row_luma(sample_x_dark, y))
+                .fold(0.0f32, f32::max);
+            let hi_ratio = hi_min / hi_max.max(1.0);
+            let dark_ratio = dark_min / dark_max.max(1.0);
+            assert!(
+                hi_ratio > dark_ratio,
+                "{label}: brighter highlights must bloom wider (softer min/max ratio {hi_ratio:.3}) than darks ({dark_ratio:.3})"
+            );
+
+            // 3. RGB aperture-grille phosphor triads emphasize R, G, B cleanly on x % 3 == 0, 1, 2.
+            let peak_y = (tl_y0..tl_y0 + 8)
+                .max_by(|&a, &b| {
+                    row_luma(sample_x_mid, a)
+                        .partial_cmp(&row_luma(sample_x_mid, b))
+                        .unwrap()
+                })
+                .unwrap();
+            let p0 = px(sample_x_mid, peak_y);
+            let p1 = px(sample_x_mid + 1, peak_y);
+            let p2 = px(sample_x_mid + 2, peak_y);
+            assert!(
+                p0[0] > p0[1] && p0[0] > p0[2],
+                "{label}: col%3==0 must favor R: {p0:?}"
+            );
+            assert!(
+                p1[1] > p1[0] && p1[1] > p1[2],
+                "{label}: col%3==1 must favor G: {p1:?}"
+            );
+            assert!(
+                p2[2] > p2[0] && p2[2] > p2[1],
+                "{label}: col%3==2 must favor B: {p2:?}"
+            );
+
+            // 4. Pure black stays exact 0 far from bright areas, while border of white patch
+            //    shows subtle phosphor halation (non-zero glow without muddy blowout).
+            assert_eq!(
+                px(4, th - 4),
+                [0, 0, 0],
+                "{label}: pure black must stay exact 0 with zero black-level lift"
+            );
+            let patch_left_x = (12 * tw) / sw as usize;
+            let patch_mid_y = (36 * th) / sh as usize;
+            let halo = px(patch_left_x - 2, patch_mid_y);
+            assert!(
+                halo[0] > 0 && halo[0] < 90,
+                "{label}: expected subtle phosphor halation next to bright white edge, got {halo:?}"
+            );
+        }
+
+        // 5. HiDPI scaling (viewport.y >= 1600): integer 2-px phosphor stripes prevent moire.
+        let hidpi_src: Vec<u8> = [180, 180, 180, 255].repeat(16 * 16);
+        let hidpi = render_chain_rgba8((16, 16, &hidpi_src), (48, 1600), cfg);
+        let hp = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 48 + x) * 4;
+            [hidpi[i], hidpi[i + 1], hidpi[i + 2]]
+        };
+        let hy = 800usize;
+        // 6-px triad: cols 18,19 favor R; 20,21 favor G; 22,23 favor B.
+        for x in [18, 19] {
+            let p = hp(x, hy);
+            assert!(p[0] > p[1] && p[0] > p[2], "HiDPI col {x} favors R: {p:?}");
+        }
+        for x in [20, 21] {
+            let p = hp(x, hy);
+            assert!(p[1] > p[0] && p[1] > p[2], "HiDPI col {x} favors G: {p:?}");
+        }
+        for x in [22, 23] {
+            let p = hp(x, hy);
+            assert!(p[2] > p[0] && p[2] > p[1], "HiDPI col {x} favors B: {p:?}");
+        }
+
+        // 6. HDR Rgba16Float target produces finite non-NaN output on black, midtone, and white.
+        let (device, queue, timeout) = gpu_device();
+        let field = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: sw,
+                height: sh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            field.as_image_copy(),
+            &field_rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(sw * 4),
+                rows_per_image: Some(sh),
+            },
+            field.size(),
+        );
+        let (hw, hh) = (128u32, 96u32);
+        let hdr_out = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: hw,
+                height: hh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut chain =
+            PostProcessChain::new(&device, &queue, &field, wgpu::TextureFormat::Rgba16Float);
+        let pitch = (hw * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(pitch) * u64::from(hh),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        chain.encode(
+            &mut encoder,
+            &hdr_out.create_view(&Default::default()),
+            PresentationViewport {
+                x: 0,
+                y: 0,
+                width: hw,
+                height: hh,
+            },
+            PostProcessConfig {
+                hdr: PresentationHdrMode::Auto,
+                ..cfg
+            },
+            PostOutputEncoding::HdrScRgbLinear,
+        );
+        encoder.copy_texture_to_buffer(
+            hdr_out.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: Some(hh),
+                },
+            },
+            hdr_out.size(),
+        );
+        let submission = queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(timeout),
+            })
+            .unwrap();
+        rx.recv_timeout(timeout).unwrap().unwrap();
+        let data = readback.slice(..).get_mapped_range().unwrap();
+        let mut saw_positive = false;
+        for y in 0..hh as usize {
+            for x in 0..hw as usize {
+                let base = y * pitch as usize + x * 8;
+                for c in 0..3 {
+                    let bits = u16::from_le_bytes([data[base + c * 2], data[base + c * 2 + 1]]);
+                    let exp = (bits >> 10) & 0x1f;
+                    let sign = bits >> 15;
+                    assert_ne!(
+                        exp, 0x1f,
+                        "Studio Monitor CRT produced non-finite f16 ({bits:#06x}) at ({x}, {y}) ch {c}"
+                    );
+                    assert!(
+                        sign == 0 || (bits & 0x7fff) == 0,
+                        "Studio Monitor CRT produced negative f16 ({bits:#06x}) at ({x}, {y}) ch {c}"
+                    );
+                    if (bits & 0x7fff) != 0 {
+                        saw_positive = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_positive,
+            "HDR Studio Monitor CRT frame must not be degenerate all-black"
         );
     }
 }
