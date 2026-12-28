@@ -317,6 +317,27 @@ impl FixtureUpload {
         }
     }
 
+    /// Total resident GPU buffer bytes currently allocated across fixture pages,
+    /// host-replay pages, and the shared TMEM pool.
+    pub(super) fn resident_bytes(&self) -> u64 {
+        let pages_bytes: u64 = self
+            .pages
+            .iter()
+            .map(|p| {
+                p.buffer
+                    .size()
+                    .saturating_add(p.host.as_ref().map_or(0, |h| h.buffer.size()))
+            })
+            .fold(0u64, u64::saturating_add);
+        let pool_bytes: u64 = self
+            .pool
+            .buffers
+            .iter()
+            .map(wgpu::Buffer::size)
+            .fold(0u64, u64::saturating_add);
+        pages_bytes.saturating_add(pool_bytes)
+    }
+
     pub(super) fn upload(
         &mut self,
         layout: &FixtureLayout,

@@ -710,6 +710,20 @@ impl HlePhysicalTmemShadow {
         self.modified = true;
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_zeroed() -> Self {
+        PhysicalTmemState::try_new()
+            .expect("PhysicalTmemState::try_new")
+            .snapshot_for_hle()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_full_bytes_for_test(&mut self, bytes: &[u8; TMEM_LEN]) {
+        self.bytes.copy_from_slice(bytes);
+        self.valid.fill(true);
+        self.modified = true;
+    }
 }
 
 impl TmemByteSource for HlePhysicalTmemShadow {

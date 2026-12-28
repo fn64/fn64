@@ -472,6 +472,7 @@ impl CommittedViState {
         };
         Ok(match self.delivery {
             PresentedFieldDelivery::Source => {
+                let _ = self.geometry.advance_vi_retrace();
                 if let Some((patched, _)) =
                     self.materialize_overlapping_deferred_rdram(vi, &memory)?
                 {

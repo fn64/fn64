@@ -669,17 +669,30 @@ pub(crate) fn scan_out_rgba5551_source_field(
 /// NTSC lines start their active area at different dots, told apart by V_SYNC
 /// as that file does. A window with no active dot programs no display mode, so
 /// it keeps its columns.
+/// Classify NTSC (60 Hz) vs PAL (50 Hz) from the live `VI_V_SYNC` register
+/// using the same V_SYNC threshold as [`visible_columns`] (`paraLLEl-RDP`
+/// `video_interface.cpp`: NTSC ~525, PAL ~625).
+pub(crate) fn vi_standard_from_registers(
+    registers: ViScanoutRegisters,
+) -> crate::interpolation::ViStandard {
+    const NTSC_V_SYNC: u32 = 525;
+    const V_SYNC_WORD: usize = 6;
+    if registers.words()[V_SYNC_WORD] & 0x3ff > NTSC_V_SYNC + 25 {
+        crate::interpolation::ViStandard::Pal50
+    } else {
+        crate::interpolation::ViStandard::Ntsc60
+    }
+}
+
 pub(crate) fn visible_columns(registers: ViScanoutRegisters) -> std::ops::Range<u32> {
     const ACTIVE_DOTS: i32 = 640;
     const NTSC_ACTIVE_START: i32 = 108;
     const PAL_ACTIVE_START: i32 = 128;
-    const NTSC_V_SYNC: u32 = 525;
-    const V_SYNC_WORD: usize = 6;
     let Some(window) = registers.active_window() else {
         return 0..0;
     };
     let width = window.output_width();
-    let pal = registers.words()[V_SYNC_WORD] & 0x3ff > NTSC_V_SYNC + 25;
+    let pal = vi_standard_from_registers(registers) == crate::interpolation::ViStandard::Pal50;
     let active = if pal {
         PAL_ACTIVE_START
     } else {

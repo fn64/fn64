@@ -258,22 +258,32 @@ fn motion_planner_off_vs_guarded3d_is_bit_identical_in_guest_rdram() {
     );
 }
 
-fn make_vi_320x240_rgba16(fb_addr: u32, noise_seed: u64) -> ViPresentation {
+fn make_vi_320x240_rgba16_with_standard(
+    fb_addr: u32,
+    noise_seed: u64,
+    v_sync: u32,
+    blanked: bool,
+) -> ViPresentation {
     let mut words = [0u32; ViScanoutRegisters::WORD_COUNT];
     words[0] = 0x0000_0202; // RGBA16, resample-only
     words[1] = fb_addr;
     words[2] = 320;
+    words[6] = v_sync;
     words[9] = 320;
     words[10] = 240 * 2;
     words[12] = 1024;
     words[13] = 1024;
     ViPresentation {
-        blanked: false,
+        blanked,
         fade: None,
         repeat_line: false,
         noise_seed,
         scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(words)),
     }
+}
+
+fn make_vi_320x240_rgba16(fb_addr: u32, noise_seed: u64) -> ViPresentation {
+    make_vi_320x240_rgba16_with_standard(fb_addr, noise_seed, 525, false)
 }
 
 fn run_hle_and_present_post_vi(
@@ -386,7 +396,7 @@ fn hle_provenance_atomic_capture_and_vi_association_feeds_motion_planner() {
             alpha,
             is_curr,
             layout,
-            tick,
+            tick * 1_562_500, // 1 NTSC field at 93.75 MHz VR4300 clock
         );
         let retained = backend.retained_hle_view_samples();
         assert!(
@@ -669,6 +679,432 @@ fn hle_provenance_newest_two_distinct_scenes_and_hud_overlay_revision() {
             .has_same_canonical_3d_scene(&samples[1].snapshot),
         "HUD-only update must NOT erase the distinct previous 3D scene"
     );
+}
+
+#[test]
+fn hle_provenance_b1_incomplete_or_hazardous_passes_never_serve_truncated_ordinary_hd() {
+    let imem_bytes = [0x85u8; RSP_MEMORY_BANK_SIZE];
+    let mut rsp_mem = RspMemory::from_snapshot(RspMemorySnapshot::from_complete_banks(
+        [0u8; RSP_MEMORY_BANK_SIZE],
+        imem_bytes,
+        1,
+    ));
+    let (mut backend, _session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = backend.create(&RenderConfig {
+        width: 320,
+        height: 240,
+        tv_type: TvType::Ntsc,
+    });
+    backend.enable_presented_post_vi_field_delivery().unwrap();
+    backend.admit_hle_imem_text(&imem_bytes, KnownGraphicsUcode::F3dEx2);
+    backend
+        .presentation_geometry_control()
+        .set_motion_capture_enabled(true);
+    // Request ordinary 2x HD presentation!
+    backend
+        .presentation_geometry_control()
+        .set_scale(Some(crate::PresentationGeometryScale::X2));
+
+    let script = scene_discriminating_translation_midpoint(0);
+    let layout = SyntheticF3dex2Layout {
+        fb_addr: 0x0001_0000,
+        z_addr: 0x0004_0000,
+        dl_addr: 0x0000_2000,
+        ..SyntheticF3dex2Layout::default()
+    };
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    write_synthetic_f3dex2_scene_to_rdram(&mut rdram, &script, 0.0, false, layout);
+
+    // Prepend a pre-3D partial FillRectangle on the primary color target BEFORE
+    // branching to the synthetic 3D scene -> incomplete / partial-fill HLE pass!
+    let dl_partial = 0x0000_1800u32;
+    let partial_cmds: &[(u32, u32)] = &[
+        // G_RDPSETOTHERMODE(CycleType::Fill, 0)
+        ((0xefu32 << 24) | (3u32 << 20), 0),
+        // G_SETIMG(RGBA16, w=320, fb_addr)
+        ((0xffu32 << 24) | (2u32 << 19) | 319, layout.fb_addr),
+        // G_SETSCISSOR(0,0,320,240)
+        (0xedu32 << 24, ((320 * 4) << 12) | (240 * 4)),
+        // G_SETFILLCOLOR(red)
+        (0xf7u32 << 24, 0xf801_f801),
+        // Partial FillRectangle [10..50) x [10..50) BEFORE 3D draws
+        ((0xf6u32 << 24) | ((50 * 4) << 12) | (50 * 4), ((10 * 4) << 12) | (10 * 4)),
+        // Branch to synthetic scene
+        ((0xdeu32 << 24) | (1u32 << 16), layout.dl_addr),
+    ];
+    {
+        let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+        let mut off = dl_partial;
+        for &(w0, w1) in partial_cmds {
+            view.write_u32(RdramAddr::from_offset(off), w0);
+            view.write_u32(RdramAddr::from_offset(off + 4), w1);
+            off += 8;
+        }
+    }
+    let status = backend
+        .process_task(&mut rdram, &mut rsp_mem, &make_task(dl_partial), 0)
+        .expect("process_task ok");
+    assert_eq!(status, FrameStatus::Complete);
+    backend
+        .present(PresentRequest::live(
+            make_vi_320x240_rgba16(layout.fb_addr, 1_562_500),
+            PhysicalRdramRead::from_storage(&rdram),
+        ))
+        .expect("present ok");
+    let PresentedPostViFieldAvailability::Ready(post_vi) = backend.take_presented_post_vi_field()
+    else {
+        panic!("PostVi ready");
+    };
+    // Ordinary HD MUST refuse the incomplete HLE pass (NOT queue a truncated
+    // HD worker job!), leaving `UnsupportedTask` refusal instead of `Pending`!
+    assert_eq!(
+        post_vi.presentation_geometry().err(),
+        Some(fn64_render::PresentationGeometryUnavailable::UnsupportedTask),
+        "incomplete/hazardous HLE pass MUST NOT be served as ordinary HD"
+    );
+    let samples = backend.retained_hle_view_samples();
+    assert_eq!(samples.len(), 1);
+    assert!(!samples[0].snapshot.flags.has_clear_seed);
+    assert!(samples[0].snapshot.flags.has_unmatched_writes);
+
+    // Pre-3D texrect pass (before 3D draws) MUST also be declined for ordinary HD!
+    let dl_pre_texrect = 0x0000_1900u32;
+    let pre_texrect_cmds: &[(u32, u32)] = &[
+        ((0xefu32 << 24) | (2u32 << 20), 0), // CycleType::Copy
+        ((0xffu32 << 24) | (2u32 << 19) | 319, layout.fb_addr),
+        (0xedu32 << 24, ((320 * 4) << 12) | (240 * 4)),
+        // G_SETTILE tile 0 (RGBA16, line=4)
+        ((0xf5u32 << 24) | (2u32 << 19) | (4u32 << 9), 0),
+        // G_TEXRECT [10..26) x [10..26) BEFORE 3D draws (2x 64-bit commands)
+        ((0xe4u32 << 24) | ((25 * 4) << 12) | (25 * 4), ((10 * 4) << 12) | (10 * 4)),
+        (0xe1u32 << 24, 0),
+        (0xf1u32 << 24, (4u32 << 26) | (1u32 << 10)),
+        // Reset Fill mode and branch to synthetic scene
+        ((0xefu32 << 24) | (3u32 << 20), 0),
+        ((0xdeu32 << 24) | (1u32 << 16), layout.dl_addr),
+    ];
+    {
+        let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+        let mut off = dl_pre_texrect;
+        for &(w0, w1) in pre_texrect_cmds {
+            view.write_u32(RdramAddr::from_offset(off), w0);
+            view.write_u32(RdramAddr::from_offset(off + 4), w1);
+            off += 8;
+        }
+    }
+    let status2 = backend
+        .process_task(&mut rdram, &mut rsp_mem, &make_task(dl_pre_texrect), 0)
+        .expect("process_task ok");
+    assert_eq!(status2, FrameStatus::Complete);
+    backend
+        .present(PresentRequest::live(
+            make_vi_320x240_rgba16(layout.fb_addr, 3_125_000),
+            PhysicalRdramRead::from_storage(&rdram),
+        ))
+        .expect("present ok");
+    let PresentedPostViFieldAvailability::Ready(post_vi2) = backend.take_presented_post_vi_field()
+    else {
+        panic!("PostVi ready");
+    };
+    assert_eq!(
+        post_vi2.presentation_geometry().err(),
+        Some(fn64_render::PresentationGeometryUnavailable::UnsupportedTask),
+        "pre-3D texrect pass MUST NOT be served as ordinary HD"
+    );
+
+    // Capped pass (> 4,096 source triangles) MUST also be declined for ordinary
+    // HD so triangles past the provenance cap are NEVER silently dropped!
+    let dl_capped = 0x0010_0000u32;
+    let proj_addr = layout.mtx_base;
+    let view_addr = layout.mtx_base + 64;
+    let model_addr = layout.mtx_base + 128;
+    let mut capped_cmds: Vec<(u32, u32)> = Vec::with_capacity(2_100);
+    capped_cmds.extend_from_slice(&[
+        // Clean full Z & color clears first so ONLY the triangle cap latches.
+        ((0xefu32 << 24) | (3u32 << 20), 0),
+        (0xedu32 << 24, ((320 * 4) << 12) | (240 * 4)),
+        ((0xffu32 << 24) | (2u32 << 19) | 319, layout.z_addr),
+        (0xf7u32 << 24, 0xfffc_fffc),
+        ((0xf6u32 << 24) | ((319 * 4) << 12) | (239 * 4), 0),
+        ((0xffu32 << 24) | (2u32 << 19) | 319, layout.fb_addr),
+        (0xf7u32 << 24, 0x0001_0001),
+        ((0xf6u32 << 24) | ((319 * 4) << 12) | (239 * 4), 0),
+        (0xfeu32 << 24, layout.z_addr),
+        (0xefu32 << 24, 0x0000_0030), // OneCycle + Z_CMP|Z_UPD
+        (0xfcu32 << 24 | 0x00ff_ffff, 0xffff_f9fc), // G_CC_SHADE
+        ((0xdau32 << 24) | (0x04 | 0x02 | 0x01), proj_addr),
+        ((0xdau32 << 24) | (0x02 | 0x01), view_addr),
+        ((0xdcu32 << 24) | (1 << 19) | 0x08, layout.vp_addr),
+        (0xd900_0000, 0x0020_0005),
+        (0xdau32 << 24, model_addr),
+        ((0x01u32 << 24) | (3 << 12) | 6, layout.vtx_base),
+    ]);
+    // 2,050 * G_TRI2 = 4,100 source triangles (> 4,096 cap).
+    for _ in 0..2_050 {
+        capped_cmds.push(((0x06u32 << 24) | (2 << 8) | 4, (2 << 8) | 4));
+    }
+    capped_cmds.push(((0xd8u32 << 24) | 0x0038_0002, 64));
+    capped_cmds.push((0xe9u32 << 24, 0));
+    capped_cmds.push((0xdfu32 << 24, 0));
+    {
+        let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+        let mut off = dl_capped;
+        for &(w0, w1) in &capped_cmds {
+            view.write_u32(RdramAddr::from_offset(off), w0);
+            view.write_u32(RdramAddr::from_offset(off + 4), w1);
+            off += 8;
+        }
+    }
+    let status3 = backend
+        .process_task(&mut rdram, &mut rsp_mem, &make_task(dl_capped), 0)
+        .expect("capped HLE task still succeeds");
+    assert_eq!(status3, FrameStatus::Complete);
+    backend
+        .present(PresentRequest::live(
+            make_vi_320x240_rgba16(layout.fb_addr, 4_687_500),
+            PhysicalRdramRead::from_storage(&rdram),
+        ))
+        .expect("present ok");
+    let PresentedPostViFieldAvailability::Ready(post_vi3) = backend.take_presented_post_vi_field()
+    else {
+        panic!("PostVi ready");
+    };
+    assert_eq!(
+        post_vi3.presentation_geometry().err(),
+        Some(fn64_render::PresentationGeometryUnavailable::UnsupportedTask),
+        "capped (> 4,096 tri) HLE pass MUST NOT be served as truncated ordinary HD"
+    );
+    let capped_samples = backend.retained_hle_view_samples();
+    assert!(
+        capped_samples
+            .last()
+            .is_some_and(|s| s.snapshot.flags.capture_limit_latched),
+        "capped pass must latch capture_limit_latched"
+    );
+}
+
+#[test]
+fn hle_provenance_b3_real_guest_cycle_timestamp_pal_standard_and_true_vi_retrace_ordinal() {
+    let imem_bytes = [0x86u8; RSP_MEMORY_BANK_SIZE];
+    let mut rsp_mem = RspMemory::from_snapshot(RspMemorySnapshot::from_complete_banks(
+        [0u8; RSP_MEMORY_BANK_SIZE],
+        imem_bytes,
+        1,
+    ));
+    let (mut backend, _session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = backend.create(&RenderConfig {
+        width: 320,
+        height: 240,
+        tv_type: TvType::Pal,
+    });
+    backend.enable_presented_post_vi_field_delivery().unwrap();
+    backend.admit_hle_imem_text(&imem_bytes, KnownGraphicsUcode::F3dEx2);
+    backend
+        .presentation_geometry_control()
+        .set_motion_capture_enabled(true);
+
+    let script = scene_discriminating_translation_midpoint(0);
+    let layout = SyntheticF3dex2Layout {
+        fb_addr: 0x0001_0000,
+        z_addr: 0x0004_0000,
+        ..SyntheticF3dex2Layout::default()
+    };
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+
+    // Realistic large guest-cycle timestamps (~3.2+ hours at 93.75 MHz) where
+    // `noise_seed.saturating_mul(16_666_667)` previously saturated to `u64::MAX`!
+    let pal_field_cycles = 1_875_000u64; // 93.75 MHz / 50 Hz = 20,000,000 ns
+    let base_cycles = 1_200_000_000_000u64;
+
+    // Field 1 (valid PAL HLE association at alpha=0).
+    write_synthetic_f3dex2_scene_to_rdram(&mut rdram, &script, 0.0, false, layout);
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(layout.dl_addr), 0)
+            .unwrap(),
+        FrameStatus::Complete
+    );
+    backend
+        .present(PresentRequest::live(
+            make_vi_320x240_rgba16_with_standard(layout.fb_addr, base_cycles, 625, false),
+            PhysicalRdramRead::from_storage(&rdram),
+        ))
+        .unwrap();
+    let _ = backend.take_presented_post_vi_field();
+
+    // Field 2 (blanked / skipped VI field — MUST still advance true retrace ordinal!).
+    backend
+        .present(PresentRequest::live(
+            make_vi_320x240_rgba16_with_standard(
+                layout.fb_addr,
+                base_cycles + pal_field_cycles,
+                625,
+                true,
+            ),
+            PhysicalRdramRead::from_storage(&rdram),
+        ))
+        .unwrap();
+    let _ = backend.take_presented_post_vi_field();
+
+    // Field 3 (valid PAL HLE association at alpha=1).
+    write_synthetic_f3dex2_scene_to_rdram(&mut rdram, &script, 1.0, false, layout);
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(layout.dl_addr), 0)
+            .unwrap(),
+        FrameStatus::Complete
+    );
+    backend
+        .present(PresentRequest::live(
+            make_vi_320x240_rgba16_with_standard(
+                layout.fb_addr,
+                base_cycles + 2 * pal_field_cycles,
+                625,
+                false,
+            ),
+            PhysicalRdramRead::from_storage(&rdram),
+        ))
+        .unwrap();
+    let _ = backend.take_presented_post_vi_field();
+
+    let samples = backend.retained_hle_view_samples();
+    assert_eq!(samples.len(), 2);
+    let s0 = &samples[0].snapshot;
+    let s1 = &samples[1].snapshot;
+    assert_eq!(s0.vi_standard, crate::interpolation::ViStandard::Pal50);
+    assert_eq!(s1.vi_standard, crate::interpolation::ViStandard::Pal50);
+    assert_eq!(
+        s0.retrace_ordinal.get(),
+        1,
+        "first VI field has ordinal 1"
+    );
+    assert_eq!(
+        s1.retrace_ordinal.get(),
+        3,
+        "blanked field 2 MUST advance ordinal so valid field 3 has ordinal 3 (gap=2)"
+    );
+    assert!(
+        s1.emulated_timestamp_ns > s0.emulated_timestamp_ns && s1.emulated_timestamp_ns < u64::MAX,
+        "large guest-cycle timestamp MUST remain strictly monotonic without saturating (s0={}, s1={})",
+        s0.emulated_timestamp_ns,
+        s1.emulated_timestamp_ns
+    );
+    assert_eq!(
+        s1.emulated_timestamp_ns - s0.emulated_timestamp_ns,
+        40_000_000,
+        "2 PAL fields at 93.75 MHz = 40,000,000 ns"
+    );
+
+    // Pair with 1 skipped field (delta=2 <= PAL max 4) is still valid.
+    let plan = crate::interpolation::matching::plan_frame_pair(
+        Arc::clone(s0),
+        Arc::clone(s1),
+        &MotionGuardPolicy::v1(),
+        &mut crate::interpolation::matching::PlannerScratch::new(),
+        &mut crate::interpolation::scene::InterpTelemetryCounters::new(),
+    );
+    assert!(plan.is_ok(), "PAL pair with delta=2 should plan cleanly: {plan:?}");
+
+    // Now inject 6 blanked VI fields -> ordinal jumps by 7 (> PAL max 4) -> Guard Policy catches OrdinalGap!
+    for i in 3..=8u64 {
+        backend
+            .present(PresentRequest::live(
+                make_vi_320x240_rgba16_with_standard(
+                    layout.fb_addr,
+                    base_cycles + i * pal_field_cycles,
+                    625,
+                    true,
+                ),
+                PhysicalRdramRead::from_storage(&rdram),
+            ))
+            .unwrap();
+        let _ = backend.take_presented_post_vi_field();
+    }
+    write_synthetic_f3dex2_scene_to_rdram(&mut rdram, &script, 0.0, false, layout);
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(layout.dl_addr), 0)
+            .unwrap(),
+        FrameStatus::Complete
+    );
+    backend
+        .present(PresentRequest::live(
+            make_vi_320x240_rgba16_with_standard(
+                layout.fb_addr,
+                base_cycles + 9 * pal_field_cycles,
+                625,
+                false,
+            ),
+            PhysicalRdramRead::from_storage(&rdram),
+        ))
+        .unwrap();
+    let _ = backend.take_presented_post_vi_field();
+    let after_gap = backend.retained_hle_view_samples();
+    assert_eq!(after_gap.len(), 2);
+    assert_eq!(after_gap[1].snapshot.retrace_ordinal.get(), 10);
+    let gap_plan = crate::interpolation::matching::plan_frame_pair(
+        Arc::clone(&after_gap[0].snapshot),
+        Arc::clone(&after_gap[1].snapshot),
+        &MotionGuardPolicy::v1(),
+        &mut crate::interpolation::matching::PlannerScratch::new(),
+        &mut crate::interpolation::scene::InterpTelemetryCounters::new(),
+    );
+    assert_eq!(
+        gap_plan.err(),
+        Some(crate::interpolation::scene::InterpSkipReason::LongFieldInterval),
+        "blanked-field gap MUST be caught by Guard Policy v1 LongFieldInterval"
+    );
+}
+
+#[test]
+fn hle_provenance_toggle_off_clears_store_and_does_zero_per_field_work() {
+    let imem_bytes = [0x87u8; RSP_MEMORY_BANK_SIZE];
+    let mut rsp_mem = RspMemory::from_snapshot(RspMemorySnapshot::from_complete_banks(
+        [0u8; RSP_MEMORY_BANK_SIZE],
+        imem_bytes,
+        1,
+    ));
+    let (mut backend, _session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = backend.create(&RenderConfig {
+        width: 320,
+        height: 240,
+        tv_type: TvType::Ntsc,
+    });
+    backend.enable_presented_post_vi_field_delivery().unwrap();
+    backend.admit_hle_imem_text(&imem_bytes, KnownGraphicsUcode::F3dEx2);
+    backend
+        .presentation_geometry_control()
+        .set_motion_capture_enabled(true);
+
+    let script = scene_discriminating_translation_midpoint(0);
+    let layout = SyntheticF3dex2Layout::default();
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    let _ = run_hle_and_present_post_vi(
+        &mut backend,
+        &mut rsp_mem,
+        &mut rdram,
+        &script,
+        0.0,
+        false,
+        layout,
+        1_562_500,
+    );
+    assert_eq!(backend.retained_hle_view_samples().len(), 1);
+    assert_eq!(backend.committed_hle_pass_count(), 1);
+
+    // Toggle off -> next VI field clears HleProvenanceStore and retains nothing!
+    backend
+        .presentation_geometry_control()
+        .set_motion_capture_enabled(false);
+    backend
+        .present(PresentRequest::live(
+            make_vi_320x240_rgba16(layout.fb_addr, 3_125_000),
+            PhysicalRdramRead::from_storage(&rdram),
+        ))
+        .unwrap();
+    let _ = backend.take_presented_post_vi_field();
+    assert_eq!(backend.committed_hle_pass_count(), 0);
+    assert!(backend.retained_hle_view_samples().is_empty());
 }
 
 #[cfg(feature = "host-gpu-tests")]
@@ -1387,9 +1823,10 @@ mod host_gpu_motion_tests {
             .err()
             .expect("must refuse when retained + scratch exceeds 384 MiB");
         assert!(matches!(
-            err_attach,
+            err_attach.refusal,
             MotionRenderRefusal::AttachmentBudgetExceeded { .. }
         ));
+        assert!(err_attach.pending_submission.is_none());
 
         // 2. Aux budget overrun (tight 1 KiB aux cap) -> refuses BEFORE allocation!
         let mut tight_aux_motion = MotionScratchRenderer::new(SharedVramBudget::new(
@@ -1423,7 +1860,11 @@ mod host_gpu_motion_tests {
             )
             .err()
             .expect("must refuse when aux cap exceeded");
-        assert!(matches!(err_aux, MotionRenderRefusal::AuxBudgetExceeded { .. }));
+        assert!(matches!(
+            err_aux.refusal,
+            MotionRenderRefusal::AuxBudgetExceeded { .. }
+        ));
+        assert!(err_aux.pending_submission.is_none());
 
         // 3. Compose pool saturation (POOLED_OUTPUTS = 6):
         //    `scene_discriminating_translation_midpoint` has a protected HUD
@@ -1481,7 +1922,8 @@ mod host_gpu_motion_tests {
             )
             .err()
             .expect("saturated 6-slot compose pool MUST refuse ComposePoolBusy");
-        assert_eq!(err_pool, MotionRenderRefusal::ComposePoolBusy);
+        assert_eq!(err_pool.refusal, MotionRenderRefusal::ComposePoolBusy);
+        assert!(err_pool.pending_submission.is_none());
         // Release held outputs -> pool recovers immediately.
         held_outputs.truncate(2);
 
@@ -1515,12 +1957,147 @@ mod host_gpu_motion_tests {
             )
             .err()
             .expect("saturated status ring MUST refuse StatusRingBusy");
-        assert_eq!(err_ring, MotionRenderRefusal::StatusRingBusy);
+        assert_eq!(err_ring.refusal, MotionRenderRefusal::StatusRingBusy);
+        assert!(err_ring.pending_submission.is_none());
         assert_eq!(
             pipeline.sync_wait_count(),
             waits_before,
             "StatusRingBusy refusal MUST execute ZERO PollType::Wait stalls"
         );
+    }
+
+    #[test]
+    fn motion_scratch_replay_b6_retires_submitted_3d_work_on_mid_slot_hud_refusal_and_refuses_msaa_x4_hud() {
+        let Some((mut pipeline, mut composer)) = open_gpu_renderer() else {
+            return;
+        };
+        let script = scene_discriminating_translation_midpoint(0);
+        let (prev_sample, curr_sample, native_prev, native_curr) =
+            capture_two_hle_samples(&script, false, true);
+        let pair = plan_frame_pair(
+            Arc::clone(&prev_sample.snapshot),
+            Arc::clone(&curr_sample.snapshot),
+            &MotionGuardPolicy::v1(),
+            &mut PlannerScratch::new(),
+            &mut InterpTelemetryCounters::new(),
+        )
+        .unwrap();
+
+        let mut motion = MotionScratchRenderer::default();
+        let (prev_ep, sub_p) = motion
+            .render_unmodified_hle_endpoint(
+                &mut pipeline,
+                &mut composer,
+                &prev_sample,
+                &native_prev,
+                PresentationGeometryScale::X2,
+                PresentationMsaa::Off,
+                0..320,
+                None,
+                0,
+                false,
+            )
+            .unwrap();
+        sub_p.retire().unwrap();
+        let (curr_ep, sub_c) = motion
+            .render_unmodified_hle_endpoint(
+                &mut pipeline,
+                &mut composer,
+                &curr_sample,
+                &native_curr,
+                PresentationGeometryScale::X2,
+                PresentationMsaa::Off,
+                0..320,
+                None,
+                0,
+                false,
+            )
+            .unwrap();
+        sub_c.retire().unwrap();
+
+        // Cleanup 2: MSAA X4 combined with protected HUD suffix MUST be refused in V1!
+        let err_msaa_hud = motion
+            .render_motion_slot(
+                &mut pipeline,
+                &mut composer,
+                &pair,
+                &prev_sample,
+                &curr_sample,
+                &prev_ep,
+                &curr_ep,
+                &native_curr,
+                RationalAlpha::try_new(1, 2).unwrap(),
+                curr_sample.snapshot.overlay_rev,
+                PresentationGeometryScale::X2,
+                PresentationMsaa::X4,
+                0..320,
+                None,
+                0,
+                false,
+                false,
+            )
+            .err()
+            .expect("MSAA X4 + protected HUD must refuse in V1");
+        assert_eq!(
+            err_msaa_hud.refusal,
+            MotionRenderRefusal::UnsupportedScaleOrMode
+        );
+        assert!(err_msaa_hud.pending_submission.is_none());
+
+        // Cleanup 3A: live aux budget MUST include pipeline status/snapshot/fixture bytes.
+        assert!(
+            motion.budget().snapshot().live_aux_bytes >= pipeline.motion_aux_resident_bytes()
+                && pipeline.motion_aux_resident_bytes() > 0,
+            "SharedVramBudget must count pipeline aux bytes ({} >= {})",
+            motion.budget().snapshot().live_aux_bytes,
+            pipeline.motion_aux_resident_bytes()
+        );
+
+        // B6: Leave exactly 1 free slot in StatusReadbackRing -> 3D pass acquires
+        // it and SUBMITS GPU work, then HUD mask pass hits StatusRingBusy ->
+        // `MotionRenderError` MUST still return `pending_submission: Some(sub_3d)`
+        // so the caller/worker retires the submitted 3D pass with ZERO PollType::Wait!
+        let extent_2x = TriangleTargetExtent {
+            width: 640,
+            height: 480,
+        };
+        let _keep_open =
+            pipeline.saturate_status_ring_leaving_free_for_test(extent_2x, PresentationMsaa::Off, 1);
+        let waits_before = pipeline.sync_wait_count();
+        let err_mid = motion
+            .render_motion_slot(
+                &mut pipeline,
+                &mut composer,
+                &pair,
+                &prev_sample,
+                &curr_sample,
+                &prev_ep,
+                &curr_ep,
+                &native_curr,
+                RationalAlpha::try_new(1, 2).unwrap(),
+                curr_sample.snapshot.overlay_rev,
+                PresentationGeometryScale::X2,
+                PresentationMsaa::Off,
+                0..320,
+                None,
+                0,
+                false,
+                true,
+            )
+            .err()
+            .expect("mid-slot HUD pass must refuse StatusRingBusy after 3D submits");
+        assert_eq!(err_mid.refusal, MotionRenderRefusal::StatusRingBusy);
+        assert_eq!(
+            pipeline.sync_wait_count(),
+            waits_before,
+            "mid-slot refusal MUST execute ZERO PollType::Wait stalls"
+        );
+        let sub_3d = err_mid
+            .pending_submission
+            .expect("B6: post-submit mid-slot refusal MUST return submitted 3D GPU token");
+        sub_3d
+            .retire()
+            .expect("retiring returned 3D submission succeeds cleanly");
     }
 
     #[test]

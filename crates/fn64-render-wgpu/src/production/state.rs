@@ -1807,6 +1807,10 @@ impl WgpuBackend {
         let imem = rsp_memory.bank(fn64_runtime::RspMemoryBank::Imem);
         let (digest, maybe_ucode) = self.hle_catalog.identify_imem(imem);
         let capture_enabled = self.geometry.control().motion_capture_enabled();
+        if !capture_enabled {
+            // Clear any stale HLE provenance immediately when capture toggles off.
+            self.committed_vi.lock().geometry.sync_capture_generation();
+        }
         let Some(ucode) = maybe_ucode else {
             if capture_enabled {
                 self.committed_vi.lock().geometry.record_hle_fallback(true);

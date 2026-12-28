@@ -274,6 +274,61 @@ impl From<TrianglePipelineError> for MotionRenderRefusal {
     }
 }
 
+/// Error returned by motion scratch rendering, carrying any GPU
+/// [`Submission`] that was already queued before the refusal occurred so the
+/// worker ALWAYS retires submitted GPU work before reusing scratch attachments.
+#[allow(dead_code)]
+pub(crate) struct MotionRenderError {
+    pub refusal: MotionRenderRefusal,
+    pub pending_submission: Option<Submission>,
+}
+
+impl MotionRenderError {
+    pub(crate) fn without_submission(refusal: MotionRenderRefusal) -> Self {
+        Self {
+            refusal,
+            pending_submission: None,
+        }
+    }
+
+    pub(crate) fn with_submission(
+        refusal: MotionRenderRefusal,
+        pending_submission: Option<Submission>,
+    ) -> Self {
+        Self {
+            refusal,
+            pending_submission,
+        }
+    }
+}
+
+impl core::fmt::Debug for MotionRenderError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MotionRenderError")
+            .field("refusal", &self.refusal)
+            .field("has_pending_submission", &self.pending_submission.is_some())
+            .finish()
+    }
+}
+
+impl From<MotionRenderRefusal> for MotionRenderError {
+    fn from(refusal: MotionRenderRefusal) -> Self {
+        Self::without_submission(refusal)
+    }
+}
+
+impl From<ComposePoolError> for MotionRenderError {
+    fn from(err: ComposePoolError) -> Self {
+        Self::without_submission(err.into())
+    }
+}
+
+impl From<TrianglePipelineError> for MotionRenderError {
+    fn from(err: TrianglePipelineError) -> Self {
+        Self::without_submission(err.into())
+    }
+}
+
 /// Result of one fenced motion scratch render or endpoint selection.
 #[allow(dead_code)]
 pub(crate) struct MotionRenderOutcome {
@@ -361,7 +416,7 @@ pub(crate) fn build_unmodified_hle_host_replay(
                     scale,
                     sprite_filter,
                     retrieved,
-                    *tmem,
+                    **tmem,
                     draw_tiles.as_ref(),
                     None,
                     None,
@@ -543,7 +598,7 @@ pub(crate) fn build_interpolated_3d_host_replay(
                     scale,
                     PresentationSpriteFilter::Off,
                     retrieved,
-                    *tmem,
+                    **tmem,
                     draw_tiles.as_ref(),
                     Some([rv0, rv1, rv2]),
                     None,
@@ -615,7 +670,7 @@ pub(crate) fn build_hud_mask_host_replay(
                     scale,
                     PresentationSpriteFilter::Off,
                     retrieved,
-                    *tmem,
+                    **tmem,
                     draw_tiles.as_ref(),
                     None,
                     Some([255, 255, 255, 255]),
@@ -707,6 +762,7 @@ impl MotionScratchRenderer {
         pipeline: &TrianglePipelineRenderer,
         composer: &GpuComposer,
         extent: TriangleTargetExtent,
+        projected_pipeline_aux_bytes: u64,
     ) -> Result<(), MotionRenderRefusal> {
         if self
             .scratch_hud_mask
@@ -720,7 +776,9 @@ impl MotionScratchRenderer {
         }
         let byte_cost = checked_hud_mask_aux_bytes(extent)
             .ok_or(MotionRenderRefusal::AdapterLimitExceeded)?;
-        let current_aux = composer.aux_resident_bytes();
+        let current_aux = composer
+            .aux_resident_bytes()
+            .saturating_add(projected_pipeline_aux_bytes);
         self.budget.check_aux_fit(current_aux, byte_cost)?;
         self.scratch_hud_mask = None;
         let span = pipeline.create_motion_scratch_span(extent, PresentationMsaa::Off, byte_cost)?;
@@ -752,9 +810,11 @@ impl MotionScratchRenderer {
         texture_pack: Option<&TexturePackControl>,
         retained_bank_bytes: u64,
         force_status_reduce: bool,
-    ) -> Result<(Arc<GpuComposedImage>, Submission), MotionRenderRefusal> {
+    ) -> Result<(Arc<GpuComposedImage>, Submission), MotionRenderError> {
         let Some((guest, extent)) = super::extents(sample.target_key, scale) else {
-            return Err(MotionRenderRefusal::UnsupportedScaleOrMode);
+            return Err(MotionRenderError::without_submission(
+                MotionRenderRefusal::UnsupportedScaleOrMode,
+            ));
         };
         let scale_factor = scale.factor();
         let tables = detail::tables(
@@ -765,8 +825,17 @@ impl MotionScratchRenderer {
         )
         .map_err(|_| MotionRenderRefusal::UnsupportedScaleOrMode)?;
         if (tables.geometry_width, tables.geometry_height) != (extent.width, extent.height) {
-            return Err(MotionRenderRefusal::UnsupportedScaleOrMode);
+            return Err(MotionRenderError::without_submission(
+                MotionRenderRefusal::UnsupportedScaleOrMode,
+            ));
         }
+        let projected_pipeline_aux = pipeline
+            .projected_motion_aux_bytes(extent, msaa)
+            .ok_or(MotionRenderRefusal::AdapterLimitExceeded)?;
+        let base_aux = composer
+            .aux_resident_bytes()
+            .saturating_add(self.current_mask_aux_bytes());
+        self.budget.check_aux_fit(base_aux, projected_pipeline_aux)?;
         self.ensure_scratch_3d(pipeline, extent, msaa, retained_bank_bytes)?;
         let replay = build_unmodified_hle_host_replay(
             &sample.replay_pass,
@@ -781,26 +850,24 @@ impl MotionScratchRenderer {
             b: f64::from(clear_rgba[2]) / 255.0,
             a: f64::from(clear_rgba[3]) / 255.0,
         };
+        let extra_aux = self
+            .current_mask_aux_bytes()
+            .saturating_add(projected_pipeline_aux);
         let prepared = composer.prepare_visible_pooled(
             NativeComposeInput::HostBytes(native_field.rgba8()),
             &tables,
             scale_factor,
             visible,
             None,
-            self.current_mask_aux_bytes(),
+            extra_aux,
             self.budget.aux_cap_bytes(),
         )?;
-        self.budget.record_live_aux_bytes(
-            composer
-                .aux_resident_bytes()
-                .saturating_add(self.current_mask_aux_bytes()),
-        );
         let scratch = self
             .scratch_3d
             .as_ref()
             .expect("ensure_scratch_3d initialized scratch_3d");
         let mut submission: Option<Submission> = None;
-        let raster = pipeline.draw_motion_scratch_resident(
+        let raster = match pipeline.draw_motion_scratch_resident(
             scratch,
             &replay,
             clear_color,
@@ -809,15 +876,30 @@ impl MotionScratchRenderer {
             |encoder, color| {
                 submission = Some(composer.encode(encoder, color, &prepared));
             },
-        )?;
+        ) {
+            Ok(raster) => raster,
+            Err(err) => {
+                return Err(MotionRenderError::with_submission(err.into(), submission));
+            }
+        };
+        self.budget.record_live_aux_bytes(
+            composer
+                .aux_resident_bytes()
+                .saturating_add(self.current_mask_aux_bytes())
+                .saturating_add(pipeline.motion_aux_resident_bytes()),
+        );
         if let crate::targets::PresentationStatusCheck::Checked(Some(fail)) = raster.status {
-            return Err(MotionRenderRefusal::GpuRenderFailed(format!(
-                "TMEM status failure {} at pixel {}",
-                fail.status, fail.pixel
-            )));
+            return Err(MotionRenderError::with_submission(
+                MotionRenderRefusal::GpuRenderFailed(format!(
+                    "TMEM status failure {} at pixel {}",
+                    fail.status, fail.pixel
+                )),
+                submission,
+            ));
         }
-        let sub = submission
-            .ok_or_else(|| MotionRenderRefusal::GpuRenderFailed("missing compose submission".into()))?;
+        let sub = submission.ok_or_else(|| {
+            MotionRenderRefusal::GpuRenderFailed("missing compose submission".into())
+        })?;
         Ok((prepared.output, sub))
     }
 
@@ -825,6 +907,11 @@ impl MotionScratchRenderer {
     /// `alpha` enforcing the exact §3 pixel contract, separate scratch
     /// attachments, shared checked VRAM budget, nonblocking status ring,
     /// bounded compose pool, and bit-exact current-HUD coverage mask copy.
+    ///
+    /// On any post-submit refusal (e.g. HUD mask status-ring busy or status
+    /// failure after 3D submission), returns `MotionRenderError` carrying the
+    /// submitted [`Submission`] so the caller ALWAYS retires GPU work before
+    /// reusing scratch attachments.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_motion_slot(
         &mut self,
@@ -845,7 +932,7 @@ impl MotionScratchRenderer {
         retained_bank_bytes: u64,
         force_full_reconstruct: bool,
         force_status_reduce: bool,
-    ) -> Result<MotionRenderOutcome, MotionRenderRefusal> {
+    ) -> Result<MotionRenderOutcome, MotionRenderError> {
         self.budget.set_retained_bank_bytes(retained_bank_bytes);
         if !force_full_reconstruct {
             if alpha.is_one() {
@@ -870,8 +957,7 @@ impl MotionScratchRenderer {
             }
         }
 
-        // V1 motion requires Direct compose (no NativeMean) and MSAA off by
-        // default; callers may still pass MSAA for budget tests.
+        // V1 motion requires Direct compose (no NativeMean).
         let planned = if force_full_reconstruct {
             pair.evaluate_reconstructed(alpha, latest_overlay_rev)
         } else {
@@ -880,7 +966,9 @@ impl MotionScratchRenderer {
         .map_err(MotionRenderRefusal::PlannerRejected)?;
 
         let Some((guest, extent)) = super::extents(curr_sample.target_key, scale) else {
-            return Err(MotionRenderRefusal::UnsupportedScaleOrMode);
+            return Err(MotionRenderError::without_submission(
+                MotionRenderRefusal::UnsupportedScaleOrMode,
+            ));
         };
         let scale_factor = scale.factor();
         let tables = detail::tables(
@@ -891,7 +979,19 @@ impl MotionScratchRenderer {
         )
         .map_err(|_| MotionRenderRefusal::UnsupportedScaleOrMode)?;
         if (tables.geometry_width, tables.geometry_height) != (extent.width, extent.height) {
-            return Err(MotionRenderRefusal::UnsupportedScaleOrMode);
+            return Err(MotionRenderError::without_submission(
+                MotionRenderRefusal::UnsupportedScaleOrMode,
+            ));
+        }
+
+        let has_hud = curr_sample.replay_pass.has_opaque_hud_suffix();
+        // V1 refuses MSAA X4 combined with a protected HUD suffix to avoid
+        // per-slot 4x/1x `presentation_resources` reallocations and status
+        // ring contention between the 3D and 1x HUD mask passes.
+        if has_hud && msaa == PresentationMsaa::X4 {
+            return Err(MotionRenderError::without_submission(
+                MotionRenderRefusal::UnsupportedScaleOrMode,
+            ));
         }
 
         let replay_3d = build_interpolated_3d_host_replay(
@@ -901,7 +1001,6 @@ impl MotionScratchRenderer {
             guest,
             scale_factor,
         )?;
-        let has_hud = curr_sample.replay_pass.has_opaque_hud_suffix();
         let hud_mask_replay = if has_hud {
             Some(build_hud_mask_host_replay(
                 &curr_sample.replay_pass,
@@ -912,10 +1011,18 @@ impl MotionScratchRenderer {
             None
         };
 
+        let projected_pipeline_aux = pipeline
+            .projected_motion_aux_bytes(extent, msaa)
+            .ok_or(MotionRenderRefusal::AdapterLimitExceeded)?;
+
         // Check budgets BEFORE allocating any attachment or aux texture!
+        let base_aux = composer
+            .aux_resident_bytes()
+            .saturating_add(self.current_mask_aux_bytes());
+        self.budget.check_aux_fit(base_aux, projected_pipeline_aux)?;
         self.ensure_scratch_3d(pipeline, extent, msaa, retained_bank_bytes)?;
         if has_hud {
-            self.ensure_scratch_hud_mask(pipeline, composer, extent)?;
+            self.ensure_scratch_hud_mask(pipeline, composer, extent, projected_pipeline_aux)?;
         }
 
         let clear_rgba = curr_sample.replay_pass.clear_rgba.unwrap_or([0, 0, 0, 255]);
@@ -926,13 +1033,16 @@ impl MotionScratchRenderer {
             a: f64::from(clear_rgba[3]) / 255.0,
         };
 
+        let extra_aux = self
+            .current_mask_aux_bytes()
+            .saturating_add(projected_pipeline_aux);
         let prepared_3d = composer.prepare_visible_pooled(
             NativeComposeInput::HostBytes(native_field.rgba8()),
             &tables,
             scale_factor,
             visible,
             None,
-            self.current_mask_aux_bytes(),
+            extra_aux,
             self.budget.aux_cap_bytes(),
         )?;
 
@@ -951,25 +1061,19 @@ impl MotionScratchRenderer {
             Some(composer.try_acquire_pooled(
                 out_w,
                 out_h,
-                self.current_mask_aux_bytes(),
+                extra_aux,
                 self.budget.aux_cap_bytes(),
             )?)
         } else {
             None
         };
 
-        self.budget.record_live_aux_bytes(
-            composer
-                .aux_resident_bytes()
-                .saturating_add(self.current_mask_aux_bytes()),
-        );
-
         let scratch_3d = self
             .scratch_3d
             .as_ref()
             .expect("ensure_scratch_3d initialized scratch_3d");
         let mut sub_3d: Option<Submission> = None;
-        let raster_3d = pipeline.draw_motion_scratch_resident(
+        let raster_3d = match pipeline.draw_motion_scratch_resident(
             scratch_3d,
             &replay_3d,
             clear_color,
@@ -978,12 +1082,26 @@ impl MotionScratchRenderer {
             |encoder, color| {
                 sub_3d = Some(composer.encode(encoder, color, &prepared_3d));
             },
-        )?;
+        ) {
+            Ok(raster) => raster,
+            Err(err) => {
+                return Err(MotionRenderError::with_submission(err.into(), sub_3d));
+            }
+        };
+        self.budget.record_live_aux_bytes(
+            composer
+                .aux_resident_bytes()
+                .saturating_add(self.current_mask_aux_bytes())
+                .saturating_add(pipeline.motion_aux_resident_bytes()),
+        );
         if let crate::targets::PresentationStatusCheck::Checked(Some(fail)) = raster_3d.status {
-            return Err(MotionRenderRefusal::GpuRenderFailed(format!(
-                "TMEM status failure {} at pixel {}",
-                fail.status, fail.pixel
-            )));
+            return Err(MotionRenderError::with_submission(
+                MotionRenderRefusal::GpuRenderFailed(format!(
+                    "TMEM status failure {} at pixel {}",
+                    fail.status, fail.pixel
+                )),
+                sub_3d,
+            ));
         }
 
         if let (Some(mask_replay), Some(final_output)) = (hud_mask_replay, hud_final_output) {
@@ -992,12 +1110,12 @@ impl MotionScratchRenderer {
                 .as_ref()
                 .expect("ensure_scratch_hud_mask initialized scratch_hud_mask");
             let mut sub_hud: Option<Submission> = None;
-            let raster_mask = pipeline.draw_motion_scratch_resident(
+            let raster_mask = match pipeline.draw_motion_scratch_resident(
                 scratch_mask,
                 &mask_replay,
                 wgpu::Color::TRANSPARENT,
                 None,
-                false,
+                force_status_reduce,
                 |encoder, mask_color| {
                     sub_hud = Some(composer.encode_protected_hud_copy(
                         encoder,
@@ -1008,13 +1126,32 @@ impl MotionScratchRenderer {
                         &final_output,
                     ));
                 },
-            )?;
+            ) {
+                Ok(raster) => raster,
+                Err(err) => {
+                    // Always return `sub_hud.or(sub_3d)` so the already-submitted
+                    // 3D pass retires before the worker runs any subsequent job!
+                    return Err(MotionRenderError::with_submission(
+                        err.into(),
+                        sub_hud.or(sub_3d),
+                    ));
+                }
+            };
+            self.budget.record_live_aux_bytes(
+                composer
+                    .aux_resident_bytes()
+                    .saturating_add(self.current_mask_aux_bytes())
+                    .saturating_add(pipeline.motion_aux_resident_bytes()),
+            );
             if let crate::targets::PresentationStatusCheck::Checked(Some(fail)) = raster_mask.status
             {
-                return Err(MotionRenderRefusal::GpuRenderFailed(format!(
-                    "HUD mask status failure {} at pixel {}",
-                    fail.status, fail.pixel
-                )));
+                return Err(MotionRenderError::with_submission(
+                    MotionRenderRefusal::GpuRenderFailed(format!(
+                        "HUD mask status failure {} at pixel {}",
+                        fail.status, fail.pixel
+                    )),
+                    sub_hud.or(sub_3d),
+                ));
             }
             // Queue ordering guarantees `sub_hud` completes strictly after `sub_3d`.
             return Ok(MotionRenderOutcome {

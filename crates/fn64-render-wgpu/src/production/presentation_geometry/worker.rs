@@ -37,17 +37,28 @@ pub(super) struct Job {
     pub cpu_overlay_dirty: Option<Arc<Vec<u32>>>,
 }
 
+/// Resident GPU endpoint images required to render a production motion slot.
+#[allow(dead_code)]
+pub(crate) enum MotionEndpoints {
+    Resident {
+        prev: Arc<GpuComposedImage>,
+        curr: Arc<GpuComposedImage>,
+    },
+    #[cfg(test)]
+    SyntheticForWorkerScheduling,
+}
+
 /// One replaceable optional 120 Hz motion scratch slot job queued behind
 /// ordinary presentation jobs. Checked by `(epoch, slot_key)` on enqueue,
 /// start, completion, and take.
+#[allow(dead_code)]
 pub(crate) struct MotionJob {
     pub(super) epoch: Epoch,
     pub slot_key: MotionSlotKey,
     pub pair: Arc<PlannedPair>,
     pub prev_sample: Arc<HleViewSample>,
     pub curr_sample: Arc<HleViewSample>,
-    pub prev_endpoint: Arc<GpuComposedImage>,
-    pub curr_endpoint: Arc<GpuComposedImage>,
+    pub endpoints: MotionEndpoints,
     pub native: PresentedPostViField,
     pub alpha: RationalAlpha,
     pub scale: PresentationGeometryScale,
@@ -95,6 +106,7 @@ pub(super) struct Shared {
     pub replayed_ops: AtomicU64,
     pub vi_edge_blanking: AtomicBool,
     pub motion_capture_enabled: AtomicBool,
+    pub motion_capture_generation: AtomicU64,
     pub shared_device: Mutex<super::DeviceSlot>,
     pub last_fallback: Mutex<Option<PresentationFallbackDiagnostic>>,
     pub texture_pack: crate::texture_pack::TexturePackControl,
@@ -134,19 +146,18 @@ impl Shared {
     }
 
     /// Submit one replaceable 120 Hz motion scratch slot request. Ordinary
-    /// delivery always runs ahead of motion slots; epoch mismatches are
-    /// rejected immediately on enqueue.
-    #[allow(dead_code)]
-    pub(crate) fn submit_motion(&self, mut job: MotionJob) -> Result<(), MotionRenderRefusal> {
+    /// delivery always runs ahead of motion slots; epoch mismatches (either
+    /// worker `Epoch` or `slot_key.epoch`) are rejected immediately on enqueue.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn submit_motion(&self, job: MotionJob) -> Result<(), MotionRenderRefusal> {
         if self.closed.load(Ordering::Acquire) {
             return Err(MotionRenderRefusal::GpuRenderFailed("worker closed".into()));
         }
-        let current_epoch = self.epoch();
-        job.epoch = current_epoch;
         let Ok(mut slots) = self.slots.lock() else {
             return Err(MotionRenderRefusal::GpuRenderFailed("slots poisoned".into()));
         };
-        if self.epoch() != current_epoch {
+        let current_epoch = self.epoch();
+        if job.epoch != current_epoch || job.slot_key.epoch.get() != current_epoch.scene {
             return Err(MotionRenderRefusal::StaleEpoch);
         }
         let replaced = slots.pending_motion.replace(job);
@@ -1068,77 +1079,220 @@ mod tests {
         state.close();
     }
 
-    /// Interleaving closed: ordinary job and motion job both arrive while the
-    /// worker is blocked retiring an earlier submission, AND scene invalidation
-    /// races while a motion slot is executing. Ordinary delivery MUST run
-    /// strictly before motion, stale motion completions MUST never become
-    /// visible, and every submitted work item MUST still retire before exit.
+    /// Construct a real `MotionJob` for worker scheduling, preemption,
+    /// epoch-rejection, and post-submit retirement tests.
+    fn synthetic_motion_job(
+        state: &Shared,
+        slot_key: MotionSlotKey,
+        epoch_override: Option<Epoch>,
+    ) -> MotionJob {
+        use crate::hle::provenance::{HleReplayPass, HleViewSample};
+        use crate::interpolation::matching::{plan_frame_pair, PlannerScratch};
+        use crate::interpolation::scene::{
+            FrameSnapshot, InterpTelemetryCounters, MotionGuardPolicy,
+        };
+        use crate::interpolation::tests::scenes::scene_discriminating_translation_midpoint;
+        use crate::targets::{ColorTargetFormat, ColorTargetKey};
+
+        let script = scene_discriminating_translation_midpoint(0);
+        let (prev_snap, curr_snap) = script.build_snapshot_pair(1, 2, 16_666_667, 33_333_334, true);
+        let pair = plan_frame_pair(
+            Arc::clone(&prev_snap),
+            Arc::clone(&curr_snap),
+            &MotionGuardPolicy::v1(),
+            &mut PlannerScratch::new(),
+            &mut InterpTelemetryCounters::new(),
+        )
+        .expect("synthetic scene plans cleanly");
+        let target_key = ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalAddress::try_new(0x0010_0000).unwrap(),
+            crate::targets::ColorTargetExtent::try_new(320, 240).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let make_sample = |snap: Arc<FrameSnapshot>, gen: u64| {
+            Arc::new(HleViewSample {
+                snapshot: snap,
+                replay_pass: Arc::new(HleReplayPass {
+                    target_key,
+                    z_key: None,
+                    clear_rgba: Some([0, 0, 0, 255]),
+                    ops: Vec::new(),
+                    hud_suffix_start: None,
+                    hud_suffix_signature: 1,
+                    estimated_bytes: 0,
+                }),
+                committed_target_bytes: Arc::new(Vec::new()),
+                target_key,
+                write_generation: gen,
+                hud_suffix_signature: 1,
+                estimated_bytes: 256,
+            })
+        };
+        MotionJob {
+            epoch: epoch_override.unwrap_or_else(|| state.epoch()),
+            slot_key,
+            pair: Arc::new(pair),
+            prev_sample: make_sample(prev_snap, 1),
+            curr_sample: make_sample(curr_snap, 2),
+            endpoints: MotionEndpoints::SyntheticForWorkerScheduling,
+            native: native_at(slot_key.deadline_index),
+            alpha: RationalAlpha::try_new(1, 2).unwrap(),
+            scale: PresentationGeometryScale::X2,
+            msaa: PresentationMsaa::Off,
+            force_full_reconstruct: false,
+        }
+    }
+
+    /// Interleaving closed:
+    /// 1. A real `MotionJob` (submitted via `submit_motion`) and an ordinary
+    ///    `Job` are both pending while an earlier job is executing -> ordinary
+    ///    delivery MUST preempt the pending motion slot, AND each job's GPU
+    ///    submission MUST retire strictly BEFORE the next job starts.
+    /// 2. A `MotionJob` with stale `slot_key.epoch` or stale `job.epoch` MUST
+    ///    be rejected on enqueue (`Err(MotionRenderRefusal::StaleEpoch)`).
+    /// 3. A `MotionJob` that returns `Err(StatusRingBusy)` AFTER submitting 3D
+    ///    GPU work (`Some(sub)`) MUST still retire `sub` strictly before the
+    ///    next job starts (B6).
+    /// 4. Scene invalidation while a `MotionJob` is executing MUST discard its
+    ///    result from `take_motion_slot` / `wait_motion_slot` while STILL
+    ///    retiring its GPU submission before exit.
     #[test]
     fn ordinary_job_preempts_pending_motion_slot_and_epoch_invalidation_discards_stale_motion() {
         let control = PresentationGeometryControl::default();
         control.set_scale(Some(PresentationGeometryScale::X2));
         let state = &control.0;
 
-        let (entered, started) = mpsc::channel::<&'static str>();
+        let (events_tx, events_rx) = mpsc::channel::<String>();
         let (resume, proceed) = mpsc::channel::<()>();
-        let (retired_tx, retired_rx) = mpsc::channel::<u64>();
 
         let first = native_at(1);
         state.submit(job(state, &first)).unwrap();
+        let events_work = events_tx.clone();
+        let events_retire = events_tx;
         state
             .start_fenced_tasks(
                 move |task| match task {
                     WorkerTask::Ordinary(job) => {
                         let t = tick(&job.native);
-                        entered.send("ordinary").unwrap();
+                        events_work.send(format!("start:ordinary:{t}")).unwrap();
                         proceed.recv().unwrap();
                         (WorkerOutput::Ordinary(job.native), Some(t))
                     }
                     WorkerTask::Motion(mjob) => {
-                        entered.send("motion").unwrap();
+                        let id = mjob.slot_key.deadline_index;
+                        events_work.send(format!("start:motion:{id}")).unwrap();
                         proceed.recv().unwrap();
+                        // Simulate a post-submit mid-slot refusal (B6): returns
+                        // `Err(StatusRingBusy)` WITH `Some(id)` GPU submission!
                         (
                             WorkerOutput::Motion {
                                 slot_key: mjob.slot_key,
-                                result: Err(MotionRenderRefusal::EndpointUnavailable),
+                                result: Err(MotionRenderRefusal::StatusRingBusy),
                             },
-                            Some(mjob.slot_key.deadline_index),
+                            Some(id),
                         )
                     }
                 },
                 move |id| {
-                    retired_tx.send(id).unwrap();
+                    events_retire.send(format!("retire:{id}")).unwrap();
                     Ok(())
                 },
             )
             .unwrap();
 
         let timeout = Duration::from_secs(3);
-        assert_eq!(started.recv_timeout(timeout).unwrap(), "ordinary");
+        assert_eq!(events_rx.recv_timeout(timeout).unwrap(), "start:ordinary:1");
 
-        // Enqueue BOTH a motion slot and an ordinary job while the first job is
-        // in flight. Ordinary job MUST be dequeued before the motion slot!
-        let second = native_at(2);
-        state.submit(job(state, &second)).unwrap();
-        // Release first ordinary job -> retires 1, then starts second ordinary job.
-        resume.send(()).unwrap();
-        assert_eq!(retired_rx.recv_timeout(timeout).unwrap(), 1);
-        assert_eq!(started.recv_timeout(timeout).unwrap(), "ordinary");
-        resume.send(()).unwrap();
-        assert_eq!(retired_rx.recv_timeout(timeout).unwrap(), 2);
-
-        // Verify scene invalidation clears any ready/pending motion slot.
-        state.invalidate_scene();
-        let dummy_key = MotionSlotKey {
-            epoch: crate::interpolation::scene::SceneEpoch::new(1),
+        let cur_epoch = state.epoch();
+        // (b1) Stale `slot_key.epoch` MUST be rejected immediately on enqueue!
+        let stale_slot_key = MotionSlotKey {
+            epoch: crate::interpolation::scene::SceneEpoch::new(cur_epoch.scene + 99),
             prev_seq: crate::interpolation::scene::TaskSeq::new(1),
             curr_seq: crate::interpolation::scene::TaskSeq::new(2),
             overlay_rev: crate::interpolation::scene::OverlayRevision::new(1),
-            deadline_index: 42,
+            deadline_index: 999,
         };
-        assert!(state.take_motion_slot(dummy_key).is_none());
+        assert_eq!(
+            state.submit_motion(synthetic_motion_job(state, stale_slot_key, None)),
+            Err(MotionRenderRefusal::StaleEpoch)
+        );
+        // (b2) Stale `job.epoch` MUST also be rejected immediately on enqueue!
+        let valid_key_100 = MotionSlotKey {
+            epoch: crate::interpolation::scene::SceneEpoch::new(cur_epoch.scene),
+            prev_seq: crate::interpolation::scene::TaskSeq::new(1),
+            curr_seq: crate::interpolation::scene::TaskSeq::new(2),
+            overlay_rev: crate::interpolation::scene::OverlayRevision::new(1),
+            deadline_index: 100,
+        };
+        let wrong_job_epoch = Epoch {
+            scale: cur_epoch.scale + 1,
+            scene: cur_epoch.scene,
+        };
+        assert_eq!(
+            state.submit_motion(synthetic_motion_job(
+                state,
+                valid_key_100,
+                Some(wrong_job_epoch),
+            )),
+            Err(MotionRenderRefusal::StaleEpoch)
+        );
+
+        // (a) Enqueue a valid MotionJob FIRST, THEN an ordinary job #2 while
+        // ordinary job #1 is still in flight. Ordinary job #2 MUST preempt the
+        // pending MotionJob, and job #1 MUST retire strictly before job #2 starts!
+        state
+            .submit_motion(synthetic_motion_job(state, valid_key_100, None))
+            .expect("valid motion job enqueues");
+        let second = native_at(2);
+        state.submit(job(state, &second)).unwrap();
+
+        // Release ordinary job #1 -> MUST retire:1 THEN start:ordinary:2 (NOT motion:100!).
+        resume.send(()).unwrap();
+        assert_eq!(events_rx.recv_timeout(timeout).unwrap(), "retire:1");
+        assert_eq!(events_rx.recv_timeout(timeout).unwrap(), "start:ordinary:2");
+
+        // Release ordinary job #2 -> MUST retire:2 THEN start:motion:100.
+        resume.send(()).unwrap();
+        assert_eq!(events_rx.recv_timeout(timeout).unwrap(), "retire:2");
+        assert_eq!(events_rx.recv_timeout(timeout).unwrap(), "start:motion:100");
+
+        // (c) Enqueue ordinary job #3 while motion:100 is executing. Release
+        // motion:100 (which returns Err(StatusRingBusy) WITH Some(100)!) ->
+        // MUST retire:100 BEFORE start:ordinary:3!
+        let third = native_at(3);
+        state.submit(job(state, &third)).unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(events_rx.recv_timeout(timeout).unwrap(), "retire:100");
+        assert_eq!(events_rx.recv_timeout(timeout).unwrap(), "start:ordinary:3");
+        // Verify motion:100 refusal is observable for the matching current epoch.
         assert!(matches!(
-            state.wait_motion_slot(dummy_key, Duration::ZERO),
+            state.take_motion_slot(valid_key_100),
+            Some(Err(MotionRenderRefusal::StatusRingBusy))
+        ));
+        resume.send(()).unwrap();
+        assert_eq!(events_rx.recv_timeout(timeout).unwrap(), "retire:3");
+
+        // (b3) Enqueue motion:200, wait until it is executing, then invalidate
+        // the scene mid-flight -> submission 200 MUST STILL retire, and the
+        // stale result MUST be discarded (not visible via take/wait).
+        let valid_key_200 = MotionSlotKey {
+            epoch: crate::interpolation::scene::SceneEpoch::new(cur_epoch.scene),
+            prev_seq: crate::interpolation::scene::TaskSeq::new(2),
+            curr_seq: crate::interpolation::scene::TaskSeq::new(3),
+            overlay_rev: crate::interpolation::scene::OverlayRevision::new(1),
+            deadline_index: 200,
+        };
+        state
+            .submit_motion(synthetic_motion_job(state, valid_key_200, None))
+            .expect("second motion job enqueues");
+        assert_eq!(events_rx.recv_timeout(timeout).unwrap(), "start:motion:200");
+        state.invalidate_scene();
+        resume.send(()).unwrap();
+        assert_eq!(events_rx.recv_timeout(timeout).unwrap(), "retire:200");
+        assert!(state.take_motion_slot(valid_key_200).is_none());
+        assert!(matches!(
+            state.wait_motion_slot(valid_key_200, Duration::ZERO),
             Err(MotionRenderRefusal::StaleEpoch)
         ));
         state.close();

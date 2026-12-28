@@ -472,10 +472,18 @@ impl PresentationGeometryControl {
 
     /// Opt-in HLE 3D transform provenance capture for Tier 4 120 Hz motion
     /// interpolation (default `false` — zero lowering overhead when off).
+    /// Toggling capture bumps `motion_capture_generation` so any previously
+    /// retained provenance is cleared and cannot bridge across disabled gaps.
     pub fn set_motion_capture_enabled(&self, enabled: bool) {
-        self.0
+        let prev = self
+            .0
             .motion_capture_enabled
-            .store(enabled, Ordering::Release);
+            .swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            self.0
+                .motion_capture_generation
+                .fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     pub fn motion_capture_enabled(&self) -> bool {
@@ -764,6 +772,12 @@ pub(super) struct CommittedGeometry {
     stamp: Option<u64>,
     histories: Histories,
     hle_provenance: crate::hle::provenance::HleProvenanceStore,
+    /// True monotonic VI field/retrace ordinal advanced on EVERY VI retrace
+    /// (including blanked, skipped, Source-mode, and unassociated fields).
+    vi_retrace_ordinal: u64,
+    /// Tracks `Shared::motion_capture_generation` so toggling capture off/on
+    /// immediately clears stale provenance and bumps scene epoch.
+    observed_capture_generation: u64,
     last_refusal: Refusal,
     last_diagnostic: PresentationFallbackDiagnostic,
     worker_started: bool,
@@ -797,6 +811,12 @@ impl LiveGeometry {
             stamp: None,
             histories: Histories::default(),
             hle_provenance: crate::hle::provenance::HleProvenanceStore::new(),
+            vi_retrace_ordinal: 0,
+            observed_capture_generation: self
+                .control
+                .0
+                .motion_capture_generation
+                .load(Ordering::Acquire),
             last_refusal: Refusal::default(),
             last_diagnostic: PresentationFallbackDiagnostic::AwaitingPublishedTarget,
             worker_started: false,
@@ -1021,11 +1041,37 @@ impl CommittedGeometry {
         pending: crate::hle::provenance::PendingHlePass,
         committed_target_bytes: Arc<Vec<u8>>,
     ) -> u64 {
+        let _ = self.sync();
+        self.sync_capture_generation();
         for range in &pending.touched_ranges {
             self.histories.invalidate_overlapping(*range);
         }
         self.hle_provenance
             .publish_committed(pending, committed_target_bytes)
+    }
+
+    pub(in crate::production) fn sync_capture_generation(&mut self) {
+        let gen = self
+            .control
+            .0
+            .motion_capture_generation
+            .load(Ordering::Acquire);
+        if self.observed_capture_generation != gen {
+            self.observed_capture_generation = gen;
+            self.hle_provenance.clear();
+            self.hle_provenance.bump_epoch();
+        } else if !self.control.motion_capture_enabled() && !self.hle_provenance.is_empty() {
+            self.hle_provenance.clear();
+        }
+    }
+
+    /// Advance the true monotonic VI retrace ordinal on every VI field
+    /// (including blanked, skipped, Source-mode, and unassociated fields).
+    pub(in crate::production) fn advance_vi_retrace(
+        &mut self,
+    ) -> crate::interpolation::scene::RetraceOrdinal {
+        self.vi_retrace_ordinal = self.vi_retrace_ordinal.wrapping_add(1);
+        crate::interpolation::scene::RetraceOrdinal::new(self.vi_retrace_ordinal)
     }
 
     pub(in crate::production) fn invalidate_hle_overlapping(
@@ -1441,7 +1487,7 @@ fn published_geometry_from_hle_pass(
                 ..
             } => {
                 pending_tris.push(*retrieved);
-                pending_tmem.push(*tmem);
+                pending_tmem.push(**tmem);
                 pending_tiles.push(tiles.map(|t| {
                     Arc::new(DrawTiles {
                         table: t.table,
@@ -1470,18 +1516,34 @@ fn published_geometry_from_hle_pass(
     }
 }
 
+/// Convert VR4300 guest retrace cycles (93.75 MHz) into nanoseconds without
+/// `u64` saturation on realistic cycle counts:
+/// `cycles * 1_000_000_000 / 93_750_000 == (cycles as u128 * 32) / 3`.
+pub(crate) fn guest_cycles_to_ns(cycles: u64) -> u64 {
+    let ns = (u128::from(cycles) * 32) / 3;
+    u64::try_from(ns).unwrap_or(u64::MAX)
+}
+
 impl CommittedGeometry {
     /// Resolve a committed HLE pass against the actually scanned VI target,
     /// sharing `detail::check_support` and physical-byte checks before any
     /// raw-bank-only early rejection (§2.1 #5).
+    ///
+    /// When provenance capture is disabled, clears any stale provenance store
+    /// and returns `None` immediately with zero per-field work.
     fn resolve_hle_for_field(
         &mut self,
         field: &fn64_render::PresentedPostViField,
         memory: &fn64_runtime::PhysicalRdramRead<'_>,
+        retrace_ordinal: crate::interpolation::scene::RetraceOrdinal,
         scale_factor: u32,
         mode: PresentationComposeMode,
     ) -> Option<Result<(crate::hle::provenance::CommittedHlePass, Option<Arc<Vec<u32>>>), PresentationFallbackDiagnostic>>
     {
+        self.sync_capture_generation();
+        if !self.control.motion_capture_enabled() {
+            return None;
+        }
         let vi = field.presentation();
         let regs = vi.scanout.registers()?;
         if vi.blanked {
@@ -1534,12 +1596,14 @@ impl CommittedGeometry {
                 (Some(crate::interpolation::scene::FieldParity::Odd), true)
             }
         };
+        let vi_standard = crate::vi_scanout::vi_standard_from_registers(regs);
+        let emulated_timestamp_ns = guest_cycles_to_ns(vi.noise_seed);
         let _sample = self.hle_provenance.freeze_vi_sample(
             &pass,
-            None,
-            vi.noise_seed.saturating_mul(16_666_667),
+            retrace_ordinal,
+            emulated_timestamp_ns,
             crate::interpolation::ViSwapCount::new(pass.write_generation),
-            crate::interpolation::ViStandard::Ntsc60,
+            vi_standard,
             field_parity,
             is_interlaced_serrated,
             cpu_overlay_dirty.is_some(),
@@ -1551,6 +1615,7 @@ impl CommittedGeometry {
         &mut self,
         field: &fn64_render::PresentedPostViField,
         memory: &fn64_runtime::PhysicalRdramRead<'_>,
+        retrace_ordinal: crate::interpolation::scene::RetraceOrdinal,
     ) -> Result<worker::Job, PresentationFallbackDiagnostic> {
         let (stamp, scale) = self
             .sync()
@@ -1566,28 +1631,37 @@ impl CommittedGeometry {
         let mode = stamp_mode(stamp);
 
         // Resolve committed HLE provenance BEFORE raw-bank-only early rejection
-        // so HLE targets produce complete unmodified HD endpoints and verified
-        // owned `Arc<HleViewSample>`s sharing the exact same mapping & byte checks.
+        // so HLE targets associate their VI samples sharing the exact same
+        // mapping & physical-byte checks. Only serve HLE-derived ordinary HD
+        // geometry when `pass.is_complete_for_ordinary_hd()` proves 100% of
+        // committed ops were captured without cap latching or hazards; any
+        // incomplete/hazardous pass falls through to the canonical non-HLE
+        // retained bank path (or native VI pixels) so ordinary HD NEVER drops
+        // content!
+        let mut saw_incomplete_hle_pass = false;
         if let Some(hle_result) =
-            self.resolve_hle_for_field(field, memory, scale.factor(), mode)
+            self.resolve_hle_for_field(field, memory, retrace_ordinal, scale.factor(), mode)
         {
             let (pass, cpu_overlay_dirty) = hle_result?;
-            extents(pass.target_key, scale)
-                .ok_or(PresentationFallbackDiagnostic::ScanoutExtentTooLarge)?;
-            let geometry = published_geometry_from_hle_pass(&pass, scale, mode);
-            if geometry.draws.is_empty() {
-                return Err(PresentationFallbackDiagnostic::HistoryEmpty);
+            if pass.is_complete_for_ordinary_hd() {
+                extents(pass.target_key, scale)
+                    .ok_or(PresentationFallbackDiagnostic::ScanoutExtentTooLarge)?;
+                let geometry = published_geometry_from_hle_pass(&pass, scale, mode);
+                if geometry.draws.is_empty() {
+                    return Err(PresentationFallbackDiagnostic::HistoryEmpty);
+                }
+                let epoch = self.control().0.epoch();
+                if epoch.scale != stamp {
+                    return Err(PresentationFallbackDiagnostic::SettingChanged);
+                }
+                return Ok(worker::Job {
+                    epoch,
+                    native: field.share_native_field(),
+                    geometry,
+                    cpu_overlay_dirty,
+                });
             }
-            let epoch = self.control().0.epoch();
-            if epoch.scale != stamp {
-                return Err(PresentationFallbackDiagnostic::SettingChanged);
-            }
-            return Ok(worker::Job {
-                epoch,
-                native: field.share_native_field(),
-                geometry,
-                cpu_overlay_dirty,
-            });
+            saw_incomplete_hle_pass = true;
         }
 
         let banks = self.histories.banks_mut();
@@ -1601,7 +1675,11 @@ impl CommittedGeometry {
             })
             // Declared extents can overlap; the nearest base owns the origin.
             .max_by_key(|bank| bank.key.address().get())
-            .ok_or(self.last_diagnostic)?;
+            .ok_or(if saw_incomplete_hle_pass {
+                PresentationFallbackDiagnostic::HistoryUnsupportedDraw
+            } else {
+                self.last_diagnostic
+            })?;
         bank.presented = true;
         let geometry = bank.snapshot(scale, mode);
         trace::record_target(vi.noise_seed, bank.key, geometry.draws.len());
@@ -1656,30 +1734,34 @@ impl CommittedGeometry {
         field: &fn64_render::PresentedPostViField,
         memory: &fn64_runtime::PhysicalRdramRead<'_>,
     ) -> Option<Refusal> {
+        // Advance the true monotonic VI retrace ordinal on EVERY VI field
+        // (including blanked, skipped, and unassociated fields) so Guard Policy
+        // genuinely detects skipped fields and long intervals.
+        let retrace_ordinal = self.advance_vi_retrace();
         if self.sync().is_none() {
             // Even when upscaling is off, if opt-in HLE provenance capture is
             // active, associate and freeze the VI view sample using the exact
             // same memory view and physical-byte verification.
-            if self.control.motion_capture_enabled() {
-                let _ = self.resolve_hle_for_field(
-                    field,
-                    memory,
-                    2,
-                    PresentationComposeMode::Direct,
-                );
-            }
+            let _ = self.resolve_hle_for_field(
+                field,
+                memory,
+                retrace_ordinal,
+                2,
+                PresentationComposeMode::Direct,
+            );
             return None;
         }
-        Some(self.offer_synced_field(field, memory))
+        Some(self.offer_synced_field(field, memory, retrace_ordinal))
     }
 
     fn offer_synced_field(
         &mut self,
         field: &fn64_render::PresentedPostViField,
         memory: &fn64_runtime::PhysicalRdramRead<'_>,
+        retrace_ordinal: crate::interpolation::scene::RetraceOrdinal,
     ) -> Refusal {
         let control = self.control();
-        let job = match self.prepare_field(field, memory) {
+        let job = match self.prepare_field(field, memory, retrace_ordinal) {
             Ok(job) => job,
             Err(diagnostic) => {
                 let reason = diagnostic.refusal();
@@ -1893,16 +1975,23 @@ fn worker_renderer(
                     .then(|| mjob.native.presentation().scanout.registers())
                     .flatten()
                     .map_or(0..mjob.native.width(), crate::vi_scanout::visible_columns);
+                let (prev_endpoint, curr_endpoint) = match &mjob.endpoints {
+                    worker::MotionEndpoints::Resident { prev, curr } => (prev, curr),
+                    #[cfg(test)]
+                    worker::MotionEndpoints::SyntheticForWorkerScheduling => {
+                        return Err(motion::MotionRenderRefusal::EndpointUnavailable);
+                    }
+                };
                 let retained_bytes = cache.allocated_bytes();
                 let raster_started = trace::armed().then(std::time::Instant::now);
-                let outcome = motion_renderer.render_motion_slot(
+                match motion_renderer.render_motion_slot(
                     pipeline,
                     composer,
                     &mjob.pair,
                     &mjob.prev_sample,
                     &mjob.curr_sample,
-                    &mjob.prev_endpoint,
-                    &mjob.curr_endpoint,
+                    prev_endpoint,
+                    curr_endpoint,
                     &mjob.native,
                     mjob.alpha,
                     mjob.slot_key.overlay_rev,
@@ -1913,17 +2002,26 @@ fn worker_renderer(
                     retained_bytes,
                     mjob.force_full_reconstruct,
                     false,
-                )?;
-                if let Some(started) = raster_started {
-                    trace::record(
-                        trace::Kind::MotionRaster,
-                        slot_key.deadline_index,
-                        started.elapsed().as_nanos() as u64,
-                        u64::from(outcome.hud_mask_applied),
-                    );
+                ) {
+                    Ok(outcome) => {
+                        if let Some(started) = raster_started {
+                            trace::record(
+                                trace::Kind::MotionRaster,
+                                slot_key.deadline_index,
+                                started.elapsed().as_nanos() as u64,
+                                u64::from(outcome.hud_mask_applied),
+                            );
+                        }
+                        submission = outcome.submission;
+                        Ok(outcome.image)
+                    }
+                    Err(err) => {
+                        // Always propagate any submitted 3D/HUD GPU work token
+                        // so `worker::run_tasks` retires it before the next job.
+                        submission = err.pending_submission;
+                        Err(err.refusal)
+                    }
                 }
-                submission = outcome.submission;
-                Ok(outcome.image)
             })();
             (worker::WorkerOutput::Motion { slot_key, result }, submission)
         }

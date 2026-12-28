@@ -14,7 +14,7 @@
 //!   execution and commit succeed; any fallback, failure, or raw/LLE write
 //!   invalidates overlapping target associations even when visible bytes match.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -152,6 +152,7 @@ pub struct LoweredProvenance {
     pub primitives: Vec<SourcePrimitiveRecord>,
     pub capture_limit_latched: bool,
     pub estimated_bytes: usize,
+    pub max_metadata_bytes: usize,
 }
 
 impl LoweredProvenance {
@@ -873,6 +874,7 @@ impl HleProvenanceObserver {
             primitives: self.primitives,
             capture_limit_latched: self.capture_limit_latched,
             estimated_bytes: self.estimated_bytes,
+            max_metadata_bytes: self.max_metadata_bytes,
         }
     }
 }
@@ -924,14 +926,14 @@ pub enum HleReplayOp {
         draw_record_index: usize,
         local_triangle_index: usize,
         retrieved: RetrievedTriangleDraw,
-        tmem: TmemGpuProjection,
+        tmem: Arc<TmemGpuProjection>,
         tiles: Option<HleDrawTiles>,
         texture_scale: [f32; 2],
         flat_rgba: Option<[f32; 4]>,
     },
     DrawNon3d {
         retrieved: RetrievedTriangleDraw,
-        tmem: TmemGpuProjection,
+        tmem: Arc<TmemGpuProjection>,
         tiles: Option<HleDrawTiles>,
         is_hud_suffix: bool,
         is_opaque_hud: bool,
@@ -996,6 +998,7 @@ pub struct PendingHlePass {
     pub replay_pass: Arc<HleReplayPass>,
     pub pipeline_observation: HlePipelineObservation,
     pub provenance_valid: bool,
+    pub replay_ops_complete: bool,
 }
 
 /// Committed HLE pass published into `CommittedViState` after full atomic HLE
@@ -1015,6 +1018,27 @@ pub struct CommittedHlePass {
     pub snapshot_template: FrameSnapshot,
     pub replay_pass: Arc<HleReplayPass>,
     pub provenance_valid: bool,
+    pub replay_ops_complete: bool,
+}
+
+impl CommittedHlePass {
+    /// True iff `replay_pass.ops` captures 100% of the committed HLE draw
+    /// stream for `target_key` with no dropped primitives, cap latching,
+    /// multi-view omissions, pre-3D non-3D omissions, or unsafe/partial fills.
+    /// Ordinary HD presentation MUST refuse HLE-derived geometry whenever this
+    /// returns `false` so no delivered HD frame ever silently drops content.
+    pub fn is_complete_for_ordinary_hd(&self) -> bool {
+        let f = &self.snapshot_template.flags;
+        self.provenance_valid
+            && self.replay_ops_complete
+            && !f.capture_limit_latched
+            && !f.has_unmatched_writes
+            && !f.has_partial_background
+            && !f.has_previous_frame_dependency
+            && !f.has_sampled_render_target_feedback
+            && !f.has_read_after_write
+            && !f.has_translucent_or_mixed_order_hud
+    }
 }
 
 /// Owned, frozen VI-associated presentation view sample (zero borrowed RDRAM).
@@ -1038,7 +1062,6 @@ pub struct HleProvenanceStore {
     retained_samples: Vec<Arc<HleViewSample>>,
     next_write_generation: u64,
     scene_epoch: SceneEpoch,
-    retrace_counter: u64,
     overlay_rev: OverlayRevision,
     last_overlay_signature: Option<u64>,
     saw_lle_or_raw_invalidation: bool,
@@ -1047,6 +1070,13 @@ pub struct HleProvenanceStore {
 impl HleProvenanceStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.passes.is_empty()
+            && self.retained_samples.is_empty()
+            && self.last_overlay_signature.is_none()
+            && !self.saw_lle_or_raw_invalidation
     }
 
     #[allow(dead_code)]
@@ -1093,15 +1123,20 @@ impl HleProvenanceStore {
     }
 
     /// Atomically publish a committed HLE pass after all RDRAM/RDP/TMEM/registry
-    /// updates have completed. Invalidates overlapping older passes.
+    /// updates have completed. Invalidates any older committed pass whose color
+    /// target is overwritten by `pending`, while preserving double-buffered
+    /// color pass pairs that merely share a Z-buffer.
     pub fn publish_committed(
         &mut self,
         pending: PendingHlePass,
         committed_target_bytes: Arc<Vec<u8>>,
     ) -> u64 {
-        for range in &pending.touched_ranges {
-            self.invalidate_overlapping_range_internal(*range, false);
-        }
+        self.passes.retain(|pass| {
+            !pending
+                .touched_ranges
+                .iter()
+                .any(|r| crate::targets::physical_ranges_overlap(*r, pass.target_key.range()))
+        });
         self.next_write_generation = self.next_write_generation.wrapping_add(1);
         let write_generation = self.next_write_generation;
         self.passes.push(CommittedHlePass {
@@ -1117,6 +1152,7 @@ impl HleProvenanceStore {
             snapshot_template: pending.snapshot_template,
             replay_pass: pending.replay_pass,
             provenance_valid: pending.provenance_valid,
+            replay_ops_complete: pending.replay_ops_complete,
         });
         // Keep bounded pass table (at most 4 targets).
         if self.passes.len() > 4 {
@@ -1163,12 +1199,13 @@ impl HleProvenanceStore {
     }
 
     /// Freeze an owned `Arc<HleViewSample>` at VI scanout, keeping at most the
-    /// newest two distinct scene samples within the 8 MiB metadata cap.
+    /// newest two distinct scene samples strictly within the 8 MiB metadata cap
+    /// (evicting/discarding any oversized sample rather than retaining it).
     #[allow(clippy::too_many_arguments)]
     pub fn freeze_vi_sample(
         &mut self,
         pass: &CommittedHlePass,
-        retrace_ordinal: Option<RetraceOrdinal>,
+        retrace_ordinal: RetraceOrdinal,
         emulated_timestamp_ns: u64,
         vi_swap_count: ViSwapCount,
         vi_standard: ViStandard,
@@ -1176,9 +1213,6 @@ impl HleProvenanceStore {
         is_interlaced_serrated: bool,
         has_cpu_overlay_patch: bool,
     ) -> Arc<HleViewSample> {
-        self.retrace_counter = self.retrace_counter.wrapping_add(1);
-        let ordinal = retrace_ordinal.unwrap_or_else(|| RetraceOrdinal::new(self.retrace_counter));
-
         let sig = pass.replay_pass.hud_suffix_signature;
         if self.last_overlay_signature != Some(sig) {
             self.overlay_rev = OverlayRevision::new(self.overlay_rev.get().wrapping_add(1));
@@ -1187,7 +1221,7 @@ impl HleProvenanceStore {
 
         let mut snapshot = pass.snapshot_template.clone();
         snapshot.epoch = self.scene_epoch;
-        snapshot.retrace_ordinal = ordinal;
+        snapshot.retrace_ordinal = retrace_ordinal;
         snapshot.emulated_timestamp_ns = emulated_timestamp_ns;
         snapshot.vi_swap_count = vi_swap_count;
         snapshot.vi_standard = vi_standard;
@@ -1203,9 +1237,15 @@ impl HleProvenanceStore {
             snapshot.flags.has_unmatched_writes = true;
         }
 
+        // `snapshot.estimated_metadata_bytes` already accounts for replay ops
+        // and unique TMEM projections; take max with `replay_pass.estimated_bytes`
+        // so hand-built test passes cannot under-report replay memory.
         let estimated_bytes = snapshot
             .estimated_metadata_bytes
-            .saturating_add(pass.replay_pass.estimated_bytes);
+            .max(pass.replay_pass.estimated_bytes);
+        if estimated_bytes > PROVENANCE_MAX_METADATA_BYTES {
+            snapshot.flags.capture_limit_latched = true;
+        }
         let sample = Arc::new(HleViewSample {
             snapshot: Arc::new(snapshot),
             replay_pass: Arc::clone(&pass.replay_pass),
@@ -1215,6 +1255,12 @@ impl HleProvenanceStore {
             hud_suffix_signature: sig,
             estimated_bytes,
         });
+
+        // Never retain an oversize sample (> 8 MiB) in the store.
+        if estimated_bytes > PROVENANCE_MAX_METADATA_BYTES {
+            self.retained_samples.clear();
+            return sample;
+        }
 
         // Keep the newest two distinct scene samples per admitted view,
         // respecting the 8 MiB metadata cap across retained samples.
@@ -1236,8 +1282,8 @@ impl HleProvenanceStore {
             }
         }
 
-        // Enforce aggregate 8 MiB metadata cap across retained samples.
-        while self.retained_samples.len() > 1 {
+        // Enforce aggregate 8 MiB metadata cap across ALL retained samples.
+        while !self.retained_samples.is_empty() {
             let total: usize = self
                 .retained_samples
                 .iter()
@@ -1269,6 +1315,8 @@ pub(crate) struct ProvenanceBatchJoiner<'a> {
     cleared_z_targets: HashMap<u32, (u16, HleReplayRect)>,
     /// Tracks whether each color address received a full-target uniform clear fill before 3D draws.
     cleared_color_targets: HashMap<u32, ([u8; 4], HleReplayRect)>,
+    /// Targets touched by a partial, non-Fill-cycle, or non-uniform fill before 3D draws.
+    pre3d_partial_or_nonfill_targets: HashSet<u32>,
     color_clear_rgba: Option<[u8; 4]>,
     has_clear_seed: bool,
     has_3d_draws: bool,
@@ -1279,6 +1327,7 @@ pub(crate) struct ProvenanceBatchJoiner<'a> {
     used_no_depth: bool,
     z_aliases_color: bool,
     z_was_freshly_cleared: bool,
+    mid_pass_non_primary_fill: bool,
     pass_clear_signature: u64,
     first_3d_scissor: Option<ScissorRect>,
     scissor_changed_during_3d: bool,
@@ -1293,9 +1342,17 @@ pub(crate) struct ProvenanceBatchJoiner<'a> {
     touched_ranges: Vec<PhysicalRange>,
     /// Active non-3D draw count after 3D draws (candidate HUD suffix).
     hud_suffix_start: Option<usize>,
-    /// Cached projected TMEM for reuse across consecutive draws.
-    cached_tmem: Option<TmemGpuProjection>,
+    /// Cached projected TMEM for reuse across consecutive draws without TMEM mutations.
+    cached_tmem: Option<Arc<TmemGpuProjection>>,
+    /// Last distinct projected TMEM for value deduplication across TMEM reloads.
+    last_projected_tmem: Option<Arc<TmemGpuProjection>>,
+    /// Shared zero TMEM projection for untextured draws (allocated once).
+    zero_tmem: Arc<TmemGpuProjection>,
     estimated_bytes: usize,
+    replay_bytes: usize,
+    max_metadata_bytes: usize,
+    replay_limit_latched: bool,
+    replay_ops_complete: bool,
 }
 
 struct ActiveDrawGroup {
@@ -1335,6 +1392,7 @@ impl<'a> ProvenanceBatchJoiner<'a> {
             primary_z_key: None,
             cleared_z_targets: HashMap::new(),
             cleared_color_targets: HashMap::new(),
+            pre3d_partial_or_nonfill_targets: HashSet::new(),
             color_clear_rgba: None,
             has_clear_seed: false,
             has_3d_draws: false,
@@ -1345,6 +1403,7 @@ impl<'a> ProvenanceBatchJoiner<'a> {
             used_no_depth: false,
             z_aliases_color: false,
             z_was_freshly_cleared: false,
+            mid_pass_non_primary_fill: false,
             pass_clear_signature: 0xcbf2_9ce4_8422_2325u64,
             first_3d_scissor: None,
             scissor_changed_during_3d: false,
@@ -1355,7 +1414,16 @@ impl<'a> ProvenanceBatchJoiner<'a> {
             touched_ranges: Vec::new(),
             hud_suffix_start: None,
             cached_tmem: None,
+            last_projected_tmem: None,
+            zero_tmem: Arc::new(TmemGpuProjection {
+                bytes: [0; fn64_render_ir::TMEM_BYTES as usize],
+                validity_words: [0; crate::tmem::TMEM_VALIDITY_WORDS],
+            }),
             estimated_bytes: provenance.estimated_bytes,
+            replay_bytes: 0,
+            max_metadata_bytes: provenance.max_metadata_bytes.min(PROVENANCE_MAX_METADATA_BYTES),
+            replay_limit_latched: provenance.capture_limit_latched,
+            replay_ops_complete: !invalidated,
         }
     }
 
@@ -1367,8 +1435,45 @@ impl<'a> ProvenanceBatchJoiner<'a> {
         self.has_feedback_or_raw = true;
     }
 
-    fn current_tmem(&mut self, phys: &HlePhysicalTmemShadow) -> TmemGpuProjection {
-        *self.cached_tmem.get_or_insert_with(|| project_tmem(phys))
+    fn try_charge_replay_bytes(&mut self, bytes: usize) -> bool {
+        if self.replay_limit_latched {
+            return false;
+        }
+        let next_replay = self.replay_bytes.saturating_add(bytes);
+        let total = self.estimated_bytes.saturating_add(next_replay);
+        if total > self.max_metadata_bytes {
+            self.replay_limit_latched = true;
+            self.replay_ops_complete = false;
+            return false;
+        }
+        self.replay_bytes = next_replay;
+        true
+    }
+
+    fn push_replay_op(&mut self, op: HleReplayOp) {
+        if self.try_charge_replay_bytes(core::mem::size_of::<HleReplayOp>()) {
+            self.ops.push(op);
+        }
+    }
+
+    fn current_tmem(&mut self, phys: &HlePhysicalTmemShadow) -> Arc<TmemGpuProjection> {
+        if let Some(cached) = self.cached_tmem.as_ref() {
+            return Arc::clone(cached);
+        }
+        let projected = project_tmem(phys);
+        if let Some(last) = self.last_projected_tmem.as_ref() {
+            if **last == projected {
+                self.cached_tmem = Some(Arc::clone(last));
+                return Arc::clone(last);
+            }
+        }
+        if !self.try_charge_replay_bytes(core::mem::size_of::<TmemGpuProjection>()) {
+            return Arc::clone(&self.zero_tmem);
+        }
+        let arc = Arc::new(projected);
+        self.last_projected_tmem = Some(Arc::clone(&arc));
+        self.cached_tmem = Some(Arc::clone(&arc));
+        arc
     }
 
     fn record_touched_range(&mut self, range: PhysicalRange) {
@@ -1387,6 +1492,7 @@ impl<'a> ProvenanceBatchJoiner<'a> {
             Some(existing) if existing == key => true,
             Some(_) => {
                 self.multi_view_detected = true;
+                self.replay_ops_complete = false;
                 false
             }
         }
@@ -1416,52 +1522,86 @@ impl<'a> ProvenanceBatchJoiner<'a> {
         };
         let is_full = rect.covers_extent(key.extent().width(), key.extent().height());
 
-        // A FillRectangle on a 16-bit target before any 3D draw may be a Z clear
-        // (we confirm when a later 3D draw binds that address as ZImage).
-        if mode.cycle_type() == CycleType::Fill && key.format() == ColorTargetFormat::Rgba16 {
-            let hi = (fill_color.value() >> 16) as u16;
-            let lo = fill_color.value() as u16;
-            if hi == lo && is_full && !self.has_3d_draws {
-                self.cleared_z_targets
-                    .insert(key.address().get(), (hi, rect));
-            }
+        // Mid-pass fill on any non-primary target (e.g. mid-pass Z re-clear or
+        // secondary render target) after 3D draws started MUST clear
+        // `FreshClearedZBuffer` and latch an explicit hazard (never ignore).
+        if self.has_3d_draws && self.primary_target != Some(key) {
+            self.z_was_freshly_cleared = false;
+            self.mid_pass_non_primary_fill = true;
+            self.invalidated = true;
+            self.replay_ops_complete = false;
+            return;
         }
 
-        // Determine if this fill targets a Z-only buffer (i.e. will not be
-        // presented as the primary color target if a different color target
-        // receives the 3D draws) or the active color target.
+        // A FillRectangle on a 16-bit target before any 3D draw may be a Z clear
+        // (we confirm when a later 3D draw binds that address as ZImage).
+        let is_full_z_clear = if mode.cycle_type() == CycleType::Fill
+            && key.format() == ColorTargetFormat::Rgba16
+            && is_full
+            && !self.has_3d_draws
+        {
+            let hi = (fill_color.value() >> 16) as u16;
+            let lo = fill_color.value() as u16;
+            if hi == lo {
+                self.cleared_z_targets
+                    .insert(key.address().get(), (hi, rect));
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         let rgba = match uniform_fill_rgba(key.format(), fill_color) {
             Some(c) => c,
             None => {
                 // Packed dual-color fill is not a clean uniform clear/HUD.
-                if self.primary_target == Some(key) {
+                if !self.has_3d_draws {
+                    let addr = key.address().get();
+                    self.cleared_color_targets.remove(&addr);
+                    if !is_full_z_clear {
+                        self.cleared_z_targets.remove(&addr);
+                        self.pre3d_partial_or_nonfill_targets.insert(addr);
+                    }
+                } else {
                     self.invalidated = true;
+                    self.replay_ops_complete = false;
                 }
                 return;
             }
         };
 
-        if !self.has_3d_draws && is_full && mode.cycle_type() == CycleType::Fill {
-            // Defer locking `primary_target` until the first 3D draw so an
-            // initial Z clear (in either Z-then-Color or Color-then-Z order)
-            // never hijacks the color clear or primary target identity.
-            self.cleared_color_targets
-                .insert(key.address().get(), (rgba, rect));
+        if !self.has_3d_draws {
+            let addr = key.address().get();
+            if is_full && mode.cycle_type() == CycleType::Fill {
+                // Defer locking `primary_target` until the first 3D draw so an
+                // initial Z clear (in either Z-then-Color or Color-then-Z order)
+                // never hijacks the color clear or primary target identity.
+                self.cleared_color_targets.insert(addr, (rgba, rect));
+            } else {
+                // Pre-3D partial or non-Fill-cycle fill on a candidate target:
+                // invalidate its clean full-clear seed and record hazard if
+                // bound as the primary color or Z target.
+                self.cleared_color_targets.remove(&addr);
+                self.cleared_z_targets.remove(&addr);
+                self.pre3d_partial_or_nonfill_targets.insert(addr);
+                self.replay_ops_complete = false;
+            }
             return;
         }
 
-        // Fill after 3D draws on the primary color target -> protected HUD suffix!
-        if self.has_3d_draws && self.primary_target == Some(key) {
+        // Fill after 3D draws on the primary color target -> protected HUD suffix.
+        if self.primary_target == Some(key) {
             self.active_group = None;
             if self.hud_suffix_start.is_none() {
                 self.hud_suffix_start = Some(self.ops.len());
             }
-            let is_opaque = mode.cycle_type() == CycleType::Fill
-                || (!mode.force_blend() && rgba[3] == 255);
+            let is_opaque = is_opaque_hud_fill_mode(mode, rgba);
             if !is_opaque {
                 self.has_translucent_hud = true;
             }
-            self.ops.push(HleReplayOp::ColorFill {
+            self.push_replay_op(HleReplayOp::ColorFill {
                 rect,
                 rgba,
                 is_full_clear: false,
@@ -1487,6 +1627,7 @@ impl<'a> ProvenanceBatchJoiner<'a> {
         // Exact (cmd_start, cmd_end) range join BEFORE run coalescing.
         let Some(&(prim_idx, _fan_index)) = self.range_lookup.get(&(cmd_start, cmd_end)) else {
             self.invalidated = true;
+            self.replay_ops_complete = false;
             return;
         };
         let count = self.claimed_ranges.entry((cmd_start, cmd_end)).or_insert(0);
@@ -1494,6 +1635,7 @@ impl<'a> ProvenanceBatchJoiner<'a> {
         if *count > 1 {
             // Multiply owned emitted range invalidates the pass.
             self.invalidated = true;
+            self.replay_ops_complete = false;
             return;
         }
 
@@ -1509,23 +1651,40 @@ impl<'a> ProvenanceBatchJoiner<'a> {
             self.record_touched_range(key.range());
             if let Some(zk) = cmd_z_key {
                 self.primary_z_key = Some(zk);
-                if let Some(&(clear_val, z_rect)) = self.cleared_z_targets.get(&zk.address().get())
+                if self
+                    .pre3d_partial_or_nonfill_targets
+                    .contains(&zk.address().get())
+                {
+                    self.z_was_freshly_cleared = false;
+                    self.invalidated = true;
+                    self.replay_ops_complete = false;
+                } else if let Some(&(clear_val, z_rect)) =
+                    self.cleared_z_targets.get(&zk.address().get())
                 {
                     self.z_was_freshly_cleared = true;
                     let depth_norm = decode_z_clear_norm(clear_val);
                     self.pass_clear_signature =
                         fnv1a_bytes(self.pass_clear_signature, &clear_val.to_le_bytes());
-                    self.ops.push(HleReplayOp::DepthFill {
+                    self.push_replay_op(HleReplayOp::DepthFill {
                         rect: z_rect,
                         depth_norm,
                     });
                 }
             }
-            if let Some(&(rgba, c_rect)) = self.cleared_color_targets.get(&key.address().get()) {
+            if self
+                .pre3d_partial_or_nonfill_targets
+                .contains(&key.address().get())
+            {
+                self.has_clear_seed = false;
+                self.invalidated = true;
+                self.replay_ops_complete = false;
+            } else if let Some(&(rgba, c_rect)) =
+                self.cleared_color_targets.get(&key.address().get())
+            {
                 self.color_clear_rgba = Some(rgba);
                 self.has_clear_seed = true;
                 self.pass_clear_signature = fnv1a_bytes(self.pass_clear_signature, &rgba);
-                self.ops.push(HleReplayOp::ColorFill {
+                self.push_replay_op(HleReplayOp::ColorFill {
                     rect: c_rect,
                     rgba,
                     is_full_clear: true,
@@ -1577,7 +1736,7 @@ impl<'a> ProvenanceBatchJoiner<'a> {
                 if self.hud_suffix_start.is_none() {
                     self.hud_suffix_start = Some(self.ops.len());
                 }
-                let is_opaque = !mode.force_blend();
+                let is_opaque = is_opaque_hud_non3d_mode(mode);
                 if !is_opaque {
                     self.has_translucent_hud = true;
                 }
@@ -1587,7 +1746,7 @@ impl<'a> ProvenanceBatchJoiner<'a> {
                     tmem_shadow,
                     Some(scissor),
                 );
-                self.ops.push(HleReplayOp::DrawNon3d {
+                self.push_replay_op(HleReplayOp::DrawNon3d {
                     retrieved,
                     tmem,
                     tiles,
@@ -1596,6 +1755,7 @@ impl<'a> ProvenanceBatchJoiner<'a> {
                 });
             } else {
                 self.saw_hud_before_3d_finished = true;
+                self.replay_ops_complete = false;
             }
             return;
         }
@@ -1772,7 +1932,7 @@ impl<'a> ProvenanceBatchJoiner<'a> {
             None
         };
 
-        self.ops.push(HleReplayOp::Draw3dTriangle {
+        self.push_replay_op(HleReplayOp::Draw3dTriangle {
             draw_record_index,
             local_triangle_index,
             retrieved,
@@ -1799,17 +1959,19 @@ impl<'a> ProvenanceBatchJoiner<'a> {
         }
         if !self.has_3d_draws {
             self.saw_hud_before_3d_finished = true;
+            self.replay_ops_complete = false;
             return;
         }
         if self.primary_target != Some(key) {
+            self.multi_view_detected = true;
+            self.replay_ops_complete = false;
             return;
         }
         let mode = state.other_mode();
         let Some(verts) = texture_rectangle_vertices(*raw_rect, mode.cycle_type()) else {
             return;
         };
-        let is_opaque =
-            mode.cycle_type() == CycleType::Copy || (!mode.force_blend() && !mode.alpha_coverage_select());
+        let is_opaque = is_opaque_hud_non3d_mode(mode);
         if !is_opaque {
             self.has_translucent_hud = true;
         }
@@ -1862,9 +2024,9 @@ impl<'a> ProvenanceBatchJoiner<'a> {
                 prim_depth: state.prim_depth(),
                 combiner_constants,
             };
-            self.ops.push(HleReplayOp::DrawNon3d {
+            self.push_replay_op(HleReplayOp::DrawNon3d {
                 retrieved,
-                tmem,
+                tmem: Arc::clone(&tmem),
                 tiles: Some(tiles),
                 is_hud_suffix: true,
                 is_opaque_hud: is_opaque,
@@ -1878,7 +2040,7 @@ impl<'a> ProvenanceBatchJoiner<'a> {
         state: &RdpState,
         tmem_shadow: &HlePhysicalTmemShadow,
         scissor: Option<RdpScissorRect>,
-    ) -> (RetrievedTriangleDraw, TmemGpuProjection, Option<HleDrawTiles>) {
+    ) -> (RetrievedTriangleDraw, Arc<TmemGpuProjection>, Option<HleDrawTiles>) {
         let mode = state.other_mode();
         let tv = decode_triangle_vertices(triangle, mode.texture_perspective());
         let to_neutral = |idx: usize| {
@@ -1903,10 +2065,7 @@ impl<'a> ProvenanceBatchJoiner<'a> {
         let tmem = if triangle.flags().textured() {
             self.current_tmem(tmem_shadow)
         } else {
-            TmemGpuProjection {
-                bytes: [0; fn64_render_ir::TMEM_BYTES as usize],
-                validity_words: [0; crate::tmem::TMEM_VALIDITY_WORDS],
-            }
+            Arc::clone(&self.zero_tmem)
         };
         let combiner_constants = CombinerConstantRegisters {
             convert: state.convert(),
@@ -2050,7 +2209,10 @@ impl<'a> ProvenanceBatchJoiner<'a> {
 
         let depth_regime = if self.used_primitive_depth {
             DepthRegime::PrimitiveDepth
-        } else if self.z_aliases_color || (self.has_3d_draws && !self.z_was_freshly_cleared) {
+        } else if self.z_aliases_color
+            || self.mid_pass_non_primary_fill
+            || (self.has_3d_draws && !self.z_was_freshly_cleared)
+        {
             DepthRegime::SharedOrAliasedZ
         } else if self.used_no_depth || self.primary_z_key.is_none() {
             DepthRegime::NoDepthBuffer
@@ -2091,11 +2253,8 @@ impl<'a> ProvenanceBatchJoiner<'a> {
             pass_clear_signature: self.pass_clear_signature,
         };
 
-        let ops_bytes = self
-            .ops
-            .len()
-            .saturating_mul(core::mem::size_of::<HleReplayOp>());
-        let records_bytes = self
+        let mut ops_bytes = self.replay_bytes;
+        let mut records_bytes = self
             .draw_records
             .iter()
             .map(|r| {
@@ -2112,17 +2271,33 @@ impl<'a> ProvenanceBatchJoiner<'a> {
                     )
             })
             .fold(0usize, usize::saturating_add);
-        let total_metadata_bytes = self
+        let mut total_metadata_bytes = self
             .estimated_bytes
-            .saturating_add(records_bytes);
+            .saturating_add(records_bytes)
+            .saturating_add(ops_bytes);
         let capture_limit_latched = self.provenance.capture_limit_latched
-            || total_metadata_bytes > PROVENANCE_MAX_METADATA_BYTES
+            || self.replay_limit_latched
+            || total_metadata_bytes > self.max_metadata_bytes
             || self.multi_view_detected;
+        if capture_limit_latched && total_metadata_bytes > self.max_metadata_bytes {
+            // Drop oversized replay ops & draw payloads so a latched pass
+            // NEVER retains > 8 MiB while still surfacing `capture_limit_latched`.
+            self.ops.clear();
+            self.ops.shrink_to_fit();
+            self.draw_records.clear();
+            self.draw_records.shrink_to_fit();
+            ops_bytes = 0;
+            records_bytes = 0;
+            total_metadata_bytes = self.estimated_bytes.min(self.max_metadata_bytes);
+        }
+        let _ = records_bytes;
 
         let flags = FramePassFlags {
             has_clear_seed: self.has_clear_seed,
             has_previous_frame_dependency: !self.has_clear_seed,
-            has_unmatched_writes: self.invalidated || self.scissor_changed_during_3d,
+            has_unmatched_writes: self.invalidated
+                || self.scissor_changed_during_3d
+                || self.mid_pass_non_primary_fill,
             has_sampled_render_target_feedback: self.has_feedback_or_raw,
             has_read_after_write: self.has_feedback_or_raw,
             has_partial_background: !self.has_clear_seed,
@@ -2174,6 +2349,11 @@ impl<'a> ProvenanceBatchJoiner<'a> {
             cpu_skinned_churn: VertexChurnPercent::ZERO,
         };
 
+        let replay_ops_complete = self.replay_ops_complete
+            && !self.invalidated
+            && !capture_limit_latched
+            && !self.multi_view_detected;
+
         Some(PendingHlePass {
             task_seq: self.provenance.task_seq,
             ucode: self.provenance.ucode,
@@ -2185,7 +2365,44 @@ impl<'a> ProvenanceBatchJoiner<'a> {
             replay_pass,
             pipeline_observation,
             provenance_valid: !self.invalidated && !capture_limit_latched,
+            replay_ops_complete,
         })
+    }
+}
+
+/// True iff a HUD `FillRectangle` overwrites every pixel inside its rectangle
+/// unconditionally (no alpha-compare discard, no blending, no coverage cutout,
+/// no depth rejection).
+fn is_opaque_hud_fill_mode(mode: OtherMode, rgba: [u8; 4]) -> bool {
+    match mode.cycle_type() {
+        CycleType::Fill => true,
+        CycleType::OneCycle | CycleType::TwoCycle => {
+            !mode.force_blend()
+                && mode.alpha_compare() == crate::state::AlphaCompare::None
+                && !mode.alpha_coverage_select()
+                && !mode.coverage_times_alpha()
+                && !mode.depth_compare_enabled()
+                && rgba[3] == 255
+        }
+        CycleType::Copy => false,
+    }
+}
+
+/// True iff a non-3D HUD draw (`TextureRectangle` or orthographic triangle)
+/// overwrites every covered pixel unconditionally. Rejects alpha-compare
+/// cutouts (including `CycleType::Copy` with `Threshold`/`Dither`), coverage
+/// alpha cutouts, blending, depth compare, and `CycleType::Fill`.
+fn is_opaque_hud_non3d_mode(mode: OtherMode) -> bool {
+    match mode.cycle_type() {
+        CycleType::Copy => mode.alpha_compare() == crate::state::AlphaCompare::None,
+        CycleType::OneCycle | CycleType::TwoCycle => {
+            !mode.force_blend()
+                && mode.alpha_compare() == crate::state::AlphaCompare::None
+                && !mode.alpha_coverage_select()
+                && !mode.coverage_times_alpha()
+                && !mode.depth_compare_enabled()
+        }
+        CycleType::Fill => false,
     }
 }
 
@@ -2728,5 +2945,327 @@ mod tests {
                 "{label}: capture_limit_latched must be set"
             );
         }
+    }
+
+    fn make_color_key(addr: u32) -> ColorTargetKey {
+        ColorTargetKey::try_new(
+            PhysicalAddress::try_new(addr).unwrap(),
+            crate::targets::ColorTargetExtent::try_new(320, 240).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap()
+    }
+
+    fn make_z_key(addr: u32) -> ZBufferKey {
+        ZBufferKey::try_new(
+            PhysicalAddress::try_new(addr).unwrap(),
+            crate::targets::ColorTargetExtent::try_new(320, 240).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn rdp_state_with_other_mode(mode: OtherMode) -> RdpState {
+        let mut state = RdpState::default();
+        let mut delta = crate::state::RdpStateDelta::default();
+        delta.set_other_mode(mode);
+        state.apply(&delta);
+        state
+    }
+
+    fn make_single_tri_lowered_and_raw() -> (LoweredProvenance, RawTriangle, (usize, usize), RdpState) {
+        let layout = SyntheticF3dex2Layout::default();
+        let script = scene_discriminating_translation_midpoint(0);
+        let mut rdram = vec![0u8; 1024 * 1024];
+        write_synthetic_f3dex2_scene_to_rdram(&mut rdram, &script, 0.0, false, layout);
+        let digest = UcodeDigest::from_text(&[0x59u8; RSP_MEMORY_BANK_SIZE]);
+        let obs = HleProvenanceObserver::new(
+            TaskSeq::new(20),
+            KnownGraphicsUcode::F3dEx2,
+            digest,
+            layout.dl_addr,
+        );
+        let lowered = lower_display_list_with_carry_in_and_provenance(
+            KnownGraphicsUcode::F3dEx2,
+            &rdram,
+            &make_task(layout.dl_addr),
+            OtherMode::POWER_ON,
+            Some(obs),
+        )
+        .expect("lower ok");
+        let mut prov = lowered.provenance().expect("provenance present").clone();
+        // Keep only primitive 0 so single-triangle unit tests claim 100% of ranges.
+        prov.primitives.truncate(1);
+        let range = prov.primitives[0].emitted_ranges[0];
+        let words = &lowered.rdp_words()[range.word_start..range.word_end];
+        let opcode = ((words[0] >> 24) & 0x3f) as u8;
+        let mut raw_bytes = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            raw_bytes.extend_from_slice(&w.to_be_bytes());
+        }
+        let tri = RawTriangle::decode(opcode, &raw_bytes).expect("decode emitted raw triangle");
+        let state = rdp_state_with_other_mode(OtherMode::from_wire(0, 0x0000_0030)); // OneCycle + Z_CMP|Z_UPD
+        (prov, tri, (range.word_start, range.word_end), state)
+    }
+
+    #[test]
+    fn provenance_b2_mid_pass_non_primary_fill_clears_fresh_z_and_sets_hazard() {
+        let (prov, tri, (ws, we), state) = make_single_tri_lowered_and_raw();
+        let color_key = make_color_key(0x0001_0000);
+        let z_color_key = make_color_key(0x0004_0000);
+        let z_key = make_z_key(0x0004_0000);
+        let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 320 * 4, 240 * 4);
+        let full_fill = FillRectangle::from_wire_fields(0, 0, 319 * 4, 239 * 4);
+        let fill_mode = OtherMode::from_wire(3u32 << 20, 0); // CycleType::Fill
+        let tmem = HlePhysicalTmemShadow::new_zeroed();
+
+        // Control: clean Z clear + color clear + 3D tri -> FreshClearedZBuffer + complete.
+        let mut clean = ProvenanceBatchJoiner::new(&prov);
+        clean.on_fill_rect(z_color_key, fill_mode, FillColor::from_wire(0xfffc_fffc), full_fill, scissor, false);
+        clean.on_fill_rect(color_key, fill_mode, FillColor::from_wire(0x0001_0001), full_fill, scissor, false);
+        clean.on_raw_triangle(ws, we, color_key, Some(z_key), &tri, &state, &tmem, scissor, false);
+        let clean_pass = clean.finish(1, 1).expect("clean pass");
+        assert!(matches!(
+            clean_pass.snapshot_template.camera_key.depth_regime,
+            DepthRegime::FreshClearedZBuffer { clear_value: 0xfffc }
+        ));
+        assert!(clean_pass.provenance_valid);
+        assert!(clean_pass.replay_ops_complete);
+
+        // Hazard: mid-pass Z re-clear AFTER 3D started -> MUST clear FreshClearedZBuffer
+        // and latch has_unmatched_writes + !replay_ops_complete.
+        let mut mid = ProvenanceBatchJoiner::new(&prov);
+        mid.on_fill_rect(z_color_key, fill_mode, FillColor::from_wire(0xfffc_fffc), full_fill, scissor, false);
+        mid.on_fill_rect(color_key, fill_mode, FillColor::from_wire(0x0001_0001), full_fill, scissor, false);
+        mid.on_raw_triangle(ws, we, color_key, Some(z_key), &tri, &state, &tmem, scissor, false);
+        mid.on_fill_rect(z_color_key, fill_mode, FillColor::from_wire(0xfffc_fffc), full_fill, scissor, false);
+        let mid_pass = mid.finish(1, 1).expect("mid pass");
+        assert_eq!(
+            mid_pass.snapshot_template.camera_key.depth_regime,
+            DepthRegime::SharedOrAliasedZ,
+            "mid-pass Z fill after 3D MUST clear FreshClearedZBuffer"
+        );
+        assert!(mid_pass.snapshot_template.flags.has_unmatched_writes);
+        assert!(!mid_pass.provenance_valid);
+        assert!(!mid_pass.replay_ops_complete);
+    }
+
+    #[test]
+    fn provenance_b2_pre3d_partial_and_non_fill_clears_invalidate_clear_seed() {
+        let (prov, tri, (ws, we), state) = make_single_tri_lowered_and_raw();
+        let color_key = make_color_key(0x0001_0000);
+        let z_color_key = make_color_key(0x0004_0000);
+        let z_key = make_z_key(0x0004_0000);
+        let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 320 * 4, 240 * 4);
+        let full_fill = FillRectangle::from_wire_fields(0, 0, 319 * 4, 239 * 4);
+        let partial_fill = FillRectangle::from_wire_fields(16 * 4, 16 * 4, 100 * 4, 100 * 4);
+        let fill_mode = OtherMode::from_wire(3u32 << 20, 0); // CycleType::Fill
+        let one_cycle_mode = OtherMode::from_wire(0, 0); // CycleType::OneCycle
+        let tmem = HlePhysicalTmemShadow::new_zeroed();
+
+        // Case 1: full clear followed by pre-3D partial fill on primary target.
+        let mut partial = ProvenanceBatchJoiner::new(&prov);
+        partial.on_fill_rect(z_color_key, fill_mode, FillColor::from_wire(0xfffc_fffc), full_fill, scissor, false);
+        partial.on_fill_rect(color_key, fill_mode, FillColor::from_wire(0x0001_0001), full_fill, scissor, false);
+        partial.on_fill_rect(color_key, fill_mode, FillColor::from_wire(0xf801_f801), partial_fill, scissor, false);
+        partial.on_raw_triangle(ws, we, color_key, Some(z_key), &tri, &state, &tmem, scissor, false);
+        let partial_pass = partial.finish(1, 1).expect("partial pass");
+        assert!(!partial_pass.snapshot_template.flags.has_clear_seed);
+        assert!(partial_pass.snapshot_template.flags.has_partial_background);
+        assert!(partial_pass.snapshot_template.flags.has_unmatched_writes);
+        assert!(!partial_pass.replay_ops_complete);
+
+        // Case 2: pre-3D non-Fill-cycle (OneCycle) full rect on primary target.
+        let mut non_fill = ProvenanceBatchJoiner::new(&prov);
+        non_fill.on_fill_rect(z_color_key, fill_mode, FillColor::from_wire(0xfffc_fffc), full_fill, scissor, false);
+        non_fill.on_fill_rect(color_key, one_cycle_mode, FillColor::from_wire(0x0001_0001), full_fill, scissor, false);
+        non_fill.on_raw_triangle(ws, we, color_key, Some(z_key), &tri, &state, &tmem, scissor, false);
+        let non_fill_pass = non_fill.finish(1, 1).expect("non_fill pass");
+        assert!(!non_fill_pass.snapshot_template.flags.has_clear_seed);
+        assert!(non_fill_pass.snapshot_template.flags.has_partial_background);
+        assert!(non_fill_pass.snapshot_template.flags.has_unmatched_writes);
+        assert!(!non_fill_pass.replay_ops_complete);
+    }
+
+    #[test]
+    fn provenance_b2_alpha_compare_and_copy_transparent_hud_mark_translucent_hazard() {
+        let (prov, tri, (ws, we), state) = make_single_tri_lowered_and_raw();
+        let color_key = make_color_key(0x0001_0000);
+        let z_color_key = make_color_key(0x0004_0000);
+        let z_key = make_z_key(0x0004_0000);
+        let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 320 * 4, 240 * 4);
+        let full_fill = FillRectangle::from_wire_fields(0, 0, 319 * 4, 239 * 4);
+        let fill_mode = OtherMode::from_wire(3u32 << 20, 0);
+        let tmem = HlePhysicalTmemShadow::new_zeroed();
+        // Raw texrect [10..30) x [10..30):
+        let texrect_words: [u32; 4] = [
+            (0x24u32 << 24) | ((30 * 4) << 12) | (30 * 4),
+            ((10 * 4) << 12) | (10 * 4),
+            0,
+            (1u32 << 26) | (1u32 << 10),
+        ];
+        let mut texrect_bytes = [0u8; 16];
+        for (i, &w) in texrect_words.iter().enumerate() {
+            texrect_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let raw_rect = RawTextureRectangle::decode(0x24, &texrect_bytes).expect("decode raw texrect");
+
+        let run_with_hud_mode = |hud_mode: OtherMode| {
+            let mut j = ProvenanceBatchJoiner::new(&prov);
+            j.on_fill_rect(z_color_key, fill_mode, FillColor::from_wire(0xfffc_fffc), full_fill, scissor, false);
+            j.on_fill_rect(color_key, fill_mode, FillColor::from_wire(0x0001_0001), full_fill, scissor, false);
+            j.on_raw_triangle(ws, we, color_key, Some(z_key), &tri, &state, &tmem, scissor, false);
+            let hud_state = rdp_state_with_other_mode(hud_mode);
+            j.on_texrect(color_key, &raw_rect, &hud_state, &tmem, scissor, false);
+            j.finish(1, 1).expect("pass")
+        };
+
+        // 1. Copy mode with AlphaCompare::None -> strictly opaque HUD!
+        let copy_opaque = run_with_hud_mode(OtherMode::from_wire(2u32 << 20, 0));
+        assert!(!copy_opaque.snapshot_template.flags.has_translucent_or_mixed_order_hud);
+
+        // 2. Copy mode with AlphaCompare::Threshold (bit 0 = 1) -> copy transparency hazard!
+        let copy_alpha = run_with_hud_mode(OtherMode::from_wire(2u32 << 20, 0x0000_0001));
+        assert!(
+            copy_alpha.snapshot_template.flags.has_translucent_or_mixed_order_hud,
+            "CycleType::Copy with AlphaCompare::Threshold MUST latch translucent HUD hazard"
+        );
+
+        // 3. OneCycle with AlphaCompare::Threshold -> alpha-tested cutout hazard!
+        let one_cycle_alpha = run_with_hud_mode(OtherMode::from_wire(0, 0x0000_0001));
+        assert!(
+            one_cycle_alpha.snapshot_template.flags.has_translucent_or_mixed_order_hud,
+            "OneCycle with AlphaCompare::Threshold MUST latch translucent HUD hazard"
+        );
+
+        // 4. OneCycle with CVG_X_ALPHA (bit 12) -> cutout hazard!
+        let cvg_x_alpha = run_with_hud_mode(OtherMode::from_wire(0, 1u32 << 12));
+        assert!(
+            cvg_x_alpha.snapshot_template.flags.has_translucent_or_mixed_order_hud,
+            "OneCycle with CVG_X_ALPHA MUST latch translucent HUD hazard"
+        );
+    }
+
+    #[test]
+    fn provenance_b4_replay_ops_and_distinct_tmem_enforce_8_mib_cap_and_discard_oversize_vi_sample() {
+        let (mut prov, tri, (ws, we), state) = make_single_tri_lowered_and_raw();
+        // Create 2,200 distinct primitive/range entries so distinct TMEM
+        // projections (2,200 * 4,608 B = ~10.1 MiB) cross the real 8 MiB cap!
+        let base_prim = prov.primitives[0].clone();
+        prov.primitives.clear();
+        for i in 0..2_200usize {
+            let mut p = base_prim.clone();
+            p.primitive_index = i as u32;
+            p.emitted_ranges = vec![EmittedWordRange {
+                word_start: ws + i * 100,
+                word_end: we + i * 100,
+                fan_index: 0,
+            }];
+            prov.primitives.push(p);
+        }
+        // Build a textured raw triangle (opcode 0x0a: Shade + Texture = 96 bytes = 24 words)
+        // so `build_retrieved_raw_triangle` projects TMEM.
+        let mut tex_tri_words = [0u32; 24];
+        tex_tri_words[0] = (0x0au32 << 24) | (1u32 << 23); // Shade + Texture triangle
+        let mut tex_tri_bytes = [0u8; 96];
+        for (i, &w) in tex_tri_words.iter().enumerate() {
+            tex_tri_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let tex_tri = RawTriangle::decode(0x0a, &tex_tri_bytes).expect("decode textured tri");
+        let _ = tri;
+
+        let color_key = make_color_key(0x0001_0000);
+        let z_key = make_z_key(0x0004_0000);
+        let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 320 * 4, 240 * 4);
+        let mut joiner = ProvenanceBatchJoiner::new(&prov);
+        let mut tmem = HlePhysicalTmemShadow::new_zeroed();
+        for i in 0..2_200usize {
+            // Mutate TMEM each draw so every draw allocates a distinct TmemGpuProjection (~4.6 KiB).
+            let mut bytes = [0u8; 4096];
+            bytes[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+            tmem.write_full_bytes_for_test(&bytes);
+            joiner.invalidate_tmem_cache();
+            joiner.on_raw_triangle(
+                ws + i * 100,
+                we + i * 100,
+                color_key,
+                Some(z_key),
+                &tex_tri,
+                &state,
+                &tmem,
+                scissor,
+                false,
+            );
+        }
+        let pending = joiner.finish(1, 1).expect("pending pass");
+        assert!(
+            pending.snapshot_template.flags.capture_limit_latched,
+            "total captured memory including HleReplayOp + TmemGpuProjection MUST latch at 8 MiB"
+        );
+        assert!(!pending.provenance_valid);
+        assert!(!pending.replay_ops_complete);
+        assert!(
+            pending.snapshot_template.estimated_metadata_bytes <= PROVENANCE_MAX_METADATA_BYTES,
+            "retained metadata bytes ({}) MUST stay <= 8 MiB",
+            pending.snapshot_template.estimated_metadata_bytes
+        );
+
+        // Also verify `freeze_vi_sample` discards/evicts an oversize (> 8 MiB) pass
+        // rather than retaining it in `store.retained_samples()`.
+        let mut store = HleProvenanceStore::new();
+        let mut oversize = pending.clone();
+        oversize.snapshot_template.estimated_metadata_bytes = PROVENANCE_MAX_METADATA_BYTES + 4096;
+        store.publish_committed(oversize, Arc::new(vec![0u8; 320 * 240 * 2]));
+        let committed = store
+            .committed_pass_for_origin(0x0001_0000, |_| true)
+            .expect("committed")
+            .clone();
+        let sample = store.freeze_vi_sample(
+            &committed,
+            RetraceOrdinal::new(1),
+            16_666_667,
+            ViSwapCount::new(1),
+            ViStandard::Ntsc60,
+            None,
+            false,
+            false,
+        );
+        assert!(sample.snapshot.flags.capture_limit_latched);
+        assert!(
+            store.retained_samples().is_empty(),
+            "freeze_vi_sample MUST discard/evict an oversize (> 8 MiB) sample"
+        );
+    }
+
+    #[test]
+    fn provenance_shared_z_double_buffering_preserves_prior_color_pass() {
+        let (prov, tri, (ws, we), state) = make_single_tri_lowered_and_raw();
+        let color_a = make_color_key(0x0001_0000);
+        let color_b = make_color_key(0x0006_0000);
+        let z_color = make_color_key(0x000a_0000);
+        let z_key = make_z_key(0x000a_0000);
+        let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 320 * 4, 240 * 4);
+        let full_fill = FillRectangle::from_wire_fields(0, 0, 319 * 4, 239 * 4);
+        let fill_mode = OtherMode::from_wire(3u32 << 20, 0);
+        let tmem = HlePhysicalTmemShadow::new_zeroed();
+
+        let build_pass = |ck: ColorTargetKey| {
+            let mut j = ProvenanceBatchJoiner::new(&prov);
+            j.on_fill_rect(z_color, fill_mode, FillColor::from_wire(0xfffc_fffc), full_fill, scissor, false);
+            j.on_fill_rect(ck, fill_mode, FillColor::from_wire(0x0001_0001), full_fill, scissor, false);
+            j.on_raw_triangle(ws, we, ck, Some(z_key), &tri, &state, &tmem, scissor, false);
+            j.finish(1, 1).expect("pass")
+        };
+
+        let mut store = HleProvenanceStore::new();
+        store.publish_committed(build_pass(color_a), Arc::new(vec![1u8; 320 * 240 * 2]));
+        store.publish_committed(build_pass(color_b), Arc::new(vec![2u8; 320 * 240 * 2]));
+
+        assert_eq!(
+            store.committed_pass_count(),
+            2,
+            "shared Z-buffer write for color target B MUST preserve color target A"
+        );
+        assert!(store.committed_pass_for_origin(0x0001_0000, |_| true).is_some());
+        assert!(store.committed_pass_for_origin(0x0006_0000, |_| true).is_some());
     }
 }

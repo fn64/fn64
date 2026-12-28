@@ -1324,7 +1324,13 @@ mod tests {
                 vec![255; 640 * 237 * 4],
             )
             .unwrap();
-            let job = committed.prepare_field(&field, &memory).unwrap();
+            let job = committed
+                .prepare_field(
+                    &field,
+                    &memory,
+                    crate::interpolation::scene::RetraceOrdinal::new(u64::from(parity) + 1),
+                )
+                .unwrap();
             assert_eq!(job.geometry.key, key);
             assert!(job.cpu_overlay_dirty.is_none());
         }

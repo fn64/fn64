@@ -483,15 +483,54 @@ impl StatusReadbackRing {
     }
 
     #[cfg(all(test, feature = "host-gpu-tests"))]
-    fn saturate_all_slots_for_test(&mut self) -> Vec<mpsc::SyncSender<Result<(), wgpu::BufferAsyncError>>> {
-        let mut senders = Vec::with_capacity(PRESENTATION_STATUS_RING_SLOTS);
-        for slot in &mut self.slots {
-            let (tx, rx) = mpsc::sync_channel(1);
-            slot.state = StatusReadbackSlotState::Pending(rx);
-            senders.push(tx);
+    fn saturate_slots_leaving_free_for_test(
+        &mut self,
+        leave_free: usize,
+    ) -> Vec<mpsc::SyncSender<Result<(), wgpu::BufferAsyncError>>> {
+        let occupy = PRESENTATION_STATUS_RING_SLOTS.saturating_sub(leave_free);
+        let mut senders = Vec::with_capacity(occupy);
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if idx < occupy {
+                let (tx, rx) = mpsc::sync_channel(1);
+                slot.state = StatusReadbackSlotState::Pending(rx);
+                senders.push(tx);
+            } else {
+                slot.state = StatusReadbackSlotState::Idle;
+            }
         }
+        self.next_slot = occupy % PRESENTATION_STATUS_RING_SLOTS;
         senders
     }
+}
+
+enum MotionResourcesReady {
+    /// `self.presentation_resources` now matches `(extent, msaa)` and is ready
+    /// to bind. Carries any deferred failure drained while checking old slots.
+    Ready(Option<PresentationStatusFailure>),
+    /// Existing resources had a different `(extent, msaa)` AND still had
+    /// pending async slots while surfacing a deferred failure — caller MUST
+    /// report the failure immediately and NEVER proceed with the mismatched
+    /// `status_view`.
+    DeferredFailureStop(PresentationStatusFailure),
+}
+
+/// Checked auxiliary GPU byte cost for `PresentationRasterResources`
+/// (`status_view` + framebuffer snapshot buffer + status reduction buffers).
+pub(crate) fn checked_motion_presentation_resources_aux_bytes(
+    extent: TriangleTargetExtent,
+    msaa: crate::PresentationMsaa,
+) -> Option<u64> {
+    let status_bytes = u64::from(extent.width)
+        .checked_mul(u64::from(extent.height))?
+        .checked_mul(u64::from(msaa.sample_count()))?;
+    let row_bytes = extent.width.checked_mul(4)?;
+    let padded_bytes_per_row = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let snapshot_bytes = u64::from(padded_bytes_per_row).checked_mul(u64::from(extent.height))?;
+    // first_failure (4) + first_failure_readback (4) + 3 ring slots (12) = 20 B.
+    let status_bufs = 8u64 + (PRESENTATION_STATUS_RING_SLOTS as u64) * 4;
+    status_bytes
+        .checked_add(snapshot_bytes)?
+        .checked_add(status_bufs)
 }
 
 /// Presentation-raster resources retained for one `(extent, msaa)` pair:
@@ -902,6 +941,35 @@ impl TrianglePipelineRenderer {
         })
     }
 
+    /// Resident auxiliary GPU bytes currently owned by presentation status/snapshot
+    /// resources and fixture/TMEM upload pages (counted in `SharedVramBudget`).
+    pub(crate) fn motion_aux_resident_bytes(&self) -> u64 {
+        let resources_bytes = self.presentation_resources.as_ref().map_or(0, |r| {
+            let status = u64::from(r.extent.width)
+                .saturating_mul(u64::from(r.extent.height))
+                .saturating_mul(u64::from(r.msaa.sample_count()));
+            let bufs = r
+                .snapshot
+                .size()
+                .saturating_add(r.first_failure.size())
+                .saturating_add(r.first_failure_readback.size())
+                .saturating_add((PRESENTATION_STATUS_RING_SLOTS as u64) * 4);
+            status.saturating_add(bufs)
+        });
+        resources_bytes.saturating_add(self.fixture_upload.resident_bytes())
+    }
+
+    /// Projected auxiliary GPU bytes if `presentation_resources` is ensured for
+    /// `(extent, msaa)` alongside currently resident fixture upload pages.
+    pub(crate) fn projected_motion_aux_bytes(
+        &self,
+        extent: TriangleTargetExtent,
+        msaa: crate::PresentationMsaa,
+    ) -> Option<u64> {
+        let resources_bytes = checked_motion_presentation_resources_aux_bytes(extent, msaa)?;
+        resources_bytes.checked_add(self.fixture_upload.resident_bytes())
+    }
+
     /// Ensure presentation pipelines and status-reduction resources exist for
     /// `motion` scratch replay WITHOUT touching `retained_span_targets` and
     /// WITHOUT ever calling `PollType::Wait` (`PresentationStatusRingBusy` if
@@ -911,7 +979,7 @@ impl TrianglePipelineRenderer {
         extent: TriangleTargetExtent,
         msaa: crate::PresentationMsaa,
         padded_bytes_per_row: u32,
-    ) -> Result<Option<PresentationStatusFailure>, TrianglePipelineError> {
+    ) -> Result<MotionResourcesReady, TrianglePipelineError> {
         if self.presentation_pipelines.is_none() {
             self.presentation_pipelines = Some(self.create_presentation_pipelines());
         }
@@ -920,13 +988,13 @@ impl TrianglePipelineRenderer {
             .as_ref()
             .is_some_and(|resources| resources.extent == extent && resources.msaa == msaa)
         {
-            return Ok(None);
+            return Ok(MotionResourcesReady::Ready(None));
         }
         let drained_failure = if let Some(old) = self.presentation_resources.as_mut() {
             let failure = old.status_ring.drain_ready(&self.gpu.device)?;
             if old.status_ring.has_pending() {
                 if let Some(fail) = failure {
-                    return Ok(Some(fail));
+                    return Ok(MotionResourcesReady::DeferredFailureStop(fail));
                 }
                 return Err(TrianglePipelineError::PresentationStatusRingBusy);
             }
@@ -1006,7 +1074,7 @@ impl TrianglePipelineRenderer {
             status_ring,
             reduce_bind_group,
         });
-        Ok(drained_failure)
+        Ok(MotionResourcesReady::Ready(drained_failure))
     }
 
     /// Render a complete, fresh-cleared 120 Hz motion scratch pass into
@@ -1039,11 +1107,22 @@ impl TrianglePipelineRenderer {
         }
         let padded_bytes_per_row =
             (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let drained_on_realloc = self.ensure_motion_presentation_resources_nonblocking(
+        let drained_on_realloc = match self.ensure_motion_presentation_resources_nonblocking(
             extent,
             msaa,
             padded_bytes_per_row,
-        )?;
+        )? {
+            MotionResourcesReady::Ready(drained) => drained,
+            MotionResourcesReady::DeferredFailureStop(fail) => {
+                // Old resources still have pending async status slots with a
+                // different `(extent, msaa)` — report the deferred failure
+                // immediately without binding the mismatched `status_view`.
+                return Ok(PresentationRaster {
+                    color: scratch.color.clone(),
+                    status: PresentationStatusCheck::Checked(Some(fail)),
+                });
+            }
+        };
         let run_status_reduce = force_status_reduce || replay.needs_status_check();
 
         // Reserve nonblocking status slot BEFORE encoding or submitting so a
@@ -1270,13 +1349,23 @@ impl TrianglePipelineRenderer {
         extent: TriangleTargetExtent,
         msaa: crate::PresentationMsaa,
     ) -> Vec<mpsc::SyncSender<Result<(), wgpu::BufferAsyncError>>> {
+        self.saturate_status_ring_leaving_free_for_test(extent, msaa, 0)
+    }
+
+    #[cfg(all(test, feature = "host-gpu-tests"))]
+    pub(crate) fn saturate_status_ring_leaving_free_for_test(
+        &mut self,
+        extent: TriangleTargetExtent,
+        msaa: crate::PresentationMsaa,
+        leave_free: usize,
+    ) -> Vec<mpsc::SyncSender<Result<(), wgpu::BufferAsyncError>>> {
         let padded = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let _ = self.ensure_motion_presentation_resources_nonblocking(extent, msaa, padded);
         self.presentation_resources
             .as_mut()
             .expect("presentation resources exist")
             .status_ring
-            .saturate_all_slots_for_test()
+            .saturate_slots_leaving_free_for_test(leave_free)
     }
 
     /// Raster a target history or its appended operations at host resolution.
