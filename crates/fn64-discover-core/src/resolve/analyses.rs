@@ -101,6 +101,7 @@ pub fn analyze_call_boundary_registers_from_roots(
         None,
         Some((&requested_registers, &mut observations)),
         None,
+        None,
         &EntryArgumentSeeds::new(),
     );
 
@@ -289,6 +290,7 @@ pub fn analyze_cop0_status_writes(
         None,
         None,
         None,
+        None,
         &EntryArgumentSeeds::new(),
     );
     let mut proofs = Vec::with_capacity(inventory.proven_code_writes.len());
@@ -384,6 +386,7 @@ pub fn analyze_constant_tlb_transfers(
         None,
         None,
         Some(&mut observations),
+        None,
         None,
         None,
         &EntryArgumentSeeds::new(),
@@ -531,6 +534,7 @@ pub fn derive_fixed_word_stores(
         va_start,
         &cfg.proven_roots,
         Some(&mut observations),
+        None,
         None,
         None,
         None,

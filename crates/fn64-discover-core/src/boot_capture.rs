@@ -12186,6 +12186,94 @@ mod tests {
             );
             assert_eq!(facts_sup_ov.facts().len(), facts_before);
             assert_eq!(facts_sup_ov.proven_bank_images(), banks_before);
+
+            // (iv) Superseded zero-prefix restored AFTER supersession: zero
+            //      resident branch target `0x8000_13f0..0x8000_13fc` before gen-0
+            //      runs at `0x8000_1400`, supersede `0x8000_1400` with gen-1,
+            //      and THEN restore `0x8000_13f0` back to cold bytes (`jr $ra`).
+            //      The probe's leading-zero trim advances gen-0's physical start
+            //      past `0x8000_13f0`, and gen-1 sees restored cold bytes;
+            //      `GenerationLedger` MUST preserve the discarded-prefix
+            //      overwrite evidence and fail closed with zero facts published.
+            let mut boot_sup_zero = vec![
+                0x03e0_8025, // or  $s0, $ra, $zero
+                0x1480_03fa, // 0x8000_0404: bne $a0, $zero, 0x8000_13f0 (untaken!)
+                0x0000_0000, // nop
+            ];
+            boot_sup_zero.extend(pi_transfer(
+                0x0000_1400,
+                0x1000_0000 | OVERLAY_ROM,
+                0x40,
+                PI_WR_LEN,
+            ));
+            boot_sup_zero.extend_from_slice(&[
+                0x3c08_8000, // lui $t0, 0x8000
+                0xad00_13f0, // sw  $zero, 0x13f0($t0) (zeroes resident branch target!)
+                0xad00_13f4, // sw  $zero, 0x13f4($t0)
+                0xad00_13f8, // sw  $zero, 0x13f8($t0)
+                0xad00_13fc, // sw  $zero, 0x13fc($t0)
+                0x0c00_0500, // jal 0x8000_1400 (runs gen-0 while 0x8000_13f0 == 0!)
+                0x0000_0000, // nop
+                // Supersede gen-0 first (while 0x8000_13f0 is still zeroed),
+                // then restore 0x8000_13f0 back to cold bytes AFTER supersession.
+                0x3c08_8000, // lui $t0, 0x8000
+                0x3c09_2402, // lui $t1, 0x2402
+                0x3529_0088, // ori $t1, $t1, 0x0088 (`addiu $v0, $zero, 0x88`)
+                0xad09_1400, // sw  $t1, 0x1400($t0) (supersedes gen-0!)
+                0x0c00_0500, // jal 0x8000_1400 (runs gen-1!)
+                0x0000_0000, // nop
+                0x3c08_8000, // lui $t0, 0x8000
+                0x3c09_03e0, // lui $t1, 0x03e0
+                0x3529_0008, // ori $t1, $t1, 0x0008 (`jr $ra`)
+                0xad09_13f0, // sw  $t1, 0x13f0($t0) (restores cold word AFTER supersession!)
+                0x0200_f825, // or  $ra, $s0, $zero
+                0x03e0_0008, // jr  $ra
+                0x0000_0000, // nop
+            ]);
+            let mut raw_sup_zero = vec![0u8; 0x5000];
+            put_u32(&mut raw_sup_zero, 0x00, 0x8037_1240);
+            put_u32(&mut raw_sup_zero, 0x08, BOOT_START);
+            for (idx, &w) in boot_sup_zero.iter().enumerate() {
+                put_u32(&mut raw_sup_zero, 0x1000 + idx * 4, w);
+            }
+            put_u32(
+                &mut raw_sup_zero,
+                0x1000 + (OVERWRITTEN_RESIDENT_VA - BOOT_START) as usize,
+                0x03e0_0008,
+            );
+            put_u32(&mut raw_sup_zero, OVERLAY_ROM as usize, 0x2402_0077);
+            put_u32(&mut raw_sup_zero, OVERLAY_ROM as usize + 4, 0x03e0_0008);
+            let rom_sup_zero = normalize(&raw_sup_zero).unwrap();
+            let receipt_sup_zero = run_deterministic_boot_capture(
+                &rom_sup_zero,
+                BootCaptureConfigV1::stop_at_first_launch(4_096),
+            )
+            .expect("superseded zero-prefix variant captures both generations");
+            assert_eq!(receipt_sup_zero.superseded_banks, 1);
+
+            let mut facts_sup_zero = make_boot_facts(None);
+            let facts_before = facts_sup_zero.facts().len();
+            let banks_before = facts_sup_zero.proven_bank_images();
+            let err_sup_zero = admit_boot_capture_receipt_reconciled(
+                &rom_sup_zero,
+                &mut facts_sup_zero,
+                &receipt_sup_zero,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err_sup_zero,
+                    BootCaptureError::GenerationalBootPhysicalAlias {
+                        trim_refusal: Some(BootTailTrimRefusal::OverwrittenResidentPrefixWord {
+                            va: OVERWRITTEN_RESIDENT_VA
+                        }),
+                        ..
+                    }
+                ),
+                "superseded zeroed-then-restored resident word must fail closed, got {err_sup_zero:?}"
+            );
+            assert_eq!(facts_sup_zero.facts().len(), facts_before);
+            assert_eq!(facts_sup_zero.proven_bank_images(), banks_before);
         }
     }
 

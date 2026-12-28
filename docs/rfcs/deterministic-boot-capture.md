@@ -294,11 +294,13 @@ in-memory via `BootCaptureAdmissionV1::boot_executed_max_pa` into both
 capture-time and downstream static tail trims), every intra-function
 branch/fallthrough, and every reachable indirect memory source stays strictly
 inside `[boot_va_start, split)` (an `Open` indirect call `jalr` reading a tail
-slot is permitted only when the cold `boot` word at that slot is non-4-byte-aligned
-— hardware-impossible as a VR4300 PC — and every covering overlay replaces it
-with a clean overlay entry) — and that zero trimmed in-boot overwrites
-overlap any resident `boot` entry, executable range, CFG block/branch target,
-or indirect table/memory source (`BootTailTrimRefusal::OverwrittenResidentPrefixWord`).
+slot is permitted only when the target register has proven unchanged-load
+provenance from that single tail slot, the cold `boot` word at that slot is
+non-4-byte-aligned — hardware-impossible as a VR4300 PC — and every covering
+overlay replaces it with a clean overlay entry) — and that zero trimmed in-boot
+overwrites overlap any resident `boot` entry, executable range, CFG block/branch
+target, or indirect table/memory source
+(`BootTailTrimRefusal::OverwrittenResidentPrefixWord`).
 Any catalog-bound capture that aliases resident `boot` physical memory — or
 fails prefix-trim validation — fails closed atomically
 (`BootCaptureError::GenerationalBootPhysicalAlias`, preserving the typed

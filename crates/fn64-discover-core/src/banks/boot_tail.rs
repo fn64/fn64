@@ -13,11 +13,13 @@ use super::{RecognizedIpl3, BOOT_BANK};
 use crate::cfg::{BlockTerminator, Cfg, WordClass};
 use crate::facts::FactDb;
 use crate::hardware_address::direct_mapped_physical_span;
-use crate::resolve::{build_cfg_value_set_closed, resolve_value_sets, IndirectProofState};
+use crate::resolve::{
+    build_cfg_value_set_closed, resolve_value_sets_with_unchanged_sources, IndirectProofState,
+};
 use crate::rom::NormalizedRom;
 use crate::snapshot::derive_boot_authority_roots;
 use fn64_cpu_runtime::decoder::decode;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Physical `boot` bank ROM and VA bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,13 +381,15 @@ pub fn validate_resident_boot_prefix_trim_with_overwrites(
     // FULL `boot_bytes` image so jump tables or `.rodata` pointer arrays living
     // inside `[split, boot.va_end)` are visible and fail closed rather than
     // silently degrading to open indirects on truncated `prefix_bytes`.
-    let full_indirect = resolve_value_sets(&closure.cfg, boot_bytes, boot.va_start);
+    let (full_indirect, unchanged_indirect_sources) =
+        resolve_value_sets_with_unchanged_sources(&closure.cfg, boot_bytes, boot.va_start);
     for resolution in closure.indirect.iter().chain(full_indirect.iter()) {
         for &memory_va in &resolution.memory_sources {
             if in_tail(memory_va)
                 && !is_overlay_owned_open_indirect_call_slot(
                     resolution,
                     memory_va,
+                    &unchanged_indirect_sources,
                     boot.va_start,
                     boot_bytes,
                     overlays,
@@ -609,6 +613,7 @@ fn check_overwrites_against_resident_prefix<'a>(
 fn is_overlay_owned_open_indirect_call_slot(
     resolution: &crate::resolve::IndirectResolution,
     memory_va: u32,
+    unchanged_indirect_sources: &BTreeMap<u32, u32>,
     boot_va_start: u32,
     boot_bytes: &[u8],
     overlays: &[OverlaySlice<'_>],
@@ -617,6 +622,15 @@ fn is_overlay_owned_open_indirect_call_slot(
         return false;
     }
     if overlays.is_empty() || !memory_va.is_multiple_of(4) {
+        return false;
+    }
+    // Require proven unchanged-load provenance: the target register at
+    // `site_pc` must be the exact word loaded from `memory_va` on every
+    // non-widened path (no arithmetic such as `addiu $t9, $t9, -1` that could
+    // align an unaligned cold word into a valid resident target).
+    if unchanged_indirect_sources.get(&resolution.site_pc) != Some(&memory_va)
+        || resolution.memory_sources.as_slice() != [memory_va]
+    {
         return false;
     }
     let Some(cold_off) = memory_va.checked_sub(boot_va_start) else {
@@ -1158,10 +1172,50 @@ mod tests {
             }
         );
 
-        // 1c. Positive control: a reachable `Open` `jalr` reading a tail slot
-        //     whose cold-ROM word is unaligned (`0x1440_0011`, hardware-impossible
-        //     resident PC) AND whose covering overlay replaces it with a clean
-        //     overlay entry (`SPLIT + 0x10`) passes.
+        // 1c. Negative control: arithmetic on an unaligned cold-ROM word
+        //     (`lw $t9, 0x1400($t0)` of `0x8000_0411` + `addiu $t9, $t9, -1`
+        //     producing valid resident PC `0x8000_0410` + `jalr $t9`) clears
+        //     unchanged-load provenance and MUST fail closed even with a clean
+        //     overlay covering `SPLIT`.
+        let mut raw_arith = vec![0u8; 0x3000];
+        put_u32(&mut raw_arith, 0x00, 0x8037_1240);
+        put_u32(&mut raw_arith, 0x08, BOOT_START);
+        let arith_open = [
+            0x3c08_8000u32, // 0x8000_0400: lui   $t0, 0x8000
+            0x8d19_1400,    // 0x8000_0404: lw    $t9, 0x1400($t0) (reads 0x8000_0411)
+            0x2739_ffff,    // 0x8000_0408: addiu $t9, $t9, -1 -> 0x8000_0410!
+            0x0320_f809,    // 0x8000_040c: jalr  $t9
+            0x0000_0000,    // 0x8000_0410: nop
+            0x03e0_0008,    // 0x8000_0414: jr    $ra
+            0x0000_0000,    // 0x8000_0418: nop
+        ];
+        for (idx, &w) in arith_open.iter().enumerate() {
+            put_u32(&mut raw_arith, 0x1000 + idx * 4, w);
+        }
+        put_u32(&mut raw_arith, 0x2000, 0x8000_0411);
+        let rom_arith = normalize(&raw_arith).unwrap();
+        assert_eq!(
+            validate_resident_boot_prefix_trim_with_overwrites(
+                &rom_arith,
+                &facts,
+                boot_span,
+                SPLIT,
+                None,
+                &overlays,
+                &[],
+            )
+            .unwrap_err(),
+            BootTailTrimRefusal::JumpTableMemoryInTail {
+                site_pc: BOOT_START + 0x0c,
+                memory_va: SPLIT,
+            }
+        );
+
+        // 1d. Positive control: a reachable `Open` `jalr` reading a tail slot
+        //     with unchanged-load provenance whose cold-ROM word is unaligned
+        //     (`0x1440_0011`, hardware-impossible resident PC) AND whose
+        //     covering overlay replaces it with a clean overlay entry
+        //     (`SPLIT + 0x10`) passes.
         assert!(validate_resident_boot_prefix_trim_with_overwrites(
             &rom_unaligned,
             &facts,

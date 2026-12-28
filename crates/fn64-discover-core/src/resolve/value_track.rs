@@ -2587,6 +2587,37 @@ pub fn resolve_value_sets(cfg: &Cfg, bank_bytes: &[u8], va_start: u32) -> Vec<In
     resolve_value_sets_from_roots(cfg, bank_bytes, va_start, &cfg.proven_roots)
 }
 
+/// Like [`resolve_value_sets`], also returning the subset of indirect sites
+/// whose target register on every non-widened visit was proven to hold a single
+/// unchanged static word loaded directly from the returned VA (cleared by any
+/// arithmetic, bitwise transform, multi-source merge, or widening).
+pub(crate) fn resolve_value_sets_with_unchanged_sources(
+    cfg: &Cfg,
+    bank_bytes: &[u8],
+    va_start: u32,
+) -> (Vec<IndirectResolution>, BTreeMap<u32, u32>) {
+    let seeds = compute_entry_argument_seeds(cfg, bank_bytes, va_start, &cfg.proven_roots);
+    let mut unchanged_raw: BTreeMap<u32, Option<u32>> = BTreeMap::new();
+    let resolutions = resolve_value_sets_from_roots_observing(
+        cfg,
+        bank_bytes,
+        va_start,
+        &cfg.proven_roots,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&mut unchanged_raw),
+        &seeds,
+    );
+    let unchanged = unchanged_raw
+        .into_iter()
+        .filter_map(|(site_pc, source)| source.map(|va| (site_pc, va)))
+        .collect();
+    (resolutions, unchanged)
+}
+
 pub(super) fn resolve_value_sets_from_roots(
     cfg: &Cfg,
     bank_bytes: &[u8],
@@ -2620,6 +2651,7 @@ pub(super) fn resolve_value_sets_from_roots_with_mutations(
         None,
         None,
         Some(&mut mutated_concrete_addrs),
+        None,
         &seeds,
     );
     (resolutions, mutated_concrete_addrs)
@@ -2639,6 +2671,7 @@ pub(super) fn resolve_value_sets_from_roots_observing(
         &mut BTreeMap<u32, BTreeSet<RawCallBoundaryObservation>>,
     )>,
     mutated_concrete_addrs: Option<&mut BTreeSet<u32>>,
+    mut unchanged_indirect_sources: Option<&mut BTreeMap<u32, Option<u32>>>,
     entry_seeds: &EntryArgumentSeeds,
 ) -> Vec<IndirectResolution> {
     // Index CFG blocks by dense slot so worklist lookups, incoming states, and
@@ -2811,6 +2844,21 @@ pub(super) fn resolve_value_sets_from_roots_observing(
                 | BlockTerminator::ResolvedIndirect { via_call, .. } = &block.terminator
                 {
                     let register = ((word >> 21) & 0x1f) as usize;
+                    if let Some(unchanged_map) = unchanged_indirect_sources.as_deref_mut() {
+                        let observed = if widened_visit {
+                            None
+                        } else {
+                            state.registers[register].unchanged_static_word_source
+                        };
+                        unchanged_map
+                            .entry(pc)
+                            .and_modify(|existing| {
+                                if *existing != observed {
+                                    *existing = None;
+                                }
+                            })
+                            .or_insert(observed);
+                    }
                     let candidate =
                         resolution_from_value(pc, *via_call, &state.registers[register]);
                     pending_tlb_transfer = Some(candidate.clone());

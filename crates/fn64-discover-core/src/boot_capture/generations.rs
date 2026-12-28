@@ -401,14 +401,13 @@ impl GenerationLedger {
                 };
                 let image = Rdram::new(&mut self.settled);
                 let fences = fences_in(&self.superseded, &image);
-                let mut discarded_probe = BTreeSet::new();
                 executed_span_drafts(
                     &image,
                     &backing,
                     executed_by_pa,
                     roots.addresses(),
                     &fences,
-                    &mut discarded_probe,
+                    &mut self.trimmed_in_boot_overwrites,
                 )?
                     .into_iter()
                     .map(|draft| draft.geometry.physical)
@@ -447,10 +446,50 @@ impl GenerationLedger {
                 };
                 let roots =
                     roots.on_words(|pa| self.history.unchanged_since(pa, ran_at, boot_phys));
-                let image = Rdram::new(&mut then);
                 // `ran` alone does not say where the neighbors begin, so the
                 // rebuilt bank is also held to the span's present bounds.
-                let mut fences = fences_in(&self.superseded, &image);
+                // Before fencing to the trimmed `span`, scan backwards across
+                // contiguous guest-zeroed words at `ran_at` so a zeroed
+                // resident word restored before or after supersession cannot
+                // escape `trimmed_in_boot_overwrites`.
+                let mut fences = {
+                    let image = Rdram::new(&mut then);
+                    fences_in(&self.superseded, &image)
+                };
+                {
+                    let mut probe_pa = span.start;
+                    while probe_pa >= boot_phys.start + 4 {
+                        let prev_pa = probe_pa - 4;
+                        if fences
+                            .iter()
+                            .any(|f| f.physical.start <= prev_pa && prev_pa < f.physical.end)
+                        {
+                            break;
+                        }
+                        if !backing.guest_written.get((prev_pa >> 2) as usize) {
+                            break;
+                        }
+                        if then[word(prev_pa)] != [0, 0, 0, 0] {
+                            break;
+                        }
+                        if prev_pa < boot_phys.end {
+                            let boot_off = (prev_pa - boot_phys.start) as usize;
+                            if let Some(cold_bytes) =
+                                boot_ctx.boot_rom_bytes.get(boot_off..boot_off + 4)
+                            {
+                                let cold_word = u32::from_be_bytes(
+                                    cold_bytes.try_into().expect("four-byte cold word"),
+                                );
+                                if cold_word != 0 {
+                                    let va = boot_ctx.boot_va.start + (prev_pa - boot_phys.start);
+                                    self.trimmed_in_boot_overwrites.insert(va);
+                                }
+                            }
+                        }
+                        probe_pa = prev_pa;
+                    }
+                }
+                let image = Rdram::new(&mut then);
                 fences.extend(Fence::outside(span));
                 let drafts = executed_span_drafts(
                     &image,

@@ -1117,6 +1117,7 @@ mod value_track;
 
 pub use analyses::*;
 pub use value_track::*;
+pub(crate) use value_track::resolve_value_sets_with_unchanged_sources;
 
 #[cfg(test)]
 mod tests;
