@@ -34,6 +34,7 @@ default = ["runtime-rom", "play-recording"]
 runtime-rom = []
 # Mirror optional feature name for cfg checking; native play lane never enables the interpreter.
 wasm-extensions = []
+motion-qualification = ["runtime-rom"]
 
 [build-dependencies]
 cc = "1"

@@ -761,6 +761,18 @@
             "--features",
             "fn64-shell/wasm-extensions"
           ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-shell",
+            "--features",
+            "fn64-shell/motion-qualification",
+            "-E",
+            "test(motion_qualification)"
+          ]
         }
       ],
       "local": "full"

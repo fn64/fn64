@@ -26,6 +26,7 @@ cold-host-lookup = ["dep:fn64-discover-core", "dep:fn64-cpu-runtime-codegen", "d
 rt64 = ["fn64-render-rt64/rt64"]
 # Mirror optional feature name for cfg checking; rs lane never enables the interpreter.
 wasm-extensions = []
+motion-qualification = []
 
 [[bin]]
 name = "fn64"

@@ -28,6 +28,8 @@ pub(crate) mod s2dex;
 #[cfg(test)]
 mod tests;
 
+pub use provenance::HleViewSample;
+
 /// Maximum GBI `G_DL` call-stack depth (matching standard N64 RSP 18-level stack).
 const MAX_DL_CALL_DEPTH: usize = 18;
 /// Deterministic upper bound on GBI commands lowered in one HLE task.

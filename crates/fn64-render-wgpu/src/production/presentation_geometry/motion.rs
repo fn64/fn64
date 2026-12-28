@@ -73,7 +73,7 @@ pub(crate) fn checked_hud_mask_aux_bytes(extent: TriangleTargetExtent) -> Option
 
 /// Typed host slot identity checked on enqueue, start, completion, and take (§2.1 #6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct MotionSlotKey {
+pub struct MotionSlotKey {
     pub epoch: SceneEpoch,
     pub prev_seq: TaskSeq,
     pub curr_seq: TaskSeq,
@@ -83,7 +83,7 @@ pub(crate) struct MotionSlotKey {
 
 /// Snapshot of live and high-water VRAM accounting across attachments and aux.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct VramBudgetSnapshot {
+pub struct VramBudgetSnapshot {
     pub attachment_cap_bytes: u64,
     pub aux_cap_bytes: u64,
     pub retained_bank_bytes: u64,
@@ -224,7 +224,7 @@ impl SharedVramBudget {
 /// Deterministic refusal codes for GPU motion scratch replay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
-pub(crate) enum MotionRenderRefusal {
+pub enum MotionRenderRefusal {
     AttachmentBudgetExceeded {
         requested: u64,
         retained: u64,

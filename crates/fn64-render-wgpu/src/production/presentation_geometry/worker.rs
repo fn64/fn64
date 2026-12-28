@@ -37,12 +37,25 @@ pub(super) struct Job {
     pub cpu_overlay_dirty: Option<Arc<Vec<u32>>>,
 }
 
+/// Disambiguates HLE-published endpoint generations from raw-DPC bank
+/// generations inside the worker's 2× Direct motion endpoint cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MotionEndpointKey {
+    Hle(u64),
+    Bank(u64),
+}
+
 /// Resident GPU endpoint images required to render a production motion slot.
-#[allow(dead_code)]
-pub(crate) enum MotionEndpoints {
+pub enum MotionEndpoints {
     Resident {
         prev: Arc<GpuComposedImage>,
         curr: Arc<GpuComposedImage>,
+    },
+    /// Look up the unmodified ordinary 2× Direct endpoints retained on the
+    /// geometry worker by their typed [`MotionEndpointKey`] for this epoch.
+    WorkerCached {
+        prev_key: MotionEndpointKey,
+        curr_key: MotionEndpointKey,
     },
     #[cfg(test)]
     SyntheticForWorkerScheduling,
@@ -89,15 +102,23 @@ struct Slots {
     running_motion: Option<(Epoch, MotionSlotKey)>,
     ready: VecDeque<(Epoch, PresentedPostViField)>,
     ready_motion: Option<(Epoch, MotionSlotKey, Result<Arc<GpuComposedImage>, MotionRenderRefusal>)>,
+    latest_motion_samples: Vec<Arc<HleViewSample>>,
 }
 
 #[derive(Default)]
 pub(super) struct Shared {
     pub stamp: AtomicU64,
+    /// Ordinary HD scene epoch (advanced ONLY on real scale/device/scene resets,
+    /// NEVER by motion toggle, suspend, or `PairRejected`).
     scene: AtomicU64,
+    /// Dedicated motion epoch (advanced on motion toggle/suspend AND on full
+    /// ordinary-HD `invalidate_scene`). Cancelling motion work never drops
+    /// ordinary HD jobs or committed HLE passes.
+    motion_epoch: AtomicU64,
     pub(super) finished_images: AtomicU64,
     pub(super) ready_overwrites: AtomicU64,
     closed: AtomicBool,
+    worker_started: AtomicBool,
     slots: Mutex<Slots>,
     changed: Condvar,
     thread: OnceLock<thread::Thread>,
@@ -136,13 +157,110 @@ impl Shared {
         }
     }
 
-    pub(super) fn invalidate_scene(&self) {
-        self.scene.fetch_add(1, Ordering::AcqRel);
+    pub(super) fn ordinary_scene_epoch(&self) -> u64 {
+        self.scene.load(Ordering::Acquire)
+    }
+
+    pub(super) fn scene_epoch(&self) -> crate::interpolation::scene::SceneEpoch {
+        crate::interpolation::scene::SceneEpoch::new(self.motion_epoch.load(Ordering::Acquire))
+    }
+
+    /// Full scene invalidation (scale/device/ordinary-HD reset): advances BOTH
+    /// the ordinary-HD `scene` epoch and the dedicated `motion_epoch`.
+    pub(super) fn invalidate_scene(&self) -> crate::interpolation::scene::SceneEpoch {
+        let _ = self.scene.fetch_add(1, Ordering::AcqRel);
+        let next = self
+            .motion_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         if let Ok(mut slots) = self.slots.lock() {
             slots.pending_motion = None;
             slots.ready_motion = None;
+            slots.latest_motion_samples.clear();
         }
         self.changed.notify_all();
+        crate::interpolation::scene::SceneEpoch::new(next)
+    }
+
+    /// Motion-only invalidation (toggle off/on, suspend, pause/drawer/netplay/
+    /// pressure): advances `motion_epoch` and discards queued/ready motion
+    /// slots & view samples WITHOUT touching ordinary-HD `scene` epoch or
+    /// discarding ordinary HD jobs!
+    pub(super) fn invalidate_motion(&self) -> crate::interpolation::scene::SceneEpoch {
+        let next = self
+            .motion_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        if let Ok(mut slots) = self.slots.lock() {
+            slots.pending_motion = None;
+            slots.ready_motion = None;
+            slots.latest_motion_samples.clear();
+        }
+        self.changed.notify_all();
+        crate::interpolation::scene::SceneEpoch::new(next)
+    }
+
+    pub(super) fn publish_motion_samples(&self, samples: &[Arc<HleViewSample>]) {
+        if !self.motion_capture_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut slots) = self.slots.lock() else {
+            return;
+        };
+        let current_scene = self.scene_epoch();
+        slots.latest_motion_samples.clear();
+        for sample in samples {
+            if sample.snapshot.epoch == current_scene {
+                slots.latest_motion_samples.push(Arc::clone(sample));
+            }
+        }
+    }
+
+    pub(super) fn latest_motion_samples(&self) -> Vec<Arc<HleViewSample>> {
+        if !self.motion_capture_enabled.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let Ok(slots) = self.slots.lock() else {
+            return Vec::new();
+        };
+        let current_scene = self.scene_epoch();
+        slots
+            .latest_motion_samples
+            .iter()
+            .filter(|s| s.snapshot.epoch == current_scene)
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn ensure_worker_started<T>(
+        self: &Arc<Self>,
+        work: impl FnOnce() -> (
+            Box<dyn FnMut(WorkerTask) -> (WorkerOutput, Option<T>) + Send>,
+            Box<dyn FnMut(T) -> Result<(), CallbackError> + Send>,
+        ),
+    ) -> Result<(), Refusal>
+    where
+        T: 'static,
+    {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::WorkerUnavailable);
+        }
+        if self
+            .worker_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let (mut work_fn, mut retire_fn) = work();
+        if let Err(reason) = self.start_fenced_tasks(
+            move |task| work_fn(task),
+            move |sub| retire_fn(sub),
+        ) {
+            self.worker_started.store(false, Ordering::Release);
+            return Err(reason);
+        }
+        Ok(())
     }
 
     /// Submit one replaceable 120 Hz motion scratch slot request. Ordinary
@@ -157,7 +275,8 @@ impl Shared {
             return Err(MotionRenderRefusal::GpuRenderFailed("slots poisoned".into()));
         };
         let current_epoch = self.epoch();
-        if job.epoch != current_epoch || job.slot_key.epoch.get() != current_epoch.scene {
+        let current_motion_epoch = self.scene_epoch();
+        if job.epoch != current_epoch || job.slot_key.epoch != current_motion_epoch {
             return Err(MotionRenderRefusal::StaleEpoch);
         }
         let replaced = slots.pending_motion.replace(job);
@@ -181,21 +300,56 @@ impl Shared {
             return None;
         };
         let current_epoch = self.epoch();
-        let matches = slots
-            .ready_motion
-            .as_ref()
-            .is_some_and(|(ep, key, _)| *ep == current_epoch && *key == slot_key);
+        let current_motion_epoch = self.scene_epoch();
+        let matches = slots.ready_motion.as_ref().is_some_and(|(ep, key, _)| {
+            *ep == current_epoch && key.epoch == current_motion_epoch && *key == slot_key
+        });
         if matches {
             return slots.ready_motion.take().map(|(_, _, res)| res);
         }
         if slots
             .ready_motion
             .as_ref()
-            .is_some_and(|(ep, _, _)| *ep != current_epoch)
+            .is_some_and(|(ep, key, _)| *ep != current_epoch || key.epoch != current_motion_epoch)
         {
             slots.ready_motion = None;
         }
         None
+    }
+
+    /// Bounded non-consuming wait until all queued and in-flight ordinary HD
+    /// and motion jobs have finished (used by qualification harnesses so real
+    /// GPU worker completions are observed without polling loops).
+    pub(crate) fn wait_until_worker_idle(&self, timeout: Duration) -> bool {
+        let start = Instant::now();
+        let Ok(mut slots) = self.slots.lock() else {
+            return false;
+        };
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            if slots.pending.is_none()
+                && slots.running.is_none()
+                && slots.pending_motion.is_none()
+                && slots.running_motion.is_none()
+            {
+                return true;
+            }
+            let Some(left) = timeout.checked_sub(start.elapsed()) else {
+                return false;
+            };
+            let Ok((next, timed)) = self.changed.wait_timeout(slots, left) else {
+                return false;
+            };
+            slots = next;
+            if timed.timed_out() {
+                return slots.pending.is_none()
+                    && slots.running.is_none()
+                    && slots.pending_motion.is_none()
+                    && slots.running_motion.is_none();
+            }
+        }
     }
 
     /// Bounded diagnostic wait for one exact motion slot (tests & diagnostics).
@@ -215,8 +369,9 @@ impl Shared {
                 return Err(MotionRenderRefusal::GpuRenderFailed("worker closed".into()));
             }
             let epoch = self.epoch();
+            let motion_epoch = self.scene_epoch();
             if let Some((ep, key, _)) = slots.ready_motion.as_ref() {
-                if *ep != epoch {
+                if *ep != epoch || key.epoch != motion_epoch {
                     slots.ready_motion = None;
                     return Err(MotionRenderRefusal::StaleEpoch);
                 }
@@ -224,14 +379,11 @@ impl Shared {
                     return slots.ready_motion.take().unwrap().2;
                 }
             }
-            let in_flight = slots
-                .running_motion
-                .as_ref()
-                .is_some_and(|(ep, key)| *ep == epoch && *key == slot_key)
-                || slots
-                    .pending_motion
-                    .as_ref()
-                    .is_some_and(|j| j.epoch == epoch && j.slot_key == slot_key);
+            let in_flight = slots.running_motion.as_ref().is_some_and(|(ep, key)| {
+                *ep == epoch && key.epoch == motion_epoch && *key == slot_key
+            }) || slots.pending_motion.as_ref().is_some_and(|j| {
+                j.epoch == epoch && j.slot_key.epoch == motion_epoch && j.slot_key == slot_key
+            });
             if !in_flight {
                 return Err(MotionRenderRefusal::StaleEpoch);
             }
@@ -608,7 +760,8 @@ impl Shared {
                     let slot_key = mjob.slot_key;
                     let job_tick = slot_key.deadline_index;
                     let started = trace::armed().then(Instant::now);
-                    let current = epoch == self.epoch();
+                    let current =
+                        epoch == self.epoch() && slot_key.epoch == self.scene_epoch();
                     trace::record(
                         Kind::MotionJobStart,
                         job_tick,
@@ -620,8 +773,9 @@ impl Shared {
                         .unzip();
                     let mut slots = self.slots.lock().unwrap();
                     slots.running_motion.take();
-                    let fresh =
-                        self.epoch() == epoch && !self.closed.load(Ordering::Acquire);
+                    let fresh = self.epoch() == epoch
+                        && self.scene_epoch() == slot_key.epoch
+                        && !self.closed.load(Ordering::Acquire);
                     let mut published = false;
                     let mut refused = false;
                     if fresh {
@@ -735,6 +889,7 @@ mod tests {
                 )
                 .unwrap(),
                 generation: 1,
+                endpoint_key: MotionEndpointKey::Bank(1),
                 scale: PresentationGeometryScale::X2,
                 mode: super::super::PresentationComposeMode::Direct,
                 seed: Default::default(),
@@ -1295,6 +1450,69 @@ mod tests {
             state.wait_motion_slot(valid_key_200, Duration::ZERO),
             Err(MotionRenderRefusal::StaleEpoch)
         ));
+        state.close();
+    }
+
+    /// Forced-interleaving test: calling `invalidate_motion()` while an
+    /// ordinary HD job is in-flight MUST cancel pending motion slots WITHOUT
+    /// discarding the in-flight ordinary HD job or bumping `Epoch::scene`.
+    #[test]
+    fn invalidate_motion_preserves_in_flight_ordinary_hd_job() {
+        let control = PresentationGeometryControl::default();
+        let state = &control.0;
+        let (started_tx, started_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let timeout = Duration::from_secs(2);
+
+        state
+            .start_fenced_tasks(
+                move |task| match task {
+                    WorkerTask::Ordinary(job) => {
+                        let _ = started_tx.send(());
+                        resume_rx.recv().unwrap();
+                        (WorkerOutput::Ordinary(job.native), Some(()))
+                    }
+                    WorkerTask::Motion(mjob) => (
+                        WorkerOutput::Motion {
+                            slot_key: mjob.slot_key,
+                            result: Err(MotionRenderRefusal::StatusRingBusy),
+                        },
+                        Some(()),
+                    ),
+                },
+                |()| Ok(()),
+            )
+            .unwrap();
+
+        let ordinary = native_at(42);
+        state.submit(job(state, &ordinary)).unwrap();
+        started_rx.recv_timeout(timeout).unwrap();
+
+        // Queue a motion slot behind the in-flight ordinary HD job, then call
+        // `invalidate_motion()` (as happens on pause/drawer/suspend/toggle).
+        let motion_key = MotionSlotKey {
+            epoch: state.scene_epoch(),
+            prev_seq: crate::interpolation::scene::TaskSeq::new(1),
+            curr_seq: crate::interpolation::scene::TaskSeq::new(2),
+            overlay_rev: crate::interpolation::scene::OverlayRevision::new(1),
+            deadline_index: 7,
+        };
+        state
+            .submit_motion(synthetic_motion_job(state, motion_key, None))
+            .expect("motion job enqueues");
+        let hd_epoch_before = state.ordinary_scene_epoch();
+        let next_motion_epoch = state.invalidate_motion();
+        assert_eq!(state.ordinary_scene_epoch(), hd_epoch_before);
+        assert_ne!(next_motion_epoch, motion_key.epoch);
+
+        // Release the in-flight ordinary HD job -> MUST still publish and be
+        // returned cleanly by `wait_for`, proving ordinary HD is never starved!
+        resume_tx.send(()).unwrap();
+        let delivered = state
+            .wait_for(&ordinary, timeout)
+            .expect("ordinary HD job MUST survive invalidate_motion()");
+        assert!(delivered.same_native_field(&ordinary));
+        assert!(state.take_motion_slot(motion_key).is_none());
         state.close();
     }
 }

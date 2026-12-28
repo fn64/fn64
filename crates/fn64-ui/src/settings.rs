@@ -315,6 +315,24 @@ pub const FRAME_RATE_TARGET_SETTING: SettingDecl = SettingDecl {
     default: SettingDefault::Enum("native"),
 };
 
+/// Built-in declarative [`SettingDecl`] for opt-in guarded 3D motion
+/// interpolation (`Off` or `Guarded3d`).
+///
+/// Strictly [`SettingScope::Presentation`]: excluded from
+/// [`simulation_settings_digest`] so toggling smooth 3D motion never alters
+/// netplay handshakes, save states, or simulation determinism.
+pub const MOTION_INTERPOLATION_SETTING: SettingDecl = SettingDecl {
+    key: "motion-interpolation",
+    label: "Smooth 3D motion",
+    description: crate::model::SMOOTH_3D_MOTION_DISCLOSURE,
+    scope: SettingScope::Presentation,
+    requires_restart: false,
+    kind: SettingKind::Enum {
+        variants: &[("off", "Off"), ("guarded-3d", "Guarded 3D")],
+    },
+    default: SettingDefault::Enum("off"),
+};
+
 /// Active value store for a title's declarative [`SettingDecl`] slice.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SettingStore {
@@ -612,6 +630,44 @@ mod tests {
         assert!(matches!(
             store.set(&FRAME_RATE_TARGET_SETTING, SettingValue::Enum("240hz".into())),
             Err(SettingValidationError::InvalidVariant { key: "frame-rate", .. })
+        ));
+    }
+
+    #[test]
+    fn motion_interpolation_setting_is_presentation_only_and_defaults_off() {
+        MOTION_INTERPOLATION_SETTING.validate_schema();
+        assert_eq!(MOTION_INTERPOLATION_SETTING.scope, SettingScope::Presentation);
+        assert!(!MOTION_INTERPOLATION_SETTING.requires_restart);
+        assert_eq!(
+            MOTION_INTERPOLATION_SETTING.default,
+            SettingDefault::Enum("off")
+        );
+
+        let decls = [DECLS[0], MOTION_INTERPOLATION_SETTING];
+        let mut store = SettingStore::new();
+        let baseline = simulation_settings_digest(&decls, &store);
+        for variant in ["off", "guarded-3d"] {
+            store
+                .set(
+                    &MOTION_INTERPOLATION_SETTING,
+                    SettingValue::Enum(variant.to_owned()),
+                )
+                .unwrap();
+            assert_eq!(
+                simulation_settings_digest(&decls, &store),
+                baseline,
+                "changing Presentation-scoped motion-interpolation to {variant} must never perturb simulation digest"
+            );
+        }
+        assert!(matches!(
+            store.set(
+                &MOTION_INTERPOLATION_SETTING,
+                SettingValue::Enum("always".into())
+            ),
+            Err(SettingValidationError::InvalidVariant {
+                key: "motion-interpolation",
+                ..
+            })
         ));
     }
 }

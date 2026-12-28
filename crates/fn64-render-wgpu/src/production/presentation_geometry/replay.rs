@@ -1165,6 +1165,7 @@ impl Bank {
         super::PublishedGeometry {
             key: self.key,
             generation: self.generation,
+            endpoint_key: super::worker::MotionEndpointKey::Bank(self.generation),
             scale,
             mode,
             seed: Arc::clone(&self.seed),

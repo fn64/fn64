@@ -442,4 +442,42 @@ controller-pak = true
         assert_eq!(video.game_resolution(), RenderResolution::Native);
         assert_eq!(fs::read_to_string(path).unwrap(), "[");
     }
+
+    #[test]
+    fn drawer_visuals_presets_never_silently_grant_motion_interpolation_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "e".repeat(64);
+        let mut video = VideoConfig {
+            rom_sha: Some(id.clone()),
+            config_dir_override: Some(dir.path().to_owned()),
+            frame_rate: FrameRateTarget::Hz120,
+            motion_interpolation: MotionInterpolation::Off,
+            ..Default::default()
+        };
+        let mut history = PresetHistory::default();
+        for choice in [
+            VisualPreset::Original,
+            VisualPreset::CrispHd,
+            VisualPreset::Crt,
+        ] {
+            history.select(&mut video, Some(choice));
+            assert_eq!(
+                video.effective_motion_interpolation(),
+                MotionInterpolation::Off,
+                "preset {choice:?} must NEVER silently enable MotionInterpolation::Guarded3d"
+            );
+        }
+        history.select(&mut video, None);
+        assert_eq!(video.effective_motion_interpolation(), MotionInterpolation::Off);
+        // Existing explicit consent is also preserved untouched by presets.
+        video.set_motion_interpolation(MotionInterpolation::Guarded3d);
+        video.save();
+        history.select(&mut video, Some(VisualPreset::CrispHd));
+        assert_eq!(
+            video.effective_motion_interpolation(),
+            MotionInterpolation::Guarded3d
+        );
+        let reloaded = VideoConfig::load_in(Some(dir.path()), None);
+        assert_eq!(reloaded.motion_interpolation, MotionInterpolation::Guarded3d);
+    }
 }

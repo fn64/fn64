@@ -37,9 +37,9 @@ pub use model::{
     CameraAspect, Capture, CaptureResolution, ControllerVisualizerState, CrtMode, DebugSnapshot,
     DisplayFilter, FrameRateCompatibility, FrameRateCompatibilityWarning, FrameRateTarget,
     GamepadNavEvent, HdrMode, HudReadout, InputSnapshot, InputVisualizerPosition,
-    InputVisualizerSnapshot, MsaaMode, N64Button, NativeMotionLimitReason, NetplayMode,
-    NetplaySnapshot, NetplayStatus, RenderResolution, SpriteFilter, StickCalibration, StickDir,
-    Tab, UiCommand, UiSnapshot, UpscaleStyle, VideoSnapshot,
+    InputVisualizerSnapshot, MotionInterpolation, MsaaMode, N64Button, NativeMotionLimitReason,
+    NetplayMode, NetplaySnapshot, NetplayStatus, RenderResolution, SpriteFilter, StickCalibration,
+    StickDir, Tab, UiCommand, UiSnapshot, UpscaleStyle, VideoSnapshot, SMOOTH_3D_MOTION_DISCLOSURE,
 };
 pub use overlay::{Overlay, UiFrame};
 pub use rom_linker::{RomLinker, RomLinkerCommand, RomLinkerFrame, RomLinkerSnapshot};
@@ -53,7 +53,7 @@ pub use scene_hooks::{
 pub use settings::{
     simulation_settings_digest, SettingDecl, SettingDefault, SettingKind, SettingScope,
     SettingStore, SettingValidationError, SettingValue, TitleSettingEntry,
-    FRAME_RATE_TARGET_SETTING,
+    FRAME_RATE_TARGET_SETTING, MOTION_INTERPOLATION_SETTING,
 };
 
 #[cfg(feature = "wgpu-renderer")]

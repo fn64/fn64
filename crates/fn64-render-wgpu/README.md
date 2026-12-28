@@ -3235,3 +3235,22 @@ parity or performance claim. This module does not modify `state.rs` or any
 other existing file besides `lib.rs`'s module registration. No WGSL
 companion: `computeLOD` is not called from any of this crate's existing WGSL
 fixtures.
+
+## Guarded 3D Motion Replay Bridge (Slice 1E)
+
+- **Depth completeness in ordinary HD gate (`src/hle/provenance.rs`):**
+  `ProvenanceBatchJoiner` tracks whether any draw in a pass had depth compare
+  enabled (`OtherMode::depth_compare_enabled()`). If depth compare was used
+  without a fresh Z clear (`DepthRegime::SharedOrAliasedZ`),
+  `replay_ops_complete` is cleared so ordinary HD replay cannot assume fresh
+  depth ownership.
+- **Unified `SceneEpoch` and worker-cached endpoints
+  (`src/production/presentation_geometry/worker.rs`,
+  `src/production/presentation_geometry/motion.rs`):**
+  `worker::Shared::scene` is the single authoritative `SceneEpoch` counter
+  shared between `HleProvenanceStore` snapshots and `submit_motion` validation;
+  toggling `set_motion_capture_enabled` or calling `invalidate_scene` bumps
+  the epoch and discards stale motion jobs atomically. `MotionEndpoints::WorkerCached`
+  resolves unmodified 2× Direct endpoints from a bounded 3-entry worker-side
+  cache without perturbing `GpuComposer`'s pool `Arc::strong_count` tracking.
+  See `docs/MOTION-QUALIFICATION.md` for V1 scope and qualification gates.

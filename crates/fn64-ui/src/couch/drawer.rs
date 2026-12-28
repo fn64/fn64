@@ -268,7 +268,7 @@ pub(super) fn draw_quick_drawer(
         hline(ui, inner, ui.cursor().top());
         ui.add_space(10.0);
 
-        // 4. Display & Latency section (real origin/main controls only — zero fake #1246).
+        // 4. Display & Latency section.
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Display & Latency")
@@ -356,6 +356,11 @@ pub(super) fn draw_quick_drawer(
                         });
                     });
                 });
+        }
+
+        if let Some(sm) = snapshot.smooth_motion {
+            ui.add_space(8.0);
+            draw_smooth_motion_card(ui, sm, commands);
         }
 
         ui.add_space(12.0);
@@ -1406,6 +1411,10 @@ fn draw_visuals_display_controls(
     if let Some(motion) = snapshot.motion {
         ui.label(motion);
     }
+    if let Some(sm) = snapshot.smooth_motion {
+        section(ui, "SMOOTH 3D MOTION");
+        draw_smooth_motion_card(ui, sm, commands);
+    }
     if let Some(latency) = snapshot.latency {
         section(ui, "LATENCY");
         if let Some(value) = segmented(
@@ -1444,6 +1453,66 @@ fn draw_visuals_display_controls(
             }
         }
     }
+}
+
+fn draw_smooth_motion_card(
+    ui: &mut Ui,
+    sm: super::model::SmoothMotionState<'_>,
+    commands: &mut Vec<CouchCommand>,
+) {
+    egui::Frame::new()
+        .fill(SURFACE_ELEVATED)
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut enabled = sm.enabled;
+            if ui
+                .checkbox(
+                    &mut enabled,
+                    RichText::new("Smooth 3D motion")
+                        .font(ui_medium(13.0))
+                        .color(TEXT),
+                )
+                .changed()
+            {
+                commands.push(CouchCommand::SetSmoothMotion(enabled));
+            }
+            ui.label(
+                RichText::new(crate::model::SMOOTH_3D_MOTION_DISCLOSURE)
+                    .font(ui_regular(11.0))
+                    .color(TEXT_MUTED),
+            );
+            if sm.enabled {
+                if sm.active {
+                    let rate_suffix = sm
+                        .distinct_scene_hz
+                        .map(|hz| format!(" · {hz} Hz scene"))
+                        .unwrap_or_default();
+                    ui.label(
+                        RichText::new(format!(
+                            "Active{rate_suffix} · Guest {} · Subframes {}",
+                            sm.guest_frames, sm.interpolated_subframes
+                        ))
+                        .font(mono_medium(11.0))
+                        .color(READY),
+                    );
+                } else if let Some(reason) = sm.inactive_reason {
+                    ui.label(
+                        RichText::new(format!("Inactive: {reason}"))
+                            .font(ui_regular(11.0))
+                            .color(BUILDING),
+                    );
+                }
+            } else if let Some(reason) = sm.inactive_reason {
+                ui.label(
+                    RichText::new(reason)
+                        .font(ui_regular(11.0))
+                        .color(TEXT_MUTED),
+                );
+            }
+        });
 }
 
 fn draw_textures_section(

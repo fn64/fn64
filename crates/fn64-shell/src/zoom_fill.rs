@@ -375,6 +375,37 @@ impl FramePresenter {
         })
     }
 
+    /// Present one resident 120 Hz motion subframe texture through the exact
+    /// same post-processing and swapchain path while leaving the presenter's
+    /// ordinary staged fallback texture (`Stage::Keep`) completely untouched.
+    pub fn render_resident_motion(
+        &mut self,
+        presenter: &mut Presenter,
+        resident: &fn64_render_wgpu::GpuComposedImage,
+        surface_size: (u32, u32),
+        video: &VideoConfig,
+    ) -> Result<PresentOutcome, PresentError> {
+        presenter.set_hdr_mode(video.effective_hdr().presentation());
+        let tex = resident.texture();
+        let size = tex.size();
+        let motion_source_size = (size.width.max(1), size.height.max(1));
+        self.chain.set_source_texture(tex);
+        self.chain
+            .set_surface_format(presenter.surface_texture_format());
+        let area = presenter.game_area(surface_size, video.frame_shape());
+        let viewport = docked_viewport(surface_size, area, motion_source_size, video);
+        let config = video.post_process_config();
+        let output_encoding = presenter.output_encoding();
+        let outcome = presenter.render_motion_subframe_with(|encoder, target, _device, _queue| {
+            self.chain
+                .encode(encoder, target, viewport, config, output_encoding);
+        });
+        // Restore ordinary staged texture binding immediately so the next
+        // ordinary present or Stage::Keep redraw samples the ordinary image.
+        self.refresh_texture(presenter);
+        outcome
+    }
+
     pub fn prepare(&mut self, presenter: &Presenter) {
         self.refresh_texture(presenter);
     }

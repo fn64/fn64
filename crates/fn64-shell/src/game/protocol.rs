@@ -60,6 +60,14 @@ pub(super) enum Stage {
     Keep,
 }
 
+/// Immutable pair token carried with [`FramePayload`] from verified HLE
+/// scanout (before the one-field HD queue so lag never stacks).
+pub(super) struct MotionPairToken {
+    pub scene_epoch: fn64_render_wgpu::interpolation::SceneEpoch,
+    pub samples: Vec<std::sync::Arc<fn64_render_wgpu::hle::HleViewSample>>,
+    pub native_field: fn64_render::PresentedPostViField,
+}
+
 /// One prepared field. Latest wins: an unconsumed frame is replaced.
 pub(super) struct FramePayload {
     pub seq: u64,
@@ -69,6 +77,9 @@ pub(super) struct FramePayload {
     /// Native VI field dimensions `(width, height)` for predicted raster and
     /// Auto display-fit scale calculations.
     pub native_source_size: (u32, u32),
+    /// Optional verified HLE view sample pair sourced from the current scanout
+    /// before the one-field `GeometryPlayback` queue (zero lag stacking).
+    pub motion_pair: Option<MotionPairToken>,
     /// Rolling HD coverage over unique guest fields while >1× is requested.
     pub hd_coverage: Option<crate::geometry_playback::HdCoverageSnapshot>,
     /// Why this field dropped back to native 1× when a higher presentation
@@ -186,6 +197,7 @@ pub(super) type VideoKey = (
     crate::video_config::SpriteFilter,
     crate::video_config::AntiAliasing,
     crate::video_config::FrameRateTarget,
+    crate::video_config::MotionInterpolation,
 );
 
 pub(super) fn video_key(video: &VideoConfig) -> VideoKey {
@@ -201,5 +213,6 @@ pub(super) fn video_key(video: &VideoConfig) -> VideoKey {
         video.effective_sprite_filter(),
         video.effective_anti_aliasing(),
         video.effective_frame_rate(),
+        video.effective_motion_interpolation(),
     )
 }

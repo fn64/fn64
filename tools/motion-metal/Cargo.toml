@@ -1,0 +1,16 @@
+[package]
+name = "fn64-motion-metal"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Standalone Slice 1F Metal trace importer, 120 Hz cadence/budget grader, and offline pixel/fiducial/HUD/cut analyzer with negative-control proofs."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+# Deliberately isolated standalone tool workspace (like tools/rdp-silicon-vectors)
+# so qualification tooling cannot perturb the main workspace lockfile.
+[workspace]

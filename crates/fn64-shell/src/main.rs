@@ -307,6 +307,29 @@ fn launch_knobs() -> Option<cli::Knobs> {
             std::process::exit(2);
         }
     }
+    #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+    if let Some(q) = knobs.qualify_motion.as_ref() {
+        if knobs.rom.is_some() || knobs.patch.is_some() || knobs.mod_profile.is_some() {
+            eprintln!(
+                "[fn64-qualify-motion] refusing external ROM, patch, or mod-profile inputs; \
+                 Slice 1F qualification accepts built-in synthetic scenes only"
+            );
+            std::process::exit(2);
+        }
+        let code = game::motion_qualification::run(&game::motion_qualification::QualifyMotionArgs {
+            mode: q.mode.clone(),
+            slice: q.slice,
+            out_dir: q.out_dir.clone(),
+            rates: q.rates.clone(),
+            fields: q.fields,
+            scale: q.scale,
+            samples: q.samples,
+            hz: q.hz,
+            runs: q.runs,
+            ssh_session: q.ssh_session,
+        });
+        std::process::exit(code);
+    }
     #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
     if knobs.debug.record_flight.is_some() {
         return Some(game::recording::isolated(knobs).unwrap_or_else(|err| {
@@ -916,6 +939,8 @@ const SHELL_BOOT_THREAD_PRIORITY: fn64_runtime::Priority = fn64_runtime::BOOTSTR
 /// unresolved `recomp_entrypoint`.
 #[cfg(any(fn64_game_linked, fn64_runtime_rom))]
 mod game {
+    #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+    pub(crate) mod motion_qualification;
     #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
     pub(crate) mod recording;
     #[cfg(fn64_game_linked)]
@@ -1890,6 +1915,7 @@ mod game {
             video.integer_scale_override = session_video.integer_scale;
             video.hdr_override = session_video.hdr;
             video.frame_rate_override = session_video.frame_rate;
+            video.motion_interpolation_override = session_video.motion_interpolation;
             video.present_mode_override = session_video.present_mode;
             crate::widescreen::initialize(identity.id());
             let flash_handle_setting = raw_title_settings
@@ -4255,6 +4281,25 @@ mod game {
                 }
             }
             let requested = self.video.effective_scale_factor();
+            // Source verified HLE motion provenance BEFORE the one-field HD
+            // `GeometryPlayback` queue so we never stack a field of lag on top
+            // of the one-frame interpolation window (§4).
+            let motion_pair = if let (Some(ctrl), Some(field)) =
+                (self.video.geometry_control.as_ref(), presented_post_vi.as_ref())
+            {
+                if ctrl.motion_capture_enabled() {
+                    let samples = ctrl.latest_motion_samples();
+                    (!samples.is_empty()).then(|| protocol::MotionPairToken {
+                        scene_epoch: ctrl.scene_epoch(),
+                        samples,
+                        native_field: field.share_native_field(),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             use crate::geometry_playback::FrameChoice;
             let selection = if requested > 1
                 && !native_diagnostic
@@ -4487,6 +4532,7 @@ mod game {
                 field_camera: self.video.field_camera,
                 staged_render_scale: self.staged_render_scale,
                 native_source_size: (self.fb_width as u32, self.fb_height as u32),
+                motion_pair,
                 hd_coverage: (requested > 1).then(|| self.geometry_playback.coverage()),
                 scale_fallback: self.staged_scale_fallback,
                 timing_sample,

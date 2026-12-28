@@ -945,10 +945,10 @@ pub enum HleReplayOp {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct HleReplayPass {
-    pub target_key: ColorTargetKey,
-    pub z_key: Option<ZBufferKey>,
+    pub(crate) target_key: ColorTargetKey,
+    pub(crate) z_key: Option<ZBufferKey>,
     pub clear_rgba: Option<[u8; 4]>,
-    pub ops: Vec<HleReplayOp>,
+    pub(crate) ops: Vec<HleReplayOp>,
     pub hud_suffix_start: Option<usize>,
     pub hud_suffix_signature: u64,
     pub estimated_bytes: usize,
@@ -991,8 +991,8 @@ pub struct PendingHlePass {
     pub task_seq: TaskSeq,
     pub ucode: KnownGraphicsUcode,
     pub ucode_digest: UcodeDigest,
-    pub target_key: ColorTargetKey,
-    pub z_key: Option<ZBufferKey>,
+    pub(crate) target_key: ColorTargetKey,
+    pub(crate) z_key: Option<ZBufferKey>,
     pub touched_ranges: Vec<PhysicalRange>,
     pub snapshot_template: FrameSnapshot,
     pub replay_pass: Arc<HleReplayPass>,
@@ -1011,8 +1011,8 @@ pub struct CommittedHlePass {
     pub write_generation: u64,
     pub ucode: KnownGraphicsUcode,
     pub ucode_digest: UcodeDigest,
-    pub target_key: ColorTargetKey,
-    pub z_key: Option<ZBufferKey>,
+    pub(crate) target_key: ColorTargetKey,
+    pub(crate) z_key: Option<ZBufferKey>,
     pub touched_ranges: Vec<PhysicalRange>,
     pub committed_target_bytes: Arc<Vec<u8>>,
     pub snapshot_template: FrameSnapshot,
@@ -1048,10 +1048,44 @@ pub struct HleViewSample {
     pub snapshot: Arc<FrameSnapshot>,
     pub replay_pass: Arc<HleReplayPass>,
     pub committed_target_bytes: Arc<Vec<u8>>,
-    pub target_key: ColorTargetKey,
+    pub(crate) target_key: ColorTargetKey,
     pub write_generation: u64,
     pub hud_suffix_signature: u64,
     pub estimated_bytes: usize,
+}
+
+impl HleViewSample {
+    /// Construct a synthetic `HleViewSample` wrapping a pre-built
+    /// [`FrameSnapshot`] for cross-crate unit tests (no GPU device required).
+    #[doc(hidden)]
+    pub fn synthetic_from_snapshot(write_generation: u64, snapshot: Arc<FrameSnapshot>) -> Self {
+        let target_key = ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalMemoryLayout::try_new(0x0080_0000)
+                .unwrap()
+                .address(0x0010_0000)
+                .unwrap(),
+            crate::targets::ColorTargetExtent::try_new(320, 240).unwrap(),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        Self {
+            snapshot,
+            replay_pass: Arc::new(HleReplayPass {
+                target_key,
+                z_key: None,
+                clear_rgba: Some([0, 0, 0, 255]),
+                ops: Vec::new(),
+                hud_suffix_start: None,
+                hud_suffix_signature: 0,
+                estimated_bytes: 0,
+            }),
+            committed_target_bytes: Arc::new(vec![0u8; 320 * 240 * 2]),
+            target_key,
+            write_generation,
+            hud_suffix_signature: 0,
+            estimated_bytes: 1024,
+        }
+    }
 }
 
 /// Bounded store of committed HLE passes and newest-two VI-associated view
@@ -1084,6 +1118,24 @@ impl HleProvenanceStore {
         self.scene_epoch
     }
 
+    /// Synchronize the store's motion `SceneEpoch` to the authoritative shared
+    /// worker motion epoch, discarding only retained motion view samples so
+    /// ordinary HD `passes` are never starved by motion toggles or suspends.
+    pub fn sync_epoch(&mut self, epoch: SceneEpoch) {
+        if self.scene_epoch != epoch {
+            self.scene_epoch = epoch;
+            self.retained_samples.clear();
+        }
+    }
+
+    /// Clear only retained motion view samples (leaving ordinary HD `passes`
+    /// intact so toggling or suspending smooth 3D motion never starves HD).
+    pub fn clear_motion_samples(&mut self) {
+        self.retained_samples.clear();
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn bump_epoch(&mut self) -> SceneEpoch {
         self.scene_epoch = SceneEpoch::new(self.scene_epoch.get().wrapping_add(1));
         self.retained_samples.clear();
@@ -1325,6 +1377,7 @@ pub(crate) struct ProvenanceBatchJoiner<'a> {
     has_feedback_or_raw: bool,
     used_primitive_depth: bool,
     used_no_depth: bool,
+    used_depth_compare: bool,
     z_aliases_color: bool,
     z_was_freshly_cleared: bool,
     mid_pass_non_primary_fill: bool,
@@ -1401,6 +1454,7 @@ impl<'a> ProvenanceBatchJoiner<'a> {
             has_feedback_or_raw: false,
             used_primitive_depth: false,
             used_no_depth: false,
+            used_depth_compare: false,
             z_aliases_color: false,
             z_was_freshly_cleared: false,
             mid_pass_non_primary_fill: false,
@@ -1715,6 +1769,9 @@ impl<'a> ProvenanceBatchJoiner<'a> {
         let mode = state.other_mode();
         if mode.primitive_depth_source() {
             self.used_primitive_depth = true;
+        }
+        if mode.depth_compare_enabled() {
+            self.used_depth_compare = true;
         }
         if cmd_z_key.is_none() {
             self.used_no_depth = true;
@@ -2349,10 +2406,17 @@ impl<'a> ProvenanceBatchJoiner<'a> {
             cpu_skinned_churn: VertexChurnPercent::ZERO,
         };
 
+        // A depth-compared draw without a fresh Z clear (`SharedOrAliasedZ`)
+        // depends on pre-existing depth bytes that `HleReplayPass` does not
+        // seed; clear `replay_ops_complete` so ordinary HD falls back safely.
+        let depth_compare_without_fresh_z =
+            self.used_depth_compare && matches!(depth_regime, DepthRegime::SharedOrAliasedZ);
+
         let replay_ops_complete = self.replay_ops_complete
             && !self.invalidated
             && !capture_limit_latched
-            && !self.multi_view_detected;
+            && !self.multi_view_detected
+            && !depth_compare_without_fresh_z;
 
         Some(PendingHlePass {
             task_seq: self.provenance.task_seq,
@@ -3267,5 +3331,125 @@ mod tests {
         );
         assert!(store.committed_pass_for_origin(0x0001_0000, |_| true).is_some());
         assert!(store.committed_pass_for_origin(0x0006_0000, |_| true).is_some());
+    }
+
+    #[test]
+    fn provenance_depth_compare_without_fresh_z_clears_ordinary_hd_completeness() {
+        let (prov, tri, (ws, we), state_z_cmp) = make_single_tri_lowered_and_raw();
+        let state_no_z_cmp = rdp_state_with_other_mode(OtherMode::from_wire(0, 0));
+        let color_key = make_color_key(0x0001_0000);
+        let z_color_key = make_color_key(0x0004_0000);
+        let z_key = make_z_key(0x0004_0000);
+        let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 320 * 4, 240 * 4);
+        let full_fill = FillRectangle::from_wire_fields(0, 0, 319 * 4, 239 * 4);
+        let fill_mode = OtherMode::from_wire(3u32 << 20, 0);
+        let tmem = HlePhysicalTmemShadow::new_zeroed();
+
+        // Case 1: Depth-compared draw WITHOUT a fresh Z clear -> SharedOrAliasedZ
+        // MUST clear `replay_ops_complete` and fail `is_complete_for_ordinary_hd()`.
+        let mut no_z_clear = ProvenanceBatchJoiner::new(&prov);
+        no_z_clear.on_fill_rect(
+            color_key,
+            fill_mode,
+            FillColor::from_wire(0x0001_0001),
+            full_fill,
+            scissor,
+            false,
+        );
+        no_z_clear.on_raw_triangle(
+            ws,
+            we,
+            color_key,
+            Some(z_key),
+            &tri,
+            &state_z_cmp,
+            &tmem,
+            scissor,
+            false,
+        );
+        let pending_no_z = no_z_clear.finish(1, 1).expect("pending pass");
+        assert_eq!(
+            pending_no_z.snapshot_template.camera_key.depth_regime,
+            DepthRegime::SharedOrAliasedZ
+        );
+        assert!(
+            !pending_no_z.replay_ops_complete,
+            "depth-compared draw without fresh Z clear MUST clear replay_ops_complete"
+        );
+        let mut store = HleProvenanceStore::new();
+        store.publish_committed(pending_no_z, Arc::new(vec![0u8; 320 * 240 * 2]));
+        let committed_no_z = store
+            .committed_pass_for_origin(0x0001_0000, |_| true)
+            .expect("committed");
+        assert!(
+            !committed_no_z.is_complete_for_ordinary_hd(),
+            "ordinary HD gate MUST refuse HLE pass with depth compare and SharedOrAliasedZ"
+        );
+
+        // Case 2 (control): Same depth-compared draw WITH fresh Z clear -> complete.
+        let mut with_z_clear = ProvenanceBatchJoiner::new(&prov);
+        with_z_clear.on_fill_rect(
+            z_color_key,
+            fill_mode,
+            FillColor::from_wire(0xfffc_fffc),
+            full_fill,
+            scissor,
+            false,
+        );
+        with_z_clear.on_fill_rect(
+            color_key,
+            fill_mode,
+            FillColor::from_wire(0x0001_0001),
+            full_fill,
+            scissor,
+            false,
+        );
+        with_z_clear.on_raw_triangle(
+            ws,
+            we,
+            color_key,
+            Some(z_key),
+            &tri,
+            &state_z_cmp,
+            &tmem,
+            scissor,
+            false,
+        );
+        let pending_with_z = with_z_clear.finish(1, 1).expect("pending pass");
+        assert!(matches!(
+            pending_with_z.snapshot_template.camera_key.depth_regime,
+            DepthRegime::FreshClearedZBuffer { clear_value: 0xfffc }
+        ));
+        assert!(pending_with_z.replay_ops_complete);
+        store.publish_committed(pending_with_z, Arc::new(vec![0u8; 320 * 240 * 2]));
+        let committed_with_z = store
+            .committed_pass_for_origin(0x0001_0000, |_| true)
+            .expect("committed");
+        assert!(committed_with_z.is_complete_for_ordinary_hd());
+
+        // Case 3 (discrimination): Draw with depth_compare OFF and no Z clear does
+        // not read unseeded depth bytes -> replay_ops_complete stays true.
+        let mut no_cmp = ProvenanceBatchJoiner::new(&prov);
+        no_cmp.on_fill_rect(
+            color_key,
+            fill_mode,
+            FillColor::from_wire(0x0001_0001),
+            full_fill,
+            scissor,
+            false,
+        );
+        no_cmp.on_raw_triangle(
+            ws,
+            we,
+            color_key,
+            Some(z_key),
+            &tri,
+            &state_no_z_cmp,
+            &tmem,
+            scissor,
+            false,
+        );
+        let pending_no_cmp = no_cmp.finish(1, 1).expect("pending pass");
+        assert!(pending_no_cmp.replay_ops_complete);
     }
 }

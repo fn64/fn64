@@ -2386,3 +2386,97 @@ fn floating_f1_quick_drawer_gamepad_nav_focuses_resume_activates_controls_and_cl
         "second B at root closes the Quick Drawer"
     );
 }
+
+#[test]
+fn visuals_tab_smooth_3d_motion_toggle_discloses_latency_and_truthful_inactive_reason() {
+    use crate::couch::SmoothMotionState;
+    let mut ui = CouchUi::new();
+    ui.select_drawer_tab(DrawerTab::VisualsAndMods);
+
+    let snap_off = GameSnapshot {
+        smooth_motion: Some(SmoothMotionState {
+            enabled: false,
+            active: false,
+            inactive_reason: None,
+            guest_frames: 60,
+            interpolated_subframes: 0,
+            distinct_scene_hz: None,
+        }),
+        ..game()
+    };
+    let frame_off = game_frame(&mut ui, &snap_off);
+    assert!(label(&frame_off, "Smooth 3D motion").is_some());
+    assert!(
+        frame_off.full_output.shapes.iter().any(|c| matches!(
+            &c.shape,
+            egui::Shape::Text(t) if t.galley.text().contains("17–50 ms")
+        )),
+        "Visuals & Mods must disclose the 17–50 ms visual latency"
+    );
+    click(&mut ui, &frame_off, "Smooth 3D motion");
+    assert_eq!(
+        game_frame(&mut ui, &snap_off).commands,
+        [CouchCommand::SetSmoothMotion(true)]
+    );
+
+    let snap_inactive = GameSnapshot {
+        smooth_motion: Some(SmoothMotionState {
+            enabled: true,
+            active: false,
+            inactive_reason: Some("Requires 120 Hz target (currently Native)"),
+            guest_frames: 60,
+            interpolated_subframes: 0,
+            distinct_scene_hz: None,
+        }),
+        ..game()
+    };
+    let frame_inactive = game_frame(&mut ui, &snap_inactive);
+    assert!(
+        frame_inactive.full_output.shapes.iter().any(|c| matches!(
+            &c.shape,
+            egui::Shape::Text(t) if t.galley.text().contains("Inactive: Requires 120 Hz target")
+        )),
+        "enabled-but-inactive state must display the truthful inactive reason"
+    );
+
+    let snap_active = GameSnapshot {
+        smooth_motion: Some(SmoothMotionState {
+            enabled: true,
+            active: true,
+            inactive_reason: None,
+            guest_frames: 30,
+            interpolated_subframes: 90,
+            distinct_scene_hz: Some(30),
+        }),
+        ..game()
+    };
+    let frame_active = game_frame(&mut ui, &snap_active);
+    assert!(
+        frame_active.full_output.shapes.iter().any(|c| matches!(
+            &c.shape,
+            egui::Shape::Text(t)
+                if t.galley.text().contains("Active · 30 Hz scene · Guest 30 · Subframes 90")
+        )),
+        "active state must report guest frames and interpolated subframes separately"
+    );
+
+    // Floating F1 Quick Drawer also exposes the Obsidian Smooth 3D motion card
+    // inside Display & Latency with the exact latency disclosure and toggle.
+    let mut quick_ui = CouchUi::new();
+    quick_ui.set_drawer_open(false);
+    quick_ui.set_quick_drawer_open(true);
+    let quick_frame = game_frame(&mut quick_ui, &snap_off);
+    assert!(label(&quick_frame, "Smooth 3D motion").is_some());
+    assert!(
+        quick_frame.full_output.shapes.iter().any(|c| matches!(
+            &c.shape,
+            egui::Shape::Text(t) if t.galley.text().contains("17–50 ms")
+        )),
+        "Floating F1 Quick Drawer must disclose the 17–50 ms visual latency"
+    );
+    click(&mut quick_ui, &quick_frame, "Smooth 3D motion");
+    assert_eq!(
+        game_frame(&mut quick_ui, &snap_off).commands,
+        [CouchCommand::SetSmoothMotion(true)]
+    );
+}

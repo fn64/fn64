@@ -1108,6 +1108,71 @@ impl Presenter {
         }
         Ok(outcome)
     }
+
+    /// Submit one interpolated resident motion subframe without modifying
+    /// `self.texture` or `self.staged` (preserving the ordinary fallback image
+    /// for `Stage::Keep` and instant snap recovery). Honors `PresentOutcome::Skipped`,
+    /// occlusion, and swapchain reconfiguration identically to [`Self::render_with`].
+    pub(crate) fn render_motion_subframe_with<F>(
+        &mut self,
+        encode: F,
+    ) -> Result<PresentOutcome, PresentError>
+    where
+        F: FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView, &wgpu::Device, &wgpu::Queue),
+    {
+        if self.occluded {
+            return Ok(PresentOutcome::Skipped);
+        }
+        if matches!(
+            &self.surface,
+            SurfaceAccess::Blocking {
+                needs_reconfigure: true,
+                ..
+            }
+        ) {
+            self.configure_surface();
+        }
+        let acquisition = match &self.surface {
+            SurfaceAccess::Blocking {
+                needs_reconfigure: true,
+                ..
+            } => wgpu::CurrentSurfaceTexture::Timeout,
+            SurfaceAccess::Blocking { surface, .. } => {
+                acquisition::acquire_surface(surface, &self.device)
+            }
+            SurfaceAccess::Nonblocking(worker) => match worker.take_or_request()? {
+                Some(frame) => frame,
+                None => return Ok(PresentOutcome::Skipped),
+            },
+        };
+        let mut reconfigure = false;
+        let outcome = render_acquired(
+            acquisition,
+            || reconfigure = true,
+            |surface_texture| {
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("fn64 motion subframe encoder"),
+                        });
+                let view = surface_texture
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                encode(&mut encoder, &view, &self.device, &self.queue);
+                self.queue.submit(std::iter::once(encoder.finish()));
+                self.queue.present(surface_texture);
+            },
+        )?;
+        if reconfigure {
+            self.configure_surface();
+        }
+        if outcome.submitted() {
+            if let SurfaceAccess::Nonblocking(worker) = &self.surface {
+                worker.prefetch();
+            }
+        }
+        Ok(outcome)
+    }
 }
 
 pub(crate) fn read_texture_rgba8(

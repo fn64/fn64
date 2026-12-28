@@ -46,8 +46,9 @@ use crate::aot_policy::BesideGame;
 use crate::audio_config::LatencyPreset;
 use crate::netplay::{NetplayCliRaw, NetplayConfig, NetplayConfigError};
 use crate::video_config::{
-    AntiAliasing, CameraAspect, CrtMode, DisplayFilter, FrameRateTarget, HdrMode, MsaaMode,
-    PresentModePreference, RenderResolution, SpriteFilter, UpscaleStyle,
+    AntiAliasing, CameraAspect, CrtMode, DisplayFilter, FrameRateTarget, HdrMode,
+    MotionInterpolation, MsaaMode, PresentModePreference, RenderResolution, SpriteFilter,
+    UpscaleStyle,
 };
 use clap::Parser;
 
@@ -400,6 +401,12 @@ pub struct Cli {
     #[arg(long, value_enum, value_name = "TARGET")]
     pub frame_rate: Option<FrameRateTarget>,
 
+    /// Explicit opt-in guarded 3D motion interpolation (`off` or `guarded-3d`).
+    /// Defaults to `off` even when `--frame-rate 120hz` is set; adds one game
+    /// frame (17–50 ms) of visual delay while keeping audio and input live.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub motion_interpolation: Option<MotionInterpolation>,
+
     /// Isolate the cost of the pump clocks in a same-build experiment.
     #[arg(long, value_enum, hide = true, conflicts_with = "perf_report")]
     pub perf_probe: Option<PerfProbe>,
@@ -594,6 +601,44 @@ pub struct Cli {
     /// app passes it when it starts a room's match.
     #[arg(long, value_name = "SOCKET_ADDR", requires = "session")]
     pub room_link: Option<SocketAddr>,
+
+    /// Feature-gated Slice 1F automated motion qualification mode
+    /// (`synthetic`, `isolation`, or `metal`). Never accepts external ROM paths.
+    #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+    #[arg(long, hide = true, value_name = "MODE")]
+    pub qualify_motion: Option<String>,
+
+    #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+    #[arg(long, hide = true, value_name = "DIR")]
+    pub qualify_motion_out: Option<PathBuf>,
+
+    #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+    #[arg(long, hide = true, value_name = "RATES")]
+    pub qualify_motion_rates: Option<String>,
+
+    #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+    #[arg(long, hide = true, value_name = "FIELDS")]
+    pub qualify_motion_fields: Option<u64>,
+
+    #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+    #[arg(long, hide = true, value_name = "SLICE")]
+    pub qualify_motion_slice: Option<u32>,
+
+    #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+    #[arg(long, hide = true, value_name = "SCALE")]
+    pub qualify_motion_scale: Option<u32>,
+
+    #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+    #[arg(long, hide = true, value_name = "SAMPLES")]
+    pub qualify_motion_samples: Option<u32>,
+
+    #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+    #[arg(long, hide = true, value_name = "HZ")]
+    pub qualify_motion_hz: Option<u32>,
+
+    #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+    #[arg(long, hide = true, value_name = "RUNS")]
+    pub qualify_motion_runs: Option<u32>,
 }
 
 /// The on-disk `fn64.toml`. Every field is optional: an absent field falls
@@ -703,6 +748,8 @@ pub struct FileGameConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_rate: Option<FrameRateTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_interpolation: Option<MotionInterpolation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overscan: Option<u32>,
     /// Declarative per-title `SettingDecl` overrides (`key = value`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -722,6 +769,7 @@ impl FileGameConfig {
             && self.integer_scale.is_none()
             && self.hdr.is_none()
             && self.frame_rate.is_none()
+            && self.motion_interpolation.is_none()
             && self.overscan.is_none()
             && self.settings.is_empty()
     }
@@ -789,6 +837,8 @@ pub struct FileVideo {
     pub hdr: Option<HdrMode>,
     #[serde(default)]
     pub frame_rate: Option<FrameRateTarget>,
+    #[serde(default)]
+    pub motion_interpolation: Option<MotionInterpolation>,
     #[serde(default)]
     pub present_mode: Option<PresentModePreference>,
     #[serde(default)]
@@ -1133,6 +1183,24 @@ pub struct Knobs {
     pub audio_cli_latency_preset: Option<LatencyPreset>,
     /// Path of the `fn64.toml` file loaded during process startup, if any.
     pub config_source_path: Option<PathBuf>,
+    /// Feature-gated Slice 1F synthetic motion qualification request.
+    #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+    pub qualify_motion: Option<QualifyMotionCli>,
+}
+
+#[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualifyMotionCli {
+    pub mode: String,
+    pub out_dir: PathBuf,
+    pub rates: Vec<u32>,
+    pub fields: u64,
+    pub slice: u32,
+    pub scale: u32,
+    pub samples: u32,
+    pub hz: u32,
+    pub runs: u32,
+    pub ssh_session: bool,
 }
 
 impl PartialEq for Knobs {
@@ -1264,6 +1332,8 @@ pub struct VideoKnobs {
     pub hdr: Option<HdrMode>,
     /// A session override for the saved Presentation-only frame rate target.
     pub frame_rate: Option<FrameRateTarget>,
+    /// A session override for opt-in guarded 3D motion interpolation.
+    pub motion_interpolation: Option<MotionInterpolation>,
     /// A session override for the swapchain present mode preference.
     pub present_mode: Option<PresentModePreference>,
     /// `None` means `screenshot::resolve_dir`'s own default.
@@ -1449,6 +1519,7 @@ impl Default for Knobs {
                 integer_scale: None,
                 hdr: None,
                 frame_rate: None,
+                motion_interpolation: None,
                 present_mode: None,
                 screenshot_dir: None,
             },
@@ -1507,11 +1578,14 @@ impl Default for Knobs {
                 integer_scale: None,
                 hdr: None,
                 frame_rate: None,
+                motion_interpolation: None,
                 present_mode: None,
                 screenshot_dir: None,
             },
             audio_cli_latency_preset: None,
             config_source_path: None,
+            #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+            qualify_motion: None,
         }
     }
 }
@@ -1975,6 +2049,9 @@ impl Knobs {
             if cli.frame_rate.is_some() {
                 entry.frame_rate = None;
             }
+            if cli.motion_interpolation.is_some() {
+                entry.motion_interpolation = None;
+            }
             if cli.overscan.is_some() {
                 entry.overscan = None;
             }
@@ -2045,6 +2122,9 @@ impl Knobs {
                 integer_scale: cli.integer_scale.or(file.video.integer_scale),
                 hdr: cli.hdr.or(file.video.hdr),
                 frame_rate: cli.frame_rate.or(file.video.frame_rate),
+                motion_interpolation: cli
+                    .motion_interpolation
+                    .or(file.video.motion_interpolation),
                 present_mode: cli.present_mode.or(file.video.present_mode),
                 screenshot_dir,
             },
@@ -2133,11 +2213,39 @@ impl Knobs {
                 integer_scale: cli.integer_scale,
                 hdr: cli.hdr,
                 frame_rate: cli.frame_rate,
+                motion_interpolation: cli.motion_interpolation,
                 present_mode: cli.present_mode,
                 screenshot_dir: cli_screenshot_dir,
             },
             audio_cli_latency_preset: cli.latency_preset,
             config_source_path: None,
+            #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+            qualify_motion: cli.qualify_motion.map(|mode| {
+                let rates = cli
+                    .qualify_motion_rates
+                    .as_deref()
+                    .map(|raw| {
+                        raw.split(',')
+                            .filter_map(|s| s.trim().parse::<u32>().ok())
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| vec![20, 30, 60, 25, 50]);
+                QualifyMotionCli {
+                    mode,
+                    out_dir: cli
+                        .qualify_motion_out
+                        .unwrap_or_else(|| PathBuf::from(".")),
+                    rates,
+                    fields: cli.qualify_motion_fields.unwrap_or(600),
+                    slice: cli.qualify_motion_slice.unwrap_or(1),
+                    scale: cli.qualify_motion_scale.unwrap_or(2),
+                    samples: cli.qualify_motion_samples.unwrap_or(1),
+                    hz: cli.qualify_motion_hz.unwrap_or(120),
+                    runs: cli.qualify_motion_runs.unwrap_or(3),
+                    ssh_session: env_os("SSH_CONNECTION").is_some(),
+                }
+            }),
         })
     }
 
@@ -2162,6 +2270,9 @@ impl Knobs {
             integer_scale: game.integer_scale.or(self.video.integer_scale),
             hdr: game.hdr.or(self.video.hdr),
             frame_rate: game.frame_rate.or(self.video.frame_rate),
+            motion_interpolation: game
+                .motion_interpolation
+                .or(self.video.motion_interpolation),
             present_mode: self.video.present_mode,
             screenshot_dir: self.video.screenshot_dir.clone(),
         }
@@ -2206,6 +2317,9 @@ impl Knobs {
                 overrides.integer_scale = overrides.integer_scale.or(game.integer_scale);
                 overrides.hdr = overrides.hdr.or(game.hdr);
                 overrides.frame_rate = overrides.frame_rate.or(game.frame_rate);
+                overrides.motion_interpolation = overrides
+                    .motion_interpolation
+                    .or(game.motion_interpolation);
                 overrides.overscan = overrides.overscan.or(game.overscan);
             }
             overrides
@@ -2724,6 +2838,11 @@ impl Knobs {
             let frame_rate = toml::Value::try_from(frame_rate).expect("serialize frame-rate");
             out.push_str(&format!("frame-rate = {frame_rate}\n"));
         }
+        if let Some(motion) = self.video.motion_interpolation {
+            let motion =
+                toml::Value::try_from(motion).expect("serialize motion-interpolation");
+            out.push_str(&format!("motion-interpolation = {motion}\n"));
+        }
         if let Some(present_mode) = self.video.present_mode {
             let present_mode =
                 toml::Value::try_from(present_mode).expect("serialize present-mode");
@@ -2843,6 +2962,11 @@ impl Knobs {
             if let Some(frame_rate) = game.frame_rate {
                 let v = toml::Value::try_from(frame_rate).expect("serialize game frame-rate");
                 out.push_str(&format!("frame-rate = {v}\n"));
+            }
+            if let Some(motion) = game.motion_interpolation {
+                let v = toml::Value::try_from(motion)
+                    .expect("serialize game motion-interpolation");
+                out.push_str(&format!("motion-interpolation = {v}\n"));
             }
             if let Some(px) = game.overscan {
                 out.push_str(&format!("overscan = {px}\n"));
@@ -3057,6 +3181,11 @@ pub fn import_legacy_configs_once_checked(
         v.insert(
             "frame-rate".into(),
             toml::Value::try_from(legacy.frame_rate).expect("serialize frame-rate"),
+        );
+        v.insert(
+            "motion-interpolation".into(),
+            toml::Value::try_from(legacy.motion_interpolation)
+                .expect("serialize motion-interpolation"),
         );
         root.insert("video".into(), toml::Value::Table(v));
         for (sha, cam) in legacy.game_cameras {
@@ -5342,5 +5471,48 @@ present-mode = "mailbox"
             );
             assert_eq!(k.check_launch_mode(), Err(expected), "{flag}");
         }
+    }
+
+    #[test]
+    fn motion_interpolation_cli_and_per_game_precedence_and_120hz_does_not_enable() {
+        // `--frame-rate 120hz` alone NEVER silently enables motion interpolation.
+        let hz120_only = Knobs::resolve(
+            Cli::parse_from(["fn64", "--frame-rate", "120hz"]),
+            None,
+            |_| None,
+        );
+        assert_eq!(
+            hz120_only.video.frame_rate,
+            Some(crate::video_config::FrameRateTarget::Hz120)
+        );
+        assert_eq!(hz120_only.video.motion_interpolation, None);
+
+        // Precedence: CLI > [game.<sha>] > [video].
+        let sha = "a".repeat(64);
+        let toml_text = format!(
+            "[video]\nframe-rate = \"120hz\"\nmotion-interpolation = \"off\"\n\
+             [game.\"{sha}\"]\nmotion-interpolation = \"guarded-3d\"\n"
+        );
+        let file: FileConfig = toml::from_str(&toml_text).expect("parse fn64.toml");
+        let from_file = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None);
+        assert_eq!(
+            from_file.video.motion_interpolation,
+            Some(crate::video_config::MotionInterpolation::Off)
+        );
+        assert_eq!(
+            from_file.video_for_game(&sha).motion_interpolation,
+            Some(crate::video_config::MotionInterpolation::Guarded3d)
+        );
+
+        let file2: FileConfig = toml::from_str(&toml_text).expect("parse fn64.toml");
+        let cli_wins = Knobs::resolve(
+            Cli::parse_from(["fn64", "--motion-interpolation", "off"]),
+            Some(file2),
+            |_| None,
+        );
+        assert_eq!(
+            cli_wins.video_for_game(&sha).motion_interpolation,
+            Some(crate::video_config::MotionInterpolation::Off)
+        );
     }
 }

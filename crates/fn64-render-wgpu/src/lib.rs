@@ -305,10 +305,12 @@ pub use post_process::{
 #[doc(hidden)]
 pub use production::renderer_state_shape;
 pub use production::{
-    task_cpu_phase_running_totals, GeometryTraceSelect, GpuComposedImage, PresentationComposeMode,
+    task_cpu_phase_running_totals, GeometryTraceSelect, GpuComposedImage, MotionEndpointKey,
+    MotionEndpoints,
+    MotionRenderRefusal, MotionSlotKey, MotionSlotRequest, PresentationComposeMode,
     PresentationFallbackDiagnostic, PresentationGeometryControl, PresentationGeometryScale,
-    PresentationMsaa, PresentationSpriteFilter, TaskCpuPhaseRunningTotals, WgpuBackend,
-    WgpuBackendConstructionError,
+    PresentationMsaa, PresentationSpriteFilter, TaskCpuPhaseRunningTotals, VramBudgetSnapshot,
+    WgpuBackend, WgpuBackendConstructionError,
 };
 #[cfg(test)]
 pub(crate) use raw_dpc::{

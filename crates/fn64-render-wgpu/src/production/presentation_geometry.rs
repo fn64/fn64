@@ -21,7 +21,24 @@ pub(crate) fn detail_tables_for_test(
 pub use gpu_compose::GpuComposedImage;
 #[cfg(all(test, feature = "host-gpu-tests"))]
 pub(crate) use gpu_compose::GpuComposer;
+pub use motion::{MotionRenderRefusal, MotionSlotKey, VramBudgetSnapshot};
 pub use trace::SelectRow as GeometryTraceSelect;
+pub use worker::{MotionEndpointKey, MotionEndpoints};
+
+/// Public submission descriptor for one optional 120 Hz motion scratch slot on
+/// the presentation geometry worker.
+pub struct MotionSlotRequest {
+    pub slot_key: MotionSlotKey,
+    pub pair: Arc<crate::interpolation::PlannedPair>,
+    pub prev_sample: Arc<crate::hle::provenance::HleViewSample>,
+    pub curr_sample: Arc<crate::hle::provenance::HleViewSample>,
+    pub endpoints: MotionEndpoints,
+    pub native: fn64_render::PresentedPostViField,
+    pub alpha: crate::interpolation::RationalAlpha,
+    pub scale: PresentationGeometryScale,
+    pub msaa: PresentationMsaa,
+    pub force_full_reconstruct: bool,
+}
 
 use super::WgpuBackend;
 use crate::targets::ResidentColorTarget;
@@ -472,8 +489,9 @@ impl PresentationGeometryControl {
 
     /// Opt-in HLE 3D transform provenance capture for Tier 4 120 Hz motion
     /// interpolation (default `false` — zero lowering overhead when off).
-    /// Toggling capture bumps `motion_capture_generation` so any previously
-    /// retained provenance is cleared and cannot bridge across disabled gaps.
+    /// Toggling capture bumps `motion_capture_generation` and advances ONLY
+    /// the dedicated `motion_epoch` (never the ordinary-HD scene epoch) so
+    /// stale motion slots are discarded immediately without starving ordinary HD.
     pub fn set_motion_capture_enabled(&self, enabled: bool) {
         let prev = self
             .0
@@ -483,11 +501,106 @@ impl PresentationGeometryControl {
             self.0
                 .motion_capture_generation
                 .fetch_add(1, Ordering::AcqRel);
+            let _ = self.0.invalidate_motion();
         }
     }
 
     pub fn motion_capture_enabled(&self) -> bool {
         self.0.motion_capture_enabled.load(Ordering::Acquire)
+    }
+
+    /// Current authoritative motion `SceneEpoch` shared by HLE provenance
+    /// publication and the presentation geometry worker's motion slot queue.
+    pub fn scene_epoch(&self) -> crate::interpolation::SceneEpoch {
+        self.0.scene_epoch()
+    }
+
+    /// Ordinary-HD scene epoch counter (unchanged by motion-only invalidation).
+    pub fn ordinary_scene_epoch(&self) -> u64 {
+        self.0.ordinary_scene_epoch()
+    }
+
+    /// Advance BOTH ordinary-HD scene epoch and motion epoch (use ONLY on
+    /// scale/device/ordinary-HD resets).
+    pub fn invalidate_scene(&self) -> crate::interpolation::SceneEpoch {
+        self.0.invalidate_scene()
+    }
+
+    /// Motion-only invalidation (toggle, suspend, pause/drawer/netplay/pressure):
+    /// discards queued/ready motion slots and retained view samples WITHOUT
+    /// touching ordinary-HD scene epoch, ordinary HD worker jobs, or committed
+    /// HLE passes.
+    pub fn invalidate_motion(&self) -> crate::interpolation::SceneEpoch {
+        self.0.invalidate_motion()
+    }
+
+    /// Latest verified VI-associated HLE view samples (at most 2 distinct
+    /// scenes) belonging to the current `SceneEpoch`, or empty when capture is
+    /// disabled.
+    pub fn latest_motion_samples(&self) -> Vec<Arc<crate::hle::provenance::HleViewSample>> {
+        self.0.latest_motion_samples()
+    }
+
+    /// Update whether live 120 Hz interior sub-frame re-rendering is currently
+    /// active (`SubframeInterpolationState::Active` ONLY after a real interior
+    /// sample has been submitted).
+    pub fn set_subframe_interpolation_state(
+        &self,
+        state: crate::interpolation::SubframeInterpolationState,
+    ) {
+        self.0.interpolation.set_subframe_interpolation_state(state);
+    }
+
+    /// Submit one replaceable 120 Hz motion scratch slot request to the
+    /// presentation geometry worker. Rejects stale epochs immediately.
+    pub fn submit_motion_slot(
+        &self,
+        request: MotionSlotRequest,
+    ) -> Result<(), MotionRenderRefusal> {
+        let current_epoch = self.0.epoch();
+        if request.slot_key.epoch != self.0.scene_epoch() {
+            return Err(MotionRenderRefusal::StaleEpoch);
+        }
+        let job = worker::MotionJob {
+            epoch: current_epoch,
+            slot_key: request.slot_key,
+            pair: request.pair,
+            prev_sample: request.prev_sample,
+            curr_sample: request.curr_sample,
+            endpoints: request.endpoints,
+            native: request.native,
+            alpha: request.alpha,
+            scale: request.scale,
+            msaa: request.msaa,
+            force_full_reconstruct: request.force_full_reconstruct,
+        };
+        self.0.submit_motion(job)?;
+        let shared = Arc::clone(&self.0);
+        self.0
+            .ensure_worker_started(move || {
+                (
+                    Box::new(worker_renderer(shared)),
+                    Box::new(gpu_compose::Submission::retire),
+                )
+            })
+            .map_err(|err| MotionRenderRefusal::GpuRenderFailed(format!("{err:?}")))?;
+        Ok(())
+    }
+
+    /// Non-blocking take of a completed motion scratch image matching
+    /// `slot_key` and the current worker epoch.
+    pub fn take_motion_slot(
+        &self,
+        slot_key: MotionSlotKey,
+    ) -> Option<Result<Arc<GpuComposedImage>, MotionRenderRefusal>> {
+        self.0.take_motion_slot(slot_key)
+    }
+
+    /// Bounded non-consuming wait until queued and running worker jobs finish
+    /// (qualification and test synchronization only; never call on live window ticks).
+    #[doc(hidden)]
+    pub fn wait_until_worker_idle(&self, timeout: std::time::Duration) -> bool {
+        self.0.wait_until_worker_idle(timeout)
     }
 
     /// Presentation-only target frame rate (`Native`, `30 Hz`, `60 Hz`, `120 Hz`)
@@ -780,7 +893,6 @@ pub(super) struct CommittedGeometry {
     observed_capture_generation: u64,
     last_refusal: Refusal,
     last_diagnostic: PresentationFallbackDiagnostic,
-    worker_started: bool,
     previous_eligible: bool,
 }
 
@@ -819,7 +931,6 @@ impl LiveGeometry {
                 .load(Ordering::Acquire),
             last_refusal: Refusal::default(),
             last_diagnostic: PresentationFallbackDiagnostic::AwaitingPublishedTarget,
-            worker_started: false,
             previous_eligible: false,
         }
     }
@@ -895,6 +1006,7 @@ impl DrawInputs {
 struct PublishedGeometry {
     key: ColorTargetKey,
     generation: u64,
+    endpoint_key: worker::MotionEndpointKey,
     scale: PresentationGeometryScale,
     mode: PresentationComposeMode,
     seed: Arc<Vec<u8>>,
@@ -1037,7 +1149,8 @@ impl CommittedGeometry {
         let stamp = request.map(|(stamp, _)| stamp);
         if self.stamp != stamp {
             self.histories.clear();
-            self.hle_provenance.bump_epoch();
+            let epoch = self.control.0.invalidate_scene();
+            self.hle_provenance.sync_epoch(epoch);
             self.last_refusal = Refusal::AwaitingPublishedTarget;
             self.last_diagnostic = PresentationFallbackDiagnostic::AwaitingPublishedTarget;
             self.stamp = stamp;
@@ -1060,17 +1173,25 @@ impl CommittedGeometry {
     }
 
     pub(in crate::production) fn sync_capture_generation(&mut self) {
+        let shared_epoch = self.control.0.scene_epoch();
         let gen = self
             .control
             .0
             .motion_capture_generation
             .load(Ordering::Acquire);
+        if !self.control.motion_capture_enabled() {
+            self.observed_capture_generation = gen;
+            if !self.hle_provenance.is_empty() {
+                self.hle_provenance.clear();
+            }
+            self.hle_provenance.sync_epoch(shared_epoch);
+            return;
+        }
+        self.hle_provenance.sync_epoch(shared_epoch);
         if self.observed_capture_generation != gen {
             self.observed_capture_generation = gen;
-            self.hle_provenance.clear();
-            self.hle_provenance.bump_epoch();
-        } else if !self.control.motion_capture_enabled() && !self.hle_provenance.is_empty() {
-            self.hle_provenance.clear();
+            self.hle_provenance.clear_motion_samples();
+            self.hle_provenance.sync_epoch(self.control.0.scene_epoch());
         }
     }
 
@@ -1518,6 +1639,7 @@ fn published_geometry_from_hle_pass(
     PublishedGeometry {
         key,
         generation: pass.write_generation,
+        endpoint_key: worker::MotionEndpointKey::Hle(pass.write_generation),
         scale,
         mode,
         seed,
@@ -1618,6 +1740,9 @@ impl CommittedGeometry {
             is_interlaced_serrated,
             cpu_overlay_dirty.is_some(),
         );
+        self.control
+            .0
+            .publish_motion_samples(self.hle_provenance.retained_samples());
         Some(Ok((pass, cpu_overlay_dirty)))
     }
 
@@ -1792,7 +1917,8 @@ impl CommittedGeometry {
                         | Refusal::UnsupportedScanout
                 );
                 if self.previous_eligible && invalidates_scene {
-                    control.0.invalidate_scene();
+                    let epoch = control.0.invalidate_scene();
+                    self.hle_provenance.sync_epoch(epoch);
                     self.previous_eligible = false;
                 }
                 return reason;
@@ -1802,18 +1928,18 @@ impl CommittedGeometry {
         if let Err(reason) = control.0.submit(job) {
             return reason;
         }
-        if !self.worker_started {
-            if let Err(reason) = control.0.start_fenced_tasks(
-                worker_renderer(Arc::clone(&control.0)),
-                gpu_compose::Submission::retire,
-            ) {
-                control
-                    .0
-                    .record_fallback(PresentationFallbackDiagnostic::WorkerUnavailable);
-                control.0.close();
-                return reason;
-            }
-            self.worker_started = true;
+        let shared = Arc::clone(&control.0);
+        if let Err(reason) = control.0.ensure_worker_started(move || {
+            (
+                Box::new(worker_renderer(shared)),
+                Box::new(gpu_compose::Submission::retire),
+            )
+        }) {
+            control
+                .0
+                .record_fallback(PresentationFallbackDiagnostic::WorkerUnavailable);
+            control.0.close();
+            return reason;
         }
         Refusal::Pending
     }
@@ -1961,10 +2087,18 @@ fn worker_renderer(
     let mut composer: Option<gpu_compose::GpuComposer> = None;
     let mut cache = RasterCache::default();
     let mut motion_renderer = motion::MotionScratchRenderer::default();
+    // Newest 3 unmodified ordinary 2x Direct GPU endpoints retained on the
+    // worker for the active scene epoch while motion capture is enabled.
+    let mut motion_endpoints: std::collections::VecDeque<(
+        worker::Epoch,
+        worker::MotionEndpointKey,
+        Arc<GpuComposedImage>,
+    )> = std::collections::VecDeque::with_capacity(4);
     move |task| match task {
         worker::WorkerTask::Motion(mjob) => {
             let slot_key = mjob.slot_key;
             let mut submission = None;
+            motion_endpoints.retain(|(ep, _, _)| *ep == mjob.epoch);
             let result = (|| -> Result<Arc<GpuComposedImage>, motion::MotionRenderRefusal> {
                 let pipeline = pipe
                     .get_or_insert_with(|| open_worker_pipeline(&shared))
@@ -1986,7 +2120,22 @@ fn worker_renderer(
                     .flatten()
                     .map_or(0..mjob.native.width(), crate::vi_scanout::visible_columns);
                 let (prev_endpoint, curr_endpoint) = match &mjob.endpoints {
-                    worker::MotionEndpoints::Resident { prev, curr } => (prev, curr),
+                    worker::MotionEndpoints::Resident { prev, curr } => {
+                        (Arc::clone(prev), Arc::clone(curr))
+                    }
+                    worker::MotionEndpoints::WorkerCached { prev_key, curr_key } => {
+                        let prev = motion_endpoints
+                            .iter()
+                            .find(|(ep, key, _)| *ep == mjob.epoch && *key == *prev_key)
+                            .map(|(_, _, img)| Arc::clone(img))
+                            .ok_or(motion::MotionRenderRefusal::EndpointUnavailable)?;
+                        let curr = motion_endpoints
+                            .iter()
+                            .find(|(ep, key, _)| *ep == mjob.epoch && *key == *curr_key)
+                            .map(|(_, _, img)| Arc::clone(img))
+                            .ok_or(motion::MotionRenderRefusal::EndpointUnavailable)?;
+                        (prev, curr)
+                    }
                     #[cfg(test)]
                     worker::MotionEndpoints::SyntheticForWorkerScheduling => {
                         return Err(motion::MotionRenderRefusal::EndpointUnavailable);
@@ -2000,8 +2149,8 @@ fn worker_renderer(
                     &mjob.pair,
                     &mjob.prev_sample,
                     &mjob.curr_sample,
-                    prev_endpoint,
-                    curr_endpoint,
+                    &prev_endpoint,
+                    &curr_endpoint,
                     &mjob.native,
                     mjob.alpha,
                     mjob.slot_key.overlay_rev,
@@ -2198,6 +2347,29 @@ fn worker_renderer(
                 span,
                 prefix: allow_reuse.then(|| RasterPrefix::new(&geometry)),
             });
+            if shared.motion_capture_enabled.load(Ordering::Acquire)
+                && geometry.scale == PresentationGeometryScale::X2
+                && geometry.mode == PresentationComposeMode::Direct
+            {
+                motion_endpoints.retain(|(ep, _, _)| *ep == epoch);
+                if let Some(existing) = motion_endpoints
+                    .iter_mut()
+                    .find(|(_, key, _)| *key == geometry.endpoint_key)
+                {
+                    existing.2 = Arc::clone(&prepared.output);
+                } else {
+                    if motion_endpoints.len() >= 3 {
+                        motion_endpoints.pop_front();
+                    }
+                    motion_endpoints.push_back((
+                        epoch,
+                        geometry.endpoint_key,
+                        Arc::clone(&prepared.output),
+                    ));
+                }
+            } else if !motion_endpoints.is_empty() {
+                motion_endpoints.clear();
+            }
             fn64_render::PresentationGeometry::resident(
                 tables.origin,
                 scale,
@@ -2572,5 +2744,224 @@ mod tests {
             PresentationFallbackDiagnostic::HistoryUnknownDepth.refusal(),
             Refusal::UnsupportedTask
         );
+    }
+
+    #[test]
+    fn unified_scene_epoch_accepts_valid_motion_job_after_toggle_and_invalidation() {
+        use crate::hle::provenance::{HleReplayPass, PendingHlePass};
+        use crate::interpolation::matching::{plan_frame_pair, PlannerScratch};
+        use crate::interpolation::scene::{
+            InterpTelemetryCounters, MotionGuardPolicy, OverlayRevision, RetraceOrdinal, TaskSeq,
+        };
+        use crate::interpolation::tests::scenes::scene_discriminating_translation_midpoint;
+        use crate::interpolation::RationalAlpha;
+
+        let live = LiveGeometry::default();
+        let control = live.control();
+        let mut committed = live.committed();
+
+        // Exercise scale changes, capture toggles, and explicit invalidations
+        // that previously caused HleProvenanceStore::scene_epoch and
+        // worker::Shared::scene to drift apart!
+        control.set_scale(Some(PresentationGeometryScale::X2));
+        let _ = committed.sync();
+        control.set_motion_capture_enabled(true);
+        committed.sync_capture_generation();
+        control.set_motion_capture_enabled(false);
+        committed.sync_capture_generation();
+        control.set_motion_capture_enabled(true);
+        let _ = control.invalidate_scene();
+        committed.sync_capture_generation();
+
+        let unified_epoch = control.scene_epoch();
+        assert_eq!(
+            committed.hle_provenance.scene_epoch(),
+            unified_epoch,
+            "HleProvenanceStore and worker::Shared MUST share one authoritative SceneEpoch"
+        );
+        assert!(unified_epoch.get() > 0);
+
+        let script = scene_discriminating_translation_midpoint(0);
+        let (prev_snap, curr_snap) =
+            script.build_snapshot_pair(1, 2, 16_666_667, 33_333_334, true);
+        let target_key = ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalAddress::try_new(0x0010_0000).unwrap(),
+            crate::ColorTargetExtent::try_new(320, 240).unwrap(),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let make_pending = |snap: &crate::interpolation::FrameSnapshot, seq: u64| PendingHlePass {
+            task_seq: TaskSeq::new(seq),
+            ucode: crate::hle::KnownGraphicsUcode::F3dEx2,
+            ucode_digest: crate::hle::UcodeDigest::from_text(&[0x42; fn64_runtime::RSP_MEMORY_BANK_SIZE]),
+            target_key,
+            z_key: None,
+            touched_ranges: vec![target_key.range()],
+            snapshot_template: snap.clone(),
+            replay_pass: Arc::new(HleReplayPass {
+                target_key,
+                z_key: None,
+                clear_rgba: Some([0, 0, 0, 255]),
+                ops: Vec::new(),
+                hud_suffix_start: None,
+                hud_suffix_signature: 1,
+                estimated_bytes: 0,
+            }),
+            pipeline_observation: crate::hle::provenance::HlePipelineObservation {
+                active_3d_matrices: std::num::NonZeroU32::new(3).unwrap().get(),
+                framebuffer_feedback: false,
+                correspondence_unstable: false,
+                cpu_skinned_churn: crate::VertexChurnPercent::ZERO,
+            },
+            provenance_valid: true,
+            replay_ops_complete: true,
+        };
+        let bytes = Arc::new(vec![0u8; 320 * 240 * 2]);
+        committed.publish_hle_pass(make_pending(&prev_snap, 1), Arc::clone(&bytes));
+        let p0 = committed
+            .hle_provenance
+            .committed_pass_for_origin(0x0010_0000, |_| true)
+            .unwrap()
+            .clone();
+        let s0 = committed.hle_provenance.freeze_vi_sample(
+            &p0,
+            RetraceOrdinal::new(1),
+            16_666_667,
+            crate::ViSwapCount::new(1),
+            crate::ViStandard::Ntsc60,
+            None,
+            false,
+            false,
+        );
+        committed.publish_hle_pass(make_pending(&curr_snap, 2), Arc::clone(&bytes));
+        let p1 = committed
+            .hle_provenance
+            .committed_pass_for_origin(0x0010_0000, |_| true)
+            .unwrap()
+            .clone();
+        let s1 = committed.hle_provenance.freeze_vi_sample(
+            &p1,
+            RetraceOrdinal::new(2),
+            33_333_334,
+            crate::ViSwapCount::new(2),
+            crate::ViStandard::Ntsc60,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(s0.snapshot.epoch, unified_epoch);
+        assert_eq!(s1.snapshot.epoch, unified_epoch);
+
+        let pair = Arc::new(
+            plan_frame_pair(
+                Arc::clone(&s0.snapshot),
+                Arc::clone(&s1.snapshot),
+                &MotionGuardPolicy::v1(),
+                &mut PlannerScratch::new(),
+                &mut InterpTelemetryCounters::new(),
+            )
+            .expect("pair plans cleanly with unified epoch"),
+        );
+
+        let mut regs = [0u32; fn64_render::ViScanoutRegisters::WORD_COUNT];
+        regs[0] = 2;
+        regs[1] = 0x0010_0000;
+        regs[2] = 320;
+        regs[9] = 320;
+        regs[10] = 480;
+        let native = fn64_render::PresentedPostViField::rgba8888(
+            fn64_render::ViPresentation {
+                noise_seed: 2,
+                scanout: fn64_render::ViScanoutState::Registers(
+                    fn64_render::ViScanoutRegisters::from_words(regs),
+                ),
+                ..Default::default()
+            },
+            320,
+            240,
+            vec![0; 320 * 240 * 4],
+        )
+        .unwrap();
+
+        // Valid motion job with the unified epoch MUST enqueue cleanly!
+        let valid_slot = MotionSlotKey {
+            epoch: s1.snapshot.epoch,
+            prev_seq: TaskSeq::new(1),
+            curr_seq: TaskSeq::new(2),
+            overlay_rev: OverlayRevision::new(1),
+            deadline_index: 1,
+        };
+        let valid_job = worker::MotionJob {
+            epoch: control.0.epoch(),
+            slot_key: valid_slot,
+            pair: Arc::clone(&pair),
+            prev_sample: Arc::clone(&s0),
+            curr_sample: Arc::clone(&s1),
+            endpoints: MotionEndpoints::SyntheticForWorkerScheduling,
+            native: native.share_native_field(),
+            alpha: RationalAlpha::try_new(1, 2).unwrap(),
+            scale: PresentationGeometryScale::X2,
+            msaa: PresentationMsaa::Off,
+            force_full_reconstruct: false,
+        };
+        assert_eq!(
+            control.0.submit_motion(valid_job),
+            Ok(()),
+            "valid motion job after toggle/invalidation MUST be accepted"
+        );
+
+        // After a new invalidation, the old epoch MUST be rejected immediately.
+        let next_epoch = control.invalidate_scene();
+        assert_ne!(next_epoch, unified_epoch);
+        let stale_job = worker::MotionJob {
+            epoch: control.0.epoch(),
+            slot_key: valid_slot,
+            pair,
+            prev_sample: s0,
+            curr_sample: s1,
+            endpoints: MotionEndpoints::SyntheticForWorkerScheduling,
+            native,
+            alpha: RationalAlpha::try_new(1, 2).unwrap(),
+            scale: PresentationGeometryScale::X2,
+            msaa: PresentationMsaa::Off,
+            force_full_reconstruct: false,
+        };
+        assert_eq!(
+            control.0.submit_motion(stale_job),
+            Err(MotionRenderRefusal::StaleEpoch),
+            "pre-invalidation slot epoch MUST be rejected after invalidate_scene()"
+        );
+    }
+
+    /// Verify that `invalidate_motion()` and `set_motion_capture_enabled()`
+    /// invalidate only motion jobs/epoch without bumping ordinary-HD
+    /// `ordinary_scene_epoch()` or discarding ordinary HD worker jobs.
+    #[test]
+    fn invalidate_motion_cancels_motion_without_dropping_ordinary_hd_job() {
+        let control = PresentationGeometryControl::default();
+        let hd_epoch_before = control.ordinary_scene_epoch();
+        let motion_epoch_before = control.scene_epoch();
+
+        // Toggling motion capture advances motion_epoch ONLY.
+        control.set_motion_capture_enabled(true);
+        assert_eq!(
+            control.ordinary_scene_epoch(),
+            hd_epoch_before,
+            "enabling motion capture must not bump ordinary HD scene epoch"
+        );
+        assert_ne!(control.scene_epoch(), motion_epoch_before);
+
+        let motion_epoch_mid = control.invalidate_motion();
+        assert_eq!(
+            control.ordinary_scene_epoch(),
+            hd_epoch_before,
+            "invalidate_motion must not bump ordinary HD scene epoch"
+        );
+        assert_ne!(motion_epoch_mid, motion_epoch_before);
+
+        // Full invalidate_scene (scale/device reset) bumps BOTH.
+        let motion_epoch_after = control.invalidate_scene();
+        assert_eq!(control.ordinary_scene_epoch(), hd_epoch_before + 1);
+        assert_ne!(motion_epoch_after, motion_epoch_mid);
     }
 }

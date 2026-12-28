@@ -65,6 +65,7 @@ pub struct DockHost<'a> {
     pub supported_present_modes: &'a [NegotiatedPresentMode],
     pub controls: Option<ControlsState<'a>>,
     pub accessories: Option<AccessoriesState<'a>>,
+    pub smooth_motion: Option<fn64_ui::couch::SmoothMotionState<'a>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -604,6 +605,7 @@ impl CouchDock {
             ),
             latency,
             motion: motion.as_deref(),
+            smooth_motion: host.smooth_motion,
             preset_message: host.presets.message.as_deref(),
             can_restore: host.presets.can_restore(),
             textures: host.textures,
@@ -1236,6 +1238,7 @@ mod tests {
             supported_present_modes: &[NegotiatedPresentMode::Fifo],
             controls: None,
             accessories: None,
+            smooth_motion: None,
         };
 
         // Run two frames so egui finishes layout measurement and texture uploads.

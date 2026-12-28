@@ -357,14 +357,28 @@ Measurements live in the
   (`Native` / `33.33 ms` / `16.67 ms` / `8.33 ms`) from `EmulatedWallClock` /
   `VI_RETRACE` via drift-free `HostDisplayPacer` in `WindowApp`, and supports
   live mid-gameplay switching via UI or unbound `F6` without restarting the
-  process or mutating guest VI / `fn64-audio` timing. Current nonclaims:
-  automatic generic GBI 3D HLE sub-frame scene re-rendering (`alpha in (0, 1)`)
-  and CPU-skinning / framebuffer-feedback / correspondence-stability detectors
-  land in Slice 2 of `#789`; in Slice 1, `SubframeInterpolationState::Inactive`
-  keeps HLE 3D titles honestly classified under `LimitedToNativeMotion`
-  (`Hle3dReadyInterpolationInactive`) rather than claiming `Supported` before
-  sub-frame re-rendering exists, and live runtime audio/frame latency on retail
-  titles has not yet been measured end-to-end.
+  process or mutating guest VI / `fn64-audio` timing.
+  **Tier 4 Slice 1E+1F guarded 3D motion & qualification:** explicit opt-in
+  `MotionInterpolation::{Off, Guarded3d}` (`SettingScope::Presentation`,
+  default `Off`; `--motion-interpolation`, `[video] motion-interpolation`,
+  `[game.<sha256>] motion-interpolation`, and `"Smooth 3D motion"` in both F1
+  Video and Couch Drawer `Visuals & Mods` with `17–50 ms` visual latency
+  disclosure and truthful inactive reason). Selecting `120 Hz` alone never
+  enables guarded 3D motion. `WindowMotionController`
+  (`crates/fn64-shell/src/game/window/motion.rs`) drives pending-free 120 Hz
+  deadline wakes against unified `worker::Shared` `SceneEpoch` and
+  worker-cached 2× Direct endpoints, presents resident interpolated textures
+  without synthesizing guest `FramePayload`s or `PreparedRecord`s, suspends
+  immediately on pause/drawer/occlusion/netplay/fast-forward/pressure, and
+  only reports `SubframeInterpolationState::Active` after a real interior
+  (`0 < alpha < 1`) subframe submits. Automated synthetic, `>= 600`-field
+  isolation, negative-control mutation, and fail-closed Metal qualification
+  live behind the `motion-qualification` feature (`docs/MOTION-QUALIFICATION.md`,
+  `scripts/qualify-motion.py`, `tools/motion-metal/`). Current nonclaims:
+  Slice 1 admits unclipped flat-shaded opaque `F3DEX2` HLE geometry at 2×
+  Direct / MSAA Off only; live 120 Hz ProMotion Metal cadence qualification
+  requires a visible 120 Hz Apple Silicon MacBook Pro display and fails closed
+  as `unqualified` on headless or 60 Hz hosts.
 - **Live N64 controller input visualizer & read-only RDRAM watchers (`fn64-ui` / `fn64-shell`).**
   `crates/fn64-ui/src/input_visualizer.rs` draws a non-interactive schematic of
   the active N64 controller (L/R bumpers, Z trigger, D-pad, octagonal-gate

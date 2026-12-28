@@ -80,6 +80,8 @@ jobs:
       # Standalone stage-d probe workspace tests (not a workspace member, so
       # --workspace skips them and check-tool-workspaces.sh only runs cargo check).
       - run: cargo nextest run --locked --manifest-path tools/stage-d/Cargo.toml
+      # Standalone Tier 4 Slice 1F Metal motion qualification tool tests.
+      - run: cargo nextest run --locked --manifest-path tools/motion-metal/Cargo.toml
       # The hardware test ROM against its committed baseline. The ROM is private, so this
       # skips with a notice on hosted runners and fails closed on the Studio (docs/CI.md).
       - run: python3 scripts/hardware-suite.py --package fn64-boot-harness --package fn64-session
@@ -322,6 +324,8 @@ jobs:
       - run: python3 scripts/main-watch.py --self-test
       # probe-at-main.sh: one cached, sha-stamped build of an in-tree run tool per commit.
       - run: python3 scripts/test-probe-at-main.py
+      # Tier 4 Slice 1F motion qualification harness & negative-control self-tests.
+      - run: python3 scripts/test-qualify-motion.py
       # Owns the frame digests the docs cite, so lint-docs.py's "a hash needs a
       # test" rule has a test to point at. --allow-missing: a plain CI clone
       # has no game checkout beside it (the frames were extracted to their

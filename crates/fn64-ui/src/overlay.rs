@@ -7,7 +7,8 @@
 use crate::model::{
     apply_deadzone_f, AntiAliasing, AudioSnapshot, BindTarget, CameraAspect, Capture,
     CaptureResolution, CrtMode, DebugSnapshot, DisplayFilter, FrameRateTarget, GamepadNavEvent,
-    HdrMode, HudReadout, InputSnapshot, MsaaMode, N64Button, NetplayMode, NetplaySnapshot,
+    HdrMode, HudReadout, InputSnapshot, MotionInterpolation, MsaaMode, N64Button, NetplayMode,
+    NetplaySnapshot,
     NetplayStatus, RenderResolution, SpriteFilter, StickDir, Tab, UiCommand, UiSnapshot,
     UpscaleStyle, VideoSnapshot,
 };
@@ -1216,6 +1217,39 @@ fn draw_video_tab(
                     .small(),
             );
         });
+        ui.add_space(4.0);
+        let mut smooth_motion = video.motion_interpolation.is_enabled();
+        if ui
+            .checkbox(&mut smooth_motion, "Smooth 3D motion")
+            .changed()
+        {
+            commands.push(UiCommand::SetMotionInterpolation(if smooth_motion {
+                MotionInterpolation::Guarded3d
+            } else {
+                MotionInterpolation::Off
+            }));
+        }
+        ui.label(
+            RichText::new(crate::model::SMOOTH_3D_MOTION_DISCLOSURE)
+                .color(MUTED)
+                .small(),
+        );
+        if video.motion_interpolation.is_enabled() {
+            if video.motion_active {
+                ui.label(
+                    RichText::new("Active — rendering guarded 3D intermediate frames.")
+                        .color(B_GREEN)
+                        .small()
+                        .strong(),
+                );
+            } else if let Some(reason) = video.motion_inactive_reason {
+                ui.label(
+                    RichText::new(format!("Inactive: {reason}"))
+                        .color(C_YELLOW)
+                        .small(),
+                );
+            }
+        }
     }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -3063,6 +3097,57 @@ mod tests {
         let mut after = overlay.run_frame((800, 700), 1.0, &snapshot);
         after.full_output.textures_delta.clear();
         assert_eq!(after.commands, vec![UiCommand::SetInputVisualizerVisible(true)]);
+    }
+
+    #[test]
+    fn video_tab_smooth_3d_motion_toggle_discloses_latency_and_emits_command() {
+        let mut overlay = Overlay::new();
+        overlay.open = true;
+        overlay.select_tab(Tab::Video);
+
+        let mut snapshot = UiSnapshot::default();
+        snapshot.video.interpolation_supported = true;
+        snapshot.video.motion_interpolation = crate::model::MotionInterpolation::Off;
+        snapshot.video.motion_active = false;
+        snapshot.video.motion_inactive_reason =
+            Some("Requires 120 Hz frame rate (currently Native)");
+
+        let mut f1 = overlay.run_frame((900, 900), 1.0, &snapshot);
+        f1.full_output.textures_delta.clear();
+        let mut layout = overlay.run_frame((900, 900), 1.0, &snapshot);
+        layout.full_output.textures_delta.clear();
+
+        let toggle_pos =
+            label_center(&layout.full_output, "Smooth 3D motion").expect("Smooth 3D motion toggle");
+        assert!(
+            label_center(&layout.full_output, crate::model::SMOOTH_3D_MOTION_DISCLOSURE).is_some(),
+            "F1 Video tab must disclose 17–50 ms visual latency"
+        );
+
+        for ev in click(toggle_pos) {
+            overlay.push_event(ev);
+        }
+        let mut after = overlay.run_frame((900, 900), 1.0, &snapshot);
+        after.full_output.textures_delta.clear();
+        assert_eq!(
+            after.commands,
+            vec![UiCommand::SetMotionInterpolation(
+                crate::model::MotionInterpolation::Guarded3d
+            )]
+        );
+
+        // Once enabled while prerequisites are unmet, the truthful inactive reason appears.
+        snapshot.video.motion_interpolation = crate::model::MotionInterpolation::Guarded3d;
+        let mut enabled_frame = overlay.run_frame((900, 900), 1.0, &snapshot);
+        enabled_frame.full_output.textures_delta.clear();
+        assert!(
+            label_center(
+                &enabled_frame.full_output,
+                "Inactive: Requires 120 Hz frame rate (currently Native)"
+            )
+            .is_some(),
+            "F1 Video tab must show truthful inactive reason when enabled but blocked"
+        );
     }
 
     #[test]

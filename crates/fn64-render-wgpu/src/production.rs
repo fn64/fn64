@@ -94,9 +94,11 @@ mod presentation_geometry;
 mod state;
 
 pub use presentation_geometry::{
-    GeometryTraceSelect, GpuComposedImage, PresentationComposeMode,
-    PresentationFallbackDiagnostic, PresentationGeometryControl, PresentationGeometryScale,
-    PresentationMsaa, PresentationSpriteFilter,
+    GeometryTraceSelect, GpuComposedImage, MotionEndpointKey, MotionEndpoints,
+    MotionRenderRefusal, MotionSlotKey,
+    MotionSlotRequest, PresentationComposeMode, PresentationFallbackDiagnostic,
+    PresentationGeometryControl, PresentationGeometryScale, PresentationMsaa,
+    PresentationSpriteFilter, VramBudgetSnapshot,
 };
 
 use census::{

@@ -10,8 +10,8 @@ use crate::gamepad::Gamepads;
 use crate::input_map::{BindTarget, InputConfig, N64Button, StickDir};
 use crate::present::{PresentError, PresentOutcome, Presenter};
 use crate::video_config::{
-    AntiAliasing, CameraAspect, CrtMode, DisplayFilter, FrameRateTarget, HdrMode, MsaaMode,
-    RenderResolution, SpriteFilter, UpscaleStyle, VideoConfig,
+    AntiAliasing, CameraAspect, CrtMode, DisplayFilter, FrameRateTarget, HdrMode,
+    MotionInterpolation, MsaaMode, RenderResolution, SpriteFilter, UpscaleStyle, VideoConfig,
 };
 use std::ops::{Deref, DerefMut};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
@@ -173,6 +173,8 @@ pub struct Overlay {
     simulation_locked: bool,
     debug_commands: Vec<DebugCommand>,
     netplay_lobby: NetplayLobbyState,
+    motion_active: bool,
+    motion_inactive_reason: Option<String>,
 }
 
 impl Default for Overlay {
@@ -208,7 +210,15 @@ impl Overlay {
             simulation_locked: false,
             debug_commands: Vec::new(),
             netplay_lobby: NetplayLobbyState::new(relay_url),
+            motion_active: false,
+            motion_inactive_reason: None,
         }
+    }
+
+    /// Update the truthful live Smooth 3D motion status displayed in the Video tab.
+    pub fn set_motion_status(&mut self, active: bool, inactive_reason: Option<&str>) {
+        self.motion_active = active;
+        self.motion_inactive_reason = inactive_reason.map(str::to_owned);
     }
 
     /// Prevent mid-session edits to simulation-scoped settings and restarts
@@ -377,6 +387,8 @@ impl Overlay {
             restart_pending,
             debug,
         );
+        snapshot.video.motion_active = self.motion_active;
+        snapshot.video.motion_inactive_reason = self.motion_inactive_reason.as_deref();
         gamepads.sticks.sync_overlay(&mut self.inner);
         snapshot.input.calibration = gamepads.sticks.status();
         self.drawn_stick = (snapshot.input.raw_stick, snapshot.input.calibration);
@@ -587,6 +599,11 @@ fn build_snapshot<'a>(
             frame_rate_compatibility: frame_rate_compatibility_to_ui(
                 video.frame_rate_compatibility(),
             ),
+            motion_interpolation: motion_interpolation_to_ui(
+                video.effective_motion_interpolation(),
+            ),
+            motion_active: false,
+            motion_inactive_reason: None,
             overscan: video.editable_overscan(),
             zoom_fill: video.zoom_fill,
         },
@@ -726,6 +743,10 @@ pub fn apply_commands_with_lock(
             }
             fn64_ui::UiCommand::SetFrameRateTarget(target) => {
                 video.set_frame_rate(frame_rate_from_ui(*target));
+                video_dirty = true;
+            }
+            fn64_ui::UiCommand::SetMotionInterpolation(mode) => {
+                video.set_motion_interpolation(motion_interpolation_from_ui(*mode));
                 video_dirty = true;
             }
             fn64_ui::UiCommand::SetOverscan(overscan) => {
@@ -1036,6 +1057,20 @@ fn frame_rate_from_ui(target: fn64_ui::FrameRateTarget) -> FrameRateTarget {
         fn64_ui::FrameRateTarget::Hz30 => FrameRateTarget::Hz30,
         fn64_ui::FrameRateTarget::Hz60 => FrameRateTarget::Hz60,
         fn64_ui::FrameRateTarget::Hz120 => FrameRateTarget::Hz120,
+    }
+}
+
+fn motion_interpolation_to_ui(mode: MotionInterpolation) -> fn64_ui::MotionInterpolation {
+    match mode {
+        MotionInterpolation::Off => fn64_ui::MotionInterpolation::Off,
+        MotionInterpolation::Guarded3d => fn64_ui::MotionInterpolation::Guarded3d,
+    }
+}
+
+fn motion_interpolation_from_ui(mode: fn64_ui::MotionInterpolation) -> MotionInterpolation {
+    match mode {
+        fn64_ui::MotionInterpolation::Off => MotionInterpolation::Off,
+        fn64_ui::MotionInterpolation::Guarded3d => MotionInterpolation::Guarded3d,
     }
 }
 

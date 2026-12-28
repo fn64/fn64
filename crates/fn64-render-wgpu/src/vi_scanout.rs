@@ -660,15 +660,6 @@ pub(crate) fn scan_out_rgba5551_source_field(
     fn64_render::PresentedSourceField::rgba5551(vi, origin, stride, height, rgba8).map(Some)
 }
 
-/// The active output columns a display shows.
-///
-/// The VI blanks the first eight and last seven dots of the active line. A
-/// window reaching past the 640-dot active area loses the dots outside it
-/// instead: paraLLEl-RDP's `video_interface.cpp` waives the guard band on a
-/// side it had to clamp ("reference weirdness"), which this follows. PAL and
-/// NTSC lines start their active area at different dots, told apart by V_SYNC
-/// as that file does. A window with no active dot programs no display mode, so
-/// it keeps its columns.
 /// Classify NTSC (60 Hz) vs PAL (50 Hz) from the live `VI_V_SYNC` register
 /// using the same V_SYNC threshold as [`visible_columns`] (`paraLLEl-RDP`
 /// `video_interface.cpp`: NTSC ~525, PAL ~625).
@@ -684,6 +675,15 @@ pub(crate) fn vi_standard_from_registers(
     }
 }
 
+/// The active output columns a display shows.
+///
+/// The VI blanks the first eight and last seven dots of the active line. A
+/// window reaching past the 640-dot active area loses the dots outside it
+/// instead: paraLLEl-RDP's `video_interface.cpp` waives the guard band on a
+/// side it had to clamp ("reference weirdness"), which this follows. PAL and
+/// NTSC lines start their active area at different dots, told apart by V_SYNC
+/// as that file does. A window with no active dot programs no display mode, so
+/// it keeps its columns.
 pub(crate) fn visible_columns(registers: ViScanoutRegisters) -> std::ops::Range<u32> {
     const ACTIVE_DOTS: i32 = 640;
     const NTSC_ACTIVE_START: i32 = 108;

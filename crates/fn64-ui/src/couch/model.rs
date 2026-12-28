@@ -969,6 +969,26 @@ pub struct AccessoriesState<'a> {
     pub pak_restore_busy: bool,
 }
 
+/// Truthful state of the opt-in "Smooth 3D motion" guarded 3D interpolation
+/// toggle rendered in the Visuals & Mods drawer tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SmoothMotionState<'a> {
+    pub enabled: bool,
+    /// True ONLY when real interior subframes (`0 < alpha < 1`) are actively
+    /// being submitted.
+    pub active: bool,
+    /// Honest explanation whenever `enabled` is true (or unsupported) and
+    /// interpolation is currently inactive or suspended (never rewrites user
+    /// settings).
+    pub inactive_reason: Option<&'a str>,
+    /// Distinct guest frames presented (never inflated by interpolated subframes).
+    pub guest_frames: u64,
+    /// Distinct interpolated subframes submitted (strictly separate from guest frames).
+    pub interpolated_subframes: u64,
+    /// Observed distinct 3D scene update rate in Hz, when locked.
+    pub distinct_scene_hz: Option<u16>,
+}
+
 /// Immutable host state rendered by [`super::CouchUi::run_game`].
 #[derive(Debug, Clone, Default)]
 pub struct GameSnapshot<'a> {
@@ -986,6 +1006,7 @@ pub struct GameSnapshot<'a> {
     pub visuals: VisualsState,
     pub latency: Option<LatencyState<'a>>,
     pub motion: Option<&'a str>,
+    pub smooth_motion: Option<SmoothMotionState<'a>>,
     pub preset_message: Option<&'a str>,
     pub can_restore: bool,
     pub textures: Option<LocalTextures<'a>>,
@@ -1135,6 +1156,7 @@ pub enum CouchCommand {
     SetAspect(GameAspect),
     SetFilter(ViewFilter),
     SetVsync(bool),
+    SetSmoothMotion(bool),
     SetLatencyPreset(LatencyPresetChoice),
     SetPresentMode(PresentModeOption),
     ApplyPreset(VisualPreset),

@@ -37,6 +37,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::KeyCode;
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+pub(super) mod motion;
 mod textures;
 
 pub(super) type EmuSession = EmulationSession<ReadyInfo, FramePayload, EmuCommand, ExitReport>;
@@ -175,6 +176,9 @@ pub(super) struct WindowApp {
     /// Presentation-only host display pacer (`Native` / `30` / `60` / `120` Hz)
     /// decoupled from guest VI retrace and audio timing.
     display_pacer: crate::timing::HostDisplayPacer,
+    /// Opt-in 120 Hz guarded 3D transform motion playout controller (Slice 1E).
+    motion: motion::WindowMotionController,
+    netplay_active: bool,
     staged_seq: Option<u64>,
     staged_render_scale: u32,
     staged_source_size: (u32, u32),
@@ -405,6 +409,8 @@ impl WindowApp {
             screenshot_dir: ready.screenshot_dir,
             pending: None,
             display_pacer,
+            motion: motion::WindowMotionController::new(),
+            netplay_active: ready.netplay_active,
             staged_seq: None,
             staged_render_scale: 1,
             staged_source_size: (FB_WIDTH as u32, FB_HEIGHT as u32),
@@ -907,6 +913,83 @@ impl WindowApp {
             }
             self.send(EmuCommand::Video(Box::new(self.video.clone())));
         }
+        let motion_ctx = self.motion_context();
+        self.motion
+            .sync_context(motion_ctx, self.video.geometry_control.as_ref());
+        self.overlay.set_motion_status(
+            self.motion.is_subframe_active(),
+            self.motion.inactive_reason(),
+        );
+    }
+
+    fn motion_context(&mut self) -> motion::MotionContext {
+        let drawer_visible = self.drawer_visible();
+        let in_room = self
+            .presenter
+            .as_mut()
+            .and_then(Presenter::dock_mut)
+            .as_deref()
+            .is_some_and(CouchDock::in_room);
+        let has_shared_device = self
+            .presenter
+            .as_ref()
+            .is_some_and(|px| px.geometry_device().is_some());
+        motion::MotionContext {
+            motion_setting: self.video.effective_motion_interpolation(),
+            frame_rate: self.video.effective_frame_rate(),
+            scale: self.video.effective_scale(),
+            upscale_style: self.video.effective_upscale_style(),
+            msaa: self.video.effective_msaa(),
+            has_wgpu_geometry: self.video.geometry_control.is_some(),
+            has_shared_device,
+            overlay_open: self.overlay.open,
+            drawer_visible,
+            surface_occluded: self.surface_occluded,
+            netplay_active: self.netplay_active || in_room,
+            fast_forward_active: self.fast_forward_held,
+            needs_every_presentation: self.needs_every_presentation,
+        }
+    }
+
+    /// Present one ready resident 120 Hz interpolated subframe without
+    /// synthesizing a guest `FramePayload`, emitting a second `PreparedRecord`,
+    /// touching audio/input/saves, or altering ordinary staged `Stage::Keep` state.
+    fn present_motion_subframe(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        resident: &fn64_render_wgpu::GpuComposedImage,
+        alpha: fn64_render_wgpu::interpolation::RationalAlpha,
+    ) {
+        // Gate on `!overlay.active(&self.video)` and `!self.drawer_visible()`
+        // so F3 HUD, toasts, input visualizer, Tab docked drawer, and Floating
+        // F1 Quick Drawer never flicker at 120 Hz.
+        if self.surface_occluded || self.overlay.active(&self.video) || self.drawer_visible() {
+            return;
+        }
+        let (Some(window), Some(presenter)) = (&self.window, &mut self.presenter) else {
+            return;
+        };
+        let frame_presenter = self
+            .frame_presenter
+            .get_or_insert_with(|| crate::zoom_fill::FramePresenter::new(presenter));
+        let size = window.inner_size();
+        match frame_presenter.render_resident_motion(
+            presenter,
+            resident,
+            (size.width.max(1), size.height.max(1)),
+            &self.video,
+        ) {
+            Ok(outcome) => {
+                self.motion.note_subframe_present_outcome(
+                    alpha,
+                    outcome.submitted(),
+                    self.video.geometry_control.as_ref(),
+                );
+            }
+            Err(error) => {
+                self.fail_presentation(event_loop, "motion-subframe-presentation-failed", error);
+            }
+        }
     }
 
     pub(super) fn note_occlusion(&mut self, occluded: bool) {
@@ -1018,8 +1101,15 @@ impl WindowApp {
                 )
             });
         let mut record = None;
+        let mut defer_for_monotonic_motion = false;
+        let overlay_active_now = self.overlay.active(&self.video)
+            || presenter.dock_mut().as_deref().is_some_and(CouchDock::visible);
         if let Some(frame) = fresh {
             record = Some(frame.record);
+            let motion_stage_field = match &frame.stage {
+                Stage::PostVi(picture) => Some(picture.field.share_native_field()),
+                _ => None,
+            };
             #[cfg(feature = "field-costs")]
             let staging = if matches!(&frame.stage, Stage::Keep) {
                 None
@@ -1047,6 +1137,17 @@ impl WindowApp {
             if let Some(telemetry) = frame.debug_telemetry {
                 self.debug_telemetry = Some(telemetry);
             }
+            let action = self.motion.on_guest_frame(
+                started,
+                motion_stage_field.as_ref(),
+                frame.motion_pair,
+                self.video.geometry_control.as_ref(),
+                overlay_active_now,
+            );
+            defer_for_monotonic_motion = matches!(
+                action,
+                motion::GuestFramePresentAction::DeferCurrentForMonotonicInterpolation
+            );
         } else {
             self.staged_heartbeat_due = false;
         }
@@ -1140,6 +1241,11 @@ impl WindowApp {
                 self.restart("user-restart-now", None);
             }
             res
+        } else if defer_for_monotonic_motion {
+            // Pair `(A, B)` is locked for monotonic interpolation: keep `A`
+            // visible on screen instead of flashing `B` ahead of `A → B`
+            // subframes (`B` remains staged for instant cut/snap fallback).
+            Ok(crate::present::PresentOutcome::Skipped)
         } else {
             let window = self
                 .window
@@ -1451,6 +1557,7 @@ impl WindowApp {
                 supported_present_modes: &supported_present_modes,
                 controls: Some(controls),
                 accessories: Some(accessories),
+                smooth_motion: Some(self.motion.drawer_state(&self.video)),
             },
         );
         if repaint {
@@ -1611,6 +1718,17 @@ impl WindowApp {
                 } else {
                     self.couch_note("V-Sync stays on in this build.");
                 }
+            }
+            CouchCommand::SetSmoothMotion(enabled) => {
+                let mode = if enabled {
+                    crate::video_config::MotionInterpolation::Guarded3d
+                } else {
+                    crate::video_config::MotionInterpolation::Off
+                };
+                self.video.set_motion_interpolation(mode);
+                self.video.save();
+                self.invalidate_present_cache();
+                self.request_redraw_if_visible();
             }
             CouchCommand::SetLatencyPreset(preset) => {
                 let effective_preset = apply_latency_preset_choice(
@@ -2646,11 +2764,32 @@ impl WindowApp {
                 next_wake = next_wake.min(deadline);
             }
         }
-        // Drive timer-based host display ticks only when a throttled fresh
-        // guest frame is waiting in `self.pending` and the settings overlay is
-        // closed (avoids burning 120 Hz redraws on static/paused frames or an
-        // open menu; Slice 2 will also wake when an active sub-frame alpha is
-        // pending between guest ticks).
+        // Drive pending-free 120 Hz guarded 3D motion deadlines independently
+        // of `self.pending`: wakes between guest deliveries ONLY when motion is
+        // locked on a verified pair and unsuspended, never synthesizing guest
+        // payloads or touching audio/input/saves.
+        let motion_ctx = self.motion_context();
+        self.motion
+            .sync_context(motion_ctx, self.video.geometry_control.as_ref());
+        if self.pending.is_none() {
+            if let Some(control) = self.video.geometry_control.clone() {
+                match self.motion.poll_deadline(now, &control, &self.video) {
+                    motion::MotionDeadlineAction::PresentResident { image, alpha, .. } => {
+                        self.present_motion_subframe(event_loop, &image, alpha);
+                    }
+                    motion::MotionDeadlineAction::SnapToOrdinary => {
+                        self.request_redraw_if_visible();
+                    }
+                    motion::MotionDeadlineAction::HoldOneSlot
+                    | motion::MotionDeadlineAction::None => {}
+                }
+            }
+            if let Some(deadline) = self.motion.next_deadline() {
+                next_wake = next_wake.min(deadline);
+            }
+        }
+        // Drive timer-based host display ticks when a throttled fresh guest
+        // frame is waiting in `self.pending` and the settings overlay is closed.
         if !self.surface_occluded && !self.needs_every_presentation && !self.overlay.open {
             let has_pending_display_work = self.pending.is_some();
             match self

@@ -339,6 +339,53 @@ pub enum HdrMode {
     Auto,
 }
 
+/// Explicit opt-in 120 Hz guarded 3D transform interpolation policy.
+///
+/// Separate from [`FrameRateTarget`]: selecting `120 Hz` alone paces display
+/// output without consenting to the one-source-frame (17–50 ms) visual delay
+/// required for 3D motion interpolation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum MotionInterpolation {
+    /// Disabled (default for all new and existing configs).
+    #[default]
+    Off,
+    /// Guarded 3D transform interpolation on proven HLE scenes (requires
+    /// 120 Hz target, visible eligible wgpu surface, 2× Direct, MSAA off).
+    Guarded3d,
+}
+
+impl MotionInterpolation {
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Guarded3d)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Guarded3d => "Guarded 3D",
+        }
+    }
+
+    pub const fn setting_variant(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Guarded3d => "guarded-3d",
+        }
+    }
+
+    pub fn from_setting_variant(raw: &str) -> Option<Self> {
+        match raw {
+            "off" => Some(Self::Off),
+            "guarded-3d" => Some(Self::Guarded3d),
+            _ => None,
+        }
+    }
+}
+
+/// Honest latency disclosure shown beside the "Smooth 3D motion" control.
+pub const SMOOTH_3D_MOTION_DISCLOSURE: &str =
+    "Adds one game frame of visual delay, about 17–50 ms. Audio and input stay live. Unsupported scenes use native motion.";
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum FrameRateTarget {
     #[default]
@@ -606,6 +653,12 @@ pub struct VideoSnapshot<'a> {
     /// Automatic runtime frame-rate compatibility diagnostic derived from
     /// observed VI cadence and active graphics pipeline state.
     pub frame_rate_compatibility: FrameRateCompatibility,
+    /// Explicit opt-in guarded 3D motion interpolation policy (default `Off`).
+    pub motion_interpolation: MotionInterpolation,
+    /// True ONLY after a real interior (`0 < alpha < 1`) subframe has been submitted.
+    pub motion_active: bool,
+    /// Truthful reason why guarded 3D motion is currently inactive or suspended.
+    pub motion_inactive_reason: Option<&'a str>,
     /// Editable overscan crop (the persisted value, ignoring any one-shot CLI override).
     pub overscan: u32,
     pub zoom_fill: bool,
@@ -635,6 +688,9 @@ impl Default for VideoSnapshot<'_> {
             interpolation_supported: false,
             frame_rate_target: FrameRateTarget::Native,
             frame_rate_compatibility: FrameRateCompatibility::default(),
+            motion_interpolation: MotionInterpolation::Off,
+            motion_active: false,
+            motion_inactive_reason: None,
             overscan: 1,
             zoom_fill: false,
         }
@@ -850,6 +906,7 @@ pub enum UiCommand {
     SetIntegerScale(bool),
     SetHdrMode(HdrMode),
     SetFrameRateTarget(FrameRateTarget),
+    SetMotionInterpolation(MotionInterpolation),
     SetOverscan(u32),
     SetZoomFill(bool),
     /// Update host presentation master volume (`0.0..=1.0`); `commit` marks

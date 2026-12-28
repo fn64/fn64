@@ -21,6 +21,9 @@ runtime-rom = ["dep:fn64-session", "dep:fn64-cpu-runtime"]
 # Opt-in capability-scoped, fuel-metered WebAssembly extension host (Tier 3 M4).
 # Zero dependencies in the default build.
 wasm-extensions = ["runtime-rom", "dep:fn64-extension-host"]
+# Feature-gated Tier 4 Slice 1F synthetic motion qualification & isolation
+# harness entry point (kept out of default user builds per §5.1).
+motion-qualification = ["runtime-rom"]
 # RT64 static backend passthrough (FN64_RENDER=rt64 at runtime needs the
 # backend compiled in). Same shape as oot-boot's feature.
 rt64 = ["fn64-render-rt64/rt64"]

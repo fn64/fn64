@@ -339,6 +339,36 @@ impl HdrMode {
     }
 }
 
+/// Explicit opt-in 120 Hz guarded 3D transform interpolation policy.
+///
+/// Separate from [`FrameRateTarget`]: selecting `120 Hz` alone paces display
+/// output without granting consent for the one-source-frame (17–50 ms) visual
+/// delay required for guarded 3D motion interpolation. Strictly
+/// `SettingScope::Presentation` (never affects simulation, saves, or netplay).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+pub enum MotionInterpolation {
+    #[default]
+    #[serde(rename = "off")]
+    #[value(name = "off")]
+    Off,
+    #[serde(rename = "guarded-3d", alias = "guarded3d")]
+    #[value(name = "guarded-3d", alias = "guarded3d")]
+    Guarded3d,
+}
+
+impl MotionInterpolation {
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Guarded3d)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Guarded3d => "Guarded 3D",
+        }
+    }
+}
+
 /// Presentation-only target frame rate for host display pacing and
 /// camera/model/HUD transform interpolation between guest ticks (`Native`,
 /// `30 Hz`, `60 Hz`, `120 Hz`).
@@ -431,6 +461,7 @@ pub struct VideoConfig {
     pub integer_scale: bool,
     pub hdr: HdrMode,
     pub frame_rate: FrameRateTarget,
+    pub motion_interpolation: MotionInterpolation,
     pub present_mode: PresentModePreference,
     #[serde(skip)]
     pub geometry_control: Option<fn64_render_wgpu::PresentationGeometryControl>,
@@ -470,6 +501,9 @@ pub struct VideoConfig {
     /// Session override for `frame_rate`; never saved.
     #[serde(skip)]
     pub frame_rate_override: Option<FrameRateTarget>,
+    /// Session override for `motion_interpolation`; never saved.
+    #[serde(skip)]
+    pub motion_interpolation_override: Option<MotionInterpolation>,
     /// Session override for `present_mode`; never saved.
     #[serde(skip)]
     pub present_mode_override: Option<PresentModePreference>,
@@ -520,6 +554,7 @@ impl Default for VideoConfig {
             integer_scale: false,
             hdr: HdrMode::Off,
             frame_rate: FrameRateTarget::Native,
+            motion_interpolation: MotionInterpolation::Off,
             present_mode: PresentModePreference::Auto,
             geometry_control: None,
             interpolation_control: None,
@@ -534,6 +569,7 @@ impl Default for VideoConfig {
             integer_scale_override: None,
             hdr_override: None,
             frame_rate_override: None,
+            motion_interpolation_override: None,
             present_mode_override: None,
             rom_sha: None,
             field_camera: CameraAspect::Original,
@@ -721,6 +757,24 @@ impl VideoConfig {
         self.apply_resolution();
     }
 
+    pub fn effective_motion_interpolation(&self) -> MotionInterpolation {
+        self.motion_interpolation_override
+            .unwrap_or(self.motion_interpolation)
+    }
+
+    pub fn set_motion_interpolation(&mut self, mode: MotionInterpolation) {
+        self.motion_interpolation_override = None;
+        self.motion_interpolation = mode;
+        if mode == MotionInterpolation::Off {
+            if let Some(control) = &self.geometry_control {
+                control.set_motion_capture_enabled(false);
+                control.set_subframe_interpolation_state(
+                    fn64_render_wgpu::SubframeInterpolationState::Inactive,
+                );
+            }
+        }
+    }
+
     /// Snapshot automatic runtime [`fn64_render_wgpu::FrameRateCompatibility`]
     /// for the active target frame rate.
     pub fn frame_rate_compatibility(&self) -> fn64_render_wgpu::FrameRateCompatibility {
@@ -890,6 +944,9 @@ impl VideoConfig {
                         if let Some(frame_rate) = file.video.frame_rate {
                             config.frame_rate = frame_rate;
                         }
+                        if let Some(motion) = file.video.motion_interpolation {
+                            config.motion_interpolation = motion;
+                        }
                         if let Some(present_mode) = file.video.present_mode {
                             config.present_mode = present_mode;
                         }
@@ -1025,6 +1082,11 @@ impl VideoConfig {
         video_table.insert(
             "frame-rate".into(),
             toml::Value::try_from(self.frame_rate).expect("serialize frame_rate"),
+        );
+        video_table.insert(
+            "motion-interpolation".into(),
+            toml::Value::try_from(self.motion_interpolation)
+                .expect("serialize motion_interpolation"),
         );
         video_table.insert(
             "present-mode".into(),
@@ -1240,6 +1302,7 @@ mod tests {
             integer_scale: true,
             hdr: HdrMode::Auto,
             frame_rate: FrameRateTarget::Hz120,
+            motion_interpolation: MotionInterpolation::Guarded3d,
             present_mode: PresentModePreference::Mailbox,
             geometry_control: None,
             interpolation_control: None,
@@ -1254,6 +1317,7 @@ mod tests {
             integer_scale_override: None,
             hdr_override: None,
             frame_rate_override: None,
+            motion_interpolation_override: None,
             present_mode_override: None,
             rom_sha: None,
             persist: true,
@@ -1281,7 +1345,17 @@ mod tests {
         assert!(back.integer_scale);
         assert_eq!(back.hdr, HdrMode::Auto);
         assert_eq!(back.frame_rate, FrameRateTarget::Hz120);
+        assert_eq!(back.motion_interpolation, MotionInterpolation::Guarded3d);
         assert_eq!(back.present_mode, PresentModePreference::Mailbox);
+        assert!(text.contains("motion_interpolation = \"guarded-3d\""), "{text}");
+        // Old configs selecting 120 Hz alone MUST default motion_interpolation to Off!
+        let legacy_120: VideoConfig =
+            toml::from_str("frame_rate = \"120hz\"\n").expect("legacy 120hz deserializes");
+        assert_eq!(legacy_120.frame_rate, FrameRateTarget::Hz120);
+        assert_eq!(
+            legacy_120.effective_motion_interpolation(),
+            MotionInterpolation::Off
+        );
         assert_eq!(back.auto_resolved_scale, ResolvedScale::X1);
         assert!(text.contains("sprite_filter = \"edge-smooth\""), "{text}");
         assert!(text.contains("msaa = \"off\""), "{text}");
