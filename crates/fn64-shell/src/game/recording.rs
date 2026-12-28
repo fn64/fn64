@@ -31,6 +31,7 @@ pub(crate) fn isolated(knobs: Knobs) -> Result<Knobs, &'static str> {
         rom: knobs.rom.clone(),
         profile_dir: knobs.profile_dir.clone(),
         no_native: knobs.no_native,
+        explicit_no_native: knobs.no_native && knobs.explicit_no_native,
         ..Default::default()
     };
     lab.debug.record_flight = knobs.debug.record_flight.clone();
