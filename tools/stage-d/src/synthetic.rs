@@ -95,8 +95,9 @@ pub enum Seed {
     Pages,
 }
 
-/// `burst_at` shrinks each field to 85 cycles once that many have passed, so that one
-/// slice of guest instructions, and so one pump, covers several.
+/// `burst_at` shrinks each field to ~62 cycles once that many have passed and stalls one
+/// instruction on a cartridge ROM read (~194 cycles), so even an event-horizon-clamped
+/// pump spans several fields.
 fn boot_code(burst_at: Option<i32>, seed: Seed) -> Vec<u32> {
     let mut code = Vec::new();
     store(&mut code, 0x8000_0180, jump(HANDLER));
@@ -172,8 +173,12 @@ fn boot_code(burst_at: Option<i32>, seed: Seed) -> Vec<u32> {
         let mut shrink = Vec::new();
         // Keep half-line 2 reachable in the shortest odd field that includes it.
         store(&mut shrink, 0xa440_0018, 3);
-        // (3 + 1) * (21 + 1) VI ticks per two fields keeps a pump spanning several.
-        store(&mut shrink, 0xa440_001c, 21);
+        // (3 + 1) * (15 + 1) VI ticks per two fields (~62 CPU cycles/field).
+        store(&mut shrink, 0xa440_001c, 15);
+        // Spin on an uncached PI cartridge ROM read (~194 cycles > 3 * 62-cycle fields)
+        // so every subsequent pump spans several VI fields even when block slices clamp
+        // to `event_horizon()`.
+        shrink.extend([lui(T0, 0xb000), lw(T1, 0, T0), beq(ZERO, ZERO, -2), NOP]);
         code.extend([lw(T1, 0, S0), addiu(T1, T1, -at), bne(T1, ZERO, shrink.len() as i32 + 1), NOP]);
         code.extend(shrink);
     }
