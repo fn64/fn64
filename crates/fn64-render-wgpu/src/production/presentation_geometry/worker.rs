@@ -2,6 +2,7 @@
 
 use super::trace::{self, Kind, NONE};
 use super::{PresentationFallbackDiagnostic, PublishedGeometry, Refusal};
+use crate::device::callback::CallbackError;
 use fn64_render::PresentedPostViField;
 use std::collections::VecDeque;
 use std::sync::{
@@ -278,7 +279,7 @@ impl Shared {
     pub(super) fn start_fenced<T>(
         self: &Arc<Self>,
         work: impl FnMut(Job) -> (PresentedPostViField, Option<T>) + Send + 'static,
-        retire: impl FnMut(T) -> Result<(), wgpu::PollError> + Send + 'static,
+        retire: impl FnMut(T) -> Result<(), CallbackError> + Send + 'static,
     ) -> Result<(), Refusal> {
         let state = Arc::clone(self);
         thread::Builder::new()
@@ -299,7 +300,7 @@ impl Shared {
     fn run<T>(
         self: Arc<Self>,
         mut work: impl FnMut(Job) -> (PresentedPostViField, Option<T>),
-        mut retire: impl FnMut(T) -> Result<(), wgpu::PollError>,
+        mut retire: impl FnMut(T) -> Result<(), CallbackError>,
     ) {
         struct Closed<'a>(&'a Shared);
         impl Drop for Closed<'_> {
@@ -380,6 +381,8 @@ impl Shared {
             if let Some(submission) = submission.flatten() {
                 let waiting = trace::armed().then(Instant::now);
                 if let Err(error) = retire(submission) {
+                    // A timeout leaves GPU work outstanding. This control
+                    // stays closed so a replacement cannot submit over it.
                     self.record_fallback(PresentationFallbackDiagnostic::GpuRenderFailed);
                     eprintln!("[fn64-render-wgpu] presentation submission failed: {error}");
                     break;
@@ -461,6 +464,36 @@ mod tests {
             },
             cpu_overlay_dirty: None,
         }
+    }
+
+    #[test]
+    fn retirement_timeout_closes_worker_before_another_submission() {
+        let control = PresentationGeometryControl::default();
+        let state = &control.0;
+        state.submit(job(state, &native_at(1))).unwrap();
+        let (_send, done) = mpsc::sync_channel::<()>(1);
+        let mut pending = Some(done);
+        Arc::clone(state).run(
+            |work| {
+                assert_eq!(tick(&work.native), 1);
+                state.submit(job(state, &native_at(2))).unwrap();
+                (work.native, pending.take())
+            },
+            |done| {
+                crate::device::callback::poll_until(done, Duration::ZERO, |mode| {
+                    assert!(matches!(mode, wgpu::PollType::Poll));
+                    Ok(wgpu::PollStatus::Poll)
+                })
+            },
+        );
+        assert_eq!(
+            state.last_fallback(),
+            Some(PresentationFallbackDiagnostic::GpuRenderFailed)
+        );
+        assert_eq!(
+            state.submit(job(state, &native_at(3))),
+            Err(Refusal::WorkerUnavailable)
+        );
     }
 
     #[test]

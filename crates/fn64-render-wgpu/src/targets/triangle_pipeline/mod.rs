@@ -186,7 +186,6 @@ pub(crate) enum PresentationStatusCheck {
 
 /// The GPU-resident result of one presentation raster.
 pub(crate) struct PresentationRaster {
-    pub submission: wgpu::SubmissionIndex,
     pub color: wgpu::Texture,
     /// Explicit status-check result (`Checked(first_failure)` vs `Unchecked`).
     pub status: PresentationStatusCheck,

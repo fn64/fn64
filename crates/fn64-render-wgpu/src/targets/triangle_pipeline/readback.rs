@@ -263,15 +263,8 @@ pub(super) fn map_and_read_prefix(
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = sender.try_send(result);
     });
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(poll_timeout),
-        })
-        .map_err(|error| TrianglePipelineError::Readback(error.to_string()))?;
-    receiver
-        .recv_timeout(CALLBACK_TIMEOUT)
-        .map_err(|_| TrianglePipelineError::Readback("map callback timeout".into()))?
+    crate::device::callback::poll_until(receiver, poll_timeout, |mode| device.poll(mode))
+        .map_err(|error| TrianglePipelineError::Readback(error.to_string()))?
         .map_err(|error| TrianglePipelineError::Readback(error.to_string()))?;
     let mapped = slice
         .get_mapped_range()

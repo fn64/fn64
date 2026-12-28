@@ -174,9 +174,13 @@ that history into fixtures and
 The guest raster never reads the result.
 
 - **Submission lifetime.** The worker publishes a resident texture for ordered
-  sampling on the same queue, then waits for its submission index before
-  taking more work. Pending fields coalesce while it waits. Both a fresh
-  raster and composition of a cached raster follow this rule.
+  sampling on the same queue. Fresh and cached rasters attach an
+  `on_submitted_work_done` callback to the compose encoder. Even a raster
+  refused after submission must retire before the next field. The worker
+  pumps callbacks with `PollType::Poll` and sleeps outside the device lock
+  that window presentation needs. Pending fields coalesce during this time.
+  A callback timeout closes the worker for the lifetime of that control.
+  The shell continues with native fields.
 - **Shared edges.** Quarter-pixel snapping uses one tolerance per target
   height. Two triangles with the same endpoints make the same decision
   even when their third vertices give them different heights.

@@ -5,6 +5,7 @@
 
 use super::detail::ComposeTables;
 use super::PresentationComposeMode;
+use crate::device::callback::{poll_until, CallbackError};
 use crate::pipeline_timing::PipelineDevice;
 use crate::shader_manifest::{
     PRESENTATION_DETAIL_COMPOSE_ENTRY_POINT, PRESENTATION_DETAIL_COMPOSE_WGSL,
@@ -18,6 +19,18 @@ use std::time::Duration;
 /// anything beyond is allocated unpooled rather than overwritten while a
 /// holder may sample it.
 const POOLED_OUTPUTS: usize = 6;
+
+pub(super) struct Submission {
+    device: wgpu::Device,
+    done: std::sync::mpsc::Receiver<()>,
+    timeout: Duration,
+}
+
+impl Submission {
+    pub(super) fn retire(self) -> Result<(), CallbackError> {
+        poll_until(self.done, self.timeout, |mode| self.device.poll(mode))
+    }
+}
 
 /// One composed RGBA8 image in device memory.
 ///
@@ -92,7 +105,7 @@ impl ResidentPresentationImage for GpuComposedImage {
             },
             self.texture.size(),
         );
-        let submission = self.queue.submit([encoder.finish()]);
+        self.queue.submit([encoder.finish()]);
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         buffer
             .slice(..)
@@ -102,15 +115,8 @@ impl ResidentPresentationImage for GpuComposedImage {
         #[cfg(feature = "field-costs")]
         let waiting =
             fn64_runtime::field_costs::picture(fn64_runtime::field_costs::Picture::GpuWait);
-        self.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: Some(self.readback_timeout),
-            })
-            .map_err(|error| failed(error.to_string()))?;
-        receiver
-            .recv_timeout(self.readback_timeout)
-            .map_err(|_| failed("map callback was not observed".into()))?
+        poll_until(receiver, self.readback_timeout, |mode| self.device.poll(mode))
+            .map_err(|error| failed(error.to_string()))?
             .map_err(|error| failed(error.to_string()))?;
         #[cfg(feature = "field-costs")]
         drop(waiting);
@@ -462,7 +468,7 @@ impl GpuComposer {
         encoder: &mut wgpu::CommandEncoder,
         geometry: &wgpu::Texture,
         prepared: &PreparedCompose,
-    ) {
+    ) -> Submission {
         assert_eq!(
             (geometry.width(), geometry.height()),
             prepared.geometry,
@@ -541,6 +547,16 @@ impl GpuComposer {
             prepared.dispatch.1.div_ceil(8),
             1,
         );
+        drop(pass);
+        let (sender, done) = std::sync::mpsc::sync_channel(1);
+        encoder.on_submitted_work_done(move || {
+            let _ = sender.try_send(());
+        });
+        Submission {
+            device: self.device.clone(),
+            done,
+            timeout: self.readback_timeout,
+        }
     }
 
     /// Compose against an already resident raster in its own submission.
@@ -548,14 +564,15 @@ impl GpuComposer {
         &self,
         geometry: &wgpu::Texture,
         prepared: &PreparedCompose,
-    ) -> wgpu::SubmissionIndex {
+    ) -> Submission {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("fn64-presentation-detail-compose"),
             });
-        self.encode(&mut encoder, geometry, prepared);
-        self.queue.submit([encoder.finish()])
+        let submission = self.encode(&mut encoder, geometry, prepared);
+        self.queue.submit([encoder.finish()]);
+        submission
     }
 }
 
@@ -985,7 +1002,7 @@ mod tests {
             &geometry,
         );
         let prepared = composer.prepare(field.rgba8(), &tables, scale);
-        composer.submit(&raster, &prepared);
+        composer.submit(&raster, &prepared).retire().unwrap();
         let full = prepared.output.read_rgba8().unwrap();
         let (width, height) = (
             prepared.output.texture().width() - scale,

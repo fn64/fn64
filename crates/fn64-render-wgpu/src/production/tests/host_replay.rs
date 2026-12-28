@@ -580,6 +580,7 @@ fn lod_tiles_unbound_mip_refuses_frame_n_synchronously_without_publishing_black(
         .presentation_geometry()
         .expect("frame 3 must succeed without inheriting frame 2's LOD failure");
     assert_eq!(&f3_geo.rgba8()[0..3], &[0, 255, 0]);
+    crate::PresentationGeometryControl::trace_flush();
 }
 
 /// Build a Guest with custom framebuffer dimensions and RDRAM layout size for

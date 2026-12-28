@@ -1,4 +1,5 @@
 pub(crate) mod adapter_selection;
+pub(crate) mod callback;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HeadlessBackend {

@@ -1272,10 +1272,10 @@ impl CommittedGeometry {
             return reason;
         }
         if !self.worker_started {
-            if let Err(reason) = control
-                .0
-                .start_fenced(worker_renderer(Arc::clone(&control.0)), retire_submission)
-            {
+            if let Err(reason) = control.0.start_fenced(
+                worker_renderer(Arc::clone(&control.0)),
+                gpu_compose::Submission::retire,
+            ) {
                 control
                     .0
                     .record_fallback(PresentationFallbackDiagnostic::WorkerUnavailable);
@@ -1336,23 +1336,9 @@ struct CachedRaster {
     color: wgpu::Texture,
 }
 
-struct Submission {
-    device: wgpu::Device,
-    index: wgpu::SubmissionIndex,
-    timeout: std::time::Duration,
-}
-
-fn retire_submission(submission: Submission) -> Result<(), wgpu::PollError> {
-    submission.device.poll(wgpu::PollType::Wait {
-        submission_index: Some(submission.index),
-        timeout: Some(submission.timeout),
-    })?;
-    Ok(())
-}
-
 fn worker_renderer(
     shared: Arc<worker::Shared>,
-) -> impl FnMut(worker::Job) -> (fn64_render::PresentedPostViField, Option<Submission>) {
+) -> impl FnMut(worker::Job) -> (fn64_render::PresentedPostViField, Option<gpu_compose::Submission>) {
     let mut pipe: Option<Result<Box<crate::TrianglePipelineRenderer>, Refusal>> = None;
     let mut composer: Option<gpu_compose::GpuComposer> = None;
     let mut cached: Option<CachedRaster> = None;
@@ -1432,12 +1418,12 @@ fn worker_renderer(
                         && cached.generation == geometry.generation
                         && Arc::ptr_eq(&cached.draws, &geometry.draws)
                 });
-            let index = if reuse {
+            if reuse {
                 trace::record(trace::Kind::Raster, native.presentation().noise_seed, 0, 1);
                 if pipeline.poisoned().is_some() {
                     return Err(Refusal::GpuRenderFailed);
                 }
-                composer.submit(&cached.as_ref().unwrap().color, &prepared)
+                submission = Some(composer.submit(&cached.as_ref().unwrap().color, &prepared));
             } else {
                 // The next raster overwrites the retained span color in place.
                 cached = None;
@@ -1467,7 +1453,11 @@ fn worker_renderer(
                     &draws,
                     msaa,
                     Some(&shared.texture_pack),
-                    |encoder, color| composer.encode(encoder, color, &prepared),
+                    |encoder, color| {
+                        // Status validation can refuse the image after submission.
+                        // Retain its completion independently of that result.
+                        submission = Some(composer.encode(encoder, color, &prepared));
+                    },
                 );
                 pipeline.reset_geometry_span();
                 if let Some(started) = raster_started {
@@ -1478,7 +1468,7 @@ fn worker_renderer(
                         0,
                     );
                 }
-                let (color, index) = result.map_err(|error| {
+                let color = result.map_err(|error| {
                     if trace::armed() {
                         eprintln!("[fn64-geometry-trace] raster refused: {error}");
                     }
@@ -1492,13 +1482,7 @@ fn worker_renderer(
                     draws: Arc::clone(&geometry.draws),
                     color,
                 });
-                index
-            };
-            submission = Some(Submission {
-                device: pipeline.device().clone(),
-                index,
-                timeout: pipeline.poll_timeout(),
-            });
+            }
             fn64_render::PresentationGeometry::resident(
                 tables.origin,
                 scale,
