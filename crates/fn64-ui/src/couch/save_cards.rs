@@ -1,14 +1,16 @@
-//! Save-state slot cards, horizontal 4-slot Quick Drawer strip, live "now"
-//! preview, and one-click Undo/Redo Load banner.
+//! Save-state slot cards, pinned amber Auto-Save card, horizontal 4-slot Quick
+//! Drawer strip, live "now" preview, and one-click Undo/Redo Load banner.
 
 use egui::{
-    Align2, Color32, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Align2, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
-use super::model::{CouchCommand, StateSlot};
+use super::focus::{FocusZone, FocusZoneId};
+use super::glyphs::{draw_footer_hint_bar, UiAction, UiActionHint};
+use super::model::{CouchCommand, GameSnapshot, StateSlot};
 use super::save_model::{
-    SaveStateBindings, SaveStates, SaveStatesAvailability, SlotCardState, ThumbnailImage,
-    UndoBanner, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH,
+    AutoSaveCard, SaveManagerView, SaveStateBindings, SaveStates, SaveStatesAvailability,
+    SlotCardState, ThumbnailImage, UndoBanner, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH,
 };
 use super::theme::{
     mono_medium, ui_medium, ui_regular, ui_semibold, BUILDING, CANVAS, FOCUS_RING, HAIRLINE,
@@ -21,6 +23,7 @@ const DEFAULT_UNAVAILABLE_REASON: &str = "Save states are not available in this 
 #[derive(Default)]
 pub(super) struct SaveCardsState {
     live_texture: Option<(u64, egui::TextureHandle)>,
+    auto_save_texture: Option<(u64, egui::TextureHandle)>,
     slot_textures: [Option<(u64, egui::TextureHandle)>; 4],
     texture_uploads: u64,
 }
@@ -29,6 +32,10 @@ impl std::fmt::Debug for SaveCardsState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SaveCardsState")
             .field("live_id", &self.live_texture.as_ref().map(|(id, _)| *id))
+            .field(
+                "auto_save_id",
+                &self.auto_save_texture.as_ref().map(|(id, _)| *id),
+            )
             .field(
                 "slot_ids",
                 &self
@@ -502,6 +509,18 @@ pub(super) fn draw_saves_tab(
     state: &mut SaveCardsState,
     commands: &mut Vec<CouchCommand>,
 ) {
+    let mut zone = FocusZone::new(FocusZoneId::SAVES);
+    draw_saves_tab_with_focus(ui, states, state, &mut zone, commands);
+}
+
+#[allow(dead_code)]
+pub(super) fn draw_saves_tab_with_focus(
+    ui: &mut Ui,
+    states: Option<&SaveStates<'_>>,
+    state: &mut SaveCardsState,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
     let Some(states) = states else {
         draw_unavailable_banner(ui, DEFAULT_UNAVAILABLE_REASON);
         return;
@@ -514,7 +533,14 @@ pub(super) fn draw_saves_tab(
     draw_now_preview(ui, states, state);
     if let Some(banner) = states.undo_banner {
         ui.add_space(8.0);
-        draw_undo_banner(ui, banner, states.undo_depth, states.redo_depth, commands);
+        draw_undo_banner(
+            ui,
+            banner,
+            states.undo_depth,
+            states.redo_depth,
+            Some(zone),
+            commands,
+        );
     }
     if let Some(note) = states.history_note {
         ui.add_space(8.0);
@@ -550,10 +576,376 @@ pub(super) fn draw_saves_tab(
             states.bindings,
             &mut state.slot_textures[index],
             &mut state.texture_uploads,
+            Some(zone),
             commands,
         );
         ui.add_space(8.0);
     }
+}
+
+/// Render the full Save States drawer panel: pinned amber `AUTO-SAVE` card +
+/// `Auto-save every 5 min & on exit` toggle, 4 visual manual slot cards,
+/// persistent `Undo Load` bar, and single-device-pure footer hints, registering
+/// every interactive control into `zone` (`FocusZoneId::SAVES`).
+#[allow(dead_code)]
+pub(crate) fn draw_saves_manager_from_snapshot(
+    ui: &mut Ui,
+    snapshot: &GameSnapshot<'_>,
+    state: &mut SaveCardsState,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let view = SaveManagerView::from_game_snapshot(snapshot);
+    draw_saves_manager(ui, &view, state, zone, commands);
+}
+
+#[allow(dead_code)]
+pub(crate) fn draw_saves_manager(
+    ui: &mut Ui,
+    view: &SaveManagerView<'_>,
+    state: &mut SaveCardsState,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let Some(states) = view.states else {
+        draw_unavailable_banner(ui, DEFAULT_UNAVAILABLE_REASON);
+        return;
+    };
+    if let SaveStatesAvailability::Unavailable { reason } = states.availability {
+        draw_unavailable_banner(ui, reason);
+        return;
+    }
+
+    let transition_busy = states.undo_banner.is_some_and(|banner| banner.busy)
+        || matches!(view.auto_save.slot, SlotCardState::Loading { .. })
+        || states
+            .cards
+            .iter()
+            .any(|card| matches!(card, SlotCardState::Loading { .. }));
+
+    // 1. Pinned amber AUTO-SAVE card + inline interval/exit toggle.
+    draw_pinned_auto_save_card(
+        ui,
+        view.auto_save,
+        transition_busy,
+        &mut state.auto_save_texture,
+        &mut state.texture_uploads,
+        zone,
+        commands,
+    );
+
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new("MANUAL SLOTS")
+            .font(ui_semibold(11.0))
+            .color(TEXT_MUTED),
+    );
+    ui.add_space(4.0);
+
+    // 2. Manual visual thumbnail slot cards (Slots 1–4).
+    for slot in StateSlot::ALL {
+        let index = slot.index();
+        let active = states.active == slot;
+        draw_slot_card(
+            ui,
+            slot,
+            active,
+            transition_busy,
+            states.cards[index],
+            states.bindings,
+            &mut state.slot_textures[index],
+            &mut state.texture_uploads,
+            Some(zone),
+            commands,
+        );
+        ui.add_space(8.0);
+    }
+
+    // 3. Persistent Undo Load / Redo bar.
+    if let Some(banner) = states.undo_banner {
+        draw_undo_banner(
+            ui,
+            banner,
+            states.undo_depth,
+            states.redo_depth,
+            Some(zone),
+            commands,
+        );
+        ui.add_space(8.0);
+    }
+    if let Some(note) = states.history_note {
+        ui.label(
+            RichText::new(note)
+                .font(ui_regular(12.0))
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(6.0);
+    }
+
+    // 4. Single-device-pure footer hint bar.
+    draw_footer_hint_bar(
+        ui,
+        view.glyph_set,
+        &[
+            UiActionHint::new(UiAction::Navigate, "Slot"),
+            UiActionHint::new(UiAction::Select, "Load"),
+            UiActionHint::new(UiAction::Screenshot, "Capture"),
+        ],
+    );
+}
+
+fn draw_pinned_auto_save_card(
+    ui: &mut Ui,
+    auto_save: AutoSaveCard<'_>,
+    transition_busy: bool,
+    cached_tex: &mut Option<(u64, egui::TextureHandle)>,
+    uploads: &mut u64,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let thumb = match auto_save.slot {
+        SlotCardState::Filled { thumbnail, .. } | SlotCardState::Loading { thumbnail, .. } => {
+            thumbnail
+        }
+        SlotCardState::Empty | SlotCardState::Unavailable { .. } => None,
+    };
+    let thumb_id = sync_texture(ui.ctx(), cached_tex, "fn64-save-auto-slot", thumb, uploads);
+    let available = auto_save.availability.is_available();
+    let can_load = available
+        && !transition_busy
+        && matches!(auto_save.slot, SlotCardState::Filled { loadable: true, .. });
+    let amber_border = Color32::from_rgba_unmultiplied(BUILDING.r(), BUILDING.g(), BUILDING.b(), 120);
+
+    ui.push_id("fn64-save-auto-card", |ui| {
+        egui::Frame::new()
+            .fill(SURFACE_ELEVATED)
+            .stroke(Stroke::new(1.2, if available { amber_border } else { HAIRLINE }))
+            .corner_radius(CornerRadius::same(11))
+            .inner_margin(egui::Margin::same(11))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let thumb_size = Vec2::new(88.0, 66.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let (placeholder, dimmed) = match auto_save.slot {
+                        SlotCardState::Empty => ("Empty", false),
+                        SlotCardState::Filled { .. } => ("No preview", false),
+                        SlotCardState::Loading { status, .. } => (status, true),
+                        SlotCardState::Unavailable { .. } => ("Unavailable", true),
+                    };
+                    let rect =
+                        paint_thumbnail_box(ui, thumb_size, thumb_id, placeholder, dimmed);
+                    // Top-left "AUTO" badge inside thumbnail.
+                    let tag = Rect::from_min_size(
+                        Pos2::new(rect.left() + 4.0, rect.top() + 4.0),
+                        Vec2::new(34.0, 14.0),
+                    );
+                    ui.painter().rect_filled(
+                        tag,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(6, 7, 10, 215),
+                    );
+                    ui.painter().text(
+                        tag.center(),
+                        Align2::CENTER_CENTER,
+                        "AUTO",
+                        mono_medium(9.5),
+                        BUILDING,
+                    );
+
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Auto-Save")
+                                    .font(ui_semibold(13.5))
+                                    .color(TEXT),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let pill_fill = Color32::from_rgba_unmultiplied(
+                                        BUILDING.r(),
+                                        BUILDING.g(),
+                                        BUILDING.b(),
+                                        34,
+                                    );
+                                    let pill_stroke = Color32::from_rgba_unmultiplied(
+                                        BUILDING.r(),
+                                        BUILDING.g(),
+                                        BUILDING.b(),
+                                        115,
+                                    );
+                                    egui::Frame::new()
+                                        .fill(pill_fill)
+                                        .stroke(Stroke::new(1.0, pill_stroke))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("AUTO-SAVE")
+                                                    .font(mono_medium(10.0))
+                                                    .color(BUILDING),
+                                            );
+                                        });
+                                },
+                            );
+                        });
+
+                        match auto_save.slot {
+                            SlotCardState::Empty => {
+                                ui.label(
+                                    RichText::new("No auto-save stored yet")
+                                        .font(ui_regular(11.5))
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                            SlotCardState::Filled {
+                                relative_time,
+                                absolute_time,
+                                play_time,
+                                ..
+                            } => {
+                                let meta = match play_time {
+                                    Some(pt) => format!("{relative_time} · {pt} play time"),
+                                    None => relative_time.to_owned(),
+                                };
+                                ui.label(
+                                    RichText::new(meta)
+                                        .font(ui_regular(11.5))
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .on_hover_text(absolute_time);
+                            }
+                            SlotCardState::Loading { status, .. } => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new(status)
+                                            .font(ui_medium(11.5))
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                });
+                            }
+                            SlotCardState::Unavailable { reason } => {
+                                ui.label(
+                                    RichText::new(reason)
+                                        .font(ui_regular(11.5))
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                        }
+
+                        let load_resp = ui.add_enabled(
+                            can_load,
+                            egui::Button::new(
+                                RichText::new("Load Auto-Save")
+                                    .font(ui_semibold(12.5))
+                                    .color(if can_load { CANVAS } else { TEXT_MUTED }),
+                            )
+                            .fill(if can_load { FOCUS_RING } else { SURFACE })
+                            .stroke(if can_load {
+                                Stroke::NONE
+                            } else {
+                                Stroke::new(1.0, HAIRLINE)
+                            })
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(ui.available_width(), 28.0)),
+                        );
+                        zone.register_enabled(load_resp.id, can_load);
+                        if load_resp.clicked() && can_load {
+                            commands.push(CouchCommand::LoadAutoSave);
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+                let line_rect = ui.available_rect_before_wrap();
+                let y = ui.cursor().top();
+                ui.painter().line_segment(
+                    [Pos2::new(line_rect.left(), y), Pos2::new(line_rect.right(), y)],
+                    Stroke::new(1.0, HAIRLINE),
+                );
+                ui.add_space(7.0);
+
+                // Inline "Auto-save every 5 min & on exit" toggle.
+                ui.horizontal(|ui| {
+                    let toggle_label = format!(
+                        "Auto-save every {} min & on exit",
+                        auto_save.interval_minutes.max(1)
+                    );
+                    ui.label(
+                        RichText::new(toggle_label)
+                            .font(ui_regular(12.0))
+                            .color(if available { TEXT_SECONDARY } else { TEXT_MUTED }),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let sense = if available {
+                            Sense::CLICK | Sense::FOCUSABLE
+                        } else {
+                            Sense::hover()
+                        };
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 18.0), sense);
+                        zone.register_enabled(resp.id, available);
+                        let effective_on = available && auto_save.enabled;
+                        let track_fill = if !available {
+                            SURFACE
+                        } else if effective_on {
+                            BUILDING
+                        } else {
+                            RAISED
+                        };
+                        let track_stroke = if available && resp.has_focus() {
+                            Stroke::new(1.5, FOCUS_RING)
+                        } else if available && resp.hovered() {
+                            Stroke::new(1.0, HAIRLINE_STRONG)
+                        } else {
+                            Stroke::new(1.0, HAIRLINE)
+                        };
+                        ui.painter().rect(
+                            rect,
+                            CornerRadius::same(9),
+                            track_fill,
+                            track_stroke,
+                            StrokeKind::Inside,
+                        );
+                        let knob_x = if effective_on {
+                            rect.right() - 9.0
+                        } else {
+                            rect.left() + 9.0
+                        };
+                        let knob_color = if !available {
+                            TEXT_MUTED
+                        } else if effective_on {
+                            CANVAS
+                        } else {
+                            TEXT_SECONDARY
+                        };
+                        ui.painter()
+                            .circle_filled(Pos2::new(knob_x, rect.center().y), 6.0, knob_color);
+                        let activated = available
+                            && (resp.clicked()
+                                || (resp.has_focus()
+                                    && ui.input(|i| {
+                                        i.key_pressed(egui::Key::Space)
+                                            || i.key_pressed(egui::Key::Enter)
+                                    })));
+                        if activated {
+                            commands.push(CouchCommand::SetAutoSaveEnabled(!auto_save.enabled));
+                        }
+                    });
+                });
+
+                if let Some(reason) = auto_save.availability.reason() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(reason)
+                            .font(ui_regular(11.0))
+                            .color(BUILDING),
+                    );
+                }
+            });
+    });
 }
 
 fn draw_unavailable_banner(ui: &mut Ui, reason: &str) {
@@ -640,6 +1032,7 @@ fn draw_undo_banner(
     banner: UndoBanner<'_>,
     undo_depth: usize,
     redo_depth: usize,
+    mut zone: Option<&mut FocusZone>,
     commands: &mut Vec<CouchCommand>,
 ) {
     egui::Frame::new()
@@ -680,6 +1073,9 @@ fn draw_undo_banner(
                                 .stroke(Stroke::new(1.0, HAIRLINE_STRONG)),
                             )
                             .on_hover_text(hover);
+                        if let Some(z) = zone.as_deref_mut() {
+                            z.register_enabled(button.id, !banner.busy);
+                        }
                         if button.clicked() {
                             commands.push(CouchCommand::UndoLoad);
                         }
@@ -704,6 +1100,9 @@ fn draw_undo_banner(
                                 .stroke(Stroke::new(1.0, HAIRLINE)),
                             )
                             .on_hover_text(hover);
+                        if let Some(z) = zone.as_deref_mut() {
+                            z.register_enabled(button.id, !banner.busy);
+                        }
                         if button.clicked() {
                             commands.push(CouchCommand::RedoLoad);
                         }
@@ -726,6 +1125,7 @@ fn draw_slot_card(
     bindings: SaveStateBindings<'_>,
     cached_tex: &mut Option<(u64, egui::TextureHandle)>,
     uploads: &mut u64,
+    mut zone: Option<&mut FocusZone>,
     commands: &mut Vec<CouchCommand>,
 ) {
     let thumb = match card {
@@ -738,7 +1138,7 @@ fn draw_slot_card(
     let thumb_id = sync_texture(ui.ctx(), cached_tex, &tex_name, thumb, uploads);
 
     let stroke = if active {
-        Stroke::new(1.5, FOCUS_RING)
+        Stroke::new(2.0, FOCUS_RING)
     } else {
         Stroke::new(1.0, HAIRLINE)
     };
@@ -762,6 +1162,9 @@ fn draw_slot_card(
                         )
                         .frame(false),
                     );
+                    if let Some(z) = zone.as_deref_mut() {
+                        z.register(pick.id);
+                    }
                     if pick.clicked() && !active {
                         commands.push(CouchCommand::SelectStateSlot(slot));
                     }
@@ -791,13 +1194,14 @@ fn draw_slot_card(
                         match card {
                             SlotCardState::Empty => {
                                 ui.label(RichText::new("Empty").color(TEXT_MUTED));
-                                slot_actions(
+                                slot_actions_with_focus(
                                     ui,
                                     slot,
                                     PrimaryAction::Save,
                                     true,
                                     false,
                                     bindings,
+                                    zone.as_deref_mut(),
                                     commands,
                                 );
                             }
@@ -826,13 +1230,14 @@ fn draw_slot_card(
                                 } else {
                                     PrimaryAction::None
                                 };
-                                slot_actions(
+                                slot_actions_with_focus(
                                     ui,
                                     slot,
                                     primary,
                                     true,
                                     !transition_busy,
                                     bindings,
+                                    zone.as_deref_mut(),
                                     commands,
                                 );
                             }
@@ -845,13 +1250,14 @@ fn draw_slot_card(
                                             .color(TEXT_SECONDARY),
                                     );
                                 });
-                                slot_actions(
+                                slot_actions_with_focus(
                                     ui,
                                     slot,
                                     PrimaryAction::None,
                                     false,
                                     false,
                                     bindings,
+                                    zone.as_deref_mut(),
                                     commands,
                                 );
                             }
@@ -866,13 +1272,14 @@ fn draw_slot_card(
                                         .font(ui_regular(11.5))
                                         .color(TEXT_MUTED),
                                 );
-                                slot_actions(
+                                slot_actions_with_focus(
                                     ui,
                                     slot,
                                     PrimaryAction::None,
                                     false,
                                     false,
                                     bindings,
+                                    zone.as_deref_mut(),
                                     commands,
                                 );
                             }
@@ -899,6 +1306,29 @@ fn slot_actions(
     bindings: SaveStateBindings<'_>,
     commands: &mut Vec<CouchCommand>,
 ) {
+    slot_actions_with_focus(
+        ui,
+        slot,
+        primary,
+        can_save,
+        can_load,
+        bindings,
+        None,
+        commands,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slot_actions_with_focus(
+    ui: &mut Ui,
+    slot: StateSlot,
+    primary: PrimaryAction,
+    can_save: bool,
+    can_load: bool,
+    bindings: SaveStateBindings<'_>,
+    mut zone: Option<&mut FocusZone>,
+    commands: &mut Vec<CouchCommand>,
+) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
         let save = ui
@@ -910,6 +1340,9 @@ fn slot_actions(
                 }
             })
             .inner;
+        if let Some(z) = zone.as_deref_mut() {
+            z.register_enabled(save.id, can_save);
+        }
         if save.on_hover_text(save_hotkey_tooltip(bindings)).clicked() {
             commands.push(CouchCommand::SaveState(slot));
         }
@@ -922,6 +1355,9 @@ fn slot_actions(
                 }
             })
             .inner;
+        if let Some(z) = zone.as_deref_mut() {
+            z.register_enabled(load.id, can_load);
+        }
         if load.on_hover_text(load_hotkey_tooltip(bindings)).clicked() {
             commands.push(CouchCommand::LoadState(slot));
         }
@@ -941,7 +1377,7 @@ fn paint_thumbnail_box(
     texture: Option<egui::TextureId>,
     placeholder: &str,
     dimmed: bool,
-) {
+) -> Rect {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let radius = CornerRadius::same(6);
     ui.painter().rect_filled(rect, radius, CANVAS);
@@ -972,6 +1408,7 @@ fn paint_thumbnail_box(
         Stroke::new(1.0, HAIRLINE),
         StrokeKind::Inside,
     );
+    rect
 }
 
 fn sync_texture(
@@ -1010,4 +1447,289 @@ fn sync_texture(
     let id = handle.id();
     *cache = Some((thumb.id, handle));
     Some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::couch::focus::{FocusDirection, FocusGraph};
+    use crate::couch::model::InputGlyphSet;
+
+    const THUMB_BYTES: usize = (THUMBNAIL_WIDTH as usize) * (THUMBNAIL_HEIGHT as usize) * 4;
+
+    fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Pos2)> {
+        fn visit(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.text().to_owned(), t.visual_bounding_rect().center()));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        visit(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            visit(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn base_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(460.0, 1400.0))),
+            ..Default::default()
+        }
+    }
+
+    fn click_input(pos: Pos2, pressed: bool) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(460.0, 1400.0))),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn collect_switch_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
+        fn visit(shape: &egui::Shape, out: &mut Vec<Rect>) {
+            match shape {
+                egui::Shape::Rect(r) => {
+                    let s = r.rect.size();
+                    if (32.0..=36.0).contains(&s.x) && (16.0..=20.0).contains(&s.y) {
+                        out.push(r.rect);
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        visit(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            visit(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn run_manager(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        snapshot: &GameSnapshot<'_>,
+        state: &mut SaveCardsState,
+    ) -> (Vec<CouchCommand>, FocusZone, Vec<(String, Pos2)>, Vec<Rect>) {
+        let mut commands = Vec::new();
+        let mut zone = FocusZone::new(FocusZoneId::SAVES);
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_max_width(400.0);
+                draw_saves_manager_from_snapshot(ui, snapshot, state, &mut zone, &mut commands);
+            });
+        });
+        output.textures_delta.clear();
+        let texts = collect_texts(&output.shapes);
+        let switches = collect_switch_rects(&output.shapes);
+        (commands, zone, texts, switches)
+    }
+
+    #[test]
+    fn saves_manager_renders_pinned_auto_save_manual_slots_undo_and_registers_focus_zone() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply_couch_theme(&ctx);
+        let mut cards_state = SaveCardsState::default();
+        let auto_rgba = [0xAA_u8; THUMB_BYTES];
+        let slot1_rgba = [0x55_u8; THUMB_BYTES];
+
+        let snapshot = GameSnapshot {
+            auto_save_enabled: true,
+            auto_save_card: Some(SlotCardState::Filled {
+                thumbnail: Some(ThumbnailImage {
+                    id: 10,
+                    width: THUMBNAIL_WIDTH,
+                    height: THUMBNAIL_HEIGHT,
+                    rgba: &auto_rgba,
+                }),
+                relative_time: "2 min ago",
+                absolute_time: "2026-12-31 23:55:00 UTC",
+                play_time: Some("14m 22s"),
+                loadable: true,
+            }),
+            save_states: Some(SaveStates {
+                availability: SaveStatesAvailability::Available,
+                active: StateSlot::One,
+                cards: [
+                    SlotCardState::Filled {
+                        thumbnail: Some(ThumbnailImage {
+                            id: 11,
+                            width: THUMBNAIL_WIDTH,
+                            height: THUMBNAIL_HEIGHT,
+                            rgba: &slot1_rgba,
+                        }),
+                        relative_time: "4 min ago",
+                        absolute_time: "2026-12-31 23:53:00 UTC",
+                        play_time: Some("14m 05s"),
+                        loadable: true,
+                    },
+                    SlotCardState::Empty,
+                    SlotCardState::Empty,
+                    SlotCardState::Empty,
+                ],
+                undo_banner: Some(UndoBanner {
+                    label: "Loaded slot 1",
+                    can_undo: true,
+                    can_redo: false,
+                    busy: false,
+                }),
+                undo_depth: 1,
+                redo_depth: 0,
+                ..SaveStates::default()
+            }),
+            glyph_set: InputGlyphSet::KeyboardMouse,
+            ..GameSnapshot::default()
+        };
+
+        let (_, zone, texts, switches) =
+            run_manager(&ctx, base_input(), &snapshot, &mut cards_state);
+        assert_eq!(cards_state.texture_uploads(), 2, "auto-save + slot 1 uploaded once");
+        // Second frame caches both textures with zero extra uploads.
+        let (_, _, _, _) = run_manager(&ctx, base_input(), &snapshot, &mut cards_state);
+        assert_eq!(cards_state.texture_uploads(), 2);
+
+        let has = |needle: &str| texts.iter().any(|(t, _)| t == needle);
+        assert!(has("Auto-Save"));
+        assert!(has("AUTO-SAVE"));
+        assert!(has("AUTO"));
+        assert!(has("Load Auto-Save"));
+        assert!(has("Auto-save every 5 min & on exit"));
+        assert!(has("MANUAL SLOTS"));
+        assert!(has("Slot 1"));
+        assert!(has("Slot 4"));
+        assert!(has("Loaded slot 1"));
+        assert!(has("Undo"));
+        // Single-device-pure keyboard footer hints.
+        assert!(has("Arrows"));
+        assert!(has("Enter"));
+        assert!(has("F12"));
+        assert!(!has("D-Pad"), "keyboard view must not mix gamepad glyphs");
+
+        // FocusZone contains enabled controls and FocusGraph traverses cleanly.
+        assert!(zone.enabled_controls().count() >= 10);
+        let mut graph = FocusGraph::new();
+        graph.register_zone(zone);
+        let first = graph.ensure_valid_focus().expect("first focusable control");
+        let second = graph.navigate(FocusDirection::Down).expect("second control");
+        assert_ne!(first, second);
+
+        // Clicking "Load Auto-Save" emits CouchCommand::LoadAutoSave.
+        let load_auto_pos = texts.iter().find(|(t, _)| t == "Load Auto-Save").unwrap().1;
+        let _ = run_manager(&ctx, click_input(load_auto_pos, true), &snapshot, &mut cards_state);
+        let (cmds, _, _, _) =
+            run_manager(&ctx, click_input(load_auto_pos, false), &snapshot, &mut cards_state);
+        assert_eq!(cmds, vec![CouchCommand::LoadAutoSave]);
+
+        // Clicking the Auto-Save toggle emits CouchCommand::SetAutoSaveEnabled(false).
+        let toggle_row_y = texts
+            .iter()
+            .find(|(t, _)| t == "Auto-save every 5 min & on exit")
+            .unwrap()
+            .1
+            .y;
+        let toggle_pos = switches
+            .iter()
+            .min_by(|a, b| {
+                (a.center().y - toggle_row_y)
+                    .abs()
+                    .total_cmp(&(b.center().y - toggle_row_y).abs())
+            })
+            .expect("painted auto-save toggle pill")
+            .center();
+        let _ = run_manager(&ctx, click_input(toggle_pos, true), &snapshot, &mut cards_state);
+        let (cmds, _, _, _) =
+            run_manager(&ctx, click_input(toggle_pos, false), &snapshot, &mut cards_state);
+        assert_eq!(cmds, vec![CouchCommand::SetAutoSaveEnabled(false)]);
+
+        // Clicking Undo emits CouchCommand::UndoLoad.
+        let undo_pos = texts.iter().find(|(t, _)| t == "Undo").unwrap().1;
+        let _ = run_manager(&ctx, click_input(undo_pos, true), &snapshot, &mut cards_state);
+        let (cmds, _, _, _) =
+            run_manager(&ctx, click_input(undo_pos, false), &snapshot, &mut cards_state);
+        assert_eq!(cmds, vec![CouchCommand::UndoLoad]);
+    }
+
+    #[test]
+    fn saves_manager_disables_auto_save_in_online_match_and_keeps_gamepad_glyphs_pure() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply_couch_theme(&ctx);
+        let mut cards_state = SaveCardsState::default();
+
+        let snapshot = GameSnapshot {
+            in_match: true,
+            auto_save_enabled: true,
+            auto_save_card: Some(SlotCardState::Filled {
+                thumbnail: None,
+                relative_time: "2 min ago",
+                absolute_time: "2026-12-31 23:55:00 UTC",
+                play_time: Some("14m 22s"),
+                loadable: true,
+            }),
+            save_states: Some(SaveStates {
+                availability: SaveStatesAvailability::Available,
+                active: StateSlot::One,
+                cards: [SlotCardState::Empty; 4],
+                ..SaveStates::default()
+            }),
+            glyph_set: InputGlyphSet::ClassicSixButton,
+            ..GameSnapshot::default()
+        };
+
+        let (_, _, texts, switches) =
+            run_manager(&ctx, base_input(), &snapshot, &mut cards_state);
+        assert!(texts
+            .iter()
+            .any(|(t, _)| t == "Auto-save is disabled during online matches."));
+        // Single-device-pure ClassicSixButton footer hints (no keyboard caps).
+        assert!(texts.iter().any(|(t, _)| t == "D-Pad"));
+        assert!(texts.iter().any(|(t, _)| t == "Capture"));
+        assert!(!texts.iter().any(|(t, _)| t == "F12"));
+
+        // Neither Load Auto-Save nor the toggle may emit commands during a match.
+        let load_auto_pos = texts.iter().find(|(t, _)| t == "Load Auto-Save").unwrap().1;
+        let _ = run_manager(&ctx, click_input(load_auto_pos, true), &snapshot, &mut cards_state);
+        let (cmds, _, _, _) =
+            run_manager(&ctx, click_input(load_auto_pos, false), &snapshot, &mut cards_state);
+        assert!(cmds.is_empty());
+
+        let toggle_row_y = texts
+            .iter()
+            .find(|(t, _)| t == "Auto-save every 5 min & on exit")
+            .unwrap()
+            .1
+            .y;
+        let toggle_pos = switches
+            .iter()
+            .min_by(|a, b| {
+                (a.center().y - toggle_row_y)
+                    .abs()
+                    .total_cmp(&(b.center().y - toggle_row_y).abs())
+            })
+            .expect("painted disabled auto-save toggle pill")
+            .center();
+        let _ = run_manager(&ctx, click_input(toggle_pos, true), &snapshot, &mut cards_state);
+        let (cmds, _, _, _) =
+            run_manager(&ctx, click_input(toggle_pos, false), &snapshot, &mut cards_state);
+        assert!(cmds.is_empty());
+    }
 }

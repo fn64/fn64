@@ -23,6 +23,263 @@
 //! silent path without deleting a visible `eprintln!`.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use winit::keyboard::KeyCode;
+
+use crate::input_map::InputConfig;
+use crate::save_states::AutoSaveScheduler;
+
+/// Action returned by [`AutoSaveScreenshotHook`] to the window loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum AutoSaveScreenshotAction {
+    None,
+    CaptureScreenshot,
+    TriggerAutoSave,
+}
+
+/// Lifecycle hook governing periodic/on-exit auto-save and non-breaking
+/// rebindable screenshot shortcuts.
+#[allow(dead_code)]
+pub trait AutoSaveScreenshotHook {
+    fn on_periodic_tick(&mut self, _now: Instant, _in_match: bool) -> AutoSaveScreenshotAction {
+        AutoSaveScreenshotAction::None
+    }
+
+    fn on_exit(&mut self, _in_match: bool) -> AutoSaveScreenshotAction {
+        AutoSaveScreenshotAction::None
+    }
+
+    fn on_screenshot_hotkey(
+        &mut self,
+        _config: &InputConfig,
+        _code: KeyCode,
+    ) -> AutoSaveScreenshotAction {
+        AutoSaveScreenshotAction::None
+    }
+}
+
+/// Unobtrusive obsidian toast payload emitted after an asynchronous lossless
+/// PNG capture finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct ScreenshotToast {
+    pub text: String,
+    pub failed: bool,
+    pub path: Option<PathBuf>,
+    pub file_name: Option<String>,
+}
+
+/// Format the player-facing obsidian toast message for a saved screenshot.
+#[allow(dead_code)]
+pub fn format_saved_toast(file_name: &str) -> String {
+    format!("Screenshot saved · {file_name}")
+}
+
+struct CaptureJob {
+    dir: PathBuf,
+    file_name: String,
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+    has_frame: bool,
+}
+
+/// Concrete [`AutoSaveScreenshotHook`] combining:
+/// - Rebindable screenshot shortcut detection strictly via
+///   [`InputConfig::effective_screenshot_key`] (never raw `screenshot_key`, so
+///   user N64 bindings on `F12` and reserved shell keys `F1/F2/F3/F11` are
+///   never stolen).
+/// - Offline periodic (5 min) and clean-exit auto-save scheduling via
+///   [`AutoSaveScheduler`].
+/// - Non-blocking background lossless PNG encoding that never stalls frame
+///   pacing and emits [`ScreenshotToast`] payloads (`"Screenshot saved · <name>.png"`).
+#[allow(dead_code)]
+pub struct AutoSaveScreenshotController {
+    auto_save: AutoSaveScheduler,
+    screenshotter: Screenshotter,
+    job_tx: Option<mpsc::Sender<CaptureJob>>,
+    toast_rx: Option<mpsc::Receiver<ScreenshotToast>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Default for AutoSaveScreenshotController {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+#[allow(dead_code)]
+impl AutoSaveScreenshotController {
+    pub fn new(auto_save_enabled: bool) -> Self {
+        Self {
+            auto_save: AutoSaveScheduler::new(auto_save_enabled),
+            screenshotter: Screenshotter::new(),
+            job_tx: None,
+            toast_rx: None,
+            worker: None,
+        }
+    }
+
+    pub fn with_auto_save_interval(mut self, interval: Duration) -> Self {
+        self.auto_save = self.auto_save.clone().with_interval(interval);
+        self
+    }
+
+    pub const fn auto_save_enabled(&self) -> bool {
+        self.auto_save.is_enabled()
+    }
+
+    pub fn set_auto_save_enabled(&mut self, enabled: bool) {
+        self.auto_save.set_enabled(enabled);
+    }
+
+    pub fn record_auto_saved(&mut self, now: Instant) {
+        self.auto_save.record_saved(now);
+    }
+
+    fn ensure_worker(&mut self) {
+        if self.job_tx.is_some() {
+            return;
+        }
+        let (job_tx, job_rx) = mpsc::channel::<CaptureJob>();
+        let (toast_tx, toast_rx) = mpsc::channel::<ScreenshotToast>();
+        let handle = std::thread::Builder::new()
+            .name("fn64-screenshot-png".into())
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    let toast = match capture(
+                        &job.dir,
+                        &job.file_name,
+                        job.width,
+                        job.height,
+                        &job.rgba,
+                        job.has_frame,
+                    ) {
+                        Ok(path) => {
+                            println!("[fn64-shell] screenshot saved: {}", path.display());
+                            ScreenshotToast {
+                                text: format_saved_toast(&job.file_name),
+                                failed: false,
+                                path: Some(path),
+                                file_name: Some(job.file_name),
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[fn64-shell] screenshot failed in {}: {err}",
+                                job.dir.display()
+                            );
+                            ScreenshotToast {
+                                text: format!("Screenshot failed · {err}"),
+                                failed: true,
+                                path: None,
+                                file_name: None,
+                            }
+                        }
+                    };
+                    if toast_tx.send(toast).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn screenshot encoder worker");
+        self.job_tx = Some(job_tx);
+        self.toast_rx = Some(toast_rx);
+        self.worker = Some(handle);
+    }
+
+    /// Hand off `rgba` to the background lossless PNG encoder without stalling
+    /// the window frame loop. Returns the scheduled PNG filename.
+    pub fn enqueue_capture(
+        &mut self,
+        dir: PathBuf,
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+        has_frame: bool,
+    ) -> String {
+        let name = file_name(now_unix_millis(), self.screenshotter.next_seq());
+        self.enqueue_capture_named(dir, name.clone(), width, height, rgba, has_frame);
+        name
+    }
+
+    /// Hand off `rgba` under an explicit filename to the background PNG worker.
+    pub fn enqueue_capture_named(
+        &mut self,
+        dir: PathBuf,
+        file_name: String,
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+        has_frame: bool,
+    ) {
+        self.ensure_worker();
+        if let Some(tx) = &self.job_tx {
+            let _ = tx.send(CaptureJob {
+                dir,
+                file_name,
+                width,
+                height,
+                rgba,
+                has_frame,
+            });
+        }
+    }
+
+    /// Drain one completed screenshot toast without blocking.
+    pub fn poll_toast(&mut self) -> Option<ScreenshotToast> {
+        self.toast_rx.as_ref()?.try_recv().ok()
+    }
+
+    /// Wait up to `timeout` for the next completed screenshot toast.
+    #[cfg(test)]
+    pub fn wait_toast(&mut self, timeout: Duration) -> Option<ScreenshotToast> {
+        self.toast_rx.as_ref()?.recv_timeout(timeout).ok()
+    }
+}
+
+impl Drop for AutoSaveScreenshotController {
+    fn drop(&mut self) {
+        self.job_tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl AutoSaveScreenshotHook for AutoSaveScreenshotController {
+    fn on_periodic_tick(&mut self, now: Instant, in_match: bool) -> AutoSaveScreenshotAction {
+        if self.auto_save.should_auto_save_tick(now, in_match) {
+            AutoSaveScreenshotAction::TriggerAutoSave
+        } else {
+            AutoSaveScreenshotAction::None
+        }
+    }
+
+    fn on_exit(&mut self, in_match: bool) -> AutoSaveScreenshotAction {
+        if self.auto_save.should_auto_save_on_exit(in_match) {
+            AutoSaveScreenshotAction::TriggerAutoSave
+        } else {
+            AutoSaveScreenshotAction::None
+        }
+    }
+
+    fn on_screenshot_hotkey(
+        &mut self,
+        config: &InputConfig,
+        code: KeyCode,
+    ) -> AutoSaveScreenshotAction {
+        // Strictly read `effective_screenshot_key()` so user N64 bindings on
+        // F12 and reserved shell keys F1/F2/F3/F11 are never stolen.
+        match config.effective_screenshot_key() {
+            Some(bound) if bound == code => AutoSaveScreenshotAction::CaptureScreenshot,
+            _ => AutoSaveScreenshotAction::None,
+        }
+    }
+}
 
 /// Why a capture could not be written. Each variant carries what the operator
 /// needs to fix it, so `Display` alone is an actionable message.
@@ -448,5 +705,150 @@ mod tests {
             let msg = err.to_string();
             assert!(msg.len() > 20, "error message too terse: {msg:?}");
         }
+    }
+
+    #[test]
+    fn hook_uses_effective_screenshot_key_and_respects_f12_n64_binding_and_reserved_keys() {
+        use crate::input_map::{BindTarget, N64Button, StickDir};
+
+        let mut hook = AutoSaveScreenshotController::default();
+        let mut cfg = InputConfig::default();
+
+        // Default unbound F12 triggers CaptureScreenshot; unrelated keys do not.
+        assert_eq!(
+            hook.on_screenshot_hotkey(&cfg, KeyCode::F12),
+            AutoSaveScreenshotAction::CaptureScreenshot
+        );
+        assert_eq!(
+            hook.on_screenshot_hotkey(&cfg, KeyCode::F10),
+            AutoSaveScreenshotAction::None
+        );
+
+        // Binding F12 to an N64 button MUST suppress the screenshot hotkey even
+        // though raw `cfg.screenshot_key` is still `Some(KeyCode::F12)`.
+        cfg.bind_key(BindTarget::Button(N64Button::A), KeyCode::F12);
+        assert_eq!(cfg.screenshot_key, Some(KeyCode::F12));
+        assert_eq!(cfg.effective_screenshot_key(), None);
+        assert_eq!(
+            hook.on_screenshot_hotkey(&cfg, KeyCode::F12),
+            AutoSaveScreenshotAction::None
+        );
+        cfg.unbind_key(BindTarget::Button(N64Button::A));
+        assert_eq!(
+            hook.on_screenshot_hotkey(&cfg, KeyCode::F12),
+            AutoSaveScreenshotAction::CaptureScreenshot
+        );
+
+        // Binding F12 to an N64 stick direction also suppresses it.
+        cfg.bind_key(BindTarget::Stick(StickDir::Up), KeyCode::F12);
+        assert_eq!(
+            hook.on_screenshot_hotkey(&cfg, KeyCode::F12),
+            AutoSaveScreenshotAction::None
+        );
+        cfg.unbind_key(BindTarget::Stick(StickDir::Up));
+
+        // Reserved shell keys F1/F2/F3/F11 can never be hijacked via screenshot_key.
+        for reserved in [KeyCode::F1, KeyCode::F2, KeyCode::F3, KeyCode::F11] {
+            cfg.screenshot_key = Some(reserved);
+            assert_eq!(
+                hook.on_screenshot_hotkey(&cfg, reserved),
+                AutoSaveScreenshotAction::None,
+                "reserved shell key {reserved:?} must never be claimed by screenshot_key"
+            );
+        }
+
+        // Rebinding to an unbound key (F10) fires on F10 and not F12.
+        cfg.screenshot_key = Some(KeyCode::F10);
+        assert_eq!(
+            hook.on_screenshot_hotkey(&cfg, KeyCode::F10),
+            AutoSaveScreenshotAction::CaptureScreenshot
+        );
+        assert_eq!(
+            hook.on_screenshot_hotkey(&cfg, KeyCode::F12),
+            AutoSaveScreenshotAction::None
+        );
+
+        // Explicit disable (`None`) never fires.
+        cfg.screenshot_key = None;
+        assert_eq!(
+            hook.on_screenshot_hotkey(&cfg, KeyCode::F10),
+            AutoSaveScreenshotAction::None
+        );
+    }
+
+    #[test]
+    fn async_capture_writes_lossless_png_and_emits_obsidian_toast_payload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut controller = AutoSaveScreenshotController::default();
+
+        let width = 4usize;
+        let height = 3usize;
+        let rgba: Vec<u8> = (0..(width * height * 4)).map(|i| ((i * 19) % 256) as u8).collect();
+        controller.enqueue_capture_named(
+            dir.path().to_path_buf(),
+            "alpenglow-gp-20261231.png".to_owned(),
+            width,
+            height,
+            rgba,
+            true,
+        );
+
+        let toast = controller
+            .wait_toast(Duration::from_secs(5))
+            .expect("screenshot worker emits toast");
+        assert!(!toast.failed);
+        assert_eq!(toast.text, "Screenshot saved · alpenglow-gp-20261231.png");
+        assert_eq!(toast.file_name.as_deref(), Some("alpenglow-gp-20261231.png"));
+        let path = toast.path.expect("written path");
+        assert_eq!(path, dir.path().join("alpenglow-gp-20261231.png"));
+
+        // Verify valid PNG signature + IHDR dimensions + IDAT + IEND chunks.
+        let bytes = std::fs::read(&path).expect("read written png");
+        assert_eq!(&bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert_eq!(&bytes[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 4);
+        assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), 3);
+        assert!(bytes.windows(4).any(|w| w == b"IDAT"));
+        assert!(bytes.windows(4).any(|w| w == b"IEND"));
+
+        // Failure case (no presented frame) reports loudly via failed toast, never silent.
+        controller.enqueue_capture(dir.path().to_path_buf(), 4, 3, vec![0; 48], false);
+        let err_toast = controller
+            .wait_toast(Duration::from_secs(5))
+            .expect("error toast");
+        assert!(err_toast.failed);
+        assert!(err_toast.text.starts_with("Screenshot failed · "));
+        assert!(err_toast.path.is_none());
+    }
+
+    #[test]
+    fn hook_drives_periodic_and_exit_auto_save_offline_only() {
+        let start = Instant::now();
+        let mut hook = AutoSaveScreenshotController::new(true)
+            .with_auto_save_interval(Duration::from_secs(300));
+        assert_eq!(
+            hook.on_periodic_tick(start, false),
+            AutoSaveScreenshotAction::None
+        );
+        assert_eq!(
+            hook.on_periodic_tick(start + Duration::from_secs(300), true),
+            AutoSaveScreenshotAction::None
+        );
+        assert_eq!(
+            hook.on_periodic_tick(start + Duration::from_secs(300), false),
+            AutoSaveScreenshotAction::TriggerAutoSave
+        );
+        assert_eq!(
+            hook.on_exit(false),
+            AutoSaveScreenshotAction::TriggerAutoSave
+        );
+        assert_eq!(hook.on_exit(true), AutoSaveScreenshotAction::None);
+
+        hook.set_auto_save_enabled(false);
+        assert_eq!(hook.on_exit(false), AutoSaveScreenshotAction::None);
+        assert_eq!(
+            hook.on_periodic_tick(start + Duration::from_secs(900), false),
+            AutoSaveScreenshotAction::None
+        );
     }
 }

@@ -11,7 +11,92 @@ use fn64_ui::couch::StateSlot;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Dedicated offline auto-save filename stored beside `slot-{1..4}.fn64state`
+/// so periodic and exit auto-saves never overwrite manual slots.
+#[allow(dead_code)]
+pub const AUTO_SAVE_FILE_NAME: &str = "auto.fn64state";
+
+/// Default periodic auto-save interval (5 minutes).
+#[allow(dead_code)]
+pub const AUTO_SAVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// Offline periodic + clean-exit auto-save policy scheduler.
+///
+/// Never schedules auto-saves when disabled or during online matches
+/// (`in_match == true`).
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct AutoSaveScheduler {
+    enabled: bool,
+    interval: Duration,
+    last_saved_at: Option<Instant>,
+}
+
+impl Default for AutoSaveScheduler {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+#[allow(dead_code)]
+impl AutoSaveScheduler {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            interval: AUTO_SAVE_INTERVAL,
+            last_saved_at: None,
+        }
+    }
+
+    pub fn with_interval(mut self, interval: Duration) -> Self {
+        self.interval = interval.max(Duration::from_secs(1));
+        self
+    }
+
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.last_saved_at = None;
+        }
+    }
+
+    pub const fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    pub fn record_saved(&mut self, now: Instant) {
+        self.last_saved_at = Some(now);
+    }
+
+    /// Returns `true` when an offline periodic auto-save is due at `now`.
+    /// The first tick anchors the timer without firing immediately on frame 0.
+    pub fn should_auto_save_tick(&mut self, now: Instant, in_match: bool) -> bool {
+        if !self.enabled || in_match {
+            return false;
+        }
+        let Some(last) = self.last_saved_at else {
+            self.last_saved_at = Some(now);
+            return false;
+        };
+        if now.saturating_duration_since(last) >= self.interval {
+            self.last_saved_at = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` when a clean-exit auto-save should be written.
+    pub const fn should_auto_save_on_exit(&self, in_match: bool) -> bool {
+        self.enabled && !in_match
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -95,11 +180,25 @@ pub struct BoardSnapshot {
     pub warnings: BTreeMap<Warning, Cow<'static, str>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct BoardState {
     snapshot: BoardSnapshot,
+    auto_save: Option<BoardSlot>,
+    auto_save_enabled: bool,
     pending_transition: bool,
     notices: VecDeque<Notice>,
+}
+
+impl Default for BoardState {
+    fn default() -> Self {
+        Self {
+            snapshot: BoardSnapshot::default(),
+            auto_save: None,
+            auto_save_enabled: true,
+            pending_transition: false,
+            notices: VecDeque::new(),
+        }
+    }
 }
 
 /// Slot metadata, undo/redo state, pending-transition gate, and notices
@@ -129,6 +228,27 @@ impl SaveStateBoard {
 
     pub fn snapshot(&self) -> BoardSnapshot {
         self.lock().snapshot.clone()
+    }
+
+    /// Latest pinned Auto-Save card metadata (strictly separate from Slots 1–4).
+    #[allow(dead_code)]
+    pub fn auto_save(&self) -> Option<BoardSlot> {
+        self.lock().auto_save.clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_auto_save(&self, slot: Option<BoardSlot>) {
+        self.lock().auto_save = slot;
+    }
+
+    #[allow(dead_code)]
+    pub fn auto_save_enabled(&self) -> bool {
+        self.lock().auto_save_enabled
+    }
+
+    #[allow(dead_code)]
+    pub fn set_auto_save_enabled(&self, enabled: bool) {
+        self.lock().auto_save_enabled = enabled;
     }
 
     /// Claim the single in-flight Load / Undo / Redo transition slot. Returns
@@ -326,6 +446,9 @@ pub fn age(saved_at: SystemTime, now: SystemTime) -> String {
 
 #[cfg(fn64_runtime_rom)]
 pub use session::{locked_out, Restore, SaveStates};
+#[cfg(fn64_runtime_rom)]
+#[allow(unused_imports)]
+pub use session::AutoSaveSlot;
 
 #[cfg(fn64_runtime_rom)]
 mod session {
@@ -335,11 +458,12 @@ mod session {
     #[cfg(test)]
     use fn64_session::save_states::capture_session;
     use fn64_session::save_states::{
-        capture_session_with_extension, check_save_state_policy,
-        prepare_extension_restore_from_meta, InGameSaves, LoadableState, ModProfileStatePolicy,
-        SaveBlocker, SaveFiles, SaveStateError, SaveStatePolicy, SlotMeta, SlotSummary,
-        StateFileError, StateSlots, StatesLock, StatesLockError, UndoOutcome, UndoRing,
-        MASTER_CLOCK_HZ,
+        capture_session_with_extension, check_save_state_policy, decode_file_with_meta,
+        encode_file_with_meta, prepare_extension_restore_from_meta, read_file_meta,
+        validate_extension_checkpoint_policy, validate_slot_meta_policy, write_atomically,
+        InGameSaves, LoadableState, ModProfileStatePolicy, SaveBlocker, SaveFiles, SaveStateError,
+        SaveStatePolicy, SlotMeta, SlotSummary, StateFileError, StateSlots, StatesLock,
+        StatesLockError, UndoOutcome, UndoRing, MASTER_CLOCK_HZ,
     };
     use std::error::Error;
     use std::ffi::{OsStr, OsString};
@@ -347,6 +471,104 @@ mod session {
     use std::path::{Path, PathBuf};
     use std::rc::{Rc, Weak};
     use std::thread::JoinHandle;
+
+    /// Dedicated atomic storage for `<states>/<rom-digest>/auto.fn64state`,
+    /// completely isolated from manual `slot-{1..4}.fn64state`.
+    #[derive(Clone, Debug)]
+    #[allow(dead_code)]
+    pub struct AutoSaveSlot {
+        rom_dir: PathBuf,
+        rom_sha256: [u8; 32],
+        policy: SaveStatePolicy,
+    }
+
+    #[allow(dead_code)]
+    impl AutoSaveSlot {
+        pub fn new(rom_dir: PathBuf, rom_sha256: [u8; 32], policy: SaveStatePolicy) -> Self {
+            Self {
+                rom_dir,
+                rom_sha256,
+                policy,
+            }
+        }
+
+        pub fn from_slots(slots: &StateSlots) -> Self {
+            let rom_dir = slots
+                .undo_dir()
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            Self::new(rom_dir, slots.rom_sha256(), slots.policy().clone())
+        }
+
+        pub fn set_policy(&mut self, policy: SaveStatePolicy) {
+            self.policy = policy;
+        }
+
+        pub fn path(&self) -> PathBuf {
+            self.rom_dir.join(AUTO_SAVE_FILE_NAME)
+        }
+
+        /// Encode metadata (including 160x120 thumbnail) + compressed payload
+        /// and publish atomically to `auto.fn64state`.
+        pub fn write_with_meta(&self, meta: &SlotMeta, payload: &[u8]) -> Result<(), StateFileError> {
+            let encoded = encode_file_with_meta(self.rom_sha256, meta, payload);
+            write_atomically(&self.path(), &encoded)?;
+            Ok(())
+        }
+
+        /// Read and verify `auto.fn64state`, returning its metadata (with
+        /// embedded thumbnail) and decompressed session payload.
+        pub fn read_with_meta(&self) -> Result<(SlotMeta, Vec<u8>), StateFileError> {
+            let path = self.path();
+            let bytes = std::fs::read(&path).map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => StateFileError::Empty,
+                _ => StateFileError::Io(error),
+            })?;
+            decode_file_with_meta(self.rom_sha256, &bytes)
+        }
+
+        /// Read card metadata + thumbnail for `auto.fn64state` without
+        /// decompressing RDRAM.
+        pub fn summary(&self) -> Option<BoardSlot> {
+            let path = self.path();
+            if !path.is_file() {
+                return None;
+            }
+            let live_rules = fn64_abi::memory_rules::active_simulation_rules_digest();
+            match read_file_meta(self.rom_sha256, &path) {
+                Ok(meta) => {
+                    let bytes = std::fs::read(&path).ok()?;
+                    let loadable = decode_file_with_meta(self.rom_sha256, &bytes).is_ok()
+                        && validate_slot_meta_policy(&meta, live_rules, &self.policy).is_ok()
+                        && validate_extension_checkpoint_policy(
+                            meta.extension_checkpoint.as_ref(),
+                            self.policy.extension_digest,
+                            true,
+                        )
+                        .is_ok();
+                    Some(BoardSlot {
+                        saved_at: meta.saved_at().unwrap_or(SystemTime::UNIX_EPOCH),
+                        play_time_secs: meta.play_time_secs,
+                        thumbnail: meta.thumbnail.as_ref().map(Thumbnail::from_slot_thumbnail),
+                        loadable,
+                    })
+                }
+                Err(_) => {
+                    let saved_at = std::fs::metadata(&path)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .unwrap_or(SystemTime::UNIX_EPOCH);
+                    Some(BoardSlot {
+                        saved_at,
+                        play_time_secs: None,
+                        thumbnail: None,
+                        loadable: false,
+                    })
+                }
+            }
+        }
+    }
 
     /// Suffix of the save files a load is about to replace.
     const BACKUP_SUFFIX: &str = ".pre-load.bak";
@@ -363,6 +585,7 @@ mod session {
     /// The emulation thread's half: it must own the running session.
     pub struct SaveStates {
         slots: StateSlots,
+        auto_save: AutoSaveSlot,
         undo: UndoRing,
         cartridge_save: PathBuf,
         controller_pak: Weak<ControllerPakFile>,
@@ -441,6 +664,7 @@ mod session {
             cartridge_save: PathBuf,
             controller_pak: Weak<ControllerPakFile>,
         ) -> Self {
+            let auto_save = AutoSaveSlot::from_slots(&slots);
             let undo = slots.open_undo_ring();
             let board = SaveStateBoard::default();
             let initial_slots = summaries_to_board_slots(slots.slot_summaries());
@@ -458,9 +682,11 @@ mod session {
                 }
             });
             board.set_available_slots(initial_slots, initial_banner, undo.len(), undo.redo_len());
+            board.set_auto_save(auto_save.summary());
             board.set_history_note(other_versions_note(undo.other_versions()));
             Self {
                 slots,
+                auto_save,
                 undo,
                 cartridge_save,
                 controller_pak,
@@ -480,6 +706,7 @@ mod session {
         #[allow(dead_code)]
         pub fn set_policy(&mut self, policy: SaveStatePolicy) {
             self.slots.set_policy(policy.clone());
+            self.auto_save.set_policy(policy.clone());
             self.undo.set_policy(policy);
             self.refresh_slots();
         }
@@ -506,8 +733,140 @@ mod session {
             });
             self.board
                 .set_available_slots(slots, banner, self.undo.len(), self.undo.redo_len());
+            self.board.set_auto_save(self.auto_save.summary());
             self.board
                 .set_history_note(other_versions_note(self.undo.other_versions()));
+        }
+
+        /// Path of the dedicated offline Auto-Save file (`auto.fn64state`).
+        #[allow(dead_code)]
+        pub fn auto_save_path(&self) -> PathBuf {
+            self.auto_save.path()
+        }
+
+        /// Atomically persist the live session and optional 160x120 thumbnail
+        /// to the dedicated offline Auto-Save file (`auto.fn64state`), leaving
+        /// manual Slots 1–4 completely untouched. Refuses during online matches.
+        #[allow(dead_code)]
+        pub fn save_auto(&mut self, thumbnail: Option<Thumbnail>, in_match: bool) -> bool {
+            if in_match {
+                self.board
+                    .post("Auto-save is disabled during online matches.".to_owned(), true);
+                return false;
+            }
+            self.finish();
+            let (payload, extension_checkpoint) = match capture_session_with_extension() {
+                Ok(captured) => captured,
+                Err(error) => {
+                    if let SaveStateError::Unsupported(reason) = error {
+                        self.board
+                            .set_unavailable(format!("Save states are not available: {reason}."));
+                    }
+                    self.board
+                        .post(format!("Couldn't auto-save: {error}"), true);
+                    return false;
+                }
+            };
+            let saved_at = SystemTime::now();
+            let play_time_secs = Some(fn64_abi::sim_time() / MASTER_CLOCK_HZ);
+            let meta = SlotMeta::from_system_time(
+                saved_at,
+                play_time_secs,
+                thumbnail.as_ref().map(Thumbnail::to_slot_thumbnail),
+            )
+            .with_live_memory_rules()
+            .with_mod_profile(self.slots.policy().mod_profile)
+            .with_extension_checkpoint(extension_checkpoint);
+            match self.auto_save.write_with_meta(&meta, &payload) {
+                Ok(()) => {
+                    self.board.set_auto_save(Some(BoardSlot {
+                        saved_at,
+                        play_time_secs,
+                        thumbnail,
+                        loadable: true,
+                    }));
+                    self.board.post("Auto-saved".to_owned(), false);
+                    true
+                }
+                Err(error) => {
+                    self.board
+                        .post(format!("Couldn't auto-save: {error}"), true);
+                    false
+                }
+            }
+        }
+
+        /// Restore the dedicated offline Auto-Save slot through the full
+        /// UndoRing + save-file backup/persist safety pipeline. Refuses during
+        /// online matches.
+        #[allow(dead_code)]
+        pub fn load_auto(&mut self, safety_thumbnail: Option<Thumbnail>, in_match: bool) -> bool {
+            if in_match {
+                self.board.post(
+                    "Auto-save cannot be loaded during online matches.".to_owned(),
+                    true,
+                );
+                return false;
+            }
+            self.finish();
+            let loaded = self.try_load_auto(safety_thumbnail);
+            self.board.finish_transition();
+            match &loaded {
+                Ok(not_persisted) => {
+                    self.board.set_history_state(
+                        Some(BoardUndoBanner {
+                            label: "Loaded Auto-Save".to_owned(),
+                            can_undo: !self.undo.is_empty(),
+                            can_redo: self.undo.has_redo(),
+                            busy: false,
+                        }),
+                        self.undo.len(),
+                        self.undo.redo_len(),
+                    );
+                    self.refresh_play_time();
+                    if self.note_stored("Loaded Auto-Save", not_persisted.as_deref()) {
+                        self.board.post("Loaded Auto-Save".to_owned(), false);
+                    }
+                }
+                Err(error) => {
+                    if is_unloadable_slot_error(error.as_ref()) {
+                        if let Some(mut info) = self.board.auto_save() {
+                            info.loadable = false;
+                            self.board.set_auto_save(Some(info));
+                        }
+                    }
+                    self.board
+                        .post(format!("Couldn't load Auto-Save: {error}"), true);
+                }
+            }
+            loaded.is_ok()
+        }
+
+        fn try_load_auto(
+            &mut self,
+            safety_thumbnail: Option<Thumbnail>,
+        ) -> Result<Option<String>, Box<dyn Error>> {
+            let (meta, raw) = self.auto_save.read_with_meta()?;
+            check_save_state_policy(&meta, self.slots.policy())?;
+            let prepared_extension =
+                prepare_extension_restore_from_meta(&meta, self.slots.policy())?;
+            let state = LoadableState::decode(&raw)?;
+            let loaded_saves = InGameSaves::of(&state);
+            let mut files = self.player_save_files();
+            state.check()?;
+            files.check(&state)?;
+            let mod_profile = self.slots.policy().mod_profile;
+            self.undo.load_with_undo_and_extension(
+                state,
+                prepared_extension,
+                safety_meta(safety_thumbnail, mod_profile),
+                |next| files.back_up(next),
+            )?;
+            fn64_abi::memory_rules::restore_fired_write_once_sequence_numbers(
+                &meta.memory_rules_fired_sequences,
+            );
+            let not_persisted = files.persist(&loaded_saves).err();
+            Ok(not_persisted.map(|error| error.to_string()))
         }
 
         /// After boot, surface any permanent lane blocker (host-kernel,
@@ -1975,12 +2334,108 @@ mod session {
                 assert_eq!(rig.save_on_disk(), (*b"BESTsave", 2));
             });
         }
+
+        #[test]
+        fn atomic_slot_and_auto_save_persist_thumbnails_without_clobbering_manual_slots() {
+            on_shell_session_thread(|| {
+                let rig = Rig::new(0x91);
+                let mut states = rig.open();
+
+                let slot_rgba = vec![0x3c; crate::save_preview::THUMBNAIL_RGBA_LEN];
+                let auto_rgba = vec![0xa5; crate::save_preview::THUMBNAIL_RGBA_LEN];
+                let slot_thumb = Thumbnail::from_rgba(slot_rgba.clone()).expect("slot thumb");
+                let auto_thumb = Thumbnail::from_rgba(auto_rgba.clone()).expect("auto thumb");
+
+                // Save manual Slot 1 with thumbnail + in-game save.
+                rig.save_in_game((*b"manual01", 10));
+                states.save(StateSlot::One, Some(slot_thumb));
+                states.finish();
+                let manual_bytes_before =
+                    std::fs::read(rig.slots.path(fn64_session::save_states::StateSlot::One))
+                        .expect("slot 1 on disk");
+
+                // Advance and write Auto-Save with its own distinct thumbnail.
+                rig.save_in_game((*b"autosav1", 20));
+                let auto_state_payload = capture_session().expect("capture before auto-save");
+                assert!(states.save_auto(Some(auto_thumb), false));
+                assert!(states.auto_save_path().ends_with(AUTO_SAVE_FILE_NAME));
+                assert!(states.auto_save_path().is_file());
+
+                // Manual Slot 1 bytes are untouched; no leftover staged .tmp files exist.
+                assert_eq!(
+                    std::fs::read(rig.slots.path(fn64_session::save_states::StateSlot::One))
+                        .expect("slot 1 after auto-save"),
+                    manual_bytes_before
+                );
+                let rom_dir = states.auto_save_path().parent().unwrap().to_path_buf();
+                let leftover_tmp = std::fs::read_dir(&rom_dir)
+                    .expect("rom dir")
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                    .count();
+                assert_eq!(leftover_tmp, 0, "atomic writes must leave zero .tmp files");
+
+                // Reopen fresh SaveStates: both Slot 1 and Auto-Save thumbnails reload intact.
+                let mut reopened = rig.open();
+                let reloaded_slot1 = reopened.board().snapshot().slots[0]
+                    .clone()
+                    .expect("slot 1 summary");
+                assert!(reloaded_slot1.loadable);
+                assert_eq!(
+                    reloaded_slot1.thumbnail.as_ref().expect("slot 1 thumb").rgba(),
+                    slot_rgba.as_slice()
+                );
+                let reloaded_auto = reopened.board().auto_save().expect("auto-save summary");
+                assert!(reloaded_auto.loadable);
+                assert_eq!(
+                    reloaded_auto.thumbnail.as_ref().expect("auto thumb").rgba(),
+                    auto_rgba.as_slice()
+                );
+
+                // Mutate live state, then Load Auto-Save and verify bit-exact restore + Undo!
+                rig.save_in_game((*b"later999", 30));
+                assert!(reopened.load_auto(None, false));
+                assert_eq!(capture_session().expect("restored auto"), auto_state_payload);
+                assert_eq!(rig.save_on_disk(), (*b"autosav1", 20));
+                assert_eq!(reopened.board().snapshot().undo_depth, 1);
+
+                // Online matches must refuse both save_auto and load_auto honestly.
+                assert!(!reopened.save_auto(None, true));
+                assert!(!reopened.load_auto(None, true));
+            });
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_save_scheduler_enforces_interval_exit_toggle_and_offline_only_gating() {
+        let start = Instant::now();
+        let mut sched = AutoSaveScheduler::default();
+        assert!(sched.is_enabled());
+        assert_eq!(sched.interval(), AUTO_SAVE_INTERVAL);
+        assert!(sched.should_auto_save_on_exit(false));
+        assert!(!sched.should_auto_save_on_exit(true));
+
+        // First tick anchors without firing immediately on frame 0.
+        assert!(!sched.should_auto_save_tick(start, false));
+        assert!(!sched.should_auto_save_tick(start + Duration::from_secs(299), false));
+        // Online match suppresses even past the 5-minute mark.
+        assert!(!sched.should_auto_save_tick(start + Duration::from_secs(300), true));
+        // Offline at 5 minutes fires once and resets the interval.
+        assert!(sched.should_auto_save_tick(start + Duration::from_secs(300), false));
+        assert!(!sched.should_auto_save_tick(start + Duration::from_secs(599), false));
+        assert!(sched.should_auto_save_tick(start + Duration::from_secs(600), false));
+
+        // Disabling turns off both periodic and on-exit auto-save cleanly.
+        sched.set_enabled(false);
+        assert!(!sched.is_enabled());
+        assert!(!sched.should_auto_save_on_exit(false));
+        assert!(!sched.should_auto_save_tick(start + Duration::from_secs(1200), false));
+    }
 
     #[test]
     fn ages_round_down_to_one_unit() {

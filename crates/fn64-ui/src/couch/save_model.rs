@@ -1,10 +1,14 @@
-//! Snapshot types for the Couch Drawer's Save States cards and Undo Load bar.
+//! Snapshot types for the Couch Drawer's Save States cards, pinned Auto-Save
+//! slot, and Undo Load bar.
 
-use super::model::StateSlot;
+use super::model::{GameSnapshot, InputGlyphSet, StateSlot};
 
 /// Card thumbnail dimensions in pixels (4:3).
 pub const THUMBNAIL_WIDTH: u32 = 160;
 pub const THUMBNAIL_HEIGHT: u32 = 120;
+
+/// Default periodic auto-save interval displayed in the pinned Auto-Save card.
+pub const DEFAULT_AUTO_SAVE_INTERVAL_MINUTES: u32 = 5;
 
 /// Borrowed RGBA8888 thumbnail pixels plus a host-assigned content id so the
 /// UI uploads a GPU texture only when the pixels change.
@@ -111,4 +115,98 @@ pub struct SaveStates<'a> {
     pub redo_depth: usize,
     /// Why some earlier Undo or Redo steps are not offered.
     pub history_note: Option<&'a str>,
+}
+
+/// Availability of the dedicated offline Auto-Save slot (`auto.fn64state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum AutoSaveAvailability<'a> {
+    Available,
+    DisabledInMatch { reason: &'a str },
+    Unavailable { reason: &'a str },
+}
+
+impl Default for AutoSaveAvailability<'_> {
+    fn default() -> Self {
+        Self::Unavailable {
+            reason: "Auto-save is not available in this session.",
+        }
+    }
+}
+
+impl<'a> AutoSaveAvailability<'a> {
+    #[allow(dead_code)]
+    pub const fn is_available(self) -> bool {
+        matches!(self, Self::Available)
+    }
+
+    #[allow(dead_code)]
+    pub const fn reason(self) -> Option<&'a str> {
+        match self {
+            Self::Available => None,
+            Self::DisabledInMatch { reason } | Self::Unavailable { reason } => Some(reason),
+        }
+    }
+}
+
+/// Snapshot for the pinned amber `AUTO-SAVE` card at the top of Save States.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct AutoSaveCard<'a> {
+    pub enabled: bool,
+    pub availability: AutoSaveAvailability<'a>,
+    pub slot: SlotCardState<'a>,
+    pub interval_minutes: u32,
+}
+
+impl Default for AutoSaveCard<'_> {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            availability: AutoSaveAvailability::default(),
+            slot: SlotCardState::Empty,
+            interval_minutes: DEFAULT_AUTO_SAVE_INTERVAL_MINUTES,
+        }
+    }
+}
+
+/// Complete Save States drawer snapshot combining pinned Auto-Save, manual
+/// Slots 1–4, persistent `Undo Load` bar, and active single-device glyph family.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct SaveManagerView<'a> {
+    pub states: Option<&'a SaveStates<'a>>,
+    pub auto_save: AutoSaveCard<'a>,
+    pub glyph_set: InputGlyphSet,
+}
+
+impl<'a> SaveManagerView<'a> {
+    /// Derive the Save States drawer view from a [`GameSnapshot`], gating
+    /// Auto-Save strictly offline and inheriting lane availability honestly.
+    #[allow(dead_code)]
+    pub fn from_game_snapshot(snapshot: &'a GameSnapshot<'a>) -> Self {
+        let availability = if snapshot.in_match {
+            AutoSaveAvailability::DisabledInMatch {
+                reason: "Auto-save is disabled during online matches.",
+            }
+        } else {
+            match snapshot.save_states.as_ref().map(|s| s.availability) {
+                Some(SaveStatesAvailability::Available) => AutoSaveAvailability::Available,
+                Some(SaveStatesAvailability::Unavailable { reason }) => {
+                    AutoSaveAvailability::Unavailable { reason }
+                }
+                None => AutoSaveAvailability::default(),
+            }
+        };
+        Self {
+            states: snapshot.save_states.as_ref(),
+            auto_save: AutoSaveCard {
+                enabled: snapshot.auto_save_enabled,
+                availability,
+                slot: snapshot.auto_save_card.unwrap_or(SlotCardState::Empty),
+                interval_minutes: DEFAULT_AUTO_SAVE_INTERVAL_MINUTES,
+            },
+            glyph_set: snapshot.glyph_set,
+        }
+    }
 }
