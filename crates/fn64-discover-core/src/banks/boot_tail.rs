@@ -9,11 +9,11 @@
 //! range compose cleanly through `GenerationTopologyV1` and
 //! `BackedPrecompiledGenerationCatalogV1`.
 
-use super::BOOT_BANK;
+use super::{RecognizedIpl3, BOOT_BANK};
 use crate::cfg::{BlockTerminator, Cfg};
 use crate::facts::FactDb;
 use crate::hardware_address::direct_mapped_physical_span;
-use crate::resolve::{build_cfg_value_set_closed, resolve_value_sets};
+use crate::resolve::{build_cfg_value_set_closed, resolve_value_sets, IndirectProofState};
 use crate::rom::NormalizedRom;
 use crate::snapshot::derive_boot_authority_roots;
 use fn64_cpu_runtime::decoder::decode;
@@ -70,6 +70,61 @@ pub enum BootTailTrimRefusal {
     JumpTableMemoryInTail { site_pc: u32, memory_va: u32 },
     UncoveredTailTarget { target: u32 },
     TailHoldsCleanResidentCode,
+}
+
+impl std::fmt::Display for BootTailTrimRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidSplit => write!(f, "invalid split boundary"),
+            Self::BootBytesUnavailable => write!(f, "boot ROM bytes unavailable"),
+            Self::EntryOutsidePrefix => write!(f, "entry point outside resident boot prefix"),
+            Self::ProvenEntryInTail { pc } => {
+                write!(f, "proven boot entry 0x{pc:08x} lies in trimmed tail")
+            }
+            Self::ProvenExecutableRangeInTail { start, end } => {
+                write!(
+                    f,
+                    "proven boot executable range [0x{start:08x}, 0x{end:08x}) extends into trimmed tail"
+                )
+            }
+            Self::ExecutedBootWordInTail { pa } => {
+                write!(
+                    f,
+                    "executed original boot word at physical 0x{pa:08x} lies in trimmed tail"
+                )
+            }
+            Self::AuthorityRootDerivationFailed => {
+                write!(f, "resident boot authority-root derivation failed")
+            }
+            Self::BlockRunsIntoTail { block_start } => {
+                write!(
+                    f,
+                    "resident boot block at 0x{block_start:08x} runs or falls through into trimmed tail"
+                )
+            }
+            Self::BranchIntoTail {
+                block_start,
+                target,
+            } => {
+                write!(
+                    f,
+                    "resident boot block at 0x{block_start:08x} branches to 0x{target:08x} in trimmed tail"
+                )
+            }
+            Self::JumpTableMemoryInTail { site_pc, memory_va } => {
+                write!(
+                    f,
+                    "resident boot indirect site 0x{site_pc:08x} reads jump-table memory 0x{memory_va:08x} in trimmed tail"
+                )
+            }
+            Self::UncoveredTailTarget { target } => {
+                write!(f, "boot tail target 0x{target:08x} is uncovered by overlays")
+            }
+            Self::TailHoldsCleanResidentCode => {
+                write!(f, "boot tail target decodes as clean resident boot code")
+            }
+        }
+    }
 }
 
 /// Whether `cfg` decoded cleanly with at least one proven basic block and zero
@@ -160,7 +215,12 @@ pub fn validate_resident_boot_prefix_trim(
         return Err(BootTailTrimRefusal::BootBytesUnavailable);
     };
 
-    let entry_point = rom.header.entry_point;
+    let load_delta =
+        RecognizedIpl3::from_build(fn64_runtime::Ipl3Build::identify(&rom.bytes))
+            .map_or(0, RecognizedIpl3::load_delta);
+    let Some(entry_point) = rom.header.entry_point.checked_sub(load_delta) else {
+        return Err(BootTailTrimRefusal::EntryOutsidePrefix);
+    };
     if !(boot.va_start <= entry_point && entry_point < split) || !entry_point.is_multiple_of(4) {
         return Err(BootTailTrimRefusal::EntryOutsidePrefix);
     }
@@ -282,14 +342,21 @@ pub fn validate_resident_boot_prefix_trim(
     }
 
     // Resolve indirect sites in `closure.cfg` (strictly `< split`) against the
-    // FULL `boot_bytes` image so jump tables or `.rodata` pointer arrays living
-    // inside `[split, boot.va_end)` are visible and fail closed rather than
-    // silently degrading to open indirects on truncated `prefix_bytes`.
+    // FULL `boot_bytes` image so certified jump tables or `.rodata` pointer
+    // arrays (`Exhaustive` or `Bounded`) living inside `[split, boot.va_end)`
+    // are visible and fail closed rather than silently degrading to open
+    // indirects on truncated `prefix_bytes`. Unbounded `Open` sites (empty
+    // target set even on full `boot_bytes`, such as mutable function-pointer
+    // slots or empty `__CTOR_LIST__` end-of-segment loops) do not certify
+    // immutable ROM table bytes and stay open at runtime.
     for resolution in closure
         .indirect
         .iter()
         .chain(resolve_value_sets(&closure.cfg, boot_bytes, boot.va_start).iter())
     {
+        if resolution.state == IndirectProofState::Open {
+            continue;
+        }
         for &memory_va in &resolution.memory_sources {
             if in_tail(memory_va) {
                 return Err(BootTailTrimRefusal::JumpTableMemoryInTail {
@@ -664,5 +731,56 @@ mod tests {
             validate_static_boot_tail_trim(&rom_stale, &facts, boot_span, SPLIT, &overlays, None)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn boot_tail_trim_ignores_open_indirect_slot_at_split_and_formats_refusals() {
+        // Resident boot carries an unbounded `Open` indirect call loop
+        // (`$s0 == $s1 == SPLIT`, `lw $v0, 0($s0); jalr $v0`) like an empty
+        // linker `__CTOR_LIST__` terminator right at `SPLIT`. Because
+        // `resolve_value_sets` classifies this site as `Open` (not a certified
+        // jump table or static pointer array), trimming at `SPLIT` must succeed.
+        let mut raw = vec![0u8; 0x3000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, BOOT_START);
+        let open_ctor_loop = [
+            0x3c02_8000u32, // lui   $v0, 0x8000
+            0x2450_1400,    // addiu $s0, $v0, 0x1400 (SPLIT)
+            0x2451_1400,    // addiu $s1, $v0, 0x1400 (SPLIT)
+            0x0211_102b,    // sltu  $v0, $s0, $s1
+            0x1040_0007,    // beq   $v0, $zero, +7 -> exit
+            0x0000_0000,    // nop
+            0x8e02_0000,    // lw    $v0, 0($s0)
+            0x1040_0003,    // beq   $v0, $zero, +3
+            0x2610_0010,    // addiu $s0, $s0, 16
+            0x0040_f809,    // jalr  $v0
+            0x0000_0000,    // nop
+            0x0211_102b,    // sltu  $v0, $s0, $s1
+            0x1440_fff9,    // bne   $v0, $zero, -7
+            0x0000_0000,    // nop
+            0x03e0_0008,    // jr    $ra
+            0x0000_0000,    // nop
+        ];
+        for (idx, &w) in open_ctor_loop.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + idx * 4, w);
+        }
+        put_u32(&mut raw, 0x2000, 0x1440_000d);
+        let rom = normalize(&raw).unwrap();
+        let facts = boot_facts_with_entry(None);
+        let boot_span = BootRomSpan {
+            rom_start: 0x1000,
+            rom_end: 0x1000 + BOOT_LEN,
+            va_start: BOOT_START,
+            va_end: BOOT_START + BOOT_LEN,
+        };
+        assert!(validate_resident_boot_prefix_trim(&rom, &facts, boot_span, SPLIT, None).is_ok());
+
+        // Typed Display formatting preserves refusal kind and offending hex address.
+        let refusal = BootTailTrimRefusal::JumpTableMemoryInTail {
+            site_pc: 0x8000_0418,
+            memory_va: SPLIT,
+        };
+        let rendered = refusal.to_string();
+        assert!(rendered.contains("0x80000418") && rendered.contains("0x80001400"));
     }
 }

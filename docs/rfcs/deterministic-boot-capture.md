@@ -27,8 +27,8 @@ Instead of interpreting dynamic code at play time, fn64 executes the ROM's deter
   - Direct CPU loads (`lw`, `lhu`, `lh`, `lbu`, `lb`) from PI Domain 1 Address 2 (`0x9000_0000..0x9fc0_0000` and `0xb000_0000..0xbfc0_0000`) read immutable normalized `.z64` ROM bytes; aligned reads completely beyond populated mask ROM return AD16 repeated-halfword open-bus (`((low & 0xffff) << 16) | (low & 0xffff)`), and partial EOF straddles fault loudly. Direct CPU stores to cartridge ROM never mutate ROM bytes and mirror `fn64-runtime`'s PI write latch (`DeviceFabric::{post_cart_write, take_cart_write, expire_cart_write}`): the first store while idle latches its word for `RcpPiTiming::direct_word_read_cycles(pi_domain1)` retired instructions and sets `PI_STATUS_IO_BUSY` (`0x02`), further stores while busy are ignored, and the next direct cart read returns that latched word once and clears the latch (as do expiry and `PI_STATUS_RESET`). Domain 1 BSD timing initializes from the normalized ROM header (`0x8037_1240`) and both Domain 1 and Domain 2 BSD registers (`0x0460_0014..=0x0460_0030`) read back written values.
   - Only an explicit allowlist of canonical KSEG0/KSEG1 N64 early-boot hardware windows is handled: unpopulated RDRAM above 8 MiB (`0x0080_0000..0x03f0_0000`, reads `0`, writes discarded), 8 KiB SP DMEM/IMEM and its mirrors (`0x0400_0000..0x0404_0000`; see [SP memory](#22-sp-memory-and-fill-independence)), 64-byte PIF RAM (`0x1fc0_07c0..0x1fc0_0800`, including the `0xbfc0_07fc` CIC lockout termination write), RDRAM/RI config (`0x03f0_0000..=0x03f0_0024`, `0x0470_0000..=0x0470_001c`), MI (`0x0430_0000..=0x0430_000c`), VI display/timing (`0x0440_0000..=0x0440_0034`), output-only 2-slot AI FIFO (`0x0450_0000..=0x0450_0014`: `AI_DRAM_ADDR`, `AI_LEN` remaining-byte readback, `AI_CONTROL`, `AI_STATUS` exposing `ENABLED | BUSY | FULL` where bit 31 `FULL` holds when 2 slots are occupied and acknowledges `MI_INTR_AI` on write, `AI_DACRATE`, `AI_BITRATE`, with deterministic drain and `MI_INTR_AI` retirement driven by the VI-synchronized capture instruction clock at 60 fields of the capture's [VI cadence](#capture-vi-cadence) per second (`2_016_000` instructions/s at `Legacy33600`, `15_000_000` at `Realistic250k`) and zero RDRAM mutation), PI DMA, `PI_STATUS` (`PI_STATUS_IO_BUSY` / `PI_STATUS_RESET`), & BSD timing (`0x0460_0000..=0x0460_0030`), cartridge save storage (`0x0800_0000..0x1000_0000`; see [save storage](#23-cartridge-save-storage)), SI (`0x0480_0000`, `0x0480_0004`, `0x0480_0010`, `0x0480_0018`), halted SP status, ready DPC status (`DPC_STATUS` `0x0410_000c` reporting `DPC_STATUS_CBUF_READY` `0x80`, matching live `fn64-runtime`), read-only idle DPC counters (`DPC_CLOCK`/`DPC_BUFBUSY`/`DPC_PIPEBUSY`/`DPC_TMEM` `0x0410_0010..=0x0410_001c` reading `0`), & 12-bit word-aligned `SP_PC` (`SP_STATUS`/`SP_DMA_FULL`/`SP_DMA_BUSY`/`SP_SEMAPHORE`/`SP_PC`/`DPC_STATUS`; writing both clear-halt and set-halt bits to `SP_STATUS` is a hardware no-op), absent 64DD windows unconditionally matching cartridge-only hardware (`PI_DOM2_ADDR1` `0x0500_0000..0x0600_0000` AD16 open-bus, `PI_DOM1_ADDR1` `0x0600_0000..0x0800_0000` zero, writes discarded — matching `fn64-abi`'s cartridge-only default when no 64DD image is attached), and absent IS-Viewer (`PI_DOM1_ADDR3` `0x1fd0_0000..=0x1fff_ffff` AD16 open-bus, writes discarded). Unsupported MMIO operations (`PI_RD_LEN` aimed at anything but save storage, reads of SP DMEM/IMEM a modeled task may have written, and — under `RspLaunchPolicyV1::StopAtFirstLaunch` — any pre-unpack SP DMA, clearing `SP_STATUS_HALT`, or `DPC_START`/`DPC_END`) fault loudly rather than silently succeeding. Under `StopAtFirstLaunch`, once non-boot code has materialized (either executed or CFG-reachable from `boot` in written/TLB-mapped RDRAM), hitting the first RSP/RDP task submission (`SP_MEM_ADDR..=SP_WR_LEN`, clearing `SP_STATUS_HALT`, or `DPC_START`/`DPC_END`) terminates capture deterministically before unmodeled RSP/RDP work runs.
   - Writes to `PI_DRAM_ADDR` (`0xa460_0000`), `PI_CART_ADDR` (`0xa460_0004`), and `PI_WR_LEN` (`0xa460_000c`) synchronously copy the requested cartridge or save range into `Rdram` at the instruction boundary, attribute the mutation as `WriterChannel::PiDma`, and latch `MI_INTR_PI` (`0x10`). `PI_RD_LEN` (`0xa460_0008`) copies `Rdram` into save storage and leaves both PI addresses as written. `PiBusTarget` decodes the raw `PI_CART_ADDR` latch, with no 29-bit masking, into ROM or save storage. A transfer refuses capture unless its whole range stays inside one of those two windows. Synchronous 64-byte SI DMA (`0xa480_0000`/`0xa480_0004`/`0xa480_0010`) copies between `Rdram` and PIF RAM and latches `MI_INTR_SI` (`0x02`).
-  - SI uses the runtime’s DMA latch and ABI command executor (n64brew PIF-NUS “Joybus frame” and “Command 0x02”). A configured frame executes on every read. A CIC challenge replaces it and runs once. Malformed frames and devices requiring unavailable storage refuse capture.
-  - V1 fixes the runtime’s neutral profile (one idle controller, no pak, FlashRAM with flash bindings and banked SRAM otherwise). Neither profile has a Joybus EEPROM. Runtime save-type overrides remain outside V1 and V2 (V2 binds `rsp_launch_policy`, `input_schedule` and `vi_cadence`; supporting a save-type override would require a receipt schema binding that save profile).
+  - SI uses the runtime’s DMA latch and ABI command executor (n64brew PIF-NUS “Joybus frame” and “Command 0x02”). A configured frame executes on every read. A CIC challenge replaces it and runs once. Malformed frames and unbacked devices (such as Controller Pak) refuse capture.
+  - V1/V2 fix the runtime’s neutral profile (one idle controller, no pak, and the cartridge save chip statically inferred from the boot bank: FlashRAM, 4K/16K Joybus EEPROM, banked SRAM, or absent). When the profile infers `Eeprom4k` or `Eeprom16k`, `BootCapturePif` attaches a fresh, correctly sized `InMemorySaveStorage` filled with the run's save fill byte (`0xff` canonical, `0x5a` contrast) to its capture-local `PiDma` and runs the existing Joybus EEPROM implementation (`cmd 0x00`/`0xFF` status/info, `cmd 0x04` read, `cmd 0x05` write with busy timing). Any successful EEPROM block read sets `BootCapturePif::contents_read()` and feeds the save fill-independence contrast gate identically to PI Domain 2 saves. Runtime save-type overrides remain outside V1 and V2 (V2 binds `rsp_launch_policy`, `input_schedule` and `vi_cadence`; supporting a save-type override would require a receipt schema binding that save profile).
   - **Closed deterministic input schedule (`BootInputScheduleV1`, V2 receipts):** `BootInputScheduleV1` is a closed, ROM-agnostic enum (`Neutral` | `TitleAdvanceV1` | `MenuConfirmV1` | `MenuNavigateV1` | `AnalogMenuV1`) with zero arbitrary scripts and zero per-ROM branching. `Neutral` keeps port 0 idle (`[0, 0, 0, 0]`) and, under legacy timing, emits V1 receipts (`fn64.boot-capture-receipt.v1`, omitting `input_schedule`) and `MaterializationEvaluatorV1::DeterministicBootCaptureV1` unchanged. `TitleAdvanceV1` feeds a deterministic VI-field-indexed pulse cadence (`vi_field = retired_instructions / vi_cadence.instructions_per_vi_field()`, `33_600` at the legacy cadence) to controller port 0 through `BootCapturePif::execute_with_port0`: neutral warm-up for fields `0..60`, then 30-field slots (4-field press, 26 neutral fields) in a 10-slot repeating cycle (`START`, `A`, `START`, `A`, `START`, `A`, `START`, `A`, `B`, neutral), centered analog stick. `AnalogMenuV1` uses the same Joybus path. After 60 neutral fields it alternates START and A for 408 slots, waits 56 slots, then repeats trials with 0, 4, 4, 3, 2 and 1 downward stick steps (Y = −80). Each trial ends with A and four idle slots. Each active slot holds its input for 8 fields and releases for 16. Every non-neutral capture emits a V2 receipt (`fn64.boot-capture-receipt.v2`) binding `input_schedule`, uses `MaterializationEvaluatorV1::DeterministicBootCaptureV2` (with distinct receipt digest domain tag `7` so V1 and V2 evaluators can never collide), and retains all two-run equality, fill-independence contrast, overlap reconciliation, and self-overwrite checks. Validation fails closed on any V1/V2 schema-schedule mismatch (`BootCaptureError::InconsistentInputScheduleSchema`).
   - **Menu input.** The confirmation and navigation schedules idle for 60 fields, then hold each input for eight fields and release for 16. `menu_confirm_v1` repeats START, A, A, A. `menu_navigate_v1` repeats START, A, down, A, A, A. Down combines D-pad down with stick Y = −80. Other inputs center the stick. These are scripted Joybus responses, with no writes to guest state outside the normal SI path. Evaluator and field probe digests assign these two schedules tags 2 and 3, preserving the earlier tags.
   - <a id="capture-vi-cadence"></a>**Closed capture clock (`BootCaptureViCadenceV2`, V2 receipts):** capture has no cycle clock; it raises `MI_INTR_VI` every fixed number of retired instructions and times the AI FIFO at 60 such fields per second. `BootCaptureViCadenceV2` is a closed, ROM-agnostic enum of two rates: `Legacy33600` (`33_600` instructions per field, the default and the only rate a V1 receipt can have) and `Realistic250k` (`250_000` per field). A boot whose per-field or per-buffer interrupt work costs more than a legacy field never returns to its main thread at `Legacy33600`; `Realistic250k` exists for those. The legacy cadence is omitted from JSON (`vi_cadence` absent), so V1 receipts and legacy V2 scripted receipts are byte-identical to earlier ones. Every `Realistic250k` capture emits a V2 receipt binding `vi_cadence: "realistic250k"` whatever its input schedule, and `MaterializationEvaluatorV1::DeterministicBootCaptureV2` carries the same field: a legacy-cadence evaluator keeps receipt digest domain tag `7` and its earlier identity, any other cadence takes tag `8` followed by the cadence. A V1 receipt naming a non-legacy cadence, and a V2 receipt naming no non-default timing or input parameter, fail `InconsistentInputScheduleSchema`; a receipt replayed at a cadence it was not captured at fails `RederivationMismatch`. Neither rate is a hardware measurement ([HARDWARE-AMBIGUITY](../HARDWARE-AMBIGUITY.md#69-how-many-instructions-the-boot-capture-retires-per-vi-field), entry 69). `fn64-discover boot-capture --vi-cadence legacy33600|realistic250k` selects one for a single capture.
@@ -86,18 +86,21 @@ guest-written data differences.
 
 ### 2.3 Cartridge save storage
 
-Capture answers PI Domain 2 with `fn64_abi::BootCaptureDom2`, which runs the
-runtime's FlashRAM command engine and PI save storage with no host state. The
-[neutral profile](#21-hermetic-bare-metal-execution-model) picks the device:
-FlashRAM when the boot bank has flash bindings, banked SRAM otherwise. A
-FlashRAM command written under the SRAM profile refuses capture, because SRAM
-would echo it back as the chip's answer.
+Capture answers PI Domain 2 with `fn64_abi::BootCaptureDom2` (running the
+runtime's FlashRAM command engine and PI save storage with no host state) and
+Joybus channel-4 EEPROM with `fn64_abi::BootCapturePif` (attaching an isolated
+512-byte or 2048-byte `InMemorySaveStorage` to its capture-local `PiDma`). The
+[neutral profile](#21-hermetic-bare-metal-execution-model) picks the device
+from static boot-bank save-chip inference: FlashRAM, 4K/16K EEPROM, banked
+SRAM, or absent. A FlashRAM command written under the SRAM profile refuses
+capture, because SRAM would echo it back as the chip's answer.
 
 The save starts erased to `0xff`. If any result depended on its contents (a
-data read, a DMA from it, or a FlashRAM program, whose status reports the
-bytes it landed on), the capture is rerun erased to `0x5a` and refused
-(`BootCaptureError::SaveDependentCapture`) unless the captured banks are
-byte-identical or pass [code-only contrast with non-code `.bss`/data trimming](#22-sp-memory-and-fill-independence).
+PI Domain-2 data read, a DMA from it, a FlashRAM program whose status reports
+the bytes it landed on, or a Joybus EEPROM block read), the capture is rerun
+erased to `0x5a` and refused (`BootCaptureError::SaveDependentCapture`) unless
+the captured banks are byte-identical or pass
+[code-only contrast with non-code `.bss`/data trimming](#22-sp-memory-and-fill-independence).
 When a run reads multiple unestablished inputs (cold SP, save, post-task DPC
 addresses, post-task SP DMA readback), capture tests every non-empty subset
 ordered by subset size (singles first for exact attribution, then pairs,
@@ -269,22 +272,28 @@ time, and banks reached only at the realistic cadence may load at a different
 point of a live boot. Only V1 `Neutral` legacy-cadence receipts with
 `superseded_banks == 0`, all banks at generation 0, zero in-boot-shadow overlap,
 and disjointness from every admitted overlay arena keep the resident fast-path
-unchanged. During span
-extraction, only spans genuinely anchored inside `boot_va` may grow inside
+unchanged. During span extraction, only spans genuinely anchored inside `boot_va` may grow inside
 `boot_va` (bounded strictly above `boot_executed_max_pa`); anchors outside
-`boot_va` never grow backward into `boot_va`. Before trimming `boot`'s
-unexecuted tail at `split`, `validate_resident_boot_prefix_trim`
-(`crates/fn64-discover-core/src/banks/boot_tail.rs`) proves that `entry_point`,
-every proven `boot` entry/executable range, every empirically executed
-`DirectBootBank` word (checked across both canonical two-run replays, folded
-via conservative maximum across contrast-fill runs, and threaded in-memory via
-`BootCaptureAdmissionV1::boot_executed_max_pa` into both capture-time and
-downstream static tail trims), every intra-function branch/fallthrough, and
-every jump-table memory source stays strictly inside `[boot_va_start, split)`.
-Any catalog-bound capture that aliases resident `boot` physical memory — or
-fails prefix-trim validation — fails closed
-(`BootCaptureError::GenerationalBootPhysicalAlias` and
-`GenerationTopologyError::ResidentAliasConflict`). Static `RecoveredOverlays`
+`boot_va` never grow backward into `boot_va`. Before sealing an in-boot-shadow
+bank (live or superseded), capture trims demonstrably non-code leading material
+inside `boot_va` strictly before the bank's earliest protected word (executed
+words, `seed_roots`, reachable CFG blocks/classified words, and indirect/jump-table
+memory sources) so contiguous guest-written `boot` `.data`/`.bss`/heap does not
+encroach on resident `boot` or trip play-time write-watches. Before trimming
+`boot`'s unexecuted tail at `split`, `validate_resident_boot_prefix_trim`
+(`crates/fn64-discover-core/src/banks/boot_tail.rs`) proves that the hardware
+boot entry point (`rom.header.entry_point - load_delta`, handling CIC-6103/6106
+relocations), every proven `boot` entry/executable range, every empirically
+executed `DirectBootBank` word (checked across both canonical two-run replays,
+folded via conservative maximum across contrast-fill runs, and threaded
+in-memory via `BootCaptureAdmissionV1::boot_executed_max_pa` into both
+capture-time and downstream static tail trims), every intra-function
+branch/fallthrough, and every certified (`Exhaustive` or `Bounded`) jump-table
+or static pointer-array memory source stays strictly inside
+`[boot_va_start, split)`. Any catalog-bound capture that aliases resident
+`boot` physical memory — or fails prefix-trim validation — fails closed
+atomically (`BootCaptureError::GenerationalBootPhysicalAlias`, preserving the
+typed `BootTailTrimRefusal`, and `GenerationTopologyError::ResidentAliasConflict`). Static `RecoveredOverlays`
 and `BootPiDma` overlays targeting `boot`'s unexecuted stale tail use the same
 prefix-trim proof plus `validate_static_boot_tail_trim` (requiring raw IPL3
 tail bytes at `boot`'s outgoing calls into `[split, boot_va_end)` to fail clean

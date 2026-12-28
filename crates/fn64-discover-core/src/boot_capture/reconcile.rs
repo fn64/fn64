@@ -373,17 +373,34 @@ pub(super) fn analyze_captured_bank(
     bank: &BootCaptureBankV1,
     bank_executed_vas: &BTreeSet<u32>,
 ) -> CapturedBankCodeAnalysis {
+    analyze_captured_bank_parts(
+        &bank.bank,
+        bank.va_start,
+        bank.va_end,
+        &bank.bytes,
+        &bank.seed_roots,
+        bank_executed_vas,
+    )
+}
+
+pub(super) fn analyze_captured_bank_parts(
+    bank_name: &str,
+    va_start: u32,
+    va_end: u32,
+    bytes: &[u8],
+    seed_roots: &[u32],
+    bank_executed_vas: &BTreeSet<u32>,
+) -> CapturedBankCodeAnalysis {
     let executed_vas: BTreeSet<u32> = bank_executed_vas
-        .range(bank.va_start..bank.va_end)
+        .range(va_start..va_end)
         .copied()
         .collect();
-    // Seed the CFG from `bank.seed_roots` only (never from every executed word,
+    // Seed the CFG from `seed_roots` only (never from every executed word,
     // which includes branch/return delay slots that would fall straight through
     // past `jr $ra` into trailing `.data`). Every executed word is still added
     // to `code_words` so word-for-word byte agreement covers dynamic targets too.
-    let closure =
-        build_cfg_value_set_closed(&bank.bank, &bank.bytes, bank.va_start, &bank.seed_roots);
-    let mut code_words: BTreeSet<u32> = bank.seed_roots.iter().copied().collect();
+    let closure = build_cfg_value_set_closed(bank_name, bytes, va_start, seed_roots);
+    let mut code_words: BTreeSet<u32> = seed_roots.iter().copied().collect();
     code_words.extend(executed_vas.iter().copied());
     for (&va, &class) in &closure.cfg.word_class {
         if class == WordClass::ProvenCode {
@@ -392,13 +409,13 @@ pub(super) fn analyze_captured_bank(
     }
     let mut protected_words = code_words.clone();
     for (&va, &class) in &closure.cfg.word_class {
-        if class != WordClass::Unknown && va >= bank.va_start && va < bank.va_end {
+        if class != WordClass::Unknown && va >= va_start && va < va_end {
             protected_words.insert(va);
         }
     }
     for block in &closure.cfg.blocks {
-        let mut pc = block.start_va.max(bank.va_start);
-        let end = block.end_va.min(bank.va_end);
+        let mut pc = block.start_va.max(va_start);
+        let end = block.end_va.min(va_end);
         while pc < end {
             protected_words.insert(pc);
             let Some(next) = pc.checked_add(4) else {
@@ -408,8 +425,8 @@ pub(super) fn analyze_captured_bank(
         }
     }
     for &va in &executed_vas {
-        let off = (va - bank.va_start) as usize;
-        if let Some(word_bytes) = bank.bytes.get(off..off + 4) {
+        let off = (va - va_start) as usize;
+        if let Some(word_bytes) = bytes.get(off..off + 4) {
             let word = u32::from_be_bytes([
                 word_bytes[0],
                 word_bytes[1],
@@ -421,7 +438,7 @@ pub(super) fn analyze_captured_bank(
                 ControlOp::Plain | ControlOp::Trap | ControlOp::Eret | ControlOp::Invalid { .. }
             ) {
                 if let Some(delay_va) = va.checked_add(4) {
-                    if delay_va < bank.va_end {
+                    if delay_va < va_end {
                         protected_words.insert(delay_va);
                     }
                 }
@@ -431,7 +448,7 @@ pub(super) fn analyze_captured_bank(
     for resolution in &closure.indirect {
         for &src in &resolution.memory_sources {
             let aligned = src & !3;
-            if aligned >= bank.va_start && aligned < bank.va_end {
+            if aligned >= va_start && aligned < va_end {
                 protected_words.insert(aligned);
             }
         }

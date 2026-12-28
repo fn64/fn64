@@ -10,7 +10,7 @@
 
 use crate::banks::{
     discover_boot_bank, validate_resident_boot_prefix_trim, BootBankDiscovery, BootRomSpan,
-    BOOT_BANK, BOOT_COPY_ROM_START, BOOT_COPY_SIZE,
+    BootTailTrimRefusal, BOOT_BANK, BOOT_COPY_ROM_START, BOOT_COPY_SIZE,
 };
 use crate::cfg::{classify_control, BlockTerminator, Cfg, ControlOp};
 use crate::facts::{
@@ -663,13 +663,14 @@ pub enum BootCaptureError {
         superseded_banks: u32,
         bank_count: usize,
     },
-    #[error("generational captured bank {bank:?} physical span [0x{physical_start:08x}, 0x{physical_end:08x}) aliases resident {BOOT_BANK:?} physical span [0x{boot_physical_start:08x}, 0x{boot_physical_end:08x})")]
+    #[error("generational captured bank {bank:?} physical span [0x{physical_start:08x}, 0x{physical_end:08x}) aliases resident {BOOT_BANK:?} physical span [0x{boot_physical_start:08x}, 0x{boot_physical_end:08x}){}", format_optional_trim_refusal(.trim_refusal))]
     GenerationalBootPhysicalAlias {
         bank: String,
         physical_start: u32,
         physical_end: u32,
         boot_physical_start: u32,
         boot_physical_end: u32,
+        trim_refusal: Option<BootTailTrimRefusal>,
     },
     #[error("guest attempted to execute unwritten non-boot physical RDRAM word 0x{physical_address:08x} at PC 0x{pc:08x}")]
     ExecutedUnwrittenRdram { pc: u32, physical_address: u32 },
@@ -710,6 +711,13 @@ pub enum BootCaptureError {
         expected: String,
         actual: String,
     },
+}
+
+fn format_optional_trim_refusal(refusal: &Option<BootTailTrimRefusal>) -> String {
+    match refusal {
+        Some(reason) => format!(" (boot-tail trim refused: {reason})"),
+        None => String::new(),
+    }
 }
 
 /// Verify bit-exact agreement between two independent deterministic boot-capture
@@ -1528,6 +1536,7 @@ fn admit_with_pi(
                     physical_end,
                     boot_physical_start: boot_phys_start,
                     boot_physical_end: boot_phys_end,
+                    trim_refusal: None,
                 });
             }
         }
@@ -1565,15 +1574,13 @@ fn admit_with_pi(
                 va_start: boot_va_start,
                 va_end: boot_va_end,
             });
-        if validate_resident_boot_prefix_trim(
+        if let Err(refusal) = validate_resident_boot_prefix_trim(
             rom,
             facts,
             boot_span,
             split,
             replay_run.boot_executed_max_pa,
-        )
-        .is_err()
-        {
+        ) {
             let physical_end = earliest.physical_start + (earliest.va_end - earliest.va_start);
             return Err(BootCaptureError::GenerationalBootPhysicalAlias {
                 bank: earliest.bank.clone(),
@@ -1581,6 +1588,7 @@ fn admit_with_pi(
                 physical_end,
                 boot_physical_start: boot_phys_start,
                 boot_physical_end: boot_phys_end,
+                trim_refusal: Some(refusal),
             });
         }
         Some(split)
@@ -1600,6 +1608,7 @@ fn admit_with_pi(
                         physical_end,
                         boot_physical_start: boot_phys_start,
                         boot_physical_end: effective_boot_phys_end,
+                        trim_refusal: None,
                     });
                 }
             }
@@ -4010,7 +4019,7 @@ fn execute_boot_capture_run_isolated(
                                 .expect("active state")
                                 .device_profile()
                         });
-                        fn64_abi::BootCapturePif::new(profile)
+                        fn64_abi::BootCapturePif::new(profile, fills.save)
                     });
                     let fault = |e: &fn64_abi::BootPifError| BootCaptureError::ExecutionFault {
                         pc,
@@ -4252,6 +4261,10 @@ fn execute_boot_capture_run_isolated(
     }
 
     let rsp_launch_policy = config.rsp_launch_policy;
+    let pif_save_read = pif
+        .as_ref()
+        .and_then(|res| res.as_ref().ok())
+        .is_some_and(fn64_abi::BootCapturePif::contents_read);
     let (rsp_modeled_tasks, read) = ACTIVE_BOOT_CAPTURE.with(|slot| {
         let borrow = slot.borrow();
         let state = borrow.as_ref().expect("active boot-capture state");
@@ -4262,7 +4275,8 @@ fn execute_boot_capture_run_isolated(
                 save: state
                     .dom2
                     .as_ref()
-                    .is_some_and(BootCaptureDom2::contents_read),
+                    .is_some_and(BootCaptureDom2::contents_read)
+                    || pif_save_read,
                 modeled_dpc: state.modeled_dpc_read,
                 modeled_sp_readback: state.modeled_sp_readback_read,
             },
@@ -4603,6 +4617,72 @@ fn trim_leading_zero_bss_prefix(
         geometry.virtual_span.end,
     )
     .expect("trimmed virtual span stays valid");
+}
+
+/// Earliest protected word VA (`executed_vas`, `seed_roots`, reachable CFG
+/// blocks/classified words, or resolved indirect/jump-table memory sources)
+/// inside `draft`.
+fn earliest_protected_in_boot_va(
+    draft: &DraftCapturedBank,
+    executed_by_pa: &BTreeMap<u32, ExecutedObservation>,
+) -> Option<u32> {
+    let va = draft.geometry.virtual_span;
+    let phys = draft.geometry.physical;
+    let mut executed_vas = BTreeSet::new();
+    for (&pa, obs) in executed_by_pa.range(phys.start..phys.end) {
+        let expected_va = va.start + (pa - phys.start);
+        if obs.virtual_pc == expected_va {
+            executed_vas.insert(expected_va);
+        }
+    }
+    let seed_roots: Vec<u32> = draft.seed_roots.iter().copied().collect();
+    let bank_label = captured_bank_name(va.start, 0);
+    let analysis = reconcile::analyze_captured_bank_parts(
+        &bank_label,
+        va.start,
+        va.end,
+        &draft.bytes,
+        &seed_roots,
+        &executed_vas,
+    );
+    analysis.protected_words.iter().next().copied()
+}
+
+/// Trim demonstrably non-code leading material inside `boot_va` (such as
+/// contiguous guest-written `boot` `.data`/`.bss`/heap words preceding an
+/// in-boot-shadow overlay) strictly before the draft's earliest protected word
+/// (`executed_vas`, `seed_roots`, reachable CFG blocks/classified words, and
+/// indirect/jump-table memory sources). Never trims past `boot_va.end` and
+/// never alters banks that do not overlap `boot_va`.
+fn trim_in_boot_leading_non_code_prefix(
+    draft: &mut DraftCapturedBank,
+    executed_by_pa: &BTreeMap<u32, ExecutedObservation>,
+    boot_va: VirtualSpan,
+) {
+    let va = draft.geometry.virtual_span;
+    if !(va.start < boot_va.end && boot_va.start < va.end) {
+        return;
+    }
+    let Some(first_protected) = earliest_protected_in_boot_va(draft, executed_by_pa) else {
+        return;
+    };
+    let target_start = first_protected.min(boot_va.end) & !3;
+    if target_start <= va.start || target_start >= va.end {
+        return;
+    }
+    let trim_u32 = target_start - va.start;
+    draft.bytes.drain(..trim_u32 as usize);
+    draft.geometry.physical = PhysicalSpan::try_new(
+        draft.geometry.physical.start + trim_u32,
+        draft.geometry.physical.end,
+    )
+    .expect("trimmed in-boot physical span stays valid");
+    draft.geometry.virtual_span = VirtualSpan::try_new(target_start, va.end)
+        .expect("trimmed in-boot virtual span stays valid");
+    debug_assert!(draft
+        .seed_roots
+        .iter()
+        .all(|&r| draft.geometry.virtual_span.contains(r)));
 }
 
 struct DraftCapturedBank {
@@ -4989,7 +5069,12 @@ fn extract_captured_banks(
             draft.geometry.virtual_span.start < backing_view.boot_va.end
                 && backing_view.boot_va.start < draft.geometry.virtual_span.end
         })
-        .map(|draft| draft.geometry.virtual_span.start)
+        .map(|draft| {
+            earliest_protected_in_boot_va(draft, executed_by_pa)
+                .map_or(draft.geometry.virtual_span.start, |first| {
+                    first.min(backing_view.boot_va.end)
+                })
+        })
         .min()
         .filter(|&split| {
             split > backing_view.boot_va.start
@@ -5224,6 +5309,10 @@ fn extract_captured_banks(
         if !added_bank && !has_unscanned_seeds {
             break;
         }
+    }
+
+    for draft in &mut drafts {
+        trim_in_boot_leading_non_code_prefix(draft, executed_by_pa, backing_view.boot_va);
     }
 
     Ok(drafts.into_iter().map(DraftCapturedBank::into_bank).collect())
@@ -6877,13 +6966,18 @@ mod tests {
     }
 
     #[test]
-    fn eeprom_boot_capture_allows_controller_poll_and_refuses_channel_4_eeprom_command() {
-        // Build a synthetic ROM whose boot bank carries a 4K-only `osEepromProbe`
-        // + `__osEepStatus` (so `boot_device_profile` infers `SaveType::Eeprom4k`)
-        // and executes an SI DMA round-trip from RDRAM `0x0030_0000` -> PIF ->
-        // RDRAM `0x0030_0000` with either a controller-only Joybus frame or a
-        // channel-4 EEPROM probe frame.
-        fn build_eeprom_si_rom(pif_frame_words: &[(u16, u32)]) -> NormalizedRom {
+    fn eeprom_boot_capture_backs_4k_and_16k_probes_and_enforces_save_fill_independence() {
+        // Build a synthetic ROM whose boot bank carries either a 4K-only or
+        // 16K-capable `osEepromProbe` + `__osEepStatus` (so `boot_device_profile`
+        // infers `Eeprom4k` or `Eeprom16k`), executes an SI DMA round-trip from
+        // RDRAM `0x0030_0000` -> PIF -> RDRAM `0x0030_0000`, and optionally
+        // patches an executable word of the captured payload with the first
+        // returned EEPROM byte (exercising save-fill dependence).
+        fn build_eeprom_si_rom(
+            is_16k: bool,
+            pif_frame_words: &[(u16, u32)],
+            patch_code_from_pif_offset: Option<u16>,
+        ) -> NormalizedRom {
             let mut boot = Vec::<u32>::new();
             // Store the 64-byte PIF request at RDRAM `0x8030_0000`.
             boot.push(0x3c08_8030); // lui $t0, 0x8030
@@ -6902,7 +6996,7 @@ mod tests {
             boot.push(0xad09_0000); // sw $t1, 0x0000($t0) (SI_DRAM_ADDR)
             boot.push(0xad0a_0004); // sw $t2, 0x0004($t0) (SI_PIF_ADDR_RD64B)
             // After SI completes, DMA a 4-word payload from ROM 0x2000 into RDRAM
-            // 0x0020_0000 and jump to it so boot capture records a captured bank.
+            // 0x0020_0000.
             boot.push(0x3c08_a460); // lui $t0, 0xa460
             boot.push(0x3c09_0020); // lui $t1, 0x0020
             boot.push(0xad09_0000); // sw $t1, 0x0000($t0) (PI_DRAM_ADDR)
@@ -6911,12 +7005,22 @@ mod tests {
             boot.push(0xad09_0004); // sw $t1, 0x0004($t0) (PI_CART_ADDR)
             boot.push(0x2409_000f); // addiu $t1, $zero, 15
             boot.push(0xad09_000c); // sw $t1, 0x000c($t0) (PI_WR_LEN)
+            if let Some(byte_off) = patch_code_from_pif_offset {
+                // Rewrite payload word 0 (`addiu $v0, $zero, <byte>`) using the
+                // byte returned from PIF RAM at `0x8030_0000 + byte_off`.
+                boot.push(0x3c08_8030); // lui $t0, 0x8030
+                boot.push(0x9109_0000 | u32::from(byte_off)); // lbu $t1, byte_off($t0)
+                boot.push(0x3c0a_2402); // lui $t2, 0x2402 (`addiu $v0, $zero, 0`)
+                boot.push(0x0149_5025); // or  $t2, $t2, $t1
+                boot.push(0x3c0b_8020); // lui $t3, 0x8020
+                boot.push(0xad6a_0000); // sw  $t2, 0($t3)
+            }
             boot.push(0x3c09_8020); // lui $t1, 0x8020
             boot.push(0x0120_0008); // jr $t1
             boot.push(0x0000_0000); // nop
 
-            // Append unexecuted synthetic `__osEepStatus` + 4K-only `osEepromProbe`
-            // so `boot_device_profile` infers `SaveType::Eeprom4k` on this ROM.
+            // Append unexecuted synthetic `__osEepStatus` + `osEepromProbe`
+            // so `boot_device_profile` infers `Eeprom4k` or `Eeprom16k`.
             let rom_start = 0x8000_0400u32;
             let helper_vram = rom_start + (boot.len() as u32) * 4;
             boot.extend_from_slice(&[0x03e0_0008, 0x0000_0000]); // jr $ra; nop
@@ -6941,24 +7045,47 @@ mod tests {
                 0x03e0_0008, // jr $ra
                 0x27bd_0020, // addiu $sp, $sp, 32
             ]);
-            boot.extend_from_slice(&[
-                0x27bd_ffe0, // addiu $sp, $sp, -32
-                0xafbf_0014, // sw $ra, 20($sp)
-                jal_helper,
-                0x0000_0000,
-                jal_status,
-                0x0000_0000,
-                0x97a8_0010, // lhu $t0, 16($sp)
-                0x3109_8000, // andi $t1, $t0, 0x8000
-                0x1120_0002, // beq $t1, $zero, +2
-                0x2402_0000, // addiu $v0, $zero, 0
-                0x2402_0001, // addiu $v0, $zero, 1
-                jal_helper,
-                0x0000_0000,
-                0x8fbf_0014, // lw $ra, 20($sp)
-                0x03e0_0008, // jr $ra
-                0x27bd_0020, // addiu $sp, $sp, 32
-            ]);
+            if is_16k {
+                boot.extend_from_slice(&[
+                    0x27bd_ffe0, // addiu $sp, $sp, -32
+                    0xafbf_0014, // sw $ra, 20($sp)
+                    jal_helper,
+                    0x0000_0000,
+                    jal_status,
+                    0x0000_0000,
+                    0x97a8_0010, // lhu $t0, 16($sp)
+                    0x3109_c000, // andi $t1, $t0, 0xc000
+                    0x340a_8000, // ori  $t2, $zero, 0x8000
+                    0x340b_c000, // ori  $t3, $zero, 0xc000
+                    0x112a_0002, // beq  $t1, $t2, +2
+                    0x2402_0001, // addiu $v0, $zero, 1
+                    0x2402_0002, // addiu $v0, $zero, 2
+                    jal_helper,
+                    0x0000_0000,
+                    0x8fbf_0014, // lw $ra, 20($sp)
+                    0x03e0_0008, // jr $ra
+                    0x27bd_0020, // addiu $sp, $sp, 32
+                ]);
+            } else {
+                boot.extend_from_slice(&[
+                    0x27bd_ffe0, // addiu $sp, $sp, -32
+                    0xafbf_0014, // sw $ra, 20($sp)
+                    jal_helper,
+                    0x0000_0000,
+                    jal_status,
+                    0x0000_0000,
+                    0x97a8_0010, // lhu $t0, 16($sp)
+                    0x3109_8000, // andi $t1, $t0, 0x8000
+                    0x1120_0002, // beq $t1, $zero, +2
+                    0x2402_0000, // addiu $v0, $zero, 0
+                    0x2402_0001, // addiu $v0, $zero, 1
+                    jal_helper,
+                    0x0000_0000,
+                    0x8fbf_0014, // lw $ra, 20($sp)
+                    0x03e0_0008, // jr $ra
+                    0x27bd_0020, // addiu $sp, $sp, 32
+                ]);
+            }
             let payload = [
                 0x2402_0001, // addiu $v0, $zero, 1
                 0x03e0_0008, // jr $ra
@@ -6968,44 +7095,99 @@ mod tests {
             rom_with_boot_and_payload(&boot, &payload)
         }
 
-        // Verify the synthetic boot bank is genuinely inferred as Eeprom4k.
-        let ctrl_rom = build_eeprom_si_rom(&[
-            (0x00, 0x0104_01ff), // port 0 read_data
-            (0x04, 0xffff_fffe), // payload + 0xFE end
-            (0x3c, 0x0000_0001), // PIF control byte 0x01
-        ]);
-        let boot_bytes = &ctrl_rom.bytes[0x1000..ctrl_rom.bytes.len().min(0x10_1000)];
-        assert_eq!(
-            boot_device_profile(boot_bytes, 0x8000_0400).save_type(),
-            Some(fn64_runtime::SaveType::Eeprom4k)
-        );
+        for (is_16k, expected_save, expected_id_lo) in [
+            (false, fn64_runtime::SaveType::Eeprom4k, 0x80u32),
+            (true, fn64_runtime::SaveType::Eeprom16k, 0xc0u32),
+        ] {
+            // 1. Controller-only SI DMA poll succeeds and infers the expected EEPROM type.
+            let ctrl_rom = build_eeprom_si_rom(
+                is_16k,
+                &[
+                    (0x00, 0x0104_01ff), // port 0 read_data
+                    (0x04, 0xffff_fffe), // payload + 0xFE end
+                    (0x3c, 0x0000_0001), // PIF control byte 0x01
+                ],
+                None,
+            );
+            let boot_bytes = &ctrl_rom.bytes[0x1000..ctrl_rom.bytes.len().min(0x10_1000)];
+            assert_eq!(
+                boot_device_profile(boot_bytes, 0x8000_0400).save_type(),
+                Some(expected_save)
+            );
+            let ctrl_capture = run_deterministic_boot_capture(
+                &ctrl_rom,
+                BootCaptureConfigV1::stop_at_first_launch(256),
+            )
+            .expect("controller-only Joybus poll on EEPROM ROM must succeed");
+            assert!(!ctrl_capture.banks.is_empty());
 
-        // Controller-only SI DMA poll must succeed deterministically on an EEPROM ROM.
-        let capture =
-            run_deterministic_boot_capture(&ctrl_rom, BootCaptureConfigV1::stop_at_first_launch(256))
-                .expect("controller-only Joybus poll on Eeprom4k ROM must succeed in boot capture");
-        assert!(!capture.banks.is_empty());
+            // 2. Channel-4 EEPROM info probe (cmd 0x00) succeeds and returns the exact
+            //    4K/16K Joybus identifier byte (0x80 vs 0xc0) deterministically without
+            //    depending on save fill.
+            let probe_rom = build_eeprom_si_rom(
+                is_16k,
+                &[
+                    (0x00, 0x0000_0000), // skip ports 0..3
+                    (0x04, 0x0103_00ff), // channel 4 info probe (tx=1, rx=3, cmd=0x00)
+                    (0x08, 0xffff_fe00), // rx bytes [7..10] + 0xFE end
+                    (0x3c, 0x0000_0001), // PIF control byte 0x01
+                ],
+                Some(0x08), // byte 8 is id_lo (0x80 for 4K, 0xc0 for 16K)
+            );
+            let probe_capture = run_deterministic_boot_capture(
+                &probe_rom,
+                BootCaptureConfigV1::stop_at_first_launch(256),
+            )
+            .expect("channel-4 EEPROM info probe must succeed deterministically");
+            assert_eq!(probe_capture.banks.len(), 1);
+            let word0 = u32::from_be_bytes(probe_capture.banks[0].bytes[..4].try_into().unwrap());
+            assert_eq!(word0, 0x2402_0000 | expected_id_lo);
 
-        // Channel-4 EEPROM probe SI DMA poll must still fail closed with MissingStorage.
-        let eeprom_probe_rom = build_eeprom_si_rom(&[
-            (0x00, 0x0000_0000), // skip ports 0..3
-            (0x04, 0x0103_00ff), // channel 4 info probe (tx=1, rx=3, cmd=0x00)
-            (0x08, 0xffff_fe00), // rx bytes + 0xFE end
-            (0x3c, 0x0000_0001), // PIF control byte 0x01
-        ]);
-        let err = run_deterministic_boot_capture(
-            &eeprom_probe_rom,
-            BootCaptureConfigV1::stop_at_first_launch(256),
-        )
-        .expect_err("channel-4 EEPROM Joybus command must fail closed in boot capture");
-        assert!(
-            matches!(
-                &err,
-                BootCaptureError::ExecutionFault { detail, .. }
-                if detail.contains("PIF capture has no backing store for Eeprom4k")
-            ),
-            "got {err:?}"
-        );
+            // 3. Channel-4 EEPROM block read (cmd 0x04) whose result does NOT affect
+            //    executable code passes fill-independence contrast cleanly.
+            let read_independent_rom = build_eeprom_si_rom(
+                is_16k,
+                &[
+                    (0x00, 0x0000_0000), // skip ports 0..3
+                    (0x04, 0x0208_0400), // channel 4 read block 0 (tx=2, rx=8, cmd=0x04, blk=0)
+                    (0x08, 0x0000_0000), // rx bytes 0..3
+                    (0x0c, 0x0000_0000), // rx bytes 4..7
+                    (0x10, 0xfe00_0000), // 0xFE end
+                    (0x3c, 0x0000_0001), // PIF control byte 0x01
+                ],
+                None,
+            );
+            let independent_capture = run_deterministic_boot_capture(
+                &read_independent_rom,
+                BootCaptureConfigV1::stop_at_first_launch(256),
+            )
+            .expect("fill-independent EEPROM read must pass contrast");
+            assert_eq!(independent_capture.banks.len(), 1);
+
+            // 4. Channel-4 EEPROM block read (cmd 0x04) whose returned save byte alters
+            //    executable code MUST fail closed with SaveDependentCapture.
+            let read_dependent_rom = build_eeprom_si_rom(
+                is_16k,
+                &[
+                    (0x00, 0x0000_0000), // skip ports 0..3
+                    (0x04, 0x0208_0400), // channel 4 read block 0
+                    (0x08, 0x0000_0000), // rx bytes 0..3 (offset 8..12)
+                    (0x0c, 0x0000_0000), // rx bytes 4..7
+                    (0x10, 0xfe00_0000), // 0xFE end
+                    (0x3c, 0x0000_0001), // PIF control byte 0x01
+                ],
+                Some(0x08), // patches payload word 0 with EEPROM byte 0 (0xff vs 0x5a)
+            );
+            let err = run_deterministic_boot_capture(
+                &read_dependent_rom,
+                BootCaptureConfigV1::stop_at_first_launch(256),
+            )
+            .expect_err("EEPROM save-dependent executable code must fail closed");
+            assert!(
+                matches!(err, BootCaptureError::SaveDependentCapture { .. }),
+                "expected SaveDependentCapture for {expected_save:?}, got {err:?}"
+            );
+        }
     }
 
     const SLOT: u32 = 0x8020_0000;
@@ -11133,6 +11315,395 @@ mod tests {
             "expected conservative max boot_executed_max_pa >= 0x{HIGH_HELPER_PA:08x} (for 0x{HIGH_HELPER_VA:08x}), got {:?}",
             admission.boot_executed_max_pa
         );
+    }
+
+    #[test]
+    fn w7_in_boot_shadow_leading_non_code_trim_and_atomic_negative_controls() {
+        const BOOT_START: u32 = 0x8000_0400;
+        const BOOT_LEN: u32 = 0x2000;
+        const BOOT_END: u32 = BOOT_START + BOOT_LEN; // 0x8000_2400
+        const OVERLAY_VA: u32 = 0x8000_1400;
+        const OVERLAY_PA: u32 = 0x0000_1400;
+
+        let make_boot_facts = |extra_entry: Option<u32>| -> FactDb {
+            let mut facts = FactDb::new();
+            let mapping = facts.insert(Fact::RomMapping {
+                bank: BOOT_BANK.to_owned(),
+                rom_space: RomAddressSpace::Physical,
+                rom_start: 0x1000,
+                rom_end: 0x1000 + BOOT_LEN,
+                va_start: BOOT_START,
+                va_end: BOOT_END,
+            });
+            facts
+                .conclude(
+                    format!("bank:{BOOT_BANK}"),
+                    ProofState::Proven,
+                    vec![mapping],
+                    "test_boot",
+                )
+                .unwrap();
+            let entry = BankAddr::new(BOOT_BANK, BOOT_START);
+            let entry_fact = facts.insert(Fact::FunctionEntryClaim {
+                target: entry.clone(),
+                detector: CandidateDetector::HardwareEntrypoint,
+                evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+                proposed_state: ProofState::Proven,
+            });
+            facts
+                .conclude(
+                    function_entry_subject(&entry),
+                    ProofState::Proven,
+                    vec![mapping, entry_fact],
+                    "test_boot_entry",
+                )
+                .unwrap();
+            if let Some(pc) = extra_entry {
+                let target = BankAddr::new(BOOT_BANK, pc);
+                let claim = facts.insert(Fact::FunctionEntryClaim {
+                    target: target.clone(),
+                    detector: CandidateDetector::HardwareEntrypoint,
+                    evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+                    proposed_state: ProofState::Proven,
+                });
+                facts
+                    .conclude(
+                        function_entry_subject(&target),
+                        ProofState::Proven,
+                        vec![mapping, claim],
+                        "test_extra_entry",
+                    )
+                    .unwrap();
+            }
+            facts
+        };
+
+        // 1. Crossing `boot_va_end` geometry with nonzero leading data inside
+        //    `boot` ([0x8000_13f0, 0x8000_1400)): overlay spans
+        //    [0x8000_1400, 0x8000_2410) across `boot_va_end = 0x8000_2400`.
+        //    Leading non-code data MUST trim so bank starts at 0x8000_1400 and
+        //    admits with `boot_trim_va_end == Some(0x8000_1400)`.
+        {
+            const OVERLAY_LEN: u32 = 0x1010;
+            const OVERLAY_ROM: u32 = 0x4000;
+            let mut boot = vec![
+                0x03e0_8025u32, // or    $s0, $ra, $zero
+                0x3c08_8000,    // lui   $t0, 0x8000
+                0x3c09_dead,    // lui   $t1, 0xdead
+                0x3529_beef,    // ori   $t1, $t1, 0xbeef
+                0xad09_13f0,    // sw    $t1, 0x13f0($t0) (nonzero leading data!)
+                0xad09_13f4,    // sw    $t1, 0x13f4($t0)
+                0xad09_13f8,    // sw    $t1, 0x13f8($t0)
+                0xad09_13fc,    // sw    $t1, 0x13fc($t0)
+            ];
+            boot.extend(pi_transfer(
+                OVERLAY_PA,
+                0x1000_0000 | OVERLAY_ROM,
+                OVERLAY_LEN,
+                PI_WR_LEN,
+            ));
+            boot.extend_from_slice(&[
+                0x0c00_0500, // jal   0x8000_1400
+                0x0000_0000, // nop
+                0x0200_f825, // or    $ra, $s0, $zero
+                0x03e0_0008, // jr    $ra
+                0x0000_0000, // nop
+            ]);
+            let mut raw = vec![0u8; 0x6000];
+            put_u32(&mut raw, 0x00, 0x8037_1240);
+            put_u32(&mut raw, 0x08, BOOT_START);
+            for (idx, &w) in boot.iter().enumerate() {
+                put_u32(&mut raw, 0x1000 + idx * 4, w);
+            }
+            // Crossing overlay: 0x8000_1400 jumps to 0x8000_2404 (past boot_va_end) and returns.
+            put_u32(&mut raw, OVERLAY_ROM as usize, 0x0800_0901); // j 0x8000_2404
+            put_u32(&mut raw, OVERLAY_ROM as usize + 4, 0x0000_0000); // nop
+            put_u32(&mut raw, OVERLAY_ROM as usize + 0x1004, 0x2402_0055); // addiu $v0, $zero, 0x55
+            put_u32(&mut raw, OVERLAY_ROM as usize + 0x1008, 0x03e0_0008); // jr $ra
+            put_u32(&mut raw, OVERLAY_ROM as usize + 0x100c, 0x0000_0000); // nop
+
+            let rom = normalize(&raw).unwrap();
+            let receipt = run_deterministic_boot_capture(
+                &rom,
+                BootCaptureConfigV1::stop_at_first_launch(4_096),
+            )
+            .expect("crossing in-boot-shadow overlay with nonzero leading data must capture");
+            assert_eq!(receipt.banks.len(), 1);
+            assert_eq!(receipt.banks[0].va_start, OVERLAY_VA);
+            assert_eq!(receipt.banks[0].va_end, OVERLAY_VA + OVERLAY_LEN);
+
+            let mut facts = make_boot_facts(None);
+            let admission = admit_boot_capture_receipt_reconciled(&rom, &mut facts, &receipt)
+                .expect("crossing in-boot-shadow overlay must admit cleanly");
+            assert_eq!(admission.boot_trim_va_end, Some(OVERLAY_VA));
+            assert!(admission.requires_guarded_catalog);
+            assert_eq!(admission.admitted_banks.len(), 1);
+        }
+
+        // 2. Wholly-contained-within-boot geometry + nonzero leading data +
+        //    independent outside-boot bank at 0x8020_0000.
+        {
+            const OVERLAY_ROM: u32 = 0x4000;
+            const OUTSIDE_VA: u32 = 0x8020_0000;
+            const OUTSIDE_PA: u32 = 0x0020_0000;
+            const OUTSIDE_ROM: u32 = 0x4200;
+            let mut boot = vec![
+                0x03e0_8025u32, // or    $s0, $ra, $zero
+                0x3c08_8000,    // lui   $t0, 0x8000
+                0x3c09_cafe,    // lui   $t1, 0xcafe
+                0x3529_babe,    // ori   $t1, $t1, 0xbabe
+                0xad09_13f0,    // sw    $t1, 0x13f0($t0) (nonzero leading data!)
+                0xad09_13f4,    // sw    $t1, 0x13f4($t0)
+                0xad09_13f8,    // sw    $t1, 0x13f8($t0)
+                0xad09_13fc,    // sw    $t1, 0x13fc($t0)
+            ];
+            boot.extend(pi_transfer(OVERLAY_PA, 0x1000_0000 | OVERLAY_ROM, 16, PI_WR_LEN));
+            boot.extend(pi_transfer(OUTSIDE_PA, 0x1000_0000 | OUTSIDE_ROM, 16, PI_WR_LEN));
+            boot.extend_from_slice(&[
+                0x0c00_0500, // jal   0x8000_1400 (in-boot-shadow overlay)
+                0x0000_0000, // nop
+                0x0c08_0000, // jal   0x8020_0000 (independent outside-boot bank)
+                0x0000_0000, // nop
+                0x0200_f825, // or    $ra, $s0, $zero
+                0x03e0_0008, // jr    $ra
+                0x0000_0000, // nop
+            ]);
+            let mut raw = vec![0u8; 0x5000];
+            put_u32(&mut raw, 0x00, 0x8037_1240);
+            put_u32(&mut raw, 0x08, BOOT_START);
+            for (idx, &w) in boot.iter().enumerate() {
+                put_u32(&mut raw, 0x1000 + idx * 4, w);
+            }
+            put_u32(&mut raw, OVERLAY_ROM as usize, 0x2402_0011);
+            put_u32(&mut raw, OVERLAY_ROM as usize + 4, 0x03e0_0008);
+            put_u32(&mut raw, OUTSIDE_ROM as usize, 0x2402_0022);
+            put_u32(&mut raw, OUTSIDE_ROM as usize + 4, 0x03e0_0008);
+
+            let rom = normalize(&raw).unwrap();
+            let receipt = run_deterministic_boot_capture(
+                &rom,
+                BootCaptureConfigV1::stop_at_first_launch(4_096),
+            )
+            .expect("contained in-boot-shadow + outside-boot banks must capture");
+            assert_eq!(receipt.banks.len(), 2);
+            assert_eq!(receipt.banks[0].va_start, OVERLAY_VA);
+            assert_eq!(receipt.banks[0].va_end, OVERLAY_VA + 16);
+            assert_eq!(receipt.banks[1].va_start, OUTSIDE_VA);
+            assert_eq!(receipt.banks[1].va_end, OUTSIDE_VA + 16);
+
+            let mut facts = make_boot_facts(None);
+            let admission = admit_boot_capture_receipt_reconciled(&rom, &mut facts, &receipt)
+                .expect("contained in-boot-shadow + outside-boot banks must admit");
+            assert_eq!(admission.boot_trim_va_end, Some(OVERLAY_VA));
+            assert!(admission.requires_guarded_catalog);
+            assert_eq!(admission.admitted_banks.len(), 2);
+
+            // 3a. Negative control: proven boot entry in tail MUST fail closed
+            //     with ProvenEntryInTail and publish ZERO facts.
+            let mut facts_proven_tail = make_boot_facts(Some(OVERLAY_VA + 0x100));
+            let facts_before = facts_proven_tail.facts().len();
+            let banks_before = facts_proven_tail.proven_bank_images();
+            let err = admit_boot_capture_receipt_reconciled(&rom, &mut facts_proven_tail, &receipt)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    BootCaptureError::GenerationalBootPhysicalAlias {
+                        trim_refusal: Some(BootTailTrimRefusal::ProvenEntryInTail { pc }),
+                        ..
+                    } if pc == OVERLAY_VA + 0x100
+                ),
+                "expected ProvenEntryInTail, got {err:?}"
+            );
+            assert_eq!(facts_proven_tail.facts().len(), facts_before);
+            assert_eq!(facts_proven_tail.proven_bank_images(), banks_before);
+        }
+
+        // 3b. Negative control: executed resident boot word above overlay MUST
+        //     fail closed with ExecutedBootWordInTail and publish ZERO facts.
+        {
+            const OVERLAY_ROM: u32 = 0x4000;
+            const HIGH_HELPER_VA: u32 = 0x8000_1800;
+            let mut boot = vec![0x03e0_8025u32]; // or $s0, $ra, $zero
+            boot.extend(pi_transfer(OVERLAY_PA, 0x1000_0000 | OVERLAY_ROM, 16, PI_WR_LEN));
+            boot.extend_from_slice(&[
+                0x0c00_0500, // jal 0x8000_1400 (overlay runs first)
+                0x0000_0000, // nop
+                0x0c00_0600, // jal 0x8000_1800 (resident boot executes ABOVE split!)
+                0x0000_0000, // nop
+                0x0200_f825, // or  $ra, $s0, $zero
+                0x03e0_0008, // jr  $ra
+                0x0000_0000, // nop
+            ]);
+            let mut raw = vec![0u8; 0x5000];
+            put_u32(&mut raw, 0x00, 0x8037_1240);
+            put_u32(&mut raw, 0x08, BOOT_START);
+            for (idx, &w) in boot.iter().enumerate() {
+                put_u32(&mut raw, 0x1000 + idx * 4, w);
+            }
+            put_u32(
+                &mut raw,
+                0x1000 + (HIGH_HELPER_VA - BOOT_START) as usize,
+                0x03e0_0008,
+            );
+            put_u32(&mut raw, OVERLAY_ROM as usize, 0x2402_0033);
+            put_u32(&mut raw, OVERLAY_ROM as usize + 4, 0x03e0_0008);
+            let rom = normalize(&raw).unwrap();
+            let receipt = run_deterministic_boot_capture(
+                &rom,
+                BootCaptureConfigV1::stop_at_first_launch(4_096),
+            )
+            .expect("capture observes overlay before high resident helper");
+            let mut facts = make_boot_facts(None);
+            let facts_before = facts.facts().len();
+            let banks_before = facts.proven_bank_images();
+            let err =
+                admit_boot_capture_receipt_reconciled(&rom, &mut facts, &receipt).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    BootCaptureError::GenerationalBootPhysicalAlias {
+                        trim_refusal: Some(BootTailTrimRefusal::ExecutedBootWordInTail { pa }),
+                        ..
+                    } if pa >= (HIGH_HELPER_VA & 0x1fff_ffff)
+                ),
+                "expected ExecutedBootWordInTail, got {err:?}"
+            );
+            assert_eq!(facts.facts().len(), facts_before);
+            assert_eq!(facts.proven_bank_images(), banks_before);
+        }
+
+        // 3c. Negative control: jump table in tail MUST fail closed with
+        //     JumpTableMemoryInTail and publish ZERO facts.
+        {
+            const OVERLAY_ROM: u32 = 0x4000;
+            const JT_VA: u32 = 0x8000_1800;
+            // Boot has a statically reachable switch reading jump table at JT_VA
+            // (0x8000_1800). At boot entry `$a0 == 0`, so `beq $a0, $zero, default`
+            // skips the switch at capture time while static value-set analysis
+            // keeps `$a0` symbolic and resolves the bounded switch table at JT_VA.
+            let mut boot = vec![
+                0x03e0_8025u32, // 0x8000_0400: or    $s0, $ra, $zero
+                0x1080_000b,    // 0x8000_0404: beq   $a0, $zero, +11 -> 0x8000_0434
+                0x0000_0000,    // 0x8000_0408: nop
+                0x2c88_0003,    // 0x8000_040c: sltiu $t0, $a0, 3
+                0x1100_0008,    // 0x8000_0410: beq   $t0, $zero, +8 -> 0x8000_0434
+                0x0000_0000,    // 0x8000_0414: nop
+                0x0004_4880,    // 0x8000_0418: sll   $t1, $a0, 2
+                0x3c0a_8000,    // 0x8000_041c: lui   $t2, 0x8000
+                0x0149_5021,    // 0x8000_0420: addu  $t2, $t2, $t1
+                0x8d4b_1800,    // 0x8000_0424: lw    $t3, 0x1800($t2)
+                0x0160_0008,    // 0x8000_0428: jr    $t3
+                0x0000_0000,    // 0x8000_042c: nop
+                0x03e0_0008,    // 0x8000_0430: jr    $ra (switch case)
+            ];
+            // 0x8000_0434: default arm loads overlay at 0x8000_1400 and calls it.
+            boot.extend(pi_transfer(OVERLAY_PA, 0x1000_0000 | OVERLAY_ROM, 16, PI_WR_LEN));
+            boot.extend_from_slice(&[
+                0x0c00_0500, // jal 0x8000_1400
+                0x0000_0000, // nop
+                0x0200_f825, // or  $ra, $s0, $zero
+                0x03e0_0008, // jr  $ra
+                0x0000_0000, // nop
+            ]);
+            let mut raw = vec![0u8; 0x5000];
+            put_u32(&mut raw, 0x00, 0x8037_1240);
+            put_u32(&mut raw, 0x08, BOOT_START);
+            for (idx, &w) in boot.iter().enumerate() {
+                put_u32(&mut raw, 0x1000 + idx * 4, w);
+            }
+            put_u32(&mut raw, 0x1000 + (JT_VA - BOOT_START) as usize, 0x8000_0430);
+            put_u32(
+                &mut raw,
+                0x1000 + (JT_VA - BOOT_START) as usize + 4,
+                0x8000_0430,
+            );
+            put_u32(
+                &mut raw,
+                0x1000 + (JT_VA - BOOT_START) as usize + 8,
+                0x8000_0434,
+            );
+            put_u32(&mut raw, OVERLAY_ROM as usize, 0x2402_0044);
+            put_u32(&mut raw, OVERLAY_ROM as usize + 4, 0x03e0_0008);
+            let rom = normalize(&raw).unwrap();
+            let receipt = run_deterministic_boot_capture(
+                &rom,
+                BootCaptureConfigV1::stop_at_first_launch(4_096),
+            )
+            .expect("capture observes overlay beside untaken switch");
+            let mut facts = make_boot_facts(None);
+            let facts_before = facts.facts().len();
+            let banks_before = facts.proven_bank_images();
+            let err =
+                admit_boot_capture_receipt_reconciled(&rom, &mut facts, &receipt).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    BootCaptureError::GenerationalBootPhysicalAlias {
+                        trim_refusal: Some(BootTailTrimRefusal::JumpTableMemoryInTail {
+                            memory_va,
+                            ..
+                        }),
+                        ..
+                    } if (JT_VA..JT_VA + 12).contains(&memory_va)
+                ),
+                "expected JumpTableMemoryInTail in [0x{JT_VA:08x}, +12), got {err:?}"
+            );
+            assert_eq!(facts.facts().len(), facts_before);
+            assert_eq!(facts.proven_bank_images(), banks_before);
+        }
+
+        // 3d. Negative control: KSEG1 alias over resident `boot` physical memory
+        //     under guarded admission MUST fail closed with
+        //     GenerationalBootPhysicalAlias and publish ZERO facts.
+        {
+            const OVERLAY_ROM: u32 = 0x4000;
+            let mut boot = vec![0x03e0_8025u32]; // or $s0, $ra, $zero
+            boot.extend(pi_transfer(OVERLAY_PA, 0x1000_0000 | OVERLAY_ROM, 16, PI_WR_LEN));
+            boot.extend_from_slice(&[
+                0x3c08_a000, // lui $t0, 0xa000 (KSEG1 alias of boot physical!)
+                0x3508_1400, // ori $t0, $t0, 0x1400
+                0x0100_f809, // jalr $t0
+                0x0000_0000, // nop
+                0x0200_f825, // or  $ra, $s0, $zero
+                0x03e0_0008, // jr  $ra
+                0x0000_0000, // nop
+            ]);
+            let mut raw = vec![0u8; 0x5000];
+            put_u32(&mut raw, 0x00, 0x8037_1240);
+            put_u32(&mut raw, 0x08, BOOT_START);
+            for (idx, &w) in boot.iter().enumerate() {
+                put_u32(&mut raw, 0x1000 + idx * 4, w);
+            }
+            put_u32(&mut raw, OVERLAY_ROM as usize, 0x2402_0055);
+            put_u32(&mut raw, OVERLAY_ROM as usize + 4, 0x03e0_0008);
+            let rom = normalize(&raw).unwrap();
+            // Use V2 config so admission requires guarded catalog and hits
+            // `ensure_boot_physical_immutability` on the KSEG1 alias.
+            let receipt = run_deterministic_boot_capture(
+                &rom,
+                BootCaptureConfigV1::complete_modeled_tasks(4_096)
+                    .with_input_schedule(BootInputScheduleV1::TitleAdvanceV1),
+            )
+            .expect("KSEG1 alias executes under capture");
+            let mut facts = make_boot_facts(None);
+            let facts_before = facts.facts().len();
+            let banks_before = facts.proven_bank_images();
+            let err =
+                admit_boot_capture_receipt_reconciled(&rom, &mut facts, &receipt).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    BootCaptureError::GenerationalBootPhysicalAlias {
+                        trim_refusal: None,
+                        ..
+                    }
+                ),
+                "KSEG1 alias over boot physical memory must fail closed with GenerationalBootPhysicalAlias, got {err:?}"
+            );
+            assert_eq!(facts.facts().len(), facts_before);
+            assert_eq!(facts.proven_bank_images(), banks_before);
+        }
     }
 
     const ERET: u32 = 0x4200_0018;

@@ -2,9 +2,10 @@
 //! kept as the bank it was, under bounded caps.
 
 use super::{
-    executed_span_drafts, BootBackingView, BootCaptureBankV1, BootCaptureError, BootImageContext,
-    DraftCapturedBank, ExecutedObservation, PhysicalSpan, RdramPhysAddr, WordBitmap,
-    LOW_MEM_EXCEPTION_PAGE_END, MAX_BOOT_CAPTURE_RDRAM_BYTES, RDRAM_WORDS,
+    executed_span_drafts, trim_in_boot_leading_non_code_prefix, BootBackingView,
+    BootCaptureBankV1, BootCaptureError, BootImageContext, DraftCapturedBank, ExecutedObservation,
+    PhysicalSpan, RdramPhysAddr, WordBitmap, LOW_MEM_EXCEPTION_PAGE_END,
+    MAX_BOOT_CAPTURE_RDRAM_BYTES, RDRAM_WORDS,
 };
 use fn64_cpu_runtime::Rdram;
 use std::collections::{BTreeMap, BTreeSet};
@@ -436,7 +437,8 @@ impl GenerationLedger {
                 let mut fences = fences_in(&self.superseded, &image);
                 fences.extend(Fence::outside(span));
                 let drafts = executed_span_drafts(&image, &backing, &ran, &roots, &fences)?;
-                for draft in drafts {
+                for mut draft in drafts {
+                    trim_in_boot_leading_non_code_prefix(&mut draft, &ran, boot_ctx.boot_va);
                     let physical = draft.geometry.physical;
                     let words = ran.range(physical.start..physical.end);
                     let words = words.map(|(&pa, _)| pa).collect();
