@@ -243,15 +243,11 @@ impl UpscaleStyle {
 #[serde(rename_all = "kebab-case")]
 pub enum SpriteFilter {
     /// The console's own nearest-texel look.
-    #[serde(alias = "original")]
-    #[value(alias = "original")]
     Off,
     /// Bilinear between texels.
     Smooth,
     /// Rounds staircase diagonals and keeps straight strokes and corners sharp.
     #[default]
-    #[serde(alias = "sharp")]
-    #[value(alias = "sharp")]
     EdgeSmooth,
     /// 2D-only edge-aware pixel-art upscaling for HUD, fonts, minimaps, and
     /// 2D sprites; leaves 3D perspective geometry untouched.
@@ -1701,10 +1697,6 @@ mod tests {
         assert!(smart_toml.contains("sprite_filter = \"smart-2d\""), "{smart_toml}");
         let smart_back: VideoConfig = toml::from_str(&smart_toml).unwrap();
         assert_eq!(smart_back.sprite_filter, SpriteFilter::Smart2d);
-        let alias_orig: VideoConfig = toml::from_str("sprite_filter = \"original\"\n").unwrap();
-        assert_eq!(alias_orig.sprite_filter, SpriteFilter::Off);
-        let alias_sharp: VideoConfig = toml::from_str("sprite_filter = \"sharp\"\n").unwrap();
-        assert_eq!(alias_sharp.sprite_filter, SpriteFilter::EdgeSmooth);
         let alias_smart: VideoConfig = toml::from_str("sprite_filter = \"smart2d\"\n").unwrap();
         assert_eq!(alias_smart.sprite_filter, SpriteFilter::Smart2d);
 

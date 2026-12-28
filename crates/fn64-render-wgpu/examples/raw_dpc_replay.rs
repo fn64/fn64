@@ -187,9 +187,8 @@ impl FieldReplay {
                     sprite_filter = match args.next().as_deref() {
                         Some("off") => Sprite::Off,
                         Some("smooth") => Sprite::Smooth,
-                        Some("edge-smooth") | Some("sharp") => Sprite::EdgeSmooth,
+                        Some("edge-smooth") => Sprite::EdgeSmooth,
                         Some("smart-2d") | Some("smart2d") => Sprite::Smart2d,
-                        Some("original") => Sprite::Off,
                         other => panic!(
                             "--sprite-filter must be off, smooth, edge-smooth, or smart-2d, not {other:?}"
                         ),

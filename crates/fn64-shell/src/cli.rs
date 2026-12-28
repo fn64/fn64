@@ -364,8 +364,8 @@ pub struct Cli {
     pub upscale_style: Option<UpscaleStyle>,
 
     /// Smoothing of the game's 2D HUD and sprite art at higher resolutions
-    /// for this session: `off` (`original`), `smooth` (bilinear), `edge-smooth`
-    /// (`sharp`, rounds staircase diagonals), or `smart-2d` (2D-only edge-aware
+    /// for this session: `off`, `smooth` (bilinear), `edge-smooth`
+    /// (rounds staircase diagonals), or `smart-2d` (2D-only edge-aware
     /// pixel-art upscaling for texture rectangles; leaves 3D geometry untouched).
     #[arg(long, value_enum, value_name = "FILTER")]
     pub sprite_filter: Option<SpriteFilter>,
@@ -3933,12 +3933,8 @@ mod tests {
             Some(SpriteFilter::Smart2d)
         );
         assert_eq!(
-            Cli::parse_from(["fn64", "--sprite-filter", "original"]).sprite_filter,
-            Some(SpriteFilter::Off)
-        );
-        assert_eq!(
-            Cli::parse_from(["fn64", "--sprite-filter", "sharp"]).sprite_filter,
-            Some(SpriteFilter::EdgeSmooth)
+            Cli::parse_from(["fn64", "--sprite-filter", "smart2d"]).sprite_filter,
+            Some(SpriteFilter::Smart2d)
         );
     }
 

@@ -25,24 +25,33 @@ fn smart2d_dist(a: vec4<f32>, b: vec4<f32>) -> f32 {
 }
 
 fn sprite_smart_2d(
-    p: vec2<f32>,
+    texel_coord: vec2<f32>,
+    texel_center: vec2<f32>,
+    raw_coord: vec2<i32>,
     dpdx_p: vec2<f32>,
     dpdy_p: vec2<f32>,
     shade_color: vec4<f32>,
 ) -> TmemSampleResult {
-    let e_texel = vec2<i32>(floor(p));
+    // Engage only under magnification (2x/4x+); 1x and minified draws return
+    // the exact `coord`-registered point sample (`Off` parity).
+    let px_w = max(max(length(dpdx_p), length(dpdy_p)), 1.0e-4);
+    if px_w >= 0.75 {
+        return sample_committed_rgba16_point_bound(raw_coord.x, raw_coord.y);
+    }
+
+    let e_texel = vec2<i32>(floor(texel_coord));
     let e = sprite_tap(e_texel);
     if e.status != TMEM_SAMPLE_STATUS_OK {
         return TmemSampleResult(e.status, vec4<f32>(0.0));
     }
 
-    // Engage only under magnification (2x/4x+); 1x and minified draws stay exact.
-    let px_w = max(max(length(dpdx_p), length(dpdy_p)), 1.0e-4);
-    if px_w >= 0.75 {
-        return e;
-    }
-
-    let f = p - floor(p);
+    // Keep `e_texel` registered to `coord` (`Off`) while using the host-pixel
+    // center fraction clamped to [0, 1) so 2x/4x quadrants remain symmetric.
+    let f = clamp(
+        texel_center - vec2<f32>(e_texel),
+        vec2<f32>(0.0),
+        vec2<f32>(0.999999),
+    );
     let sx = select(1, -1, f.x < 0.5);
     let sy = select(1, -1, f.y < 0.5);
     let u = select(1.0 - f.x, f.x, f.x < 0.5);

@@ -267,7 +267,9 @@ const PRESENTATION_SMART_2D_SAMPLE_BRANCH_WGSL: &str = r#"        } else if spri
         } else if sprite_filter == SPRITE_FILTER_SMART_2D && is_rect {
             let smart_scale = sprite_scale() / f32(TEXEL_FRACTION_SCALE);
             sample = sprite_smart_2d(
+                texel,
                 sprite_texel_position(uv),
+                raw,
                 duv_dx * smart_scale,
                 duv_dy * smart_scale,
                 color,

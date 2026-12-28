@@ -6252,6 +6252,189 @@ mod host_gpu_tests {
             }
         }
 
+        #[test]
+        fn presentation_smart_2d_matches_off_on_fractional_origin_and_minified_texrects() {
+            let mut renderer = tlut_renderer();
+            let rgba5551 = |r: u8, g: u8, b: u8| -> u16 {
+                ((u16::from(r >> 3)) << 11)
+                    | ((u16::from(g >> 3)) << 6)
+                    | ((u16::from(b >> 3)) << 1)
+                    | 1
+            };
+            let mut tmem = TmemGpuProjection {
+                bytes: [0u8; fn64_render_ir::TMEM_BYTES as usize],
+                validity_words: [0u32; crate::TMEM_VALIDITY_WORDS],
+            };
+            // Vertical stripe pattern: distinct RGBA5551 color per column (uniform
+            // across rows), so any 1-texel horizontal registration drift between
+            // Smart2d and Off immediately changes output pixels.
+            let palette = [
+                rgba5551(255, 0, 0),
+                rgba5551(0, 255, 0),
+                rgba5551(0, 0, 255),
+                rgba5551(255, 255, 0),
+                rgba5551(255, 0, 255),
+                rgba5551(0, 255, 255),
+                rgba5551(240, 128, 0),
+                rgba5551(160, 160, 160),
+            ];
+            for row in 0..8usize {
+                for (col, val) in palette.into_iter().enumerate() {
+                    let linear = row * 16 + col * 2;
+                    let byte = if row & 1 != 0 { linear ^ 4 } else { linear };
+                    let be = val.to_be_bytes();
+                    tmem.bytes[byte] = be[0];
+                    tmem.bytes[byte + 1] = be[1];
+                    tmem.validity_words[byte / 32] |= 1 << (byte % 32);
+                    tmem.validity_words[(byte + 1) / 32] |= 1 << ((byte + 1) % 32);
+                }
+            }
+
+            let tile_binding = TileBindingParams {
+                tmem_word_address: 0,
+                line_words: 2,
+                mask_s: 0,
+                shift_s: 0,
+                mode_s_mirror: 0,
+                mode_s_clamp: 1,
+                mask_t: 0,
+                shift_t: 0,
+                mode_t_mirror: 0,
+                mode_t_clamp: 1,
+                low_s: 0,
+                low_t: 0,
+                high_s: 7 << 2,
+                high_t: 7 << 2,
+                bound: 1,
+                format: 0,
+                pixel_size: 2,
+                palette: 0,
+                lut_mode: 0,
+                reserved_zero: 0,
+            };
+
+            let make_2x_rect = |filter: crate::PresentationSpriteFilter,
+                                guest_w: f32,
+                                guest_h: f32,
+                                u_start_tex: f32,
+                                dsdx_tex: f32,
+                                dtdy_tex: f32| {
+                // 8x4 guest target at 2x -> 16x8 attachment.
+                let extent = TriangleTargetExtent {
+                    width: 16,
+                    height: 8,
+                };
+                let raster_params = TriangleRasterParams {
+                    resolution: [8.0, 4.0],
+                    screen_scale: [guest_w / 8.0, guest_h / 4.0],
+                    screen_offset: [-(8.0 - guest_w) / 8.0, (4.0 - guest_h) / 4.0],
+                };
+                let u0 = u_start_tex * 32.0;
+                let u1 = (u_start_tex + guest_w * dsdx_tex) * 32.0;
+                let v0 = 0.0;
+                let v1 = (guest_h * dtdy_tex) * 32.0;
+                let combine_params = CombineParams::from_wire(0, 1 << 6); // TEXEL0
+                let v = |x, y, u, v| RasterVertex {
+                    position: [x, y, 0.0, 1.0],
+                    uv: [u, v],
+                    color: [1.0; 4],
+                };
+                let tri = |verts| TriangleFixture {
+                    vertices: verts,
+                    raster_params,
+                    combine_params,
+                    point_sampling: true,
+                    tile_binding,
+                    tmem,
+                    extent,
+                    is_rect: true,
+                    sprite_filter: filter,
+                    ..covering_triangle_fixture()
+                };
+                [
+                    tri([
+                        v(-1.0, 1.0, u0, v0),
+                        v(1.0, 1.0, u1, v0),
+                        v(-1.0, -1.0, u0, v1),
+                    ]),
+                    tri([
+                        v(1.0, -1.0, u1, v1),
+                        v(1.0, 1.0, u1, v0),
+                        v(-1.0, -1.0, u0, v1),
+                    ]),
+                ]
+            };
+
+            let render_2x = |renderer: &mut TrianglePipelineRenderer,
+                             fixtures: &[TriangleFixture]| {
+                let extent = fixtures[0].extent;
+                let key = crate::ColorTargetKey::try_new(
+                    fn64_render_ir::PhysicalAddress::try_new(0x5000).unwrap(),
+                    crate::ColorTargetExtent::try_new(extent.width, extent.height).unwrap(),
+                    crate::ColorTargetFormat::Rgba16,
+                )
+                .unwrap();
+                renderer.begin_geometry_span(
+                    key,
+                    extent,
+                    super::GeometrySpanSeed::Uniform([0; 4]),
+                );
+                let raster = renderer
+                    .draw_presentation_resident(fixtures, |_, _| {})
+                    .unwrap();
+                renderer.reset_geometry_span();
+                assert_eq!(
+                    raster.status,
+                    crate::targets::PresentationStatusCheck::Checked(None)
+                );
+                read_texture_rgba8(renderer, &raster.color)
+            };
+
+            // (a) 2x with fractional S origin 0.25 texel and dsdx = 1.0:
+            //     every flat-region pixel must stay 100% texel-registered with Off.
+            let frac_off = render_2x(
+                &mut renderer,
+                &make_2x_rect(crate::PresentationSpriteFilter::Off, 6.0, 4.0, 0.25, 1.0, 1.0),
+            );
+            let frac_smart = render_2x(
+                &mut renderer,
+                &make_2x_rect(
+                    crate::PresentationSpriteFilter::Smart2d,
+                    6.0,
+                    4.0,
+                    0.25,
+                    1.0,
+                    1.0,
+                ),
+            );
+            assert_eq!(
+                frac_smart, frac_off,
+                "2x Smart2d with fractional S=0.25 origin (dsdx=1) must match Off pixel-for-pixel"
+            );
+
+            // (b) 2x minified draw with dsdx = 4.0 (2.0 texels/host-pixel, px_w >= 0.75):
+            //     early return must match Off pixel-for-pixel across every covered pixel.
+            let min_off = render_2x(
+                &mut renderer,
+                &make_2x_rect(crate::PresentationSpriteFilter::Off, 2.0, 4.0, 0.0, 4.0, 1.0),
+            );
+            let min_smart = render_2x(
+                &mut renderer,
+                &make_2x_rect(
+                    crate::PresentationSpriteFilter::Smart2d,
+                    2.0,
+                    4.0,
+                    0.0,
+                    4.0,
+                    1.0,
+                ),
+            );
+            assert_eq!(
+                min_smart, min_off,
+                "2x minified Smart2d (dsdx=4) must match Off pixel-for-pixel"
+            );
+        }
+
         fn cpu_combiner_reference_with_params(
             params: CombineParams,
             shade_color: [f32; 4],

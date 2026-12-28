@@ -1051,9 +1051,9 @@ fn resolution_selector(
         ui.label("2D HUD filter");
         let mut filter = video.sprite_filter;
         for (value, name) in [
-            (Off, "Original"),
+            (Off, "Off"),
             (Smooth, "Smooth"),
-            (EdgeSmooth, "Sharp"),
+            (EdgeSmooth, "Edge Smooth"),
             (Smart2d, "Smart 2D"),
         ] {
             if ui.selectable_value(&mut filter, value, name).changed() {
