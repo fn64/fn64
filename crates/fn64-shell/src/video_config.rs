@@ -301,6 +301,102 @@ impl MsaaMode {
     }
 }
 
+/// Presentation-only anisotropic filtering level (`off`, `4x`, `8x`, `16x`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+pub enum AnisotropicFiltering {
+    #[default]
+    #[serde(rename = "off")]
+    #[value(name = "off")]
+    Off,
+    #[serde(rename = "4x")]
+    #[value(name = "4x")]
+    X4,
+    #[serde(rename = "8x")]
+    #[value(name = "8x")]
+    X8,
+    #[serde(rename = "16x")]
+    #[value(name = "16x")]
+    X16,
+}
+
+impl AnisotropicFiltering {
+    pub fn presentation(self) -> fn64_render_wgpu::PresentationAnisotropy {
+        match self {
+            Self::Off => fn64_render_wgpu::PresentationAnisotropy::Off,
+            Self::X4 => fn64_render_wgpu::PresentationAnisotropy::X4,
+            Self::X8 => fn64_render_wgpu::PresentationAnisotropy::X8,
+            Self::X16 => fn64_render_wgpu::PresentationAnisotropy::X16,
+        }
+    }
+}
+
+/// Presentation-only texture filter mode (`authentic`, `nearest`, `bilinear`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum TextureFilterMode {
+    /// Authentic N64 3-point filtering (or point when requested by RDP).
+    #[default]
+    Authentic,
+    /// Crisp nearest-texel sampling.
+    Nearest,
+    /// Smooth 4-tap bilinear filtering.
+    Bilinear,
+}
+
+impl TextureFilterMode {
+    pub fn presentation(self) -> fn64_render_wgpu::PresentationTextureFilter {
+        match self {
+            Self::Authentic => fn64_render_wgpu::PresentationTextureFilter::Authentic,
+            Self::Nearest => fn64_render_wgpu::PresentationTextureFilter::Nearest,
+            Self::Bilinear => fn64_render_wgpu::PresentationTextureFilter::Bilinear,
+        }
+    }
+}
+
+/// Presentation-only 32-bit color output & sky debanding mode (`auto`, `off`, `on`).
+/// `Auto` enables 32-bit precision + debanding at 2×/4× HD while preserving
+/// authentic 16-bit VI dither at 1× native.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Color32BitMode {
+    #[default]
+    Auto,
+    Off,
+    On,
+}
+
+impl Color32BitMode {
+    pub const fn resolve(self, scale_factor: u32) -> bool {
+        match self {
+            Self::Auto => scale_factor > 1,
+            Self::Off => false,
+            Self::On => true,
+        }
+    }
+}
+
+/// Presentation-only HLE geometry precision (`standard` vs `high-precision`
+/// float vertex coordinates + 32-bit Z).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum GeometryPrecision {
+    #[default]
+    Standard,
+    #[serde(alias = "float-32bit-z")]
+    HighPrecision,
+}
+
+impl GeometryPrecision {
+    pub fn presentation(self) -> fn64_render_wgpu::PresentationGeometryPrecision {
+        match self {
+            Self::Standard => fn64_render_wgpu::PresentationGeometryPrecision::Standard,
+            Self::HighPrecision => {
+                fn64_render_wgpu::PresentationGeometryPrecision::FloatVertex32BitZ
+            }
+        }
+    }
+}
+
 /// Optional CRT scanline / aperture-grille presentation shader.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
@@ -454,6 +550,10 @@ pub struct VideoConfig {
     pub game_resolutions: BTreeMap<String, RenderResolution>,
     pub upscale_style: UpscaleStyle,
     pub sprite_filter: SpriteFilter,
+    pub anisotropic_filtering: AnisotropicFiltering,
+    pub texture_filter: TextureFilterMode,
+    pub color_32bit: Color32BitMode,
+    pub geometry_precision: GeometryPrecision,
     pub msaa: MsaaMode,
     pub anti_aliasing: AntiAliasing,
     pub vi_deblur: bool,
@@ -480,6 +580,18 @@ pub struct VideoConfig {
     /// Session override for `sprite_filter`; never saved.
     #[serde(skip)]
     pub sprite_filter_override: Option<SpriteFilter>,
+    /// Session override for `anisotropic_filtering`; never saved.
+    #[serde(skip)]
+    pub anisotropic_filtering_override: Option<AnisotropicFiltering>,
+    /// Session override for `texture_filter`; never saved.
+    #[serde(skip)]
+    pub texture_filter_override: Option<TextureFilterMode>,
+    /// Session override for `color_32bit`; never saved.
+    #[serde(skip)]
+    pub color_32bit_override: Option<Color32BitMode>,
+    /// Session override for `geometry_precision`; never saved.
+    #[serde(skip)]
+    pub geometry_precision_override: Option<GeometryPrecision>,
     /// Session override for `msaa`; never saved.
     #[serde(skip)]
     pub msaa_override: Option<MsaaMode>,
@@ -547,6 +659,10 @@ impl Default for VideoConfig {
             game_resolutions: BTreeMap::new(),
             upscale_style: UpscaleStyle::CrispHd,
             sprite_filter: SpriteFilter::EdgeSmooth,
+            anisotropic_filtering: AnisotropicFiltering::Off,
+            texture_filter: TextureFilterMode::Authentic,
+            color_32bit: Color32BitMode::Auto,
+            geometry_precision: GeometryPrecision::Standard,
             msaa: MsaaMode::X4,
             anti_aliasing: AntiAliasing::Fxaa,
             vi_deblur: false,
@@ -562,6 +678,10 @@ impl Default for VideoConfig {
             auto_resolved_scale: ResolvedScale::X1,
             upscale_style_override: None,
             sprite_filter_override: None,
+            anisotropic_filtering_override: None,
+            texture_filter_override: None,
+            color_32bit_override: None,
+            geometry_precision_override: None,
             msaa_override: None,
             anti_aliasing_override: None,
             vi_deblur_override: None,
@@ -687,6 +807,61 @@ impl VideoConfig {
         self.apply_resolution();
     }
 
+    pub fn effective_anisotropic_filtering(&self) -> AnisotropicFiltering {
+        self.anisotropic_filtering_override
+            .unwrap_or(self.anisotropic_filtering)
+    }
+
+    pub fn set_anisotropic_filtering(&mut self, filtering: AnisotropicFiltering) {
+        self.anisotropic_filtering_override = None;
+        self.anisotropic_filtering = filtering;
+        self.apply_resolution();
+    }
+
+    pub fn effective_texture_filter(&self) -> TextureFilterMode {
+        self.texture_filter_override.unwrap_or(self.texture_filter)
+    }
+
+    pub fn set_texture_filter(&mut self, filter: TextureFilterMode) {
+        self.texture_filter_override = None;
+        self.texture_filter = filter;
+        self.apply_resolution();
+    }
+
+    pub fn effective_color_32bit_mode(&self) -> Color32BitMode {
+        self.color_32bit_override.unwrap_or(self.color_32bit)
+    }
+
+    /// Resolved 32-bit color output toggle for the host HD geometry raster.
+    pub fn effective_color_32bit_for_geometry(&self) -> bool {
+        self.effective_color_32bit_mode()
+            .resolve(self.effective_scale_factor())
+    }
+
+    /// Resolved sky/gradient debanding toggle for the post-processing chain
+    /// (preserves authentic 16-bit VI dither on 1× native fields in Auto mode).
+    pub fn effective_color_32bit_for_post(&self) -> bool {
+        self.effective_color_32bit_mode()
+            .resolve(self.staged_render_scale)
+    }
+
+    pub fn set_color_32bit(&mut self, mode: Color32BitMode) {
+        self.color_32bit_override = None;
+        self.color_32bit = mode;
+        self.apply_resolution();
+    }
+
+    pub fn effective_geometry_precision(&self) -> GeometryPrecision {
+        self.geometry_precision_override
+            .unwrap_or(self.geometry_precision)
+    }
+
+    pub fn set_geometry_precision(&mut self, precision: GeometryPrecision) {
+        self.geometry_precision_override = None;
+        self.geometry_precision = precision;
+        self.apply_resolution();
+    }
+
     pub fn effective_anti_aliasing(&self) -> AntiAliasing {
         self.anti_aliasing_override.unwrap_or(self.anti_aliasing)
     }
@@ -806,6 +981,7 @@ impl VideoConfig {
             display_filter: self.display_filter.presentation(),
             anti_aliasing: self.effective_anti_aliasing().presentation(),
             vi_deblur: wgsl_vi_deblur,
+            deband: self.effective_color_32bit_for_post(),
             crt: self.effective_crt().presentation(),
             integer_scale: self.effective_integer_scale(),
             hdr: self.effective_hdr().presentation(),
@@ -816,6 +992,10 @@ impl VideoConfig {
         if let Some(control) = &self.geometry_control {
             control.set_compose_mode(self.effective_upscale_style().compose_mode());
             control.set_sprite_filter(self.effective_sprite_filter().presentation());
+            control.set_anisotropy(self.effective_anisotropic_filtering().presentation());
+            control.set_texture_filter(self.effective_texture_filter().presentation());
+            control.set_color_32bit(self.effective_color_32bit_for_geometry());
+            control.set_geometry_precision(self.effective_geometry_precision().presentation());
             control.set_msaa(self.effective_msaa().presentation());
             control.set_vi_deblur(self.effective_vi_deblur());
             control.set_frame_rate_target(self.effective_frame_rate().presentation());
@@ -922,6 +1102,18 @@ impl VideoConfig {
                         }
                         if let Some(filter) = file.video.sprite_filter {
                             config.sprite_filter = filter;
+                        }
+                        if let Some(af) = file.video.anisotropic_filtering {
+                            config.anisotropic_filtering = af;
+                        }
+                        if let Some(tf) = file.video.texture_filter {
+                            config.texture_filter = tf;
+                        }
+                        if let Some(c32) = file.video.color_32bit {
+                            config.color_32bit = c32;
+                        }
+                        if let Some(gp) = file.video.geometry_precision {
+                            config.geometry_precision = gp;
                         }
                         if let Some(msaa) = file.video.msaa {
                             config.msaa = msaa;
@@ -1057,6 +1249,23 @@ impl VideoConfig {
         video_table.insert(
             "sprite-filter".into(),
             toml::Value::try_from(self.sprite_filter).expect("serialize sprite_filter"),
+        );
+        video_table.insert(
+            "anisotropic-filtering".into(),
+            toml::Value::try_from(self.anisotropic_filtering)
+                .expect("serialize anisotropic_filtering"),
+        );
+        video_table.insert(
+            "texture-filter".into(),
+            toml::Value::try_from(self.texture_filter).expect("serialize texture_filter"),
+        );
+        video_table.insert(
+            "color-32bit".into(),
+            toml::Value::try_from(self.color_32bit).expect("serialize color_32bit"),
+        );
+        video_table.insert(
+            "geometry-precision".into(),
+            toml::Value::try_from(self.geometry_precision).expect("serialize geometry_precision"),
         );
         video_table.insert(
             "msaa".into(),
@@ -1295,6 +1504,10 @@ mod tests {
             game_resolutions: BTreeMap::from([("test-game".into(), RenderResolution::Quadruple)]),
             upscale_style: UpscaleStyle::NativeMatch,
             sprite_filter: SpriteFilter::EdgeSmooth,
+            anisotropic_filtering: AnisotropicFiltering::X16,
+            texture_filter: TextureFilterMode::Bilinear,
+            color_32bit: Color32BitMode::On,
+            geometry_precision: GeometryPrecision::HighPrecision,
             msaa: MsaaMode::Off,
             anti_aliasing: AntiAliasing::Fxaa,
             vi_deblur: true,
@@ -1310,6 +1523,10 @@ mod tests {
             auto_resolved_scale: ResolvedScale::X2,
             upscale_style_override: None,
             sprite_filter_override: None,
+            anisotropic_filtering_override: None,
+            texture_filter_override: None,
+            color_32bit_override: None,
+            geometry_precision_override: None,
             msaa_override: None,
             anti_aliasing_override: None,
             vi_deblur_override: None,
@@ -1601,5 +1818,80 @@ mod tests {
         assert_eq!(reloaded.game_resolution(), RenderResolution::Auto);
         assert_eq!(reloaded.effective_present_mode(), PresentModePreference::Fifo);
         assert_eq!(reloaded.auto_resolved_scale, ResolvedScale::X1);
+    }
+
+    #[test]
+    fn core_hd_fidelity_trio_defaults_auto_32bit_toml_and_live_propagation() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = fn64_render_wgpu::PresentationGeometryControl::default();
+        let mut video = VideoConfig {
+            config_dir_override: Some(dir.path().to_path_buf()),
+            geometry_control: Some(control.clone()),
+            ..VideoConfig::default()
+        };
+
+        assert_eq!(
+            video.effective_anisotropic_filtering(),
+            AnisotropicFiltering::Off
+        );
+        assert_eq!(video.effective_texture_filter(), TextureFilterMode::Authentic);
+        assert_eq!(video.effective_color_32bit_mode(), Color32BitMode::Auto);
+        assert_eq!(
+            video.effective_geometry_precision(),
+            GeometryPrecision::Standard
+        );
+
+        // At 1x native, Auto 32-bit color stays Off (preserving 16-bit VI dither).
+        video.staged_render_scale = 1;
+        video.apply_resolution();
+        assert!(!video.effective_color_32bit_for_geometry());
+        assert!(!video.effective_color_32bit_for_post());
+        assert!(!control.color_32bit());
+        assert!(!video.post_process_config().deband);
+
+        // At 2x/4x HD, Auto 32-bit color turns On automatically.
+        video.resolution_override = Some(RenderResolution::Quadruple);
+        video.staged_render_scale = 4;
+        video.apply_resolution();
+        assert!(video.effective_color_32bit_for_geometry());
+        assert!(video.effective_color_32bit_for_post());
+        assert!(control.color_32bit());
+        assert!(video.post_process_config().deband);
+
+        // Explicit Off disables 32-bit color even at 4x HD; explicit On forces it at 1x.
+        video.set_color_32bit(Color32BitMode::Off);
+        assert!(!control.color_32bit());
+        assert!(!video.post_process_config().deband);
+
+        video.resolution_override = Some(RenderResolution::Native);
+        video.staged_render_scale = 1;
+        video.set_color_32bit(Color32BitMode::On);
+        assert!(control.color_32bit());
+        assert!(video.post_process_config().deband);
+
+        // Live runtime toggles propagate immediately to PresentationGeometryControl.
+        video.set_anisotropic_filtering(AnisotropicFiltering::X16);
+        assert_eq!(
+            control.anisotropy(),
+            fn64_render_wgpu::PresentationAnisotropy::X16
+        );
+        video.set_texture_filter(TextureFilterMode::Bilinear);
+        assert_eq!(
+            control.texture_filter(),
+            fn64_render_wgpu::PresentationTextureFilter::Bilinear
+        );
+        video.set_geometry_precision(GeometryPrecision::HighPrecision);
+        assert_eq!(
+            control.geometry_precision(),
+            fn64_render_wgpu::PresentationGeometryPrecision::FloatVertex32BitZ
+        );
+
+        // Save and reload via fn64.toml.
+        video.save();
+        let reloaded = VideoConfig::load_in(Some(dir.path()), None);
+        assert_eq!(reloaded.anisotropic_filtering, AnisotropicFiltering::X16);
+        assert_eq!(reloaded.texture_filter, TextureFilterMode::Bilinear);
+        assert_eq!(reloaded.color_32bit, Color32BitMode::On);
+        assert_eq!(reloaded.geometry_precision, GeometryPrecision::HighPrecision);
     }
 }

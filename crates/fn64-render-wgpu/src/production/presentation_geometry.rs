@@ -284,11 +284,144 @@ impl PresentationMsaa {
     }
 }
 
-// Stamp layout: bits 0..2 scale code (0 = off), bit 2 compose mode, bits 3..5
-// sprite filter, bit 5 MSAA (0 = 4x, 1 = off), bit 6 VI de-blur (0 = off,
-// 1 = on), and a generation counter above. Any setting change bumps the
-// generation, so a value that toggles away and back never equals a stamp
-// captured before.
+/// Hardware anisotropic filtering level for the optional host-resolution
+/// presentation path (`Off / 4x / 8x / 16x`). Guest RDRAM rasterization always
+/// stays single-tap and exact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PresentationAnisotropy {
+    /// Disabled (1× isotropic sampling; exact baseline).
+    #[default]
+    Off = 0,
+    /// Up to 4× anisotropic filtering.
+    X4 = 1,
+    /// Up to 8× anisotropic filtering.
+    X8 = 2,
+    /// Up to 16× anisotropic filtering.
+    X16 = 3,
+}
+
+impl PresentationAnisotropy {
+    pub const fn clamp_value(self) -> u16 {
+        match self {
+            Self::Off => 1,
+            Self::X4 => 4,
+            Self::X8 => 8,
+            Self::X16 => 16,
+        }
+    }
+
+    const fn from_code(code: u64) -> Self {
+        match code {
+            1 => Self::X4,
+            2 => Self::X8,
+            3 => Self::X16,
+            _ => Self::Off,
+        }
+    }
+
+    /// Safe `wgpu::SamplerDescriptor::anisotropy_clamp` respecting device
+    /// anisotropy limits and WebGPU's requirement that `anisotropy_clamp > 1`
+    /// only pairs with linear mag/min/mipmap filtering.
+    pub const fn effective_sampler_clamp(
+        self,
+        max_supported: u16,
+        filter: PresentationTextureFilter,
+    ) -> u16 {
+        if matches!(filter, PresentationTextureFilter::Nearest) {
+            return 1;
+        }
+        let max_supported = if max_supported == 0 { 1 } else { max_supported };
+        let wanted = self.clamp_value();
+        if wanted < max_supported {
+            wanted
+        } else {
+            max_supported
+        }
+    }
+
+    /// Safe maximum tap count for shader-side anisotropic TMEM sampling.
+    pub const fn effective_shader_taps(self, max_supported: u16) -> u16 {
+        let max_supported = if max_supported == 0 { 1 } else { max_supported };
+        let wanted = self.clamp_value();
+        if wanted < max_supported {
+            wanted
+        } else {
+            max_supported
+        }
+    }
+}
+
+/// Texture filter mode for the optional host-resolution presentation path.
+/// Guest RDRAM rasterization always follows the exact RDP `OtherMode` filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PresentationTextureFilter {
+    /// Exact N64 hardware 3-point filtering (or point when requested by RDP).
+    #[default]
+    Authentic = 0,
+    /// Crisp nearest-texel sampling.
+    Nearest = 1,
+    /// Smooth 4-tap bilinear filtering.
+    Bilinear = 2,
+}
+
+impl PresentationTextureFilter {
+    const fn from_code(code: u64) -> Self {
+        match code {
+            1 => Self::Nearest,
+            2 => Self::Bilinear,
+            _ => Self::Authentic,
+        }
+    }
+}
+
+/// Vertex and depth precision policy for the optional host-resolution HLE
+/// geometry path. Guest RDRAM rasterization always stays exact N64 fixed-point.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PresentationGeometryPrecision {
+    /// Standard N64 11.2 / Q16.16 fixed-point vertices and RDP depth planes.
+    #[default]
+    Standard = 0,
+    /// Sub-pixel `f32` vertex coordinates and full 32-bit float Z preserved
+    /// from HLE GBI lowering into the host HD render pass.
+    FloatVertex32BitZ = 1,
+}
+
+impl PresentationGeometryPrecision {
+    const fn from_code(code: u64) -> Self {
+        if code != 0 {
+            Self::FloatVertex32BitZ
+        } else {
+            Self::Standard
+        }
+    }
+}
+
+/// Per-field presentation-only fidelity toggles captured atomically from one
+/// [`PresentationGeometryControl`] stamp.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct PresentationFidelity {
+    pub(crate) anisotropy: PresentationAnisotropy,
+    pub(crate) texture_filter: PresentationTextureFilter,
+    pub(crate) color_32bit: bool,
+    pub(crate) geometry_precision: PresentationGeometryPrecision,
+}
+
+// Stamp layout:
+// - bits 0..2: scale code (0 = off, 1 = 2x, 2 = 4x, 3 = 8x)
+// - bit 2: compose mode (0 = Direct, 1 = NativeMean)
+// - bits 3..5: sprite filter (0 = Off, 1 = Smooth, 2 = EdgeSmooth)
+// - bit 5: MSAA (0 = 4x, 1 = off)
+// - bit 6: VI de-blur (0 = off, 1 = on)
+// - bits 7..9: anisotropic filtering (0 = Off, 1 = 4x, 2 = 8x, 3 = 16x)
+// - bits 9..11: texture filter mode (0 = Authentic, 1 = Nearest, 2 = Bilinear)
+// - bit 11: 32-bit color output / full-precision blend & compose (0 = off, 1 = on)
+// - bit 12: high-precision HLE geometry (0 = Standard, 1 = FloatVertex32BitZ)
+// - bits 13..64: monotonic generation counter. Any setting change bumps the
+//   generation, so a value that toggles away and back never equals a stamp
+//   captured before.
 const STAMP_SCALE_MASK: u64 = 0b000_0011;
 const STAMP_MODE_SHIFT: u32 = 2;
 const STAMP_MODE_MASK: u64 = 1 << STAMP_MODE_SHIFT;
@@ -298,10 +431,25 @@ const STAMP_MSAA_SHIFT: u32 = 5;
 const STAMP_MSAA_MASK: u64 = 1 << STAMP_MSAA_SHIFT;
 const STAMP_VI_DEBLUR_SHIFT: u32 = 6;
 const STAMP_VI_DEBLUR_MASK: u64 = 1 << STAMP_VI_DEBLUR_SHIFT;
-const STAMP_SETTINGS_MASK: u64 =
-    STAMP_SCALE_MASK | STAMP_MODE_MASK | STAMP_SPRITE_MASK | STAMP_MSAA_MASK | STAMP_VI_DEBLUR_MASK;
+const STAMP_ANISO_SHIFT: u32 = 7;
+const STAMP_ANISO_MASK: u64 = 0b11 << STAMP_ANISO_SHIFT;
+const STAMP_TEX_FILTER_SHIFT: u32 = 9;
+const STAMP_TEX_FILTER_MASK: u64 = 0b11 << STAMP_TEX_FILTER_SHIFT;
+const STAMP_COLOR_32BIT_SHIFT: u32 = 11;
+const STAMP_COLOR_32BIT_MASK: u64 = 1 << STAMP_COLOR_32BIT_SHIFT;
+const STAMP_GEOM_PRECISION_SHIFT: u32 = 12;
+const STAMP_GEOM_PRECISION_MASK: u64 = 1 << STAMP_GEOM_PRECISION_SHIFT;
+const STAMP_SETTINGS_MASK: u64 = STAMP_SCALE_MASK
+    | STAMP_MODE_MASK
+    | STAMP_SPRITE_MASK
+    | STAMP_MSAA_MASK
+    | STAMP_VI_DEBLUR_MASK
+    | STAMP_ANISO_MASK
+    | STAMP_TEX_FILTER_MASK
+    | STAMP_COLOR_32BIT_MASK
+    | STAMP_GEOM_PRECISION_MASK;
 const STAMP_GENERATION: u64 = STAMP_SETTINGS_MASK + 1;
-const _: () = assert!(STAMP_SETTINGS_MASK == 0b111_1111);
+const _: () = assert!(STAMP_SETTINGS_MASK == 0x1fff);
 
 #[derive(Clone)]
 pub struct PresentationGeometryControl(Arc<worker::Shared>);
@@ -430,7 +578,13 @@ impl PresentationGeometryControl {
 
     /// Changing density invalidates every seed and draw accumulated at the old density.
     pub fn set_scale(&self, scale: Option<PresentationGeometryScale>) {
+        let was_needed = self.hle_capture_needed();
         self.update_settings(STAMP_SCALE_MASK, scale.map_or(0, |value| value as u64));
+        if was_needed != self.hle_capture_needed() {
+            self.0
+                .motion_capture_generation
+                .fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// A mode change invalidates exactly as a density change does, so no
@@ -472,6 +626,79 @@ impl PresentationGeometryControl {
 
     pub fn vi_deblur(&self) -> bool {
         stamp_vi_deblur(self.0.stamp.load(Ordering::Acquire))
+    }
+
+    /// Presentation-only anisotropic filtering (`Off / 4x / 8x / 16x`).
+    /// Live-switchable mid-frame; invalidates cached host rasters on change.
+    pub fn set_anisotropy(&self, anisotropy: PresentationAnisotropy) {
+        self.update_settings(STAMP_ANISO_MASK, (anisotropy as u64) << STAMP_ANISO_SHIFT);
+    }
+
+    pub fn anisotropy(&self) -> PresentationAnisotropy {
+        stamp_anisotropy(self.0.stamp.load(Ordering::Acquire))
+    }
+
+    /// Presentation-only texture filter mode (`Authentic / Nearest / Bilinear`).
+    /// Live-switchable mid-frame; invalidates cached host rasters on change.
+    pub fn set_texture_filter(&self, filter: PresentationTextureFilter) {
+        self.update_settings(
+            STAMP_TEX_FILTER_MASK,
+            (filter as u64) << STAMP_TEX_FILTER_SHIFT,
+        );
+    }
+
+    pub fn texture_filter(&self) -> PresentationTextureFilter {
+        stamp_texture_filter(self.0.stamp.load(Ordering::Acquire))
+    }
+
+    /// Presentation-only 32-bit color output precision (eliminates 5-bit blend
+    /// weight quantization and integer pre-gamma compose truncation on the host
+    /// HD path). Live-switchable mid-frame; invalidates cached host rasters.
+    pub fn set_color_32bit(&self, enabled: bool) {
+        self.update_settings(
+            STAMP_COLOR_32BIT_MASK,
+            u64::from(enabled) << STAMP_COLOR_32BIT_SHIFT,
+        );
+    }
+
+    pub fn color_32bit(&self) -> bool {
+        stamp_color_32bit(self.0.stamp.load(Ordering::Acquire))
+    }
+
+    /// Presentation-only high-precision HLE geometry toggle (`Standard` vs
+    /// `FloatVertex32BitZ`). Live-switchable mid-frame; invalidates cached host
+    /// rasters and flushes HLE provenance when toggling.
+    pub fn set_geometry_precision(&self, precision: PresentationGeometryPrecision) {
+        let was_needed = self.hle_capture_needed();
+        self.update_settings(
+            STAMP_GEOM_PRECISION_MASK,
+            (precision as u64) << STAMP_GEOM_PRECISION_SHIFT,
+        );
+        if was_needed != self.hle_capture_needed() {
+            self.0
+                .motion_capture_generation
+                .fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn geometry_precision(&self) -> PresentationGeometryPrecision {
+        stamp_geometry_precision(self.0.stamp.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fidelity(&self) -> PresentationFidelity {
+        stamp_fidelity(self.0.stamp.load(Ordering::Acquire))
+    }
+
+    /// True when HLE provenance capture is needed either for 120 Hz motion
+    /// interpolation or for host-HD high-precision float vertex + 32-bit Z replay.
+    pub(crate) fn hle_capture_needed(&self) -> bool {
+        if self.motion_capture_enabled() {
+            return true;
+        }
+        let stamp = self.0.stamp.load(Ordering::Acquire);
+        (stamp & STAMP_SCALE_MASK) != 0
+            && stamp_geometry_precision(stamp) == PresentationGeometryPrecision::FloatVertex32BitZ
     }
 
     /// Blank the VI's horizontal guard bands in delivered post-VI fields and
@@ -852,6 +1079,33 @@ fn stamp_vi_deblur(stamp: u64) -> bool {
     (stamp & STAMP_VI_DEBLUR_MASK) != 0
 }
 
+fn stamp_anisotropy(stamp: u64) -> PresentationAnisotropy {
+    PresentationAnisotropy::from_code((stamp & STAMP_ANISO_MASK) >> STAMP_ANISO_SHIFT)
+}
+
+fn stamp_texture_filter(stamp: u64) -> PresentationTextureFilter {
+    PresentationTextureFilter::from_code((stamp & STAMP_TEX_FILTER_MASK) >> STAMP_TEX_FILTER_SHIFT)
+}
+
+fn stamp_color_32bit(stamp: u64) -> bool {
+    (stamp & STAMP_COLOR_32BIT_MASK) != 0
+}
+
+fn stamp_geometry_precision(stamp: u64) -> PresentationGeometryPrecision {
+    PresentationGeometryPrecision::from_code(
+        (stamp & STAMP_GEOM_PRECISION_MASK) >> STAMP_GEOM_PRECISION_SHIFT,
+    )
+}
+
+fn stamp_fidelity(stamp: u64) -> PresentationFidelity {
+    PresentationFidelity {
+        anisotropy: stamp_anisotropy(stamp),
+        texture_filter: stamp_texture_filter(stamp),
+        color_32bit: stamp_color_32bit(stamp),
+        geometry_precision: stamp_geometry_precision(stamp),
+    }
+}
+
 pub(super) struct SharedDevice {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -964,6 +1218,7 @@ struct DrawInputs {
     image: Vec<u32>,
     tiles: Vec<Option<Arc<DrawTiles>>>,
     raw_triangles: Vec<Option<crate::raw_dpc::RawTriangle>>,
+    high_precision_vertices: Vec<Option<[crate::targets::RasterVertex; 3]>>,
 }
 
 impl DrawInputs {
@@ -972,6 +1227,7 @@ impl DrawInputs {
         tmem: &[TmemGpuProjection],
         tiles: Vec<Option<Arc<DrawTiles>>>,
         raw_triangles: Vec<Option<crate::raw_dpc::RawTriangle>>,
+        high_precision_vertices: Vec<Option<[crate::targets::RasterVertex; 3]>>,
     ) -> Self {
         let mut images: Vec<TmemGpuProjection> = Vec::new();
         let image = tmem
@@ -989,6 +1245,7 @@ impl DrawInputs {
             image,
             tiles,
             raw_triangles,
+            high_precision_vertices,
         }
     }
 
@@ -997,6 +1254,7 @@ impl DrawInputs {
             image: vec![0; triangles.len()],
             tiles: vec![None; triangles.len()],
             raw_triangles: vec![None; triangles.len()],
+            high_precision_vertices: vec![None; triangles.len()],
             images: vec![host_draw::BLANK_TMEM],
             triangles,
         }
@@ -1107,14 +1365,17 @@ impl LiveGeometry {
                 );
                 return None;
             };
+            let raw_tris = plan.raw_triangles();
+            let tri_count = triangles.len();
             DrawInputs::new(
                 triangles.into_owned(),
                 &tmem,
                 plan.tiles(),
-                plan.raw_triangles(),
+                raw_tris,
+                vec![None; tri_count],
             )
         } else {
-            DrawInputs::new(Vec::new(), &[], Vec::new(), Vec::new())
+            DrawInputs::new(Vec::new(), &[], Vec::new(), Vec::new(), Vec::new())
         };
         trace::producer(
             &submission,
@@ -1148,7 +1409,14 @@ impl CommittedGeometry {
         let request = requested_scale(&self.control);
         let stamp = request.map(|(stamp, _)| stamp);
         if self.stamp != stamp {
-            self.histories.clear();
+            // Preserve committed guest draw histories across live HD setting
+            // toggles (AF, texture filter, 32-bit color, MSAA, sprite filter,
+            // 2x<->4x) so the worker re-rasters the active scene immediately
+            // under the new stamp without flashing 1x native. Only clear when
+            // HD presentation turns off or starts fresh from off.
+            if self.stamp.is_none() || stamp.is_none() {
+                self.histories.clear();
+            }
             let epoch = self.control.0.invalidate_scene();
             self.hle_provenance.sync_epoch(epoch);
             self.last_refusal = Refusal::AwaitingPublishedTarget;
@@ -1179,7 +1447,7 @@ impl CommittedGeometry {
             .0
             .motion_capture_generation
             .load(Ordering::Acquire);
-        if !self.control.motion_capture_enabled() {
+        if !self.control.hle_capture_needed() {
             self.observed_capture_generation = gen;
             if !self.hle_provenance.is_empty() {
                 self.hle_provenance.clear();
@@ -1534,11 +1802,13 @@ fn published_geometry_from_hle_pass(
     let mut pending_tris: Vec<RetrievedTriangleDraw> = Vec::new();
     let mut pending_tmem: Vec<TmemGpuProjection> = Vec::new();
     let mut pending_tiles: Vec<Option<Arc<DrawTiles>>> = Vec::new();
+    let mut pending_hp: Vec<Option<[crate::targets::RasterVertex; 3]>> = Vec::new();
 
     let flush_draws = |ops: &mut Vec<Op>,
                        tris: &mut Vec<RetrievedTriangleDraw>,
                        tmems: &mut Vec<TmemGpuProjection>,
-                       tiles: &mut Vec<Option<Arc<DrawTiles>>>| {
+                       tiles: &mut Vec<Option<Arc<DrawTiles>>>,
+                       hp: &mut Vec<Option<[crate::targets::RasterVertex; 3]>>| {
         if tris.is_empty() {
             return;
         }
@@ -1548,6 +1818,7 @@ fn published_geometry_from_hle_pass(
             tmems,
             std::mem::take(tiles),
             vec![None; count],
+            std::mem::take(hp),
         ));
         tmems.clear();
         ops.push(Op::Draws {
@@ -1575,6 +1846,7 @@ fn published_geometry_from_hle_pass(
                     &mut pending_tris,
                     &mut pending_tmem,
                     &mut pending_tiles,
+                    &mut pending_hp,
                 );
                 ops.push(Op::Fill {
                     rect: replay::Rect {
@@ -1594,6 +1866,7 @@ fn published_geometry_from_hle_pass(
                     &mut pending_tris,
                     &mut pending_tmem,
                     &mut pending_tiles,
+                    &mut pending_hp,
                 );
                 ops.push(Op::DepthFill {
                     rect: replay::Rect {
@@ -1609,12 +1882,14 @@ fn published_geometry_from_hle_pass(
                 retrieved,
                 tmem,
                 tiles,
+                high_precision_vertices,
                 ..
             }
             | HleReplayOp::DrawNon3d {
                 retrieved,
                 tmem,
                 tiles,
+                high_precision_vertices,
                 ..
             } => {
                 pending_tris.push(*retrieved);
@@ -1626,6 +1901,7 @@ fn published_geometry_from_hle_pass(
                         max_level: t.max_level,
                     })
                 }));
+                pending_hp.push(*high_precision_vertices);
             }
         }
     }
@@ -1634,6 +1910,7 @@ fn published_geometry_from_hle_pass(
         &mut pending_tris,
         &mut pending_tmem,
         &mut pending_tiles,
+        &mut pending_hp,
     );
 
     PublishedGeometry {
@@ -1673,7 +1950,7 @@ impl CommittedGeometry {
     ) -> Option<Result<(crate::hle::provenance::CommittedHlePass, Option<Arc<Vec<u32>>>), PresentationFallbackDiagnostic>>
     {
         self.sync_capture_generation();
-        if !self.control.motion_capture_enabled() {
+        if !self.control.hle_capture_needed() {
             return None;
         }
         let vi = field.presentation();
@@ -2246,12 +2523,14 @@ fn worker_renderer(
                 Some(img) => gpu_compose::NativeComposeInput::ResidentTexture(img.texture()),
                 None => gpu_compose::NativeComposeInput::HostBytes(native.rgba8()),
             };
+            let fidelity = stamp_fidelity(epoch.scale);
             let prepared = composer.prepare_visible(
                 native_input,
                 &tables,
                 scale,
                 visible,
                 native_overlay_mask.as_deref(),
+                fidelity.color_32bit,
             );
             let msaa = stamp_msaa(epoch.scale);
             let bytes = attachment_bytes(extent, msaa);
@@ -2281,7 +2560,14 @@ fn worker_renderer(
             shared
                 .replayed_ops
                 .fetch_add(suffix.len() as u64, Ordering::Relaxed);
-            let draws = host_draw::collect(suffix, guest, scale, stamp_sprite_filter(epoch.scale));
+            let draws = host_draw::collect(
+                suffix,
+                guest,
+                scale,
+                stamp_sprite_filter(epoch.scale),
+                fidelity,
+                pipeline.max_anisotropy(),
+            );
             let tick = native.presentation().noise_seed;
             let span = if draws.fixtures.is_empty() && first != 0 {
                 let span = cached.expect("prefix has a resident span").span;
@@ -2316,6 +2602,7 @@ fn worker_renderer(
                     &draws,
                     msaa,
                     Some(&shared.texture_pack),
+                    fidelity,
                     |encoder, color| {
                         // Status validation can refuse the image after submission.
                         // Retain its completion independently of that result.
@@ -2505,6 +2792,104 @@ mod tests {
         control.set_frame_rate_target(crate::FrameRateTarget::Native);
         assert_eq!(control.frame_rate_target(), crate::FrameRateTarget::Native);
         assert_eq!(state.requested().unwrap().0, s3);
+    }
+
+    #[test]
+    fn fidelity_toggles_update_stamp_bump_generation_and_clamp_anisotropy() {
+        use PresentationAnisotropy::{Off as AfOff, X16, X4, X8};
+        use PresentationGeometryPrecision::{FloatVertex32BitZ, Standard};
+        use PresentationGeometryScale::X4 as Scale4x;
+        use PresentationTextureFilter::{Authentic, Bilinear, Nearest};
+
+        let state = LiveGeometry::default();
+        let control = state.control();
+
+        // Exact defaults preserve baseline.
+        assert_eq!(control.anisotropy(), AfOff);
+        assert_eq!(control.texture_filter(), Authentic);
+        assert!(!control.color_32bit());
+        assert_eq!(control.geometry_precision(), Standard);
+        assert_eq!(control.fidelity(), PresentationFidelity::default());
+        assert!(!control.hle_capture_needed());
+
+        control.set_scale(Some(Scale4x));
+        let mut seen = std::collections::HashSet::new();
+        let s0 = state.requested().unwrap().0;
+        seen.insert(s0);
+
+        for af in [X4, X8, X16, AfOff] {
+            control.set_anisotropy(af);
+            let s = state.requested().unwrap().0;
+            assert_eq!(control.anisotropy(), af);
+            assert!(seen.insert(s), "anisotropy stamp {s:#x} repeated");
+            // No-op write keeps the stamp unchanged.
+            control.set_anisotropy(af);
+            assert_eq!(state.requested().unwrap().0, s);
+        }
+
+        for tf in [Nearest, Bilinear, Authentic] {
+            control.set_texture_filter(tf);
+            let s = state.requested().unwrap().0;
+            assert_eq!(control.texture_filter(), tf);
+            assert!(seen.insert(s), "texture filter stamp {s:#x} repeated");
+        }
+
+        for c32 in [true, false] {
+            control.set_color_32bit(c32);
+            let s = state.requested().unwrap().0;
+            assert_eq!(control.color_32bit(), c32);
+            assert!(seen.insert(s), "color_32bit stamp {s:#x} repeated");
+        }
+
+        // High-precision HLE geometry enables HLE capture only when scale is HD,
+        // and bumps motion_capture_generation on every active/inactive transition.
+        let gen0 = control.0.motion_capture_generation.load(Ordering::Acquire);
+        control.set_geometry_precision(FloatVertex32BitZ);
+        assert!(control.hle_capture_needed());
+        let gen1 = control.0.motion_capture_generation.load(Ordering::Acquire);
+        assert_eq!(gen1, gen0 + 1);
+        assert_eq!(control.geometry_precision(), FloatVertex32BitZ);
+        assert_eq!(
+            control.fidelity(),
+            PresentationFidelity {
+                anisotropy: AfOff,
+                texture_filter: Authentic,
+                color_32bit: false,
+                geometry_precision: FloatVertex32BitZ,
+            }
+        );
+
+        // Dropping back to 1x disables HLE capture and bumps capture generation.
+        control.set_scale(None);
+        assert!(!control.hle_capture_needed());
+        assert_eq!(
+            control.0.motion_capture_generation.load(Ordering::Acquire),
+            gen1 + 1
+        );
+
+        // Returning to 4x re-enables HLE capture, then toggling back to Standard disables it.
+        control.set_scale(Some(Scale4x));
+        assert!(control.hle_capture_needed());
+        control.set_geometry_precision(Standard);
+        assert!(!control.hle_capture_needed());
+        assert_ne!(
+            state.requested().unwrap().0,
+            s0,
+            "toggling away and back always advances generation"
+        );
+
+        // Graceful anisotropy clamping against unsupported or lower device limits.
+        for max_supported in [0u16, 1, 4, 8, 16] {
+            let expected_cap = max_supported.max(1);
+            for af in [AfOff, X4, X8, X16] {
+                let want = af.clamp_value().min(expected_cap);
+                assert_eq!(af.effective_shader_taps(max_supported), want);
+                assert_eq!(af.effective_sampler_clamp(max_supported, Authentic), want);
+                assert_eq!(af.effective_sampler_clamp(max_supported, Bilinear), want);
+                // WebGPU forbids anisotropy_clamp > 1 with Nearest filtering.
+                assert_eq!(af.effective_sampler_clamp(max_supported, Nearest), 1);
+            }
+        }
     }
 
     /// The concurrent presenter and the idle `present` run one committed

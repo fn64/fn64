@@ -2156,9 +2156,15 @@ mod host_gpu_motion_tests {
         let prep_full = composer.prepare(native_curr.rgba8(), &tables, 2);
         let mut sub_full = None;
         pipeline
-            .draw_host_replay_resident(&full_replay, PresentationMsaa::Off, None, |enc, color| {
-                sub_full = Some(composer.encode(enc, color, &prep_full));
-            })
+            .draw_host_replay_resident(
+                &full_replay,
+                PresentationMsaa::Off,
+                None,
+                crate::PresentationFidelity::default(),
+                |enc, color| {
+                    sub_full = Some(composer.encode(enc, color, &prep_full));
+                },
+            )
             .unwrap();
         let _discard_span = pipeline.suspend_replay();
         sub_full.unwrap().retire().unwrap();
@@ -2173,9 +2179,15 @@ mod host_gpu_motion_tests {
         let prep_prefix = composer.prepare(native_curr.rgba8(), &tables, 2);
         let mut sub_prefix = None;
         pipeline
-            .draw_host_replay_resident(&prefix_replay, PresentationMsaa::Off, None, |enc, color| {
-                sub_prefix = Some(composer.encode(enc, color, &prep_prefix));
-            })
+            .draw_host_replay_resident(
+                &prefix_replay,
+                PresentationMsaa::Off,
+                None,
+                crate::PresentationFidelity::default(),
+                |enc, color| {
+                    sub_prefix = Some(composer.encode(enc, color, &prep_prefix));
+                },
+            )
             .unwrap();
         let retained_bank_span = pipeline.suspend_replay();
         sub_prefix.unwrap().retire().unwrap();
@@ -2244,9 +2256,15 @@ mod host_gpu_motion_tests {
         let prep_suffix = composer.prepare(native_curr.rgba8(), &tables, 2);
         let mut sub_suffix = None;
         pipeline
-            .draw_host_replay_resident(&suffix_replay, PresentationMsaa::Off, None, |enc, color| {
-                sub_suffix = Some(composer.encode(enc, color, &prep_suffix));
-            })
+            .draw_host_replay_resident(
+                &suffix_replay,
+                PresentationMsaa::Off,
+                None,
+                crate::PresentationFidelity::default(),
+                |enc, color| {
+                    sub_suffix = Some(composer.encode(enc, color, &prep_suffix));
+                },
+            )
             .unwrap();
         let _done_span = pipeline.suspend_replay();
         sub_suffix.unwrap().retire().unwrap();

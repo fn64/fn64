@@ -306,6 +306,7 @@ impl FramePresenter {
             display_filter: filter.presentation(),
             anti_aliasing: anti_aliasing.presentation(),
             vi_deblur: false,
+            deband: false,
             crt: fn64_render_wgpu::PresentationCrtMode::Off,
             integer_scale: false,
             hdr: fn64_render_wgpu::PresentationHdrMode::Off,

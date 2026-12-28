@@ -484,6 +484,7 @@ pub(crate) fn build_interpolated_3d_host_replay(
                 tiles,
                 texture_scale,
                 flat_rgba,
+                ..
             } => {
                 let record = curr_snapshot
                     .draws
@@ -655,6 +656,7 @@ pub(crate) fn build_hud_mask_host_replay(
                 tiles,
                 is_hud_suffix,
                 is_opaque_hud,
+                ..
             } => {
                 if !*is_hud_suffix || !*is_opaque_hud {
                     return Err(MotionRenderRefusal::UnsafeOverlayOrMissingSeed);

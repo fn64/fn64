@@ -110,12 +110,15 @@ pub struct LoadedVertexSnapshot {
 }
 
 /// Exact half-open `u32` word range in `LoweredDisplayList::rdp_words()`
-/// emitted for one source primitive (plus fan index when clipped).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+/// emitted for one source primitive (plus fan index when clipped), optionally
+/// retaining pre-quantization sub-pixel float vertices & 32-bit Z for the
+/// presentation-only High-Precision HLE Geometry path.
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct EmittedWordRange {
     pub word_start: usize,
     pub word_end: usize,
     pub fan_index: u16,
+    pub high_precision_vertices: Option<[crate::targets::RasterVertex; 3]>,
 }
 
 /// One GBI source triangle captured before clipping (`G_TRI1`/`G_TRI2`/`G_QUAD`).
@@ -834,6 +837,7 @@ impl HleProvenanceObserver {
         word_start: usize,
         word_end: usize,
         fan_index: u16,
+        high_precision_vertices: Option<[crate::targets::RasterVertex; 3]>,
     ) {
         if self.capture_limit_latched {
             return;
@@ -846,6 +850,7 @@ impl HleProvenanceObserver {
                 word_start,
                 word_end,
                 fan_index,
+                high_precision_vertices,
             });
         }
     }
@@ -930,6 +935,7 @@ pub enum HleReplayOp {
         tiles: Option<HleDrawTiles>,
         texture_scale: [f32; 2],
         flat_rgba: Option<[f32; 4]>,
+        high_precision_vertices: Option<[crate::targets::RasterVertex; 3]>,
     },
     DrawNon3d {
         retrieved: RetrievedTriangleDraw,
@@ -937,6 +943,7 @@ pub enum HleReplayOp {
         tiles: Option<HleDrawTiles>,
         is_hud_suffix: bool,
         is_opaque_hud: bool,
+        high_precision_vertices: Option<[crate::targets::RasterVertex; 3]>,
     },
 }
 
@@ -1351,13 +1358,15 @@ impl HleProvenanceStore {
     }
 }
 
+type RangeLookupEntry = (usize, u16, Option<[crate::targets::RasterVertex; 3]>);
+
 /// Joiner run inside `build_hle_rdp_batches` BEFORE run coalescing to bind
 /// every emitted RDP word range `(cmd_start..cmd_end)` to its exact source
 /// primitive and produce a private [`PendingHlePass`].
 pub(crate) struct ProvenanceBatchJoiner<'a> {
     provenance: &'a LoweredProvenance,
-    /// Map `(word_start, word_end) -> (primitive_index, fan_index)`.
-    range_lookup: HashMap<(usize, usize), (usize, u16)>,
+    /// Map `(word_start, word_end) -> (primitive_index, fan_index, high_precision_verts)`.
+    range_lookup: HashMap<(usize, usize), RangeLookupEntry>,
     claimed_ranges: HashMap<(usize, usize), u32>,
     invalidated: bool,
     multi_view_detected: bool,
@@ -1427,7 +1436,10 @@ impl<'a> ProvenanceBatchJoiner<'a> {
         for (prim_idx, prim) in provenance.primitives.iter().enumerate() {
             for r in &prim.emitted_ranges {
                 if range_lookup
-                    .insert((r.word_start, r.word_end), (prim_idx, r.fan_index))
+                    .insert(
+                        (r.word_start, r.word_end),
+                        (prim_idx, r.fan_index, r.high_precision_vertices),
+                    )
                     .is_some()
                 {
                     // Duplicate/overlapping emitted range invalidates provenance.
@@ -1679,7 +1691,9 @@ impl<'a> ProvenanceBatchJoiner<'a> {
         was_skipped_empty: bool,
     ) {
         // Exact (cmd_start, cmd_end) range join BEFORE run coalescing.
-        let Some(&(prim_idx, _fan_index)) = self.range_lookup.get(&(cmd_start, cmd_end)) else {
+        let Some(&(prim_idx, _fan_index, high_precision_vertices)) =
+            self.range_lookup.get(&(cmd_start, cmd_end))
+        else {
             self.invalidated = true;
             self.replay_ops_complete = false;
             return;
@@ -1809,6 +1823,7 @@ impl<'a> ProvenanceBatchJoiner<'a> {
                     tiles,
                     is_hud_suffix: true,
                     is_opaque_hud: is_opaque,
+                    high_precision_vertices,
                 });
             } else {
                 self.saw_hud_before_3d_finished = true;
@@ -1997,6 +2012,7 @@ impl<'a> ProvenanceBatchJoiner<'a> {
             tiles,
             texture_scale: prim.texture_scale,
             flat_rgba,
+            high_precision_vertices,
         });
     }
 
@@ -2087,6 +2103,7 @@ impl<'a> ProvenanceBatchJoiner<'a> {
                 tiles: Some(tiles),
                 is_hud_suffix: true,
                 is_opaque_hud: is_opaque,
+                high_precision_vertices: None,
             });
         }
     }
@@ -3223,6 +3240,7 @@ mod tests {
                 word_start: ws + i * 100,
                 word_end: we + i * 100,
                 fan_index: 0,
+                high_precision_vertices: None,
             }];
             prov.primitives.push(p);
         }
@@ -3451,5 +3469,136 @@ mod tests {
         );
         let pending_no_cmp = no_cmp.finish(1, 1).expect("pending pass");
         assert!(pending_no_cmp.replay_ops_complete);
+    }
+
+    #[test]
+    fn high_precision_hle_capture_preserves_subpixel_xy_32bit_z_and_exact_rdp_words() {
+        let (rdram, dl_addr) = {
+            let mut rdram = vec![0u8; 64 * 1024];
+            let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+            let vp_addr = 0x1000u32;
+            let mtx_addr = 0x1100u32;
+            let vtx_addr = 0x1200u32;
+            let dl_addr = 0x2000u32;
+
+            // Viewport: sx = 160.0 (640 q2), sy = 120.0 (480 q2), sz = 511,
+            // tx = 160.0 (640 q2), ty = 120.0 (480 q2), tz = 511.
+            view.write_u16(RdramAddr::from_offset(vp_addr), 640);
+            view.write_u16(RdramAddr::from_offset(vp_addr + 2), 480);
+            view.write_u16(RdramAddr::from_offset(vp_addr + 4), 511);
+            view.write_u16(RdramAddr::from_offset(vp_addr + 6), 0);
+            view.write_u16(RdramAddr::from_offset(vp_addr + 8), 640);
+            view.write_u16(RdramAddr::from_offset(vp_addr + 10), 480);
+            view.write_u16(RdramAddr::from_offset(vp_addr + 12), 511);
+            view.write_u16(RdramAddr::from_offset(vp_addr + 14), 0);
+
+            let mut m = [[0.0f32; 4]; 4];
+            m[0][0] = 1.0 / 256.0;
+            m[1][1] = 1.0 / 256.0;
+            m[2][2] = 1.0 / 256.0;
+            m[3][3] = 1.0;
+            for (r, row) in m.iter().enumerate() {
+                for (c, &val) in row.iter().enumerate() {
+                    let q = (val * 65536.0).round() as i32;
+                    view.write_u16(
+                        RdramAddr::from_offset(mtx_addr + (r * 4 + c) as u32 * 2),
+                        (q >> 16) as u16,
+                    );
+                    view.write_u16(
+                        RdramAddr::from_offset(mtx_addr + 32 + (r * 4 + c) as u32 * 2),
+                        (q & 0xffff) as u16,
+                    );
+                }
+            }
+
+            let verts: [([i16; 3], [u8; 4]); 3] = [
+                ([-64, 17, 255], [255, 0, 0, 255]),
+                ([64, 17, 255], [0, 255, 0, 255]),
+                ([0, -63, 254], [0, 0, 255, 255]),
+            ];
+            for (i, (pos, col)) in verts.iter().enumerate() {
+                let off = vtx_addr + i as u32 * 16;
+                view.write_u16(RdramAddr::from_offset(off), pos[0] as u16);
+                view.write_u16(RdramAddr::from_offset(off + 2), pos[1] as u16);
+                view.write_u16(RdramAddr::from_offset(off + 4), pos[2] as u16);
+                view.write_u8(RdramAddr::from_offset(off + 12), col[0]);
+                view.write_u8(RdramAddr::from_offset(off + 13), col[1]);
+                view.write_u8(RdramAddr::from_offset(off + 14), col[2]);
+                view.write_u8(RdramAddr::from_offset(off + 15), col[3]);
+            }
+
+            let cmds: [(u32, u32); 6] = [
+                ((0xdcu32 << 24) | (1u32 << 19) | 0x08, vp_addr),
+                ((0xdau32 << 24) | (63u32 << 16) | 0x06, mtx_addr),
+                ((0xd9u32 << 24) | 0x00ff_ffff, 0x0000_0005),
+                ((0x01u32 << 24) | (3u32 << 12) | 6, vtx_addr),
+                ((0x05u32 << 24) | (2 << 8) | 4, 0),
+                (0xdfu32 << 24, 0),
+            ];
+            for (i, (w0, w1)) in cmds.iter().enumerate() {
+                view.write_u32(RdramAddr::from_offset(dl_addr + i as u32 * 8), *w0);
+                view.write_u32(RdramAddr::from_offset(dl_addr + i as u32 * 8 + 4), *w1);
+            }
+            (rdram, dl_addr)
+        };
+        let task = fn64_render::OsTask {
+            task_type: fn64_render::M_GFXTASK,
+            flags: 0,
+            ucode_boot: 0,
+            ucode_boot_size: 0,
+            ucode: 0,
+            ucode_size: 4096,
+            ucode_data: 0,
+            ucode_data_size: 0,
+            dram_stack: 0,
+            dram_stack_size: 0,
+            output_buff: 0,
+            output_buff_size: 0,
+            data_ptr: dl_addr,
+            data_size: 0,
+        };
+        let standard = crate::hle::lower_display_list_with_carry_in_and_provenance(
+            KnownGraphicsUcode::F3dEx2,
+            &rdram,
+            &task,
+            OtherMode::from_wire(0, 0),
+            None,
+        )
+        .expect("standard lowering succeeds");
+        let obs = HleProvenanceObserver::new(
+            TaskSeq::new(1),
+            KnownGraphicsUcode::F3dEx2,
+            UcodeDigest::from_sha256([0u8; 32]),
+            dl_addr,
+        );
+        let captured = crate::hle::lower_display_list_with_carry_in_and_provenance(
+            KnownGraphicsUcode::F3dEx2,
+            &rdram,
+            &task,
+            OtherMode::from_wire(0, 0),
+            Some(obs),
+        )
+        .expect("captured lowering succeeds");
+
+        // Emitted guest RDP words MUST be 100% bit-identical.
+        assert_eq!(standard.rdp_words(), captured.rdp_words());
+
+        let prov = captured.provenance().expect("provenance captured");
+        assert_eq!(prov.primitives.len(), 1);
+        let hp = prov.primitives[0].emitted_ranges[0]
+            .high_precision_vertices
+            .expect("high-precision vertices captured");
+        let expected_y0 = 120.0 - (17.0 / 256.0) * 120.0;
+        assert!((hp[0].position[1] - expected_y0).abs() < 1e-4);
+        assert!(
+            (hp[0].position[1] - 112.0).abs() > 0.02,
+            "sub-quarter-pixel Y must be preserved, got {}",
+            hp[0].position[1]
+        );
+        let expected_z0 = ((511.0 + (255.0 / 256.0) * 511.0) * 32.0) / 32768.0;
+        let expected_z2 = ((511.0 + (254.0 / 256.0) * 511.0) * 32.0) / 32768.0;
+        assert!((hp[0].position[2] - expected_z0).abs() < 1e-6);
+        assert!((hp[2].position[2] - expected_z2).abs() < 1e-6);
+        assert!(hp[0].position[2] > hp[2].position[2]);
     }
 }

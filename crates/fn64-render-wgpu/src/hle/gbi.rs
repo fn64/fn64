@@ -1897,11 +1897,17 @@ impl GbiGeometryState {
         if (box0 | box1 | box2) == 0 && v0.clip[3] > 1e-6 && v1.clip[3] > 1e-6 && v2.clip[3] > 1e-6
         {
             let before = rdp_words.len();
-            self.emit_in_frustum_triangle([v0, v1, v2], flat_rgba, texture_perspective, rdp_words);
+            let hp = self.emit_in_frustum_triangle(
+                [v0, v1, v2],
+                flat_rgba,
+                texture_perspective,
+                rdp_words,
+                observer.is_some(),
+            );
             let after = rdp_words.len();
             if let (Some(obs), Some(idx)) = (observer, prim_idx) {
                 if after > before {
-                    obs.record_primitive_emitted_range(idx, before, after, 0);
+                    obs.record_primitive_emitted_range(idx, before, after, 0, hp);
                 }
                 obs.finish_primitive(idx, false, after == before);
             }
@@ -1992,17 +1998,18 @@ impl GbiGeometryState {
         let mut emitted_any = false;
         for (fan_idx, i) in (1..(count - 1)).enumerate() {
             let before = rdp_words.len();
-            self.emit_in_frustum_triangle(
+            let hp = self.emit_in_frustum_triangle(
                 [projected[0], projected[i], projected[i + 1]],
                 flat_rgba,
                 texture_perspective,
                 rdp_words,
+                observer.is_some(),
             );
             let after = rdp_words.len();
             if after > before {
                 emitted_any = true;
                 if let (Some(obs), Some(idx)) = (observer.as_deref_mut(), prim_idx) {
-                    obs.record_primitive_emitted_range(idx, before, after, fan_idx as u16);
+                    obs.record_primitive_emitted_range(idx, before, after, fan_idx as u16, hp);
                 }
             }
         }
@@ -2018,7 +2025,8 @@ impl GbiGeometryState {
         flat_rgba: Option<[f32; 4]>,
         texture_perspective: bool,
         rdp_words: &mut Vec<u32>,
-    ) {
+        capture_high_precision: bool,
+    ) -> Option<[crate::targets::RasterVertex; 3]> {
         let [v0, v1, v2] = verts;
         // Screen-space signed area (y grows downward on N64 framebuffer).
         let area = (v1.screen_x - v0.screen_x) * (v2.screen_y - v0.screen_y)
@@ -2027,15 +2035,15 @@ impl GbiGeometryState {
         let cull_front = self.geometry_mode.cull_front(f3dex2);
         let cull_back = self.geometry_mode.cull_back(f3dex2);
         if area == 0.0 {
-            return;
+            return None;
         }
         if cull_front && cull_back {
-            return;
+            return None;
         }
         // Standard N64 CCW front-face in Y-up NDC becomes negative area in Y-down screen space.
         let is_front = area < 0.0;
         if (is_front && cull_front) || (!is_front && cull_back) {
-            return;
+            return None;
         }
 
         let shaded = self.geometry_mode.shade();
@@ -2049,6 +2057,7 @@ impl GbiGeometryState {
             verts[1].rgba = flat;
             verts[2].rgba = flat;
         }
+        let unquantized_verts = verts;
         // Sort by unquantized Y ascending: vh (top), vm (mid), vl (bottom).
         verts.sort_by(|a, b| a.screen_y.total_cmp(&b.screen_y));
         let [vh, vm, vl] = verts;
@@ -2057,13 +2066,13 @@ impl GbiGeometryState {
         let ym = quant_y(vm.screen_y);
         let yl = quant_y(vl.screen_y);
         if yl <= yh {
-            return;
+            return None;
         }
 
         // Unquantized edge slopes (matching hardware RSP setup).
         let dy_hl = vl.screen_y - vh.screen_y;
         if dy_hl <= 1e-6 {
-            return;
+            return None;
         }
         let dy_hm = vm.screen_y - vh.screen_y;
         let dy_ml = vl.screen_y - vm.screen_y;
@@ -2192,6 +2201,89 @@ impl GbiGeometryState {
             rdp_words.push(dzde as u32);
             rdp_words.push(dzdy as u32);
         }
+
+        if !capture_high_precision {
+            return None;
+        }
+        // Build presentation-only high-precision float vertices + 32-bit Z
+        // directly from the unquantized `TransformedVertex`es without altering
+        // any emitted guest RDP fixed-point words above.
+        let scale_s = f32::from(self.texture.scale_s) / 65536.0;
+        let scale_t = f32::from(self.texture.scale_t) / 65536.0;
+        let mut projective = textured
+            && texture_perspective
+            && unquantized_verts
+                .iter()
+                .all(|v| v.inv_w.is_finite() && v.inv_w > 0.0);
+        let w_min = if projective {
+            let min_w = unquantized_verts
+                .iter()
+                .map(|v| 1.0 / v.inv_w)
+                .fold(f32::INFINITY, f32::min);
+            if !min_w.is_finite()
+                || min_w <= 0.0
+                || unquantized_verts.iter().any(|v| {
+                    let w_abs = 1.0 / v.inv_w;
+                    let w_norm = w_abs / min_w;
+                    let inv = 1.0 / w_norm;
+                    !w_norm.is_finite() || !inv.is_finite() || inv <= 1.0e-30
+                })
+            {
+                projective = false;
+                1.0
+            } else {
+                min_w
+            }
+        } else {
+            1.0
+        };
+        let mut out = [crate::targets::RasterVertex {
+            position: [0.0; 4],
+            uv: [0.0; 2],
+            color: [0.0; 4],
+        }; 3];
+        for (dst, v) in out.iter_mut().zip(unquantized_verts) {
+            let z = if depth {
+                v.screen_z.clamp(0.0, 32767.0) / 32768.0
+            } else {
+                0.0
+            };
+            let w_norm = if projective {
+                (1.0 / v.inv_w) / w_min
+            } else {
+                1.0
+            };
+            let uv = if textured {
+                [v.s_texel_q5 * scale_s, v.t_texel_q5 * scale_t]
+            } else {
+                [0.0, 0.0]
+            };
+            let color = if shaded {
+                [
+                    v.rgba[0] / 255.0,
+                    v.rgba[1] / 255.0,
+                    v.rgba[2] / 255.0,
+                    v.rgba[3] / 255.0,
+                ]
+            } else {
+                [0.0; 4]
+            };
+            *dst = crate::targets::RasterVertex {
+                position: [v.screen_x, v.screen_y, z, w_norm],
+                uv,
+                color,
+            };
+            if dst
+                .position
+                .iter()
+                .chain(&dst.uv)
+                .chain(&dst.color)
+                .any(|val| !val.is_finite())
+            {
+                return None;
+            }
+        }
+        Some(out)
     }
 }
 

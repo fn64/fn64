@@ -95,11 +95,12 @@ mod state;
 
 pub use presentation_geometry::{
     GeometryTraceSelect, GpuComposedImage, MotionEndpointKey, MotionEndpoints,
-    MotionRenderRefusal, MotionSlotKey,
-    MotionSlotRequest, PresentationComposeMode, PresentationFallbackDiagnostic,
-    PresentationGeometryControl, PresentationGeometryScale, PresentationMsaa,
-    PresentationSpriteFilter, VramBudgetSnapshot,
+    MotionRenderRefusal, MotionSlotKey, MotionSlotRequest, PresentationAnisotropy,
+    PresentationComposeMode, PresentationFallbackDiagnostic, PresentationGeometryControl,
+    PresentationGeometryPrecision, PresentationGeometryScale, PresentationMsaa,
+    PresentationSpriteFilter, PresentationTextureFilter, VramBudgetSnapshot,
 };
+pub(crate) use presentation_geometry::PresentationFidelity;
 
 use census::{
     raw_dpc_execute_census, raw_dpc_plan_census, task_compute_census, task_cpu_phase_census,

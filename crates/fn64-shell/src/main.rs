@@ -1908,6 +1908,10 @@ mod game {
             }
             video.upscale_style_override = session_video.upscale_style;
             video.sprite_filter_override = session_video.sprite_filter;
+            video.anisotropic_filtering_override = session_video.anisotropic_filtering;
+            video.texture_filter_override = session_video.texture_filter;
+            video.color_32bit_override = session_video.color_32bit;
+            video.geometry_precision_override = session_video.geometry_precision;
             video.msaa_override = session_video.msaa;
             video.anti_aliasing_override = session_video.anti_aliasing;
             video.vi_deblur_override = session_video.vi_deblur;

@@ -802,6 +802,7 @@ fn presentation_gpu_hd_texture_dump_and_override_round_trip() {
                 draws,
                 msaa,
                 pack,
+                crate::PresentationFidelity::default(),
                 crate::vi_scanout::pass::ReadbackPolicy::SyncDiagnostic,
                 |encoder, color| {
                     encoder.copy_texture_to_buffer(
@@ -1500,6 +1501,7 @@ fn end_to_end_synthetic_tile_dump_override_hot_reload_malformed_conflict_palette
                 draws,
                 PresentationMsaa::Off,
                 pack,
+                crate::PresentationFidelity::default(),
                 crate::vi_scanout::pass::ReadbackPolicy::SyncDiagnostic,
                 |encoder, color| {
                     encoder.copy_texture_to_buffer(

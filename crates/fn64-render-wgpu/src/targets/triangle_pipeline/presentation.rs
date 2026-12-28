@@ -727,6 +727,10 @@ impl TrianglePipelineRenderer {
         self.geometry_span = None;
     }
 
+    pub(crate) fn max_anisotropy(&self) -> u16 {
+        self.gpu.max_anisotropy
+    }
+
     pub(crate) fn geometry_span_key(&self) -> Option<ColorTargetKey> {
         self.geometry_span.as_ref().map(|s| s.key)
     }
@@ -765,6 +769,7 @@ impl TrianglePipelineRenderer {
             fixtures,
             crate::PresentationMsaa::X4,
             None,
+            crate::PresentationFidelity::default(),
             ReadbackPolicy::SyncDiagnostic,
             append,
         )
@@ -781,6 +786,7 @@ impl TrianglePipelineRenderer {
             fixtures,
             msaa,
             None,
+            crate::PresentationFidelity::default(),
             ReadbackPolicy::SyncDiagnostic,
             append,
         )
@@ -1181,6 +1187,7 @@ impl TrianglePipelineRenderer {
             PerDraw(Vec<wgpu::BindGroup>),
         }
         let owned_hd_groups = {
+            let max_aniso = self.gpu.max_anisotropy;
             let hd_cache = &mut self
                 .presentation_pipelines
                 .as_mut()
@@ -1202,6 +1209,8 @@ impl TrianglePipelineRenderer {
                                 texture_pack,
                                 pool_key,
                                 fixture,
+                                crate::PresentationFidelity::default(),
+                                max_aniso,
                             )
                         })
                         .collect(),
@@ -1375,6 +1384,7 @@ impl TrianglePipelineRenderer {
         replay: &HostReplay,
         msaa: crate::PresentationMsaa,
         texture_pack: Option<&TexturePackControl>,
+        fidelity: crate::PresentationFidelity,
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
         // When no draw uses dynamic LOD tiles, `fs_host` cannot fail TMEM
@@ -1396,6 +1406,7 @@ impl TrianglePipelineRenderer {
             needs_status_check,
             msaa,
             texture_pack,
+            fidelity,
             readback_policy,
             append,
         )
@@ -1407,6 +1418,7 @@ impl TrianglePipelineRenderer {
         fixtures: &[TriangleFixture],
         msaa: crate::PresentationMsaa,
         texture_pack: Option<&TexturePackControl>,
+        fidelity: crate::PresentationFidelity,
         readback_policy: ReadbackPolicy,
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
@@ -1416,6 +1428,7 @@ impl TrianglePipelineRenderer {
             true,
             msaa,
             texture_pack,
+            fidelity,
             readback_policy,
             append,
         )
@@ -1429,6 +1442,7 @@ impl TrianglePipelineRenderer {
         run_status_reduce: bool,
         msaa: crate::PresentationMsaa,
         texture_pack: Option<&TexturePackControl>,
+        fidelity: crate::PresentationFidelity,
         readback_policy: ReadbackPolicy,
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
@@ -1493,6 +1507,7 @@ impl TrianglePipelineRenderer {
             PerDraw(Vec<wgpu::BindGroup>),
         }
         let owned_hd_groups = {
+            let max_aniso = self.gpu.max_anisotropy;
             let hd_cache = &mut self
                 .presentation_pipelines
                 .as_mut()
@@ -1513,6 +1528,8 @@ impl TrianglePipelineRenderer {
                                 texture_pack,
                                 pool_key,
                                 fixture,
+                                fidelity,
+                                max_aniso,
                             )
                         })
                         .collect(),

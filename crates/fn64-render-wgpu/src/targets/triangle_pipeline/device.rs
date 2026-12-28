@@ -36,9 +36,25 @@ pub(super) struct GpuDevice {
     pub(super) device: wgpu::Device,
     pub(super) queue: wgpu::Queue,
     pub(super) device_type: wgpu::DeviceType,
+    pub(super) max_anisotropy: u16,
     #[cfg(all(test, feature = "host-gpu-tests"))]
     adapter_info: wgpu::AdapterInfo,
     errors: Arc<BoundedErrorSink>,
+}
+
+fn max_anisotropy_for_downlevel(caps: wgpu::DownlevelCapabilities) -> u16 {
+    if caps.flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING) {
+        16
+    } else {
+        1
+    }
+}
+
+fn max_anisotropy_for_shared_backend(backend: wgpu::Backend) -> u16 {
+    match backend {
+        wgpu::Backend::Metal | wgpu::Backend::Vulkan | wgpu::Backend::Dx12 => 16,
+        _ => 1,
+    }
 }
 
 impl GpuDevice {
@@ -153,10 +169,12 @@ impl UninitializedTrianglePipeline {
         }));
 
         let adapter_info = adapter.get_info();
+        let max_anisotropy = max_anisotropy_for_downlevel(adapter.get_downlevel_capabilities());
         let gpu = GpuDevice {
             device,
             queue,
             device_type: adapter_info.device_type,
+            max_anisotropy,
             #[cfg(all(test, feature = "host-gpu-tests"))]
             adapter_info,
             errors,
@@ -206,10 +224,12 @@ impl TrianglePipelineRenderer {
             uncaptured.record(error.to_string());
             eprintln!("wgpu uncaptured error on the shared presentation device: {error}");
         }));
+        let max_anisotropy = max_anisotropy_for_shared_backend(adapter_info.backend);
         let gpu = GpuDevice {
             device,
             queue,
             device_type: adapter_info.device_type,
+            max_anisotropy,
             #[cfg(all(test, feature = "host-gpu-tests"))]
             adapter_info,
             errors,

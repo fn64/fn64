@@ -46,9 +46,9 @@ use crate::aot_policy::BesideGame;
 use crate::audio_config::LatencyPreset;
 use crate::netplay::{NetplayCliRaw, NetplayConfig, NetplayConfigError};
 use crate::video_config::{
-    AntiAliasing, CameraAspect, CrtMode, DisplayFilter, FrameRateTarget, HdrMode,
-    MotionInterpolation, MsaaMode, PresentModePreference, RenderResolution, SpriteFilter,
-    UpscaleStyle,
+    AnisotropicFiltering, AntiAliasing, CameraAspect, Color32BitMode, CrtMode, DisplayFilter,
+    FrameRateTarget, GeometryPrecision, HdrMode, MotionInterpolation, MsaaMode,
+    PresentModePreference, RenderResolution, SpriteFilter, TextureFilterMode, UpscaleStyle,
 };
 use clap::Parser;
 
@@ -368,6 +368,22 @@ pub struct Cli {
     /// (rounds staircase diagonals, keeps strokes sharp).
     #[arg(long, value_enum, value_name = "FILTER")]
     pub sprite_filter: Option<SpriteFilter>,
+
+    /// Anisotropic filtering for host HD presentation: `off`, `4x`, `8x`, or `16x`.
+    #[arg(long, value_enum, value_name = "LEVEL")]
+    pub anisotropic_filtering: Option<AnisotropicFiltering>,
+
+    /// Texture filter mode for host HD presentation: `authentic`, `nearest`, or `bilinear`.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub texture_filter: Option<TextureFilterMode>,
+
+    /// 32-bit color output & sky debanding: `auto` (on at 2x/4x HD), `off`, or `on`.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub color_32bit: Option<Color32BitMode>,
+
+    /// Host HD HLE geometry precision: `standard` or `high-precision` (float vertex + 32-bit Z).
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub geometry_precision: Option<GeometryPrecision>,
 
     /// Hardware MSAA for 2x/4x presentation geometry: `off` or `4x`.
     #[arg(long, value_enum, value_name = "MODE")]
@@ -734,6 +750,14 @@ pub struct FileGameConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sprite_filter: Option<SpriteFilter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anisotropic_filtering: Option<AnisotropicFiltering>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_filter: Option<TextureFilterMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_32bit: Option<Color32BitMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_precision: Option<GeometryPrecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msaa: Option<MsaaMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anti_aliasing: Option<AntiAliasing>,
@@ -762,6 +786,10 @@ impl FileGameConfig {
             && self.render_scale.is_none()
             && self.upscale_style.is_none()
             && self.sprite_filter.is_none()
+            && self.anisotropic_filtering.is_none()
+            && self.texture_filter.is_none()
+            && self.color_32bit.is_none()
+            && self.geometry_precision.is_none()
             && self.msaa.is_none()
             && self.anti_aliasing.is_none()
             && self.vi_deblur.is_none()
@@ -823,6 +851,14 @@ pub struct FileVideo {
     pub upscale_style: Option<UpscaleStyle>,
     #[serde(default)]
     pub sprite_filter: Option<SpriteFilter>,
+    #[serde(default)]
+    pub anisotropic_filtering: Option<AnisotropicFiltering>,
+    #[serde(default)]
+    pub texture_filter: Option<TextureFilterMode>,
+    #[serde(default)]
+    pub color_32bit: Option<Color32BitMode>,
+    #[serde(default)]
+    pub geometry_precision: Option<GeometryPrecision>,
     #[serde(default)]
     pub msaa: Option<MsaaMode>,
     #[serde(default)]
@@ -1318,6 +1354,14 @@ pub struct VideoKnobs {
     pub upscale_style: Option<UpscaleStyle>,
     /// A session override for the saved 2D sprite filter.
     pub sprite_filter: Option<SpriteFilter>,
+    /// A session override for anisotropic filtering.
+    pub anisotropic_filtering: Option<AnisotropicFiltering>,
+    /// A session override for texture filter mode.
+    pub texture_filter: Option<TextureFilterMode>,
+    /// A session override for 32-bit color output & sky debanding.
+    pub color_32bit: Option<Color32BitMode>,
+    /// A session override for HLE geometry precision.
+    pub geometry_precision: Option<GeometryPrecision>,
     /// A session override for the saved presentation MSAA mode.
     pub msaa: Option<MsaaMode>,
     /// A session override for the saved anti-aliasing mode.
@@ -1512,6 +1556,10 @@ impl Default for Knobs {
                 render_scale: None,
                 upscale_style: None,
                 sprite_filter: None,
+                anisotropic_filtering: None,
+                texture_filter: None,
+                color_32bit: None,
+                geometry_precision: None,
                 msaa: None,
                 anti_aliasing: None,
                 vi_deblur: None,
@@ -1571,6 +1619,10 @@ impl Default for Knobs {
                 render_scale: None,
                 upscale_style: None,
                 sprite_filter: None,
+                anisotropic_filtering: None,
+                texture_filter: None,
+                color_32bit: None,
+                geometry_precision: None,
                 msaa: None,
                 anti_aliasing: None,
                 vi_deblur: None,
@@ -2028,6 +2080,18 @@ impl Knobs {
             if cli.sprite_filter.is_some() {
                 entry.sprite_filter = None;
             }
+            if cli.anisotropic_filtering.is_some() {
+                entry.anisotropic_filtering = None;
+            }
+            if cli.texture_filter.is_some() {
+                entry.texture_filter = None;
+            }
+            if cli.color_32bit.is_some() {
+                entry.color_32bit = None;
+            }
+            if cli.geometry_precision.is_some() {
+                entry.geometry_precision = None;
+            }
             if cli.msaa.is_some() {
                 entry.msaa = None;
             }
@@ -2115,6 +2179,12 @@ impl Knobs {
                 render_scale: cli.render_scale.or(file.video.render_scale),
                 upscale_style: cli.upscale_style.or(file.video.upscale_style),
                 sprite_filter: cli.sprite_filter.or(file.video.sprite_filter),
+                anisotropic_filtering: cli
+                    .anisotropic_filtering
+                    .or(file.video.anisotropic_filtering),
+                texture_filter: cli.texture_filter.or(file.video.texture_filter),
+                color_32bit: cli.color_32bit.or(file.video.color_32bit),
+                geometry_precision: cli.geometry_precision.or(file.video.geometry_precision),
                 msaa: cli.msaa.or(file.video.msaa),
                 anti_aliasing: cli.anti_aliasing.or(file.video.anti_aliasing),
                 vi_deblur: cli.vi_deblur.or(file.video.vi_deblur),
@@ -2206,6 +2276,10 @@ impl Knobs {
                 render_scale: cli.render_scale,
                 upscale_style: cli.upscale_style,
                 sprite_filter: cli.sprite_filter,
+                anisotropic_filtering: cli.anisotropic_filtering,
+                texture_filter: cli.texture_filter,
+                color_32bit: cli.color_32bit,
+                geometry_precision: cli.geometry_precision,
                 msaa: cli.msaa,
                 anti_aliasing: cli.anti_aliasing,
                 vi_deblur: cli.vi_deblur,
@@ -2263,6 +2337,12 @@ impl Knobs {
             render_scale: game.render_scale.or(self.video.render_scale),
             upscale_style: game.upscale_style.or(self.video.upscale_style),
             sprite_filter: game.sprite_filter.or(self.video.sprite_filter),
+            anisotropic_filtering: game
+                .anisotropic_filtering
+                .or(self.video.anisotropic_filtering),
+            texture_filter: game.texture_filter.or(self.video.texture_filter),
+            color_32bit: game.color_32bit.or(self.video.color_32bit),
+            geometry_precision: game.geometry_precision.or(self.video.geometry_precision),
             msaa: game.msaa.or(self.video.msaa),
             anti_aliasing: game.anti_aliasing.or(self.video.anti_aliasing),
             vi_deblur: game.vi_deblur.or(self.video.vi_deblur),
@@ -2310,6 +2390,13 @@ impl Knobs {
             if let Some(game) = self.games.get(rom_sha256) {
                 overrides.upscale_style = overrides.upscale_style.or(game.upscale_style);
                 overrides.sprite_filter = overrides.sprite_filter.or(game.sprite_filter);
+                overrides.anisotropic_filtering = overrides
+                    .anisotropic_filtering
+                    .or(game.anisotropic_filtering);
+                overrides.texture_filter = overrides.texture_filter.or(game.texture_filter);
+                overrides.color_32bit = overrides.color_32bit.or(game.color_32bit);
+                overrides.geometry_precision =
+                    overrides.geometry_precision.or(game.geometry_precision);
                 overrides.msaa = overrides.msaa.or(game.msaa);
                 overrides.anti_aliasing = overrides.anti_aliasing.or(game.anti_aliasing);
                 overrides.vi_deblur = overrides.vi_deblur.or(game.vi_deblur);
@@ -2812,6 +2899,22 @@ impl Knobs {
             let filter = toml::Value::try_from(filter).expect("serialize sprite filter");
             out.push_str(&format!("sprite-filter = {filter}\n"));
         }
+        if let Some(af) = self.video.anisotropic_filtering {
+            let af = toml::Value::try_from(af).expect("serialize anisotropic-filtering");
+            out.push_str(&format!("anisotropic-filtering = {af}\n"));
+        }
+        if let Some(tf) = self.video.texture_filter {
+            let tf = toml::Value::try_from(tf).expect("serialize texture-filter");
+            out.push_str(&format!("texture-filter = {tf}\n"));
+        }
+        if let Some(c32) = self.video.color_32bit {
+            let c32 = toml::Value::try_from(c32).expect("serialize color-32bit");
+            out.push_str(&format!("color-32bit = {c32}\n"));
+        }
+        if let Some(gp) = self.video.geometry_precision {
+            let gp = toml::Value::try_from(gp).expect("serialize geometry-precision");
+            out.push_str(&format!("geometry-precision = {gp}\n"));
+        }
         if let Some(msaa) = self.video.msaa {
             let msaa = toml::Value::try_from(msaa).expect("serialize msaa");
             out.push_str(&format!("msaa = {msaa}\n"));
@@ -2936,6 +3039,22 @@ impl Knobs {
             if let Some(filter) = game.sprite_filter {
                 let v = toml::Value::try_from(filter).expect("serialize game sprite-filter");
                 out.push_str(&format!("sprite-filter = {v}\n"));
+            }
+            if let Some(af) = game.anisotropic_filtering {
+                let v = toml::Value::try_from(af).expect("serialize game anisotropic-filtering");
+                out.push_str(&format!("anisotropic-filtering = {v}\n"));
+            }
+            if let Some(tf) = game.texture_filter {
+                let v = toml::Value::try_from(tf).expect("serialize game texture-filter");
+                out.push_str(&format!("texture-filter = {v}\n"));
+            }
+            if let Some(c32) = game.color_32bit {
+                let v = toml::Value::try_from(c32).expect("serialize game color-32bit");
+                out.push_str(&format!("color-32bit = {v}\n"));
+            }
+            if let Some(gp) = game.geometry_precision {
+                let v = toml::Value::try_from(gp).expect("serialize game geometry-precision");
+                out.push_str(&format!("geometry-precision = {v}\n"));
             }
             if let Some(msaa) = game.msaa {
                 let v = toml::Value::try_from(msaa).expect("serialize game msaa");

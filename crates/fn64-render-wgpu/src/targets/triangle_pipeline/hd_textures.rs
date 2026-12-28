@@ -12,10 +12,12 @@ use crate::texture_pack::{
     TextureOverrideImage, TexturePackControl,
 };
 use crate::tmem::TileBindingParams;
-use crate::PresentationSpriteFilter;
+use crate::{PresentationFidelity, PresentationSpriteFilter, PresentationTextureFilter};
 
 /// Hard cap on simultaneously resident HD replacement GPU textures.
 const MAX_CACHED_HD_TEXTURES: usize = 256;
+/// Hard cap on cached `@group(1)` HD bind groups across runtime sampler toggles.
+const MAX_CACHED_HD_BIND_GROUPS: usize = MAX_CACHED_HD_TEXTURES * 4;
 /// Hard cap on cached `(tmem_pool_key, tile_binding) -> TextureHash` entries.
 const MAX_TILE_HASH_CACHE_ENTRIES: usize = 2048;
 
@@ -26,6 +28,7 @@ struct HdSamplerKey {
     address_u: wgpu::AddressMode,
     address_v: wgpu::AddressMode,
     linear: bool,
+    anisotropy_clamp: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -227,6 +230,7 @@ impl HdTextureGpuCache {
     /// A host-replay fixture for a `CycleType::Copy` draw carries a combiner
     /// that reads `TEXEL0`, so `references_texels_in_first_cycle()` is exact
     /// for every presentation fixture.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_for_draw(
         &mut self,
         device: &wgpu::Device,
@@ -234,6 +238,8 @@ impl HdTextureGpuCache {
         texture_pack: Option<&TexturePackControl>,
         pool_key: (u32, u64),
         fixture: &TriangleFixture,
+        fidelity: PresentationFidelity,
+        max_anisotropy: u16,
     ) -> wgpu::BindGroup {
         let Some(pack) = texture_pack else {
             return self.default_bind_group.clone();
@@ -345,6 +351,20 @@ impl HdTextureGpuCache {
             }
         }
 
+        let anisotropy_clamp = fidelity
+            .anisotropy
+            .effective_sampler_clamp(max_anisotropy, fidelity.texture_filter);
+        // WebGPU requires Linear mag/min/mipmap whenever `anisotropy_clamp > 1`.
+        // Under Authentic mode, point-sampled sprites with `sprite_filter == Off`
+        // keep crisp nearest sampling (clamping anisotropy to 1 below).
+        let linear = match fidelity.texture_filter {
+            PresentationTextureFilter::Nearest => false,
+            PresentationTextureFilter::Bilinear => true,
+            PresentationTextureFilter::Authentic => {
+                !(fixture.point_sampling
+                    && fixture.sprite_filter == PresentationSpriteFilter::Off)
+            }
+        };
         let sampler_key = HdSamplerKey {
             address_u: address_mode_for_axis(
                 tile.mask_s,
@@ -360,8 +380,8 @@ impl HdTextureGpuCache {
                 geom.height,
                 geom.clamp_height,
             ),
-            linear: !(fixture.point_sampling
-                && fixture.sprite_filter == PresentationSpriteFilter::Off),
+            linear,
+            anisotropy_clamp: if linear { anisotropy_clamp } else { 1 },
         };
         let bg_key = HdBindGroupKey {
             hash,
@@ -391,6 +411,7 @@ impl HdTextureGpuCache {
                 mag_filter: filter,
                 min_filter: filter,
                 mipmap_filter: mip_filter,
+                anisotropy_clamp: sampler_key.anisotropy_clamp,
                 ..Default::default()
             })
         });
@@ -422,6 +443,9 @@ impl HdTextureGpuCache {
                 },
             ],
         });
+        if self.bind_groups.len() >= MAX_CACHED_HD_BIND_GROUPS {
+            self.bind_groups.clear();
+        }
         self.bind_groups.insert(bg_key, bind_group.clone());
         bind_group
     }

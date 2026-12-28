@@ -1806,7 +1806,7 @@ impl WgpuBackend {
         }
         let imem = rsp_memory.bank(fn64_runtime::RspMemoryBank::Imem);
         let (digest, maybe_ucode) = self.hle_catalog.identify_imem(imem);
-        let capture_enabled = self.geometry.control().motion_capture_enabled();
+        let capture_enabled = self.geometry.control().hle_capture_needed();
         if !capture_enabled {
             // Clear any stale HLE provenance immediately when capture toggles off.
             self.committed_vi.lock().geometry.sync_capture_generation();
@@ -2576,10 +2576,11 @@ impl WgpuBackend {
         replay: &crate::targets::HostReplay,
         msaa: crate::PresentationMsaa,
         texture_pack: Option<&crate::texture_pack::TexturePackControl>,
+        fidelity: crate::PresentationFidelity,
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Result<wgpu::Texture, WgpuRawDpcExecutionError> {
         let raster = pipeline
-            .draw_host_replay_resident(replay, msaa, texture_pack, append)
+            .draw_host_replay_resident(replay, msaa, texture_pack, fidelity, append)
             .map_err(WgpuRawDpcExecutionError::TriangleDraw)?;
         match raster.status {
             crate::targets::PresentationStatusCheck::Checked(Some(failure)) => {

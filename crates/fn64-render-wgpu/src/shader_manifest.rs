@@ -51,6 +51,7 @@ pub const PRESENTATION_MOTION_HUD_COPY_ENTRY_POINT: &str = "copy_protected_hud";
 /// Presentation-only composable post-processing WGSL passes. None of these
 /// shaders touch guest RDRAM or simulation state.
 pub const POST_VI_DEBLUR_WGSL: &str = include_str!("shaders/post_vi_deblur.wgsl");
+pub const POST_DEBAND_WGSL: &str = include_str!("shaders/post_deband.wgsl");
 pub const POST_FXAA_WGSL: &str = include_str!("shaders/post_fxaa.wgsl");
 pub const POST_PRESENT_WGSL: &str = include_str!("shaders/post_present.wgsl");
 pub const POST_CRT_WGSL: &str = include_str!("shaders/post_crt.wgsl");

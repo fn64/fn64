@@ -1,7 +1,7 @@
 //! Lower a replayed history to host-resolution draws.
 
 use super::replay::{DrawTiles, Op, Rect};
-use super::DrawInputs;
+use super::{DrawInputs, PresentationFidelity, PresentationGeometryPrecision};
 use crate::blend::BlendModeState;
 use crate::combiner::{AlphaInput, AlphaInputSlot, ColorInput, ColorInputSlot};
 use crate::interpolation::pose::ProjectedVertex;
@@ -41,6 +41,7 @@ const ALPHA_IS_COVERAGE: u32 = 1 << 11;
 const ANTIALIAS: u32 = 1 << 12;
 const LOD: u32 = 1 << 13;
 const DETAIL: u32 = 1 << 14;
+const FULL_COLOR_PRECISION: u32 = 1 << 15;
 
 const TILE_TABLE: usize = 16;
 const TILE_WORDS: usize = 20;
@@ -49,6 +50,8 @@ struct Raster {
     guest: TriangleTargetExtent,
     scale: u32,
     sprite_filter: PresentationSpriteFilter,
+    fidelity: PresentationFidelity,
+    max_anisotropy: u16,
 }
 
 /// Shared typed conversion from an `f64`-reprojected 3D [`ProjectedVertex`] +
@@ -125,6 +128,8 @@ pub(super) fn append_solid_rect(
         guest,
         scale,
         sprite_filter: PresentationSpriteFilter::Off,
+        fidelity: PresentationFidelity::default(),
+        max_anisotropy: 1,
     };
     raster.solid(out, rect, rgba, depth);
 }
@@ -148,6 +153,8 @@ pub(super) fn append_triangle_draw(
         guest,
         scale,
         sprite_filter,
+        fidelity: PresentationFidelity::default(),
+        max_anisotropy: 1,
     };
     raster.draw_single(
         out,
@@ -166,11 +173,15 @@ pub(super) fn collect(
     guest: TriangleTargetExtent,
     scale: u32,
     sprite_filter: PresentationSpriteFilter,
+    fidelity: PresentationFidelity,
+    max_anisotropy: u16,
 ) -> HostReplay {
     let raster = Raster {
         guest,
         scale,
         sprite_filter,
+        fidelity,
+        max_anisotropy,
     };
     let mut out = HostReplay::default();
     for op in ops {
@@ -331,6 +342,17 @@ impl Raster {
         let raw_triangle = inputs.raw_triangles.get(index).and_then(Option::as_ref);
         let tmem = inputs.images[inputs.image[index] as usize];
         let tiles = inputs.tiles[index].as_deref();
+        let vertices_override = if self.fidelity.geometry_precision
+            == PresentationGeometryPrecision::FloatVertex32BitZ
+            && draw.source != TriangleSource::TextureRectangle
+        {
+            inputs
+                .high_precision_vertices
+                .get(index)
+                .and_then(|entry| *entry)
+        } else {
+            None
+        };
         self.draw_single(
             out,
             draw,
@@ -338,7 +360,7 @@ impl Raster {
             tmem,
             tiles,
             depth_only,
-            None,
+            vertices_override,
             None,
         );
     }
@@ -585,7 +607,18 @@ impl Raster {
             | flag(mode.alpha_coverage_select(), ALPHA_IS_COVERAGE)
             | flag(mode.antialias_enabled(), ANTIALIAS)
             | flag(lod_tiles || reads_fraction, LOD)
-            | flag(mode.texture_detail() & 2 != 0, DETAIL);
+            | flag(mode.texture_detail() & 2 != 0, DETAIL)
+            | flag(self.fidelity.color_32bit, FULL_COLOR_PRECISION);
+        let max_aniso = self
+            .fidelity
+            .anisotropy
+            .effective_shader_taps(self.max_anisotropy);
+        let tex_filter_code = self.fidelity.texture_filter as u32;
+        words[14] = if tex_filter_code == 0 && max_aniso <= 1 {
+            0
+        } else {
+            (tex_filter_code & 3) | ((u32::from(max_aniso) & 63) << 2)
+        };
         let constants = draw.combiner_constants;
         let floats = [
             draw.prim_color.lod().lod_min_normalized(),
@@ -793,6 +826,8 @@ mod tests {
                 },
                 scale,
                 sprite_filter: PresentationSpriteFilter::Off,
+                fidelity: PresentationFidelity::default(),
+                max_anisotropy: 1,
             };
             let mut output = HostReplay::default();
             for i in 0..2 {
@@ -833,6 +868,8 @@ mod tests {
             },
             scale: 4,
             sprite_filter: PresentationSpriteFilter::Off,
+            fidelity: PresentationFidelity::default(),
+            max_anisotropy: 1,
         };
         let left = crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 41, 80);
         let right = crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 41, 0, 120, 80);

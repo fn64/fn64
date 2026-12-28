@@ -13,7 +13,8 @@ struct ComposeParams {
     scale: u32,
     // Bit 0: VI gamma. Bits 1..12 and 12..23: the native columns outside the
     // VI's horizontal guard bands, half open. Bit 23: partial CPU overlay mask
-    // active in `cpu_overlay_mask`.
+    // active in `cpu_overlay_mask`. Bit 24: 32-bit color precision mode (float
+    // bilinear + smooth gamma + sub-LSB TPDF dither).
     output: u32,
 }
 
@@ -32,9 +33,25 @@ struct ComposeParams {
 const NATIVE_TAP: u32 = 0xffffffffu;
 const ONE: u32 = 2048u;
 const HAS_CPU_OVERLAY: u32 = 1u << 23u;
+const COLOR_32BIT: u32 = 1u << 24u;
 
 fn geometry_at(x: u32, y: u32) -> vec3<u32> {
     return vec3<u32>(round(textureLoad(geometry, vec2<u32>(x, y), 0).xyz * 255.0));
+}
+
+fn geometry_at_f32(x: u32, y: u32) -> vec3<f32> {
+    return textureLoad(geometry, vec2<u32>(x, y), 0).xyz;
+}
+
+// Deterministic triangular-PDF noise in (-0.5, +0.5) LSB for smooth 8-bit store.
+fn compose_tpdf_lsb(pos: vec2<u32>) -> f32 {
+    var h0 = pos.x * 0x9e3779b1u ^ pos.y * 0x85ebca77u;
+    h0 = (h0 ^ (h0 >> 15u)) * 0xc2b2ae3du;
+    var h1 = (pos.x + 17u) * 0x27d4eb2du ^ (pos.y + 31u) * 0x165667b1u;
+    h1 = (h1 ^ (h1 >> 15u)) * 0x85ebca77u;
+    let u0 = f32((h0 >> 16u) & 0xffffu) / 65536.0;
+    let u1 = f32((h1 >> 16u) & 0xffffu) / 65536.0;
+    return (u0 - u1) * (0.5 / 255.0);
 }
 
 @compute @workgroup_size(8, 8)
@@ -71,6 +88,24 @@ fn compose_direct(@builtin(global_invocation_id) id: vec3<u32>) {
     let x1 = tx >> 16u;
     let y0 = ty & 0xffffu;
     let y1 = ty >> 16u;
+    if (params.output & COLOR_32BIT) != 0u {
+        let fx = f32(wx) / f32(ONE);
+        let fy = f32(wy) / f32(ONE);
+        let top = mix(geometry_at_f32(x0, y0), geometry_at_f32(x1, y0), fx);
+        let bot = mix(geometry_at_f32(x0, y1), geometry_at_f32(x1, y1), fx);
+        var rgb_f = mix(top, bot, fy);
+        if (params.output & 1u) != 0u {
+            rgb_f = sqrt(clamp(rgb_f, vec3<f32>(0.0), vec3<f32>(1.0)));
+        }
+        // Only apply sub-LSB TPDF dither when the taps actually span a gradient
+        // (avoids touching solid flat backgrounds).
+        let is_gradient = wx != 0u || wy != 0u || (params.output & 1u) != 0u;
+        if is_gradient {
+            rgb_f = clamp(rgb_f + vec3<f32>(compose_tpdf_lsb(vec2<u32>(x, y))), vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+        textureStore(composed, vec2<u32>(x, y), vec4<f32>(rgb_f, f32(alpha) / 255.0));
+        return;
+    }
     let sum = geometry_at(x0, y0) * ((ONE - wx) * (ONE - wy))
         + geometry_at(x1, y0) * (wx * (ONE - wy))
         + geometry_at(x0, y1) * ((ONE - wx) * wy)

@@ -3884,6 +3884,7 @@ mod host_gpu_tests {
                 &[fixture.clone()],
                 crate::PresentationMsaa::X4,
                 None,
+                crate::PresentationFidelity::default(),
                 crate::vi_scanout::pass::ReadbackPolicy::ZeroReadback,
                 |_, _| {},
             )
@@ -3903,6 +3904,7 @@ mod host_gpu_tests {
                     &[fixture.clone()],
                     crate::PresentationMsaa::X4,
                     None,
+                    crate::PresentationFidelity::default(),
                     crate::vi_scanout::pass::ReadbackPolicy::AsyncDeferred,
                     |_, _| {},
                 )
@@ -3923,6 +3925,7 @@ mod host_gpu_tests {
                 &[fixture],
                 crate::PresentationMsaa::Off,
                 None,
+                crate::PresentationFidelity::default(),
                 crate::vi_scanout::pass::ReadbackPolicy::SyncDiagnostic,
                 |_, _| {},
             )

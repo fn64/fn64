@@ -641,6 +641,7 @@ impl GpuComposer {
             scale,
             0..tables.native_width,
             None,
+            false,
         )
     }
 
@@ -649,6 +650,7 @@ impl GpuComposer {
     /// output image. Native columns outside `visible` compose to black. When
     /// `cpu_overlay_mask` is `Some`, set bits select live native VI pixels
     /// instead of upscaled geometry so partial CPU RDRAM updates stay exact.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_visible(
         &mut self,
         native_input: NativeComposeInput<'_>,
@@ -656,6 +658,7 @@ impl GpuComposer {
         scale: u32,
         visible: std::ops::Range<u32>,
         cpu_overlay_mask: Option<&[u32]>,
+        color_32bit: bool,
     ) -> PreparedCompose {
         let native_bytes = tables.native_width as usize * tables.native_height as usize * 4;
         let words = match tables.mode {
@@ -672,11 +675,13 @@ impl GpuComposer {
         );
         let has_overlay = cpu_overlay_mask.is_some();
         // Columns are at most 1023: bit 0 gamma, bits 1..12 / 12..23 visible
-        // columns, bit 23 partial CPU overlay mask active.
+        // columns, bit 23 partial CPU overlay mask active, bit 24 32-bit color
+        // precision compose mode.
         let output = u32::from(tables.gamma)
             | visible.start << 1
             | visible.end << 12
-            | u32::from(has_overlay) << 23;
+            | u32::from(has_overlay) << 23
+            | u32::from(color_32bit) << 24;
         let mut params = [0u8; 16];
         params[0..4].copy_from_slice(&tables.native_width.to_le_bytes());
         params[4..8].copy_from_slice(&tables.native_height.to_le_bytes());
@@ -1601,6 +1606,7 @@ mod tests {
                     scale,
                     visible.clone(),
                     Some(&overlay_mask),
+                    false,
                 );
                 composer.submit(&raster, &prepared_host);
                 let expected = prepared_host.output.read_rgba8().unwrap();
@@ -1611,6 +1617,7 @@ mod tests {
                     scale,
                     visible,
                     Some(&overlay_mask),
+                    false,
                 );
                 composer.submit(&raster, &prepared_resident);
                 let actual = prepared_resident.output.read_rgba8().unwrap();

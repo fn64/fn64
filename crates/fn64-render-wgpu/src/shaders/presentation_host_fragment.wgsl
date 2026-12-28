@@ -23,6 +23,11 @@ const HOST_ALPHA_IS_COVERAGE: u32 = 2048u;
 const HOST_ANTIALIAS: u32 = 4096u;
 const HOST_LOD: u32 = 8192u;
 const HOST_DETAIL: u32 = 16384u;
+const HOST_FULL_COLOR_PRECISION: u32 = 32768u;
+
+const HOST_TEX_FILTER_AUTHENTIC: u32 = 0u;
+const HOST_TEX_FILTER_NEAREST: u32 = 1u;
+const HOST_TEX_FILTER_BILINEAR: u32 = 2u;
 
 const HOST_TILE_TABLE: u32 = 16u;
 const HOST_TILE_WORDS: u32 = 20u;
@@ -176,7 +181,16 @@ fn host_blend_color(selector: u32, incoming: HostColor) -> HostColor {
     }
 }
 
-fn host_blend_cycle(p: u32, a: u32, m: u32, b: u32, incoming: HostColor, alpha: f32, shade_alpha: f32) -> HostColor {
+fn host_blend_cycle(
+    p: u32,
+    a: u32,
+    m: u32,
+    b: u32,
+    incoming: HostColor,
+    alpha: f32,
+    shade_alpha: f32,
+    full_precision: bool,
+) -> HostColor {
     var weight_a = 0.0;
     switch a {
         case 0u: { weight_a = alpha; }
@@ -184,10 +198,16 @@ fn host_blend_cycle(p: u32, a: u32, m: u32, b: u32, incoming: HostColor, alpha: 
         case 2u: { weight_a = shade_alpha; }
         default: {}
     }
-    // The blender's A input is five bits wide. Full precision would leave a
-    // translucent layer visibly brighter here than in the guest image.
-    let five = u32(clamp(weight_a, 0.0, 1.0) * 255.0 + 0.5) >> 3u;
-    weight_a = f32((five << 3u) | (five >> 2u)) / 255.0;
+    if full_precision {
+        // 32-bit color output mode keeps full floating-point blend weights so
+        // skies, fog, water, and lighting gradients stay band-free.
+        weight_a = clamp(weight_a, 0.0, 1.0);
+    } else {
+        // The blender's A input is five bits wide. Full precision would leave a
+        // translucent layer visibly brighter here than in the guest image.
+        let five = u32(clamp(weight_a, 0.0, 1.0) * 255.0 + 0.5) >> 3u;
+        weight_a = f32((five << 3u) | (five >> 2u)) / 255.0;
+    }
     var weight_b = 0.0;
     switch b {
         case 0u: { weight_b = 1.0 - weight_a; }
@@ -203,7 +223,46 @@ fn host_blend_cycle(p: u32, a: u32, m: u32, b: u32, incoming: HostColor, alpha: 
     );
 }
 
-fn host_texel1(uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) -> TmemSampleResult {
+fn host_sample_tmem_bilinear(raw_s: i32, raw_t: i32) -> TmemSampleResult {
+    var result: TmemSampleResult;
+    result.color = vec4<f32>(0.0);
+    if tmem_tile_binding.bound == 0u {
+        result.status = TMEM_SAMPLE_STATUS_NO_TILE_BINDING;
+        return result;
+    }
+    let cell = address_texture_cell_wgsl(tmem_tile_binding, raw_s, raw_t);
+    var ok00 = false;
+    var ok10 = false;
+    var ok01 = false;
+    var ok11 = false;
+    let c00 = tmem_sample_texel(tmem_tile_binding, cell.s0, cell.t0, &ok00);
+    let c10 = tmem_sample_texel(tmem_tile_binding, cell.s1, cell.t0, &ok10);
+    let c01 = tmem_sample_texel(tmem_tile_binding, cell.s0, cell.t1, &ok01);
+    let c11 = tmem_sample_texel(tmem_tile_binding, cell.s1, cell.t1, &ok11);
+    let fx = f32(cell.sf) / f32(TEXEL_FRACTION_SCALE);
+    let fy = f32(cell.tf) / f32(TEXEL_FRACTION_SCALE);
+    let top = mix(c00, c10, fx);
+    let bot = mix(c01, c11, fx);
+    result.color = mix(top, bot, fy);
+    result.status = TMEM_SAMPLE_STATUS_OK;
+    return result;
+}
+
+fn host_sample_tmem_single(coord: vec2<f32>, is_point: bool, filter_mode: u32) -> TmemSampleResult {
+    let raw = vec2<i32>(floor(coord + vec2<f32>(HOST_S10_5_SNAP_EPS)));
+    if filter_mode == HOST_TEX_FILTER_NEAREST {
+        return sample_committed_rgba16_point_bound(raw.x, raw.y);
+    }
+    if filter_mode == HOST_TEX_FILTER_BILINEAR {
+        return host_sample_tmem_bilinear(raw.x, raw.y);
+    }
+    if is_point {
+        return sample_committed_rgba16_point_bound(raw.x, raw.y);
+    }
+    return sample_committed_rgba16_three_nearest_bound(raw.x, raw.y);
+}
+
+fn host_rect_adjusted_coord(uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) -> vec2<f32> {
     var coord = uv;
     let is_point = (fragment_combine_params.sampling_flags & 1u) != 0u;
     let is_rect = (fragment_combine_params.sampling_flags & 2u) != 0u;
@@ -234,6 +293,61 @@ fn host_texel1(uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) -> TmemSampl
             coord -= 0.5 * (duv_dx + duv_dy);
         }
     }
+    return coord;
+}
+
+// Presentation-only TMEM anisotropic + filter-mode sampler for non-rect 3D
+// draws (or rect draws with explicit filter override). Averages evenly spaced
+// taps along the screen-space major derivative axis whenever the footprint is
+// minified and anisotropic, keeping magnified and head-on surfaces single-tap.
+fn host_sample_tmem_fidelity(
+    uv: vec2<f32>,
+    duv_dx: vec2<f32>,
+    duv_dy: vec2<f32>,
+    filter_mode: u32,
+    max_aniso: u32,
+) -> TmemSampleResult {
+    let is_point = (fragment_combine_params.sampling_flags & 1u) != 0u;
+    let is_rect = (fragment_combine_params.sampling_flags & 2u) != 0u;
+    let coord = host_rect_adjusted_coord(uv, duv_dx, duv_dy);
+    if !is_rect && max_aniso > 1u {
+        let texel_scale = sprite_scale() / f32(TEXEL_FRACTION_SCALE);
+        let jx = duv_dx * texel_scale;
+        let jy = duv_dy * texel_scale;
+        let len_x = length(jx);
+        let len_y = length(jy);
+        let major_len = max(len_x, len_y);
+        let minor_len = min(len_x, len_y);
+        if major_len > 1.0 && major_len > minor_len * 1.25 {
+            let major_duv = select(duv_dy, duv_dx, len_x >= len_y);
+            let ratio = clamp(major_len / max(minor_len, 1.0e-4), 1.0, f32(max_aniso));
+            let taps = clamp(u32(ceil(ratio)), 2u, max_aniso);
+            var sum = vec4<f32>(0.0);
+            var status = TMEM_SAMPLE_STATUS_OK;
+            for (var k = 0u; k < taps; k = k + 1u) {
+                let offset = (f32(k) + 0.5) / f32(taps) - 0.5;
+                let tap = host_sample_tmem_single(coord + major_duv * offset, is_point, filter_mode);
+                sum += tap.color;
+                status = sprite_status(status, tap.status);
+            }
+            return TmemSampleResult(status, sum / f32(taps));
+        }
+    }
+    return host_sample_tmem_single(coord, is_point, filter_mode);
+}
+
+fn host_texel1(
+    uv: vec2<f32>,
+    duv_dx: vec2<f32>,
+    duv_dy: vec2<f32>,
+    filter_mode: u32,
+    max_aniso: u32,
+) -> TmemSampleResult {
+    if filter_mode != HOST_TEX_FILTER_AUTHENTIC || max_aniso > 1u {
+        return host_sample_tmem_fidelity(uv, duv_dx, duv_dy, filter_mode, max_aniso);
+    }
+    let is_point = (fragment_combine_params.sampling_flags & 1u) != 0u;
+    let coord = host_rect_adjusted_coord(uv, duv_dx, duv_dy);
     let raw = vec2<i32>(floor(coord + vec2<f32>(HOST_S10_5_SNAP_EPS)));
     if is_point {
         return sample_committed_rgba16_point_bound(raw.x, raw.y);
@@ -256,11 +370,31 @@ fn fs_host(
     let uv = stw.xy / max(stw.z, 1.0e-30);
     let duv_dx = dpdx(uv);
     let duv_dy = dpdy(uv);
+    let tex_fidelity = framebuffer_color_snapshot[14];
+    let tex_filter = tex_fidelity & 3u;
+    let raw_aniso = (tex_fidelity >> 2u) & 63u;
+    let max_aniso = select(1u, raw_aniso, raw_aniso > 1u);
+    let is_point = (fragment_combine_params.sampling_flags & 1u) != 0u;
+    let is_rect = (fragment_combine_params.sampling_flags & 2u) != 0u;
+    let sprite_filter = (fragment_combine_params.sampling_flags >> 2u) & 3u;
+    let full_color_precision = (flags & HOST_FULL_COLOR_PRECISION) != 0u;
+
     tmem_tile_binding = host_base_tile;
     var lod = HostLod(0u, 0u, 0.0);
     if (flags & (HOST_LOD | HOST_TEXEL1)) != 0u {
-        let step = max(abs(duv_dx), abs(duv_dy));
-        lod = host_lod(flags, max(step.x, step.y) / f32(TEXEL_FRACTION_SCALE));
+        var footprint: f32;
+        if max_aniso > 1u && !is_rect {
+            let texel_scale = sprite_scale() / f32(TEXEL_FRACTION_SCALE);
+            let lx = length(duv_dx * texel_scale);
+            let ly = length(duv_dy * texel_scale);
+            let major_len = max(lx, ly);
+            let minor_len = min(lx, ly);
+            footprint = max(minor_len, major_len / f32(max_aniso));
+        } else {
+            let step = max(abs(duv_dx), abs(duv_dy));
+            footprint = max(step.x, step.y) / f32(TEXEL_FRACTION_SCALE);
+        }
+        lod = host_lod(flags, footprint);
     }
     var status = TMEM_SAMPLE_STATUS_OK;
     var texel0 = vec4<f32>(0.0);
@@ -268,14 +402,22 @@ fn fs_host(
         if (flags & HOST_LOD_TILES) != 0u {
             tmem_tile_binding = host_tile(lod.tile0);
         }
-        let sampled = host_sample(uv, color);
+        let use_baseline = hd_texture_params.enabled != 0u
+            || (tex_filter == HOST_TEX_FILTER_AUTHENTIC && max_aniso <= 1u)
+            || (is_rect && is_point && sprite_filter != 0u);
+        var sampled: TmemSampleResult;
+        if use_baseline {
+            sampled = host_sample(uv, color);
+        } else {
+            sampled = host_sample_tmem_fidelity(uv, duv_dx, duv_dy, tex_filter, max_aniso);
+        }
         texel0 = sampled.color;
         status = sampled.status;
     }
     var texel1 = texel0;
     if (flags & HOST_TEXEL1) != 0u {
         tmem_tile_binding = host_tile(lod.tile1);
-        let sampled = host_texel1(uv, duv_dx, duv_dy);
+        let sampled = host_texel1(uv, duv_dx, duv_dy, tex_filter, max_aniso);
         texel1 = sampled.color;
         status = sprite_status(status, sampled.status);
     }
@@ -343,14 +485,14 @@ fn fs_host(
         var m = blend.cycle0_m;
         var b = blend.cycle0_b;
         if (flags & HOST_TWO_CYCLE) != 0u {
-            result = host_blend_cycle(p, a, m, b, result, alpha, color.a);
+            result = host_blend_cycle(p, a, m, b, result, alpha, color.a, full_color_precision);
             p = blend.cycle1_p;
             a = blend.cycle1_a;
             m = blend.cycle1_m;
             b = blend.cycle1_b;
         }
         if force {
-            result = host_blend_cycle(p, a, m, b, result, alpha, color.a);
+            result = host_blend_cycle(p, a, m, b, result, alpha, color.a, full_color_precision);
         } else {
             result = host_blend_color(p, result);
             // The VI blends a partially covered edge with its background;

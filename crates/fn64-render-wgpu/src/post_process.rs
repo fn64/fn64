@@ -39,7 +39,8 @@
 
 use crate::pipeline_timing::PipelineDevice;
 use crate::shader_manifest::{
-    POST_CRT_WGSL, POST_FXAA_WGSL, POST_HDR_OVERLAY_WGSL, POST_PRESENT_WGSL, POST_VI_DEBLUR_WGSL,
+    POST_CRT_WGSL, POST_DEBAND_WGSL, POST_FXAA_WGSL, POST_HDR_OVERLAY_WGSL, POST_PRESENT_WGSL,
+    POST_VI_DEBLUR_WGSL,
 };
 
 /// Default HDR highlight peak multiplier (1.5× SDR reference white) when an
@@ -312,6 +313,7 @@ pub struct PostProcessConfig {
     pub display_filter: PresentationDisplayFilter,
     pub anti_aliasing: PresentationAntiAliasing,
     pub vi_deblur: bool,
+    pub deband: bool,
     pub crt: PresentationCrtMode,
     pub integer_scale: bool,
     pub hdr: PresentationHdrMode,
@@ -323,6 +325,7 @@ impl Default for PostProcessConfig {
             display_filter: PresentationDisplayFilter::Sharp,
             anti_aliasing: PresentationAntiAliasing::Fxaa,
             vi_deblur: false,
+            deband: false,
             crt: PresentationCrtMode::Off,
             integer_scale: false,
             hdr: PresentationHdrMode::Off,
@@ -334,6 +337,7 @@ impl Default for PostProcessConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PostPassKind {
     ViDeblur,
+    Deband,
     Fxaa,
     Present,
     Crt,
@@ -348,9 +352,12 @@ pub struct PostProcessPlan {
 
 impl PostProcessPlan {
     pub fn build(config: PostProcessConfig, output_encoding: PostOutputEncoding) -> Self {
-        let mut passes = Vec::with_capacity(4);
+        let mut passes = Vec::with_capacity(5);
         if config.vi_deblur {
             passes.push(PostPassKind::ViDeblur);
+        }
+        if config.deband {
+            passes.push(PostPassKind::Deband);
         }
         if config.anti_aliasing == PresentationAntiAliasing::Fxaa {
             passes.push(PostPassKind::Fxaa);
@@ -563,6 +570,7 @@ pub struct PostProcessChain {
     /// Linear-light `Rgba16Float` present pipeline used as input to the CRT pass.
     crt_stage_present_pipeline: Option<wgpu::RenderPipeline>,
     vi_deblur: Option<FieldPassPipeline>,
+    deband: Option<FieldPassPipeline>,
     fxaa: Option<FieldPassPipeline>,
     field_ping_pong: Option<FieldPingPong>,
     crt_shader: Option<wgpu::ShaderModule>,
@@ -715,6 +723,7 @@ impl PostProcessChain {
             alt_output: None,
             crt_stage_present_pipeline: None,
             vi_deblur: None,
+            deband: None,
             fxaa: None,
             field_ping_pong: None,
             crt_shader: None,
@@ -927,6 +936,10 @@ impl PostProcessChain {
                 PostPassKind::ViDeblur => {
                     current_slot =
                         Some(self.run_field_pass(encoder, FieldPassKind::ViDeblur, current_slot));
+                }
+                PostPassKind::Deband => {
+                    current_slot =
+                        Some(self.run_field_pass(encoder, FieldPassKind::Deband, current_slot));
                 }
                 PostPassKind::Fxaa => {
                     current_slot =
@@ -1143,6 +1156,7 @@ impl PostProcessChain {
         };
         let pass_pipeline = match kind {
             FieldPassKind::ViDeblur => self.vi_deblur.as_ref().expect("vi_deblur pipeline"),
+            FieldPassKind::Deband => self.deband.as_ref().expect("deband pipeline"),
             FieldPassKind::Fxaa => self.fxaa.as_ref().expect("fxaa pipeline"),
         };
         let output_view = &self
@@ -1179,6 +1193,7 @@ impl PostProcessChain {
     fn ensure_field_pass_pipeline(&mut self, kind: FieldPassKind, format: wgpu::TextureFormat) {
         let slot = match kind {
             FieldPassKind::ViDeblur => &mut self.vi_deblur,
+            FieldPassKind::Deband => &mut self.deband,
             FieldPassKind::Fxaa => &mut self.fxaa,
         };
         if slot.as_ref().is_some_and(|p| p.format == format) {
@@ -1743,6 +1758,7 @@ impl PostProcessChain {
 #[derive(Clone, Copy)]
 enum FieldPassKind {
     ViDeblur,
+    Deband,
     Fxaa,
 }
 
@@ -1750,6 +1766,7 @@ impl FieldPassKind {
     const fn wgsl(self) -> &'static str {
         match self {
             Self::ViDeblur => POST_VI_DEBLUR_WGSL,
+            Self::Deband => POST_DEBAND_WGSL,
             Self::Fxaa => POST_FXAA_WGSL,
         }
     }
@@ -1757,6 +1774,7 @@ impl FieldPassKind {
     const fn shader_label(self) -> &'static str {
         match self {
             Self::ViDeblur => "fn64 post-process vi-deblur shader",
+            Self::Deband => "fn64 post-process deband shader",
             Self::Fxaa => "fn64 post-process fxaa shader",
         }
     }
@@ -1764,6 +1782,7 @@ impl FieldPassKind {
     const fn pipeline_label(self) -> &'static str {
         match self {
             Self::ViDeblur => "fn64 post-process vi-deblur pipeline",
+            Self::Deband => "fn64 post-process deband pipeline",
             Self::Fxaa => "fn64 post-process fxaa pipeline",
         }
     }
@@ -1771,6 +1790,7 @@ impl FieldPassKind {
     const fn pass_label(self) -> &'static str {
         match self {
             Self::ViDeblur => "fn64 post-process vi-deblur pass",
+            Self::Deband => "fn64 post-process deband pass",
             Self::Fxaa => "fn64 post-process fxaa pass",
         }
     }
@@ -1780,14 +1800,16 @@ impl FieldPassKind {
 mod tests {
     use super::*;
     use crate::shader_manifest::{
-        POST_CRT_WGSL, POST_FXAA_WGSL, POST_HDR_OVERLAY_WGSL, POST_PRESENT_WGSL,
+        POST_CRT_WGSL, POST_DEBAND_WGSL, POST_FXAA_WGSL, POST_HDR_OVERLAY_WGSL, POST_PRESENT_WGSL,
         POST_VI_DEBLUR_WGSL, PRESENTATION_STATUS_REDUCE_1X_WGSL,
     };
 
     #[test]
     fn all_post_process_and_1x_status_wgsl_validate_with_naga() {
+        let host_frag = crate::shader_manifest::host_replay_fragment_wgsl();
         for (name, source) in [
             ("post_vi_deblur", POST_VI_DEBLUR_WGSL),
+            ("post_deband", POST_DEBAND_WGSL),
             ("post_fxaa", POST_FXAA_WGSL),
             ("post_present", POST_PRESENT_WGSL),
             ("post_crt", POST_CRT_WGSL),
@@ -1796,6 +1818,11 @@ mod tests {
                 "presentation_status_reduce_1x",
                 PRESENTATION_STATUS_REDUCE_1X_WGSL,
             ),
+            (
+                "presentation_direct_compose",
+                crate::shader_manifest::PRESENTATION_DIRECT_COMPOSE_WGSL,
+            ),
+            ("host_replay_fragment", host_frag.as_str()),
         ] {
             let module = naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|error| panic!("{name} WGSL parses: {error}"));
@@ -1828,12 +1855,13 @@ mod tests {
             display_filter: PresentationDisplayFilter::Smooth,
             anti_aliasing: PresentationAntiAliasing::Fxaa,
             vi_deblur: true,
+            deband: true,
             crt: PresentationCrtMode::ApertureGrille,
             integer_scale: true,
             hdr: PresentationHdrMode::Auto,
         };
         let full_plan = PostProcessPlan::build(full, PostOutputEncoding::HdrScRgbLinear);
-        assert_eq!(full_plan.passes, vec![ViDeblur, Fxaa, Present, Crt]);
+        assert_eq!(full_plan.passes, vec![ViDeblur, Deband, Fxaa, Present, Crt]);
         assert_eq!(
             full_plan.output_encoding,
             PostOutputEncoding::HdrScRgbLinear
@@ -2147,6 +2175,94 @@ mod gpu_tests {
     }
 
     #[test]
+    fn deband_pass_smooths_5551_sky_gradient_while_preserving_sharp_edges_and_flat_areas() {
+        let w = 64usize;
+        let h = 32usize;
+        // Top half (y 0..16): 5-5-5-1 quantized sky gradient (8-pixel horizontal
+        // bands stepping by 8 in G and B: 64, 72, 80, ..., 120).
+        // Bottom-left (y 16..32, x 0..32): flat solid patch [180, 140, 60, 255].
+        // Bottom-right (y 16..32, x 32..64): crisp high-contrast step (0 vs 255 at x=48).
+        let mut src = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                if y < 16 {
+                    let band = (x / 8) as u8;
+                    let level = 64 + band * 8;
+                    src[idx..idx + 4].copy_from_slice(&[32, level, level + 32, 255]);
+                } else if x < 32 {
+                    src[idx..idx + 4].copy_from_slice(&[180, 140, 60, 255]);
+                } else if x < 48 {
+                    src[idx..idx + 4].copy_from_slice(&[0, 0, 0, 255]);
+                } else {
+                    src[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+
+        let off_cfg = PostProcessConfig {
+            anti_aliasing: PresentationAntiAliasing::Off,
+            deband: false,
+            ..PostProcessConfig::default()
+        };
+        let on_cfg = PostProcessConfig {
+            deband: true,
+            ..off_cfg
+        };
+
+        let baseline = render_chain_rgba8((w as u32, h as u32, &src), (w as u32, h as u32), off_cfg);
+        assert_eq!(baseline, src, "deband=false must be bit-identical to input");
+
+        let debanded = render_chain_rgba8((w as u32, h as u32, &src), (w as u32, h as u32), on_cfg);
+
+        // 1. Sky gradient (row y=8, x=4..60): baseline has only 8 quantized
+        //    levels with 8-unit jumps; deband must introduce intermediate levels
+        //    and reduce max adjacent jump.
+        let sky_row = |buf: &[u8]| -> Vec<u8> {
+            (4..60).map(|x| buf[(8 * w + x) * 4 + 1]).collect()
+        };
+        let base_sky = sky_row(&baseline);
+        let deb_sky = sky_row(&debanded);
+        let base_unique: std::collections::BTreeSet<u8> = base_sky.iter().copied().collect();
+        let deb_unique: std::collections::BTreeSet<u8> = deb_sky.iter().copied().collect();
+        let max_jump = |vals: &[u8]| -> u8 {
+            vals.windows(2)
+                .map(|pair| pair[0].abs_diff(pair[1]))
+                .max()
+                .unwrap_or(0)
+        };
+        assert_eq!(base_unique.len(), 8);
+        assert_eq!(max_jump(&base_sky), 8);
+        assert!(
+            deb_unique.len() > base_unique.len() * 2,
+            "deband must fill intermediate 8-bit gradient levels (base={}, debanded={})",
+            base_unique.len(),
+            deb_unique.len()
+        );
+        assert!(
+            max_jump(&deb_sky) < 8,
+            "deband must reduce 5-bit staircase jump (got max_jump={})",
+            max_jump(&deb_sky)
+        );
+
+        // 2. Flat interior patch (y=24, x=8..24) must remain byte-identical.
+        for x in 8..24 {
+            let idx = (24 * w + x) * 4;
+            assert_eq!(
+                &debanded[idx..idx + 4],
+                &[180, 140, 60, 255],
+                "flat interior pixel ({x}, 24) must remain untouched"
+            );
+        }
+
+        // 3. Sharp high-contrast edge at x=47/48 (y=24) must stay crisp.
+        let left_edge = (24 * w + 47) * 4;
+        let right_edge = (24 * w + 48) * 4;
+        assert_eq!(&debanded[left_edge..left_edge + 4], &[0, 0, 0, 255]);
+        assert_eq!(&debanded[right_edge..right_edge + 4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
     fn crt_scanlines_and_aperture_grille_modulate_rows_and_triads() {
         let gray: Vec<u8> = [180, 180, 180, 255].repeat(8 * 4);
         let scan_cfg = PostProcessConfig {
@@ -2239,6 +2355,7 @@ mod gpu_tests {
             display_filter: PresentationDisplayFilter::Smooth,
             anti_aliasing: PresentationAntiAliasing::Fxaa,
             vi_deblur: true,
+            deband: true,
             crt: PresentationCrtMode::Scanlines,
             integer_scale: true,
             hdr: PresentationHdrMode::Auto,

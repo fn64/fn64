@@ -489,6 +489,10 @@ pub fn run(knobs: &crate::cli::Knobs) {
             crate::video_config::VideoConfig {
                 zoom_fill,
                 input_overlay_override: knobs.video.input_overlay,
+                anisotropic_filtering_override: knobs.video.anisotropic_filtering,
+                texture_filter_override: knobs.video.texture_filter,
+                color_32bit_override: knobs.video.color_32bit,
+                geometry_precision_override: knobs.video.geometry_precision,
                 msaa_override: knobs.video.msaa,
                 anti_aliasing_override: knobs.video.anti_aliasing,
                 vi_deblur_override: knobs.video.vi_deblur,

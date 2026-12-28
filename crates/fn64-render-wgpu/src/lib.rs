@@ -306,12 +306,13 @@ pub use post_process::{
 pub use production::renderer_state_shape;
 pub use production::{
     task_cpu_phase_running_totals, GeometryTraceSelect, GpuComposedImage, MotionEndpointKey,
-    MotionEndpoints,
-    MotionRenderRefusal, MotionSlotKey, MotionSlotRequest, PresentationComposeMode,
-    PresentationFallbackDiagnostic, PresentationGeometryControl, PresentationGeometryScale,
-    PresentationMsaa, PresentationSpriteFilter, TaskCpuPhaseRunningTotals, VramBudgetSnapshot,
-    WgpuBackend, WgpuBackendConstructionError,
+    MotionEndpoints, MotionRenderRefusal, MotionSlotKey, MotionSlotRequest,
+    PresentationAnisotropy, PresentationComposeMode, PresentationFallbackDiagnostic,
+    PresentationGeometryControl, PresentationGeometryPrecision, PresentationGeometryScale,
+    PresentationMsaa, PresentationSpriteFilter, PresentationTextureFilter,
+    TaskCpuPhaseRunningTotals, VramBudgetSnapshot, WgpuBackend, WgpuBackendConstructionError,
 };
+pub(crate) use production::PresentationFidelity;
 #[cfg(test)]
 pub(crate) use raw_dpc::{
     decode_raw_dpc, texture_rectangle_vertices, DecodedRawDpc, RawDpcDecodeError,

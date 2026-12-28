@@ -1328,3 +1328,840 @@ fn vrcp_drifted_adjacent_skybox_triangles_have_zero_seam_at_2x_and_4x() {
         }
     }
 }
+
+/// Core HD Visual Fidelity Trio (Pillar 1a): Texture Filter Mode
+/// (`Authentic N64 3-Point / Crisp Nearest / Smooth Bilinear`) toggles cleanly
+/// at runtime on one live backend, produces exact expected texel interpolation
+/// at the texel cell midpoint `(sf=16, tf=16)`, preserves 100% bit-identical
+/// baseline when reverted to `Authentic`, and never alters guest RDRAM.
+#[test]
+fn texture_filter_modes_toggle_at_runtime_and_preserve_authentic_3point_baseline() {
+    use crate::{PresentationAnisotropy, PresentationTextureFilter};
+
+    const TEX_ADDR: u32 = 0x2000;
+    const COMBINE_TEXEL0: [u32; 2] = [word(0x3c, 0x00ff_ffff), 0xffff_f279];
+    const BILINEAR_HIGH: u32 = 2 << 12;
+
+    // 2x2 RGBA16 tile with four distinct corners:
+    //   (0,0) = Red   (255,   0,   0)
+    //   (1,0) = Green (  0, 255,   0)
+    //   (0,1) = Blue  (  0,   0, 255)
+    //   (1,1) = White (255, 255, 255)
+    // At exact cell midpoint (s = 0.5, t = 0.5 -> S10.5 = 16, T10.5 = 16):
+    //   - Authentic N64 3-Point: sf+tf == 32 (lower triangle), weights (0, 16, 16)
+    //     -> 0.5 * Green + 0.5 * Blue = (0, 128, 128) (NO Red!)
+    //   - Crisp Nearest: floors to (0,0) -> Red (255, 0, 0)
+    //   - Smooth Bilinear (4-tap): 0.25*(R + G + B + W) -> (128, 128, 128)
+    let r16: u16 = (31 << 11) | 1;
+    let g16: u16 = (31 << 6) | 1;
+    let b16: u16 = (31 << 1) | 1;
+    let w16: u16 = 0xffff;
+
+    let mut guest = CustomGuest::new(16, 16, PresentationGeometryScale::X2);
+    let texels = [r16, g16, b16, w16];
+    for (i, &px) in texels.iter().enumerate() {
+        let off = TEX_ADDR as usize + i * 2;
+        guest.memory[off..off + 2].copy_from_slice(&px.to_be_bytes());
+    }
+
+    let mut words = Vec::new();
+    words.extend([word(SET_COLOR_IMAGE, (2 << 19) | 15), guest.fb_addr]);
+    words.extend(fill_cycle_other_mode(0));
+    words.extend(set_fill_color(0x0001_0001));
+    words.extend(fill_rectangle(0, 0, 15, 15));
+
+    // Load 2x2 RGBA16 into tile 0 (line=1 word, 4 texels per row padded to 8B).
+    words.extend(set_texture_image(0, 2, 2, TEX_ADDR));
+    words.extend([word(SET_TILE, (2 << 19) | (1 << 9)), 7 << 24]);
+    words.extend(load_sync());
+    words.extend([word(0x34, 0), (7 << 24) | (4 << 12) | 4]);
+    words.extend([word(SET_TILE, (2 << 19) | (1 << 9)), 0]);
+    words.extend(set_tile_size_words(0, 4, 4));
+
+    words.extend([word(SET_COLOR_IMAGE, (2 << 19) | 15), guest.fb_addr]);
+    words.extend(crate::wire_words::set_other_mode_bits(
+        ONE_CYCLE,
+        BILINEAR_HIGH | (3 << 6) | (3 << 4),
+        0,
+    ));
+    words.extend(COMBINE_TEXEL0);
+    // Full-target non-perspective textured triangle pinned to constant S=16, T=16 (0.5, 0.5).
+    let tri = crate::wire_words::EdgeWords {
+        lft: true,
+        yh: crate::wire_words::line(0),
+        ym: crate::wire_words::line(16),
+        yl: crate::wire_words::line(16),
+        xh: crate::wire_words::px(0),
+        xm: crate::wire_words::px(16),
+        xl: crate::wire_words::px(16),
+        ..crate::wire_words::EdgeWords::zeroed()
+    };
+    words.extend(tri.words(0, 0x0a));
+    // Non-perspective `to_s10_5 = 16.0`: texcoord = 1.0 -> raw S10.5 = 16.0 (0.5 texel).
+    // `decode_texture` computes `v * (1024/16384) = v / 16`, so base = 16 << 16 gives texcoord 1.0.
+    words.extend(crate::wire_words::coefficient_halves(
+        [16 << 16, 16 << 16, 0, 0],
+        [0, 0, 0, 0],
+        [0, 0, 0, 0],
+        [0, 0, 0, 0],
+    ));
+    guest.submit(words);
+    let guest_memory_before = guest.memory.clone();
+
+    let control = guest.backend.presentation_geometry_control();
+    control.set_anisotropy(PresentationAnisotropy::Off);
+
+    // 1. Authentic N64 3-Point baseline: (0, ~128, ~128).
+    control.set_texture_filter(PresentationTextureFilter::Authentic);
+    let (_, authentic_1) = guest.present();
+    let p_auth = authentic_1.at(16, 16);
+    assert!(
+        p_auth[0] <= 2 && (120..=135).contains(&p_auth[1]) && (120..=135).contains(&p_auth[2]),
+        "Authentic N64 3-Point at (0.5, 0.5) must blend only G+B, got {p_auth:?}"
+    );
+
+    // 2. Runtime switch to Crisp Nearest: exact (0,0) Red (255, 0, 0).
+    control.set_texture_filter(PresentationTextureFilter::Nearest);
+    let (_, nearest) = guest.present();
+    let p_near = nearest.at(16, 16);
+    assert_eq!(
+        p_near,
+        [255, 0, 0],
+        "Crisp Nearest at (0.5, 0.5) must pick exact (0,0) Red texel"
+    );
+
+    // 3. Runtime switch to Smooth Bilinear (4-tap): all four corners -> (~128, ~128, ~128).
+    control.set_texture_filter(PresentationTextureFilter::Bilinear);
+    let (_, bilinear) = guest.present();
+    let p_bi = bilinear.at(16, 16);
+    assert!(
+        (120..=135).contains(&p_bi[0])
+            && (120..=135).contains(&p_bi[1])
+            && (120..=135).contains(&p_bi[2]),
+        "Smooth Bilinear at (0.5, 0.5) must average all 4 corners (~128 gray), got {p_bi:?}"
+    );
+
+    // 4. Runtime switch back to Authentic matches initial baseline byte-for-byte.
+    control.set_texture_filter(PresentationTextureFilter::Authentic);
+    let (_, authentic_2) = guest.present();
+    assert_eq!(
+        authentic_2.rgba, authentic_1.rgba,
+        "switching back to Authentic must match baseline bit-for-bit"
+    );
+    assert_eq!(
+        guest.memory, guest_memory_before,
+        "presentation texture filter toggles must never mutate guest RDRAM"
+    );
+}
+
+/// Core HD Visual Fidelity Trio (Pillar 1b): Anisotropic Filtering (`Off / 4x / 8x / 16x`)
+/// measurably sharpens a steeply angled mipmapped floor (selecting the sharper
+/// mip level via minor-axis LOD footprint instead of blurring to the coarse
+/// isotropic mip), switches live across all levels, and matches baseline when Off.
+#[test]
+fn anisotropic_filtering_sharpens_angled_mipmapped_floor_and_toggles_cleanly() {
+    use crate::{PresentationAnisotropy, PresentationTextureFilter};
+
+    const TEX0_ADDR: u32 = 0x2000;
+    const TEX1_ADDR: u32 = 0x2400;
+    const COMBINE_TEXEL0: [u32; 2] = [word(0x3c, 0x00ff_ffff), 0xffff_f279];
+    const BILINEAR_HIGH: u32 = 2 << 12;
+    const TEX_LOD_HIGH: u32 = 1 << 16;
+
+    // Tile 0 (sharp fine mip, 4x4 RGBA16): bright green (0, 255, 0).
+    // Tile 1 (coarse blurry mip, 4x4 RGBA16): dark blue (0, 0, 255).
+    // Steeply angled floor: du/dx = 0.5 texels/host-px (minor), dv/dy = 4.0 texels/host-px (major, 8:1).
+    //   - AF Off: isotropic footprint = 4.0 >= 1.0 -> picks Tile 1 (coarse mip = Blue!).
+    //   - AF 16x: anisotropic footprint = max(0.5, 4.0 / 16.0) = 0.5 < 1.0 -> picks Tile 0 (sharp mip = Green!).
+    let green16: u16 = (31 << 6) | 1;
+    let blue16: u16 = (31 << 1) | 1;
+
+    let mut guest = CustomGuest::new(32, 32, PresentationGeometryScale::X2);
+    for i in 0..16usize {
+        guest.memory[TEX0_ADDR as usize + i * 2..TEX0_ADDR as usize + i * 2 + 2]
+            .copy_from_slice(&green16.to_be_bytes());
+        guest.memory[TEX1_ADDR as usize + i * 2..TEX1_ADDR as usize + i * 2 + 2]
+            .copy_from_slice(&blue16.to_be_bytes());
+    }
+
+    let mut words = Vec::new();
+    words.extend([word(SET_COLOR_IMAGE, (2 << 19) | 31), guest.fb_addr]);
+    words.extend(fill_cycle_other_mode(0));
+    words.extend(set_fill_color(0x0001_0001));
+    words.extend(fill_rectangle(0, 0, 31, 31));
+
+    // Load Tile 0 at TMEM word 0 (4x4 RGBA16, line=1 word = 8 bytes/row, 4 rows = 4 words).
+    words.extend(set_texture_image(0, 2, 4, TEX0_ADDR));
+    words.extend([word(SET_TILE, (2 << 19) | (1 << 9)), 7 << 24]);
+    words.extend(load_sync());
+    words.extend([word(0x34, 0), (7 << 24) | ((3 * 4) << 12) | (3 * 4)]);
+    // Tile 0 descriptor: mask_s=2, mask_t=2 (4x4 repeat), tmem=0.
+    words.extend([
+        word(SET_TILE, (2 << 19) | (1 << 9)),
+        (2 << 14) | (2 << 4),
+    ]);
+    words.extend(set_tile_size_words(0, 3 * 4, 3 * 4));
+
+    // Load Tile 1 at TMEM word 16 (4x4 RGBA16).
+    words.extend(set_texture_image(0, 2, 4, TEX1_ADDR));
+    words.extend([word(SET_TILE, (2 << 19) | (1 << 9) | 16), 6 << 24]);
+    words.extend(load_sync());
+    words.extend([word(0x34, 0), (6 << 24) | ((3 * 4) << 12) | (3 * 4)]);
+    // Tile 1 descriptor: mask_s=2, mask_t=2, tmem=16.
+    words.extend([
+        word(SET_TILE, (2 << 19) | (1 << 9) | 16),
+        (1 << 24) | (2 << 14) | (2 << 4),
+    ]);
+    words.extend([
+        word(0x32, 0),
+        (1 << 24) | ((3 * 4) << 12) | (3 * 4),
+    ]);
+
+    words.extend([word(SET_COLOR_IMAGE, (2 << 19) | 31), guest.fb_addr]);
+    words.extend(crate::wire_words::set_other_mode_bits(
+        ONE_CYCLE,
+        BILINEAR_HIGH | TEX_LOD_HIGH | (3 << 6) | (3 << 4),
+        0,
+    ));
+    words.extend(COMBINE_TEXEL0);
+
+    // Non-perspective angled floor triangle with max_level = 1 (`level` field in w0 bits 19..22):
+    // At 2x scale (64x64 host px):
+    //   ds/dx_guest = 1.0 texel/guest-px = 0.5 texel/host-px (minor)
+    //   dt/dy_guest = 8.0 texels/guest-px = 4.0 texels/host-px (major)
+    // In `decode_texture` (non-persp), `raw_s = coeff * 1.0`, so 1 texel = 32 S10.5 = 32 << 16.
+    let tri = crate::wire_words::EdgeWords {
+        lft: true,
+        yh: crate::wire_words::line(0),
+        ym: crate::wire_words::line(32),
+        yl: crate::wire_words::line(32),
+        xh: crate::wire_words::px(0),
+        xm: crate::wire_words::px(32),
+        xl: crate::wire_words::px(32),
+        ..crate::wire_words::EdgeWords::zeroed()
+    };
+    let mut tri_words = tri.words(0, 0x0a);
+    tri_words[0] |= 1 << 19; // max_level = 1 (Tile 0 + Tile 1)
+    words.extend(tri_words);
+    words.extend(crate::wire_words::coefficient_halves(
+        [0, 0, 0, 0],
+        [32 << 16, 0, 0, 0],
+        [0, 256 << 16, 0, 0],
+        [0, 256 << 16, 0, 0],
+    ));
+    guest.submit(words);
+
+    let control = guest.backend.presentation_geometry_control();
+    control.set_texture_filter(PresentationTextureFilter::Authentic);
+
+    // AF Off: isotropic footprint = 4.0 -> coarse mip Tile 1 (Blue).
+    control.set_anisotropy(PresentationAnisotropy::Off);
+    let (_, af_off_1) = guest.present();
+    let px_off = af_off_1.at(32, 32);
+    assert!(
+        px_off[2] > 200 && px_off[1] < 20,
+        "AF Off on 8:1 oblique floor must select coarse blue mip, got {px_off:?}"
+    );
+
+    // Cycle 4x -> 8x -> 16x live mid-session without panics or leaks.
+    control.set_anisotropy(PresentationAnisotropy::X4);
+    let _ = guest.present();
+    control.set_anisotropy(PresentationAnisotropy::X8);
+    let (_, af_8x) = guest.present();
+    control.set_anisotropy(PresentationAnisotropy::X16);
+    let (_, af_16x) = guest.present();
+
+    let px_8x = af_8x.at(32, 32);
+    let px_16x = af_16x.at(32, 32);
+    assert!(
+        px_8x[1] > 200 && px_8x[2] < 20,
+        "AF 8x on 8:1 oblique floor must select sharp green mip 0, got {px_8x:?}"
+    );
+    assert!(
+        px_16x[1] > 200 && px_16x[2] < 20,
+        "AF 16x on 8:1 oblique floor must select sharp green mip 0, got {px_16x:?}"
+    );
+
+    // Toggling back to Off matches baseline byte-for-byte.
+    control.set_anisotropy(PresentationAnisotropy::Off);
+    let (_, af_off_2) = guest.present();
+    assert_eq!(
+        af_off_2.rgba, af_off_1.rgba,
+        "reverting AF to Off must restore exact baseline"
+    );
+}
+
+/// Core HD Visual Fidelity Trio (Pillar 2): 32-bit color output mode eliminates
+/// 5-bit RDP blender alpha-weight stair-stepping on smooth gradients (skies,
+/// fog, translucent lighting layers) and restores exact baseline when Off.
+#[test]
+fn color_32bit_mode_eliminates_5bit_blend_banding_and_restores_baseline() {
+    // 64x16 target at 2x HD (128x32 host pixels). Clear to black, then draw a
+    // full-screen translucent white triangle whose shade alpha ramps smoothly
+    // from 0 to 255 across X (`FORCE_BL`, `IN * IN_A + MEM * (1 - IN_A)`).
+    let mut guest = CustomGuest::new(64, 16, PresentationGeometryScale::X2);
+    let mut words = Vec::new();
+    words.extend([word(SET_COLOR_IMAGE, (2 << 19) | 63), guest.fb_addr]);
+    words.extend(fill_cycle_other_mode(0));
+    words.extend(set_fill_color(0x0001_0001));
+    words.extend(fill_rectangle(0, 0, 63, 15));
+
+    words.extend([word(SET_COLOR_IMAGE, (2 << 19) | 63), guest.fb_addr]);
+    // Combine = SHADE color + SHADE alpha; blender = FORCE_BL translucent over black.
+    words.extend(crate::wire_words::set_other_mode_bits(
+        ONE_CYCLE,
+        (3 << 6) | (3 << 4),
+        TRANSLUCENT,
+    ));
+    // SHADE for RGB and SHADE for Alpha: low=0x00ffffff, high=0xfffdf279? Use SHADE(4):
+    // In SetCombine: A=0(7), B=0(7), C=0(31), D=SHADE(4) -> RGB=SHADE, Alpha=SHADE.
+    // Standard G_CC_SHADE = (0, 0, 0, SHADE, 0, 0, 0, SHADE) -> w0=0x3c_ff_ffff, w1=0xfffc_f279?
+    // Verify via CombineParams: sub_a=15, sub_b=15, mul=31, add=4 (SHADE) in cycle 1.
+    // Cycle1 RGB: a1=(w0>>5)&15=15, c1=w0&31=31, b1=(w1>>24)&15=15, d1=(w1>>6)&7=4
+    // Cycle1 Alpha: aa1=(w1>>21)&7=7, ca1=(w1>>18)&7=7, ba1=(w1>>3)&7=7, da1=w1&7=4
+    let shade_w0 = word(0x3c, 0x00ff_ffff);
+    let shade_w1 = 0x0fff_f200 | (7 << 21) | (7 << 18) | (4 << 6) | (7 << 3) | 4;
+    words.extend([shade_w0, shade_w1]);
+
+    // Shaded triangle (opcode 0x0c) covering full 64x16: RGB=255, Alpha ramps 0..255 across 64px (dx = 4.0/px).
+    let tri = crate::wire_words::EdgeWords {
+        lft: true,
+        yh: crate::wire_words::line(0),
+        ym: crate::wire_words::line(16),
+        yl: crate::wire_words::line(16),
+        xh: crate::wire_words::px(0),
+        xm: crate::wire_words::px(64),
+        xl: crate::wire_words::px(64),
+        ..crate::wire_words::EdgeWords::zeroed()
+    };
+    words.extend(tri.words(0, 0x0c));
+    words.extend(crate::wire_words::coefficient_halves(
+        [255 << 16, 255 << 16, 255 << 16, 0],
+        [0, 0, 0, 4 << 16],
+        [0, 0, 0, 0],
+        [0, 0, 0, 0],
+    ));
+    guest.submit(words);
+
+    let control = guest.backend.presentation_geometry_control();
+    let count_unique_row = |img: &Image| -> usize {
+        let mut set = std::collections::BTreeSet::new();
+        for x in 0..img.width {
+            set.insert(img.at(x, 16)[0]);
+        }
+        set.len()
+    };
+
+    // Off (exact baseline): 5-bit blend weight yields <= 33 distinct steps across 128 pixels.
+    control.set_color_32bit(false);
+    let (_, off_1) = guest.present();
+    let off_levels = count_unique_row(&off_1);
+    assert!(
+        off_levels <= 34,
+        "5-bit blend baseline must quantize to ~32 levels, got {off_levels}"
+    );
+
+    // On (32-bit color output): full float blend weight produces > 90 smooth steps!
+    control.set_color_32bit(true);
+    let (_, on) = guest.present();
+    let on_levels = count_unique_row(&on);
+    assert!(
+        on_levels > off_levels * 2,
+        "32-bit color output must dramatically increase smooth blend levels (off={off_levels}, on={on_levels})"
+    );
+
+    // Toggling back to Off matches baseline byte-for-byte.
+    control.set_color_32bit(false);
+    let (_, off_2) = guest.present();
+    assert_eq!(off_2.rgba, off_1.rgba);
+}
+
+/// Core HD Visual Fidelity Trio (Pillar 1c): HD texture override sampler cache
+/// safely handles every `(Anisotropy, TextureFilter)` combination on a real
+/// `wgpu::Device` — including `Nearest + X16` (clamped safely to `1` per WebGPU
+/// validation) — with zero GPU validation errors and clean runtime switching.
+#[test]
+fn hd_texture_override_sampler_cache_handles_all_aniso_and_filter_combos_without_errors() {
+    use crate::texture_pack::{TextureHash, TexturePackConfig, TexturePackControl};
+    use crate::{
+        PresentationAnisotropy, PresentationFidelity, PresentationTextureFilter,
+        TrianglePipelineDeviceOutcome, UninitializedTrianglePipeline,
+    };
+
+    let mut pipe = match pollster::block_on(
+        UninitializedTrianglePipeline::new(crate::HeadlessBackend::default()).request(),
+    )
+    .expect("request headless pipeline")
+    {
+        TrianglePipelineDeviceOutcome::Ready(pipe) => pipe,
+        TrianglePipelineDeviceOutcome::NoAdapter(no) => panic!("host GPU required: {no:?}"),
+    };
+
+    // Build a 4x4 RGBA16 TMEM tile and a matching HD override PNG in a temp dir.
+    let mut tmem = crate::TmemGpuProjection {
+        bytes: [0; 4096],
+        validity_words: [u32::MAX; crate::tmem::TMEM_VALIDITY_WORDS],
+    };
+    let green16: u16 = (31 << 6) | 1;
+    for row in 0..4usize {
+        for col in 0..4usize {
+            let off = row * 8 + col * 2;
+            tmem.bytes[off..off + 2].copy_from_slice(&green16.to_be_bytes());
+        }
+    }
+    let tile = crate::tmem::TileBindingParams {
+        tmem_word_address: 0,
+        line_words: 1,
+        mask_s: 2,
+        shift_s: 0,
+        mode_s_mirror: 0,
+        mode_s_clamp: 0,
+        mask_t: 2,
+        shift_t: 0,
+        mode_t_mirror: 0,
+        mode_t_clamp: 0,
+        low_s: 0,
+        low_t: 0,
+        high_s: 3 * 4,
+        high_t: 3 * 4,
+        bound: 1,
+        format: 0,
+        pixel_size: 2,
+        palette: 0,
+        lut_mode: 0,
+        reserved_zero: 0,
+    };
+    let (decoded, _) = crate::texture_pack::decode_tmem_tile(&tmem, tile).expect("decode tile");
+    let hash = TextureHash::from_decoded(&decoded);
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "fn64-hd-sampler-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_root);
+    let override_dir = temp_root.join("overrides");
+    let dump_dir = temp_root.join("dumps");
+    std::fs::create_dir_all(&override_dir).unwrap();
+    let png_path = override_dir.join(format!("{hash}.png"));
+    let rgba = [0u8, 128, 255, 255].repeat(8 * 8);
+    let png_bytes = crate::texture_pack::encode_rgba8_png(8, 8, &rgba).unwrap();
+    std::fs::write(&png_path, png_bytes).unwrap();
+
+    let pack = TexturePackControl::default();
+    let count = pack
+        .configure(TexturePackConfig {
+            override_dir,
+            dump_dir,
+            overrides_enabled: true,
+            dump_enabled: false,
+            rom_sha: None,
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x10_0000).unwrap();
+    let key = crate::ColorTargetKey::try_new(
+        layout.address(0x1000).unwrap(),
+        crate::ColorTargetExtent::try_new(8, 8).unwrap(),
+        crate::ColorTargetFormat::Rgba16,
+    )
+    .unwrap();
+    let extent = crate::TriangleTargetExtent {
+        width: 16,
+        height: 16,
+    };
+    let v = |x, y, u, vv| crate::targets::RasterVertex {
+        position: [x, y, 0.5, 1.0],
+        uv: [u, vv],
+        color: [1.0; 4],
+    };
+    let fixture = crate::targets::TriangleFixture {
+        vertices: [v(0.0, 0.0, 0.0, 0.0), v(8.0, 0.0, 128.0, 0.0), v(0.0, 8.0, 0.0, 128.0)],
+        raster_params: crate::TriangleRasterParams {
+            resolution: [8.0, 8.0],
+            screen_scale: [1.0, 1.0],
+            screen_offset: [0.0, 0.0],
+        },
+        combine_params: crate::CombineParams::from_wire(0x00ff_ffff, 0xffff_f279),
+        extent,
+        tmem,
+        tile_binding: tile,
+        point_sampling: false,
+        alpha_compare_mode: crate::AlphaCompare::None,
+        blend_color: crate::Color4::from_wire(0),
+        env_color: crate::Color4::from_wire(0),
+        prim_color: crate::PrimColor::from_wire(0, 0),
+        blend_params: crate::targets::ResolvedFragmentBlendParams {
+            cycle_count: 1,
+            cycle0: crate::ResolvedBlendCycle {
+                p: crate::BlendColorInput::Combined,
+                a: crate::BlendAlphaInput::Combined,
+                m: crate::BlendColorInput::Combined,
+                b: crate::BlendBInput::Zero,
+            },
+            cycle1: crate::ResolvedBlendCycle {
+                p: crate::BlendColorInput::Combined,
+                a: crate::BlendAlphaInput::Combined,
+                m: crate::BlendColorInput::Combined,
+                b: crate::BlendBInput::Zero,
+            },
+            blend_color: crate::Color4::from_wire(0),
+            fog_color: crate::Color4::from_wire(0),
+            reads_framebuffer_color: false,
+        },
+        depth_compare_enabled: false,
+        depth_update_enabled: false,
+        coverage_destination: crate::state::CoverageDestination::Full,
+        image_read_enabled: false,
+        force_blend: false,
+        antialias_enabled: false,
+        coverage_times_alpha: false,
+        alpha_coverage_select: false,
+        is_rect: false,
+        sprite_filter: crate::PresentationSpriteFilter::Off,
+    };
+
+    // Prime async override load once.
+    pipe.begin_geometry_span(key, extent, crate::targets::GeometrySpanSeed::Uniform([0; 4]));
+    let _ = pipe
+        .draw_presentation_resident_with_policy(
+            &[fixture.clone()],
+            PresentationMsaa::Off,
+            Some(&pack),
+            PresentationFidelity::default(),
+            crate::vi_scanout::pass::ReadbackPolicy::SyncDiagnostic,
+            |_, _| {},
+        )
+        .unwrap();
+    pipe.reset_geometry_span();
+    assert!(pack.wait_for_pending_overrides(std::time::Duration::from_secs(5)));
+
+    // Exercise ALL 12 (Anisotropy x TextureFilter) combinations including
+    // `Nearest + X16` (must clamp sampler anisotropy to 1 without wgpu error).
+    for af in [
+        PresentationAnisotropy::Off,
+        PresentationAnisotropy::X4,
+        PresentationAnisotropy::X8,
+        PresentationAnisotropy::X16,
+    ] {
+        for tf in [
+            PresentationTextureFilter::Authentic,
+            PresentationTextureFilter::Nearest,
+            PresentationTextureFilter::Bilinear,
+        ] {
+            let fidelity = PresentationFidelity {
+                anisotropy: af,
+                texture_filter: tf,
+                color_32bit: false,
+                geometry_precision: crate::PresentationGeometryPrecision::Standard,
+            };
+            pipe.begin_geometry_span(
+                key,
+                extent,
+                crate::targets::GeometrySpanSeed::Uniform([0; 4]),
+            );
+            let raster = pipe
+                .draw_presentation_resident_with_policy(
+                    &[fixture.clone()],
+                    PresentationMsaa::Off,
+                    Some(&pack),
+                    fidelity,
+                    crate::vi_scanout::pass::ReadbackPolicy::SyncDiagnostic,
+                    |_, _| {},
+                )
+                .unwrap_or_else(|err| panic!("draw failed for ({af:?}, {tf:?}): {err}"));
+            pipe.reset_geometry_span();
+            assert_eq!(
+                raster.status,
+                crate::targets::PresentationStatusCheck::Checked(None),
+                "unexpected TMEM status failure for ({af:?}, {tf:?})"
+            );
+        }
+    }
+    assert!(
+        pipe.poisoned().is_none(),
+        "no wgpu uncaptured validation errors permitted across sampler toggles"
+    );
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+/// Core HD Visual Fidelity Trio (Pillar 3): High-Precision HLE Geometry
+/// (`Standard / Float Vertex + 32-bit Z`) preserves sub-quarter-pixel float
+/// coordinates and 32-bit Z depth ordering on the 4x HD host path while
+/// keeping guest RDRAM 100% bit-identical (zero simulation/determinism drift).
+#[test]
+fn high_precision_hle_geometry_preserves_subpixel_xy_and_32bit_z_with_zero_sim_drift() {
+    use crate::hle::KnownGraphicsUcode;
+    use crate::PresentationGeometryPrecision;
+    use fn64_render::{FrameStatus, OsTask, RenderBackend, RenderConfig, M_GFXTASK};
+    use fn64_runtime::{
+        rsp::RspMemorySnapshot, PhysicalRdramRead, RdramAddr, RdramViewMut, RspMemory, TvType,
+        RSP_MEMORY_BANK_SIZE,
+    };
+
+    let width = 64u32;
+    let height = 64u32;
+    let fb_addr = 0x10000u32;
+    let z_addr = 0x14000u32;
+    let vp_addr = 0x1000u32;
+    let mtx_addr = 0x1100u32;
+    let vtx_addr = 0x1200u32;
+    let dl_addr = 0x2000u32;
+
+    let build_rdram = || -> Vec<u8> {
+        let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+        let mut view = RdramViewMut::from_storage(&mut rdram);
+
+        // Viewport for 64x64: sx=32 (128 q2), sy=32 (128 q2), sz=511,
+        // tx=32 (128 q2), ty=32 (128 q2), tz=511.
+        view.write_u16(RdramAddr::from_offset(vp_addr), 128);
+        view.write_u16(RdramAddr::from_offset(vp_addr + 2), 128);
+        view.write_u16(RdramAddr::from_offset(vp_addr + 4), 511);
+        view.write_u16(RdramAddr::from_offset(vp_addr + 6), 0);
+        view.write_u16(RdramAddr::from_offset(vp_addr + 8), 128);
+        view.write_u16(RdramAddr::from_offset(vp_addr + 10), 128);
+        view.write_u16(RdramAddr::from_offset(vp_addr + 12), 511);
+        view.write_u16(RdramAddr::from_offset(vp_addr + 14), 0);
+
+        // Real N64 perspective projection matrix (row-vector `clip = [x,y,z,1] * M`):
+        //   clip_x = x, clip_y = y, clip_z = -z - 2, clip_w = -z
+        //   ndc_z = 1 - 2/(-z) (classic hyperbolic perspective Z compression near far plane!).
+        let mut m = [[0.0f32; 4]; 4];
+        m[0][0] = 1.0;
+        m[1][1] = 1.0;
+        m[2][2] = -1.0;
+        m[2][3] = -1.0;
+        m[3][2] = -2.0;
+        m[3][3] = 0.0;
+        for (r, row) in m.iter().enumerate() {
+            for (c, &val) in row.iter().enumerate() {
+                let q = (val * 65536.0).round() as i32;
+                view.write_u16(
+                    RdramAddr::from_offset(mtx_addr + (r * 4 + c) as u32 * 2),
+                    (q >> 16) as u16,
+                );
+                view.write_u16(
+                    RdramAddr::from_offset(mtx_addr + 32 + (r * 4 + c) as u32 * 2),
+                    (q & 0xffff) as u16,
+                );
+            }
+        }
+
+        // Two overlapping Z-buffered 3D perspective triangles at distant Z:
+        //   Tri A (Green, drawn FIRST, z = -200 -> ndc_z = 0.99000):
+        //     top edge y = 99 -> ndc_y = 99/200 = 0.495 -> screen_y = 32 - 0.495*32 = 16.16
+        //     * Standard 11.2 Y snaps 16.16 -> 16.00 (4x host row 64.0 -> covers row 64!)
+        //     * FloatVertex32BitZ preserves 16.16 (4x host row 64.64 -> row 64 uncovered, row 65 covered!)
+        //   Tri B (Red, drawn SECOND, slightly further behind at z = -202 -> ndc_z = 0.99010):
+        //     top edge y = 100 -> ndc_y = 100/202 = 0.49505 -> screen_y = 16.1584
+        //     * In 32-bit float Z, Tri A strictly occludes Tri B -> center stays Green!
+        let verts: [([i16; 3], [u8; 4]); 6] = [
+            ([-100, 99, -200], [0, 255, 0, 255]),
+            ([100, 99, -200], [0, 255, 0, 255]),
+            ([0, -100, -200], [0, 255, 0, 255]),
+            ([-101, 100, -202], [255, 0, 0, 255]),
+            ([101, 100, -202], [255, 0, 0, 255]),
+            ([0, -101, -202], [255, 0, 0, 255]),
+        ];
+        for (i, (pos, col)) in verts.iter().enumerate() {
+            let off = vtx_addr + i as u32 * 16;
+            view.write_u16(RdramAddr::from_offset(off), pos[0] as u16);
+            view.write_u16(RdramAddr::from_offset(off + 2), pos[1] as u16);
+            view.write_u16(RdramAddr::from_offset(off + 4), pos[2] as u16);
+            view.write_u8(RdramAddr::from_offset(off + 12), col[0]);
+            view.write_u8(RdramAddr::from_offset(off + 13), col[1]);
+            view.write_u8(RdramAddr::from_offset(off + 14), col[2]);
+            view.write_u8(RdramAddr::from_offset(off + 15), col[3]);
+        }
+
+        let mut cmds: Vec<(u32, u32)> = Vec::new();
+        // Scissor 64x64
+        cmds.push((0xed_000000, ((width * 4) << 12) | (height * 4)));
+        // Clear Z buffer to 0xfffc
+        cmds.push(((0xffu32 << 24) | (2 << 19) | (width - 1), z_addr));
+        cmds.push(((0xefu32 << 24) | (3 << 20), 0)); // Fill cycle
+        cmds.push((0xf7u32 << 24, 0xfffc_fffc));
+        cmds.push((
+            (0xf6u32 << 24) | (((width - 1) * 4) << 12) | ((height - 1) * 4),
+            0,
+        ));
+        // Clear color buffer to black (0x0001)
+        cmds.push(((0xffu32 << 24) | (2 << 19) | (width - 1), fb_addr));
+        cmds.push((0xf7u32 << 24, 0x0001_0001));
+        cmds.push((
+            (0xf6u32 << 24) | (((width - 1) * 4) << 12) | ((height - 1) * 4),
+            0,
+        ));
+        // Bind Z image & 1-cycle Z_CMP | Z_UPD | SHADE
+        cmds.push((0xfeu32 << 24, z_addr));
+        cmds.push((0xefu32 << 24, Z_COMPARE_UPDATE));
+        // G_SETCOMBINE = SHADE
+        let shade_w0 = 0xfc_ff_ffffu32;
+        let shade_w1 = 0x0fff_f200 | (7 << 21) | (7 << 18) | (4 << 6) | (7 << 3) | 4;
+        cmds.push((shade_w0, shade_w1));
+        // Viewport, projection matrix, geometry mode ZBUFFER | SHADE
+        cmds.push(((0xdcu32 << 24) | (1u32 << 19) | 0x08, vp_addr));
+        cmds.push(((0xdau32 << 24) | (63u32 << 16) | 0x06, mtx_addr));
+        cmds.push(((0xd9u32 << 24) | 0x00ff_ffff, 0x0000_0005));
+        // Load 6 vertices, draw Tri A (nearer Green) then Tri B (further Red)
+        cmds.push(((0x01u32 << 24) | (6u32 << 12) | 12, vtx_addr));
+        cmds.push(((0x05u32 << 24) | (0 << 16) | (2 << 8) | 4, 0));
+        cmds.push(((0x05u32 << 24) | (6 << 16) | (8 << 8) | 10, 0));
+        cmds.push((0xe9u32 << 24, 0)); // G_RDPFULLSYNC
+        cmds.push((0xdfu32 << 24, 0)); // G_ENDDL
+        for (i, (w0, w1)) in cmds.iter().enumerate() {
+            view.write_u32(RdramAddr::from_offset(dl_addr + i as u32 * 8), *w0);
+            view.write_u32(RdramAddr::from_offset(dl_addr + i as u32 * 8 + 4), *w1);
+        }
+        rdram
+    };
+
+    let imem_bytes = [0x5au8; RSP_MEMORY_BANK_SIZE];
+    let make_backend = |precision: PresentationGeometryPrecision| {
+        let (mut backend, _session) = WgpuBackend::try_new().unwrap();
+        let _ = backend.create(&RenderConfig {
+            width,
+            height,
+            tv_type: TvType::Ntsc,
+        });
+        backend.admit_hle_imem_text(&imem_bytes, KnownGraphicsUcode::F3dEx2);
+        backend.enable_presented_post_vi_field_delivery().unwrap();
+        let ctrl = backend.presentation_geometry_control();
+        ctrl.set_msaa(PresentationMsaa::Off);
+        ctrl.set_scale(Some(PresentationGeometryScale::X4));
+        ctrl.set_geometry_precision(precision);
+        backend
+    };
+
+    let task = OsTask {
+        task_type: M_GFXTASK,
+        flags: 0,
+        ucode_boot: 0,
+        ucode_boot_size: 0,
+        ucode: 0,
+        ucode_size: RSP_MEMORY_BANK_SIZE as u32,
+        ucode_data: 0,
+        ucode_data_size: 0,
+        dram_stack: 0,
+        dram_stack_size: 0,
+        output_buff: 0,
+        output_buff_size: 0,
+        data_ptr: dl_addr,
+        data_size: 0,
+    };
+
+    let present_4x = |backend: &mut WgpuBackend, rdram: &[u8]| -> Image {
+        let mut words = [0u32; ViScanoutRegisters::WORD_COUNT];
+        words[0] = 0x0202;
+        words[1] = fb_addr;
+        words[2] = width;
+        words[9] = width;
+        words[10] = height * 2;
+        words[12] = 1024;
+        words[13] = 1024;
+        backend
+            .present(PresentRequest::live(
+                ViPresentation {
+                    scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(words)),
+                    ..Default::default()
+                },
+                PhysicalRdramRead::from_storage(rdram),
+            ))
+            .unwrap();
+        let PresentedPostViFieldAvailability::Ready(native) =
+            backend.take_presented_post_vi_field()
+        else {
+            panic!("native field delivered");
+        };
+        let field = backend
+            .presentation_geometry_control()
+            .wait_for_field(&native, std::time::Duration::from_secs(10))
+            .unwrap();
+        let high = field.presentation_geometry().expect("4x HD HLE field");
+        Image {
+            width: high.width(),
+            height: high.height(),
+            rgba: high.rgba8().to_vec(),
+        }
+    };
+
+    let mut rsp_std = RspMemory::from_snapshot(RspMemorySnapshot::from_complete_banks(
+        [0u8; RSP_MEMORY_BANK_SIZE],
+        imem_bytes,
+        1,
+    ));
+    let mut rsp_hp = RspMemory::from_snapshot(RspMemorySnapshot::from_complete_banks(
+        [0u8; RSP_MEMORY_BANK_SIZE],
+        imem_bytes,
+        1,
+    ));
+    let mut rdram_std = build_rdram();
+    let mut rdram_hp = build_rdram();
+
+    let mut backend_std = make_backend(PresentationGeometryPrecision::Standard);
+    let mut backend_hp = make_backend(PresentationGeometryPrecision::FloatVertex32BitZ);
+
+    // Enable motion capture on `backend_std` only so both render via the HLE
+    // host replay path and isolate `Standard` vs `FloatVertex32BitZ` directly!
+    backend_std
+        .presentation_geometry_control()
+        .set_motion_capture_enabled(true);
+
+    let s_std = backend_std
+        .process_task(&mut rdram_std, &mut rsp_std, &task, 0)
+        .unwrap();
+    let s_hp = backend_hp
+        .process_task(&mut rdram_hp, &mut rsp_hp, &task, 0)
+        .unwrap();
+    assert_eq!(s_std, FrameStatus::Complete);
+    assert_eq!(s_hp, FrameStatus::Complete);
+
+    // 1. ZERO simulation / determinism drift: guest RDRAM bytes MUST be 100% bit-identical!
+    assert_eq!(
+        rdram_std, rdram_hp,
+        "High-Precision HLE Geometry must NEVER alter a single byte of guest RDRAM"
+    );
+
+    // 2. Host 4x HD output:
+    //    - Interior (x=128, y=100): Tri A (Green, z=32700/32768) cleanly occludes Tri B (Red, z=32702/32768).
+    //    - Sub-quarter-pixel top edge at host row y=64 (guest y=16.125):
+    //      * Standard (11.2 quantized to y=16.00 -> host row 64.0) covers row 64 (Green)!
+    //      * FloatVertex32BitZ (exact y=16.15625 -> host row 64.625) leaves row 64 center (64.5) Black
+    //        and starts covering at row 65 (65.5 > 64.625 -> Green)!
+    let img_std = present_4x(&mut backend_std, &rdram_std);
+    let img_hp = present_4x(&mut backend_hp, &rdram_hp);
+
+    assert_eq!(img_hp.at(128, 100), [0, 255, 0], "closer 32-bit Z triangle must win");
+    assert_eq!(
+        img_std.at(128, 64),
+        [0, 255, 0],
+        "Standard 11.2 quantized Y=16.00 covers host row 64"
+    );
+    assert_eq!(
+        img_hp.at(128, 64),
+        [0, 0, 0],
+        "FloatVertex32BitZ preserves sub-quarter-pixel Y=16.15625 (row 64 center 64.5 uncovered)"
+    );
+    assert_eq!(
+        img_hp.at(128, 65),
+        [0, 255, 0],
+        "FloatVertex32BitZ covers row 65 cleanly below Y=16.15625"
+    );
+
+    // 3. Runtime toggle back to Standard on the live backend works without panic.
+    let ctrl = backend_hp.presentation_geometry_control();
+    ctrl.set_motion_capture_enabled(true);
+    ctrl.set_geometry_precision(PresentationGeometryPrecision::Standard);
+    let mut rdram_toggled = build_rdram();
+    assert_eq!(
+        backend_hp
+            .process_task(&mut rdram_toggled, &mut rsp_hp, &task, 1)
+            .unwrap(),
+        FrameStatus::Complete
+    );
+    let img_toggled = present_4x(&mut backend_hp, &rdram_toggled);
+    assert_eq!(
+        img_toggled.rgba, img_std.rgba,
+        "runtime toggle back to Standard must match Standard baseline bit-for-bit"
+    );
+}
