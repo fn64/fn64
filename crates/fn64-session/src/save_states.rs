@@ -88,6 +88,8 @@ pub enum StateFileError {
     ModProfileMismatch,
     #[error("this save state belongs to another WASM extension or incompatible memory range")]
     ExtensionMismatch,
+    #[error("this save state carries a WASM extension checkpoint and cannot be read or written without metadata")]
+    ExtensionMetadataRequired,
     #[error("this save state is damaged")]
     Damaged,
     #[error("save state file: {0}")]
@@ -150,9 +152,14 @@ pub fn encode_file(rom_sha256: [u8; 32], payload: &[u8]) -> Vec<u8> {
 }
 
 /// The captured session inside `file`, if it is an intact state of this ROM.
-/// Accepts both legacy `fn64stat` files and metadata-bearing `fn64sta2` files.
+/// Accepts both legacy `fn64stat` files and metadata-bearing `fn64sta2` files,
+/// but refuses files carrying a WASM extension checkpoint so callers cannot
+/// silently strip bit-6 metadata (use [`decode_file_with_meta`] instead).
 pub fn decode_file(rom_sha256: [u8; 32], file: &[u8]) -> Result<Vec<u8>, StateFileError> {
-    let (_, payload) = decode_file_with_meta(rom_sha256, file)?;
+    let (meta, payload) = decode_file_with_meta(rom_sha256, file)?;
+    if meta.extension_checkpoint.is_some() {
+        return Err(StateFileError::ExtensionMetadataRequired);
+    }
     Ok(payload)
 }
 
@@ -366,6 +373,11 @@ impl StateSlots {
     }
 
     pub fn write(&self, slot: StateSlot, payload: &[u8]) -> Result<(), StateFileError> {
+        if self.policy.extension_digest.is_some()
+            || fn64_abi::extension::has_installed_extension()
+        {
+            return Err(StateFileError::ExtensionMetadataRequired);
+        }
         let file = encode_file(self.rom_sha256, payload);
         match &self.confined_rom_dir {
             Some(dir) => Ok(dir.write_atomically(&Self::slot_file_name(slot), &file)?),
@@ -387,7 +399,10 @@ impl StateSlots {
     }
 
     pub fn read(&self, slot: StateSlot) -> Result<Vec<u8>, StateFileError> {
-        let (_, payload) = self.read_with_meta(slot)?;
+        let (meta, payload) = self.read_with_meta(slot)?;
+        if meta.extension_checkpoint.is_some() {
+            return Err(StateFileError::ExtensionMetadataRequired);
+        }
         Ok(payload)
     }
 

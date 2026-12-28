@@ -2868,3 +2868,93 @@ fn extension_armed_session_capture_restore_undo_redo_and_bare_refusal() {
         fn64_abi::extension::clear_extension();
     });
 }
+
+#[test]
+fn b1_metadata_stripping_shortcuts_refuse_extension_checkpoint_slots_and_undo_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = ModProfileStatePolicy {
+        receipt_sha256: [0x11; 32],
+        simulation_policy_sha256: [0x22; 32],
+    };
+    let ext_digest = [0x55; 32];
+    let mut cp = ExtensionCheckpoint::initial(ext_digest);
+    cp.vi_ordinal = 7;
+    cp.poll_ordinal = 11;
+    cp.polls_since_vi = 1;
+    cp.event_digest = [0x66; 32];
+    cp.state_words[0] = 0xCAFE_BABE;
+
+    let ext_meta = SlotMeta::from_system_time(SystemTime::now(), Some(12), None)
+        .with_mod_profile(Some(profile))
+        .with_extension_checkpoint(Some(cp));
+    let payload = b"synthetic-extension-state-payload";
+
+    // 1. Bare `decode_file` must refuse files carrying bit-6 checkpoint metadata.
+    let encoded = encode_file_with_meta(ROM, &ext_meta, payload);
+    assert!(matches!(
+        decode_file(ROM, &encoded),
+        Err(StateFileError::ExtensionMetadataRequired)
+    ));
+    let (decoded_meta, decoded_payload) =
+        decode_file_with_meta(ROM, &encoded).expect("metadata-preserving decode succeeds");
+    assert_eq!(decoded_meta.extension_checkpoint, Some(cp));
+    assert_eq!(decoded_payload, payload);
+
+    // 2. Numbered slots: bare `StateSlots::write` and `StateSlots::read` must refuse.
+    let policy = SaveStatePolicy::default()
+        .with_mod_profile(profile)
+        .with_extension_digest(ext_digest);
+    let slots = StateSlots::new(tmp.path(), ROM).with_policy(policy.clone());
+    assert!(matches!(
+        slots.write(StateSlot::One, payload),
+        Err(StateFileError::ExtensionMetadataRequired)
+    ));
+    slots
+        .write_with_meta(StateSlot::One, &ext_meta, payload)
+        .expect("write_with_meta succeeds");
+    assert!(matches!(
+        slots.read(StateSlot::One),
+        Err(StateFileError::ExtensionMetadataRequired)
+    ));
+    let (slot_meta, slot_payload) = slots
+        .read_with_meta(StateSlot::One)
+        .expect("read_with_meta succeeds");
+    assert_eq!(slot_meta.extension_checkpoint, Some(cp));
+    assert_eq!(slot_payload, payload);
+
+    // 3. Undo/redo history: bare `read_seq`, `read_redo_seq`, and `read_newest`
+    //    must refuse, while `*_with_meta` preserves the exact 340-byte checkpoint.
+    let mut ring = UndoRing::open_with_policy(tmp.path().join("undo"), ROM, policy);
+    let pushed = ring.push(ext_meta.clone(), payload).expect("push undo entry");
+    assert!(matches!(
+        ring.read_seq(pushed.seq),
+        Err(StateFileError::ExtensionMetadataRequired)
+    ));
+    assert!(matches!(
+        ring.read_newest(),
+        Err(StateFileError::ExtensionMetadataRequired)
+    ));
+    let (seq_meta, seq_payload) = ring
+        .read_seq_with_meta(pushed.seq)
+        .expect("read_seq_with_meta preserves checkpoint");
+    assert_eq!(seq_meta.extension_checkpoint, Some(cp));
+    assert_eq!(seq_payload, payload);
+    let (newest_entry, newest_meta, newest_payload) = ring
+        .read_newest_with_meta()
+        .expect("read_newest_with_meta preserves checkpoint");
+    assert_eq!(newest_entry.seq, pushed.seq);
+    assert_eq!(newest_meta.extension_checkpoint, Some(cp));
+    assert_eq!(newest_payload, payload);
+
+    // Also verify a redo file directly via `read_redo_seq` vs `read_redo_seq_with_meta`.
+    std::fs::write(ring.redo_path_for(99), &encoded).unwrap();
+    assert!(matches!(
+        ring.read_redo_seq(99),
+        Err(StateFileError::ExtensionMetadataRequired)
+    ));
+    let (redo_meta, redo_payload) = ring
+        .read_redo_seq_with_meta(99)
+        .expect("read_redo_seq_with_meta preserves checkpoint");
+    assert_eq!(redo_meta.extension_checkpoint, Some(cp));
+    assert_eq!(redo_payload, payload);
+}

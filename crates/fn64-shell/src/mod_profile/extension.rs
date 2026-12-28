@@ -555,20 +555,25 @@ pub(super) fn resolve_extension(
             }
         }
 
-        // Validate host-confirmed data ranges covering every declared cell.
-        let range_evidence_digest = compute_extension_ranges_digest(confirmed_data_ranges)
-            .map_err(|err| ModProfileError::Extension {
+        // Validate all supplied host classifications first (rejecting malformed
+        // or overlapping host metadata), then scope the range evidence digest
+        // and installed range table strictly to the deduplicated ranges
+        // covering granted cells (empty array when no cells are declared).
+        let _ = compute_extension_ranges_digest(confirmed_data_ranges).map_err(|err| {
+            ModProfileError::Extension {
                 package: pkg.clone(),
                 path: path_str.clone(),
                 detail: err.to_string(),
-            })?;
+            }
+        })?;
+        let mut covering_set: BTreeSet<HostConfirmedDataRange> = BTreeSet::new();
         for cell in &decl.cells {
             let start = cell.address.physical();
             let end = cell.address.end_physical(cell.width);
-            if !confirmed_data_ranges
+            let Some(matched) = confirmed_data_ranges
                 .iter()
-                .any(|range| range.contains_span(start, end))
-            {
+                .find(|range| range.contains_span(start, end))
+            else {
                 return Err(ModProfileError::Extension {
                     package: pkg.clone(),
                     path: path_str.clone(),
@@ -577,8 +582,17 @@ pub(super) fn resolve_extension(
                         cell.id
                     ),
                 });
-            }
+            };
+            covering_set.insert(matched.clone());
         }
+        let covering_ranges: Vec<HostConfirmedDataRange> = covering_set.into_iter().collect();
+        let range_evidence_digest = compute_extension_ranges_digest(&covering_ranges).map_err(
+            |err| ModProfileError::Extension {
+                package: pkg.clone(),
+                path: path_str.clone(),
+                detail: err.to_string(),
+            },
+        )?;
 
         // Read the module binary ONCE from the pinned manifest directory handle.
         let bytes =
@@ -667,7 +681,7 @@ pub(super) fn resolve_extension(
             allow_effect_write: host_grants.effect_write,
             cells: driver_cells,
             effects: driver_effects,
-            confirmed_data_ranges: confirmed_data_ranges.to_vec(),
+            confirmed_data_ranges: covering_ranges,
         };
 
         let cell_spans = decl

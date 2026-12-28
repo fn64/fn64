@@ -667,6 +667,9 @@ pub fn validate_checkpoint_for_live(
         if slot.in_event {
             return Err(ExtensionError::ReentrancyNotAllowed);
         }
+        if let Some(fault) = slot.last_fault.clone() {
+            return Err(ExtensionError::RuntimeFault(fault));
+        }
         let Some(ext) = slot.active.as_ref() else {
             return Err(ExtensionError::NotInstalled);
         };
@@ -713,6 +716,11 @@ impl EventCheckout {
             let mut slot = cell.borrow_mut();
             if slot.in_event {
                 return Err(ExtensionError::ReentrancyNotAllowed);
+            }
+            // Terminal fault latch: once any event faults, refuse all
+            // subsequent events fail-closed until session teardown/reinstall.
+            if let Some(fault) = slot.last_fault.clone() {
+                return Err(ExtensionError::RuntimeFault(fault));
             }
             let Some(ext) = slot.active.take() else {
                 return Ok(None);

@@ -1801,14 +1801,14 @@ effects = []
             fn64_abi::extension::HostConfirmedDataRange::try_new(0x10_0000, 0x10_1000, "test-data")
                 .unwrap();
         let resolved_cell = resolve_mod_profile_with_ranges(
-            m_cell,
+            m_cell.clone(),
             tmp.path(),
             &tmp.path().join("base.z64"),
             &tmp.path().join("profile.toml"),
-            src,
+            src.clone(),
             &outer,
             RenderBackendKind::Wgpu,
-            &[range],
+            &[range.clone()],
             synthetic_discover(CartridgeSaveChip::None, TvType::Ntsc),
         )
         .expect("cells inside host-confirmed data ranges resolve cleanly");
@@ -1820,5 +1820,90 @@ effects = []
             resolved_cell.receipt_sha256, resolved.receipt_sha256,
             "changing E must change v2 R"
         );
+
+        // B3: Unrelated host classifications MUST NOT perturb range_evidence_digest,
+        // E, S, or R for either observation-only (no cells -> empty range list) or
+        // cell-bearing extensions.
+        let unrelated_range =
+            fn64_abi::extension::HostConfirmedDataRange::try_new(0x20_0000, 0x20_1000, "other")
+                .unwrap();
+
+        let obs_manifest = parse_manifest_bytes(v2_manifest_text.as_bytes()).unwrap();
+        let obs_with_unrelated = resolve_mod_profile_with_ranges(
+            obs_manifest,
+            tmp.path(),
+            &tmp.path().join("base.z64"),
+            &tmp.path().join("profile.toml"),
+            src.clone(),
+            &outer,
+            RenderBackendKind::Wgpu,
+            &[range.clone(), unrelated_range.clone()],
+            synthetic_discover(CartridgeSaveChip::None, TvType::Ntsc),
+        )
+        .expect("observation-only module resolves with extra host ranges");
+        let empty_ranges_digest =
+            fn64_abi::extension::compute_extension_ranges_digest(&[]).unwrap();
+        assert_eq!(
+            obs_with_unrelated
+                .extension
+                .as_ref()
+                .unwrap()
+                .range_evidence_digest,
+            empty_ranges_digest,
+            "observation-only module without cells must hash an empty range list"
+        );
+        assert!(
+            obs_with_unrelated
+                .extension
+                .as_ref()
+                .unwrap()
+                .driver_config
+                .confirmed_data_ranges
+                .is_empty()
+        );
+        assert_eq!(obs_with_unrelated.extension_digest, resolved.extension_digest);
+        assert_eq!(obs_with_unrelated.sim_policy_sha256, resolved.sim_policy_sha256);
+        assert_eq!(obs_with_unrelated.receipt_sha256, resolved.receipt_sha256);
+
+        let cell_with_unrelated = resolve_mod_profile_with_ranges(
+            m_cell,
+            tmp.path(),
+            &tmp.path().join("base.z64"),
+            &tmp.path().join("profile.toml"),
+            src,
+            &outer,
+            RenderBackendKind::Wgpu,
+            &[range.clone(), unrelated_range],
+            synthetic_discover(CartridgeSaveChip::None, TvType::Ntsc),
+        )
+        .expect("cell-bearing module resolves with unrelated host range");
+        assert_eq!(
+            cell_with_unrelated
+                .extension
+                .as_ref()
+                .unwrap()
+                .range_evidence_digest,
+            resolved_cell
+                .extension
+                .as_ref()
+                .unwrap()
+                .range_evidence_digest,
+            "unrelated host classification must not perturb range_evidence_digest"
+        );
+        assert_eq!(
+            cell_with_unrelated
+                .extension
+                .as_ref()
+                .unwrap()
+                .driver_config
+                .confirmed_data_ranges,
+            vec![range]
+        );
+        assert_eq!(cell_with_unrelated.extension_digest, resolved_cell.extension_digest);
+        assert_eq!(
+            cell_with_unrelated.sim_policy_sha256,
+            resolved_cell.sim_policy_sha256
+        );
+        assert_eq!(cell_with_unrelated.receipt_sha256, resolved_cell.receipt_sha256);
     }
 }

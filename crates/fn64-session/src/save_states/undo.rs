@@ -517,8 +517,9 @@ impl UndoRing {
         Ok(entry)
     }
 
-    /// Read and decode the newest *intact* entry in the undo stack, skipping
-    /// any newer damaged entry without deleting it from disk.
+    /// Read and decode the newest *intact* entry in the undo stack without
+    /// metadata. Refuses entries carrying a WASM extension checkpoint; use
+    /// [`Self::read_newest_with_meta`] when extension checkpoints are present.
     pub fn read_newest(&self) -> Result<(UndoEntry, Vec<u8>), StateFileError> {
         if self.undo_entries.is_empty() {
             return Err(StateFileError::Empty);
@@ -527,6 +528,23 @@ impl UndoRing {
         for entry in self.entries().rev() {
             match self.read_seq(entry.seq) {
                 Ok(payload) => return Ok((entry.clone(), payload)),
+                Err(error @ StateFileError::ExtensionMetadataRequired) => return Err(error),
+                Err(error) => last_err = error,
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Read and decode the newest *intact* entry in the undo stack, preserving
+    /// its full [`SlotMeta`] including any bit-6 WASM extension checkpoint.
+    pub fn read_newest_with_meta(&self) -> Result<(UndoEntry, SlotMeta, Vec<u8>), StateFileError> {
+        if self.undo_entries.is_empty() {
+            return Err(StateFileError::Empty);
+        }
+        let mut last_err = StateFileError::Empty;
+        for entry in self.entries().rev() {
+            match self.read_seq_with_meta(entry.seq) {
+                Ok((meta, payload)) => return Ok((entry.clone(), meta, payload)),
                 Err(error) => last_err = error,
             }
         }
@@ -534,19 +552,42 @@ impl UndoRing {
     }
 
     /// Read the raw session payload for an undo entry sequence number.
+    /// Refuses entries carrying a WASM extension checkpoint.
     pub fn read_seq(&self, seq: u64) -> Result<Vec<u8>, StateFileError> {
         self.read_kind_seq(StackKind::Undo, seq)
     }
 
+    /// Read the full metadata and payload for an undo entry sequence number.
+    pub fn read_seq_with_meta(&self, seq: u64) -> Result<(SlotMeta, Vec<u8>), StateFileError> {
+        self.read_kind_seq_with_meta(StackKind::Undo, seq)
+    }
+
     /// Read the raw session payload for a redo entry sequence number.
+    /// Refuses entries carrying a WASM extension checkpoint.
     pub fn read_redo_seq(&self, seq: u64) -> Result<Vec<u8>, StateFileError> {
         self.read_kind_seq(StackKind::Redo, seq)
     }
 
+    /// Read the full metadata and payload for a redo entry sequence number.
+    pub fn read_redo_seq_with_meta(&self, seq: u64) -> Result<(SlotMeta, Vec<u8>), StateFileError> {
+        self.read_kind_seq_with_meta(StackKind::Redo, seq)
+    }
+
     fn read_kind_seq(&self, kind: StackKind, seq: u64) -> Result<Vec<u8>, StateFileError> {
-        let bytes = self.read_entry_bytes(kind, seq)?;
-        let (_, payload) = decode_file_with_meta(self.rom_sha256, &bytes)?;
+        let (meta, payload) = self.read_kind_seq_with_meta(kind, seq)?;
+        if meta.extension_checkpoint.is_some() {
+            return Err(StateFileError::ExtensionMetadataRequired);
+        }
         Ok(payload)
+    }
+
+    fn read_kind_seq_with_meta(
+        &self,
+        kind: StackKind,
+        seq: u64,
+    ) -> Result<(SlotMeta, Vec<u8>), StateFileError> {
+        let bytes = self.read_entry_bytes(kind, seq)?;
+        decode_file_with_meta(self.rom_sha256, &bytes)
     }
 
     fn read_entry_bytes(&self, kind: StackKind, seq: u64) -> Result<Vec<u8>, StateFileError> {

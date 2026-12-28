@@ -552,6 +552,8 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
         return;
     }
     let mut executed_reads = fn64_runtime::ControllerPortSet::empty();
+    let collect_extension_polls =
+        !input.is_boot_capture() && crate::extension::has_installed_extension();
     let mut poll_pads = [0u64; 4];
     let mut port = 0usize;
     let mut cursor = 0usize;
@@ -658,7 +660,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                             },
                         };
                         pif_ram[rx_off..next].copy_from_slice(&response);
-                        if !input.is_boot_capture() {
+                        if collect_extension_polls {
                             poll_pads[port] =
                                 (1u64 << 32) | u64::from(u32::from_be_bytes(response));
                         }
@@ -1020,7 +1022,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
         u64::from(executed_reads.bits().count_ones()),
     );
     commit_authoritative_poll(executed_reads, now);
-    if !executed_reads.is_empty() {
+    if collect_extension_polls && !executed_reads.is_empty() {
         observations
             .committed_polls
             .push(CommittedControllerPollObservation {
