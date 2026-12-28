@@ -6,9 +6,9 @@
 //! another poll changes every later digest.
 
 use fn64_net::room::{
-    BootSave, ChatText, GameHost, GameRef, GameTitle, Hex, Invite, MatchOutcome, MatchPhase,
-    RomStatus, RoomClient, RoomCommand, RoomConfig, RoomLinkClient, RoomTarget, RoomView,
-    RunnerSpec, SaveKind, Seat, StartBlock,
+    BootSave, ChatText, ENVELOPE_MAGIC, GameHost, GameRef, GameTitle, Hex, Invite,
+    MAX_CONTROL_BYTES, MatchOutcome, MatchPhase, RomStatus, RoomClient, RoomCommand, RoomConfig,
+    RoomLinkClient, RoomMessage, RoomTarget, RoomView, RunnerSpec, SaveKind, Seat, StartBlock,
 };
 use fn64_net::{IdentityField, SaveTypeMode, SemanticIdentity};
 use fn64_relay_local::{
@@ -28,7 +28,6 @@ use fn64_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::net::UdpSocket;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
@@ -360,17 +359,10 @@ fn party(polls: u64, policies: &[u8], profile: FaultProfile) -> (Party, FaultPro
         dir.path(),
     )];
     until("the room", SOON, || members[0].view().is_open());
-    for id in 1..policies.len() {
+    for (id, &policy) in policies.iter().enumerate().skip(1) {
         let invite = Invite::parse(&members[0].view().invite).unwrap();
         let join = RoomTarget::Join(invite);
-        members.push(Member::open(
-            &url,
-            join,
-            polls,
-            policies[id],
-            id,
-            dir.path(),
-        ));
+        members.push(Member::open(&url, join, polls, policy, id, dir.path()));
         until("everyone to see the newcomer", SOON, || {
             members
                 .iter()
@@ -572,9 +564,9 @@ fn killing_the_hosts_runner_costs_only_its_seat() {
 }
 
 /// Join straight at the relay, ahead of the news of it, which reaches the
-/// playing members through the slow proxy. Returns the ID and every kind of
-/// room message that arrived within `watch`.
-fn eavesdrop(party: &Party, watch: Duration) -> (WsRelayTransport, BTreeMap<u8, usize>) {
+/// playing members through the slow proxy. Returns the connection and every
+/// raw payload that arrived within `watch`.
+fn eavesdrop(party: &Party, watch: Duration) -> (WsRelayTransport, Vec<Vec<u8>>) {
     let invite = Invite::parse(&party.members[0].view().invite).unwrap();
     let mut joined = None;
     until("a free place", SOON, || {
@@ -586,22 +578,42 @@ fn eavesdrop(party: &Party, watch: Duration) -> (WsRelayTransport, BTreeMap<u8, 
         joined.is_some()
     });
     let mut newcomer = joined.unwrap();
-    let mut kinds = BTreeMap::new();
+    let mut payloads = Vec::new();
     let deadline = Instant::now() + watch;
     while Instant::now() < deadline {
         match newcomer.try_event().unwrap() {
-            // "FN6R", the version, then the kind.
-            Some(RelayEvent::Data { payload, .. }) => *kinds.entry(payload[5]).or_default() += 1,
+            Some(RelayEvent::Data { payload, .. }) => payloads.push(payload),
             Some(_) => {}
             None => std::thread::sleep(Duration::from_millis(1)),
         }
     }
-    (newcomer, kinds)
+    (newcomer, payloads)
+}
+
+fn assert_encrypted_control_only(payloads: &[Vec<u8>]) {
+    for payload in payloads {
+        // Every frame crossing the relay is AEAD-encrypted (`FN6E\x01`), never plaintext `FN6R\x01`.
+        assert!(
+            payload.starts_with(&ENVELOPE_MAGIC),
+            "unexpected non-AEAD payload: {:?}",
+            &payload[..payload.len().min(12)]
+        );
+        assert!(
+            RoomMessage::decode(payload).is_err(),
+            "plaintext RoomMessage leaked across relay"
+        );
+        // Broadcast control frames (including SeatDrop held-input history) stay
+        // within the bounded control ceiling + AEAD overhead; no 32 KiB+ saves leak.
+        assert!(
+            payload.len() <= MAX_CONTROL_BYTES + 64,
+            "unexpected bulk payload of {} bytes reached eavesdropper",
+            payload.len()
+        );
+    }
 }
 
 #[test]
 fn nobody_who_joins_mid_match_receives_match_data() {
-    const CONTROL: u8 = 1;
     let slow = FaultProfile {
         base_delay_ms: 100,
         ..FaultProfile::default()
@@ -611,8 +623,8 @@ fn nobody_who_joins_mid_match_receives_match_data() {
     until("play to begin", SOON, || {
         party.members[0].polls_so_far() > 60
     });
-    let (_fourth, kinds) = eavesdrop(&party, Duration::from_secs(1));
-    assert!(kinds.keys().all(|&kind| kind == CONTROL), "{kinds:?}");
+    let (_fourth, payloads) = eavesdrop(&party, Duration::from_secs(1));
+    assert_encrypted_control_only(&payloads);
 
     // A player leaves the full room; the others are still sending to it when
     // the next newcomer takes its place.
@@ -629,8 +641,8 @@ fn nobody_who_joins_mid_match_receives_match_data() {
         _dir,
     };
     let leaving = std::thread::spawn(move || drop(left));
-    let (fifth, kinds) = eavesdrop(&party, Duration::from_secs(1));
-    assert!(kinds.keys().all(|&kind| kind == CONTROL), "{kinds:?}");
+    let (fifth, payloads) = eavesdrop(&party, Duration::from_secs(1));
+    assert_encrypted_control_only(&payloads);
     assert_eq!(fifth.local_peer_id(), 4);
     leaving.join().unwrap();
     let before = party.members[0].polls_so_far();

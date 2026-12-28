@@ -615,15 +615,48 @@ lowest free seat. Guests ask for changes; only the host's roster and match messa
 and the relay stamps every message with its real sender. If the host's app leaves, the room closes.
 Seats are fixed from the proposal of a match to its end.
 
+Room protocol version is `ROOM_PROTOCOL_VERSION = 3`. Hosts also enforce room moderation:
+
+- **Mute chat (`RoomCommand::SetPeerChatMuted`):** Host toggles `MemberView.chat_muted` (also
+  exported as `PeerView`) in the authoritative `Roster`. Muted guests are blocked from sending chat
+  locally, and every peer drops incoming chat frames from a muted sender fail-closed.
+- **Kick (`RoomCommand::KickPeer`):** Host sends a host-authenticated `0xF6 0x05` control frame to
+  the relay. The relay notifies the target (`0xF6 0x07 0x01`), closes its WebSocket with `4001`
+  (`kicked_by_host`), immediately tombstones the socket so late frames are dropped, frees the seat,
+  and notifies remaining peers (`0xF6 0x03`). Mid-match kicks follow the deterministic
+  `SeatFreeze`/`SeatFrozen`/`SeatDrop` path (`GoneReason::Kicked`). Kicked peers may rejoin later.
+- **Ban (`RoomCommand::BanPeer`):** Same immediate eviction and tombstoning (`0xF6 0x06`, WS `4003`
+  `banned_from_room`), plus room-scoped persistence of the target's normalized IP bucket and
+  optional `X-Fn64-Client-Id` in the relay Durable Object across hibernation. Subsequent join
+  attempts are rejected with HTTP `403` (`banned_from_room`) until the room closes.
+- **Fail-closed guest rejection:** Guests attempting moderation commands are rejected in both
+  `RoomService` (zero outputs) and the relay (closes offending guest socket with WS `1008`).
+
 ### What members send
 
-A message is `FN6R`, version byte `1`, a kind byte and a body:
+Inside the encrypted envelope, a `RoomMessage` is `FN6R`, version byte `1`, a kind byte and a body:
 
 | Kind | Message | Body |
 | --- | --- | --- |
 | 1 | Control | JSON of at most 16 KiB. Unknown types and unknown fields are refused |
 | 2 | Match frame | Match ID, then the sender's pads by poll and its state digests by poll |
 | 3 | Boot save | Match ID, save kind, and exactly 512, 2,048, 32,768 or 131,072 bytes (cartridge) or 32,768 bytes (Controller Pak) |
+
+Every `RoomMessage` (control, chat, match frames, and boot saves) is encrypted and authenticated
+end-to-end with **ChaCha20-Poly1305 AEAD** inside an `FN6E\x01` envelope before crossing the relay,
+keeping the relay strictly ciphertext-blind and game-blind:
+
+- The host generates a fresh random 256-bit `room_key` at epoch `1`.
+- Each guest completes an ephemeral **X25519** key exchange (`KeyHello` / `KeyGrant`) with the host;
+  HKDF-SHA256 binds the pairwise wrap key to `room_code`, `join_key`, `guest_id`, and both handshake
+  nonces, and wraps `room_key` under ChaCha20-Poly1305.
+- Each `(epoch, sender_id)` derives a distinct 256-bit directional sender subkey via HKDF-SHA256,
+  paired with a 96-bit nonce `[epoch_le(4) || counter_le(8)]` (`counter >= 1`, strictly monotonic
+  per sender) and AAD binding `room_code`, `sender_id`, `epoch`, and `counter`. Plaintext `FN6R\x01`
+  frames, tampered bytes, spoofed sender IDs, and replayed counters are rejected fail-closed.
+- When the host kicks or bans a peer, `RoomCipher::rotate_room_key()` installs `epoch + 1` with a
+  fresh `room_key` distributed to remaining peers over their pairwise keys while retaining the prior
+  epoch briefly for in-flight lockstep frames from surviving peers.
 
 **No message carries a ROM, a patch, generated code or an asset.** A room names its game by SHA-256,
 header game code and title. Each app looks for that game in its own library and reports one of: has
@@ -669,12 +702,19 @@ runner sees either the agreed digest or a differing one, and in that case stops 
 `Desync` then ends the match for everyone. With three or more players it names the one whose game
 differs from all the others.
 
-A player who quits, crashes or goes silent for 8 seconds is dropped:
+A player who quits, crashes, is kicked/banned, goes silent for 8 seconds, or stalls the lockstep
+input window past `STALL_EVICT_LIMIT` (10 seconds, even while continuing to answer `Ping`/`Pong`
+keepalives) is dropped:
 
 1. `SeatFreeze`: the others stop accepting that player's input.
 2. `SeatFrozen`: each reports what it holds from the player.
 3. `SeatDrop`: the host picks the first poll that nobody holds input for and sends the input some
    members missed. From that poll on the port reads as an idle controller.
+
+While a seated peer blocks `next_remote_input` past `STALL_GRACE` (1.5 seconds), `RoomView.stall`
+exposes `StallAttribution` (`poll`, `members`, `stalled_ms`, `evict_in_ms`, `paused`) and marks
+`MemberView.stalled = true` so the HUD clearly attributes the stall (`RoomView::explain_stall()`)
+until the peer recovers or is evicted at `STALL_EVICT_LIMIT` (`GoneReason::Stalled`).
 
 All survivors thus run the same input sequence, even if the player's last frame reached only one of
 them. This also applies when the host's own game crashes.
@@ -689,9 +729,11 @@ only its link contains: `fn64://room/<CODE>?key=<KEY>&relay=<URL>`. The Join fie
 link. Creating a room is capped at 30 per ten minutes per IP bucket (`429`), and relays with
 `CREATE_POW_BITS > 0` (16 bits on the public Worker) return `428` so `WsRelayTransport` silently
 fetches a single-use `GET /challenge` nonce and retries with `X-Fn64-Pow` (~20–50 ms, no CAPTCHA
-UI). A second connection as host without the host secret gets `403`, and 20 failed joins from one
-IP address within ten minutes get `429`. `infra/fn64-relay/README.md` lists the relay's requests and
-limits. `wss://` connections use rustls and the system's root certificates.
+UI). A second connection as host without the host secret gets `403`, banned peers get `403`
+(`banned_from_room`) for the lifetime of the room, and 20 failed joins from one IP address within
+ten minutes get `429`. `infra/fn64-relay/README.md` lists the relay's requests, limits, and the
+Cloudflare WAF rate-limiting (`relay.fn64.app/room*`) + billing usage-alert operations runbook.
+`wss://` connections use rustls and the system's root certificates.
 
 ### Room evidence
 

@@ -15,7 +15,7 @@ use crate::ws::{
     write_server_upgrade_accept, write_ws_frame, IncomingServerRequest, WsError, WsFrameReader,
     OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +32,18 @@ pub const CTRL_PEER_LEFT: u8 = 0x03;
 /// Sent once to a room's creator: 6-byte code, then the host secret and the
 /// join key, each with a one-byte length. An empty key means the code suffices.
 pub const CTRL_ROOM_CREATED: u8 = 0x04;
+/// Host -> relay: `[0xF6, 0x05, target_peer_id, secret_len, ...host_secret]`.
+pub const CTRL_KICK_PEER: u8 = 0x05;
+/// Host -> relay: `[0xF6, 0x06, target_peer_id, secret_len, ...host_secret]`.
+pub const CTRL_BAN_PEER: u8 = 0x06;
+/// Relay -> target before closing: `[0xF6, 0x07, REMOVAL_KICKED | REMOVAL_BANNED]`.
+pub const CTRL_REMOVED: u8 = 0x07;
+pub const REMOVAL_KICKED: u8 = 0x01;
+pub const REMOVAL_BANNED: u8 = 0x02;
+pub const WS_CLOSE_KICKED: u16 = 4001;
+pub const WS_CLOSE_BANNED: u16 = 4003;
 pub const BROADCAST_PEER: u8 = 0xFF;
+const MAX_ROOM_BANS: usize = 64;
 
 pub const DEFAULT_MAX_PEERS_PER_ROOM: usize = 4;
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 143_360; // 140 KiB
@@ -196,6 +207,8 @@ struct PeerHandle {
     outbox: SyncSender<(u8, Vec<u8>)>,
     socket: TcpStream,
     ip_bucket: String,
+    client_id: String,
+    tombstoned: Arc<AtomicBool>,
 }
 
 impl PeerHandle {
@@ -207,7 +220,19 @@ impl PeerHandle {
     }
 
     fn disconnect(&self) {
+        self.tombstoned.store(true, Ordering::Release);
         let _ = self.socket.shutdown(std::net::Shutdown::Both);
+    }
+
+    fn close_with_reason(&self, code: u16, reason: &str) {
+        self.tombstoned.store(true, Ordering::Release);
+        let mut close_payload = Vec::with_capacity(2 + reason.len());
+        close_payload.extend_from_slice(&code.to_be_bytes());
+        close_payload.extend_from_slice(reason.as_bytes());
+        self.send(OPCODE_CLOSE, &close_payload);
+        // Stop accepting further inbound frames immediately while allowing the
+        // writer thread to flush CTRL_REMOVED + OPCODE_CLOSE cleanly.
+        let _ = self.socket.shutdown(std::net::Shutdown::Read);
     }
 }
 
@@ -226,6 +251,8 @@ struct RoomState {
     /// Empty when the room code alone admits a guest.
     join_key: String,
     peers: HashMap<u8, PeerHandle>,
+    banned_ip_buckets: HashSet<String>,
+    banned_client_ids: HashSet<String>,
     last_guest_id: u8,
     last_activity: Instant,
 }
@@ -366,7 +393,12 @@ impl RelayState {
     }
 
     /// Decide whether a connection may enter, and as which peer.
-    fn admit(&mut self, entry: &RoomEntryRequest, ip_bucket: &str) -> Result<(String, u8), Refusal> {
+    fn admit(
+        &mut self,
+        entry: &RoomEntryRequest,
+        ip_bucket: &str,
+        client_id: &str,
+    ) -> Result<(String, u8), Refusal> {
         let connections = self.ip_counts.get(ip_bucket).copied().unwrap_or(0);
         if connections >= self.config.max_conns_per_ip {
             return Err(Refusal::new(429, "Per-IP cap exceeded"));
@@ -392,6 +424,12 @@ impl RelayState {
                 return Err(Refusal::new(409, "Room already has a host"));
             }
             Some(_) if host => return Ok((code.clone(), 0)),
+            Some(room)
+                if room.banned_ip_buckets.contains(ip_bucket)
+                    || (!client_id.is_empty() && room.banned_client_ids.contains(client_id)) =>
+            {
+                Refusal::new(403, "banned_from_room")
+            }
             Some(room) if !room.join_key.is_empty() && !secrets_match(&room.join_key, secret) => {
                 Refusal::new(403, "Join key required")
             }
@@ -467,6 +505,8 @@ impl RelayState {
             host_secret: random_secret(),
             join_key: if private { random_secret() } else { String::new() },
             peers: HashMap::new(),
+            banned_ip_buckets: HashSet::new(),
+            banned_client_ids: HashSet::new(),
             last_guest_id: 0,
             last_activity: self.clock.now(),
         };
@@ -482,6 +522,7 @@ impl RelayState {
         let Some(peer) = room.peers.remove(&peer_id) else {
             return;
         };
+        peer.tombstoned.store(true, Ordering::Release);
         decrement_ip(&mut self.ip_counts, &peer.ip_bucket);
         for remaining in room.peers.values() {
             remaining.send(OPCODE_BINARY, &[CTRL_MAGIC, CTRL_PEER_LEFT, peer_id]);
@@ -489,6 +530,64 @@ impl RelayState {
         if room.peers.is_empty() {
             self.rooms.remove(code);
         }
+    }
+
+    /// Host-only moderation (`CTRL_KICK_PEER` / `CTRL_BAN_PEER`).
+    /// Returns `false` if the sender failed authority/framing checks and must be closed fail-closed.
+    fn moderate_peer(&mut self, code: &str, sender_id: u8, payload: &[u8]) -> bool {
+        if payload.len() < 4 {
+            return false;
+        }
+        let opcode = payload[1];
+        let is_ban = opcode == CTRL_BAN_PEER;
+        if opcode != CTRL_KICK_PEER && !is_ban {
+            return false;
+        }
+        let target_id = payload[2];
+        let secret_len = usize::from(payload[3]);
+        if payload.len() != 4 + secret_len {
+            return false;
+        }
+        let Ok(offered_secret) = std::str::from_utf8(&payload[4..]) else {
+            return false;
+        };
+        let active_at = self.clock.now();
+        let Some(room) = self.rooms.get_mut(code) else {
+            return false;
+        };
+        if sender_id != 0 || !secrets_match(&room.host_secret, offered_secret) {
+            return false;
+        }
+        room.last_activity = active_at;
+        if target_id == 0 || target_id == BROADCAST_PEER {
+            return true;
+        }
+        let Some(target) = room.peers.remove(&target_id) else {
+            return true;
+        };
+        if is_ban {
+            if room.banned_ip_buckets.len() < MAX_ROOM_BANS {
+                room.banned_ip_buckets.insert(target.ip_bucket.clone());
+            }
+            if !target.client_id.is_empty() && room.banned_client_ids.len() < MAX_ROOM_BANS {
+                room.banned_client_ids.insert(target.client_id.clone());
+            }
+        }
+        let (notice_code, ws_code, reason) = if is_ban {
+            (REMOVAL_BANNED, WS_CLOSE_BANNED, "banned_from_room")
+        } else {
+            (REMOVAL_KICKED, WS_CLOSE_KICKED, "kicked_by_host")
+        };
+        target.send(OPCODE_BINARY, &[CTRL_MAGIC, CTRL_REMOVED, notice_code]);
+        target.close_with_reason(ws_code, reason);
+        decrement_ip(&mut self.ip_counts, &target.ip_bucket);
+        for remaining in room.peers.values() {
+            remaining.send(OPCODE_BINARY, &[CTRL_MAGIC, CTRL_PEER_LEFT, target_id]);
+        }
+        if room.peers.is_empty() {
+            self.rooms.remove(code);
+        }
+        true
     }
 
     fn close_all(&mut self) {
@@ -783,6 +882,11 @@ fn handle_connection(
             return;
         }
     };
+    let client_id = upgrade.client_id.unwrap_or_default();
+    if !is_valid_token(&client_id) {
+        write_http_error(&mut stream, 400, "Bad Request", "Invalid client id");
+        return;
+    }
     let entry = match parse_entry(&upgrade.path_and_query, upgrade.secret, upgrade.pow) {
         Ok(entry) => entry,
         Err(refusal) => {
@@ -803,7 +907,7 @@ fn handle_connection(
         return;
     };
 
-    let (room_code, peer_id, outbox, max_payload, max_msgs_per_sec) = {
+    let (room_code, peer_id, outbox, tombstoned, max_payload, max_msgs_per_sec) = {
         let mut guard = state.lock().unwrap();
         guard.evict_idle_rooms();
         let ip_bucket = resolve_ip_bucket(
@@ -811,7 +915,7 @@ fn handle_connection(
             guard.config.trust_forwarded_for,
             peer_addr,
         );
-        let admitted = guard.admit(&entry, &ip_bucket);
+        let admitted = guard.admit(&entry, &ip_bucket, &client_id);
         let (room_code, peer_id) = match admitted {
             Ok(admitted) => admitted,
             Err(refusal) => {
@@ -843,10 +947,13 @@ fn handle_connection(
         // joins, departures and data in one order, and a reused peer ID never
         // joins before its previous holder has left.
         let (outbox, queue) = sync_channel(PEER_QUEUE);
+        let tombstoned = Arc::new(AtomicBool::new(false));
         let peer = PeerHandle {
             outbox: outbox.clone(),
             socket,
             ip_bucket,
+            client_id,
+            tombstoned: Arc::clone(&tombstoned),
         };
         peer.send(OPCODE_BINARY, &[CTRL_MAGIC, CTRL_ASSIGN_ID, peer_id]);
         if matches!(entry, RoomEntryRequest::Create { .. }) {
@@ -870,7 +977,7 @@ fn handle_connection(
                 write_outbox(writer, queue);
             }
         });
-        (room_code, peer_id, outbox, max_payload, max_msgs)
+        (room_code, peer_id, outbox, tombstoned, max_payload, max_msgs)
     };
 
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
@@ -878,9 +985,12 @@ fn handle_connection(
     let mut window_msgs: u32 = 0;
     let mut frames = WsFrameReader::new(stream, max_payload);
 
-    while !stop.load(Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) && !tombstoned.load(Ordering::Acquire) {
         match frames.next_frame() {
             Ok((OPCODE_BINARY, mut payload)) => {
+                if tombstoned.load(Ordering::Acquire) {
+                    break;
+                }
                 let now = Instant::now();
                 if now.saturating_duration_since(window_start) >= Duration::from_secs(1) {
                     window_start = now;
@@ -891,15 +1001,43 @@ fn handle_connection(
                     let _ = outbox.try_send((OPCODE_CLOSE, 1008u16.to_be_bytes().to_vec()));
                     break;
                 }
-                if payload.len() < 2 || payload[0] != DATA_MAGIC {
+                if payload.len() < 2 {
+                    break;
+                }
+                if payload[0] == CTRL_MAGIC {
+                    let ok = {
+                        let mut guard = state.lock().unwrap();
+                        if tombstoned.load(Ordering::Acquire) {
+                            false
+                        } else {
+                            guard.moderate_peer(&room_code, peer_id, &payload)
+                        }
+                    };
+                    if !ok {
+                        let mut close = 1008u16.to_be_bytes().to_vec();
+                        close.extend_from_slice(b"host authority required");
+                        let _ = outbox.try_send((OPCODE_CLOSE, close));
+                        break;
+                    }
+                    continue;
+                }
+                if payload[0] != DATA_MAGIC {
                     break;
                 }
                 let dest = std::mem::replace(&mut payload[1], peer_id);
                 let mut guard = state.lock().unwrap();
+                // Tombstone check under the lock guarantees a kicked/banned
+                // peer can never forward a post-kick frame.
+                if tombstoned.load(Ordering::Acquire) {
+                    break;
+                }
                 let active_at = guard.clock.now();
                 let Some(room) = guard.rooms.get_mut(&room_code) else {
                     break;
                 };
+                if !room.peers.contains_key(&peer_id) {
+                    break;
+                }
                 room.last_activity = active_at;
                 for (&id, peer) in &room.peers {
                     if id != peer_id && (dest == BROADCAST_PEER || dest == id) {

@@ -1,13 +1,19 @@
 //! The room supervisor: one thread that owns the relay connection and, during
 //! a match, the runner process.
 
+use super::crypto::{CryptoEvent, RoomCipher};
 use super::invite::Invite;
 use super::link::RoomLinkServer;
-use super::message::{BootSave, Hex, MatchPlan, MemberId, MemberName, RomStatus, RoomMessage};
+use super::message::{
+    BootSave, Hex, MatchPlan, MemberId, MemberName, ROOM_PROTOCOL_VERSION, RomStatus, RoomMessage,
+};
 use super::runner::{RunnerEvent, RunnerPort, RunnerSpec};
 use super::service::{Output, RoomCommand, RoomService, RunnerExit};
 use super::view::{RoomStatus, RoomView};
-use fn64_relay_local::{NetplayTransport, RelayEvent, RoomEntry, TransportError, WsRelayTransport};
+use fn64_relay_local::{
+    NetplayTransport, RelayEvent, RemovalReason, RoomEntry, TransportError, WsRelayTransport,
+};
+use std::collections::VecDeque;
 use std::io;
 use std::process::Child;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -22,6 +28,8 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(5);
 const VIEW_INTERVAL: Duration = Duration::from_millis(30);
 /// How long a runner may take to exit after its match ends.
 const STOP_GRACE: Duration = Duration::from_secs(3);
+/// Maximum outbound messages queued on a guest while awaiting the X25519 key grant.
+const MAX_PENDING_OUTBOUND: usize = 64;
 
 pub enum RoomTarget {
     /// Host a new room. A `private` one opens only with its invite link.
@@ -61,10 +69,26 @@ pub struct RoomClient {
     thread: Option<JoinHandle<()>>,
 }
 
+/// Alias for [`RoomClient`] used by UI room-supervisor hooks.
+pub type RoomSupervisor = RoomClient;
+
 impl RoomClient {
     /// `changed` runs on the room's thread after each new view.
     pub fn open(
         config: RoomConfig,
+        games: Box<dyn GameHost>,
+        changed: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
+        let mut id_bytes = [0u8; 16];
+        getrandom::fill(&mut id_bytes).map_err(|e| io::Error::other(e.to_string()))?;
+        let client_id = crate::hex(&id_bytes);
+        Self::open_with_client_id(config, Some(client_id), games, changed)
+    }
+
+    /// Same as [`Self::open`], supplying an explicit `X-Fn64-Client-Id` identity token.
+    pub fn open_with_client_id(
+        config: RoomConfig,
+        client_id: Option<String>,
         games: Box<dyn GameHost>,
         changed: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
@@ -81,7 +105,7 @@ impl RoomClient {
         };
         let thread = std::thread::Builder::new()
             .name("fn64-room".into())
-            .spawn(move || run(config, games, &inbox, &publish))?;
+            .spawn(move || run(config, client_id, games, &inbox, &publish))?;
         Ok(Self {
             requests: Some(requests),
             view,
@@ -132,11 +156,12 @@ impl Drop for RoomClient {
 
 fn run(
     config: RoomConfig,
+    client_id: Option<String>,
     games: Box<dyn GameHost>,
     inbox: &Receiver<Request>,
     publish: &dyn Fn(RoomView),
 ) {
-    let (transport, invite) = match enter(&config) {
+    let (mut transport, invite) = match enter(&config, client_id.as_deref()) {
         Ok(entered) => entered,
         Err(error) => {
             return publish(RoomView {
@@ -145,8 +170,38 @@ fn run(
             });
         }
     };
+    let me = MemberId(transport.local_peer_id());
+    let cipher = if me == MemberId::HOST {
+        match RoomCipher::new_host(invite.code.clone(), invite.join_key.clone()) {
+            Ok(cipher) => cipher,
+            Err(error) => {
+                return publish(RoomView {
+                    status: RoomStatus::Closed(format!("Room encryption setup failed: {error}")),
+                    ..RoomView::default()
+                });
+            }
+        }
+    } else {
+        match RoomCipher::new_guest(me, invite.code.clone(), invite.join_key.clone()) {
+            Ok((cipher, hello)) => {
+                if transport.send_to(Some(MemberId::HOST.0), &hello).is_err() {
+                    return publish(RoomView {
+                        status: RoomStatus::Closed("Lost the connection to the relay.".to_owned()),
+                        ..RoomView::default()
+                    });
+                }
+                cipher
+            }
+            Err(error) => {
+                return publish(RoomView {
+                    status: RoomStatus::Closed(format!("Room encryption setup failed: {error}")),
+                    ..RoomView::default()
+                });
+            }
+        }
+    };
     let service = RoomService::new(
-        MemberId(transport.local_peer_id()),
+        me,
         config.name,
         invite.code.clone(),
         invite.link(),
@@ -154,6 +209,8 @@ fn run(
     );
     let mut supervisor = Supervisor {
         transport,
+        cipher,
+        pending_outbound: VecDeque::new(),
         service,
         games,
         runner: None,
@@ -176,11 +233,15 @@ fn run(
     publish(view);
 }
 
-fn enter(config: &RoomConfig) -> Result<(WsRelayTransport, Invite), TransportError> {
+fn enter(
+    config: &RoomConfig,
+    client_id: Option<&str>,
+) -> Result<(WsRelayTransport, Invite), TransportError> {
     match &config.target {
         RoomTarget::Create { private } => {
             let entry = RoomEntry::Create { private: *private };
-            let transport = WsRelayTransport::connect(&config.relay_url, entry)?;
+            let transport =
+                WsRelayTransport::connect_with_client_id(&config.relay_url, entry, client_id)?;
             let room = transport.credentials().ok_or(TransportError::NotAdmitted)?;
             let invite = Invite {
                 code: room.code.clone(),
@@ -195,7 +256,8 @@ fn enter(config: &RoomConfig) -> Result<(WsRelayTransport, Invite), TransportErr
                 code: &invite.code,
                 join_key: invite.join_key.as_deref(),
             };
-            let transport = WsRelayTransport::connect(relay_url, entry)?;
+            let transport =
+                WsRelayTransport::connect_with_client_id(relay_url, entry, client_id)?;
             let invite = Invite {
                 relay_url: Some(relay_url.clone()),
                 ..invite.clone()
@@ -211,7 +273,16 @@ fn refusal(target: &RoomTarget, error: &TransportError) -> String {
             RoomTarget::Create { .. } => {
                 "The relay rejected the room creation proof of work. Try again.".to_owned()
             }
-            RoomTarget::Join(_) => "This room opens only with its invite link.".to_owned(),
+            RoomTarget::Join(_) => {
+                if error
+                    .refused_body()
+                    .is_some_and(|body| body.contains("banned_from_room"))
+                {
+                    "You are banned from this room (banned_from_room).".to_owned()
+                } else {
+                    "This room opens only with its invite link.".to_owned()
+                }
+            }
         },
         Some(404) => "No room has that code. Check it with the host.".to_owned(),
         Some(409) => "The room is full.".to_owned(),
@@ -262,6 +333,8 @@ impl Drop for Runner {
 
 struct Supervisor {
     transport: WsRelayTransport,
+    cipher: RoomCipher,
+    pending_outbound: VecDeque<(Option<MemberId>, Vec<u8>)>,
     service: RoomService,
     games: Box<dyn GameHost>,
     runner: Option<Runner>,
@@ -276,7 +349,9 @@ impl Supervisor {
         self.receive_relay(now);
         self.receive_requests(inbox, now);
         self.pump_runner(now);
-        self.service.tick(now);
+        if self.service.tick(now) {
+            self.mark_changed(now);
+        }
         if now >= self.next_frame {
             self.service.flush_match_frame();
         }
@@ -304,19 +379,67 @@ impl Supervisor {
             };
             match event {
                 RelayEvent::PeerJoined(id) => self.service.peer_joined(MemberId(id), now),
-                RelayEvent::PeerLeft(id) => self.service.peer_left(MemberId(id), now),
-                RelayEvent::Data { from, payload } => match RoomMessage::decode(&payload) {
-                    Ok(message) => {
-                        let is_frame = matches!(message, RoomMessage::Frame { .. });
-                        self.service.receive(MemberId(from), message, now);
-                        if is_frame {
+                RelayEvent::PeerLeft(id) => {
+                    self.cipher.drop_peer(MemberId(id));
+                    self.service.peer_left(MemberId(id), now);
+                }
+                RelayEvent::Removed(RemovalReason::KickedByHost) => {
+                    self.service
+                        .close("You were kicked by the host (kicked_by_host).");
+                }
+                RelayEvent::Removed(RemovalReason::BannedFromRoom) => {
+                    self.service
+                        .close("You were banned from this room (banned_from_room).");
+                }
+                RelayEvent::Data { from, payload } => {
+                    match self.cipher.receive(MemberId(from), &payload) {
+                        Ok(CryptoEvent::SendHandshake { to, bytes }) => {
+                            if self.transport.send_to(Some(to.0), &bytes).is_err()
+                                || self.transport.is_closed()
+                            {
+                                self.service.close("Lost the connection to the relay.");
+                                return;
+                            }
+                            continue;
+                        }
+                        Ok(CryptoEvent::KeyEstablished) => {
+                            self.flush_pending_outbound();
+                            continue;
+                        }
+                        Ok(CryptoEvent::Rekeyed { .. }) => continue,
+                        Ok(CryptoEvent::VersionMismatch { protocol }) => {
+                            self.service.close(&format!(
+                                "The host runs another version of fn64 (room protocol {protocol}, \
+                                 yours is {ROOM_PROTOCOL_VERSION})."
+                            ));
+                        }
+                        Ok(CryptoEvent::Plaintext(plain)) => match RoomMessage::decode(&plain) {
+                            Ok(message) => {
+                                let is_frame = matches!(message, RoomMessage::Frame { .. });
+                                self.service.receive(MemberId(from), message, now);
+                                if is_frame {
+                                    continue;
+                                }
+                            }
+                            Err(error) => eprintln!("[fn64-net] ignoring member {from}: {error}"),
+                        },
+                        Err(error) => {
+                            eprintln!("[fn64-net] ignoring encrypted packet from member {from}: {error}");
                             continue;
                         }
                     }
-                    Err(error) => eprintln!("[fn64-net] ignoring member {from}: {error}"),
-                },
+                }
             }
             self.mark_changed(now);
+        }
+    }
+
+    fn flush_pending_outbound(&mut self) {
+        while let Some((to, plain)) = self.pending_outbound.pop_front() {
+            self.transmit_bytes(to, &plain);
+            if self.service.is_closed() {
+                break;
+            }
         }
     }
 
@@ -408,6 +531,20 @@ impl Supervisor {
                 self.transmit(Some(to), &message);
             }
             Output::Announce(message) => self.transmit(None, &RoomMessage::Control(message)),
+            Output::KickPeer { member } => {
+                if self.transport.kick_peer(member.0).is_err() || self.transport.is_closed() {
+                    self.service.close("Lost the connection to the relay.");
+                    return;
+                }
+                self.rotate_after_removal(member);
+            }
+            Output::BanPeer { member } => {
+                if self.transport.ban_peer(member.0).is_err() || self.transport.is_closed() {
+                    self.service.close("Lost the connection to the relay.");
+                    return;
+                }
+                self.rotate_after_removal(member);
+            }
             Output::ReadSaves => self.propose(now),
             Output::LaunchRunner { plan, saves } => {
                 if let Err(error) = self.launch(plan, saves) {
@@ -431,8 +568,36 @@ impl Supervisor {
         }
     }
 
+    fn rotate_after_removal(&mut self, removed: MemberId) {
+        self.cipher.drop_peer(removed);
+        if let Ok(rekeys) = self.cipher.rotate_room_key() {
+            for (to, bytes) in rekeys {
+                if self.transport.send_to(Some(to.0), &bytes).is_err() || self.transport.is_closed()
+                {
+                    self.service.close("Lost the connection to the relay.");
+                    return;
+                }
+            }
+        }
+    }
+
     fn transmit(&mut self, to: Option<MemberId>, message: &RoomMessage) {
-        let sent = self.transport.send_to(to.map(|id| id.0), &message.encode());
+        let plain = message.encode();
+        self.transmit_bytes(to, &plain);
+    }
+
+    fn transmit_bytes(&mut self, to: Option<MemberId>, plain: &[u8]) {
+        if !self.cipher.is_established() {
+            if self.pending_outbound.len() < MAX_PENDING_OUTBOUND {
+                self.pending_outbound.push_back((to, plain.to_vec()));
+            }
+            return;
+        }
+        let Ok(sealed) = self.cipher.seal(plain) else {
+            self.service.close("Room encryption failed.");
+            return;
+        };
+        let sent = self.transport.send_to(to.map(|id| id.0), &sealed);
         if sent.is_err() || self.transport.is_closed() {
             self.service.close("Lost the connection to the relay.");
         }
@@ -550,5 +715,194 @@ mod tests {
             "unexpected status: {:?}",
             closed.status
         );
+    }
+
+    fn wait_view(client: &RoomClient, label: &str, pred: impl Fn(&RoomView) -> bool) -> Arc<RoomView> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let view = client.view();
+            if pred(&view) {
+                return view;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {label}; last={view:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn room_client_e2e_chat_mute_kick_rejoin_ban_and_unauthorized_guest() {
+        use super::super::message::ChatText;
+
+        let relay = LocalRelayServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            RelayConfig::default(),
+        )
+        .unwrap();
+
+        let host = RoomClient::open(
+            RoomConfig {
+                relay_url: relay.ws_base_url(),
+                target: RoomTarget::Create { private: true },
+                name: MemberName::new("Host"),
+            },
+            Box::new(NoopHost),
+            || {},
+        )
+        .unwrap();
+        let lobby = wait_status(&host, |s| matches!(s, RoomStatus::Open));
+        let invite = Invite::parse(&lobby.invite).unwrap();
+
+        let guest1 = RoomClient::open_with_client_id(
+            RoomConfig {
+                relay_url: relay.ws_base_url(),
+                target: RoomTarget::Join(invite.clone()),
+                name: MemberName::new("GuestOne"),
+            },
+            Some("guest-one-client-id".to_owned()),
+            Box::new(NoopHost),
+            || {},
+        )
+        .unwrap();
+        let guest2 = RoomClient::open_with_client_id(
+            RoomConfig {
+                relay_url: relay.ws_base_url(),
+                target: RoomTarget::Join(invite.clone()),
+                name: MemberName::new("GuestTwo"),
+            },
+            Some("guest-two-client-id".to_owned()),
+            Box::new(NoopHost),
+            || {},
+        )
+        .unwrap();
+
+        wait_view(&host, "3 members on host", |v| v.members.len() == 3);
+        wait_view(&guest1, "3 members on guest1", |v| v.members.len() == 3);
+        wait_view(&guest2, "3 members on guest2", |v| v.members.len() == 3);
+
+        let g1_id = guest1.view().me;
+        let g2_id = guest2.view().me;
+
+        // 1. Unauthorized guest moderation attempts are rejected fail-closed.
+        guest1.command(RoomCommand::SetPeerChatMuted {
+            member: g2_id,
+            muted: true,
+        });
+        guest1.command(RoomCommand::KickPeer { member: g2_id });
+        guest1.command(RoomCommand::BanPeer {
+            member: MemberId::HOST,
+        });
+        guest2.command(RoomCommand::Chat(ChatText::new("guest2 still here").unwrap()));
+        wait_view(&host, "guest2 chat after unauthorized attempt", |v| {
+            v.chat.iter().any(|c| c.text == "guest2 still here")
+        });
+        assert!(!host.view().member(g2_id).unwrap().chat_muted);
+
+        // 2. Host mutes Guest 1 -> PeerView.chat_muted reflects true and Guest 1's chat is dropped.
+        host.command(RoomCommand::SetPeerChatMuted {
+            member: g1_id,
+            muted: true,
+        });
+        wait_view(&guest1, "guest1 sees chat_muted=true", |v| {
+            v.member(g1_id).is_some_and(|m| m.chat_muted)
+        });
+        wait_view(&guest2, "guest2 sees guest1 chat_muted=true", |v| {
+            v.member(g1_id).is_some_and(|m| m.chat_muted)
+        });
+        guest1.command(RoomCommand::Chat(ChatText::new("muted line").unwrap()));
+        wait_view(&guest1, "guest1 local mute notice", |v| {
+            v.chat
+                .iter()
+                .any(|c| c.text.contains("Your chat is muted"))
+        });
+        assert!(!host.view().chat.iter().any(|c| c.text == "muted line"));
+        assert!(!guest2.view().chat.iter().any(|c| c.text == "muted line"));
+
+        // 3. Host unmutes Guest 1 -> Guest 1's chat arrives encrypted end-to-end.
+        host.command(RoomCommand::SetPeerChatMuted {
+            member: g1_id,
+            muted: false,
+        });
+        wait_view(&guest1, "guest1 unmuted", |v| {
+            v.member(g1_id).is_some_and(|m| !m.chat_muted)
+        });
+        guest1.command(RoomCommand::Chat(ChatText::new("unmuted hello").unwrap()));
+        wait_view(&guest2, "guest2 receives unmuted chat", |v| {
+            v.chat.iter().any(|c| c.text == "unmuted hello")
+        });
+
+        // 4. Host kicks Guest 1 -> Guest 1 closes with kicked_by_host, Host rekeys, Guest 2 stays live.
+        host.command(RoomCommand::KickPeer { member: g1_id });
+        let g1_kicked = wait_status(&guest1, |s| matches!(s, RoomStatus::Closed(_)));
+        assert!(
+            matches!(&g1_kicked.status, RoomStatus::Closed(msg) if msg.contains("kicked_by_host")),
+            "expected kicked_by_host, got {:?}",
+            g1_kicked.status
+        );
+        wait_view(&host, "2 members after kick", |v| v.members.len() == 2);
+        wait_view(&guest2, "2 members on guest2 after kick", |v| {
+            v.members.len() == 2
+        });
+
+        // Post-kick AEAD key rotation works transparently between Host and Guest 2.
+        host.command(RoomCommand::Chat(ChatText::new("post-kick rekeyed").unwrap()));
+        wait_view(&guest2, "guest2 decrypts post-kick rekeyed chat", |v| {
+            v.chat.iter().any(|c| c.text == "post-kick rekeyed")
+        });
+
+        // 5. Kicked Guest 1 can rejoin cleanly!
+        let guest1_rejoined = RoomClient::open_with_client_id(
+            RoomConfig {
+                relay_url: relay.ws_base_url(),
+                target: RoomTarget::Join(invite.clone()),
+                name: MemberName::new("GuestOneAgain"),
+            },
+            Some("guest-one-client-id".to_owned()),
+            Box::new(NoopHost),
+            || {},
+        )
+        .unwrap();
+        wait_view(&host, "3 members after rejoin", |v| v.members.len() == 3);
+        let rejoined_id = guest1_rejoined.view().me;
+        assert_ne!(rejoined_id, g1_id);
+
+        // 6. Host bans rejoined Guest 1 -> closes with banned_from_room AND rejects rejoin with 403!
+        host.command(RoomCommand::BanPeer {
+            member: rejoined_id,
+        });
+        let g1_banned = wait_status(&guest1_rejoined, |s| matches!(s, RoomStatus::Closed(_)));
+        assert!(
+            matches!(&g1_banned.status, RoomStatus::Closed(msg) if msg.contains("banned_from_room")),
+            "expected banned_from_room, got {:?}",
+            g1_banned.status
+        );
+        wait_view(&host, "2 members after ban", |v| v.members.len() == 2);
+
+        // Subsequent join attempt by banned peer fails with 403 / banned_from_room.
+        let banned_retry = RoomClient::open_with_client_id(
+            RoomConfig {
+                relay_url: relay.ws_base_url(),
+                target: RoomTarget::Join(invite),
+                name: MemberName::new("BannedRetry"),
+            },
+            Some("guest-one-client-id".to_owned()),
+            Box::new(NoopHost),
+            || {},
+        )
+        .unwrap();
+        let retry_closed = wait_status(&banned_retry, |s| matches!(s, RoomStatus::Closed(_)));
+        assert!(
+            matches!(&retry_closed.status, RoomStatus::Closed(msg) if msg.contains("banned_from_room")),
+            "expected 403 banned_from_room rejection, got {:?}",
+            retry_closed.status
+        );
+
+        // Remaining Guest 2 continues decrypting post-ban rekeyed chat seamlessly.
+        guest2.command(RoomCommand::Chat(ChatText::new("still playing cleanly").unwrap()));
+        wait_view(&host, "host receives guest2 post-ban chat", |v| {
+            v.chat.iter().any(|c| c.text == "still playing cleanly")
+        });
     }
 }

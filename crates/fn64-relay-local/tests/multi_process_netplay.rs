@@ -478,9 +478,9 @@ fn multi_process_netplay_worker() {
     }
 
     let started = Instant::now();
-    let mut rdram = vec![0u8; DEFAULT_RDRAM_SIZE].leak();
+    let rdram = vec![0u8; DEFAULT_RDRAM_SIZE].leak();
     {
-        let mut view = RdramViewMut::from_storage(&mut rdram);
+        let mut view = RdramViewMut::from_storage(rdram);
         view.write_logical_bytes(RdramAddr::from_offset(SAVE_SCRATCH_ADDR), &active_save);
     }
 
@@ -594,7 +594,7 @@ fn multi_process_netplay_worker() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    let fb_bytes = RdramView::from_storage(&rdram)
+    let fb_bytes = RdramView::from_storage(rdram)
         .read_logical_bytes(RdramAddr::from_offset(FB_ADDR), FB_WIDTH * FB_HEIGHT * 2);
     let vi_framebuffer_sha256 = hex_str(&Sha256::digest(&fb_bytes));
     let local_save_after = std::fs::read(&local_save_path).unwrap();

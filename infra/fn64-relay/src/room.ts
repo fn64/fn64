@@ -7,7 +7,15 @@ const CTRL_ASSIGN_ID = 0x01;
 const CTRL_PEER_JOINED = 0x02;
 const CTRL_PEER_LEFT = 0x03;
 const CTRL_ROOM_CREATED = 0x04;
+export const CTRL_KICK_PEER = 0x05;
+export const CTRL_BAN_PEER = 0x06;
+export const CTRL_REMOVED = 0x07;
+export const REMOVAL_KICKED = 0x01;
+export const REMOVAL_BANNED = 0x02;
+export const WS_CLOSE_KICKED = 4001;
+export const WS_CLOSE_BANNED = 4003;
 const BROADCAST_PEER = 0xff;
+const MAX_ROOM_BANS = 64;
 
 const ROOM_META_KEY = "room";
 /** Minimum interval between DO alarm updates during active message traffic. */
@@ -16,12 +24,14 @@ export const ALARM_THROTTLE_MS = 60_000;
 interface PeerAttachment {
   peerId: number;
   ipBucket: string;
+  clientId?: string;
   removed?: boolean;
 }
 
 interface PeerState {
   peerId: number;
   ipBucket: string;
+  clientId: string;
   ws: WebSocket;
   windowStartMs: number;
   windowCount: number;
@@ -33,6 +43,8 @@ interface RoomMeta {
   lastGuestId: number;
   lastActivityMs: number;
   lastAlarmSetMs: number;
+  bannedIpBuckets?: string[];
+  bannedClientIds?: string[];
 }
 
 function randomSecret(): string {
@@ -70,6 +82,7 @@ function isPeerAttachment(value: unknown): value is PeerAttachment {
   return (
     typeof candidate.peerId === "number" &&
     typeof candidate.ipBucket === "string" &&
+    (candidate.clientId === undefined || typeof candidate.clientId === "string") &&
     (candidate.removed === undefined || typeof candidate.removed === "boolean")
   );
 }
@@ -79,7 +92,10 @@ function isTombstoned(ws: WebSocket): boolean {
   return isPeerAttachment(attachment) && attachment.removed === true;
 }
 
-function tombstoneSocket(ws: WebSocket, fallback?: { peerId: number; ipBucket: string }): void {
+function tombstoneSocket(
+  ws: WebSocket,
+  fallback?: { peerId: number; ipBucket: string; clientId?: string },
+): void {
   const attachment = ws.deserializeAttachment();
   const base = isPeerAttachment(attachment) ? attachment : fallback;
   if (!base || (isPeerAttachment(attachment) && attachment.removed === true)) return;
@@ -87,6 +103,7 @@ function tombstoneSocket(ws: WebSocket, fallback?: { peerId: number; ipBucket: s
     ws.serializeAttachment({
       peerId: base.peerId,
       ipBucket: base.ipBucket,
+      ...(base.clientId ? { clientId: base.clientId } : {}),
       removed: true,
     } satisfies PeerAttachment);
   } catch {
@@ -118,6 +135,8 @@ export class RelayRoom extends DurableObject<Env> {
   private peers = new Map<number, PeerState>();
   private wsToPeer = new Map<WebSocket, PeerState>();
   private ipCounts = new Map<string, number>();
+  private bannedIpBuckets = new Set<string>();
+  private bannedClientIds = new Set<string>();
   /** Null until a host creates the room, and again once everyone has left. */
   private hostSecret: string | null = null;
   /** Empty when the room code alone admits a guest. */
@@ -164,6 +183,8 @@ export class RelayRoom extends DurableObject<Env> {
     this.peers.clear();
     this.wsToPeer.clear();
     this.ipCounts.clear();
+    this.bannedIpBuckets.clear();
+    this.bannedClientIds.clear();
 
     const sockets = this.activeSockets();
     const meta = await this.ctx.storage.get<RoomMeta>(ROOM_META_KEY);
@@ -188,6 +209,12 @@ export class RelayRoom extends DurableObject<Env> {
       this.lastGuestId = meta.lastGuestId;
       this.lastActivityMs = meta.lastActivityMs;
       this.lastAlarmSetMs = meta.lastAlarmSetMs;
+      for (const bucket of meta.bannedIpBuckets ?? []) {
+        this.bannedIpBuckets.add(bucket);
+      }
+      for (const id of meta.bannedClientIds ?? []) {
+        this.bannedClientIds.add(id);
+      }
     }
 
     for (const ws of sockets) {
@@ -196,6 +223,7 @@ export class RelayRoom extends DurableObject<Env> {
       const peer: PeerState = {
         peerId: attachment.peerId,
         ipBucket: attachment.ipBucket,
+        clientId: attachment.clientId ?? "",
         ws,
         windowStartMs: now,
         windowCount: 0,
@@ -214,6 +242,8 @@ export class RelayRoom extends DurableObject<Env> {
       lastGuestId: this.lastGuestId,
       lastActivityMs: this.lastActivityMs,
       lastAlarmSetMs: this.lastAlarmSetMs,
+      bannedIpBuckets: Array.from(this.bannedIpBuckets),
+      bannedClientIds: Array.from(this.bannedClientIds),
     };
     await this.ctx.storage.put(ROOM_META_KEY, meta);
   }
@@ -223,6 +253,8 @@ export class RelayRoom extends DurableObject<Env> {
     this.joinKey = "";
     this.lastGuestId = 0;
     this.lastAlarmSetMs = 0;
+    this.bannedIpBuckets.clear();
+    this.bannedClientIds.clear();
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
   }
@@ -235,6 +267,7 @@ export class RelayRoom extends DurableObject<Env> {
     const action = request.headers.get("x-fn64-action");
     const secret = request.headers.get("x-fn64-secret") ?? "";
     const ipBucket = request.headers.get("x-fn64-ip-bucket") ?? "unknown";
+    const clientId = request.headers.get("x-fn64-client-id") ?? "";
 
     const currentIpCount = this.ipCounts.get(ipBucket) ?? 0;
     if (currentIpCount >= this.maxConnsPerIp()) {
@@ -252,6 +285,8 @@ export class RelayRoom extends DurableObject<Env> {
       this.hostSecret = randomSecret();
       this.joinKey = request.headers.get("x-fn64-private") === "1" ? randomSecret() : "";
       this.lastGuestId = 0;
+      this.bannedIpBuckets.clear();
+      this.bannedClientIds.clear();
       const code = request.headers.get("x-fn64-room-code") ?? "";
       created = roomCreatedFrame(code, this.hostSecret, this.joinKey);
       metaChanged = true;
@@ -266,6 +301,12 @@ export class RelayRoom extends DurableObject<Env> {
       }
       peerId = 0;
     } else {
+      if (
+        this.bannedIpBuckets.has(ipBucket) ||
+        (clientId !== "" && this.bannedClientIds.has(clientId))
+      ) {
+        return failedJoin("banned_from_room", 403);
+      }
       if (this.joinKey !== "" && !secretsMatch(this.joinKey, secret)) {
         return failedJoin("Join key required", 403);
       }
@@ -283,13 +324,18 @@ export class RelayRoom extends DurableObject<Env> {
     const client = pair[0];
     const server = pair[1];
     this.ctx.acceptWebSocket(server);
-    const attachment: PeerAttachment = { peerId, ipBucket };
+    const attachment: PeerAttachment = {
+      peerId,
+      ipBucket,
+      ...(clientId !== "" ? { clientId } : {}),
+    };
     server.serializeAttachment(attachment);
 
     const now = Date.now();
     const peer: PeerState = {
       peerId,
       ipBucket,
+      clientId,
       ws: server,
       windowStartMs: now,
       windowCount: 0,
@@ -341,6 +387,7 @@ export class RelayRoom extends DurableObject<Env> {
     const peer: PeerState = {
       peerId: attachment.peerId,
       ipBucket: attachment.ipBucket,
+      clientId: attachment.clientId ?? "",
       ws,
       windowStartMs: Date.now(),
       windowCount: 0,
@@ -385,6 +432,10 @@ export class RelayRoom extends DurableObject<Env> {
     }
 
     const view = new Uint8Array(raw);
+    if (view[0] === CTRL_MAGIC) {
+      await this.handleControlFrame(ws, sender, view, now);
+      return;
+    }
     if (view[0] !== DATA_MAGIC) {
       safeClose(ws, 1008, "invalid relay frame header");
       await this.removePeer(ws);
@@ -410,6 +461,70 @@ export class RelayRoom extends DurableObject<Env> {
         safeSend(target.ws, forwarded);
       }
     }
+  }
+
+  private async handleControlFrame(
+    ws: WebSocket,
+    sender: PeerState,
+    view: Uint8Array,
+    now: number,
+  ): Promise<void> {
+    const opcode = view[1];
+    const isBan = opcode === CTRL_BAN_PEER;
+    if ((opcode !== CTRL_KICK_PEER && !isBan) || view.byteLength < 4) {
+      safeClose(ws, 1008, "invalid control frame");
+      await this.removePeer(ws);
+      return;
+    }
+    const targetId = view[2];
+    const secretLen = view[3];
+    if (view.byteLength !== 4 + secretLen) {
+      safeClose(ws, 1008, "invalid control frame");
+      await this.removePeer(ws);
+      return;
+    }
+    const offeredSecret = new TextDecoder().decode(view.subarray(4));
+    if (
+      sender.peerId !== 0 ||
+      this.hostSecret === null ||
+      !secretsMatch(this.hostSecret, offeredSecret)
+    ) {
+      safeClose(ws, 1008, "host authority required");
+      await this.removePeer(ws);
+      return;
+    }
+
+    this.touchActivity(now);
+    if (targetId === 0 || targetId === BROADCAST_PEER) {
+      return;
+    }
+    const target = this.peers.get(targetId);
+    if (!target) {
+      return;
+    }
+
+    if (isBan) {
+      if (this.bannedIpBuckets.size < MAX_ROOM_BANS) {
+        this.bannedIpBuckets.add(target.ipBucket);
+      }
+      if (target.clientId !== "" && this.bannedClientIds.size < MAX_ROOM_BANS) {
+        this.bannedClientIds.add(target.clientId);
+      }
+      await this.saveMeta();
+    }
+
+    safeSend(
+      target.ws,
+      new Uint8Array([CTRL_MAGIC, CTRL_REMOVED, isBan ? REMOVAL_BANNED : REMOVAL_KICKED]),
+    );
+    safeClose(
+      target.ws,
+      isBan ? WS_CLOSE_BANNED : WS_CLOSE_KICKED,
+      isBan ? "banned_from_room" : "kicked_by_host",
+    );
+    // Tombstone and evict target immediately so late frames on the CLOSING socket
+    // are dropped without forwarding or storage writes.
+    await this.removePeer(target.ws);
   }
 
   async webSocketClose(

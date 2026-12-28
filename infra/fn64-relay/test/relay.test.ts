@@ -23,7 +23,16 @@ registerHooks({
 });
 
 const { default: worker, JoinLimiter, RelayRoom } = await import("../src/index.ts");
-const { ALARM_THROTTLE_MS } = await import("../src/room.ts");
+const {
+  ALARM_THROTTLE_MS,
+  CTRL_BAN_PEER,
+  CTRL_KICK_PEER,
+  CTRL_REMOVED,
+  REMOVAL_BANNED,
+  REMOVAL_KICKED,
+  WS_CLOSE_BANNED,
+  WS_CLOSE_KICKED,
+} = await import("../src/room.ts");
 const { MAX_PENDING_CHALLENGES, WINDOW_MS } = await import("../src/limiter.ts");
 const { CHALLENGE_TTL_MS, countLeadingZeroBits, parsePowHeader, solvePow, verifyPowHash } =
   await import("../src/pow.ts");
@@ -902,5 +911,289 @@ describe("Worker fetch integration (create cap + PoW + IPv6 /64)", () => {
       env as never,
     );
     assert.equal(created.status, 101);
+  });
+});
+
+function makeModerationFrame(opcode: number, targetPeerId: number, hostSecret: string): ArrayBuffer {
+  const secretBytes = new TextEncoder().encode(hostSecret);
+  const frame = new Uint8Array(4 + secretBytes.length);
+  frame[0] = 0xf6;
+  frame[1] = opcode;
+  frame[2] = targetPeerId;
+  frame[3] = secretBytes.length;
+  frame.set(secretBytes, 4);
+  return frame.buffer;
+}
+
+describe("RelayRoom host moderation (kick, ban across hibernation, fail-closed guest)", () => {
+  it("kicks a guest with kicked_by_host, tombstones its CLOSING socket, notifies peers, and allows rejoin", async () => {
+    installMocks();
+    const ctx = new MockDurableObjectState();
+    const env = {
+      ROOM_IDLE_TTL_MS: "600000",
+      MAX_CONNS_PER_IP: "2",
+      MAX_PEERS_PER_ROOM: "4",
+    } as never;
+    const room = new RelayRoom(ctx as never, env);
+    await ctx.ready();
+
+    await room.fetch(
+      makeRoomRequest({
+        "x-fn64-action": "create",
+        "x-fn64-room-code": "MOD234",
+        "x-fn64-private": "0",
+        "x-fn64-ip-bucket": "198.51.100.1",
+      }),
+    );
+    const hostWs = ctx.openWebSockets()[0];
+    const { hostSecret } = parseRoomCreated(hostWs);
+
+    // Guest 1 and Guest 2 join.
+    assert.equal(
+      (
+        await room.fetch(
+          makeRoomRequest({
+            "x-fn64-action": "join",
+            "x-fn64-ip-bucket": "198.51.100.2",
+            "x-fn64-client-id": "guest-one-id",
+          }),
+        )
+      ).status,
+      101,
+    );
+    const guest1Ws = ctx.openWebSockets()[1];
+    assert.equal(
+      (
+        await room.fetch(
+          makeRoomRequest({
+            "x-fn64-action": "join",
+            "x-fn64-ip-bucket": "198.51.100.3",
+            "x-fn64-client-id": "guest-two-id",
+          }),
+        )
+      ).status,
+      101,
+    );
+    const guest2Ws = ctx.openWebSockets()[2];
+
+    const hostSentBefore = hostWs.sent.length;
+    const guest2SentBefore = guest2Ws.sent.length;
+    await room.webSocketMessage(
+      hostWs as never,
+      makeModerationFrame(CTRL_KICK_PEER, 1, hostSecret),
+    );
+
+    // Guest 1 receives CTRL_REMOVED(REMOVAL_KICKED), WS close 4001 kicked_by_host, and is CLOSING.
+    assert.deepEqual(
+      guest1Ws.sent[guest1Ws.sent.length - 1],
+      new Uint8Array([0xf6, CTRL_REMOVED, REMOVAL_KICKED]),
+    );
+    assert.deepEqual(guest1Ws.closed, { code: WS_CLOSE_KICKED, reason: "kicked_by_host" });
+    assert.equal(guest1Ws.readyState, "CLOSING");
+
+    // Host and Guest 2 both receive CTRL_PEER_LEFT(1).
+    assert.deepEqual(hostWs.sent[hostSentBefore], new Uint8Array([0xf6, 0x03, 1]));
+    assert.deepEqual(guest2Ws.sent[guest2SentBefore], new Uint8Array([0xf6, 0x03, 1]));
+
+    // Tombstoned kicked socket cannot inject post-kick frames or touch storage/alarm.
+    mockNowMs += ALARM_THROTTLE_MS + 5_000;
+    const putsBefore = ctx.storage.putCalls;
+    const alarmsBefore = ctx.storage.setAlarmCalls;
+    const g2CountBefore = guest2Ws.sent.length;
+    await room.webSocketMessage(guest1Ws as never, new Uint8Array([0xf7, 0xff, 0xaa, 0xbb]).buffer);
+    await room.webSocketMessage(guest1Ws as never, new Uint8Array([0xf7, 0, 0xcc]).buffer);
+    assert.equal(guest2Ws.sent.length, g2CountBefore);
+    assert.equal(ctx.storage.putCalls, putsBefore);
+    assert.equal(ctx.storage.setAlarmCalls, alarmsBefore);
+
+    // Kicked guest is allowed to rejoin cleanly and receives a fresh guest ID (3).
+    const rejoin = await room.fetch(
+      makeRoomRequest({
+        "x-fn64-action": "join",
+        "x-fn64-ip-bucket": "198.51.100.2",
+        "x-fn64-client-id": "guest-one-id",
+      }),
+    );
+    assert.equal(rejoin.status, 101);
+    const rejoinedWs = ctx.openWebSockets().find((ws) => ws !== hostWs && ws !== guest2Ws)!;
+    assert.deepEqual(rejoinedWs.sent[0], new Uint8Array([0xf6, 0x01, 3]));
+  });
+
+  it("bans a guest across DO hibernation by IP bucket and client ID, rejecting rejoin with 403 banned_from_room until room closes", async () => {
+    installMocks();
+    const ctx = new MockDurableObjectState();
+    const env = {
+      ROOM_IDLE_TTL_MS: "600000",
+      MAX_PEERS_PER_ROOM: "4",
+    } as never;
+    let room = new RelayRoom(ctx as never, env);
+    await ctx.ready();
+
+    await room.fetch(
+      makeRoomRequest({
+        "x-fn64-action": "create",
+        "x-fn64-room-code": "BAN234",
+        "x-fn64-private": "0",
+        "x-fn64-ip-bucket": "198.51.100.1",
+      }),
+    );
+    const hostWs = ctx.openWebSockets()[0];
+    const { hostSecret } = parseRoomCreated(hostWs);
+
+    assert.equal(
+      (
+        await room.fetch(
+          makeRoomRequest({
+            "x-fn64-action": "join",
+            "x-fn64-ip-bucket": "2001:0db8:0000:0009::/64",
+            "x-fn64-client-id": "bad-actor-client",
+          }),
+        )
+      ).status,
+      101,
+    );
+    const bannedWs = ctx.openWebSockets()[1];
+
+    // Host bans Guest 1.
+    await room.webSocketMessage(
+      hostWs as never,
+      makeModerationFrame(CTRL_BAN_PEER, 1, hostSecret),
+    );
+    assert.deepEqual(
+      bannedWs.sent[bannedWs.sent.length - 1],
+      new Uint8Array([0xf6, CTRL_REMOVED, REMOVAL_BANNED]),
+    );
+    assert.deepEqual(bannedWs.closed, { code: WS_CLOSE_BANNED, reason: "banned_from_room" });
+    assert.equal(bannedWs.readyState, "CLOSING");
+
+    // Simulate DO hibernation while banned socket is still CLOSING in getWebSockets().
+    mockNowMs += 20_000;
+    room = new RelayRoom(ctx as never, env);
+    await ctx.ready();
+
+    // Post-hibernation late frame from tombstoned banned socket is dropped.
+    const hostSentBefore = hostWs.sent.length;
+    await room.webSocketMessage(bannedWs as never, new Uint8Array([0xf7, 0, 0xde, 0xad]).buffer);
+    assert.equal(hostWs.sent.length, hostSentBefore);
+
+    // Rejoin from same IPv6 /64 (even with a new client ID) is rejected with 403 banned_from_room.
+    const sameIp = await room.fetch(
+      makeRoomRequest({
+        "x-fn64-action": "join",
+        "x-fn64-ip-bucket": "2001:0db8:0000:0009::/64",
+        "x-fn64-client-id": "fresh-client-id",
+      }),
+    );
+    assert.equal(sameIp.status, 403);
+    assert.equal(await sameIp.text(), "banned_from_room");
+
+    // Rejoin from a different IP with the banned client ID is ALSO rejected with 403 banned_from_room.
+    const sameClient = await room.fetch(
+      makeRoomRequest({
+        "x-fn64-action": "join",
+        "x-fn64-ip-bucket": "198.51.100.77",
+        "x-fn64-client-id": "bad-actor-client",
+      }),
+    );
+    assert.equal(sameClient.status, 403);
+    assert.equal(await sameClient.text(), "banned_from_room");
+
+    // An unbanned guest from another IP + client ID can still join cleanly.
+    const cleanGuest = await room.fetch(
+      makeRoomRequest({
+        "x-fn64-action": "join",
+        "x-fn64-ip-bucket": "198.51.100.88",
+        "x-fn64-client-id": "good-client",
+      }),
+    );
+    assert.equal(cleanGuest.status, 101);
+
+    // Close the room completely: ban list is room-scoped and cleared when room ends.
+    for (const ws of ctx.openWebSockets()) {
+      await room.webSocketClose(ws as never, 1000, "done", true);
+      ws.finishClose();
+    }
+    bannedWs.finishClose();
+    assert.equal(ctx.storage.keys().length, 0);
+
+    // A brand-new room on the same code admits the previously banned IP/client.
+    assert.equal(
+      (
+        await room.fetch(
+          makeRoomRequest({
+            "x-fn64-action": "create",
+            "x-fn64-room-code": "BAN234",
+            "x-fn64-private": "0",
+            "x-fn64-ip-bucket": "198.51.100.1",
+          }),
+        )
+      ).status,
+      101,
+    );
+    const newRoomJoin = await room.fetch(
+      makeRoomRequest({
+        "x-fn64-action": "join",
+        "x-fn64-ip-bucket": "2001:0db8:0000:0009::/64",
+        "x-fn64-client-id": "bad-actor-client",
+      }),
+    );
+    assert.equal(newRoomJoin.status, 101);
+  });
+
+  it("rejects guest kick/ban attempts and wrong-secret moderation fail-closed", async () => {
+    installMocks();
+    const ctx = new MockDurableObjectState();
+    const env = { ROOM_IDLE_TTL_MS: "600000", MAX_PEERS_PER_ROOM: "4" } as never;
+    const room = new RelayRoom(ctx as never, env);
+    await ctx.ready();
+
+    await room.fetch(
+      makeRoomRequest({
+        "x-fn64-action": "create",
+        "x-fn64-room-code": "SEC234",
+        "x-fn64-private": "0",
+        "x-fn64-ip-bucket": "198.51.100.1",
+      }),
+    );
+    const hostWs = ctx.openWebSockets()[0];
+    const { hostSecret } = parseRoomCreated(hostWs);
+
+    await room.fetch(
+      makeRoomRequest({
+        "x-fn64-action": "join",
+        "x-fn64-ip-bucket": "198.51.100.2",
+      }),
+    );
+    await room.fetch(
+      makeRoomRequest({
+        "x-fn64-action": "join",
+        "x-fn64-ip-bucket": "198.51.100.3",
+      }),
+    );
+    const guest1Ws = ctx.openWebSockets()[1];
+    const guest2Ws = ctx.openWebSockets()[2];
+
+    // Guest 1 tries to kick Guest 2 (even with a stolen hostSecret): rejected fail-closed!
+    await room.webSocketMessage(
+      guest1Ws as never,
+      makeModerationFrame(CTRL_KICK_PEER, 2, hostSecret),
+    );
+    assert.equal(guest1Ws.closed?.code, 1008);
+    assert.equal(guest1Ws.readyState, "CLOSING");
+    assert.equal(guest2Ws.readyState, "OPEN");
+    assert.equal(hostWs.readyState, "OPEN");
+
+    // Guest 2 tries to ban Host with an empty secret: rejected fail-closed!
+    await room.webSocketMessage(guest2Ws as never, makeModerationFrame(CTRL_BAN_PEER, 0, ""));
+    assert.equal(guest2Ws.closed?.code, 1008);
+    assert.equal(guest2Ws.readyState, "CLOSING");
+    assert.equal(hostWs.readyState, "OPEN");
+
+    // Host itself sending a wrong hostSecret is rejected fail-closed too.
+    await room.webSocketMessage(
+      hostWs as never,
+      makeModerationFrame(CTRL_KICK_PEER, 2, "wrong-secret"),
+    );
+    assert.equal(hostWs.closed?.code, 1008);
   });
 });

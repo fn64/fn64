@@ -16,16 +16,18 @@ pub use pow::{
 };
 pub use server::{
     is_valid_room_code, normalize_ip_bucket, LocalRelayServer, ManualClock, RelayClock,
-    RelayConfig, RelayMetrics, SystemClock, CREATE_WINDOW, DEFAULT_IDLE_ROOM_TTL,
-    DEFAULT_MAX_CHALLENGES_PER_WINDOW, DEFAULT_MAX_CONNS_PER_IP, DEFAULT_MAX_CREATES_PER_WINDOW,
-    DEFAULT_MAX_FAILED_JOINS, DEFAULT_MAX_MSGS_PER_SEC, DEFAULT_MAX_PAYLOAD_BYTES,
-    DEFAULT_MAX_PEERS_PER_ROOM, DEFAULT_MAX_ROOMS, FAILED_JOIN_WINDOW,
+    RelayConfig, RelayMetrics, SystemClock, CREATE_WINDOW, CTRL_BAN_PEER, CTRL_KICK_PEER,
+    CTRL_MAGIC, CTRL_REMOVED, DEFAULT_IDLE_ROOM_TTL, DEFAULT_MAX_CHALLENGES_PER_WINDOW,
+    DEFAULT_MAX_CONNS_PER_IP, DEFAULT_MAX_CREATES_PER_WINDOW, DEFAULT_MAX_FAILED_JOINS,
+    DEFAULT_MAX_MSGS_PER_SEC, DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_MAX_PEERS_PER_ROOM,
+    DEFAULT_MAX_ROOMS, FAILED_JOIN_WINDOW, REMOVAL_BANNED, REMOVAL_KICKED, WS_CLOSE_BANNED,
+    WS_CLOSE_KICKED,
 };
 pub use session::{
     AudioWaitFade, DesyncReplayExport, LockstepNetplaySession, NetplayEnvelope,
     NetplayPolicyInputs, NetplaySessionError,
 };
 pub use transport::{
-    DirectLanTransport, NetplayTransport, RelayEvent, RoomCredentials, RoomEntry, TransportError,
-    WsRelayTransport,
+    DirectLanTransport, NetplayTransport, RelayEvent, RemovalReason, RoomCredentials, RoomEntry,
+    TransportError, WsRelayTransport,
 };

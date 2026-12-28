@@ -106,6 +106,37 @@ impl Lockstep {
         self.next_report
     }
 
+    /// Next poll ordinal waiting for remote inputs.
+    pub fn next_remote_poll(&self) -> u64 {
+        self.next_remote_input
+    }
+
+    /// Remote seated members whose missing input is currently blocking
+    /// `next_remote_input` while at least one active seated member has already
+    /// supplied that poll.
+    pub fn blocking_peers(&self) -> Vec<MemberId> {
+        if self.remote_ports.is_empty() {
+            return Vec::new();
+        }
+        let poll = self.next_remote_input;
+        let someone_ahead = self.players.values().any(|player| {
+            !player.ports.is_empty() && player.dropped_from.is_none() && player.next_input > poll
+        });
+        if !someone_ahead {
+            return Vec::new();
+        }
+        self.players
+            .iter()
+            .filter(|&(&id, player)| {
+                id != self.me
+                    && !player.ports.is_empty()
+                    && player.dropped_from.is_none()
+                    && player.pads(poll).is_none()
+            })
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
     fn myself(&mut self) -> &mut Player {
         self.players
             .get_mut(&self.me)
@@ -381,5 +412,46 @@ mod tests {
             lockstep.state_report(),
             Some((1, StateReport::Agreed(same)))
         );
+    }
+
+    #[test]
+    fn blocking_peers_attributes_only_stalled_seated_peers() {
+        let mut lockstep = Lockstep::new(&plan(), MemberId(0));
+        // Nobody has produced poll 0 yet: no stall attribution.
+        assert_eq!(lockstep.blocking_peers(), Vec::<MemberId>::new());
+
+        // Host produces poll 0, Guest 1 produces poll 0, Guest 2 has NOT.
+        let session = NetplaySessionId::from_bytes([7; 16]);
+        let own = InputBundle::try_new(
+            session,
+            ControllerPollOrdinal::new(0),
+            [(ControllerPort::PORT_1, pad(1))],
+        )
+        .unwrap();
+        lockstep.local_input(own);
+        lockstep.receive(MemberId(1), input(0, 2));
+        // Member 3 is a watcher (no ports) so only Member 2 is blocking.
+        assert_eq!(lockstep.blocking_peers(), vec![MemberId(2)]);
+        assert_eq!(lockstep.next_remote_poll(), 0);
+
+        // Once Member 2 supplies poll 0, nobody is blocking.
+        lockstep.receive(MemberId(2), input(0, 3));
+        assert_eq!(lockstep.blocking_peers(), Vec::<MemberId>::new());
+        assert!(lockstep.remote_input().is_some());
+        lockstep.remote_input_sent();
+
+        // Advance poll 1: Host supplies poll 1, both Guest 1 and Guest 2 stall -> both named.
+        let own1 = InputBundle::try_new(
+            session,
+            ControllerPollOrdinal::new(1),
+            [(ControllerPort::PORT_1, pad(1))],
+        )
+        .unwrap();
+        lockstep.local_input(own1);
+        assert_eq!(lockstep.blocking_peers(), vec![MemberId(1), MemberId(2)]);
+
+        // Dropping Member 2 removes it from blocking attribution.
+        lockstep.drop_member(MemberId(2), 1, vec![]);
+        assert_eq!(lockstep.blocking_peers(), vec![MemberId(1)]);
     }
 }

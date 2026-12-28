@@ -12,6 +12,7 @@ use super::message::{
 };
 use super::view::{
     ChatEntry, LinkStats, MatchOutcome, MatchPhase, MemberView, RoomStatus, RoomView,
+    StallAttribution,
 };
 use crate::PeerId;
 use crate::admission::{compare, validate_offer};
@@ -30,6 +31,10 @@ const WARMUP_PING_SAMPLES: usize = 3;
 const PING_SAMPLES: usize = 8;
 /// Members ping every second, so one silent this long during a match is gone.
 const SILENCE_LIMIT: Duration = Duration::from_secs(8);
+/// Grace window before lockstep stall attribution / auto-pause surfaces on [`RoomView`].
+pub const STALL_GRACE: Duration = Duration::from_millis(1_500);
+/// Bounded timeout after which the host evicts a peer stalling the lockstep window.
+pub const STALL_EVICT_LIMIT: Duration = Duration::from_secs(10);
 const BOOT_LIMIT: Duration = Duration::from_secs(120);
 const FIELD_MS: f64 = 1000.0 / 60.0;
 
@@ -46,6 +51,19 @@ pub enum RoomCommand {
         member: MemberId,
         seat: Option<Seat>,
     },
+    /// Host: mute or unmute a guest's room chat messages.
+    SetPeerChatMuted {
+        member: MemberId,
+        muted: bool,
+    },
+    /// Host: evict a guest from the room (`kicked_by_host`, rejoin allowed).
+    KickPeer {
+        member: MemberId,
+    },
+    /// Host: evict and room-ban a guest (`banned_from_room`, rejected with 403 until room closes).
+    BanPeer {
+        member: MemberId,
+    },
     SelectGame(GameRef),
     StartMatch,
     EndMatch,
@@ -61,6 +79,14 @@ pub enum Output {
     Send {
         to: MemberId,
         message: RoomMessage,
+    },
+    /// Host: ask the relay to kick `member` and rotate room encryption keys.
+    KickPeer {
+        member: MemberId,
+    },
+    /// Host: ask the relay to ban `member` and rotate room encryption keys.
+    BanPeer {
+        member: MemberId,
     },
     /// Host: read the save files and call [`RoomService::propose_match`].
     ReadSaves,
@@ -92,6 +118,10 @@ struct ActiveMatch {
     offers: BTreeMap<MemberId, HandshakeConfig>,
     /// Host: members being dropped, and what each survivor holds from them.
     drops: BTreeMap<MemberId, BTreeMap<MemberId, (Vec<HeldInput>, u64)>>,
+    /// Members currently stalling lockstep, and when their current stall began.
+    stall_since: BTreeMap<MemberId, Instant>,
+    /// Poll ordinal currently blocked by stalled members.
+    stall_poll: Option<u64>,
 }
 
 #[derive(Default)]
@@ -142,6 +172,7 @@ pub struct RoomService {
     active: Option<ActiveMatch>,
     outcome: Option<MatchOutcome>,
     started_at: Instant,
+    last_tick: Instant,
     next_ping: Instant,
     out: Vec<Output>,
 }
@@ -170,6 +201,7 @@ impl RoomService {
             active: None,
             outcome: None,
             started_at: now,
+            last_tick: now,
             next_ping: now,
             out: Vec::new(),
         };
@@ -334,6 +366,7 @@ impl RoomService {
             seat,
             rom: RomStatus::Checking,
             cold_aot: None,
+            chat_muted: false,
         });
         self.roster.members.sort_by_key(|member| member.id);
     }
@@ -361,6 +394,7 @@ impl RoomService {
     // --- Commands ---------------------------------------------------------
 
     pub fn command(&mut self, command: RoomCommand, now: Instant) {
+        self.last_tick = now;
         if self.is_closed() {
             return;
         }
@@ -370,6 +404,14 @@ impl RoomService {
                 self.say_hello();
             }
             RoomCommand::Chat(text) => {
+                if self
+                    .roster
+                    .member(self.me)
+                    .is_some_and(|member| member.chat_muted)
+                {
+                    self.note("Your chat is muted by the host.");
+                    return;
+                }
                 self.push_chat(
                     Some(self.name.as_str().to_owned()),
                     text.as_str().to_owned(),
@@ -382,6 +424,28 @@ impl RoomService {
             }
             RoomCommand::AssignSeat { member, seat } if self.is_host() => {
                 self.assign_seat(member, seat);
+            }
+            RoomCommand::SetPeerChatMuted { member, muted }
+                if self.is_host() && member != MemberId::HOST =>
+            {
+                if let Some(target) = self.roster.member_mut(member) {
+                    if target.chat_muted != muted {
+                        target.chat_muted = muted;
+                        let name = target.name.as_str().to_owned();
+                        self.note(if muted {
+                            format!("{name}'s chat was muted by the host.")
+                        } else {
+                            format!("{name}'s chat was unmuted by the host.")
+                        });
+                        self.publish_roster();
+                    }
+                }
+            }
+            RoomCommand::KickPeer { member } if self.is_host() && member != MemberId::HOST => {
+                self.moderate_remove(member, false, now);
+            }
+            RoomCommand::BanPeer { member } if self.is_host() && member != MemberId::HOST => {
+                self.moderate_remove(member, true, now);
             }
             RoomCommand::SelectGame(game) if self.is_host() && self.active.is_none() => {
                 self.outcome = None;
@@ -408,8 +472,37 @@ impl RoomService {
                 }
             }
             RoomCommand::LeaveRoom => self.close("You left the room."),
-            RoomCommand::AssignSeat { .. } | RoomCommand::SelectGame(_) => {}
+            RoomCommand::AssignSeat { .. }
+            | RoomCommand::SetPeerChatMuted { .. }
+            | RoomCommand::KickPeer { .. }
+            | RoomCommand::BanPeer { .. }
+            | RoomCommand::SelectGame(_) => {}
         }
+    }
+
+    fn moderate_remove(&mut self, member: MemberId, ban: bool, now: Instant) {
+        if self.roster.member(member).is_none() && !self.peers.contains_key(&member) {
+            return;
+        }
+        let name = self.name_of(member);
+        // Emit relay moderation BEFORE any subsequent announcements so the
+        // supervisor enforces the relay kick/ban and rotates the room key
+        // prior to broadcasting SeatFreeze / Roster to remaining peers.
+        self.out.push(if ban {
+            Output::BanPeer { member }
+        } else {
+            Output::KickPeer { member }
+        });
+        self.note(if ban {
+            format!("{name} was banned from the room.")
+        } else {
+            format!("{name} was kicked by the host.")
+        });
+        self.peers.remove(&member);
+        self.reported_ms.remove(&member);
+        self.member_gone(member, GoneReason::Kicked, now);
+        self.roster.members.retain(|m| m.id != member);
+        self.publish_roster();
     }
 
     /// This app finished looking for the room's game (Dynamic lane).
@@ -619,7 +712,10 @@ impl RoomService {
             self.publish_roster();
             return;
         }
-        if reason == GoneReason::LeftRoom {
+        if matches!(
+            reason,
+            GoneReason::LeftRoom | GoneReason::Kicked | GoneReason::Stalled
+        ) {
             let seat = active.plan.player(member).and_then(|player| player.seat);
             self.outcome = Some(MatchOutcome::RunnerGone {
                 name: self.name_of(member),
@@ -633,6 +729,7 @@ impl RoomService {
         // then reports what it holds; only then does the host pick the poll
         // from which its ports are idle, and hands out the missing input.
         let active = self.active.as_mut().expect("still active");
+        active.stall_since.remove(&member);
         active.drops.insert(member, BTreeMap::new());
         self.announce(ControlMessage::SeatFreeze { id, member }, now);
         self.settle_drops(now);
@@ -739,6 +836,7 @@ impl RoomService {
     // --- Messages ---------------------------------------------------------
 
     pub fn receive(&mut self, from: MemberId, message: RoomMessage, now: Instant) {
+        self.last_tick = now;
         if self.is_closed() {
             return;
         }
@@ -752,6 +850,7 @@ impl RoomService {
                         lockstep.receive(from, frame);
                     }
                 }
+                self.update_stall_tracking(now);
             }
             RoomMessage::BootSave { id, save } if from == MemberId::HOST => {
                 self.receive_save(id, save);
@@ -769,6 +868,15 @@ impl RoomService {
         };
         match message {
             ControlMessage::Chat { text } => {
+                // Drop chat frames from host-muted peers fail-closed even if the
+                // remote client ignored its local muted flag.
+                if self
+                    .roster
+                    .member(from)
+                    .is_some_and(|member| member.chat_muted)
+                {
+                    return;
+                }
                 let author = self.name_of(from);
                 self.push_chat(Some(author), text.into());
             }
@@ -918,6 +1026,8 @@ impl RoomService {
                     playing: plan.players.iter().map(|player| player.id).collect(),
                     offers: BTreeMap::new(),
                     drops: BTreeMap::new(),
+                    stall_since: BTreeMap::new(),
+                    stall_poll: None,
                     plan,
                 });
                 self.launch_when_ready();
@@ -935,6 +1045,7 @@ impl RoomService {
             ControlMessage::SeatFreeze { id, member } if self.in_match(id) => {
                 let active = self.active.as_mut().expect("in this match");
                 active.playing.remove(&member);
+                active.stall_since.remove(&member);
                 if let Some(lockstep) = active.lockstep.as_mut().filter(|_| member != self.me) {
                     let (held, next) = lockstep.freeze(member);
                     self.send_to_host(ControlMessage::SeatFrozen {
@@ -978,9 +1089,16 @@ impl RoomService {
         now.saturating_duration_since(self.started_at).as_millis() as u64
     }
 
-    pub fn tick(&mut self, now: Instant) {
-        if self.is_closed() || now < self.next_ping {
-            return;
+    /// Advance timers, lockstep stall attribution, and host timeouts.
+    /// Returns `true` when view-visible stall state changed.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        self.last_tick = now;
+        if self.is_closed() {
+            return false;
+        }
+        let stall_changed = self.update_stall_tracking(now);
+        if now < self.next_ping {
+            return stall_changed;
         }
         let warming = self.active.is_none()
             && self
@@ -999,6 +1117,76 @@ impl RoomService {
         if self.is_host() {
             self.expire_members(now);
         }
+        stall_changed
+    }
+
+    fn update_stall_tracking(&mut self, now: Instant) -> bool {
+        let before = self.current_stall();
+        let mut to_evict = Vec::new();
+        if let Some(active) = &mut self.active {
+            if active.started {
+                if let Some(lockstep) = &active.lockstep {
+                    let blocking = lockstep.blocking_peers();
+                    if blocking.is_empty() {
+                        active.stall_since.clear();
+                        active.stall_poll = None;
+                    } else {
+                        let poll = lockstep.next_remote_poll();
+                        active.stall_poll = Some(poll);
+                        active.stall_since.retain(|id, _| blocking.contains(id));
+                        for member in blocking {
+                            let since = *active.stall_since.entry(member).or_insert(now);
+                            if self.me == MemberId::HOST
+                                && now.saturating_duration_since(since) >= STALL_EVICT_LIMIT
+                            {
+                                to_evict.push(member);
+                            }
+                        }
+                    }
+                } else {
+                    active.stall_since.clear();
+                    active.stall_poll = None;
+                }
+            }
+        }
+        for member in to_evict {
+            let name = self.name_of(member);
+            self.note(format!(
+                "{name} stalled past {}s and was removed from the match.",
+                STALL_EVICT_LIMIT.as_secs()
+            ));
+            self.member_gone(member, GoneReason::Stalled, now);
+        }
+        self.current_stall() != before
+    }
+
+    fn current_stall(&self) -> Option<StallAttribution> {
+        let active = self.active.as_ref().filter(|active| active.started)?;
+        let poll = active.stall_poll?;
+        let mut members = Vec::new();
+        let mut max_elapsed = Duration::ZERO;
+        for (&member, &since) in &active.stall_since {
+            let elapsed = self.last_tick.saturating_duration_since(since);
+            if elapsed >= STALL_GRACE {
+                members.push(member);
+                if elapsed > max_elapsed {
+                    max_elapsed = elapsed;
+                }
+            }
+        }
+        if members.is_empty() {
+            return None;
+        }
+        // Quantize to 100 ms steps to avoid noisy RoomLink view churn.
+        let quantized_ms = ((max_elapsed.as_millis() / 100) * 100).min(u32::MAX as u128) as u32;
+        let evict_limit_ms = STALL_EVICT_LIMIT.as_millis().min(u32::MAX as u128) as u32;
+        Some(StallAttribution {
+            poll,
+            members,
+            stalled_ms: quantized_ms,
+            evict_in_ms: evict_limit_ms.saturating_sub(quantized_ms),
+            paused: true,
+        })
     }
 
     fn expire_members(&mut self, now: Instant) {
@@ -1035,6 +1223,7 @@ impl RoomService {
                 .as_ref()
                 .is_some_and(|active| active.playing.contains(&id))
         };
+        let stall = self.current_stall();
         let members = self
             .roster
             .members
@@ -1052,6 +1241,10 @@ impl RoomService {
                     }
                 }),
                 playing: playing(member.id),
+                chat_muted: member.chat_muted,
+                stalled: stall
+                    .as_ref()
+                    .is_some_and(|s| s.members.contains(&member.id)),
             })
             .collect();
         let mine = self
@@ -1084,6 +1277,7 @@ impl RoomService {
                 delay_ms: (f64::from(active.plan.delay) * FIELD_MS).round() as u32,
                 ping_ms: ping_ms.unwrap_or(0),
             }),
+            stall,
             outcome: self.outcome.clone(),
         }
     }

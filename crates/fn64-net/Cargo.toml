@@ -11,6 +11,7 @@ name = "fn64-net-bridge"
 path = "src/main.rs"
 
 [dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 clap = { version = "4", features = ["derive"] }
 fn64-relay-local = { path = "../fn64-relay-local" }
 fn64-runtime = { path = "../fn64-runtime" }

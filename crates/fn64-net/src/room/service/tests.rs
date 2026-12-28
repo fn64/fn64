@@ -859,3 +859,243 @@ fn cold_aot_negotiates_only_when_every_player_matches_and_refuses_mismatched_art
         ));
     }
 }
+
+#[test]
+fn host_mute_chat_drops_muted_peer_chat_and_unmute_restores_it() {
+    let mut room = Room::new(3);
+
+    // Guest attempt to mute someone is rejected fail-closed.
+    room.command(
+        1,
+        RoomCommand::SetPeerChatMuted {
+            member: MemberId(2),
+            muted: true,
+        },
+    );
+    assert!(!room.at(0).view().member(MemberId(2)).unwrap().chat_muted);
+    assert!(!room.at(2).view().member(MemberId(2)).unwrap().chat_muted);
+
+    // Host mutes Member 1.
+    room.command(
+        0,
+        RoomCommand::SetPeerChatMuted {
+            member: MemberId(1),
+            muted: true,
+        },
+    );
+    for id in 0..3 {
+        assert!(
+            room.at(id).view().member(MemberId(1)).unwrap().chat_muted,
+            "member {id} did not observe mute state"
+        );
+    }
+
+    // Muted Member 1 trying to chat via RoomCommand is blocked locally.
+    room.command(
+        1,
+        RoomCommand::Chat(ChatText::new("blocked local").unwrap()),
+    );
+    for id in [0, 2] {
+        assert!(!room
+            .at(id)
+            .view()
+            .chat
+            .iter()
+            .any(|line| line.text == "blocked local"));
+    }
+
+    // Even if a rogue Member 1 bypasses its local check and injects a raw Chat control
+    // message, both Host and Member 2 drop it fail-closed.
+    let now = room.now;
+    let rogue = RoomMessage::Control(ControlMessage::Chat {
+        text: ChatText::new("rogue spam").unwrap(),
+    });
+    room.at(0).receive(MemberId(1), rogue.clone(), now);
+    room.at(2).receive(MemberId(1), rogue, now);
+    for id in [0, 2] {
+        assert!(!room
+            .at(id)
+            .view()
+            .chat
+            .iter()
+            .any(|line| line.text == "rogue spam"));
+    }
+
+    // Host unmutes Member 1 -> chat flows again.
+    room.command(
+        0,
+        RoomCommand::SetPeerChatMuted {
+            member: MemberId(1),
+            muted: false,
+        },
+    );
+    assert!(!room.at(1).view().member(MemberId(1)).unwrap().chat_muted);
+    room.command(1, RoomCommand::Chat(ChatText::new("back online").unwrap()));
+    for id in 0..3 {
+        assert!(room
+            .at(id)
+            .view()
+            .chat
+            .iter()
+            .any(|line| line.text == "back online"));
+    }
+}
+
+#[test]
+fn host_kick_and_ban_emit_relay_outputs_cleanly_drop_mid_match_seat_and_reject_guests() {
+    let mut room = Room::new(4);
+    room.play(4);
+
+    // Guest attempting KickPeer or BanPeer is rejected fail-closed with zero outputs.
+    room.command(1, RoomCommand::KickPeer { member: MemberId(2) });
+    room.command(2, RoomCommand::BanPeer { member: MemberId(0) });
+    assert_eq!(room.taken(1), []);
+    assert_eq!(room.taken(2), []);
+    assert_eq!(room.at(0).view().members.len(), 4);
+
+    // Supply poll 0 from all 4 players.
+    for id in 0..4 {
+        room.at(id)
+            .lockstep()
+            .unwrap()
+            .local_input(sample(id, 0, 0x20 + u16::from(id)));
+        room.at(id).flush_match_frame();
+    }
+    room.settle();
+
+    // Host kicks Member 3 mid-match: emits Output::KickPeer and drops seat cleanly.
+    room.command(0, RoomCommand::KickPeer { member: MemberId(3) });
+    let host_outputs = room.taken(0);
+    assert!(
+        host_outputs.contains(&Output::KickPeer {
+            member: MemberId(3)
+        }),
+        "expected Output::KickPeer, got {host_outputs:?}"
+    );
+    // Simulate relay closing Member 3 and sending PeerLeft(3) to survivors.
+    room.services.remove(&3);
+    room.queue.retain(|(_, to, _)| *to != 3);
+    room.settle();
+    assert_eq!(room.at(0).view().members.len(), 3);
+    assert!(matches!(
+        room.at(0).view().outcome,
+        Some(MatchOutcome::RunnerGone {
+            reason: GoneReason::Kicked,
+            ..
+        })
+    ));
+
+    // Survivors advance poll 0 and poll 1 with zero desyncs; P4 is idle at poll 1.
+    for id in [0, 1, 2] {
+        let lockstep = room.at(id).lockstep().unwrap();
+        assert!(lockstep.remote_input().is_some());
+        lockstep.remote_input_sent();
+        lockstep.local_input(sample(id, 1, 0x33));
+        room.at(id).flush_match_frame();
+    }
+    room.settle();
+    for id in [0, 1, 2] {
+        let bundle = room.at(id).lockstep().unwrap().remote_input().unwrap();
+        assert_eq!(
+            bundle.input(Seat::ALL[3].port()),
+            Some(ContInput::default())
+        );
+    }
+
+    // Host bans Member 2: emits Output::BanPeer and removes Member 2 from roster.
+    room.command(0, RoomCommand::BanPeer { member: MemberId(2) });
+    assert!(room
+        .taken(0)
+        .contains(&Output::BanPeer {
+            member: MemberId(2)
+        }));
+    assert_eq!(room.at(0).view().members.len(), 2);
+}
+
+#[test]
+fn lag_switch_stall_attributes_stalled_peer_past_grace_and_evicts_at_timeout_even_while_pinging() {
+    let mut room = Room::new(4);
+    room.play(4);
+
+    // Players 0, 1, and 2 supply poll 0; Player 3 (lag-switching) stops sending
+    // lockstep inputs while still answering Ping/Pong every second!
+    for id in [0, 1, 2] {
+        room.at(id)
+            .lockstep()
+            .unwrap()
+            .local_input(sample(id, 0, 0x40 + u16::from(id)));
+        room.at(id).flush_match_frame();
+    }
+    room.settle();
+
+    // Start stall detection at t = 0.
+    let start = room.now;
+    for id in 0..4 {
+        room.at(id).tick(start);
+    }
+    room.settle();
+    assert_eq!(room.at(0).view().stall, None);
+
+    // At t = 1s (< STALL_GRACE): still within grace window, no UI stall flicker.
+    room.now = start + Duration::from_secs(1);
+    let now = room.now;
+    for id in 0..4 {
+        room.at(id).tick(now);
+    }
+    room.settle();
+    assert_eq!(room.at(0).view().stall, None);
+
+    // At t = 2s (>= STALL_GRACE): stall attributed specifically to Member 3!
+    room.now = start + Duration::from_secs(2);
+    let now = room.now;
+    for id in 0..4 {
+        room.at(id).tick(now);
+    }
+    room.settle();
+    let host_view = room.at(0).view();
+    let stall = host_view
+        .stall
+        .as_ref()
+        .expect("expected stall attribution past STALL_GRACE");
+    assert_eq!(stall.poll, 0);
+    assert_eq!(stall.members, vec![MemberId(3)]);
+    assert!(stall.paused);
+    assert!(host_view.member(MemberId(3)).unwrap().stalled);
+    assert!(!host_view.member(MemberId(1)).unwrap().stalled);
+    let hud_text = host_view.explain_stall().unwrap();
+    assert!(
+        hud_text.contains("Player 4") && hud_text.contains("paused"),
+        "hud_text={hud_text:?}"
+    );
+
+    // Continue ticking all 4 peers (including Member 3 responding to Ping/Pong!)
+    // up to STALL_EVICT_LIMIT: host evicts Member 3 despite live Ping/Pong traffic.
+    for sec in 3..=10 {
+        room.now = start + Duration::from_secs(sec);
+        let now = room.now;
+        for id in 0..4 {
+            room.at(id).tick(now);
+        }
+        room.settle();
+    }
+
+    // Member 3 was evicted with GoneReason::Stalled; remaining 3 players unpause
+    // and immediately get poll 0 with P4 idle!
+    let view = room.at(0).view();
+    assert_eq!(view.stall, None);
+    assert!(matches!(
+        view.outcome,
+        Some(MatchOutcome::RunnerGone {
+            reason: GoneReason::Stalled,
+            ..
+        })
+    ));
+    for id in [0, 1, 2] {
+        assert_eq!(room.at(id).view().phase, MatchPhase::Playing);
+        let bundle = room.at(id).lockstep().unwrap().remote_input().unwrap();
+        assert_eq!(
+            bundle.input(Seat::ALL[3].port()),
+            Some(ContInput::default())
+        );
+    }
+}

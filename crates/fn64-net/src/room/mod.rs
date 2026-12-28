@@ -15,6 +15,7 @@
 //! Controller Pak size.
 
 mod client;
+mod crypto;
 mod invite;
 mod link;
 mod lockstep;
@@ -23,7 +24,8 @@ mod runner;
 mod service;
 mod view;
 
-pub use client::{GameHost, RoomClient, RoomConfig, RoomTarget};
+pub use client::{GameHost, RoomClient, RoomConfig, RoomSupervisor, RoomTarget};
+pub use crypto::{CryptoError, CryptoEvent, ENVELOPE_MAGIC, RoomCipher};
 pub use invite::Invite;
 pub use link::RoomLinkClient;
 pub use lockstep::{Lockstep, StateReport};
@@ -33,7 +35,10 @@ pub use message::{
     MessageError, ROOM_PROTOCOL_VERSION, RomStatus, RoomMessage, SaveKind, Seat,
 };
 pub use runner::RunnerSpec;
-pub use service::{Output, RoomCommand, RoomService, RunnerExit};
+pub use service::{
+    Output, RoomCommand, RoomService, RunnerExit, STALL_EVICT_LIMIT, STALL_GRACE,
+};
 pub use view::{
-    ChatEntry, LinkStats, MatchOutcome, MatchPhase, MemberView, RoomStatus, RoomView, StartBlock,
+    ChatEntry, LinkStats, MatchOutcome, MatchPhase, MemberView, PeerView, RoomStatus, RoomView,
+    StallAttribution, StartBlock,
 };

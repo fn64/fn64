@@ -11,7 +11,7 @@ use std::fmt;
 
 /// Bump on any change to these messages. Members with another version are
 /// turned away with an explanation.
-pub const ROOM_PROTOCOL_VERSION: u16 = 2;
+pub const ROOM_PROTOCOL_VERSION: u16 = 3;
 pub const CHAT_CHAR_LIMIT: usize = 280;
 pub const MAX_CONTROL_BYTES: usize = 16 * 1024;
 
@@ -216,6 +216,9 @@ pub struct Member {
     /// `PlayObserved` pages). `None` means Dynamic fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cold_aot: Option<Hex<32>>,
+    /// Host-controlled per-peer chat mute flag.
+    #[serde(default)]
+    pub chat_muted: bool,
 }
 
 /// The host's complete, authoritative state of the room.
@@ -334,6 +337,10 @@ pub enum GoneReason {
     DidNotStart,
     /// The member's app left or stopped responding.
     LeftRoom,
+    /// The host kicked or banned the member from the room.
+    Kicked,
+    /// The member stalled the lockstep input window past the timeout grace.
+    Stalled,
 }
 
 /// One member's pads at one poll, in ascending port order.

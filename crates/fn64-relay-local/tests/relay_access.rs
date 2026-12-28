@@ -3,9 +3,10 @@
 use fn64_relay_local::stream::tls_config;
 use fn64_relay_local::ws::{client_handshake, client_http_get};
 use fn64_relay_local::{
-    solve_pow, LocalRelayServer, ManualClock, PowChallenge, RelayConfig, RelayEvent, RoomEntry,
-    TransportError, WsRelayTransport, DEFAULT_MAX_CHALLENGES_PER_WINDOW,
-    DEFAULT_MAX_CREATES_PER_WINDOW, DEFAULT_MAX_FAILED_JOINS, POW_CHALLENGE_TTL,
+    solve_pow, LocalRelayServer, ManualClock, NetplayTransport, PowChallenge, RelayConfig,
+    RelayEvent, RemovalReason, RoomEntry, TransportError, WsRelayTransport, CTRL_BAN_PEER,
+    CTRL_KICK_PEER, CTRL_MAGIC, DEFAULT_MAX_CHALLENGES_PER_WINDOW, DEFAULT_MAX_CREATES_PER_WINDOW,
+    DEFAULT_MAX_FAILED_JOINS, POW_CHALLENGE_TTL,
 };
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{RootCertStore, ServerConfig, ServerConnection};
@@ -310,7 +311,7 @@ fn wss_carries_large_frames_both_ways_and_verifies_the_certificate() {
     })
     .unwrap();
 
-    let save: Vec<u8> = (0..128 * 1024).map(|n| (n * 31 >> 3) as u8).collect();
+    let save: Vec<u8> = (0..128 * 1024).map(|n| ((n * 31) >> 3) as u8).collect();
     assert_eq!(next_event(&mut host), RelayEvent::PeerJoined(1));
     assert_eq!(next_event(&mut guest), RelayEvent::PeerJoined(0));
     for (from, to) in [(0, 1), (1, 0)] {
@@ -496,6 +497,174 @@ fn challenge_issuance_is_metered_per_ip_window() {
 
     clock.advance(Duration::from_secs(601));
     assert_eq!(get_chal(), 200);
+}
+
+#[test]
+fn host_kick_evicts_peer_notifies_room_and_allows_rejoin() {
+    let relay = relay();
+    let mut host = create(&relay, false);
+    let code = code_of(&host);
+    let mut guest1 = join(&relay, &code).unwrap();
+    let mut guest2 = join(&relay, &code).unwrap();
+    assert_eq!(next_event(&mut host), RelayEvent::PeerJoined(1));
+    assert_eq!(next_event(&mut host), RelayEvent::PeerJoined(2));
+    assert_eq!(next_event(&mut guest1), RelayEvent::PeerJoined(0));
+    assert_eq!(next_event(&mut guest1), RelayEvent::PeerJoined(2));
+    let mut g2_seen = [next_event(&mut guest2), next_event(&mut guest2)];
+    g2_seen.sort_by_key(|ev| match ev {
+        RelayEvent::PeerJoined(id) => *id,
+        other => panic!("unexpected event: {other:?}"),
+    });
+    assert_eq!(g2_seen, [RelayEvent::PeerJoined(0), RelayEvent::PeerJoined(1)]);
+
+    host.kick_peer(1).unwrap();
+
+    assert_eq!(
+        next_event(&mut guest1),
+        RelayEvent::Removed(RemovalReason::KickedByHost)
+    );
+    assert_eq!(next_event(&mut host), RelayEvent::PeerLeft(1));
+    assert_eq!(next_event(&mut guest2), RelayEvent::PeerLeft(1));
+
+    // Kicked socket closes promptly and cannot inject post-kick frames.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !guest1.is_closed() {
+        let _ = guest1.try_event();
+        assert!(Instant::now() < deadline, "kicked guest socket stayed open");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Kicked guest may rejoin cleanly with a fresh guest ID.
+    let rejoined = join(&relay, &code).unwrap();
+    assert_eq!(rejoined.local_peer_id(), 3);
+    assert_eq!(next_event(&mut host), RelayEvent::PeerJoined(3));
+}
+
+#[test]
+fn host_ban_evicts_and_rejects_rejoin_with_403_banned_from_room() {
+    let relay = relay_with(
+        RelayConfig {
+            trust_forwarded_for: true,
+            ..RelayConfig::default()
+        },
+        &ManualClock::new(),
+    );
+    let mut host = create(&relay, false);
+    let code = code_of(&host);
+    let mut guest = WsRelayTransport::connect_with_client_id(
+        &relay.ws_base_url(),
+        RoomEntry::Join {
+            code: &code,
+            join_key: None,
+        },
+        Some("banned-client-identity"),
+    )
+    .unwrap();
+    assert_eq!(next_event(&mut host), RelayEvent::PeerJoined(1));
+    assert_eq!(next_event(&mut guest), RelayEvent::PeerJoined(0));
+
+    host.ban_peer(1).unwrap();
+    assert_eq!(
+        next_event(&mut guest),
+        RelayEvent::Removed(RemovalReason::BannedFromRoom)
+    );
+    assert_eq!(next_event(&mut host), RelayEvent::PeerLeft(1));
+
+    // Rejoin from the same IP (even with a brand new client ID) gets 403 banned_from_room.
+    let err = WsRelayTransport::connect_with_client_id(
+        &relay.ws_base_url(),
+        RoomEntry::Join {
+            code: &code,
+            join_key: None,
+        },
+        Some("new-client-identity"),
+    )
+    .err()
+    .expect("banned IP must be rejected");
+    assert_eq!(err.refused_status(), Some(403));
+    assert!(
+        err.refused_body()
+            .is_some_and(|body| body.contains("banned_from_room")),
+        "expected banned_from_room body, got {:?}",
+        err.refused_body()
+    );
+
+    // Rejoin from a different forwarded IP with the banned client ID ALSO gets 403 banned_from_room.
+    let mut raw = TcpStream::connect(relay.local_addr()).unwrap();
+    write!(
+        raw,
+        "GET /room/{code}?role=join HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nX-Forwarded-For: 198.51.100.44\r\n\
+         X-Fn64-Client-Id: banned-client-identity\r\n\r\n"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    raw.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 403 "), "reply={reply:?}");
+    assert!(reply.contains("banned_from_room"), "reply={reply:?}");
+
+    // An unbanned peer from a different forwarded IP + fresh client ID is still admitted.
+    let mut clean = TcpStream::connect(relay.local_addr()).unwrap();
+    write!(
+        clean,
+        "GET /room/{code}?role=join HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nX-Forwarded-For: 198.51.100.99\r\n\
+         X-Fn64-Client-Id: clean-client-id\r\n\r\n"
+    )
+    .unwrap();
+    let mut head = [0u8; 64];
+    let n = clean.read(&mut head).unwrap();
+    let head = String::from_utf8_lossy(&head[..n]);
+    assert!(head.starts_with("HTTP/1.1 101 "), "head={head:?}");
+}
+
+#[test]
+fn guest_moderation_attempts_are_rejected_fail_closed() {
+    let relay = relay();
+    let mut host = create(&relay, false);
+    let code = code_of(&host);
+    let secret = host.credentials().unwrap().host_secret.clone();
+    let mut guest1 = join(&relay, &code).unwrap();
+    let mut guest2 = join(&relay, &code).unwrap();
+    assert_eq!(next_event(&mut host), RelayEvent::PeerJoined(1));
+    assert_eq!(next_event(&mut host), RelayEvent::PeerJoined(2));
+    let mut g2_seen = [next_event(&mut guest2), next_event(&mut guest2)];
+    g2_seen.sort_by_key(|ev| match ev {
+        RelayEvent::PeerJoined(id) => *id,
+        other => panic!("unexpected event: {other:?}"),
+    });
+    assert_eq!(g2_seen, [RelayEvent::PeerJoined(0), RelayEvent::PeerJoined(1)]);
+
+    // High-level client API refuses guest moderation locally.
+    assert!(matches!(guest1.kick_peer(2), Err(TransportError::NotHost)));
+    assert!(matches!(guest1.ban_peer(2), Err(TransportError::NotHost)));
+
+    // Even if a rogue guest crafts raw CTRL_KICK_PEER / CTRL_BAN_PEER frames
+    // (even carrying the host secret), the relay closes the rogue guest fail-closed
+    // and leaves guest2 untouched.
+    let mut forged = vec![CTRL_MAGIC, CTRL_KICK_PEER, 2, secret.len() as u8];
+    forged.extend_from_slice(secret.as_bytes());
+    guest1.send_raw_binary(&forged).unwrap();
+
+    assert_eq!(next_event(&mut host), RelayEvent::PeerLeft(1));
+    assert_eq!(next_event(&mut guest2), RelayEvent::PeerLeft(1));
+
+    // Guest 2 is still alive and can communicate with the host cleanly.
+    guest2.send_to(Some(0), b"still-here").unwrap();
+    assert_eq!(
+        next_event(&mut host),
+        RelayEvent::Data {
+            from: 2,
+            payload: b"still-here".to_vec()
+        }
+    );
+
+    // Same for raw CTRL_BAN_PEER from guest2 targeting host.
+    let mut forged_ban = vec![CTRL_MAGIC, CTRL_BAN_PEER, 0, 0];
+    forged_ban[3] = 0;
+    guest2.send_raw_binary(&forged_ban).unwrap();
+    assert_eq!(next_event(&mut host), RelayEvent::PeerLeft(2));
+    assert!(!host.is_closed());
 }
 
 /// The Worker in `infra/fn64-relay` must follow the rules tested above:

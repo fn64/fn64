@@ -52,6 +52,30 @@ pub fn client_handshake(
     pow: Option<&str>,
     nonce: [u8; 16],
 ) -> Result<(), WsError> {
+    client_handshake_with_client_id(
+        reader,
+        writer,
+        host_header,
+        path_and_query,
+        secret,
+        pow,
+        None,
+        nonce,
+    )
+}
+
+/// Client-side RFC 6455 HTTP Upgrade handshake with optional `X-Fn64-Client-Id`.
+#[allow(clippy::too_many_arguments)]
+pub fn client_handshake_with_client_id(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    host_header: &str,
+    path_and_query: &str,
+    secret: Option<&str>,
+    pow: Option<&str>,
+    client_id: Option<&str>,
+    nonce: [u8; 16],
+) -> Result<(), WsError> {
     let key_b64 = base64_encode(&nonce);
     let expected_accept = websocket_accept_key(&key_b64);
 
@@ -59,6 +83,9 @@ pub fn client_handshake(
         format!("Authorization: Bearer {secret}\r\n")
     });
     let pow_header = pow.map_or_else(String::new, |token| format!("X-Fn64-Pow: {token}\r\n"));
+    let client_id_header = client_id
+        .filter(|id| !id.is_empty())
+        .map_or_else(String::new, |id| format!("X-Fn64-Client-Id: {id}\r\n"));
     let req = format!(
         "GET {path_and_query} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
@@ -66,7 +93,7 @@ pub fn client_handshake(
          Connection: Upgrade\r\n\
          Sec-WebSocket-Key: {key_b64}\r\n\
          Sec-WebSocket-Version: 13\r\n\
-         {authorization}{pow_header}\r\n"
+         {authorization}{pow_header}{client_id_header}\r\n"
     );
     writer.write_all(req.as_bytes())?;
     writer.flush()?;
@@ -84,9 +111,27 @@ pub fn client_handshake(
         .ok_or_else(|| WsError::Handshake(format!("invalid status line `{status_line}`")))?;
 
     if status_code != 101 {
+        let mut content_length: Option<usize> = None;
+        for line in lines {
+            if let Some((name, val)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = val.trim().parse().ok();
+                }
+            }
+        }
+        let body = if let Some(len) = content_length.filter(|&len| len > 0 && len <= 4096) {
+            let mut buf = vec![0u8; len];
+            if reader.read_exact(&mut buf).is_ok() {
+                format!("{headers_str}{}", String::from_utf8_lossy(&buf))
+            } else {
+                headers_str.into_owned()
+            }
+        } else {
+            headers_str.into_owned()
+        };
         return Err(WsError::HttpRejected {
             status: status_code,
-            body: headers_str.into_owned(),
+            body,
         });
     }
 
@@ -249,6 +294,8 @@ pub struct ServerUpgradeRequest {
     pub secret: Option<String>,
     /// `X-Fn64-Pow` value (`<challenge>:<nonce>`).
     pub pow: Option<String>,
+    /// Optional `X-Fn64-Client-Id` room-scoped client identity token.
+    pub client_id: Option<String>,
 }
 
 /// Incoming HTTP request on the relay server socket: a plain `GET /health`,
@@ -289,6 +336,7 @@ pub fn read_server_request(stream: &mut TcpStream) -> Result<IncomingServerReque
     let mut forwarded_for = None;
     let mut secret = None;
     let mut pow = None;
+    let mut client_id = None;
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
             let key = name.trim();
@@ -303,6 +351,8 @@ pub fn read_server_request(stream: &mut TcpStream) -> Result<IncomingServerReque
                 secret = val.strip_prefix("Bearer ").map(|value| value.trim().to_owned());
             } else if key.eq_ignore_ascii_case("x-fn64-pow") {
                 pow = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case("x-fn64-client-id") {
+                client_id = Some(val.to_owned());
             }
         }
     }
@@ -320,6 +370,7 @@ pub fn read_server_request(stream: &mut TcpStream) -> Result<IncomingServerReque
         forwarded_for,
         secret,
         pow,
+        client_id,
     }))
 }
 

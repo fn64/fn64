@@ -1030,6 +1030,8 @@ fn notice(view: &RoomView, outcome: &MatchOutcome) -> Notice {
                 GoneReason::Crashed => format!("{whose} stopped unexpectedly"),
                 GoneReason::DidNotStart => format!("{whose} did not start"),
                 GoneReason::LeftRoom => format!("{name} left the match"),
+                GoneReason::Kicked => format!("{name} was removed by the host"),
+                GoneReason::Stalled => format!("{name} timed out (connection stalled)"),
             };
             let detail = match (view.phase, seat) {
                 (MatchPhase::Lobby, _) => "The match is over.".to_owned(),
@@ -1072,6 +1074,8 @@ pub mod tests {
             rom,
             ping_ms: (id > 0).then_some(40),
             playing: true,
+            chat_muted: false,
+            stalled: false,
         };
         RoomView {
             status: RoomStatus::Open,

@@ -32,6 +32,26 @@ pub struct MemberView {
     pub rom: RomStatus,
     pub ping_ms: Option<u32>,
     pub playing: bool,
+    /// True when the host has muted this peer's room chat messages.
+    #[serde(default)]
+    pub chat_muted: bool,
+    /// True when this peer is currently stalling lockstep past the grace window.
+    #[serde(default)]
+    pub stalled: bool,
+}
+
+/// Alias for [`MemberView`] used by moderation UI hooks.
+pub type PeerView = MemberView;
+
+/// Lockstep stall attribution when one or more peers stop supplying inputs past
+/// the grace window, pausing lockstep until they recover or are evicted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StallAttribution {
+    pub poll: u64,
+    pub members: Vec<MemberId>,
+    pub stalled_ms: u32,
+    pub evict_in_ms: u32,
+    pub paused: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +100,9 @@ pub struct RoomView {
     pub start_block: Option<StartBlock>,
     /// Present while this member plays.
     pub link: Option<LinkStats>,
+    /// Present while lockstep is auto-paused waiting on stalled peer input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<StallAttribution>,
     pub outcome: Option<MatchOutcome>,
 }
 
@@ -104,6 +127,31 @@ impl RoomView {
 
     pub fn seated(&self, seat: Seat) -> Option<&MemberView> {
         self.members.iter().find(|member| member.seat == Some(seat))
+    }
+
+    /// One-line HUD attribution when lockstep is paused waiting on stalled peer(s).
+    pub fn explain_stall(&self) -> Option<String> {
+        let stall = self.stall.as_ref()?;
+        let names: Vec<String> = stall
+            .members
+            .iter()
+            .map(|id| {
+                self.member(*id).map_or_else(
+                    || format!("Player {}", id.0 + 1),
+                    |member| member.name.clone(),
+                )
+            })
+            .collect();
+        let who = if names.is_empty() {
+            "a peer".to_owned()
+        } else {
+            names.join(", ")
+        };
+        let secs = f64::from(stall.stalled_ms) / 1000.0;
+        let remain = f64::from(stall.evict_in_ms) / 1000.0;
+        Some(format!(
+            "Waiting for {who} (paused · {secs:.1}s, timeout in {remain:.1}s)"
+        ))
     }
 
     /// One sentence telling the player what stands in the way.

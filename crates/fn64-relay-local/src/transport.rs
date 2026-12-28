@@ -3,13 +3,15 @@
 
 use crate::pow::{solve_pow, PowChallenge, MAX_POW_BITS};
 use crate::server::{
-    is_valid_room_code, is_valid_token, BROADCAST_PEER, CTRL_ASSIGN_ID, CTRL_MAGIC,
-    CTRL_PEER_JOINED, CTRL_PEER_LEFT, CTRL_ROOM_CREATED, DATA_MAGIC, DEFAULT_MAX_PAYLOAD_BYTES,
+    is_valid_room_code, is_valid_token, BROADCAST_PEER, CTRL_ASSIGN_ID, CTRL_BAN_PEER,
+    CTRL_KICK_PEER, CTRL_MAGIC, CTRL_PEER_JOINED, CTRL_PEER_LEFT, CTRL_REMOVED, CTRL_ROOM_CREATED,
+    DATA_MAGIC, DEFAULT_MAX_PAYLOAD_BYTES, REMOVAL_BANNED, REMOVAL_KICKED, WS_CLOSE_BANNED,
+    WS_CLOSE_KICKED,
 };
 use crate::stream::{system_tls_config, ReadHalf, RelayStream, WriteHalf};
 use crate::ws::{
-    client_handshake, client_http_get, write_ws_frame, WsError, WsFrameReader, OPCODE_BINARY,
-    OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG,
+    client_handshake_with_client_id, client_http_get, write_ws_frame, WsError, WsFrameReader,
+    OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG,
 };
 use rustls::ClientConfig;
 use std::collections::{BTreeSet, VecDeque};
@@ -51,6 +53,8 @@ pub enum TransportError {
     AcceptTimeout,
     #[error("the relay did not assign a place in the room")]
     NotAdmitted,
+    #[error("only the room host can moderate peers")]
+    NotHost,
 }
 
 impl TransportError {
@@ -58,6 +62,14 @@ impl TransportError {
     pub fn refused_status(&self) -> Option<u16> {
         match self {
             Self::Ws(WsError::HttpRejected { status, .. }) => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// The relay's HTTP rejection body/headers when it refused the connection.
+    pub fn refused_body(&self) -> Option<&str> {
+        match self {
+            Self::Ws(WsError::HttpRejected { body, .. }) => Some(body.as_str()),
             _ => None,
         }
     }
@@ -122,11 +134,18 @@ pub trait NetplayTransport: Send {
     fn is_closed(&self) -> bool;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemovalReason {
+    KickedByHost,
+    BannedFromRoom,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RelayEvent {
     PeerJoined(u8),
     PeerLeft(u8),
     Data { from: u8, payload: Vec<u8> },
+    Removed(RemovalReason),
 }
 
 enum WsInbound {
@@ -144,6 +163,7 @@ pub struct WsRelayTransport {
     closed: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
     local_peer_id: u8,
+    host_secret: Option<String>,
     credentials: Option<RoomCredentials>,
     remote_peers: BTreeSet<u8>,
 }
@@ -151,9 +171,18 @@ pub struct WsRelayTransport {
 impl WsRelayTransport {
     /// Connect and wait until the relay has admitted this peer.
     pub fn connect(relay_url: &str, entry: RoomEntry<'_>) -> Result<Self, TransportError> {
+        Self::connect_with_client_id(relay_url, entry, None)
+    }
+
+    /// Connect with an optional room-scoped `X-Fn64-Client-Id` token.
+    pub fn connect_with_client_id(
+        relay_url: &str,
+        entry: RoomEntry<'_>,
+        client_id: Option<&str>,
+    ) -> Result<Self, TransportError> {
         let url = RelayUrl::parse(relay_url)?;
         let tls = url.secure.then(system_tls_config).transpose()?;
-        Self::open(&url, entry, tls)
+        Self::open(&url, entry, client_id, tls)
     }
 
     /// [`Self::connect`] with the caller's TLS trust roots.
@@ -162,42 +191,56 @@ impl WsRelayTransport {
         entry: RoomEntry<'_>,
         tls: Arc<ClientConfig>,
     ) -> Result<Self, TransportError> {
-        Self::open(&RelayUrl::parse(relay_url)?, entry, Some(tls))
+        Self::open(&RelayUrl::parse(relay_url)?, entry, None, Some(tls))
     }
 
     fn open(
         url: &RelayUrl,
         entry: RoomEntry<'_>,
+        client_id: Option<&str>,
         tls: Option<Arc<ClientConfig>>,
     ) -> Result<Self, TransportError> {
+        if let Some(id) = client_id {
+            if !is_valid_token(id) {
+                return Err(TransportError::InvalidSecret);
+            }
+        }
         let (path, secret) = entry_request(entry)?;
         let full_path = format!("{}{path}", url.base_path);
-        let (reader, writer) = match open_ws_upgrade(url, &full_path, secret, None, tls.as_ref()) {
-            Ok(halves) => halves,
-            Err(TransportError::Ws(WsError::HttpRejected { status: 428, .. }))
-                if matches!(entry, RoomEntry::Create { .. }) =>
-            {
-                let challenge = fetch_pow_challenge(url, tls.as_ref())?;
-                if challenge.bits > MAX_POW_BITS {
-                    return Err(TransportError::Ws(WsError::Handshake(format!(
-                        "relay requested unsupported PoW difficulty {} bits",
-                        challenge.bits
-                    ))));
-                }
-                let pow_token = if challenge.bits > 0 {
-                    if challenge.challenge.is_empty() {
-                        return Err(TransportError::Ws(WsError::Handshake(
-                            "relay returned empty PoW challenge".to_owned(),
-                        )));
+        let (reader, writer) =
+            match open_ws_upgrade(url, &full_path, secret, None, client_id, tls.as_ref()) {
+                Ok(halves) => halves,
+                Err(TransportError::Ws(WsError::HttpRejected { status: 428, .. }))
+                    if matches!(entry, RoomEntry::Create { .. }) =>
+                {
+                    let challenge = fetch_pow_challenge(url, tls.as_ref())?;
+                    if challenge.bits > MAX_POW_BITS {
+                        return Err(TransportError::Ws(WsError::Handshake(format!(
+                            "relay requested unsupported PoW difficulty {} bits",
+                            challenge.bits
+                        ))));
                     }
-                    Some(solve_pow(&challenge.challenge, challenge.bits))
-                } else {
-                    None
-                };
-                open_ws_upgrade(url, &full_path, secret, pow_token.as_deref(), tls.as_ref())?
-            }
-            Err(error) => return Err(error),
-        };
+                    let pow_token = if challenge.bits > 0 {
+                        if challenge.challenge.is_empty() {
+                            return Err(TransportError::Ws(WsError::Handshake(
+                                "relay returned empty PoW challenge".to_owned(),
+                            )));
+                        }
+                        Some(solve_pow(&challenge.challenge, challenge.bits))
+                    } else {
+                        None
+                    };
+                    open_ws_upgrade(
+                        url,
+                        &full_path,
+                        secret,
+                        pow_token.as_deref(),
+                        client_id,
+                        tls.as_ref(),
+                    )?
+                }
+                Err(error) => return Err(error),
+            };
         reader.socket().set_read_timeout(Some(READ_WAKE))?;
 
         let writer = Arc::new(Mutex::new(writer));
@@ -212,6 +255,10 @@ impl WsRelayTransport {
                     closed.store(true, Ordering::Release);
                 })?
         };
+        let host_secret = match entry {
+            RoomEntry::Host { host_secret, .. } => Some(host_secret.to_owned()),
+            _ => None,
+        };
         let mut transport = Self {
             writer,
             rx,
@@ -219,6 +266,7 @@ impl WsRelayTransport {
             closed,
             reader_thread: Some(reader_thread),
             local_peer_id: 0,
+            host_secret,
             credentials: None,
             remote_peers: BTreeSet::new(),
         };
@@ -236,7 +284,10 @@ impl WsRelayTransport {
                     self.local_peer_id = id;
                     assigned = true;
                 }
-                Ok(WsInbound::Created(credentials)) => self.credentials = Some(credentials),
+                Ok(WsInbound::Created(credentials)) => {
+                    self.host_secret = Some(credentials.host_secret.clone());
+                    self.credentials = Some(credentials);
+                }
                 Ok(WsInbound::Event(event)) => self.early.push_back(event),
                 Err(RecvTimeoutError::Timeout) => return Err(TransportError::NotAdmitted),
                 Err(RecvTimeoutError::Disconnected) => return Err(TransportError::Closed),
@@ -275,9 +326,50 @@ impl WsRelayTransport {
             RelayEvent::PeerLeft(id) => {
                 self.remote_peers.remove(&id);
             }
-            RelayEvent::Data { .. } => {}
+            RelayEvent::Data { .. } | RelayEvent::Removed(_) => {}
         }
         Ok(Some(event))
+    }
+
+    /// Host-only: ask the relay to evict `target_peer_id` with `kicked_by_host`.
+    pub fn kick_peer(&mut self, target_peer_id: u8) -> Result<(), TransportError> {
+        self.send_moderation(CTRL_KICK_PEER, target_peer_id)
+    }
+
+    /// Host-only: ask the relay to evict AND room-ban `target_peer_id` (`banned_from_room`).
+    pub fn ban_peer(&mut self, target_peer_id: u8) -> Result<(), TransportError> {
+        self.send_moderation(CTRL_BAN_PEER, target_peer_id)
+    }
+
+    fn send_moderation(&mut self, opcode: u8, target_peer_id: u8) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(TransportError::Closed);
+        }
+        let Some(secret) = self.host_secret.as_deref().filter(|_| self.local_peer_id == 0) else {
+            return Err(TransportError::NotHost);
+        };
+        let secret_bytes = secret.as_bytes();
+        let mut frame = Vec::with_capacity(4 + secret_bytes.len());
+        frame.extend([CTRL_MAGIC, opcode, target_peer_id, secret_bytes.len() as u8]);
+        frame.extend_from_slice(secret_bytes);
+        if let Err(error) = send_client_frame(&self.writer, OPCODE_BINARY, &frame) {
+            self.closed.store(true, Ordering::Release);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Send a raw binary WebSocket payload (used by protocol conformance tests).
+    #[doc(hidden)]
+    pub fn send_raw_binary(&mut self, frame: &[u8]) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(TransportError::Closed);
+        }
+        if let Err(error) = send_client_frame(&self.writer, OPCODE_BINARY, frame) {
+            self.closed.store(true, Ordering::Release);
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     /// Send to one peer, or to everyone when `to` is `None`.
@@ -342,18 +434,20 @@ fn open_ws_upgrade(
     full_path: &str,
     secret: Option<&str>,
     pow: Option<&str>,
+    client_id: Option<&str>,
     tls: Option<&Arc<ClientConfig>>,
 ) -> Result<(ReadHalf, WriteHalf), TransportError> {
     let (mut reader, mut writer) = open_stream(url, tls)?;
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).map_err(no_randomness)?;
-    client_handshake(
+    client_handshake_with_client_id(
         &mut reader,
         &mut writer,
         &url.authority,
         full_path,
         secret,
         pow,
+        client_id,
         nonce,
     )?;
     Ok((reader, writer))
@@ -410,6 +504,7 @@ fn receive_frames(
     let mut frames = WsFrameReader::new(reader, DEFAULT_MAX_PAYLOAD_BYTES);
     let mut last_received = Instant::now();
     let mut last_probe = last_received;
+    let mut saw_removed_notice = false;
     while !closed.load(Ordering::Acquire) {
         let received = frames.next_frame();
         let now = Instant::now();
@@ -426,7 +521,27 @@ fn receive_frames(
             }
         }
         let inbound = match received {
-            Ok((OPCODE_BINARY, payload)) => decode_inbound(&payload),
+            Ok((OPCODE_BINARY, payload)) => {
+                let decoded = decode_inbound(&payload);
+                if matches!(decoded, Some(WsInbound::Event(RelayEvent::Removed(_)))) {
+                    saw_removed_notice = true;
+                }
+                decoded
+            }
+            Ok((OPCODE_CLOSE, payload)) => {
+                if !saw_removed_notice && payload.len() >= 2 {
+                    let code = u16::from_be_bytes([payload[0], payload[1]]);
+                    let reason = match code {
+                        WS_CLOSE_KICKED => Some(RemovalReason::KickedByHost),
+                        WS_CLOSE_BANNED => Some(RemovalReason::BannedFromRoom),
+                        _ => None,
+                    };
+                    if let Some(reason) = reason {
+                        let _ = tx.send(WsInbound::Event(RelayEvent::Removed(reason)));
+                    }
+                }
+                return;
+            }
             Ok((OPCODE_PING, payload)) => {
                 if send_client_frame(writer, OPCODE_PONG, &payload).is_err() {
                     return;
@@ -455,6 +570,12 @@ fn decode_inbound(frame: &[u8]) -> Option<WsInbound> {
         [CTRL_MAGIC, CTRL_ASSIGN_ID, id] => Some(WsInbound::AssignedId(id)),
         [CTRL_MAGIC, CTRL_PEER_JOINED, id] => Some(WsInbound::Event(RelayEvent::PeerJoined(id))),
         [CTRL_MAGIC, CTRL_PEER_LEFT, id] => Some(WsInbound::Event(RelayEvent::PeerLeft(id))),
+        [CTRL_MAGIC, CTRL_REMOVED, REMOVAL_KICKED] => Some(WsInbound::Event(
+            RelayEvent::Removed(RemovalReason::KickedByHost),
+        )),
+        [CTRL_MAGIC, CTRL_REMOVED, REMOVAL_BANNED] => Some(WsInbound::Event(
+            RelayEvent::Removed(RemovalReason::BannedFromRoom),
+        )),
         [CTRL_MAGIC, CTRL_ROOM_CREATED, ref body @ ..] => {
             RoomCredentials::decode(body).map(WsInbound::Created)
         }
@@ -475,7 +596,9 @@ impl NetplayTransport for WsRelayTransport {
         loop {
             match self.try_event()? {
                 Some(RelayEvent::Data { from, payload }) => return Ok(Some((from, payload))),
-                Some(RelayEvent::PeerJoined(_) | RelayEvent::PeerLeft(_)) => {}
+                Some(
+                    RelayEvent::PeerJoined(_) | RelayEvent::PeerLeft(_) | RelayEvent::Removed(_),
+                ) => {}
                 None => return Ok(None),
             }
         }

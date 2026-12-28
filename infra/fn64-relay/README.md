@@ -18,7 +18,8 @@ Room routes are WebSocket upgrades; `/health` and `/challenge` are plain HTTP `G
 | `GET /room/<CODE>?role=host` | Takes the host seat back. Needs the host secret |
 
 Secrets travel in `Authorization: Bearer <secret>`, never in the URL, so request logs do not
-hold them.
+hold them. Clients may also send an optional room-scoped identity token in `X-Fn64-Client-Id`
+(up to 64 chars in `[A-Za-z0-9_-]`) so host bans match both IP bucket and client identity.
 
 - `CODE`: 6 characters from `[2-9A-HJ-NP-Z]` (no ambiguous `0/O/1/I`).
 - Control frames (binary, prefixed with magic `0xF6`):
@@ -28,13 +29,28 @@ hold them.
   - `0xF6 0x03 <peer_id>` — server announces peer disconnected.
   - `0xF6 0x04 <code (6 bytes)> <len (u8)> <host secret> <len (u8)> <join key>` — sent once, to the
     creator, right after its `0x01`. An empty join key means the code alone admits a guest.
+  - `0xF6 0x05 <target_peer_id> <len (u8)> <host secret>` — **host-only** kick request. Relay
+    verifies `sender == 0` and constant-time matches `hostSecret` (guests or bad secrets are
+    closed fail-closed with WS `1008`). Sends `0xF6 0x07 0x01`, closes target with WS `4001`
+    (`kicked_by_host`), immediately tombstones the socket so late frames are dropped, broadcasts
+    `0xF6 0x03` to remaining peers, and permits future rejoin.
+  - `0xF6 0x06 <target_peer_id> <len (u8)> <host secret>` — **host-only** ban request. Same
+    fail-closed authority check and immediate tombstoning; persists target's normalized IP bucket
+    and optional `X-Fn64-Client-Id` in Durable Object `RoomMeta` storage across hibernation (capped
+    at `64` entries per room, cleared when the room closes), sends `0xF6 0x07 0x02`, closes target
+    with WS `4003` (`banned_from_room`), and rejects subsequent joins from that IP bucket or client
+    ID with HTTP `403` (`banned_from_room`).
+  - `0xF6 0x07 <reason>` — server notice to the moderated peer right before closing (`0x01` =
+    `kicked_by_host`, `0x02` = `banned_from_room`).
 - Data frames (binary, prefixed with `0xF7`):
   - Client sends: `0xF7 <dest_peer_id_or_0xFF_broadcast> <opaque_payload...>`
   - Server forwards: `0xF7 <src_peer_id> <opaque_payload...>`
+  - Room clients wrap every `RoomMessage` in end-to-end ChaCha20-Poly1305 AEAD (`FN6E\x01`), so
+    the relay sees only opaque ciphertext.
 
 | Refusal | Meaning |
 |---|---|
-| `403` | Missing or wrong host secret or join key, or invalid/expired/replayed `X-Fn64-Pow` |
+| `403` | Missing or wrong host secret or join key, `banned_from_room`, or invalid/expired/replayed `X-Fn64-Pow` |
 | `404` | No such room, or its host is away |
 | `409` | The room is full, or already has its host |
 | `428` | Room creation requires proof-of-work (`X-Fn64-Pow-Bits` gives the required bit count; fetch `GET /challenge`) |
@@ -45,12 +61,14 @@ hold them.
 
 `RelayRoom` uses the **Cloudflare WebSocket Hibernation API** (`ctx.acceptWebSocket`,
 `webSocketMessage`, `webSocketClose`, `webSocketError`, `ws.serializeAttachment`, and Durable
-Object storage rehydration of `hostSecret`, `joinKey`, `lastGuestId`, `lastActivityMs`, and
-`lastAlarmSetMs`) so idle lobbies hibernate at zero wall-clock duration cost and resume cleanly
-without losing peer IDs, reconnect secrets, join keys, or per-IP counts. Alarm updates in
-`touchActivity` are throttled to at most once per `60 s`, avoiding per-frame Durable Object
-storage writes during active 240 msg/s gameplay while preserving 9–10 minute idle teardown and
-full storage cleanup when rooms go idle or empty.
+Object storage rehydration of `hostSecret`, `joinKey`, `lastGuestId`, `lastActivityMs`,
+`lastAlarmSetMs`, `bannedIpBuckets`, and `bannedClientIds`) so idle lobbies hibernate at zero
+wall-clock duration cost and resume cleanly without losing peer IDs, reconnect secrets, join keys,
+room-scoped bans, or per-IP counts. Removed or kicked sockets are tombstoned (`removed: true`)
+before map removal so `CLOSING` sockets can never inject late frames or resurrect across
+hibernation. Alarm updates in `touchActivity` are throttled to at most once per `60 s`, avoiding
+per-frame Durable Object storage writes during active 240 msg/s gameplay while preserving 9–10
+minute idle teardown and full storage cleanup when rooms go idle or empty.
 
 | Cap | Default | Notes |
 |---|---|---|
@@ -85,3 +103,44 @@ Pass the target Cloudflare account ID via the environment rather than committing
 ```sh
 CLOUDFLARE_ACCOUNT_ID=<account-id> npx wrangler deploy
 ```
+
+## Operations Runbook (WAF Rate Limiting & Billing Alerts)
+
+Keep `wrangler.toml` free of account IDs and configure edge protection + spend alerts in the
+Cloudflare dashboard for the `relay.fn64.app` zone:
+
+### 1. Cloudflare WAF Rate-Limiting Rule (`relay.fn64.app/room*`)
+
+Configure a zone-level WAF Rate Limiting rule (Security -> WAF -> Rate limiting rules) so flood
+traffic is blocked at the edge before invoking Workers or waking Durable Objects:
+
+- **Rule name:** `fn64-relay room upgrade rate limit`
+- **Filter expression:**
+  ```text
+  (http.host eq "relay.fn64.app" and starts_with(http.request.uri.path, "/room"))
+  ```
+- **Characteristics:** IP (`ip.src` / `/64` prefix on Enterprise; standard IP on Free/Pro)
+- **Threshold:** `60` requests per `10 seconds` (covers legitimate 4-player joins + reconnects
+  while halting room-create/join floods ahead of `JoinLimiter`)
+- **Action:** `Block` (HTTP `429`) for `60 seconds` mitigation timeout (adjust to `10s` on Free
+  plan where the period and timeout are fixed at 10 s)
+- **Companion rule for `/challenge`:** optional second rule on
+  `(http.host eq "relay.fn64.app" and http.request.uri.path eq "/challenge")` capped at `30`
+  requests per `10 seconds` -> `Block` (`429`) so PoW challenge probes cannot churn `JoinLimiter`.
+
+### 2. Billing & Usage-Based Alerts
+
+Configure Cloudflare Notifications (Notifications -> Add -> **Usage Based Billing** / **Workers**):
+
+1. **Workers Requests alert:** notify when monthly Workers requests cross `50%` and `80%` of the
+   target budget (e.g., `5M` and `8M` requests on Workers Paid) so an unblocked spike triggers an
+   alert well before bill shock.
+2. **Durable Objects Requests & Duration alerts:** set usage thresholds on **Durable Objects
+   Requests** (e.g., `1M` / `5M` per month) and **Durable Objects Duration (GB-s)** (e.g., `200k`
+   GB-s); because `RelayRoom` hibernates idle sockets and throttles alarms to 60 s, rising GB-s
+   duration is an early indicator of a hibernation regression or runaway active traffic.
+3. **Durable Objects Storage writes alert:** notify on unexpected spikes in DO storage writes (normal
+   gameplay emits at most ~1 metadata write per room per 60 s plus ban mutations).
+4. **Incident triage:** if an alert fires, inspect Workers Analytics by status code (`428`/`429`/`403`
+   vs `101`), tighten the WAF rule threshold on `relay.fn64.app/room*`, or raise `CREATE_POW_BITS`
+   (up to `24`) via `wrangler secret`/env var without code changes.

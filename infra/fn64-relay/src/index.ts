@@ -107,8 +107,18 @@ export default {
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
 
+    const clientId = request.headers.get("x-fn64-client-id")?.trim() ?? "";
+    if (!SECRET_RE.test(clientId)) {
+      return new Response("Invalid client id", { status: 400 });
+    }
+
     const enter = (roomCode: string, headers: Record<string, string>): Promise<Response> => {
-      const forwarded = new Headers({ upgrade: "websocket", "x-fn64-ip-bucket": ipBucket, ...headers });
+      const forwarded = new Headers({
+        upgrade: "websocket",
+        "x-fn64-ip-bucket": ipBucket,
+        ...(clientId !== "" ? { "x-fn64-client-id": clientId } : {}),
+        ...headers,
+      });
       const stub = env.ROOMS.get(env.ROOMS.idFromName(roomCode));
       return stub.fetch(new Request(request.url, { method: "GET", headers: forwarded }));
     };
