@@ -514,6 +514,7 @@ pub(super) struct SpanTexture<'a, S: TmemByteSource + ?Sized> {
 
 /// Everything one draw's span walk needs besides its program.
 pub(super) struct SpanDraw<'a, S: TmemByteSource + ?Sized> {
+    pub(super) antialias: bool,
     pub(super) width: u32,
     pub(super) triangle: &'a RawTriangle,
     pub(super) rows: &'a [triangle_span::CoveredRow],
@@ -852,7 +853,7 @@ fn walk_rows<S: TmemByteSource + ?Sized, P: SpanProgram, const TRACK: bool>(
         macro_rules! edge_pixel {
             ($x:expr) => {{
                 let x: u32 = $x;
-                match samples.coverage_mask(x as i32) {
+                match samples.fragment_mask(x as i32, draw.antialias) {
                     None => run.live = false,
                     Some(mask) => {
                         let index = (x - x0) as usize;

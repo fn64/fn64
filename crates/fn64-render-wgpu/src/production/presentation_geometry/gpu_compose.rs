@@ -544,14 +544,18 @@ impl GpuComposer {
     }
 
     /// Compose against an already resident raster in its own submission.
-    pub(super) fn submit(&self, geometry: &wgpu::Texture, prepared: &PreparedCompose) {
+    pub(super) fn submit(
+        &self,
+        geometry: &wgpu::Texture,
+        prepared: &PreparedCompose,
+    ) -> wgpu::SubmissionIndex {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("fn64-presentation-detail-compose"),
             });
         self.encode(&mut encoder, geometry, prepared);
-        self.queue.submit([encoder.finish()]);
+        self.queue.submit([encoder.finish()])
     }
 }
 
@@ -1082,6 +1086,45 @@ mod tests {
                     assert!(blended > 0, "{} at {scale}x kept no coverage", scene.name);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn direct_scanout_preserves_native_pixels_beyond_the_replayed_target() {
+        let (device, queue, timeout) = device();
+        let mut composer = GpuComposer::new(&device, &queue, timeout);
+        let scene = Scene {
+            name: "offset scanout",
+            native: (8, 6),
+            target: (8, 6),
+            origin_row: 1,
+            x_scale: (1024 << 16) | 1024,
+            y_scale: 1024,
+            native_rgba8: image(8, 6, |x, y| [x as u8, y as u8, 80, 77]),
+            geometry: Box::new(|s| image(8 * s, 6 * s, |x, y| [x as u8, y as u8, 200, 255])),
+        };
+        let (field, key) = field(&scene);
+        for scale in [2, 4] {
+            let geometry = (scene.geometry)(scale);
+            let tables =
+                detail::tables(&field, key, scale, PresentationComposeMode::Direct).unwrap();
+            let raster = geometry_texture(&device, &queue, 8 * scale, 6 * scale, &geometry);
+            let prepared = composer.prepare(field.rgba8(), &tables, scale);
+            composer.submit(&raster, &prepared);
+            let actual = prepared.output.read_rgba8().unwrap();
+            let expected = image(8 * scale, 6 * scale, |x, y| {
+                if x / scale >= 7 || y / scale >= 5 {
+                    [(x / scale) as u8, (y / scale) as u8, 80, 77]
+                } else {
+                    [(x + scale) as u8, (y + scale) as u8, 200, 77]
+                }
+            });
+            assert_eq!(actual, expected);
+            let cpu = detail::compose_direct(&field, key, scale, &geometry).unwrap();
+            assert_eq!(cpu.rgba8(), expected);
+            assert!(
+                detail::tables(&field, key, scale, PresentationComposeMode::NativeMean).is_err()
+            );
         }
     }
 

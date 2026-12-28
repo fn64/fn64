@@ -34,8 +34,8 @@ pub use model::{
     ChatLine, CouchCommand, CouchGame, CouchHomeSnapshot, CouchPort, DrawerTab, EngineMode,
     ExportStatus, GameAspect, GameSnapshot, HomeTab, InternalResolution, LaunchCard, LaunchStage,
     LinkQuality, LiveStats, MemberGame, NativeStatus, PortOccupant, RoomInfo, RoomMember,
-    RoomNotice, RoomPhase, SaveStates, SaveStatesAvailability, SlotCardState, StateSlot,
-    TexturePack, ThumbnailImage, Toast, UndoBanner, ViewFilter, VisualsState,
+    RoomNotice, RoomPhase, SaveStates, SaveStatesAvailability, ScaleRecovery, SlotCardState,
+    StateSlot, TexturePack, ThumbnailImage, Toast, UndoBanner, ViewFilter, VisualsState,
 };
 pub use save_model::{THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH};
 pub use theme::{AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};

@@ -780,7 +780,11 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
     if blend_state.unresolved_two_cycle_memory_handoff().is_some()
         && rows.iter().any(|row| {
             let samples = row.samples(triangle);
-            (row.x0..row.x1).any(|x| samples.coverage_mask(x as i32).is_some())
+            (row.x0..row.x1).any(|x| {
+                samples
+                    .fragment_mask(x as i32, other_mode.antialias_enabled())
+                    .is_some()
+            })
         })
     {
         require_resolved_two_cycle_memory_handoff(blend_state)?;
@@ -1994,6 +1998,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
             _ => None,
         };
         let draw = span_programs::SpanDraw {
+            antialias: blend_state.other_mode.antialias_enabled(),
             width,
             triangle,
             rows,
@@ -2112,7 +2117,9 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
         let mut texture_values: Option<[i64; 3]> = None;
         let mut depth_span_value: Option<i64> = None;
         for x in row.x0..row.x1 {
-            let Some(coverage_mask) = attribute_samples.coverage_mask(x as i32) else {
+            let Some(coverage_mask) = attribute_samples
+                .fragment_mask(x as i32, blend_state.other_mode.antialias_enabled())
+            else {
                 previous_x = None;
                 shade_span_values = None;
                 texture_values = None;

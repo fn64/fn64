@@ -242,9 +242,10 @@ impl Raster {
         };
         let mut vertices = draw.vertices.map(crate::neutral_vertex_to_raster_vertex);
         if !is_rect {
-            let span_dy = (vertices[1].position[1] - vertices[0].position[1].floor()).abs();
+            // The third vertex can extend far past a shared edge. Use the
+            // target's span so identical endpoints always snap identically.
             for vertex in &mut vertices {
-                vertex.position[0] = snap_shared_edge_x(vertex.position[0], span_dy);
+                vertex.position[0] = snap_shared_edge_x(vertex.position[0], self.guest.height);
             }
         }
         // Edge-derived vertices can carry a W no projection produces.
@@ -466,11 +467,11 @@ fn blank_fixture(
 /// its neighbor). Without snapping, Q16.16 truncation of `dxhdy` separates
 /// shared endpoints by ~0.001–0.004 guest pixels, opening hairline gaps or
 /// double-blended diagonal seams at 2x/4x (especially under 4x MSAA).
-fn snap_shared_edge_x(x: f32, span_dy: f32) -> f32 {
+fn snap_shared_edge_x(x: f32, target_height: u32) -> f32 {
     if !x.is_finite() {
         return x;
     }
-    let tol = ((span_dy.abs() + 4.0) / 32_768.0).clamp(1.0 / 512.0, 1.0 / 32.0);
+    let tol = ((target_height as f32 + 4.0) / 32_768.0).clamp(1.0 / 512.0, 1.0 / 32.0);
     let quarter = (x * 4.0).round() * 0.25;
     if (x - quarter).abs() <= tol {
         quarter
@@ -489,15 +490,15 @@ mod tests {
         // x2 = 320.0 + (-87381 / 65536) * 240 = 0.0012207031.
         let drifted = 320.0 + (-87_381.0f32 / 65_536.0) * 240.0;
         assert!(drifted > 0.001 && drifted < 0.002);
-        assert_eq!(snap_shared_edge_x(drifted, 240.0), 0.0);
+        assert_eq!(snap_shared_edge_x(drifted, 240), 0.0);
 
         // Quarter-pixel vertex with small negative drift snaps back to 117.75.
-        assert_eq!(snap_shared_edge_x(117.7491, 180.0), 117.75);
+        assert_eq!(snap_shared_edge_x(117.7491, 180), 117.75);
 
         // Intentional eighth-pixel (0.125) and sixteenth-pixel (0.0625)
         // coordinates lie well outside the Q16.16 envelope and remain exact.
-        assert_eq!(snap_shared_edge_x(10.125, 240.0), 10.125);
-        assert_eq!(snap_shared_edge_x(10.0625, 240.0), 10.0625);
+        assert_eq!(snap_shared_edge_x(10.125, 240), 10.125);
+        assert_eq!(snap_shared_edge_x(10.0625, 240), 10.0625);
     }
 
     #[test]

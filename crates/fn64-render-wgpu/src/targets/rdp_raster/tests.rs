@@ -2887,6 +2887,65 @@ fn hw3b_r2_cvg_x_alpha_zero_alpha_opaque_z_passes_in_cpu_raster() {
 
 #[cfg(feature = "host-gpu-tests")]
 #[test]
+fn raw_triangle_sample_zero_owns_non_aa_pixels_on_cpu_and_gpu() {
+    let (device, queue) = request_host_gpu_device();
+    let mut gpu = super::gpu::GpuRdpRasterBackend::new(device, queue);
+    let mut cpu = CpuRdpRasterBackend::new();
+    let key = test_key(8, 8, ColorTargetFormat::Rgba16);
+    let (low, high) = crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_PRIMITIVE);
+    // x + y >= 8. Every pixel on x + y == 7 has partial coverage
+    // but its first checkerboard sample lies outside.
+    let tri = make_test_raw_triangle(0x08, true, 0, 8, 8, 8, 8, 8, -65536, 0, 0, None, None, None);
+    for aa in [false, true] {
+        let op = RdpRawTriangleOp::try_new(
+            key,
+            OtherMode::from_wire((3 << 6) | (3 << 4), u32::from(aa) << 3),
+            tri,
+            TexrectShading::new(
+                CombineParams::from_wire(low, high),
+                Color4::from_wire(0),
+                PrimColor::from_wire(0, 0xffff_ffff),
+            ),
+            TexrectBlendRegisters::default(),
+            None,
+            None,
+            full_scissor(8, 8),
+        )
+        .unwrap()
+        .unwrap();
+        let batch = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::RawTriangle(op)]).unwrap();
+        let mut a = cpu
+            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+            .unwrap();
+        let mut b = gpu
+            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+            .unwrap();
+        let cf = cpu
+            .submit_batch(&mut a, RdpBatchDepthAttachment::None, &batch)
+            .unwrap();
+        let gf = gpu
+            .submit_batch(&mut b, RdpBatchDepthAttachment::None, &batch)
+            .unwrap();
+        let host = cpu.readback_surface(&a, cf.color_fence()).unwrap();
+        let device = gpu.readback_surface(&b, gf.color_fence()).unwrap();
+        assert_eq!(device.bytes, host.bytes);
+        assert_eq!(device.coverage.cells(), host.coverage.cells());
+        for (i, pixel) in device.bytes.chunks_exact(2).enumerate() {
+            let x = i % 8;
+            let y = i / 8;
+            assert_eq!(
+                pixel[0] == 255,
+                x + y >= if aa { 7 } else { 8 },
+                "{aa} {x} {y}"
+            );
+        }
+        cpu.release_surface(a).unwrap();
+        gpu.release_surface(b).unwrap();
+    }
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
 fn hw3b_r2_cvg_x_alpha_zero_alpha_opaque_z_matches_cpu_and_gpu() {
     use super::gpu::GpuRdpRasterBackend;
     use crate::combiner::CombineParams;

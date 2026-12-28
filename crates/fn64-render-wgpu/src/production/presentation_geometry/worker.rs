@@ -1,4 +1,4 @@
-//! One active raster, one replaceable pending field, and two finished fields.
+//! One active raster, one replaceable pending field, and four finished fields.
 
 use super::trace::{self, Kind, NONE};
 use super::{PresentationFallbackDiagnostic, PublishedGeometry, Refusal};
@@ -275,19 +275,32 @@ impl Shared {
 
     // Parking keeps a wake token sent after the empty check but before park. Shutdown
     // can therefore release an idle worker without taking its lock or joining a GPU wait.
-    pub(super) fn start(
+    pub(super) fn start_fenced<T>(
         self: &Arc<Self>,
-        work: impl FnMut(Job) -> PresentedPostViField + Send + 'static,
+        work: impl FnMut(Job) -> (PresentedPostViField, Option<T>) + Send + 'static,
+        retire: impl FnMut(T) -> Result<(), wgpu::PollError> + Send + 'static,
     ) -> Result<(), Refusal> {
         let state = Arc::clone(self);
         thread::Builder::new()
             .name("fn64-presentation-geometry".into())
-            .spawn(move || state.run(work))
+            .spawn(move || state.run(work, retire))
             .map_err(|_| Refusal::WorkerUnavailable)?;
         Ok(())
     }
 
-    fn run(self: Arc<Self>, mut work: impl FnMut(Job) -> PresentedPostViField) {
+    #[cfg(test)]
+    fn start(
+        self: &Arc<Self>,
+        mut work: impl FnMut(Job) -> PresentedPostViField + Send + 'static,
+    ) -> Result<(), Refusal> {
+        self.start_fenced(move |job| (work(job), Some(())), |()| Ok(()))
+    }
+
+    fn run<T>(
+        self: Arc<Self>,
+        mut work: impl FnMut(Job) -> (PresentedPostViField, Option<T>),
+        mut retire: impl FnMut(T) -> Result<(), wgpu::PollError>,
+    ) {
         struct Closed<'a>(&'a Shared);
         impl Drop for Closed<'_> {
             fn drop(&mut self) {
@@ -314,7 +327,7 @@ impl Shared {
             let started = trace::armed().then(Instant::now);
             let current = epoch == self.epoch();
             trace::record(Kind::JobStart, job_tick, u64::from(!current), NONE);
-            let result = current.then(|| work(job));
+            let (result, submission) = current.then(|| work(job)).unzip();
             let refused_image = result
                 .as_ref()
                 .is_some_and(|field| field.presentation_geometry().is_err());
@@ -360,6 +373,26 @@ impl Shared {
             }
             drop(old);
             self.changed.notify_all();
+            // A fast producer can replace a ready image while its commands
+            // still occupy the drawable queue. Publish immediately for ordered
+            // sampling, then retire even invalidated work before taking the
+            // latest pending field. Never hold slots across the device wait.
+            if let Some(submission) = submission.flatten() {
+                let waiting = trace::armed().then(Instant::now);
+                if let Err(error) = retire(submission) {
+                    self.record_fallback(PresentationFallbackDiagnostic::GpuRenderFailed);
+                    eprintln!("[fn64-render-wgpu] presentation submission failed: {error}");
+                    break;
+                }
+                if let Some(started) = waiting {
+                    trace::record(
+                        Kind::Retired,
+                        job_tick,
+                        started.elapsed().as_nanos() as u64,
+                        NONE,
+                    );
+                }
+            }
         }
         let remaining = std::mem::take(&mut *self.slots.lock().unwrap());
         drop(remaining);
@@ -428,6 +461,47 @@ mod tests {
             },
             cpu_overlay_dirty: None,
         }
+    }
+
+    #[test]
+    fn submitted_field_is_available_while_gpu_wait_coalesces_pending_work() {
+        let control = PresentationGeometryControl::default();
+        control.set_scale(Some(PresentationGeometryScale::X4));
+        let state = &control.0;
+        let (submitted, observed) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let first = native_at(1);
+        state.submit(job(state, &first)).unwrap();
+        state
+            .start_fenced(
+                move |job| {
+                    let tick = tick(&job.native);
+                    submitted.send(tick).unwrap();
+                    (job.native, Some(tick))
+                },
+                move |tick| {
+                    if tick == 1 {
+                        wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let timeout = Duration::from_secs(3);
+        assert_eq!(observed.recv_timeout(timeout).unwrap(), 1);
+        assert!(state
+            .take_within(Some(&first), timeout)
+            .unwrap()
+            .same_native_field(&first));
+        let second = native_at(2);
+        state.submit(job(state, &second)).unwrap();
+        assert!(state
+            .take_within(Some(&second), Duration::from_millis(20))
+            .is_none());
+        state.submit(job(state, &native_at(3))).unwrap();
+        release.send(()).unwrap();
+        assert_eq!(observed.recv_timeout(timeout).unwrap(), 3);
+        state.close();
     }
 
     #[test]

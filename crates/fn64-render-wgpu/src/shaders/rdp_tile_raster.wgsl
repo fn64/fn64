@@ -818,7 +818,8 @@ fn rdp_raw_triangle_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = op.x0 + gid.x;
     let y = op.y0 + gid.y;
     let covered = rdp_find_covered(op, x, y);
-    if covered.count == 0u {
+    // Match AttributeSampleRow::fragment_mask before shading or depth writes.
+    if covered.count == 0u || ((op.flags & TRI_FLAG_AA_EN) == 0u && covered.first_bit != 0u) {
         return;
     }
 

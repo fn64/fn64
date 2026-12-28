@@ -365,8 +365,8 @@ fn the_written_colour_comes_from_the_latched_program_not_a_constant() {
 #[test]
 fn a_sloped_triangle_writes_a_different_pixel_count_on_each_row() {
     // Major edge parked at x = 0, minor edge marching right one pixel per
-    // scanline: row y must hold exactly y+1 written pixels.
-    //   x1 = ceil((0 + 65536*(8y+7)/8 - 8192)/65536) = ceil(y + 0.75) = y+1
+    // scanline. Sample zero of pixel (y, y) lies exactly on the exclusive
+    // right edge, so a non-AA draw writes columns 0..y.
     let key = key_at(8, 4);
     let resident = sentinel_resident(key);
     let sloped = triangle(true, 4 << 2, 4 << 2, 0, 0, 0, 0, 0, 0, 1 << 16);
@@ -378,7 +378,7 @@ fn a_sloped_triangle_writes_a_different_pixel_count_on_each_row() {
                 [bytes[offset], bytes[offset + 1]] == PRIM_RGBA16
             })
             .count();
-        assert_eq!(written, y + 1, "row {y}");
+        assert_eq!(written, y, "row {y}");
     }
 }
 
@@ -437,10 +437,8 @@ fn a_declared_pixel_with_no_subpixel_coverage_is_not_painted() {
 #[test]
 fn a_zero_coverage_pixel_inside_a_declared_run_keeps_the_residents_byte() {
     // Left edge at x = 4.5: pixel 4's sample column at 4.125 is outside and
-    // 4.625 is inside, so coverage is 4 of 8 -- non-zero, so the pixel IS
-    // written. The pixel that must NOT be written is 3, which the declared
-    // run does not reach at all. Together with the run bound this pins that
-    // a partially-covered pixel is drawn and an uncovered one is not.
+    // 4.625 is inside. Coverage is 4 of 8, but sample zero is outside,
+    // so the non-AA draw must preserve the resident bytes.
     let key = key_at(8, 4);
     let resident = sentinel_resident(key);
     let half = triangle(
@@ -460,7 +458,7 @@ fn a_zero_coverage_pixel_inside_a_declared_run_keeps_the_residents_byte() {
         let offset = (y * 8 + x) * 2;
         [bytes[offset], bytes[offset + 1]]
     };
-    assert_eq!(at(4, 0), PRIM_RGBA16, "partially covered pixel is drawn");
+    assert_eq!(at(4, 0), [0x5A, 0x5A], "sample zero is outside");
     assert_eq!(at(3, 0), [0x5A, 0x5A], "uncovered pixel keeps the resident");
     assert_eq!(at(5, 0), PRIM_RGBA16);
     assert_eq!(at(6, 0), [0x5A, 0x5A]);
@@ -1577,6 +1575,15 @@ fn bench_textured_triangle_with_origin(
     rows: i16,
     origin_raw_s10_5: i32,
 ) -> RawTriangle {
+    bench_textured_triangle_at(2.0, width, rows, origin_raw_s10_5)
+}
+
+fn bench_textured_triangle_at(
+    left: f64,
+    width: f64,
+    rows: i16,
+    origin_raw_s10_5: i32,
+) -> RawTriangle {
     use crate::rdp_harness::Tri;
     // Plane values chosen so S/T stay inside the 16x16 tile across the whole
     // triangle (clamped addressing keeps them in range regardless), and W is
@@ -1601,7 +1608,7 @@ fn bench_textured_triangle_with_origin(
 
     let tri = Tri::flat()
         .left_major()
-        .edges(2.0, 2.0 + width)
+        .edges(left, left + width)
         .rows(0..rows)
         .shade(
             [0x20, 0x40, 0x60, 0xFF],
@@ -3443,6 +3450,43 @@ fn required_host_hot_compute_color_matches_ordered_cpu_bytes_ten_times() {
         }
     }
 
+    // Both non-AA compute programs must leave the half-covered first
+    // column untouched, even when every covered sample would write color.
+    let partial = bench_textured_triangle_at(1.5, 20.5, 16, 0);
+    let fog_program = crate::targets::ComputeRasterProgramKey::try_admit_program(
+        CombineParams::from_wire(0xfc15_96a3, 0xf0ff_fe38),
+        fog_mode,
+        true,
+    )
+    .unwrap()
+    .shader_id();
+    for (program, binding) in [
+        (full_coverage_program, full_coverage_tile),
+        (fog_program, tile_params),
+    ] {
+        let draw = crate::ComputeCoverageTriangle::from_raw(partial)
+            .with_material(environment, primitive)
+            .with_program(program);
+        let actual = renderer
+            .compute_triangle_hot_color(
+                crate::TriangleTargetExtent { width, height },
+                &resident,
+                &[draw],
+                &projection,
+                binding,
+            )
+            .unwrap();
+        for y in 0..16 {
+            let start = (y * width as usize + 1) * 2;
+            assert_eq!(
+                &actual[start..start + 2],
+                &resident[start..start + 2],
+                "program {program} row {y}"
+            );
+        }
+        assert_ne!(actual, resident);
+    }
+
     let coverage_fog_mode = OtherMode::from_wire(0x0018_ac8f, 0x0f0a_7008);
     let coverage_fog_environment = Color4::from_wire(u32::MAX);
     let coverage_fog_primitive = PrimColor::from_wire(0, 0x0000_00fe);
@@ -4004,11 +4048,19 @@ fn hw3b_r2_specialized_wrap_clear_on_coverage_commits_depth_on_non_wrap() {
 
     // Exact EnvTexelLerpSourceOverRgba16 with WrapClearOnCoverage + Z_CMP | Z_UPD:
     // OneCycle, G_CD_DISABLE (3<<6), G_AD_NOISE (2<<4);
-    // low: Z_SOURCE_SEL (1<<2) | Z_CMP (1<<4) | Z_UPD (1<<5) | IM_RD (1<<6) |
+    // low: Z_SOURCE_SEL (1<<2) | AA_EN (1<<3) | Z_CMP (1<<4) | Z_UPD (1<<5) | IM_RD (1<<6) |
     //      CLR_ON_CVG (1<<7) | CVG_DST_WRAP (1<<8) | FORCE_BL (1<<14) | M=FB (1<<22).
     let mode = OtherMode::from_wire(
         (3 << 6) | (2 << 4),
-        (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 14) | (1 << 22),
+        (1 << 2)
+            | (1 << 3)
+            | (1 << 4)
+            | (1 << 5)
+            | (1 << 6)
+            | (1 << 7)
+            | (1 << 8)
+            | (1 << 14)
+            | (1 << 22),
     );
     let combine = CombineParams::from_wire(
         (5 << 20) | (3 << 15) | (1 << 12) | (3 << 9) | (5 << 5) | 3,

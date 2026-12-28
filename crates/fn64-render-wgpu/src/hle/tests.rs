@@ -2313,14 +2313,10 @@ fn wgpu_backend_hle_gbi_fog_alpha_bit_exact() {
         ],
     );
 
-    // Combiner outputs SHADE_ALPHA into RGB so every pixel's RGB directly encodes shade alpha!
-    // color = (0 - 0) * 0 + SHADE_ALPHA (c_d = 4? No, c_d=4 is SHADE; c_c = 12 is SHADE_ALPHA!
-    // Use (PRIM - 0) * SHADE_ALPHA + 0 with PRIM = white (255,255,255,255):
-    // a0 = 3 (PRIMITIVE), b0 = 15 (0), c0 = 12 (SHADE_ALPHA), d0 = 7 (0)
-    // w0: a0 at bits 20..23 = 3, c0 at bits 15..19 = 12; w1: b0 at bits 28..31 = 15, d0 at bits 15..17 = 7
-    let combine_fog_w0: u32 = (0xfcu32 << 24) | (3u32 << 20) | (12u32 << 15) | (15u32 << 5) | 31u32;
-    let combine_fog_w1: u32 =
-        (15u32 << 28) | (15u32 << 24) | (7u32 << 21) | (7u32 << 18) | (7u32 << 15) | (7u32 << 12) | (7u32 << 6) | 7u32;
+    // One-cycle uses the second mux. White PRIM times SHADE_ALPHA
+    // (color C = 11) must change RGB independently of coverage bits.
+    let combine_fog_w0: u32 = (0xfc << 24) | (3 << 5) | 11;
+    let combine_fog_w1: u32 = (15 << 24) | (7 << 6) | 3;
     let fog_w1: u32 = ((100i16 as u16 as u32) << 16) | u32::from(128i16 as u16);
 
     write_dl_words(
@@ -2387,7 +2383,7 @@ fn wgpu_backend_hle_gbi_fog_alpha_bit_exact() {
     let mut px_oracle = vec![0u8; 16 * 16 * 2];
     view.copy_logical_bytes(RdramAddr::from_offset(fb_fog), &mut px_fog);
     view.copy_logical_bytes(RdramAddr::from_offset(fb_oracle), &mut px_oracle);
-    assert_ne!(px_fog, vec![0x00u8, 0x01u8].repeat(16 * 16));
+    assert!(px_fog.chunks_exact(2).any(|pixel| pixel[0] != 0));
     assert_eq!(
         px_fog, px_oracle,
         "G_FOG shade alpha must match reference oracle bit-exact"

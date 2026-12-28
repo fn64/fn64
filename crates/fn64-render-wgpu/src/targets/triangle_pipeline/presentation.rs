@@ -1040,7 +1040,7 @@ impl TrianglePipelineRenderer {
             ReadbackPolicy::SyncDiagnostic | ReadbackPolicy::ZeroReadback => None,
         };
         append(&mut encoder, &color_texture);
-        let _submission = self.gpu.queue.submit([encoder.finish()]);
+        let submission = self.gpu.queue.submit([encoder.finish()]);
         if let Some(span) = &mut self.geometry_span {
             span.draws += fixtures.len();
             span.presentation = true;
@@ -1090,6 +1090,7 @@ impl TrianglePipelineRenderer {
             return Err(poisoned);
         }
         Ok(PresentationRaster {
+            submission,
             color: color_texture,
             status,
         })

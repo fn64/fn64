@@ -65,6 +65,10 @@ impl PublishedLiveStats {
             frame_time_ms: self.frame_time_ms,
             requested_scale: self.requested_scale,
             actual_scale: self.actual_scale,
+            recovery: match self.scale_fallback {
+                Some(ScaleFallbackReason::WarmingUp(progress)) => Some(progress),
+                _ => None,
+            },
             scale_fallback_reason: self.scale_fallback.map(ScaleFallbackReason::label),
         }
     }

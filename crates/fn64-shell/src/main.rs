@@ -3690,8 +3690,7 @@ mod game {
                         height: self.fb_height as u32,
                     }
                 }
-                FrameChoice::Hold => Stage::Keep,
-                FrameChoice::Current => {
+                FrameChoice::Hold | FrameChoice::Current => {
                     self.staged_scale_fallback = resolve_fallback(
                         &self.geometry_playback,
                         requested,

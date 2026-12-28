@@ -20,22 +20,31 @@ pub enum Kind {
     Submit,
     /// Render thread: submission refused. a = 1 slot lock busy, 2 worker closed.
     SubmitRefused,
+    /// VI origin, stride, field width and height, X and Y scale registers, bank count.
+    Scanout,
+    /// Bank base, extent height and operation count.
+    Target,
     /// Render thread: `prepare_field` refused. a = refusal discriminant.
     OfferRefused,
     /// Emulation thread: a target's replay history restarted. a = `replay::Loss`, b = target address.
     HistoryLost,
     /// Worker: job taken from pending. a = 1 when its epoch is already stale.
     JobStart,
-    /// Worker: GPU raster finished. a = raster ns, b = 1 when the cached raster was reused.
+    /// Worker: GPU raster submitted. a = raster ns, b = 1 when the cached raster was reused.
     Raster,
     /// Worker: job finished. a = service ns, b = 0 published, 1 discarded, 2 refused image.
     JobEnd,
+    /// Worker: exact submission retired. a = wait ns.
+    Retired,
     /// Worker: publishing replaced an untaken ready result. a = dropped tick.
     ReadyReplaced,
     /// Shell: take attempt. a = 0 none due, 1 lock busy, 2 taken, 3 stale/expired/closed.
     Take,
     /// Shell: one playback selection. See [`SelectRow`].
     Select,
+    /// Selected density, run, required, last refusal, last blocker was
+    /// resync, prior field tick and expected field interval.
+    Recovery,
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +71,13 @@ pub struct SelectRow {
     pub displayed_tick: u64,
     pub pending_front: u64,
     pub pending_back: u64,
+    pub selected_scale: u32,
+    pub consecutive: u16,
+    pub required: u16,
+    pub last_refusal: Option<fn64_render::PresentationGeometryUnavailable>,
+    pub resync: bool,
+    pub prior_tick: u64,
+    pub interval: u64,
 }
 
 struct Recorder {
@@ -166,6 +182,46 @@ pub fn record(kind: Kind, tick: u64, a: u64, b: u64) {
     }
 }
 
+pub(super) fn record_scanout(
+    field: &fn64_render::PresentedPostViField,
+    regs: fn64_render::ViScanoutRegisters,
+    banks: usize,
+) {
+    if let Some(recorder) = recorder() {
+        recorder.push(
+            Kind::Scanout,
+            field.presentation().noise_seed,
+            [
+                regs.origin().into(),
+                regs.width().into(),
+                field.width().into(),
+                field.height().into(),
+                regs.x_scale_register().into(),
+                regs.y_scale_register().into(),
+                banks as u64,
+            ],
+        );
+    }
+}
+
+pub(super) fn record_target(tick: u64, key: crate::ColorTargetKey, ops: usize) {
+    if let Some(recorder) = recorder() {
+        recorder.push(
+            Kind::Target,
+            tick,
+            [
+                key.address().get().into(),
+                key.extent().height().into(),
+                ops as u64,
+                NONE,
+                NONE,
+                NONE,
+                NONE,
+            ],
+        );
+    }
+}
+
 pub fn record_select(row: SelectRow) {
     if let Some(recorder) = recorder() {
         recorder.push(
@@ -179,6 +235,19 @@ pub fn record_select(row: SelectRow) {
                 row.displayed_tick,
                 row.pending_front,
                 row.pending_back,
+            ],
+        );
+        recorder.push(
+            Kind::Recovery,
+            row.current_tick,
+            [
+                row.selected_scale.into(),
+                row.consecutive.into(),
+                row.required.into(),
+                row.last_refusal.map_or(NONE, |reason| reason as u64),
+                row.resync.into(),
+                row.prior_tick,
+                row.interval,
             ],
         );
     }

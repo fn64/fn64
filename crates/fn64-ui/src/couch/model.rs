@@ -262,6 +262,13 @@ impl EngineMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScaleRecovery {
+    pub consecutive: u16,
+    pub required: u16,
+    pub last_blocker: Option<&'static str>,
+}
+
 /// Live performance and presentation-scale readout rendered in the side panel
 /// (never overlaid on the game viewport).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -279,6 +286,7 @@ pub struct LiveStats<'a> {
     /// Short reason when `requested_scale > actual_scale` (for example
     /// `"unsupported scene"`, `"timed out"`, `"warming up"`).
     pub scale_fallback_reason: Option<&'a str>,
+    pub recovery: Option<ScaleRecovery>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

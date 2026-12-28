@@ -1012,6 +1012,7 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
             frame_time_ms: Some(16.7),
             requested_scale: 4,
             actual_scale: 4,
+            recovery: None,
             scale_fallback_reason: None,
         }),
         ..game()
@@ -1060,6 +1061,7 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
             frame_time_ms: Some(16.7),
             requested_scale: 4,
             actual_scale: 1,
+            recovery: None,
             scale_fallback_reason: Some("unsupported scene"),
         }),
         ..game()
@@ -1076,6 +1078,17 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
             "missing fallback stat {expected:?}"
         );
     }
+
+    let mut warming = fallback_snapshot.clone();
+    let stats = warming.live_stats.as_mut().unwrap();
+    stats.scale_fallback_reason = Some("warming up");
+    stats.recovery = Some(crate::couch::ScaleRecovery {
+        consecutive: 7,
+        required: 32,
+        last_blocker: Some("timed out"),
+    });
+    let frame = game_frame(&mut ui, &warming);
+    assert!(label(&frame, "4x -> 1x · 7/32 · timed out").is_some());
 
     // Collapsing the drawer removes all live stats (never overlaid on game).
     ui.toggle_drawer();

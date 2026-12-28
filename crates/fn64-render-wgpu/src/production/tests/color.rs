@@ -3288,7 +3288,7 @@ fn texrect_over_partial_coverage_triangle_clears_stale_hidden_coverage_for_vi_sc
     }
     .words(0, RAW_TRIANGLE_BASE_EDGE);
     let mut tri_words = Vec::new();
-    tri_words.extend(set_other_mode(0, 0));
+    tri_words.extend(set_other_mode(0, 1 << 3));
     tri_words.extend(set_combine(combine_low, combine_high));
     tri_words.extend(set_prim_color(0, 0, 0x0000_00ff));
     tri_words.extend(set_color_image_rgba16());
@@ -3492,7 +3492,7 @@ fn fill_rectangle_clear_overwrites_stale_hidden_coverage_from_prior_frame() {
     }
     .words(0, RAW_TRIANGLE_BASE_EDGE);
     let mut tri_words = Vec::new();
-    tri_words.extend(set_other_mode(0, 0));
+    tri_words.extend(set_other_mode(0, 1 << 3));
     tri_words.extend(set_combine(combine_low, combine_high));
     tri_words.extend(set_prim_color(0, 0, 0x0000_00ff));
     tri_words.extend(set_color_image_rgba16());
@@ -3559,7 +3559,7 @@ fn mixed_fill_and_raw_triangle_packet_tracks_exact_coverage() {
         FILL_TARGET_WIDTH - 1,
         FILL_TARGET_HEIGHT - 1,
     ));
-    mixed_words.extend(set_other_mode(0, 0));
+    mixed_words.extend(set_other_mode(0, 1 << 3));
     mixed_words.extend(set_combine(combine_low, combine_high));
     mixed_words.extend(set_prim_color(0, 0, 0x0000_00ff));
     mixed_words.extend(partial_tri);
@@ -3615,7 +3615,7 @@ fn depth_enabled_raw_triangle_packet_tracks_exact_coverage() {
     // Z_UPD (bit 5 = 0x20) triggers `wants_depth == true` in `stage_color_commands`.
     let mut depth_words = Vec::new();
     depth_words.extend([0x3e00_0000, 0x0000_0400]); // SetZImage
-    depth_words.extend(set_other_mode(0, 0x0020));
+    depth_words.extend(set_other_mode(0, 0x0020 | (1 << 3)));
     depth_words.extend(set_combine(combine_low, combine_high));
     depth_words.extend(set_prim_color(0, 0, 0x0000_00ff));
     depth_words.extend(set_color_image_rgba16());

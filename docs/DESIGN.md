@@ -195,6 +195,13 @@ Measurements live in the
   along the VI scanout. **Native Match** uses `NativeMean` to preserve
   each native pixel's mean color. The renderer still accepts
   `PresentationGeometryScale::X8` for offline replay (`56d42d09`).
+  Playback primes with eight consecutive on-time fields. A miss after
+  120 more on-time fields returns to that threshold. Shorter HD runs
+  back off to 32, 64, then 128 fields to limit visible switching.
+  The 4 Hz drawer reports the submitted scale and, during warm-up, the
+  current count, threshold and last blocker. `FN64_GEOMETRY_TRACE` joins
+  scanout registers, replay target, submission wait and playback selection
+  by VI tick. A selection can still miss a window presentation.
 - **Composable WGSL post-processing chain.** `PostProcessChain`
   (`crates/fn64-render-wgpu/src/post_process.rs`, driven by
   `crates/fn64-shell/src/zoom_fill.rs`) composes Presentation-only host

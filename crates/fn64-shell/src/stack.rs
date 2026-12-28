@@ -224,7 +224,7 @@ pub enum ScaleFallbackReason {
     NonWgpuRenderer,
     DiagnosticMode,
     Priming,
-    WarmingUp,
+    WarmingUp(fn64_ui::couch::ScaleRecovery),
     Resyncing,
     Unavailable(fn64_render::PresentationGeometryUnavailable),
 }
@@ -236,7 +236,7 @@ impl ScaleFallbackReason {
             Self::NonWgpuRenderer => "non-wgpu",
             Self::DiagnosticMode => "diagnostic",
             Self::Priming => "priming",
-            Self::WarmingUp => "warming up",
+            Self::WarmingUp(_) => "warming up",
             Self::Resyncing => "resyncing",
             Self::Unavailable(PresentationGeometryUnavailable::NotRequested) => "not requested",
             Self::Unavailable(PresentationGeometryUnavailable::AwaitingPublishedTarget) => {
@@ -667,7 +667,15 @@ mod tests {
         assert_eq!(ScaleFallbackReason::NonWgpuRenderer.label(), "non-wgpu");
         assert_eq!(ScaleFallbackReason::DiagnosticMode.label(), "diagnostic");
         assert_eq!(ScaleFallbackReason::Priming.label(), "priming");
-        assert_eq!(ScaleFallbackReason::WarmingUp.label(), "warming up");
+        assert_eq!(
+            ScaleFallbackReason::WarmingUp(fn64_ui::couch::ScaleRecovery {
+                consecutive: 1,
+                required: 8,
+                last_blocker: None,
+            })
+            .label(),
+            "warming up"
+        );
         assert_eq!(ScaleFallbackReason::Resyncing.label(), "resyncing");
         assert_eq!(
             ScaleFallbackReason::Unavailable(

@@ -395,7 +395,7 @@ fn hidden_coverage_counts_2_4_5_7_survive_shifted_rgba16_alias_in_batch() {
     // visible bit0 = 0/0/1/1 and hidden bits = 01/11/00/10).
     let mut partial_tri_words = Vec::new();
     partial_tri_words.extend(fill_words(2, BASE, 0x0001_0001, (0, 0, W - 1, H - 1)));
-    partial_tri_words.extend(set_other_mode(0, 0));
+    partial_tri_words.extend(set_other_mode(0, 1 << 3));
     partial_tri_words.extend(set_combine(combine_low, combine_high));
     partial_tri_words.extend(set_prim_color(0, 0, 0x00ff_00ff));
     partial_tri_words.extend(set_color_image(2, BASE));

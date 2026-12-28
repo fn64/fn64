@@ -536,7 +536,10 @@ fn execute_hot_color_pixel(
         }
         let triangle = triangles[triangle_index];
         let covered = find_covered_samples(triangle, x, y);
-        if covered.count == 0u {
+        let full_coverage_program = triangle.program_id == 1u;
+        let fog_program = triangle.program_id == 2u;
+        // Only programs 1 and 2 disable AA and require sample zero.
+        if covered.count == 0u || ((full_coverage_program || fog_program) && covered.first_bit != 0u) {
             continue;
         }
         let span = color_span(triangle, x, y);
@@ -599,8 +602,6 @@ fn execute_hot_color_pixel(
         // program 0 uses CVG_DST_WRAP with AA enabled. The destination count
         // reaches the packed RGBA16 coverage bit, so this is part of program
         // identity rather than a dead render-state distinction.
-        let full_coverage_program = triangle.program_id == 1u;
-        let fog_program = triangle.program_id == 2u;
         let coverage_fog_program = triangle.program_id == 3u;
         var coverage = coverage_fragment_fn(
             8u, memory_count, 1u, 1u,

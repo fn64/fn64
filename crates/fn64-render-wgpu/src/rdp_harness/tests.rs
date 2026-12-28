@@ -169,6 +169,7 @@ fn a_stated_subpixel_left_edge_moves_the_first_covered_column_at_seven_eighths()
     {
         let frame = Rdp::new(16, 8)
             .cycle(CycleType::One)
+            .other_mode_low(1 << 3) // AA_EN admits every covered sample.
             .combine_prim_passthrough()
             .prim_color(PRIM_WIRE)
             .triangle(Tri::flat().left_major().edges(left_x, 6.0).rows(0..1))
@@ -6179,8 +6180,19 @@ fn cross_backend_differential_color_on_coverage_without_image_read() {
         }
     }
 
-    let mut scenario_b = image_read_disabled_blend_frame()
+    let mut non_aa = image_read_disabled_blend_frame()
         .other_mode_low(IMAGE_READ_DISABLED_BLEND_LOW | CLR_ON_CVG);
+    non_aa.triangles = vec![Tri::flat().left_major().edges(1.5, 5.5).rows(0..3)];
+    let (_, frame, mismatches) = image_read_disabled_differential(non_aa);
+    assert_eq!(mismatches, Vec::new());
+    frame.assert_pixel(1, 0, CLEAR_COLOR_RGBA16);
+    assert_eq!(
+        frame.pixel(5, 0) & !1,
+        IMAGE_READ_DISABLED_BLENDED_RGBA16 & !1
+    );
+
+    let mut scenario_b = image_read_disabled_blend_frame()
+        .other_mode_low(IMAGE_READ_DISABLED_BLEND_LOW | CLR_ON_CVG | (1 << 3));
     scenario_b.triangles = vec![Tri::flat().left_major().edges(1.5, 5.5).rows(0..3)];
     let (reference, frame, mismatches) = image_read_disabled_differential(scenario_b);
     assert_eq!(mismatches, Vec::new(), "B: (x, y, reference, wgpu)");

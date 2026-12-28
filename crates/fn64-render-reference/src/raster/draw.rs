@@ -872,7 +872,11 @@ impl Framebuffer {
                 let coverage_mask =
                     raw_pixel_coverage_with_row_edges(scissor, x, y, yh_eighth, yl_eighth, row_edges);
                 let coverage = coverage_mask.coverage();
-                if coverage.count() == 0 {
+                // paraLLEl-RDP shading.h, shade_pixel: without AA only
+                // sample zero owns the pixel, retaining the full mask for CVG.
+                if coverage.count() == 0
+                    || (!triangle.other_mode.antialias_enabled() && coverage_mask.0 & 1 == 0)
+                {
                     continue;
                 }
                 if !handoff_checked {

@@ -274,6 +274,15 @@ fn format_scale_line(stats: &LiveStats<'_>) -> (String, ScaleTone) {
         ("1x (native)".to_owned(), ScaleTone::Normal)
     } else if act >= req {
         (format!("{req}x -> {act}x"), ScaleTone::Active)
+    } else if let Some(progress) = stats.recovery {
+        let reason = progress.last_blocker.unwrap_or("warming up");
+        (
+            format!(
+                "{req}x -> {act}x · {}/{} · {reason}",
+                progress.consecutive, progress.required
+            ),
+            ScaleTone::Fallback,
+        )
     } else if let Some(reason) = stats.scale_fallback_reason {
         (
             format!("{req}x -> {act}x (fallback: {reason})"),

@@ -192,7 +192,7 @@ fn mapping_detailed(
         .checked_mul(geometry_height as usize)
         .and_then(|n| n.checked_mul(4))
         .ok_or(ScanoutRejection::AxisOutOfBounds)?;
-    let x = Axis::new(width, stride, source_x, scale, axes.x)
+    let x = Axis::new(width, stride, source_x, scale, axes.x, mode)
         .ok_or(ScanoutRejection::AxisOutOfBounds)?;
     let y = if let Some(factor) = presentation.fade {
         let count = height
@@ -217,7 +217,7 @@ fn mapping_detailed(
         }
     } else {
         VerticalMapping::Axis(
-            Axis::new(height, extent.height(), source_y, scale, axes.y)
+            Axis::new(height, extent.height(), source_y, scale, axes.y, mode)
                 .ok_or(ScanoutRejection::AxisOutOfBounds)?,
         )
     };
@@ -523,6 +523,10 @@ pub(super) fn compose_direct(
     .map_err(|_| UnsupportedScanout)
 }
 
+// Outside a replayed target the native VI can still read RDRAM. Reserve a
+// weight outside 0..2048 for that pixel in presentation_direct_compose.wgsl.
+const NATIVE_TAP: u32 = u32::MAX;
+
 /// Two geometry texels and the weight of `hi` in 1/2048 steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Tap {
@@ -559,6 +563,11 @@ fn direct_raster(
                     u32::from(geometry[(gy * stride + gx) * 4 + c])
                 };
                 let (wx, wy) = (tx.weight, ty.weight);
+                if wx == NATIVE_TAP || wy == NATIVE_TAP {
+                    let start = (native_row + x / scale) * 4;
+                    out[x * 4..x * 4 + 4].copy_from_slice(&native[start..start + 4]);
+                    continue;
+                }
                 for c in 0..3 {
                     let sum = texel(tx.lo, ty.lo, c) * (TAP_ONE - wx) * (TAP_ONE - wy)
                         + texel(tx.hi, ty.lo, c) * wx * (TAP_ONE - wy)
@@ -575,6 +584,7 @@ fn direct_raster(
 #[derive(Clone, Copy)]
 struct Axis {
     count: u32,
+    replay_count: u32,
     origin: i64,
     scale: i64,
     limit: i64,
@@ -582,7 +592,14 @@ struct Axis {
     step: i64,
 }
 impl Axis {
-    fn new(output: u32, source: u32, origin: u32, scale: u32, axis: ViScaleAxis) -> Option<Self> {
+    fn new(
+        output: u32,
+        source: u32,
+        origin: u32,
+        scale: u32,
+        axis: ViScaleAxis,
+        mode: PresentationComposeMode,
+    ) -> Option<Self> {
         let step = i64::from(axis.step_u2_10());
         let offset = i64::from(axis.offset_u2_10());
         if step == 0 || output == 0 || origin >= source {
@@ -592,7 +609,14 @@ impl Axis {
         // has sample centers at (i + 1/2)/scale along each axis.
         let count = output.checked_mul(scale)?;
         let available = i64::from(source - origin);
-        if offset + i64::from(output - 1) * step >= available * 1024 {
+        // Test the native VI center once for the whole scaled pixel. Subpixel
+        // taps at an in-bounds center still hold the boundary as before.
+        let remaining = available * 1024 - offset;
+        if remaining <= 0 {
+            return None;
+        }
+        let replay_pixels = ((remaining - 1) / step + 1).min(i64::from(output)) as u32;
+        if replay_pixels < output && mode == PresentationComposeMode::NativeMean {
             return None;
         }
         let s = i64::from(scale);
@@ -600,6 +624,7 @@ impl Axis {
         let origin = i64::from(origin) * s;
         Some(Self {
             count,
+            replay_count: replay_pixels * scale,
             origin,
             scale: s,
             limit,
@@ -613,6 +638,7 @@ impl Axis {
     fn taps(&self) -> Vec<Tap> {
         let Self {
             count,
+            replay_count,
             origin,
             scale: s,
             limit,
@@ -627,7 +653,11 @@ impl Axis {
                 Tap {
                     lo: (origin + texel.clamp(0, limit)) as usize,
                     hi: (origin + (texel + 1).clamp(0, limit)) as usize,
-                    weight: centered.rem_euclid(2048) as u32,
+                    weight: if i < replay_count {
+                        centered.rem_euclid(2048) as u32
+                    } else {
+                        NATIVE_TAP
+                    },
                 }
             })
             .collect()
@@ -636,6 +666,7 @@ impl Axis {
     fn samples(&self) -> Vec<usize> {
         let Self {
             count,
+            replay_count: _,
             origin,
             scale: s,
             limit,
@@ -659,7 +690,15 @@ fn axis_samples(
     scale: u32,
     axis: ViScaleAxis,
 ) -> Option<Vec<usize>> {
-    Axis::new(output, source, origin, scale, axis).map(|a| a.samples())
+    Axis::new(
+        output,
+        source,
+        origin,
+        scale,
+        axis,
+        PresentationComposeMode::NativeMean,
+    )
+    .map(|a| a.samples())
 }
 
 // Two RGBA5551 code steps allow the GPU raster and native VI resampler
@@ -929,7 +968,9 @@ mod tests {
     #[test]
     fn direct_taps_are_exact_on_unit_axes_and_bilinear_on_vi_stretch() {
         let unit = ViScaleAxis::from_register(0x400);
-        let taps = Axis::new(3, 4, 1, 2, unit).unwrap().taps();
+        let taps = Axis::new(3, 4, 1, 2, unit, PresentationComposeMode::Direct)
+            .unwrap()
+            .taps();
         assert_eq!(
             taps.iter().map(|t| (t.lo, t.weight)).collect::<Vec<_>>(),
             [(2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0)]
@@ -937,7 +978,9 @@ mod tests {
         // WM2000's 480 -> 640 stretch: step 0.75 at 4x puts output sample i
         // at texel position 0.75 * i + 0.375.
         let vi_x = ViScaleAxis::from_register(0x300);
-        let taps = Axis::new(2, 4, 0, 4, vi_x).unwrap().taps();
+        let taps = Axis::new(2, 4, 0, 4, vi_x, PresentationComposeMode::Direct)
+            .unwrap()
+            .taps();
         assert_eq!(
             taps,
             [
@@ -953,7 +996,9 @@ mod tests {
         );
         // Step 1.5 with no offset reaches before the first texel; both taps clamp.
         let wide = ViScaleAxis::from_register(0x600);
-        let first = Axis::new(2, 4, 0, 4, wide).unwrap().taps()[0];
+        let first = Axis::new(2, 4, 0, 4, wide, PresentationComposeMode::Direct)
+            .unwrap()
+            .taps()[0];
         assert_eq!((first.lo, first.hi), (0, 0));
         // Every Direct density, including 8x, maps; NativeMean refuses 8x.
         for scale in [2, 4, 8] {
@@ -1411,6 +1456,37 @@ mod tests {
     }
 
     #[test]
+    fn direct_scanout_only_replays_pixels_whose_vi_center_is_in_bounds() {
+        for origin in [0u32, 2, 3, 4] {
+            for offset in [0u32, 1, 1023, 1024, 1536, 4095] {
+                for step in [0u32, 1, 512, 1024, 2048, 4095] {
+                    let axis = ViScaleAxis::from_register((offset << 16) | step);
+                    let inside = |i: u32| step != 0 && origin * 1024 + offset + i * step < 4 * 1024;
+                    for scale in [2, 4] {
+                        let direct =
+                            Axis::new(6, 4, origin, scale, axis, PresentationComposeMode::Direct);
+                        let mean = Axis::new(
+                            6,
+                            4,
+                            origin,
+                            scale,
+                            axis,
+                            PresentationComposeMode::NativeMean,
+                        );
+                        assert_eq!(mean.is_some(), inside(5));
+                        assert_eq!(direct.is_some(), inside(0));
+                        if let Some(mapped) = direct {
+                            for (i, tap) in mapped.taps().iter().enumerate() {
+                                assert_eq!(tap.weight != NATIVE_TAP, inside(i as u32 / scale));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn axis_source_range_covers_all_taps_for_downscaling_steps() {
         for origin in [0u32, 3] {
             for offset in [0u32, 256, 512, 1024, 1536] {
@@ -1420,7 +1496,14 @@ mod tests {
                     let extent = 64u32;
                     let range = axis_source_range(origin, output, extent, axis);
                     for scale in [2u32, 4, 8] {
-                        let Some(mapped) = Axis::new(output, extent, origin, scale, axis) else {
+                        let Some(mapped) = Axis::new(
+                            output,
+                            extent,
+                            origin,
+                            scale,
+                            axis,
+                            PresentationComposeMode::Direct,
+                        ) else {
                             continue;
                         };
                         for tap in mapped.taps() {

@@ -132,6 +132,13 @@ path defers fractional and field scissors to the CPU. The separate
 compute replacement requires an unclipped target
 ([D34](../../docs/rt64/RT64-LANE-DIVERGENCES.md#d34--raw-triangle-scissoring--cpu-converged-391)).
 
+With triangle AA disabled, only a mask containing sample zero admits a
+fragment. With AA enabled any covered sample admits it. In both cases the
+coverage calculation keeps the complete clipped mask. This follows the MIT
+paraLLEl-RDP [shade_pixel](https://github.com/Themaister/parallel-rdp/blob/master/parallel-rdp/shaders/shading.h)
+and [compute_coverage](https://github.com/Themaister/parallel-rdp/blob/master/parallel-rdp/shaders/coverage.h)
+rules. It gives adjacent translucent triangles one owner per non-AA pixel.
+
 `ColorTargetFormat::Index8` stores one intensity byte per pixel for every
 8-bit color image (Programming Manual ch. 15, Fig. 15.5.4). As in
 `fn64-render-reference`'s `raster/draw.rs` and `backend/framebuffer_io.rs`,
@@ -165,6 +172,18 @@ image its current scene began on plus every draw since. `host_draw.rs` turns
 that history into fixtures and
 `shaders/presentation_host_fragment.wgsl` rasters them at the chosen scale.
 The guest raster never reads the result.
+
+- **Submission lifetime.** The worker publishes a resident texture for ordered
+  sampling on the same queue, then waits for its submission index before
+  taking more work. Pending fields coalesce while it waits. Both a fresh
+  raster and composition of a cached raster follow this rule.
+- **Shared edges.** Quarter-pixel snapping uses one tolerance per target
+  height. Two triangles with the same endpoints make the same decision
+  even when their third vertices give them different heights.
+- **Direct scanout.** A VI center inside the replay target uses edge-clamped
+  geometry taps. Beyond its right or bottom boundary the entire scaled pixel
+  comes from the native VI image. A disjoint axis still refuses replay.
+  Native Match requires every center to be inside.
 
 - **Depth.** A fill of a Z image starts a depth history and later depth writes
   extend it. A target that binds the Z image replays the depth it lacks with

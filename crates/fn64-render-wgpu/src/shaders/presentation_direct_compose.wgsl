@@ -29,6 +29,7 @@ struct ComposeParams {
 // native VI color so partial CPU RDRAM updates (HUD/text) are never stale.
 @group(0) @binding(6) var<storage, read> cpu_overlay_mask: array<u32>;
 
+const NATIVE_TAP: u32 = 0xffffffffu;
 const ONE: u32 = 2048u;
 const HAS_CPU_OVERLAY: u32 = 1u << 23u;
 
@@ -52,8 +53,10 @@ fn compose_direct(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(composed, vec2<u32>(x, y), vec4<f32>(vec4<u32>(0u, 0u, 0u, alpha)) / 255.0);
         return;
     }
-    if (params.output & HAS_CPU_OVERLAY) != 0u
-        && (cpu_overlay_mask[native_idx >> 5u] & (1u << (native_idx & 31u))) != 0u {
+    let wx = axis_x[2u * x + 1u];
+    let wy = axis_y[2u * y + 1u];
+    if wx == NATIVE_TAP || wy == NATIVE_TAP || ((params.output & HAS_CPU_OVERLAY) != 0u
+        && (cpu_overlay_mask[native_idx >> 5u] & (1u << (native_idx & 31u))) != 0u) {
         let rgb = vec3<u32>(
             native_word & 0xffu,
             (native_word >> 8u) & 0xffu,
@@ -63,9 +66,7 @@ fn compose_direct(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let tx = axis_x[2u * x];
-    let wx = axis_x[2u * x + 1u];
     let ty = axis_y[2u * y];
-    let wy = axis_y[2u * y + 1u];
     let x0 = tx & 0xffffu;
     let x1 = tx >> 16u;
     let y0 = ty & 0xffffu;

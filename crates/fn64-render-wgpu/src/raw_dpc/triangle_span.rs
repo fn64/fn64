@@ -731,6 +731,14 @@ impl AttributeSampleRow {
         (first < limit).then_some((first, limit))
     }
 
+    /// With AA off, sample zero decides ownership but all eight samples
+    /// still contribute to the coverage count (paraLLEl-RDP shading.h,
+    /// shade_pixel and coverage.h, compute_coverage).
+    pub(crate) fn fragment_mask(&self, x: i32, antialias: bool) -> Option<CoverageMask> {
+        self.coverage_mask(x)
+            .filter(|mask| antialias || mask.0 & 1 != 0)
+    }
+
     pub(crate) fn coverage_mask(&self, x: i32) -> Option<CoverageMask> {
         let mut mask = 0u8;
         for (line_index, line) in self.lines.iter().enumerate() {

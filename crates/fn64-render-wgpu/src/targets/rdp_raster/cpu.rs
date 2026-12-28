@@ -427,7 +427,9 @@ impl CpuRdpRasterBackend {
             let cov_sampler = triangle_span::AttributeSampleRow::clipped(tri, y as i32, Some(op.scissor));
             let row_base = y as usize * width_usize;
             for x in bounds.x0()..(bounds.x0() + bounds.width()) {
-                let Some(mask) = cov_sampler.coverage_mask(x as i32) else {
+                let Some(mask) =
+                    cov_sampler.fragment_mask(x as i32, op.other_mode().antialias_enabled())
+                else {
                     continue;
                 };
                 if !handoff_checked {

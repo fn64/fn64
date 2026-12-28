@@ -1963,7 +1963,7 @@ fn raw_left_major_edge_selects_commanded_span_sides() {
         texture_coefficients: None,
         z: None,
         texture: None,
-        other_mode: OtherMode::default(),
+        other_mode: OtherMode::from_raw(0, 1 << 3, 0), // AA_EN includes partial edges.
         combiner: CombinerState {
             primitive: [255; 4],
             ..CombinerState::default()

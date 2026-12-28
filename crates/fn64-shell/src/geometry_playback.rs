@@ -14,10 +14,11 @@ struct DisplayMode {
     interval: u64,
 }
 
-// Prime quickly on a stable scene. After a miss require about two seconds
-// at 60 Hz, doubling for repeated short runs of enhanced playback.
+// A miss after sustained HD needs only a fresh prime. Short HD bursts
+// back off to avoid repeated sharp/native flashes on marginal scenes.
 const PRIME: u16 = 8;
-const RECOVER: u16 = 120;
+const STABLE: u16 = 120;
+const RECOVER: u16 = PRIME * 4;
 const MAX_RECOVER: u16 = RECOVER * 4;
 
 struct Recovery {
@@ -42,10 +43,10 @@ impl Recovery {
 
     fn miss(&mut self) {
         if self.consecutive >= self.required {
-            self.required = if self.consecutive - self.required < RECOVER {
+            self.required = if self.consecutive - self.required < STABLE {
                 (self.required * 2).clamp(RECOVER, MAX_RECOVER)
             } else {
-                RECOVER
+                PRIME
             };
         }
         self.consecutive = 0;
@@ -73,6 +74,7 @@ pub struct GeometryPlayback {
     pub eligible: u64,
     pub last_native_reason: Option<PresentationGeometryUnavailable>,
     current_fallback: Option<ScaleFallbackReason>,
+    last_blocker: Option<ScaleFallbackReason>,
     pub enhanced: u64,
     pub native: u64,
     pub held: u64,
@@ -91,6 +93,14 @@ impl GeometryPlayback {
         self.mode = None;
         self.recovery = Recovery::default();
         self.current_fallback = None;
+        self.last_blocker = None;
+        self.last_native_reason = None;
+    }
+
+    fn miss(&mut self, reason: ScaleFallbackReason) {
+        self.current_fallback = Some(reason);
+        self.last_blocker = Some(reason);
+        self.recovery.miss();
     }
 
     pub fn current_fallback(&self) -> Option<ScaleFallbackReason> {
@@ -139,6 +149,7 @@ impl GeometryPlayback {
         }
         let tick = |field: &PresentedPostViField| field.presentation().noise_seed;
         let none = u64::MAX;
+        let prior_tick = self.pending.as_ref().map_or(none, |q| tick(&q.native));
         let current_tick = current.map_or(none, tick);
         let completed_tick = completed.as_ref().map_or(none, tick);
         let mut completion = if completed.is_some() { 7 } else { 0 };
@@ -153,6 +164,20 @@ impl GeometryPlayback {
         );
         PresentationGeometryControl::trace_select(GeometryTraceSelect {
             current_tick,
+            prior_tick,
+            interval,
+            selected_scale: if self.current_fallback.is_none() && self.displayed_tick.is_some() {
+                scale
+            } else {
+                1
+            },
+            consecutive: self.recovery.consecutive,
+            required: self.recovery.required,
+            last_refusal: match self.last_blocker {
+                Some(ScaleFallbackReason::Unavailable(reason)) => Some(reason),
+                _ => None,
+            },
+            resync: self.last_blocker == Some(ScaleFallbackReason::Resyncing),
             completed_tick,
             choice: match choice {
                 FrameChoice::Buffered(ref field) if field.presentation_geometry().is_ok() => 0,
@@ -228,9 +253,8 @@ impl GeometryPlayback {
         if (current.width(), current.height()) != (due.width(), due.height())
             || elapsed.is_none_or(|d| d == 0 || d > interval.saturating_mul(MAX_LAG_FIELDS as u64))
         {
-            self.recovery.miss();
             self.displayed_tick = Some(tick(current));
-            self.current_fallback = Some(ScaleFallbackReason::Resyncing);
+            self.miss(ScaleFallbackReason::Resyncing);
             return FrameChoice::Current;
         }
 
@@ -240,8 +264,7 @@ impl GeometryPlayback {
         if let Some(reason) = refusal {
             self.unavailable += 1;
             self.last_native_reason = Some(reason);
-            self.current_fallback = Some(ScaleFallbackReason::Unavailable(reason));
-            self.recovery.miss();
+            self.miss(ScaleFallbackReason::Unavailable(reason));
         } else if let Some(field) = completed.filter(|field| field.same_native_field(&due)) {
             match field.presentation_geometry() {
                 Ok(image) if image.scale() == scale => {
@@ -253,7 +276,13 @@ impl GeometryPlayback {
                         return FrameChoice::Buffered(field);
                     }
                     self.warming += 1;
-                    self.current_fallback = Some(ScaleFallbackReason::WarmingUp);
+                    self.current_fallback = Some(ScaleFallbackReason::WarmingUp(
+                        fn64_ui::couch::ScaleRecovery {
+                            consecutive: self.recovery.consecutive,
+                            required: self.recovery.required,
+                            last_blocker: self.last_blocker.map(ScaleFallbackReason::label),
+                        },
+                    ));
                     *completion = 8;
                 }
                 other => {
@@ -265,15 +294,13 @@ impl GeometryPlayback {
                     *completion = code;
                     self.rejected += 1;
                     self.last_native_reason = Some(reason);
-                    self.current_fallback = Some(ScaleFallbackReason::Unavailable(reason));
-                    self.recovery.miss();
+                    self.miss(ScaleFallbackReason::Unavailable(reason));
                 }
             }
         } else {
             self.late += 1;
             self.last_native_reason = Some(Reason::TimedOut);
-            self.current_fallback = Some(ScaleFallbackReason::Unavailable(Reason::TimedOut));
-            self.recovery.miss();
+            self.miss(ScaleFallbackReason::Unavailable(Reason::TimedOut));
         }
 
         if self.displayed_tick == Some(tick(&due)) {
@@ -462,6 +489,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn isolated_miss_after_stable_playback_recovers_with_one_prime_run() {
+        let mut recovery = Recovery::default();
+        for _ in 0..PRIME + STABLE {
+            recovery.on_time();
+        }
+        recovery.miss();
+        for i in 1..=PRIME {
+            assert_eq!(recovery.on_time(), i == PRIME);
+        }
+    }
+
+    #[test]
     fn misses_back_off_to_a_bound_and_a_stable_run_restores_the_shorter_retry() {
         let mut recovery = Recovery::default();
         for expected in [RECOVER, RECOVER * 2, MAX_RECOVER, MAX_RECOVER] {
@@ -471,11 +510,11 @@ pub(crate) mod tests {
             recovery.miss();
             assert_eq!(recovery.required, expected);
         }
-        for _ in 0..MAX_RECOVER + RECOVER {
+        for _ in 0..MAX_RECOVER + STABLE {
             recovery.on_time();
         }
         recovery.miss();
-        assert_eq!(recovery.required, RECOVER);
+        assert_eq!(recovery.required, PRIME);
     }
 
     #[test]
@@ -525,6 +564,56 @@ pub(crate) mod tests {
             FrameChoice::Current
         ));
         assert_eq!(buffer.enhanced, 0);
+    }
+
+    #[test]
+    fn resync_then_unpublished_target_recovers_only_from_new_matching_fields() {
+        let mut buffer = GeometryPlayback::default();
+        let first = field(0);
+        let _ = choose(&mut buffer, &first, None);
+        let mut skipped = field(20);
+        skipped.set_presentation_geometry(Err(
+            PresentationGeometryUnavailable::AwaitingPublishedTarget,
+        ));
+        assert!(matches!(
+            choose(&mut buffer, &skipped, Some(complete(&first))),
+            FrameChoice::Current
+        ));
+        assert_eq!(
+            buffer.current_fallback(),
+            Some(ScaleFallbackReason::Resyncing)
+        );
+        let mut prev = field(30);
+        assert!(matches!(
+            choose(&mut buffer, &prev, None),
+            FrameChoice::Hold
+        ));
+        assert_eq!(
+            buffer.current_fallback(),
+            Some(ScaleFallbackReason::Unavailable(
+                PresentationGeometryUnavailable::AwaitingPublishedTarget
+            ))
+        );
+        for i in 1..=PRIME {
+            let next = field(30 + u64::from(i) * 10);
+            let choice = choose(&mut buffer, &next, Some(complete(&prev)));
+            assert_eq!(enhanced(&choice), i == PRIME);
+            if i < PRIME {
+                assert_eq!(
+                    buffer.current_fallback(),
+                    Some(ScaleFallbackReason::WarmingUp(
+                        fn64_ui::couch::ScaleRecovery {
+                            consecutive: i,
+                            required: PRIME,
+                            last_blocker: Some("awaiting target"),
+                        }
+                    ))
+                );
+            }
+            prev = next;
+        }
+        assert_eq!(buffer.current_fallback(), None);
+        PresentationGeometryControl::trace_flush();
     }
 
     #[test]
@@ -594,7 +683,13 @@ pub(crate) mod tests {
             let _ = choose(&mut buffer, &current, Some(complete(&previous)));
             assert_eq!(
                 buffer.current_fallback(),
-                Some(ScaleFallbackReason::WarmingUp),
+                Some(ScaleFallbackReason::WarmingUp(
+                    fn64_ui::couch::ScaleRecovery {
+                        consecutive: i as u16,
+                        required: PRIME,
+                        last_blocker: None,
+                    }
+                )),
                 "field {i} should report warming up"
             );
             previous = current;
@@ -623,6 +718,16 @@ pub(crate) mod tests {
         let mut unsupported = field((u64::from(PRIME) + 2) * 10);
         unsupported.set_presentation_geometry(Err(UnsupportedTask));
         let _ = choose(&mut buffer, &unsupported, Some(complete(&late_tick)));
+        assert_eq!(
+            buffer.current_fallback(),
+            Some(ScaleFallbackReason::WarmingUp(
+                fn64_ui::couch::ScaleRecovery {
+                    consecutive: 1,
+                    required: RECOVER,
+                    last_blocker: Some("timed out"),
+                },
+            ))
+        );
         let after_unsupported = field((u64::from(PRIME) + 3) * 10);
         let _ = choose(&mut buffer, &after_unsupported, None);
         assert_eq!(

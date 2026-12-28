@@ -2472,7 +2472,7 @@ impl WgpuBackend {
         msaa: crate::PresentationMsaa,
         texture_pack: Option<&crate::texture_pack::TexturePackControl>,
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
-    ) -> Result<wgpu::Texture, WgpuRawDpcExecutionError> {
+    ) -> Result<(wgpu::Texture, wgpu::SubmissionIndex), WgpuRawDpcExecutionError> {
         let raster = pipeline
             .draw_host_replay_resident(replay, msaa, texture_pack, append)
             .map_err(WgpuRawDpcExecutionError::TriangleDraw)?;
@@ -2485,7 +2485,7 @@ impl WgpuBackend {
                 unreachable!("draw_host_replay_resident always checks TMEM status");
             }
         }
-        Ok(raster.color)
+        Ok((raster.color, raster.submission))
     }
 
     /// Off-render-thread Debug texture dump enqueue for 1x native packets when

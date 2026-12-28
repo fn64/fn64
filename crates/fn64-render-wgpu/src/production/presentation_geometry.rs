@@ -333,7 +333,7 @@ impl PresentationGeometryControl {
         self.0.finished_images.load(Ordering::Relaxed)
     }
 
-    /// Successful images evicted because both finished slots were occupied.
+    /// Successful images evicted because all finished slots were occupied.
     pub fn ready_overwrites(&self) -> u64 {
         self.0.ready_overwrites.load(Ordering::Relaxed)
     }
@@ -1155,9 +1155,9 @@ impl CommittedGeometry {
         if vi.blanked {
             return Err(PresentationFallbackDiagnostic::ScanoutBlanked);
         }
-        let bank = self
-            .histories
-            .banks_mut()
+        let banks = self.histories.banks_mut();
+        trace::record_scanout(field, regs, banks.len());
+        let bank = banks
             .iter_mut()
             .filter(|bank| {
                 bank.key.address().get() <= regs.origin()
@@ -1168,6 +1168,7 @@ impl CommittedGeometry {
             .max_by_key(|bank| bank.key.address().get())
             .ok_or(self.last_diagnostic)?;
         bank.presented = true;
+        trace::record_target(vi.noise_seed, bank.key, bank.ops.len());
         let mode = stamp_mode(stamp);
         extents(bank.key, scale).ok_or(PresentationFallbackDiagnostic::ScanoutExtentTooLarge)?;
         if let Err(rejection) = detail::check_support(field, bank.key, scale.factor(), mode) {
@@ -1271,8 +1272,13 @@ impl CommittedGeometry {
             return reason;
         }
         if !self.worker_started {
-            if let Err(reason) = control.0.start(worker_renderer(Arc::clone(&control.0))) {
-                control.0.record_fallback(PresentationFallbackDiagnostic::WorkerUnavailable);
+            if let Err(reason) = control
+                .0
+                .start_fenced(worker_renderer(Arc::clone(&control.0)), retire_submission)
+            {
+                control
+                    .0
+                    .record_fallback(PresentationFallbackDiagnostic::WorkerUnavailable);
                 control.0.close();
                 return reason;
             }
@@ -1330,9 +1336,23 @@ struct CachedRaster {
     color: wgpu::Texture,
 }
 
+struct Submission {
+    device: wgpu::Device,
+    index: wgpu::SubmissionIndex,
+    timeout: std::time::Duration,
+}
+
+fn retire_submission(submission: Submission) -> Result<(), wgpu::PollError> {
+    submission.device.poll(wgpu::PollType::Wait {
+        submission_index: Some(submission.index),
+        timeout: Some(submission.timeout),
+    })?;
+    Ok(())
+}
+
 fn worker_renderer(
     shared: Arc<worker::Shared>,
-) -> impl FnMut(worker::Job) -> fn64_render::PresentedPostViField {
+) -> impl FnMut(worker::Job) -> (fn64_render::PresentedPostViField, Option<Submission>) {
     let mut pipe: Option<Result<Box<crate::TrianglePipelineRenderer>, Refusal>> = None;
     let mut composer: Option<gpu_compose::GpuComposer> = None;
     let mut cached: Option<CachedRaster> = None;
@@ -1343,6 +1363,7 @@ fn worker_renderer(
             geometry,
             cpu_overlay_dirty,
         } = job;
+        let mut submission = None;
         let image = (|| {
             let pipeline = pipe
                 .get_or_insert_with(|| open_worker_pipeline(&shared))
@@ -1411,12 +1432,12 @@ fn worker_renderer(
                         && cached.generation == geometry.generation
                         && Arc::ptr_eq(&cached.draws, &geometry.draws)
                 });
-            if reuse {
+            let index = if reuse {
                 trace::record(trace::Kind::Raster, native.presentation().noise_seed, 0, 1);
                 if pipeline.poisoned().is_some() {
                     return Err(Refusal::GpuRenderFailed);
                 }
-                composer.submit(&cached.as_ref().unwrap().color, &prepared);
+                composer.submit(&cached.as_ref().unwrap().color, &prepared)
             } else {
                 // The next raster overwrites the retained span color in place.
                 cached = None;
@@ -1457,7 +1478,7 @@ fn worker_renderer(
                         0,
                     );
                 }
-                let color = result.map_err(|error| {
+                let (color, index) = result.map_err(|error| {
                     if trace::armed() {
                         eprintln!("[fn64-geometry-trace] raster refused: {error}");
                     }
@@ -1471,7 +1492,13 @@ fn worker_renderer(
                     draws: Arc::clone(&geometry.draws),
                     color,
                 });
-            }
+                index
+            };
+            submission = Some(Submission {
+                device: pipeline.device().clone(),
+                index,
+                timeout: pipeline.poll_timeout(),
+            });
             fn64_render::PresentationGeometry::resident(
                 tables.origin,
                 scale,
@@ -1482,7 +1509,7 @@ fn worker_renderer(
             .map_err(|_| Refusal::UnsupportedScanout)
         })();
         native.set_presentation_geometry(image);
-        native
+        (native, submission)
     }
 }
 

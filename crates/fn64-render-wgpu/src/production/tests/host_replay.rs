@@ -714,8 +714,63 @@ impl CustomGuest {
     }
 }
 
-/// Reproduces the `e9eca077b223` full-screen translucent fade diagonal seam:
-/// two adjacent `RawTriangle`s forming a 320x240 quad with Q16.16 truncated
+/// Both commands describe the same segment x + 3(y - 208) = 100 + 1/256.
+/// Only the left triangle extends above it.
+#[test]
+fn unequal_height_neighbors_keep_the_same_subpixel_diagonal() {
+    use crate::wire_words::{line, px, EdgeWords};
+    let drift = px(1) / 256;
+    let left = EdgeWords {
+        lft: true,
+        yh: 0,
+        ym: line(208),
+        yl: line(240),
+        xh: px(4) + drift,
+        xm: px(4) + drift,
+        dxmdy: px(96) / 208,
+        xl: px(100) + drift,
+        dxldy: -px(3),
+        ..EdgeWords::zeroed()
+    };
+    let right = EdgeWords {
+        lft: false,
+        yh: line(208),
+        ym: line(240),
+        yl: line(240),
+        xh: px(100) + drift,
+        xm: px(100) + drift,
+        dxmdy: -px(3),
+        xl: px(4) + drift,
+        ..EdgeWords::zeroed()
+    };
+    for scale in [PresentationGeometryScale::X2, PresentationGeometryScale::X4] {
+        for msaa in [PresentationMsaa::Off, PresentationMsaa::X4] {
+            let mut guest = CustomGuest::new(104, 240, scale);
+            guest.backend.presentation_geometry_control().set_msaa(msaa);
+            let mut words = vec![word(SET_COLOR_IMAGE, (2 << 19) | 103), guest.fb_addr];
+            words.extend(fill_cycle_other_mode(0));
+            words.extend(set_fill_color(0x0001_0001));
+            words.extend(fill_rectangle(0, 0, 103, 239));
+            words.extend(set_other_mode(ONE_CYCLE, 0));
+            words.extend([word(0x3c, 0x00ff_ffff), 0xfffd_f6db]);
+            words.extend(set_prim_color(0, 0, 0xffff_ffff));
+            words.extend(left.words(0, 0x08));
+            words.extend(right.words(0, 0x08));
+            guest.submit(words);
+            let (native, high) = guest.present();
+            for image in [&native, &high] {
+                let density = image.width / 104;
+                let holes = (208 * density..240 * density)
+                    .flat_map(|y| (4 * density..100 * density).map(move |x| (x, y)))
+                    .filter(|&(x, y)| image.at(x, y)[0] < 248)
+                    .count();
+                assert_eq!(holes, 0, "{scale:?}/{msaa:?} at {density}x");
+            }
+        }
+    }
+}
+
+/// Two adjacent `RawTriangle`s form a 320x240 fade with Q16.16 truncated
 /// diagonal slope `dxhdy = -87381`, plus +/-1 LSB slope perturbations on a
 /// 16x16 45-degree diagonal whose edge passes through every pixel center.
 /// Every pixel in the upscaled fade must carry the exact uniform 1x-blended
@@ -728,64 +783,77 @@ fn translucent_fullscreen_fade_diagonal_has_zero_seam_at_2x_and_4x() {
     let diag_slope = -((w as i32) << 16) / (h as i32);
     assert_eq!(diag_slope, -87_381);
 
-    let make_fade_quad = |width: u32, height: u32, fb_addr: u32, z_addr: u32, slope: i32| {
-        let bot = crate::wire_words::line(height as i16);
-        let right = width as i32;
-        let mut words = Vec::new();
-        // Clear framebuffer to opaque white (0xffff RGBA5551).
-        words.extend([
-            word(SET_COLOR_IMAGE, (2 << 19) | (width - 1)),
-            fb_addr,
-        ]);
-        words.extend(fill_cycle_other_mode(0));
-        words.extend(set_fill_color(0xffff_ffff));
-        words.extend(fill_rectangle(0, 0, width - 1, height - 1));
-        // Configure 1-cycle translucent black fade at alpha 0x80 (5-bit = 16/31).
-        words.extend([word(0x3e, 0), z_addr]);
-        words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (width - 1)), fb_addr]);
-        words.extend(set_other_mode(ONE_CYCLE, TRANSLUCENT));
-        words.extend([word(0x3c, 0x00ff_ffff), 0xfffd_f6db]);
-        words.extend(set_prim_color(0, 0, 0x0000_0080));
-        // Triangle 1 (upper-left): (0,0), (0,height), (width,0)
-        let tri1 = crate::wire_words::EdgeWords {
-            lft: true,
-            yl: bot,
-            ym: 0,
-            yh: 0,
-            xh: crate::wire_words::px(0),
-            dxhdy: 0,
-            xm: crate::wire_words::px(right),
-            dxmdy: 0,
-            xl: crate::wire_words::px(right),
-            dxldy: slope,
-            ..crate::wire_words::EdgeWords::zeroed()
+    let make_fade_quad =
+        |width: u32, height: u32, fb_addr: u32, z_addr: u32, slope: i32, brighten: bool| {
+            let bot = crate::wire_words::line(height as i16);
+            let right = width as i32;
+            let mut words = Vec::new();
+            let clear = if brighten { 0x0001_0001 } else { 0xffff_ffff };
+            let fade = if brighten { 0xffff_ff80 } else { 0x0000_0080 };
+            words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (width - 1)), fb_addr]);
+            words.extend(fill_cycle_other_mode(0));
+            words.extend(set_fill_color(clear));
+            words.extend(fill_rectangle(0, 0, width - 1, height - 1));
+            // Configure 1-cycle translucent fade at alpha 0x80 (5-bit = 16/31).
+            words.extend([word(0x3e, 0), z_addr]);
+            words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (width - 1)), fb_addr]);
+            let dither = if brighten { (3 << 6) | (3 << 4) } else { 0 };
+            words.extend(crate::wire_words::set_other_mode_bits(
+                ONE_CYCLE,
+                dither,
+                TRANSLUCENT,
+            ));
+            words.extend([word(0x3c, 0x00ff_ffff), 0xfffd_f6db]);
+            words.extend(set_prim_color(0, 0, fade));
+            // Triangle 1 (upper-left): (0,0), (0,height), (width,0)
+            let tri1 = crate::wire_words::EdgeWords {
+                lft: true,
+                yl: bot,
+                ym: 0,
+                yh: 0,
+                xh: crate::wire_words::px(0),
+                dxhdy: 0,
+                xm: crate::wire_words::px(right),
+                dxmdy: 0,
+                xl: crate::wire_words::px(right),
+                dxldy: slope,
+                ..crate::wire_words::EdgeWords::zeroed()
+            };
+            // Triangle 2 (lower-right): (width,0), (0,height), (width,height)
+            let tri2 = crate::wire_words::EdgeWords {
+                lft: true,
+                yl: bot,
+                ym: bot,
+                yh: 0,
+                xh: crate::wire_words::px(right),
+                dxhdy: slope,
+                xm: crate::wire_words::px(right),
+                dxmdy: 0,
+                xl: crate::wire_words::px(right),
+                dxldy: 0,
+                ..crate::wire_words::EdgeWords::zeroed()
+            };
+            words.extend(tri1.words(0, 0x08));
+            words.extend(tri2.words(0, 0x08));
+            words
         };
-        // Triangle 2 (lower-right): (width,0), (0,height), (width,height)
-        let tri2 = crate::wire_words::EdgeWords {
-            lft: true,
-            yl: bot,
-            ym: bot,
-            yh: 0,
-            xh: crate::wire_words::px(right),
-            dxhdy: slope,
-            xm: crate::wire_words::px(right),
-            dxmdy: 0,
-            xl: crate::wire_words::px(right),
-            dxldy: 0,
-            ..crate::wire_words::EdgeWords::zeroed()
-        };
-        words.extend(tri1.words(0, 0x08));
-        words.extend(tri2.words(0, 0x08));
-        words
-    };
 
     for scale in [PresentationGeometryScale::X2, PresentationGeometryScale::X4] {
         for msaa in [PresentationMsaa::Off, PresentationMsaa::X4] {
             let mut guest = CustomGuest::new(w, h, scale);
             guest.backend.presentation_geometry_control().set_msaa(msaa);
-            let words = make_fade_quad(w, h, guest.fb_addr, guest.z_addr, diag_slope);
+            let words = make_fade_quad(w, h, guest.fb_addr, guest.z_addr, diag_slope, false);
             guest.submit(words);
-            let (_native, high) = guest.present();
+            let (native, high) = guest.present();
+            let baseline = native.at(4, 4);
+            assert!((110..=140).contains(&baseline[0]));
+            assert!(
+                native
+                    .rgba
+                    .chunks_exact(4)
+                    .all(|pixel| pixel[..3] == baseline),
+                "non-AA shared edge blended more or less than once"
+            );
             let expected = high.at(4, 4);
             // 50% black over white (~123); unfaded gap is ~255, double-blend is ~60.
             assert!(
@@ -804,6 +872,26 @@ fn translucent_fullscreen_fade_diagonal_has_zero_seam_at_2x_and_4x() {
         }
     }
 
+    let mut guest = CustomGuest::new(w, h, PresentationGeometryScale::X2);
+    guest.submit(make_fade_quad(
+        w,
+        h,
+        guest.fb_addr,
+        guest.z_addr,
+        diag_slope,
+        true,
+    ));
+    let (native, _) = guest.present();
+    let baseline = native.at(4, 4);
+    assert!((110..=140).contains(&baseline[0]));
+    assert!(
+        native
+            .rgba
+            .chunks_exact(4)
+            .all(|pixel| pixel[..3] == baseline),
+        "non-AA shared edge blended more or less than once"
+    );
+
     // 2) 16x16 45-degree diagonal (pixel centers lie directly on x + y = 16)
     // with both +1 and -1 LSB Q16.16 slope drift.
     for slope_drift in [-65_535i32, -65_537i32] {
@@ -811,7 +899,7 @@ fn translucent_fullscreen_fade_diagonal_has_zero_seam_at_2x_and_4x() {
             for msaa in [PresentationMsaa::Off, PresentationMsaa::X4] {
                 let mut guest = CustomGuest::new(16, 16, scale);
                 guest.backend.presentation_geometry_control().set_msaa(msaa);
-                let words = make_fade_quad(16, 16, guest.fb_addr, guest.z_addr, slope_drift);
+                let words = make_fade_quad(16, 16, guest.fb_addr, guest.z_addr, slope_drift, false);
                 guest.submit(words);
                 let (_native, high) = guest.present();
                 let expected = high.at(1, 1);
