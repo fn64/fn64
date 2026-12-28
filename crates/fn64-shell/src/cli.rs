@@ -390,10 +390,15 @@ pub struct Cli {
     pub no_native: bool,
 
     /// If the ROM has no native build yet, play it on the dynamic engine at
-    /// once and build beside it, instead of building first. The app adds this
-    /// when the player asks for it.
-    #[arg(long)]
+    /// once and build beside it, instead of building first. Overrides
+    /// `[native] play-while-building = false`.
+    #[arg(long, conflicts_with = "build_first")]
     pub no_build_first: bool,
+
+    /// Wait for a cold native build before starting this launch, overriding
+    /// `[native] play-while-building = true` in `fn64.toml`.
+    #[arg(long, conflicts_with = "no_build_first")]
+    pub build_first: bool,
 
     /// How fn64 starts itself after a game: build `--rom` natively, without a
     /// window, and end.
@@ -851,16 +856,23 @@ pub struct FileNative {
     pub automatic: Option<bool>,
     #[serde(default)]
     pub beside_game: Option<BesideGame>,
+    #[serde(default, alias = "play_while_building")]
+    pub play_while_building: Option<bool>,
 }
 
-/// When games are compiled to native code. Set only in `fn64.toml`; the app
-/// has a switch for `automatic`.
+/// When games are compiled to native code. Set in `fn64.toml`; the app exposes
+/// switches for `automatic` and `play-while-building`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeKnobs {
     /// Compile games the player added or played, without being asked, and a
     /// game they start before it starts.
     pub automatic: bool,
     pub beside_game: BesideGame,
+    /// Opt-in play-now preference: on an attended cold launch without a cached
+    /// native build, start immediately on Dynamic and compile in the background
+    /// instead of holding on the build-wait screen. Default `false` preserves
+    /// the no-surprise wait-for-native policy.
+    pub play_while_building: bool,
 }
 
 impl Default for NativeKnobs {
@@ -868,12 +880,17 @@ impl Default for NativeKnobs {
         Self {
             automatic: true,
             beside_game: BesideGame::default(),
+            play_while_building: false,
         }
     }
 }
 
-/// Save `[native] automatic` in the `fn64.toml` at `file`, keeping the rest.
-pub fn save_automatic_native(file: &Path, on: bool) -> std::io::Result<()> {
+fn save_native_bool(
+    file: &Path,
+    key: &str,
+    remove_alias: Option<&str>,
+    on: bool,
+) -> std::io::Result<()> {
     let malformed = |error: &dyn std::fmt::Display| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -885,13 +902,33 @@ pub fn save_automatic_native(file: &Path, on: bool) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
         Err(error) => return Err(error),
     };
-    root.entry("native")
+    let table = root
+        .entry("native")
         .or_insert_with(|| toml::Table::new().into())
         .as_table_mut()
-        .ok_or_else(|| malformed(&"`native` is not a table"))?
-        .insert("automatic".into(), on.into());
+        .ok_or_else(|| malformed(&"`native` is not a table"))?;
+    if let Some(alias) = remove_alias {
+        table.remove(alias);
+    }
+    table.insert(key.into(), on.into());
     let text = toml::to_string_pretty(&root).expect("serialize fn64.toml");
     crate::video_config::write_atomic(file, &text)
+}
+
+/// Save `[native] automatic` in the `fn64.toml` at `file`, keeping the rest.
+pub fn save_automatic_native(file: &Path, on: bool) -> std::io::Result<()> {
+    save_native_bool(file, "automatic", None, on)
+}
+
+/// Save `[native] play-while-building` in the `fn64.toml` at `file`, keeping
+/// all unrelated settings intact.
+pub fn save_play_while_building(file: &Path, on: bool) -> std::io::Result<()> {
+    save_native_bool(
+        file,
+        "play-while-building",
+        Some("play_while_building"),
+        on,
+    )
 }
 
 pub(crate) const DEFAULT_RELAY_URL: &str = "ws://127.0.0.1:8787";
@@ -961,6 +998,8 @@ pub struct Knobs {
     pub no_native: bool,
     /// Do not hold `rom` back until its native build is there.
     pub no_build_first: bool,
+    /// Wait for a cold native build, overriding `[native] play-while-building`.
+    pub force_build_first: bool,
     /// Why `rom` plays on the dynamic engine, if the player should be told.
     pub dynamic_note: Option<String>,
     pub finish_native_build: bool,
@@ -1017,6 +1056,7 @@ impl PartialEq for Knobs {
             && self.native == other.native
             && self.no_native == other.no_native
             && self.no_build_first == other.no_build_first
+            && self.force_build_first == other.force_build_first
             && self.dynamic_note == other.dynamic_note
             && self.finish_native_build == other.finish_native_build
             && self.trial_start == other.trial_start
@@ -1328,6 +1368,7 @@ impl Default for Knobs {
             native: NativeKnobs::default(),
             no_native: false,
             no_build_first: false,
+            force_build_first: false,
             dynamic_note: None,
             finish_native_build: false,
             trial_start: false,
@@ -1921,9 +1962,14 @@ impl Knobs {
             native: NativeKnobs {
                 automatic: file.native.automatic.unwrap_or(default.native.automatic),
                 beside_game: file.native.beside_game.unwrap_or(default.native.beside_game),
+                play_while_building: file
+                    .native
+                    .play_while_building
+                    .unwrap_or(default.native.play_while_building),
             },
             no_native: cli.no_native,
             no_build_first: cli.no_build_first,
+            force_build_first: cli.build_first,
             dynamic_note: None,
             finish_native_build: cli.finish_native_build,
             trial_start: cli.trial_start,
@@ -2096,6 +2142,25 @@ impl Knobs {
     /// Whether this launch may start with defaults meant for a player: a game
     /// picked in the app, offline, whose input is not recorded or scripted and
     /// whose picture is not dumped for a comparison.
+    /// Whether an attended cold launch should start on Dynamic immediately and
+    /// compile beside play rather than waiting on the build screen.
+    ///
+    /// Precedence: `--no-native` (disables native & beside-builds) >
+    /// `--no-build-first` (play now) > `--build-first` (wait) >
+    /// `[native] play-while-building` in `fn64.toml` > default (`false`).
+    pub fn effective_play_while_building(&self) -> bool {
+        if self.no_native {
+            return false;
+        }
+        if self.no_build_first {
+            return true;
+        }
+        if self.force_build_first {
+            return false;
+        }
+        self.native.play_while_building
+    }
+
     pub fn is_players_own_game(&self) -> bool {
         self.players_game && !self.is_scripted()
     }
@@ -2524,6 +2589,10 @@ impl Knobs {
         let beside_game =
             toml::Value::try_from(self.native.beside_game).expect("serialize beside-game");
         out.push_str(&format!("beside-game = {beside_game}\n"));
+        out.push_str(&format!(
+            "play-while-building = {}\n",
+            self.native.play_while_building
+        ));
 
         out.push_str("\n[diagnostics]\n");
         match &self.diagnostics.present_cache {
@@ -4330,7 +4399,8 @@ mod tests {
             default.native,
             NativeKnobs {
                 automatic: true,
-                beside_game: BesideGame::Hold
+                beside_game: BesideGame::Hold,
+                play_while_building: false,
             }
         );
         let dir = tempfile::tempdir().unwrap();
@@ -4350,6 +4420,69 @@ mod tests {
         }
         std::fs::write(&file, "native = [").unwrap();
         assert!(save_automatic_native(&file, true).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "native = [");
+    }
+
+    #[test]
+    fn play_while_building_persists_with_alias_and_cli_precedence() {
+        let knobs = |args: &[&str], text: &str| {
+            let file = toml::from_str(text).unwrap();
+            let argv = std::iter::once("fn64").chain(args.iter().copied());
+            Knobs::resolve(Cli::parse_from(argv), Some(file), |_| None)
+        };
+        // Default: wait-for-native on cold launch.
+        let default = knobs(&[], "");
+        assert!(!default.native.play_while_building);
+        assert!(!default.effective_play_while_building());
+
+        // Both kebab-case and snake_case keys deserialize cleanly from fn64.toml.
+        for snippet in [
+            "[native]\nplay-while-building = true\n",
+            "[native]\nplay_while_building = true\n",
+        ] {
+            let saved = knobs(&[], snippet);
+            assert!(saved.native.play_while_building, "{snippet}");
+            assert!(saved.effective_play_while_building(), "{snippet}");
+            // CLI `--build-first` overrides TOML `play-while-building = true`.
+            assert!(!knobs(&["--build-first"], snippet).effective_play_while_building());
+            // CLI `--no-native` overrides both TOML and `--no-build-first`.
+            assert!(!knobs(&["--no-native"], snippet).effective_play_while_building());
+            assert!(
+                !knobs(&["--no-native", "--no-build-first"], snippet)
+                    .effective_play_while_building()
+            );
+        }
+        // CLI `--no-build-first` overrides TOML `play-while-building = false`.
+        assert!(
+            knobs(&["--no-build-first"], "[native]\nplay-while-building = false\n")
+                .effective_play_while_building()
+        );
+
+        // Saving keeps unrelated settings and canonicalizes snake_case alias.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fn64.toml");
+        std::fs::write(
+            &file,
+            "[native]\nautomatic = false\nplay_while_building = true\n[audio]\nmuted = true\n",
+        )
+        .unwrap();
+        save_play_while_building(&file, false).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("play_while_building"), "{text}");
+        let reloaded = knobs(&[], &text);
+        assert!(!reloaded.native.automatic);
+        assert!(!reloaded.native.play_while_building);
+        assert_eq!(reloaded.audio.muted, Some(true));
+        assert_eq!(knobs(&[], &reloaded.to_toml()).native, reloaded.native);
+
+        save_play_while_building(&file, true).unwrap();
+        assert!(knobs(&[], &std::fs::read_to_string(&file).unwrap())
+            .native
+            .play_while_building);
+
+        // Malformed fn64.toml is refused without clobbering.
+        std::fs::write(&file, "native = [").unwrap();
+        assert!(save_play_while_building(&file, true).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "native = [");
     }
 

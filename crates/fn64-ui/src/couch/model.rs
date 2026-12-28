@@ -128,6 +128,95 @@ pub struct CouchGame<'a> {
     pub available: bool,
     /// Expected launch route shown on the selected shelf card before Play.
     pub launch_route: LaunchRoute<'a>,
+    /// Whether the player starred this game as a favorite in the active profile.
+    pub favorite: bool,
+    /// Count of additional canonical duplicate files grouped under this entry.
+    pub duplicate_count: usize,
+    /// Opt-in local custom cover raster decoded off the UI thread; falls back
+    /// to procedural cover art when `None`.
+    pub custom_cover: Option<ThumbnailImage<'a>>,
+    /// True when the game currently has a user-selected local cover configured.
+    pub has_custom_cover: bool,
+}
+
+/// Out-of-sight native trial outcome surfaced in the Native Build Center.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BuildTrialUi<'a> {
+    #[default]
+    NotTested,
+    Passed {
+        fields: u32,
+        flat: bool,
+    },
+    Undecided {
+        attempts: u32,
+        max_attempts: u32,
+    },
+    Refused {
+        reason: &'a str,
+        attempts: u32,
+    },
+}
+
+/// One row in the Native Build Center (active queue, trial result, failure
+/// reason, separate time-to-input vs time-to-native-readiness, cache bytes,
+/// and Retry/Stop controls).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildQueueRow<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub status: NativeStatus<'a>,
+    pub work_label: &'a str,
+    pub pace_label: Option<&'a str>,
+    pub trial: BuildTrialUi<'a>,
+    pub failure_reason: Option<&'a str>,
+    pub time_to_input_label: &'a str,
+    pub native_readiness_label: &'a str,
+    pub cache_bytes: u64,
+    pub can_retry: bool,
+    pub can_stop: bool,
+}
+
+/// Native Build Center snapshot rendered in the Home view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BuildCenterUi<'a> {
+    pub automatic: Option<bool>,
+    pub play_while_building: Option<bool>,
+    pub engine_ready: bool,
+    pub engine_requirement: &'a str,
+    pub play_state_label: &'a str,
+    pub cache_total_bytes: u64,
+    pub cache_entry_count: usize,
+    pub active_count: usize,
+    pub rows: &'a [BuildQueueRow<'a>],
+}
+
+/// Outcome of one pre-join netplay invite preflight check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreflightCheckStatus {
+    Pass,
+    Warning,
+    Fail,
+}
+
+/// One check row in the "Join with Confidence" Invite Preflight card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreflightCheckRow<'a> {
+    pub label: &'a str,
+    pub status: PreflightCheckStatus,
+    pub summary: &'a str,
+    pub remedy: Option<&'a str>,
+}
+
+/// Pre-join netplay invite preflight snapshot rendered in the Multiplayer tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InvitePreflightUi<'a> {
+    pub invite_code: &'a str,
+    pub relay_url: &'a str,
+    pub busy: bool,
+    pub ready_to_join: bool,
+    pub host_save_disclosure: &'a str,
+    pub checks: &'a [PreflightCheckRow<'a>],
 }
 
 /// Where a game stands on its way to native code compiled on this machine.
@@ -298,6 +387,15 @@ pub struct CouchHomeSnapshot<'a> {
     /// Whether games are compiled without being asked for; `None` when this
     /// build cannot compile games.
     pub automatic_native: Option<bool>,
+    /// Persistent opt-in play-now preference (`[native] play-while-building`);
+    /// `None` when this build cannot compile games.
+    pub play_while_building: Option<bool>,
+    /// Native Build Center snapshot (queue, trials, cache footprint, engine requirements).
+    pub build_center: Option<BuildCenterUi<'a>>,
+    /// True while the background library folder indexer is actively scanning.
+    pub library_indexing: bool,
+    /// Pre-join netplay invite preflight card shown in Multiplayer before joining.
+    pub invite_preflight: Option<InvitePreflightUi<'a>>,
     /// Ports P1 through P4.
     pub ports: [CouchPort<'a>; 4],
     /// Connected controller name, if any.
@@ -852,6 +950,40 @@ pub enum CouchCommand {
     CompileAllNative,
     /// Compile games without being asked, or stop doing so.
     SetAutomaticNative(bool),
+    /// Persist opt-in play-now preference (`[native] play-while-building`).
+    SetPlayWhileBuilding(bool),
+    /// Retry a failed or unbuilt native build from the Build Center.
+    RetryNativeBuild {
+        id: String,
+    },
+    /// Star or unstar a game in the active profile's library.
+    ToggleFavorite {
+        id: String,
+    },
+    /// Open a local file dialog to bind an opt-in PNG cover to this game.
+    ChooseCustomCover {
+        id: String,
+    },
+    /// Clear a game's opt-in local PNG cover, reverting to procedural art.
+    ClearCustomCover {
+        id: String,
+    },
+    /// Locate a moved ROM file to repair/relink an unavailable shelf entry.
+    RepairMissingRom {
+        id: String,
+    },
+    /// Add a user-chosen ROM folder for asynchronous background indexing.
+    AddLibraryFolder,
+    /// Run pre-join netplay invite preflight without entering the room yet.
+    RunInvitePreflight {
+        code: String,
+    },
+    /// Enter the room after reviewing a passing invite preflight report.
+    ConfirmJoinAfterPreflight {
+        code: String,
+    },
+    /// Dismiss the current invite preflight card.
+    DismissInvitePreflight,
     /// Host a room for this game, or switch the hosted room to it.
     HostOnline {
         id: String,

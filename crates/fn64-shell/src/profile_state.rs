@@ -87,23 +87,49 @@ impl ProfileState {
 
     /// The switch for builds nobody asked for.
     pub fn automatic(&self) -> io::Result<bool> {
+        self.read_native_bool(
+            "automatic",
+            None,
+            crate::cli::NativeKnobs::default().automatic,
+        )
+    }
+
+    pub fn set_automatic(&self, on: bool) -> io::Result<()> {
+        let none = || io::Error::other("this system has no settings folder");
+        crate::cli::save_automatic_native(self.config_file.as_ref().ok_or_else(none)?, on)
+    }
+
+    /// Persistent opt-in play-now preference (`[native] play-while-building`).
+    pub fn play_while_building(&self) -> io::Result<bool> {
+        self.read_native_bool(
+            "play-while-building",
+            Some("play_while_building"),
+            crate::cli::NativeKnobs::default().play_while_building,
+        )
+    }
+
+    pub fn set_play_while_building(&self, on: bool) -> io::Result<()> {
+        let none = || io::Error::other("this system has no settings folder");
+        crate::cli::save_play_while_building(self.config_file.as_ref().ok_or_else(none)?, on)
+    }
+
+    fn read_native_bool(
+        &self,
+        key: &str,
+        alias: Option<&str>,
+        default: bool,
+    ) -> io::Result<bool> {
         let text = match self.config_file.as_ref().map(std::fs::read_to_string) {
             Some(Err(error)) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             Some(Ok(text)) => text,
             _ => String::new(),
         };
         let root: toml::Table = toml::from_str(&text).map_err(io::Error::other)?;
-        let saved = root
-            .get("native")
-            .and_then(|native| native.get("automatic"));
-        Ok(saved
-            .and_then(toml::Value::as_bool)
-            .unwrap_or(crate::cli::NativeKnobs::default().automatic))
-    }
-
-    pub fn set_automatic(&self, on: bool) -> io::Result<()> {
-        let none = || io::Error::other("this system has no settings folder");
-        crate::cli::save_automatic_native(self.config_file.as_ref().ok_or_else(none)?, on)
+        let native = root.get("native");
+        let saved = native
+            .and_then(|table| table.get(key))
+            .or_else(|| alias.and_then(|alt| native.and_then(|table| table.get(alt))));
+        Ok(saved.and_then(toml::Value::as_bool).unwrap_or(default))
     }
 }
 
@@ -178,5 +204,21 @@ mod tests {
         std::fs::write(&file, "native = [").unwrap();
         assert!(other.automatic().is_err());
         assert!(ProfileState::new(&paths, None).set_automatic(true).is_err());
+    }
+
+    #[test]
+    fn play_while_building_syncs_across_two_windows_of_one_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fn64.toml");
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+        let [win_a, win_b] = [(); 2].map(|()| ProfileState::new(&paths, Some(file.clone())));
+        assert!(!win_a.play_while_building().unwrap(), "off by default");
+        win_a.set_play_while_building(true).unwrap();
+        assert!(win_b.play_while_building().unwrap());
+        win_b.set_play_while_building(false).unwrap();
+        assert!(!win_a.play_while_building().unwrap());
+        assert!(ProfileState::new(&paths, None)
+            .set_play_while_building(true)
+            .is_err());
     }
 }

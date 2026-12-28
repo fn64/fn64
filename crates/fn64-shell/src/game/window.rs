@@ -1836,6 +1836,16 @@ impl WindowApp {
             | CouchCommand::StopNative { .. }
             | CouchCommand::ChooseEngine { .. }
             | CouchCommand::CompileAllNative
+            | CouchCommand::SetPlayWhileBuilding(_)
+            | CouchCommand::RetryNativeBuild { .. }
+            | CouchCommand::ToggleFavorite { .. }
+            | CouchCommand::ChooseCustomCover { .. }
+            | CouchCommand::ClearCustomCover { .. }
+            | CouchCommand::RepairMissingRom { .. }
+            | CouchCommand::AddLibraryFolder
+            | CouchCommand::RunInvitePreflight { .. }
+            | CouchCommand::ConfirmJoinAfterPreflight { .. }
+            | CouchCommand::DismissInvitePreflight
             | CouchCommand::Play { .. }
             | CouchCommand::PlayDynamic { .. }
             | CouchCommand::HostOnline { .. }

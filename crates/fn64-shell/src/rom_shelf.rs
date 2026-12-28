@@ -3,16 +3,26 @@
 //! deeper is searched.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::UNIX_EPOCH;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::aot_manager::Shelved;
 use crate::aot_policy::Source;
+use crate::game_identity::{decode_local_cover_png, LocalCoverImage};
 use crate::profile_paths::ProfilePaths;
 
 /// How many games the shelf shows as recently played, and in all.
 const RECENT_LIMIT: usize = 12;
 const SHELF_LIMIT: usize = 256;
+const INDEX_SCHEMA: &str = "fn64.library-index.v1";
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShelfRom {
@@ -24,6 +34,17 @@ pub struct ShelfRom {
     /// `false` when a remembered or explicitly added ROM path is currently
     /// unreachable (e.g. disconnected external drive or moved file).
     pub available: bool,
+    /// Normalized `.z64` SHA-256 once asynchronously indexed (never blocks startup
+    /// on full ROM discovery).
+    pub canonical_sha256: Option<String>,
+    /// Alternate paths on disk that share `canonical_sha256` and were collapsed
+    /// into this single canonical shelf entry.
+    pub duplicate_paths: Vec<PathBuf>,
+    /// Whether the player starred this game as a favorite in this profile.
+    pub favorite: bool,
+    /// Opt-in local custom cover image path, if configured or present under
+    /// `<profile>/covers/<sha256>.png`. Never fetched over the network.
+    pub custom_cover_path: Option<PathBuf>,
 }
 
 impl ShelfRom {
@@ -39,15 +60,658 @@ impl ShelfRom {
         self.source == Source::Played
     }
 
-    pub fn detail(&self) -> Cow<'static, str> {
-        let base = self.source_label();
-        match (self.disambiguator.as_deref(), self.available) {
-            (None, true) => Cow::Borrowed(base),
-            (Some(tag), true) => Cow::Owned(format!("{base} · {tag}")),
-            (None, false) => Cow::Owned(format!("{base} · Path unavailable")),
-            (Some(tag), false) => Cow::Owned(format!("{base} · {tag} · Path unavailable")),
+    /// Stable preference key for favorites and local covers: canonical
+    /// normalized SHA-256 once indexed, falling back to `path:<abs>`.
+    pub fn preference_key(&self) -> String {
+        match &self.canonical_sha256 {
+            Some(sha) => sha.clone(),
+            None => path_pref_key(&self.path),
         }
     }
+
+    pub fn detail(&self) -> Cow<'static, str> {
+        let base = self.source_label();
+        let dup = (!self.duplicate_paths.is_empty()).then(|| {
+            let total = self.duplicate_paths.len() + 1;
+            format!("{total} copies")
+        });
+        let mut parts: Vec<Cow<'_, str>> = vec![Cow::Borrowed(base)];
+        if let Some(tag) = self.disambiguator.as_deref() {
+            parts.push(Cow::Borrowed(tag));
+        }
+        if let Some(dup) = dup {
+            parts.push(Cow::Owned(dup));
+        }
+        if !self.available {
+            parts.push(Cow::Borrowed("Path unavailable"));
+        }
+        if parts.len() == 1 {
+            Cow::Borrowed(base)
+        } else {
+            Cow::Owned(
+                parts
+                    .iter()
+                    .map(Cow::as_ref)
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            )
+        }
+    }
+}
+
+fn path_pref_key(path: &Path) -> String {
+    format!("path:{}", path.display())
+}
+
+fn index_file(paths: &ProfilePaths) -> PathBuf {
+    paths.roms_dir().with_file_name("library-index.json")
+}
+
+/// Opt-in local custom cover directory inside the profile (zero network I/O).
+pub fn covers_dir(paths: &ProfilePaths) -> PathBuf {
+    paths.roms_dir().with_file_name("covers")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedFile {
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub modified_unix_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryIndex {
+    pub schema: String,
+    #[serde(default)]
+    pub entries: BTreeMap<PathBuf, IndexedFile>,
+    #[serde(default)]
+    pub favorites: BTreeSet<String>,
+    #[serde(default)]
+    pub custom_covers: BTreeMap<String, PathBuf>,
+}
+
+impl Default for LibraryIndex {
+    fn default() -> Self {
+        Self {
+            schema: INDEX_SCHEMA.to_owned(),
+            entries: BTreeMap::new(),
+            favorites: BTreeSet::new(),
+            custom_covers: BTreeMap::new(),
+        }
+    }
+}
+
+pub fn load_index(paths: &ProfilePaths) -> LibraryIndex {
+    let file = index_file(paths);
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return LibraryIndex::default();
+    };
+    match serde_json::from_str::<LibraryIndex>(&text) {
+        Ok(index) if index.schema == INDEX_SCHEMA => index,
+        Ok(_) => LibraryIndex::default(),
+        Err(error) => {
+            eprintln!(
+                "[fn64-shell] ignoring unreadable library index {}: {error}",
+                file.display()
+            );
+            LibraryIndex::default()
+        }
+    }
+}
+
+pub fn save_index(paths: &ProfilePaths, index: &LibraryIndex) -> std::io::Result<()> {
+    let file = index_file(paths);
+    let text = serde_json::to_string_pretty(index).map_err(std::io::Error::other)?;
+    crate::video_config::write_atomic(&file, &text)
+}
+
+/// Remove a previously added file or folder from the user's library list.
+#[allow(dead_code)]
+pub fn remove_added(paths: &ProfilePaths, target: &Path) -> std::io::Result<()> {
+    let file = added_file(paths);
+    let abs = std::path::absolute(target)?;
+    let mut added = load_list(&file);
+    added.retain(|entry| *entry != abs && *entry != target);
+    save_list(&file, &added)
+}
+
+/// List user-chosen folders saved in `added-roms.json` (plus profile `roms/`).
+#[allow(dead_code)]
+pub fn user_added_folders(paths: &ProfilePaths) -> Vec<PathBuf> {
+    load_list(&added_file(paths))
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+/// Toggle favorite state for `rom` in this profile (persisted atomically).
+pub fn toggle_favorite(paths: &ProfilePaths, rom: &ShelfRom) -> std::io::Result<bool> {
+    let mut index = load_index(paths);
+    let key = rom.preference_key();
+    let path_key = path_pref_key(&rom.path);
+    let was_favorite = index.favorites.contains(&key) || index.favorites.contains(&path_key);
+    index.favorites.remove(&key);
+    index.favorites.remove(&path_key);
+    if !was_favorite {
+        index.favorites.insert(key);
+    }
+    save_index(paths, &index)?;
+    Ok(!was_favorite)
+}
+
+/// Bind an opt-in local PNG cover image to `rom` in this profile. Validates the
+/// PNG locally first so malformed files fail loudly instead of breaking covers.
+pub fn set_custom_cover(
+    paths: &ProfilePaths,
+    rom: &ShelfRom,
+    png_path: &Path,
+) -> Result<LocalCoverImage, String> {
+    let abs = std::path::absolute(png_path)
+        .map_err(|error| format!("cannot resolve cover path {}: {error}", png_path.display()))?;
+    let decoded = decode_local_cover_png(&abs)?;
+    let mut index = load_index(paths);
+    let key = rom.preference_key();
+    let path_key = path_pref_key(&rom.path);
+    index.custom_covers.remove(&path_key);
+    index.custom_covers.insert(key, abs);
+    save_index(paths, &index)
+        .map_err(|error| format!("cannot save custom cover preference: {error}"))?;
+    Ok(decoded)
+}
+
+/// Clear a game's opt-in local custom cover so it reverts to procedural art.
+pub fn clear_custom_cover(paths: &ProfilePaths, rom: &ShelfRom) -> std::io::Result<()> {
+    let mut index = load_index(paths);
+    let key = rom.preference_key();
+    let path_key = path_pref_key(&rom.path);
+    index.custom_covers.remove(&key);
+    index.custom_covers.remove(&path_key);
+    save_index(paths, &index)
+}
+
+/// Streaming normalized SHA-256 of an N64 ROM (`.z64`, `.v64`, `.n64`) with
+/// cooperative cancellation checked every 64 KiB chunk. Never runs full
+/// `PreparedRom::discover` and never allocates the entire ROM in memory.
+pub fn normalized_rom_sha256_cancellable(
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let meta = std::fs::metadata(path)
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+    let len = meta.len();
+    if len < 0x40 || !len.is_multiple_of(4) {
+        return Err(format!(
+            "{}: not a word-aligned N64 ROM image ({len} bytes)",
+            path.display()
+        ));
+    }
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)
+        .map_err(|error| format!("cannot read header of {}: {error}", path.display()))?;
+    #[derive(Clone, Copy)]
+    enum Order {
+        Z64,
+        V64,
+        N64,
+    }
+    let order = match magic {
+        [0x80, 0x37, 0x12, 0x40] => Order::Z64,
+        [0x37, 0x80, 0x40, 0x12] => Order::V64,
+        [0x40, 0x12, 0x37, 0x80] => Order::N64,
+        _ => {
+            return Err(format!(
+                "{}: unrecognized N64 ROM magic {:02x?}",
+                path.display(),
+                magic
+            ))
+        }
+    };
+    let mut hasher = Sha256::new();
+    let mut normalized_magic = magic;
+    match order {
+        Order::Z64 => {}
+        Order::V64 => {
+            normalized_magic[0..2].reverse();
+            normalized_magic[2..4].reverse();
+        }
+        Order::N64 => normalized_magic.reverse(),
+    }
+    hasher.update(normalized_magic);
+
+    let mut buf = vec![0u8; HASH_CHUNK_BYTES];
+    let mut carry = [0u8; 4];
+    let mut carry_len = 0usize;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let read = file
+            .read(&mut buf[carry_len..])
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        if read == 0 {
+            if carry_len != 0 {
+                return Err(format!("{}: trailing non-word bytes", path.display()));
+            }
+            break;
+        }
+        buf[..carry_len].copy_from_slice(&carry[..carry_len]);
+        let total = carry_len + read;
+        let aligned = total & !3;
+        let slice = &mut buf[..aligned];
+        match order {
+            Order::Z64 => {}
+            Order::V64 => {
+                for pair in slice.chunks_exact_mut(2) {
+                    pair.swap(0, 1);
+                }
+            }
+            Order::N64 => {
+                for word in slice.chunks_exact_mut(4) {
+                    word.reverse();
+                }
+            }
+        }
+        hasher.update(slice);
+        carry_len = total - aligned;
+        if carry_len > 0 {
+            carry[..carry_len].copy_from_slice(&buf[aligned..total]);
+        }
+    }
+    Ok(Some(format!("{:x}", hasher.finalize())))
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    Some((meta.len(), mtime))
+}
+
+fn migrate_path_in_list(file: &Path, old_path: &Path, new_path: &Path) -> std::io::Result<bool> {
+    let mut list = load_list(file);
+    let mut changed = false;
+    let mut deduped = Vec::with_capacity(list.len());
+    for item in list.drain(..) {
+        let mapped = if item == old_path {
+            changed = true;
+            new_path.to_path_buf()
+        } else {
+            item
+        };
+        if !deduped.contains(&mapped) {
+            deduped.push(mapped);
+        }
+    }
+    if changed {
+        save_list(file, &deduped)?;
+    }
+    Ok(changed)
+}
+
+/// Explicitly repair/relink a missing shelf entry `missing_path` to its moved
+/// `replacement_path`. When `missing_path` has a previously indexed SHA-256,
+/// refuses loudly if `replacement_path` does not match the exact normalized
+/// ROM identity.
+pub fn relink_missing_rom(
+    paths: &ProfilePaths,
+    missing_path: &Path,
+    replacement_path: &Path,
+) -> Result<String, String> {
+    let abs_new = std::path::absolute(replacement_path).map_err(|error| {
+        format!(
+            "cannot resolve replacement path {}: {error}",
+            replacement_path.display()
+        )
+    })?;
+    if !abs_new.is_file() {
+        return Err(format!(
+            "replacement file {} does not exist",
+            abs_new.display()
+        ));
+    }
+    let cancel = AtomicBool::new(false);
+    let new_sha = normalized_rom_sha256_cancellable(&abs_new, &cancel)?
+        .ok_or_else(|| "relink cancelled".to_owned())?;
+    let mut index = load_index(paths);
+    if let Some(previous) = index.entries.get(missing_path) {
+        if previous.sha256 != new_sha {
+            return Err(format!(
+                "selected file does not match the moved ROM identity (expected {}, found {})",
+                &previous.sha256[..12],
+                &new_sha[..12],
+            ));
+        }
+    }
+    let _ = migrate_path_in_list(&recent_file(paths), missing_path, &abs_new)
+        .map_err(|error| format!("cannot update recent ROM list: {error}"))?;
+    let _ = migrate_path_in_list(&added_file(paths), missing_path, &abs_new)
+        .map_err(|error| format!("cannot update added ROM list: {error}"))?;
+
+    let old_key = path_pref_key(missing_path);
+    if index.favorites.remove(&old_key) {
+        index.favorites.insert(new_sha.clone());
+    }
+    if let Some(cover) = index.custom_covers.remove(&old_key) {
+        index.custom_covers.entry(new_sha.clone()).or_insert(cover);
+    }
+    index.entries.remove(missing_path);
+    if let Some((size_bytes, modified_unix_secs)) = file_stamp(&abs_new) {
+        index.entries.insert(
+            abs_new,
+            IndexedFile {
+                sha256: new_sha.clone(),
+                size_bytes,
+                modified_unix_secs,
+            },
+        );
+    }
+    save_index(paths, &index).map_err(|error| format!("cannot save library index: {error}"))?;
+    Ok(new_sha)
+}
+
+/// Snapshot produced asynchronously by [`LibraryIndexer`].
+#[derive(Debug, Clone)]
+pub struct LibraryIndexSnapshot {
+    pub generation: u64,
+    pub indexing: bool,
+    pub shelf: Vec<ShelfRom>,
+    /// Decoded opt-in local covers keyed by `ShelfRom::preference_key()`.
+    pub covers: HashMap<String, LocalCoverImage>,
+    /// Count of previously missing entries automatically relinked on this pass.
+    pub auto_relinked: usize,
+}
+
+/// Asynchronous background library indexer with cooperative cancellation.
+///
+/// Startup never performs recursive `~` scans or eager full discovery: each
+/// `refresh` spawns a cancellable worker over the profile's shallow folder set,
+/// hashes ROMs in 64 KiB chunks, groups canonical duplicates by normalized
+/// SHA-256, automatically relinks moved files whose SHA-256 matches a missing
+/// entry, and decodes opt-in local PNG covers off the UI thread.
+pub struct LibraryIndexer {
+    paths: ProfilePaths,
+    generation: AtomicU64,
+    active_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    latest: Arc<Mutex<LibraryIndexSnapshot>>,
+}
+
+impl LibraryIndexer {
+    pub fn new(paths: ProfilePaths) -> Self {
+        let initial_shelf = discover(&paths);
+        Self {
+            paths,
+            generation: AtomicU64::new(0),
+            active_cancel: Mutex::new(None),
+            latest: Arc::new(Mutex::new(LibraryIndexSnapshot {
+                generation: 0,
+                indexing: false,
+                shelf: initial_shelf,
+                covers: HashMap::new(),
+                auto_relinked: 0,
+            })),
+        }
+    }
+
+    /// Cooperatively cancel any active scan (e.g. when folders change or the
+    /// home window closes).
+    pub fn cancel(&self) {
+        if let Some(flag) = self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn snapshot(&self) -> LibraryIndexSnapshot {
+        self.latest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Start a new background index pass, cancelling any prior pass first.
+    /// Calls `notify` once complete (or immediately if cancelled before start).
+    pub fn refresh<F>(&self, notify: F) -> u64
+    where
+        F: Fn() + Send + 'static,
+    {
+        self.refresh_with_hook(notify, || {})
+    }
+
+    /// Testable variant invoking `per_file_hook` before each file hash so
+    /// deterministic cancellation tests can block mid-scan without sleeping.
+    pub(crate) fn refresh_with_hook<F, H>(&self, notify: F, per_file_hook: H) -> u64
+    where
+        F: Fn() + Send + 'static,
+        H: Fn() + Send + 'static,
+    {
+        self.cancel();
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&cancel));
+        {
+            let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+            latest.indexing = true;
+        }
+        let paths = self.paths.clone();
+        let latest = Arc::clone(&self.latest);
+        let spawned = std::thread::Builder::new()
+            .name("fn64-library-index".into())
+            .spawn(move || {
+                let result = run_index_pass(&paths, generation, &cancel, per_file_hook);
+                if let Some(snapshot) = result {
+                    let mut guard = latest.lock().unwrap_or_else(PoisonError::into_inner);
+                    if snapshot.generation >= guard.generation {
+                        *guard = snapshot;
+                    }
+                    drop(guard);
+                    notify();
+                } else {
+                    let mut guard = latest.lock().unwrap_or_else(PoisonError::into_inner);
+                    if guard.generation < generation {
+                        guard.indexing = false;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            let mut guard = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.indexing = false;
+        }
+        generation
+    }
+}
+
+impl Drop for LibraryIndexer {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn run_index_pass(
+    paths: &ProfilePaths,
+    generation: u64,
+    cancel: &AtomicBool,
+    per_file_hook: impl Fn(),
+) -> Option<LibraryIndexSnapshot> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut index = load_index(paths);
+    let mut index_dirty = false;
+
+    let recent = load_list(&recent_file(paths));
+    let added = load_list(&added_file(paths));
+    let folders = game_folders(paths);
+
+    // Collect all currently reachable candidate files (shallow: at most one subfolder level).
+    let mut reachable_files: Vec<PathBuf> = Vec::new();
+    let mut seen_reachable: HashSet<PathBuf> = HashSet::new();
+    for path in &recent {
+        if path.is_file() && seen_reachable.insert(path.clone()) {
+            reachable_files.push(path.clone());
+        }
+    }
+    for item in &added {
+        for rom in added_entries(item) {
+            if rom.available && seen_reachable.insert(rom.path.clone()) {
+                reachable_files.push(rom.path);
+            }
+        }
+    }
+    for folder in &folders {
+        for rom in roms_in(folder) {
+            if seen_reachable.insert(rom.clone()) {
+                reachable_files.push(rom);
+            }
+        }
+    }
+
+    // Hash any reachable file whose size/mtime changed since last index pass.
+    let mut sha_to_reachable: HashMap<String, PathBuf> = HashMap::new();
+    for path in &reachable_files {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        per_file_hook();
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Some((size_bytes, modified_unix_secs)) = file_stamp(path) else {
+            continue;
+        };
+        let cached_sha = index.entries.get(path).and_then(|entry| {
+            (entry.size_bytes == size_bytes && entry.modified_unix_secs == modified_unix_secs)
+                .then(|| entry.sha256.clone())
+        });
+        let sha = match cached_sha {
+            Some(sha) => sha,
+            None => match normalized_rom_sha256_cancellable(path, cancel) {
+                Ok(Some(sha)) => {
+                    index.entries.insert(
+                        path.clone(),
+                        IndexedFile {
+                            sha256: sha.clone(),
+                            size_bytes,
+                            modified_unix_secs,
+                        },
+                    );
+                    index_dirty = true;
+                    sha
+                }
+                Ok(None) => return None,
+                Err(_) => continue,
+            },
+        };
+        // Promote path-keyed favorites/covers to canonical SHA-256 keys once known.
+        let pkey = path_pref_key(path);
+        if index.favorites.remove(&pkey) {
+            index.favorites.insert(sha.clone());
+            index_dirty = true;
+        }
+        if let Some(cover) = index.custom_covers.remove(&pkey) {
+            index.custom_covers.entry(sha.clone()).or_insert(cover);
+            index_dirty = true;
+        }
+        sha_to_reachable
+            .entry(sha)
+            .or_insert_with(|| path.clone());
+    }
+
+    // Automatic missing-file relink: if a previously indexed missing path's
+    // SHA-256 now lives at a reachable path in the user's folders, relink it.
+    let mut auto_relinked = 0usize;
+    let missing_remembered: Vec<PathBuf> = recent
+        .iter()
+        .chain(added.iter().filter(|p| is_rom(p)))
+        .filter(|p| !p.is_file())
+        .cloned()
+        .collect();
+    for missing in missing_remembered {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Some(recorded) = index.entries.get(&missing).cloned() else {
+            continue;
+        };
+        let Some(found) = sha_to_reachable.get(&recorded.sha256) else {
+            continue;
+        };
+        if found == &missing {
+            continue;
+        }
+        let mut migrated = false;
+        if let Ok(true) = migrate_path_in_list(&recent_file(paths), &missing, found) {
+            migrated = true;
+        }
+        if let Ok(true) = migrate_path_in_list(&added_file(paths), &missing, found) {
+            migrated = true;
+        }
+        if migrated {
+            let old_key = path_pref_key(&missing);
+            if index.favorites.remove(&old_key) {
+                index.favorites.insert(recorded.sha256.clone());
+            }
+            if let Some(cover) = index.custom_covers.remove(&old_key) {
+                index
+                    .custom_covers
+                    .entry(recorded.sha256.clone())
+                    .or_insert(cover);
+            }
+            index.entries.remove(&missing);
+            index_dirty = true;
+            auto_relinked += 1;
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    if index_dirty {
+        if let Err(error) = save_index(paths, &index) {
+            eprintln!("[fn64-shell] cannot save library index: {error}");
+        }
+    }
+
+    let shelf = discover_with_index(paths, &index);
+    let mut covers = HashMap::new();
+    for rom in &shelf {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Some(cover_path) = &rom.custom_cover_path {
+            if let Ok(image) = decode_local_cover_png(cover_path) {
+                covers.insert(rom.preference_key(), image);
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(LibraryIndexSnapshot {
+        generation,
+        indexing: false,
+        shelf,
+        covers,
+        auto_relinked,
+    })
 }
 
 fn recent_file(paths: &ProfilePaths) -> PathBuf {
@@ -202,7 +866,64 @@ fn entry(path: PathBuf, source: Source, available: bool) -> ShelfRom {
         source,
         disambiguator: None,
         available,
+        canonical_sha256: None,
+        duplicate_paths: Vec::new(),
+        favorite: false,
+        custom_cover_path: None,
     }
+}
+
+/// Apply persisted index metadata (canonical SHA-256, duplicate collapsing,
+/// favorites, and opt-in local cover paths) without blocking on disk hashing.
+fn apply_index(shelf: Vec<ShelfRom>, index: &LibraryIndex, covers_root: &Path) -> Vec<ShelfRom> {
+    let mut grouped: Vec<ShelfRom> = Vec::with_capacity(shelf.len());
+    let mut by_sha: HashMap<String, usize> = HashMap::new();
+
+    for mut rom in shelf {
+        let sha = index.entries.get(&rom.path).map(|e| e.sha256.clone());
+        let pkey = path_pref_key(&rom.path);
+        let fav = sha
+            .as_ref()
+            .is_some_and(|s| index.favorites.contains(s))
+            || index.favorites.contains(&pkey);
+        let cover_path = sha
+            .as_ref()
+            .and_then(|s| index.custom_covers.get(s).cloned())
+            .or_else(|| index.custom_covers.get(&pkey).cloned())
+            .or_else(|| {
+                sha.as_ref()
+                    .map(|s| covers_root.join(format!("{s}.png")))
+                    .filter(|p| p.is_file())
+            });
+        rom.canonical_sha256 = sha.clone();
+        rom.favorite = fav;
+        rom.custom_cover_path = cover_path;
+
+        if let Some(sha_key) = sha {
+            if let Some(&existing_idx) = by_sha.get(&sha_key) {
+                let existing = &mut grouped[existing_idx];
+                // Prefer a reachable copy as primary if the earlier copy was unavailable.
+                if !existing.available && rom.available {
+                    let old_path = std::mem::replace(&mut existing.path, rom.path);
+                    existing.available = true;
+                    existing.title = rom.title;
+                    if !existing.duplicate_paths.contains(&old_path) {
+                        existing.duplicate_paths.push(old_path);
+                    }
+                } else if !existing.duplicate_paths.contains(&rom.path) {
+                    existing.duplicate_paths.push(rom.path);
+                }
+                existing.favorite |= rom.favorite;
+                if existing.custom_cover_path.is_none() {
+                    existing.custom_cover_path = rom.custom_cover_path;
+                }
+                continue;
+            }
+            by_sha.insert(sha_key, grouped.len());
+        }
+        grouped.push(rom);
+    }
+    grouped
 }
 
 /// Assign minimal unique path tags to shelf entries that share a cleaned title
@@ -314,14 +1035,24 @@ fn collect(recent: Vec<PathBuf>, added: Vec<PathBuf>, folders: &[PathBuf]) -> Ve
     shelf
 }
 
-fn library(paths: &ProfilePaths, played: usize) -> Vec<ShelfRom> {
+fn library_with_index(
+    paths: &ProfilePaths,
+    played: usize,
+    index: &LibraryIndex,
+) -> Vec<ShelfRom> {
     let mut recent = load_list(&recent_file(paths));
     recent.truncate(played);
-    collect(recent, load_list(&added_file(paths)), &game_folders(paths))
+    let raw = collect(recent, load_list(&added_file(paths)), &game_folders(paths));
+    let mut grouped = apply_index(raw, index, &covers_dir(paths));
+    for rom in &mut grouped {
+        rom.disambiguator = None;
+    }
+    disambiguate(&mut grouped);
+    grouped
 }
 
-pub fn discover(paths: &ProfilePaths) -> Vec<ShelfRom> {
-    let mut shelf = library(paths, RECENT_LIMIT);
+pub fn discover_with_index(paths: &ProfilePaths, index: &LibraryIndex) -> Vec<ShelfRom> {
+    let mut shelf = library_with_index(paths, RECENT_LIMIT, index);
     shelf.truncate(SHELF_LIMIT);
     // Re-run disambiguation after truncation so a truncated entry never leaves
     // a surviving unique title with an unnecessary disambiguator.
@@ -332,14 +1063,20 @@ pub fn discover(paths: &ProfilePaths) -> Vec<ShelfRom> {
     shelf
 }
 
+pub fn discover(paths: &ProfilePaths) -> Vec<ShelfRom> {
+    let index = load_index(paths);
+    discover_with_index(paths, &index)
+}
+
 /// The games to consider for native builds: every reachable played or added
 /// game, however many the shelf shows, and the reachable found ones it has
 /// room for. Disconnected paths and unshown played history past `RECENT_LIMIT`
 /// never consume the `SHELF_LIMIT` budget for reachable discovered games.
 pub fn build_candidates(paths: &ProfilePaths) -> Vec<Shelved> {
+    let index = load_index(paths);
     let mut played_counted = 0usize;
     let mut shelf_slots_used = 0usize;
-    library(paths, usize::MAX)
+    library_with_index(paths, usize::MAX, &index)
         .into_iter()
         .filter(|rom| rom.available)
         .filter(|rom| match rom.source {
@@ -601,5 +1338,215 @@ mod tests {
             LaunchPlan::Unknown,
             "reachable discovered ROM must not starve into LaunchPlan::Unknown"
         );
+    }
+
+    fn write_synthetic_rom(path: &Path, byte_order: &str, seed: u8) {
+        let mut bytes = vec![seed; 0x2000];
+        bytes[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        bytes[0x20..0x28].copy_from_slice(b"TEST ROM");
+        match byte_order {
+            "z64" => {}
+            "v64" => bytes.chunks_exact_mut(2).for_each(|p| p.swap(0, 1)),
+            "n64" => bytes.chunks_exact_mut(4).for_each(<[u8]>::reverse),
+            other => panic!("unexpected byte order {other}"),
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn f8_async_folder_scan_cancellation_stops_stale_pass_deterministically() {
+        use std::sync::mpsc;
+
+        let profile = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(profile.path()));
+        let folder = tempfile::tempdir().unwrap();
+        write_synthetic_rom(&folder.path().join("one.z64"), "z64", 0x21);
+        write_synthetic_rom(&folder.path().join("two.z64"), "z64", 0x22);
+        add(&paths, &[folder.path().to_path_buf()]).unwrap();
+        assert_eq!(user_added_folders(&paths), [folder.path().to_path_buf()]);
+
+        let indexer = LibraryIndexer::new(paths.clone());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let (gen1_done_tx, gen1_done_rx) = mpsc::channel();
+        let entered_once = Arc::new(AtomicBool::new(false));
+        let entered_once_hook = Arc::clone(&entered_once);
+
+        let gen1 = indexer.refresh_with_hook(
+            move || {
+                let _ = gen1_done_tx.send(());
+            },
+            move || {
+                if !entered_once_hook.swap(true, Ordering::AcqRel) {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+            },
+        );
+        assert_eq!(gen1, 1);
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker reached per-file hook");
+
+        // Trigger a new folder scan (generation 2), which cancels generation 1 cooperatively.
+        let (gen2_done_tx, gen2_done_rx) = mpsc::channel();
+        let gen2 = indexer.refresh(move || {
+            let _ = gen2_done_tx.send(());
+        });
+        assert_eq!(gen2, 2);
+        // Release gen 1 after cancellation; it must exit without overwriting gen 2.
+        let _ = release_tx.send(());
+        gen2_done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("gen 2 completed");
+        assert!(
+            gen1_done_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "cancelled generation 1 must not publish completion"
+        );
+        let snap = indexer.snapshot();
+        assert_eq!(snap.generation, 2);
+        assert!(!snap.indexing);
+        assert_eq!(snap.shelf.len(), 2);
+
+        // Removing a folder cleanly updates added-roms.json.
+        remove_added(&paths, folder.path()).unwrap();
+        assert!(user_added_folders(&paths).is_empty());
+    }
+
+    #[test]
+    fn f8_canonical_duplicate_grouping_favorites_local_cover_fallback_repair_and_isolation() {
+        use std::sync::mpsc;
+
+        let profile_a = tempfile::tempdir().unwrap();
+        let profile_b = tempfile::tempdir().unwrap();
+        let paths_a = ProfilePaths::resolve(Some(profile_a.path()));
+        let paths_b = ProfilePaths::resolve(Some(profile_b.path()));
+
+        // Isolated profile must never scan ~/ROMs.
+        assert_eq!(game_folders(&paths_a), [paths_a.roms_dir().to_path_buf()]);
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        // Identical ROM stored in .z64 and byte-swapped .v64 across two folders -> 1 canonical entry.
+        let rom_z64 = dir_a.path().join("Skyline Drift.z64");
+        let rom_v64 = dir_b.path().join("Skyline Drift (Alt).v64");
+        // Distinct ROM with a different seed stays separate.
+        let rom_other = dir_a.path().join("Canyon Run.z64");
+        write_synthetic_rom(&rom_z64, "z64", 0x31);
+        write_synthetic_rom(&rom_v64, "v64", 0x31);
+        write_synthetic_rom(&rom_other, "z64", 0x32);
+
+        remember(&paths_a, &rom_z64).unwrap();
+        add(&paths_a, &[dir_a.path().to_path_buf(), dir_b.path().to_path_buf()]).unwrap();
+
+        let indexer_a = LibraryIndexer::new(paths_a.clone());
+        let run_sync = |indexer: &LibraryIndexer| {
+            let (tx, rx) = mpsc::channel();
+            indexer.refresh(move || {
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("index pass completed");
+            indexer.snapshot()
+        };
+
+        let snap = run_sync(&indexer_a);
+        assert_eq!(snap.shelf.len(), 2, "identical z64+v64 collapse into one canonical card");
+        let skyline = snap
+            .shelf
+            .iter()
+            .find(|r| r.path == rom_z64)
+            .expect("primary copy kept");
+        assert!(skyline.canonical_sha256.is_some());
+        assert_eq!(skyline.duplicate_paths, [rom_v64.clone()]);
+        assert!(skyline.detail().contains("2 copies"));
+
+        // Favorites & opt-in local custom cover artwork with fallback.
+        assert!(toggle_favorite(&paths_a, skyline).unwrap());
+        let cover_png = profile_a.path().join("custom.png");
+        let rgba = vec![0x77u8; 16 * 16 * 4];
+        std::fs::write(
+            &cover_png,
+            fn64_render_wgpu::texture_pack::encode_rgba8_png(16, 16, &rgba).unwrap(),
+        )
+        .unwrap();
+        let bad_png = profile_a.path().join("broken.png");
+        std::fs::write(&bad_png, b"not png").unwrap();
+        assert!(set_custom_cover(&paths_a, skyline, &bad_png).is_err());
+
+        let decoded = set_custom_cover(&paths_a, skyline, &cover_png).unwrap();
+        let snap_with_cover = run_sync(&indexer_a);
+        let skyline_fav = snap_with_cover
+            .shelf
+            .iter()
+            .find(|r| r.path == rom_z64)
+            .unwrap();
+        assert!(skyline_fav.favorite);
+        assert_eq!(
+            snap_with_cover
+                .covers
+                .get(&skyline_fav.preference_key())
+                .map(|img| img.id),
+            Some(decoded.id)
+        );
+
+        // Corrupting the cover on disk falls back cleanly to procedural art (no crash, covers map omits it).
+        std::fs::write(&cover_png, b"corrupted").unwrap();
+        let snap_fallback = run_sync(&indexer_a);
+        assert!(!snap_fallback
+            .covers
+            .contains_key(&skyline_fav.preference_key()));
+        clear_custom_cover(&paths_a, skyline_fav).unwrap();
+
+        // Isolated profile B sees zero favorites, covers, or entries from profile A.
+        let indexer_b = LibraryIndexer::new(paths_b.clone());
+        let snap_b = run_sync(&indexer_b);
+        assert!(snap_b.shelf.is_empty());
+        assert!(snap_b.covers.is_empty());
+
+        // Moved-file repair: move `rom_z64` and remove the `.v64` duplicate, then verify
+        // manual relink refuses a mismatched ROM and succeeds on the exact moved file.
+        std::fs::remove_file(&rom_v64).unwrap();
+        let moved_dir = tempfile::tempdir().unwrap();
+        let moved_path = moved_dir.path().join("Skyline Drift Relocated.z64");
+        std::fs::rename(&rom_z64, &moved_path).unwrap();
+
+        let missing_shelf = discover(&paths_a);
+        let missing_entry = missing_shelf.iter().find(|r| r.path == rom_z64).unwrap();
+        assert!(!missing_entry.available);
+
+        // Wrong ROM identity is refused loudly.
+        let wrong_err = relink_missing_rom(&paths_a, &rom_z64, &rom_other).unwrap_err();
+        assert!(wrong_err.contains("does not match"), "{wrong_err}");
+
+        // Exact moved ROM identity relinks cleanly and preserves favorite status.
+        relink_missing_rom(&paths_a, &rom_z64, &moved_path).unwrap();
+        let repaired = run_sync(&indexer_a);
+        let relinked = repaired
+            .shelf
+            .iter()
+            .find(|r| r.path == moved_path)
+            .expect("moved ROM relinked into shelf");
+        assert!(relinked.available);
+        assert!(relinked.favorite, "favorite survives moved-file relink");
+
+        // Automatic relink during async folder scan when a remembered ROM moves into a watched folder.
+        let auto_dest = dir_b.path().join("Skyline Auto Moved.z64");
+        std::fs::rename(&moved_path, &auto_dest).unwrap();
+        let auto_snap = run_sync(&indexer_a);
+        assert_eq!(auto_snap.auto_relinked, 1);
+        let auto_found = auto_snap
+            .shelf
+            .iter()
+            .find(|r| r.path == auto_dest)
+            .expect("auto-relinked ROM present");
+        assert!(auto_found.available);
+        assert!(auto_found.favorite);
     }
 }

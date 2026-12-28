@@ -1,9 +1,141 @@
 //! Player-facing identity for one canonical N64 cartridge. The runtime and the
 //! app-bundle exporter use the same title, content digest, and RGBA raster.
 
+use std::path::Path;
+use std::sync::Arc;
+
 use egui::epaint::text::{Fonts, TextOptions};
 use egui::{Color32, FontDefinitions, FontId};
 use sha2::{Digest, Sha256};
+
+/// Maximum local custom cover PNG file size (8 MiB) accepted off-disk.
+#[allow(dead_code)]
+pub const MAX_LOCAL_COVER_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum source dimensions accepted for a local custom cover PNG.
+#[allow(dead_code)]
+pub const MAX_LOCAL_COVER_SOURCE_DIM: u32 = 2048;
+/// Maximum raster edge after bounded downsampling for home shelf covers.
+#[allow(dead_code)]
+pub const MAX_LOCAL_COVER_RENDER_DIM: u32 = 256;
+
+/// Decoded opt-in local custom cover raster ready to pass to `fn64-ui`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalCoverImage {
+    /// Deterministic content ID so `fn64-ui` uploads GPU textures only on change.
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+}
+
+/// Decode and bound an opt-in local PNG cover file strictly from disk.
+/// Performs zero network I/O; returns `Err` for missing, oversized, or
+/// malformed files so callers fall back cleanly to procedural cover art.
+#[allow(dead_code)]
+pub fn decode_local_cover_png(path: &Path) -> Result<LocalCoverImage, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|error| format!("cannot read cover {}: {error}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("cover path {} is not a regular file", path.display()));
+    }
+    if meta.len() == 0 || meta.len() > MAX_LOCAL_COVER_FILE_BYTES {
+        return Err(format!(
+            "cover {} size {} bytes exceeds local cover limit ({} bytes)",
+            path.display(),
+            meta.len(),
+            MAX_LOCAL_COVER_FILE_BYTES
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("cannot read cover {}: {error}", path.display()))?;
+    decode_local_cover_png_bytes(&bytes)
+        .map_err(|error| format!("invalid local cover {}: {error}", path.display()))
+}
+
+/// Pure decoder for opt-in local cover PNG bytes with bounded dimensions.
+#[allow(dead_code)]
+pub fn decode_local_cover_png_bytes(bytes: &[u8]) -> Result<LocalCoverImage, String> {
+    let decoded = fn64_render_wgpu::texture_pack::decode_png(bytes)
+        .map_err(|error| error.to_string())?;
+    let src_w = decoded.width();
+    let src_h = decoded.height();
+    if src_w == 0
+        || src_h == 0
+        || src_w > MAX_LOCAL_COVER_SOURCE_DIM
+        || src_h > MAX_LOCAL_COVER_SOURCE_DIM
+    {
+        return Err(format!(
+            "unsupported cover dimensions {src_w}x{src_h} (must be 1..={MAX_LOCAL_COVER_SOURCE_DIM})"
+        ));
+    }
+    let (width, height, rgba) = downsample_rgba_if_needed(
+        src_w,
+        src_h,
+        decoded.rgba8().to_vec(),
+        MAX_LOCAL_COVER_RENDER_DIM,
+    );
+    let mut hasher = Sha256::new();
+    hasher.update(b"fn64.local-cover.v1");
+    hasher.update(width.to_be_bytes());
+    hasher.update(height.to_be_bytes());
+    hasher.update(&rgba);
+    let digest = hasher.finalize();
+    let id = u64::from_le_bytes(digest[..8].try_into().expect("8 digest bytes"));
+    // Keep id non-zero so 0 stays reserved as empty/sentinel if needed.
+    let id = if id == 0 { 1 } else { id };
+    Ok(LocalCoverImage {
+        id,
+        width,
+        height,
+        rgba: Arc::from(rgba),
+    })
+}
+
+#[allow(dead_code)]
+fn downsample_rgba_if_needed(
+    src_w: u32,
+    src_h: u32,
+    src: Vec<u8>,
+    max_edge: u32,
+) -> (u32, u32, Vec<u8>) {
+    let longest = src_w.max(src_h);
+    if longest <= max_edge {
+        return (src_w, src_h, src);
+    }
+    let dst_w = ((u64::from(src_w) * u64::from(max_edge)) / u64::from(longest)).max(1) as u32;
+    let dst_h = ((u64::from(src_h) * u64::from(max_edge)) / u64::from(longest)).max(1) as u32;
+    let mut dst = vec![0u8; dst_w as usize * dst_h as usize * 4];
+    for dy in 0..dst_h {
+        let y0 = (u64::from(dy) * u64::from(src_h) / u64::from(dst_h)) as u32;
+        let y1 = ((u64::from(dy + 1) * u64::from(src_h) / u64::from(dst_h)) as u32)
+            .max(y0 + 1)
+            .min(src_h);
+        for dx in 0..dst_w {
+            let x0 = (u64::from(dx) * u64::from(src_w) / u64::from(dst_w)) as u32;
+            let x1 = ((u64::from(dx + 1) * u64::from(src_w) / u64::from(dst_w)) as u32)
+                .max(x0 + 1)
+                .min(src_w);
+            let mut sums = [0u64; 4];
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let off = (sy as usize * src_w as usize + sx as usize) * 4;
+                    for c in 0..4 {
+                        sums[c] += u64::from(src[off + c]);
+                    }
+                    count += 1;
+                }
+            }
+            let out = (dy as usize * dst_w as usize + dx as usize) * 4;
+            let count = count.max(1);
+            for c in 0..4 {
+                dst[out + c] = ((sums[c] + count / 2) / count) as u8;
+            }
+        }
+    }
+    (dst_w, dst_h, dst)
+}
 
 pub struct GameIdentity {
     title: String,
@@ -385,5 +517,29 @@ mod tests {
         assert_eq!(from_manifest.id(), from_rom.id());
         assert_eq!(from_manifest.icon_rgba(64), from_rom.icon_rgba(64));
         assert!(GameIdentity::from_manifest_title_and_sha("Bad", "not-a-sha").is_err());
+    }
+
+    #[test]
+    fn f8_local_cover_decoder_validates_bounds_downsamples_and_rejects_corrupt_pngs() {
+        // 1. Valid small PNG decodes losslessly with deterministic content ID.
+        let rgba = vec![0x44u8; 32 * 24 * 4];
+        let png = fn64_render_wgpu::texture_pack::encode_rgba8_png(32, 24, &rgba).unwrap();
+        let a = decode_local_cover_png_bytes(&png).unwrap();
+        let b = decode_local_cover_png_bytes(&png).unwrap();
+        assert_eq!(a, b);
+        assert_eq!((a.width, a.height), (32, 24));
+        assert_ne!(a.id, 0);
+
+        // 2. Oversized-but-valid local PNG (>256px) downsamples cleanly while preserving aspect.
+        let big_rgba = vec![0xAAu8; 512 * 256 * 4];
+        let big_png = fn64_render_wgpu::texture_pack::encode_rgba8_png(512, 256, &big_rgba).unwrap();
+        let scaled = decode_local_cover_png_bytes(&big_png).unwrap();
+        assert_eq!((scaled.width, scaled.height), (256, 128));
+        assert_eq!(scaled.rgba.len(), 256 * 128 * 4);
+
+        // 3. Corrupt bytes and missing files fail loudly so callers fall back to procedural art.
+        assert!(decode_local_cover_png_bytes(b"not a png").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(decode_local_cover_png(&dir.path().join("absent.png")).is_err());
     }
 }

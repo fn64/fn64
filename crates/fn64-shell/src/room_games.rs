@@ -4,9 +4,11 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Read};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use fn64_net::room::{
     BootSave, GameHost, GameRef, GameTitle, Hex, MemberId, RomStatus, RunnerSpec, SaveKind,
@@ -14,8 +16,103 @@ use fn64_net::room::{
 
 use crate::cli::ConfigLocation;
 use crate::profile_paths::ProfilePaths;
+use crate::room_ui::RelayLatencyPreflight;
 use crate::save_file::{legacy_save_path_for_rom, save_path_for_sha};
 use crate::save_lock::{in_use, IN_USE};
+
+/// Parse a `ws://` or `wss://` relay URL into `(host, port)` without
+/// transmitting any game data.
+pub fn parse_relay_host_port(url: &str) -> Result<(String, u16), String> {
+    let trimmed = url.trim();
+    let (default_port, rest) = if let Some(rest) = trimmed.strip_prefix("ws://") {
+        (80u16, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("wss://") {
+        (443u16, rest)
+    } else {
+        return Err("expected ws:// or wss:// scheme".to_owned());
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("missing host name".to_owned());
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, tail) = bracketed
+            .split_once(']')
+            .ok_or_else(|| "unterminated IPv6 host bracket".to_owned())?;
+        if host.is_empty() {
+            return Err("empty IPv6 host".to_owned());
+        }
+        if tail.is_empty() {
+            return Ok((host.to_owned(), default_port));
+        }
+        let port_str = tail
+            .strip_prefix(':')
+            .ok_or_else(|| "unexpected characters after IPv6 host".to_owned())?;
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port `{port_str}`"))?;
+        return Ok((host.to_owned(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port_str)) if !host.is_empty() => {
+            let port = port_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port `{port_str}`"))?;
+            Ok((host.to_owned(), port))
+        }
+        _ => Ok((authority.to_owned(), default_port)),
+    }
+}
+
+/// Probe TCP reachability and handshake RTT to a netplay relay endpoint off the
+/// UI thread with a strict timeout. Never transmits ROM bytes or room secrets.
+pub fn probe_relay_endpoint(relay_url: &str, timeout: Duration) -> RelayLatencyPreflight {
+    let (host, port) = match parse_relay_host_port(relay_url) {
+        Ok(pair) => pair,
+        Err(error) => {
+            return RelayLatencyPreflight::InvalidUrl {
+                raw: relay_url.to_owned(),
+                error,
+            };
+        }
+    };
+    let endpoint = format!("{host}:{port}");
+    let addrs: Vec<_> = match (host.as_str(), port).to_socket_addrs() {
+        Ok(iter) => iter.collect(),
+        Err(error) => {
+            return RelayLatencyPreflight::Unreachable {
+                endpoint,
+                error: error.to_string(),
+            };
+        }
+    };
+    if addrs.is_empty() {
+        return RelayLatencyPreflight::Unreachable {
+            endpoint,
+            error: "DNS returned no addresses".to_owned(),
+        };
+    }
+    let start = Instant::now();
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => {
+                drop(stream);
+                let rtt_ms = start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                return RelayLatencyPreflight::Reachable {
+                    endpoint,
+                    relay_rtt_ms: rtt_ms,
+                    slowest_peer_ping_ms: None,
+                };
+            }
+            Err(error) => last_err = Some(error.to_string()),
+        }
+    }
+    RelayLatencyPreflight::Unreachable {
+        endpoint,
+        error: last_err.unwrap_or_else(|| "connection refused".to_owned()),
+    }
+}
 
 /// Where the games this app has identified live, by normalized SHA-256.
 #[derive(Clone, Default)]
@@ -486,5 +583,34 @@ mod tests {
         assert!(knobs.memory_rules.is_none());
         assert!(knobs.netplay.is_some());
         assert_eq!(knobs.check_launch_mode(), Ok(()));
+    }
+
+    #[test]
+    fn f9_relay_endpoint_probe_detects_reachable_outage_and_invalid_urls() {
+        use std::net::TcpListener;
+
+        // Invalid URL fails immediately with InvalidUrl.
+        assert!(matches!(
+            probe_relay_endpoint("http://example.com:80", Duration::from_millis(200)),
+            RelayLatencyPreflight::InvalidUrl { .. }
+        ));
+
+        // Live loopback listener probes as Reachable with bounded RTT.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}");
+        let reachable = probe_relay_endpoint(&url, Duration::from_secs(1));
+        assert!(
+            matches!(reachable, RelayLatencyPreflight::Reachable { ref endpoint, .. } if endpoint == &addr.to_string()),
+            "expected Reachable, got {reachable:?}"
+        );
+
+        // Dropping the listener simulates a relay outage -> Unreachable.
+        drop(listener);
+        let outage = probe_relay_endpoint(&url, Duration::from_millis(500));
+        assert!(
+            matches!(outage, RelayLatencyPreflight::Unreachable { ref endpoint, .. } if endpoint == &addr.to_string()),
+            "expected Unreachable after listener closed, got {outage:?}"
+        );
     }
 }

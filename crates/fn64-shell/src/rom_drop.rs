@@ -17,6 +17,7 @@
 //! A file to boot is vetted here first, on a worker thread, so a file that
 //! cannot boot is reported in this window instead of killing the next process.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,7 +27,9 @@ use fn64_net::room::{
     RoomStatus, RoomTarget,
 };
 use fn64_ui::couch::{
-    CouchCommand, CouchGame, CouchHomeSnapshot, CouchPort, CouchUi, HomeTab, PortOccupant,
+    BuildCenterUi, BuildQueueRow, BuildTrialUi, CouchCommand, CouchGame, CouchHomeSnapshot,
+    CouchPort, CouchUi, HomeTab, InvitePreflightUi, PortOccupant, PreflightCheckRow,
+    PreflightCheckStatus, ThumbnailImage,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -35,19 +38,23 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use crate::aot_manager::{AotManager, Phase};
-use crate::aot_policy::Play;
-use crate::before_play::{plan_launch, LaunchPlan, VettedRom, Waiting};
-use crate::cli::Knobs;
+use crate::aot_manager::{AotManager, BuildCenterReport, Phase, TrialSummary};
+use crate::aot_policy::{Pace, Play, Work};
+use crate::before_play::{plan_launch_with_policy, LaunchPlan, VettedRom, Waiting};
+use crate::cli::{ConfigLocation, Knobs};
+use crate::display_title::title_from_path;
+use crate::game_identity::LocalCoverImage;
 use crate::gamepad::Gamepads;
 use crate::present::Presenter;
-use crate::cli::ConfigLocation;
-use crate::display_title::title_from_path;
 use crate::profile_paths::ProfilePaths;
 use crate::relaunch::StartedBy;
-use crate::rom_shelf::ShelfRom;
+use crate::rom_shelf::{LibraryIndexer, ShelfRom};
 use crate::room_games::{KnownGames, ShellGames};
-use crate::room_ui::{RoomScreen, room_command};
+use crate::room_ui::{
+    evaluate_invite_preflight, parse_invite_target, room_command, BuildCompatInput,
+    HostSavePolicyPreflight, InvitePreflightInput, InvitePreflightReport, LocalRomPreflight,
+    PortAvailabilityPreflight, PreflightStatus, RoomScreen, SimulationSettingsPreflight,
+};
 use crate::save_file::save_path_for_sha;
 use crate::save_lock::{in_use, IN_USE};
 
@@ -212,10 +219,39 @@ enum Outcome {
     Failed(String),
 }
 
+#[derive(Debug, Clone)]
+enum PickerPurpose {
+    OpenRom,
+    AddFolder,
+    ChooseCover { id: String },
+    RepairMissing { id: String },
+}
+
+enum PreflightUiState {
+    Checking {
+        invite_code: String,
+        relay_url: String,
+    },
+    Ready {
+        raw_code: String,
+        report: InvitePreflightReport,
+    },
+}
+
 enum Wake {
     Vetted(Result<VettedRom, String>),
-    /// The file dialog closed; `None` is a cancel.
-    Picked(Result<Option<PathBuf>, String>),
+    /// The file/folder dialog closed; `None` is a cancel.
+    Picked {
+        purpose: PickerPurpose,
+        result: Result<Option<PathBuf>, String>,
+    },
+    /// Background library folder index pass finished.
+    LibraryIndexed,
+    /// Pre-join invite preflight completed off the UI thread.
+    PreflightDone {
+        raw_code: String,
+        report: InvitePreflightReport,
+    },
     /// A native build moved on.
     NativePhase,
     /// The room changed, or closed.
@@ -286,14 +322,38 @@ fn pick_rom() -> Result<Option<PathBuf>, String> {
     Err("No file dialog on this platform: drop a ROM on the window.".to_owned())
 }
 
+#[cfg(not(target_os = "macos"))]
+fn pick_folder() -> Result<Option<PathBuf>, String> {
+    Err("No folder dialog on this platform: drop a folder onto the window.".to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pick_png_cover() -> Result<Option<PathBuf>, String> {
+    Err("No image dialog on this platform: place <sha256>.png in the profile covers folder.".to_owned())
+}
+
 /// The platform's own file dialog, run off the event loop.
 #[cfg(target_os = "macos")]
 fn pick_rom() -> Result<Option<PathBuf>, String> {
+    run_osascript_picker("POSIX path of (choose file with prompt \"Choose a Nintendo 64 ROM\")")
+}
+
+#[cfg(target_os = "macos")]
+fn pick_folder() -> Result<Option<PathBuf>, String> {
+    run_osascript_picker("POSIX path of (choose folder with prompt \"Choose a ROM folder\")")
+}
+
+#[cfg(target_os = "macos")]
+fn pick_png_cover() -> Result<Option<PathBuf>, String> {
+    run_osascript_picker(
+        "POSIX path of (choose file of type {\"public.png\"} with prompt \"Choose a local PNG cover\")",
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn run_osascript_picker(script: &str) -> Result<Option<PathBuf>, String> {
     let output = std::process::Command::new("/usr/bin/osascript")
-        .args([
-            "-e",
-            "POSIX path of (choose file with prompt \"Choose a Nintendo 64 ROM\")",
-        ])
+        .args(["-e", script])
         .output()
         .map_err(|error| format!("cannot open the file dialog: {error}"))?;
     if !output.status.success() {
@@ -313,10 +373,13 @@ struct Vetting {
 struct RomDropApp {
     paths: ProfilePaths,
     native: AotManager,
+    indexer: LibraryIndexer,
     proxy: EventLoopProxy<Wake>,
     couch: CouchUi,
     shelf: Vec<ShelfRom>,
     shelf_ids: Vec<String>,
+    covers: HashMap<String, LocalCoverImage>,
+    library_indexing: bool,
     status: Option<String>,
     picking: bool,
     gamepads: Gamepads,
@@ -325,11 +388,15 @@ struct RomDropApp {
     vetting: Option<Vetting>,
     /// The game that starts once its native build is ready.
     waiting: Option<Waiting>,
+    /// Pre-join netplay invite preflight card state.
+    invite_preflight: Option<PreflightUiState>,
     error: Option<String>,
     /// Set once this window is to close.
     outcome: Option<Outcome>,
     relay_url: String,
     config: ConfigLocation,
+    local_patch_active: bool,
+    local_memory_rules_active: bool,
     room: Option<Room>,
     known: KnownGames,
     player_name: Option<MemberName>,
@@ -351,13 +418,18 @@ impl RomDropApp {
 
     /// Start a game that passed its check, once it has its native build.
     fn start(&mut self, event_loop: &ActiveEventLoop, rom: VettedRom) {
-        if self.native.automatic() != Some(true) {
-            // The next process says so if the player did not choose this.
+        let play_now = self.native.play_while_building() == Some(true);
+        let ready = self.native.phase(&rom.path) == Some(Phase::Ready)
+            && !self.native.crashed_early(&rom.path);
+        if self.native.automatic() != Some(true) || (play_now && !ready) {
+            // When play-while-building is opted in and no cached ready build
+            // exists yet, launch immediately on Dynamic (`build_first = false`)
+            // so time-to-input is immediate while compilation runs beside play.
             let boot = Boot {
                 rom: rom.path,
                 patch: None,
                 started_by: StartedBy::Player,
-                build_first: true,
+                build_first: !play_now,
             };
             self.finish(event_loop, Outcome::Boot(boot));
             return;
@@ -460,10 +532,91 @@ impl RomDropApp {
         self.shelf_ids = shelf_ids(&self.shelf);
         self.native.shelve(crate::rom_shelf::build_candidates(&self.paths));
         self.native.recheck_ready_soon();
+        self.library_indexing = true;
+        let proxy = std::sync::Mutex::new(self.proxy.clone());
+        let _ = self.indexer.refresh(move || {
+            let _ = proxy
+                .lock()
+                .expect("event-loop proxy poisoned")
+                .send_event(Wake::LibraryIndexed);
+        });
         if let Some(room) = &mut self.room {
             room.searched = None;
         }
         self.follow_room();
+    }
+
+    fn apply_indexed_library(&mut self) {
+        let snapshot = self.indexer.snapshot();
+        self.library_indexing = snapshot.indexing;
+        self.shelf = snapshot.shelf;
+        self.shelf_ids = shelf_ids(&self.shelf);
+        self.covers = snapshot.covers;
+        if snapshot.auto_relinked > 0 {
+            self.status = Some(format!(
+                "Relinked {} moved ROM(s) automatically.",
+                snapshot.auto_relinked
+            ));
+        }
+        self.native
+            .shelve(crate::rom_shelf::build_candidates(&self.paths));
+        if let Some(room) = &mut self.room {
+            room.searched = None;
+        }
+        self.follow_room();
+    }
+
+    fn set_play_while_building(&mut self, on: bool) {
+        if let Err(error) = self.native.set_play_while_building(on) {
+            self.error = Some(format!("Cannot save play-while-building setting: {error}"));
+        }
+    }
+
+    fn run_invite_preflight(&mut self, raw_code: String) {
+        self.error = None;
+        self.status = None;
+        let (invite, relay_url) = match parse_invite_target(&raw_code, &self.relay_url) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        let invite_code = invite.code.clone();
+        self.invite_preflight = Some(PreflightUiState::Checking {
+            invite_code: invite_code.clone(),
+            relay_url: relay_url.clone(),
+        });
+        let local_gamepads = self.gamepads.connected_port_mask().count_ones() as u8;
+        let local_patch_active = self.local_patch_active;
+        let local_memory_rules_active = self.local_memory_rules_active;
+        let requires_join_key = invite.join_key.is_some();
+        self.spawn("fn64-invite-preflight", move || {
+            let relay = crate::room_games::probe_relay_endpoint(
+                &relay_url,
+                Duration::from_millis(1500),
+            );
+            let input = InvitePreflightInput {
+                invite_code,
+                relay_url,
+                requires_join_key,
+                build: BuildCompatInput::default(),
+                rom: LocalRomPreflight::PendingHostSelection,
+                settings: SimulationSettingsPreflight {
+                    local_patch_active,
+                    local_memory_rules_active,
+                    ..SimulationSettingsPreflight::default()
+                },
+                ports: PortAvailabilityPreflight {
+                    local_gamepads,
+                    ..PortAvailabilityPreflight::default()
+                },
+                host_save: HostSavePolicyPreflight::default(),
+                relay,
+            };
+            let report = evaluate_invite_preflight(&input);
+            Wake::PreflightDone { raw_code, report }
+        });
     }
 
     fn compile(&mut self, roms: Vec<PathBuf>) {
@@ -496,7 +649,7 @@ impl RomDropApp {
         Some(rom.path.clone())
     }
 
-    fn open_dialog(&mut self) {
+    fn open_picker(&mut self, purpose: PickerPurpose) {
         if self.picking {
             return;
         }
@@ -504,7 +657,12 @@ impl RomDropApp {
         let spawned = std::thread::Builder::new()
             .name("fn64-rom-pick".into())
             .spawn(move || {
-                let _ = proxy.send_event(Wake::Picked(pick_rom()));
+                let result = match &purpose {
+                    PickerPurpose::OpenRom | PickerPurpose::RepairMissing { .. } => pick_rom(),
+                    PickerPurpose::AddFolder => pick_folder(),
+                    PickerPurpose::ChooseCover { .. } => pick_png_cover(),
+                };
+                let _ = proxy.send_event(Wake::Picked { purpose, result });
             });
         match spawned {
             Ok(_) => self.picking = true,
@@ -555,6 +713,55 @@ impl RomDropApp {
                 self.compile(roms);
             }
             CouchCommand::SetAutomaticNative(on) => self.set_automatic_native(on),
+            CouchCommand::SetPlayWhileBuilding(on) => self.set_play_while_building(on),
+            CouchCommand::RetryNativeBuild { id } => {
+                if let Some(rom) = self.available_shelf_path(&id) {
+                    self.native.retry(rom);
+                }
+            }
+            CouchCommand::ToggleFavorite { id } => {
+                if let Some(rom) = self.shelf_entry(&id).cloned() {
+                    match crate::rom_shelf::toggle_favorite(&self.paths, &rom) {
+                        Ok(now_fav) => {
+                            self.status = Some(if now_fav {
+                                format!("Added {} to Favorites.", rom.title)
+                            } else {
+                                format!("Removed {} from Favorites.", rom.title)
+                            });
+                            self.refresh_shelf();
+                        }
+                        Err(error) => {
+                            self.error = Some(format!("Cannot update favorite: {error}"));
+                        }
+                    }
+                }
+            }
+            CouchCommand::ChooseCustomCover { id } => {
+                self.open_picker(PickerPurpose::ChooseCover { id });
+            }
+            CouchCommand::ClearCustomCover { id } => {
+                if let Some(rom) = self.shelf_entry(&id).cloned() {
+                    match crate::rom_shelf::clear_custom_cover(&self.paths, &rom) {
+                        Ok(()) => {
+                            self.covers.remove(&rom.preference_key());
+                            self.status = Some(format!(
+                                "Restored procedural cover for {}.",
+                                rom.title
+                            ));
+                            self.refresh_shelf();
+                        }
+                        Err(error) => {
+                            self.error = Some(format!("Cannot reset cover: {error}"));
+                        }
+                    }
+                }
+            }
+            CouchCommand::RepairMissingRom { id } => {
+                self.open_picker(PickerPurpose::RepairMissing { id });
+            }
+            CouchCommand::AddLibraryFolder => {
+                self.open_picker(PickerPurpose::AddFolder);
+            }
             CouchCommand::Play { .. } | CouchCommand::PlayDynamic { .. }
                 if self.room.is_some() =>
             {
@@ -570,16 +777,43 @@ impl RomDropApp {
                     self.vet(path, false);
                 }
             }
-            CouchCommand::OpenRomDialog => self.open_dialog(),
+            CouchCommand::OpenRomDialog => self.open_picker(PickerPurpose::OpenRom),
             CouchCommand::HostOnline { id, private } => {
                 if let Some(path) = self.available_shelf_path(&id) {
                     self.identify(path, private);
                 }
             }
-            CouchCommand::JoinRoom { code } => match Invite::parse(&code) {
-                Some(invite) => self.enter_room(RoomTarget::Join(invite)),
-                None => self.error = Some("That is not a room code or room link.".to_owned()),
-            },
+            CouchCommand::RunInvitePreflight { code } | CouchCommand::JoinRoom { code } => {
+                let raw = match &self.invite_preflight {
+                    Some(PreflightUiState::Ready { raw_code, report })
+                        if report.invite_code == code =>
+                    {
+                        raw_code.clone()
+                    }
+                    _ => code,
+                };
+                self.run_invite_preflight(raw);
+            }
+            CouchCommand::ConfirmJoinAfterPreflight { code } => {
+                let raw = match &self.invite_preflight {
+                    Some(PreflightUiState::Ready { raw_code, report })
+                        if report.invite_code == code =>
+                    {
+                        raw_code.clone()
+                    }
+                    _ => code,
+                };
+                self.invite_preflight = None;
+                match Invite::parse(&raw) {
+                    Some(invite) => self.enter_room(RoomTarget::Join(invite)),
+                    None => {
+                        self.error = Some("That is not a room code or room link.".to_owned());
+                    }
+                }
+            }
+            CouchCommand::DismissInvitePreflight => {
+                self.invite_preflight = None;
+            }
             CouchCommand::CopyRoomLink | CouchCommand::InvitePort { .. } => self.copy_invite(),
             CouchCommand::SetPlayerName(name) => {
                 self.player_name = MemberName::new(&name);
@@ -757,6 +991,8 @@ impl RomDropApp {
         let details: Vec<std::borrow::Cow<'static, str>> =
             self.shelf.iter().map(ShelfRom::detail).collect();
         let automatic = self.native.automatic();
+        let play_while_building = self.native.play_while_building();
+        let play_now = play_while_building == Some(true);
         let unavailable = self.native.unavailable();
         let in_room = self.room.is_some();
         let routes: Vec<LaunchPlan> = self
@@ -765,16 +1001,18 @@ impl RomDropApp {
             .zip(&phases)
             .map(|(rom, phase)| {
                 let crashed_early = rom.available && self.native.crashed_early(&rom.path);
-                plan_launch(
+                plan_launch_with_policy(
                     phase.as_ref(),
                     crashed_early,
                     automatic,
+                    play_now,
                     unavailable,
                     in_room,
                     rom.available,
                 )
             })
             .collect();
+        let pref_keys: Vec<String> = self.shelf.iter().map(ShelfRom::preference_key).collect();
         let games: Vec<CouchGame<'_>> = self
             .shelf
             .iter()
@@ -782,18 +1020,93 @@ impl RomDropApp {
             .zip(&phases)
             .zip(&details)
             .zip(&routes)
-            .map(|((((rom, id), phase), detail), route)| CouchGame {
-                id,
-                title: &rom.title,
-                detail: Some(detail.as_ref()),
-                disambiguator: rom.disambiguator.as_deref(),
-                content_hash: "",
-                native: phase.as_ref().map(Phase::to_ui).unwrap_or_default(),
-                recent: rom.is_recent(),
-                available: rom.available,
-                launch_route: route.as_ui(),
+            .zip(&pref_keys)
+            .map(|(((((rom, id), phase), detail), route), pref_key)| {
+                let custom_cover = self.covers.get(pref_key).map(|img| ThumbnailImage {
+                    id: img.id,
+                    width: img.width,
+                    height: img.height,
+                    rgba: &img.rgba,
+                });
+                CouchGame {
+                    id,
+                    title: &rom.title,
+                    detail: Some(detail.as_ref()),
+                    disambiguator: rom.disambiguator.as_deref(),
+                    content_hash: rom.canonical_sha256.as_deref().unwrap_or(""),
+                    native: phase.as_ref().map(Phase::to_ui).unwrap_or_default(),
+                    recent: rom.is_recent(),
+                    available: rom.available,
+                    launch_route: route.as_ui(),
+                    favorite: rom.favorite,
+                    duplicate_count: rom.duplicate_paths.len(),
+                    custom_cover,
+                    has_custom_cover: rom.custom_cover_path.is_some(),
+                }
             })
             .collect();
+        let center_report = self.native.build_center_report();
+        let owned_rows = build_center_rows(&center_report);
+        let ui_rows: Vec<BuildQueueRow<'_>> = owned_rows
+            .iter()
+            .map(|row| row.as_ui())
+            .collect();
+        let play_state_label = match center_report.profile_play {
+            Play::Nothing => "Idle — full speed builds permitted",
+            Play::Solo => "Solo game active — builds use background pace or hold",
+            Play::Match => "Online match active — native builds paused",
+        };
+        let build_center = Some(BuildCenterUi {
+            automatic: center_report.automatic,
+            play_while_building: center_report.play_while_building,
+            engine_ready: center_report.engine.available,
+            engine_requirement: &center_report.engine.requirement_note,
+            play_state_label,
+            cache_total_bytes: center_report.cache_total_bytes,
+            cache_entry_count: center_report.cache_entry_count,
+            active_count: center_report.queue.len(),
+            rows: &ui_rows,
+        });
+        let preflight_rows: Vec<PreflightCheckRow<'_>> = match &self.invite_preflight {
+            Some(PreflightUiState::Ready { report, .. }) => report
+                .checks
+                .iter()
+                .map(|check| PreflightCheckRow {
+                    label: check.kind.label(),
+                    status: match check.status {
+                        PreflightStatus::Pass => PreflightCheckStatus::Pass,
+                        PreflightStatus::Warning => PreflightCheckStatus::Warning,
+                        PreflightStatus::Fail => PreflightCheckStatus::Fail,
+                    },
+                    summary: &check.summary,
+                    remedy: check.remedy.as_deref(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let invite_preflight = match &self.invite_preflight {
+            Some(PreflightUiState::Checking {
+                invite_code,
+                relay_url,
+                ..
+            }) => Some(InvitePreflightUi {
+                invite_code,
+                relay_url,
+                busy: true,
+                ready_to_join: false,
+                host_save_disclosure: "Checking invite compatibility, relay reachability, and host save policy…",
+                checks: &[],
+            }),
+            Some(PreflightUiState::Ready { report, .. }) => Some(InvitePreflightUi {
+                invite_code: &report.invite_code,
+                relay_url: &report.relay_url,
+                busy: false,
+                ready_to_join: report.ready_to_join(),
+                host_save_disclosure: &report.host_save_disclosure,
+                checks: &preflight_rows,
+            }),
+            None => None,
+        };
         let view = self.room.as_ref().map(|room| room.client.view());
         let connecting = view
             .as_ref()
@@ -822,7 +1135,11 @@ impl RomDropApp {
                 .as_ref()
                 .map(|(game, phase)| game.card(phase.as_ref(), Instant::now())),
             games: &games,
-            automatic_native: self.native.automatic(),
+            automatic_native: automatic,
+            play_while_building,
+            build_center,
+            library_indexing: self.library_indexing,
+            invite_preflight,
             ports: screen.as_ref().map_or_else(local, RoomScreen::ports),
             controller: controller.as_deref(),
             room: screen.as_ref().map(|screen| screen.info(&members)),
@@ -961,13 +1278,51 @@ impl ApplicationHandler<Wake> for RomDropApp {
                     room.client.set_rom_status(rom_sha256, status);
                 }
             }
-            Wake::Picked(picked) => {
+            Wake::LibraryIndexed => {
+                self.apply_indexed_library();
+                self.request_redraw();
+            }
+            Wake::PreflightDone { raw_code, report } => {
+                self.invite_preflight = Some(PreflightUiState::Ready { raw_code, report });
+                self.request_redraw();
+            }
+            Wake::Picked { purpose, result } => {
                 self.picking = false;
-                match picked {
-                    // `take_drops` boots a lone ROM, or shelves it in a room.
-                    Ok(Some(path)) => self.take_drops(vec![path]),
-                    Ok(None) => {}
-                    Err(error) => self.error = Some(error),
+                match (purpose, result) {
+                    (PickerPurpose::OpenRom, Ok(Some(path))) => self.take_drops(vec![path]),
+                    (PickerPurpose::AddFolder, Ok(Some(folder))) => self.take_drops(vec![folder]),
+                    (PickerPurpose::ChooseCover { id }, Ok(Some(png_path))) => {
+                        if let Some(rom) = self.shelf_entry(&id).cloned() {
+                            match crate::rom_shelf::set_custom_cover(&self.paths, &rom, &png_path) {
+                                Ok(image) => {
+                                    self.covers.insert(rom.preference_key(), image);
+                                    self.status = Some(format!(
+                                        "Updated local cover for {}.",
+                                        rom.title
+                                    ));
+                                    self.refresh_shelf();
+                                }
+                                Err(error) => self.error = Some(error),
+                            }
+                        }
+                    }
+                    (PickerPurpose::RepairMissing { id }, Ok(Some(replacement))) => {
+                        if let Some(rom) = self.shelf_entry(&id).cloned() {
+                            match crate::rom_shelf::relink_missing_rom(
+                                &self.paths,
+                                &rom.path,
+                                &replacement,
+                            ) {
+                                Ok(_) => {
+                                    self.status = Some(format!("Relinked {}.", rom.title));
+                                    self.refresh_shelf();
+                                }
+                                Err(error) => self.error = Some(error),
+                            }
+                        }
+                    }
+                    (_, Ok(None)) => {}
+                    (_, Err(error)) => self.error = Some(error),
                 }
                 self.request_redraw();
             }
@@ -1065,6 +1420,145 @@ fn shelf_ids(shelf: &[ShelfRom]) -> Vec<String> {
         .collect()
 }
 
+struct OwnedBuildRow {
+    id: String,
+    title: String,
+    phase: Phase,
+    work_label: &'static str,
+    pace_label: Option<&'static str>,
+    trial: TrialSummary,
+    failure_reason: Option<String>,
+    time_to_input_label: String,
+    native_readiness_label: String,
+    cache_bytes: u64,
+    can_retry: bool,
+    can_stop: bool,
+}
+
+impl OwnedBuildRow {
+    fn as_ui(&self) -> BuildQueueRow<'_> {
+        let trial = match &self.trial {
+            TrialSummary::NotTested => BuildTrialUi::NotTested,
+            TrialSummary::Passed { fields, flat } => BuildTrialUi::Passed {
+                fields: *fields,
+                flat: *flat,
+            },
+            TrialSummary::Undecided {
+                attempts,
+                max_attempts,
+            } => BuildTrialUi::Undecided {
+                attempts: *attempts,
+                max_attempts: *max_attempts,
+            },
+            TrialSummary::Refused { reason, attempts } => BuildTrialUi::Refused {
+                reason: reason.as_str(),
+                attempts: *attempts,
+            },
+        };
+        BuildQueueRow {
+            id: &self.id,
+            title: &self.title,
+            status: self.phase.to_ui(),
+            work_label: self.work_label,
+            pace_label: self.pace_label,
+            trial,
+            failure_reason: self.failure_reason.as_deref(),
+            time_to_input_label: &self.time_to_input_label,
+            native_readiness_label: &self.native_readiness_label,
+            cache_bytes: self.cache_bytes,
+            can_retry: self.can_retry,
+            can_stop: self.can_stop,
+        }
+    }
+}
+
+fn build_center_rows(report: &BuildCenterReport) -> Vec<OwnedBuildRow> {
+    let play_now = report.play_while_building == Some(true);
+    let auto_on = report.automatic == Some(true);
+    report
+        .games
+        .iter()
+        .map(|game| {
+            let queue_entry = report.queue.iter().find(|entry| entry.path == game.path);
+            let work_label = match queue_entry.map(|q| q.work) {
+                Some(Work::Trial) => "Trial",
+                Some(Work::Build) => "Build",
+                None => match game.phase {
+                    Phase::Untried | Phase::TrialQueued | Phase::Trying => "Trial",
+                    _ => "Build",
+                },
+            };
+            let pace_label = queue_entry.map(|q| match (q.running, q.pace) {
+                (true, Some(Pace::Full)) => "Full pace",
+                (true, Some(Pace::Background)) => "Background",
+                (true, None) => "Running",
+                (false, _) => "Queued",
+            });
+            let time_to_input_label = match &game.phase {
+                Phase::Ready if !game.crashed_early => "Immediate (Cached Native)".to_owned(),
+                Phase::Ready => "Immediate (Dynamic after early crash)".to_owned(),
+                Phase::Declined => "Immediate (Instant Play)".to_owned(),
+                Phase::Failed(_) => "Immediate (Dynamic)".to_owned(),
+                Phase::Queued
+                | Phase::Discovering
+                | Phase::Compiling
+                | Phase::Untried
+                | Phase::TrialQueued
+                | Phase::Trying
+                | Phase::InstantReady => {
+                    if !report.engine.available || !auto_on || play_now {
+                        "Immediate (Dynamic)".to_owned()
+                    } else if let Some(elapsed) = game.active_elapsed {
+                        let secs = elapsed.as_secs();
+                        format!("Waiting ({}:{:02})", secs / 60, secs % 60)
+                    } else {
+                        "Waits for native build".to_owned()
+                    }
+                }
+            };
+            let native_readiness_label = match &game.phase {
+                Phase::Ready | Phase::Declined => match game.build_secs {
+                    Some(secs) => format!("Ready ({secs:.1}s build)"),
+                    None => "Ready (cached)".to_owned(),
+                },
+                Phase::Queued => "Queued".to_owned(),
+                Phase::Discovering | Phase::Compiling => match game.active_elapsed {
+                    Some(elapsed) => {
+                        let secs = elapsed.as_secs();
+                        format!("Building {}:{:02}", secs / 60, secs % 60)
+                    }
+                    None => "Building…".to_owned(),
+                },
+                Phase::Untried | Phase::TrialQueued => "Awaiting trial (after play)".to_owned(),
+                Phase::Trying => match game.active_elapsed {
+                    Some(elapsed) => {
+                        let secs = elapsed.as_secs();
+                        format!("Testing {}:{:02}", secs / 60, secs % 60)
+                    }
+                    None => "Testing…".to_owned(),
+                },
+                Phase::InstantReady => "Not built yet".to_owned(),
+                Phase::Failed(_) => "Failed".to_owned(),
+            };
+            let ui_status = game.phase.to_ui();
+            OwnedBuildRow {
+                id: game.path.to_string_lossy().into_owned(),
+                title: title_from_path(&game.path),
+                phase: game.phase.clone(),
+                work_label,
+                pace_label,
+                trial: game.trial.clone(),
+                failure_reason: game.failure_reason.clone(),
+                time_to_input_label,
+                native_readiness_label,
+                cache_bytes: game.cache_bytes,
+                can_retry: report.engine.available && ui_status.can_compile(),
+                can_stop: ui_status.in_progress(),
+            }
+        })
+        .collect()
+}
+
 fn native_builds(
     paths: &ProfilePaths,
     knobs: &Knobs,
@@ -1128,11 +1622,14 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
     couch.set_player_name(player_name.as_ref().map_or("", MemberName::as_str));
     let mut app = RomDropApp {
         native: native_builds(&paths, knobs, &proxy),
+        indexer: LibraryIndexer::new(paths.clone()),
         paths,
         proxy,
         couch,
         shelf: Vec::new(),
         shelf_ids: Vec::new(),
+        covers: HashMap::new(),
+        library_indexing: false,
         status: None,
         picking: false,
         gamepads: Gamepads::new(),
@@ -1140,10 +1637,13 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
         presenter: None,
         vetting: None,
         waiting: None,
+        invite_preflight: None,
         error: None,
         outcome: None,
         relay_url: knobs.netplay_relay_url.clone(),
         config: knobs.config_location(),
+        local_patch_active: knobs.patch.is_some(),
+        local_memory_rules_active: knobs.memory_rules.is_some(),
         room: None,
         known: KnownGames::default(),
         player_name,
@@ -1155,6 +1655,8 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
     if let Err(error) = event_loop.run_app(&mut app) {
         app.outcome = Some(Outcome::Failed(format!("event loop error: {error}")));
     }
+    // Cooperatively cancel any in-flight library scan before closing.
+    app.indexer.cancel();
     // Leaves the room and stops a running match; `process::exit` would not.
     app.room = None;
     // The game about to start gets the CPU. Automatic builds need no record:

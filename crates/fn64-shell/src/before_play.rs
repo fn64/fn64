@@ -47,7 +47,7 @@ pub fn next(knobs: &Knobs, why: &NotNative, engine: Result<(), String>) -> Next 
         (NotNative::Declined, _) => Next::Dynamic(None),
         (NotNative::CrashedEarly, _) => note("the native version crashed early last time"),
         (NotNative::Unknown(error), _) => note(error),
-        (NotNative::NoBuild, _) if knobs.no_build_first => Next::Dynamic(None),
+        (NotNative::NoBuild, _) if knobs.effective_play_while_building() => Next::Dynamic(None),
         (NotNative::NoBuild, Err(error)) => note(&error),
         (NotNative::NoBuild, Ok(())) => Next::BuildFirst,
     }
@@ -56,7 +56,12 @@ pub fn next(knobs: &Knobs, why: &NotNative, engine: Result<(), String>) -> Next 
 /// Whether the player plays `--rom` instead of waiting, and still wants its
 /// native build: it is then compiled beside the game.
 pub fn builds_beside(knobs: &Knobs) -> bool {
-    knobs.no_build_first && knobs.patch.is_none() && knobs.native.automatic && knobs.is_attended()
+    knobs.effective_play_while_building()
+        && !knobs.no_native
+        && knobs.patch.is_none()
+        && knobs.memory_rules.is_none()
+        && knobs.native.automatic
+        && knobs.is_attended()
 }
 
 /// Owned launch route preview computed for one shelf card before clicking Play.
@@ -106,10 +111,35 @@ impl LaunchPlan {
 /// [`crate::rom_drop`]'s start policy so the shelf card accurately tells the
 /// player whether a cached native binary, a compile/trial wait, or dynamic
 /// fallback will happen—and never promises live migration mid-session.
+#[cfg(test)]
 pub fn plan_launch(
     phase: Option<&Phase>,
     crashed_early: bool,
     automatic: Option<bool>,
+    engine_unavailable: Option<&str>,
+    in_room: bool,
+    available: bool,
+) -> LaunchPlan {
+    plan_launch_with_policy(
+        phase,
+        crashed_early,
+        automatic,
+        false,
+        engine_unavailable,
+        in_room,
+        available,
+    )
+}
+
+/// [`plan_launch`] incorporating the persistent opt-in `play_while_building`
+/// preference (`[native] play-while-building`). Reports time-to-input
+/// separately from time-to-native-readiness and never promises live mid-session
+/// migration.
+pub fn plan_launch_with_policy(
+    phase: Option<&Phase>,
+    crashed_early: bool,
+    automatic: Option<bool>,
+    play_while_building: bool,
     engine_unavailable: Option<&str>,
     in_room: bool,
     available: bool,
@@ -131,7 +161,7 @@ pub fn plan_launch(
             background_note: Some("Use \"Use Native\" to launch natively next time.".to_owned()),
         },
         Some(Phase::Failed(reason)) => {
-            if automatic == Some(true) {
+            if automatic == Some(true) && !play_while_building {
                 LaunchPlan::FailedPrompt {
                     reason: reason.clone(),
                 }
@@ -140,7 +170,7 @@ pub fn plan_launch(
                     reason: format!("Native build failed ({reason}) — starts immediately on Dynamic."),
                     background_note: engine_unavailable
                         .is_none()
-                        .then(|| "Use Compile Native to retry.".to_owned()),
+                        .then(|| "Use Build Center or Compile Native to retry.".to_owned()),
                 }
             }
         }
@@ -152,8 +182,17 @@ pub fn plan_launch(
             background_note: None,
         },
         Some(Phase::Queued | Phase::Discovering | Phase::Compiling) => {
-            if automatic == Some(true) {
+            if automatic == Some(true) && !play_while_building {
                 LaunchPlan::BuildingAndWait
+            } else if play_while_building && automatic == Some(true) {
+                LaunchPlan::Dynamic {
+                    reason: "Play-now active: time to input is immediate on Dynamic while native compiles."
+                        .to_owned(),
+                    background_note: Some(
+                        "Native readiness applies after a restart once compiled and tested (never switched mid-session)."
+                            .to_owned(),
+                    ),
+                }
             } else {
                 LaunchPlan::Dynamic {
                     reason: "Native build in progress — starts on Dynamic now.".to_owned(),
@@ -165,8 +204,16 @@ pub fn plan_launch(
             }
         }
         Some(Phase::Untried | Phase::TrialQueued | Phase::Trying) => {
-            if automatic == Some(true) {
+            if automatic == Some(true) && !play_while_building {
                 LaunchPlan::TrialAndWait
+            } else if play_while_building && automatic == Some(true) {
+                LaunchPlan::Dynamic {
+                    reason: "Play-now active: time to input is immediate on Dynamic; trial waits until play ends."
+                        .to_owned(),
+                    background_note: Some(
+                        "Native readiness applies after a restart once the trial passes.".to_owned(),
+                    ),
+                }
             } else {
                 LaunchPlan::Dynamic {
                     reason: "Native build awaits testing — starts on Dynamic now.".to_owned(),
@@ -177,8 +224,17 @@ pub fn plan_launch(
             }
         }
         Some(Phase::InstantReady) => {
-            if automatic == Some(true) {
+            if automatic == Some(true) && !play_while_building {
                 LaunchPlan::BuildAndWait
+            } else if play_while_building && automatic == Some(true) {
+                LaunchPlan::Dynamic {
+                    reason: "Play-now active: time to input is immediate on Dynamic while native builds beside play."
+                        .to_owned(),
+                    background_note: Some(
+                        "Native readiness applies after a restart once compiled and tested (never switched mid-session)."
+                            .to_owned(),
+                    ),
+                }
             } else {
                 LaunchPlan::Dynamic {
                     reason: "Automatic native builds are off — starts immediately on Dynamic."
@@ -782,5 +838,150 @@ mod tests {
             "unexpected plan after second crash (automatic off): {second_plan_manual:?}"
         );
         assert!(!second_plan_manual.as_ui().can_play_dynamic_now());
+    }
+
+    #[test]
+    fn persistent_play_while_building_precedence_and_separate_time_metrics() {
+        // Persistent opt-in play-while-building in fn64.toml launches Dynamic
+        // immediately and builds beside play.
+        let opt_in = knobs(&[], "[native]\nplay-while-building = true\n");
+        assert_eq!(next(&opt_in, &NotNative::NoBuild, Ok(())), Next::Dynamic(None));
+        assert!(builds_beside(&opt_in));
+
+        // CLI `--build-first` overrides TOML `play-while-building = true`.
+        let forced_wait = knobs(&["--build-first"], "[native]\nplay-while-building = true\n");
+        assert_eq!(
+            next(&forced_wait, &NotNative::NoBuild, Ok(())),
+            Next::BuildFirst
+        );
+        assert!(!builds_beside(&forced_wait));
+
+        // CLI `--no-native` overrides both TOML and `--no-build-first` and never builds beside.
+        let no_native = knobs(
+            &["--no-native", "--no-build-first"],
+            "[native]\nplay-while-building = true\n",
+        );
+        assert_eq!(
+            next(&no_native, &NotNative::NoBuild, Ok(())),
+            Next::Dynamic(None)
+        );
+        assert!(!builds_beside(&no_native));
+
+        // Automatic off disables beside builds even when play-while-building is true.
+        let auto_off = knobs(
+            &[],
+            "[native]\nautomatic = false\nplay-while-building = true\n",
+        );
+        assert!(!builds_beside(&auto_off));
+
+        // Launch plan with play_while_building = true starts on Dynamic immediately
+        // for cold/in-progress/untried builds while still launching CachedNative directly.
+        let cold_play_now = plan_launch_with_policy(
+            Some(&Phase::InstantReady),
+            false,
+            Some(true),
+            true,
+            None,
+            false,
+            true,
+        );
+        assert!(matches!(
+            cold_play_now,
+            LaunchPlan::Dynamic {
+                ref reason,
+                background_note: Some(ref note),
+            } if reason.contains("time to input is immediate") && note.contains("after a restart")
+        ));
+        assert!(!cold_play_now.as_ui().expects_wait());
+
+        let cached_play_now = plan_launch_with_policy(
+            Some(&Phase::Ready),
+            false,
+            Some(true),
+            true,
+            None,
+            false,
+            true,
+        );
+        assert_eq!(cached_play_now, LaunchPlan::CachedNative);
+    }
+
+    #[test]
+    fn f5_build_center_interrupted_aot_restart_disabled_builds_and_two_window_contention() {
+        use crate::aot_manager::TrialSummary;
+        use crate::aot_policy::Play;
+
+        // 1. Interrupted AOT restart: start a build, interrupt via shutdown,
+        //    verify private unfinished build is persisted (never auto-deleted),
+        //    resume in a fresh manager, and verify BuildCenterReport reports
+        //    trial result, build_secs, and non-zero cache footprint.
+        let bench = Bench::new(&format!("{WAIT}game native\n{BUILT}"));
+        let rom = bench.rom("restart_center.z64", 11);
+        let win1 = bench.without_a_game();
+        win1.set_play_while_building(true).unwrap();
+        assert_eq!(win1.play_while_building(), Some(true));
+        win1.request([rom.clone()]);
+        until("build started in win1", || bench.count("started") == 2);
+
+        let mid_report = win1.build_center_report();
+        assert_eq!(mid_report.play_while_building, Some(true));
+        assert!(mid_report.engine.available);
+        assert_eq!(mid_report.queue.len(), 1);
+        assert!(mid_report.queue[0].running);
+
+        let unfinished = win1.shutdown();
+        assert_eq!(unfinished, [rom.clone()]);
+        until("win1 builder exited", || all_gone(&bench.pids()));
+
+        // Fresh window resumes unfinished request and syncs play-while-building.
+        let win2 = bench.without_a_game();
+        assert_eq!(win2.play_while_building(), Some(true));
+        win2.resume(unfinished);
+        bench.touch("go");
+        until("resumed build ready", || win2.phase(&rom) == Some(Phase::Ready));
+        let done_report = win2.build_center_report();
+        assert!(done_report.cache_total_bytes > 0);
+        assert_eq!(done_report.cache_entry_count, 1);
+        let row = done_report
+            .games
+            .iter()
+            .find(|g| g.path == rom)
+            .expect("rom present in build center report");
+        assert!(matches!(row.trial, TrialSummary::Passed { fields: 600, .. }));
+        assert!(row.build_secs.is_some());
+        assert!(row.cache_bytes > 0);
+
+        // 2. Disabled automatic builds + two-window match lock contention:
+        //    turning automatic off stops automatic builds, while explicit
+        //    Retry still runs when idle, and a second window holding Play::Match
+        //    pauses all background compilation without deleting the private cache.
+        let rom2 = bench.rom("retry_center.z64", 12);
+        win2.set_automatic(false).unwrap();
+        let win3 = bench.without_a_game();
+        assert_eq!(win3.automatic(), Some(false));
+        win3.set_play(Play::Match);
+        // While win3 holds the match lock, win2 sees Play::Match and holds even explicit retries.
+        win2.retry(rom2.clone());
+        until("win2 notices match pause", || {
+            win2.build_center_report().profile_play == Play::Match
+        });
+        assert_ne!(win2.phase(&rom2), Some(Phase::Ready));
+        win3.set_play(Play::Nothing);
+        until("retry finishes once match ends", || {
+            win2.phase(&rom2) == Some(Phase::Ready)
+        });
+        // Both private builds remain intact on disk (never auto-deleted).
+        assert_eq!(win2.build_center_report().cache_entry_count, 2);
+
+        // 3. Missing compiler reports actionable engine requirement while still
+        //    exposing existing private cache footprint.
+        let no_compiler = bench.without_a_compiler();
+        until("footprint measured without compiler", || {
+            no_compiler.build_center_report().cache_entry_count == 2
+        });
+        let unavail = no_compiler.build_center_report();
+        assert!(!unavail.engine.available);
+        assert!(!unavail.engine.requirement_note.is_empty());
+        assert!(unavail.cache_total_bytes > 0);
     }
 }

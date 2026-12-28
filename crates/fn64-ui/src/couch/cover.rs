@@ -1,8 +1,87 @@
 //! Deterministic placeholder cover art. Original geometry only: no cartridge
 //! art, logos, or ROM-derived pixels.
 
+use std::collections::HashMap;
+
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke};
 use sha2::{Digest, Sha256};
+
+use super::model::ThumbnailImage;
+
+/// Per-view GPU texture cache for opt-in local custom cover PNGs so textures
+/// upload only when a game's decoded cover content ID changes.
+#[derive(Default)]
+pub(super) struct CoverTextureCache {
+    textures: HashMap<String, (u64, egui::TextureHandle)>,
+}
+
+impl std::fmt::Debug for CoverTextureCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoverTextureCache")
+            .field("cached_covers", &self.textures.len())
+            .finish()
+    }
+}
+
+impl CoverTextureCache {
+    pub(super) fn resolve(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        image: ThumbnailImage<'_>,
+    ) -> Option<egui::TextureId> {
+        let expected = image.width as usize * image.height as usize * 4;
+        if image.width == 0 || image.height == 0 || image.rgba.len() != expected {
+            return None;
+        }
+        if let Some((cached_id, handle)) = self.textures.get(key) {
+            if *cached_id == image.id {
+                return Some(handle.id());
+            }
+        }
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [image.width as usize, image.height as usize],
+            image.rgba,
+        );
+        let handle = ctx.load_texture(
+            format!("fn64-local-cover-{key}"),
+            color,
+            egui::TextureOptions::LINEAR,
+        );
+        let id = handle.id();
+        self.textures.insert(key.to_owned(), (image.id, handle));
+        Some(id)
+    }
+}
+
+/// Paint either an opt-in local custom cover raster or fall back cleanly to
+/// deterministic procedural cover art.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_game_cover(
+    ctx: &egui::Context,
+    painter: &Painter,
+    rect: Rect,
+    cache: &mut CoverTextureCache,
+    key: &str,
+    custom_cover: Option<ThumbnailImage<'_>>,
+    content_hash: &str,
+    title: &str,
+) {
+    if let Some(image) = custom_cover {
+        if let Some(tex_id) = cache.resolve(ctx, key, image) {
+            let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+            painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(18, 20, 26));
+            painter.image(
+                tex_id,
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            return;
+        }
+    }
+    paint_cover(painter, rect, cover_art(content_hash, title), title);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoverMotif {

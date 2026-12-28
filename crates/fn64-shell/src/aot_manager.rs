@@ -446,6 +446,68 @@ impl Cache {
         self.refresh_dir(sha).join("trial.json")
     }
 
+    /// Sum the byte footprint of regular files beneath `path` without following
+    /// symlinks and without mutating or deleting anything.
+    fn footprint(&self) -> (u64, usize) {
+        cache_footprint_bytes(&self.root)
+    }
+
+    /// Inspect trial outcome, recorded build duration, failure reason, and
+    /// disk bytes for one ROM's cache folder without modifying cache state.
+    fn inspect_meta(&self, sha: &str) -> GameCacheMeta {
+        let dir = self.dir(sha);
+        let cache_bytes = dir_size_no_symlinks(&dir);
+        let expected = self.identity_for(sha);
+        let receipt = self
+            .intact_exact(sha, &expected)
+            .or_else(|| self.intact_for_engine(sha, &expected))
+            .or_else(|| self.read_receipt(sha));
+        let build_secs = receipt.as_ref().map(|r| r.build_secs);
+        let failure_record = self.read_failure(sha);
+        let mut failure_reason = failure_record
+            .as_ref()
+            .filter(|f| f.identity == expected)
+            .map(|f| f.reason.clone());
+        let trial = if let Some(ref build) = receipt {
+            if let Some(crash) = self.active_crash_reason(sha, build) {
+                failure_reason = Some(crash);
+            }
+            let record = self.trials(sha, &build.executable_sha256);
+            if let Some(reason) = record.refused {
+                if failure_reason.is_none() {
+                    failure_reason = Some(reason.clone());
+                }
+                TrialSummary::Refused {
+                    reason,
+                    attempts: record.attempts,
+                }
+            } else if let Some(passed) = record.passed {
+                TrialSummary::Passed {
+                    fields: passed.fields,
+                    flat: passed.flat,
+                }
+            } else if record.attempts > 0 {
+                if record.attempts >= aot_trial::ATTEMPTS && failure_reason.is_none() {
+                    failure_reason = Some(format!("{} tests of it did not finish", record.attempts));
+                }
+                TrialSummary::Undecided {
+                    attempts: record.attempts,
+                    max_attempts: aot_trial::ATTEMPTS,
+                }
+            } else {
+                TrialSummary::NotTested
+            }
+        } else {
+            TrialSummary::NotTested
+        };
+        GameCacheMeta {
+            trial,
+            build_secs,
+            failure_reason,
+            cache_bytes,
+        }
+    }
+
     /// Whether this engine could have stored a build here.
     fn has_any(&self) -> bool {
         !self.revision.is_empty() && exists(&self.root).unwrap_or(false)
@@ -1487,6 +1549,163 @@ fn worker_count(cores: usize) -> usize {
     (cores / 4).clamp(2, 4)
 }
 
+/// Sum file bytes under `root` without following symlinks and without ever
+/// deleting or modifying private native builds.
+pub fn dir_size_no_symlinks(root: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// Measure total bytes on disk and cached game count under `aot-cache`.
+/// Never follows symlinks and never deletes private builds.
+pub fn cache_footprint_bytes(cache_root: &Path) -> (u64, usize) {
+    let Ok(meta) = std::fs::symlink_metadata(cache_root) else {
+        return (0, 0);
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return (0, 0);
+    }
+    let mut total = 0u64;
+    let mut entries = 0usize;
+    let Ok(read_dir) = std::fs::read_dir(cache_root) else {
+        return (0, 0);
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Ok(entry_meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if entry_meta.file_type().is_symlink() {
+            continue;
+        }
+        if entry_meta.is_dir() {
+            let is_game_dir = entry
+                .file_name()
+                .to_str()
+                .is_some_and(is_sha256);
+            if is_game_dir {
+                entries += 1;
+            }
+            total = total.saturating_add(dir_size_no_symlinks(&path));
+        } else if entry_meta.is_file() {
+            total = total.saturating_add(entry_meta.len());
+        }
+    }
+    (total, entries)
+}
+
+/// Summary of the out-of-sight native build trial (`trial.json`) for one game.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TrialSummary {
+    #[default]
+    NotTested,
+    Passed {
+        fields: u32,
+        flat: bool,
+    },
+    Undecided {
+        attempts: u32,
+        max_attempts: u32,
+    },
+    Refused {
+        reason: String,
+        attempts: u32,
+    },
+}
+
+/// Local native compiler and engine readiness status for the Native Build Center.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineReadiness {
+    pub revision: Option<String>,
+    pub available: bool,
+    pub toolchain_present: bool,
+    pub free_space_bytes: Option<u64>,
+    pub free_space_floor_bytes: u64,
+    pub requirement_note: String,
+}
+
+/// One queued or running job in the Native Build Center.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueEntry {
+    pub path: PathBuf,
+    pub work: Work,
+    pub reason: Reason,
+    pub running: bool,
+    pub pace: Option<Pace>,
+    pub elapsed: Option<Duration>,
+}
+
+/// Per-game build, trial, failure, timing, and cache footprint metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GameBuildReport {
+    pub path: PathBuf,
+    pub phase: Phase,
+    pub trial: TrialSummary,
+    pub failure_reason: Option<String>,
+    /// Recorded compile duration for the cached native build (time to native
+    /// readiness, distinct from time to input).
+    pub build_secs: Option<f64>,
+    /// Live elapsed time if this game is currently compiling or being trialed.
+    pub active_elapsed: Option<Duration>,
+    /// Bytes on disk in `aot-cache/<sha>/`.
+    pub cache_bytes: u64,
+    pub crashed_early: bool,
+}
+
+/// Snapshot of the Native Build Center produced without blocking UI I/O.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuildCenterReport {
+    pub automatic: Option<bool>,
+    pub play_while_building: Option<bool>,
+    pub beside_game: BesideGame,
+    pub profile_play: Play,
+    pub engine: EngineReadiness,
+    pub cache_total_bytes: u64,
+    pub cache_entry_count: usize,
+    pub queue: Vec<QueueEntry>,
+    pub games: Vec<GameBuildReport>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct GameCacheMeta {
+    trial: TrialSummary,
+    build_secs: Option<f64>,
+    failure_reason: Option<String>,
+    cache_bytes: u64,
+}
+
 /// A game on the player's shelf, most recently played first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shelved {
@@ -1502,6 +1721,7 @@ struct Patience {
 
 struct Running {
     build: Build<PathBuf>,
+    started_at: Instant,
     patience: Option<Patience>,
     /// The builder's processes, while there are any.
     leash: Option<Leash>,
@@ -1516,6 +1736,7 @@ struct Running {
 struct State {
     phases: HashMap<PathBuf, Phase>,
     standings: HashMap<PathBuf, Standing>,
+    meta: HashMap<PathBuf, GameCacheMeta>,
     /// Ready native builds whose last launch crashed early once, so the next
     /// launch will fall back to Dynamic (`NotNative::CrashedEarly`).
     early_crashes: HashSet<PathBuf>,
@@ -1526,6 +1747,12 @@ struct State {
     requests: u64,
     /// The player's switch, as last read.
     automatic: bool,
+    /// Persistent opt-in play-now preference (`[native] play-while-building`).
+    play_while_building: bool,
+    /// Last measured disk usage under `aot-cache` (updated off the UI thread).
+    cache_total_bytes: u64,
+    cache_entry_count: usize,
+    free_space_bytes: Option<u64>,
     /// What this process plays, or runs as a child.
     play: Play,
     /// Tells the other windows of a match run from this one.
@@ -1660,6 +1887,10 @@ impl Shared {
             Ok(on) => state.automatic = on,
             Err(error) => unknown("whether they are switched off", error),
         }
+        match self.profile.play_while_building() {
+            Ok(on) => state.play_while_building = on,
+            Err(error) => unknown("whether play-while-building is enabled", error),
+        }
         let asked_to_stop = |lock: &File| lock.metadata().is_ok_and(|file| file.len() > 0);
         let stopped: Vec<PathBuf> = state
             .running
@@ -1789,6 +2020,7 @@ impl Shared {
         let work = job.work;
         state.running.push(Running {
             build: Build { job, pace },
+            started_at: Instant::now(),
             patience: None,
             leash: None,
             lock: None,
@@ -1828,7 +2060,20 @@ impl Shared {
             aot_guard::run_thread_in_background();
         }
         let result = self.do_work(rom, work, pace);
+        let refreshed_meta = rom_sha256(rom)
+            .ok()
+            .map(|sha| self.cache.inspect_meta(&sha));
+        let (cache_total_bytes, cache_entry_count) = self.cache.footprint();
+        let free_space_bytes = self.probe_free_space();
         let mut state = self.state();
+        state.cache_total_bytes = cache_total_bytes;
+        state.cache_entry_count = cache_entry_count;
+        if free_space_bytes.is_some() {
+            state.free_space_bytes = free_space_bytes;
+        }
+        if let Some(meta) = refreshed_meta {
+            state.meta.insert(rom.to_path_buf(), meta);
+        }
         let at = state
             .running
             .iter()
@@ -1898,10 +2143,16 @@ impl Shared {
 
     /// See [`AotManager::recheck`].
     fn recheck(self: &Arc<Self>, rom: &Path) -> Result<(), String> {
-        let looked = self.cache.before_restart(&rom_sha256(rom)?);
+        let sha = rom_sha256(rom)?;
+        let looked = self.cache.before_restart(&sha);
         let (standing, refusal) = looked.map_err(io("cannot read its earlier starts"))?;
+        let meta = self.cache.inspect_meta(&sha);
+        let (cache_total_bytes, cache_entry_count) = self.cache.footprint();
         let crashed_early = refusal.as_deref() == Some(native_start::CRASHED_ONCE);
         let mut state = self.state();
+        state.meta.insert(rom.to_path_buf(), meta);
+        state.cache_total_bytes = cache_total_bytes;
+        state.cache_entry_count = cache_entry_count;
         if state.phases.get(rom).is_some_and(Phase::is_ready) {
             state.phases.insert(rom.to_path_buf(), (&standing).into());
             state.standings.insert(rom.to_path_buf(), standing);
@@ -1915,6 +2166,55 @@ impl Shared {
         drop(state);
         (self.notify)();
         refusal.map_or(Ok(()), Err)
+    }
+
+    fn probe_free_space(&self) -> Option<u64> {
+        let target = if self.cache.root.exists() {
+            self.cache.root.as_path()
+        } else {
+            self.cache.root.parent().unwrap_or(self.cache.root.as_path())
+        };
+        free_space(target).ok()
+    }
+
+    fn engine_readiness(&self, free_space_bytes: Option<u64>) -> EngineReadiness {
+        let revision = (!self.cache.revision.is_empty()).then(|| self.cache.revision.clone());
+        match &self.engine {
+            Ok(engine) => {
+                // `Engine::open` already validated `toolchain_bin/rustc` at startup;
+                // never block the UI thread with synchronous filesystem `stat` calls.
+                let low_space = free_space_bytes
+                    .is_some_and(|free| free < engine.free_space_floor);
+                let requirement_note = if low_space {
+                    format!(
+                        "Low disk space: native builds require at least {} GB free.",
+                        engine.free_space_floor.div_ceil(1_000_000_000)
+                    )
+                } else {
+                    format!(
+                        "Local native engine ready ({} · rustc + linker · >= {} GB free required).",
+                        self.cache.revision,
+                        engine.free_space_floor.div_ceil(1_000_000_000),
+                    )
+                };
+                EngineReadiness {
+                    revision,
+                    available: !low_space,
+                    toolchain_present: true,
+                    free_space_bytes,
+                    free_space_floor_bytes: engine.free_space_floor,
+                    requirement_note,
+                }
+            }
+            Err(reason) => EngineReadiness {
+                revision,
+                available: false,
+                toolchain_present: false,
+                free_space_bytes,
+                free_space_floor_bytes: FREE_SPACE_FLOOR,
+                requirement_note: reason.clone(),
+            },
+        }
     }
 
     fn progress(&self, rom: &Path, phase: Phase) {
@@ -2650,6 +2950,7 @@ impl AotManager {
         let shared = Shared {
             state: Mutex::new(State {
                 automatic: profile.automatic().unwrap_or_default(),
+                play_while_building: profile.play_while_building().unwrap_or_default(),
                 play,
                 ..State::default()
             }),
@@ -2662,9 +2963,11 @@ impl AotManager {
             worker_limit,
             cores,
         };
-        Self {
+        let manager = Self {
             shared: Arc::new(shared),
-        }
+        };
+        manager.refresh_cache_footprint_soon();
+        manager
     }
 
     /// Why nothing can be compiled, if so.
@@ -2677,6 +2980,140 @@ impl AotManager {
         self.unavailable()
             .is_none()
             .then(|| self.shared.state().automatic)
+    }
+
+    /// Persistent opt-in play-now preference (`[native] play-while-building`);
+    /// `None` if there is no local native engine.
+    pub fn play_while_building(&self) -> Option<bool> {
+        self.unavailable()
+            .is_none()
+            .then(|| self.shared.state().play_while_building)
+    }
+
+    /// Persist `[native] play-while-building` in `fn64.toml` and notify all
+    /// views. Refuses malformed `fn64.toml` without changing state.
+    pub fn set_play_while_building(&self, on: bool) -> std::io::Result<()> {
+        self.shared.profile.set_play_while_building(on)?;
+        self.update(|state| state.play_while_building = on);
+        Ok(())
+    }
+
+    /// Retry a failed or unbuilt game's native build explicitly.
+    pub fn retry(&self, rom: PathBuf) {
+        self.request([rom]);
+    }
+
+    /// Refresh cache byte footprint and free disk space off the UI thread.
+    pub fn refresh_cache_footprint_soon(&self) {
+        let shared = Arc::clone(&self.shared);
+        let _ = spawn("fn64-aot-footprint", move || {
+            let (total, entries) = shared.cache.footprint();
+            let free = shared.probe_free_space();
+            let mut state = shared.state();
+            state.cache_total_bytes = total;
+            state.cache_entry_count = entries;
+            if free.is_some() {
+                state.free_space_bytes = free;
+            }
+            drop(state);
+            (shared.notify)();
+        });
+    }
+
+    /// Non-blocking snapshot of the Native Build Center (queue, trial results,
+    /// failure reasons, cache footprint, engine readiness, and active play lock
+    /// posture). Performs zero disk I/O on the caller's thread.
+    pub fn build_center_report(&self) -> BuildCenterReport {
+        let now = Instant::now();
+        let state = self.shared.state();
+        let automatic = self.unavailable().is_none().then_some(state.automatic);
+        let play_while_building = self
+            .unavailable()
+            .is_none()
+            .then_some(state.play_while_building);
+        let engine = self.shared.engine_readiness(state.free_space_bytes);
+
+        let mut queue: Vec<QueueEntry> = state
+            .running
+            .iter()
+            .filter(|run| !run.cancelled)
+            .map(|run| QueueEntry {
+                path: run.build.job.key.clone(),
+                work: run.build.job.work,
+                reason: run.build.job.reason,
+                running: true,
+                pace: Some(run.build.pace),
+                elapsed: Some(now.saturating_duration_since(run.started_at)),
+            })
+            .collect();
+        queue.extend(state.waiting.iter().map(|job| QueueEntry {
+            path: job.key.clone(),
+            work: job.work,
+            reason: job.reason,
+            running: false,
+            pace: None,
+            elapsed: None,
+        }));
+
+        let mut seen = HashSet::new();
+        let mut ordered_paths: Vec<PathBuf> = Vec::new();
+        for entry in &queue {
+            if seen.insert(entry.path.clone()) {
+                ordered_paths.push(entry.path.clone());
+            }
+        }
+        for shelved in &state.shelf {
+            if seen.insert(shelved.path.clone()) {
+                ordered_paths.push(shelved.path.clone());
+            }
+        }
+        let mut extras: Vec<PathBuf> = state
+            .phases
+            .keys()
+            .filter(|path| !seen.contains(*path))
+            .cloned()
+            .collect();
+        extras.sort();
+        ordered_paths.extend(extras);
+
+        let games: Vec<GameBuildReport> = ordered_paths
+            .into_iter()
+            .filter_map(|path| {
+                let phase = state.phases.get(&path)?.clone();
+                let meta = state.meta.get(&path).cloned().unwrap_or_default();
+                let active_elapsed = state
+                    .running
+                    .iter()
+                    .find(|run| !run.cancelled && run.build.job.key == path)
+                    .map(|run| now.saturating_duration_since(run.started_at));
+                let failure_reason = match &phase {
+                    Phase::Failed(reason) => Some(reason.clone()),
+                    _ => meta.failure_reason,
+                };
+                Some(GameBuildReport {
+                    crashed_early: state.early_crashes.contains(&path),
+                    path,
+                    phase,
+                    trial: meta.trial,
+                    failure_reason,
+                    build_secs: meta.build_secs,
+                    active_elapsed,
+                    cache_bytes: meta.cache_bytes,
+                })
+            })
+            .collect();
+
+        BuildCenterReport {
+            automatic,
+            play_while_building,
+            beside_game: self.shared.beside_game,
+            profile_play: state.profile_play.max(state.play),
+            engine,
+            cache_total_bytes: state.cache_total_bytes,
+            cache_entry_count: state.cache_entry_count,
+            queue,
+            games,
+        }
     }
 
     /// Whether this process can run builds nobody asked for.
@@ -2815,9 +3252,16 @@ impl AotManager {
                 if shared.state().closing {
                     break;
                 }
-                let (standing, crashed_early) = match rom_sha256(&rom) {
-                    Ok(sha) => shared.cache.scan_standing(&sha),
-                    Err(reason) => (Standing::Failed(reason), false),
+                let (standing, crashed_early, meta) = match rom_sha256(&rom) {
+                    Ok(sha) => {
+                        let (standing, crashed) = shared.cache.scan_standing(&sha);
+                        let meta = shared.cache.inspect_meta(&sha);
+                        (standing, crashed, meta)
+                    }
+                    Err(reason) => (Standing::Failed(reason.clone()), false, GameCacheMeta {
+                        failure_reason: Some(reason),
+                        ..GameCacheMeta::default()
+                    }),
                 };
                 let mut state = shared.state();
                 // Without a compiler there is nothing to say about the others.
@@ -2841,12 +3285,24 @@ impl AotManager {
                 } else {
                     state.early_crashes.remove(&rom);
                 }
+                state.meta.insert(rom.clone(), meta);
                 state.standings.entry(rom).or_insert(standing);
                 shared.advance(&mut state);
                 drop(state);
                 (shared.notify)();
             }
-            shared.state().scans -= 1;
+            let (total, entries) = shared.cache.footprint();
+            let free = shared.probe_free_space();
+            {
+                let mut state = shared.state();
+                state.cache_total_bytes = total;
+                state.cache_entry_count = entries;
+                if free.is_some() {
+                    state.free_space_bytes = free;
+                }
+                state.scans -= 1;
+            }
+            (shared.notify)();
         });
         // Reported by `spawn`; the games stay without a status.
         if scan.is_err() {

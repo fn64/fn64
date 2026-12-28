@@ -1363,6 +1363,47 @@ that the saves are only in memory. The choice is kept, the restart is not.
 [Switching to a finished build during play](plans/switch-to-native-now.md) is
 only proposed.
 
+**Native Build Center and persistent play-now preference (F5).** The Home view
+exposes a collapsible Native Build Center backed by `AotManager::build_center_report`
+(`aot_manager.rs`, `before_play.rs`, `profile_state.rs`, `cli.rs`, `home.rs`).
+`[native] play-while-building` (also accepting `play_while_building` in
+`fn64.toml`, default `false`) persists an opt-in play-now preference synchronized
+across windows via `ProfileState`. Precedence is `--no-native` >
+`--no-build-first` > `--build-first` > `[native] play-while-building` > default
+(`false`). The Build Center surfaces the active build/trial queue, per-game
+`trial.json` outcome, failure reason, Retry and Stop actions, on-disk cache
+footprint under `aot-cache` (computed off the UI thread without following
+symlinks and without auto-deleting private builds), local engine/toolchain
+readiness requirements, and separate **time-to-input** vs
+**time-to-native-readiness** readouts. Existing file locks (`build.lock`,
+`publish.lock`, `playing.lock`, `match.lock`), receipts, and match-time build
+pauses remain unchanged.
+
+**Asynchronous library index and opt-in local artwork (F8).** `LibraryIndexer`
+(`rom_shelf.rs`, `game_identity.rs`, `rom_drop.rs`, `cover.rs`, `home.rs`)
+indexes user-chosen folders (at most one subfolder deep — never recursive `~`
+scans or eager full discovery on startup) off the UI thread with cooperative
+cancellation (`AtomicBool` generation tokens) checked between files and every
+64 KiB chunk while streaming normalized `.z64`/`.v64`/`.n64` SHA-256 digests.
+Persisted metadata in `<profile>/library-index.json` stays isolated per
+`--profile-dir`, collapses canonical duplicate ROMs sharing a normalized SHA-256
+into one shelf entry, stores per-profile favorites (surviving file moves),
+supports opt-in local PNG covers decoded off-thread with bounded downsampling
+and automatic fallback to deterministic procedural covers (zero unsolicited
+network lookups), and repairs missing files automatically on scan or explicitly
+via identity-checked relink (`relink_missing_rom`).
+
+**Netplay invite preflight (F9).** Before entering a room from an invite link or
+code (`room_ui.rs`, `room_games.rs`, `rom_drop.rs`, `home.rs`), pre-join
+preflight evaluates six domains — build/wire/simulation protocol & semantic
+fingerprint compatibility (`fn64-net/src/fingerprint.rs`, `admission.rs`), local
+ROM identity match (by SHA-256 only; ROM bytes are never transmitted),
+simulation settings digest and offline-only modifier blockers (`--patch`,
+`--memory-rules`), 2-seat/4-seat port availability and seat-loss idle policy,
+explicit host-save isolation disclosure, and off-thread relay reachability /
+estimated lockstep delay — pairing every failed check with one concrete
+actionable remedy before enabling room entry.
+
 The typed-Rust windowed shell requires `FN64_BOOT_CONTEXT` to name the
 out-of-tree header-handoff observation for the exact ROM. It resolves thread
 0 from that context's entry PC rather than from section-table position and

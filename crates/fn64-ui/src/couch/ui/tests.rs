@@ -19,6 +19,10 @@ const GAMES: [CouchGame<'static>; 2] = [
         recent: true,
         available: true,
         launch_route: LaunchRoute::Unknown,
+        favorite: false,
+        duplicate_count: 0,
+        custom_cover: None,
+        has_custom_cover: false,
     },
     CouchGame {
         id: "b",
@@ -30,6 +34,10 @@ const GAMES: [CouchGame<'static>; 2] = [
         recent: false,
         available: true,
         launch_route: LaunchRoute::Unknown,
+        favorite: false,
+        duplicate_count: 0,
+        custom_cover: None,
+        has_custom_cover: false,
     },
 ];
 
@@ -1457,6 +1465,10 @@ fn shelf_filter_recent_toggle_duplicates_disconnected_paths_and_stable_identity(
             recent: true,
             available: true,
             launch_route: LaunchRoute::CachedNative,
+            favorite: false,
+            duplicate_count: 0,
+            custom_cover: None,
+            has_custom_cover: false,
         },
         CouchGame {
             id: "/roms/eu/alpha.z64",
@@ -1468,6 +1480,10 @@ fn shelf_filter_recent_toggle_duplicates_disconnected_paths_and_stable_identity(
             recent: false,
             available: true,
             launch_route: LaunchRoute::BuildAndWait,
+            favorite: false,
+            duplicate_count: 0,
+            custom_cover: None,
+            has_custom_cover: false,
         },
         CouchGame {
             id: "/Volumes/External/gamma.z64",
@@ -1479,6 +1495,10 @@ fn shelf_filter_recent_toggle_duplicates_disconnected_paths_and_stable_identity(
             recent: true,
             available: false,
             launch_route: LaunchRoute::Unknown,
+            favorite: false,
+            duplicate_count: 0,
+            custom_cover: None,
+            has_custom_cover: false,
         },
     ];
     let snap = CouchHomeSnapshot {
@@ -1660,6 +1680,10 @@ fn filtered_selection_stays_stable_across_reorders_and_drives_multiplayer_host()
             recent: true,
             available: true,
             launch_route: LaunchRoute::CachedNative,
+            favorite: false,
+            duplicate_count: 0,
+            custom_cover: None,
+            has_custom_cover: false,
         },
         CouchGame {
             id: "b",
@@ -1671,6 +1695,10 @@ fn filtered_selection_stays_stable_across_reorders_and_drives_multiplayer_host()
             recent: false,
             available: true,
             launch_route: LaunchRoute::BuildAndWait,
+            favorite: false,
+            duplicate_count: 0,
+            custom_cover: None,
+            has_custom_cover: false,
         },
         CouchGame {
             id: "c",
@@ -1682,6 +1710,10 @@ fn filtered_selection_stays_stable_across_reorders_and_drives_multiplayer_host()
             recent: false,
             available: true,
             launch_route: LaunchRoute::BuildAndWait,
+            favorite: false,
+            duplicate_count: 0,
+            custom_cover: None,
+            has_custom_cover: false,
         },
     ];
     let snap = CouchHomeSnapshot {
@@ -1732,4 +1764,194 @@ fn filtered_selection_stays_stable_across_reorders_and_drives_multiplayer_host()
     ui.set_search_query("");
     home_frame(&mut ui, &reordered_snap);
     assert_eq!(ui.selected_game_id(), Some("a"));
+}
+
+#[test]
+fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight() {
+    use crate::couch::{
+        BuildCenterUi, BuildQueueRow, BuildTrialUi, InvitePreflightUi, PreflightCheckRow,
+        PreflightCheckStatus, ThumbnailImage,
+    };
+
+    let custom_rgba = [0x99u8; 4 * 4 * 4];
+    let games = [
+        CouchGame {
+            id: "a",
+            title: "Alpha Racer",
+            detail: Some("Recently played · 2 copies"),
+            disambiguator: None,
+            content_hash: "01",
+            native: NativeStatus::Failed {
+                reason: "compiler error",
+            },
+            recent: true,
+            available: true,
+            launch_route: LaunchRoute::Dynamic {
+                reason: "Play-now active",
+                background_note: Some("Native readiness applies after a restart."),
+            },
+            favorite: true,
+            duplicate_count: 1,
+            custom_cover: Some(ThumbnailImage {
+                id: 42,
+                width: 4,
+                height: 4,
+                rgba: &custom_rgba,
+            }),
+            has_custom_cover: true,
+        },
+        CouchGame {
+            id: "b",
+            title: "Missing Drift",
+            detail: Some("Added by you · Path unavailable"),
+            disambiguator: None,
+            content_hash: "02",
+            native: NativeStatus::Unavailable,
+            recent: false,
+            available: false,
+            launch_route: LaunchRoute::Unknown,
+            favorite: false,
+            duplicate_count: 0,
+            custom_cover: None,
+            has_custom_cover: false,
+        },
+    ];
+    let rows = [BuildQueueRow {
+        id: "a",
+        title: "Alpha Racer",
+        status: NativeStatus::Failed {
+            reason: "compiler error",
+        },
+        work_label: "Build",
+        pace_label: Some("Queued"),
+        trial: BuildTrialUi::Refused {
+            reason: "crashed at field 40",
+            attempts: 2,
+        },
+        failure_reason: Some("compiler error"),
+        time_to_input_label: "Immediate (Dynamic)",
+        native_readiness_label: "Failed",
+        cache_bytes: 2 * 1024 * 1024,
+        can_retry: true,
+        can_stop: false,
+    }];
+    let center = BuildCenterUi {
+        automatic: Some(true),
+        play_while_building: Some(false),
+        engine_ready: true,
+        engine_requirement: "Local native engine ready (rev-1 · >= 5 GB free required).",
+        play_state_label: "Idle — full speed builds permitted",
+        cache_total_bytes: 2 * 1024 * 1024,
+        cache_entry_count: 1,
+        active_count: 1,
+        rows: &rows,
+    };
+    let snap = CouchHomeSnapshot {
+        games: &games,
+        automatic_native: Some(true),
+        play_while_building: Some(false),
+        build_center: Some(center),
+        library_indexing: true,
+        ..home()
+    };
+
+    let mut ui = CouchUi::new();
+    let frame = home_frame(&mut ui, &snap);
+    assert!(label(&frame, "Indexing library…").is_some());
+    assert!(label(&frame, "2 copies").is_some());
+    assert!(label(&frame, "Reset Cover").is_some());
+
+    // Toggle Play while building preference.
+    click(&mut ui, &frame, "Play while building");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::SetPlayWhileBuilding(true)]
+    );
+
+    // Toggle Favorite and Reset Cover on selected game.
+    click(&mut ui, &frame, "★ Favorite");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::ToggleFavorite { id: "a".into() }]
+    );
+    click(&mut ui, &frame, "Reset Cover");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::ClearCustomCover { id: "a".into() }]
+    );
+
+    // Open Native Build Center and click Retry.
+    click(&mut ui, &frame, "Build Center (1)");
+    let bc_frame = home_frame(&mut ui, &snap);
+    assert!(label(&bc_frame, "Native Build Center").is_some());
+    assert!(label(&bc_frame, "Failure: compiler error").is_some());
+    click(&mut ui, &bc_frame, "Retry");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::RetryNativeBuild { id: "a".into() }]
+    );
+
+    // Select unavailable game and verify missing-file Locate / Relink action.
+    assert!(ui.select_game("b"));
+    let missing_frame = home_frame(&mut ui, &snap);
+    click(&mut ui, &missing_frame, "Locate / Relink ROM...");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::RepairMissingRom { id: "b".into() }]
+    );
+
+    // F9 Invite Preflight card: failed check disables Join Room Now and surfaces Remedy;
+    // passing preflight enables Join Room Now -> ConfirmJoinAfterPreflight.
+    ui.select_home_tab(HomeTab::Multiplayer);
+    let failed_checks = [PreflightCheckRow {
+        label: "Relay & latency",
+        status: PreflightCheckStatus::Fail,
+        summary: "Relay outage at 127.0.0.1:8787",
+        remedy: Some("Check relay health or update --relay-url."),
+    }];
+    let fail_snap = CouchHomeSnapshot {
+        invite_preflight: Some(InvitePreflightUi {
+            invite_code: "ABC234",
+            relay_url: "ws://127.0.0.1:8787",
+            busy: false,
+            ready_to_join: false,
+            host_save_disclosure: "Host save policy: your own saves are never read or modified.",
+            checks: &failed_checks,
+        }),
+        ..snap.clone()
+    };
+    let fail_frame = home_frame(&mut ui, &fail_snap);
+    assert!(label(&fail_frame, "Invite Preflight · ABC234").is_some());
+    assert!(label(&fail_frame, "Remedy: Check relay health or update --relay-url.").is_some());
+    click(&mut ui, &fail_frame, "Join Room Now");
+    assert!(
+        home_frame(&mut ui, &fail_snap).commands.is_empty(),
+        "Join Room Now must stay disabled while any preflight check fails"
+    );
+
+    let pass_checks = [PreflightCheckRow {
+        label: "Relay & latency",
+        status: PreflightCheckStatus::Pass,
+        summary: "Relay reachable (24 ms)",
+        remedy: None,
+    }];
+    let pass_snap = CouchHomeSnapshot {
+        invite_preflight: Some(InvitePreflightUi {
+            invite_code: "ABC234",
+            relay_url: "ws://127.0.0.1:8787",
+            busy: false,
+            ready_to_join: true,
+            host_save_disclosure: "Host save policy: your own saves are never read or modified.",
+            checks: &pass_checks,
+        }),
+        ..snap
+    };
+    let pass_frame = home_frame(&mut ui, &pass_snap);
+    click(&mut ui, &pass_frame, "Join Room Now");
+    assert_eq!(
+        home_frame(&mut ui, &pass_snap).commands,
+        [CouchCommand::ConfirmJoinAfterPreflight {
+            code: "ABC234".into(),
+        }]
+    );
 }
