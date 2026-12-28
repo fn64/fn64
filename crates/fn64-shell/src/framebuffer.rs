@@ -70,6 +70,7 @@ pub struct PresentPolicy {
     crt: crate::video_config::CrtMode,
     integer_scale: bool,
     hdr: crate::video_config::HdrMode,
+    remaster_lighting: crate::video_config::RemasterLightingMode,
 }
 
 /// Why one pump cannot form the same exact framebuffer dependency that a
@@ -206,6 +207,7 @@ impl PresentPolicy {
             crt: crate::video_config::CrtMode::Off,
             integer_scale: false,
             hdr: crate::video_config::HdrMode::Off,
+            remaster_lighting: crate::video_config::RemasterLightingMode::Off,
         }
     }
 
@@ -226,6 +228,7 @@ impl PresentPolicy {
             crt: video.effective_crt(),
             integer_scale: video.effective_integer_scale(),
             hdr: video.effective_hdr(),
+            remaster_lighting: video.effective_remaster_lighting(),
         }
     }
 
@@ -1384,6 +1387,9 @@ mod tests {
         check_invalidates(&|v| v.set_crt(crate::video_config::CrtMode::Off));
         check_invalidates(&|v| v.set_integer_scale(true));
         check_invalidates(&|v| v.set_hdr(crate::video_config::HdrMode::Auto));
+        check_invalidates(&|v| {
+            v.set_remaster_lighting(crate::video_config::RemasterLightingMode::Subtle)
+        });
     }
 
     #[test]

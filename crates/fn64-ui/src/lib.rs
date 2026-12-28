@@ -38,7 +38,8 @@ pub use model::{
     DisplayFilter, FrameRateCompatibility, FrameRateCompatibilityWarning, FrameRateTarget,
     GamepadNavEvent, HdrMode, HudReadout, InputSnapshot, InputVisualizerPosition,
     InputVisualizerSnapshot, MotionInterpolation, MsaaMode, N64Button, NativeMotionLimitReason,
-    NetplayMode, NetplaySnapshot, NetplayStatus, RenderResolution, SpriteFilter, StickCalibration,
+    NetplayMode, NetplaySnapshot, NetplayStatus, RemasterLightingMode, RenderResolution,
+    SpriteFilter, StickCalibration,
     StickDir, Tab, UiCommand, UiSnapshot, UpscaleStyle, VideoSnapshot, SMOOTH_3D_MOTION_DISCLOSURE,
 };
 pub use overlay::{Overlay, UiFrame};

@@ -9,8 +9,8 @@ use crate::model::{
     CaptureResolution, CrtMode, DebugSnapshot, DisplayFilter, FrameRateTarget, GamepadNavEvent,
     HdrMode, HudReadout, InputSnapshot, MotionInterpolation, MsaaMode, N64Button, NetplayMode,
     NetplaySnapshot,
-    NetplayStatus, RenderResolution, SpriteFilter, StickDir, Tab, UiCommand, UiSnapshot,
-    UpscaleStyle, VideoSnapshot,
+    NetplayStatus, RemasterLightingMode, RenderResolution, SpriteFilter, StickDir, Tab, UiCommand,
+    UiSnapshot, UpscaleStyle, VideoSnapshot,
 };
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 
@@ -1174,6 +1174,17 @@ fn draw_video_tab(
         for (value, name) in [(Off, "Off"), (Auto, "Auto")] {
             if ui.selectable_value(&mut mode, value, name).changed() {
                 commands.push(UiCommand::SetHdrMode(value));
+            }
+        }
+        ui.add_space(12.0);
+        ui.label("Remaster lighting");
+        let mut lighting = video.remaster_lighting;
+        for (value, name) in [
+            (RemasterLightingMode::Off, "Off"),
+            (RemasterLightingMode::Subtle, "Subtle"),
+        ] {
+            if ui.selectable_value(&mut lighting, value, name).changed() {
+                commands.push(UiCommand::SetRemasterLighting(value));
             }
         }
     });
@@ -2772,6 +2783,15 @@ mod tests {
         let after = step(&mut overlay, &video, click(int_pos));
         assert_eq!(after.commands, vec![UiCommand::SetIntegerScale(true)]);
         video.integer_scale = true;
+
+        // Remaster lighting selector
+        let lighting_pos = label_center(&after.full_output, "Subtle").expect("Remaster Subtle");
+        let after = step(&mut overlay, &video, click(lighting_pos));
+        assert_eq!(
+            after.commands,
+            vec![UiCommand::SetRemasterLighting(RemasterLightingMode::Subtle)]
+        );
+        video.remaster_lighting = RemasterLightingMode::Subtle;
 
         // HDR output selector
         let hdr_pos = label_center(&after.full_output, "Auto").expect("HDR Auto");

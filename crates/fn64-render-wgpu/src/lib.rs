@@ -300,7 +300,7 @@ pub use post_process::{
     PostOutputEncoding, PostPassKind, PostProcessChain, PostProcessConfig, PostProcessPlan,
     PresentationAntiAliasing, PresentationCrtMode, PresentationDisplayFilter,
     PresentationFrameShape, PresentationHdrMode, PresentationSurfaceConfig, PresentationViewport,
-    HDR_OVERLAY_TARGET_FORMAT,
+    RemasterLightingMode, HDR_OVERLAY_TARGET_FORMAT,
 };
 #[doc(hidden)]
 pub use production::renderer_state_shape;

@@ -48,7 +48,8 @@ use crate::netplay::{NetplayCliRaw, NetplayConfig, NetplayConfigError};
 use crate::video_config::{
     AnisotropicFiltering, AntiAliasing, CameraAspect, Color32BitMode, CrtMode, DisplayFilter,
     FrameRateTarget, GeometryPrecision, HdrMode, MotionInterpolation, MsaaMode,
-    PresentModePreference, RenderResolution, SpriteFilter, TextureFilterMode, UpscaleStyle,
+    PresentModePreference, RemasterLightingMode, RenderResolution, SpriteFilter,
+    TextureFilterMode, UpscaleStyle,
 };
 use clap::Parser;
 
@@ -411,6 +412,11 @@ pub struct Cli {
     #[arg(long, value_enum, value_name = "MODE")]
     pub hdr: Option<HdrMode>,
 
+    /// Optional presentation-only remaster lighting (subtle screen-space
+    /// contact shadows + soft highlight bloom) for this session: `off` or `subtle`.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub remaster_lighting: Option<RemasterLightingMode>,
+
     /// Presentation-only host display frame-rate target (`native`, `30hz`,
     /// `60hz`, or `120hz`). Decouples host presentation cadence from guest VI
     /// retrace so game logic and audio remain strictly 1.0x; live-switchable
@@ -771,6 +777,8 @@ pub struct FileGameConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr: Option<HdrMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaster_lighting: Option<RemasterLightingMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_rate: Option<FrameRateTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion_interpolation: Option<MotionInterpolation>,
@@ -797,6 +805,7 @@ impl FileGameConfig {
             && self.crt.is_none()
             && self.integer_scale.is_none()
             && self.hdr.is_none()
+            && self.remaster_lighting.is_none()
             && self.frame_rate.is_none()
             && self.motion_interpolation.is_none()
             && self.overscan.is_none()
@@ -872,6 +881,8 @@ pub struct FileVideo {
     pub integer_scale: Option<bool>,
     #[serde(default)]
     pub hdr: Option<HdrMode>,
+    #[serde(default)]
+    pub remaster_lighting: Option<RemasterLightingMode>,
     #[serde(default)]
     pub frame_rate: Option<FrameRateTarget>,
     #[serde(default)]
@@ -1375,6 +1386,8 @@ pub struct VideoKnobs {
     pub integer_scale: Option<bool>,
     /// A session override for the saved HDR output mode.
     pub hdr: Option<HdrMode>,
+    /// A session override for optional remaster lighting (`off` or `subtle`).
+    pub remaster_lighting: Option<RemasterLightingMode>,
     /// A session override for the saved Presentation-only frame rate target.
     pub frame_rate: Option<FrameRateTarget>,
     /// A session override for opt-in guarded 3D motion interpolation.
@@ -1567,6 +1580,7 @@ impl Default for Knobs {
                 crt: None,
                 integer_scale: None,
                 hdr: None,
+                remaster_lighting: None,
                 frame_rate: None,
                 motion_interpolation: None,
                 present_mode: None,
@@ -1630,6 +1644,7 @@ impl Default for Knobs {
                 crt: None,
                 integer_scale: None,
                 hdr: None,
+                remaster_lighting: None,
                 frame_rate: None,
                 motion_interpolation: None,
                 present_mode: None,
@@ -2111,6 +2126,9 @@ impl Knobs {
             if cli.hdr.is_some() {
                 entry.hdr = None;
             }
+            if cli.remaster_lighting.is_some() {
+                entry.remaster_lighting = None;
+            }
             if cli.frame_rate.is_some() {
                 entry.frame_rate = None;
             }
@@ -2192,6 +2210,7 @@ impl Knobs {
                 crt: cli.crt.or(file.video.crt),
                 integer_scale: cli.integer_scale.or(file.video.integer_scale),
                 hdr: cli.hdr.or(file.video.hdr),
+                remaster_lighting: cli.remaster_lighting.or(file.video.remaster_lighting),
                 frame_rate: cli.frame_rate.or(file.video.frame_rate),
                 motion_interpolation: cli
                     .motion_interpolation
@@ -2287,6 +2306,7 @@ impl Knobs {
                 crt: cli.crt,
                 integer_scale: cli.integer_scale,
                 hdr: cli.hdr,
+                remaster_lighting: cli.remaster_lighting,
                 frame_rate: cli.frame_rate,
                 motion_interpolation: cli.motion_interpolation,
                 present_mode: cli.present_mode,
@@ -2350,6 +2370,7 @@ impl Knobs {
             crt: game.crt.or(self.video.crt),
             integer_scale: game.integer_scale.or(self.video.integer_scale),
             hdr: game.hdr.or(self.video.hdr),
+            remaster_lighting: game.remaster_lighting.or(self.video.remaster_lighting),
             frame_rate: game.frame_rate.or(self.video.frame_rate),
             motion_interpolation: game
                 .motion_interpolation
@@ -2404,6 +2425,8 @@ impl Knobs {
                 overrides.crt = overrides.crt.or(game.crt);
                 overrides.integer_scale = overrides.integer_scale.or(game.integer_scale);
                 overrides.hdr = overrides.hdr.or(game.hdr);
+                overrides.remaster_lighting =
+                    overrides.remaster_lighting.or(game.remaster_lighting);
                 overrides.frame_rate = overrides.frame_rate.or(game.frame_rate);
                 overrides.motion_interpolation = overrides
                     .motion_interpolation
@@ -2938,6 +2961,11 @@ impl Knobs {
             let hdr = toml::Value::try_from(hdr).expect("serialize hdr");
             out.push_str(&format!("hdr = {hdr}\n"));
         }
+        if let Some(remaster_lighting) = self.video.remaster_lighting {
+            let remaster_lighting =
+                toml::Value::try_from(remaster_lighting).expect("serialize remaster-lighting");
+            out.push_str(&format!("remaster-lighting = {remaster_lighting}\n"));
+        }
         if let Some(frame_rate) = self.video.frame_rate {
             let frame_rate = toml::Value::try_from(frame_rate).expect("serialize frame-rate");
             out.push_str(&format!("frame-rate = {frame_rate}\n"));
@@ -3078,6 +3106,11 @@ impl Knobs {
             if let Some(hdr) = game.hdr {
                 let v = toml::Value::try_from(hdr).expect("serialize game hdr");
                 out.push_str(&format!("hdr = {v}\n"));
+            }
+            if let Some(remaster_lighting) = game.remaster_lighting {
+                let v = toml::Value::try_from(remaster_lighting)
+                    .expect("serialize game remaster-lighting");
+                out.push_str(&format!("remaster-lighting = {v}\n"));
             }
             if let Some(frame_rate) = game.frame_rate {
                 let v = toml::Value::try_from(frame_rate).expect("serialize game frame-rate");
@@ -3297,6 +3330,10 @@ pub fn import_legacy_configs_once_checked(
         v.insert(
             "hdr".into(),
             toml::Value::try_from(legacy.hdr).expect("serialize hdr"),
+        );
+        v.insert(
+            "remaster-lighting".into(),
+            toml::Value::try_from(legacy.remaster_lighting).expect("serialize remaster-lighting"),
         );
         v.insert(
             "frame-rate".into(),
@@ -5054,11 +5091,13 @@ vi-deblur = true
 crt = \"scanlines\"
 integer-scale = true
 hdr = \"auto\"
+remaster-lighting = \"subtle\"
 frame-rate = \"60hz\"
 
 [game.{sha}]
 crt = \"aperture-grille\"
 hdr = \"off\"
+remaster-lighting = \"off\"
 frame-rate = \"120hz\"
 "
         );
@@ -5074,6 +5113,7 @@ frame-rate = \"120hz\"
         assert_eq!(game_video.crt, Some(CrtMode::ApertureGrille));
         assert_eq!(game_video.integer_scale, Some(true));
         assert_eq!(game_video.hdr, Some(HdrMode::Off));
+        assert_eq!(game_video.remaster_lighting, Some(RemasterLightingMode::Off));
         assert_eq!(game_video.frame_rate, Some(FrameRateTarget::Hz120));
 
         let printed = knobs.to_toml();
@@ -5082,6 +5122,10 @@ frame-rate = \"120hz\"
         assert!(printed.contains("crt = \"scanlines\""), "{printed}");
         assert!(printed.contains("integer-scale = true"), "{printed}");
         assert!(printed.contains("hdr = \"auto\""), "{printed}");
+        assert!(
+            printed.contains("remaster-lighting = \"subtle\""),
+            "{printed}"
+        );
         assert!(printed.contains("frame-rate = \"60hz\""), "{printed}");
         let reparsed: FileConfig = toml::from_str(&printed).unwrap();
         let roundtrip = Knobs::resolve(Cli::parse_from(["fn64"]), Some(reparsed), |_| None);
@@ -5103,6 +5147,18 @@ frame-rate = \"120hz\"
         let roundtrip_studio =
             Knobs::resolve(Cli::parse_from(["fn64"]), Some(file_studio), |_| None);
         assert_eq!(roundtrip_studio.video.crt, Some(CrtMode::StudioMonitor));
+
+        // CLI flag `--remaster-lighting subtle` overrides per-game `off`.
+        let file2: FileConfig = toml::from_str(&toml_src).unwrap();
+        let cli_knobs = Knobs::resolve(
+            Cli::parse_from(["fn64", "--remaster-lighting", "subtle"]),
+            Some(file2),
+            |_| None,
+        );
+        assert_eq!(
+            cli_knobs.video_for_game(&sha).remaster_lighting,
+            Some(RemasterLightingMode::Subtle)
+        );
     }
 
     #[test]

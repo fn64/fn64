@@ -499,6 +499,7 @@ pub fn run(knobs: &crate::cli::Knobs) {
                 crt_override: knobs.video.crt,
                 integer_scale_override: knobs.video.integer_scale,
                 hdr_override: knobs.video.hdr,
+                remaster_lighting_override: knobs.video.remaster_lighting,
                 persist: false,
                 ..crate::video_config::VideoConfig::default()
             }

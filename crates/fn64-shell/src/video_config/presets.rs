@@ -20,6 +20,7 @@ struct Look {
     crt: CrtMode,
     integer_scale: bool,
     hdr: HdrMode,
+    remaster_lighting: RemasterLightingMode,
 }
 
 impl Look {
@@ -37,6 +38,7 @@ impl Look {
             crt: video.crt,
             integer_scale: video.integer_scale,
             hdr: video.hdr,
+            remaster_lighting: video.remaster_lighting,
         }
     }
 
@@ -53,6 +55,7 @@ impl Look {
             crt: CrtMode::Off,
             integer_scale: false,
             hdr: HdrMode::Off,
+            remaster_lighting: RemasterLightingMode::Off,
             ..self
         };
         match preset {
@@ -95,6 +98,7 @@ impl Look {
         video.crt = self.crt;
         video.integer_scale = self.integer_scale;
         video.hdr = self.hdr;
+        video.remaster_lighting = self.remaster_lighting;
         video.apply_resolution();
     }
 
@@ -214,6 +218,10 @@ impl PresetHistory {
             ("CRT", video.crt_override.is_some()),
             ("integer scale", video.integer_scale_override.is_some()),
             ("HDR", video.hdr_override.is_some()),
+            (
+                "remaster lighting",
+                video.remaster_lighting_override.is_some(),
+            ),
         ]
         .into_iter()
         .filter_map(|(name, active)| active.then_some(name))

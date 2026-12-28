@@ -341,6 +341,13 @@ pub enum HdrMode {
     Auto,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RemasterLightingMode {
+    #[default]
+    Off,
+    Subtle,
+}
+
 /// Explicit opt-in 120 Hz guarded 3D transform interpolation policy.
 ///
 /// Separate from [`FrameRateTarget`]: selecting `120 Hz` alone paces display
@@ -648,6 +655,7 @@ pub struct VideoSnapshot<'a> {
     pub hdr_mode: HdrMode,
     /// True when the active presentation surface actually negotiated HDR.
     pub hdr_active: bool,
+    pub remaster_lighting: RemasterLightingMode,
     /// True when the host window presenter drives live runtime frame-rate
     /// pacing (`Native`, `30 Hz`, `60 Hz`, `120 Hz`).
     pub interpolation_supported: bool,
@@ -687,6 +695,7 @@ impl Default for VideoSnapshot<'_> {
             integer_scale: false,
             hdr_mode: HdrMode::Off,
             hdr_active: false,
+            remaster_lighting: RemasterLightingMode::Off,
             interpolation_supported: false,
             frame_rate_target: FrameRateTarget::Native,
             frame_rate_compatibility: FrameRateCompatibility::default(),
@@ -907,6 +916,7 @@ pub enum UiCommand {
     SetDisplayFilter(DisplayFilter),
     SetIntegerScale(bool),
     SetHdrMode(HdrMode),
+    SetRemasterLighting(RemasterLightingMode),
     SetFrameRateTarget(FrameRateTarget),
     SetMotionInterpolation(MotionInterpolation),
     SetOverscan(u32),

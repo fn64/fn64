@@ -714,6 +714,7 @@ impl Recorder {
                 "frame_rate": video.effective_frame_rate(),
                 "vi_deblur": video.effective_vi_deblur(),
                 "crt": video.effective_crt(),
+                "remaster_lighting": video.effective_remaster_lighting(),
             },
             "pumps": self.pumps,
             "late_by_cause": counts,

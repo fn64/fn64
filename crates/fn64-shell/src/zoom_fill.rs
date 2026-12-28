@@ -310,6 +310,7 @@ impl FramePresenter {
             crt: fn64_render_wgpu::PresentationCrtMode::Off,
             integer_scale: false,
             hdr: fn64_render_wgpu::PresentationHdrMode::Off,
+            remaster_lighting: fn64_render_wgpu::RemasterLightingMode::Off,
         };
         self.encode_chain(
             encoder,

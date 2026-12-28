@@ -11,7 +11,8 @@ use crate::input_map::{BindTarget, InputConfig, N64Button, StickDir};
 use crate::present::{PresentError, PresentOutcome, Presenter};
 use crate::video_config::{
     AntiAliasing, CameraAspect, CrtMode, DisplayFilter, FrameRateTarget, HdrMode,
-    MotionInterpolation, MsaaMode, RenderResolution, SpriteFilter, UpscaleStyle, VideoConfig,
+    MotionInterpolation, MsaaMode, RemasterLightingMode, RenderResolution, SpriteFilter,
+    UpscaleStyle, VideoConfig,
 };
 use std::ops::{Deref, DerefMut};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
@@ -591,6 +592,7 @@ fn build_snapshot<'a>(
             integer_scale: video.effective_integer_scale(),
             hdr_mode: hdr_mode_to_ui(video.effective_hdr()),
             hdr_active,
+            remaster_lighting: remaster_lighting_to_ui(video.effective_remaster_lighting()),
             // Live host display pacing (Native / 30 / 60 / 120 Hz) is active on
             // the window presenter; compatibility telemetry surfaces any motion
             // limits or advisories automatically.
@@ -739,6 +741,10 @@ pub fn apply_commands_with_lock(
             }
             fn64_ui::UiCommand::SetHdrMode(hdr) => {
                 video.set_hdr(hdr_mode_from_ui(*hdr));
+                video_dirty = true;
+            }
+            fn64_ui::UiCommand::SetRemasterLighting(mode) => {
+                video.set_remaster_lighting(remaster_lighting_from_ui(*mode));
                 video_dirty = true;
             }
             fn64_ui::UiCommand::SetFrameRateTarget(target) => {
@@ -1043,6 +1049,20 @@ fn hdr_mode_from_ui(mode: fn64_ui::HdrMode) -> HdrMode {
     match mode {
         fn64_ui::HdrMode::Off => HdrMode::Off,
         fn64_ui::HdrMode::Auto => HdrMode::Auto,
+    }
+}
+
+fn remaster_lighting_to_ui(mode: RemasterLightingMode) -> fn64_ui::RemasterLightingMode {
+    match mode {
+        RemasterLightingMode::Off => fn64_ui::RemasterLightingMode::Off,
+        RemasterLightingMode::Subtle => fn64_ui::RemasterLightingMode::Subtle,
+    }
+}
+
+fn remaster_lighting_from_ui(mode: fn64_ui::RemasterLightingMode) -> RemasterLightingMode {
+    match mode {
+        fn64_ui::RemasterLightingMode::Off => RemasterLightingMode::Off,
+        fn64_ui::RemasterLightingMode::Subtle => RemasterLightingMode::Subtle,
     }
 }
 

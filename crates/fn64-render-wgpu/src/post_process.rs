@@ -15,16 +15,24 @@
 //! 3. **Viewport resample** (`PostPassKind::Present`, viewport resolution):
 //!    exact analytic box filter on minified axes, nearest (`Sharp`) or bilinear
 //!    (`Smooth`) on magnified axes, honoring optional integer scaling.
-//! 4. **CRT** (`PostPassKind::Crt`, viewport resolution, optional):
+//! 4. **Remaster lighting** (`PostPassKind::RemasterLighting`, viewport
+//!    resolution, optional, `Off` by default): subtle screen-space
+//!    luminance/edge-aware contact-shadow depth grounding strictly below
+//!    highlight thresholds plus a half-resolution separable 9-tap Gaussian soft
+//!    highlight bloom (`> 0.82` threshold with smooth quadratic knee), reading
+//!    a cached `Rgba16Float` linear intermediate from pass 3.
+//! 5. **CRT** (`PostPassKind::Crt`, viewport resolution, optional):
 //!    luminance-modulated horizontal scanlines and optional RGB aperture-grille
 //!    triad mask (unit average gain across unclipped midtones; SDR highlights
 //!    clip at 1.0) plus a subtle corner vignette (`Scanlines`,
 //!    `ApertureGrille`), or the `StudioMonitor` preset (Gaussian beam scanlines,
 //!    integer-aligned HiDPI aperture grille, bright-only halation, and 2.4->2.2
 //!    gamma with 1.06 linear midtone compensation), reading a cached
-//!    `Rgba16Float` linear intermediate from pass 3.
-//! 5. **Output transfer** (applied by the final active pass — pass 3 when CRT
-//!    is off, pass 4 when CRT is on, or the HDR overlay compositor when an
+//!    `Rgba16Float` linear intermediate from pass 3 (or pass 4 when remaster
+//!    lighting is on).
+//! 6. **Output transfer** (applied by the final active pass — pass 3 when
+//!    remaster lighting and CRT are off, pass 4 when remaster lighting is on
+//!    without CRT, pass 5 when CRT is on, or the HDR overlay compositor when an
 //!    egui overlay is drawn over an HDR swapchain): encodes linear BT.709 into
 //!    SDR sRGB, scRGB linear (`Rgba16Float`), extended sRGB, or BT.2100 PQ
 //!    (`Rgb10a2Unorm`).
@@ -43,7 +51,7 @@
 use crate::pipeline_timing::PipelineDevice;
 use crate::shader_manifest::{
     POST_CRT_WGSL, POST_DEBAND_WGSL, POST_FXAA_WGSL, POST_HDR_OVERLAY_WGSL, POST_PRESENT_WGSL,
-    POST_VI_DEBLUR_WGSL,
+    POST_REMASTER_BLOOM_WGSL, POST_REMASTER_LIGHTING_WGSL, POST_VI_DEBLUR_WGSL,
 };
 
 /// Default HDR highlight peak multiplier (1.5× SDR reference white) when an
@@ -78,6 +86,17 @@ pub enum PresentationCrtMode {
     /// Calibrated broadcast studio-monitor aperture-grille phosphor preset for
     /// crisp 1× authentic presentation on modern HiDPI/OLED displays.
     StudioMonitor,
+}
+
+/// Optional presentation-only remaster lighting pass (subtle screen-space
+/// contact-shadow grounding + soft highlight bloom). Strictly `Off` by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum RemasterLightingMode {
+    /// Disabled (default): zero passes added; bit-identical to baseline.
+    #[default]
+    Off,
+    /// Subtle screen-space contact-shadow depth grounding + soft highlight bloom.
+    Subtle,
 }
 
 /// HDR swapchain negotiation policy.
@@ -323,6 +342,7 @@ pub struct PostProcessConfig {
     pub crt: PresentationCrtMode,
     pub integer_scale: bool,
     pub hdr: PresentationHdrMode,
+    pub remaster_lighting: RemasterLightingMode,
 }
 
 impl Default for PostProcessConfig {
@@ -335,6 +355,7 @@ impl Default for PostProcessConfig {
             crt: PresentationCrtMode::Off,
             integer_scale: false,
             hdr: PresentationHdrMode::Off,
+            remaster_lighting: RemasterLightingMode::Off,
         }
     }
 }
@@ -346,6 +367,7 @@ pub enum PostPassKind {
     Deband,
     Fxaa,
     Present,
+    RemasterLighting,
     Crt,
 }
 
@@ -369,6 +391,9 @@ impl PostProcessPlan {
             passes.push(PostPassKind::Fxaa);
         }
         passes.push(PostPassKind::Present);
+        if config.remaster_lighting != RemasterLightingMode::Off {
+            passes.push(PostPassKind::RemasterLighting);
+        }
         if config.crt != PresentationCrtMode::Off {
             passes.push(PostPassKind::Crt);
         }
@@ -391,6 +416,7 @@ pub fn effective_crt_scanlines(source_height: u32, viewport_height: u32) -> u32 
 }
 
 const PRESENT_PARAMS_BYTES: u64 = 32;
+const REMASTER_PARAMS_BYTES: u64 = 32;
 const CRT_PARAMS_BYTES: u64 = 32;
 const HDR_OVERLAY_PARAMS_BYTES: u64 = 16;
 const CRT_INTERMEDIATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -430,6 +456,40 @@ impl PresentUniformKey {
         bytes[4..8].copy_from_slice(&self.viewport.1.to_le_bytes());
         bytes[8..12].copy_from_slice(&u32::from(self.smooth_filter).to_le_bytes());
         bytes[12..16].copy_from_slice(&(self.output_encoding as u32).to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.hdr_peak_scale_bits.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.hdr_sdr_white_nits_bits.to_le_bytes());
+        bytes
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RemasterUniformKey {
+    viewport: (u32, u32),
+    output_encoding: PostOutputEncoding,
+    hdr_peak_scale_bits: u32,
+    hdr_sdr_white_nits_bits: u32,
+}
+
+impl RemasterUniformKey {
+    fn new(
+        viewport: (u32, u32),
+        output_encoding: PostOutputEncoding,
+        hdr_peak_scale: f32,
+        hdr_sdr_white_nits: f32,
+    ) -> Self {
+        Self {
+            viewport,
+            output_encoding,
+            hdr_peak_scale_bits: hdr_peak_scale.to_bits(),
+            hdr_sdr_white_nits_bits: hdr_sdr_white_nits.to_bits(),
+        }
+    }
+
+    fn to_bytes(self) -> [u8; 32] {
+        let mut bytes = [0u8; 32];
+        bytes[0..4].copy_from_slice(&self.viewport.0.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.viewport.1.to_le_bytes());
+        bytes[8..12].copy_from_slice(&(self.output_encoding as u32).to_le_bytes());
         bytes[16..20].copy_from_slice(&self.hdr_peak_scale_bits.to_le_bytes());
         bytes[20..24].copy_from_slice(&self.hdr_sdr_white_nits_bits.to_le_bytes());
         bytes
@@ -525,6 +585,24 @@ struct FieldPingPong {
     slots: [Option<FieldIntermediate>; 2],
 }
 
+struct RemasterBloomPipelines {
+    extract: wgpu::RenderPipeline,
+    blur_h: wgpu::RenderPipeline,
+    blur_v: wgpu::RenderPipeline,
+}
+
+struct RemasterTargets {
+    extent: (u32, u32),
+    scene_view: wgpu::TextureView,
+    scene_field_bg: wgpu::BindGroup,
+    bloom_a_view: wgpu::TextureView,
+    bloom_a_field_bg: wgpu::BindGroup,
+    bloom_b_view: wgpu::TextureView,
+    bloom_b_field_bg: wgpu::BindGroup,
+    composite_bg: wgpu::BindGroup,
+    crt_stage_composite_bg: wgpu::BindGroup,
+}
+
 struct CrtViewportTarget {
     extent: (u32, u32),
     view: wgpu::TextureView,
@@ -541,6 +619,7 @@ struct HdrOverlayTargets {
 struct OutputPipelines {
     format: wgpu::TextureFormat,
     present: wgpu::RenderPipeline,
+    remaster: Option<wgpu::RenderPipeline>,
     crt: Option<wgpu::RenderPipeline>,
     hdr_overlay: Option<wgpu::RenderPipeline>,
 }
@@ -574,12 +653,21 @@ pub struct PostProcessChain {
     /// for F2 PNG screenshots or `Rgba16Float` for linear HDR scene staging
     /// when the live swapchain uses another format such as `Rgb10a2Unorm`).
     alt_output: Option<OutputPipelines>,
-    /// Linear-light `Rgba16Float` present pipeline used as input to the CRT pass.
+    /// Linear-light `Rgba16Float` present pipeline used as input to the
+    /// remaster lighting or CRT passes.
     crt_stage_present_pipeline: Option<wgpu::RenderPipeline>,
     vi_deblur: Option<FieldPassPipeline>,
     deband: Option<FieldPassPipeline>,
     fxaa: Option<FieldPassPipeline>,
     field_ping_pong: Option<FieldPingPong>,
+    remaster_bloom: Option<RemasterBloomPipelines>,
+    remaster_shader: Option<wgpu::ShaderModule>,
+    remaster_bgl: Option<wgpu::BindGroupLayout>,
+    remaster_pipeline_layout: Option<wgpu::PipelineLayout>,
+    remaster_crt_stage_pipeline: Option<wgpu::RenderPipeline>,
+    remaster_params: (wgpu::Buffer, Option<RemasterUniformKey>),
+    remaster_crt_stage_params: (wgpu::Buffer, Option<RemasterUniformKey>),
+    remaster_targets: Option<RemasterTargets>,
     crt_shader: Option<wgpu::ShaderModule>,
     crt_bgl: Option<wgpu::BindGroupLayout>,
     crt_pipeline_layout: Option<wgpu::PipelineLayout>,
@@ -682,6 +770,18 @@ impl PostProcessChain {
         let present_params = make_present_param_buffers("fn64 post-process present params");
         let crt_stage_present_params =
             make_present_param_buffers("fn64 post-process crt-stage present params");
+        let remaster_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64 post-process remaster lighting params"),
+            size: REMASTER_PARAMS_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let remaster_crt_stage_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64 post-process remaster crt-stage params"),
+            size: REMASTER_PARAMS_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let crt_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fn64 post-process crt params"),
             size: CRT_PARAMS_BYTES,
@@ -724,6 +824,7 @@ impl PostProcessChain {
             output: OutputPipelines {
                 format: surface_format,
                 present,
+                remaster: None,
                 crt: None,
                 hdr_overlay: None,
             },
@@ -733,6 +834,14 @@ impl PostProcessChain {
             deband: None,
             fxaa: None,
             field_ping_pong: None,
+            remaster_bloom: None,
+            remaster_shader: None,
+            remaster_bgl: None,
+            remaster_pipeline_layout: None,
+            remaster_crt_stage_pipeline: None,
+            remaster_params: (remaster_params_buffer, None),
+            remaster_crt_stage_params: (remaster_crt_stage_params_buffer, None),
+            remaster_targets: None,
             crt_shader: None,
             crt_bgl: None,
             crt_pipeline_layout: None,
@@ -774,6 +883,7 @@ impl PostProcessChain {
         self.output = OutputPipelines {
             format: surface_format,
             present,
+            remaster: None,
             crt: None,
             hdr_overlay: None,
         };
@@ -932,7 +1042,14 @@ impl PostProcessChain {
         output_encoding: PostOutputEncoding,
     ) {
         let plan = PostProcessPlan::build(config, output_encoding);
+        let has_remaster = plan.passes.contains(&PostPassKind::RemasterLighting);
         let has_crt = plan.passes.contains(&PostPassKind::Crt);
+        if !has_remaster {
+            // Release full-viewport and half-res `Rgba16Float` remaster targets
+            // immediately whenever remaster lighting is Off.
+            self.remaster_targets = None;
+        }
+        let present_to_intermediate = has_remaster || has_crt;
         let filter_slot = usize::from(config.display_filter == PresentationDisplayFilter::Smooth);
         let vp_w = viewport.width.max(1);
         let vp_h = viewport.height.max(1);
@@ -952,7 +1069,7 @@ impl PostProcessChain {
                     current_slot =
                         Some(self.run_field_pass(encoder, FieldPassKind::Fxaa, current_slot));
                 }
-                PostPassKind::Present if !has_crt => {
+                PostPassKind::Present if !present_to_intermediate => {
                     // Direct path: Present writes straight to `target` with `plan.output_encoding`.
                     let present_bg = self.field_output_present_bg(current_slot, filter_slot, false);
                     let key = PresentUniformKey::new(
@@ -967,7 +1084,7 @@ impl PostProcessChain {
                         self.queue.write_buffer(buffer, 0, &key.to_bytes());
                         *written = Some(key);
                     }
-                    self.ensure_output_pipelines(target_format, false);
+                    self.ensure_output_pipelines(target_format, false, false);
                     let pipeline = self.output_present_pipeline(target_format);
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("fn64 post-process present pass"),
@@ -999,9 +1116,23 @@ impl PostProcessChain {
                     pass.draw(0..3, 0..1);
                 }
                 PostPassKind::Present => {
-                    // CRT path stage 1: Present resamples into cached linear `Rgba16Float`
-                    // viewport intermediate for the subsequent `PostPassKind::Crt`.
-                    self.ensure_crt_resources((vp_w, vp_h), target_format);
+                    // Intermediate path stage 1: Present resamples into cached linear
+                    // `Rgba16Float` viewport intermediate for `RemasterLighting` or `Crt`.
+                    let stage_view = if has_remaster {
+                        self.ensure_remaster_resources((vp_w, vp_h), target_format, has_crt);
+                        self.remaster_targets
+                            .as_ref()
+                            .expect("remaster_targets ensured")
+                            .scene_view
+                            .clone()
+                    } else {
+                        self.ensure_crt_resources((vp_w, vp_h), target_format);
+                        self.crt_target
+                            .as_ref()
+                            .expect("crt_target ensured")
+                            .view
+                            .clone()
+                    };
                     let present_bg = self.field_output_present_bg(current_slot, filter_slot, true);
                     let present_key = PresentUniformKey::new(
                         (vp_w, vp_h),
@@ -1015,20 +1146,14 @@ impl PostProcessChain {
                         self.queue.write_buffer(pbuf, 0, &present_key.to_bytes());
                         *pwritten = Some(present_key);
                     }
-                    let crt_view = self
-                        .crt_target
-                        .as_ref()
-                        .expect("crt_target ensured")
-                        .view
-                        .clone();
                     let crt_stage_pipeline = self
                         .crt_stage_present_pipeline
                         .as_ref()
                         .expect("crt_stage_present_pipeline ensured");
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("fn64 post-process present-to-crt pass"),
+                        label: Some("fn64 post-process present-to-intermediate pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &crt_view,
+                            view: &stage_view,
                             depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations {
@@ -1044,6 +1169,185 @@ impl PostProcessChain {
                     pass.set_pipeline(crt_stage_pipeline);
                     pass.set_bind_group(0, &present_bg, &[]);
                     pass.draw(0..3, 0..1);
+                }
+                PostPassKind::RemasterLighting => {
+                    self.ensure_remaster_resources((vp_w, vp_h), target_format, has_crt);
+                    if has_crt {
+                        self.ensure_crt_resources((vp_w, vp_h), target_format);
+                    }
+                    let targets = self
+                        .remaster_targets
+                        .as_ref()
+                        .expect("remaster_targets ensured");
+                    let bloom_pipelines = self
+                        .remaster_bloom
+                        .as_ref()
+                        .expect("remaster_bloom pipelines ensured");
+                    let scene_field_bg = targets.scene_field_bg.clone();
+                    let bloom_a_view = targets.bloom_a_view.clone();
+                    let bloom_a_field_bg = targets.bloom_a_field_bg.clone();
+                    let bloom_b_view = targets.bloom_b_view.clone();
+                    let bloom_b_field_bg = targets.bloom_b_field_bg.clone();
+                    let composite_bg = if has_crt {
+                        targets.crt_stage_composite_bg.clone()
+                    } else {
+                        targets.composite_bg.clone()
+                    };
+
+                    // 1) Half-res bright-pass extract (`scene` -> `bloom_a`)
+                    {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("fn64 post-process remaster bloom extract pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &bloom_a_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(&bloom_pipelines.extract);
+                        pass.set_bind_group(0, &scene_field_bg, &[]);
+                        pass.draw(0..3, 0..1);
+                    }
+                    // 2) Separable horizontal Gaussian blur (`bloom_a` -> `bloom_b`)
+                    {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("fn64 post-process remaster bloom blur-h pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &bloom_b_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(&bloom_pipelines.blur_h);
+                        pass.set_bind_group(0, &bloom_a_field_bg, &[]);
+                        pass.draw(0..3, 0..1);
+                    }
+                    // 3) Separable vertical Gaussian blur (`bloom_b` -> `bloom_a`)
+                    {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("fn64 post-process remaster bloom blur-v pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &bloom_a_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(&bloom_pipelines.blur_v);
+                        pass.set_bind_group(0, &bloom_b_field_bg, &[]);
+                        pass.draw(0..3, 0..1);
+                    }
+
+                    // 4) Contact-shadow grounding + soft bloom composite
+                    if has_crt {
+                        let key = RemasterUniformKey::new(
+                            (vp_w, vp_h),
+                            PostOutputEncoding::SdrSrgb,
+                            1.0,
+                            self.hdr_sdr_white_nits,
+                        );
+                        if self.remaster_crt_stage_params.1 != Some(key) {
+                            self.queue.write_buffer(
+                                &self.remaster_crt_stage_params.0,
+                                0,
+                                &key.to_bytes(),
+                            );
+                            self.remaster_crt_stage_params.1 = Some(key);
+                        }
+                        let crt_view = self
+                            .crt_target
+                            .as_ref()
+                            .expect("crt_target ensured")
+                            .view
+                            .clone();
+                        let pipeline = self
+                            .remaster_crt_stage_pipeline
+                            .as_ref()
+                            .expect("remaster_crt_stage_pipeline ensured");
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("fn64 post-process remaster-to-crt pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &crt_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, &composite_bg, &[]);
+                        pass.draw(0..3, 0..1);
+                    } else {
+                        let key = RemasterUniformKey::new(
+                            (vp_w, vp_h),
+                            plan.output_encoding,
+                            self.hdr_peak_scale,
+                            self.hdr_sdr_white_nits,
+                        );
+                        if self.remaster_params.1 != Some(key) {
+                            self.queue
+                                .write_buffer(&self.remaster_params.0, 0, &key.to_bytes());
+                            self.remaster_params.1 = Some(key);
+                        }
+                        let pipeline = self.output_remaster_pipeline(target_format);
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("fn64 post-process remaster lighting pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: target,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, &composite_bg, &[]);
+                        pass.set_viewport(
+                            viewport.x as f32,
+                            viewport.y as f32,
+                            vp_w as f32,
+                            vp_h as f32,
+                            0.0,
+                            1.0,
+                        );
+                        pass.set_scissor_rect(viewport.x, viewport.y, vp_w, vp_h);
+                        pass.draw(0..3, 0..1);
+                    }
                 }
                 PostPassKind::Crt => {
                     let scanlines = effective_crt_scanlines(self.source_extent.height, vp_h);
@@ -1291,6 +1595,229 @@ impl PostProcessChain {
         });
     }
 
+    fn ensure_remaster_resources(
+        &mut self,
+        extent: (u32, u32),
+        target_format: wgpu::TextureFormat,
+        for_crt: bool,
+    ) {
+        if self.crt_stage_present_pipeline.is_none() {
+            self.crt_stage_present_pipeline = Some(Self::build_present_pipeline(
+                &self.device,
+                &self.present_pipeline_layout,
+                &self.present_shader,
+                CRT_INTERMEDIATE_FORMAT,
+            ));
+        }
+        if self.remaster_bloom.is_none() {
+            let bloom_shader = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("fn64 post-process remaster bloom shader"),
+                    source: wgpu::ShaderSource::Wgsl(POST_REMASTER_BLOOM_WGSL.into()),
+                });
+            let build_bloom = |label: &str, entry_point: &str| {
+                self.device
+                    .recorded_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some(label),
+                        layout: Some(&self.field_pipeline_layout),
+                        vertex: wgpu::VertexState {
+                            module: &bloom_shader,
+                            entry_point: Some("vs_main"),
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                            buffers: &[],
+                        },
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        fragment: Some(wgpu::FragmentState {
+                            module: &bloom_shader,
+                            entry_point: Some(entry_point),
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format: CRT_INTERMEDIATE_FORMAT,
+                                blend: None,
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                        }),
+                        multiview_mask: None,
+                        cache: None,
+                    })
+            };
+            self.remaster_bloom = Some(RemasterBloomPipelines {
+                extract: build_bloom(
+                    "fn64 post-process remaster bloom extract pipeline",
+                    "fs_bloom_extract",
+                ),
+                blur_h: build_bloom(
+                    "fn64 post-process remaster bloom blur-h pipeline",
+                    "fs_bloom_blur_h",
+                ),
+                blur_v: build_bloom(
+                    "fn64 post-process remaster bloom blur-v pipeline",
+                    "fs_bloom_blur_v",
+                ),
+            });
+        }
+        if self.remaster_shader.is_none() {
+            let shader = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("fn64 post-process remaster lighting shader"),
+                    source: wgpu::ShaderSource::Wgsl(POST_REMASTER_LIGHTING_WGSL.into()),
+                });
+            let bgl = self
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("fn64 post-process remaster lighting bind group layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: wgpu::BufferSize::new(REMASTER_PARAMS_BYTES),
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+            let layout = self
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("fn64 post-process remaster lighting pipeline layout"),
+                    bind_group_layouts: &[Some(&bgl)],
+                    immediate_size: 0,
+                });
+            self.remaster_shader = Some(shader);
+            self.remaster_bgl = Some(bgl);
+            self.remaster_pipeline_layout = Some(layout);
+        }
+        if for_crt {
+            if self.remaster_crt_stage_pipeline.is_none() {
+                self.remaster_crt_stage_pipeline = Some(Self::build_fullscreen_pipeline(
+                    &self.device,
+                    "fn64 post-process remaster-to-crt pipeline",
+                    self.remaster_pipeline_layout
+                        .as_ref()
+                        .expect("remaster layout"),
+                    self.remaster_shader.as_ref().expect("remaster shader"),
+                    CRT_INTERMEDIATE_FORMAT,
+                ));
+            }
+        } else {
+            self.ensure_output_pipelines(target_format, true, false);
+        }
+
+        if self
+            .remaster_targets
+            .as_ref()
+            .is_some_and(|targets| targets.extent == extent)
+        {
+            return;
+        }
+        let full_size = wgpu::Extent3d {
+            width: extent.0.max(1),
+            height: extent.1.max(1),
+            depth_or_array_layers: 1,
+        };
+        let half_size = wgpu::Extent3d {
+            width: extent.0.div_ceil(2).max(1),
+            height: extent.1.div_ceil(2).max(1),
+            depth_or_array_layers: 1,
+        };
+        let make_linear_tex = |label: &str, size: wgpu::Extent3d| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: CRT_INTERMEDIATE_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let scene_tex = make_linear_tex("fn64 post-process remaster scene intermediate", full_size);
+        let bloom_a_tex = make_linear_tex("fn64 post-process remaster bloom-a", half_size);
+        let bloom_b_tex = make_linear_tex("fn64 post-process remaster bloom-b", half_size);
+
+        let scene_view = scene_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bloom_a_view = bloom_a_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bloom_b_view = bloom_b_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let scene_field_bg =
+            Self::make_single_texture_bg(&self.device, &self.field_bgl, &scene_tex);
+        let bloom_a_field_bg =
+            Self::make_single_texture_bg(&self.device, &self.field_bgl, &bloom_a_tex);
+        let bloom_b_field_bg =
+            Self::make_single_texture_bg(&self.device, &self.field_bgl, &bloom_b_tex);
+
+        let remaster_bgl = self.remaster_bgl.as_ref().expect("remaster_bgl ensured");
+        let make_composite_bg = |label: &str, params: &wgpu::Buffer| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: remaster_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&scene_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&bloom_a_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: params.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let composite_bg = make_composite_bg(
+            "fn64 post-process remaster composite bind group",
+            &self.remaster_params.0,
+        );
+        let crt_stage_composite_bg = make_composite_bg(
+            "fn64 post-process remaster crt-stage composite bind group",
+            &self.remaster_crt_stage_params.0,
+        );
+
+        self.remaster_targets = Some(RemasterTargets {
+            extent,
+            scene_view,
+            scene_field_bg,
+            bloom_a_view,
+            bloom_a_field_bg,
+            bloom_b_view,
+            bloom_b_field_bg,
+            composite_bg,
+            crt_stage_composite_bg,
+        });
+    }
+
     fn ensure_crt_resources(&mut self, extent: (u32, u32), target_format: wgpu::TextureFormat) {
         if self.crt_stage_present_pipeline.is_none() {
             self.crt_stage_present_pipeline = Some(Self::build_present_pipeline(
@@ -1345,7 +1872,7 @@ impl PostProcessChain {
             self.crt_bgl = Some(bgl);
             self.crt_pipeline_layout = Some(layout);
         }
-        self.ensure_output_pipelines(target_format, true);
+        self.ensure_output_pipelines(target_format, false, true);
 
         if self
             .crt_target
@@ -1545,6 +2072,7 @@ impl PostProcessChain {
             self.alt_output = Some(OutputPipelines {
                 format: target_format,
                 present,
+                remaster: None,
                 crt: None,
                 hdr_overlay,
             });
@@ -1581,14 +2109,30 @@ impl PostProcessChain {
         }
     }
 
-    fn ensure_output_pipelines(&mut self, target_format: wgpu::TextureFormat, need_crt: bool) {
+    fn ensure_output_pipelines(
+        &mut self,
+        target_format: wgpu::TextureFormat,
+        need_remaster: bool,
+        need_crt: bool,
+    ) {
         let device = &self.device;
         let present_layout = &self.present_pipeline_layout;
         let present_shader = &self.present_shader;
+        let remaster_layout = self.remaster_pipeline_layout.as_ref();
+        let remaster_shader = self.remaster_shader.as_ref();
         let crt_layout = self.crt_pipeline_layout.as_ref();
         let crt_shader = self.crt_shader.as_ref();
 
         if self.output.format == target_format {
+            if need_remaster && self.output.remaster.is_none() {
+                self.output.remaster = Some(Self::build_fullscreen_pipeline(
+                    device,
+                    "fn64 post-process remaster lighting pipeline",
+                    remaster_layout.expect("remaster layout"),
+                    remaster_shader.expect("remaster shader"),
+                    target_format,
+                ));
+            }
             if need_crt && self.output.crt.is_none() {
                 self.output.crt = Some(Self::build_crt_pipeline(
                     device,
@@ -1606,6 +2150,15 @@ impl PostProcessChain {
         if rebuild_alt {
             let present =
                 Self::build_present_pipeline(device, present_layout, present_shader, target_format);
+            let remaster = need_remaster.then(|| {
+                Self::build_fullscreen_pipeline(
+                    device,
+                    "fn64 post-process remaster lighting pipeline",
+                    remaster_layout.expect("remaster layout"),
+                    remaster_shader.expect("remaster shader"),
+                    target_format,
+                )
+            });
             let crt = need_crt.then(|| {
                 Self::build_crt_pipeline(
                     device,
@@ -1617,12 +2170,22 @@ impl PostProcessChain {
             self.alt_output = Some(OutputPipelines {
                 format: target_format,
                 present,
+                remaster,
                 crt,
                 hdr_overlay: None,
             });
-        } else if need_crt {
+        } else {
             let alt = self.alt_output.as_mut().expect("alt output");
-            if alt.crt.is_none() {
+            if need_remaster && alt.remaster.is_none() {
+                alt.remaster = Some(Self::build_fullscreen_pipeline(
+                    device,
+                    "fn64 post-process remaster lighting pipeline",
+                    remaster_layout.expect("remaster layout"),
+                    remaster_shader.expect("remaster shader"),
+                    target_format,
+                ));
+            }
+            if need_crt && alt.crt.is_none() {
                 alt.crt = Some(Self::build_crt_pipeline(
                     device,
                     crt_layout.expect("crt layout"),
@@ -1642,6 +2205,22 @@ impl PostProcessChain {
                 .as_ref()
                 .expect("alt_output ensured")
                 .present
+        }
+    }
+
+    fn output_remaster_pipeline(&self, target_format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
+        if self.output.format == target_format {
+            self.output
+                .remaster
+                .as_ref()
+                .expect("output remaster ensured")
+        } else {
+            self.alt_output
+                .as_ref()
+                .expect("alt_output ensured")
+                .remaster
+                .as_ref()
+                .expect("alt remaster ensured")
         }
     }
 
@@ -1808,7 +2387,8 @@ mod tests {
     use super::*;
     use crate::shader_manifest::{
         POST_CRT_WGSL, POST_DEBAND_WGSL, POST_FXAA_WGSL, POST_HDR_OVERLAY_WGSL, POST_PRESENT_WGSL,
-        POST_VI_DEBLUR_WGSL, PRESENTATION_STATUS_REDUCE_1X_WGSL,
+        POST_REMASTER_BLOOM_WGSL, POST_REMASTER_LIGHTING_WGSL, POST_VI_DEBLUR_WGSL,
+        PRESENTATION_STATUS_REDUCE_1X_WGSL,
     };
 
     #[test]
@@ -1819,6 +2399,8 @@ mod tests {
             ("post_deband", POST_DEBAND_WGSL),
             ("post_fxaa", POST_FXAA_WGSL),
             ("post_present", POST_PRESENT_WGSL),
+            ("post_remaster_bloom", POST_REMASTER_BLOOM_WGSL),
+            ("post_remaster_lighting", POST_REMASTER_LIGHTING_WGSL),
             ("post_crt", POST_CRT_WGSL),
             ("post_hdr_overlay", POST_HDR_OVERLAY_WGSL),
             (
@@ -1849,6 +2431,7 @@ mod tests {
             anti_aliasing: PresentationAntiAliasing::Off,
             ..PostProcessConfig::default()
         };
+        assert_eq!(bare.remaster_lighting, RemasterLightingMode::Off);
         assert_eq!(
             PostProcessPlan::build(bare, PostOutputEncoding::SdrSrgb).passes,
             vec![Present]
@@ -1858,6 +2441,16 @@ mod tests {
             PostProcessPlan::build(PostProcessConfig::default(), PostOutputEncoding::SdrSrgb);
         assert_eq!(default_plan.passes, vec![Fxaa, Present]);
 
+        let remaster_only = PostProcessConfig {
+            anti_aliasing: PresentationAntiAliasing::Off,
+            remaster_lighting: RemasterLightingMode::Subtle,
+            ..PostProcessConfig::default()
+        };
+        assert_eq!(
+            PostProcessPlan::build(remaster_only, PostOutputEncoding::SdrSrgb).passes,
+            vec![Present, RemasterLighting]
+        );
+
         let full = PostProcessConfig {
             display_filter: PresentationDisplayFilter::Smooth,
             anti_aliasing: PresentationAntiAliasing::Fxaa,
@@ -1866,9 +2459,13 @@ mod tests {
             crt: PresentationCrtMode::ApertureGrille,
             integer_scale: true,
             hdr: PresentationHdrMode::Auto,
+            remaster_lighting: RemasterLightingMode::Subtle,
         };
         let full_plan = PostProcessPlan::build(full, PostOutputEncoding::HdrScRgbLinear);
-        assert_eq!(full_plan.passes, vec![ViDeblur, Deband, Fxaa, Present, Crt]);
+        assert_eq!(
+            full_plan.passes,
+            vec![ViDeblur, Deband, Fxaa, Present, RemasterLighting, Crt]
+        );
         assert_eq!(
             full_plan.output_encoding,
             PostOutputEncoding::HdrScRgbLinear
@@ -2407,6 +3004,7 @@ mod gpu_tests {
             crt: PresentationCrtMode::Scanlines,
             integer_scale: true,
             hdr: PresentationHdrMode::Auto,
+            remaster_lighting: RemasterLightingMode::Off,
         };
         let mut encoder = device.create_command_encoder(&Default::default());
         chain.encode(
@@ -3115,6 +3713,442 @@ mod gpu_tests {
         assert!(
             saw_positive,
             "HDR Studio Monitor CRT frame must not be degenerate all-black"
+        );
+    }
+
+    fn f16_bits_to_f32(bits: u16) -> f32 {
+        let sign = ((bits >> 15) & 1) as u32;
+        let exp = ((bits >> 10) & 0x1f) as i32;
+        let frac = (bits & 0x03ff) as u32;
+        if exp == 0 {
+            if frac == 0 {
+                return f32::from_bits(sign << 31);
+            }
+            let val = (frac as f32) * 2.0f32.powi(-24);
+            return if sign != 0 { -val } else { val };
+        }
+        if exp == 31 {
+            return if frac == 0 {
+                if sign != 0 {
+                    f32::NEG_INFINITY
+                } else {
+                    f32::INFINITY
+                }
+            } else {
+                f32::NAN
+            };
+        }
+        let f_exp = ((exp - 15 + 127) as u32) << 23;
+        let f_frac = frac << 13;
+        f32::from_bits((sign << 31) | f_exp | f_frac)
+    }
+
+    #[test]
+    fn remaster_lighting_subtle_blooms_highlights_grounds_crevices_and_keeps_blacks_clean() {
+        // Test across both 4:3 (64x48) and 16:9 (64x36) targets.
+        for (w, h) in [(64u32, 48u32), (64u32, 36u32)] {
+            let mut img = [0u8, 0, 0, 255].repeat((w * h) as usize);
+            let set_px = |buf: &mut [u8], x: u32, y: u32, r: u8, g: u8, b: u8| {
+                let i = ((y * w + x) * 4) as usize;
+                buf[i] = r;
+                buf[i + 1] = g;
+                buf[i + 2] = b;
+                buf[i + 3] = 255;
+            };
+            // Top-left quadrant (0..24, 0..16): pure black (0, 0, 0).
+            // Top-right quadrant (32..64, 0..16): uniform dark region (36, 36, 36).
+            for y in 0..16 {
+                for x in 32..w {
+                    set_px(&mut img, x, y, 36, 36, 36);
+                }
+            }
+            // Bottom-left (0..32, 16..h): bright 8x8 white highlight centered at (16, 26) on black.
+            for y in 22..30 {
+                for x in 12..20 {
+                    set_px(&mut img, x, y, 255, 255, 255);
+                }
+            }
+            // Bottom-right (32..64, 16..h): midtone lit floor (140, 140, 140) with a
+            // 3x3 concave crevice pocket (80, 80, 80) centered at (48, 26).
+            for y in 16..h {
+                for x in 32..w {
+                    set_px(&mut img, x, y, 140, 140, 140);
+                }
+            }
+            for y in 25..28 {
+                for x in 47..50 {
+                    set_px(&mut img, x, y, 80, 80, 80);
+                }
+            }
+
+            let off_cfg = PostProcessConfig {
+                anti_aliasing: PresentationAntiAliasing::Off,
+                remaster_lighting: RemasterLightingMode::Off,
+                ..PostProcessConfig::default()
+            };
+            let subtle_cfg = PostProcessConfig {
+                remaster_lighting: RemasterLightingMode::Subtle,
+                ..off_cfg
+            };
+
+            let off_out = render_chain_rgba8((w, h, &img), (w, h), off_cfg);
+            assert_eq!(
+                off_out, img,
+                "RemasterLightingMode::Off must be bit-identical to baseline ({w}x{h})"
+            );
+
+            let subtle_out = render_chain_rgba8((w, h, &img), (w, h), subtle_cfg);
+            let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+                let i = ((y * w + x) * 4) as usize;
+                [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+            };
+
+            // 1) Pure black far from highlight stays exact 0 (zero washout).
+            assert_eq!(
+                px(&subtle_out, 4, 4),
+                [0, 0, 0, 255],
+                "pure black must remain 0 in Subtle mode ({w}x{h})"
+            );
+
+            // 2) Uniform dark region far from highlight is NOT washed out or muddied.
+            assert_eq!(
+                px(&subtle_out, 56, 4),
+                [36, 36, 36, 255],
+                "uniform dark region must remain unchanged ({w}x{h})"
+            );
+
+            // 3) Bright highlight (> 0.82) measurably blooms into neighboring black pixels.
+            let adjacent_bloom = px(&subtle_out, 21, 26);
+            assert!(
+                adjacent_bloom[0] > 10 && adjacent_bloom[0] < 120,
+                "expected subtle measurable bloom halo next to highlight, got {adjacent_bloom:?} ({w}x{h})"
+            );
+            // Bloom falls off smoothly with distance.
+            let farther_bloom = px(&subtle_out, 24, 26);
+            assert!(
+                farther_bloom[0] < adjacent_bloom[0],
+                "bloom halo must fall off smoothly: adj={adjacent_bloom:?}, far={farther_bloom:?} ({w}x{h})"
+            );
+
+            // 4) Midtone concave crevice gets subtle grounded contact darkening (never crushed).
+            let crevice_off = px(&off_out, 48, 26)[0];
+            let crevice_subtle = px(&subtle_out, 48, 26)[0];
+            assert!(
+                crevice_subtle < crevice_off && crevice_subtle >= crevice_off - 16,
+                "expected subtle contact shadow darkening in midtone crevice: off={crevice_off}, subtle={crevice_subtle} ({w}x{h})"
+            );
+
+            // 5) Flat midtone away from crevice & highlight stays untouched.
+            assert_eq!(
+                px(&subtle_out, 60, 26),
+                [140, 140, 140, 255],
+                "flat midtone must remain untouched ({w}x{h})"
+            );
+
+            // 6) Crisp 2D high-contrast HUD edge (bright glyph 210 on dark backdrop 50,
+            // sqrt-luma delta > 0.56 and below bloom threshold) suppresses contact
+            // darkening completely; mid-contrast HUD (160 glyph on 60 backdrop) stays
+            // strictly bounded within the 0.82 linear floor while flat backdrop stays exact.
+            let mut hud_img = [0u8, 0, 0, 255].repeat((w * h) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let v = if (28..36).contains(&x) && (16..20).contains(&y) {
+                        210u8
+                    } else {
+                        50u8
+                    };
+                    set_px(&mut hud_img, x, y, v, v, v);
+                }
+            }
+            let hud_subtle = render_chain_rgba8((w, h, &hud_img), (w, h), subtle_cfg);
+            assert_eq!(
+                px(&hud_subtle, 27, 18),
+                [50, 50, 50, 255],
+                "high-contrast 2D HUD edge (delta > 0.56) must suppress contact darkening ({w}x{h})"
+            );
+
+            let mut mid_hud_img = [0u8, 0, 0, 255].repeat((w * h) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let v = if (28..36).contains(&x) && (16..20).contains(&y) {
+                        160u8
+                    } else {
+                        60u8
+                    };
+                    set_px(&mut mid_hud_img, x, y, v, v, v);
+                }
+            }
+            let mid_hud_subtle = render_chain_rgba8((w, h, &mid_hud_img), (w, h), subtle_cfg);
+            let mid_edge = px(&mid_hud_subtle, 27, 18)[0];
+            assert!(
+                (54..=60).contains(&mid_edge),
+                "mid-contrast HUD edge (160 on 60) must stay bounded above the 0.82 linear floor, got {mid_edge} ({w}x{h})"
+            );
+            assert_eq!(
+                px(&mid_hud_subtle, 4, 4),
+                [60, 60, 60, 255],
+                "flat mid-contrast HUD backdrop away from glyph must stay unchanged ({w}x{h})"
+            );
+        }
+    }
+
+    #[test]
+    fn remaster_lighting_live_toggle_and_hdr_rgba16float_stay_finite_and_bit_identical_when_off() {
+        let (device, queue, timeout) = gpu_device();
+        let (w, h) = (32u32, 18u32);
+        let mut src_rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let v = if (12..20).contains(&x) && (6..12).contains(&y) {
+                    255u8
+                } else if x >= 24 {
+                    30u8
+                } else {
+                    0u8
+                };
+                src_rgba[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let field = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            field.as_image_copy(),
+            &src_rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            field.size(),
+        );
+        let sdr_target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: field.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let hdr_target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: field.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut chain =
+            PostProcessChain::new(&device, &queue, &field, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let vp = PresentationViewport {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        let sdr_pitch = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let sdr_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(sdr_pitch) * u64::from(h),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let run_sdr = |chain: &mut PostProcessChain, mode: RemasterLightingMode, crt: PresentationCrtMode| -> Vec<u8> {
+            let cfg = PostProcessConfig {
+                anti_aliasing: PresentationAntiAliasing::Off,
+                crt,
+                remaster_lighting: mode,
+                ..PostProcessConfig::default()
+            };
+            let mut encoder = device.create_command_encoder(&Default::default());
+            chain.encode(
+                &mut encoder,
+                &sdr_target.create_view(&Default::default()),
+                vp,
+                cfg,
+                PostOutputEncoding::SdrSrgb,
+            );
+            encoder.copy_texture_to_buffer(
+                sdr_target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &sdr_buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(sdr_pitch),
+                        rows_per_image: Some(h),
+                    },
+                },
+                sdr_target.size(),
+            );
+            let sub = queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            sdr_buf
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(sub),
+                    timeout: Some(timeout),
+                })
+                .unwrap();
+            rx.recv_timeout(timeout).unwrap().unwrap();
+            let out = {
+                let data = sdr_buf.slice(..).get_mapped_range().unwrap();
+                data.chunks_exact(sdr_pitch as usize)
+                    .flat_map(|row| row[..w as usize * 4].to_vec())
+                    .collect()
+            };
+            sdr_buf.unmap();
+            out
+        };
+
+        // Live toggle Off -> Subtle -> Off -> Subtle -> Off on the same chain.
+        let off_1 = run_sdr(&mut chain, RemasterLightingMode::Off, PresentationCrtMode::Off);
+        assert!(
+            chain.remaster_targets.is_none(),
+            "Off mode must not allocate remaster intermediate targets"
+        );
+        let subtle_1 = run_sdr(&mut chain, RemasterLightingMode::Subtle, PresentationCrtMode::Off);
+        assert!(
+            chain.remaster_targets.is_some(),
+            "Subtle mode allocates remaster intermediate targets"
+        );
+        let off_2 = run_sdr(&mut chain, RemasterLightingMode::Off, PresentationCrtMode::Off);
+        assert!(
+            chain.remaster_targets.is_none(),
+            "toggling Subtle -> Off must immediately release remaster intermediate targets"
+        );
+        let subtle_2 = run_sdr(&mut chain, RemasterLightingMode::Subtle, PresentationCrtMode::Off);
+        assert!(chain.remaster_targets.is_some());
+        let off_3 = run_sdr(&mut chain, RemasterLightingMode::Off, PresentationCrtMode::Off);
+        assert!(
+            chain.remaster_targets.is_none(),
+            "subsequent Subtle -> Off toggle must release remaster intermediate targets"
+        );
+        assert_eq!(off_1, src_rgba);
+        assert_eq!(off_1, off_2);
+        assert_eq!(off_1, off_3);
+        assert_eq!(subtle_1, subtle_2);
+        assert_ne!(subtle_1, off_1);
+
+        // Composing Subtle + CRT (both Scanlines and StudioMonitor) runs cleanly
+        // in linear space without double gamma, and toggling back to Off frees
+        // remaster_targets.
+        let subtle_crt = run_sdr(
+            &mut chain,
+            RemasterLightingMode::Subtle,
+            PresentationCrtMode::Scanlines,
+        );
+        assert_ne!(subtle_crt, subtle_1);
+        let subtle_studio = run_sdr(
+            &mut chain,
+            RemasterLightingMode::Subtle,
+            PresentationCrtMode::StudioMonitor,
+        );
+        assert!(chain.remaster_targets.is_some());
+        let studio_only = run_sdr(
+            &mut chain,
+            RemasterLightingMode::Off,
+            PresentationCrtMode::StudioMonitor,
+        );
+        assert!(
+            chain.remaster_targets.is_none(),
+            "disabling RemasterLighting while StudioMonitor CRT remains on must free remaster_targets"
+        );
+        assert_ne!(subtle_studio, studio_only);
+        assert_eq!(
+            &subtle_studio[0..4],
+            &[0, 0, 0, 255],
+            "Subtle + StudioMonitor CRT must preserve exact black at corner"
+        );
+
+        // HDR Rgba16Float path: zero NaN/Inf across all pixels, black stays 0.0,
+        // highlight exceeds SDR 1.0 cleanly.
+        let hdr_pitch = (w * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let hdr_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(hdr_pitch) * u64::from(h),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let hdr_cfg = PostProcessConfig {
+            anti_aliasing: PresentationAntiAliasing::Off,
+            hdr: PresentationHdrMode::Auto,
+            remaster_lighting: RemasterLightingMode::Subtle,
+            ..PostProcessConfig::default()
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        chain.encode_for_format(
+            &mut encoder,
+            &hdr_target.create_view(&Default::default()),
+            wgpu::TextureFormat::Rgba16Float,
+            vp,
+            hdr_cfg,
+            PostOutputEncoding::HdrScRgbLinear,
+        );
+        encoder.copy_texture_to_buffer(
+            hdr_target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &hdr_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(hdr_pitch),
+                    rows_per_image: Some(h),
+                },
+            },
+            hdr_target.size(),
+        );
+        let sub = queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        hdr_buf
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(sub),
+                timeout: Some(timeout),
+            })
+            .unwrap();
+        rx.recv_timeout(timeout).unwrap().unwrap();
+        let data = hdr_buf.slice(..).get_mapped_range().unwrap();
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * hdr_pitch as usize + x * 8;
+                for ch in 0..4 {
+                    let bits = u16::from_le_bytes([data[off + ch * 2], data[off + ch * 2 + 1]]);
+                    let val = f16_bits_to_f32(bits);
+                    assert!(
+                        val.is_finite() && val >= 0.0,
+                        "non-finite or negative f16 at ({x},{y}) ch {ch}: {val} ({bits:#06x})"
+                    );
+                }
+            }
+        }
+        // Corner black (0, 0) stays exact 0.0; highlight center (16, 9) lifts > 1.0.
+        let black_r = f16_bits_to_f32(u16::from_le_bytes([data[0], data[1]]));
+        assert_eq!(black_r, 0.0, "HDR black must stay 0.0");
+        let hi_off = 9 * hdr_pitch as usize + 16 * 8;
+        let hi_r = f16_bits_to_f32(u16::from_le_bytes([data[hi_off], data[hi_off + 1]]));
+        assert!(
+            hi_r > 1.0 && hi_r.is_finite(),
+            "HDR highlight must lift > 1.0 finitely, got {hi_r}"
         );
     }
 }

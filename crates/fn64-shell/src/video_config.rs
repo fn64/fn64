@@ -453,6 +453,25 @@ impl HdrMode {
     }
 }
 
+/// Optional presentation-only remaster lighting pass (subtle screen-space
+/// contact shadows + soft highlight bloom). Strictly `Off` by default.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum RemasterLightingMode {
+    #[default]
+    Off,
+    Subtle,
+}
+
+impl RemasterLightingMode {
+    pub fn presentation(self) -> fn64_render_wgpu::RemasterLightingMode {
+        match self {
+            Self::Off => fn64_render_wgpu::RemasterLightingMode::Off,
+            Self::Subtle => fn64_render_wgpu::RemasterLightingMode::Subtle,
+        }
+    }
+}
+
 /// Explicit opt-in 120 Hz guarded 3D transform interpolation policy.
 ///
 /// Separate from [`FrameRateTarget`]: selecting `120 Hz` alone paces display
@@ -578,6 +597,7 @@ pub struct VideoConfig {
     pub crt: CrtMode,
     pub integer_scale: bool,
     pub hdr: HdrMode,
+    pub remaster_lighting: RemasterLightingMode,
     pub frame_rate: FrameRateTarget,
     pub motion_interpolation: MotionInterpolation,
     pub present_mode: PresentModePreference,
@@ -628,6 +648,9 @@ pub struct VideoConfig {
     /// Session override for `hdr`; never saved.
     #[serde(skip)]
     pub hdr_override: Option<HdrMode>,
+    /// Session override for `remaster_lighting`; never saved.
+    #[serde(skip)]
+    pub remaster_lighting_override: Option<RemasterLightingMode>,
     /// Session override for `frame_rate`; never saved.
     #[serde(skip)]
     pub frame_rate_override: Option<FrameRateTarget>,
@@ -687,6 +710,7 @@ impl Default for VideoConfig {
             crt: CrtMode::Off,
             integer_scale: false,
             hdr: HdrMode::Off,
+            remaster_lighting: RemasterLightingMode::Off,
             frame_rate: FrameRateTarget::Native,
             motion_interpolation: MotionInterpolation::Off,
             present_mode: PresentModePreference::Auto,
@@ -706,6 +730,7 @@ impl Default for VideoConfig {
             crt_override: None,
             integer_scale_override: None,
             hdr_override: None,
+            remaster_lighting_override: None,
             frame_rate_override: None,
             motion_interpolation_override: None,
             present_mode_override: None,
@@ -936,6 +961,16 @@ impl VideoConfig {
         self.hdr = hdr;
     }
 
+    pub fn effective_remaster_lighting(&self) -> RemasterLightingMode {
+        self.remaster_lighting_override
+            .unwrap_or(self.remaster_lighting)
+    }
+
+    pub fn set_remaster_lighting(&mut self, mode: RemasterLightingMode) {
+        self.remaster_lighting_override = None;
+        self.remaster_lighting = mode;
+    }
+
     pub fn effective_frame_rate(&self) -> FrameRateTarget {
         self.frame_rate_override.unwrap_or(self.frame_rate)
     }
@@ -1003,6 +1038,7 @@ impl VideoConfig {
             crt: self.effective_crt().presentation(),
             integer_scale: self.effective_integer_scale(),
             hdr: self.effective_hdr().presentation(),
+            remaster_lighting: self.effective_remaster_lighting().presentation(),
         }
     }
 
@@ -1150,6 +1186,9 @@ impl VideoConfig {
                         }
                         if let Some(hdr) = file.video.hdr {
                             config.hdr = hdr;
+                        }
+                        if let Some(remaster_lighting) = file.video.remaster_lighting {
+                            config.remaster_lighting = remaster_lighting;
                         }
                         if let Some(frame_rate) = file.video.frame_rate {
                             config.frame_rate = frame_rate;
@@ -1305,6 +1344,10 @@ impl VideoConfig {
         video_table.insert(
             "hdr".into(),
             toml::Value::try_from(self.hdr).expect("serialize hdr"),
+        );
+        video_table.insert(
+            "remaster-lighting".into(),
+            toml::Value::try_from(self.remaster_lighting).expect("serialize remaster_lighting"),
         );
         video_table.insert(
             "frame-rate".into(),
@@ -1532,6 +1575,7 @@ mod tests {
             crt: CrtMode::ApertureGrille,
             integer_scale: true,
             hdr: HdrMode::Auto,
+            remaster_lighting: RemasterLightingMode::Subtle,
             frame_rate: FrameRateTarget::Hz120,
             motion_interpolation: MotionInterpolation::Guarded3d,
             present_mode: PresentModePreference::Mailbox,
@@ -1551,6 +1595,7 @@ mod tests {
             crt_override: None,
             integer_scale_override: None,
             hdr_override: None,
+            remaster_lighting_override: None,
             frame_rate_override: None,
             motion_interpolation_override: None,
             present_mode_override: None,
@@ -1579,6 +1624,7 @@ mod tests {
         assert_eq!(back.crt, CrtMode::ApertureGrille);
         assert!(back.integer_scale);
         assert_eq!(back.hdr, HdrMode::Auto);
+        assert_eq!(back.remaster_lighting, RemasterLightingMode::Subtle);
         assert_eq!(back.frame_rate, FrameRateTarget::Hz120);
         assert_eq!(back.motion_interpolation, MotionInterpolation::Guarded3d);
         assert_eq!(back.present_mode, PresentModePreference::Mailbox);
@@ -1599,6 +1645,7 @@ mod tests {
         assert!(text.contains("crt = \"aperture-grille\""), "{text}");
         assert!(text.contains("integer_scale = true"), "{text}");
         assert!(text.contains("hdr = \"auto\""), "{text}");
+        assert!(text.contains("remaster_lighting = \"subtle\""), "{text}");
         assert!(text.contains("frame_rate = \"120hz\""), "{text}");
         let legacy: VideoConfig = toml::from_str("[game_resolutions]\ntest-game = \"8x\"\n")
             .expect("legacy 8x config downgrades cleanly to 4x");
@@ -1773,6 +1820,7 @@ mod tests {
         assert_eq!(back.upscale_style, UpscaleStyle::CrispHd);
         assert_eq!(back.sprite_filter, SpriteFilter::EdgeSmooth);
         assert_eq!(back.anti_aliasing, AntiAliasing::Fxaa);
+        assert_eq!(back.remaster_lighting, RemasterLightingMode::Off);
     }
 
     #[test]

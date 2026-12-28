@@ -1918,6 +1918,7 @@ mod game {
             video.crt_override = session_video.crt;
             video.integer_scale_override = session_video.integer_scale;
             video.hdr_override = session_video.hdr;
+            video.remaster_lighting_override = session_video.remaster_lighting;
             video.frame_rate_override = session_video.frame_rate;
             video.motion_interpolation_override = session_video.motion_interpolation;
             video.present_mode_override = session_video.present_mode;

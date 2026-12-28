@@ -216,9 +216,14 @@ Measurements live in the
   `post_vi_deblur.wgsl` on native 1× fields without CPU bypass so 2×/4×
   MSAA edges are never re-sharpened), luma-edge FXAA
   (`post_fxaa.wgsl`), analytic-box / Sharp / Smooth viewport resampling
-  with optional integer scaling (`post_present.wgsl`), optional CRT
-  scanlines / aperture-grille / Studio Monitor CRT phosphor preset
-  (`post_crt.wgsl`), and SDR/HDR
+  with optional integer scaling (`post_present.wgsl`), optional remaster
+  lighting (`RemasterLightingMode::Off` by default, or `Subtle`: half-res
+  separable 9-tap Gaussian soft highlight bloom above a 0.82 soft-knee
+  threshold in `post_remaster_bloom.wgsl` plus luminance/edge-aware
+  screen-space contact-shadow grounding strictly below highlight thresholds in
+  `post_remaster_lighting.wgsl`, live-toggleable and skipped completely when
+  `Off`), optional CRT scanlines / aperture-grille / Studio Monitor CRT
+  phosphor preset (`post_crt.wgsl`), and SDR/HDR
   surface output transfer (scRGB linear, BT.2100 PQ, or extended sRGB,
   with linear-light offscreen sRGB UI composition in `post_hdr_overlay.wgsl`
   and 1.5× game highlight lift while UI white stays at SDR reference).

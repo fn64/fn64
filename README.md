@@ -211,8 +211,13 @@ to the largest whole-number multiple of the source field height that fits the
 window, falling back to the normal aspect fit when 1× does not fit.
 **HDR output** (**Auto** or **Off**) uses an HDR display surface when supported
 (lifting bright game highlights up to 1.5× while keeping the settings UI at
-standard brightness) and falls back to SDR otherwise. All of these are
-presentation-only and never alter guest memory or simulation state.
+standard brightness) and falls back to SDR otherwise. **Remaster lighting**
+(**Off** by default, or **Subtle**) adds optional presentation-only subtle
+screen-space contact-shadow depth grounding below highlight thresholds and soft
+highlight bloom (`> 0.82` luminance threshold with smooth knee), live-toggleable
+at runtime with no passes and no intermediate textures when **Off**
+(bit-identical to baseline). All of these are presentation-only and never alter
+guest memory or simulation state.
 A single launch accepts `--sprite-filter off|smooth|edge-smooth|smart-2d`
 (`smart-2d` / `smart2d` applies edge-aware pixel-art upscaling strictly to 2D
 texture-rectangle HUD, fonts, and sprites at 2×/4× while leaving 3D perspective
@@ -221,8 +226,9 @@ geometry untouched),
 `--texture-filter authentic|nearest|bilinear`, `--color-32bit off|auto|on`,
 `--geometry-precision standard|high-precision`, `--msaa off|4x`,
 `--anti-aliasing off|fxaa`, `--vi-deblur true|false`,
-`--crt off|scanlines|aperture-grille|studio-monitor`, `--integer-scale true|false`, and
-`--hdr off|auto`, or the matching keys under `[video]` in `fn64.toml`.
+`--crt off|scanlines|aperture-grille|studio-monitor`, `--integer-scale true|false`,
+`--hdr off|auto`, and `--remaster-lighting off|subtle`, or the matching keys
+under `[video]` in `fn64.toml`.
 `--frame-rate native|60hz|120hz` (or `[video] frame-rate`) configures the
 presentation-only `FrameRateTarget` transform-interpolation hook target in
 `fn64-render-wgpu`; no linked title supplies a `TransformInterpolationHook` and
@@ -453,7 +459,8 @@ demo-zoom-fill = false
 Commented-out settings are unset. The dump includes `input-overlay`,
 `render-scale`, `upscale-style`, `sprite-filter`, `anisotropic-filtering`,
 `texture-filter`, `color-32bit`, `geometry-precision`, `msaa`, `anti-aliasing`,
-`vi-deblur`, `crt`, `integer-scale`, `hdr`, and `frame-rate` only when set on
+`vi-deblur`, `crt`, `integer-scale`, `hdr`, `remaster-lighting`, and
+`frame-rate` only when set on
 the command line or in `fn64.toml`.
 Otherwise the saved video settings apply.
 For example, `--render-scale 2x` adds `render-scale = "2x"` under `[video]`.
