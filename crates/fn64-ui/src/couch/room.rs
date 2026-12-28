@@ -1,16 +1,24 @@
 //! De-boxed Active 4P Online Room and shared room chat/notice controls.
+//!
+//! Generates privacy-preserving shareable links (`https://fn64.app/join/<CODE>#key=<KEY>`
+//! or `fn64://join/<CODE>#key=<KEY>&relay=...`, never `?key=`), registers every
+//! interactive lobby control with [`FocusZone`] / [`FocusGraph`], and renders
+//! single-device-pure dynamic glyphs via [`InputGlyphSet`].
 
 use egui::{CornerRadius, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::cover::{cover_art, paint_cover};
+use super::focus::{FocusGraph, FocusZone, FocusZoneId};
+use super::glyphs::{paint_glyph_cap, UiAction};
 use super::model::{
-    ChatLine, CouchCommand, LinkQuality, MemberGame, RoomInfo, RoomMember, RoomNotice, RoomPhase,
+    ChatLine, CouchCommand, InputGlyphSet, LinkQuality, MemberGame, RoomInfo, RoomMember,
+    RoomNotice, RoomPhase, PRODUCTION_RELAY_URL,
     VoiceModeChoice, VoiceState,
 };
 use super::theme::{
     display_font, mono_medium, mono_semibold, ui_medium, ui_regular, ui_semibold, ALERT, AMBER, BUILDING, EMERALD,
-    HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED,
-    TEXT_SECONDARY,
+    CANVAS, FOCUS_RING, HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT,
+    TEXT_MUTED, TEXT_SECONDARY,
 };
 use super::widgets::{keycap, primary_button, secondary_button, status_dot};
 
@@ -20,10 +28,68 @@ const LOBBY_CHAT_HEIGHT: f32 = 220.0;
 const GOOD_PING_MS: u32 = 90;
 const FAIR_PING_MS: u32 = 180;
 
+/// Format a shareable room invite link with fragment-only secret privacy
+/// (`#key=` NEVER `?key=`).
+///
+/// Uses `https://fn64.app/join/<CODE>#key=<KEY>` for the default relay
+/// (normalizing optional `:443` port and trailing `/`) and
+/// `fn64://join/<CODE>#key=<KEY>&relay=<encoded>` for custom/local relays.
+pub fn format_shareable_room_link(
+    code: &str,
+    join_key: Option<&str>,
+    relay_url: Option<&str>,
+) -> String {
+    let code = code.trim().to_ascii_uppercase();
+    let custom_relay = relay_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty() && !is_default_production_relay(url));
+    let mut link = if custom_relay.is_some() {
+        format!("fn64://join/{code}")
+    } else {
+        format!("https://fn64.app/join/{code}")
+    };
+    let mut first = true;
+    if let Some(key) = join_key.map(str::trim).filter(|k| !k.is_empty()) {
+        link.push('#');
+        link.push_str("key=");
+        link.push_str(key);
+        first = false;
+    }
+    if let Some(relay) = custom_relay {
+        link.push(if first { '#' } else { '&' });
+        link.push_str("relay=");
+        link.push_str(&percent_encode_component(relay));
+    }
+    link
+}
+
+fn is_default_production_relay(url: &str) -> bool {
+    let trimmed = url.trim().trim_end_matches('/');
+    trimmed.eq_ignore_ascii_case(PRODUCTION_RELAY_URL)
+        || trimmed.eq_ignore_ascii_case("wss://relay.fn64.app:443")
+}
+
+fn percent_encode_component(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        let unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        if unreserved {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[(byte >> 4) as usize]));
+            out.push(char::from(HEX[(byte & 0x0F) as usize]));
+        }
+    }
+    out
+}
+
 pub(super) fn link_indicator(ui: &mut Ui, link: LinkQuality) {
     let dot_color = match link.ping_ms {
         ..=GOOD_PING_MS => READY,
-        ..=FAIR_PING_MS => BUILDING,
+        91..=FAIR_PING_MS => BUILDING,
         _ => ALERT,
     };
     let text = format!("Delay {} ms · Ping {} ms", link.delay_ms, link.ping_ms);
@@ -107,7 +173,7 @@ pub(super) fn chat_composer(
     enabled: bool,
     input: &mut String,
     commands: &mut Vec<CouchCommand>,
-) {
+) -> egui::Response {
     let field = ui.add_enabled(
         enabled,
         egui::TextEdit::singleline(input)
@@ -124,30 +190,43 @@ pub(super) fn chat_composer(
         }
         field.request_focus();
     }
+    field
 }
 
-/// De-boxed Full-Stage Active 4P Online Room (Comp `03`):
+/// De-boxed Full-Stage Active 4P Online Room:
 /// 4 spacious horizontal seat tiles (`P1–P4`), hero 6-char room code +
 /// `Copy Room Link`, non-boxed Room Chat rail, and Match Setup + `Start Match`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_lobby(
     ui: &mut Ui,
     room: &RoomInfo<'_>,
     chat: &[ChatLine<'_>],
     chat_input: &mut String,
+    relay_url: &str,
+    glyph_set: InputGlyphSet,
+    focus: &mut FocusGraph,
     commands: &mut Vec<CouchCommand>,
 ) -> bool {
     let mut ptt_held = false;
+    let mut zone = FocusZone::new(FocusZoneId("room.lobby"));
+
     if let Some(notice) = room.notice {
         notice_card(ui, notice);
         ui.add_space(10.0);
     }
+
+    let preview_link = format_shareable_room_link(
+        room.code,
+        None,
+        (!relay_url.trim().is_empty()).then_some(relay_url),
+    );
 
     // 1. De-boxed Room Header: Game cover + title + readiness left, Code + actions right.
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 14.0;
         let game_title = room.game.unwrap_or("Room Lobby");
         let (thumb_rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
-        paint_cover(ui.painter(), thumb_rect, cover_art("", game_title), game_title);
+        paint_cover(ui.painter(), thumb_rect, cover_art("", game_title), "");
 
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
@@ -171,8 +250,16 @@ pub(super) fn draw_lobby(
                         );
                     }
                 }
-                if room.phase == RoomPhase::Lobby && room.start_block.is_none() && room.game.is_some()
-                {
+                let phase_pill = match room.phase {
+                    RoomPhase::Lobby if room.start_block.is_none() && room.game.is_some() => {
+                        Some(("Ready to Start", READY))
+                    }
+                    RoomPhase::Preparing => Some(("Preparing Match…", BUILDING)),
+                    RoomPhase::Playing => Some(("Match Live", READY)),
+                    RoomPhase::OthersPlaying => Some(("Spectating", TEXT_SECONDARY)),
+                    _ => None,
+                };
+                if let Some((label, dot_color)) = phase_pill {
                     egui::Frame::new()
                         .fill(SURFACE_ELEVATED)
                         .stroke(Stroke::new(1.0, HAIRLINE))
@@ -181,9 +268,9 @@ pub(super) fn draw_lobby(
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
-                                status_dot(ui, READY);
+                                status_dot(ui, dot_color);
                                 ui.label(
-                                    RichText::new("Ready to Start")
+                                    RichText::new(label)
                                         .font(ui_medium(12.0))
                                         .color(TEXT_SECONDARY),
                                 );
@@ -198,10 +285,16 @@ pub(super) fn draw_lobby(
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if secondary_button(ui, "Leave Room").clicked() {
+            let leave_btn = secondary_button(ui, "Leave Room");
+            zone.register(leave_btn.id);
+            if leave_btn.clicked() {
                 commands.push(CouchCommand::LeaveRoom);
             }
-            if secondary_button(ui, "Copy Room Link").clicked() {
+            let copy_btn = secondary_button(ui, "Copy Room Link").on_hover_text(format!(
+                "Copies shareable link ({preview_link}) — private key stays in #key= fragment."
+            ));
+            zone.register(copy_btn.id);
+            if copy_btn.clicked() {
                 commands.push(CouchCommand::CopyRoomLink);
             }
             // Emit code then "Code" inside the right-to-left header so the badge
@@ -248,8 +341,10 @@ pub(super) fn draw_lobby(
             for port in row_start..(row_start + cols).min(5) {
                 let port = port as u8;
                 match room.members.iter().find(|member| member.seat == Some(port)) {
-                    Some(member) => draw_seat_tile(ui, tile_w, port, room, member, commands),
-                    None => draw_empty_seat_tile(ui, tile_w, port, room, commands),
+                    Some(member) => {
+                        draw_seat_tile(ui, tile_w, port, room, member, &mut zone, commands)
+                    }
+                    None => draw_empty_seat_tile(ui, tile_w, port, room, &mut zone, commands),
                 }
             }
         });
@@ -280,18 +375,36 @@ pub(super) fn draw_lobby(
             ui.spacing_mut().item_spacing.x = split_gap;
             ui.vertical(|ui| {
                 ui.set_width(left_w);
-                draw_room_chat_stage(ui, chat, chat_input, commands);
+                draw_room_chat_stage(ui, chat, chat_input, &mut zone, commands);
             });
             ui.vertical(|ui| {
                 ui.set_width(right_w);
-                draw_match_setup_column(ui, room, seated_count, &spectators, commands);
+                draw_match_setup_column(
+                    ui,
+                    room,
+                    seated_count,
+                    &spectators,
+                    glyph_set,
+                    &mut zone,
+                    commands,
+                );
             });
         });
     } else {
-        draw_match_setup_column(ui, room, seated_count, &spectators, commands);
+        draw_match_setup_column(
+            ui,
+            room,
+            seated_count,
+            &spectators,
+            glyph_set,
+            &mut zone,
+            commands,
+        );
         ui.add_space(12.0);
-        draw_room_chat_stage(ui, chat, chat_input, commands);
+        draw_room_chat_stage(ui, chat, chat_input, &mut zone, commands);
     }
+
+    focus.register_zone(zone);
     ptt_held
 }
 
@@ -412,6 +525,7 @@ fn draw_seat_tile(
     port: u8,
     room: &RoomInfo<'_>,
     member: &RoomMember<'_>,
+    zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
     // Frame adds 2×14 inner margin + 2×1 stroke = 30 px total horizontal overhead.
@@ -422,8 +536,6 @@ fn draw_seat_tile(
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
-            // Explicit vertical layout so seat rows stack top-to-bottom even
-            // when called inside the 4-column `horizontal_top` grid.
             ui.vertical(|ui| {
                 ui.set_width(inner_w);
                 ui.set_min_height(112.0);
@@ -489,16 +601,22 @@ fn draw_seat_tile(
                 }
 
                 member_voice(ui, room, member, commands);
-                // Lobby seat controls (real shipped actions only — zero fake #1253 controls).
+                // Lobby seat controls (real shipped actions only).
                 if room.phase == RoomPhase::Lobby {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
-                        if member.me && member.seat.is_some() && ui.small_button("Watch").clicked() {
-                            commands.push(CouchCommand::RequestSeat { seat: None });
+                        if member.me && member.seat.is_some() {
+                            let watch = ui.small_button("Watch");
+                            zone.register(watch.id);
+                            if watch.clicked() {
+                                commands.push(CouchCommand::RequestSeat { seat: None });
+                            }
                         }
                         if room.is_host && !member.me {
                             for seat in (1..=4).filter(|&p| member.seat != Some(p)) {
-                                if ui.small_button(format!("→ P{seat}")).clicked() {
+                                let assign = ui.small_button(format!("→ P{seat}"));
+                                zone.register(assign.id);
+                                if assign.clicked() {
                                     commands.push(CouchCommand::AssignSeat {
                                         member: member.id,
                                         seat: Some(seat),
@@ -517,6 +635,7 @@ fn draw_empty_seat_tile(
     width: f32,
     port: u8,
     room: &RoomInfo<'_>,
+    zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
     // Frame adds 2×14 inner margin + 2×1 stroke = 30 px total horizontal overhead.
@@ -547,10 +666,12 @@ fn draw_empty_seat_tile(
                         .font(display_font(17.0))
                         .color(TEXT_MUTED),
                 );
-                if room.phase == RoomPhase::Lobby
-                    && ui.small_button(format!("Sit in P{port}")).clicked()
-                {
-                    commands.push(CouchCommand::RequestSeat { seat: Some(port) });
+                if room.phase == RoomPhase::Lobby {
+                    let sit = ui.small_button(format!("Sit in P{port}"));
+                    zone.register(sit.id);
+                    if sit.clicked() {
+                        commands.push(CouchCommand::RequestSeat { seat: Some(port) });
+                    }
                 }
             });
         });
@@ -560,6 +681,7 @@ fn draw_room_chat_stage(
     ui: &mut Ui,
     chat: &[ChatLine<'_>],
     chat_input: &mut String,
+    zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
     ui.label(
@@ -578,14 +700,18 @@ fn draw_room_chat_stage(
         chat_lines(ui, "fn64-lobby-chat", chat, LOBBY_CHAT_HEIGHT);
     }
     ui.add_space(10.0);
-    chat_composer(ui, true, chat_input, commands);
+    let field = chat_composer(ui, true, chat_input, commands);
+    zone.register_text_edit(field.id, true);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_match_setup_column(
     ui: &mut Ui,
     room: &RoomInfo<'_>,
     seated_count: usize,
     spectators: &[&RoomMember<'_>],
+    glyph_set: InputGlyphSet,
+    zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
     ui.horizontal(|ui| {
@@ -659,7 +785,9 @@ fn draw_match_setup_column(
                 }
                 if room.phase == RoomPhase::Lobby && room.is_host && !member.me {
                     for seat in 1..=4 {
-                        if ui.small_button(format!("→ P{seat}")).clicked() {
+                        let assign = ui.small_button(format!("→ P{seat}"));
+                        zone.register(assign.id);
+                        if assign.clicked() {
                             commands.push(CouchCommand::AssignSeat {
                                 member: member.id,
                                 seat: Some(seat),
@@ -672,10 +800,16 @@ fn draw_match_setup_column(
         ui.add_space(10.0);
     }
 
-    match_controls(ui, room, commands);
+    match_controls(ui, room, glyph_set, zone, commands);
 }
 
-fn match_controls(ui: &mut Ui, room: &RoomInfo<'_>, commands: &mut Vec<CouchCommand>) {
+fn match_controls(
+    ui: &mut Ui,
+    room: &RoomInfo<'_>,
+    glyph_set: InputGlyphSet,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
     let waiting = |ui: &mut Ui, text: &str| {
         ui.label(
             RichText::new(text)
@@ -693,21 +827,34 @@ fn match_controls(ui: &mut Ui, room: &RoomInfo<'_>, commands: &mut Vec<CouchComm
                 );
                 ui.add_space(6.0);
             }
-            let start = ui.add_enabled_ui(room.start_block.is_none(), |ui| {
+            let can_start = room.start_block.is_none();
+            let start = ui.add_enabled_ui(can_start, |ui| {
                 ui.add_sized(
                     Vec2::new(ui.available_width(), 40.0),
                     egui::Button::new(
                         RichText::new("Start Match")
                             .font(ui_semibold(14.5))
-                            .color(super::theme::CANVAS),
+                            .color(CANVAS),
                     )
-                    .fill(super::theme::FOCUS_RING)
+                    .fill(FOCUS_RING)
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(10)),
                 )
             });
+            zone.register_enabled(start.inner.id, can_start);
             if start.inner.clicked() {
                 commands.push(CouchCommand::StartMatch);
+            }
+            if can_start {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    paint_glyph_cap(ui, glyph_set, UiAction::Select);
+                    ui.label(
+                        RichText::new("Launch match for all seated players")
+                            .font(ui_regular(11.5))
+                            .color(TEXT_MUTED),
+                    );
+                });
             }
         }
         RoomPhase::Lobby => waiting(ui, "Waiting for the host to start."),
@@ -723,9 +870,42 @@ fn match_controls(ui: &mut Ui, room: &RoomInfo<'_>, commands: &mut Vec<CouchComm
         };
         if shown {
             ui.add_space(8.0);
-            if primary_button(ui, label).clicked() {
+            let btn = primary_button(ui, label);
+            zone.register(btn.id);
+            if btn.clicked() {
                 commands.push(CouchCommand::EndMatch);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shareable_room_link_uses_fragment_keys_and_never_emits_query_keys() {
+        assert_eq!(
+            format_shareable_room_link("k7m4p2", None, None),
+            "https://fn64.app/join/K7M4P2"
+        );
+        assert_eq!(
+            format_shareable_room_link("K7M4P2", Some("9f2a"), Some(PRODUCTION_RELAY_URL)),
+            "https://fn64.app/join/K7M4P2#key=9f2a"
+        );
+        assert_eq!(
+            format_shareable_room_link("K7M4P2", Some("9f2a"), Some("wss://relay.fn64.app:443/")),
+            "https://fn64.app/join/K7M4P2#key=9f2a"
+        );
+        let custom = format_shareable_room_link(
+            "K7M4P2",
+            Some("9f2a"),
+            Some("wss://relay.example.com"),
+        );
+        assert_eq!(
+            custom,
+            "fn64://join/K7M4P2#key=9f2a&relay=wss%3A%2F%2Frelay.example.com"
+        );
+        assert!(!custom.contains("?key="));
     }
 }

@@ -103,6 +103,7 @@ def build_info_plist(
         "CFBundleShortVersionString": short_version,
         "CFBundleURLTypes": [
             {
+                "CFBundleTypeRole": "Viewer",
                 "CFBundleURLName": f"{BUNDLE_ID}.url",
                 "CFBundleURLSchemes": ["fn64"],
             }

@@ -459,30 +459,21 @@ pub fn evaluate_invite_preflight(input: &InvitePreflightInput) -> InvitePrefligh
             PreflightCheckKind::LocalRom,
             format!("Exact local ROM match for {title} ({sha256_prefix}…); no ROM bytes sent."),
         ),
-        LocalRomPreflight::DifferentVersion {
-            title,
-            expected_sha256_prefix,
-        } => PreflightCheck::fail(
-            PreflightCheckKind::LocalRom,
-            format!(
-                "Different revision of {title} in local library (room expects SHA-256 {expected_sha256_prefix}…)."
-            ),
-            format!(
-                "Add the exact matching ROM revision ({expected_sha256_prefix}…) to your Library; fn64 never transfers ROM files."
-            ),
-        ),
-        LocalRomPreflight::Missing {
-            title,
-            expected_sha256_prefix,
-        } => PreflightCheck::fail(
-            PreflightCheckKind::LocalRom,
-            format!(
-                "{title} ({expected_sha256_prefix}…) was not found in your local library."
-            ),
-            format!(
-                "Drop your own copy of {title} (.z64/.n64/.v64) into Library before joining."
-            ),
-        ),
+        LocalRomPreflight::DifferentVersion { .. } | LocalRomPreflight::Missing { .. } => {
+            let guidance = rom_mismatch_guidance(&input.rom)
+                .expect("mismatch or missing ROM always yields guidance");
+            PreflightCheck::fail(
+                PreflightCheckKind::LocalRom,
+                format!(
+                    "{} (room expects SHA-256 {}…).",
+                    guidance.headline, guidance.expected_sha256_prefix
+                ),
+                format!(
+                    "{} Next step: {}",
+                    guidance.explanation, guidance.action_label
+                ),
+            )
+        }
     };
     checks.push(rom_check);
 
@@ -885,17 +876,131 @@ pub fn preflight_from_room_view(
     report
 }
 
-/// Parse an invite code or room link (`fn64://room/CODE?key=...&relay=...`) and
-/// resolve the effective relay URL against `default_relay_url`.
+/// Plain-English guidance surfaced in the Join Modal whenever a local ROM is
+/// missing or does not match the room host's normalized SHA-256 revision.
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RomMismatchGuidance {
+    pub headline: String,
+    pub explanation: String,
+    pub action_label: &'static str,
+    pub expected_sha256_prefix: String,
+}
+
+/// Produce plain-English guidance for missing or mismatched ROMs during invite
+/// preflight; returns `None` when the ROM matches or is still pending connect.
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+pub fn rom_mismatch_guidance(rom: &LocalRomPreflight) -> Option<RomMismatchGuidance> {
+    match rom {
+        LocalRomPreflight::PendingHostSelection | LocalRomPreflight::Matched { .. } => None,
+        LocalRomPreflight::DifferentVersion {
+            title,
+            expected_sha256_prefix,
+        } => Some(RomMismatchGuidance {
+            headline: format!("Different revision of {title}"),
+            explanation: format!(
+                "Your copy of {title} has a different regional or revision checksum than the host's copy (expected SHA-256 {expected_sha256_prefix}…). Online play requires an exact match, and fn64 never transfers ROM files."
+            ),
+            action_label: "Locate Matching ROM…",
+            expected_sha256_prefix: expected_sha256_prefix.clone(),
+        }),
+        LocalRomPreflight::Missing {
+            title,
+            expected_sha256_prefix,
+        } => Some(RomMismatchGuidance {
+            headline: format!("{title} not found in Library"),
+            explanation: format!(
+                "Add your own copy of {title} (.z64, .n64, or .v64 matching SHA-256 {expected_sha256_prefix}…) to your local library before joining. fn64 never downloads or shares ROM files."
+            ),
+            action_label: "Locate ROM…",
+            expected_sha256_prefix: expected_sha256_prefix.clone(),
+        }),
+    }
+}
+
+/// Structured result of parsing a CLI argument, pasted link, or OS `fn64://join/...`
+/// deep link before opening the Join Online Room modal.
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedInviteHandoff {
+    pub invite: Invite,
+    pub relay_url: String,
+    pub relay_host: Option<String>,
+    pub is_custom_relay: bool,
+    pub requires_custom_relay_confirmation: bool,
+    pub canonical_link: String,
+}
+
+/// Format a privacy-preserving shareable link (`#key=` fragment only, never `?key=`).
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+pub fn shareable_invite_link(invite: &Invite) -> String {
+    invite.link()
+}
+
+/// Parse an invite code or room link (`https://fn64.app/join/...`,
+/// `fn64://join/...`, legacy `fn64://room/...`, or bare 6-char code) and
+/// resolve the effective relay URL against `default_relay_url`.
+#[cfg(test)]
 pub fn parse_invite_target(raw: &str, default_relay_url: &str) -> Result<(Invite, String), String> {
-    let invite = Invite::parse(raw)
-        .ok_or_else(|| "That is not a valid room code or fn64://room/ invite link.".to_owned())?;
-    let relay = invite
+    let handoff = parse_cli_or_deep_link_invite(raw, default_relay_url)?;
+    Ok((handoff.invite, handoff.relay_url))
+}
+
+/// Parse a CLI `--room-invite` argument, pasted chat text, or OS `fn64://join/...`
+/// deep link through the hardened [`Invite::parse`] validator, returning relay
+/// trust metadata (`is_custom_relay` / `requires_custom_relay_confirmation`)
+/// and a fragment-only canonical link.
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+pub fn parse_cli_or_deep_link_invite(
+    raw: &str,
+    default_relay_url: &str,
+) -> Result<ParsedInviteHandoff, String> {
+    if raw.len() > fn64_net::room::Invite::parse_limit_bytes() {
+        return Err(
+            "Invite exceeds the 512-byte safety limit and was rejected before parsing.".to_owned(),
+        );
+    }
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://fn64.app/join/") || lower.starts_with("fn64://join/") {
+        // Inspect only the query substring before `#` so fragment links like
+        // `fn64://join/K7M4P2#relay=...&key=9f2a` remain valid.
+        let before_frag = lower.split('#').next().unwrap_or(&lower);
+        if let Some((_, query)) = before_frag.split_once('?') {
+            let has_query_key = query.split('&').any(|pair| {
+                pair.split_once('=').is_some_and(|(k, _)| k == "key") || pair == "key"
+            });
+            if has_query_key {
+                return Err(
+                    "Rejected invite link: private keys must use #key= fragment, never ?key= query."
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    let invite = Invite::parse(raw).ok_or_else(|| {
+        "That is not a valid 6-character room code or fn64 invite link (https://fn64.app/join/ or fn64://join/)."
+            .to_owned()
+    })?;
+    let relay_url = invite
         .relay_url
         .clone()
         .unwrap_or_else(|| default_relay_url.to_owned());
-    Ok((invite, relay))
+    let validated_relay = Invite::validate_relay_url(&relay_url).ok_or_else(|| {
+        "Relay URL must use wss:// (or ws:// strictly on localhost / 127.0.0.1 / [::1]) without embedded credentials."
+            .to_owned()
+    })?;
+    let is_custom_relay = invite.is_custom_relay_against(default_relay_url);
+    let relay_host = Invite::extract_relay_host(&validated_relay);
+    let canonical_link = shareable_invite_link(&invite);
+    Ok(ParsedInviteHandoff {
+        invite,
+        relay_url: validated_relay,
+        relay_host,
+        is_custom_relay,
+        requires_custom_relay_confirmation: is_custom_relay,
+        canonical_link,
+    })
 }
 
 /// Local-only mapping from a player's indexed normalized ROM SHA-256 to its
@@ -1913,5 +2018,91 @@ pub mod tests {
             room_command(&CouchCommand::RefreshVoiceInputDevices),
             Some(RoomCommand::Voice(VoiceCommand::RefreshInputDevices))
         );
+    }
+
+    #[test]
+    fn deep_link_handoff_validates_fragment_keys_custom_relay_gate_and_rom_guidance() {
+        let default_relay = "wss://relay.fn64.app";
+
+        // 1. Modern fn64://join/<CODE>#key=<KEY> handoff against default relay.
+        let native = parse_cli_or_deep_link_invite(
+            "fn64://join/K7M4P2#key=9f2a",
+            default_relay,
+        )
+        .unwrap();
+        assert_eq!(native.invite.code, "K7M4P2");
+        assert_eq!(native.invite.join_key.as_deref(), Some("9f2a"));
+        assert_eq!(native.relay_url, default_relay);
+        assert!(!native.is_custom_relay);
+        assert!(!native.requires_custom_relay_confirmation);
+        assert_eq!(native.canonical_link, "https://fn64.app/join/K7M4P2#key=9f2a");
+        assert!(!native.canonical_link.contains("?key="));
+
+        // 2. Non-default relay sets is_custom_relay & requires_custom_relay_confirmation.
+        let custom = parse_cli_or_deep_link_invite(
+            "fn64://join/K7M4P2#key=9f2a&relay=wss%3A%2F%2Fcustom.example.com",
+            default_relay,
+        )
+        .unwrap();
+        assert!(custom.is_custom_relay);
+        assert!(custom.requires_custom_relay_confirmation);
+        assert_eq!(custom.relay_host.as_deref(), Some("custom.example.com"));
+        assert!(!shareable_invite_link(&custom.invite).contains("?key="));
+
+        // 2b. Fragment ordering `#relay=...&key=...` is accepted cleanly while
+        // `?relay=...&key=...` in query is still rejected.
+        let relay_first = parse_cli_or_deep_link_invite(
+            "fn64://join/K7M4P2#relay=wss%3A%2F%2Fcustom.example.com&key=9f2a",
+            default_relay,
+        )
+        .unwrap();
+        assert_eq!(relay_first.invite.code, "K7M4P2");
+        assert_eq!(relay_first.invite.join_key.as_deref(), Some("9f2a"));
+        assert!(relay_first.is_custom_relay);
+        assert!(parse_cli_or_deep_link_invite(
+            "https://fn64.app/join/K7M4P2?relay=wss%3A%2F%2Frelay.fn64.app&key=9f2a",
+            default_relay,
+        )
+        .unwrap_err()
+        .contains("#key="));
+
+        // 3. Rejects ?key=, >512B input, non-loopback ws://, and prose words ("thanks!").
+        assert!(parse_cli_or_deep_link_invite(
+            "https://fn64.app/join/K7M4P2?key=9f2a",
+            default_relay,
+        )
+        .unwrap_err()
+        .contains("#key="));
+        assert!(parse_cli_or_deep_link_invite(&"A".repeat(513), default_relay)
+            .unwrap_err()
+            .contains("512-byte"));
+        assert!(parse_cli_or_deep_link_invite(
+            "fn64://join/K7M4P2#relay=ws%3A%2F%2Fevil.example%3A8787",
+            default_relay,
+        )
+        .is_err());
+        assert!(parse_cli_or_deep_link_invite("thanks!", default_relay).is_err());
+
+        // 4. Plain-English ROM mismatch & missing guidance.
+        assert_eq!(
+            rom_mismatch_guidance(&LocalRomPreflight::PendingHostSelection),
+            None
+        );
+        let diff = rom_mismatch_guidance(&LocalRomPreflight::DifferentVersion {
+            title: "Alpenglow GP".into(),
+            expected_sha256_prefix: "abcdef123456".into(),
+        })
+        .unwrap();
+        assert!(diff.headline.contains("Alpenglow GP"));
+        assert!(diff.explanation.contains("abcdef123456"));
+        assert!(diff.explanation.contains("never transfers ROM"));
+
+        let missing = rom_mismatch_guidance(&LocalRomPreflight::Missing {
+            title: "Starlight Harbor".into(),
+            expected_sha256_prefix: "112233445566".into(),
+        })
+        .unwrap();
+        assert!(missing.headline.contains("Starlight Harbor"));
+        assert_eq!(missing.action_label, "Locate ROM…");
     }
 }

@@ -17,7 +17,7 @@
 //! A file to boot is vetted here first, on a worker thread, so a file that
 //! cannot boot is reported in this window instead of killing the next process.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,9 +27,10 @@ use fn64_net::room::{
     RoomStatus, RoomTarget,
 };
 use fn64_ui::couch::{
-    BuildCenterUi, BuildQueueRow, BuildTrialUi, CouchCommand, CouchGame, CouchHomeSnapshot,
-    CouchPort, CouchUi, HomeTab, InvitePreflightUi, ModProfilePackageUi, ModProfilePreviewUi,
-    PortOccupant, PreflightCheckRow, PreflightCheckStatus, ThumbnailImage,
+    BuildCenterUi, BuildQueueRow, BuildTrialUi, ControllerFamily, ControllerPreset, CouchCommand,
+    CouchGame, CouchHomeSnapshot, CouchPort, CouchUi, FtueState, HomeTab, InputGlyphSet,
+    InvitePreflightUi, LivePadPreview, ModProfilePackageUi, ModProfilePreviewUi, PortOccupant,
+    PreflightCheckRow, PreflightCheckStatus, ThumbnailImage,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -45,16 +46,18 @@ use crate::cli::{ConfigLocation, Knobs};
 use crate::display_title::title_from_path;
 use crate::game_identity::LocalCoverImage;
 use crate::gamepad::Gamepads;
+use crate::input_map::InputConfig;
 use crate::present::Presenter;
 use crate::profile_paths::ProfilePaths;
+use crate::profile_state::ProfileState;
 use crate::relaunch::StartedBy;
 use crate::rom_shelf::{LibraryIndexer, ShelfRom};
 use crate::room_games::{KnownGames, ShellGames};
 use crate::room_ui::{
-    evaluate_invite_preflight, parse_invite_target, preflight_from_room_view, room_command,
-    BuildCompatInput, HostSavePolicyPreflight, InvitePreflightInput, InvitePreflightReport,
-    LocalRomPreflight, PortAvailabilityPreflight, PreflightStatus, RoomScreen,
-    SimulationSettingsPreflight,
+    evaluate_invite_preflight, parse_cli_or_deep_link_invite, preflight_from_room_view,
+    room_command, BuildCompatInput, HostSavePolicyPreflight, InvitePreflightInput,
+    InvitePreflightReport, LocalRomPreflight, ParsedInviteHandoff, PortAvailabilityPreflight,
+    PreflightStatus, RoomScreen, SimulationSettingsPreflight,
 };
 use crate::save_file::save_path_for_sha;
 use crate::save_lock::{in_use, IN_USE};
@@ -496,12 +499,21 @@ struct Vetting {
 
 struct RomDropApp {
     paths: ProfilePaths,
+    profile_state: ProfileState,
     native: AotManager,
     indexer: LibraryIndexer,
     proxy: EventLoopProxy<Wake>,
     couch: CouchUi,
     shelf: Vec<ShelfRom>,
     shelf_ids: Vec<String>,
+    continue_game_id: Option<String>,
+    ftue_visible: bool,
+    ftue_completed: bool,
+    auto_save_on_exit: bool,
+    join_modal_open: bool,
+    confirmed_custom_relays: HashSet<String>,
+    pending_custom_relay_confirmation: Option<String>,
+    pad_preview_config: InputConfig,
     covers: HashMap<String, LocalCoverImage>,
     library_indexing: bool,
     /// Shallow folder/file signature from the last started index pass so
@@ -539,8 +551,31 @@ struct RomDropApp {
 
 impl RomDropApp {
     fn finish(&mut self, event_loop: &ActiveEventLoop, outcome: Outcome) {
+        if let Outcome::Boot(ref boot) = outcome {
+            self.record_continue_playing(&boot.rom);
+        }
         end(&mut self.outcome, outcome);
         event_loop.exit();
+    }
+
+    fn record_continue_playing(&self, rom_path: &Path) {
+        let title = self
+            .shelf
+            .iter()
+            .find(|rom| rom.path == rom_path)
+            .map(|rom| rom.title.clone())
+            .unwrap_or_else(|| title_from_path(rom_path));
+        if let Err(error) =
+            self.profile_state
+                .record_game_played(rom_path, &title, self.auto_save_on_exit)
+        {
+            eprintln!("[fn64-shell] cannot record continue-playing recent: {error}");
+        }
+    }
+
+    fn refresh_continue_playing(&mut self) {
+        self.continue_game_id =
+            resolve_continue_game_id(&self.profile_state, &self.shelf, &self.shelf_ids);
     }
 
     fn request_redraw(&self) {
@@ -665,6 +700,7 @@ impl RomDropApp {
         self.last_index_signature = crate::rom_shelf::shallow_folder_signature(&self.paths);
         self.shelf = crate::rom_shelf::discover(&self.paths);
         self.shelf_ids = shelf_ids(&self.shelf);
+        self.refresh_continue_playing();
         self.native.shelve(crate::rom_shelf::build_candidates(&self.paths));
         self.native.recheck_ready_soon();
         self.library_indexing = true;
@@ -697,6 +733,7 @@ impl RomDropApp {
         self.shelf = snapshot.shelf;
         self.shelf_ids = shelf_ids(&self.shelf);
         self.covers = snapshot.covers;
+        self.refresh_continue_playing();
         if snapshot.auto_relinked > 0 {
             self.status = Some(format!(
                 "Relinked {} moved ROM(s) automatically.",
@@ -720,13 +757,17 @@ impl RomDropApp {
     fn run_invite_preflight(&mut self, raw_code: String) {
         self.error = None;
         self.status = None;
-        let (invite, relay_url) = match parse_invite_target(&raw_code, &self.relay_url) {
+        let handoff = match parse_cli_or_deep_link_invite(&raw_code, &self.relay_url) {
             Ok(parsed) => parsed,
             Err(error) => {
                 self.error = Some(error);
                 return;
             }
         };
+        self.pending_custom_relay_confirmation =
+            custom_relay_gate(&handoff, &self.confirmed_custom_relays);
+        let invite = handoff.invite;
+        let relay_url = handoff.relay_url;
         self.preflight_seq = self.preflight_seq.wrapping_add(1);
         let seq = self.preflight_seq;
         let invite_code = invite.code.clone();
@@ -1012,6 +1053,42 @@ impl RomDropApp {
                 };
                 self.run_invite_preflight(raw);
             }
+            CouchCommand::CompleteFtue | CouchCommand::SkipFtue => {
+                self.ftue_visible = false;
+                self.ftue_completed = true;
+                if let Err(error) = self.profile_state.set_ftue_completed(true) {
+                    self.error = Some(format!("Cannot save onboarding state: {error}"));
+                }
+            }
+            CouchCommand::SetAutoSaveEnabled(on) => {
+                self.auto_save_on_exit = on;
+                if let Err(error) = self.profile_state.set_auto_save_on_exit(on) {
+                    self.error = Some(format!("Cannot save auto-save preference: {error}"));
+                }
+            }
+            CouchCommand::OpenJoinModal => {
+                self.join_modal_open = true;
+                self.error = None;
+            }
+            CouchCommand::CloseJoinModal => {
+                self.join_modal_open = false;
+                self.pending_custom_relay_confirmation = None;
+            }
+            CouchCommand::ConfirmCustomRelay(host) => {
+                let normalized = host.trim().to_ascii_lowercase();
+                if !normalized.is_empty() {
+                    self.confirmed_custom_relays.insert(normalized.clone());
+                    if self
+                        .pending_custom_relay_confirmation
+                        .as_deref()
+                        .is_some_and(|pending| pending.eq_ignore_ascii_case(&normalized))
+                    {
+                        self.pending_custom_relay_confirmation = None;
+                    }
+                    self.error = None;
+                    self.status = Some(format!("Confirmed custom relay {host}."));
+                }
+            }
             CouchCommand::ConfirmJoinAfterPreflight { code } => {
                 let raw = match &self.invite_preflight {
                     Some(PreflightUiState::Ready { raw_code, report })
@@ -1021,18 +1098,33 @@ impl RomDropApp {
                     }
                     _ => code,
                 };
-                self.preflight_seq = self.preflight_seq.wrapping_add(1);
-                self.invite_preflight = None;
-                match Invite::parse(&raw) {
-                    Some(invite) => self.enter_room(RoomTarget::Join(invite)),
-                    None => {
-                        self.error = Some("That is not a room code or room link.".to_owned());
+                match should_allow_confirmed_join(
+                    &raw,
+                    &self.relay_url,
+                    &self.confirmed_custom_relays,
+                ) {
+                    Ok(handoff) => {
+                        self.preflight_seq = self.preflight_seq.wrapping_add(1);
+                        self.invite_preflight = None;
+                        self.join_modal_open = false;
+                        self.pending_custom_relay_confirmation = None;
+                        self.enter_room(RoomTarget::Join(handoff.invite));
+                    }
+                    Err(CustomRelayJoinError::UnconfirmedCustomRelay { host }) => {
+                        self.pending_custom_relay_confirmation = Some(host.clone());
+                        self.error = Some(format!(
+                            "Confirm custom relay {host} before joining this room."
+                        ));
+                    }
+                    Err(CustomRelayJoinError::InvalidInvite(error)) => {
+                        self.error = Some(error);
                     }
                 }
             }
             CouchCommand::DismissInvitePreflight => {
                 self.preflight_seq = self.preflight_seq.wrapping_add(1);
                 self.invite_preflight = None;
+                self.pending_custom_relay_confirmation = None;
             }
             CouchCommand::CopyRoomLink | CouchCommand::InvitePort { .. } => self.copy_invite(),
             CouchCommand::SetPlayerName(name) => {
@@ -1062,7 +1154,8 @@ impl RomDropApp {
         let trimmed = raw.trim();
         let Some(target) = accept_room_deep_link(trimmed) else {
             self.error = Some(
-                "Only fn64://room/ invite links can be opened here.".to_owned(),
+                "Only fn64://join/, https://fn64.app/join/, or fn64://room/ invite links can be opened here."
+                    .to_owned(),
             );
             return;
         };
@@ -1072,8 +1165,13 @@ impl RomDropApp {
             );
             return;
         }
+        self.ftue_visible = false;
+        self.join_modal_open = true;
         self.couch.select_home_tab(HomeTab::Multiplayer);
-        self.couch.set_join_code(&target);
+        let display_link = parse_cli_or_deep_link_invite(&target, &self.relay_url)
+            .map(|handoff| handoff.canonical_link)
+            .unwrap_or_else(|_| target.clone());
+        self.couch.set_join_code(&display_link);
         self.run_invite_preflight(target);
     }
 
@@ -1427,11 +1525,53 @@ impl RomDropApp {
                 already_approved: pending.preview.already_approved,
             }
         });
+        let (raw_stick_x, raw_stick_y) = self.gamepads.raw_stick();
+        let (buttons_mask, n64_stick_x, n64_stick_y) =
+            self.gamepads.resolve(&self.pad_preview_config);
+        let pad_connected = controller.is_some();
+        let pad_family = if pad_connected {
+            ControllerFamily::Generic
+        } else {
+            ControllerFamily::Unknown
+        };
+        let glyph_set = if pad_connected {
+            pad_family.glyph_set()
+        } else {
+            InputGlyphSet::KeyboardMouse
+        };
+        let pad_preview = LivePadPreview {
+            device_name: controller.as_deref().unwrap_or("Keyboard"),
+            family: pad_family,
+            connected: pad_connected,
+            preset: if pad_connected {
+                ControllerPreset::ModernDualStick
+            } else {
+                ControllerPreset::Keyboard
+            },
+            raw_stick_x,
+            raw_stick_y,
+            n64_stick_x,
+            n64_stick_y,
+            buttons_mask,
+        };
+        let ftue = Some(FtueState {
+            visible: self.ftue_visible,
+            completed: self.ftue_completed,
+            indexed_game_count: self.shelf.len(),
+            pad_preview: Some(pad_preview),
+            auto_save_on_exit: self.auto_save_on_exit,
+            glyph_set,
+        });
         let snapshot = CouchHomeSnapshot {
             launch: launching
                 .as_ref()
                 .map(|(game, phase)| game.card(phase.as_ref(), Instant::now())),
             games: &games,
+            continue_game_id: self.continue_game_id.as_deref(),
+            ftue,
+            join_modal_open: self.join_modal_open,
+            custom_relay_confirmation: self.pending_custom_relay_confirmation.as_deref(),
+            glyph_set,
             automatic_native: automatic,
             play_while_building,
             build_center,
@@ -1775,7 +1915,14 @@ impl ApplicationHandler<Wake> for RomDropApp {
                         ..
                     }
                 );
-                // One stray key must not end the room for everyone in it.
+                // Escape closes an open Join Modal first; otherwise one stray key
+                // must not end an active online room.
+                if escape && !consumed && self.join_modal_open {
+                    self.join_modal_open = false;
+                    self.pending_custom_relay_confirmation = None;
+                    window.request_redraw();
+                    return;
+                }
                 if escape && !consumed && self.room.is_none() {
                     self.finish(event_loop, Outcome::Quit);
                     return;
@@ -2031,19 +2178,101 @@ fn preflight_relay_status(
     }
 }
 
-/// Accept a room invite link (`fn64://room/...`) or 6-character room code for
-/// Invite Preflight confirmation; reject unrelated URL schemes cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CustomRelayJoinError {
+    InvalidInvite(String),
+    UnconfirmedCustomRelay { host: String },
+}
+
+/// Return the custom relay host awaiting confirmation, or `None` when the
+/// target uses the default relay or has already been explicitly confirmed.
+fn custom_relay_gate(
+    handoff: &ParsedInviteHandoff,
+    confirmed_hosts: &HashSet<String>,
+) -> Option<String> {
+    if !handoff.is_custom_relay || !handoff.requires_custom_relay_confirmation {
+        return None;
+    }
+    let host = handoff
+        .relay_host
+        .as_deref()
+        .unwrap_or(&handoff.relay_url)
+        .to_ascii_lowercase();
+    (!confirmed_hosts.contains(&host)).then_some(host)
+}
+
+/// Enforce hardened invite parsing and shell-side custom-relay confirmation
+/// before opening a relay connection via `enter_room`.
+fn should_allow_confirmed_join(
+    raw: &str,
+    default_relay_url: &str,
+    confirmed_hosts: &HashSet<String>,
+) -> Result<ParsedInviteHandoff, CustomRelayJoinError> {
+    let handoff = parse_cli_or_deep_link_invite(raw, default_relay_url)
+        .map_err(CustomRelayJoinError::InvalidInvite)?;
+    if let Some(host) = custom_relay_gate(&handoff, confirmed_hosts) {
+        return Err(CustomRelayJoinError::UnconfirmedCustomRelay { host });
+    }
+    Ok(handoff)
+}
+
+/// Resolve the Continue Playing hero game id (`#1257`) from persisted recents
+/// against currently available shelf entries.
+fn resolve_continue_game_id(
+    profile: &ProfileState,
+    shelf: &[ShelfRom],
+    shelf_ids: &[String],
+) -> Option<String> {
+    let candidate = profile.continue_playing_candidate().ok().flatten()?;
+    if let Some(idx) = shelf
+        .iter()
+        .position(|rom| rom.available && rom.path == candidate.rom_path)
+    {
+        return shelf_ids.get(idx).cloned();
+    }
+    shelf_ids
+        .iter()
+        .zip(shelf)
+        .find(|(id, rom)| rom.available && id.as_str() == candidate.game_id)
+        .map(|(id, _)| id.clone())
+}
+
+/// Whether cold launch should open the 3-step FTUE welcome flow (`#1272`).
+fn initial_ftue_visible(
+    profile: &ProfileState,
+    indexed_game_count: usize,
+    has_explicit_launch_or_invite: bool,
+) -> bool {
+    !has_explicit_launch_or_invite
+        && profile
+            .should_show_ftue(indexed_game_count)
+            .unwrap_or(false)
+}
+
+/// Accept a room invite link (`fn64://join/...`, `https://fn64.app/join/...`,
+/// legacy `fn64://room/...`) or 6-character room code for Invite Preflight
+/// confirmation; reject unrelated URL schemes cleanly.
 fn accept_room_deep_link(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     let normalized = if trimmed.contains("://") {
-        let prefix = trimmed.get(..12)?;
-        if !prefix.eq_ignore_ascii_case("fn64://room/") {
-            return None;
+        let prefixes = [
+            ("fn64://join/", "fn64://join/"),
+            ("https://fn64.app/join/", "https://fn64.app/join/"),
+            ("fn64://room/", "fn64://room/"),
+        ];
+        let mut matched = None;
+        for (prefix, canonical) in prefixes {
+            if let Some(head) = trimmed.get(..prefix.len()) {
+                if head.eq_ignore_ascii_case(prefix) {
+                    matched = Some(format!("{canonical}{}", &trimmed[prefix.len()..]));
+                    break;
+                }
+            }
         }
-        format!("fn64://room/{}", &trimmed[12..])
+        matched?
     } else {
         trimmed.to_owned()
     };
@@ -2200,6 +2429,8 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
     #[cfg(target_os = "macos")]
     let _deep_link_guard = macos_deep_link::install(proxy.clone());
     let paths = open_profile(knobs);
+    let profile_state = ProfileState::new(&paths, knobs.config_file());
+    let onboarding = profile_state.onboarding_state().unwrap_or_default();
     let player_name = load_player_name(&paths);
     let mut couch = CouchUi::new();
     couch.set_player_name(player_name.as_ref().map_or("", MemberName::as_str));
@@ -2207,11 +2438,20 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
     let mut app = RomDropApp {
         native: native_builds(&paths, knobs, &proxy),
         indexer: LibraryIndexer::new(paths.clone()),
+        profile_state,
         paths,
         proxy,
         couch,
         shelf: Vec::new(),
         shelf_ids: Vec::new(),
+        continue_game_id: None,
+        ftue_visible: false,
+        ftue_completed: onboarding.ftue_completed,
+        auto_save_on_exit: onboarding.auto_save_on_exit,
+        join_modal_open: false,
+        confirmed_custom_relays: HashSet::new(),
+        pending_custom_relay_confirmation: None,
+        pad_preview_config: InputConfig::default(),
         covers: HashMap::new(),
         library_indexing: false,
         last_index_signature: Vec::new(),
@@ -2237,8 +2477,11 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
         player_name,
         shortcut_held: false,
     };
+    let has_explicit_launch = given.is_some() || knobs.room_invite.is_some();
     app.waiting = given.map(|rom| Waiting::begin(&app.native, rom, StartedBy::CommandLine));
     app.refresh_shelf();
+    app.ftue_visible =
+        initial_ftue_visible(&app.profile_state, app.shelf.len(), has_explicit_launch);
     resume_unfinished_builds(&app.native, &app.paths);
     if let Some(invite) = knobs.room_invite.clone() {
         app.handle_room_deep_link(invite);
@@ -2313,11 +2556,116 @@ mod tests {
                 .as_deref(),
             Some(link)
         );
+        // Modern fn64://join/ and https://fn64.app/join/ deep links with fragment #key=.
+        let join_link = "fn64://join/K7M4P2#key=9f2a";
+        assert_eq!(accept_room_deep_link(join_link).as_deref(), Some(join_link));
+        assert_eq!(
+            accept_room_deep_link("FN64://JOIN/K7M4P2#key=9f2a").as_deref(),
+            Some(join_link)
+        );
+        let web_link = "https://fn64.app/join/K7M4P2#key=9f2a";
+        assert_eq!(accept_room_deep_link(web_link).as_deref(), Some(web_link));
+        assert_eq!(
+            accept_room_deep_link("HTTPS://FN64.APP/JOIN/K7M4P2#key=9f2a").as_deref(),
+            Some(web_link)
+        );
+        // Fragment-only privacy enforced on join links; bare codes accepted; unrelated schemes rejected.
+        assert_eq!(accept_room_deep_link("fn64://join/K7M4P2?key=9f2a"), None);
+        assert_eq!(accept_room_deep_link("https://fn64.app/join/K7M4P2?key=9f2a"), None);
         assert_eq!(accept_room_deep_link("ABC234").as_deref(), Some("ABC234"));
+        assert_eq!(accept_room_deep_link("thanks!"), None);
         assert_eq!(accept_room_deep_link("fn64://session/status"), None);
         assert_eq!(accept_room_deep_link("https://example.com/room/ABC234"), None);
+        assert_eq!(accept_room_deep_link("http://fn64.app/join/K7M4P2"), None);
         assert_eq!(accept_room_deep_link("fn64://room/BAD01O"), None);
         assert_eq!(accept_room_deep_link(""), None);
+    }
+
+    #[test]
+    fn shell_custom_relay_gate_blocks_confirmed_join_until_explicit_confirmation() {
+        let default_relay = "wss://relay.fn64.app";
+        let custom_link = "fn64://join/K7M4P2#key=9f2a&relay=wss%3A%2F%2Fcustom.example.com";
+        let mut confirmed = HashSet::new();
+
+        // Default relay join passes immediately with no extra confirmation.
+        let default_ok = should_allow_confirmed_join(
+            "https://fn64.app/join/K7M4P2#key=9f2a",
+            default_relay,
+            &confirmed,
+        )
+        .unwrap();
+        assert_eq!(default_ok.invite.code, "K7M4P2");
+        assert!(!default_ok.requires_custom_relay_confirmation);
+
+        // Custom relay is blocked on the shell side until ConfirmCustomRelay records its host.
+        assert_eq!(
+            should_allow_confirmed_join(custom_link, default_relay, &confirmed),
+            Err(CustomRelayJoinError::UnconfirmedCustomRelay {
+                host: "custom.example.com".into(),
+            })
+        );
+
+        // After ConfirmCustomRelay("custom.example.com"), join is allowed.
+        confirmed.insert("custom.example.com".to_owned());
+        let custom_ok =
+            should_allow_confirmed_join(custom_link, default_relay, &confirmed).unwrap();
+        assert_eq!(custom_ok.invite.code, "K7M4P2");
+        assert_eq!(custom_ok.relay_host.as_deref(), Some("custom.example.com"));
+    }
+
+    #[test]
+    fn ftue_visibility_and_continue_playing_resolution_wire_through_profile_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+        let profile = ProfileState::new(&paths, None);
+
+        // Fresh empty profile opens FTUE unless an explicit launch/deep-link was given.
+        assert!(initial_ftue_visible(&profile, 0, false));
+        assert!(!initial_ftue_visible(&profile, 0, true));
+        assert!(!initial_ftue_visible(&profile, 1, false));
+
+        profile.set_ftue_completed(true).unwrap();
+        assert!(!initial_ftue_visible(&profile, 0, false));
+
+        // Continue Playing resolves to the most recently played available shelf entry.
+        let rom_a = dir.path().join("alpenglow.z64");
+        let rom_b = dir.path().join("starlight.z64");
+        std::fs::write(&rom_a, b"rom-a").unwrap();
+        std::fs::write(&rom_b, b"rom-b").unwrap();
+        profile
+            .record_game_played_at(&rom_a, "Alpenglow GP", true, 100)
+            .unwrap();
+        profile
+            .record_game_played_at(&rom_b, "Starlight Harbor", true, 200)
+            .unwrap();
+
+        let make_shelf = |path: &Path, title: &str, available: bool| ShelfRom {
+            path: path.to_path_buf(),
+            title: title.to_owned(),
+            source: crate::aot_policy::Source::Played,
+            disambiguator: None,
+            available,
+            favorite: false,
+            canonical_sha256: None,
+            duplicate_paths: Vec::new(),
+            custom_cover_path: None,
+        };
+        let shelf = vec![
+            make_shelf(&rom_a, "Alpenglow GP", true),
+            make_shelf(&rom_b, "Starlight Harbor", true),
+        ];
+        let ids = shelf_ids(&shelf);
+        assert_eq!(
+            resolve_continue_game_id(&profile, &shelf, &ids),
+            Some(ids[1].clone())
+        );
+
+        // If the most recent ROM disappears from disk, falls back to the next available recent.
+        std::fs::remove_file(&rom_b).unwrap();
+        assert_eq!(
+            resolve_continue_game_id(&profile, &shelf, &ids),
+            Some(ids[0].clone())
+        );
     }
 
     #[test]

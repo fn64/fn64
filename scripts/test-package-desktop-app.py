@@ -41,6 +41,8 @@ class PackageDesktopAppTests(unittest.TestCase):
         self.assertIn("muted by default", plist["NSMicrophoneUsageDescription"])
         url_types = plist["CFBundleURLTypes"]
         self.assertEqual(len(url_types), 1)
+        self.assertEqual(url_types[0]["CFBundleTypeRole"], "Viewer")
+        self.assertEqual(url_types[0]["CFBundleURLName"], "app.fn64.desktop.url")
         self.assertEqual(url_types[0]["CFBundleURLSchemes"], ["fn64"])
 
     def test_entitlements_include_audio_input_and_no_jit(self) -> None:
@@ -228,6 +230,15 @@ class PackageDesktopAppTests(unittest.TestCase):
             )
             audit = [sys.executable, str(SCRIPT_PATH.with_name("clean-ip-bundle-audit.py"))]
             subprocess.run([*audit, "--content-free", "--bundle", str(app)], check=True, capture_output=True)
+
+            with (app / "Contents/Info.plist").open("rb") as fh:
+                written_plist = plistlib.load(fh)
+            url_types = written_plist.get("CFBundleURLTypes")
+            self.assertIsInstance(url_types, list)
+            self.assertEqual(len(url_types), 1)
+            self.assertEqual(url_types[0]["CFBundleTypeRole"], "Viewer")
+            self.assertEqual(url_types[0]["CFBundleURLName"], "app.fn64.desktop.url")
+            self.assertEqual(url_types[0]["CFBundleURLSchemes"], ["fn64"])
 
     def test_developer_id_signing_writes_and_passes_audio_input_entitlements(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

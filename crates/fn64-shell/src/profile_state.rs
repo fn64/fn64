@@ -7,12 +7,44 @@
 //! profile "playing". The switch is read from `fn64.toml` each time.
 
 use std::fs::{File, TryLockError};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use crate::aot_policy::Play;
 use crate::profile_paths::ProfilePaths;
+
+const ONBOARDING_FILE: &str = "onboarding.json";
+const CONTINUE_PLAYING_FILE: &str = "continue-playing.json";
+const MAX_CONTINUE_RECENTS: usize = 32;
+
+/// Persistent first-launch onboarding preferences for a profile (`#1272`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingState {
+    pub ftue_completed: bool,
+    pub auto_save_on_exit: bool,
+}
+
+impl Default for OnboardingState {
+    fn default() -> Self {
+        Self {
+            ftue_completed: false,
+            auto_save_on_exit: true,
+        }
+    }
+}
+
+/// One recently played ROM entry backing the Continue Playing hero (`#1257`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContinuePlayingEntry {
+    pub rom_path: PathBuf,
+    pub game_id: String,
+    pub title: String,
+    pub last_played_epoch_secs: u64,
+    pub has_auto_save: bool,
+}
 
 pub struct ProfileState {
     folder: PathBuf,
@@ -113,6 +145,124 @@ impl ProfileState {
         crate::cli::save_play_while_building(self.config_file.as_ref().ok_or_else(none)?, on)
     }
 
+    /// Read persistent FTUE onboarding state (`#1272`). Defaults to incomplete
+    /// with `auto_save_on_exit = true` on a fresh or corrupt profile file so
+    /// subsequent writes self-heal cleanly.
+    pub fn onboarding_state(&self) -> io::Result<OnboardingState> {
+        let path = self.folder.join(ONBOARDING_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(state) => Ok(state),
+                Err(err) => {
+                    eprintln!(
+                        "[fn64-shell] ignoring corrupt onboarding file {}: {err}",
+                        path.display()
+                    );
+                    Ok(OnboardingState::default())
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(OnboardingState::default()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Whether first-launch FTUE has already been completed or skipped.
+    pub fn ftue_completed(&self) -> io::Result<bool> {
+        Ok(self.onboarding_state()?.ftue_completed)
+    }
+
+    /// Whether FTUE should open automatically on cold launch:
+    /// `!profile.ftue_completed && indexed_game_count == 0`.
+    pub fn should_show_ftue(&self, indexed_game_count: usize) -> io::Result<bool> {
+        Ok(!self.ftue_completed()? && indexed_game_count == 0)
+    }
+
+    /// Persist completion or skip of the 3-step FTUE flow.
+    pub fn set_ftue_completed(&self, completed: bool) -> io::Result<()> {
+        let mut state = self.onboarding_state()?;
+        state.ftue_completed = completed;
+        write_json_atomic(&self.folder.join(ONBOARDING_FILE), &state)
+    }
+
+    /// Persistent `Auto-Save on Exit` preference surfaced in FTUE Step 03.
+    pub fn auto_save_on_exit(&self) -> io::Result<bool> {
+        Ok(self.onboarding_state()?.auto_save_on_exit)
+    }
+
+    /// Update the `Auto-Save on Exit` preference atomically.
+    pub fn set_auto_save_on_exit(&self, on: bool) -> io::Result<()> {
+        let mut state = self.onboarding_state()?;
+        state.auto_save_on_exit = on;
+        write_json_atomic(&self.folder.join(ONBOARDING_FILE), &state)
+    }
+
+    /// Record a game launch for the Continue Playing hero (`#1257`), ordering
+    /// most-recently-played first and deduplicating by ROM path.
+    pub fn record_game_played(
+        &self,
+        rom_path: &Path,
+        title: &str,
+        has_auto_save: bool,
+    ) -> io::Result<()> {
+        let epoch_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.record_game_played_at(rom_path, title, has_auto_save, epoch_secs)
+    }
+
+    /// Deterministic timestamp variant of [`Self::record_game_played`].
+    pub fn record_game_played_at(
+        &self,
+        rom_path: &Path,
+        title: &str,
+        has_auto_save: bool,
+        last_played_epoch_secs: u64,
+    ) -> io::Result<()> {
+        let mut entries = self.continue_playing_recents()?;
+        let normalized = rom_path.to_path_buf();
+        entries.retain(|entry| entry.rom_path != normalized);
+        entries.insert(
+            0,
+            ContinuePlayingEntry {
+                game_id: normalized.to_string_lossy().into_owned(),
+                rom_path: normalized,
+                title: title.to_owned(),
+                last_played_epoch_secs,
+                has_auto_save,
+            },
+        );
+        entries.truncate(MAX_CONTINUE_RECENTS);
+        write_json_atomic(&self.folder.join(CONTINUE_PLAYING_FILE), &entries)
+    }
+
+    /// Return recorded Continue Playing recents ordered most-recent-first.
+    /// Falls back cleanly to an empty list when the file is missing or corrupt.
+    pub fn continue_playing_recents(&self) -> io::Result<Vec<ContinuePlayingEntry>> {
+        let path = self.folder.join(CONTINUE_PLAYING_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(entries) => Ok(entries),
+                Err(err) => {
+                    eprintln!(
+                        "[fn64-shell] ignoring corrupt continue-playing file {}: {err}",
+                        path.display()
+                    );
+                    Ok(Vec::new())
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Return the most recently played ROM that is currently available on disk,
+    /// skipping disconnected drives so the hero always defaults to a playable game.
+    pub fn continue_playing_candidate(&self) -> io::Result<Option<ContinuePlayingEntry>> {
+        let recents = self.continue_playing_recents()?;
+        Ok(recents.into_iter().find(|entry| entry.rom_path.is_file()))
+    }
+
     fn read_native_bool(
         &self,
         key: &str,
@@ -131,6 +281,21 @@ impl ProfileState {
             .or_else(|| alias.and_then(|alt| native.and_then(|table| table.get(alt))));
         Ok(saved.and_then(toml::Value::as_bool).unwrap_or(default))
     }
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_vec_pretty(value)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    {
+        let mut file = File::create(&tmp)?;
+        file.write_all(&body)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
 }
 
 fn is_held(file: &Path) -> io::Result<bool> {
@@ -220,5 +385,101 @@ mod tests {
         assert!(ProfileState::new(&paths, None)
             .set_play_while_building(true)
             .is_err());
+    }
+
+    #[test]
+    fn ftue_onboarding_persists_completion_and_auto_save_on_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+        let state = ProfileState::new(&paths, None);
+
+        // Fresh profile with 0 games triggers FTUE and defaults auto-save ON.
+        assert!(!state.ftue_completed().unwrap());
+        assert!(state.should_show_ftue(0).unwrap());
+        assert!(!state.should_show_ftue(2).unwrap());
+        assert!(state.auto_save_on_exit().unwrap());
+
+        state.set_auto_save_on_exit(false).unwrap();
+        assert!(!state.auto_save_on_exit().unwrap());
+        assert!(!state.ftue_completed().unwrap());
+
+        // Completing or skipping FTUE persists across fresh ProfileState handles.
+        state.set_ftue_completed(true).unwrap();
+        let reloaded = ProfileState::new(&paths, None);
+        assert!(reloaded.ftue_completed().unwrap());
+        assert!(!reloaded.should_show_ftue(0).unwrap());
+        assert!(!reloaded.auto_save_on_exit().unwrap());
+    }
+
+    #[test]
+    fn continue_playing_recents_order_deduplicate_and_skip_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+        let state = ProfileState::new(&paths, None);
+
+        let rom_a = dir.path().join("alpenglow.z64");
+        let rom_b = dir.path().join("starlight.z64");
+        std::fs::write(&rom_a, b"rom-a").unwrap();
+        std::fs::write(&rom_b, b"rom-b").unwrap();
+
+        state
+            .record_game_played_at(&rom_a, "Alpenglow GP", true, 1000)
+            .unwrap();
+        state
+            .record_game_played_at(&rom_b, "Starlight Harbor", false, 2000)
+            .unwrap();
+        // Re-playing A moves it back to the top without duplicating.
+        state
+            .record_game_played_at(&rom_a, "Alpenglow GP", true, 3000)
+            .unwrap();
+
+        let recents = state.continue_playing_recents().unwrap();
+        assert_eq!(recents.len(), 2);
+        assert_eq!(recents[0].title, "Alpenglow GP");
+        assert_eq!(recents[0].last_played_epoch_secs, 3000);
+        assert!(recents[0].has_auto_save);
+        assert_eq!(recents[1].title, "Starlight Harbor");
+
+        // Top available candidate is Alpenglow GP.
+        let candidate = state.continue_playing_candidate().unwrap().unwrap();
+        assert_eq!(candidate.title, "Alpenglow GP");
+
+        // If Alpenglow GP's drive disconnects, candidate falls back cleanly to Starlight Harbor.
+        std::fs::remove_file(&rom_a).unwrap();
+        let fallback = state.continue_playing_candidate().unwrap().unwrap();
+        assert_eq!(fallback.title, "Starlight Harbor");
+    }
+
+    #[test]
+    fn corrupt_onboarding_and_continue_playing_json_fall_back_and_self_heal() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+        let state = ProfileState::new(&paths, None);
+
+        let folder = paths.roms_dir().with_file_name("");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(ONBOARDING_FILE), "{corrupt json").unwrap();
+        std::fs::write(folder.join(CONTINUE_PLAYING_FILE), "[not valid").unwrap();
+
+        // Corrupt files fall back cleanly to defaults instead of erroring.
+        assert!(!state.ftue_completed().unwrap());
+        assert!(state.auto_save_on_exit().unwrap());
+        assert!(state.continue_playing_recents().unwrap().is_empty());
+        assert!(state.continue_playing_candidate().unwrap().is_none());
+
+        // Setters overwrite atomically and self-heal.
+        state.set_ftue_completed(true).unwrap();
+        state.set_auto_save_on_exit(false).unwrap();
+        let rom = dir.path().join("cinder.z64");
+        std::fs::write(&rom, b"rom").unwrap();
+        state
+            .record_game_played_at(&rom, "Cinder Vale", true, 5000)
+            .unwrap();
+
+        let reloaded = ProfileState::new(&paths, None);
+        assert!(reloaded.ftue_completed().unwrap());
+        assert!(!reloaded.auto_save_on_exit().unwrap());
+        let candidate = reloaded.continue_playing_candidate().unwrap().unwrap();
+        assert_eq!(candidate.title, "Cinder Vale");
     }
 }
