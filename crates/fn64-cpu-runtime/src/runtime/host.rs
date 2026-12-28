@@ -258,6 +258,10 @@ thread_local! {
 }
 
 static LOCAL_RDRAM: HostHookCell<Option<usize>> = HostHookCell(|h| &h.local_rdram);
+/// Recompiled execution is single-threaded by design (`docs/DESIGN.md` section
+/// 2), so the override belongs to the executing host thread. A
+/// thread-local `Cell` also lets tests install an isolated resolver
+/// without unsafe global mutation or cross-test serialization.
 static HOST_LOOKUP: HostHookCell<Option<HostLookup>> = HostHookCell(|h| &h.host_lookup);
 static HOST_PAUSE: HostHookCell<Option<HostPause>> = HostHookCell(|h| &h.host_pause);
 static HOST_SECTION_RESIDENT: HostHookCell<Option<HostSectionResident>> =
@@ -1159,8 +1163,6 @@ pub fn set_rcp_interrupt_line(probe: Option<RcpInterruptLine>) -> Option<RcpInte
 
 /// Called after an ERET took effect, with the context it left and its target.
 pub type ExceptionReturnObserver = fn(&super::RecompContext, u32);
-
-
 
 /// Install (or clear) the current thread's ERET observer.
 pub fn set_exception_return_observer(observer: Option<ExceptionReturnObserver>) {

@@ -131,6 +131,19 @@ impl<T: Copy + 'static> RecompiledTlsSlot<Cell<T>> {
     fn set(&self, value: T) {
         RECOMPILED_TLS.with(|tls| (self.0)(tls).set(value));
     }
+
+    #[inline]
+    fn replace(&self, value: T) -> T {
+        RECOMPILED_TLS.with(|tls| (self.0)(tls).replace(value))
+    }
+
+    #[inline]
+    fn take(&self) -> T
+    where
+        T: Default,
+    {
+        RECOMPILED_TLS.with(|tls| (self.0)(tls).take())
+    }
 }
 
 thread_local! {
@@ -149,8 +162,13 @@ static SCRATCH_ATTRIBUTED_EXECUTABLE_WRITES: RecompiledTlsSlot<RefCell<Vec<Guest
     RecompiledTlsSlot(|t| &t.scratch_attributed_executable_writes);
 static EXECUTABLE_WRITE_RANGES: RecompiledTlsSlot<RefCell<ExecutableRanges>> =
     RecompiledTlsSlot(|t| &t.executable_write_ranges);
+/// Backing of the adopted native overlays. A write there ends no block.
 static NATIVE_IMAGE_RANGES: RecompiledTlsSlot<RefCell<ExecutableRanges>> =
     RecompiledTlsSlot(|t| &t.native_image_ranges);
+/// Per-4-byte-word bitmap of dynamically executed RDRAM instruction words
+/// (8 MiB / 4 bytes / 64 bits = 32,768 u64s), allocated lazily only when
+/// dynamic execution retires an instruction. Keeps data-only enforcement
+/// sound on the dynamic-mapped lane where only the entry word is static.
 #[cfg(feature = "dynamic-mapped-runtime")]
 static DYNAMIC_EXECUTED_WORDS: RecompiledTlsSlot<
     RefCell<Option<Box<[u64; DYNAMIC_EXECUTED_WORD_SLOTS]>>>,

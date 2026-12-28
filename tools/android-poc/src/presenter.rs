@@ -235,8 +235,13 @@ impl VulkanPresenter {
 
         let tex_size = (320, 240);
         let texture = Self::create_texture(&device, tex_size.0, tex_size.1);
-        let bind_group =
-            Self::create_bind_group(&device, &bind_group_layout, &texture, &sampler, &uniform_buf);
+        let bind_group = Self::create_bind_group(
+            &device,
+            &bind_group_layout,
+            &texture,
+            &sampler,
+            &uniform_buf,
+        );
 
         let presenter = Self {
             surface,

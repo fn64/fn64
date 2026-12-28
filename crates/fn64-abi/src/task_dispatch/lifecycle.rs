@@ -693,10 +693,10 @@ impl RegisteredRenderBackend {
     }
 }
 
-/// Packs this module's thread-local `Cell` counters and flags into a single
-/// `thread_local!` key. Android Bionic enforces a 128-key process-wide
-/// `pthread_key_t` limit, and Rust's `aarch64-linux-android` target allocates
-/// one `pthread_key_t` per `thread_local!` static.
+/// Packs this module's `const`-initialized thread-local `Cell` counters and
+/// flags into a single `thread_local!` key. Android Bionic enforces a 128-key
+/// process-wide `pthread_key_t` limit, and Rust's `aarch64-linux-android`
+/// target allocates one `pthread_key_t` per `thread_local!` static.
 struct LifecycleCells {
     next_presented_source_field_generation: Cell<u64>,
     next_presented_post_vi_field_generation: Cell<u64>,
@@ -705,16 +705,13 @@ struct LifecycleCells {
     host_execution_probe_enabled: Cell<bool>,
     host_execution_phase_epoch: Cell<u64>,
     audio_rdram_len: Cell<usize>,
-    audio_ucode_timing: Cell<bool>,
     audio_ucode_ns: Cell<u64>,
     audio_ucode_calls: Cell<u64>,
     audio_task_dump: Cell<AudioTaskDumpState>,
     audio_pcm_dumped: Cell<bool>,
     audio_output_stats: Cell<AudioOutputStats>,
-    phase_timing: Cell<bool>,
     executor_ns: Cell<u64>,
     executor_calls: Cell<u64>,
-    executor_split: Cell<bool>,
     exec_mirror_ns: Cell<u64>,
     exec_mirror_calls: Cell<u64>,
     exec_resume_ns: Cell<u64>,
@@ -723,7 +720,6 @@ struct LifecycleCells {
     exec_guard_suspend_calls: Cell<u64>,
     exec_guard_device_ns: Cell<u64>,
     exec_guard_device_calls: Cell<u64>,
-    resume_split: Cell<bool>,
     resume_reconcile_ns: Cell<u64>,
     resume_reconcile_calls: Cell<u64>,
     resume_cop0_ns: Cell<u64>,
@@ -779,7 +775,7 @@ struct LifecycleCells {
 }
 
 impl LifecycleCells {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             next_presented_source_field_generation: Cell::new(0),
             next_presented_post_vi_field_generation: Cell::new(0),
@@ -788,9 +784,6 @@ impl LifecycleCells {
             host_execution_probe_enabled: Cell::new(false),
             host_execution_phase_epoch: Cell::new(0),
             audio_rdram_len: Cell::new(0),
-            audio_ucode_timing: Cell::new(crate::diag_env::diag_env_present(
-                "FN64_AUDIO_UCODE_TIMING",
-            )),
             audio_ucode_ns: Cell::new(0),
             audio_ucode_calls: Cell::new(0),
             audio_task_dump: Cell::new(AudioTaskDumpState {
@@ -799,10 +792,8 @@ impl LifecycleCells {
             }),
             audio_pcm_dumped: Cell::new(false),
             audio_output_stats: Cell::new(AudioOutputStats::new()),
-            phase_timing: Cell::new(crate::diag_env::diag_env_present("FN64_PHASE_TIMING")),
             executor_ns: Cell::new(0),
             executor_calls: Cell::new(0),
-            executor_split: Cell::new(crate::diag_env::diag_env_present("FN64_EXECUTOR_SPLIT")),
             exec_mirror_ns: Cell::new(0),
             exec_mirror_calls: Cell::new(0),
             exec_resume_ns: Cell::new(0),
@@ -811,7 +802,6 @@ impl LifecycleCells {
             exec_guard_suspend_calls: Cell::new(0),
             exec_guard_device_ns: Cell::new(0),
             exec_guard_device_calls: Cell::new(0),
-            resume_split: Cell::new(crate::diag_env::diag_env_present("FN64_RESUME_SPLIT")),
             resume_reconcile_ns: Cell::new(0),
             resume_reconcile_calls: Cell::new(0),
             resume_cop0_ns: Cell::new(0),
@@ -856,7 +846,7 @@ impl LifecycleCells {
             vi_join_skips: Cell::new(0),
             vi_concurrent_presents: Cell::new(0),
             record_pumps: Cell::new(false),
-            rsp_segments: Cell::new(RspSegments::default()),
+            rsp_segments: Cell::new(RspSegments::ZERO),
             nested_stage_ns: Cell::new(0),
             native_image_ns: Cell::new(0),
             rsp_image_ns: Cell::new(0),
@@ -864,6 +854,26 @@ impl LifecycleCells {
             image_checks: Cell::new(0),
             audio_guest_rate: Cell::new(0),
             audio_ucode_fn: Cell::new(None),
+        }
+    }
+}
+
+/// Separate lazy-initialized env-driven diagnostic flags so `LIFECYCLE_CELLS`
+/// stays `const`-initialized with zero lazy-init check overhead on hot paths.
+struct LifecycleEnvFlags {
+    audio_ucode_timing: Cell<bool>,
+    phase_timing: Cell<bool>,
+    executor_split: Cell<bool>,
+    resume_split: Cell<bool>,
+}
+
+impl LifecycleEnvFlags {
+    fn new() -> Self {
+        Self {
+            audio_ucode_timing: Cell::new(crate::diag_env::diag_env_present("FN64_AUDIO_UCODE_TIMING")),
+            phase_timing: Cell::new(crate::diag_env::diag_env_present("FN64_PHASE_TIMING")),
+            executor_split: Cell::new(crate::diag_env::diag_env_present("FN64_EXECUTOR_SPLIT")),
+            resume_split: Cell::new(crate::diag_env::diag_env_present("FN64_RESUME_SPLIT")),
         }
     }
 }
@@ -894,24 +904,65 @@ impl<T: Copy + 'static> LifecycleCell<T> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LifecycleEnvFlag(fn(&LifecycleEnvFlags) -> &Cell<bool>);
+
+#[allow(dead_code)]
+impl LifecycleEnvFlag {
+    #[inline]
+    pub(crate) fn get(&self) -> bool {
+        LIFECYCLE_ENV_FLAGS.with(|flags| (self.0)(flags).get())
+    }
+
+    #[inline]
+    pub(crate) fn set(&self, value: bool) {
+        LIFECYCLE_ENV_FLAGS.with(|flags| (self.0)(flags).set(value));
+    }
+
+    #[inline]
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&Cell<bool>) -> R) -> R {
+        LIFECYCLE_ENV_FLAGS.with(|flags| f((self.0)(flags)))
+    }
+}
+
 thread_local! {
-    static LIFECYCLE_CELLS: LifecycleCells = LifecycleCells::new();
+    static LIFECYCLE_CELLS: LifecycleCells = const { LifecycleCells::new() };
+    static LIFECYCLE_ENV_FLAGS: LifecycleEnvFlags = LifecycleEnvFlags::new();
 }
 
 pub(crate) static NEXT_PRESENTED_SOURCE_FIELD_GENERATION: LifecycleCell<u64> =
     LifecycleCell(|c| &c.next_presented_source_field_generation);
 pub(crate) static NEXT_PRESENTED_POST_VI_FIELD_GENERATION: LifecycleCell<u64> =
     LifecycleCell(|c| &c.next_presented_post_vi_field_generation);
+/// Graphics microcode execution is a host policy, not a renderer
+/// capability guess. Compatibility callers retain the optimized default;
+/// accuracy/release harnesses opt into LLE at registration.
 static GRAPHICS_TASK_EXECUTION_POLICY: LifecycleCell<GraphicsTaskExecutionPolicy> =
     LifecycleCell(|c| &c.graphics_task_execution_policy);
+/// The rdram buffer length the registered backend should treat as
+/// valid, set once by `set_render_backend`'s caller. Needed because
+/// `osSpTaskYielded_recomp` only receives a raw `*mut u8` (matching
+/// generated code's own `RECOMP_FUNC` signature), not a length --
+/// exactly the reason `fn64_runtime::Rdram` exists as an owned buffer
+/// with a known size elsewhere in this crate; this mirrors that same
+/// length knowledge for the one raw-pointer call site that needs it.
 pub(crate) static RDRAM_LEN: LifecycleCell<usize> = LifecycleCell(|c| &c.rdram_len);
 static HOST_EXECUTION_PROBE_ENABLED: LifecycleCell<bool> =
     LifecycleCell(|c| &c.host_execution_probe_enabled);
+/// Incremented whenever registered backends are torn down so a stale
+/// [`HostExecutionPhaseGuard`] dropped after session teardown or process
+/// exit neither panics nor clobbers the next session's active phase.
 static HOST_EXECUTION_PHASE_EPOCH: LifecycleCell<u64> =
     LifecycleCell(|c| &c.host_execution_phase_epoch);
+/// The rdram buffer length the registered audio backend should treat
+/// as valid, set once by `set_audio_backend`'s caller. Mirrors
+/// `RDRAM_LEN`'s role for the render seam.
 pub(crate) static AUDIO_RDRAM_LEN: LifecycleCell<usize> = LifecycleCell(|c| &c.audio_rdram_len);
-pub(crate) static AUDIO_UCODE_TIMING: LifecycleCell<bool> =
-    LifecycleCell(|c| &c.audio_ucode_timing);
+/// Perf profiling: when true (env `FN64_AUDIO_UCODE_TIMING`), the M_AUDTASK
+/// dispatch times each recompiled-ucode call and accumulates total ns +
+/// call count for a caller to read via `audio_ucode_timing()`.
+pub(crate) static AUDIO_UCODE_TIMING: LifecycleEnvFlag =
+    LifecycleEnvFlag(|f| &f.audio_ucode_timing);
 pub(crate) static AUDIO_UCODE_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.audio_ucode_ns);
 pub(crate) static AUDIO_UCODE_CALLS: LifecycleCell<u64> = LifecycleCell(|c| &c.audio_ucode_calls);
 pub(crate) static AUDIO_TASK_DUMP: LifecycleCell<AudioTaskDumpState> =
@@ -919,23 +970,34 @@ pub(crate) static AUDIO_TASK_DUMP: LifecycleCell<AudioTaskDumpState> =
 pub(crate) static AUDIO_PCM_DUMPED: LifecycleCell<bool> = LifecycleCell(|c| &c.audio_pcm_dumped);
 pub(crate) static AUDIO_OUTPUT_STATS: LifecycleCell<AudioOutputStats> =
     LifecycleCell(|c| &c.audio_output_stats);
-pub(crate) static PHASE_TIMING: LifecycleCell<bool> = LifecycleCell(|c| &c.phase_timing);
+/// Coarse wall-time attribution for the rs-lane OoT performance harness.
+/// Kept behind an environment flag (`FN64_PHASE_TIMING`) so ordinary execution
+/// pays no `Instant::now` cost at task or executor boundaries.
+pub(crate) static PHASE_TIMING: LifecycleEnvFlag = LifecycleEnvFlag(|f| &f.phase_timing);
 pub(crate) static EXECUTOR_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.executor_ns);
 pub(crate) static EXECUTOR_CALLS: LifecycleCell<u64> = LifecycleCell(|c| &c.executor_calls);
-pub(crate) static EXECUTOR_SPLIT: LifecycleCell<bool> = LifecycleCell(|c| &c.executor_split);
+/// Split `EXECUTOR_NS` into named phases inside `host::run_one_step`, gated
+/// separately by `FN64_EXECUTOR_SPLIT` so its perturbation is measurable.
+pub(crate) static EXECUTOR_SPLIT: LifecycleEnvFlag = LifecycleEnvFlag(|f| &f.executor_split);
+/// `mirror_guest_running_thread` -- the scheduler-selection journal boundary.
 pub(crate) static EXEC_MIRROR_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.exec_mirror_ns);
 pub(crate) static EXEC_MIRROR_CALLS: LifecycleCell<u64> = LifecycleCell(|c| &c.exec_mirror_calls);
+/// `Executor::run_one_step` inclusive of scheduler pick, coroutine resume, and yield handling.
 pub(crate) static EXEC_RESUME_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.exec_resume_ns);
+/// `crate::pi::advance_device_time(now)` inclusive.
 pub(crate) static EXEC_DEVTIME_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.exec_devtime_ns);
+/// `checkpoint_catalog_host_transaction_before_suspend` (nested inside `EXEC_RESUME_NS`).
 pub(crate) static EXEC_GUARD_SUSPEND_NS: LifecycleCell<u64> =
     LifecycleCell(|c| &c.exec_guard_suspend_ns);
 pub(crate) static EXEC_GUARD_SUSPEND_CALLS: LifecycleCell<u64> =
     LifecycleCell(|c| &c.exec_guard_suspend_calls);
+/// `process_live_executable_writes_from_host` (nested inside `EXEC_DEVTIME_NS`).
 pub(crate) static EXEC_GUARD_DEVICE_NS: LifecycleCell<u64> =
     LifecycleCell(|c| &c.exec_guard_device_ns);
 pub(crate) static EXEC_GUARD_DEVICE_CALLS: LifecycleCell<u64> =
     LifecycleCell(|c| &c.exec_guard_device_calls);
-pub(crate) static RESUME_SPLIT: LifecycleCell<bool> = LifecycleCell(|c| &c.resume_split);
+/// Third-level per-step resume split gated by `FN64_RESUME_SPLIT`.
+pub(crate) static RESUME_SPLIT: LifecycleEnvFlag = LifecycleEnvFlag(|f| &f.resume_split);
 pub(crate) static RESUME_RECONCILE_NS: LifecycleCell<u64> =
     LifecycleCell(|c| &c.resume_reconcile_ns);
 pub(crate) static RESUME_RECONCILE_CALLS: LifecycleCell<u64> =
@@ -952,11 +1014,15 @@ pub(crate) static RESUME_RESOLVE_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.r
 pub(crate) static RESUME_HOSTCALL_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.resume_hostcall_ns);
 pub(crate) static RESUME_HOSTCALL_CALLS: LifecycleCell<u64> =
     LifecycleCell(|c| &c.resume_hostcall_calls);
+/// Nanoseconds this thread has spent parked inside `suspend_active_coroutine`.
 pub(crate) static SUSPENDED_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.suspended_ns);
+/// True for exactly the dynamic extent of `host::run_one_step`'s body.
 pub(crate) static INSIDE_RUN_ONE_STEP: LifecycleCell<bool> =
     LifecycleCell(|c| &c.inside_run_one_step);
+/// Presentations observed with `INSIDE_RUN_ONE_STEP` set (expected zero).
 pub(crate) static VI_PRESENT_IN_EXECUTOR_CALLS: LifecycleCell<u64> =
     LifecycleCell(|c| &c.vi_present_in_executor_calls);
+/// Presentations observed outside `run_one_step` (harness-driven).
 pub(crate) static VI_PRESENT_OUTSIDE_EXECUTOR_CALLS: LifecycleCell<u64> =
     LifecycleCell(|c| &c.vi_present_outside_executor_calls);
 pub(crate) static GFX_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.gfx_ns);
@@ -965,6 +1031,8 @@ pub(crate) static GFX_LLE_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.gfx_lle_
 pub(crate) static GFX_LLE_CALLS: LifecycleCell<u64> = LifecycleCell(|c| &c.gfx_lle_calls);
 pub(crate) static GFX_LLE_RSP_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.gfx_lle_rsp_ns);
 pub(crate) static GFX_LLE_RDP_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.gfx_lle_rdp_ns);
+/// Wall time the guest executor spends blocked joining an overlapped RDP
+/// worker for a non-VI dependency. Nested inside `resume_hostcall_ns`.
 pub(crate) static RENDER_JOIN_WAIT_NS: LifecycleCell<u64> =
     LifecycleCell(|c| &c.render_join_wait_ns);
 pub(crate) static RENDER_JOIN_WAITS: LifecycleCell<u64> = LifecycleCell(|c| &c.render_join_waits);
@@ -980,23 +1048,35 @@ pub(crate) static RENDER_JOIN_WAIT_LATER_GRAPHICS_AND_DMEM_DEPENDENCY_NS: Lifecy
     LifecycleCell(|c| &c.render_join_wait_later_graphics_and_dmem_dependency_ns);
 pub(crate) static RENDER_JOIN_LATER_GRAPHICS_AND_DMEM_DEPENDENCY_WAITS: LifecycleCell<u64> =
     LifecycleCell(|c| &c.render_join_later_graphics_and_dmem_dependency_waits);
+/// Blocking joins at a batch's retirement deadline (outside `executor_ns`).
 pub(crate) static RENDER_JOIN_WAIT_RDP_DEADLINE_NS: LifecycleCell<u64> =
     LifecycleCell(|c| &c.render_join_wait_rdp_deadline_ns);
 pub(crate) static RENDER_JOIN_RDP_DEADLINE_WAITS: LifecycleCell<u64> =
     LifecycleCell(|c| &c.render_join_rdp_deadline_waits);
+/// Maximum non-VI join wait since the last phase-timing snapshot.
 pub(crate) static RENDER_JOIN_WAIT_MAX_NS: LifecycleCell<u64> =
     LifecycleCell(|c| &c.render_join_wait_max_ns);
 pub(crate) static AUDIO_DISPATCH_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.audio_dispatch_ns);
 pub(crate) static AUDIO_DISPATCH_CALLS: LifecycleCell<u64> =
     LifecycleCell(|c| &c.audio_dispatch_calls);
+/// VI retrace presentation (`present_render_backend` -> `RenderBackend::present`).
 pub(crate) static VI_PRESENT_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.vi_present_ns);
 pub(crate) static VI_PRESENT_CALLS: LifecycleCell<u64> = LifecycleCell(|c| &c.vi_present_calls);
+/// Non-graphics LLE (the audio ucode under `LleAccuracy`).
 pub(crate) static AUDIO_LLE_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.audio_lle_ns);
 pub(crate) static AUDIO_LLE_CALLS: LifecycleCell<u64> = LifecycleCell(|c| &c.audio_lle_calls);
 pub(crate) static AUDIO_LLE_RSP_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.audio_lle_rsp_ns);
+/// Blocking joins forced by a retirement deadline, and the host time they
+/// waited. Per emulation thread, reset on session teardown.
 static RDP_DEADLINE_STALLS: LifecycleCell<u64> = LifecycleCell(|c| &c.rdp_deadline_stalls);
 static RDP_DEADLINE_STALL_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.rdp_deadline_stall_ns);
+/// VI retraces that kept the previous field because a raw-DPC batch was still
+/// before its retirement deadline and the backend offered no concurrent
+/// presenter (or declined its delivery stage). Monotonic within a session.
 static VI_JOIN_SKIPS: LifecycleCell<u64> = LifecycleCell(|c| &c.vi_join_skips);
+/// VI retraces that scanned out committed RDRAM through the backend's
+/// concurrent presenter while a raw-DPC batch was before its retirement
+/// deadline. Monotonic within a session.
 static VI_CONCURRENT_PRESENTS: LifecycleCell<u64> = LifecycleCell(|c| &c.vi_concurrent_presents);
 static RECORD_PUMPS: LifecycleCell<bool> = LifecycleCell(|c| &c.record_pumps);
 static RSP_SEGMENTS: LifecycleCell<RspSegments> = LifecycleCell(|c| &c.rsp_segments);
@@ -1005,25 +1085,63 @@ pub(crate) static NATIVE_IMAGE_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.nat
 static RSP_IMAGE_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.rsp_image_ns);
 #[cfg(all(test, feature = "recomp-rs"))]
 pub(crate) static IMAGE_CHECKS: LifecycleCell<u64> = LifecycleCell(|c| &c.image_checks);
+/// The floored AI DAC rate last forwarded by `notify_audio_sample_period`
+/// (0 = the game has not set a frequency yet). Exact resampling authority
+/// stays in the backend's typed period.
 pub(crate) static AUDIO_GUEST_RATE: LifecycleCell<u32> = LifecycleCell(|c| &c.audio_guest_rate);
+/// The out-of-tree translated audio ucode paired atomically with the
+/// installed ROM's `Translated` policy. All other policies own `None`.
 static AUDIO_UCODE_FN: LifecycleCell<Option<AudioUcodeFn>> = LifecycleCell(|c| &c.audio_ucode_fn);
 
 thread_local! {
     /// The single registered graphics backend, if the shell/harness has
-    /// called `set_render_backend`.
+    /// called `set_render_backend`. `RefCell` (not `Cell`, unlike
+    /// `AUDIO_UCODE_FN`) because a `Box<dyn FullBackend>` is not `Copy`
+    /// and needs `&mut` access across calls to drive its own internal
+    /// state (`create`/`process_task`/`present`).
     pub(crate) static RENDER_BACKEND: RefCell<Option<RegisteredRenderBackend>> = const { RefCell::new(None) };
     pub(crate) static PENDING_PRESENTED_SOURCE_FIELD: RefCell<Option<crate::vi::PresentedSourceFieldDelivery>> = const { RefCell::new(None) };
     pub(crate) static PENDING_PRESENTED_POST_VI_FIELD: RefCell<Option<crate::vi::PresentedPostViFieldDelivery>> = const { RefCell::new(None) };
+    /// The ABI-owned half of the T4 production raw-DPC session pair, present
+    /// only when the registered `RENDER_BACKEND` was constructed alongside
+    /// one (`fn64_render::new_raw_dpc_roles`) and the caller registered it
+    /// through `set_raw_dpc_session`. `fn64-abi` never constructs this
+    /// itself and never names the concrete backend type that produced it
+    /// (`RawDpcAbiSession` is a `fn64-render` type, not a backend-crate
+    /// type) -- doing so would break the backend-agnostic dependency rule
+    /// `docs/DECOUPLING.md` states for this crate. Its presence is exactly
+    /// what selects the plan/execute/publish production routing in
+    /// `task_dispatch::dispatch_dpc_submission`/`dispatch_captured_raw_rdp`
+    /// over the legacy atomic `process_rdp_commands` path; `None` (no
+    /// session registered, e.g. `Rt64Backend`) always keeps the legacy path.
     pub(crate) static RAW_DPC_SESSION: RefCell<Option<fn64_render::RawDpcAbiSession>> =
         const { RefCell::new(None) };
+    /// The most recent `RenderBackend::process_task` error, if any,
+    /// stringified -- a harness/test observability hook (see
+    /// `GFX_RENDER_NOTE`'s doc comment for why this isn't surfaced as a
+    /// MIPS-side fault instead).
     pub(crate) static RENDER_LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The scheduler owns only this opaque token and immutable task identity;
+    /// renderer-local stacks/state remain behind `RenderBackend`.
     pub(crate) static HLE_RENDER_CONTINUATION: RefCell<Option<HleRenderContinuation>> = const { RefCell::new(None) };
+    /// One graphics RSP task whose immutable raw-DPC batch is executing on
+    /// the renderer worker. The emulation thread remains the sole owner of
+    /// guest memory, DPC publication, and interrupt scheduling.
     pub(crate) static ASYNC_LLE_RENDER_CONTINUATION: RefCell<Option<ScheduledRawDpcTaskBatch>> = const { RefCell::new(None) };
+    /// Reused full-RDRAM raw-DPC transaction image. Dispatch overwrites the
+    /// physical prefix and complete command suffix before renderer admission.
     pub(crate) static RAW_DPC_STAGING_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// The single registered audio backend, if the shell/harness has called
+    /// `set_audio_backend`. Finished samples enter it at
+    /// `osAiSetNextBuffer_recomp`, the real AI DMA boundary.
     pub(crate) static AUDIO_BACKEND: RefCell<Option<Box<dyn AudioBackend>>> = const { RefCell::new(None) };
+    /// The most recent `AudioBackend::queue_samples` error, if any,
+    /// stringified. Mirrors `RENDER_LAST_ERROR`.
     pub(crate) static AUDIO_LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
     pub(crate) static AUDIO_PCM_STREAM_DUMP: RefCell<Option<AudioStreamDump>> = const { RefCell::new(None) };
     pub(crate) static AUDIO_DIGEST_CAPTURE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    /// Reused guest-order PCM decode storage. AI DMA delivery is synchronous,
+    /// so no backend can retain this slice after `queue_samples` returns.
     pub(crate) static AUDIO_SAMPLE_SCRATCH: RefCell<Vec<i16>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -2108,10 +2226,26 @@ pub struct SegmentTotals {
     pub steps: u64,
 }
 
+impl SegmentTotals {
+    const ZERO: Self = Self {
+        segments: 0,
+        wall_ns: 0,
+        interpreter_ns: 0,
+        steps: 0,
+    };
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SegmentExits {
     pub suspended: SegmentTotals,
     pub terminal: SegmentTotals,
+}
+
+impl SegmentExits {
+    const ZERO: Self = Self {
+        suspended: SegmentTotals::ZERO,
+        terminal: SegmentTotals::ZERO,
+    };
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2119,6 +2253,14 @@ pub struct RspSegments {
     pub paced_audio: SegmentExits,
     pub other_audio: SegmentExits,
     pub non_audio: SegmentExits,
+}
+
+impl RspSegments {
+    const ZERO: Self = Self {
+        paced_audio: SegmentExits::ZERO,
+        other_audio: SegmentExits::ZERO,
+        non_audio: SegmentExits::ZERO,
+    };
 }
 
 pub(crate) enum SegmentKind {

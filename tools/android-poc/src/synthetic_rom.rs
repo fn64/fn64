@@ -237,7 +237,11 @@ fn boot_code(dl: &[u32], moving_rect_word_index: usize) -> Vec<u32> {
     code.extend([
         lui(S0, FRAME_COUNTER_VA >> 16),
         lui(S1, DISPLAY_LIST_VA >> 16),
-        ori(S1, S1, (DISPLAY_LIST_VA & 0xffff) + (moving_rect_word_index as u32) * 4),
+        ori(
+            S1,
+            S1,
+            (DISPLAY_LIST_VA & 0xffff) + (moving_rect_word_index as u32) * 4,
+        ),
         lui(T1, 0x0000),
         ori(T1, T1, 0x0401),
         mtc0(T1, 12),
@@ -430,8 +434,16 @@ mod tests {
                         fn64_abi::take_presented_post_vi_field()
                     {
                         assert!(field.width() >= 320, "unexpected width {}", field.width());
-                        assert!(field.height() >= 200, "unexpected height {}", field.height());
-                        frames.push((field.width() as usize, field.height() as usize, field.rgba8().to_vec()));
+                        assert!(
+                            field.height() >= 200,
+                            "unexpected height {}",
+                            field.height()
+                        );
+                        frames.push((
+                            field.width() as usize,
+                            field.height() as usize,
+                            field.rgba8().to_vec(),
+                        ));
                     }
                 }
                 let _ = fn64_abi::teardown_and_reset_session();
@@ -445,7 +457,8 @@ mod tests {
                 let sample_y = h / 4;
                 let white_x = w / 16; // bar 0 (white)
                 let red_x = (w * 11) / 16; // bar 5 (red)
-                let white_px = &last[(sample_y * w + white_x) * 4..(sample_y * w + white_x) * 4 + 4];
+                let white_px =
+                    &last[(sample_y * w + white_x) * 4..(sample_y * w + white_x) * 4 + 4];
                 let red_px = &last[(sample_y * w + red_x) * 4..(sample_y * w + red_x) * 4 + 4];
                 assert!(
                     white_px[0] > 200 && white_px[1] > 200 && white_px[2] > 200,

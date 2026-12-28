@@ -163,9 +163,9 @@ impl ApplicationHandler for PocApp {
         log::info!("lifecycle: resumed");
         self.ensure_emu_started();
 
-        let window = match event_loop.create_window(
-            Window::default_attributes().with_title("fn64 Android POC"),
-        ) {
+        let window = match event_loop
+            .create_window(Window::default_attributes().with_title("fn64 Android POC"))
+        {
             Ok(w) => Arc::new(w),
             Err(err) => {
                 log::error!("lifecycle: create_window failed: {err}");
