@@ -576,10 +576,19 @@ pub struct Cli {
     #[arg(long, value_name = "PATH", requires = "export_video")]
     pub ffmpeg_bin: Option<PathBuf>,
 
-    /// WebSocket relay URL for lockstep netplay rooms (e.g. `ws://127.0.0.1:8787`
-    /// or `wss://relay.example.com`). Overrides `[netplay] relay-url` in `fn64.toml`.
+    /// WebSocket relay URL for lockstep netplay rooms (e.g. `wss://relay.fn64.app`
+    /// or `ws://127.0.0.1:8787`). Overrides `[netplay] relay-url` in `fn64.toml`.
     #[arg(long, value_name = "URL")]
     pub relay_url: Option<String>,
+
+    /// Open the Home window directly to Multiplayer Invite Preflight for an
+    /// `fn64://room/...` invite link or room code (never auto-joins without confirmation).
+    #[arg(
+        long,
+        value_name = "INVITE",
+        conflicts_with_all = ["rom", "demo", "settings", "print_config", "export_app_identity"]
+    )]
+    pub room_invite: Option<String>,
 
     /// Loopback address of the app that supervises this netplay runner. The
     /// app passes it when it starts a room's match.
@@ -971,7 +980,47 @@ pub fn save_play_while_building(file: &Path, on: bool) -> std::io::Result<()> {
     )
 }
 
-pub(crate) const DEFAULT_RELAY_URL: &str = "ws://127.0.0.1:8787";
+pub(crate) const DEFAULT_RELAY_URL: &str = "wss://relay.fn64.app";
+
+/// Whether `arg` is a bare `fn64://room/...` deep-link argument (matching the
+/// scheme and host prefix case-insensitively).
+pub(crate) fn is_room_deep_link_arg(arg: &std::ffi::OsStr) -> bool {
+    arg.to_str().is_some_and(|text| {
+        let trimmed = text.trim();
+        trimmed
+            .get(..12)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("fn64://room/"))
+    })
+}
+
+/// Translate a bare `fn64://room/...` positional argument (such as from an OS
+/// URL handler) into `--room-invite <URL>` before clap parses.
+fn normalize_deep_link_argv(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    let mut out = Vec::new();
+    let mut iter = args.into_iter();
+    if let Some(exe) = iter.next() {
+        out.push(exe);
+    }
+    let mut after_double_dash = false;
+    let mut converted = false;
+    for arg in iter {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            out.push(arg);
+            continue;
+        }
+        if !after_double_dash && !converted && is_room_deep_link_arg(&arg) {
+            out.push(std::ffi::OsString::from("--room-invite"));
+            out.push(arg);
+            converted = true;
+            continue;
+        }
+        out.push(arg);
+    }
+    out
+}
 
 /// Opt-in Debug tab and Input Flight Recorder configuration (resolved strictly
 /// from CLI > `fn64.toml` > default; zero `FN64_*` environment variables).
@@ -1037,6 +1086,9 @@ pub struct Knobs {
     pub diagnostics: DiagnosticKnobs,
     pub debug: DebugKnobs,
     pub netplay_relay_url: String,
+    /// Optional `fn64://room/...` link or room code supplied at startup (`--room-invite`
+    /// or OS URL deep-link argument) to open directly in Invite Preflight.
+    pub room_invite: Option<String>,
     pub native: NativeKnobs,
     /// Ignore a cached native build of `rom`. May also be set at runtime when a
     /// cold launch falls back to Dynamic (`main.rs::enter_native_build`).
@@ -1103,6 +1155,7 @@ impl PartialEq for Knobs {
             && self.diagnostics == other.diagnostics
             && self.debug == other.debug
             && self.netplay_relay_url == other.netplay_relay_url
+            && self.room_invite == other.room_invite
             && self.native == other.native
             && self.no_native == other.no_native
             && self.explicit_no_native == other.explicit_no_native
@@ -1418,6 +1471,7 @@ impl Default for Knobs {
             },
             debug: DebugKnobs::default(),
             netplay_relay_url: DEFAULT_RELAY_URL.to_owned(),
+            room_invite: None,
             native: NativeKnobs::default(),
             no_native: false,
             explicit_no_native: false,
@@ -2033,6 +2087,7 @@ impl Knobs {
                 .relay_url
                 .or(relay_url)
                 .unwrap_or(default.netplay_relay_url),
+            room_invite: cli.room_invite,
             native: NativeKnobs {
                 automatic: file.native.automatic.unwrap_or(default.native.automatic),
                 beside_game: file.native.beside_game.unwrap_or(default.native.beside_game),
@@ -2293,7 +2348,8 @@ impl Knobs {
     /// This is `main`'s entry point and the ONLY path that touches global
     /// state. Everything downstream takes the `Knobs` it returns.
     pub fn from_process() -> Self {
-        let cli = Cli::parse();
+        let argv = normalize_deep_link_argv(std::env::args_os());
+        let cli = Cli::parse_from(argv);
         #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
         if cli.record_flight.is_some() {
             // Never import, discover or even open a profile before isolation.
@@ -4652,7 +4708,7 @@ session = \"0123456789abcdef0123456789abcdef\"
             );
             None
         });
-        assert_eq!(default_knobs.netplay_relay_url, "ws://127.0.0.1:8787");
+        assert_eq!(default_knobs.netplay_relay_url, "wss://relay.fn64.app");
         assert!(default_knobs.netplay.is_none());
 
         let file: FileConfig =
@@ -4698,6 +4754,36 @@ relay-url = \"wss://relay.fn64.example\"
         assert_eq!(roundtrip.netplay_relay_url, knobs.netplay_relay_url);
 
         assert!(toml::from_str::<FileConfig>("[netplay]\nrelay-urll = \"ws://local\"").is_err());
+    }
+
+    #[test]
+    fn room_invite_flag_and_bare_fn64_room_deep_link_resolve_cleanly() {
+        let url = "fn64://room/ABC234?key=secret&relay=wss://relay.fn64.app";
+        let from_flag = Knobs::resolve(
+            Cli::parse_from(["fn64", "--room-invite", url]),
+            None,
+            |_| None,
+        );
+        assert_eq!(from_flag.room_invite.as_deref(), Some(url));
+
+        let normalized = normalize_deep_link_argv(["fn64", url].map(std::ffi::OsString::from));
+        let from_bare = Knobs::resolve(Cli::parse_from(normalized), None, |_| None);
+        assert_eq!(from_bare.room_invite.as_deref(), Some(url));
+
+        let upper_url = "FN64://ROOM/ABC234?key=secret&relay=wss://relay.fn64.app";
+        let normalized_upper =
+            normalize_deep_link_argv(["fn64", upper_url].map(std::ffi::OsString::from));
+        let from_upper = Knobs::resolve(Cli::parse_from(normalized_upper), None, |_| None);
+        assert_eq!(from_upper.room_invite.as_deref(), Some(upper_url));
+
+        // Non-room URLs or flags after `--` are left untouched.
+        let untouched = normalize_deep_link_argv(
+            ["fn64", "--relay-url", "ws://127.0.0.1:8787"].map(std::ffi::OsString::from),
+        );
+        assert_eq!(
+            untouched,
+            ["fn64", "--relay-url", "ws://127.0.0.1:8787"].map(std::ffi::OsString::from)
+        );
     }
 
     #[test]

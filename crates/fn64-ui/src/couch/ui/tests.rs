@@ -2070,6 +2070,28 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
             code: "ABC234".into(),
         }]
     );
+
+    // Relay switcher toggles cleanly between production and local relays without restart.
+    let mut relay_ui = CouchUi::new();
+    relay_ui.select_home_tab(HomeTab::Multiplayer);
+    relay_ui.set_relay_url("wss://relay.fn64.app");
+    let relay_snap = CouchHomeSnapshot {
+        relay_url: "wss://relay.fn64.app",
+        ..home()
+    };
+    let f1 = home_frame(&mut relay_ui, &relay_snap);
+    click(&mut relay_ui, &f1, "Local");
+    let f2 = home_frame(&mut relay_ui, &relay_snap);
+    assert_eq!(
+        f2.commands,
+        [CouchCommand::SetRelayUrl("ws://127.0.0.1:8787".into())]
+    );
+    click(&mut relay_ui, &f2, "Production");
+    let f3 = home_frame(&mut relay_ui, &relay_snap);
+    assert_eq!(
+        f3.commands,
+        [CouchCommand::SetRelayUrl("wss://relay.fn64.app".into())]
+    );
 }
 
 #[test]

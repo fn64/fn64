@@ -267,6 +267,12 @@ pub enum RelayLatencyPreflight {
         raw: String,
         error: String,
     },
+    /// Invite specifies a custom relay host different from the user's configured
+    /// relay; syntax was validated locally and no network probe is issued before
+    /// the user explicitly confirms joining.
+    UnconfirmedCustomRelay {
+        endpoint: String,
+    },
 }
 
 /// Complete input for pre-join invite preflight evaluation.
@@ -683,6 +689,15 @@ pub fn evaluate_invite_preflight(input: &InvitePreflightInput) -> InvitePrefligh
 
     // 6. Relay reachability & peer latency status.
     let relay_check = match &input.relay {
+        RelayLatencyPreflight::UnconfirmedCustomRelay { endpoint } => PreflightCheck::warn(
+            PreflightCheckKind::RelayLatency,
+            format!(
+                "Invite specifies custom relay {endpoint} (not probed before you confirm Join)."
+            ),
+            Some(
+                "Verify you trust this relay host before clicking Join Room Now.".to_owned(),
+            ),
+        ),
         RelayLatencyPreflight::InvalidUrl { raw, error } => PreflightCheck::fail(
             PreflightCheckKind::RelayLatency,
             format!("Invalid relay URL `{raw}`: {error}"),

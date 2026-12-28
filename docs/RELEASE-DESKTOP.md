@@ -65,7 +65,7 @@ Per-game bundles are built separately by [`scripts/package-macos-game.py`](../sc
 ## Bundle Metadata Notes
 
 - **Minimum OS (`LSMinimumSystemVersion`: `13.0`)**: macOS 13 Ventura is the Apple silicon baseline for the current `wgpu` 30 (Metal 3), `winit` 0.30, and `objc2` stack without maintaining legacy macOS 11/12 fallbacks.
-- **URL scheme (`fn64://`)**: `CFBundleURLTypes` registers the `fn64` scheme in `Info.plist`, but deep-link handling is not wired yet — clicking an `fn64://` link currently only opens the app. Full confirmation-card and join handling lands in slice D3.
+- **URL scheme (`fn64://`)**: `CFBundleURLTypes` registers the `fn64` scheme in `Info.plist`. Opening an `fn64://room/...` link (via macOS `GURL` AppleEvent, bare URL launch argument, or `--room-invite`) opens the Home window's Multiplayer tab directly to the Invite Preflight confirmation card without auto-joining.
 - **Microphone / voice chat**: `NSMicrophoneUsageDescription` and the `com.apple.security.device.audio-input` hardened-runtime entitlement are intentionally omitted today because there is no microphone capture yet. Voice chat will add both when implemented.
 
 ## How to Build

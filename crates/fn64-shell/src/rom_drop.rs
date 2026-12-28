@@ -372,7 +372,11 @@ enum Wake {
     Searched {
         rom_sha256: [u8; 32],
         status: RomStatus,
+        cold_aot: Option<[u8; 32]>,
     },
+    /// An OS `fn64://room/...` deep-link arrived (e.g. macOS GURL AppleEvent).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    DeepLink(String),
 }
 
 const LEAVE_THE_ROOM: &str = "Leave the room to play on your own.";
@@ -745,11 +749,13 @@ impl RomDropApp {
             .as_ref()
             .map(|room| room.client.view())
             .filter(|view| view.is_open() && view.code == invite_code);
+        let configured_relay_url = self.relay_url.clone();
         self.spawn("fn64-invite-preflight", move || {
             let report = if let Some(view) = active_room_view {
                 preflight_from_room_view(&view, &relay_url, local_gamepads)
             } else {
-                let relay = crate::room_games::probe_relay_endpoint(
+                let relay = preflight_relay_status(
+                    &configured_relay_url,
                     &relay_url,
                     Duration::from_millis(1500),
                 );
@@ -1035,6 +1041,14 @@ impl RomDropApp {
                     eprintln!("[fn64-shell] cannot remember your name: {error}");
                 }
             }
+            CouchCommand::SetRelayUrl(url) => {
+                let trimmed = url.trim();
+                if !trimmed.is_empty() {
+                    self.relay_url = trimmed.to_owned();
+                    self.couch.set_relay_url(&self.relay_url);
+                    self.error = None;
+                }
+            }
             command => match (&self.room, room_command(&command)) {
                 (Some(room), Some(command)) => room.client.command(command),
                 // In-game drawer commands.
@@ -1042,6 +1056,25 @@ impl RomDropApp {
             },
         }
         self.request_redraw();
+    }
+
+    fn handle_room_deep_link(&mut self, raw: String) {
+        let trimmed = raw.trim();
+        let Some(target) = accept_room_deep_link(trimmed) else {
+            self.error = Some(
+                "Only fn64://room/ invite links can be opened here.".to_owned(),
+            );
+            return;
+        };
+        if self.room.is_some() {
+            self.status = Some(
+                "Leave the current room before opening another room link.".to_owned(),
+            );
+            return;
+        }
+        self.couch.select_home_tab(HomeTab::Multiplayer);
+        self.couch.set_join_code(&target);
+        self.run_invite_preflight(target);
     }
 
     fn identify(&mut self, rom: PathBuf, private: bool) {
@@ -1096,9 +1129,11 @@ impl RomDropApp {
             return;
         };
         let rom_sha256 = game.rom_sha256.0;
+        let cold_aot = crate::room_games::cold_aot_key(&self.paths, &rom_sha256);
         room.searched = Some(rom_sha256);
         room.client.command(RoomCommand::SelectGame(game));
-        room.client.set_rom_status(rom_sha256, RomStatus::HasGame);
+        room.client
+            .set_rom_status_with_cold_aot(rom_sha256, RomStatus::HasGame, cold_aot);
         self.couch.select_home_tab(HomeTab::Multiplayer);
     }
 
@@ -1164,9 +1199,17 @@ impl RomDropApp {
                     .map(|rom| rom.path.clone())
                     .collect();
                 let known = self.known.clone();
-                self.spawn("fn64-rom-search", move || Wake::Searched {
-                    rom_sha256,
-                    status: crate::room_games::find(&game, &roms, &known),
+                let paths = self.paths.clone();
+                self.spawn("fn64-rom-search", move || {
+                    let status = crate::room_games::find(&game, &roms, &known);
+                    let cold_aot = (status == RomStatus::HasGame)
+                        .then(|| crate::room_games::cold_aot_key(&paths, &rom_sha256))
+                        .flatten();
+                    Wake::Searched {
+                        rom_sha256,
+                        status,
+                        cold_aot,
+                    }
                 });
             }
         }
@@ -1386,6 +1429,7 @@ impl RomDropApp {
             build_center,
             library_indexing: self.library_indexing,
             invite_preflight,
+            relay_url: &self.relay_url,
             mod_profile_preview,
             ports: screen.as_ref().map_or_else(local, RoomScreen::ports),
             controller: controller.as_deref(),
@@ -1521,10 +1565,19 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 }
                 self.request_redraw();
             }
-            Wake::Searched { rom_sha256, status } => {
+            Wake::Searched {
+                rom_sha256,
+                status,
+                cold_aot,
+            } => {
                 if let Some(room) = &self.room {
-                    room.client.set_rom_status(rom_sha256, status);
+                    room.client
+                        .set_rom_status_with_cold_aot(rom_sha256, status, cold_aot);
                 }
+            }
+            Wake::DeepLink(url) => {
+                self.handle_room_deep_link(url);
+                self.request_redraw();
             }
             Wake::LibraryIndexed => {
                 self.apply_indexed_library();
@@ -1938,6 +1991,194 @@ pub(crate) fn resume_unfinished_builds(native: &AotManager, paths: &ProfilePaths
     native.resume(unfinished);
 }
 
+/// Whether invite preflight may open a TCP reachability probe to `target_relay_url`.
+///
+/// Only probes the already-configured relay so opening an untrusted `fn64://room/...`
+/// link with a custom `relay=` host never initiates unsolicited network traffic
+/// before the user explicitly confirms joining.
+fn should_probe_preflight_relay(configured_relay_url: &str, target_relay_url: &str) -> bool {
+    configured_relay_url.trim().trim_end_matches('/')
+        == target_relay_url.trim().trim_end_matches('/')
+}
+
+fn preflight_relay_status(
+    configured_relay_url: &str,
+    target_relay_url: &str,
+    timeout: Duration,
+) -> crate::room_ui::RelayLatencyPreflight {
+    if should_probe_preflight_relay(configured_relay_url, target_relay_url) {
+        return crate::room_games::probe_relay_endpoint(target_relay_url, timeout);
+    }
+    match crate::room_games::parse_relay_host_port(target_relay_url) {
+        Ok((host, port)) => crate::room_ui::RelayLatencyPreflight::UnconfirmedCustomRelay {
+            endpoint: format!("{host}:{port}"),
+        },
+        Err(error) => crate::room_ui::RelayLatencyPreflight::InvalidUrl {
+            raw: target_relay_url.to_owned(),
+            error,
+        },
+    }
+}
+
+/// Accept a room invite link (`fn64://room/...`) or 6-character room code for
+/// Invite Preflight confirmation; reject unrelated URL schemes cleanly.
+fn accept_room_deep_link(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.contains("://") {
+        let prefix = trimmed.get(..12)?;
+        if !prefix.eq_ignore_ascii_case("fn64://room/") {
+            return None;
+        }
+        format!("fn64://room/{}", &trimmed[12..])
+    } else {
+        trimmed.to_owned()
+    };
+    Invite::parse(&normalized)?;
+    Some(normalized)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_deep_link {
+    use super::Wake;
+    use objc2::declare::ClassBuilder;
+    use objc2::runtime::{AnyClass, AnyObject, NSObject, Sel};
+    use objc2::{class, msg_send, sel, ClassType};
+    use std::ffi::CStr;
+    use std::sync::{Mutex, OnceLock};
+    use winit::event_loop::EventLoopProxy;
+
+    const K_INTERNET_EVENT_CLASS: u32 = u32::from_be_bytes(*b"GURL");
+    const K_AE_GET_URL: u32 = u32::from_be_bytes(*b"GURL");
+    const KEY_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+
+    static PROXY: OnceLock<Mutex<Option<EventLoopProxy<Wake>>>> = OnceLock::new();
+    static HANDLER_CLASS: OnceLock<usize> = OnceLock::new();
+
+    extern "C" fn handle_get_url(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        event: *mut AnyObject,
+        _reply: *mut AnyObject,
+    ) {
+        if event.is_null() {
+            return;
+        }
+        // SAFETY: `event` is an NSAppleEventDescriptor delivered by AppKit on
+        // the main thread. We extract its UTF-8 URL string without retaining
+        // Objective-C objects past this callback.
+        let url = unsafe {
+            let desc: *mut AnyObject =
+                msg_send![event, paramDescriptorForKeyword: KEY_DIRECT_OBJECT];
+            if desc.is_null() {
+                return;
+            }
+            let ns_str: *mut AnyObject = msg_send![desc, stringValue];
+            if ns_str.is_null() {
+                return;
+            }
+            let utf8: *const std::ffi::c_char = msg_send![ns_str, UTF8String];
+            if utf8.is_null() {
+                return;
+            }
+            CStr::from_ptr(utf8).to_string_lossy().into_owned()
+        };
+        if let Some(slot) = PROXY.get() {
+            if let Ok(guard) = slot.lock() {
+                if let Some(proxy) = guard.as_ref() {
+                    let _ = proxy.send_event(Wake::DeepLink(url));
+                }
+            }
+        }
+    }
+
+    pub(super) struct Guard {
+        handler: *mut AnyObject,
+    }
+
+    pub(super) fn install(proxy: EventLoopProxy<Wake>) -> Option<Guard> {
+        let slot = PROXY.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(proxy);
+        }
+        let cls_ptr = *HANDLER_CLASS.get_or_init(|| {
+            if let Some(existing) = AnyClass::get("Fn64RoomUrlHandler") {
+                return existing as *const AnyClass as usize;
+            }
+            let Some(mut builder) =
+                ClassBuilder::new("Fn64RoomUrlHandler", NSObject::class())
+            else {
+                return 0;
+            };
+            // SAFETY: selector signature matches `handleGetURLEvent:withReplyEvent:`.
+            unsafe {
+                builder.add_method(
+                    sel!(handleGetURLEvent:withReplyEvent:),
+                    handle_get_url
+                        as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+                );
+            }
+            let cls = builder.register();
+            cls as *const AnyClass as usize
+        });
+        if cls_ptr == 0 {
+            return None;
+        }
+        // SAFETY: Registers our singleton-lifetime handler with
+        // NSAppleEventManager on the main thread and releases it in `Drop`.
+        let handler = unsafe {
+            let cls = &*(cls_ptr as *const AnyClass);
+            let obj: *mut AnyObject = msg_send![cls, alloc];
+            let obj: *mut AnyObject = msg_send![obj, init];
+            if obj.is_null() {
+                return None;
+            }
+            let manager: *mut AnyObject =
+                msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+            if manager.is_null() {
+                let _: () = msg_send![obj, release];
+                return None;
+            }
+            let _: () = msg_send![
+                manager,
+                setEventHandler: obj,
+                andSelector: sel!(handleGetURLEvent:withReplyEvent:),
+                forEventClass: K_INTERNET_EVENT_CLASS,
+                andEventID: K_AE_GET_URL
+            ];
+            obj
+        };
+        Some(Guard { handler })
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(slot) = PROXY.get() {
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = None;
+                }
+            }
+            // SAFETY: Unregisters the event class/ID and balances `alloc`/`init`.
+            unsafe {
+                let manager: *mut AnyObject =
+                    msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+                if !manager.is_null() {
+                    let _: () = msg_send![
+                        manager,
+                        removeEventHandlerForEventClass: K_INTERNET_EVENT_CLASS,
+                        andEventID: K_AE_GET_URL
+                    ];
+                }
+                if !self.handler.is_null() {
+                    let _: () = msg_send![self.handler, release];
+                }
+            }
+        }
+    }
+}
+
 /// Run the window, then relaunch into the chosen ROM or exit the process.
 /// `given` is the ROM of the command line, to be compiled first.
 pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
@@ -1945,10 +2186,13 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
         .build()
         .expect("fn64-shell: failed to build winit event loop");
     let proxy = event_loop.create_proxy();
+    #[cfg(target_os = "macos")]
+    let _deep_link_guard = macos_deep_link::install(proxy.clone());
     let paths = open_profile(knobs);
     let player_name = load_player_name(&paths);
     let mut couch = CouchUi::new();
     couch.set_player_name(player_name.as_ref().map_or("", MemberName::as_str));
+    couch.set_relay_url(&knobs.netplay_relay_url);
     let mut app = RomDropApp {
         native: native_builds(&paths, knobs, &proxy),
         indexer: LibraryIndexer::new(paths.clone()),
@@ -1985,6 +2229,9 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
     app.waiting = given.map(|rom| Waiting::begin(&app.native, rom, StartedBy::CommandLine));
     app.refresh_shelf();
     resume_unfinished_builds(&app.native, &app.paths);
+    if let Some(invite) = knobs.room_invite.clone() {
+        app.handle_room_deep_link(invite);
+    }
     if let Err(error) = event_loop.run_app(&mut app) {
         app.outcome = Some(Outcome::Failed(format!("event loop error: {error}")));
     }
@@ -2044,6 +2291,60 @@ mod tests {
         let rom = game("game.z64", "a");
         assert_eq!(vetted(rom.clone(), false), Ok(rom.clone()));
         assert_eq!(vetted(rom, true), Err(LEAVE_THE_ROOM));
+    }
+
+    #[test]
+    fn room_deep_link_accepts_room_invites_and_rejects_other_schemes() {
+        let link = "fn64://room/ABC234?key=secret&relay=wss://relay.fn64.app";
+        assert_eq!(accept_room_deep_link(link).as_deref(), Some(link));
+        assert_eq!(
+            accept_room_deep_link("FN64://ROOM/ABC234?key=secret&relay=wss://relay.fn64.app")
+                .as_deref(),
+            Some(link)
+        );
+        assert_eq!(accept_room_deep_link("ABC234").as_deref(), Some("ABC234"));
+        assert_eq!(accept_room_deep_link("fn64://session/status"), None);
+        assert_eq!(accept_room_deep_link("https://example.com/room/ABC234"), None);
+        assert_eq!(accept_room_deep_link("fn64://room/BAD01O"), None);
+        assert_eq!(accept_room_deep_link(""), None);
+    }
+
+    #[test]
+    fn invite_preflight_does_not_probe_unconfirmed_custom_relay_host() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let custom_url = format!("ws://{addr}");
+
+        // Different from configured relay -> validated offline, zero TCP connection opened.
+        let status = preflight_relay_status(
+            "wss://relay.fn64.app",
+            &custom_url,
+            Duration::from_millis(500),
+        );
+        assert_eq!(
+            status,
+            crate::room_ui::RelayLatencyPreflight::UnconfirmedCustomRelay {
+                endpoint: addr.to_string(),
+            }
+        );
+        assert!(
+            matches!(listener.accept(), Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock),
+            "unconfirmed custom relay must not receive a TCP probe"
+        );
+
+        // Matching configured relay -> allowed to probe reachability.
+        let same_status = preflight_relay_status(
+            &custom_url,
+            &custom_url,
+            Duration::from_millis(500),
+        );
+        assert!(matches!(
+            same_status,
+            crate::room_ui::RelayLatencyPreflight::Reachable { .. }
+        ));
     }
 
     #[test]

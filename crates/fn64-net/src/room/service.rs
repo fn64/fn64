@@ -311,6 +311,7 @@ impl RoomService {
             name,
             seat,
             rom: RomStatus::Checking,
+            cold_aot: None,
         });
         self.roster.members.sort_by_key(|member| member.id);
     }
@@ -365,6 +366,7 @@ impl RoomService {
                 self.roster.game = Some(game);
                 for member in &mut self.roster.members {
                     member.rom = RomStatus::Checking;
+                    member.cold_aot = None;
                 }
                 self.publish_roster();
             }
@@ -388,9 +390,25 @@ impl RoomService {
         }
     }
 
-    /// This app finished looking for the room's game.
+    /// This app finished looking for the room's game (Dynamic lane).
     pub fn set_rom_status(&mut self, rom_sha256: Hex<32>, status: RomStatus) {
-        self.send_to_host(ControlMessage::RomStatus { rom_sha256, status });
+        self.set_rom_status_with_cold_aot(rom_sha256, status, None);
+    }
+
+    /// This app finished looking for the room's game and optionally advertises
+    /// a clean host-independent cold Static AOT build key for negotiation.
+    pub fn set_rom_status_with_cold_aot(
+        &mut self,
+        rom_sha256: Hex<32>,
+        status: RomStatus,
+        cold_aot: Option<Hex<32>>,
+    ) {
+        let cold_aot = (status == RomStatus::HasGame).then_some(cold_aot).flatten();
+        self.send_to_host(ControlMessage::RomStatus {
+            rom_sha256,
+            status,
+            cold_aot,
+        });
     }
 
     /// What stops the host from starting a match now.
@@ -436,6 +454,17 @@ impl RoomService {
             .collect()
     }
 
+    fn negotiated_cold_aot(&self) -> Option<Hex<32>> {
+        let mut keys = self
+            .roster
+            .members
+            .iter()
+            .filter(|member| member.rom == RomStatus::HasGame)
+            .map(|member| member.cold_aot);
+        let first = keys.next()??;
+        keys.all(|key| key == Some(first)).then_some(first)
+    }
+
     /// Host: answer [`Output::ReadSaves`].
     pub fn propose_match(&mut self, id: MatchId, saves: Vec<BootSave>, now: Instant) {
         if let Some(block) = self.start_block() {
@@ -451,6 +480,7 @@ impl RoomService {
             players: self.planned_players(),
             delay: delay_for(worst.unwrap_or(0)),
             saves: saves.iter().map(BootSave::reference).collect(),
+            cold_aot: self.negotiated_cold_aot(),
         };
         let players = plan.players.clone();
         self.announce(ControlMessage::MatchPropose { plan }, now);
@@ -772,11 +802,18 @@ impl RoomService {
                     self.assign_seat(from, seat);
                 }
             }
-            ControlMessage::RomStatus { rom_sha256, status } => {
+            ControlMessage::RomStatus {
+                rom_sha256,
+                status,
+                cold_aot,
+            } => {
                 let current = self.roster.game.as_ref().map(|game| game.rom_sha256);
                 if current == Some(rom_sha256) {
                     if let Some(member) = self.roster.member_mut(from) {
                         member.rom = status;
+                        member.cold_aot = (status == RomStatus::HasGame)
+                            .then_some(cold_aot)
+                            .flatten();
                         self.publish_roster();
                     }
                 }

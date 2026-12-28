@@ -55,6 +55,10 @@ fn64-cpu-runtime = { path = "../fn64-cpu-runtime", optional = true, default-feat
 # CPU feature and falls back to `soft` when absent, so digests are identical on
 # every host and no receipt or journal root changes.
 sha2 = "0.10"
+# Fast, cross-architecture deterministic 128-bit digest of physical RDRAM in
+# `simulation_state_digest()` (BSL-1.0, allowed in `deny.toml`, already pinned
+# in all workspace lockfiles at 0.8.15).
+xxhash-rust = { version = "0.8.15", default-features = false, features = ["xxh3"] }
 thiserror.workspace = true
 
 # sha2-asm builds GAS `.S` sources, which MSVC's `cl` ignores (D9024) and then

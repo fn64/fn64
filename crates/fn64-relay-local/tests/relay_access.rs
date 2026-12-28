@@ -51,6 +51,28 @@ fn code_of(host: &WsRelayTransport) -> String {
 }
 
 #[test]
+fn health_endpoint_returns_json_ok_matching_cloudflare_worker() {
+    let relay = relay();
+    let mut socket = TcpStream::connect(relay.local_addr()).unwrap();
+    write!(
+        socket,
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    socket.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "reply={reply:?}");
+    assert!(
+        reply
+            .to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "reply={reply:?}"
+    );
+    let (_, body) = reply.split_once("\r\n\r\n").expect("HTTP headers/body");
+    assert_eq!(body, r#"{"status":"ok","service":"fn64-relay"}"#);
+}
+
+#[test]
 fn a_second_host_needs_the_host_secret() {
     let relay = relay();
     let host = create(&relay, false);

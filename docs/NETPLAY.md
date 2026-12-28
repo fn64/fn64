@@ -179,17 +179,21 @@ Interleavings covered by tests in `crates/fn64-abi/src/si/netplay_tests.rs`
 Call `fn64_abi::simulation_state_digest()` after the host pump returns, at
 the same committed poll and virtual-time boundary on both peers. Its
 `SimulationStateDigest` wraps a SHA-256 under the
-`fn64-sim-state-digest-v8` domain. Fixed-width encodings, explicit enum tags,
+`fn64-sim-state-digest-v9` domain, folding the full 8 MiB physical RDRAM via a
+zero-copy XXH3-128 pass alongside the fixed-width encoded CPU/device/fabric
+snapshot. Fixed-width encodings, explicit enum tags,
 and length-prefixed fields make the digest independent of Rust layout and map
 insertion order. Event and queue ordering is preserved. Version 2 binds what the
 SP DMA registers read as, instead of the last lengths written (#1150). Version 3 binds
 the tags of the instruction cache on the block clock too, where `CACHE` can now read
 them (#1160). Version 4 binds a pending RSP task's answer to a yield request, and which
 FullSync is its own (#1089). Version 5 binds the data-cache tags and dirty bits
-that determine the cost of later accesses (#1121).
+that determine the cost of later accesses (#1121). Version 9 hashes physical RDRAM
+with XXH3-128 before folding into SHA-256 so every committed poll still covers
+100% of physical memory at ~15× lower per-poll cost.
 A digest never equals one of another version.
 
-The digest covers the eight MiB of physical RDRAM in logical guest-byte order,
+The digest covers the eight MiB of physical RDRAM in little-endian host storage order,
 the virtual clock and CP0 timer state, the guest-visible `FPC_CSR` register,
 scheduled OS timers, and the executor's representable thread, interrupt, and
 message-queue state. It binds MI, SI/PIF, PI, VI, AI, SP, and DP registers,
@@ -382,8 +386,8 @@ at least 12 offers; and a 5-second post-handshake data retry budget, at least
 window and brief shader/prewarm pauses do not exhaust retries. `--print-config`
 emits one resolved `[netplay]` table in reusable TOML on stdout and reports
 the loaded configuration path on stderr. The table includes the Netplay tab's
-relay URL (`relay-url`, default `ws://127.0.0.1:8787`, overridden by
-`--relay-url`). A table with only `relay-url` leaves the loopback session
+relay URL (`relay-url`, default `wss://relay.fn64.app`, overridden by
+`--relay-url` or the Home Multiplayer relay switcher). A table with only `relay-url` leaves the loopback session
 disabled. Netplay is an interactive gameplay mode and excludes controller
 replay, the debug UI, flight recording and replay, demo, settings-only launch,
 input probe, scripted capture, and identity export. Each peer maps its owned
@@ -406,8 +410,12 @@ Pak, the execution lane (`dynamic`, `native-resident`, `native-overlays`, `linke
 and the identity-checked IPL3 boot context on the rs lane. Lanes charge guest time differently, so
 players on different lanes are refused. `native-resident` compiles the resident code and
 `native-overlays` the overlays too. Builds from before 2026-12-24 called both of them `native`, so
-that name is retired and those builds are refused by both. Rooms start every game with
-`--no-native`, so all their players are on `dynamic`.
+that name is retired and those builds are refused by both. Rooms negotiate cold
+Static AOT (`--overlays native --profile play-native`, without machine-local
+`PlayObserved` pages) when every participating player advertises an identical
+cold-AOT build key, and otherwise fall back cleanly to `--no-native` (`dynamic`);
+strict `ProgramArtifactIdentity` admission still refuses any mismatched build
+before poll 0.
 Host-local presentation resolution is excluded from the simulation policy. The committed-state digest covers the installed
 save and accessory bytes. Use isolated profiles with matching starting save and
 Pak images when running both peers on one machine.
@@ -631,7 +639,9 @@ sending, and a received line that contains them is refused.
 
 A guest's runner plays in a throwaway profile that holds the host's saves and a copy of the guest's
 settings. The guest's own saves are neither read nor written. The host plays from its own profile and
-keeps its progress. All runners start with `--no-native`, because peers must run the same engine.
+keeps its progress. Runners use a negotiated cold Static AOT binary when every participating peer
+reports an identical cold-AOT build key (without machine-local `PlayObserved` pages), and fall back
+to `--no-native` (`dynamic`) otherwise.
 
 The input delay covers half the slowest round trip between any two members, plus 8 ms and one poll,
 between 2 and 15 polls. The indicator shows it as `Delay X ms · Ping Y ms`, counting one poll per

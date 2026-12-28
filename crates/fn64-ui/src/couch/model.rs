@@ -407,6 +407,11 @@ pub struct ModProfilePreviewUi<'a> {
     pub already_approved: bool,
 }
 
+/// Default production WebSocket relay URL shown in the Multiplayer relay switcher.
+pub const PRODUCTION_RELAY_URL: &str = "wss://relay.fn64.app";
+/// Default local/LAN WebSocket relay URL offered in the Multiplayer relay switcher.
+pub const LOCAL_RELAY_URL: &str = "ws://127.0.0.1:8787";
+
 /// Immutable host state rendered by [`super::CouchUi::run_home`].
 #[derive(Debug, Clone, Default)]
 pub struct CouchHomeSnapshot<'a> {
@@ -423,6 +428,8 @@ pub struct CouchHomeSnapshot<'a> {
     pub library_indexing: bool,
     /// Pre-join netplay invite preflight card shown in Multiplayer before joining.
     pub invite_preflight: Option<InvitePreflightUi<'a>>,
+    /// Active WebSocket relay URL for hosting/joining rooms.
+    pub relay_url: &'a str,
     /// Pre-launch mod profile preview & approval card (when a profile is staged for review).
     pub mod_profile_preview: Option<ModProfilePreviewUi<'a>>,
     /// Ports P1 through P4.
@@ -1098,6 +1105,8 @@ pub enum CouchCommand {
     },
     LeaveRoom,
     SetPlayerName(String),
+    /// Switch the active WebSocket relay URL (production or custom/local) without restarting.
+    SetRelayUrl(String),
     StartMatch,
     /// End the match (host), or leave it (guest).
     EndMatch,

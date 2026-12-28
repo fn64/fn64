@@ -249,6 +249,7 @@ fn a_guest_cannot_speak_for_the_host() {
                 }],
                 delay: 2,
                 saves: vec![],
+                cold_aot: None,
             },
         },
         ControlMessage::WrongVersion { protocol: 9 },
@@ -665,4 +666,118 @@ fn the_delay_covers_the_slowest_pair_of_members() {
     };
     assert_eq!(plan.delay, 7);
     assert_eq!(pad_bytes(ContInput::default()), [0; 4]);
+}
+
+#[test]
+fn cold_aot_negotiates_only_when_every_player_matches_and_refuses_mismatched_artifacts() {
+    let cold_key = Hex([0x42; 32]);
+    let other_key = Hex([0x99; 32]);
+
+    // 1. All participating players report identical cold-AOT key -> plan uses cold Static AOT,
+    //    and identical handshake offers (same ProgramArtifactIdentity / lane) are admitted.
+    let mut room = Room::new(2);
+    room.command(0, RoomCommand::SelectGame(game()));
+    for id in 0..2 {
+        room.at(id)
+            .set_rom_status_with_cold_aot(game().rom_sha256, RomStatus::HasGame, Some(cold_key));
+    }
+    room.settle();
+    room.propose(vec![]);
+    for id in 0..2 {
+        let launched = room.taken(id);
+        let [Output::LaunchRunner { plan, .. }] = &launched[..] else {
+            panic!("member {id} expected LaunchRunner, got {launched:?}");
+        };
+        assert_eq!(plan.cold_aot, Some(cold_key));
+    }
+    let cold_identity = SemanticIdentity {
+        simulation_settings: SimulationPolicyDigest::from_bytes([0xA0; 32]),
+        ..identity()
+    };
+    room.ready(0, cold_identity);
+    room.ready(1, cold_identity);
+    for id in 0..2 {
+        assert!(room.taken(id).contains(&Output::StartRunner));
+        assert_eq!(room.at(id).view().phase, MatchPhase::Playing);
+    }
+
+    // 2. One player lacks cold-AOT (or has a PlayObserved build so advertises None)
+    //    -> plan falls back cleanly to Dynamic (`cold_aot: None`).
+    let mut mixed = Room::new(2);
+    mixed.command(0, RoomCommand::SelectGame(game()));
+    mixed.at(0).set_rom_status_with_cold_aot(
+        game().rom_sha256,
+        RomStatus::HasGame,
+        Some(cold_key),
+    );
+    mixed
+        .at(1)
+        .set_rom_status_with_cold_aot(game().rom_sha256, RomStatus::HasGame, None);
+    mixed.settle();
+    mixed.propose(vec![]);
+    for id in 0..2 {
+        let launched = mixed.taken(id);
+        let [Output::LaunchRunner { plan, .. }] = &launched[..] else {
+            panic!("member {id} expected LaunchRunner, got {launched:?}");
+        };
+        assert_eq!(plan.cold_aot, None);
+    }
+
+    // 3. Players advertise different cold-AOT keys (e.g. different engine revisions)
+    //    -> plan falls back cleanly to Dynamic (`cold_aot: None`).
+    let mut diff_keys = Room::new(2);
+    diff_keys.command(0, RoomCommand::SelectGame(game()));
+    diff_keys.at(0).set_rom_status_with_cold_aot(
+        game().rom_sha256,
+        RomStatus::HasGame,
+        Some(cold_key),
+    );
+    diff_keys.at(1).set_rom_status_with_cold_aot(
+        game().rom_sha256,
+        RomStatus::HasGame,
+        Some(other_key),
+    );
+    diff_keys.settle();
+    diff_keys.propose(vec![]);
+    for id in 0..2 {
+        let launched = diff_keys.taken(id);
+        let [Output::LaunchRunner { plan, .. }] = &launched[..] else {
+            panic!("member {id} expected LaunchRunner, got {launched:?}");
+        };
+        assert_eq!(plan.cold_aot, None);
+    }
+
+    // 4. Even if both advertised the same cold-AOT key, a peer whose runner actually
+    //    boots with a different ProgramArtifactIdentity (e.g. PlayObserved) or mixed lane
+    //    (Dynamic vs NativeOverlays) is refused strictly before poll 0.
+    let mut mismatch = Room::new(2);
+    mismatch.command(0, RoomCommand::SelectGame(game()));
+    for id in 0..2 {
+        mismatch.at(id).set_rom_status_with_cold_aot(
+            game().rom_sha256,
+            RomStatus::HasGame,
+            Some(cold_key),
+        );
+    }
+    mismatch.settle();
+    mismatch.propose(vec![]);
+    let _ = (mismatch.taken(0), mismatch.taken(1));
+    let observed_or_dynamic_identity = SemanticIdentity {
+        simulation_settings: SimulationPolicyDigest::from_bytes([0xB1; 32]),
+        ..identity()
+    };
+    mismatch.ready(0, cold_identity);
+    mismatch.ready(1, observed_or_dynamic_identity);
+    for id in 0..2 {
+        let view = mismatch.at(id).view();
+        assert_eq!(view.phase, MatchPhase::Lobby);
+        assert!(matches!(
+            view.outcome,
+            Some(MatchOutcome::Refused(StartBlock::Mismatch {
+                member: MemberId(1),
+                field: IdentityField::SimulationSettings,
+                ..
+            }))
+        ));
+    }
 }

@@ -50,7 +50,7 @@ pub trait GameHost: Send {
 
 enum Request {
     Command(RoomCommand),
-    RomStatus([u8; 32], RomStatus),
+    RomStatus([u8; 32], RomStatus, Option<[u8; 32]>),
 }
 
 /// A room this app is in, or is trying to enter. Dropping it leaves the room
@@ -97,9 +97,20 @@ impl RoomClient {
         self.request(Request::Command(command));
     }
 
-    /// Report whether this app's library has the room's game.
+    /// Report whether this app's library has the room's game (Dynamic lane).
     pub fn set_rom_status(&self, rom_sha256: [u8; 32], status: RomStatus) {
-        self.request(Request::RomStatus(rom_sha256, status));
+        self.set_rom_status_with_cold_aot(rom_sha256, status, None);
+    }
+
+    /// Report whether this app's library has the room's game and whether a
+    /// host-independent cold Static AOT build is available for room negotiation.
+    pub fn set_rom_status_with_cold_aot(
+        &self,
+        rom_sha256: [u8; 32],
+        status: RomStatus,
+        cold_aot: Option<[u8; 32]>,
+    ) {
+        self.request(Request::RomStatus(rom_sha256, status, cold_aot));
     }
 
     fn request(&self, request: Request) {
@@ -302,8 +313,9 @@ impl Supervisor {
         loop {
             match inbox.try_recv() {
                 Ok(Request::Command(command)) => self.service.command(command, now),
-                Ok(Request::RomStatus(rom_sha256, status)) => {
-                    self.service.set_rom_status(Hex(rom_sha256), status);
+                Ok(Request::RomStatus(rom_sha256, status, cold_aot)) => {
+                    self.service
+                        .set_rom_status_with_cold_aot(Hex(rom_sha256), status, cold_aot.map(Hex));
                 }
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {

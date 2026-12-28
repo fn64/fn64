@@ -7,8 +7,9 @@
 //! message rate cap).
 
 use crate::ws::{
-    read_server_upgrade, write_http_error, write_server_upgrade_accept, write_ws_frame, WsError,
-    WsFrameReader, OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG,
+    read_server_request, write_http_error, write_http_json, write_server_upgrade_accept,
+    write_ws_frame, IncomingServerRequest, WsError, WsFrameReader, OPCODE_BINARY, OPCODE_CLOSE,
+    OPCODE_PING, OPCODE_PONG,
 };
 use std::collections::HashMap;
 use std::io;
@@ -32,7 +33,7 @@ pub const BROADCAST_PEER: u8 = 0xFF;
 pub const DEFAULT_MAX_PEERS_PER_ROOM: usize = 4;
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 143_360; // 140 KiB
 pub const DEFAULT_MAX_ROOMS: usize = 256;
-pub const DEFAULT_MAX_CONNS_PER_IP: usize = 6;
+pub const DEFAULT_MAX_CONNS_PER_IP: usize = 16;
 pub const DEFAULT_MAX_MSGS_PER_SEC: u32 = 240;
 pub const DEFAULT_IDLE_ROOM_TTL: Duration = Duration::from_secs(600);
 pub const DEFAULT_MAX_FAILED_JOINS: u32 = 20;
@@ -563,9 +564,21 @@ fn handle_connection(
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
 
-    let Ok(upgrade) = read_server_upgrade(&mut stream) else {
-        write_http_error(&mut stream, 426, "Upgrade Required", "Expected WebSocket upgrade");
-        return;
+    let upgrade = match read_server_request(&mut stream) {
+        Ok(IncomingServerRequest::Health) => {
+            write_http_json(
+                &mut stream,
+                200,
+                "OK",
+                r#"{"status":"ok","service":"fn64-relay"}"#,
+            );
+            return;
+        }
+        Ok(IncomingServerRequest::Upgrade(upgrade)) => upgrade,
+        Err(_) => {
+            write_http_error(&mut stream, 426, "Upgrade Required", "Expected WebSocket upgrade");
+            return;
+        }
     };
     let entry = match parse_entry(&upgrade.path_and_query, upgrade.secret) {
         Ok(entry) => entry,

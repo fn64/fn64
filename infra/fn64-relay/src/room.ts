@@ -69,7 +69,7 @@ export class RelayRoom extends DurableObject<Env> {
   }
 
   private maxConnsPerIp(): number {
-    return Math.max(1, Number(this.env.MAX_CONNS_PER_IP ?? "6"));
+    return Math.max(1, Number(this.env.MAX_CONNS_PER_IP ?? "16"));
   }
 
   private maxMsgsPerSec(): number {

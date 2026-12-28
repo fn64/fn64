@@ -405,6 +405,7 @@ mod tests {
             ],
             delay: 4,
             saves: vec![],
+            cold_aot: None,
         };
         let mut port = RunnerPort::bind(&plan).unwrap();
         let mut lockstep = Lockstep::new(&plan, MemberId(0));

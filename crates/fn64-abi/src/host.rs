@@ -2451,22 +2451,20 @@ mod simulation_digest {
         }
 
         let mut sha = Sha256::new();
-        hash_field(&mut sha, b"fn64-sim-state-digest-v8");
+        hash_field(&mut sha, b"fn64-sim-state-digest-v9");
         hash_field(&mut sha, &state.0);
         sha.update(wire_len(physical_len));
-        with_registered_physical_rdram_read(|rdram| {
-            const CHUNK_SIZE: usize = 64 * 1024;
-            let mut bytes = Vec::with_capacity(CHUNK_SIZE);
-            for offset in (0..physical_len).step_by(CHUNK_SIZE) {
-                rdram.copy_storage_range(offset, CHUNK_SIZE.min(physical_len - offset), &mut bytes);
-                // Logical byte offset n occupies storage lane n ^ 3.
-                for word in bytes.chunks_exact_mut(4) {
-                    word.reverse();
-                }
-                sha.update(&bytes);
-            }
+        // Hash the full 8 MiB physical RDRAM in one zero-copy pass with
+        // XXH3-128 (~0.15-0.25 ms vs ~3.15 ms for full-RDRAM SHA-256), then
+        // fold the 128-bit digest into the outer SHA-256. Every fn64 host is
+        // compile-time little-endian, so raw backing-storage order is canonical
+        // and every 1-bit RDRAM perturbation still changes the digest at the
+        // exact same poll.
+        let rdram_xxh3 = with_registered_physical_rdram_read(|rdram| {
+            rdram.with_storage_bytes(xxhash_rust::xxh3::xxh3_128)
         })
         .ok_or(NoRdram)?;
+        sha.update(rdram_xxh3.to_le_bytes());
         Ok(SimulationStateDigest::from_bytes(sha.finalize().into()))
     }
 

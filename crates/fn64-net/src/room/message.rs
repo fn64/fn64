@@ -11,7 +11,7 @@ use std::fmt;
 
 /// Bump on any change to these messages. Members with another version are
 /// turned away with an explanation.
-pub const ROOM_PROTOCOL_VERSION: u16 = 1;
+pub const ROOM_PROTOCOL_VERSION: u16 = 2;
 pub const CHAT_CHAR_LIMIT: usize = 280;
 pub const MAX_CONTROL_BYTES: usize = 16 * 1024;
 
@@ -211,6 +211,11 @@ pub struct Member {
     pub name: MemberName,
     pub seat: Option<Seat>,
     pub rom: RomStatus,
+    /// Host-independent cold Static AOT build key for the room's game, if this
+    /// member has an intact, trial-passed cold build (without machine-local
+    /// `PlayObserved` pages). `None` means Dynamic fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_aot: Option<Hex<32>>,
 }
 
 /// The host's complete, authoritative state of the room.
@@ -274,6 +279,10 @@ pub struct MatchPlan {
     pub delay: u8,
     /// Saves the host sends before anyone boots.
     pub saves: Vec<SaveRef>,
+    /// Negotiated cold Static AOT build key when every participating member
+    /// advertises an identical cold-AOT build. `None` runs Dynamic (`--no-native`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_aot: Option<Hex<32>>,
 }
 
 impl MatchPlan {
@@ -384,6 +393,8 @@ pub enum ControlMessage {
     RomStatus {
         rom_sha256: Hex<32>,
         status: RomStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cold_aot: Option<Hex<32>>,
     },
     Chat {
         text: ChatText,
@@ -677,6 +688,7 @@ mod tests {
             }],
             delay: 4,
             saves: vec![],
+            cold_aot: Some(Hex([0xCC; 32])),
         };
         for message in [
             RoomMessage::Control(ControlMessage::Chat {
@@ -762,6 +774,7 @@ mod tests {
             players,
             delay: 2,
             saves: vec![],
+            cold_aot: None,
         };
         assert!(plan(vec![player(0, 1), player(1, 4), player(2, 0)]).is_well_formed());
         assert!(!plan(vec![player(0, 1), player(1, 1)]).is_well_formed());

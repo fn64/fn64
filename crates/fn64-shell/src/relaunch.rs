@@ -113,6 +113,19 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
             i += 1;
             continue;
         }
+        // `--room-invite` or a bare `fn64://room/...` URL opens the Home window's
+        // Invite Preflight card and never belongs on a launched game or room runner
+        // child process.
+        if arg == "--room-invite" {
+            i += if i + 1 < current_args.len() { 2 } else { 1 };
+            continue;
+        }
+        if arg.to_str().is_some_and(|s| s.starts_with("--room-invite="))
+            || crate::cli::is_room_deep_link_arg(arg)
+        {
+            i += 1;
+            continue;
+        }
         if strip_patch {
             if arg == "--patch" {
                 i += if i + 1 < current_args.len() { 2 } else { 1 };
@@ -856,5 +869,51 @@ mod tests {
             clean_same.iter().filter(|a| *a == NO_MOD_PROFILE_FLAG).count(),
             1
         );
+    }
+
+    #[test]
+    fn relaunch_strips_room_invite_flags_and_bare_deep_link_urls() {
+        use clap::Parser as _;
+        let cases: &[&[&str]] = &[
+            &[
+                "/app/fn64",
+                "--profile-dir",
+                "/tmp/p",
+                "--room-invite",
+                "fn64://room/ABC234?key=secret",
+            ],
+            &[
+                "/app/fn64",
+                "--profile-dir",
+                "/tmp/p",
+                "--room-invite=fn64://room/ABC234?key=secret",
+            ],
+            &[
+                "/app/fn64",
+                "--profile-dir",
+                "/tmp/p",
+                "fn64://room/ABC234?key=secret",
+            ],
+            &[
+                "/app/fn64",
+                "--profile-dir",
+                "/tmp/p",
+                "FN64://ROOM/ABC234?key=secret",
+            ],
+        ];
+        for raw in cases {
+            let argv = build_relaunch_argv(&os(raw), Some(Path::new("/game.z64")));
+            assert!(
+                !argv.iter().any(|a| {
+                    a.to_str()
+                        .is_some_and(|s| s.contains("ABC234") || s.contains("--room-invite"))
+                }),
+                "room invite leaked into relaunch argv for {raw:?}: {argv:?}"
+            );
+            let parsed = crate::cli::Cli::parse_from(&argv);
+            assert_eq!(parsed.rom.as_deref(), Some(Path::new("/game.z64")));
+            assert_eq!(parsed.room_invite, None);
+            assert_eq!(parsed.profile_dir.as_deref(), Some(Path::new("/tmp/p")));
+        }
     }
 }

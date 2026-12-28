@@ -60,6 +60,8 @@ pub struct NetplayLobbyState {
     pub cli_session_active: bool,
 }
 
+const OVERLAY_NETPLAY_COUCH_GUIDANCE: &str = "Use the Home window's Multiplayer tab to host or join online rooms, and press F1 in-game to open the Couch Room drawer.";
+
 impl NetplayLobbyState {
     pub fn new(relay_url: String) -> Self {
         Self {
@@ -74,10 +76,7 @@ impl NetplayLobbyState {
             host_owns_p1: true,
             spectator_replay: false,
             desync_ordinal: None,
-            status_detail: Some(
-                "Overlay relay/LAN transport is not wired to the live shell pump yet; start lockstep sessions with --netplay-* CLI flags."
-                    .to_owned(),
-            ),
+            status_detail: Some(OVERLAY_NETPLAY_COUCH_GUIDANCE.to_owned()),
             cli_session_active: false,
         }
     }
@@ -143,12 +142,10 @@ impl NetplayLobbyState {
                     eprintln!("[fn64-netplay] ignoring {cmd:?}: {locked_msg}");
                     self.status_detail = Some(locked_msg.to_owned());
                 } else {
-                    let msg = "Overlay relay/LAN transport is not yet wired to the live shell pump; start lockstep sessions with --netplay-* CLI flags.";
-                    eprintln!("[fn64-netplay] refusing {cmd:?}: {msg}");
-                    self.status = NetplayStatus::Error;
+                    self.status = NetplayStatus::Idle;
                     self.peer_count = 0;
                     self.rtt_ms = None;
-                    self.status_detail = Some(msg.to_owned());
+                    self.status_detail = Some(OVERLAY_NETPLAY_COUCH_GUIDANCE.to_owned());
                 }
             }
             _ => {}
@@ -1488,13 +1485,13 @@ mod tests {
             fn64_ui::UiCommand::NetplayExportDesyncReplay,
         ] {
             lobby.apply_ui_command(&cmd);
-            assert_eq!(lobby.status, NetplayStatus::Error);
+            assert_eq!(lobby.status, NetplayStatus::Idle);
             assert!(lobby.host_owns_p1);
             assert!(lobby
                 .status_detail
                 .as_deref()
                 .unwrap()
-                .contains("not yet wired"));
+                .contains("Couch Room drawer"));
         }
 
         lobby.mark_cli_session_active();

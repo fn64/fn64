@@ -1864,6 +1864,7 @@ impl WindowApp {
             | CouchCommand::JoinRoom { .. }
             | CouchCommand::LeaveRoom
             | CouchCommand::SetPlayerName(_)
+            | CouchCommand::SetRelayUrl(_)
             | CouchCommand::StartMatch
             | CouchCommand::EndMatch
             | CouchCommand::RequestSeat { .. }

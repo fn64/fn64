@@ -117,8 +117,16 @@ pub struct ServerUpgradeRequest {
     pub secret: Option<String>,
 }
 
-/// Read and parse an incoming HTTP Upgrade request from a client TCP stream.
-pub fn read_server_upgrade(stream: &mut TcpStream) -> Result<ServerUpgradeRequest, WsError> {
+/// Incoming HTTP request on the relay server socket: either a plain
+/// `GET /health` probe or a WebSocket upgrade request.
+#[derive(Debug, Clone)]
+pub enum IncomingServerRequest {
+    Health,
+    Upgrade(ServerUpgradeRequest),
+}
+
+/// Read and parse an incoming HTTP request (`GET /health` or WebSocket Upgrade).
+pub fn read_server_request(stream: &mut TcpStream) -> Result<IncomingServerRequest, WsError> {
     let raw = read_http_headers(stream)?;
     let text = String::from_utf8_lossy(&raw);
     let mut lines = text.split("\r\n");
@@ -133,6 +141,12 @@ pub fn read_server_upgrade(stream: &mut TcpStream) -> Result<ServerUpgradeReques
         .to_owned();
     if method != "GET" {
         return Err(WsError::Handshake(format!("unsupported method `{method}`")));
+    }
+    let path = path_and_query
+        .split_once('?')
+        .map_or(path_and_query.as_str(), |(p, _)| p);
+    if path == "/health" {
+        return Ok(IncomingServerRequest::Health);
     }
 
     let mut upgrade_ws = false;
@@ -159,12 +173,22 @@ pub fn read_server_upgrade(stream: &mut TcpStream) -> Result<ServerUpgradeReques
     }
     let client_key =
         client_key.ok_or_else(|| WsError::Handshake("missing Sec-WebSocket-Key".to_owned()))?;
-    Ok(ServerUpgradeRequest {
+    Ok(IncomingServerRequest::Upgrade(ServerUpgradeRequest {
         path_and_query,
         client_key,
         forwarded_for,
         secret,
-    })
+    }))
+}
+
+/// Read and parse an incoming HTTP Upgrade request from a client TCP stream.
+pub fn read_server_upgrade(stream: &mut TcpStream) -> Result<ServerUpgradeRequest, WsError> {
+    match read_server_request(stream)? {
+        IncomingServerRequest::Upgrade(req) => Ok(req),
+        IncomingServerRequest::Health => {
+            Err(WsError::Handshake("expected WebSocket upgrade".to_owned()))
+        }
+    }
 }
 
 pub fn write_server_upgrade_accept(
@@ -187,6 +211,18 @@ pub fn write_http_error(stream: &mut TcpStream, status: u16, reason: &str, body:
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: text/plain\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+pub fn write_http_json(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n{body}",
         body.len()

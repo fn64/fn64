@@ -7,7 +7,7 @@ use super::logo::paint_controller_port;
 use super::model::{
     BuildCenterUi, BuildTrialUi, CouchCommand, CouchGame, CouchHomeSnapshot, EngineMode, HomeTab,
     InvitePreflightUi, LaunchCard, LaunchRoute, LaunchStage, ModProfilePreviewUi, NativeStatus,
-    PortOccupant, PreflightCheckStatus,
+    PortOccupant, PreflightCheckStatus, LOCAL_RELAY_URL, PRODUCTION_RELAY_URL,
 };
 use super::room::draw_lobby;
 use super::theme::{ALERT, AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
@@ -48,6 +48,7 @@ pub(super) struct HomeState {
     pub reveal_selected: bool,
     pub join_code: String,
     pub player_name: String,
+    pub relay_url: String,
     /// Host rooms that a code alone does not open.
     pub private: bool,
     pub chat_input: String,
@@ -1031,6 +1032,42 @@ fn draw_multiplayer(
         );
         if field.changed() {
             commands.push(CouchCommand::SetPlayerName(state.player_name.clone()));
+        }
+    });
+    if state.relay_url.is_empty() && !snapshot.relay_url.is_empty() {
+        state.relay_url = snapshot.relay_url.to_owned();
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Relay").color(TEXT_MUTED));
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut state.relay_url)
+                .hint_text(PRODUCTION_RELAY_URL)
+                .margin(egui::Margin::symmetric(10, 7))
+                .desired_width(240.0)
+                .char_limit(256),
+        );
+        if field.changed() {
+            let trimmed = state.relay_url.trim();
+            if !trimmed.is_empty() {
+                commands.push(CouchCommand::SetRelayUrl(trimmed.to_owned()));
+            }
+        }
+        let is_prod = state.relay_url.trim() == PRODUCTION_RELAY_URL;
+        let is_local = state.relay_url.trim() == LOCAL_RELAY_URL;
+        if ui.selectable_label(is_prod, "Production").clicked() && !is_prod {
+            state.relay_url = PRODUCTION_RELAY_URL.to_owned();
+            commands.push(CouchCommand::SetRelayUrl(PRODUCTION_RELAY_URL.to_owned()));
+        }
+        if ui.selectable_label(is_local, "Local").clicked() && !is_local {
+            state.relay_url = LOCAL_RELAY_URL.to_owned();
+            commands.push(CouchCommand::SetRelayUrl(LOCAL_RELAY_URL.to_owned()));
+        }
+        let current = state.relay_url.trim();
+        if !current.is_empty()
+            && !current.starts_with("wss://")
+            && !current.starts_with("ws://")
+        {
+            ui.label(RichText::new("Use ws:// or wss://").small().color(AMBER));
         }
     });
     card_frame().show(ui, |ui| {

@@ -37,12 +37,16 @@ struct Cli {
     latency_ms: u64,
     #[arg(long, value_name = "SECS")]
     kill_after: Option<u64>,
+    /// Launch `--fn64` without `--no-native` so a cold Static AOT binary runs natively.
+    #[arg(long)]
+    native: bool,
 }
 
 struct Fn64 {
     fn64: PathBuf,
     rom: PathBuf,
     fields: u64,
+    native: bool,
     profile: PathBuf,
     runner: Arc<Mutex<Option<u32>>>,
 }
@@ -55,12 +59,16 @@ impl GameHost for Fn64 {
     fn launch(&mut self, spec: &RunnerSpec) -> std::io::Result<Child> {
         std::fs::create_dir_all(&self.profile)?;
         let log = std::fs::File::create(self.profile.join("runner.log"))?;
-        let child = Command::new(&self.fn64)
-            .arg("--rom")
+        let mut cmd = Command::new(&self.fn64);
+        cmd.arg("--rom")
             .arg(&self.rom)
             .arg("--profile-dir")
             .arg(&self.profile)
-            .args(["--no-audio", "--no-native"])
+            .arg("--no-audio");
+        if !self.native {
+            cmd.arg("--no-native");
+        }
+        let child = cmd
             .args(["--netplay-soak-fields", &self.fields.to_string()])
             .args(spec.netplay_args())
             .stdout(log.try_clone()?)
@@ -127,6 +135,7 @@ fn main() -> ExitCode {
             fn64: std::path::absolute(&cli.fn64).unwrap(),
             rom: std::path::absolute(&cli.rom).unwrap(),
             fields: cli.fields,
+            native: cli.native,
             profile: home.clone(),
             runner: Arc::clone(&runner),
         };

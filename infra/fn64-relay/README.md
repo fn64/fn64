@@ -45,7 +45,7 @@ hold them.
 | Max peers per room | `4` | Host (`0`) + up to 3 guests |
 | Max frame payload | `140 KiB` (`143360 B`) | Covers match frames + one host save |
 | Room idle TTL | `10 min` (`600000 ms`) | Enforced by Durable Object alarm |
-| Max concurrent conns / IP bucket | `6` | IPv6 addresses normalized to `/64` prefix |
+| Max concurrent conns / IP bucket | `16` | IPv6 addresses normalized to `/64` prefix |
 | Max messages / second / peer | `240` | Fixed 1-second window |
 | Failed joins / IP bucket | `20` in 10 min | `MAX_FAILED_JOINS`. Wrong codes and wrong secrets count. Then every join from the bucket gets `429`, right or wrong |
 
@@ -62,3 +62,11 @@ FN64_RELAY_TEST_URL=ws://127.0.0.1:8787 \
 ```
 
 The test holds a running Worker to the rules the Rust mirror is tested against.
+
+## Deploying
+
+Pass the target Cloudflare account ID via the environment rather than committing it to `wrangler.toml`:
+
+```sh
+CLOUDFLARE_ACCOUNT_ID=<account-id> npx wrangler deploy
+```

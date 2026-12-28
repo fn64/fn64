@@ -50,12 +50,14 @@ pub const DEFAULT_RDRAM_SIZE: usize = 8 * 1024 * 1024;
 /// A call-scoped, read-only capability for the console's complete physical
 /// RDRAM device.
 ///
-/// Unlike [`RdramView`], this type does not manufacture a shared Rust slice.
+/// Unlike [`RdramView`], this type never exposes an escaping shared Rust slice.
 /// The typed recompiler can retain its checked `&mut [u8]`-backed RDRAM view
 /// while its coroutine is suspended at a device boundary, so host devices
-/// must use the already-registered raw allocation without creating a
-/// competing reference. The higher-ranked constructor below prevents safe
-/// consumers from retaining this capability after the device call returns.
+/// must access the already-registered raw allocation through call-scoped
+/// accessors (or the strictly non-escaping [`Self::with_storage_bytes`] closure
+/// while execution is quiescent) without retaining a competing reference. The
+/// higher-ranked constructor below prevents safe consumers from retaining this
+/// capability after the device call returns.
 ///
 /// Logical reads still use the one N64Recomp native-word lane mapping owned by
 /// this module. The capability is deliberately neither `Clone`, `Send`, nor
@@ -173,6 +175,19 @@ impl<'call> PhysicalRdramRead<'call> {
         // for this call, and `end <= DEFAULT_RDRAM_SIZE` bounds the read.
         let src = unsafe { std::slice::from_raw_parts(self.storage.as_ptr().add(start), len) };
         out.extend_from_slice(src);
+    }
+
+    /// Borrow the complete raw backing storage (`DEFAULT_RDRAM_SIZE` bytes)
+    /// for the duration of `visit` without allowing the slice to escape.
+    ///
+    /// Because fn64 requires a little-endian host, the raw storage layout
+    /// (native-endian 32-bit words with `^3` byte-lane mapping) is identical
+    /// across every supported architecture.
+    pub fn with_storage_bytes<R>(&self, visit: impl FnOnce(&[u8]) -> R) -> R {
+        // SAFETY: construction proves the complete physical device remains live
+        // and exclusively readable for this call.
+        let bytes = unsafe { std::slice::from_raw_parts(self.storage.as_ptr(), DEFAULT_RDRAM_SIZE) };
+        visit(bytes)
     }
 
     /// Expose the quarantined pointer for a synchronous foreign renderer.

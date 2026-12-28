@@ -283,7 +283,8 @@ fn with_peer<R>(
 }
 
 /// Recordings hold such digests, so the value for the same state may change only
-/// with the digest's domain. Version 8 includes paused AI progress and the Rumble Pak unlock latch.
+/// with the digest's domain. Version 9 folds zero-copy XXH3-128 over physical RDRAM
+/// into the outer SHA-256.
 #[test]
 fn s2_a_block_clock_digest_keeps_its_value() {
     with_peer_digest(|digest| {
@@ -295,7 +296,7 @@ fn s2_a_block_clock_digest_keeps_its_value() {
             .collect();
         assert_eq!(
             hex,
-            "30da4707c0e43de880b2c4c2d1584bef594c3f3950b7c481f9755d16f15bce18"
+            "59d51976f09821cd28fc0fdd196643cb9b8e97da621d047d0a93147b337b9bb5"
         );
     });
 }

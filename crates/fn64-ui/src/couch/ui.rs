@@ -162,6 +162,16 @@ impl CouchUi {
         self.home.player_name = name.to_owned();
     }
 
+    /// Prefill the WebSocket relay URL shown in the Multiplayer tab.
+    pub fn set_relay_url(&mut self, url: &str) {
+        self.home.relay_url = url.to_owned();
+    }
+
+    /// Prefill the room code or `fn64://room/...` invite link in the Join field.
+    pub fn set_join_code(&mut self, code: &str) {
+        self.home.join_code = code.to_owned();
+    }
+
     /// Open or collapse the drawer, queuing [`CouchCommand::SetDrawerOpen`].
     pub fn set_drawer_open(&mut self, open: bool) {
         if self.drawer_open == open {

@@ -939,6 +939,53 @@ impl Cache {
         (hex_digest(&bytes) == receipt.executable_sha256).then_some(receipt)
     }
 
+    /// Return a verified cold Static AOT build (`--overlays native`,
+    /// `--profile play-native`, no `CapturePolicy`, and NO machine-local
+    /// `PlayObserved` pages) suitable for online room negotiation.
+    fn cold_aot_build(&self, sha: &str) -> Option<ColdAotBuild> {
+        if self.revision.is_empty() {
+            return None;
+        }
+        let cold_expected = CacheIdentity {
+            timing_revision: fn64_boot_harness::field_replay::TIMING_REVISION.to_owned(),
+            engine_revision: self.revision.clone(),
+            profile: PROFILE.to_owned(),
+            overlays: OVERLAYS.to_owned(),
+            capture_policy: CapturePolicy::None,
+            observed_plan_digest: ObservedPlanDigest::none(),
+        };
+        let receipt = self.intact_exact(sha, &cold_expected)?;
+        if self.active_crash_reason(sha, &receipt).is_some() {
+            return None;
+        }
+        if self
+            .read_failure(sha)
+            .is_some_and(|failure| failure.identity == receipt.identity)
+        {
+            return None;
+        }
+        let trials = self.trials(sha, &receipt.executable_sha256);
+        if trials.refused.is_some() || trials.passed.is_none() {
+            return None;
+        }
+        if std::fs::read_to_string(self.declined(sha))
+            .is_ok_and(|text| text == receipt.executable_sha256)
+        {
+            return None;
+        }
+        if native_start::refusal(&self.dir(sha), &receipt.executable_sha256)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return None;
+        }
+        Some(ColdAotBuild {
+            executable: self.executable(sha),
+            key: compute_cold_aot_key(sha, &receipt.identity),
+        })
+    }
+
     /// Ask whichever process builds `sha` to stop. Does nothing if none does.
     fn ask_to_stop(&self, sha: &str) -> std::io::Result<()> {
         use std::io::Write as _;
@@ -1354,6 +1401,38 @@ fn open_engine(paths: &ProfilePaths) -> Result<Engine, String> {
 /// Why this app cannot compile games, if so.
 pub fn check_engine(paths: &ProfilePaths) -> Result<(), String> {
     open_engine(paths).map(drop)
+}
+
+/// A verified, host-independent cold Static AOT runner (`--overlays native`,
+/// `--profile play-native`, no `CapturePolicy`, no machine-local `PlayObserved`
+/// plan) eligible for online room negotiation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColdAotBuild {
+    pub executable: PathBuf,
+    /// Deterministic key over the cold-AOT build inputs (`rom_sha256`,
+    /// `timing_revision`, `engine_revision`, `profile`, `overlays`).
+    /// Rooms negotiate cold Static AOT only when every participating player
+    /// reports the same key; strict `ProgramArtifactIdentity` admission still
+    /// verifies identical generated code before poll 0.
+    pub key: [u8; 32],
+}
+
+fn compute_cold_aot_key(sha: &str, identity: &Identity) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    update_len_prefixed_sha256(&mut hasher, b"fn64.cold-aot-room-key.v1");
+    update_len_prefixed_sha256(&mut hasher, sha.as_bytes());
+    update_len_prefixed_sha256(&mut hasher, identity.timing_revision.as_bytes());
+    update_len_prefixed_sha256(&mut hasher, identity.engine_revision.as_bytes());
+    update_len_prefixed_sha256(&mut hasher, identity.profile.as_bytes());
+    update_len_prefixed_sha256(&mut hasher, identity.overlays.as_bytes());
+    hasher.finalize().into()
+}
+
+/// Inspect whether `paths` has an intact, trial-passed, non-crashed, non-declined
+/// cold Static AOT build (without machine-local `PlayObserved` pages) for `rom_sha256`.
+pub fn cold_aot_build(paths: &ProfilePaths, rom_sha256: &str) -> Option<ColdAotBuild> {
+    let revision = engine_revision()?;
+    Cache::new(paths.aot_cache_dir(), revision).cold_aot_build(rom_sha256)
 }
 
 /// How this process should play `rom`, given the profile's native builds.
@@ -6795,5 +6874,40 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
             assert!(matches!(bench.start(&rom), Start::Dynamic(_)));
         }
         assert_eq!(bench.count("runs"), 1);
+    }
+
+    #[test]
+    fn cold_aot_build_accepts_clean_cold_native_and_rejects_play_observed_or_untried() {
+        let bench = Bench::new("echo x >> $B/runs");
+        let rom = bench.rom("cold.z64", 7);
+        let sha = bench.untried(&rom);
+        let cache = bench.cache(REVISION);
+
+        // Untried build is not eligible for online rooms.
+        assert_eq!(cache.cold_aot_build(&sha), None);
+
+        // After passing its trial, a clean cold build (no PlayObserved) is eligible.
+        assert_eq!(try_once(&bench, &rom), Phase::Ready);
+        let cold = cache
+            .cold_aot_build(&sha)
+            .expect("trial-passed cold build must be eligible");
+        assert_eq!(cold.executable, cache.executable(&sha));
+
+        // Declining native excludes it from room negotiation.
+        cache.decline(&sha, true).unwrap();
+        assert_eq!(cache.cold_aot_build(&sha), None);
+        cache.decline(&sha, false).unwrap();
+        assert_eq!(cache.cold_aot_build(&sha), Some(cold.clone()));
+
+        // A build whose receipt carries a machine-local PlayObserved plan digest
+        // must be rejected so peers never disagree on ProgramArtifactIdentity.
+        let mut receipt = cache.read_receipt(&sha).unwrap();
+        receipt.identity.observed_plan_digest = ObservedPlanDigest(Some("a".repeat(64)));
+        std::fs::write(
+            cache.receipt(&sha),
+            serde_json::to_vec_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cache.cold_aot_build(&sha), None);
     }
 }

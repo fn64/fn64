@@ -267,6 +267,7 @@ mod tests {
                 .into(),
             delay: 2,
             saves: vec![],
+            cold_aot: None,
         }
     }
 

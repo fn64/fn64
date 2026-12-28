@@ -469,6 +469,13 @@ fn enter_native_build(knobs: &mut cli::Knobs) -> Option<before_play::VettedRom> 
         knobs.no_native = true;
         return None;
     }
+    // Online netplay runners must run the exact binary chosen by the room
+    // negotiator (cold Static AOT or `--no-native` Dynamic) or caller — never
+    // auto-exec a machine-local cached build (which may include PlayObserved
+    // pages) and never hold on the interactive build-first screen.
+    if knobs.netplay.is_some() {
+        return None;
+    }
     let rom = knobs.rom.clone().filter(|_| !knobs.no_native)?;
     let paths = knobs.profile_paths();
     let (why, dynamic) = match aot_manager::choose_start(&paths, &rom) {

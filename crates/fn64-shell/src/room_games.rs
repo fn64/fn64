@@ -254,6 +254,12 @@ fn save_file(paths: &ProfilePaths, rom_sha256: &[u8; 32], kind: SaveKind) -> Pat
     }
 }
 
+/// Return the host-independent cold Static AOT key for `rom_sha256` if this
+/// profile has an intact, trial-passed cold build (without `PlayObserved` pages).
+pub fn cold_aot_key(paths: &ProfilePaths, rom_sha256: &[u8; 32]) -> Option<[u8; 32]> {
+    crate::aot_manager::cold_aot_build(paths, &fn64_net::hex(rom_sha256)).map(|build| build.key)
+}
+
 /// This process's arguments, turned into a runner's.
 fn runner_args(
     own: &[OsString],
@@ -273,12 +279,15 @@ fn runner_args(
         // The host's own saves folder may be on a disk that went away.
         args = crate::relaunch::with_players_game_flag(args);
     }
-    // Members may differ in which native builds they have, and peers must run
-    // the same engine. Online rooms also forbid memory rules and mod profiles,
-    // including any configured in `fn64.toml`.
+    // Online rooms forbid memory rules and mod profiles, including any
+    // configured in `fn64.toml`. Cold Static AOT runs only when every peer
+    // negotiated an identical cold-AOT key (`spec.plan.cold_aot.is_some()`);
+    // otherwise all peers run Dynamic via `--no-native`.
     args = crate::relaunch::without_memory_rules(args);
     args = crate::relaunch::without_mod_profile(args);
-    args.push("--no-native".into());
+    if spec.plan.cold_aot.is_none() {
+        args.push("--no-native".into());
+    }
     args.extend(spec.netplay_args().into_iter().map(OsString::from));
     args
 }
@@ -334,7 +343,27 @@ impl GameHost for ShellGames {
         };
         let own: Vec<OsString> = std::env::args_os().collect();
         let args = runner_args(&own, &rom, match_dir.as_deref(), spec);
-        crate::relaunch::child_command(&std::env::current_exe()?, &args).spawn()
+        let executable = if let Some(expected_key) = spec.plan.cold_aot {
+            let rom_sha = fn64_net::hex(&spec.plan.rom_sha256.0);
+            let build = crate::aot_manager::cold_aot_build(&self.paths, &rom_sha).ok_or_else(
+                || {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "negotiated cold Static AOT build is no longer available",
+                    )
+                },
+            )?;
+            if build.key != expected_key.0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "local cold Static AOT build changed since room negotiation",
+                ));
+            }
+            build.executable
+        } else {
+            std::env::current_exe()?
+        };
+        crate::relaunch::child_command(&executable, &args).spawn()
     }
 
     fn runner_exited(&mut self) {
@@ -393,6 +422,7 @@ mod tests {
                     .collect(),
                 delay: 3,
                 saves: saves.iter().map(BootSave::reference).collect(),
+                cold_aot: None,
             },
             me: MemberId(me),
             saves,
@@ -559,6 +589,24 @@ mod tests {
             assert_eq!(netplay.local_ports().bits(), 1 << me);
             assert_eq!(netplay.ports().bits(), 0b11);
         }
+
+        // Negotiated cold Static AOT omits `--no-native` even if the parent had it.
+        let mut cold_spec = spec(0, vec![], [0; 32]);
+        cold_spec.plan.cold_aot = Some(Hex([0x55; 32]));
+        let own_with_no_native = [
+            "fn64",
+            "--profile-dir",
+            "/own",
+            "--no-native",
+            "--relay-url",
+            "ws://a:1",
+        ]
+        .map(OsString::from);
+        let cold_args = runner_args(&own_with_no_native, Path::new("/g.z64"), None, &cold_spec);
+        let cold_cli =
+            crate::cli::Cli::parse_from(std::iter::once("fn64".into()).chain(cold_args));
+        assert!(!cold_cli.no_native);
+        assert!(cold_cli.no_patch);
     }
 
     #[test]
