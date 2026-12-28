@@ -48,12 +48,14 @@ pollster = "0.3.0"
 # pixel body inside each disjoint band.
 rayon = "1.12.0"
 # Presentation-only HD texture pack hashing, PNG encode/decode, and KTX2
-# ZLIB supercompression (`texture_pack`). All three are already locked in both
-# workspace Cargo.lock and crates/fn64-shell/rs/Cargo.lock.
+# ZLIB supercompression (`texture_pack`). All four are already locked in
+# workspace Cargo.lock, crates/fn64-shell/rs/Cargo.lock, and
+# crates/fn64-shell/play/Cargo.lock (xxhash-rust is BSL-1.0, allowed in deny.toml).
 crc32fast = "1"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 sha2 = "0.10"
 thiserror.workspace = true
+xxhash-rust = { version = "0.8.15", default-features = false, features = ["xxh3"] }
 
 # The band pool's workers set their Darwin QoS class, as fn64-abi's and
 # fn64-shell's own workers do; already locked at this version for both.

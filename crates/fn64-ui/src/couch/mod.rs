@@ -39,7 +39,8 @@ pub use model::{
     P1AccessoryChoice, PakBackupItem, PortAccessoryStatus, PortHapticCapability, PortOccupant,
     PreflightCheckRow, PreflightCheckStatus, PresentModeOption, RoomInfo, RoomMember, RoomNotice,
     RoomPhase, SaveStateBindings, SaveStates, SaveStatesAvailability, ScaleRecovery, SlotCardState,
-    StateSlot, TextureAction, TextureConflictItem, TextureInvalidItem, TextureMatchedItem,
+    StateSlot, TextureAction, TextureConflictItem, TextureImportAction, TextureImportNrmInfo,
+    TextureImportPreview, TextureImportRowItem, TextureInvalidItem, TextureMatchedItem,
     ThumbnailImage, Toast, UndoBanner, ViewFilter, VisualPreset, VisualsState,
 };
 pub use save_model::{THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH};

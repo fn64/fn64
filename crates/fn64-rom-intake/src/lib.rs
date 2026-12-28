@@ -30,6 +30,12 @@ use fn64_title::{
     is_valid_sha256_hex, sha256_hex, AcceptedRomInput, RomTransform, TitleManifest,
 };
 
+pub use archive::inspection::{
+    validate_m3_relative_path, BoundedZipArchive, RelativePathError, ZipInspectionError,
+    ZipInspectionLimits, ZipMemberRecord, MAX_REL_PATH_BYTES, MAX_REL_PATH_COMPONENTS,
+    MAX_ZIP_CENTRAL_DIR_BYTES, MAX_ZIP_CONTAINER_BYTES, MAX_ZIP_EXPANSION_RATIO,
+    MAX_ZIP_MEMBER_BYTES, MAX_ZIP_RECORDS, MAX_ZIP_TOTAL_EXPANDED_BYTES,
+};
 pub use header::decode_n64_header_title;
 pub use patch::{
     apply_bps, apply_ips, apply_patch_bytes, apply_soft_patch_to_image, detect_patch_format,

@@ -582,6 +582,59 @@ impl PresentationGeometryControl {
         Ok(report)
     }
 
+    /// Atomically commit a staged texture pack only if `cancel` is unset,
+    /// invalidating cached GPU textures and presentation rasters ONLY on
+    /// success.
+    pub fn commit_staged_texture_pack_if_not_canceled(
+        &self,
+        staged: crate::texture_pack::StagedTexturePack,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<crate::texture_pack::TexturePackScanReport, crate::texture_pack::TexturePackError>
+    {
+        let report = self
+            .0
+            .texture_pack
+            .commit_staged_if_not_canceled(staged, cancel)?;
+        self.bump_generation();
+        Ok(report)
+    }
+
+    /// Atomically commit a staged texture pack ONLY if `cancel` is unset, the
+    /// session is not pinned against hot replacement, AND `overrides_generation`
+    /// still matches `expected_generation`. Preserves presentation invalidation
+    /// strictly on success.
+    pub fn commit_staged_texture_pack_if_generation(
+        &self,
+        staged: crate::texture_pack::StagedTexturePack,
+        expected_generation: u64,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<crate::texture_pack::TexturePackScanReport, crate::texture_pack::TexturePackError>
+    {
+        let report = self.0.texture_pack.commit_staged_if_generation(
+            staged,
+            expected_generation,
+            cancel,
+        )?;
+        self.bump_generation();
+        Ok(report)
+    }
+
+    pub fn tile_observation_revision(&self) -> u64 {
+        self.0.texture_pack.tile_observation_revision()
+    }
+
+    pub fn tile_observations_snapshot(&self) -> crate::texture_pack::TileObservationSnapshot {
+        self.0.texture_pack.tile_observations_snapshot()
+    }
+
+    pub fn set_texture_hot_replacement_pinned(&self, pinned: bool) {
+        self.0.texture_pack.set_hot_replacement_pinned(pinned);
+    }
+
+    pub fn texture_hot_replacement_pinned(&self) -> bool {
+        self.0.texture_pack.hot_replacement_pinned()
+    }
+
     pub fn texture_pack_diagnostics(&self) -> crate::texture_pack::TexturePackDiagnostics {
         self.0.texture_pack.diagnostics()
     }

@@ -2063,7 +2063,9 @@ impl WindowApp {
                     }
                     WindowEvent::DroppedFile(path)
                         if !textures::is_rom_file(path)
-                            && (dock.showing_visuals() || path.is_dir()) =>
+                            && (dock.showing_visuals()
+                                || path.is_dir()
+                                || textures::is_nrm_file(path)) =>
                     {
                         dock.open_visuals_tab();
                         let wake_window = Arc::downgrade(window);

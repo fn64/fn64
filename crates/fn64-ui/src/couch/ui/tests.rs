@@ -379,6 +379,7 @@ fn drawer_visuals_actions_and_disabled_reasons() {
             busy: false,
             message: Some("Reload rejected"),
             message_is_error: true,
+            ..Default::default()
         }),
         can_restore: true,
         preset_message: Some("Changed overscan"),
@@ -394,7 +395,7 @@ fn drawer_visuals_actions_and_disabled_reasons() {
         "21:9 camera active",
         "2 indexed overrides (1 loaded) · gen 3",
         "Replay inactive",
-        "Drop folder to load local PNG/KTX2 texture pack",
+        "Drop folder or .nrm archive to inspect/load textures",
         "Dumped: 5 tiles · 1 existing",
         "Dumps in /folder/dumps",
         "Changed overscan",
@@ -467,6 +468,112 @@ fn drawer_visuals_actions_and_disabled_reasons() {
 
     ui.select_drawer_tab(DrawerTab::Export);
     assert!(label(&game_frame(&mut ui, &snapshot), "No app packager").is_some());
+}
+
+#[test]
+fn m3_texture_import_and_nrm_preview_controls_emit_nested_texture_actions() {
+    use crate::couch::{
+        LocalTextures, TextureAction, TextureImportAction, TextureImportNrmInfo,
+        TextureImportPreview, TextureImportRowItem,
+    };
+    let mut ui = CouchUi::new();
+    ui.select_drawer_tab(DrawerTab::VisualsAndMods);
+
+    let import_rows = [TextureImportRowItem {
+        source_path: "tex.png",
+        category: "proven",
+        target_key: Some("0123456789abcdef0123456789abcdef"),
+        detail: "proven (RT64 v5) · 4x4",
+    }];
+    let nrm_info = TextureImportNrmInfo {
+        id: "synth.pack",
+        game_id: "SYNTH",
+        version: "1.0.0",
+        display_name: Some("Synthetic Pack"),
+        authors: "Tester",
+        dependencies: "",
+        unknown_fields: "extra_key",
+        metadata_only_reason: None,
+    };
+    let mut snapshot = game();
+    snapshot.textures = Some(LocalTextures {
+        folder: "/tmp/fn64/textures",
+        default_folder: true,
+        dumps: "/tmp/fn64/textures/dumps",
+        overrides_enabled: true,
+        indexed: Some(1),
+        observed_tiles: 3,
+        import_preview: Some(TextureImportPreview {
+            job_id: 7,
+            source_label: "synth.nrm",
+            is_nrm: true,
+            inspection_only: false,
+            nrm_info: Some(nrm_info),
+            proven_count: 1,
+            unmatched_count: 1,
+            rows: &import_rows,
+            total_rows: 2,
+            displayed_cap: 128,
+            page_index: 0,
+            page_count: 2,
+            requires_subset_approval: true,
+            subset_approved: true,
+            can_confirm: true,
+            confirm_blocked_reason: None,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    let mut warm = ui.run_game((1600, 1600), 1.0, &snapshot);
+    warm.full_output.textures_delta.clear();
+    let mut frame = ui.run_game((1600, 1600), 1.0, &snapshot);
+    frame.full_output.textures_delta.clear();
+    for expected_label in [
+        "Observed tiles (session): 3",
+        "NRM IMPORT PREVIEW · Job #7",
+        "synth.pack v1.0.0 · game_id: SYNTH",
+        "Unknown fields (not granted): extra_key",
+    ] {
+        assert!(label(&frame, expected_label).is_some(), "{expected_label}");
+    }
+    for (btn, cmd) in [
+        (
+            "Import Pack…",
+            CouchCommand::Texture(TextureAction::Import(
+                TextureImportAction::ChooseSourceFolder,
+            )),
+        ),
+        (
+            "Inspect .nrm…",
+            CouchCommand::Texture(TextureAction::Import(
+                TextureImportAction::ChooseNrmArchive,
+            )),
+        ),
+        (
+            "Pair Dump…",
+            CouchCommand::Texture(TextureAction::Import(
+                TextureImportAction::ChooseManualPair,
+            )),
+        ),
+        (
+            "Next",
+            CouchCommand::Texture(TextureAction::Import(TextureImportAction::NextPage)),
+        ),
+        (
+            "Confirm Import",
+            CouchCommand::Texture(TextureAction::Import(TextureImportAction::Confirm)),
+        ),
+        (
+            "Cancel Import",
+            CouchCommand::Texture(TextureAction::Import(TextureImportAction::Cancel)),
+        ),
+    ] {
+        click(&mut ui, &frame, btn);
+        let mut out = ui.run_game((1600, 1600), 1.0, &snapshot);
+        out.full_output.textures_delta.clear();
+        assert_eq!(out.commands, [cmd], "{btn}");
+    }
 }
 
 #[test]

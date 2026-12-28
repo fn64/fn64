@@ -6,7 +6,7 @@ use super::model::{
     AccessoriesState, ControlsState, CouchCommand, DrawerTab, EngineMode, ExportStatus,
     FastForwardHotkey, GameAspect, GameSnapshot, InternalResolution, LatencyPresetChoice,
     LiveStats, MouseRouteMode, P1AccessoryChoice, PortOccupant, PresentModeOption, RoomPhase,
-    TextureAction, ViewFilter, VisualPreset,
+    TextureAction, TextureImportAction, ViewFilter, VisualPreset,
 };
 use super::room::{chat_composer, chat_lines, link_indicator, notice_card};
 use super::save_cards::{draw_active_save_summary, draw_saves_tab, SaveCardsState};
@@ -628,9 +628,9 @@ fn draw_visuals_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let prompt = if pack.drop_hovered {
-                "Drop folder to load local PNG/KTX2 texture pack"
+                "Drop folder or .nrm archive to inspect/load textures"
             } else {
-                "Drop a local pack folder here, or choose one (PNG/KTX2; no archives)."
+                "Drop a local pack folder or .nrm archive here, or use Import below."
             };
             let color = if pack.drop_hovered {
                 EMERALD
@@ -728,6 +728,211 @@ fn draw_visuals_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec
         ui.label(RichText::new(progress).monospace().small().color(TEXT_MUTED));
     }
     ui.small(format!("Dumps in {}", pack.dumps));
+    if pack.observed_tiles > 0 || pack.observations_invalidated.is_some() {
+        ui.label(
+            RichText::new(format!("Observed tiles (session): {}", pack.observed_tiles))
+                .monospace()
+                .small()
+                .color(TEXT_MUTED),
+        );
+    }
+    if let Some(inv) = pack.observations_invalidated {
+        ui.label(RichText::new(inv).small().color(AMBER));
+    }
+    if let Some(tree_hash) = pack.last_import_tree_hash {
+        let short_tree = &tree_hash[..tree_hash.len().min(12)];
+        ui.label(
+            RichText::new(format!("Imported tree: {short_tree}…"))
+                .monospace()
+                .small()
+                .color(EMERALD),
+        );
+    }
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("CONVERT / INSPECT (EVIDENCE-BACKED)")
+            .small()
+            .strong()
+            .color(TEXT_MUTED),
+    );
+    ui.horizontal_wrapped(|ui| {
+        for (name, action) in [
+            ("Import Pack…", TextureImportAction::ChooseSourceFolder),
+            ("Inspect .nrm…", TextureImportAction::ChooseNrmArchive),
+            ("Pair Dump…", TextureImportAction::ChooseManualPair),
+        ] {
+            if ui
+                .add_enabled(pack.indexed.is_some() && !pack.busy, egui::Button::new(name))
+                .clicked()
+            {
+                commands.push(CouchCommand::Texture(TextureAction::Import(action)));
+            }
+        }
+    });
+
+    if let Some(preview) = pack.import_preview {
+        ui.add_space(4.0);
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = if preview.inspection_only {
+                format!("INSPECT ONLY · Job #{}", preview.job_id)
+            } else if preview.is_nrm {
+                format!("NRM IMPORT PREVIEW · Job #{}", preview.job_id)
+            } else {
+                format!("IMPORT PREVIEW · Job #{}", preview.job_id)
+            };
+            ui.label(
+                RichText::new(title)
+                    .small()
+                    .strong()
+                    .color(if preview.inspection_only { AMBER } else { EMERALD }),
+            );
+            ui.add(
+                egui::Label::new(RichText::new(preview.source_label).small().color(TEXT_MUTED))
+                    .truncate(),
+            );
+            if let Some(nrm) = preview.nrm_info {
+                let mut id_line = format!("{} v{}", nrm.id, nrm.version);
+                if !nrm.game_id.is_empty() {
+                    id_line.push_str(&format!(" · game_id: {}", nrm.game_id));
+                }
+                ui.label(RichText::new(id_line).monospace().small().color(TEXT));
+                if let Some(name) = nrm.display_name {
+                    ui.label(RichText::new(name).small().color(TEXT));
+                }
+                if !nrm.authors.is_empty() {
+                    ui.small(format!("Authors: {}", nrm.authors));
+                }
+                if !nrm.dependencies.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Dependencies: {}", nrm.dependencies))
+                            .small()
+                            .color(AMBER),
+                    );
+                }
+                if !nrm.unknown_fields.is_empty() {
+                    ui.small(format!("Unknown fields (not granted): {}", nrm.unknown_fields));
+                }
+                if let Some(reason) = nrm.metadata_only_reason {
+                    ui.label(RichText::new(reason).small().color(AMBER));
+                }
+            }
+
+            let counts_line = format!(
+                "Proven {} · Manual {} · Unmatched {} · Ambiguous {} · Unsupported {} · Invalid {} · Unsafe {}",
+                preview.proven_count,
+                preview.manual_count,
+                preview.unmatched_count,
+                preview.ambiguous_count,
+                preview.unsupported_count,
+                preview.invalid_count,
+                preview.unsafe_count
+            );
+            ui.label(RichText::new(counts_line).monospace().small().color(TEXT));
+            if preview.coalesced_duplicates > 0 {
+                ui.small(format!(
+                    "Coalesced {} byte-identical duplicate(s).",
+                    preview.coalesced_duplicates
+                ));
+            }
+
+            for row in preview.rows {
+                let tone = match row.category {
+                    "proven" | "manual" => EMERALD,
+                    "unmatched" | "ambiguous" | "unsupported" => AMBER,
+                    _ => ALERT,
+                };
+                let key_suffix = row
+                    .target_key
+                    .map(|k| format!(" -> {}…", &k[..k.len().min(12)]))
+                    .unwrap_or_default();
+                ui.label(
+                    RichText::new(format!(
+                        "[{}] {}{}: {}",
+                        row.category, row.source_path, key_suffix, row.detail
+                    ))
+                    .small()
+                    .color(tone),
+                );
+            }
+            if preview.total_rows > preview.displayed_cap {
+                ui.small(format!(
+                    "Showing first {} of {} total rows.",
+                    preview.displayed_cap, preview.total_rows
+                ));
+            }
+            if preview.page_count > 1 {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(preview.page_index > 0 && !pack.busy, egui::Button::new("Prev").small())
+                        .clicked()
+                    {
+                        commands.push(CouchCommand::Texture(TextureAction::Import(
+                            TextureImportAction::PrevPage,
+                        )));
+                    }
+                    ui.small(format!("Page {}/{}", preview.page_index + 1, preview.page_count));
+                    if ui
+                        .add_enabled(
+                            preview.page_index + 1 < preview.page_count && !pack.busy,
+                            egui::Button::new("Next").small(),
+                        )
+                        .clicked()
+                    {
+                        commands.push(CouchCommand::Texture(TextureAction::Import(
+                            TextureImportAction::NextPage,
+                        )));
+                    }
+                });
+            }
+
+            if preview.requires_subset_approval && !preview.inspection_only {
+                let mut approved = preview.subset_approved;
+                if ui
+                    .add_enabled(
+                        !pack.busy,
+                        egui::Checkbox::new(
+                            &mut approved,
+                            "Exclude unmatched/unsupported rows and import proven subset",
+                        ),
+                    )
+                    .changed()
+                {
+                    commands.push(CouchCommand::Texture(TextureAction::Import(
+                        TextureImportAction::ToggleSubsetApproval(approved),
+                    )));
+                }
+            }
+
+            if let Some(reason) = preview.confirm_blocked_reason {
+                ui.label(RichText::new(reason).small().color(AMBER));
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        preview.can_confirm && !pack.busy,
+                        egui::Button::new("Confirm Import"),
+                    )
+                    .clicked()
+                {
+                    commands.push(CouchCommand::Texture(TextureAction::Import(
+                        TextureImportAction::Confirm,
+                    )));
+                }
+                if ui
+                    .add_enabled(!pack.busy, egui::Button::new("Cancel Import"))
+                    .clicked()
+                {
+                    commands.push(CouchCommand::Texture(TextureAction::Import(
+                        TextureImportAction::Cancel,
+                    )));
+                }
+            });
+        });
+    }
+
     if pack.busy {
         ui.label("Working…");
     }

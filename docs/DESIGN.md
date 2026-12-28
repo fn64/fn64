@@ -269,6 +269,23 @@ Measurements live in the
   The preview displays matched keys, format conflicts, and per-file invalid
   reasons; GPU decoding and drawing happen later, and replacement needs an
   enhanced wgpu field.
+  **Evidence-backed M3 texture import & read-only `.nrm` inspection**
+  ([`docs/TEXTURE-IMPORT.md`](TEXTURE-IMPORT.md)) builds on F1 without altering
+  guest state: opt-in dumping records a bounded session-local observation
+  multimap (`crates/fn64-render-wgpu/src/texture_pack/observations.rs`, capped
+  at 16,384 entries / 8 MiB metadata, with overflow/loss invalidating automatic
+  matching) joining original TMEM tiles before substitution via the admitted
+  MIT RT64 v5 unwrapped contiguous `RGBA16` path (`rt64_v5.rs`, using locked
+  `xxhash-rust` `xxh3`; GPL `texture_hasher` excluded). The shell importer
+  (`crates/fn64-shell/src/game/window/textures/import/`) parses RT64 v3/v5
+  `rt64.json`, narrow Rice PNG suffixes, explicit manual dump pairings, and
+  user-selected `.nrm` archives through `fn64-rom-intake`'s bounded single-disk
+  ZIP reader (`crates/fn64-rom-intake/src/archive/inspection.rs`, zero
+  extraction, mixed/code `.nrm` archives strictly inspection-only). Confirmed
+  proven/manual rows re-verify pinned digests, re-encode fresh `<K>.png` assets
+  into `<textures-root>/<D>/imports/<tree-hash>/` (`fn64.pack.tree.v1`),
+  restage with per-file SHA-256 verification on lazy override reads, and commit
+  atomically through `commit_staged_texture_pack_if_generation`.
 - **Drawer visual presets.** `crates/fn64-shell/src/video_config/presets.rs`
   composes existing presentation settings. Original selects 1×, 4:3 with
   Fill off, raw overscan and sharp sampling without smoothing, FXAA, MSAA,

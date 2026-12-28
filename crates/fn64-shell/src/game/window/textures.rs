@@ -1,3 +1,5 @@
+pub(super) mod import;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,13 +12,20 @@ use fn64_render_wgpu::texture_pack::{
 };
 use fn64_render_wgpu::{PresentationGeometryControl, RomSha256, TexturePackConfig};
 use fn64_ui::couch::{
-    LocalTextures, TextureAction, TextureConflictItem, TextureInvalidItem, TextureMatchedItem,
+    LocalTextures, TextureAction, TextureConflictItem, TextureImportAction, TextureImportNrmInfo,
+    TextureImportPreview, TextureImportRowItem, TextureInvalidItem, TextureMatchedItem,
 };
 
+use self::import::proof::{
+    confirm_import_preview, preview_directory_import, preview_manual_pair_import,
+    preview_nrm_file_import, CommittedImport, PinnedImportPreview, PinnedImportSource,
+};
+use self::import::MAX_DISPLAYED_PREVIEW_ROWS;
 use crate::profile_paths::ProfilePaths;
 use crate::video_config::{RenderResolution, VideoConfig};
 
 const PREVIEW_LIMIT: usize = 8;
+const IMPORT_PAGE_SIZE: usize = 8;
 
 pub(super) fn is_rom_file(path: &Path) -> bool {
     !path.is_dir()
@@ -30,6 +39,14 @@ pub(super) fn is_rom_file(path: &Path) -> bool {
             })
 }
 
+pub(super) fn is_nrm_file(path: &Path) -> bool {
+    !path.is_dir()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("nrm"))
+}
+
 enum WorkerOutcome {
     Message {
         message: String,
@@ -39,6 +56,12 @@ enum WorkerOutcome {
         staged: StagedTexturePack,
         set_active_dir: bool,
         verb: &'static str,
+    },
+    ImportPreview {
+        preview: Box<PinnedImportPreview>,
+    },
+    ImportCommitted {
+        committed: CommittedImport,
     },
     Error(String),
 }
@@ -126,6 +149,99 @@ impl PreviewCache {
     }
 }
 
+struct ImportPreviewView {
+    pinned: PinnedImportPreview,
+    subset_approved: bool,
+    page_index: usize,
+    nrm_id: String,
+    nrm_game_id: String,
+    nrm_version: String,
+    nrm_display_name: Option<String>,
+    nrm_authors: String,
+    nrm_dependencies: String,
+    nrm_unknown_fields: String,
+    nrm_metadata_only_reason: Option<String>,
+    /// Bounded diagnostic rows (at most MAX_DISPLAYED_PREVIEW_ROWS = 128).
+    rendered_rows: Vec<(String, &'static str, Option<String>, String)>,
+    confirm_blocked_reason: Option<String>,
+}
+
+impl ImportPreviewView {
+    fn from_pinned(pinned: PinnedImportPreview, pinned_session: bool) -> Self {
+        let (
+            nrm_id,
+            nrm_game_id,
+            nrm_version,
+            nrm_display_name,
+            nrm_authors,
+            nrm_dependencies,
+            nrm_unknown_fields,
+            nrm_metadata_only_reason,
+        ) = if let Some(m) = &pinned.nrm_manifest {
+            (
+                m.id.clone().unwrap_or_else(|| "<missing id>".into()),
+                m.game_id.clone().unwrap_or_default(),
+                m.version.clone().unwrap_or_else(|| "<missing>".into()),
+                m.display_name.clone(),
+                m.authors.join(", "),
+                m.dependencies.join(", "),
+                m.unknown_fields.join(", "),
+                (!m.metadata_only_reasons.is_empty()).then(|| m.metadata_only_reasons.join("; ")),
+            )
+        } else {
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                None,
+                String::new(),
+                String::new(),
+                String::new(),
+                None,
+            )
+        };
+        let rendered_rows = pinned
+            .rows
+            .iter()
+            .take(MAX_DISPLAYED_PREVIEW_ROWS)
+            .map(|r| {
+                (
+                    r.source_path.clone(),
+                    r.status.category(),
+                    r.status.target_key().map(|k| k.to_hex()),
+                    r.status.detail(),
+                )
+            })
+            .collect();
+        let confirm_blocked_reason = pinned.confirm_blocked_reason(false, pinned_session);
+        Self {
+            pinned,
+            subset_approved: false,
+            page_index: 0,
+            nrm_id,
+            nrm_game_id,
+            nrm_version,
+            nrm_display_name,
+            nrm_authors,
+            nrm_dependencies,
+            nrm_unknown_fields,
+            nrm_metadata_only_reason,
+            rendered_rows,
+            confirm_blocked_reason,
+        }
+    }
+
+    fn page_count(&self) -> usize {
+        self.rendered_rows.len().div_ceil(IMPORT_PAGE_SIZE).max(1)
+    }
+
+    fn refresh_blocked_reason(&mut self, pinned_session: bool) {
+        self.confirm_blocked_reason = self
+            .pinned
+            .confirm_blocked_reason(self.subset_approved, pinned_session);
+    }
+}
+
 pub(super) struct TextureSnapshot<'a> {
     folder: &'a str,
     default_folder: bool,
@@ -150,10 +266,63 @@ pub(super) struct TextureSnapshot<'a> {
     busy: bool,
     message: Option<&'a str>,
     message_is_error: bool,
+    observed_tiles: usize,
+    observations_invalidated: Option<&'a str>,
+    last_import_tree_hash: Option<&'a str>,
+    import_rows: Vec<TextureImportRowItem<'a>>,
+    import_preview_meta: Option<ImportPreviewSnapMeta<'a>>,
+}
+
+struct ImportPreviewSnapMeta<'a> {
+    job_id: u64,
+    source_label: &'a str,
+    is_nrm: bool,
+    inspection_only: bool,
+    nrm_info: Option<TextureImportNrmInfo<'a>>,
+    proven_count: usize,
+    manual_count: usize,
+    unmatched_count: usize,
+    ambiguous_count: usize,
+    unsupported_count: usize,
+    invalid_count: usize,
+    unsafe_count: usize,
+    coalesced_duplicates: usize,
+    total_rows: usize,
+    displayed_cap: usize,
+    page_index: usize,
+    page_count: usize,
+    requires_subset_approval: bool,
+    subset_approved: bool,
+    can_confirm: bool,
+    confirm_blocked_reason: Option<&'a str>,
 }
 
 impl TextureSnapshot<'_> {
     pub fn as_ui(&self) -> LocalTextures<'_> {
+        let import_preview = self.import_preview_meta.as_ref().map(|m| TextureImportPreview {
+            job_id: m.job_id,
+            source_label: m.source_label,
+            is_nrm: m.is_nrm,
+            inspection_only: m.inspection_only,
+            nrm_info: m.nrm_info,
+            proven_count: m.proven_count,
+            manual_count: m.manual_count,
+            unmatched_count: m.unmatched_count,
+            ambiguous_count: m.ambiguous_count,
+            unsupported_count: m.unsupported_count,
+            invalid_count: m.invalid_count,
+            unsafe_count: m.unsafe_count,
+            coalesced_duplicates: m.coalesced_duplicates,
+            rows: &self.import_rows,
+            total_rows: m.total_rows,
+            displayed_cap: m.displayed_cap,
+            page_index: m.page_index,
+            page_count: m.page_count,
+            requires_subset_approval: m.requires_subset_approval,
+            subset_approved: m.subset_approved,
+            can_confirm: m.can_confirm,
+            confirm_blocked_reason: m.confirm_blocked_reason,
+        });
         LocalTextures {
             folder: self.folder,
             default_folder: self.default_folder,
@@ -178,11 +347,17 @@ impl TextureSnapshot<'_> {
             busy: self.busy,
             message: self.message,
             message_is_error: self.message_is_error,
+            observed_tiles: self.observed_tiles,
+            observations_invalidated: self.observations_invalidated,
+            last_import_tree_hash: self.last_import_tree_hash,
+            import_preview,
         }
     }
 }
 
 pub(super) struct TextureFolder {
+    rom_sha: RomSha256,
+    textures_root: PathBuf,
     default_folder: PathBuf,
     active_folder: PathBuf,
     dumps: PathBuf,
@@ -191,12 +366,19 @@ pub(super) struct TextureFolder {
     message: Option<String>,
     message_is_error: bool,
     preview: PreviewCache,
+    observed_rev: u64,
+    observed_tiles: usize,
+    observations_invalidated: Option<String>,
+    import_preview: Option<ImportPreviewView>,
+    last_import_tree_hash: Option<String>,
 }
 
 impl TextureFolder {
     pub fn new(video: &VideoConfig, paths: &ProfilePaths) -> Option<Self> {
         let sha = RomSha256::try_new(video.rom_sha.as_ref()?).ok()?;
-        let config = TexturePackConfig::for_rom(&paths.textures_dir(), &sha);
+        let textures_root =
+            std::path::absolute(paths.textures_dir()).unwrap_or_else(|_| paths.textures_dir());
+        let config = TexturePackConfig::for_rom(&textures_root, &sha);
         let default_folder =
             std::path::absolute(&config.override_dir).unwrap_or(config.override_dir);
         let active_folder = video
@@ -211,6 +393,8 @@ impl TextureFolder {
             preview.sync_if_needed(control);
         }
         Some(Self {
+            rom_sha: sha,
+            textures_root,
             default_folder,
             active_folder,
             dumps,
@@ -219,6 +403,11 @@ impl TextureFolder {
             message: None,
             message_is_error: false,
             preview,
+            observed_rev: 0,
+            observed_tiles: 0,
+            observations_invalidated: None,
+            import_preview: None,
+            last_import_tree_hash: None,
         })
     }
 
@@ -244,6 +433,16 @@ impl TextureFolder {
             .filter(|s| s.override_dir.is_some());
         if let Some(control) = video.geometry_control.as_ref() {
             self.preview.sync_if_needed(control);
+            let obs_rev = control.tile_observation_revision();
+            if self.observed_rev != obs_rev {
+                let snap = control.tile_observations_snapshot();
+                self.observed_rev = obs_rev;
+                self.observed_tiles = snap.originals_by_key.len();
+                self.observations_invalidated = snap.invalidated.map(|inv| inv.description());
+            }
+            if let Some(view) = self.import_preview.as_mut() {
+                view.refresh_blocked_reason(control.texture_hot_replacement_pinned());
+            }
         }
         let loaded_on_gpu = video
             .geometry_control
@@ -302,6 +501,58 @@ impl TextureFolder {
             })
             .collect();
 
+        let (import_rows, import_preview_meta) = if let Some(view) = self.import_preview.as_ref() {
+            let page_count = view.page_count();
+            let page_index = view.page_index.min(page_count.saturating_sub(1));
+            let start = page_index * IMPORT_PAGE_SIZE;
+            let end = (start + IMPORT_PAGE_SIZE).min(view.rendered_rows.len());
+            let rows = view.rendered_rows[start..end]
+                .iter()
+                .map(|(source_path, category, target_key, detail)| TextureImportRowItem {
+                    source_path: source_path.as_str(),
+                    category,
+                    target_key: target_key.as_deref(),
+                    detail: detail.as_str(),
+                })
+                .collect();
+            let nrm_info = view.pinned.nrm_manifest.as_ref().map(|_| TextureImportNrmInfo {
+                id: view.nrm_id.as_str(),
+                game_id: view.nrm_game_id.as_str(),
+                version: view.nrm_version.as_str(),
+                display_name: view.nrm_display_name.as_deref(),
+                authors: view.nrm_authors.as_str(),
+                dependencies: view.nrm_dependencies.as_str(),
+                unknown_fields: view.nrm_unknown_fields.as_str(),
+                metadata_only_reason: view.nrm_metadata_only_reason.as_deref(),
+            });
+            let meta = ImportPreviewSnapMeta {
+                job_id: view.pinned.job_id,
+                source_label: view.pinned.source_label.as_str(),
+                is_nrm: matches!(view.pinned.source, PinnedImportSource::NrmArchive { .. }),
+                inspection_only: view.pinned.inspection_only,
+                nrm_info,
+                proven_count: view.pinned.counts.proven,
+                manual_count: view.pinned.counts.manual,
+                unmatched_count: view.pinned.counts.unmatched,
+                ambiguous_count: view.pinned.counts.ambiguous,
+                unsupported_count: view.pinned.counts.unsupported,
+                invalid_count: view.pinned.counts.syntactic_invalid,
+                unsafe_count: view.pinned.counts.unsafe_count,
+                coalesced_duplicates: view.pinned.counts.coalesced_duplicates,
+                total_rows: view.pinned.rows.len(),
+                displayed_cap: MAX_DISPLAYED_PREVIEW_ROWS,
+                page_index,
+                page_count,
+                requires_subset_approval: view.pinned.requires_subset_approval,
+                subset_approved: view.subset_approved,
+                can_confirm: view.confirm_blocked_reason.is_none(),
+                confirm_blocked_reason: view.confirm_blocked_reason.as_deref(),
+            };
+            (rows, Some(meta))
+        } else {
+            (Vec::new(), None)
+        };
+
         TextureSnapshot {
             folder: self
                 .active_folder
@@ -331,6 +582,11 @@ impl TextureFolder {
             busy: self.pending.is_some(),
             message: self.message.as_deref(),
             message_is_error: self.message_is_error,
+            observed_tiles: self.observed_tiles,
+            observations_invalidated: self.observations_invalidated.as_deref(),
+            last_import_tree_hash: self.last_import_tree_hash.as_deref(),
+            import_rows,
+            import_preview_meta,
         }
     }
 
@@ -348,6 +604,9 @@ impl TextureFolder {
                 self.set_info_message("Texture scan canceled; previous pack kept active.");
             }
             return false;
+        }
+        if let TextureAction::Import(import_action) = action {
+            return self.handle_import_action(import_action, control, wake);
         }
         if let TextureAction::SetOverridesEnabled(enabled) = action {
             if self.pending.is_some() {
@@ -377,10 +636,173 @@ impl TextureFolder {
         false
     }
 
-    /// Stage a dropped local texture pack directory off the window and
-    /// emulation threads. Validates that the drop is actually a directory pack
-    /// BEFORE canceling any in-flight scan so accidental non-directory or
-    /// archive drops never interrupt a valid active scan.
+    fn handle_import_action(
+        &mut self,
+        action: TextureImportAction,
+        control: Option<PresentationGeometryControl>,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        match action {
+            TextureImportAction::Cancel => {
+                if let Some(pending) = self.pending.take() {
+                    pending.cancel.store(true, Ordering::Release);
+                }
+                self.import_preview = None;
+                self.set_info_message("Texture import canceled; active pack unchanged.");
+                return false;
+            }
+            TextureImportAction::ToggleSubsetApproval(approved) => {
+                if let Some(view) = self.import_preview.as_mut() {
+                    view.subset_approved = approved;
+                    let pinned = control
+                        .as_ref()
+                        .is_some_and(|c| c.texture_hot_replacement_pinned());
+                    view.refresh_blocked_reason(pinned);
+                }
+                return false;
+            }
+            TextureImportAction::PrevPage => {
+                if let Some(view) = self.import_preview.as_mut() {
+                    view.page_index = view.page_index.saturating_sub(1);
+                }
+                return false;
+            }
+            TextureImportAction::NextPage => {
+                if let Some(view) = self.import_preview.as_mut() {
+                    let max_page = view.page_count().saturating_sub(1);
+                    if view.page_index < max_page {
+                        view.page_index += 1;
+                    }
+                }
+                return false;
+            }
+            TextureImportAction::Confirm => {
+                if self.pending.is_some() {
+                    return false;
+                }
+                let Some(control) = control else {
+                    self.set_error_message("Texture import requires the wgpu renderer.");
+                    return false;
+                };
+                let Some(view) = self.import_preview.as_ref() else {
+                    self.set_error_message("No texture import preview is active.");
+                    return false;
+                };
+                let pinned = view.pinned.clone();
+                let subset_approved = view.subset_approved;
+                let textures_root = self.textures_root.clone();
+                self.spawn_worker(
+                    move |cancel| {
+                        let outcome = match confirm_import_preview(
+                            &pinned,
+                            subset_approved,
+                            &textures_root,
+                            &control,
+                            Some(&cancel),
+                            None,
+                        ) {
+                            Ok(committed) => WorkerOutcome::ImportCommitted { committed },
+                            Err(err) => WorkerOutcome::Error(format!(
+                                "Import rejected; active pack unchanged. {err}"
+                            )),
+                        };
+                        (outcome, None)
+                    },
+                    wake,
+                );
+                return false;
+            }
+            TextureImportAction::ChooseSourceFolder
+            | TextureImportAction::ChooseNrmArchive
+            | TextureImportAction::ChooseManualPair => {
+                if self.pending.is_some() {
+                    return false;
+                }
+                let Some(control) = control else {
+                    self.set_error_message("Texture import requires the wgpu renderer.");
+                    return false;
+                };
+                let rom_sha = self.rom_sha.clone();
+                let dumps_dir = self.dumps.clone();
+                self.spawn_worker(
+                    move |_cancel| {
+                        let outcome = match action {
+                            TextureImportAction::ChooseSourceFolder => match pick_folder() {
+                                Ok(Some(dir)) => match preview_directory_import(&dir, &rom_sha, &control)
+                                {
+                                    Ok(preview) => WorkerOutcome::ImportPreview {
+                                        preview: Box::new(preview),
+                                    },
+                                    Err(err) => WorkerOutcome::Error(err.to_string()),
+                                },
+                                Ok(None) => WorkerOutcome::Message {
+                                    message: "Import folder selection canceled.".into(),
+                                    invalidate: false,
+                                },
+                                Err(err) => WorkerOutcome::Error(err),
+                            },
+                            TextureImportAction::ChooseNrmArchive => match pick_file("nrm", "Choose a .nrm mod archive to inspect") {
+                                Ok(Some(path)) => match preview_nrm_file_import(&path, &rom_sha, &control)
+                                {
+                                    Ok(preview) => WorkerOutcome::ImportPreview {
+                                        preview: Box::new(preview),
+                                    },
+                                    Err(err) => WorkerOutcome::Error(err.to_string()),
+                                },
+                                Ok(None) => WorkerOutcome::Message {
+                                    message: ".nrm selection canceled.".into(),
+                                    invalidate: false,
+                                },
+                                Err(err) => WorkerOutcome::Error(err),
+                            },
+                            TextureImportAction::ChooseManualPair => {
+                                let dump_hint = format!(
+                                    "Choose an original fn64 dump PNG (from {})",
+                                    dumps_dir.display()
+                                );
+                                match pick_file("png", &dump_hint) {
+                                    Ok(Some(dump_path)) => match pick_file(
+                                        "png",
+                                        "Choose the replacement HD PNG",
+                                    ) {
+                                        Ok(Some(repl_path)) => match preview_manual_pair_import(
+                                            &dump_path,
+                                            &repl_path,
+                                            &rom_sha,
+                                            &control,
+                                        ) {
+                                            Ok(preview) => WorkerOutcome::ImportPreview {
+                                                preview: Box::new(preview),
+                                            },
+                                            Err(err) => WorkerOutcome::Error(err.to_string()),
+                                        },
+                                        Ok(None) => WorkerOutcome::Message {
+                                            message: "Replacement PNG selection canceled.".into(),
+                                            invalidate: false,
+                                        },
+                                        Err(err) => WorkerOutcome::Error(err),
+                                    },
+                                    Ok(None) => WorkerOutcome::Message {
+                                        message: "Original dump PNG selection canceled.".into(),
+                                        invalidate: false,
+                                    },
+                                    Err(err) => WorkerOutcome::Error(err),
+                                }
+                            }
+                            _ => unreachable!(),
+                        };
+                        (outcome, None)
+                    },
+                    wake,
+                );
+                return false;
+            }
+        }
+    }
+
+    /// Stage a dropped local texture pack directory, or route a user-selected
+    /// `.nrm` archive through M3 read-only inspection BEFORE F1's generic
+    /// archive rejection.
     pub fn drop_path(
         &mut self,
         path: PathBuf,
@@ -388,15 +810,38 @@ impl TextureFolder {
         wake: impl FnOnce() + Send + 'static,
     ) {
         self.drop_hovered = false;
+        if is_nrm_file(&path) {
+            let Some(control) = control else {
+                self.set_error_message("Texture inspection requires the wgpu renderer.");
+                return;
+            };
+            if let Some(prev) = self.pending.take() {
+                prev.cancel.store(true, Ordering::Release);
+            }
+            let rom_sha = self.rom_sha.clone();
+            self.spawn_worker(
+                move |_cancel| {
+                    let outcome = match preview_nrm_file_import(&path, &rom_sha, &control) {
+                        Ok(preview) => WorkerOutcome::ImportPreview {
+                            preview: Box::new(preview),
+                        },
+                        Err(err) => WorkerOutcome::Error(err.to_string()),
+                    };
+                    (outcome, None)
+                },
+                wake,
+            );
+            return;
+        }
         if let Some(ext) = unsupported_archive_extension(&path) {
             self.set_error_message(format!(
-                "Archive .{ext} files are not supported; drop an unpacked folder of fn64-keyed PNG/KTX2 files."
+                "Archive .{ext} files are not supported; drop an unpacked folder of fn64-keyed PNG/KTX2 files or a .nrm archive."
             ));
             return;
         }
         if !path.is_dir() {
             self.set_error_message(
-                "Drop a directory containing fn64-keyed PNG or KTX2 textures.",
+                "Drop a directory containing fn64-keyed PNG/KTX2 textures or a .nrm archive.",
             );
             return;
         }
@@ -488,6 +933,49 @@ impl TextureFolder {
                         false
                     }
                 }
+            }
+            WorkerOutcome::ImportPreview { preview } => {
+                let pinned_session = control.is_some_and(|c| c.texture_hot_replacement_pinned());
+                let thumb_note = preview
+                    .nrm_thumbnail
+                    .as_ref()
+                    .map(|t| format!(" · thumb {}x{}", t.width, t.height))
+                    .unwrap_or_default();
+                let hint_note = if preview.ignored_hints.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {} ignored hint(s)", preview.ignored_hints.len())
+                };
+                let summary = if preview.inspection_only {
+                    format!(
+                        "Inspected {} (inspection-only; 0 imported){thumb_note}{hint_note}.",
+                        preview.source_label
+                    )
+                } else {
+                    format!(
+                        "Preview ready: {} proven, {} manual, {} unmatched, {} ambiguous, {} unsupported{thumb_note}{hint_note}.",
+                        preview.counts.proven,
+                        preview.counts.manual,
+                        preview.counts.unmatched,
+                        preview.counts.ambiguous,
+                        preview.counts.unsupported,
+                    )
+                };
+                self.import_preview = Some(ImportPreviewView::from_pinned(*preview, pinned_session));
+                self.set_info_message(summary);
+                false
+            }
+            WorkerOutcome::ImportCommitted { committed } => {
+                self.active_folder = std::path::absolute(&committed.pack_dir)
+                    .unwrap_or_else(|_| committed.pack_dir.clone());
+                self.last_import_tree_hash = Some(committed.tree_sha256.clone());
+                self.import_preview = None;
+                let short_tree = &committed.tree_sha256[..committed.tree_sha256.len().min(12)];
+                self.set_info_message(format!(
+                    "Imported {} verified overrides (tree {short_tree}…).",
+                    committed.report.matched.len()
+                ));
+                true
             }
             WorkerOutcome::Error(error) => {
                 self.set_error_message(error);
@@ -626,6 +1114,70 @@ fn pick_folder() -> Result<Option<PathBuf>, String> {
     Err("No folder dialog available: drop a texture pack folder onto the window.".to_owned())
 }
 
+#[cfg(target_os = "macos")]
+fn pick_file(extension: &str, prompt: &str) -> Result<Option<PathBuf>, String> {
+    let escaped_prompt = prompt.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "POSIX path of (choose file with prompt \"{escaped_prompt}\" of type {{\"{extension}\"}})"
+    );
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|err| format!("Cannot open file dialog: {err}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8(output.stdout)
+        .map_err(|_| "Chosen file path is not UTF-8.".to_owned())?;
+    let path = path.trim_end_matches('\n');
+    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+}
+
+#[cfg(windows)]
+fn pick_file(extension: &str, prompt: &str) -> Result<Option<PathBuf>, String> {
+    let escaped_prompt = prompt.replace('\'', "''");
+    let script = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        Add-Type -AssemblyName System.Windows.Forms; \
+        $d = New-Object System.Windows.Forms.OpenFileDialog; \
+        $d.Title = '{escaped_prompt}'; \
+        $d.Filter = '*.{extension}|*.{extension}|All files|*.*'; \
+        if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }}"
+    );
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .output()
+        .map_err(|_| format!("Cannot open .{extension} file dialog."))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8(output.stdout)
+        .map_err(|_| "Chosen file path is not UTF-8.".to_owned())?;
+    let path = path.trim();
+    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn pick_file(extension: &str, prompt: &str) -> Result<Option<PathBuf>, String> {
+    let title_arg = format!("--title={prompt}");
+    let filter_arg = format!("--file-filter=*.{extension}");
+    if let Ok(output) = Command::new("zenity")
+        .args(["--file-selection", &title_arg, &filter_arg])
+        .output()
+    {
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let text = String::from_utf8(output.stdout)
+            .map_err(|_| "Chosen file path is not UTF-8.".to_owned())?;
+        let path = text.trim();
+        return Ok((!path.is_empty()).then(|| PathBuf::from(path)));
+    }
+    Err(format!(
+        "No file dialog available: drop a .{extension} file onto the window."
+    ))
+}
+
 fn run(
     action: TextureAction,
     active_path: PathBuf,
@@ -735,7 +1287,9 @@ fn run(
             };
             (outcome, None)
         }
-        TextureAction::Cancel | TextureAction::SetOverridesEnabled(_) => (
+        TextureAction::Cancel
+        | TextureAction::SetOverridesEnabled(_)
+        | TextureAction::Import(_) => (
             WorkerOutcome::Message {
                 message: String::new(),
                 invalidate: false,
@@ -1059,10 +1613,12 @@ mod tests {
             assert_eq!(ui.conflicts_total, 0);
         }
 
-        // Dropping an unsupported archive (.zip / .htc / .nrm) rejects loudly
-        // and preserves the active external pack generation!
+        // Dropping an unsupported archive (.zip / .htc / .hts) rejects loudly
+        // and preserves the active external pack generation; dropping a .nrm
+        // routes through M3 read-only inspection (rejecting invalid .nrm ZIP
+        // structure loudly while preserving active pack generation).
         let active_gen = control.texture_pack().overrides_generation();
-        for archive_name in ["pack.zip", "pack.htc", "pack.hts", "mod.nrm"] {
+        for archive_name in ["pack.zip", "pack.htc", "pack.hts"] {
             let archive_path = dir.path().join(archive_name);
             fs::write(&archive_path, b"PK\x03\x04").unwrap();
             assert!(!complete_drop(&mut folder, &control, archive_path));
@@ -1074,6 +1630,16 @@ mod tests {
                 .unwrap()
                 .contains("are not supported"));
         }
+        let bad_nrm = dir.path().join("mod.nrm");
+        fs::write(&bad_nrm, b"PK\x03\x04").unwrap();
+        assert!(!complete_drop(&mut folder, &control, bad_nrm));
+        assert_eq!(control.texture_pack().overrides_generation(), active_gen);
+        assert_eq!(folder.snapshot(&video).as_ui().indexed, Some(2));
+        assert!(folder
+            .message
+            .as_ref()
+            .unwrap()
+            .contains("unsafe or malformed .nrm"));
 
         // Resetting to default folder restores the default per-ROM directory.
         assert!(complete(&mut folder, &control, TextureAction::ResetFolder));

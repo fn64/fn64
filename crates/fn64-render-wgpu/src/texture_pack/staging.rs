@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::ktx2_codec::decode_ktx2;
 use super::png_codec::decode_png;
 use super::{
-    TextureHash, TextureOverrideEntry, TextureOverrideFormat, TexturePackError, TexturePackIndex,
-    MAX_OVERRIDE_FILE_BYTES, MAX_OVERRIDE_TEXTURE_DIM,
+    read_file_bounded_override, sha256_bytes, TextureHash, TextureOverrideEntry,
+    TextureOverrideFormat, TexturePackError, TexturePackIndex, MAX_OVERRIDE_FILE_BYTES,
+    MAX_OVERRIDE_TEXTURE_DIM,
 };
 
 /// Archive extensions explicitly recognized as out-of-scope for F1 local folder
@@ -111,6 +112,8 @@ pub struct MatchedTextureEntry {
     pub width: u32,
     pub height: u32,
     pub mip_levels: u32,
+    pub file_len: u64,
+    pub file_sha256: Option<[u8; 32]>,
 }
 
 /// Invalid file recorded in a staged scan preview with its diagnostic reason.
@@ -443,9 +446,16 @@ pub(super) fn stage_dir_inner(
             continue;
         }
 
-        let (width, height, mip_levels) = if decode_contents {
-            let bytes = match fs::read(&path) {
+        let (width, height, mip_levels, file_len, file_sha256) = if decode_contents {
+            let bytes = match read_file_bounded_override(&path, MAX_OVERRIDE_FILE_BYTES) {
                 Ok(bytes) => bytes,
+                Err(TexturePackError::OverrideFileTooLarge { bytes, limit, .. }) => {
+                    invalid.push(InvalidTextureFile {
+                        file_name,
+                        reason: InvalidTextureFileReason::FileTooLarge { bytes, limit },
+                    });
+                    continue;
+                }
                 Err(err) => {
                     invalid.push(InvalidTextureFile {
                         file_name,
@@ -456,6 +466,17 @@ pub(super) fn stage_dir_inner(
                     continue;
                 }
             };
+            if bytes.is_empty() {
+                invalid.push(InvalidTextureFile {
+                    file_name,
+                    reason: InvalidTextureFileReason::MalformedImage {
+                        detail: "empty file".into(),
+                    },
+                });
+                continue;
+            }
+            let sha = sha256_bytes(&bytes);
+            let len = bytes.len() as u64;
 
             let validated = match format {
                 TextureOverrideFormat::Png => decode_png(&bytes).map(|img| {
@@ -467,7 +488,7 @@ pub(super) fn stage_dir_inner(
                 }
             };
             match validated {
-                Ok(dims) => dims,
+                Ok((w, h, mips)) => (w, h, mips, len, Some(sha)),
                 Err(err) => {
                     let reason = match err {
                         TexturePackError::InvalidDimensions { width, height } => {
@@ -498,11 +519,15 @@ pub(super) fn stage_dir_inner(
                 }
             }
         } else {
-            (0, 0, 0)
+            (0, 0, 0, meta.len(), None)
         };
 
         let priority = format_priority(format, ext_raw);
-        let entry = TextureOverrideEntry { path, format };
+        let entry = TextureOverrideEntry {
+            path,
+            format,
+            expected_sha256: file_sha256,
+        };
         let matched_entry = MatchedTextureEntry {
             hash,
             file_name: file_name.clone(),
@@ -510,6 +535,8 @@ pub(super) fn stage_dir_inner(
             width,
             height,
             mip_levels,
+            file_len,
+            file_sha256,
         };
 
         match winners.get_mut(&hash) {

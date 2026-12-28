@@ -51,6 +51,7 @@ pub(super) struct HdTextureGpuCache {
     bind_groups: HashMap<HdBindGroupKey, wgpu::BindGroup>,
     failed_hashes: HashSet<TextureHash>,
     dumped_in_gen: HashSet<TextureHash>,
+    observed_in_gen: HashSet<(u32, u64, TileBindingParams)>,
     overrides_generation: u64,
     dump_generation: u64,
     use_tick: u64,
@@ -198,6 +199,7 @@ impl HdTextureGpuCache {
             bind_groups: HashMap::new(),
             failed_hashes: HashSet::new(),
             dumped_in_gen: HashSet::new(),
+            observed_in_gen: HashSet::new(),
             overrides_generation: 0,
             dump_generation: 0,
             use_tick: 0,
@@ -213,6 +215,7 @@ impl HdTextureGpuCache {
         }
         if self.dump_generation != dump_generation {
             self.dumped_in_gen.clear();
+            self.observed_in_gen.clear();
             self.dump_generation = dump_generation;
         }
     }
@@ -243,20 +246,39 @@ impl HdTextureGpuCache {
             return self.default_bind_group.clone();
         }
 
-        let tile = fixture.tile_binding.with_presentation_row_stride_clamp();
+        let original_tile = fixture.tile_binding;
+        let tile = original_tile.with_presentation_row_stride_clamp();
         let cache_key = (pool_key.0, pool_key.1, tile);
+        let original_obs_key = (pool_key.0, pool_key.1, original_tile);
         let resolved = if let Some(&cached) = self.tile_hash_cache.get(&cache_key) {
-            // If dumping was enabled after this tile was cached, or a prior
-            // enqueue hit `QueueFull`, retry dumping without evicting GPU
-            // textures.
+            // If dumping/observation was enabled after this tile was cached, or
+            // a prior enqueue hit `QueueFull`, capture original tile
+            // observation and retry dumping without evicting GPU textures or
+            // reading back rendered HD pixels.
             if let Some((hash, _)) = cached {
-                if pack.dump_enabled() && !self.dumped_in_gen.contains(&hash) {
+                let needs_dump = pack.dump_enabled() && !self.dumped_in_gen.contains(&hash);
+                let needs_obs =
+                    pack.dump_enabled() && !self.observed_in_gen.contains(&original_obs_key);
+                if needs_dump || needs_obs {
                     if let Ok((decoded, _)) = decode_tmem_tile(&fixture.tmem, tile) {
-                        match pack.enqueue_decoded_for_dump(hash, decoded) {
-                            DumpEnqueueStatus::Queued | DumpEnqueueStatus::AlreadySeen => {
-                                self.dumped_in_gen.insert(hash);
+                        if needs_obs {
+                            pack.observe_decoded_tile_with_tmem(
+                                &fixture.tmem,
+                                original_tile,
+                                &decoded,
+                            );
+                            self.observed_in_gen.insert(original_obs_key);
+                        }
+                        if needs_dump {
+                            match pack.enqueue_decoded_for_dump(hash, decoded) {
+                                DumpEnqueueStatus::Queued | DumpEnqueueStatus::AlreadySeen => {
+                                    self.dumped_in_gen.insert(hash);
+                                }
+                                DumpEnqueueStatus::QueueFull => {
+                                    pack.mark_observation_lost();
+                                }
+                                DumpEnqueueStatus::Closed => {}
                             }
-                            DumpEnqueueStatus::QueueFull | DumpEnqueueStatus::Closed => {}
                         }
                     }
                 }
@@ -269,12 +291,25 @@ impl HdTextureGpuCache {
             let computed = match decode_tmem_tile(&fixture.tmem, tile) {
                 Ok((decoded, geom)) => {
                     let hash = TextureHash::from_decoded(&decoded);
-                    if pack.dump_enabled() && !self.dumped_in_gen.contains(&hash) {
-                        match pack.enqueue_decoded_for_dump(hash, decoded) {
-                            DumpEnqueueStatus::Queued | DumpEnqueueStatus::AlreadySeen => {
-                                self.dumped_in_gen.insert(hash);
+                    if pack.dump_enabled() {
+                        if !self.observed_in_gen.contains(&original_obs_key) {
+                            pack.observe_decoded_tile_with_tmem(
+                                &fixture.tmem,
+                                original_tile,
+                                &decoded,
+                            );
+                            self.observed_in_gen.insert(original_obs_key);
+                        }
+                        if !self.dumped_in_gen.contains(&hash) {
+                            match pack.enqueue_decoded_for_dump(hash, decoded) {
+                                DumpEnqueueStatus::Queued | DumpEnqueueStatus::AlreadySeen => {
+                                    self.dumped_in_gen.insert(hash);
+                                }
+                                DumpEnqueueStatus::QueueFull => {
+                                    pack.mark_observation_lost();
+                                }
+                                DumpEnqueueStatus::Closed => {}
                             }
-                            DumpEnqueueStatus::QueueFull | DumpEnqueueStatus::Closed => {}
                         }
                     }
                     Some((hash, geom))

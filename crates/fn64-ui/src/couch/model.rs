@@ -604,6 +604,18 @@ pub enum VisualPreset {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextureImportAction {
+    ChooseSourceFolder,
+    ChooseNrmArchive,
+    ChooseManualPair,
+    ToggleSubsetApproval(bool),
+    PrevPage,
+    NextPage,
+    Confirm,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextureAction {
     OpenFolder,
     CopyPath,
@@ -613,6 +625,53 @@ pub enum TextureAction {
     Cancel,
     SetOverridesEnabled(bool),
     SetDump(bool),
+    Import(TextureImportAction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureImportRowItem<'a> {
+    pub source_path: &'a str,
+    pub category: &'a str,
+    pub target_key: Option<&'a str>,
+    pub detail: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureImportNrmInfo<'a> {
+    pub id: &'a str,
+    pub game_id: &'a str,
+    pub version: &'a str,
+    pub display_name: Option<&'a str>,
+    pub authors: &'a str,
+    pub dependencies: &'a str,
+    pub unknown_fields: &'a str,
+    pub metadata_only_reason: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextureImportPreview<'a> {
+    pub job_id: u64,
+    pub source_label: &'a str,
+    pub is_nrm: bool,
+    pub inspection_only: bool,
+    pub nrm_info: Option<TextureImportNrmInfo<'a>>,
+    pub proven_count: usize,
+    pub manual_count: usize,
+    pub unmatched_count: usize,
+    pub ambiguous_count: usize,
+    pub unsupported_count: usize,
+    pub invalid_count: usize,
+    pub unsafe_count: usize,
+    pub coalesced_duplicates: usize,
+    pub rows: &'a [TextureImportRowItem<'a>],
+    pub total_rows: usize,
+    pub displayed_cap: usize,
+    pub page_index: usize,
+    pub page_count: usize,
+    pub requires_subset_approval: bool,
+    pub subset_approved: bool,
+    pub can_confirm: bool,
+    pub confirm_blocked_reason: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -663,6 +722,10 @@ pub struct LocalTextures<'a> {
     pub busy: bool,
     pub message: Option<&'a str>,
     pub message_is_error: bool,
+    pub observed_tiles: usize,
+    pub observations_invalidated: Option<&'a str>,
+    pub last_import_tree_hash: Option<&'a str>,
+    pub import_preview: Option<TextureImportPreview<'a>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -1966,3 +1966,187 @@ fn rejected_commit_does_not_cancel_in_flight_boot_validation() {
     assert_eq!((active.matched[0].width, active.matched[0].height), (8, 4));
     assert!(diag.last_rejected_report.is_some());
 }
+
+#[test]
+fn generation_checked_commit_rejects_stale_generation_cancel_and_pinned_session() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = TempDir::new("gen-checked-commit");
+    let rom_sha = RomSha256::try_new("7".repeat(64)).unwrap();
+    let cfg = TexturePackConfig::for_rom(dir.path(), &rom_sha);
+    fs::create_dir_all(&cfg.override_dir).unwrap();
+
+    let hash_a = TextureHash::from_rgba8(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]).unwrap();
+    let png_a = encode_rgba8_png(4, 2, &[0, 0, 255, 255].repeat(8)).unwrap();
+    fs::write(cfg.override_dir.join(format!("{hash_a}.png")), &png_a).unwrap();
+
+    let control = TexturePackControl::new();
+    assert_eq!(control.configure(cfg.clone()).unwrap(), 1);
+    assert!(control.wait_for_boot_staging(Duration::from_secs(5)));
+    let start_gen = control.overrides_generation();
+
+    let import_dir = dir.path().join("import_pack");
+    fs::create_dir_all(&import_dir).unwrap();
+    let png_b = encode_rgba8_png(4, 2, &[255, 255, 0, 255].repeat(8)).unwrap();
+    fs::write(import_dir.join(format!("{hash_a}.png")), &png_b).unwrap();
+
+    // 1. Barrier-forced cancellation between stage and swap preserves prior generation.
+    let staged_for_cancel = control.stage_override_dir(&import_dir, None, false).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let staged_ready = Arc::new(Barrier::new(2));
+    let cancel_applied = Arc::new(Barrier::new(2));
+    let c_worker = control.clone();
+    let cancel_w = Arc::clone(&cancel);
+    let ready_w = Arc::clone(&staged_ready);
+    let applied_w = Arc::clone(&cancel_applied);
+    let handle = std::thread::spawn(move || {
+        ready_w.wait();
+        applied_w.wait();
+        c_worker.commit_staged_if_generation(staged_for_cancel, start_gen, Some(&cancel_w))
+    });
+    staged_ready.wait();
+    cancel.store(true, Ordering::Release);
+    cancel_applied.wait();
+    assert!(matches!(
+        handle.join().unwrap(),
+        Err(TexturePackError::StagingCanceled)
+    ));
+    assert_eq!(control.overrides_generation(), start_gen);
+
+    // 2. Pinned session refuses hot replacement without mutating active pack.
+    control.set_hot_replacement_pinned(true);
+    let staged_pinned = control.stage_override_dir(&import_dir, None, false).unwrap();
+    assert!(matches!(
+        control.commit_staged_if_generation(staged_pinned, start_gen, None),
+        Err(TexturePackError::HotReplacementPinned)
+    ));
+    assert_eq!(control.overrides_generation(), start_gen);
+    control.set_hot_replacement_pinned(false);
+
+    // 3. Stale expected generation is refused while preserving active state.
+    let staged_stale = control.stage_override_dir(&import_dir, None, false).unwrap();
+    assert!(matches!(
+        control.commit_staged_if_generation(staged_stale, start_gen.wrapping_sub(1), None),
+        Err(TexturePackError::GenerationMismatch { .. })
+    ));
+    assert_eq!(control.overrides_generation(), start_gen);
+
+    // 4. Matching generation succeeds with exactly one generation bump.
+    let staged_ok = control.stage_override_dir(&import_dir, None, false).unwrap();
+    let report = control
+        .commit_staged_if_generation(staged_ok, start_gen, None)
+        .expect("matching generation commits");
+    assert_eq!(report.matched.len(), 1);
+    assert_eq!(control.overrides_generation(), start_gen + 1);
+}
+
+#[test]
+fn verified_reads_reject_post_stage_file_tampering() {
+    let dir = TempDir::new("sha-pinned-read");
+    let rom_sha = RomSha256::try_new("8".repeat(64)).unwrap();
+    let cfg = TexturePackConfig::for_rom(dir.path(), &rom_sha);
+    fs::create_dir_all(&cfg.override_dir).unwrap();
+
+    let hash_a = TextureHash::from_rgba8(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]).unwrap();
+    let png_path = cfg.override_dir.join(format!("{hash_a}.png"));
+    let png_orig = encode_rgba8_png(4, 2, &[0, 0, 255, 255].repeat(8)).unwrap();
+    fs::write(&png_path, &png_orig).unwrap();
+
+    let control = TexturePackControl::new();
+    let staged = control
+        .stage_override_dir(&cfg.override_dir, None, false)
+        .unwrap();
+    assert!(staged.report().matched[0].file_sha256.is_some());
+    control.commit_staged(staged).unwrap();
+
+    // Good read succeeds while file matches staged SHA-256.
+    let loaded = control.load_override(&hash_a).unwrap().unwrap();
+    assert_eq!((loaded.width(), loaded.height()), (4, 2));
+
+    // Tamper with the PNG on disk after staging: lazy read must reject digest drift.
+    let png_tampered = encode_rgba8_png(4, 2, &[255, 0, 0, 255].repeat(8)).unwrap();
+    fs::write(&png_path, &png_tampered).unwrap();
+    let err = control
+        .load_override(&hash_a)
+        .unwrap()
+        .expect_err("tampered file must fail SHA-pinned read");
+    assert!(matches!(
+        err,
+        TexturePackError::OverrideDigestMismatch { .. }
+    ));
+}
+
+#[test]
+fn observation_capture_records_tmem_offset_invariance_ci4_tlut_variants_and_rt64_v5() {
+    let dir = TempDir::new("obs-capture");
+    let rom_sha = RomSha256::try_new("9".repeat(64)).unwrap();
+    let mut cfg = TexturePackConfig::for_rom(dir.path(), &rom_sha);
+    cfg.dump_enabled = true;
+
+    let control = TexturePackControl::new();
+    control.configure(cfg).unwrap();
+
+    // 4x1 RGBA16 tile (8 bytes = 1 TMEM word) placed at two different TMEM offsets (word 0 and word 8).
+    let rgba16_row: [u8; 8] = [0xF8, 0x01, 0x07, 0xC1, 0x00, 0x3F, 0xFF, 0xFF];
+    let mut proj_a = TmemGpuProjection {
+        bytes: [0u8; 4096],
+        validity_words: [0u32; 128],
+    };
+    let mut proj_b = proj_a;
+    for (i, &b) in rgba16_row.iter().enumerate() {
+        proj_a.bytes[i] = b;
+        proj_a.validity_words[i >> 5] |= 1 << (i & 31);
+        let off_b = 64 + i;
+        proj_b.bytes[off_b] = b;
+        proj_b.validity_words[off_b >> 5] |= 1 << (off_b & 31);
+    }
+    let tile_a = TileBindingParams {
+        tmem_word_address: 0,
+        line_words: 1,
+        mask_s: 0,
+        shift_s: 0,
+        mode_s_mirror: 0,
+        mode_s_clamp: 1,
+        mask_t: 0,
+        shift_t: 0,
+        mode_t_mirror: 0,
+        mode_t_clamp: 1,
+        low_s: 0,
+        low_t: 0,
+        high_s: 3 << 2,
+        high_t: 0,
+        bound: 1,
+        format: 0,
+        pixel_size: 2,
+        palette: 0,
+        lut_mode: 0,
+        reserved_zero: 0,
+    };
+    let mut tile_b = tile_a;
+    tile_b.tmem_word_address = 8;
+
+    let expected_v5 = compute_admitted_rt64_v5_hash(&proj_a, tile_a).unwrap();
+    let expected_v5_b = compute_admitted_rt64_v5_hash(&proj_b, tile_b).unwrap();
+    assert_eq!(expected_v5.hash, expected_v5_b.hash);
+
+    control.record_observed_tmem_tile(&proj_a, tile_a);
+    let rev1 = control.tile_observation_revision();
+    // Same decoded tile at a different TMEM offset deduplicates cleanly.
+    control.record_observed_tmem_tile(&proj_b, tile_b);
+    assert_eq!(control.tile_observation_revision(), rev1);
+
+    let snap = control.tile_observations_snapshot();
+    assert!(snap.is_valid_for_automatic_matching(&rom_sha));
+    let matches = snap
+        .lookup_foreign(
+            &rom_sha,
+            ForeignHashAlgorithm::Rt64,
+            RT64_V5_HASH_VERSION,
+            &expected_v5.to_hex(),
+        )
+        .expect("RT64 v5 observation recorded");
+    assert_eq!(matches.len(), 1);
+    let obs = matches.iter().next().unwrap();
+    assert_eq!((obs.width, obs.height), (4, 1));
+    assert!(snap.lookup_observed_key(&rom_sha, obs.key).is_some());
+}

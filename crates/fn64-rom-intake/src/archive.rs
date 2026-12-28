@@ -14,6 +14,8 @@
 //!   unbounded allocation.
 //! - Ignores macOS archive metadata (`__MACOSX/` and `._*` AppleDouble entries).
 
+pub mod inspection;
+
 use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Read};
 use std::path::Path;
