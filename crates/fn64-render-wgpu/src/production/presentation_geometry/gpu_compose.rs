@@ -10,6 +10,7 @@ use crate::pipeline_timing::PipelineDevice;
 use crate::shader_manifest::{
     PRESENTATION_DETAIL_COMPOSE_ENTRY_POINT, PRESENTATION_DETAIL_COMPOSE_WGSL,
     PRESENTATION_DIRECT_COMPOSE_ENTRY_POINT, PRESENTATION_DIRECT_COMPOSE_WGSL,
+    PRESENTATION_MOTION_HUD_COPY_ENTRY_POINT, PRESENTATION_MOTION_HUD_COPY_WGSL,
 };
 use fn64_render::{RenderError, ResidentPresentationImage};
 use std::sync::Arc;
@@ -17,17 +18,31 @@ use std::time::Duration;
 
 /// Four ready slots, one presenter staging slot, and one image in flight;
 /// anything beyond is allocated unpooled rather than overwritten while a
-/// holder may sample it.
-const POOLED_OUTPUTS: usize = 6;
+/// holder may sample it. Motion interpolation uses [`GpuComposer::try_acquire_pooled`]
+/// which refuses busy pools instead of overflowing.
+pub(super) const POOLED_OUTPUTS: usize = 6;
 
-pub(super) struct Submission {
+/// Refusal returned by bounded-pool motion compose when all pooled output
+/// textures are occupied or an auxiliary VRAM budget limit would be exceeded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ComposePoolError {
+    PoolBusy,
+    AuxBudgetExceeded {
+        requested: u64,
+        live: u64,
+        cap: u64,
+    },
+    AdapterLimitExceeded,
+}
+
+pub(crate) struct Submission {
     device: wgpu::Device,
     done: std::sync::mpsc::Receiver<()>,
     timeout: Duration,
 }
 
 impl Submission {
-    pub(super) fn retire(self) -> Result<(), CallbackError> {
+    pub(crate) fn retire(self) -> Result<(), CallbackError> {
         poll_until(self.done, self.timeout, |mode| self.device.poll(mode))
     }
 }
@@ -150,6 +165,10 @@ impl StorageBuffer {
         }
     }
 
+    fn byte_len(&self) -> u64 {
+        self.buffer.as_ref().map_or(0, wgpu::Buffer::size)
+    }
+
     fn reserve(&mut self, device: &wgpu::Device, byte_len: usize) -> wgpu::Buffer {
         let size = byte_len as u64;
         match &self.buffer {
@@ -188,7 +207,7 @@ pub(super) enum NativeComposeInput<'a> {
 }
 
 /// One prepared dispatch; encode it against the geometry raster it was sized for.
-pub(super) struct PreparedCompose {
+pub(crate) struct PreparedCompose {
     bind_inputs: [wgpu::Buffer; 5],
     native_copy: Option<(wgpu::Texture, u32, u32)>,
     mode: PresentationComposeMode,
@@ -198,12 +217,13 @@ pub(super) struct PreparedCompose {
     pub output: Arc<GpuComposedImage>,
 }
 
-pub(super) struct GpuComposer {
+pub(crate) struct GpuComposer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     readback_timeout: Duration,
     native_mean: wgpu::ComputePipeline,
     direct: wgpu::ComputePipeline,
+    hud_copy: wgpu::ComputePipeline,
     params: wgpu::Buffer,
     native: StorageBuffer,
     xs: StorageBuffer,
@@ -217,7 +237,7 @@ pub(super) struct GpuComposer {
 }
 
 impl GpuComposer {
-    pub(super) fn new(
+    pub(crate) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         readback_timeout: Duration,
@@ -246,6 +266,11 @@ impl GpuComposer {
             PRESENTATION_DIRECT_COMPOSE_WGSL,
             PRESENTATION_DIRECT_COMPOSE_ENTRY_POINT,
         );
+        let hud_copy = pipeline(
+            "fn64-presentation-motion-hud-copy",
+            PRESENTATION_MOTION_HUD_COPY_WGSL,
+            PRESENTATION_MOTION_HUD_COPY_ENTRY_POINT,
+        );
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fn64-presentation-detail-compose-params"),
             size: 16,
@@ -265,6 +290,7 @@ impl GpuComposer {
             readback_timeout,
             native_mean,
             direct,
+            hud_copy,
             params,
             native: StorageBuffer::new("fn64-presentation-detail-compose-native"),
             xs: StorageBuffer::new("fn64-presentation-detail-compose-axis-x"),
@@ -275,6 +301,289 @@ impl GpuComposer {
             cached_ys: Vec::new(),
             upload_scratch: Vec::new(),
             pool: Vec::new(),
+        }
+    }
+
+    /// Current bytes held by pooled compose output textures and auxiliary
+    /// compose buffers (used by `SharedVramBudget`'s 64 MiB aux cap).
+    pub(super) fn aux_resident_bytes(&self) -> u64 {
+        let pool_bytes: u64 = self
+            .pool
+            .iter()
+            .map(|img| {
+                u64::from(img.texture.width())
+                    .saturating_mul(u64::from(img.texture.height()))
+                    .saturating_mul(4)
+            })
+            .fold(0u64, u64::saturating_add);
+        pool_bytes
+            .saturating_add(self.params.size())
+            .saturating_add(self.native.byte_len())
+            .saturating_add(self.xs.byte_len())
+            .saturating_add(self.ys.byte_len())
+            .saturating_add(self.overlay_mask.byte_len())
+            .saturating_add(self.dummy_overlay_mask.size())
+    }
+
+    /// Strict bounded-pool output acquisition for 120 Hz motion replay:
+    /// NEVER allocates unpooled overflow when all `POOLED_OUTPUTS` (6) slots
+    /// are busy, and checks `aux_budget_cap` + adapter limits BEFORE allocating.
+    pub(super) fn try_acquire_pooled(
+        &mut self,
+        width: u32,
+        height: u32,
+        external_aux_bytes: u64,
+        aux_budget_cap: u64,
+    ) -> Result<Arc<GpuComposedImage>, ComposePoolError> {
+        let limits = self.device.limits();
+        if width == 0
+            || height == 0
+            || width > limits.max_texture_dimension_2d
+            || height > limits.max_texture_dimension_2d
+        {
+            return Err(ComposePoolError::AdapterLimitExceeded);
+        }
+        self.pool.retain(|image| {
+            Arc::strong_count(image) > 1
+                || (image.texture.width(), image.texture.height()) == (width, height)
+        });
+        if let Some(idle) = self.pool.iter().find(|image| {
+            Arc::strong_count(image) == 1
+                && (image.texture.width(), image.texture.height()) == (width, height)
+        }) {
+            return Ok(Arc::clone(idle));
+        }
+        if self.pool.len() >= POOLED_OUTPUTS {
+            return Err(ComposePoolError::PoolBusy);
+        }
+        let tex_bytes = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|p| p.checked_mul(4))
+            .ok_or(ComposePoolError::AdapterLimitExceeded)?;
+        let live_aux = self.aux_resident_bytes().saturating_add(external_aux_bytes);
+        let projected = live_aux.checked_add(tex_bytes);
+        if projected.is_none_or(|total| total > aux_budget_cap) {
+            return Err(ComposePoolError::AuxBudgetExceeded {
+                requested: tex_bytes,
+                live: live_aux,
+                cap: aux_budget_cap,
+            });
+        }
+        let image = Arc::new(GpuComposedImage {
+            texture: self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("fn64-presentation-motion-composed"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }),
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            readback_timeout: self.readback_timeout,
+        });
+        self.pool.push(Arc::clone(&image));
+        Ok(image)
+    }
+
+    /// Bounded-pool variant of [`Self::prepare_visible`] for 120 Hz motion
+    /// replay: checks `aux_budget_cap` and refuses a saturated output pool
+    /// instead of allocating unpooled overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_visible_pooled(
+        &mut self,
+        native_input: NativeComposeInput<'_>,
+        tables: &ComposeTables,
+        scale: u32,
+        visible: std::ops::Range<u32>,
+        cpu_overlay_mask: Option<&[u32]>,
+        external_aux_bytes: u64,
+        aux_budget_cap: u64,
+    ) -> Result<PreparedCompose, ComposePoolError> {
+        let out_w = tables
+            .native_width
+            .checked_mul(scale)
+            .ok_or(ComposePoolError::AdapterLimitExceeded)?;
+        let out_h = tables
+            .native_height
+            .checked_mul(scale)
+            .ok_or(ComposePoolError::AdapterLimitExceeded)?;
+        let output = self.try_acquire_pooled(out_w, out_h, external_aux_bytes, aux_budget_cap)?;
+        let native_bytes = (tables.native_width as usize)
+            .checked_mul(tables.native_height as usize)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or(ComposePoolError::AdapterLimitExceeded)?;
+        let words = match tables.mode {
+            PresentationComposeMode::NativeMean => 1,
+            PresentationComposeMode::Direct => 2,
+        };
+        assert_eq!(
+            tables.xs.len(),
+            (tables.native_width * scale * words) as usize
+        );
+        assert_eq!(
+            tables.ys.len(),
+            (tables.native_height * scale * words) as usize
+        );
+        let has_overlay = cpu_overlay_mask.is_some();
+        let output_flags = u32::from(tables.gamma)
+            | visible.start << 1
+            | visible.end << 12
+            | u32::from(has_overlay) << 23;
+        let mut params = [0u8; 16];
+        params[0..4].copy_from_slice(&tables.native_width.to_le_bytes());
+        params[4..8].copy_from_slice(&tables.native_height.to_le_bytes());
+        params[8..12].copy_from_slice(&scale.to_le_bytes());
+        params[12..16].copy_from_slice(&output_flags.to_le_bytes());
+        self.queue.write_buffer(&self.params, 0, &params);
+        let (native, native_copy) = match native_input {
+            NativeComposeInput::HostBytes(native_rgba8) => {
+                assert_eq!(native_rgba8.len(), native_bytes);
+                (
+                    self.native.write(&self.device, &self.queue, native_rgba8),
+                    None,
+                )
+            }
+            NativeComposeInput::ResidentTexture(texture) => (
+                self.native.reserve(&self.device, native_bytes),
+                Some((texture.clone(), tables.native_width, tables.native_height)),
+            ),
+        };
+        let xs = if self.xs.buffer.is_some() && self.cached_xs == tables.xs {
+            self.xs.buffer.as_ref().unwrap().clone()
+        } else {
+            self.upload_scratch.clear();
+            self.upload_scratch.reserve(tables.xs.len() * 4);
+            for value in &tables.xs {
+                self.upload_scratch.extend_from_slice(&value.to_le_bytes());
+            }
+            self.cached_xs.clear();
+            self.cached_xs.extend_from_slice(&tables.xs);
+            self.xs
+                .write(&self.device, &self.queue, &self.upload_scratch)
+        };
+        let ys = if self.ys.buffer.is_some() && self.cached_ys == tables.ys {
+            self.ys.buffer.as_ref().unwrap().clone()
+        } else {
+            self.upload_scratch.clear();
+            self.upload_scratch.reserve(tables.ys.len() * 4);
+            for value in &tables.ys {
+                self.upload_scratch.extend_from_slice(&value.to_le_bytes());
+            }
+            self.cached_ys.clear();
+            self.cached_ys.extend_from_slice(&tables.ys);
+            self.ys
+                .write(&self.device, &self.queue, &self.upload_scratch)
+        };
+        let overlay_mask = match cpu_overlay_mask {
+            Some(mask) => {
+                self.upload_scratch.clear();
+                self.upload_scratch.reserve(mask.len() * 4);
+                for value in mask {
+                    self.upload_scratch.extend_from_slice(&value.to_le_bytes());
+                }
+                self.overlay_mask
+                    .write(&self.device, &self.queue, &self.upload_scratch)
+            }
+            None => self.dummy_overlay_mask.clone(),
+        };
+        let dispatch = match tables.mode {
+            PresentationComposeMode::NativeMean => (tables.native_width, tables.native_height),
+            PresentationComposeMode::Direct => (out_w, out_h),
+        };
+        Ok(PreparedCompose {
+            bind_inputs: [self.params.clone(), native, xs, ys, overlay_mask],
+            native_copy,
+            mode: tables.mode,
+            dispatch,
+            geometry: (tables.geometry_width, tables.geometry_height),
+            output,
+        })
+    }
+
+    /// Encode exact bit-for-bit current-endpoint RGBA8 copy under the
+    /// geometry-resolution current opaque HUD coverage mask (`hud_mask_geom`),
+    /// evaluated at exact output-resolution Direct resampling taps. Runs after
+    /// Direct compose and before shared post-processing.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_protected_hud_copy(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        prepared: &PreparedCompose,
+        hud_mask_geom: &wgpu::Texture,
+        curr_endpoint: &wgpu::Texture,
+        scene_3d: &wgpu::Texture,
+        output: &GpuComposedImage,
+    ) -> Submission {
+        let [params, _, xs, ys, _] = &prepared.bind_inputs;
+        let mask_view = hud_mask_geom.create_view(&wgpu::TextureViewDescriptor::default());
+        let curr_view = curr_endpoint.create_view(&wgpu::TextureViewDescriptor::default());
+        let scene_view = scene_3d.create_view(&wgpu::TextureViewDescriptor::default());
+        let out_view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fn64-presentation-motion-hud-copy"),
+            layout: &self.hud_copy.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: xs.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: ys.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&mask_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&curr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&out_view),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("fn64-presentation-motion-hud-copy"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.hud_copy);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(
+            output.texture.width().div_ceil(8),
+            output.texture.height().div_ceil(8),
+            1,
+        );
+        drop(pass);
+        let (sender, done) = std::sync::mpsc::sync_channel(1);
+        encoder.on_submitted_work_done(move || {
+            let _ = sender.try_send(());
+        });
+        Submission {
+            device: self.device.clone(),
+            done,
+            timeout: self.readback_timeout,
         }
     }
 
@@ -320,7 +629,7 @@ impl GpuComposer {
     }
 
     #[cfg(all(test, feature = "host-gpu-tests"))]
-    pub(super) fn prepare(
+    pub(crate) fn prepare(
         &mut self,
         native_rgba8: &[u8],
         tables: &ComposeTables,
@@ -463,7 +772,7 @@ impl GpuComposer {
 
     /// # Panics
     /// If `geometry` is not the raster extent `prepare` was given.
-    pub(super) fn encode(
+    pub(crate) fn encode(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         geometry: &wgpu::Texture,

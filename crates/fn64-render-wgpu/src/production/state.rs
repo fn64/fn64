@@ -350,6 +350,9 @@ pub struct WgpuBackend {
     pub(super) triangle_pipeline: Option<Box<TrianglePipelineRenderer>>,
     /// Exact-digest Graphics HLE admission catalog (`Fast3D`/`F3DEX`/`F3DEX2`/`S2DEX`).
     pub(super) hle_catalog: crate::hle::GraphicsHleCatalog,
+    /// Monotonic Presentation-only graphics task sequence for opt-in HLE
+    /// transform provenance capture (never enters guest state or saves).
+    pub(super) hle_task_seq: u64,
     /// Most recent `process_task` HLE disposition (`Executed` or `FallbackToLle`).
     pub(super) last_hle_outcome: Option<crate::hle::GraphicsHleOutcome>,
     /// DP FullSync status observed by the most recent HLE-executed `process_task`.
@@ -1160,6 +1163,7 @@ impl WgpuBackend {
                 pending_raw_dpc_task_batch: None,
                 triangle_pipeline: None,
                 hle_catalog: crate::hle::GraphicsHleCatalog::new(),
+                hle_task_seq: 0,
                 last_hle_outcome: None,
                 last_dp_full_sync: fn64_render::DpFullSyncStatus::Unidentified,
                 rdp_raster_session: None,
@@ -1371,6 +1375,45 @@ impl WgpuBackend {
     /// Most recent `process_task` Graphics HLE disposition, if any.
     pub fn last_hle_outcome(&self) -> Option<&crate::hle::GraphicsHleOutcome> {
         self.last_hle_outcome.as_ref()
+    }
+
+    /// Snapshot the retained VI-associated HLE provenance view samples (at most
+    /// the newest two distinct scenes per view within the 8 MiB metadata cap).
+    #[cfg(test)]
+    pub(crate) fn retained_hle_view_samples(
+        &self,
+    ) -> Vec<Arc<crate::hle::provenance::HleViewSample>> {
+        self.committed_vi.lock().geometry.hle_retained_view_samples()
+    }
+
+    /// Count of committed HLE provenance passes currently indexed for VI
+    /// association.
+    #[cfg(test)]
+    pub(crate) fn committed_hle_pass_count(&self) -> usize {
+        self.committed_vi.lock().geometry.hle_committed_pass_count()
+    }
+
+    /// Notify committed HLE provenance of an external raw RDRAM write overlapping
+    /// `range` so overlapping target tags are invalidated even when visible
+    /// bytes happen to match (§2.1 #4).
+    pub fn invalidate_hle_provenance_for_raw_write(&mut self, range: fn64_render_ir::PhysicalRange) {
+        self.committed_vi
+            .lock()
+            .invalidate_gpu_color_overlapping(range);
+    }
+
+    /// Fault-injection seam for tests verifying atomic HLE provenance discard
+    /// when a later execution run fails or staging budget is exceeded.
+    #[cfg(test)]
+    pub(crate) fn process_task_with_fault_injection(
+        &mut self,
+        rdram: &mut [u8],
+        rsp_memory: &mut fn64_runtime::RspMemory,
+        task: &fn64_render::OsTask,
+        fail_on_run_index: Option<usize>,
+        max_staged_bytes: usize,
+    ) -> Result<fn64_render::FrameStatus, RenderError> {
+        self.process_task_inner(rdram, rsp_memory, task, fail_on_run_index, max_staged_bytes)
     }
 
     /// The most recently presented VI field, or `None` before the first
@@ -1763,7 +1806,11 @@ impl WgpuBackend {
         }
         let imem = rsp_memory.bank(fn64_runtime::RspMemoryBank::Imem);
         let (digest, maybe_ucode) = self.hle_catalog.identify_imem(imem);
+        let capture_enabled = self.geometry.control().motion_capture_enabled();
         let Some(ucode) = maybe_ucode else {
+            if capture_enabled {
+                self.committed_vi.lock().geometry.record_hle_fallback(true);
+            }
             self.geometry
                 .control()
                 .interpolation()
@@ -1777,6 +1824,9 @@ impl WgpuBackend {
             });
         };
         let Some(configured_extent) = self.configured_target_extent else {
+            if capture_enabled {
+                self.committed_vi.lock().geometry.record_hle_fallback(false);
+            }
             self.last_hle_outcome = Some(crate::hle::GraphicsHleOutcome::FallbackToLle {
                 digest,
                 reason: crate::hle::HleFallbackReason::UnconfiguredTargetExtent,
@@ -1786,6 +1836,9 @@ impl WgpuBackend {
             });
         };
         if self.coordinator.has_unpublished_completion() {
+            if capture_enabled {
+                self.committed_vi.lock().geometry.record_hle_fallback(false);
+            }
             self.last_hle_outcome = Some(crate::hle::GraphicsHleOutcome::FallbackToLle {
                 digest,
                 reason: crate::hle::HleFallbackReason::CoordinatorBusy,
@@ -1794,14 +1847,29 @@ impl WgpuBackend {
                 ucode_sha256: digest.as_bytes(),
             });
         }
-        let lowered = match crate::hle::lower_display_list_with_carry_in(
+        let observer = if capture_enabled {
+            self.hle_task_seq = self.hle_task_seq.wrapping_add(1);
+            Some(crate::hle::provenance::HleProvenanceObserver::new(
+                crate::interpolation::scene::TaskSeq::new(self.hle_task_seq),
+                ucode,
+                digest,
+                task.data_ptr & 0x00ff_ffff,
+            ))
+        } else {
+            None
+        };
+        let lowered = match crate::hle::lower_display_list_with_carry_in_and_provenance(
             ucode,
             rdram,
             task,
             self.rdp_state.other_mode(),
+            observer,
         ) {
             Ok(lowered) => lowered,
             Err(reason) => {
+                if capture_enabled {
+                    self.committed_vi.lock().geometry.record_hle_fallback(true);
+                }
                 self.geometry
                     .control()
                     .interpolation()
@@ -1876,7 +1944,7 @@ impl WgpuBackend {
                             }
                             self.committed_vi
                                 .lock()
-                                .invalidate_gpu_color_overlapping(range);
+                                .invalidate_gpu_color_overlapping_for_hle_commit(range);
                         }
                         crate::hle::execute::StagedHleWrite::Depth(z) => {
                             let range = z.range;
@@ -1894,23 +1962,48 @@ impl WgpuBackend {
                             }
                             self.committed_vi
                                 .lock()
-                                .invalidate_gpu_color_overlapping(range);
+                                .invalidate_gpu_color_overlapping_for_hle_commit(range);
                         }
                     }
                 }
                 let dp_full_sync = lowered.dp_full_sync();
                 self.last_dp_full_sync = dp_full_sync;
-                let pipeline_obs = match std::num::NonZeroU32::new(lowered.active_3d_matrix_count())
-                {
-                    Some(active_3d_matrices) => {
-                        crate::interpolation::SceneTransformPipeline::Hle3d {
-                            active_3d_matrices,
-                            cpu_skinned_churn: crate::interpolation::VertexChurnPercent::ZERO,
-                            framebuffer_feedback: false,
-                            correspondence_unstable: false,
-                        }
+                let pipeline_obs = if let Some(pending) = committed.pending_provenance {
+                    let obs = pending.pipeline_observation.into_scene_pipeline();
+                    // Publish provenance atomically ONLY AFTER the entire HLE
+                    // commit (RDRAM, RDP state, TMEM, registry, invalidations)
+                    // has completed above.
+                    let primary_bytes = committed
+                        .staged_writes
+                        .iter()
+                        .rev()
+                        .find_map(|w| match w {
+                            crate::hle::execute::StagedHleWrite::Color(c)
+                                if c.key == pending.target_key =>
+                            {
+                                Some(Arc::new(c.bytes.clone()))
+                            }
+                            _ => None,
+                        });
+                    if let Some(bytes) = primary_bytes {
+                        self.committed_vi
+                            .lock()
+                            .geometry
+                            .publish_hle_pass(pending, bytes);
                     }
-                    None => crate::interpolation::SceneTransformPipeline::HlePure2d,
+                    obs
+                } else {
+                    match std::num::NonZeroU32::new(lowered.active_3d_matrix_count()) {
+                        Some(active_3d_matrices) => {
+                            crate::interpolation::SceneTransformPipeline::Hle3d {
+                                active_3d_matrices,
+                                cpu_skinned_churn: crate::interpolation::VertexChurnPercent::ZERO,
+                                framebuffer_feedback: false,
+                                correspondence_unstable: false,
+                            }
+                        }
+                        None => crate::interpolation::SceneTransformPipeline::HlePure2d,
+                    }
                 };
                 self.geometry
                     .control()
@@ -1924,6 +2017,13 @@ impl WgpuBackend {
                 Ok(fn64_render::FrameStatus::Complete)
             }
             Err(reason) => {
+                // On any execution failure (including fault injection on a later
+                // run or staging budget exhaustion), pending provenance is
+                // dropped without publication and overlapping associations are
+                // invalidated so stale passes never bridge an LLE handoff.
+                if capture_enabled {
+                    self.committed_vi.lock().geometry.record_hle_fallback(true);
+                }
                 self.geometry
                     .control()
                     .interpolation()

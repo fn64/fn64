@@ -3,11 +3,24 @@
 mod detail;
 mod gpu_compose;
 mod host_draw;
+pub(crate) mod motion;
 mod replay;
 pub(super) mod trace;
 mod worker;
 
+#[cfg(all(test, feature = "host-gpu-tests"))]
+pub(crate) fn detail_tables_for_test(
+    native: &fn64_render::PresentedPostViField,
+    key: ColorTargetKey,
+    scale: u32,
+) -> detail::ComposeTables {
+    detail::tables(native, key, scale, PresentationComposeMode::Direct)
+        .expect("valid test scanout tables")
+}
+
 pub use gpu_compose::GpuComposedImage;
+#[cfg(all(test, feature = "host-gpu-tests"))]
+pub(crate) use gpu_compose::GpuComposer;
 pub use trace::SelectRow as GeometryTraceSelect;
 
 use super::WgpuBackend;
@@ -457,6 +470,18 @@ impl PresentationGeometryControl {
         self.0.vi_edge_blanking.load(Ordering::Acquire)
     }
 
+    /// Opt-in HLE 3D transform provenance capture for Tier 4 120 Hz motion
+    /// interpolation (default `false` — zero lowering overhead when off).
+    pub fn set_motion_capture_enabled(&self, enabled: bool) {
+        self.0
+            .motion_capture_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    pub fn motion_capture_enabled(&self) -> bool {
+        self.0.motion_capture_enabled.load(Ordering::Acquire)
+    }
+
     /// Presentation-only target frame rate (`Native`, `30 Hz`, `60 Hz`, `120 Hz`)
     /// for host display pacing and camera/model/HUD transform interpolation
     /// between guest ticks.
@@ -738,6 +763,7 @@ pub(super) struct CommittedGeometry {
     control: PresentationGeometryControl,
     stamp: Option<u64>,
     histories: Histories,
+    hle_provenance: crate::hle::provenance::HleProvenanceStore,
     last_refusal: Refusal,
     last_diagnostic: PresentationFallbackDiagnostic,
     worker_started: bool,
@@ -770,6 +796,7 @@ impl LiveGeometry {
             control: self.control.clone(),
             stamp: None,
             histories: Histories::default(),
+            hle_provenance: crate::hle::provenance::HleProvenanceStore::new(),
             last_refusal: Refusal::default(),
             last_diagnostic: PresentationFallbackDiagnostic::AwaitingPublishedTarget,
             worker_started: false,
@@ -981,11 +1008,51 @@ impl CommittedGeometry {
         let stamp = request.map(|(stamp, _)| stamp);
         if self.stamp != stamp {
             self.histories.clear();
+            self.hle_provenance.bump_epoch();
             self.last_refusal = Refusal::AwaitingPublishedTarget;
             self.last_diagnostic = PresentationFallbackDiagnostic::AwaitingPublishedTarget;
             self.stamp = stamp;
         }
         request
+    }
+
+    pub(in crate::production) fn publish_hle_pass(
+        &mut self,
+        pending: crate::hle::provenance::PendingHlePass,
+        committed_target_bytes: Arc<Vec<u8>>,
+    ) -> u64 {
+        for range in &pending.touched_ranges {
+            self.histories.invalidate_overlapping(*range);
+        }
+        self.hle_provenance
+            .publish_committed(pending, committed_target_bytes)
+    }
+
+    pub(in crate::production) fn invalidate_hle_overlapping(
+        &mut self,
+        range: fn64_render_ir::PhysicalRange,
+    ) {
+        self.hle_provenance.invalidate_overlapping_range(range);
+    }
+
+    pub(in crate::production) fn record_hle_fallback(&mut self, clear_passes: bool) {
+        self.hle_provenance.record_lle_or_failure(clear_passes);
+    }
+
+    pub(in crate::production) fn clear_hle_provenance(&mut self) {
+        self.hle_provenance.clear();
+    }
+
+    #[cfg(test)]
+    pub(in crate::production) fn hle_committed_pass_count(&self) -> usize {
+        self.hle_provenance.committed_pass_count()
+    }
+
+    #[cfg(test)]
+    pub(in crate::production) fn hle_retained_view_samples(
+        &self,
+    ) -> Vec<Arc<crate::hle::provenance::HleViewSample>> {
+        self.hle_provenance.retained_samples().to_vec()
     }
 
     fn control(&self) -> PresentationGeometryControl {
@@ -1250,7 +1317,236 @@ fn classify_physical_framebuffer_match(
     }
 }
 
+fn uniform_seed_bytes_for_rgba(key: ColorTargetKey, rgba: [u8; 4]) -> Vec<u8> {
+    let pixels = key.extent().pixels() as usize;
+    match key.format() {
+        crate::ColorTargetFormat::Index8 => vec![rgba[0]; pixels],
+        crate::ColorTargetFormat::Rgba16 => {
+            let r = u16::from(rgba[0] >> 3);
+            let g = u16::from(rgba[1] >> 3);
+            let b = u16::from(rgba[2] >> 3);
+            let a = u16::from(rgba[3] >= 128);
+            let packed = ((r << 11) | (g << 6) | (b << 1) | a).to_be_bytes();
+            let mut out = Vec::with_capacity(pixels * 2);
+            for _ in 0..pixels {
+                out.extend_from_slice(&packed);
+            }
+            out
+        }
+        crate::ColorTargetFormat::Rgba32 => {
+            let mut out = Vec::with_capacity(pixels * 4);
+            for _ in 0..pixels {
+                out.extend_from_slice(&rgba);
+            }
+            out
+        }
+    }
+}
+
+fn published_geometry_from_hle_pass(
+    pass: &crate::hle::provenance::CommittedHlePass,
+    scale: PresentationGeometryScale,
+    mode: PresentationComposeMode,
+) -> PublishedGeometry {
+    use crate::hle::provenance::HleReplayOp;
+    let key = pass.target_key;
+    let seed = match pass.replay_pass.clear_rgba {
+        Some(rgba) => Arc::new(uniform_seed_bytes_for_rgba(key, rgba)),
+        None => Arc::clone(&pass.committed_target_bytes),
+    };
+    let mut ops: Vec<Op> = Vec::with_capacity(pass.replay_pass.ops.len());
+    let mut pending_tris: Vec<RetrievedTriangleDraw> = Vec::new();
+    let mut pending_tmem: Vec<TmemGpuProjection> = Vec::new();
+    let mut pending_tiles: Vec<Option<Arc<DrawTiles>>> = Vec::new();
+
+    let flush_draws = |ops: &mut Vec<Op>,
+                       tris: &mut Vec<RetrievedTriangleDraw>,
+                       tmems: &mut Vec<TmemGpuProjection>,
+                       tiles: &mut Vec<Option<Arc<DrawTiles>>>| {
+        if tris.is_empty() {
+            return;
+        }
+        let count = tris.len();
+        let inputs = Arc::new(DrawInputs::new(
+            std::mem::take(tris),
+            tmems,
+            std::mem::take(tiles),
+        ));
+        tmems.clear();
+        ops.push(Op::Draws {
+            inputs,
+            first: 0,
+            count,
+            depth_only: false,
+        });
+    };
+
+    for op in &pass.replay_pass.ops {
+        match op {
+            HleReplayOp::ColorFill {
+                rect,
+                rgba,
+                is_full_clear,
+                ..
+            } => {
+                if *is_full_clear && pass.replay_pass.clear_rgba == Some(*rgba) {
+                    // Already represented by the uniform clear seed.
+                    continue;
+                }
+                flush_draws(
+                    &mut ops,
+                    &mut pending_tris,
+                    &mut pending_tmem,
+                    &mut pending_tiles,
+                );
+                ops.push(Op::Fill {
+                    rect: replay::Rect {
+                        x0: rect.x0,
+                        y0: rect.y0,
+                        x1: rect.x1,
+                        y1: rect.y1,
+                    },
+                    rgba: *rgba,
+                });
+            }
+            HleReplayOp::DepthFill {
+                rect, depth_norm, ..
+            } => {
+                flush_draws(
+                    &mut ops,
+                    &mut pending_tris,
+                    &mut pending_tmem,
+                    &mut pending_tiles,
+                );
+                ops.push(Op::DepthFill {
+                    rect: replay::Rect {
+                        x0: rect.x0,
+                        y0: rect.y0,
+                        x1: rect.x1,
+                        y1: rect.y1,
+                    },
+                    depth: *depth_norm,
+                });
+            }
+            HleReplayOp::Draw3dTriangle {
+                retrieved,
+                tmem,
+                tiles,
+                ..
+            }
+            | HleReplayOp::DrawNon3d {
+                retrieved,
+                tmem,
+                tiles,
+                ..
+            } => {
+                pending_tris.push(*retrieved);
+                pending_tmem.push(*tmem);
+                pending_tiles.push(tiles.map(|t| {
+                    Arc::new(DrawTiles {
+                        table: t.table,
+                        base: t.base,
+                        max_level: t.max_level,
+                    })
+                }));
+            }
+        }
+    }
+    flush_draws(
+        &mut ops,
+        &mut pending_tris,
+        &mut pending_tmem,
+        &mut pending_tiles,
+    );
+
+    PublishedGeometry {
+        key,
+        generation: pass.write_generation,
+        scale,
+        mode,
+        seed,
+        lineage: Arc::new(replay::Lineage),
+        draws: Arc::new(ops),
+    }
+}
+
 impl CommittedGeometry {
+    /// Resolve a committed HLE pass against the actually scanned VI target,
+    /// sharing `detail::check_support` and physical-byte checks before any
+    /// raw-bank-only early rejection (§2.1 #5).
+    fn resolve_hle_for_field(
+        &mut self,
+        field: &fn64_render::PresentedPostViField,
+        memory: &fn64_runtime::PhysicalRdramRead<'_>,
+        scale_factor: u32,
+        mode: PresentationComposeMode,
+    ) -> Option<Result<(crate::hle::provenance::CommittedHlePass, Option<Arc<Vec<u32>>>), PresentationFallbackDiagnostic>>
+    {
+        let vi = field.presentation();
+        let regs = vi.scanout.registers()?;
+        if vi.blanked {
+            return None;
+        }
+        let pass = self
+            .hle_provenance
+            .committed_pass_for_origin(regs.origin(), |key| {
+                detail::row_step(regs, key.extent().width()).is_some()
+            })?
+            .clone();
+
+        let mapping = match detail::check_support(field, pass.target_key, scale_factor, mode) {
+            Ok(mapping) => mapping,
+            Err(rejection) => {
+                return Some(Err(PresentationFallbackDiagnostic::from_scanout(rejection)));
+            }
+        };
+        let rows = mapping.source_rows();
+        let cols = detail::source_cols(field, pass.target_key);
+        let cpu_overlay_dirty = match classify_physical_framebuffer_match(
+            pass.target_key,
+            rows,
+            cols,
+            &pass.committed_target_bytes,
+            memory,
+        ) {
+            FramebufferMatch::Exact => None,
+            FramebufferMatch::PartialCpuOverlay { dirty_words } => Some(dirty_words),
+            FramebufferMatch::Changed {
+                dirty_pixels,
+                sampled_pixels,
+            } => {
+                return Some(Err(
+                    PresentationFallbackDiagnostic::GuestFramebufferOverwritten {
+                        dirty_pixels,
+                        sampled_pixels,
+                    },
+                ));
+            }
+        };
+
+        let resample = regs.resample();
+        let (field_parity, is_interlaced_serrated) = match resample.field {
+            fn64_render::ViScanoutField::Progressive => (None, false),
+            fn64_render::ViScanoutField::InterlacedEven => {
+                (Some(crate::interpolation::scene::FieldParity::Even), true)
+            }
+            fn64_render::ViScanoutField::InterlacedOdd => {
+                (Some(crate::interpolation::scene::FieldParity::Odd), true)
+            }
+        };
+        let _sample = self.hle_provenance.freeze_vi_sample(
+            &pass,
+            None,
+            vi.noise_seed.saturating_mul(16_666_667),
+            crate::interpolation::ViSwapCount::new(pass.write_generation),
+            crate::interpolation::ViStandard::Ntsc60,
+            field_parity,
+            is_interlaced_serrated,
+            cpu_overlay_dirty.is_some(),
+        );
+        Some(Ok((pass, cpu_overlay_dirty)))
+    }
+
     fn prepare_field(
         &mut self,
         field: &fn64_render::PresentedPostViField,
@@ -1267,8 +1563,34 @@ impl CommittedGeometry {
         if vi.blanked {
             return Err(PresentationFallbackDiagnostic::ScanoutBlanked);
         }
-        let banks = self.histories.banks_mut();
         let mode = stamp_mode(stamp);
+
+        // Resolve committed HLE provenance BEFORE raw-bank-only early rejection
+        // so HLE targets produce complete unmodified HD endpoints and verified
+        // owned `Arc<HleViewSample>`s sharing the exact same mapping & byte checks.
+        if let Some(hle_result) =
+            self.resolve_hle_for_field(field, memory, scale.factor(), mode)
+        {
+            let (pass, cpu_overlay_dirty) = hle_result?;
+            extents(pass.target_key, scale)
+                .ok_or(PresentationFallbackDiagnostic::ScanoutExtentTooLarge)?;
+            let geometry = published_geometry_from_hle_pass(&pass, scale, mode);
+            if geometry.draws.is_empty() {
+                return Err(PresentationFallbackDiagnostic::HistoryEmpty);
+            }
+            let epoch = self.control().0.epoch();
+            if epoch.scale != stamp {
+                return Err(PresentationFallbackDiagnostic::SettingChanged);
+            }
+            return Ok(worker::Job {
+                epoch,
+                native: field.share_native_field(),
+                geometry,
+                cpu_overlay_dirty,
+            });
+        }
+
+        let banks = self.histories.banks_mut();
         trace::record_scanout(field, regs, banks, scale, mode);
         let bank = banks
             .iter_mut()
@@ -1334,7 +1656,20 @@ impl CommittedGeometry {
         field: &fn64_render::PresentedPostViField,
         memory: &fn64_runtime::PhysicalRdramRead<'_>,
     ) -> Option<Refusal> {
-        self.sync()?;
+        if self.sync().is_none() {
+            // Even when upscaling is off, if opt-in HLE provenance capture is
+            // active, associate and freeze the VI view sample using the exact
+            // same memory view and physical-byte verification.
+            if self.control.motion_capture_enabled() {
+                let _ = self.resolve_hle_for_field(
+                    field,
+                    memory,
+                    2,
+                    PresentationComposeMode::Direct,
+                );
+            }
+            return None;
+        }
         Some(self.offer_synced_field(field, memory))
     }
 
@@ -1376,7 +1711,7 @@ impl CommittedGeometry {
             return reason;
         }
         if !self.worker_started {
-            if let Err(reason) = control.0.start_fenced(
+            if let Err(reason) = control.0.start_fenced_tasks(
                 worker_renderer(Arc::clone(&control.0)),
                 gpu_compose::Submission::retire,
             ) {
@@ -1481,13 +1816,23 @@ struct RasterCache(Vec<CachedRaster>);
 
 impl RasterCache {
     fn fits(banks: usize, allocated: u64, incoming: u64) -> bool {
-        banks < MAX_REPLAY_BANKS && allocated + incoming <= MAX_ATTACHMENT_BYTES
+        banks < MAX_REPLAY_BANKS
+            && allocated
+                .checked_add(incoming)
+                .is_some_and(|total| total <= MAX_ATTACHMENT_BYTES)
+    }
+
+    fn allocated_bytes(&self) -> u64 {
+        self.0
+            .iter()
+            .map(|bank| bank.bytes)
+            .fold(0u64, u64::saturating_add)
     }
 
     fn store(&mut self, bank: CachedRaster) {
         debug_assert!(Self::fits(
             self.0.len(),
-            self.0.iter().map(|bank| bank.bytes).sum(),
+            self.allocated_bytes(),
             bank.bytes
         ));
         self.0.push(bank);
@@ -1498,16 +1843,19 @@ impl RasterCache {
         epoch: worker::Epoch,
         key: ColorTargetKey,
         bytes: u64,
+        scratch_bytes: u64,
     ) -> Option<CachedRaster> {
         self.0.retain(|bank| bank.epoch == epoch);
         if let Some(index) = self.0.iter().position(|bank| bank.key == key) {
             return Some(self.0.remove(index));
         }
-        while !Self::fits(
-            self.0.len(),
-            self.0.iter().map(|bank| bank.bytes).sum(),
-            bytes,
-        ) {
+        while !self.0.is_empty()
+            && !Self::fits(
+                self.0.len(),
+                self.allocated_bytes().saturating_add(scratch_bytes),
+                bytes,
+            )
+        {
             self.0.remove(0);
         }
         None
@@ -1516,11 +1864,70 @@ impl RasterCache {
 
 fn worker_renderer(
     shared: Arc<worker::Shared>,
-) -> impl FnMut(worker::Job) -> (fn64_render::PresentedPostViField, Option<gpu_compose::Submission>) {
+) -> impl FnMut(worker::WorkerTask) -> (worker::WorkerOutput, Option<gpu_compose::Submission>) {
     let mut pipe: Option<Result<Box<crate::TrianglePipelineRenderer>, Refusal>> = None;
     let mut composer: Option<gpu_compose::GpuComposer> = None;
     let mut cache = RasterCache::default();
-    move |job| {
+    let mut motion_renderer = motion::MotionScratchRenderer::default();
+    move |task| match task {
+        worker::WorkerTask::Motion(mjob) => {
+            let slot_key = mjob.slot_key;
+            let mut submission = None;
+            let result = (|| -> Result<Arc<GpuComposedImage>, motion::MotionRenderRefusal> {
+                let pipeline = pipe
+                    .get_or_insert_with(|| open_worker_pipeline(&shared))
+                    .as_mut()
+                    .map_err(|err| {
+                        motion::MotionRenderRefusal::GpuRenderFailed(format!("{err:?}"))
+                    })?;
+                let composer = composer.get_or_insert_with(|| {
+                    gpu_compose::GpuComposer::new(
+                        pipeline.device(),
+                        pipeline.queue(),
+                        pipeline.poll_timeout(),
+                    )
+                });
+                let visible = shared
+                    .vi_edge_blanking
+                    .load(Ordering::Acquire)
+                    .then(|| mjob.native.presentation().scanout.registers())
+                    .flatten()
+                    .map_or(0..mjob.native.width(), crate::vi_scanout::visible_columns);
+                let retained_bytes = cache.allocated_bytes();
+                let raster_started = trace::armed().then(std::time::Instant::now);
+                let outcome = motion_renderer.render_motion_slot(
+                    pipeline,
+                    composer,
+                    &mjob.pair,
+                    &mjob.prev_sample,
+                    &mjob.curr_sample,
+                    &mjob.prev_endpoint,
+                    &mjob.curr_endpoint,
+                    &mjob.native,
+                    mjob.alpha,
+                    mjob.slot_key.overlay_rev,
+                    mjob.scale,
+                    mjob.msaa,
+                    visible,
+                    Some(&shared.texture_pack),
+                    retained_bytes,
+                    mjob.force_full_reconstruct,
+                    false,
+                )?;
+                if let Some(started) = raster_started {
+                    trace::record(
+                        trace::Kind::MotionRaster,
+                        slot_key.deadline_index,
+                        started.elapsed().as_nanos() as u64,
+                        u64::from(outcome.hud_mask_applied),
+                    );
+                }
+                submission = outcome.submission;
+                Ok(outcome.image)
+            })();
+            (worker::WorkerOutput::Motion { slot_key, result }, submission)
+        }
+        worker::WorkerTask::Ordinary(job) => {
         let worker::Job {
             epoch,
             mut native,
@@ -1591,7 +1998,20 @@ fn worker_renderer(
             );
             let msaa = stamp_msaa(epoch.scale);
             let bytes = attachment_bytes(extent, msaa);
-            let cached = cache.take(epoch, geometry.key, bytes);
+            // If motion scratch attachments plus retained banks would exceed
+            // the shared 384 MiB cap, release optional scratch first so
+            // ordinary delivery always wins priority.
+            let mut scratch_bytes = motion_renderer.budget().snapshot().scratch_attachment_bytes;
+            if cache
+                .allocated_bytes()
+                .saturating_add(bytes)
+                .saturating_add(scratch_bytes)
+                > MAX_ATTACHMENT_BYTES
+            {
+                motion_renderer.release_scratch();
+                scratch_bytes = 0;
+            }
+            let cached = cache.take(epoch, geometry.key, bytes, scratch_bytes);
             let allow_reuse = cpu_overlay_dirty.is_none()
                 && !shared.raster_reuse_disabled.load(Ordering::Acquire);
             let first = cached
@@ -1680,7 +2100,8 @@ fn worker_renderer(
             .map_err(|_| Refusal::UnsupportedScanout)
         })();
         native.set_presentation_geometry(image);
-        (native, submission)
+        (worker::WorkerOutput::Ordinary(native), submission)
+        }
     }
 }
 

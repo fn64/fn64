@@ -23,6 +23,7 @@ use fn64_runtime::{RdramAddr, RdramView, RSP_MEMORY_BANK_SIZE};
 
 pub(crate) mod execute;
 pub(crate) mod gbi;
+pub(crate) mod provenance;
 pub(crate) mod s2dex;
 #[cfg(test)]
 mod tests;
@@ -230,12 +231,13 @@ pub enum GraphicsHleOutcome {
 
 /// Pure, validated raw-RDP command word stream lowered from an admitted GBI
 /// display list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LoweredDisplayList {
     ucode: KnownGraphicsUcode,
     rdp_words: Vec<u32>,
     dp_full_sync: DpFullSyncStatus,
     active_3d_matrix_count: u32,
+    provenance: Option<provenance::LoweredProvenance>,
 }
 
 impl LoweredDisplayList {
@@ -255,6 +257,10 @@ impl LoweredDisplayList {
     /// (`G_VTX`). Returns `0` for `S2DEX`/`S2DEX2` and pure-2D `TexRect` lists.
     pub const fn active_3d_matrix_count(&self) -> u32 {
         self.active_3d_matrix_count
+    }
+
+    pub(crate) fn provenance(&self) -> Option<&provenance::LoweredProvenance> {
+        self.provenance.as_ref()
     }
 }
 
@@ -285,6 +291,19 @@ pub(crate) fn lower_display_list_with_carry_in(
     task: &OsTask,
     initial_other_mode: crate::state::OtherMode,
 ) -> Result<LoweredDisplayList, HleFallbackReason> {
+    lower_display_list_with_carry_in_and_provenance(ucode, rdram, task, initial_other_mode, None)
+}
+
+/// Same as [`lower_display_list_with_carry_in`], with an optional bounded
+/// Presentation-only provenance observer. Passing `None` runs the exact
+/// zero-overhead no-capture path.
+pub(crate) fn lower_display_list_with_carry_in_and_provenance(
+    ucode: KnownGraphicsUcode,
+    rdram: &[u8],
+    task: &OsTask,
+    initial_other_mode: crate::state::OtherMode,
+    mut observer: Option<provenance::HleProvenanceObserver>,
+) -> Result<LoweredDisplayList, HleFallbackReason> {
     let mut pc = task.data_ptr & 0x00ff_ffff;
     let mut segments = SegmentTable::default();
     let mut call_stack: Vec<u32> = Vec::with_capacity(MAX_DL_CALL_DEPTH);
@@ -312,11 +331,15 @@ pub(crate) fn lower_display_list_with_carry_in(
         }
         steps += 1;
 
+        let cmd_pc = pc;
         let w0 = read_rdram_u32(rdram, pc)?;
         let w1 = read_rdram_u32(rdram, pc.wrapping_add(4))?;
         pc = pc.wrapping_add(8);
 
         let opcode = (w0 >> 24) as u8;
+        if let Some(obs) = observer.as_mut() {
+            obs.on_command_site(cmd_pc, opcode);
+        }
 
         if opcode == 0x00 {
             // G_NOOP
@@ -327,6 +350,9 @@ pub(crate) fn lower_display_list_with_carry_in(
         // because `op_dl` is `0xde` for F3DEX2/S2DEX2 and `0x06` for legacy.
         if opcode == op_enddl {
             if let Some(return_pc) = call_stack.pop() {
+                if let Some(obs) = observer.as_mut() {
+                    obs.on_dl_return();
+                }
                 pc = return_pc;
                 continue;
             }
@@ -347,6 +373,9 @@ pub(crate) fn lower_display_list_with_carry_in(
                 }
                 call_stack.push(pc);
             }
+            if let Some(obs) = observer.as_mut() {
+                obs.on_dl_call(push, cmd_pc, target.get());
+            }
             pc = target.get();
             continue;
         }
@@ -357,6 +386,9 @@ pub(crate) fn lower_display_list_with_carry_in(
                 }
                 gbi::GbiMoveWordTarget::ClipRatio { edge, ratio } => {
                     gbi_state.set_clip_ratio(edge, ratio);
+                    if let Some(obs) = observer.as_mut() {
+                        obs.on_clip_ratio(gbi_state.clip_ratio());
+                    }
                 }
                 gbi::GbiMoveWordTarget::NumLights(count) => {
                     gbi_state.set_directional_light_count(count);
@@ -487,10 +519,14 @@ pub(crate) fn lower_display_list_with_carry_in(
             &segments,
             texture_perspective,
             &mut rdp_words,
+            observer.as_mut(),
         )? {
             gbi::GbiCommandEffect::Continue => continue,
             gbi::GbiCommandEffect::EndDisplayList => {
                 if let Some(return_pc) = call_stack.pop() {
+                    if let Some(obs) = observer.as_mut() {
+                        obs.on_dl_return();
+                    }
                     pc = return_pc;
                     continue;
                 }
@@ -517,5 +553,6 @@ pub(crate) fn lower_display_list_with_carry_in(
         rdp_words,
         dp_full_sync,
         active_3d_matrix_count: gbi_state.active_3d_matrix_count(),
+        provenance: observer.map(provenance::HleProvenanceObserver::finish),
     })
 }

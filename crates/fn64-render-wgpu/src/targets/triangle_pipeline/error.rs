@@ -101,4 +101,6 @@ pub enum TrianglePipelineError {
     SharedDeviceLimits { adapter: String },
     #[error("presentation status reduction cannot index a {width}x{height} target in 24 bits")]
     PresentationStatusTooLarge { width: u32, height: u32 },
+    #[error("presentation status readback ring is saturated; refused without blocking")]
+    PresentationStatusRingBusy,
 }

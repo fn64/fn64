@@ -41,6 +41,12 @@ pub const PRESENTATION_STATUS_REDUCE_1X_ENTRY_POINT: &str = "reduce_status_1x";
 /// Copies a presentation span's single-sample seed into each sample of its
 /// multisampled color attachment before the first draw.
 pub const PRESENTATION_MSAA_SEED_WGSL: &str = include_str!("shaders/presentation_msaa_seed.wgsl");
+/// Presentation-only 120 Hz protected opaque HUD overlay composite pass:
+/// copies exact current-endpoint RGBA8 bytes under the exact output-resolution
+/// current HUD coverage mask after Direct compose and before post-processing.
+pub const PRESENTATION_MOTION_HUD_COPY_WGSL: &str =
+    include_str!("shaders/presentation_motion_hud_copy.wgsl");
+pub const PRESENTATION_MOTION_HUD_COPY_ENTRY_POINT: &str = "copy_protected_hud";
 
 /// Presentation-only composable post-processing WGSL passes. None of these
 /// shaders touch guest RDRAM or simulation state.

@@ -20,8 +20,10 @@ use std::num::NonZeroU16;
 use fn64_render_ir::PhysicalAddress;
 use fn64_runtime::{RdramAddr, RdramView};
 
+use crate::interpolation::scene::{LocalVertex, RawS15_16Matrix, ViewportBounds};
 use crate::tmem::TileIndex;
 
+use super::provenance::HleProvenanceObserver;
 use super::{
     HleFallbackReason, KnownGraphicsUcode, SegmentIndex, SegmentTable, SegmentedAddress,
 };
@@ -695,23 +697,35 @@ impl Mat4 {
 
     /// Reads an N64 fixed-point 16.16 `Mtx` (64 bytes) via swizzled `RdramView`.
     pub(crate) fn read_from_rdram(rdram: &[u8], addr: PhysicalAddress) -> Option<Self> {
+        Self::read_from_rdram_with_raw(rdram, addr).map(|(m, _)| m)
+    }
+
+    /// Reads an N64 fixed-point 16.16 `Mtx` (64 bytes) once, returning both
+    /// the float row-vector matrix and the exact signed S15.16 raw bits.
+    pub(crate) fn read_from_rdram_with_raw(
+        rdram: &[u8],
+        addr: PhysicalAddress,
+    ) -> Option<(Self, RawS15_16Matrix)> {
         let start = addr.get() as usize;
         if !start.is_multiple_of(2) || start.checked_add(64)? > rdram.len() {
             return None;
         }
         let view = RdramView::from_storage(rdram);
         let mut m = [[0.0f32; 4]; 4];
-        for (r, row) in m.iter_mut().enumerate() {
-            for (c, cell) in row.iter_mut().enumerate() {
+        let mut raw = [[0i32; 4]; 4];
+        for r in 0..4 {
+            for c in 0..4 {
                 let elem = (r * 4 + c) as u32;
                 let int_part =
                     view.read_u16(RdramAddr::from_offset(addr.get() + elem * 2)) as i16 as i32;
                 let frac_part =
                     view.read_u16(RdramAddr::from_offset(addr.get() + 32 + elem * 2)) as i32;
-                *cell = ((int_part << 16) | frac_part) as f32 / 65536.0;
+                let fixed = (int_part << 16) | frac_part;
+                raw[r][c] = fixed;
+                m[r][c] = fixed as f32 / 65536.0;
             }
         }
-        Some(Self(m))
+        Some((Self(m), RawS15_16Matrix { rows: raw }))
     }
 }
 
@@ -826,22 +840,44 @@ pub(crate) struct ViewportTransform {
 
 impl ViewportTransform {
     pub(crate) fn read_from_rdram(rdram: &[u8], addr: PhysicalAddress) -> Option<Self> {
+        Self::read_from_rdram_with_bounds(rdram, addr).map(|(vp, _)| vp)
+    }
+
+    pub(crate) fn read_from_rdram_with_bounds(
+        rdram: &[u8],
+        addr: PhysicalAddress,
+    ) -> Option<(Self, ViewportBounds)> {
         let start = addr.get() as usize;
         if !start.is_multiple_of(2) || start.checked_add(16)? > rdram.len() {
             return None;
         }
         let view = RdramView::from_storage(rdram);
-        let half = |off: u32| view.read_u16(RdramAddr::from_offset(addr.get() + off)) as i16 as f32;
-        Some(Self {
-            sx: half(0) / 4.0,
-            sy: half(2) / 4.0,
+        let half_i16 = |off: u32| view.read_u16(RdramAddr::from_offset(addr.get() + off)) as i16;
+        let sx_q2 = half_i16(0);
+        let sy_q2 = half_i16(2);
+        let sz = half_i16(4);
+        let tx_q2 = half_i16(8);
+        let ty_q2 = half_i16(10);
+        let tz = half_i16(12);
+        let vp = Self {
+            sx: f32::from(sx_q2) / 4.0,
+            sy: f32::from(sy_q2) / 4.0,
             // Z scale/trans are already in G_MAXZ/2 units (0..=511), not quarter-pixels;
             // RSP shifts left by 5 (* 32) to produce 15-bit RDP Z in [0, 32767].
-            sz: half(4),
-            tx: half(8) / 4.0,
-            ty: half(10) / 4.0,
-            tz: half(12),
-        })
+            sz: f32::from(sz),
+            tx: f32::from(tx_q2) / 4.0,
+            ty: f32::from(ty_q2) / 4.0,
+            tz: f32::from(tz),
+        };
+        let bounds = ViewportBounds {
+            sx_q2,
+            sy_q2,
+            sz,
+            tx_q2,
+            ty_q2,
+            tz,
+        };
+        Some((vp, bounds))
     }
 }
 
@@ -1050,6 +1086,10 @@ impl GbiGeometryState {
         self.clip_ratio.set(edge, ratio);
     }
 
+    pub(crate) const fn clip_ratio(&self) -> ClipRatioState {
+        self.clip_ratio
+    }
+
     pub(crate) fn set_directional_light_count(&mut self, count: DirectionalLightCount) {
         self.lighting.set_num_directional(count);
     }
@@ -1118,6 +1158,7 @@ impl GbiGeometryState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_command(
         &mut self,
         opcode: u8,
@@ -1127,6 +1168,7 @@ impl GbiGeometryState {
         segments: &SegmentTable,
         texture_perspective: bool,
         rdp_words: &mut Vec<u32>,
+        mut observer: Option<&mut HleProvenanceObserver>,
     ) -> Result<GbiCommandEffect, HleFallbackReason> {
         let f3dex2 = self.ucode.uses_f3dex2_encoding();
         if matches!(
@@ -1148,7 +1190,7 @@ impl GbiGeometryState {
                             opcode,
                         });
                     };
-                    self.load_vertices(v0, count, w1, rdram, segments, opcode)?;
+                    self.load_vertices(v0, count, w1, rdram, segments, opcode, observer)?;
                     Ok(GbiCommandEffect::Continue)
                 }
                 // G_CULLDL (F3DEX2 0x03)
@@ -1174,15 +1216,21 @@ impl GbiGeometryState {
                 // G_TRI1 (F3DEX2 0x05)
                 0x05 => {
                     let tri = self.decode_tri_indices_div2(w0, opcode)?;
-                    self.emit_triangle(tri, texture_perspective, rdp_words, opcode)?;
+                    self.emit_triangle(tri, texture_perspective, rdp_words, opcode, observer)?;
                     Ok(GbiCommandEffect::Continue)
                 }
                 // G_TRI2 (F3DEX2 0x06) and G_QUAD (F3DEX2 0x07, identical wire layout)
                 0x06 | 0x07 => {
                     let tri1 = self.decode_tri_indices_div2(w0, opcode)?;
                     let tri2 = self.decode_tri_indices_div2(w1, opcode)?;
-                    self.emit_triangle(tri1, texture_perspective, rdp_words, opcode)?;
-                    self.emit_triangle(tri2, texture_perspective, rdp_words, opcode)?;
+                    self.emit_triangle(
+                        tri1,
+                        texture_perspective,
+                        rdp_words,
+                        opcode,
+                        observer.as_deref_mut(),
+                    )?;
+                    self.emit_triangle(tri2, texture_perspective, rdp_words, opcode, observer)?;
                     Ok(GbiCommandEffect::Continue)
                 }
                 // G_TEXTURE (F3DEX2 0xd7)
@@ -1198,8 +1246,12 @@ impl GbiGeometryState {
                             opcode,
                         });
                     }
+                    let count = w1 / 64;
                     self.matrices
-                        .pop_modelview(w1 / 64, self.ucode, opcode)?;
+                        .pop_modelview(count, self.ucode, opcode)?;
+                    if let Some(obs) = observer {
+                        obs.on_pop_matrix(count);
+                    }
                     Ok(GbiCommandEffect::Continue)
                 }
                 // G_GEOMETRYMODE (F3DEX2 0xd9)
@@ -1229,10 +1281,18 @@ impl GbiGeometryState {
                     let Some(addr) = segments.resolve(SegmentedAddress::from_wire(w1)) else {
                         return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                     };
-                    let Some(mtx) = Mat4::read_from_rdram(rdram, addr) else {
-                        return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
-                    };
-                    self.matrices.apply(target, load, push, mtx)?;
+                    if let Some(obs) = observer {
+                        let Some((mtx, raw)) = Mat4::read_from_rdram_with_raw(rdram, addr) else {
+                            return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
+                        };
+                        self.matrices.apply(target, load, push, mtx)?;
+                        obs.on_matrix(target, load, push, addr, raw);
+                    } else {
+                        let Some(mtx) = Mat4::read_from_rdram(rdram, addr) else {
+                            return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
+                        };
+                        self.matrices.apply(target, load, push, mtx)?;
+                    }
                     self.matrix_loads_3d = self.matrix_loads_3d.saturating_add(1);
                     Ok(GbiCommandEffect::Continue)
                 }
@@ -1245,10 +1305,20 @@ impl GbiGeometryState {
                         let Some(addr) = segments.resolve(SegmentedAddress::from_wire(w1)) else {
                             return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                         };
-                        let Some(vp) = ViewportTransform::read_from_rdram(rdram, addr) else {
-                            return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
-                        };
-                        self.viewport = Some(vp);
+                        if let Some(obs) = observer {
+                            let Some((vp, bounds)) =
+                                ViewportTransform::read_from_rdram_with_bounds(rdram, addr)
+                            else {
+                                return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
+                            };
+                            self.viewport = Some(vp);
+                            obs.on_viewport(bounds);
+                        } else {
+                            let Some(vp) = ViewportTransform::read_from_rdram(rdram, addr) else {
+                                return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
+                            };
+                            self.viewport = Some(vp);
+                        }
                         Ok(GbiCommandEffect::Continue)
                     } else if idx == 0x0a {
                         if length_div8_minus_one != 1 {
@@ -1312,10 +1382,18 @@ impl GbiGeometryState {
                     let Some(addr) = segments.resolve(SegmentedAddress::from_wire(w1)) else {
                         return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                     };
-                    let Some(mtx) = Mat4::read_from_rdram(rdram, addr) else {
-                        return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
-                    };
-                    self.matrices.apply(target, load, push, mtx)?;
+                    if let Some(obs) = observer {
+                        let Some((mtx, raw)) = Mat4::read_from_rdram_with_raw(rdram, addr) else {
+                            return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
+                        };
+                        self.matrices.apply(target, load, push, mtx)?;
+                        obs.on_matrix(target, load, push, addr, raw);
+                    } else {
+                        let Some(mtx) = Mat4::read_from_rdram(rdram, addr) else {
+                            return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
+                        };
+                        self.matrices.apply(target, load, push, mtx)?;
+                    }
                     self.matrix_loads_3d = self.matrix_loads_3d.saturating_add(1);
                     Ok(GbiCommandEffect::Continue)
                 }
@@ -1335,10 +1413,20 @@ impl GbiGeometryState {
                         let Some(addr) = segments.resolve(SegmentedAddress::from_wire(w1)) else {
                             return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                         };
-                        let Some(vp) = ViewportTransform::read_from_rdram(rdram, addr) else {
-                            return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
-                        };
-                        self.viewport = Some(vp);
+                        if let Some(obs) = observer {
+                            let Some((vp, bounds)) =
+                                ViewportTransform::read_from_rdram_with_bounds(rdram, addr)
+                            else {
+                                return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
+                            };
+                            self.viewport = Some(vp);
+                            obs.on_viewport(bounds);
+                        } else {
+                            let Some(vp) = ViewportTransform::read_from_rdram(rdram, addr) else {
+                                return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
+                            };
+                            self.viewport = Some(vp);
+                        }
                         Ok(GbiCommandEffect::Continue)
                     } else if idx == 0x82 {
                         let light = Self::read_light_record(rdram, segments, w1)?;
@@ -1376,15 +1464,21 @@ impl GbiGeometryState {
                         }
                         _ => unreachable!(),
                     };
-                    self.load_vertices(v0, count, w1, rdram, segments, opcode)?;
+                    self.load_vertices(v0, count, w1, rdram, segments, opcode, observer)?;
                     Ok(GbiCommandEffect::Continue)
                 }
                 // G_TRI2 (F3DEX 0xb1)
                 0xb1 if self.ucode == KnownGraphicsUcode::F3dEx => {
                     let tri1 = self.decode_tri_indices_div2(w0, opcode)?;
                     let tri2 = self.decode_tri_indices_div2(w1, opcode)?;
-                    self.emit_triangle(tri1, texture_perspective, rdp_words, opcode)?;
-                    self.emit_triangle(tri2, texture_perspective, rdp_words, opcode)?;
+                    self.emit_triangle(
+                        tri1,
+                        texture_perspective,
+                        rdp_words,
+                        opcode,
+                        observer.as_deref_mut(),
+                    )?;
+                    self.emit_triangle(tri2, texture_perspective, rdp_words, opcode, observer)?;
                     Ok(GbiCommandEffect::Continue)
                 }
                 // G_CLEARGEOMETRYMODE (0xb6)
@@ -1405,6 +1499,9 @@ impl GbiGeometryState {
                 // G_POPMTX (0xbd)
                 0xbd => {
                     self.matrices.pop_modelview(1, self.ucode, opcode)?;
+                    if let Some(obs) = observer {
+                        obs.on_pop_matrix(1);
+                    }
                     Ok(GbiCommandEffect::Continue)
                 }
                 // G_CULLDL (Fast3D / F3DEX 0xbe)
@@ -1486,7 +1583,7 @@ impl GbiGeometryState {
                             opcode,
                         });
                     };
-                    self.emit_triangle(tri, texture_perspective, rdp_words, opcode)?;
+                    self.emit_triangle(tri, texture_perspective, rdp_words, opcode, observer)?;
                     Ok(GbiCommandEffect::Continue)
                 }
                 _ => Ok(GbiCommandEffect::Unhandled),
@@ -1536,6 +1633,7 @@ impl GbiGeometryState {
         Ok(TriangleVertexTriple(va, vb, vc))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_vertices(
         &mut self,
         v0: usize,
@@ -1544,6 +1642,7 @@ impl GbiGeometryState {
         rdram: &[u8],
         segments: &SegmentTable,
         opcode: u8,
+        mut observer: Option<&mut HleProvenanceObserver>,
     ) -> Result<(), HleFallbackReason> {
         if self.geometry_mode.requires_lle_fallback() {
             return Err(HleFallbackReason::UnsupportedGbiOpcode {
@@ -1594,18 +1693,25 @@ impl GbiGeometryState {
             .saturating_add(count.min(u32::MAX as usize) as u32);
         let lighting_enabled = self.geometry_mode.lighting();
         let fog_enabled = self.geometry_mode.fog();
+        let texture_enabled = self.texture.enabled;
 
         for i in 0..count {
             let off = base_addr.get() + (i as u32) * 16;
-            let x = view.read_u16(RdramAddr::from_offset(off)) as i16 as f32;
-            let y = view.read_u16(RdramAddr::from_offset(off + 2)) as i16 as f32;
-            let z = view.read_u16(RdramAddr::from_offset(off + 4)) as i16 as f32;
-            let s_texel_q5 = f32::from(view.read_u16(RdramAddr::from_offset(off + 8)) as i16);
-            let t_texel_q5 = f32::from(view.read_u16(RdramAddr::from_offset(off + 10)) as i16);
+            let raw_x = view.read_u16(RdramAddr::from_offset(off)) as i16;
+            let raw_y = view.read_u16(RdramAddr::from_offset(off + 2)) as i16;
+            let raw_z = view.read_u16(RdramAddr::from_offset(off + 4)) as i16;
+            let raw_s = view.read_u16(RdramAddr::from_offset(off + 8)) as i16;
+            let raw_t = view.read_u16(RdramAddr::from_offset(off + 10)) as i16;
             let cn0 = view.read_u8(RdramAddr::from_offset(off + 12));
             let cn1 = view.read_u8(RdramAddr::from_offset(off + 13));
             let cn2 = view.read_u8(RdramAddr::from_offset(off + 14));
             let cn3 = view.read_u8(RdramAddr::from_offset(off + 15));
+
+            let x = f32::from(raw_x);
+            let y = f32::from(raw_y);
+            let z = f32::from(raw_z);
+            let s_texel_q5 = f32::from(raw_s);
+            let t_texel_q5 = f32::from(raw_t);
 
             let [r, g, b] = if lighting_enabled {
                 self.lighting
@@ -1641,6 +1747,22 @@ impl GbiGeometryState {
                 t_texel_q5,
                 rgba: [r, g, b, a],
             });
+            if let Some(obs) = observer.as_deref_mut() {
+                let in_frustum =
+                    self.clip_ratio.clip_box_outcode(clip) == 0 && clip[3] > 1e-6;
+                obs.on_vertex_load(
+                    v0 + i,
+                    LocalVertex {
+                        position: [raw_x, raw_y, raw_z],
+                        st: [raw_s, raw_t],
+                        rgba_or_normal: [cn0, cn1, cn2, cn3],
+                    },
+                    lighting_enabled,
+                    fog_enabled,
+                    texture_enabled,
+                    in_frustum,
+                );
+            }
         }
         Ok(())
     }
@@ -1697,6 +1819,7 @@ impl GbiGeometryState {
         texture_perspective: bool,
         rdp_words: &mut Vec<u32>,
         opcode: u8,
+        mut observer: Option<&mut HleProvenanceObserver>,
     ) -> Result<(), HleFallbackReason> {
         if self.geometry_mode.requires_lle_fallback() {
             return Err(HleFallbackReason::UnsupportedGbiOpcode {
@@ -1727,6 +1850,24 @@ impl GbiGeometryState {
             }
         }
 
+        let f3dex2 = self.ucode.uses_f3dex2_encoding();
+        let prim_idx = observer.as_deref_mut().and_then(|obs| {
+            obs.begin_primitive(
+                [tri.0.index(), tri.1.index(), tri.2.index()],
+                0,
+                self.geometry_mode.cull_front(f3dex2),
+                self.geometry_mode.cull_back(f3dex2),
+                self.geometry_mode.shade(),
+                self.geometry_mode.smooth_shading(f3dex2),
+                self.geometry_mode.zbuffer(),
+                self.texture.enabled,
+                [
+                    f32::from(self.texture.scale_s) / 65536.0,
+                    f32::from(self.texture.scale_t) / 65536.0,
+                ],
+            )
+        });
+
         // Hardware RSP triangle clip box uses `gSPClipRatio` (`FRUSTRATIO_1..=6`)
         // on X/Y and `[-w, +w]` on Z (Nintendo public *N64 Programming Manual*,
         // Ch. 11.4.3 "Clipping and Scissoring"). Note: `G_CULLDL` independently
@@ -1737,10 +1878,12 @@ impl GbiGeometryState {
 
         // Trivial reject: all three vertices lie outside the same clip-box plane.
         if (box0 & box1 & box2) != 0 {
+            if let (Some(obs), Some(idx)) = (observer, prim_idx) {
+                obs.finish_primitive(idx, false, true);
+            }
             return Ok(());
         }
 
-        let f3dex2 = self.ucode.uses_f3dex2_encoding();
         let flat_rgba = if self.geometry_mode.shade() && !self.geometry_mode.smooth_shading(f3dex2)
         {
             Some(v0.rgba)
@@ -1753,7 +1896,15 @@ impl GbiGeometryState {
         // the RDP scissor), matching both hardware RSP and `fn64-render-reference`.
         if (box0 | box1 | box2) == 0 && v0.clip[3] > 1e-6 && v1.clip[3] > 1e-6 && v2.clip[3] > 1e-6
         {
+            let before = rdp_words.len();
             self.emit_in_frustum_triangle([v0, v1, v2], flat_rgba, texture_perspective, rdp_words);
+            let after = rdp_words.len();
+            if let (Some(obs), Some(idx)) = (observer, prim_idx) {
+                if after > before {
+                    obs.record_primitive_emitted_range(idx, before, after, 0);
+                }
+                obs.finish_primitive(idx, false, after == before);
+            }
             return Ok(());
         }
 
@@ -1779,6 +1930,9 @@ impl GbiGeometryState {
 
         for plane in ClipPlane::ALL {
             if count < 3 {
+                if let (Some(obs), Some(idx)) = (observer, prim_idx) {
+                    obs.finish_primitive(idx, true, true);
+                }
                 return Ok(());
             }
             let mut next_count = 0usize;
@@ -1819,23 +1973,41 @@ impl GbiGeometryState {
         }
 
         if count < 3 {
+            if let (Some(obs), Some(idx)) = (observer, prim_idx) {
+                obs.finish_primitive(idx, true, true);
+            }
             return Ok(());
         }
 
         let mut projected = [v0; MAX_CLIP_VERTS];
         for i in 0..count {
             let Some(pv) = self.project_clipped_vertex(vp, poly[i], opcode)? else {
+                if let (Some(obs), Some(idx)) = (observer, prim_idx) {
+                    obs.finish_primitive(idx, true, true);
+                }
                 return Ok(());
             };
             projected[i] = pv;
         }
-        for i in 1..(count - 1) {
+        let mut emitted_any = false;
+        for (fan_idx, i) in (1..(count - 1)).enumerate() {
+            let before = rdp_words.len();
             self.emit_in_frustum_triangle(
                 [projected[0], projected[i], projected[i + 1]],
                 flat_rgba,
                 texture_perspective,
                 rdp_words,
             );
+            let after = rdp_words.len();
+            if after > before {
+                emitted_any = true;
+                if let (Some(obs), Some(idx)) = (observer.as_deref_mut(), prim_idx) {
+                    obs.record_primitive_emitted_range(idx, before, after, fan_idx as u16);
+                }
+            }
+        }
+        if let (Some(obs), Some(idx)) = (observer, prim_idx) {
+            obs.finish_primitive(idx, true, !emitted_any);
         }
         Ok(())
     }

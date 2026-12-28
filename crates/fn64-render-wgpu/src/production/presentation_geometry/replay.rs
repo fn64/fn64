@@ -706,6 +706,23 @@ impl Histories {
         self.banks.retain(|bank| bank.key != key);
     }
 
+    /// Invalidate raw-DPC banks and depth lineages overlapping `range` when an
+    /// HLE pass commits to that target range.
+    pub(super) fn invalidate_overlapping(&mut self, range: fn64_render_ir::PhysicalRange) {
+        self.banks
+            .retain(|bank| !crate::targets::physical_ranges_overlap(bank.key.range(), range));
+        self.published
+            .retain(|key, _| !crate::targets::physical_ranges_overlap(key.range(), range));
+        self.depth.retain(|&addr, lineage| {
+            let z_bytes = lineage
+                .width
+                .saturating_mul(lineage.known.y1)
+                .saturating_mul(2);
+            let z_end = addr.saturating_add(z_bytes.max(2));
+            !(addr < range.end() && range.start().get() < z_end)
+        });
+    }
+
     /// Fold one committed packet into the histories. `targets` holds each
     /// color target it published, that target's final guest bytes, and how
     /// many generations the packet advanced it.
@@ -1461,12 +1478,20 @@ mod tests {
                         }
                     };
                     let before = fast.0.replayed_ops.load(Ordering::Relaxed);
-                    let (actual, submission) = incremental(job(&fast));
+                    let (actual_out, submission) =
+                        incremental(worker::WorkerTask::Ordinary(job(&fast)));
+                    let worker::WorkerOutput::Ordinary(actual) = actual_out else {
+                        panic!("expected ordinary output");
+                    };
                     submission
                         .expect("incremental submission")
                         .retire()
                         .unwrap();
-                    let (expected, submission) = reference(job(&full));
+                    let (expected_out, submission) =
+                        reference(worker::WorkerTask::Ordinary(job(&full)));
+                    let worker::WorkerOutput::Ordinary(expected) = expected_out else {
+                        panic!("expected ordinary output");
+                    };
                     submission.expect("full submission").retire().unwrap();
                     let got = actual.presentation_geometry().unwrap().rgba8();
                     let want = expected.presentation_geometry().unwrap().rgba8();

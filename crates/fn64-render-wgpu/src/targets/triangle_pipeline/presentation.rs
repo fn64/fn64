@@ -175,6 +175,45 @@ impl ReplaySpan {
     }
 }
 
+/// Completely separate, fenced scratch attachments owned by 120 Hz motion
+/// replay. Structurally disjoint from `geometry_span` and `retained_span_targets`
+/// so motion scratch rendering can NEVER mutate `#1235` retained banks or reuse
+/// endpoint depth/unresolved samples.
+pub(crate) struct MotionScratchSpan {
+    extent: TriangleTargetExtent,
+    msaa: crate::PresentationMsaa,
+    color: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    depth_view: wgpu::TextureView,
+    samples: Option<(wgpu::TextureView, wgpu::TextureView)>,
+    byte_cost: u64,
+}
+
+impl MotionScratchSpan {
+    pub(crate) const fn extent(&self) -> TriangleTargetExtent {
+        self.extent
+    }
+
+    pub(crate) const fn msaa(&self) -> crate::PresentationMsaa {
+        self.msaa
+    }
+
+    pub(crate) const fn byte_cost(&self) -> u64 {
+        self.byte_cost
+    }
+}
+
+enum NonblockingStatusSlot {
+    Acquired {
+        slot_idx: usize,
+        buffer: wgpu::Buffer,
+        deferred_failure: Option<PresentationStatusFailure>,
+    },
+    Busy {
+        deferred_failure: Option<PresentationStatusFailure>,
+    },
+}
+
 const PRESENTATION_STATUS_RING_SLOTS: usize = 3;
 
 enum StatusReadbackSlotState {
@@ -412,6 +451,46 @@ impl StatusReadbackRing {
                 let _ = tx.try_send(res);
             });
         slot.state = StatusReadbackSlotState::Pending(rx);
+    }
+
+    fn has_pending(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| matches!(slot.state, StatusReadbackSlotState::Pending(_)))
+    }
+
+    /// Non-blocking status ring reservation for 120 Hz motion scratch replay.
+    /// Polls with `PollType::Poll` only — NEVER calls `PollType::Wait`.
+    /// Returns [`NonblockingStatusSlot::Busy`] when all ring slots are still in
+    /// flight so the caller refuses the optional motion slot immediately.
+    fn try_acquire_slot_nonblocking(
+        &mut self,
+        device: &wgpu::Device,
+    ) -> Result<NonblockingStatusSlot, TrianglePipelineError> {
+        let deferred_failure = self.drain_ready(device)?;
+        for offset in 0..PRESENTATION_STATUS_RING_SLOTS {
+            let idx = (self.next_slot + offset) % PRESENTATION_STATUS_RING_SLOTS;
+            if matches!(self.slots[idx].state, StatusReadbackSlotState::Idle) {
+                self.next_slot = (idx + 1) % PRESENTATION_STATUS_RING_SLOTS;
+                return Ok(NonblockingStatusSlot::Acquired {
+                    slot_idx: idx,
+                    buffer: self.slots[idx].buffer.clone(),
+                    deferred_failure,
+                });
+            }
+        }
+        Ok(NonblockingStatusSlot::Busy { deferred_failure })
+    }
+
+    #[cfg(all(test, feature = "host-gpu-tests"))]
+    fn saturate_all_slots_for_test(&mut self) -> Vec<mpsc::SyncSender<Result<(), wgpu::BufferAsyncError>>> {
+        let mut senders = Vec::with_capacity(PRESENTATION_STATUS_RING_SLOTS);
+        for slot in &mut self.slots {
+            let (tx, rx) = mpsc::sync_channel(1);
+            slot.state = StatusReadbackSlotState::Pending(rx);
+            senders.push(tx);
+        }
+        senders
     }
 }
 
@@ -748,6 +827,456 @@ impl TrianglePipelineRenderer {
         };
         let _ = pass.encode_into_encoder(encoder, &request, &target)?;
         Ok(())
+    }
+
+    /// Allocate a standalone fenced [`MotionScratchSpan`] completely separate
+    /// from `#1235`'s `geometry_span` / `retained_span_targets`.
+    pub(crate) fn create_motion_scratch_span(
+        &self,
+        extent: TriangleTargetExtent,
+        msaa: crate::PresentationMsaa,
+        byte_cost: u64,
+    ) -> Result<MotionScratchSpan, TrianglePipelineError> {
+        validate_triangle_extent(extent)?;
+        if u64::from(extent.width) * u64::from(extent.height) >= PRESENTATION_STATUS_MAX_PIXELS {
+            return Err(TrianglePipelineError::PresentationStatusTooLarge {
+                width: extent.width,
+                height: extent.height,
+            });
+        }
+        let color = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fn64-motion-scratch-color"),
+            size: wgpu::Extent3d {
+                width: extent.width,
+                height: extent.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: COLOR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth = self.triangle_attachment(extent, DEPTH_FORMAT, false);
+        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+        let samples = if msaa == crate::PresentationMsaa::X4 {
+            let make_msaa = |label, format| {
+                self.gpu
+                    .device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d {
+                            width: extent.width,
+                            height: extent.height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: PRESENTATION_SAMPLE_COUNT,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[],
+                    })
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            };
+            Some((
+                make_msaa("fn64-motion-scratch-msaa-color", COLOR_FORMAT),
+                make_msaa("fn64-motion-scratch-msaa-depth", DEPTH_FORMAT),
+            ))
+        } else {
+            None
+        };
+        Ok(MotionScratchSpan {
+            extent,
+            msaa,
+            color,
+            color_view,
+            depth_view,
+            samples,
+            byte_cost,
+        })
+    }
+
+    /// Ensure presentation pipelines and status-reduction resources exist for
+    /// `motion` scratch replay WITHOUT touching `retained_span_targets` and
+    /// WITHOUT ever calling `PollType::Wait` (`PresentationStatusRingBusy` if
+    /// old resources still have pending async status slots).
+    fn ensure_motion_presentation_resources_nonblocking(
+        &mut self,
+        extent: TriangleTargetExtent,
+        msaa: crate::PresentationMsaa,
+        padded_bytes_per_row: u32,
+    ) -> Result<Option<PresentationStatusFailure>, TrianglePipelineError> {
+        if self.presentation_pipelines.is_none() {
+            self.presentation_pipelines = Some(self.create_presentation_pipelines());
+        }
+        if self
+            .presentation_resources
+            .as_ref()
+            .is_some_and(|resources| resources.extent == extent && resources.msaa == msaa)
+        {
+            return Ok(None);
+        }
+        let drained_failure = if let Some(old) = self.presentation_resources.as_mut() {
+            let failure = old.status_ring.drain_ready(&self.gpu.device)?;
+            if old.status_ring.has_pending() {
+                if let Some(fail) = failure {
+                    return Ok(Some(fail));
+                }
+                return Err(TrianglePipelineError::PresentationStatusRingBusy);
+            }
+            failure
+        } else {
+            None
+        };
+        let sample_count = msaa.sample_count();
+        let status_view = self
+            .gpu
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("fn64-presentation-tmem-sample-status"),
+                size: wgpu::Extent3d {
+                    width: extent.width,
+                    height: extent.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                format: PRESENTATION_STATUS_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let snapshot = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-presentation-framebuffer-color-snapshot"),
+            size: u64::from(padded_bytes_per_row) * u64::from(extent.height),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let first_failure = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-presentation-first-status-failure"),
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let first_failure_readback = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-presentation-first-status-failure-readback"),
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let reduce_pipeline = if msaa == crate::PresentationMsaa::X4 {
+            &self.presentation_status_reduce_pipeline
+        } else {
+            &self.presentation_status_reduce_1x_pipeline
+        };
+        let reduce_bind_group = self
+            .gpu
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("fn64-presentation-status-reduce"),
+                layout: &reduce_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&status_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: first_failure.as_entire_binding(),
+                    },
+                ],
+            });
+        let status_ring = StatusReadbackRing::new(&self.gpu.device);
+        self.presentation_resources = Some(PresentationRasterResources {
+            extent,
+            msaa,
+            status_view,
+            snapshot,
+            first_failure,
+            first_failure_readback,
+            status_ring,
+            reduce_bind_group,
+        });
+        Ok(drained_failure)
+    }
+
+    /// Render a complete, fresh-cleared 120 Hz motion scratch pass into
+    /// `scratch` (NEVER touching `geometry_span` or `retained_span_targets`,
+    /// NEVER reusing endpoint depth/samples, and NEVER calling `PollType::Wait`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_motion_scratch_resident(
+        &mut self,
+        scratch: &MotionScratchSpan,
+        replay: &HostReplay,
+        clear_color: wgpu::Color,
+        texture_pack: Option<&TexturePackControl>,
+        force_status_reduce: bool,
+        append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
+    ) -> Result<PresentationRaster, TrianglePipelineError> {
+        if let Some(poisoned) = self.poisoned() {
+            return Err(poisoned);
+        }
+        let extent = scratch.extent();
+        let msaa = scratch.msaa();
+        let want_msaa = msaa == crate::PresentationMsaa::X4;
+        for fixture in &replay.fixtures {
+            validate_triangle_extent(fixture.extent)?;
+            if fixture.extent != extent {
+                return Err(TrianglePipelineError::MixedExtent {
+                    first: extent,
+                    other: fixture.extent,
+                });
+            }
+        }
+        let padded_bytes_per_row =
+            (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let drained_on_realloc = self.ensure_motion_presentation_resources_nonblocking(
+            extent,
+            msaa,
+            padded_bytes_per_row,
+        )?;
+        let run_status_reduce = force_status_reduce || replay.needs_status_check();
+
+        // Reserve nonblocking status slot BEFORE encoding or submitting so a
+        // saturated ring refuses immediately with zero `PollType::Wait` and zero
+        // wasted GPU work.
+        let (reserved_slot, deferred_failure) = if run_status_reduce {
+            let attempt = self
+                .presentation_resources
+                .as_mut()
+                .expect("presentation resources were just ensured")
+                .status_ring
+                .try_acquire_slot_nonblocking(&self.gpu.device)?;
+            match attempt {
+                NonblockingStatusSlot::Acquired {
+                    slot_idx,
+                    buffer,
+                    deferred_failure,
+                } => (Some((slot_idx, buffer)), drained_on_realloc.or(deferred_failure)),
+                NonblockingStatusSlot::Busy { deferred_failure } => {
+                    if let Some(fail) = drained_on_realloc.or(deferred_failure) {
+                        return Ok(PresentationRaster {
+                            color: scratch.color.clone(),
+                            status: PresentationStatusCheck::Checked(Some(fail)),
+                        });
+                    }
+                    return Err(TrianglePipelineError::PresentationStatusRingBusy);
+                }
+            }
+        } else {
+            let deferred = self
+                .presentation_resources
+                .as_mut()
+                .expect("presentation resources were just ensured")
+                .status_ring
+                .drain_ready(&self.gpu.device)?;
+            (None, drained_on_realloc.or(deferred))
+        };
+
+        let layout = FixtureLayout::new(&self.gpu.device.limits());
+        if !replay.fixtures.is_empty() {
+            self.fixture_upload.upload(
+                &layout,
+                &self.gpu,
+                &replay.fixtures,
+                padded_bytes_per_row / 4,
+                true,
+            );
+        }
+        self.presentation_pipelines
+            .as_mut()
+            .expect("presentation pipelines were just ensured")
+            .ensure_host(&self.gpu.device, want_msaa);
+
+        enum OwnedHdGroups {
+            Shared(wgpu::BindGroup),
+            PerDraw(Vec<wgpu::BindGroup>),
+        }
+        let owned_hd_groups = {
+            let hd_cache = &mut self
+                .presentation_pipelines
+                .as_mut()
+                .expect("presentation pipelines were just ensured")
+                .hd_textures;
+            if texture_pack.is_none_or(|pack| !pack.has_active_work()) {
+                OwnedHdGroups::Shared(hd_cache.default_bind_group.clone())
+            } else {
+                OwnedHdGroups::PerDraw(
+                    replay
+                        .fixtures
+                        .iter()
+                        .enumerate()
+                        .map(|(index, fixture)| {
+                            let pool_key = self.fixture_upload.entry_key(index);
+                            hd_cache.resolve_for_draw(
+                                &self.gpu.device,
+                                &self.gpu.queue,
+                                texture_pack,
+                                pool_key,
+                                fixture,
+                            )
+                        })
+                        .collect(),
+                )
+            }
+        };
+        let hd_bind_groups = match &owned_hd_groups {
+            OwnedHdGroups::Shared(shared) => HdBindGroups::Shared(shared),
+            OwnedHdGroups::PerDraw(list) => HdBindGroups::PerDraw(list),
+        };
+        let resources = self
+            .presentation_resources
+            .as_ref()
+            .expect("presentation resources were just ensured");
+        let (status_view, snapshot, first_failure, reduce_bind_group) = (
+            resources.status_view.clone(),
+            resources.snapshot.clone(),
+            resources.first_failure.clone(),
+            resources.reduce_bind_group.clone(),
+        );
+        if run_status_reduce {
+            self.gpu
+                .queue
+                .write_buffer(&first_failure, 0, &PRESENTATION_STATUS_ALL_OK.to_le_bytes());
+        }
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("fn64-motion-scratch-raster"),
+            });
+
+        // Always start from fresh clear color AND fresh clear depth (1.0).
+        if replay.states.is_empty() {
+            let (color_view, resolve_view, depth_view) = match &scratch.samples {
+                Some((msaa_c, msaa_d)) => (msaa_c, Some(&scratch.color_view), msaa_d),
+                None => (&scratch.color_view, None, &scratch.depth_view),
+            };
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("fn64-motion-scratch-clear-only"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    resolve_target: resolve_view,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        } else {
+            let (color_view, resolve_view, depth_view, pipeline_kind) = match &scratch.samples {
+                Some((msaa_c, msaa_d)) => (
+                    msaa_c,
+                    Some(&scratch.color_view),
+                    msaa_d,
+                    FixturePipelineKind::Presentation4x,
+                ),
+                None => (
+                    &scratch.color_view,
+                    None,
+                    &scratch.depth_view,
+                    FixturePipelineKind::Presentation1x,
+                ),
+            };
+            let targets = FixtureRunTargets {
+                color_texture: &scratch.color,
+                color_view,
+                resolve_view,
+                depth_view,
+                status_view: &status_view,
+                pipeline_kind,
+                hd_bind_groups: Some(hd_bind_groups),
+                snapshot: Some(&snapshot),
+                padded_bytes_per_row,
+                clear_color: true,
+                clear_depth: true,
+            };
+            self.encode_host_replay(
+                &mut encoder,
+                &replay.states,
+                &layout,
+                targets,
+                Some(clear_color),
+                run_status_reduce,
+            );
+        }
+
+        if run_status_reduce {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("fn64-motion-scratch-status-reduce"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(if want_msaa {
+                &self.presentation_status_reduce_pipeline
+            } else {
+                &self.presentation_status_reduce_1x_pipeline
+            });
+            pass.set_bind_group(0, &reduce_bind_group, &[]);
+            pass.dispatch_workgroups(extent.width.div_ceil(8), extent.height.div_ceil(8), 1);
+            drop(pass);
+            if let Some((_, ref slot_buf)) = reserved_slot {
+                encoder.copy_buffer_to_buffer(&first_failure, 0, slot_buf, 0, 4);
+            }
+        }
+
+        append(&mut encoder, &scratch.color);
+        self.gpu.queue.submit([encoder.finish()]);
+
+        if let Some((slot_idx, _)) = reserved_slot {
+            self.presentation_resources
+                .as_mut()
+                .expect("presentation resources exist")
+                .status_ring
+                .arm_pending(slot_idx);
+        }
+        // Non-blocking poll only — ZERO `PollType::Wait`.
+        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        if let Some(poisoned) = self.poisoned() {
+            return Err(poisoned);
+        }
+        Ok(PresentationRaster {
+            color: scratch.color.clone(),
+            status: PresentationStatusCheck::Checked(deferred_failure),
+        })
+    }
+
+    /// Test-only seam: saturate all status readback ring slots with unresolved
+    /// channels so host-GPU tests can prove nonblocking `PresentationStatusRingBusy`
+    /// refusal with zero `PollType::Wait`.
+    #[cfg(all(test, feature = "host-gpu-tests"))]
+    pub(crate) fn saturate_status_ring_for_test(
+        &mut self,
+        extent: TriangleTargetExtent,
+        msaa: crate::PresentationMsaa,
+    ) -> Vec<mpsc::SyncSender<Result<(), wgpu::BufferAsyncError>>> {
+        let padded = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let _ = self.ensure_motion_presentation_resources_nonblocking(extent, msaa, padded);
+        self.presentation_resources
+            .as_mut()
+            .expect("presentation resources exist")
+            .status_ring
+            .saturate_all_slots_for_test()
     }
 
     /// Raster a target history or its appended operations at host resolution.

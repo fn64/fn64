@@ -62,6 +62,14 @@ pub enum Kind {
     OverlappingWrite,
     LostStep,
     Published,
+    /// Motion scratch worker: slot job started. a = deadline_index, b = 1 if stale epoch.
+    MotionJobStart,
+    /// Motion scratch worker: scratch GPU raster + compose submitted. a = ns, b = flags.
+    MotionRaster,
+    /// Motion scratch worker: slot job completed. a = ns, b = 0 published, 1 stale, 2 refused.
+    MotionJobEnd,
+    /// Motion scratch worker: slot refused. a = refusal code.
+    MotionRefused,
 }
 
 #[derive(Clone, Copy)]

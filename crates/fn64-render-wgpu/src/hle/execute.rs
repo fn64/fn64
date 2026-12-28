@@ -50,6 +50,7 @@ use crate::tmem::{
 };
 use crate::{Coverage, FillRectangle, ImageFormat, PixelSize, TextureFilter};
 
+use super::provenance::{PendingHlePass, ProvenanceBatchJoiner};
 use super::{HleFallbackReason, LoweredDisplayList};
 
 /// Hard upper bound on task-local HLE staged framebuffer + depth bytes
@@ -97,6 +98,7 @@ pub(crate) struct CommittedHleExecution {
     pub(crate) rdp_state: RdpState,
     pub(crate) tmem_shadow: HlePhysicalTmemShadow,
     pub(crate) staged_writes: Vec<StagedHleWrite>,
+    pub(crate) pending_provenance: Option<PendingHlePass>,
 }
 
 struct TargetBatchRun {
@@ -212,7 +214,15 @@ fn build_hle_rdp_batches(
     durable_rdp_state: &RdpState,
     durable_tmem: &PhysicalTmemState,
     configured_extent: TriangleTargetExtent,
-) -> Result<(Vec<TargetBatchRun>, RdpState, HlePhysicalTmemShadow), HleFallbackReason> {
+) -> Result<
+    (
+        Vec<TargetBatchRun>,
+        RdpState,
+        HlePhysicalTmemShadow,
+        Option<PendingHlePass>,
+    ),
+    HleFallbackReason,
+> {
     let rdram_len = rdram.len();
     let words = lowered.rdp_words();
     if words.len() % 2 != 0 {
@@ -244,6 +254,7 @@ fn build_hle_rdp_batches(
 
     let mut runs: Vec<(ColorTargetKey, Option<ZBufferKey>, Vec<RdpDrawCommand>)> = Vec::new();
     let mut touched_write_ranges: Vec<PhysicalRange> = Vec::new();
+    let mut prov_joiner = lowered.provenance().map(ProvenanceBatchJoiner::new);
 
     let rdram_view = RdramView::from_storage(rdram);
 
@@ -375,8 +386,34 @@ fn build_hle_rdp_batches(
                 };
                 // Empty / fully scissored-away RDP primitives are valid 0-pixel draws.
                 let Some(op) = maybe_op else {
+                    if let Some(joiner) = prov_joiner.as_mut() {
+                        joiner.on_raw_triangle(
+                            cmd_start,
+                            cmd_end,
+                            key,
+                            cmd_z_key,
+                            &triangle,
+                            &working_state,
+                            &working_physical_tmem,
+                            scissor,
+                            true,
+                        );
+                    }
                     continue;
                 };
+                if let Some(joiner) = prov_joiner.as_mut() {
+                    joiner.on_raw_triangle(
+                        cmd_start,
+                        cmd_end,
+                        key,
+                        cmd_z_key,
+                        &triangle,
+                        &working_state,
+                        &working_physical_tmem,
+                        scissor,
+                        false,
+                    );
+                }
                 push_draw_command(
                     &mut runs,
                     &mut touched_write_ranges,
@@ -462,6 +499,16 @@ fn build_hle_rdp_batches(
                     ),
                     PrimitiveClip::Empty
                 ) {
+                    if let Some(joiner) = prov_joiner.as_mut() {
+                        joiner.on_texrect(
+                            key,
+                            &raw_rect,
+                            &working_state,
+                            &working_physical_tmem,
+                            scissor,
+                            true,
+                        );
+                    }
                     continue;
                 }
 
@@ -510,6 +557,16 @@ fn build_hle_rdp_batches(
                 ) else {
                     return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                 };
+                if let Some(joiner) = prov_joiner.as_mut() {
+                    joiner.on_texrect(
+                        key,
+                        &raw_rect,
+                        &working_state,
+                        &working_physical_tmem,
+                        scissor,
+                        false,
+                    );
+                }
                 push_draw_command(
                     &mut runs,
                     &mut touched_write_ranges,
@@ -542,6 +599,9 @@ fn build_hle_rdp_batches(
                             .iter()
                             .any(|written| ranges_overlap(*src, *written))
                     }) {
+                        if let Some(joiner) = prov_joiner.as_mut() {
+                            joiner.note_tmem_feedback();
+                        }
                         return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                     }
                     working_physical_tmem
@@ -558,6 +618,9 @@ fn build_hle_rdp_batches(
                         })
                         .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode })?;
                     cached_tmem_snapshot = None;
+                    if let Some(joiner) = prov_joiner.as_mut() {
+                        joiner.invalidate_tmem_cache();
+                    }
                 }
             }
             // SyncPipe (0x27), SyncTile (0x28), SyncFull (0x29)
@@ -630,8 +693,14 @@ fn build_hle_rdp_batches(
                 };
                 // Empty / fully scissored-away RDP primitives are valid 0-pixel draws.
                 let Some(op) = maybe_op else {
+                    if let Some(joiner) = prov_joiner.as_mut() {
+                        joiner.on_fill_rect(key, current_other_mode, fill_color, fill, scissor, true);
+                    }
                     continue;
                 };
+                if let Some(joiner) = prov_joiner.as_mut() {
+                    joiner.on_fill_rect(key, current_other_mode, fill_color, fill, scissor, false);
+                }
                 push_draw_command(
                     &mut runs,
                     &mut touched_write_ranges,
@@ -737,7 +806,9 @@ fn build_hle_rdp_batches(
             .map_err(|_| HleFallbackReason::RasterExecutionRejected)?;
         batches.push(TargetBatchRun { key, z_key, batch });
     }
-    Ok((batches, working_state, working_physical_tmem))
+    let pending_provenance = prov_joiner
+        .and_then(|joiner| joiner.finish(lowered.active_3d_matrix_count(), batches.len()));
+    Ok((batches, working_state, working_physical_tmem, pending_provenance))
 }
 
 fn seed_coverage_from_visible_bits(key: ColorTargetKey, bytes: &[u8]) -> ColorCoverageState {
@@ -876,7 +947,7 @@ pub(crate) fn execute_lowered_display_list_inner(
     fail_on_run_index: Option<usize>,
     max_staged_bytes: usize,
 ) -> Result<CommittedHleExecution, HleFallbackReason> {
-    let (runs, working_rdp_state, working_tmem_shadow) = build_hle_rdp_batches(
+    let (runs, working_rdp_state, working_tmem_shadow, pending_provenance) = build_hle_rdp_batches(
         lowered,
         rdram,
         durable_rdp_state,
@@ -1116,5 +1187,6 @@ pub(crate) fn execute_lowered_display_list_inner(
         rdp_state: working_rdp_state,
         tmem_shadow: working_tmem_shadow,
         staged_writes,
+        pending_provenance,
     })
 }

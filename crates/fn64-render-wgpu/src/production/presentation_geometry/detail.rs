@@ -451,7 +451,7 @@ pub(super) fn build_native_overlay_mask(
 /// `NativeMean` holds one nearest geometry index per output sample. `Direct`
 /// holds two words per output sample: `lo | hi << 16`, then the weight of
 /// `hi` in 1/2048 steps.
-pub(super) struct ComposeTables {
+pub(crate) struct ComposeTables {
     pub mode: PresentationComposeMode,
     pub xs: Vec<u32>,
     pub ys: Vec<u32>,

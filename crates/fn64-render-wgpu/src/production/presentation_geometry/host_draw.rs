@@ -4,6 +4,8 @@ use super::replay::{DrawTiles, Op, Rect};
 use super::DrawInputs;
 use crate::blend::BlendModeState;
 use crate::combiner::{AlphaInput, AlphaInputSlot, ColorInput, ColorInputSlot};
+use crate::interpolation::pose::ProjectedVertex;
+use crate::interpolation::scene::LocalVertex;
 use crate::state::{
     AlphaCompare, Color4, CoverageDestination, CycleType, PrimColor, TextureFilter,
 };
@@ -12,7 +14,10 @@ use crate::targets::{
     TriangleFixture, TriangleRasterParams, HOST_WORDS,
 };
 use crate::tmem::TileBindingParams;
-use crate::{CombineParams, PresentationSpriteFilter, TmemGpuProjection, TriangleTargetExtent};
+use crate::{
+    CombineParams, PresentationSpriteFilter, RetrievedTriangleDraw, TmemGpuProjection,
+    TriangleTargetExtent,
+};
 use fn64_render::{RectViewportPixels, TriangleSource};
 
 pub(super) const BLANK_TMEM: TmemGpuProjection = TmemGpuProjection {
@@ -44,6 +49,107 @@ struct Raster {
     guest: TriangleTargetExtent,
     scale: u32,
     sprite_filter: PresentationSpriteFilter,
+}
+
+/// Shared typed conversion from an `f64`-reprojected 3D [`ProjectedVertex`] +
+/// frozen [`LocalVertex`] into a [`RasterVertex`] at the `host_draw.rs`
+/// boundary (§2.3).
+///
+/// Preserves exact unquantized `screen_x`/`screen_y` (never snaps to the Q16.16
+/// quarter-pixel grid), `raw_dpc` depth normalization (`screen_z / 32768.0`),
+/// triangle-normalized positive projective `w / w_min`, S10.5 `uv`, and RGBA
+/// color (with optional flat-shade provoking color override).
+pub(super) fn projected_vertex_to_raster_vertex(
+    pv: &ProjectedVertex,
+    local: &LocalVertex,
+    texture_scale: [f32; 2],
+    flat_rgba: Option<[f32; 4]>,
+    w_min: f64,
+) -> Option<RasterVertex> {
+    if !pv.screen_x.is_finite()
+        || !pv.screen_y.is_finite()
+        || !pv.screen_z.is_finite()
+        || !pv.inv_w.is_finite()
+        || pv.inv_w <= 0.0
+        || !w_min.is_finite()
+        || w_min <= 0.0
+    {
+        return None;
+    }
+    let w_abs = 1.0 / pv.inv_w;
+    let w_norm = w_abs / w_min;
+    if !w_norm.is_finite() || w_norm <= 0.0 {
+        return None;
+    }
+    let z = (pv.screen_z.clamp(0.0, 32767.0) / 32768.0) as f32;
+    let color = flat_rgba.unwrap_or_else(|| {
+        [
+            f32::from(local.rgba_or_normal[0]) / 255.0,
+            f32::from(local.rgba_or_normal[1]) / 255.0,
+            f32::from(local.rgba_or_normal[2]) / 255.0,
+            f32::from(local.rgba_or_normal[3]) / 255.0,
+        ]
+    });
+    let uv = [
+        f32::from(local.st[0]) * texture_scale[0],
+        f32::from(local.st[1]) * texture_scale[1],
+    ];
+    let rv = RasterVertex {
+        position: [pv.screen_x as f32, pv.screen_y as f32, z, w_norm as f32],
+        uv,
+        color,
+    };
+    if rv
+        .position
+        .iter()
+        .chain(&rv.uv)
+        .chain(&rv.color)
+        .any(|v| !v.is_finite())
+    {
+        return None;
+    }
+    Some(rv)
+}
+
+/// Append one solid color or depth-only rectangle to `out`, sharing exact
+/// `Raster::solid` conventions for HLE clear/HUD and HUD coverage mask passes.
+pub(super) fn append_solid_rect(
+    out: &mut HostReplay,
+    guest: TriangleTargetExtent,
+    scale: u32,
+    rect: Rect,
+    rgba: [u8; 4],
+    depth: Option<f32>,
+) {
+    let raster = Raster {
+        guest,
+        scale,
+        sprite_filter: PresentationSpriteFilter::Off,
+    };
+    raster.solid(out, rect, rgba, depth);
+}
+
+/// Append one triangle draw to `out`, optionally substituting validated 3D
+/// interpolated [`RasterVertex`]es while reusing exact `HostReplay` draw state,
+/// combiner, blender, depth, scissor, tile, and TMEM infrastructure (§2.3).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_triangle_draw(
+    out: &mut HostReplay,
+    guest: TriangleTargetExtent,
+    scale: u32,
+    sprite_filter: PresentationSpriteFilter,
+    draw: &RetrievedTriangleDraw,
+    tmem: TmemGpuProjection,
+    tiles: Option<&DrawTiles>,
+    vertices_override: Option<[RasterVertex; 3]>,
+    solid_mask_rgba: Option<[u8; 4]>,
+) {
+    let raster = Raster {
+        guest,
+        scale,
+        sprite_filter,
+    };
+    raster.draw_single(out, draw, tmem, tiles, false, vertices_override, solid_mask_rgba);
 }
 
 pub(super) fn collect(
@@ -211,6 +317,22 @@ impl Raster {
 
     fn draw(&self, out: &mut HostReplay, inputs: &DrawInputs, index: usize, depth_only: bool) {
         let draw = &inputs.triangles[index];
+        let tmem = inputs.images[inputs.image[index] as usize];
+        let tiles = inputs.tiles[index].as_deref();
+        self.draw_single(out, draw, tmem, tiles, depth_only, None, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_single(
+        &self,
+        out: &mut HostReplay,
+        draw: &RetrievedTriangleDraw,
+        tmem: TmemGpuProjection,
+        tiles: Option<&DrawTiles>,
+        depth_only: bool,
+        vertices_override: Option<[RasterVertex; 3]>,
+        solid_mask_rgba: Option<[u8; 4]>,
+    ) {
         let mode = draw.other_mode;
         let Some(scissor) = self.draw_scissor(draw.scissor) else {
             return;
@@ -225,75 +347,117 @@ impl Raster {
             .then(|| draw.prim_depth.map(|depth| depth.z_normalized()))
             .flatten();
         let tests_depth = !copy && (!is_rect || primitive_depth.is_some());
-        let compare = if tests_depth && mode.depth_compare_enabled() {
+        let compare = if solid_mask_rgba.is_some() {
+            HostDepthCompare::Always
+        } else if tests_depth && mode.depth_compare_enabled() {
             HostDepthCompare::of(mode.depth_mode())
         } else {
             HostDepthCompare::Always
         };
-        let depth_write = tests_depth && mode.depth_update_enabled();
+        let depth_write = if solid_mask_rgba.is_some() {
+            false
+        } else {
+            tests_depth && mode.depth_update_enabled()
+        };
         if depth_only && !depth_write {
             return;
         }
 
-        let to_s10_5 = if !is_rect && !mode.texture_perspective() {
-            16.0
-        } else {
-            32.0
-        };
-        let mut vertices = draw.vertices.map(crate::neutral_vertex_to_raster_vertex);
-        if !is_rect {
-            // The third vertex can extend far past a shared edge. Use the
-            // target's span so identical endpoints always snap identically.
-            for vertex in &mut vertices {
-                vertex.position[0] = snap_shared_edge_x(vertex.position[0], self.guest.height);
+        let vertices = if let Some(mut v) = vertices_override {
+            if let Some(pd) = primitive_depth {
+                for vertex in &mut v {
+                    vertex.position[2] = pd.clamp(0.0, 1.0);
+                }
             }
-        }
-        // Edge-derived vertices can carry a W no projection produces.
-        // Normalize projective W by the triangle's minimum W so `inv_w = 1/w`
-        // stays in `(0, 1]` and never overflows `uv * inv_w` in the shader.
-        let mut projective = !is_rect
-            && vertices
-                .iter()
-                .all(|v| v.position[3].is_finite() && v.position[3] > 0.0);
-        let w_min = if projective {
-            let min_w = vertices
-                .iter()
-                .map(|v| v.position[3])
-                .fold(f32::INFINITY, f32::min);
-            if !min_w.is_finite()
-                || min_w <= 0.0
-                || vertices.iter().any(|v| {
-                    let inv = min_w / v.position[3];
-                    !inv.is_finite() || inv <= 1.0e-30
-                })
-            {
-                projective = false;
-                1.0
+            if v.iter().any(|vertex| {
+                vertex
+                    .position
+                    .iter()
+                    .chain(&vertex.uv)
+                    .chain(&vertex.color)
+                    .any(|value| !value.is_finite())
+            }) {
+                return;
+            }
+            v
+        } else {
+            let to_s10_5 = if !is_rect && !mode.texture_perspective() {
+                16.0
             } else {
-                min_w
+                32.0
+            };
+            let mut vertices = draw.vertices.map(crate::neutral_vertex_to_raster_vertex);
+            if !is_rect {
+                // The third vertex can extend far past a shared edge. Use the
+                // target's span so identical endpoints always snap identically.
+                for vertex in &mut vertices {
+                    vertex.position[0] = snap_shared_edge_x(vertex.position[0], self.guest.height);
+                }
             }
-        } else {
-            1.0
-        };
-        for vertex in &mut vertices {
-            vertex.uv = vertex.uv.map(|coordinate| coordinate * to_s10_5);
-            vertex.position[2] = primitive_depth
-                .unwrap_or(vertex.position[2])
-                .clamp(0.0, 1.0);
-            vertex.position[3] = if projective {
-                vertex.position[3] / w_min
+            // Edge-derived vertices can carry a W no projection produces.
+            // Normalize projective W by the triangle's minimum W so `inv_w = 1/w`
+            // stays in `(0, 1]` and never overflows `uv * inv_w` in the shader.
+            let mut projective = !is_rect
+                && vertices
+                    .iter()
+                    .all(|v| v.position[3].is_finite() && v.position[3] > 0.0);
+            let w_min = if projective {
+                let min_w = vertices
+                    .iter()
+                    .map(|v| v.position[3])
+                    .fold(f32::INFINITY, f32::min);
+                if !min_w.is_finite()
+                    || min_w <= 0.0
+                    || vertices.iter().any(|v| {
+                        let inv = min_w / v.position[3];
+                        !inv.is_finite() || inv <= 1.0e-30
+                    })
+                {
+                    projective = false;
+                    1.0
+                } else {
+                    min_w
+                }
             } else {
                 1.0
             };
-            if vertex
-                .position
-                .iter()
-                .chain(&vertex.uv)
-                .chain(&vertex.color)
-                .any(|value| !value.is_finite())
-            {
-                return;
+            for vertex in &mut vertices {
+                vertex.uv = vertex.uv.map(|coordinate| coordinate * to_s10_5);
+                vertex.position[2] = primitive_depth
+                    .unwrap_or(vertex.position[2])
+                    .clamp(0.0, 1.0);
+                vertex.position[3] = if projective {
+                    vertex.position[3] / w_min
+                } else {
+                    1.0
+                };
+                if vertex
+                    .position
+                    .iter()
+                    .chain(&vertex.uv)
+                    .chain(&vertex.color)
+                    .any(|value| !value.is_finite())
+                {
+                    return;
+                }
             }
+            vertices
+        };
+
+        if let Some(rgba) = solid_mask_rgba {
+            let mut words = [0; HOST_WORDS];
+            words[0] = SOLID;
+            let mut fixture = blank_fixture(vertices, self.placement(draw.viewport), self.extent());
+            fixture.is_rect = is_rect;
+            fixture.prim_color = PrimColor::from_wire(0, u32::from_be_bytes(rgba));
+            out.fixtures.push(fixture);
+            out.states.push(HostDrawState {
+                scissor,
+                compare: HostDepthCompare::Always,
+                depth_write: false,
+                words,
+            });
+            return;
         }
 
         let (reads0, reads1, reads_fraction) = if copy {
@@ -304,9 +468,7 @@ impl Raster {
         // One-cycle TEXEL1 is the next pixel's TEXEL0, the same texture.
         // A tile the guest never described samples as power-on zero.
         let bound = |offset: u8| {
-            inputs.tiles[index]
-                .as_ref()
-                .is_some_and(|tiles| tiles.table[usize::from(tiles.base + offset) & 7].bound != 0)
+            tiles.is_some_and(|tiles| tiles.table[usize::from(tiles.base + offset) & 7].bound != 0)
         };
         let texel0 = (reads0 || !two_cycle && reads1) && bound(0);
         let texel1 = two_cycle && reads1 && bound(1);
@@ -344,7 +506,7 @@ impl Raster {
         {
             words[3 + slot] = value.to_bits();
         }
-        if let Some(tiles) = &inputs.tiles[index] {
+        if let Some(tiles) = tiles {
             words[1] = u32::from(tiles.base);
             words[2] = u32::from(tiles.max_level);
             if lod_tiles || texel1 {
@@ -363,7 +525,7 @@ impl Raster {
         } else {
             draw.combine_params
         };
-        fixture.tmem = inputs.images[inputs.image[index] as usize];
+        fixture.tmem = tmem;
         fixture.tile_binding = draw.tile_binding.with_lut_mode(mode.texture_lut_mode());
         fixture.point_sampling = copy || mode.texture_filter() == TextureFilter::Point;
         fixture.blend_color = draw.blend_color;

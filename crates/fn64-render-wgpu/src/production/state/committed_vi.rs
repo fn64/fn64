@@ -146,12 +146,27 @@ impl CommittedViState {
         self.deferred_targets.retain(|existing_key, _| {
             !crate::targets::physical_ranges_overlap(existing_key.range(), range)
         });
+        self.geometry.invalidate_hle_overlapping(range);
+    }
+
+    /// Used exclusively inside HLE's own atomic commit loop: evicts overlapping
+    /// raw-DPC deferred GPU surfaces WITHOUT tripping the external raw-write
+    /// invalidation latch on HLE provenance (which `publish_hle_pass` manages
+    /// directly in the same commit).
+    pub(in crate::production) fn invalidate_gpu_color_overlapping_for_hle_commit(
+        &mut self,
+        range: PhysicalRange,
+    ) {
+        self.deferred_targets.retain(|existing_key, _| {
+            !crate::targets::physical_ranges_overlap(existing_key.range(), range)
+        });
     }
 
     pub(in crate::production) fn clear_gpu_color_targets(&mut self) {
         self.deferred_targets.clear();
         self.gpu_device_queue = None;
         self.gpu_vi_scanout = None;
+        self.geometry.clear_hle_provenance();
     }
 
     #[cfg(all(test, feature = "host-gpu-tests"))]
