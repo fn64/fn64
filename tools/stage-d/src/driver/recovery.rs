@@ -104,6 +104,8 @@ pub(super) struct Rules {
     shoulder_loop_min_period: usize,
     shoulder_loop_max_period: usize,
     shoulder_loop_min_frames: usize,
+    #[serde(default)]
+    shoulder_reset_after_tap: bool,
     tap_spacing: u64,
     cancel_frames: usize,
     pause_window: usize,
@@ -134,6 +136,10 @@ pub(super) struct Rules {
     attract_followup_max: usize,
     #[serde(default = "default_32_u8")]
     attract_scene_cut_min_tiles: u8,
+    #[serde(default)]
+    attract_followup_cancel_on_tap: bool,
+    #[serde(default)]
+    attract_followup_wander_requires_fade: bool,
     early_start_from: u64,
     early_start_until: u64,
     early_start_cutoff: u64,
@@ -443,6 +449,8 @@ struct History {
     audio_drop_watch: Option<AudioDropWatch>,
     start_gap_watch: Option<StartGapWatch>,
     attract_watch: Option<AttractWatch>,
+    samples_since_shoulder: usize,
+    shoulder_has_fired: bool,
     pre_tap: BTreeSet<u64>,
     since_tap: BTreeSet<u64>,
 }
@@ -966,7 +974,11 @@ impl Recovery {
             self.pending_audio_resume_from_nudge = from_nudge;
             Reason::AudioResume
         } else if budget_ready && now.is_multiple_of(r.check_every) {
-            if let Some(reason) = h.menu(r, self.poll_window_fields).or_else(|| h.shoulder(r)) {
+            if let Some(reason) = h
+                .menu(r, self.poll_window_fields)
+                .or_else(|| h.shoulder(r))
+                .or_else(|| h.spatial_menu(r, self.poll_window_fields))
+            {
                 reason
             } else if self.letterbox_cutscene_ready(now, obs) {
                 self.letterbox_skip_used = true;
@@ -1222,10 +1234,20 @@ impl History {
         if let Some(hold) = delivered {
             self.last_delivered = Some(hold.from_field);
             self.deliveries += 1;
+            if hold.reason == Reason::Shoulder {
+                self.shoulder_has_fired = true;
+                self.samples_since_shoulder = 0;
+            }
             if hold.pad.buttons == B_MASK && hold.pad.stick_x == 0 && hold.pad.stick_y == 0 {
                 self.clean_b_delivered = true;
             }
             if hold.pad.buttons == r.skip_tap.0 && !is_explore_reason(hold.reason) {
+                self.attract_watch = None;
+            }
+            if r.attract_followup_cancel_on_tap
+                && matches!(hold.reason, Reason::Waiting | Reason::Nudge)
+                && hold.pad.buttons != r.skip_tap.0
+            {
                 self.attract_watch = None;
             }
             if hold.pad.buttons == r.skip_tap.0 && is_explore_reason(hold.reason) {
@@ -1402,6 +1424,9 @@ impl History {
         if self.samples.len() == r.window {
             self.samples.pop_front();
         }
+        if self.shoulder_has_fired {
+            self.samples_since_shoulder = self.samples_since_shoulder.saturating_add(1);
+        }
         self.samples.push_back(Sample {
             lit: obs.lit_hash,
             visual: obs.visual,
@@ -1577,13 +1602,14 @@ impl History {
                             post_hashes: obs.lit_hash.into_iter().collect(),
                         })
                     } else if (4..=45).contains(&elapsed) {
-                        let cut_hit = obs.visual.is_some_and(|cur_v| {
-                            visual::scene_cut_tiles(
-                                &pre_visual,
-                                &cur_v,
-                                visual::SCENE_CUT_TILE_L1,
-                            ) >= r.attract_scene_cut_min_tiles
-                        });
+                        let cut_hit = !(in_wander && r.attract_followup_wander_requires_fade)
+                            && obs.visual.is_some_and(|cur_v| {
+                                visual::scene_cut_tiles(
+                                    &pre_visual,
+                                    &cur_v,
+                                    visual::SCENE_CUT_TILE_L1,
+                                ) >= r.attract_scene_cut_min_tiles
+                            });
                         if cut_hit {
                             Some(AttractWatch::Settling {
                                 cut_field: now,
@@ -1779,44 +1805,6 @@ impl History {
                     if (2..=r.menu_max_frames).contains(&frames) {
                         return Some(Reason::MenuExit);
                     }
-                    if r.spatial_menu_min_static_tiles > 0 && frames >= 2 {
-                        if let Some(ref_v) = s[start].visual {
-                            let mut moved = [false; visual::TILE_COUNT];
-                            let mut saw_check = false;
-                            let mut idx = start + 60;
-                            while idx < s.len() {
-                                if let Some(v) = s[idx].visual {
-                                    saw_check = true;
-                                    for (t, m) in moved.iter_mut().enumerate() {
-                                        if !*m
-                                            && visual::tile_l1(ref_v.tiles[t], v.tiles[t])
-                                                > visual::STATIC_TILE_MAX_L1
-                                        {
-                                            *m = true;
-                                        }
-                                    }
-                                }
-                                idx += 60;
-                            }
-                            if let Some(last_v) = s.back().and_then(|x| x.visual) {
-                                saw_check = true;
-                                for (t, m) in moved.iter_mut().enumerate() {
-                                    if !*m
-                                        && visual::tile_l1(ref_v.tiles[t], last_v.tiles[t])
-                                            > visual::STATIC_TILE_MAX_L1
-                                    {
-                                        *m = true;
-                                    }
-                                }
-                            }
-                            if saw_check {
-                                let static_count = moved.iter().filter(|&&m| !m).count() as u8;
-                                if static_count >= r.spatial_menu_min_static_tiles {
-                                    return Some(Reason::MenuExit);
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1840,9 +1828,74 @@ impl History {
         }
     }
 
+    fn spatial_menu(&self, r: &Rules, poll_window_fields: u64) -> Option<Reason> {
+        if r.spatial_menu_min_static_tiles == 0 {
+            return None;
+        }
+        let s = &self.samples;
+        let mw = if r.menu_window == 0 { r.window } else { r.menu_window };
+        if s.len() < mw {
+            return None;
+        }
+        let start = s.len() - mw;
+        if s.range(start..).filter(|s| s.delivered.is_some()).count() < r.min_deliveries {
+            return None;
+        }
+        let all_lit = s.range(start..).all(|s| s.lit.is_some());
+        let polled_ok = if r.menu_allow_sparse_poll {
+            max_unpolled_run(s.range(start..)) <= poll_window_fields as usize
+        } else {
+            s.range(start..).all(|s| s.polled)
+        };
+        if !all_lit || !polled_ok {
+            return None;
+        }
+        let frames = s
+            .range(start..)
+            .filter_map(|s| s.lit)
+            .collect::<BTreeSet<_>>()
+            .len();
+        if frames < 2 {
+            return None;
+        }
+        let ref_v = s[start].visual?;
+        let mut moved = [false; visual::TILE_COUNT];
+        let mut saw_check = false;
+        let mut idx = start + 60;
+        while idx < s.len() {
+            if let Some(v) = s[idx].visual {
+                saw_check = true;
+                for (t, m) in moved.iter_mut().enumerate() {
+                    if !*m && visual::tile_l1(ref_v.tiles[t], v.tiles[t]) > visual::STATIC_TILE_MAX_L1 {
+                        *m = true;
+                    }
+                }
+            }
+            idx += 60;
+        }
+        if let Some(last_v) = s.back().and_then(|x| x.visual) {
+            saw_check = true;
+            for (t, m) in moved.iter_mut().enumerate() {
+                if !*m && visual::tile_l1(ref_v.tiles[t], last_v.tiles[t]) > visual::STATIC_TILE_MAX_L1
+                {
+                    *m = true;
+                }
+            }
+        }
+        if saw_check && (moved.iter().filter(|&&m| !m).count() as u8) >= r.spatial_menu_min_static_tiles
+        {
+            Some(Reason::MenuExit)
+        } else {
+            None
+        }
+    }
+
     fn shoulder(&self, r: &Rules) -> Option<Reason> {
         let s = &self.samples;
         let w = r.shoulder_loop_window;
+        if r.shoulder_reset_after_tap && self.shoulder_has_fired && self.samples_since_shoulder < w {
+            return None;
+        }
         if s.len() < w || s.iter().filter(|s| s.delivered.is_some()).count() < r.min_deliveries {
             return None;
         }

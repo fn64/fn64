@@ -32,6 +32,14 @@ fn default_scene_cut_min_tiles() -> u8 {
     32
 }
 
+fn default_max_blank_menu_skip() -> u64 {
+    300
+}
+
+fn default_semi_static_tile_l1() -> u16 {
+    18
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PadState {
     pub buttons: u16,
@@ -91,11 +99,25 @@ struct RawPolicy {
     #[serde(default = "default_scene_cut_min_tiles")]
     scene_cut_min_tiles: u8,
     #[serde(default)]
+    scene_cut_max_span_fields: u64,
+    #[serde(default)]
     confirm_before_dpad: bool,
     #[serde(default)]
     confirm_before_dpad_animated: bool,
     #[serde(default)]
     confirm_pulsing_menu_before_dpad: bool,
+    #[serde(default)]
+    skip_blank_menu_taps: bool,
+    #[serde(default = "default_max_blank_menu_skip")]
+    max_blank_menu_skip_fields: u64,
+    #[serde(default)]
+    blank_relight_settle_fields: u64,
+    #[serde(default)]
+    semi_static_menu_min_tiles: u8,
+    #[serde(default = "default_semi_static_tile_l1")]
+    semi_static_menu_tile_l1: u16,
+    #[serde(default)]
+    semi_static_nudge_max_s: f64,
     wander: RawWander,
     recovery: Option<Rules>,
 }
@@ -136,9 +158,16 @@ pub struct Policy {
     max_unread_confirm_retries: u8,
     reset_menu_backoff_on_cut: bool,
     scene_cut_min_tiles: u8,
+    scene_cut_max_span_fields: u64,
     confirm_before_dpad: bool,
     confirm_before_dpad_animated: bool,
     confirm_pulsing_menu_before_dpad: bool,
+    skip_blank_menu_taps: bool,
+    max_blank_menu_skip_fields: u64,
+    blank_relight_settle_fields: u64,
+    semi_static_menu_min_tiles: u8,
+    semi_static_menu_tile_l1: u16,
+    semi_static_nudge_max_fields: u64,
     wander_hold_min: u64,
     wander_hold_max: u64,
     stick_magnitude: i8,
@@ -210,6 +239,24 @@ impl Policy {
         if raw.scene_cut_min_tiles == 0 || usize::from(raw.scene_cut_min_tiles) > visual::TILE_COUNT
         {
             return Err(PolicyError::Invalid("scene_cut_min_tiles must be in 1..=48"));
+        }
+        if raw.scene_cut_max_span_fields > FIELDS_PER_SECOND {
+            return Err(PolicyError::Invalid("scene_cut_max_span_fields must be <= 60"));
+        }
+        if raw.skip_blank_menu_taps && raw.max_blank_menu_skip_fields == 0 {
+            return Err(PolicyError::Invalid(
+                "max_blank_menu_skip_fields must be > 0 when skip_blank_menu_taps is enabled",
+            ));
+        }
+        if usize::from(raw.semi_static_menu_min_tiles) > visual::TILE_COUNT {
+            return Err(PolicyError::Invalid("semi_static_menu_min_tiles must be <= 48"));
+        }
+        let semi_static_nudge_max_fields =
+            secs(raw.semi_static_nudge_max_s, "semi_static_nudge_max_s")?;
+        if raw.semi_static_menu_min_tiles > 0 && semi_static_nudge_max_fields == 0 {
+            return Err(PolicyError::Invalid(
+                "semi_static_nudge_max_s must be > 0 when semi_static_menu_min_tiles is enabled",
+            ));
         }
         let menu_taps = masks(&raw.menu_taps)?;
         let waiting_taps = masks(&raw.wander.waiting_taps)?;
@@ -285,9 +332,16 @@ impl Policy {
             max_unread_confirm_retries: raw.max_unread_confirm_retries,
             reset_menu_backoff_on_cut: raw.reset_menu_backoff_on_cut,
             scene_cut_min_tiles: raw.scene_cut_min_tiles,
+            scene_cut_max_span_fields: raw.scene_cut_max_span_fields,
             confirm_before_dpad: raw.confirm_before_dpad,
             confirm_before_dpad_animated: raw.confirm_before_dpad_animated,
             confirm_pulsing_menu_before_dpad: raw.confirm_pulsing_menu_before_dpad,
+            skip_blank_menu_taps: raw.skip_blank_menu_taps,
+            max_blank_menu_skip_fields: raw.max_blank_menu_skip_fields,
+            blank_relight_settle_fields: raw.blank_relight_settle_fields,
+            semi_static_menu_min_tiles: raw.semi_static_menu_min_tiles,
+            semi_static_menu_tile_l1: raw.semi_static_menu_tile_l1,
+            semi_static_nudge_max_fields,
             wander_hold_min,
             wander_hold_max,
             stick_magnitude: raw.wander.stick_magnitude,
@@ -418,6 +472,9 @@ pub struct Driver {
     confirm_seen_other_lit: bool,
     consecutive_unread_retries: u8,
     menu_blank_run: u64,
+    menu_lit_run: u64,
+    had_recent_menu_blank: bool,
+    menu_visual_window: VecDeque<Option<visual::FrameVisualSummary>>,
     menu_unpolled_run: u64,
     pending_poll_gap_cut: bool,
     pending_confirm_visual: Option<visual::FrameVisualSummary>,
@@ -461,6 +518,9 @@ impl Driver {
             confirm_seen_other_lit: false,
             consecutive_unread_retries: 0,
             menu_blank_run: 0,
+            menu_lit_run: 0,
+            had_recent_menu_blank: false,
+            menu_visual_window: VecDeque::new(),
             menu_unpolled_run: 0,
             pending_poll_gap_cut: false,
             pending_confirm_visual: None,
@@ -503,12 +563,36 @@ impl Driver {
         let prev_blank = self.menu_blank_run;
         if obs.lit_hash.is_none() {
             self.menu_blank_run = self.menu_blank_run.saturating_add(1);
+            self.menu_lit_run = 0;
+            if self.menu_blank_run >= 15 && field < self.policy.menu_until_field {
+                self.had_recent_menu_blank = true;
+            }
         } else {
             self.menu_blank_run = 0;
+            self.menu_lit_run = self.menu_lit_run.saturating_add(1);
         }
         self.last_lit_hash = obs.lit_hash;
         if let Some(v) = obs.visual {
             self.last_visual = Some(v);
+        }
+        let prev_visual_span = if self.policy.scene_cut_max_span_fields > 0 {
+            let span = self.policy.scene_cut_max_span_fields as usize;
+            self.menu_visual_window
+                .len()
+                .checked_sub(span)
+                .and_then(|idx| self.menu_visual_window[idx])
+        } else {
+            None
+        };
+        if self.policy.semi_static_menu_min_tiles > 0 || self.policy.scene_cut_max_span_fields > 0 {
+            if field < self.policy.menu_until_field {
+                if self.menu_visual_window.len() == FIELDS_PER_SECOND as usize {
+                    self.menu_visual_window.pop_front();
+                }
+                self.menu_visual_window.push_back(obs.visual);
+            } else if !self.menu_visual_window.is_empty() {
+                self.menu_visual_window.clear();
+            }
         }
         match obs.lit_hash {
             Some(hash) if Some(hash) == self.menu_static_hash => {
@@ -551,7 +635,12 @@ impl Driver {
                     self.pre_confirm_visual = None;
                 } else if field >= self.confirm_visual_check_from {
                     if let Some(cur_v) = obs.visual {
-                        if visual::scene_cut_tiles(&pre_v, &cur_v, visual::SCENE_CUT_TILE_L1)
+                        let ref_v = if self.policy.scene_cut_max_span_fields > 0 {
+                            prev_visual_span.unwrap_or(pre_v)
+                        } else {
+                            pre_v
+                        };
+                        if visual::scene_cut_tiles(&ref_v, &cur_v, visual::SCENE_CUT_TILE_L1)
                             >= self.policy.scene_cut_min_tiles
                         {
                             self.pre_confirm_visual = None;
@@ -776,8 +865,39 @@ impl Driver {
         let p = &self.policy;
         let since_last = self.last_hold_start.map_or(u64::MAX, |s| field - s);
         let hold = if field < p.menu_until_field {
+            let blank_suppressed = p.skip_blank_menu_taps
+                && self.last_lit_hash.is_none()
+                && self.menu_blank_run < p.max_blank_menu_skip_fields;
+            let relight_settling = if p.skip_blank_menu_taps && self.had_recent_menu_blank {
+                if self.last_lit_hash.is_some()
+                    && self.menu_lit_run >= p.blank_relight_settle_fields
+                {
+                    self.had_recent_menu_blank = false;
+                    false
+                } else {
+                    self.last_lit_hash.is_some()
+                }
+            } else {
+                false
+            };
             let is_waiting = self.waiting(field);
-            if is_waiting || since_last >= self.nudge_interval {
+            let is_semi_static_menu = p.semi_static_menu_min_tiles > 0
+                && p.semi_static_nudge_max_fields > 0
+                && self.menu_visual_window.len() == FIELDS_PER_SECOND as usize
+                && self
+                    .last_visual
+                    .zip(self.menu_visual_window.front().copied().flatten())
+                    .is_some_and(|(cur_v, old_v)| {
+                        visual::static_tiles(&old_v, &cur_v, p.semi_static_menu_tile_l1)
+                            >= p.semi_static_menu_min_tiles
+                    });
+            let effective_nudge = if is_semi_static_menu {
+                self.nudge_interval.min(p.semi_static_nudge_max_fields)
+            } else {
+                self.nudge_interval
+            };
+            if !blank_suppressed && !relight_settling && (is_waiting || since_last >= effective_nudge)
+            {
                 let mut b = p.menu_taps[self.menu_cursor % p.menu_taps.len()];
                 let withhold_dpad_hash = p.confirm_before_dpad
                     && (b & DPAD_MASK) != 0

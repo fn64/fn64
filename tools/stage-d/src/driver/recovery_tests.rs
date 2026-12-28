@@ -1994,7 +1994,7 @@ fn v6_m3_queued_attract_followup_cancels_on_second_cut_or_audio_drop() {
     // Pick a cut offset inside 4..=45 such that fire_at = cut_field + 75 lands inside a Wander hold
     // with at least 20 fields remaining before the hold finishes.
     let mut chosen_cut: Option<(u64, u64, u64)> = None;
-    for offset in 6..=40u64 {
+    for offset in 18..=40u64 {
         let cut_f = wander_start.from_field + offset;
         let fire_at = cut_f + 1 + 75;
         if let Some(wh) = base_wander.iter().find(|h| {
@@ -2009,10 +2009,17 @@ fn v6_m3_queued_attract_followup_cancels_on_second_cut_or_audio_drop() {
     let (cut_f, fire_at, hold_end) =
         chosen_cut.expect("expected a Wander hold spanning fire_at with >=20f queued delay");
 
-    // Control: no cut or audio drop while queued -> AttractFollowUp dispatches after hold_end.
-    let control = run_interactive(&v6_m3_only, hold_end + 120, |f, _| FieldObservation {
-        visual: Some(if f >= cut_f { title_vis } else { attract_vis }),
-        ..live_with_audio(f)
+    // Control: 12f fade after wander START triggers queued AttractFollowUp after hold_end
+    // when no second cut or audio drop occurs.
+    let fade_start = cut_f - 12;
+    let control = run_interactive(&v6_m3_only, hold_end + 120, |f, _| {
+        let blank = (fade_start..cut_f).contains(&f);
+        FieldObservation {
+            frame_changed: !blank,
+            lit_hash: (!blank).then_some(f),
+            visual: (!blank).then_some(if f >= cut_f { title_vis } else { attract_vis }),
+            ..live_with_audio(f)
+        }
     });
     let ctrl_followups: Vec<&Hold> = control
         .iter()
@@ -2029,6 +2036,7 @@ fn v6_m3_queued_attract_followup_cancels_on_second_cut_or_audio_drop() {
     // -> must cancel cleanly before dispatch.
     let second_cut_at = fire_at + 5;
     let cancelled_cut = run_interactive(&v6_m3_only, hold_end + 120, |f, _| {
+        let blank = (fade_start..cut_f).contains(&f);
         let vis = if f >= second_cut_at {
             play_vis
         } else if f >= cut_f {
@@ -2037,7 +2045,9 @@ fn v6_m3_queued_attract_followup_cancels_on_second_cut_or_audio_drop() {
             attract_vis
         };
         FieldObservation {
-            visual: Some(vis),
+            frame_changed: !blank,
+            lit_hash: (!blank).then_some(f),
+            visual: (!blank).then_some(vis),
             ..live_with_audio(f)
         }
     });
@@ -2064,7 +2074,7 @@ fn v6_m3_queued_attract_followup_cancels_on_second_cut_or_audio_drop() {
         .find(|h| h.from_field >= 4500 && h.reason == Reason::Nudge && h.pad.buttons == start_btn)
         .unwrap();
     let mut chosen_aud: Option<(u64, u64, u64, u64)> = None;
-    for offset in 6..=40u64 {
+    for offset in 18..=40u64 {
         let cf = ws2.from_field + offset;
         let fa = cf + 1 + 75;
         if let Some(wh) = base_long.iter().find(|h| {
@@ -2081,14 +2091,18 @@ fn v6_m3_queued_attract_followup_cancels_on_second_cut_or_audio_drop() {
     let (cf2, _fa2, aud_boundary, hold_end2) =
         chosen_aud.expect("expected 60f audio boundary inside queued Wander hold");
     let prev_boundary = aud_boundary - 60;
+    let fade2_start = cf2 - 12;
     let cancelled_aud = run_interactive(&v6_long_wander, hold_end2 + 120, |f, _| {
         let n = f + 1;
         let sample = n.is_multiple_of(60);
+        let blank = (fade2_start..cf2).contains(&f);
         // Audio stays active through prev_boundary, then drops to zero before aud_boundary
         // so the aud_boundary sample (while AttractFollowUp is queued!) sees aud_delta == 0.
         let active_n = n.min(prev_boundary);
         FieldObservation {
-            visual: Some(if f >= cf2 { title_vis } else { attract_vis }),
+            frame_changed: !blank,
+            lit_hash: (!blank).then_some(f),
+            visual: (!blank).then_some(if f >= cf2 { title_vis } else { attract_vis }),
             audible: sample && active_n == n,
             audio_nonzero_total: sample.then_some(active_n * 100),
             ai_buffers_total: sample.then_some(n),
@@ -2101,5 +2115,267 @@ fn v6_m3_queued_attract_followup_cancels_on_second_cut_or_audio_drop() {
             .all(|h| !(h.reason == Reason::AttractFollowUp && h.from_field > cf2)),
         "audio drop while queued must cancel AttractFollowUp: {:?}",
         cancelled_aud.iter().filter(|h| h.reason == Reason::AttractFollowUp).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn v6_m1b_skip_blank_menu_taps_preserves_start_until_relight() {
+    let start_btn = button_mask("START").unwrap();
+    // Blank fade [170, 350) covers first_input_s=3.0 (180); v6 must hold START until the
+    // screen relights at 350 plus blank_relight_settle_fields=15, rather than wasting
+    // START on black frames and shifting menu_cursor away from START.
+    let holds = holds_until(V6, 460, |f| {
+        let lit = f < 170 || f >= 350;
+        FieldObservation {
+            polled: true,
+            frame_changed: f == 170 || f == 350,
+            lit_hash: lit.then_some(if f < 170 { 50 } else { 100 }),
+            visual: lit.then(|| solid_visual(100, 120, 140)),
+            ..Default::default()
+        }
+    });
+    assert!(
+        holds.iter().all(|h| h.from_field >= 365),
+        "blank fade <300f must suppress menu taps until relight+settle: {holds:?}"
+    );
+    let first = holds.first().expect("expected START after relight");
+    assert_eq!(first.pad.buttons, start_btn);
+
+    // Safety cap: a sustained all-black screen (>= max_blank_menu_skip_fields=300) still
+    // receives menu nudges once the blank cap expires.
+    let long_blank_holds = holds_until(V6, 500, |_| FieldObservation {
+        polled: true,
+        frame_changed: false,
+        lit_hash: None,
+        visual: None,
+        ..Default::default()
+    });
+    assert!(
+        long_blank_holds
+            .iter()
+            .any(|h| h.from_field >= 300 && h.pad.buttons == start_btn),
+        "blank screen >=300f must still receive START after cap: {long_blank_holds:?}"
+    );
+}
+
+#[test]
+fn v6_m1c_semi_static_menu_caps_nudge_backoff_while_full_motion_backs_off() {
+    // Semi-static animated menu: 44/48 tiles stay static while a small animated prop/cursor
+    // toggles frame hashes every field. Nudges must stay capped at <= 120f (2.0s).
+    let semi_holds = holds_until(V6, 2200, |f| {
+        let mut vis = solid_visual(40, 60, 110);
+        vis.tiles[0].r = ((f * 7) % 200) as u8;
+        vis.tiles[1].g = ((f * 11) % 200) as u8;
+        FieldObservation {
+            polled: true,
+            frame_changed: true,
+            lit_hash: Some(f),
+            visual: Some(vis),
+            ..Default::default()
+        }
+    });
+    let late_gaps: Vec<u64> = semi_holds
+        .windows(2)
+        .filter(|w| w[0].from_field >= 400)
+        .map(|w| w[1].from_field - w[0].from_field)
+        .collect();
+    assert!(
+        late_gaps.len() >= 10 && late_gaps.iter().all(|&g| g <= 126),
+        "semi-static animated menu must cap nudge spacing near 120f: {late_gaps:?}"
+    );
+
+    // Smoothly panning full-motion scene: phase-shifted triangle channels keep L1(t, t+60)
+    // strictly inside [24, 48] (> 18 semi-static threshold, < 72 scene-cut threshold) so
+    // full-motion scenes retain full 480f exponential backoff.
+    let tri = |p: u64| -> u8 {
+        let m = p % 400;
+        let v = if m < 200 { m } else { 400 - m };
+        ((v * 20) / 200) as u8
+    };
+    let motion_holds = holds_until(V6, 2800, |f| {
+        let r = 80 + tri(f) * 2;
+        let g = 100 + tri(f + 133) * 2;
+        let b = 120 + tri(f + 266) * 2;
+        FieldObservation {
+            polled: true,
+            frame_changed: true,
+            lit_hash: Some(f),
+            visual: Some(solid_visual(r, g, b)),
+            ..Default::default()
+        }
+    });
+    let max_motion_gap = motion_holds
+        .windows(2)
+        .map(|w| w[1].from_field - w[0].from_field)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_motion_gap >= 450,
+        "full-motion cutscene must retain full 480f nudge backoff, max_gap={max_motion_gap}"
+    );
+}
+
+#[test]
+fn v6_m3_attract_followup_cancels_on_intervening_tap_and_ignores_non_fade_wander_cut() {
+    let start_btn = button_mask("START").unwrap();
+    let attract_vis = solid_visual(20, 20, 30);
+    let static_menu_vis = solid_visual(210, 180, 140);
+
+    // Case A: START exits attract onto a static menu prompt; Waiting fires A ~45f later,
+    // which must cancel the pending AttractFollowUp START rather than double-confirming.
+    let mut cut_at: Option<u64> = None;
+    let holds_intervening = run_interactive(V6, 600, |f, pad| {
+        if cut_at.is_none() && pad.buttons == start_btn {
+            cut_at = Some(f + 8);
+        }
+        let on_menu = cut_at.is_some_and(|c| f >= c);
+        FieldObservation {
+            polled: true,
+            frame_changed: !on_menu || cut_at == Some(f),
+            lit_hash: Some(if on_menu { 777 } else { f }),
+            visual: Some(if on_menu { static_menu_vis } else { attract_vis }),
+            ..live_with_audio(f)
+        }
+    });
+    assert!(
+        holds_intervening
+            .iter()
+            .all(|h| h.reason != Reason::AttractFollowUp),
+        "intervening Waiting tap on static menu must cancel AttractFollowUp: {holds_intervening:?}"
+    );
+
+    // Case B: In wander phase, a raw non-fade camera cut (>= 32/48 tiles) after a wander
+    // START nudge must NOT trigger AttractFollowUp when attract_followup_wander_requires_fade=true.
+    let mut wander_cut: Option<u64> = None;
+    let holds_wander_pan = run_interactive(V6, 5200, |f, pad| {
+        if wander_cut.is_none() && f >= 4500 && pad.buttons == start_btn {
+            wander_cut = Some(f + 10);
+        }
+        let vis = if wander_cut.is_some_and(|c| f >= c) {
+            static_menu_vis
+        } else {
+            attract_vis
+        };
+        FieldObservation {
+            visual: Some(vis),
+            ..live_with_audio(f)
+        }
+    });
+    assert!(
+        holds_wander_pan
+            .iter()
+            .all(|h| !(h.reason == Reason::AttractFollowUp && h.from_field >= 4500)),
+        "non-fade wander camera pan must not trigger AttractFollowUp"
+    );
+}
+
+#[test]
+fn v6_shoulder_periodic_dialogue_takes_priority_over_spatial_menu_exit() {
+    let r_btn = button_mask("R").unwrap();
+    // Long-period looping dialogue (period 300 > shoulder_loop_min_period=120, 300 distinct
+    // hashes >= shoulder_loop_min_frames=250) on a static backdrop (>= 44/48 static tiles).
+    // Under v6, Shoulder (R/L) MUST fire before spatial_menu_min_static_tiles MenuExit.
+    let holds = holds_until(V6, 6700, |f| {
+        let mut vis = solid_visual(45, 50, 75);
+        vis.tiles[3].r = ((f % 300) % 200) as u8;
+        FieldObservation {
+            polled: true,
+            frame_changed: true,
+            lit_hash: Some(f % 300),
+            visual: Some(vis),
+            ..Default::default()
+        }
+    });
+    let first_recovery = holds
+        .iter()
+        .find(|h| matches!(h.reason, Reason::Shoulder | Reason::MenuExit))
+        .expect("expected recovery intervention on periodic static-backdrop dialogue");
+    assert_eq!(
+        first_recovery.reason,
+        Reason::Shoulder,
+        "periodic looping dialogue must trigger Shoulder before spatial MenuExit: {first_recovery:?}"
+    );
+    assert_eq!(first_recovery.pad.buttons, r_btn);
+}
+
+#[test]
+fn v6_m1_scene_cut_max_span_rejects_smooth_3d_pan_and_keeps_abrupt_cut() {
+    let ddown_btn = button_mask("DDOWN").unwrap();
+    // Smooth 3D pan: 3 phase-shifted triangles drift by ~1.5 per field per channel
+    // (L1 over 6f <= 27 < 72, L1 over 60f >= 40 > 18, while L1 over 90f >= 90 > 72).
+    // With scene_cut_max_span_fields = 6, M1 must NOT mistake the smooth pan for a menu cut
+    // (must NOT reset backoff or withhold DDOWN).
+    let tri = |p: u64| -> u8 {
+        let m = p % 400;
+        let v = if m < 200 { m } else { 400 - m };
+        ((v * 180) / 200) as u8
+    };
+    let smooth_holds = holds_until(V6, 2800, |f| {
+        FieldObservation {
+            polled: true,
+            frame_changed: true,
+            lit_hash: Some(f),
+            visual: Some(solid_visual(
+                30 + tri(f),
+                30 + tri(f + 133),
+                30 + tri(f + 266),
+            )),
+            ..Default::default()
+        }
+    });
+    assert!(
+        smooth_holds.iter().any(|h| h.pad.buttons == ddown_btn),
+        "smooth 3D pan must not falsely arm post_cut_confirm_armed and withhold DDOWN: {smooth_holds:?}"
+    );
+    let max_smooth_gap = smooth_holds
+        .windows(2)
+        .map(|w| w[1].from_field - w[0].from_field)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_smooth_gap >= 400,
+        "smooth 3D pan must back off instead of resetting every confirm, max_gap={max_smooth_gap}"
+    );
+}
+
+#[test]
+fn v6_shoulder_reset_after_tap_prevents_stale_pre_tap_double_fire() {
+    let r_btn = button_mask("R").unwrap();
+    // Page 0 loops with period 200 until the first Shoulder R advances to Page 1 (which
+    // animates linearly for 200f before settling into a new period-200 loop).
+    // With shoulder_reset_after_tap = true, Shoulder must NOT immediately double-fire on
+    // the stale Page 0 loop 250f later while Page 1 is still typing out.
+    let mut page1_at: Option<u64> = None;
+    let holds = run_interactive(V6, 6600, |f, pad| {
+        if page1_at.is_none() && f >= 4500 && pad.buttons == r_btn {
+            page1_at = Some(f + 1);
+        }
+        let hash = match page1_at {
+            Some(p1) if f >= p1 && f < p1 + 200 => 20_000 + (f - p1),
+            Some(p1) if f >= p1 => 30_000 + ((f - p1) % 200),
+            _ => 10_000 + (f % 200),
+        };
+        let mut vis = solid_visual(40, 50, 70);
+        vis.tiles[2].r = (hash % 200) as u8;
+        FieldObservation {
+            polled: true,
+            frame_changed: true,
+            lit_hash: Some(hash),
+            visual: Some(vis),
+            ..Default::default()
+        }
+    });
+    let r_fields: Vec<u64> = holds
+        .iter()
+        .filter(|h| h.reason == Reason::Shoulder && h.pad.buttons == r_btn)
+        .map(|h| h.from_field)
+        .collect();
+    assert!(
+        r_fields.len() >= 2,
+        "expected at least 2 Shoulder R taps across 2 pages: {r_fields:?}"
+    );
+    assert!(
+        r_fields[1] - r_fields[0] >= 900,
+        "second Shoulder R must wait for a fresh loop instead of double-firing on stale pre-tap samples: {r_fields:?}"
     );
 }
