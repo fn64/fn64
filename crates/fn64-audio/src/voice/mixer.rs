@@ -188,6 +188,17 @@ impl CaptureDownsampler {
     /// Push interleaved host `f32` frames (`-1.0..=1.0`) and append 16 kHz mono
     /// `i16` samples into `out`.
     pub fn push_interleaved_f32(&mut self, interleaved: &[f32], out: &mut Vec<i16>) {
+        self.push_interleaved_f32_each(interleaved, |sample| out.push(sample));
+    }
+
+    /// Push interleaved host `f32` frames (`-1.0..=1.0`) and emit each
+    /// resampled 16 kHz mono `i16` sample directly to `emit` without heap
+    /// allocation (safe for real-time audio callbacks).
+    pub fn push_interleaved_f32_each(
+        &mut self,
+        interleaved: &[f32],
+        mut emit: impl FnMut(i16),
+    ) {
         let step = f64::from(self.src_rate_hz) / f64::from(VOICE_SAMPLE_RATE_HZ);
         let frames = interleaved.len() / self.channels;
         if frames == 0 {
@@ -211,7 +222,7 @@ impl CaptureDownsampler {
             while self.phase < 1.0 {
                 let frac = self.phase as f32;
                 let sample = self.prev_sample + (mono - self.prev_sample) * frac;
-                out.push((sample * f32::from(i16::MAX)).round() as i16);
+                emit((sample * f32::from(i16::MAX)).round() as i16);
                 self.phase += step;
             }
             self.phase -= 1.0;

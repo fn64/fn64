@@ -1275,6 +1275,9 @@ pub fn room_command(command: &CouchCommand) -> Option<RoomCommand> {
         CouchCommand::SetVoiceInputDevice(device) => {
             RoomCommand::Voice(VoiceCommand::SetInputDevice(device.clone()))
         }
+        CouchCommand::RefreshVoiceInputDevices => {
+            RoomCommand::Voice(VoiceCommand::RefreshInputDevices)
+        }
         _ => return None,
     })
 }
@@ -1905,6 +1908,10 @@ pub mod tests {
             Some(RoomCommand::Voice(VoiceCommand::SetInputDevice(Some(
                 "Studio Mic".into()
             ))))
+        );
+        assert_eq!(
+            room_command(&CouchCommand::RefreshVoiceInputDevices),
+            Some(RoomCommand::Voice(VoiceCommand::RefreshInputDevices))
         );
     }
 }

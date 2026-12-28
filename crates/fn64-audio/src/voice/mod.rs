@@ -253,18 +253,15 @@ impl VoiceEngine {
     }
 }
 
-/// Live desktop voice engine pairing [`VoiceEngine`] with lazy `cpal` host
-/// audio I/O and 20 ms playout pacing.
+/// Live desktop voice engine pairing [`VoiceEngine`] with asynchronous `cpal`
+/// host audio I/O and 20 ms playout pacing.
 pub struct LiveVoiceEngine {
     engine: VoiceEngine,
     io: VoiceAudioIo,
     capture_scratch: Vec<i16>,
     next_mix_due: Instant,
-    available_inputs: Vec<String>,
-    last_device_scan: Instant,
 }
 
-const DEVICE_SCAN_INTERVAL: Duration = Duration::from_secs(5);
 const MIX_FRAME_PERIOD: Duration = Duration::from_millis(VOICE_FRAME_MS as u64);
 
 impl Default for LiveVoiceEngine {
@@ -275,14 +272,15 @@ impl Default for LiveVoiceEngine {
 
 impl LiveVoiceEngine {
     pub fn new() -> Self {
-        let now = Instant::now();
+        Self::from_io(VoiceAudioIo::new())
+    }
+
+    fn from_io(io: VoiceAudioIo) -> Self {
         Self {
             engine: VoiceEngine::default(),
-            io: VoiceAudioIo::new(),
+            io,
             capture_scratch: Vec::with_capacity(VOICE_FRAME_SAMPLES * 4),
-            next_mix_due: now,
-            available_inputs: list_input_devices(),
-            last_device_scan: now,
+            next_mix_due: Instant::now(),
         }
     }
 
@@ -334,6 +332,11 @@ impl LiveVoiceEngine {
         self.io.sync_capture(self.engine.wants_mic_open());
     }
 
+    /// Trigger an asynchronous background refresh of host input devices.
+    pub fn refresh_input_devices(&mut self) {
+        self.io.request_input_device_refresh();
+    }
+
     pub fn peer_left(&mut self, peer_id: u8) {
         self.engine.peer_left(peer_id);
     }
@@ -346,8 +349,8 @@ impl LiveVoiceEngine {
         self.engine.receive_packet(peer_id, packet)
     }
 
-    /// Pump microphone capture and 20 ms peer playout mixing, returning up to
-    /// `max_packets` outbound encoded voice packets.
+    /// Pump microphone capture and 20 ms peer playout mixing without blocking
+    /// on audio hardware I/O, returning up to `max_packets` outbound packets.
     pub fn pump(&mut self, now: Instant, max_packets: usize) -> Vec<EncodedVoicePacket> {
         self.io.sync_capture(self.engine.wants_mic_open());
         if self.engine.wants_mic_open() {
@@ -372,11 +375,6 @@ impl LiveVoiceEngine {
             self.next_mix_due = now;
         }
 
-        if now.saturating_duration_since(self.last_device_scan) >= DEVICE_SCAN_INTERVAL {
-            self.last_device_scan = now;
-            self.available_inputs = list_input_devices();
-        }
-
         self.engine.drain_outbound(max_packets)
     }
 
@@ -385,7 +383,7 @@ impl LiveVoiceEngine {
     }
 
     pub fn available_input_devices(&self) -> &[String] {
-        &self.available_inputs
+        self.io.available_input_devices()
     }
 
     pub fn backend_status(&self) -> Option<&str> {
@@ -453,5 +451,53 @@ mod tests {
         io.drain_capture_samples(&mut buf);
         assert!(buf.is_empty());
         assert!(io.status().is_none());
+    }
+
+    #[test]
+    fn live_voice_engine_pump_never_blocks_on_slow_backend() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        struct SlowBackend;
+        impl io::VoiceIoBackend for SlowBackend {
+            fn list_input_devices(&mut self) -> Vec<String> {
+                std::thread::sleep(Duration::from_millis(150));
+                vec!["Slow Mic".into()]
+            }
+
+            fn open_capture(
+                &mut self,
+                _preferred_name: Option<&str>,
+                _queue: Arc<crossbeam_queue::ArrayQueue<i16>>,
+            ) -> Result<io::OpenedCapture, io::VoiceIoError> {
+                std::thread::sleep(Duration::from_millis(150));
+                Err(io::VoiceIoError::TestFault("slow failure".into()))
+            }
+
+            fn open_playout(
+                &mut self,
+                _queue: Arc<crossbeam_queue::ArrayQueue<f32>>,
+            ) -> Result<io::OpenedPlayout, io::VoiceIoError> {
+                std::thread::sleep(Duration::from_millis(150));
+                Ok(io::OpenedPlayout {
+                    _stream: Box::new(DummyHandle),
+                    failed: Arc::new(AtomicBool::new(false)),
+                })
+            }
+        }
+        struct DummyHandle;
+        impl io::VoiceStreamHandle for DummyHandle {}
+
+        let mut live = LiveVoiceEngine::from_io(VoiceAudioIo::with_backend(Box::new(SlowBackend)));
+        let start = Instant::now();
+        live.refresh_input_devices();
+        live.set_mode(VoiceMode::OpenMic);
+        let out = live.pump(Instant::now(), 4);
+        assert!(out.is_empty());
+        assert!(
+            start.elapsed() < Duration::from_millis(30),
+            "LiveVoiceEngine::pump blocked for {:?}",
+            start.elapsed()
+        );
     }
 }

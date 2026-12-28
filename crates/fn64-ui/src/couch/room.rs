@@ -229,7 +229,7 @@ pub(super) fn draw_lobby(
         });
     });
     if let Some(voice) = room.voice {
-        ptt_held = draw_lobby_voice_bar(ui, voice, commands);
+        ptt_held = draw_lobby_voice_bar(ui, voice, room.phase == RoomPhase::Lobby, commands);
     }
 
     ui.add_space(16.0);
@@ -304,6 +304,7 @@ pub(super) fn paint_speaking_dot(ui: &mut Ui, speaking: bool) {
 fn draw_lobby_voice_bar(
     ui: &mut Ui,
     voice: VoiceState<'_>,
+    allow_device_refresh: bool,
     commands: &mut Vec<CouchCommand>,
 ) -> bool {
     let mut ptt_held = false;
@@ -330,11 +331,16 @@ fn draw_lobby_voice_bar(
             egui::Button::new("PTT").sense(Sense::click_and_drag()),
         );
         ptt_held = ptt.is_pointer_button_down_on() && ptt.enabled();
-        if !voice.input_devices.is_empty() {
+        if allow_device_refresh {
             let selected = voice.input_device.unwrap_or("Default mic");
+            let combo_id = ui.make_persistent_id("fn64-voice-input-device");
+            let was_open_id = combo_id.with("was_open");
+            let was_open = ui.data(|data| data.get_temp::<bool>(was_open_id).unwrap_or(false));
+            let mut is_open = false;
             egui::ComboBox::from_id_salt("fn64-voice-input-device")
                 .selected_text(selected)
                 .show_ui(ui, |ui| {
+                    is_open = true;
                     if ui
                         .selectable_label(voice.input_device.is_none(), "Default mic")
                         .clicked()
@@ -349,7 +355,15 @@ fn draw_lobby_voice_bar(
                             )));
                         }
                     }
+                    ui.separator();
+                    if ui.selectable_label(false, "Refresh microphones").clicked() {
+                        commands.push(CouchCommand::RefreshVoiceInputDevices);
+                    }
                 });
+            if is_open && !was_open {
+                commands.push(CouchCommand::RefreshVoiceInputDevices);
+            }
+            ui.data_mut(|data| data.insert_temp(was_open_id, is_open));
         }
     });
     if let Some(status) = voice.status {

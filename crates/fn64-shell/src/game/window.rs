@@ -2036,6 +2036,7 @@ impl WindowApp {
             | CouchCommand::SetPeerVoiceMuted { .. }
             | CouchCommand::SetPeerVoiceVolumePercent { .. }
             | CouchCommand::SetVoiceInputDevice(_)
+            | CouchCommand::RefreshVoiceInputDevices
             | CouchCommand::OpenRomDialog
             | CouchCommand::PathDropped(_)
             | CouchCommand::CancelLaunch

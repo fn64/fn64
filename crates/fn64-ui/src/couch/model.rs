@@ -1241,6 +1241,8 @@ pub enum CouchCommand {
     },
     /// Preferred microphone device name (`None` = system default).
     SetVoiceInputDevice(Option<String>),
+    /// Explicitly refresh the available microphone device list off-thread.
+    RefreshVoiceInputDevices,
     SendChat(String),
     SetResolution(InternalResolution),
     SetAspect(GameAspect),

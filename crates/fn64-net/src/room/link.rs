@@ -25,6 +25,16 @@ struct Connection {
     authenticated: bool,
 }
 
+/// Result of polling [`RoomLinkServer`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct LinkPoll {
+    pub commands: Vec<RoomCommand>,
+    /// True when a runner just authenticated and needs the current view.
+    pub connected: bool,
+    /// True when a previously authenticated runner link closed or errored.
+    pub disconnected: bool,
+}
+
 /// The app's end.
 pub(super) struct RoomLinkServer {
     listener: TcpListener,
@@ -47,9 +57,8 @@ impl RoomLinkServer {
         self.listener.local_addr()
     }
 
-    /// Commands received since the last call. The `bool` reports a runner that
-    /// has just connected and needs the current view.
-    pub fn poll(&mut self) -> (Vec<RoomCommand>, bool) {
+    /// Commands received since the last call, plus link connect/disconnect edges.
+    pub fn poll(&mut self) -> LinkPoll {
         let authenticated = |link: &Self| {
             link.connection
                 .as_ref()
@@ -75,18 +84,27 @@ impl RoomLinkServer {
                 Vec::new()
             }),
         };
-        (commands, authenticated(self) && !before)
+        let after = authenticated(self);
+        LinkPoll {
+            commands,
+            connected: after && !before,
+            disconnected: before && !after,
+        }
     }
 
-    pub fn show(&mut self, view: &RoomView) {
+    /// Push a view to the connected runner. Returns `true` if the authenticated
+    /// connection dropped during the write.
+    pub fn show(&mut self, view: &RoomView) -> bool {
         let Some(connection) = self.connection.as_mut().filter(|link| link.authenticated) else {
-            return;
+            return false;
         };
         let mut line = serde_json::to_vec(view).expect("a room view serializes");
         line.push(b'\n');
         if connection.write(&line).is_err() {
             self.connection = None;
+            return true;
         }
+        false
     }
 }
 
@@ -234,18 +252,18 @@ mod tests {
         let address = server.local_addr().unwrap();
         let intruder = RoomLinkClient::connect(address, &[5; 16], || {}).unwrap();
         until(|| {
-            assert_eq!(server.poll(), (vec![], false));
+            assert_eq!(server.poll(), LinkPoll::default());
             (!intruder.is_connected()).then_some(())
         });
         assert_eq!(intruder.view(), None);
 
         let runner = RoomLinkClient::connect(address, &[4; 16], || {}).unwrap();
-        until(|| server.poll().1.then_some(()));
+        until(|| server.poll().connected.then_some(()));
         let view = RoomView {
             code: "ABC234".into(),
             ..RoomView::default()
         };
-        server.show(&view);
+        assert!(!server.show(&view));
         assert_eq!(*until(|| runner.view()), view);
         let commands = [
             RoomCommand::Chat(ChatText::new("line one").unwrap()),
@@ -256,11 +274,16 @@ mod tests {
         }
         let mut received = Vec::new();
         until(|| {
-            received.extend(server.poll().0);
+            received.extend(server.poll().commands);
             (received.len() == commands.len()).then_some(())
         });
         assert_eq!(received, commands);
+        drop(runner);
+        until(|| server.poll().disconnected.then_some(()));
+
+        let runner2 = RoomLinkClient::connect(address, &[4; 16], || {}).unwrap();
+        until(|| server.poll().connected.then_some(()));
         drop(server);
-        until(|| (!runner.is_connected()).then_some(()));
+        until(|| (!runner2.is_connected()).then_some(()));
     }
 }

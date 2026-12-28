@@ -674,7 +674,7 @@ fn decode_voice_frame(mut body: &[u8]) -> Option<RoomMessage> {
     let seq = u16::from_le_bytes(take(&mut body)?);
     let timestamp_samples = u32::from_le_bytes(take(&mut body)?);
     let payload_len = usize::from(u16::from_le_bytes(take(&mut body)?));
-    if body.len() != payload_len {
+    if body.len() != payload_len || !VoiceFrame::is_valid_header(codec, flags, payload_len) {
         return None;
     }
     let frame = VoiceFrame {
@@ -684,7 +684,7 @@ fn decode_voice_frame(mut body: &[u8]) -> Option<RoomMessage> {
         timestamp_samples,
         payload: body.to_vec(),
     };
-    frame.is_valid().then_some(RoomMessage::Voice(frame))
+    Some(RoomMessage::Voice(frame))
 }
 
 /// Decode a [`ControlMessage::MatchReady`] offer.

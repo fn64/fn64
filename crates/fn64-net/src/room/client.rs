@@ -19,7 +19,7 @@ use fn64_relay_local::{
     WsRelayTransport,
 };
 use std::collections::VecDeque;
-use super::voice::{NoopVoiceHost, RelayRateBudget, VoiceHost, VoiceMode, VoiceView};
+use super::voice::{NoopVoiceHost, RelayRateBudget, VoiceCommand, VoiceHost, VoiceMode, VoiceView};
 use std::io;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -583,12 +583,22 @@ impl Supervisor {
 
     fn current_view(&self) -> RoomView {
         let mut view = self.service.view();
+        view.public_listed = self.public_lobby.as_ref().is_some_and(PublicLobbySync::is_listed);
         view.voice = self.voice_view.clone();
         view
     }
 
+    fn release_runner_ptt(&mut self, now: Instant) {
+        self.voice.apply_command(VoiceCommand::SetPushToTalk(false));
+        self.voice_view = self.voice.snapshot();
+        self.next_voice_snapshot = now + VIEW_INTERVAL;
+    }
+
     fn apply_command(&mut self, command: RoomCommand, now: Instant) {
         match command {
+            RoomCommand::Voice(VoiceCommand::RefreshInputDevices) if self.runner.is_some() => {
+                // Never run host device enumeration while a match runner is active.
+            }
             RoomCommand::Voice(voice_cmd) => {
                 self.voice.apply_command(voice_cmd);
                 self.voice_view = self.voice.snapshot();
@@ -616,16 +626,19 @@ impl Supervisor {
         self.pump_voice(now);
         if self.view_due.is_some_and(|due| now >= due) {
             self.view_due = None;
-            let mut view = self.current_view();
-            view.public_listed = self
-                .public_lobby
-                .as_ref()
-                .is_some_and(PublicLobbySync::is_listed);
+            let view = self.current_view();
             self.last_published_listed = view.public_listed;
-            if let Some(runner) = &mut self.runner {
-                runner.link.show(&view);
+            let link_dropped = self
+                .runner
+                .as_mut()
+                .is_some_and(|runner| runner.link.show(&view));
+            if link_dropped {
+                self.release_runner_ptt(now);
+                let updated = self.current_view();
+                publish(updated);
+            } else {
+                publish(view);
             }
-            publish(view);
         }
     }
 
@@ -856,10 +869,13 @@ impl Supervisor {
         let Some(runner) = &mut self.runner else {
             return;
         };
-        let (commands, connected) = runner.link.poll();
-        let mut changed = connected || !commands.is_empty();
-        for command in commands {
+        let poll = runner.link.poll();
+        let mut changed = poll.connected || poll.disconnected || !poll.commands.is_empty();
+        for command in poll.commands {
             self.apply_command(command, now);
+        }
+        if poll.disconnected {
+            self.release_runner_ptt(now);
         }
         let Some(runner) = &mut self.runner else {
             return;
@@ -894,6 +910,7 @@ impl Supervisor {
             }
             self.runner = None;
             self.games.runner_exited();
+            self.release_runner_ptt(now);
             changed = true;
         } else if runner.stop_by.is_some_and(|deadline| now >= deadline) {
             let _ = runner.child.kill();
@@ -1027,6 +1044,7 @@ impl Supervisor {
         // The previous match's runner must be gone before its folder is reused.
         if self.runner.take().is_some() {
             self.games.runner_exited();
+            self.release_runner_ptt(Instant::now());
         }
         let port = RunnerPort::bind(&plan)?;
         let link = RoomLinkServer::bind(&plan.id)?;

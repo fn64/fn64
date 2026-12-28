@@ -2580,6 +2580,16 @@ fn lobby_voice_bar_and_per_peer_controls_emit_typed_voice_commands() {
         home_frame(&mut ui, &snap).commands,
         [CouchCommand::SetPushToTalk(false)]
     );
+
+    // Opening the lobby microphone selector triggers a single explicit refresh.
+    let frame = home_frame(&mut ui, &snap);
+    click(&mut ui, &frame, "Default mic");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::RefreshVoiceInputDevices]
+    );
+    // Subsequent frames while the dropdown stays open must not spam refreshes.
+    assert!(home_frame(&mut ui, &snap).commands.is_empty());
 }
 
 #[test]

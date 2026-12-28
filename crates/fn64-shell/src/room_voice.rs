@@ -77,6 +77,7 @@ impl VoiceHost for ShellVoiceHost {
                     .set_peer_volume(member.0, f32::from(volume_pct.min(200)) / 100.0);
             }
             VoiceCommand::SetInputDevice(device) => self.live.set_input_device(device),
+            VoiceCommand::RefreshInputDevices => self.live.refresh_input_devices(),
         }
     }
 

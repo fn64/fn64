@@ -13,8 +13,9 @@ pub const VOICE_FLAG_END_OF_TALKSPURT: u8 = 0x01;
 /// Maximum outbound voice packets per second (20 ms cadence = 50 pkt/s).
 pub const VOICE_MAX_PACKETS_PER_SEC: usize = 50;
 /// Safe outbound relay budget for voice admission (leaving headroom below
-/// `infra/fn64-relay`'s `MAX_MSGS_PER_SEC = 240` for lockstep & control frames).
-pub const RELAY_VOICE_SAFE_BUDGET_PER_SEC: usize = 220;
+/// `infra/fn64-relay`'s `MAX_MSGS_PER_SEC = 240` for lockstep & control frames
+/// even during match-start bursts).
+pub const RELAY_VOICE_SAFE_BUDGET_PER_SEC: usize = 190;
 /// Exact payload size for 20 ms 16 kHz wideband mono IMA-ADPCM.
 pub const IMA_ADPCM_16K_MONO_PAYLOAD_BYTES: usize = 164;
 
@@ -59,17 +60,21 @@ impl VoiceFrame {
         (self.flags & VOICE_FLAG_END_OF_TALKSPURT) != 0
     }
 
-    pub fn is_valid(&self) -> bool {
-        if (self.flags & !VOICE_FLAG_END_OF_TALKSPURT) != 0 {
+    pub const fn is_valid_header(codec: VoiceCodecId, flags: u8, payload_len: usize) -> bool {
+        if (flags & !VOICE_FLAG_END_OF_TALKSPURT) != 0 {
             return false;
         }
-        if self.is_end_of_talkspurt() {
-            self.payload.is_empty()
+        if (flags & VOICE_FLAG_END_OF_TALKSPURT) != 0 {
+            payload_len == 0
         } else {
-            !self.payload.is_empty()
-                && self.payload.len() <= MAX_VOICE_PAYLOAD_BYTES
-                && self.payload.len() == self.codec.expected_payload_bytes()
+            payload_len > 0
+                && payload_len <= MAX_VOICE_PAYLOAD_BYTES
+                && payload_len == codec.expected_payload_bytes()
         }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        Self::is_valid_header(self.codec, self.flags, self.payload.len())
     }
 }
 
@@ -96,6 +101,8 @@ pub enum VoiceCommand {
     SetPeerVolumePercent { member: MemberId, volume_pct: u16 },
     /// Preferred capture device name (`None` = system default).
     SetInputDevice(Option<String>),
+    /// Explicitly refresh the list of host capture devices off-thread.
+    RefreshInputDevices,
 }
 
 /// Per-peer voice indicators & local mix settings published in [`VoiceView`].
@@ -245,6 +252,7 @@ impl VoiceHost for NoopVoiceHost {
             VoiceCommand::SetInputDevice(device) => {
                 self.view.input_device = device;
             }
+            VoiceCommand::RefreshInputDevices => {}
         }
     }
 
@@ -337,7 +345,7 @@ mod tests {
         // After 1 second window rolls over, voice is admitted again — unless
         // priority lockstep frames already consumed the safe budget.
         let later = start + Duration::from_secs(2);
-        for _ in 0..200 {
+        for _ in 0..170 {
             budget.record_priority_send(later);
         }
         let mut admitted_under_load = 0;
@@ -346,6 +354,6 @@ mod tests {
                 admitted_under_load += 1;
             }
         }
-        assert_eq!(admitted_under_load, RELAY_VOICE_SAFE_BUDGET_PER_SEC - 200);
+        assert_eq!(admitted_under_load, RELAY_VOICE_SAFE_BUDGET_PER_SEC - 170);
     }
 }

@@ -795,20 +795,26 @@ room voice without redeploying):
   builds stay zero-C across macOS, Linux, Windows MSVC, and Android.
 - **Rate budget & lockstep priority:** Outbound voice frames are broadcast (`dest = 0xFF`, 1 relay
   message per 20 ms regardless of room size) and capped at 50 pkt/s inside a sliding 1-second
-  `RelayRateBudget` (`<= 220` total outbound messages/s, reserving headroom below the relay's
-  `MAX_MSGS_PER_SEC = 240` cutoff). Excess voice packets are dropped best-effort and never block or
-  delay lockstep inputs or control messages.
+  `RelayRateBudget` (`<= 190` total outbound messages/s, reserving headroom below the relay's
+  `MAX_MSGS_PER_SEC = 240` cutoff even during match-start bursts). Excess voice packets are dropped
+  best-effort and never block or delay lockstep inputs or control messages.
 - **Privacy & controls:** Capture defaults strictly to `VoiceMode::Muted` on room join — no host
   microphone stream is opened until the player unmutes into `PushToTalk` or `OpenMic` (RMS VAD gate
   with hysteresis and 240 ms hangover). `Deafen` silences all incoming peers and forces outbound
-  capture off. Per-peer mute, per-peer volume (`0%..=200%`), input device selection, and live
-  speaking indicators are available in both the Multiplayer lobby and the in-game Couch Drawer (over
-  `RoomLink`).
+  capture off. If a runner process exits, crashes, or drops its `RoomLink` while holding
+  Push-to-Talk, the room supervisor immediately releases Push-to-Talk so the mic cannot stay stuck
+  open. Per-peer mute, per-peer volume (`0%..=200%`), on-demand input device refresh/selection, and
+  live speaking indicators are available in both the Multiplayer lobby and the in-game Couch Drawer
+  (over `RoomLink`).
 - **Zero simulation coupling:** Voice capture, per-peer jitter buffering (2-frame / 40 ms prime,
   6-frame drop-oldest burst cap, smooth fade-to-silence concealment), mixing, and its dedicated
-  `cpal` playback stream run on the home window's `RoomClient` thread — completely off the guest
-  emulation/lockstep thread and separate from the game audio `CpalBackend` and its underrun
-  counters. Machines without a microphone or output device degrade cleanly with a status note.
+  `cpal` playback stream run off the guest emulation/lockstep thread and separate from the game
+  audio `CpalBackend` and its underrun counters. All blocking `cpal` device enumeration and stream
+  open/reopen calls run on a dedicated `fn64-voice-io` background worker thread with exponential
+  reopen backoff (`250 ms` to `5 s`) and zero-allocation real-time audio callbacks, so audio device
+  probing never stalls lockstep relay. Device enumeration runs only on explicit user/UI refresh in
+  the lobby, never periodically while muted or during a match. Machines without a microphone or
+  output device degrade cleanly with a status note.
 
 ### Room evidence
 

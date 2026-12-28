@@ -9,8 +9,9 @@ use fn64_audio::voice::{
 };
 use fn64_net::room::{
     BootSave, GameHost, GameRef, GameTitle, Hex, Invite, MatchPhase, MemberId, RomStatus,
-    RoomClient, RoomCommand, RoomConfig, RoomTarget, RoomView, RunnerSpec, SaveKind, Seat,
-    VoiceCodecId, VoiceCommand, VoiceFrame, VoiceHost, VoiceMode, VoicePeerView, VoiceView,
+    RoomClient, RoomCommand, RoomConfig, RoomLinkClient, RoomTarget, RoomView, RunnerSpec,
+    SaveKind, Seat, VoiceCodecId, VoiceCommand, VoiceFrame, VoiceHost, VoiceMode, VoicePeerView,
+    VoiceView,
 };
 use fn64_net::{SaveTypeMode, SemanticIdentity};
 use fn64_relay_local::{LocalRelayServer, RelayConfig};
@@ -157,7 +158,7 @@ impl VoiceHost for SyntheticVoiceHost {
                 self.engine
                     .set_peer_volume(member.0, f32::from(volume_pct.min(200)) / 100.0);
             }
-            VoiceCommand::SetInputDevice(_) => {}
+            VoiceCommand::SetInputDevice(_) | VoiceCommand::RefreshInputDevices => {}
         }
     }
 
@@ -733,4 +734,206 @@ fn four_peers_voice_mute_deafen_and_concurrent_lockstep_zero_desync() {
     }
     assert!(clients.iter().all(|c| c.view().is_open()));
     assert!(clients.iter().all(|c| c.view().outcome.is_none()));
+}
+
+// --- Runner disconnect / crash PTT release loopback test -------------------
+
+const PTT_RUNNER_JOB: &str = "ROOM_VOICE_PTT_DISCONNECT_JOB";
+
+#[derive(Serialize, Deserialize)]
+struct PttDisconnectJob {
+    session_hex: String,
+    room_link: String,
+    drop_link_flag: PathBuf,
+    rehold_flag: PathBuf,
+}
+
+#[test]
+#[ignore = "runner process started by runner_disconnect_and_crash_releases_stuck_push_to_talk"]
+fn ptt_disconnect_fake_runner() {
+    let job: PttDisconnectJob =
+        serde_json::from_str(&std::env::var(PTT_RUNNER_JOB).expect("ptt runner env")).unwrap();
+    let session: [u8; 16] = fn64_net::parse_hex(&job.session_hex).unwrap();
+    let addr = job.room_link.parse().unwrap();
+
+    // Phase 1: hold PTT over RoomLink, then drop the RoomLink TCP socket without
+    // sending SetPushToTalk(false) while this runner process remains alive.
+    let link = RoomLinkClient::connect(addr, &session, || {}).unwrap();
+    link.send(&RoomCommand::Voice(VoiceCommand::SetPushToTalk(true)))
+        .unwrap();
+    let deadline = Instant::now() + SOON;
+    while !job.drop_link_flag.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(link);
+
+    // Phase 2: reconnect RoomLink, hold PTT again, and stay alive until the
+    // test parent abruptly kills this process without sending a PTT release.
+    while !job.rehold_flag.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _link2 = RoomLinkClient::connect(addr, &session, || {}).unwrap();
+    _link2
+        .send(&RoomCommand::Voice(VoiceCommand::SetPushToTalk(true)))
+        .unwrap();
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+struct PttDisconnectGames {
+    drop_link_flag: PathBuf,
+    rehold_flag: PathBuf,
+    child_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl GameHost for PttDisconnectGames {
+    fn boot_saves(&mut self, _rom_sha256: [u8; 32]) -> std::io::Result<Vec<BootSave>> {
+        Ok(vec![
+            BootSave::new(SaveKind::Cartridge, vec![1u8; 512]).expect("512B eeprom"),
+        ])
+    }
+
+    fn launch(&mut self, spec: &RunnerSpec) -> std::io::Result<Child> {
+        let job = PttDisconnectJob {
+            session_hex: fn64_net::hex(&spec.plan.id.0),
+            room_link: spec.room_link.to_string(),
+            drop_link_flag: self.drop_link_flag.clone(),
+            rehold_flag: self.rehold_flag.clone(),
+        };
+        let child = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "ptt_disconnect_fake_runner",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(PTT_RUNNER_JOB, serde_json::to_string(&job)?)
+            .stdout(Stdio::null())
+            .spawn()?;
+        *self.child_pid.lock().unwrap() = Some(child.id());
+        Ok(child)
+    }
+}
+
+fn kill_child(pid: u32) {
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("taskkill");
+        c.args(["/F", "/PID"]);
+        c
+    } else {
+        let mut c = Command::new("kill");
+        c.arg("-9");
+        c
+    };
+    assert!(cmd.arg(pid.to_string()).status().unwrap().success());
+}
+
+#[test]
+fn runner_disconnect_and_crash_releases_stuck_push_to_talk() {
+    let relay =
+        LocalRelayServer::bind("127.0.0.1:0".parse().unwrap(), RelayConfig::default()).unwrap();
+    let url = relay.ws_base_url();
+    let dir = tempfile::tempdir().unwrap();
+    let drop_link_flag = dir.path().join("drop_link");
+    let rehold_flag = dir.path().join("rehold");
+    let host_pid = Arc::new(Mutex::new(None));
+
+    let (voice_a, probe_a) = SyntheticVoiceHost::pair();
+    let (voice_b, probe_b) = SyntheticVoiceHost::pair();
+
+    let host = RoomClient::open_with_voice(
+        RoomConfig {
+            relay_url: url.clone(),
+            target: RoomTarget::Create { private: false, public_listing: None },
+            name: None,
+        },
+        Box::new(PttDisconnectGames {
+            drop_link_flag: drop_link_flag.clone(),
+            rehold_flag: rehold_flag.clone(),
+            child_pid: Arc::clone(&host_pid),
+        }),
+        Box::new(voice_a),
+        || {},
+    )
+    .unwrap();
+    until("host open", SOON, || host.view().is_open());
+
+    let invite = Invite::parse(&host.view().invite).unwrap();
+    let guest = RoomClient::open_with_voice(
+        RoomConfig {
+            relay_url: url,
+            target: RoomTarget::Join(invite),
+            name: None,
+        },
+        Box::new(NoopGames),
+        Box::new(voice_b),
+        || {},
+    )
+    .unwrap();
+    until("2 members in room", SOON, || {
+        host.view().members.len() == 2 && guest.view().members.len() == 2
+    });
+
+    // Put host in PushToTalk mode with an active 440 Hz tone.
+    probe_a.set_tone_hz(Some(440.0));
+    host.command(RoomCommand::Voice(VoiceCommand::SetMode(
+        VoiceMode::PushToTalk,
+    )));
+    until("host in PushToTalk", SOON, || {
+        host.view().voice.mode == VoiceMode::PushToTalk
+    });
+
+    // Launch a match so host spawns `ptt_disconnect_fake_runner`.
+    host.command(RoomCommand::SelectGame(GameRef {
+        rom_sha256: Hex(ROM),
+        title: GameTitle::new("PTT Disconnect Test").unwrap(),
+        game_code: Hex([0; 4]),
+    }));
+    until("game announced", SOON, || guest.view().game.is_some());
+    host.set_rom_status(ROM, RomStatus::HasGame);
+    guest.set_rom_status(ROM, RomStatus::HasGame);
+    until("host ready to start", SOON, || {
+        host.view().start_block.is_none()
+    });
+    host.command(RoomCommand::StartMatch);
+
+    // Phase 1: runner holds PTT over RoomLink -> peer B hears host speaking.
+    until("runner holds PTT and peer B hears host", SOON, || {
+        host.view().voice.ptt_active && guest.view().is_speaking(MemberId::HOST)
+    });
+
+    // Drop the RoomLink connection WITHOUT sending SetPushToTalk(false).
+    std::fs::write(&drop_link_flag, b"1").unwrap();
+    until("RoomLink disconnect clears PTT and speaking", SOON, || {
+        !host.view().voice.ptt_active && !guest.view().is_speaking(MemberId::HOST)
+    });
+    let packets_after_link_drop = probe_a.outbound_packets();
+    std::thread::sleep(Duration::from_millis(140));
+    assert_eq!(
+        probe_a.outbound_packets(),
+        packets_after_link_drop,
+        "outbound voice packets must stop immediately after RoomLink disconnect"
+    );
+
+    // Phase 2: runner reconnects RoomLink and holds PTT again -> peer B hears host.
+    std::fs::write(&rehold_flag, b"1").unwrap();
+    until("runner re-holds PTT", SOON, || {
+        host.view().voice.ptt_active && guest.view().is_speaking(MemberId::HOST)
+    });
+    assert!(probe_b.inbound_packets() > 0);
+
+    // Abruptly kill the runner process WITHOUT sending SetPushToTalk(false).
+    let pid = host_pid.lock().unwrap().expect("runner spawned");
+    kill_child(pid);
+    until("runner crash clears PTT and speaking", SOON, || {
+        !host.view().voice.ptt_active && !guest.view().is_speaking(MemberId::HOST)
+    });
+    let packets_after_crash = probe_a.outbound_packets();
+    std::thread::sleep(Duration::from_millis(140));
+    assert_eq!(
+        probe_a.outbound_packets(),
+        packets_after_crash,
+        "outbound voice packets must stop immediately after runner crash"
+    );
 }
