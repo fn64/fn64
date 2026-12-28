@@ -1,0 +1,43 @@
+[package]
+name = "fn64-android-poc"
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Standalone Android ARM64 POC host (winit + wgpu Vulkan + cpal AAudio + fn64-session)."
+
+# Standalone workspace: keeps Android-specific host crates and dynamic-mapped
+# feature unification isolated from the root desktop workspace.
+[workspace]
+resolver = "2"
+
+[lib]
+name = "fn64_android_poc"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+fn64-abi = { path = "../../crates/fn64-abi", features = ["recomp-rs", "dynamic-mapped-runtime"] }
+fn64-audio = { path = "../../crates/fn64-audio" }
+fn64-cpu-runtime = { path = "../../crates/fn64-cpu-runtime", default-features = false, features = ["dynamic-mapped-runtime"] }
+fn64-render = { path = "../../crates/fn64-render" }
+fn64-render-wgpu = { path = "../../crates/fn64-render-wgpu" }
+fn64-runtime = { path = "../../crates/fn64-runtime" }
+fn64-session = { path = "../../crates/fn64-session" }
+log = "0.4"
+pollster = "0.3"
+wgpu = { version = "=30.0.0", default-features = false, features = ["vulkan", "wgsl"] }
+winit = "0.30"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+libc = "0.2"
+winit = { version = "0.30", features = ["android-native-activity"] }
+
+[patch.crates-io]
+wgpu-hal = { path = "../../vendor/wgpu-hal-30.0.0" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false

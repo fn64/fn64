@@ -183,9 +183,98 @@ pub struct RdramOwner {
 static LIVE_RDRAM: std::sync::Mutex<Vec<(std::ops::Range<usize>, std::thread::ThreadId)>> =
     std::sync::Mutex::new(Vec::new());
 
-thread_local! {
-    static LOCAL_RDRAM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+struct HostHookCells {
+    local_rdram: std::cell::Cell<Option<usize>>,
+    host_lookup: std::cell::Cell<Option<HostLookup>>,
+    host_pause: std::cell::Cell<Option<HostPause>>,
+    host_section_resident: std::cell::Cell<Option<HostSectionResident>>,
+    mmio_read: std::cell::Cell<Option<MmioRead>>,
+    mi_repeat: std::cell::Cell<Option<MiRepeat>>,
+    mmio_write: std::cell::Cell<Option<MmioWrite>>,
+    rcp_interrupt_line: std::cell::Cell<Option<RcpInterruptLine>>,
+    held_thread_switch: std::cell::Cell<Option<HeldThreadSwitch>>,
+    unsupported_observer: std::cell::Cell<Option<UnsupportedObserver>>,
+    function_entry_observer: std::cell::Cell<Option<FunctionEntryObserver>>,
+    exception_return_observer: std::cell::Cell<Option<ExceptionReturnObserver>>,
 }
+
+impl HostHookCells {
+    const fn new() -> Self {
+        Self {
+            local_rdram: std::cell::Cell::new(None),
+            host_lookup: std::cell::Cell::new(None),
+            host_pause: std::cell::Cell::new(None),
+            host_section_resident: std::cell::Cell::new(None),
+            mmio_read: std::cell::Cell::new(None),
+            mi_repeat: std::cell::Cell::new(None),
+            mmio_write: std::cell::Cell::new(None),
+            rcp_interrupt_line: std::cell::Cell::new(None),
+            held_thread_switch: std::cell::Cell::new(None),
+            unsupported_observer: std::cell::Cell::new(None),
+            function_entry_observer: std::cell::Cell::new(None),
+            exception_return_observer: std::cell::Cell::new(None),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HostHookCell<T: Copy + 'static>(fn(&HostHookCells) -> &std::cell::Cell<T>);
+
+#[allow(dead_code)]
+impl<T: Copy + 'static> HostHookCell<T> {
+    #[inline]
+    fn get(&self) -> T {
+        HOST_HOOKS.with(|hooks| (self.0)(hooks).get())
+    }
+
+    #[inline]
+    fn set(&self, value: T) {
+        HOST_HOOKS.with(|hooks| (self.0)(hooks).set(value));
+    }
+
+    #[inline]
+    fn replace(&self, value: T) -> T {
+        HOST_HOOKS.with(|hooks| (self.0)(hooks).replace(value))
+    }
+
+    #[inline]
+    fn with<R>(&self, f: impl FnOnce(&std::cell::Cell<T>) -> R) -> R {
+        HOST_HOOKS.with(|hooks| f((self.0)(hooks)))
+    }
+
+    #[inline]
+    fn try_with<R>(
+        &self,
+        f: impl FnOnce(&std::cell::Cell<T>) -> R,
+    ) -> Result<R, std::thread::AccessError> {
+        HOST_HOOKS.try_with(|hooks| f((self.0)(hooks)))
+    }
+}
+
+thread_local! {
+    /// Packs the per-thread runtime host hook pointers into one TLS slot so
+    /// Android Bionic's 128-key `pthread_key_t` limit is not exhausted.
+    static HOST_HOOKS: HostHookCells = const { HostHookCells::new() };
+}
+
+static LOCAL_RDRAM: HostHookCell<Option<usize>> = HostHookCell(|h| &h.local_rdram);
+static HOST_LOOKUP: HostHookCell<Option<HostLookup>> = HostHookCell(|h| &h.host_lookup);
+static HOST_PAUSE: HostHookCell<Option<HostPause>> = HostHookCell(|h| &h.host_pause);
+static HOST_SECTION_RESIDENT: HostHookCell<Option<HostSectionResident>> =
+    HostHookCell(|h| &h.host_section_resident);
+static MMIO_READ: HostHookCell<Option<MmioRead>> = HostHookCell(|h| &h.mmio_read);
+static MI_REPEAT: HostHookCell<Option<MiRepeat>> = HostHookCell(|h| &h.mi_repeat);
+static MMIO_WRITE: HostHookCell<Option<MmioWrite>> = HostHookCell(|h| &h.mmio_write);
+static RCP_INTERRUPT_LINE: HostHookCell<Option<RcpInterruptLine>> =
+    HostHookCell(|h| &h.rcp_interrupt_line);
+static HELD_THREAD_SWITCH: HostHookCell<Option<HeldThreadSwitch>> =
+    HostHookCell(|h| &h.held_thread_switch);
+static UNSUPPORTED_OBSERVER: HostHookCell<Option<UnsupportedObserver>> =
+    HostHookCell(|h| &h.unsupported_observer);
+static FUNCTION_ENTRY_OBSERVER: HostHookCell<Option<FunctionEntryObserver>> =
+    HostHookCell(|h| &h.function_entry_observer);
+static EXCEPTION_RETURN_OBSERVER: HostHookCell<Option<ExceptionReturnObserver>> =
+    HostHookCell(|h| &h.exception_return_observer);
 
 impl RdramOwner {
     pub fn register(base: *const u8, len: usize) -> Self {
@@ -610,38 +699,6 @@ impl GuestWriteState {
 }
 
 thread_local! {
-    /// Recompiled execution is single-threaded by design (`docs/DESIGN.md` section
-    /// 2), so the override belongs to the executing host thread. A
-    /// thread-local `Cell` also lets tests install an isolated resolver
-    /// without unsafe global mutation or cross-test serialization.
-    static HOST_LOOKUP: std::cell::Cell<Option<HostLookup>> = const {
-        std::cell::Cell::new(None)
-    };
-    static HOST_PAUSE: std::cell::Cell<Option<HostPause>> = const {
-        std::cell::Cell::new(None)
-    };
-    static HOST_SECTION_RESIDENT: std::cell::Cell<Option<HostSectionResident>> = const {
-        std::cell::Cell::new(None)
-    };
-    static MMIO_READ: std::cell::Cell<Option<MmioRead>> = const {
-        std::cell::Cell::new(None)
-    };
-    static MI_REPEAT: std::cell::Cell<Option<MiRepeat>> = const { std::cell::Cell::new(None) };
-    static MMIO_WRITE: std::cell::Cell<Option<MmioWrite>> = const {
-        std::cell::Cell::new(None)
-    };
-    static RCP_INTERRUPT_LINE: std::cell::Cell<Option<RcpInterruptLine>> = const {
-        std::cell::Cell::new(None)
-    };
-    static HELD_THREAD_SWITCH: std::cell::Cell<Option<HeldThreadSwitch>> = const {
-        std::cell::Cell::new(None)
-    };
-    static UNSUPPORTED_OBSERVER: std::cell::Cell<Option<UnsupportedObserver>> = const {
-        std::cell::Cell::new(None)
-    };
-    static FUNCTION_ENTRY_OBSERVER: std::cell::Cell<Option<FunctionEntryObserver>> = const {
-        std::cell::Cell::new(None)
-    };
     static EXECUTION: ExecutionState = const {
         ExecutionState {
             retired_before_turn: std::cell::Cell::new(0),
@@ -1103,10 +1160,7 @@ pub fn set_rcp_interrupt_line(probe: Option<RcpInterruptLine>) -> Option<RcpInte
 /// Called after an ERET took effect, with the context it left and its target.
 pub type ExceptionReturnObserver = fn(&super::RecompContext, u32);
 
-thread_local! {
-    static EXCEPTION_RETURN_OBSERVER: std::cell::Cell<Option<ExceptionReturnObserver>> =
-        const { std::cell::Cell::new(None) };
-}
+
 
 /// Install (or clear) the current thread's ERET observer.
 pub fn set_exception_return_observer(observer: Option<ExceptionReturnObserver>) {

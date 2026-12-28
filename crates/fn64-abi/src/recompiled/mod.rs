@@ -59,64 +59,130 @@ enum ExecutableActivation {
 
 mod ranges;
 use ranges::ExecutableRanges;
-thread_local! {
-    static PENDING_EXECUTABLE_WRITES: RefCell<Vec<(u32, u32)>> = const {
-        RefCell::new(Vec::new())
-    };
-    static PENDING_ATTRIBUTED_EXECUTABLE_WRITES: RefCell<Vec<GuestWriteEvent>> = const {
-        RefCell::new(Vec::new())
-    };
-    static SCRATCH_EXECUTABLE_WRITES: RefCell<Vec<(u32, u32)>> = const {
-        RefCell::new(Vec::new())
-    };
-    static SCRATCH_ATTRIBUTED_EXECUTABLE_WRITES: RefCell<Vec<GuestWriteEvent>> = const {
-        RefCell::new(Vec::new())
-    };
-    static EXECUTABLE_WRITE_RANGES: RefCell<ExecutableRanges> = const {
-        RefCell::new(ExecutableRanges::new())
-    };
-    /// Backing of the adopted native overlays. A write there ends no block.
-    static NATIVE_IMAGE_RANGES: RefCell<ExecutableRanges> = const {
-        RefCell::new(ExecutableRanges::new())
-    };
-    /// Per-4-byte-word bitmap of dynamically executed RDRAM instruction words
-    /// (8 MiB / 4 bytes / 64 bits = 32,768 u64s), allocated lazily only when
-    /// dynamic execution retires an instruction. Keeps data-only enforcement
-    /// sound on the dynamic-mapped lane where only the entry word is static.
+struct RecompiledTls {
+    pending_executable_writes: RefCell<Vec<(u32, u32)>>,
+    pending_attributed_executable_writes: RefCell<Vec<GuestWriteEvent>>,
+    scratch_executable_writes: RefCell<Vec<(u32, u32)>>,
+    scratch_attributed_executable_writes: RefCell<Vec<GuestWriteEvent>>,
+    executable_write_ranges: RefCell<ExecutableRanges>,
+    native_image_ranges: RefCell<ExecutableRanges>,
     #[cfg(feature = "dynamic-mapped-runtime")]
-    static DYNAMIC_EXECUTED_WORDS: RefCell<Option<Box<[u64; DYNAMIC_EXECUTED_WORD_SLOTS]>>> =
-        const { RefCell::new(None) };
-    static FUNCTION_LANE_ARTIFACT_IDENTITY: std::cell::Cell<Option<ProgramArtifactIdentity>> =
-        const { std::cell::Cell::new(None) };
-    static FUNCTION_LANE_ENTRY_OBSERVATION_SCHEMA:
-        std::cell::Cell<Option<FunctionEntryObservationSchema>> =
-        const { std::cell::Cell::new(None) };
-    static FUNCTION_EXECUTION_DESTINATIONS:
-        RefCell<VecDeque<FunctionExecutionDestinationObservation>> = const {
-        RefCell::new(VecDeque::new())
-    };
-    static FUNCTION_EXECUTION_DESTINATION_HISTORY_LIMIT: Cell<Option<NonZeroUsize>> = const {
-        Cell::new(None)
-    };
-    static FUNCTION_EXECUTION_DESTINATION_HISTORY_ENABLED: Cell<bool> = const { Cell::new(true) };
-    static BLOCK_HOST_BOUNDARIES: RefCell<VecDeque<BlockHostBoundaryObservation>> = const {
-        RefCell::new(VecDeque::new())
-    };
-    static BLOCK_HOST_BOUNDARY_HISTORY_LIMIT: Cell<Option<NonZeroUsize>> = const {
-        Cell::new(None)
-    };
-    static BLOCK_HOST_BOUNDARY_HISTORY_ENABLED: Cell<bool> = const { Cell::new(true) };
+    dynamic_executed_words: RefCell<Option<Box<[u64; DYNAMIC_EXECUTED_WORD_SLOTS]>>>,
+    function_lane_artifact_identity: std::cell::Cell<Option<ProgramArtifactIdentity>>,
+    function_lane_entry_observation_schema: std::cell::Cell<Option<FunctionEntryObservationSchema>>,
+    function_execution_destinations: RefCell<VecDeque<FunctionExecutionDestinationObservation>>,
+    function_execution_destination_history_limit: Cell<Option<NonZeroUsize>>,
+    function_execution_destination_history_enabled: Cell<bool>,
+    block_host_boundaries: RefCell<VecDeque<BlockHostBoundaryObservation>>,
+    block_host_boundary_history_limit: Cell<Option<NonZeroUsize>>,
+    block_host_boundary_history_enabled: Cell<bool>,
     #[cfg(feature = "dynamic-mapped-runtime")]
-    static DYNAMIC_EXECUTION_TELEMETRY_ENABLED: Cell<bool> =
-        const { Cell::new(DYNAMIC_EXECUTION_TELEMETRY_DEFAULT) };
-    static EXECUTABLE_MUTATION_JOURNAL_EVIDENCE_ENABLED: Cell<bool> = const { Cell::new(true) };
-    static CPU_INSTRUCTION_STORE_TRACE: RefCell<Option<CpuInstructionStoreTraceV1>> = const {
-        RefCell::new(None)
-    };
-    static RDP_RENDERER_WRITER_TRACE: RefCell<Option<RdpRendererWriterTraceV1>> = const {
-        RefCell::new(None)
-    };
+    dynamic_execution_telemetry_enabled: Cell<bool>,
+    executable_mutation_journal_evidence_enabled: Cell<bool>,
+    cpu_instruction_store_trace: RefCell<Option<CpuInstructionStoreTraceV1>>,
+    rdp_renderer_writer_trace: RefCell<Option<RdpRendererWriterTraceV1>>,
 }
+
+impl RecompiledTls {
+    const fn new() -> Self {
+        Self {
+            pending_executable_writes: RefCell::new(Vec::new()),
+            pending_attributed_executable_writes: RefCell::new(Vec::new()),
+            scratch_executable_writes: RefCell::new(Vec::new()),
+            scratch_attributed_executable_writes: RefCell::new(Vec::new()),
+            executable_write_ranges: RefCell::new(ExecutableRanges::new()),
+            native_image_ranges: RefCell::new(ExecutableRanges::new()),
+            #[cfg(feature = "dynamic-mapped-runtime")]
+            dynamic_executed_words: RefCell::new(None),
+            function_lane_artifact_identity: std::cell::Cell::new(None),
+            function_lane_entry_observation_schema: std::cell::Cell::new(None),
+            function_execution_destinations: RefCell::new(VecDeque::new()),
+            function_execution_destination_history_limit: Cell::new(None),
+            function_execution_destination_history_enabled: Cell::new(true),
+            block_host_boundaries: RefCell::new(VecDeque::new()),
+            block_host_boundary_history_limit: Cell::new(None),
+            block_host_boundary_history_enabled: Cell::new(true),
+            #[cfg(feature = "dynamic-mapped-runtime")]
+            dynamic_execution_telemetry_enabled: Cell::new(DYNAMIC_EXECUTION_TELEMETRY_DEFAULT),
+            executable_mutation_journal_evidence_enabled: Cell::new(true),
+            cpu_instruction_store_trace: RefCell::new(None),
+            rdp_renderer_writer_trace: RefCell::new(None),
+        }
+    }
+}
+
+struct RecompiledTlsSlot<T: 'static>(fn(&RecompiledTls) -> &T);
+
+impl<T: 'static> RecompiledTlsSlot<T> {
+    #[inline]
+    fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        RECOMPILED_TLS.with(|tls| f((self.0)(tls)))
+    }
+}
+
+#[allow(dead_code)]
+impl<T: Copy + 'static> RecompiledTlsSlot<Cell<T>> {
+    #[inline]
+    fn get(&self) -> T {
+        RECOMPILED_TLS.with(|tls| (self.0)(tls).get())
+    }
+
+    #[inline]
+    fn set(&self, value: T) {
+        RECOMPILED_TLS.with(|tls| (self.0)(tls).set(value));
+    }
+}
+
+thread_local! {
+    /// Packs this module's thread-local state into one TLS key to stay well
+    /// under Android Bionic's 128-key `pthread_key_t` limit.
+    static RECOMPILED_TLS: RecompiledTls = const { RecompiledTls::new() };
+}
+
+static PENDING_EXECUTABLE_WRITES: RecompiledTlsSlot<RefCell<Vec<(u32, u32)>>> =
+    RecompiledTlsSlot(|t| &t.pending_executable_writes);
+static PENDING_ATTRIBUTED_EXECUTABLE_WRITES: RecompiledTlsSlot<RefCell<Vec<GuestWriteEvent>>> =
+    RecompiledTlsSlot(|t| &t.pending_attributed_executable_writes);
+static SCRATCH_EXECUTABLE_WRITES: RecompiledTlsSlot<RefCell<Vec<(u32, u32)>>> =
+    RecompiledTlsSlot(|t| &t.scratch_executable_writes);
+static SCRATCH_ATTRIBUTED_EXECUTABLE_WRITES: RecompiledTlsSlot<RefCell<Vec<GuestWriteEvent>>> =
+    RecompiledTlsSlot(|t| &t.scratch_attributed_executable_writes);
+static EXECUTABLE_WRITE_RANGES: RecompiledTlsSlot<RefCell<ExecutableRanges>> =
+    RecompiledTlsSlot(|t| &t.executable_write_ranges);
+static NATIVE_IMAGE_RANGES: RecompiledTlsSlot<RefCell<ExecutableRanges>> =
+    RecompiledTlsSlot(|t| &t.native_image_ranges);
+#[cfg(feature = "dynamic-mapped-runtime")]
+static DYNAMIC_EXECUTED_WORDS: RecompiledTlsSlot<
+    RefCell<Option<Box<[u64; DYNAMIC_EXECUTED_WORD_SLOTS]>>>,
+> = RecompiledTlsSlot(|t| &t.dynamic_executed_words);
+static FUNCTION_LANE_ARTIFACT_IDENTITY: RecompiledTlsSlot<
+    std::cell::Cell<Option<ProgramArtifactIdentity>>,
+> = RecompiledTlsSlot(|t| &t.function_lane_artifact_identity);
+static FUNCTION_LANE_ENTRY_OBSERVATION_SCHEMA: RecompiledTlsSlot<
+    std::cell::Cell<Option<FunctionEntryObservationSchema>>,
+> = RecompiledTlsSlot(|t| &t.function_lane_entry_observation_schema);
+static FUNCTION_EXECUTION_DESTINATIONS: RecompiledTlsSlot<
+    RefCell<VecDeque<FunctionExecutionDestinationObservation>>,
+> = RecompiledTlsSlot(|t| &t.function_execution_destinations);
+static FUNCTION_EXECUTION_DESTINATION_HISTORY_LIMIT: RecompiledTlsSlot<Cell<Option<NonZeroUsize>>> =
+    RecompiledTlsSlot(|t| &t.function_execution_destination_history_limit);
+static FUNCTION_EXECUTION_DESTINATION_HISTORY_ENABLED: RecompiledTlsSlot<Cell<bool>> =
+    RecompiledTlsSlot(|t| &t.function_execution_destination_history_enabled);
+static BLOCK_HOST_BOUNDARIES: RecompiledTlsSlot<RefCell<VecDeque<BlockHostBoundaryObservation>>> =
+    RecompiledTlsSlot(|t| &t.block_host_boundaries);
+static BLOCK_HOST_BOUNDARY_HISTORY_LIMIT: RecompiledTlsSlot<Cell<Option<NonZeroUsize>>> =
+    RecompiledTlsSlot(|t| &t.block_host_boundary_history_limit);
+static BLOCK_HOST_BOUNDARY_HISTORY_ENABLED: RecompiledTlsSlot<Cell<bool>> =
+    RecompiledTlsSlot(|t| &t.block_host_boundary_history_enabled);
+#[cfg(feature = "dynamic-mapped-runtime")]
+static DYNAMIC_EXECUTION_TELEMETRY_ENABLED: RecompiledTlsSlot<Cell<bool>> =
+    RecompiledTlsSlot(|t| &t.dynamic_execution_telemetry_enabled);
+static EXECUTABLE_MUTATION_JOURNAL_EVIDENCE_ENABLED: RecompiledTlsSlot<Cell<bool>> =
+    RecompiledTlsSlot(|t| &t.executable_mutation_journal_evidence_enabled);
+static CPU_INSTRUCTION_STORE_TRACE: RecompiledTlsSlot<RefCell<Option<CpuInstructionStoreTraceV1>>> =
+    RecompiledTlsSlot(|t| &t.cpu_instruction_store_trace);
+static RDP_RENDERER_WRITER_TRACE: RecompiledTlsSlot<RefCell<Option<RdpRendererWriterTraceV1>>> =
+    RecompiledTlsSlot(|t| &t.rdp_renderer_writer_trace);
 
 /// Recording costs time on every dynamic block, so a session asks for it. This
 /// crate's unit tests read the telemetry throughout and start with it on.

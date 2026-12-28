@@ -693,304 +693,338 @@ impl RegisteredRenderBackend {
     }
 }
 
+/// Packs this module's thread-local `Cell` counters and flags into a single
+/// `thread_local!` key. Android Bionic enforces a 128-key process-wide
+/// `pthread_key_t` limit, and Rust's `aarch64-linux-android` target allocates
+/// one `pthread_key_t` per `thread_local!` static.
+struct LifecycleCells {
+    next_presented_source_field_generation: Cell<u64>,
+    next_presented_post_vi_field_generation: Cell<u64>,
+    graphics_task_execution_policy: Cell<GraphicsTaskExecutionPolicy>,
+    rdram_len: Cell<usize>,
+    host_execution_probe_enabled: Cell<bool>,
+    host_execution_phase_epoch: Cell<u64>,
+    audio_rdram_len: Cell<usize>,
+    audio_ucode_timing: Cell<bool>,
+    audio_ucode_ns: Cell<u64>,
+    audio_ucode_calls: Cell<u64>,
+    audio_task_dump: Cell<AudioTaskDumpState>,
+    audio_pcm_dumped: Cell<bool>,
+    audio_output_stats: Cell<AudioOutputStats>,
+    phase_timing: Cell<bool>,
+    executor_ns: Cell<u64>,
+    executor_calls: Cell<u64>,
+    executor_split: Cell<bool>,
+    exec_mirror_ns: Cell<u64>,
+    exec_mirror_calls: Cell<u64>,
+    exec_resume_ns: Cell<u64>,
+    exec_devtime_ns: Cell<u64>,
+    exec_guard_suspend_ns: Cell<u64>,
+    exec_guard_suspend_calls: Cell<u64>,
+    exec_guard_device_ns: Cell<u64>,
+    exec_guard_device_calls: Cell<u64>,
+    resume_split: Cell<bool>,
+    resume_reconcile_ns: Cell<u64>,
+    resume_reconcile_calls: Cell<u64>,
+    resume_cop0_ns: Cell<u64>,
+    resume_dispatch_ns: Cell<u64>,
+    resume_dispatch_calls: Cell<u64>,
+    resume_invalidate_ns: Cell<u64>,
+    resume_exit_ns: Cell<u64>,
+    resume_suspend_ns: Cell<u64>,
+    resume_resolve_ns: Cell<u64>,
+    resume_hostcall_ns: Cell<u64>,
+    resume_hostcall_calls: Cell<u64>,
+    suspended_ns: Cell<u64>,
+    inside_run_one_step: Cell<bool>,
+    vi_present_in_executor_calls: Cell<u64>,
+    vi_present_outside_executor_calls: Cell<u64>,
+    gfx_ns: Cell<u64>,
+    gfx_calls: Cell<u64>,
+    gfx_lle_ns: Cell<u64>,
+    gfx_lle_calls: Cell<u64>,
+    gfx_lle_rsp_ns: Cell<u64>,
+    gfx_lle_rdp_ns: Cell<u64>,
+    render_join_wait_ns: Cell<u64>,
+    render_join_waits: Cell<u64>,
+    render_join_wait_later_graphics_ns: Cell<u64>,
+    render_join_later_graphics_waits: Cell<u64>,
+    render_join_wait_dmem_dependency_ns: Cell<u64>,
+    render_join_dmem_dependency_waits: Cell<u64>,
+    render_join_wait_later_graphics_and_dmem_dependency_ns: Cell<u64>,
+    render_join_later_graphics_and_dmem_dependency_waits: Cell<u64>,
+    render_join_wait_rdp_deadline_ns: Cell<u64>,
+    render_join_rdp_deadline_waits: Cell<u64>,
+    render_join_wait_max_ns: Cell<u64>,
+    audio_dispatch_ns: Cell<u64>,
+    audio_dispatch_calls: Cell<u64>,
+    vi_present_ns: Cell<u64>,
+    vi_present_calls: Cell<u64>,
+    audio_lle_ns: Cell<u64>,
+    audio_lle_calls: Cell<u64>,
+    audio_lle_rsp_ns: Cell<u64>,
+    rdp_deadline_stalls: Cell<u64>,
+    rdp_deadline_stall_ns: Cell<u64>,
+    vi_join_skips: Cell<u64>,
+    vi_concurrent_presents: Cell<u64>,
+    record_pumps: Cell<bool>,
+    rsp_segments: Cell<RspSegments>,
+    nested_stage_ns: Cell<u64>,
+    native_image_ns: Cell<u64>,
+    rsp_image_ns: Cell<u64>,
+    #[cfg(all(test, feature = "recomp-rs"))]
+    image_checks: Cell<u64>,
+    audio_guest_rate: Cell<u32>,
+    audio_ucode_fn: Cell<Option<AudioUcodeFn>>,
+}
+
+impl LifecycleCells {
+    fn new() -> Self {
+        Self {
+            next_presented_source_field_generation: Cell::new(0),
+            next_presented_post_vi_field_generation: Cell::new(0),
+            graphics_task_execution_policy: Cell::new(GraphicsTaskExecutionPolicy::HleOptimized),
+            rdram_len: Cell::new(0),
+            host_execution_probe_enabled: Cell::new(false),
+            host_execution_phase_epoch: Cell::new(0),
+            audio_rdram_len: Cell::new(0),
+            audio_ucode_timing: Cell::new(crate::diag_env::diag_env_present(
+                "FN64_AUDIO_UCODE_TIMING",
+            )),
+            audio_ucode_ns: Cell::new(0),
+            audio_ucode_calls: Cell::new(0),
+            audio_task_dump: Cell::new(AudioTaskDumpState {
+                seen: 0,
+                dumped: false,
+            }),
+            audio_pcm_dumped: Cell::new(false),
+            audio_output_stats: Cell::new(AudioOutputStats::new()),
+            phase_timing: Cell::new(crate::diag_env::diag_env_present("FN64_PHASE_TIMING")),
+            executor_ns: Cell::new(0),
+            executor_calls: Cell::new(0),
+            executor_split: Cell::new(crate::diag_env::diag_env_present("FN64_EXECUTOR_SPLIT")),
+            exec_mirror_ns: Cell::new(0),
+            exec_mirror_calls: Cell::new(0),
+            exec_resume_ns: Cell::new(0),
+            exec_devtime_ns: Cell::new(0),
+            exec_guard_suspend_ns: Cell::new(0),
+            exec_guard_suspend_calls: Cell::new(0),
+            exec_guard_device_ns: Cell::new(0),
+            exec_guard_device_calls: Cell::new(0),
+            resume_split: Cell::new(crate::diag_env::diag_env_present("FN64_RESUME_SPLIT")),
+            resume_reconcile_ns: Cell::new(0),
+            resume_reconcile_calls: Cell::new(0),
+            resume_cop0_ns: Cell::new(0),
+            resume_dispatch_ns: Cell::new(0),
+            resume_dispatch_calls: Cell::new(0),
+            resume_invalidate_ns: Cell::new(0),
+            resume_exit_ns: Cell::new(0),
+            resume_suspend_ns: Cell::new(0),
+            resume_resolve_ns: Cell::new(0),
+            resume_hostcall_ns: Cell::new(0),
+            resume_hostcall_calls: Cell::new(0),
+            suspended_ns: Cell::new(0),
+            inside_run_one_step: Cell::new(false),
+            vi_present_in_executor_calls: Cell::new(0),
+            vi_present_outside_executor_calls: Cell::new(0),
+            gfx_ns: Cell::new(0),
+            gfx_calls: Cell::new(0),
+            gfx_lle_ns: Cell::new(0),
+            gfx_lle_calls: Cell::new(0),
+            gfx_lle_rsp_ns: Cell::new(0),
+            gfx_lle_rdp_ns: Cell::new(0),
+            render_join_wait_ns: Cell::new(0),
+            render_join_waits: Cell::new(0),
+            render_join_wait_later_graphics_ns: Cell::new(0),
+            render_join_later_graphics_waits: Cell::new(0),
+            render_join_wait_dmem_dependency_ns: Cell::new(0),
+            render_join_dmem_dependency_waits: Cell::new(0),
+            render_join_wait_later_graphics_and_dmem_dependency_ns: Cell::new(0),
+            render_join_later_graphics_and_dmem_dependency_waits: Cell::new(0),
+            render_join_wait_rdp_deadline_ns: Cell::new(0),
+            render_join_rdp_deadline_waits: Cell::new(0),
+            render_join_wait_max_ns: Cell::new(0),
+            audio_dispatch_ns: Cell::new(0),
+            audio_dispatch_calls: Cell::new(0),
+            vi_present_ns: Cell::new(0),
+            vi_present_calls: Cell::new(0),
+            audio_lle_ns: Cell::new(0),
+            audio_lle_calls: Cell::new(0),
+            audio_lle_rsp_ns: Cell::new(0),
+            rdp_deadline_stalls: Cell::new(0),
+            rdp_deadline_stall_ns: Cell::new(0),
+            vi_join_skips: Cell::new(0),
+            vi_concurrent_presents: Cell::new(0),
+            record_pumps: Cell::new(false),
+            rsp_segments: Cell::new(RspSegments::default()),
+            nested_stage_ns: Cell::new(0),
+            native_image_ns: Cell::new(0),
+            rsp_image_ns: Cell::new(0),
+            #[cfg(all(test, feature = "recomp-rs"))]
+            image_checks: Cell::new(0),
+            audio_guest_rate: Cell::new(0),
+            audio_ucode_fn: Cell::new(None),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LifecycleCell<T: Copy + 'static>(fn(&LifecycleCells) -> &Cell<T>);
+
+#[allow(dead_code)]
+impl<T: Copy + 'static> LifecycleCell<T> {
+    #[inline]
+    pub(crate) fn get(&self) -> T {
+        LIFECYCLE_CELLS.with(|cells| (self.0)(cells).get())
+    }
+
+    #[inline]
+    pub(crate) fn set(&self, value: T) {
+        LIFECYCLE_CELLS.with(|cells| (self.0)(cells).set(value));
+    }
+
+    #[inline]
+    pub(crate) fn replace(&self, value: T) -> T {
+        LIFECYCLE_CELLS.with(|cells| (self.0)(cells).replace(value))
+    }
+
+    #[inline]
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&Cell<T>) -> R) -> R {
+        LIFECYCLE_CELLS.with(|cells| f((self.0)(cells)))
+    }
+}
+
+thread_local! {
+    static LIFECYCLE_CELLS: LifecycleCells = LifecycleCells::new();
+}
+
+pub(crate) static NEXT_PRESENTED_SOURCE_FIELD_GENERATION: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.next_presented_source_field_generation);
+pub(crate) static NEXT_PRESENTED_POST_VI_FIELD_GENERATION: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.next_presented_post_vi_field_generation);
+static GRAPHICS_TASK_EXECUTION_POLICY: LifecycleCell<GraphicsTaskExecutionPolicy> =
+    LifecycleCell(|c| &c.graphics_task_execution_policy);
+pub(crate) static RDRAM_LEN: LifecycleCell<usize> = LifecycleCell(|c| &c.rdram_len);
+static HOST_EXECUTION_PROBE_ENABLED: LifecycleCell<bool> =
+    LifecycleCell(|c| &c.host_execution_probe_enabled);
+static HOST_EXECUTION_PHASE_EPOCH: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.host_execution_phase_epoch);
+pub(crate) static AUDIO_RDRAM_LEN: LifecycleCell<usize> = LifecycleCell(|c| &c.audio_rdram_len);
+pub(crate) static AUDIO_UCODE_TIMING: LifecycleCell<bool> =
+    LifecycleCell(|c| &c.audio_ucode_timing);
+pub(crate) static AUDIO_UCODE_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.audio_ucode_ns);
+pub(crate) static AUDIO_UCODE_CALLS: LifecycleCell<u64> = LifecycleCell(|c| &c.audio_ucode_calls);
+pub(crate) static AUDIO_TASK_DUMP: LifecycleCell<AudioTaskDumpState> =
+    LifecycleCell(|c| &c.audio_task_dump);
+pub(crate) static AUDIO_PCM_DUMPED: LifecycleCell<bool> = LifecycleCell(|c| &c.audio_pcm_dumped);
+pub(crate) static AUDIO_OUTPUT_STATS: LifecycleCell<AudioOutputStats> =
+    LifecycleCell(|c| &c.audio_output_stats);
+pub(crate) static PHASE_TIMING: LifecycleCell<bool> = LifecycleCell(|c| &c.phase_timing);
+pub(crate) static EXECUTOR_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.executor_ns);
+pub(crate) static EXECUTOR_CALLS: LifecycleCell<u64> = LifecycleCell(|c| &c.executor_calls);
+pub(crate) static EXECUTOR_SPLIT: LifecycleCell<bool> = LifecycleCell(|c| &c.executor_split);
+pub(crate) static EXEC_MIRROR_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.exec_mirror_ns);
+pub(crate) static EXEC_MIRROR_CALLS: LifecycleCell<u64> = LifecycleCell(|c| &c.exec_mirror_calls);
+pub(crate) static EXEC_RESUME_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.exec_resume_ns);
+pub(crate) static EXEC_DEVTIME_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.exec_devtime_ns);
+pub(crate) static EXEC_GUARD_SUSPEND_NS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.exec_guard_suspend_ns);
+pub(crate) static EXEC_GUARD_SUSPEND_CALLS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.exec_guard_suspend_calls);
+pub(crate) static EXEC_GUARD_DEVICE_NS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.exec_guard_device_ns);
+pub(crate) static EXEC_GUARD_DEVICE_CALLS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.exec_guard_device_calls);
+pub(crate) static RESUME_SPLIT: LifecycleCell<bool> = LifecycleCell(|c| &c.resume_split);
+pub(crate) static RESUME_RECONCILE_NS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.resume_reconcile_ns);
+pub(crate) static RESUME_RECONCILE_CALLS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.resume_reconcile_calls);
+pub(crate) static RESUME_COP0_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.resume_cop0_ns);
+pub(crate) static RESUME_DISPATCH_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.resume_dispatch_ns);
+pub(crate) static RESUME_DISPATCH_CALLS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.resume_dispatch_calls);
+pub(crate) static RESUME_INVALIDATE_NS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.resume_invalidate_ns);
+pub(crate) static RESUME_EXIT_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.resume_exit_ns);
+pub(crate) static RESUME_SUSPEND_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.resume_suspend_ns);
+pub(crate) static RESUME_RESOLVE_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.resume_resolve_ns);
+pub(crate) static RESUME_HOSTCALL_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.resume_hostcall_ns);
+pub(crate) static RESUME_HOSTCALL_CALLS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.resume_hostcall_calls);
+pub(crate) static SUSPENDED_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.suspended_ns);
+pub(crate) static INSIDE_RUN_ONE_STEP: LifecycleCell<bool> =
+    LifecycleCell(|c| &c.inside_run_one_step);
+pub(crate) static VI_PRESENT_IN_EXECUTOR_CALLS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.vi_present_in_executor_calls);
+pub(crate) static VI_PRESENT_OUTSIDE_EXECUTOR_CALLS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.vi_present_outside_executor_calls);
+pub(crate) static GFX_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.gfx_ns);
+pub(crate) static GFX_CALLS: LifecycleCell<u64> = LifecycleCell(|c| &c.gfx_calls);
+pub(crate) static GFX_LLE_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.gfx_lle_ns);
+pub(crate) static GFX_LLE_CALLS: LifecycleCell<u64> = LifecycleCell(|c| &c.gfx_lle_calls);
+pub(crate) static GFX_LLE_RSP_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.gfx_lle_rsp_ns);
+pub(crate) static GFX_LLE_RDP_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.gfx_lle_rdp_ns);
+pub(crate) static RENDER_JOIN_WAIT_NS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.render_join_wait_ns);
+pub(crate) static RENDER_JOIN_WAITS: LifecycleCell<u64> = LifecycleCell(|c| &c.render_join_waits);
+pub(crate) static RENDER_JOIN_WAIT_LATER_GRAPHICS_NS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.render_join_wait_later_graphics_ns);
+pub(crate) static RENDER_JOIN_LATER_GRAPHICS_WAITS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.render_join_later_graphics_waits);
+pub(crate) static RENDER_JOIN_WAIT_DMEM_DEPENDENCY_NS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.render_join_wait_dmem_dependency_ns);
+pub(crate) static RENDER_JOIN_DMEM_DEPENDENCY_WAITS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.render_join_dmem_dependency_waits);
+pub(crate) static RENDER_JOIN_WAIT_LATER_GRAPHICS_AND_DMEM_DEPENDENCY_NS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.render_join_wait_later_graphics_and_dmem_dependency_ns);
+pub(crate) static RENDER_JOIN_LATER_GRAPHICS_AND_DMEM_DEPENDENCY_WAITS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.render_join_later_graphics_and_dmem_dependency_waits);
+pub(crate) static RENDER_JOIN_WAIT_RDP_DEADLINE_NS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.render_join_wait_rdp_deadline_ns);
+pub(crate) static RENDER_JOIN_RDP_DEADLINE_WAITS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.render_join_rdp_deadline_waits);
+pub(crate) static RENDER_JOIN_WAIT_MAX_NS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.render_join_wait_max_ns);
+pub(crate) static AUDIO_DISPATCH_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.audio_dispatch_ns);
+pub(crate) static AUDIO_DISPATCH_CALLS: LifecycleCell<u64> =
+    LifecycleCell(|c| &c.audio_dispatch_calls);
+pub(crate) static VI_PRESENT_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.vi_present_ns);
+pub(crate) static VI_PRESENT_CALLS: LifecycleCell<u64> = LifecycleCell(|c| &c.vi_present_calls);
+pub(crate) static AUDIO_LLE_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.audio_lle_ns);
+pub(crate) static AUDIO_LLE_CALLS: LifecycleCell<u64> = LifecycleCell(|c| &c.audio_lle_calls);
+pub(crate) static AUDIO_LLE_RSP_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.audio_lle_rsp_ns);
+static RDP_DEADLINE_STALLS: LifecycleCell<u64> = LifecycleCell(|c| &c.rdp_deadline_stalls);
+static RDP_DEADLINE_STALL_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.rdp_deadline_stall_ns);
+static VI_JOIN_SKIPS: LifecycleCell<u64> = LifecycleCell(|c| &c.vi_join_skips);
+static VI_CONCURRENT_PRESENTS: LifecycleCell<u64> = LifecycleCell(|c| &c.vi_concurrent_presents);
+static RECORD_PUMPS: LifecycleCell<bool> = LifecycleCell(|c| &c.record_pumps);
+static RSP_SEGMENTS: LifecycleCell<RspSegments> = LifecycleCell(|c| &c.rsp_segments);
+static NESTED_STAGE_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.nested_stage_ns);
+pub(crate) static NATIVE_IMAGE_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.native_image_ns);
+static RSP_IMAGE_NS: LifecycleCell<u64> = LifecycleCell(|c| &c.rsp_image_ns);
+#[cfg(all(test, feature = "recomp-rs"))]
+pub(crate) static IMAGE_CHECKS: LifecycleCell<u64> = LifecycleCell(|c| &c.image_checks);
+pub(crate) static AUDIO_GUEST_RATE: LifecycleCell<u32> = LifecycleCell(|c| &c.audio_guest_rate);
+static AUDIO_UCODE_FN: LifecycleCell<Option<AudioUcodeFn>> = LifecycleCell(|c| &c.audio_ucode_fn);
+
 thread_local! {
     /// The single registered graphics backend, if the shell/harness has
-    /// called `set_render_backend`. `RefCell` (not `Cell`, unlike
-    /// `AUDIO_UCODE_FN`) because a `Box<dyn FullBackend>` is not `Copy`
-    /// and needs `&mut` access across calls to drive its own internal
-    /// state (`create`/`process_task`/`present`).
+    /// called `set_render_backend`.
     pub(crate) static RENDER_BACKEND: RefCell<Option<RegisteredRenderBackend>> = const { RefCell::new(None) };
     pub(crate) static PENDING_PRESENTED_SOURCE_FIELD: RefCell<Option<crate::vi::PresentedSourceFieldDelivery>> = const { RefCell::new(None) };
-    pub(crate) static NEXT_PRESENTED_SOURCE_FIELD_GENERATION: Cell<u64> = const { Cell::new(0) };
     pub(crate) static PENDING_PRESENTED_POST_VI_FIELD: RefCell<Option<crate::vi::PresentedPostViFieldDelivery>> = const { RefCell::new(None) };
-    pub(crate) static NEXT_PRESENTED_POST_VI_FIELD_GENERATION: Cell<u64> = const { Cell::new(0) };
-    /// The ABI-owned half of the T4 production raw-DPC session pair, present
-    /// only when the registered `RENDER_BACKEND` was constructed alongside
-    /// one (`fn64_render::new_raw_dpc_roles`) and the caller registered it
-    /// through `set_raw_dpc_session`. `fn64-abi` never constructs this
-    /// itself and never names the concrete backend type that produced it
-    /// (`RawDpcAbiSession` is a `fn64-render` type, not a backend-crate
-    /// type) -- doing so would break the backend-agnostic dependency rule
-    /// `docs/DECOUPLING.md` states for this crate. Its presence is exactly
-    /// what selects the plan/execute/publish production routing in
-    /// `task_dispatch::dispatch_dpc_submission`/`dispatch_captured_raw_rdp`
-    /// over the legacy atomic `process_rdp_commands` path; `None` (no
-    /// session registered, e.g. `Rt64Backend`) always keeps the legacy path.
     pub(crate) static RAW_DPC_SESSION: RefCell<Option<fn64_render::RawDpcAbiSession>> =
         const { RefCell::new(None) };
-    /// Graphics microcode execution is a host policy, not a renderer
-    /// capability guess. Compatibility callers retain the optimized default;
-    /// accuracy/release harnesses opt into LLE at registration.
-    static GRAPHICS_TASK_EXECUTION_POLICY: Cell<GraphicsTaskExecutionPolicy> =
-        const { Cell::new(GraphicsTaskExecutionPolicy::HleOptimized) };
-    /// The rdram buffer length the registered backend should treat as
-    /// valid, set once by `set_render_backend`'s caller. Needed because
-    /// `osSpTaskYielded_recomp` only receives a raw `*mut u8` (matching
-    /// generated code's own `RECOMP_FUNC` signature), not a length --
-    /// exactly the reason `fn64_runtime::Rdram` exists as an owned buffer
-    /// with a known size elsewhere in this crate; this mirrors that same
-    /// length knowledge for the one raw-pointer call site that needs it.
-    pub(crate) static RDRAM_LEN: Cell<usize> = const { Cell::new(0) };
-    /// The most recent `RenderBackend::process_task` error, if any,
-    /// stringified -- a harness/test observability hook (see
-    /// `GFX_RENDER_NOTE`'s doc comment for why this isn't surfaced as a
-    /// MIPS-side fault instead).
     pub(crate) static RENDER_LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
-    /// The scheduler owns only this opaque token and immutable task identity;
-    /// renderer-local stacks/state remain behind `RenderBackend`.
     pub(crate) static HLE_RENDER_CONTINUATION: RefCell<Option<HleRenderContinuation>> = const { RefCell::new(None) };
-    /// One graphics RSP task whose immutable raw-DPC batch is executing on
-    /// the renderer worker. The emulation thread remains the sole owner of
-    /// guest memory, DPC publication, and interrupt scheduling.
     pub(crate) static ASYNC_LLE_RENDER_CONTINUATION: RefCell<Option<ScheduledRawDpcTaskBatch>> = const { RefCell::new(None) };
-    /// Reused full-RDRAM raw-DPC transaction image. Dispatch overwrites the
-    /// physical prefix and complete command suffix before renderer admission.
     pub(crate) static RAW_DPC_STAGING_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-
-    /// The single registered audio backend, if the shell/harness has called
-    /// `set_audio_backend`. Finished samples enter it at
-    /// `osAiSetNextBuffer_recomp`, the real AI DMA boundary.
     pub(crate) static AUDIO_BACKEND: RefCell<Option<Box<dyn AudioBackend>>> = const { RefCell::new(None) };
-    static HOST_EXECUTION_PROBE_ENABLED: Cell<bool> = const { Cell::new(false) };
-    /// Incremented whenever registered backends are torn down so a stale
-    /// [`HostExecutionPhaseGuard`] dropped after session teardown or process
-    /// exit neither panics nor clobbers the next session's active phase.
-    static HOST_EXECUTION_PHASE_EPOCH: Cell<u64> = const { Cell::new(0) };
-    /// The rdram buffer length the registered audio backend should treat
-    /// as valid, set once by `set_audio_backend`'s caller. Mirrors
-    /// `RDRAM_LEN`'s role for the render seam.
-    pub(crate) static AUDIO_RDRAM_LEN: Cell<usize> = const { Cell::new(0) };
-    /// The most recent `AudioBackend::queue_samples` error, if any,
-    /// stringified. Mirrors `RENDER_LAST_ERROR`.
     pub(crate) static AUDIO_LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
-
-    /// Perf profiling: when true (env `FN64_AUDIO_UCODE_TIMING`), the M_AUDTASK
-    /// dispatch times each recompiled-ucode call and accumulates total ns +
-    /// call count for a caller to read via `audio_ucode_timing()`.
-    pub(crate) static AUDIO_UCODE_TIMING: Cell<bool> =
-        Cell::new(crate::diag_env::diag_env_present("FN64_AUDIO_UCODE_TIMING"));
-    pub(crate) static AUDIO_UCODE_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static AUDIO_UCODE_CALLS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static AUDIO_TASK_DUMP: Cell<AudioTaskDumpState> =
-        const { Cell::new(AudioTaskDumpState { seen: 0, dumped: false }) };
-    pub(crate) static AUDIO_PCM_DUMPED: Cell<bool> = const { Cell::new(false) };
     pub(crate) static AUDIO_PCM_STREAM_DUMP: RefCell<Option<AudioStreamDump>> = const { RefCell::new(None) };
-    pub(crate) static AUDIO_OUTPUT_STATS: Cell<AudioOutputStats> = const { Cell::new(AudioOutputStats::new()) };
     pub(crate) static AUDIO_DIGEST_CAPTURE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
-    /// Reused guest-order PCM decode storage. AI DMA delivery is synchronous,
-    /// so no backend can retain this slice after `queue_samples` returns.
     pub(crate) static AUDIO_SAMPLE_SCRATCH: RefCell<Vec<i16>> = const { RefCell::new(Vec::new()) };
-
-    /// Coarse wall-time attribution for the rs-lane OoT performance harness.
-    /// Kept behind an environment flag so ordinary execution pays no
-    /// `Instant::now` cost at task or executor boundaries.
-    pub(crate) static PHASE_TIMING: Cell<bool> =
-        Cell::new(crate::diag_env::diag_env_present("FN64_PHASE_TIMING"));
-    pub(crate) static EXECUTOR_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static EXECUTOR_CALLS: Cell<u64> = const { Cell::new(0) };
-
-    /// Split `EXECUTOR_NS` -- which has no sub-counters and measured 21.72 ms
-    /// of a 35.84 ms WM2000 render field (61%, larger than all of graphics) --
-    /// into named phases inside `host::run_one_step`.
-    ///
-    /// A SEPARATE gate from `PHASE_TIMING`, deliberately. These timers sit in
-    /// the hottest loop in the program: `run_one_step` runs 274.9 times per
-    /// render field, and the guard checkpoint below runs on EVERY coroutine
-    /// yield, which is more often still. `Instant::now` is not free at that
-    /// rate, so an unconditional split would perturb the very quantity it
-    /// exists to explain. Keeping it independent means the perturbation is
-    /// itself measurable: run `FN64_PHASE_TIMING` alone, then with
-    /// `FN64_EXECUTOR_SPLIT`, and diff the mean (perf-method's standing
-    /// requirement to report instrument perturbation).
-    ///
-    /// `is_some()` rather than a truthiness parse matches `PHASE_TIMING`
-    /// above; every other new gate in this crate uses `env_flag`, but
-    /// consistency with the counter this one nests inside matters more here.
-    pub(crate) static EXECUTOR_SPLIT: Cell<bool> =
-        Cell::new(crate::diag_env::diag_env_present("FN64_EXECUTOR_SPLIT"));
-    /// `mirror_guest_running_thread` -- the SCHEDULER-SELECTION journal
-    /// boundary, which runs in `host::run_one_step`'s prologue on every step,
-    /// OUTSIDE the coroutine resume.
-    ///
-    /// Called out separately because its cost is invisible from the call
-    /// site: the name says "write the running-thread word", and under
-    /// `recomp-rs` it delegates to `commit_scheduler_running_thread_mirror`,
-    /// which reconciles the WHOLE watched region (1 MiB on WM2000) because
-    /// scheduler selection is a dispatch boundary. At 274.9 steps per render
-    /// field that is 274.9 full-region reconciles per field, and nothing in
-    /// the existing counters distinguishes it from the guest's own work.
-    pub(crate) static EXEC_MIRROR_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static EXEC_MIRROR_CALLS: Cell<u64> = const { Cell::new(0) };
-    /// `Executor::run_one_step` INCLUSIVE: scheduler pick, the coroutine
-    /// resume, and the yield handling. Everything `run_one_step` does except
-    /// `advance_device_time`.
-    pub(crate) static EXEC_RESUME_NS: Cell<u64> = const { Cell::new(0) };
-    /// `crate::pi::advance_device_time(now)` INCLUSIVE -- the device-fabric
-    /// commit that `host::run_one_step` runs after a step returns.
-    pub(crate) static EXEC_DEVTIME_NS: Cell<u64> = const { Cell::new(0) };
-    /// `checkpoint_catalog_host_transaction_before_suspend` -- the mutation
-    /// journal flush on every coroutine yield. NESTED INSIDE
-    /// `EXEC_RESUME_NS`: it runs on the guest's own stack, called by the
-    /// `_recomp` shim that is suspending. Not a peer of the resume.
-    pub(crate) static EXEC_GUARD_SUSPEND_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static EXEC_GUARD_SUSPEND_CALLS: Cell<u64> = const { Cell::new(0) };
-    /// `process_live_executable_writes_from_host` -- the journal's
-    /// device-originated-write reconciliation. NESTED INSIDE
-    /// `EXEC_DEVTIME_NS`.
-    pub(crate) static EXEC_GUARD_DEVICE_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static EXEC_GUARD_DEVICE_CALLS: Cell<u64> = const { Cell::new(0) };
-
-    /// Split `resume NET` -- `exec_resume_ns` minus the apparatus nested in it
-    /// -- which measured **46.798 ms of a 56.23 ms WM2000 render field (83.2%)
-    /// and had no sub-counters**. That is the same position `executor_ns` was
-    /// in before `EXECUTOR_SPLIT`, one level deeper, and the 60fps bar is won
-    /// or lost inside it: deleting the ENTIRE named apparatus leaves 46.8 ms,
-    /// still 2.8x the 16.667 ms budget.
-    ///
-    /// A THIRD-LEVEL gate, separate from `EXECUTOR_SPLIT`, for the same reason
-    /// `EXECUTOR_SPLIT` is separate from `PHASE_TIMING`: so this instrument's
-    /// own perturbation is measurable by running the level above it alone.
-    /// That separation is not bureaucratic here. These timers sit one level
-    /// deeper into the hottest loop in the program -- the phases below are
-    /// per-STEP, at 278.9 steps per render field -- and perf-method rule 17
-    /// records a prediction of 0.029 ms/field that measured **+1.62 ms, wrong
-    /// by 56x**, because arming a clock costs what it does to inlining and
-    /// register pressure, not what the clock read costs.
-    ///
-    /// # Why one clock, differenced, rather than a pair per phase
-    ///
-    /// Each phase below reads the clock ONCE at its boundary and the phase's
-    /// cost is the difference against the previous boundary. A start/stop pair
-    /// per phase would double the reads and, worse, leave a gap between one
-    /// phase's stop and the next phase's start into which that arming cost
-    /// disappears unattributed -- which distorts SHARES, the one quantity
-    /// rule 17 says usually survives perturbation. Differencing adjacent
-    /// boundaries keeps the phases contiguous by construction, so the buckets
-    /// sum to the whole by arithmetic rather than by hope.
-    pub(crate) static RESUME_SPLIT: Cell<bool> =
-        Cell::new(crate::diag_env::diag_env_present("FN64_RESUME_SPLIT"));
-    /// `live.reconcile_before_dispatch(mem)` at `runners.rs:1033`, per step.
-    /// The site perf-method already identifies as redundant with the mirror at
-    /// the same rate ("SIZED BY READING, NOT TAKEN").
-    pub(crate) static RESUME_RECONCILE_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static RESUME_RECONCILE_CALLS: Cell<u64> = const { Cell::new(0) };
-    /// COP0 timing synchronization and interrupt-line update: the
-    /// `with_executor` borrow for count/phase/compare/pending,
-    /// `synchronize_cop0_timing`, both `set_level` calls, and
-    /// `enter_pending_interrupt` (`runners.rs:1034-1052`).
-    pub(crate) static RESUME_COP0_NS: Cell<u64> = const { Cell::new(0) };
-    /// `dispatch_exposing_exceptions_at_budget` (`runners.rs:1054`):
-    /// **the translated guest code itself**, INCLUSIVE of every host shim the
-    /// guest calls synchronously -- so `gfx_ns`, `gfx_lle_*` and `audio_lle_ns`
-    /// are all nested inside this, reached from guest SP-register writes
-    /// through `task_dispatch::rsp_commit`. Subtract them to isolate
-    /// "recompiled MIPS plus the memory runtime".
-    ///
-    /// `vi_present_ns` is NOT nested here and must not be subtracted: VI
-    /// presentation is reached only from `pi::timing`'s
-    /// `advance_device_time_step`, which the harness drives through
-    /// `advance_virtual_time` on its `AdvanceField` arm -- outside
-    /// `run_one_step`, and therefore outside `executor_ns` entirely.
-    pub(crate) static RESUME_DISPATCH_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static RESUME_DISPATCH_CALLS: Cell<u64> = const { Cell::new(0) };
-    /// `live.invalidate_pending_physical_writes(mem)` (`runners.rs:1064`).
-    pub(crate) static RESUME_INVALIDATE_NS: Cell<u64> = const { Cell::new(0) };
-    /// Exit handling between dispatch and suspend: `activate_for_fetch` on the
-    /// image-changed and inactive-generation arms, `take_cop0_timing_writes`
-    /// and its write-back borrow, `charge_canonical_instructions`, and
-    /// `publish_checkpoint` (`runners.rs:1066-1116`).
-    pub(crate) static RESUME_EXIT_NS: Cell<u64> = const { Cell::new(0) };
-    /// `crate::suspend_active_coroutine` (`runners.rs:1117`) INCLUSIVE. The
-    /// journal flush already counted as `exec_guard_suspend_ns` is nested
-    /// inside this, so the two must not be added as peers.
-    pub(crate) static RESUME_SUSPEND_NS: Cell<u64> = const { Cell::new(0) };
-    /// Resolving the next entry after the exit is classified: the
-    /// `resolve_catalog_transfer_with_activation` calls on the checkpoint /
-    /// yield / host-resume arms, plus `invoke_catalog_block_host`
-    /// (`runners.rs:1122` onward).
-    pub(crate) static RESUME_RESOLVE_NS: Cell<u64> = const { Cell::new(0) };
-    /// `invoke_catalog_block_host` -- the guest's OS-call shims, reached as a
-    /// `BlockExit::HostCall`. **THIS IS WHERE GRAPHICS LIVES.**
-    /// `osSpTaskStartGo_recomp` runs `dispatch_lle_task` synchronously, which
-    /// is where `gfx_ns` and `audio_lle_ns` are armed -- so those counters are
-    /// nested HERE, not in the dispatch bucket. Folding this into the
-    /// next-entry resolution made `gfx_ns` (21.530 ms/field) exceed the
-    /// `dispatch` bucket (7.713) that was supposed to contain it.
-    pub(crate) static RESUME_HOSTCALL_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static RESUME_HOSTCALL_CALLS: Cell<u64> = const { Cell::new(0) };
-    /// Nanoseconds this thread has spent parked inside
-    /// `suspend_active_coroutine`. See [`note_suspended_ns`].
-    pub(crate) static SUSPENDED_NS: Cell<u64> = const { Cell::new(0) };
-
-    /// True for exactly the dynamic extent of `host::run_one_step`'s body.
-    ///
-    /// Exists to make a REACHABILITY claim falsifiable rather than argued.
-    /// `present_render_backend` has one call site (`pi/timing.rs:703`, inside
-    /// `advance_device_time_step`), and `advance_device_time` has two callers:
-    /// `run_one_step` (host.rs:403, inside `executor_ns`) and
-    /// `advance_virtual_time` (host.rs:40), which only the harness's
-    /// `AdvanceField` arm reaches -- OUTSIDE `executor_ns`. The structural
-    /// argument says presentation is therefore outside the executor, but that
-    /// is two chained inferences, and `telemetry.rs` currently subtracts
-    /// `vi_present_ns` out of `executor_ns` as though it were nested.
-    ///
-    /// This flag settles it by observation instead: every presentation is
-    /// attributed to whichever side of the seam it actually ran on. The check
-    /// CAN fail -- a nonzero executor-attributed count refutes the claim -- so
-    /// it is a check and not a restatement (perf-method rule 6a).
-    ///
-    /// Ungated deliberately: a `Cell<bool>` set and cleared once per step is
-    /// far below the resolution of anything being measured here, and a
-    /// correctness question about where 1.14 ms/field lives should not depend
-    /// on remembering a fourth environment variable.
-    pub(crate) static INSIDE_RUN_ONE_STEP: Cell<bool> = const { Cell::new(false) };
-    /// Presentations observed with `INSIDE_RUN_ONE_STEP` set: nested inside
-    /// `executor_ns`. Expected ZERO; nonzero refutes the claim above.
-    pub(crate) static VI_PRESENT_IN_EXECUTOR_CALLS: Cell<u64> = const { Cell::new(0) };
-    /// Presentations observed outside `run_one_step`: harness-driven, not in
-    /// `executor_ns`. Expected to equal `vi_present_calls`.
-    pub(crate) static VI_PRESENT_OUTSIDE_EXECUTOR_CALLS: Cell<u64> = const { Cell::new(0) };
-
-    pub(crate) static GFX_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static GFX_CALLS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static GFX_LLE_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static GFX_LLE_CALLS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static GFX_LLE_RSP_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static GFX_LLE_RDP_NS: Cell<u64> = const { Cell::new(0) };
-    /// Wall time the guest executor spends blocked joining an overlapped RDP
-    /// worker for a non-VI dependency. Nested inside `resume_hostcall_ns`.
-    pub(crate) static RENDER_JOIN_WAIT_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static RENDER_JOIN_WAITS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static RENDER_JOIN_WAIT_LATER_GRAPHICS_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static RENDER_JOIN_LATER_GRAPHICS_WAITS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static RENDER_JOIN_WAIT_DMEM_DEPENDENCY_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static RENDER_JOIN_DMEM_DEPENDENCY_WAITS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static RENDER_JOIN_WAIT_LATER_GRAPHICS_AND_DMEM_DEPENDENCY_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static RENDER_JOIN_LATER_GRAPHICS_AND_DMEM_DEPENDENCY_WAITS: Cell<u64> = const { Cell::new(0) };
-    /// Blocking joins at a batch's retirement deadline. These run at the
-    /// scheduler boundary (`commit_time_target`), outside `executor_ns`, so
-    /// they are deliberately NOT part of `RENDER_JOIN_WAIT_NS`'s nesting.
-    pub(crate) static RENDER_JOIN_WAIT_RDP_DEADLINE_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static RENDER_JOIN_RDP_DEADLINE_WAITS: Cell<u64> = const { Cell::new(0) };
-    /// Maximum non-VI join wait since the last phase-timing snapshot.
-    pub(crate) static RENDER_JOIN_WAIT_MAX_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static AUDIO_DISPATCH_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static AUDIO_DISPATCH_CALLS: Cell<u64> = const { Cell::new(0) };
-    /// VI retrace presentation (`present_render_backend` -> `RenderBackend::
-    /// present`, which for the reference backend is the whole `vi::scanout`
-    /// filter chain). Timed separately from `GFX_NS` because presentation is
-    /// a PER-FIELD cost that does not scale with scene complexity, while
-    /// graphics task dispatch is per submit: conflating them hides a fixed
-    /// per-frame overhead inside a variable one.
-    pub(crate) static VI_PRESENT_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static VI_PRESENT_CALLS: Cell<u64> = const { Cell::new(0) };
-    /// Non-graphics LLE (the audio ucode under `LleAccuracy`). Distinct from
-    /// `AUDIO_DISPATCH_NS`, which only covers the `Translated` callback path
-    /// -- a lane WM2000 does not take, so that counter reads zero while the
-    /// interpreter runs thousands of tasks.
-    pub(crate) static AUDIO_LLE_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static AUDIO_LLE_CALLS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static AUDIO_LLE_RSP_NS: Cell<u64> = const { Cell::new(0) };
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1687,20 +1721,7 @@ pub(crate) fn join_async_lle_render_task(cause: crate::RenderBatchJoinCause) {
     }
 }
 
-thread_local! {
-    /// Blocking joins forced by a retirement deadline, and the host time they
-    /// waited. Per emulation thread, reset on session teardown.
-    static RDP_DEADLINE_STALLS: Cell<u64> = const { Cell::new(0) };
-    static RDP_DEADLINE_STALL_NS: Cell<u64> = const { Cell::new(0) };
-    /// VI retraces that kept the previous field because a raw-DPC batch was still
-    /// before its retirement deadline and the backend offered no concurrent
-    /// presenter (or declined its delivery stage). Monotonic within a session.
-    static VI_JOIN_SKIPS: Cell<u64> = const { Cell::new(0) };
-    /// VI retraces that scanned out committed RDRAM through the backend's
-    /// concurrent presenter while a raw-DPC batch was before its retirement
-    /// deadline. Monotonic within a session.
-    static VI_CONCURRENT_PRESENTS: Cell<u64> = const { Cell::new(0) };
-}
+
 
 /// `(joins, nanoseconds)` spent blocking on the renderer at retirement
 /// deadlines.
@@ -2043,15 +2064,7 @@ pub fn audio_rates() -> Option<(u32, u32)> {
     })
 }
 
-thread_local! {
-    static RECORD_PUMPS: Cell<bool> = const { Cell::new(false) };
-    static RSP_SEGMENTS: Cell<RspSegments> = Cell::new(RspSegments::default());
-    static NESTED_STAGE_NS: Cell<u64> = const { Cell::new(0) };
-    pub(crate) static NATIVE_IMAGE_NS: Cell<u64> = const { Cell::new(0) };
-    static RSP_IMAGE_NS: Cell<u64> = const { Cell::new(0) };
-    #[cfg(test)]
-    pub(crate) static IMAGE_CHECKS: Cell<u64> = const { Cell::new(0) };
-}
+
 
 // The desktop runs one emulation session per process. Charge completed batches
 // to the interval of publication, independently of the census worker mutex.
@@ -2388,8 +2401,8 @@ pub fn phase_timing() -> PhaseTiming {
 /// negative delta in the census's `saturating_sub`, which is worse than a
 /// pinned maximum.
 pub(crate) fn note_executor_split(
-    ns: &'static std::thread::LocalKey<Cell<u64>>,
-    calls: Option<&'static std::thread::LocalKey<Cell<u64>>>,
+    ns: &'static LifecycleCell<u64>,
+    calls: Option<&'static LifecycleCell<u64>>,
     elapsed: u64,
 ) {
     ns.with(|total| total.set(total.get().saturating_add(elapsed)));
@@ -2505,8 +2518,8 @@ impl ResumePhaseClock {
     /// count and a separate counter would be redundant.
     pub(crate) fn lap(
         &mut self,
-        ns: &'static std::thread::LocalKey<Cell<u64>>,
-        calls: Option<&'static std::thread::LocalKey<Cell<u64>>>,
+        ns: &'static LifecycleCell<u64>,
+        calls: Option<&'static LifecycleCell<u64>>,
     ) {
         let Some(previous) = self.at else {
             return;
@@ -2576,12 +2589,7 @@ pub(crate) fn notify_audio_dma_retimed(id: fn64_runtime::AiDmaId) {
     });
 }
 
-thread_local! {
-    /// The floored AI DAC rate last forwarded by
-    /// `notify_audio_sample_period` (0 = the game has not set a frequency
-    /// yet). Exact resampling authority stays in the backend's typed period.
-    pub(crate) static AUDIO_GUEST_RATE: Cell<u32> = const { Cell::new(0) };
-}
+
 
 /// Register the audio backend `osAiSetNextBuffer_recomp` delivers finished AI
 /// PCM through, and the rdram buffer length it may safely read. This covers
@@ -3127,11 +3135,7 @@ pub fn render_environment_evidence_snapshot() -> RenderEnvironmentEvidenceSnapsh
 /// `u32` return keeps the generated module's enum out of this ABI.
 pub type AudioUcodeFn = unsafe extern "C" fn(*mut u8, u32) -> u32;
 
-thread_local! {
-    /// The out-of-tree translated audio ucode paired atomically with the
-    /// installed ROM's `Translated` policy. All other policies own `None`.
-    static AUDIO_UCODE_FN: Cell<Option<AudioUcodeFn>> = const { Cell::new(None) };
-}
+
 
 pub(crate) fn reset_audio_task_execution_for_rom(
     boot: Option<fn64_audio::rsp::runtime::RspArchitecturalState>,

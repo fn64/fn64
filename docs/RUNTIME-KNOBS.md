@@ -49,7 +49,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-abi | `FN64_AUDIO_TASK_DUMP_DIR` | `crates/fn64-abi/src/task_dispatch/lifecycle.rs` | 2 | runtime | diagnostic | Output directory for the audio-task dump. |
 | fn64-abi | `FN64_AUDIO_TASK_DUMP_SKIP` | `crates/fn64-abi/src/task_dispatch/lifecycle.rs` | 2 | unknown | diagnostic | Skip count before the audio-task dump starts capturing. |
 | fn64-abi | `FN64_AUDIO_TASK_LOG` | `crates/fn64-abi/src/task_dispatch/lifecycle.rs` | 2 | runtime | diagnostic | Per-task audio dispatch logging. |
-| fn64-abi | `FN64_AUDIO_UCODE_TIMING` | `crates/fn64-abi/src/task_dispatch/lifecycle.rs` | 4 | runtime | diagnostic | Enables audio-ucode phase timing instrumentation. |
+| fn64-abi | `FN64_AUDIO_UCODE_TIMING` | `crates/fn64-abi/src/task_dispatch/lifecycle.rs` | 3 | unknown | diagnostic | Enables audio-ucode phase timing instrumentation. |
 | fn64-abi | `FN64_BACKEDGE` | `crates/fn64-abi/src/lib.rs` | 2 | unknown | diagnostic | Generated-C loop back-edge checkpoint instrumentation flag consumed by build_support.rs / fn64_mmio_proxy.h; internal mechanism control, not a player setting. |
 | fn64-abi | `FN64_BASELINE_PROBE` | `crates/fn64-abi/src/recompiled/execution.rs` | 1 | runtime | diagnostic | One-shot eprintln probe of the mutation baseline's seeded byte at a fixed rdram offset; debugging aid for a specific historical bug. |
 | fn64-abi | `FN64_BLOCK_MAX_STEPS` | `crates/fn64-abi/src/frame_census/mod.rs` | 2 | unknown | diagnostic | Caps block-boot step count; used by harness/profile reporting as a bounded-run control. |
@@ -71,7 +71,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-abi | `FN64_EXC_SNAPSHOTS` | `crates/fn64-abi/src/recompiled/exception_forensics.rs` | 4 | runtime | diagnostic | An empty owner-only folder outside every checkout, for one JSON of threads, devices and recent switches and device operations per sampled exception, stall and run end, and an RDRAM image with last writers for the first of each kind. |
 | fn64-abi | `FN64_EXC_STORM_CUTOFF` | `crates/fn64-abi/src/recompiled/exception_forensics.rs` | 4 | runtime | diagnostic | Flags a guest exception that repeats this many times without progress (1 = 100000) so Stage D and K10 end the run as exception_storm. |
 | fn64-abi | `FN64_EXC_VECTOR_WATCH` | `crates/fn64-abi/src/recompiled/exception_forensics.rs` | 5 | runtime | diagnostic | Records who writes the exception vectors at physical 0..0x200: the first N writes (1 = 16) and each vector word's last writer. |
-| fn64-abi | `FN64_EXECUTOR_SPLIT` | `crates/fn64-abi/src/counter_tree.rs` | 32 | runtime | diagnostic | Enables the coroutine-executor split instrumentation/Cell used by task_dispatch lifecycle timing. |
+| fn64-abi | `FN64_EXECUTOR_SPLIT` | `crates/fn64-abi/src/counter_tree.rs` | 31 | runtime | diagnostic | Enables the coroutine-executor split instrumentation/Cell used by task_dispatch lifecycle timing. |
 | fn64-abi | `FN64_FAST_MUTATION_JOURNAL` | `crates/fn64-abi/src/recompiled/live_program.rs` | 4 | runtime | diagnostic | Controls the fast write-attribution mutation-journal path (on by default in play mode; set to 0/false/off/empty to force continuous snapshot checks). |
 | fn64-abi | `FN64_FRAME_CENSUS` | `crates/fn64-abi/src/frame_census/mod.rs` | 12 | unknown | diagnostic | Top-level frame census gate; see also FN64_PROFILE. |
 | fn64-abi | `FN64_FRAME_CENSUS_POPULATIONS` | `crates/fn64-abi/src/frame_census/mod.rs` | 11 | unknown | diagnostic | Population breakdown for the frame census. |
@@ -86,7 +86,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-abi | `FN64_MPROTECT_BARRIER_STATS` | `crates/fn64-abi/src/frame_census/mod.rs` | 5 | unknown | diagnostic | Enables mprotect-barrier statistics counting. |
 | fn64-abi | `FN64_MPROTECT_BARRIER_SYSCALLS` | `crates/fn64-abi/src/write_barrier.rs` | 1 | unknown | diagnostic | Counts mprotect-barrier syscalls for measurement, guarding against unverified-inference regressions. |
 | fn64-abi | `FN64_MPROTECT_CENSUS` | `crates/fn64-abi/src/recompiled/snapshots.rs` | 2 | runtime | diagnostic | Census of mprotect-barrier snapshot activity. |
-| fn64-abi | `FN64_PHASE_TIMING` | `crates/fn64-abi/src/counter_tree.rs` | 43 | runtime | diagnostic | Top-level phase-timing instrumentation gate. |
+| fn64-abi | `FN64_PHASE_TIMING` | `crates/fn64-abi/src/counter_tree.rs` | 42 | runtime | diagnostic | Top-level phase-timing instrumentation gate. |
 | fn64-abi | `FN64_PROFILE` | `crates/fn64-abi/src/frame_census/mod.rs` | 21 | runtime | diagnostic | Top-level profiling report gate; documented at length in frame_census.rs. |
 | fn64-abi | `FN64_PROFILE_BASELINE_MS` | `crates/fn64-abi/src/frame_census/mod.rs` | 1 | runtime | diagnostic | Baseline milliseconds input to the FN64_PROFILE report. |
 | fn64-abi | `FN64_PROFILE_CONTROL` | `crates/fn64-abi/src/frame_census/mod.rs` | 1 | unknown | diagnostic | Control-arm label for an FN64_PROFILE A/B report. |
