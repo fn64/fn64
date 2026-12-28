@@ -1214,7 +1214,39 @@
         };
         *input_schedule = BootInputScheduleV1::AnalogMenuV1;
         assert_eq!(input_schedule.identity_tag(), 4);
+        let mut rnc = evaluated_receipt();
+        rnc.evaluator = MaterializationEvaluatorV1::RncMethod1V1;
+        let invalid_async_v1 = |generation| {
+            let mut receipt = evaluated_receipt();
+            receipt.evaluator = MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
+                instruction_budget: 20_000_000,
+                rsp_launch_policy: RspLaunchPolicyV1::AsyncGraphicsV1,
+                physical_start: 0x0020_0000,
+                byte_len: 0x100,
+                generation,
+            };
+            evaluated_image_receipt_sha256_v1(&receipt)
+        };
+        // Different payload lengths can conceal a reused domain tag.
+        let d_rnc = evaluated_image_receipt_sha256_v1(&rnc);
+        let d_async_zero = invalid_async_v1(0);
+        let d_async_later = invalid_async_v1(1);
+        assert_eq!(
+            d_rnc,
+            "d57a519091b7740a88d9726638a309da87036d394d72e1b27796ff8e51c2dcbd"
+        );
+        assert_eq!(
+            d_async_zero,
+            "b9bbdd85be02a29d118cecbd777bfb0fdc0ee6e8236849b54718034859e80513"
+        );
+        assert_eq!(
+            d_async_later,
+            "33355de739efe1a93b99c60bd192e880b9e44546ede7403eef9f420ffdb3e515"
+        );
         let digests = [
+            d_rnc,
+            d_async_zero,
+            d_async_later,
             d_v1,
             d_v2,
             d_v2_neutral,

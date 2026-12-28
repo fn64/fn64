@@ -347,7 +347,8 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
                 (crate::boot_capture::RspLaunchPolicyV1::StopAtFirstLaunch, _) => 5,
                 (crate::boot_capture::RspLaunchPolicyV1::CompleteModeledTasks, _) => 6,
                 // Invalid V1 combinations still need a distinct digest before rejection.
-                (crate::boot_capture::RspLaunchPolicyV1::AsyncGraphicsV1, _) => 9,
+                (crate::boot_capture::RspLaunchPolicyV1::AsyncGraphicsV1, 0) => 10,
+                (crate::boot_capture::RspLaunchPolicyV1::AsyncGraphicsV1, _) => 11,
             }]);
             hash_u32(&mut hasher, instruction_budget);
             hash_u32(&mut hasher, physical_start);
@@ -365,7 +366,7 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
             byte_len,
             generation,
         } => {
-            // Tags `7` and `8` keep V2 evaluators apart from V1 (tags 3..=6).
+            // Tags `7` and `8` keep V2 evaluators apart from valid V1 tags 3..=6.
             // A legacy-cadence evaluator keeps its tag-`7` identity; any other
             // cadence takes tag `8` and hashes which one.
             match vi_cadence {
