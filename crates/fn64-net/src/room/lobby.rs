@@ -7,7 +7,7 @@
 use super::invite::Invite;
 use super::message::ROOM_PROTOCOL_VERSION;
 use fn64_relay_local::{
-    is_valid_room_code, relay_http_request, sanitize_host_name, sanitize_region, LobbyListEnvelope,
+    is_valid_room_code, relay_http_request, sanitize_host_name, sanitize_region,
     LobbyListingRecord, LobbyUpsertPayload, TransportError, MAX_HOST_NAME_CHARS, MAX_REGION_CHARS,
 };
 use serde::{Deserialize, Serialize};
@@ -99,8 +99,8 @@ impl PublicListingMeta {
 
 /// Public room directory entry returned by `GET /lobby`.
 /// Strictly hash-only: zero game titles, box art, ROM bytes, or IP addresses.
+/// Forward-compatible: unknown fields from future relay versions are ignored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LobbyListing {
     pub room_code: String,
     pub rom_sha256: String,
@@ -214,6 +214,29 @@ fn percent_encode_ascii(input: &str) -> String {
     out
 }
 
+#[derive(Deserialize)]
+struct RawLobbyListEnvelope {
+    rooms: Vec<serde_json::Value>,
+}
+
+/// Parse a `GET /lobby` JSON response resiliently row-by-row so one malformed
+/// or corrupted entry cannot break the entire directory for other rooms.
+pub fn parse_lobby_list_response(body: &str) -> Result<Vec<LobbyListing>, LobbyError> {
+    let envelope: RawLobbyListEnvelope =
+        serde_json::from_str(body).map_err(|e| LobbyError::InvalidJson(e.to_string()))?;
+    let mut rooms = Vec::with_capacity(envelope.rooms.len());
+    for raw_row in envelope.rooms {
+        if let Ok(record) = serde_json::from_value::<LobbyListingRecord>(raw_row) {
+            if is_valid_room_code(&record.room_code)
+                && crate::parse_hex::<32>(&record.rom_sha256).is_some()
+            {
+                rooms.push(LobbyListing::from(record));
+            }
+        }
+    }
+    Ok(rooms)
+}
+
 /// Fetch active public room listings from a Cloudflare (`wss://` / `https://`)
 /// or local (`ws://` / `http://`) `fn64-relay` endpoint.
 pub fn fetch_public_rooms(
@@ -225,9 +248,7 @@ pub fn fetch_public_rooms(
     if status != 200 {
         return Err(LobbyError::HttpStatus { status, body });
     }
-    let envelope: LobbyListEnvelope =
-        serde_json::from_str(&body).map_err(|e| LobbyError::InvalidJson(e.to_string()))?;
-    Ok(envelope.rooms.into_iter().map(LobbyListing::from).collect())
+    parse_lobby_list_response(&body)
 }
 
 /// Host-authenticated `PUT /lobby/<CODE>`: register, heartbeat, or update a
@@ -441,5 +462,57 @@ mod tests {
                 "ab".repeat(32)
             )
         );
+    }
+
+    #[test]
+    fn parse_lobby_list_skips_malformed_rows_and_accepts_forward_compatible_fields() {
+        let sha_good = "11".repeat(32);
+        let raw = format!(
+            r#"{{
+                "rooms": [
+                    {{
+                        "room_code": "G2D234",
+                        "rom_sha256": "{sha_good}",
+                        "protocol_version": 32,
+                        "room_protocol_version": 3,
+                        "region": "US-EAST",
+                        "seats_filled": 1,
+                        "seats_max": 4,
+                        "cold_aot_ready": true,
+                        "voice_enabled": false,
+                        "host_name": "HostA",
+                        "created_at_ms": 1700000000000,
+                        "updated_at_ms": 1700000001000,
+                        "future_optional_tag": "ignored-cleanly"
+                    }},
+                    {{
+                        "room_code": "BADROW",
+                        "rom_sha256": 12345,
+                        "host_name": "Corrupt"
+                    }},
+                    {{
+                        "room_code": "000000",
+                        "rom_sha256": "{sha_good}",
+                        "protocol_version": 32,
+                        "room_protocol_version": 3,
+                        "region": "US",
+                        "seats_filled": 1,
+                        "seats_max": 4,
+                        "cold_aot_ready": false,
+                        "voice_enabled": false,
+                        "host_name": "InvalidCode",
+                        "created_at_ms": 1700000000000,
+                        "updated_at_ms": 1700000001000
+                    }}
+                ],
+                "total": 3,
+                "ttl_ms": 90000,
+                "future_envelope_field": true
+            }}"#
+        );
+        let parsed = parse_lobby_list_response(&raw).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].room_code, "G2D234");
+        assert_eq!(parsed[0].host_name, "HostA");
     }
 }

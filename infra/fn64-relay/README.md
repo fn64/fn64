@@ -13,9 +13,9 @@ Room routes are WebSocket upgrades; `/health`, `/challenge`, and `/lobby` are pl
 |---|---|
 | `GET /health` | Plain JSON `{"status":"ok","service":"fn64-relay"}` |
 | `GET /challenge` | Plain JSON `{"bits":<N>,"challenge":"<32-hex>","expires_in_ms":<ms>}` for room-create proof-of-work (`bits: 0` when disabled) |
-| `GET /lobby[?rom_sha256=<64-hex>&protocol_version=<u16>&room_protocol_version=<u16>&region=<ascii>]` | Rate-limited plain JSON `{"rooms":[...],"total":<N>,"ttl_ms":90000}` listing active public rooms. Strictly **hash-only** (`rom_sha256`, protocol versions, sanitized `region` <= 16 ASCII chars and `host_name` <= 24 printable chars, seat counts, `cold_aot_ready`, `voice_enabled`, timestamps) — zero game titles, box art, ROM bytes, or client IPs are ever stored in responses or returned |
-| `PUT /lobby/<CODE>` | **Host-only** (`Authorization: Bearer <host_secret>`, constant-time verified against live `RelayRoom`). Registers, heartbeats, or updates a public room's hash-only listing in `LOBBY`. Rejects private rooms (`403 private_room_cannot_be_listed`), guests/bad secrets (`403`), unknown fields (`400`), per-IP cap (`429`), and directory capacity (`503`) |
-| `DELETE /lobby/<CODE>` | **Host-only** (`Authorization: Bearer <host_secret>`, constant-time verified). Unlists a public room immediately (e.g. on match start or manual unlist). `RelayRoom` also auto-unlists on host disconnect, room close, or idle TTL |
+| `GET /lobby[?rom_sha256=<64-hex>&protocol_version=<u16>&room_protocol_version=<u16>&region=<ascii>]` | Rate-limited plain JSON `{"rooms":[...],"total":<N>,"ttl_ms":90000}` listing active public rooms. Strictly **hash-only** (`rom_sha256`, protocol versions, sanitized `region` <= 16 ASCII chars and `host_name` <= 24 printable chars with control + `\p{Cf}` chars stripped, seat counts, `cold_aot_ready`, `voice_enabled`, timestamps) — zero game titles, box art, or ROM bytes ever touch the relay, and host secrets and internal IP rate-limit buckets are never returned |
+| `PUT /lobby/<CODE>` | **Host-only** (`Authorization: Bearer <host_secret>`, rate-limited per IP bucket before waking `RelayRoom`, then constant-time verified). Registers, heartbeats (unchanged heartbeats within `10 s` return `200` without rewriting storage), or updates a public room's hash-only listing in `LOBBY`. Rejects private rooms (`403 private_room_cannot_be_listed`), guests/bad secrets (`403`), unknown fields or unpaired UTF-16 surrogates (`400`), mutation/per-IP caps (`429`), and directory capacity (`503`) |
+| `DELETE /lobby/<CODE>` | **Host-only** (`Authorization: Bearer <host_secret>`, rate-limited per IP bucket before waking `RelayRoom`, then constant-time verified). Unlists a public room immediately (e.g. on match start or manual unlist). `RelayRoom` also auto-unlists on host disconnect, room close, or idle TTL |
 | `GET /room?role=host[&private=1]` | Creates a room. When `CREATE_POW_BITS > 0`, requires `X-Fn64-Pow: <challenge>:<nonce>` (`SHA-256` with at least `bits` leading zero bits). Issues the code, a host secret, and for a private room a join key |
 | `GET /room/<CODE>?role=join` | Joins as a guest. A private room needs the join key |
 | `GET /room/<CODE>?role=host` | Takes the host seat back. Needs the host secret |
@@ -92,12 +92,14 @@ minute idle teardown and full storage cleanup when rooms go idle or empty.
 | Public lobby listings / IP bucket | `2` | `MAX_LOBBY_LISTINGS_PER_IP`. IPv6 normalized to `/64`; heartbeats on existing rooms remain allowed while at cap; exceeding returns `429` (`per_ip_lobby_cap_exceeded`) |
 | Public lobby heartbeat TTL | `90 s` (`90000 ms`) | `LOBBY_LISTING_TTL_MS`. Enforced lazily on reads/writes and by throttled `PublicLobby.alarm()` cleanup (minimum `15 s` re-arm interval; full `deleteAll()` when empty). `RelayRoom` also auto-unlists on host disconnect, room close, or idle TTL |
 | Public lobby queries / IP bucket | `120` in 60 s | `MAX_LOBBY_QUERIES_PER_WINDOW`. Metered in per-IP `JoinLimiter` before waking `LOBBY`; exceeding returns `429` |
+| Public lobby mutations / IP bucket | `30` in 60 s | `MAX_LOBBY_MUTATIONS_PER_WINDOW`. Meters `PUT`/`DELETE /lobby/<CODE>` in per-IP `JoinLimiter` **before** waking `RelayRoom` or `LOBBY` (`429` when exceeded); identical unchanged heartbeats within `10 s` skip redundant storage rewrites |
 
-The failed-join count, room-creation count, pending PoW challenges, and `GET /lobby` query rate
-counters live in one `JoinLimiter` object per IP bucket. They are kept in storage so idle eviction
-cannot reset limits, and expired keys are cleaned selectively by `JoinLimiter.alarm()`. The
-hash-only public directory lives in `PublicLobby` (`LOBBY` binding) and never stores or returns
-game titles, box art, ROM bytes, or client IPs in responses.
+The failed-join count, room-creation count, pending PoW challenges, and `GET`/`PUT`/`DELETE /lobby`
+rate counters live in one `JoinLimiter` object per IP bucket. They are kept in storage so idle
+eviction cannot reset limits, and expired keys are cleaned selectively by `JoinLimiter.alarm()`.
+The hash-only public directory lives in `PublicLobby` (`LOBBY` binding): zero game titles, box art,
+or ROM bytes ever touch the relay, and host secrets and internal IP rate-limit buckets are never
+returned in directory responses.
 
 ## Checking the Worker
 

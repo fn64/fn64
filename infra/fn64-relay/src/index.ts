@@ -29,6 +29,7 @@ export interface Env {
   MAX_LOBBY_LISTINGS_PER_IP?: string;
   LOBBY_LISTING_TTL_MS?: string;
   MAX_LOBBY_QUERIES_PER_WINDOW?: string;
+  MAX_LOBBY_MUTATIONS_PER_WINDOW?: string;
 }
 
 const ROOM_CODE_RE = /^[2-9A-HJ-NP-Z]{6}$/;
@@ -330,6 +331,13 @@ async function handleLobbyRequest(
   }
   if (!SECRET_RE.test(secret)) {
     return new Response("Invalid secret", { status: 400 });
+  }
+
+  // Enforce per-IP mutation rate limit BEFORE waking RelayRoom or PublicLobby,
+  // blocking unauthenticated room-DO wake-up amplification and write floods.
+  const limiter = env.JOIN_LIMITS.get(env.JOIN_LIMITS.idFromName(ipBucket));
+  if (!(await limiter.beginLobbyMutation())) {
+    return new Response("Too many lobby mutations", { status: 429 });
   }
 
   const roomStub = env.ROOMS.get(env.ROOMS.idFromName(roomCode));

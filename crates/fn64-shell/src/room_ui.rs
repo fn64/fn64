@@ -17,8 +17,8 @@ use fn64_net::room::{
 };
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 use fn64_net::room::{
-    classify_lobby_rooms, fetch_public_rooms, match_rooms_to_library, GameRef, Invite,
-    LibraryMatchStatus, LobbyError, LobbyFilter, LobbyListing, PublicListingMeta, RoomTarget,
+    fetch_public_rooms, match_rooms_to_library, GameRef, Invite, LibraryMatchStatus, LobbyError,
+    LobbyFilter, LobbyListing, PublicListingMeta, RoomTarget,
 };
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 use fn64_runtime::multiplayer::wire::{SimulationPolicyDigest, NETPLAY_PROTOCOL_VERSION};
@@ -1019,11 +1019,6 @@ pub fn fetch_matching_public_rooms(
         ..LobbyFilter::default()
     };
     let listings = fetch_public_rooms(relay_url, &filter)?;
-    let _ = classify_lobby_rooms(
-        &listings,
-        local_games.iter().map(|g| g.rom_sha256),
-        SIMULATION_PROTOCOL_VERSION,
-    );
     Ok(resolve_public_lobby_entries(
         &listings,
         local_games,

@@ -30,10 +30,10 @@ pub use crypto::{CryptoError, CryptoEvent, ENVELOPE_MAGIC, PREVIOUS_EPOCH_GRACE,
 pub use invite::Invite;
 pub use link::RoomLinkClient;
 pub use lobby::{
-    classify_lobby_rooms, fetch_public_rooms, match_rooms_to_library, unlist_public_room,
-    upsert_public_room, LibraryMatchStatus, LobbyError, LobbyFilter, LobbyListing,
-    PublicListingMeta, DEFAULT_LOBBY_TTL_MS, LOBBY_HEARTBEAT_INTERVAL, PUBLIC_HOST_NAME_LIMIT,
-    PUBLIC_REGION_LIMIT,
+    classify_lobby_rooms, fetch_public_rooms, match_rooms_to_library, parse_lobby_list_response,
+    unlist_public_room, upsert_public_room, LibraryMatchStatus, LobbyError, LobbyFilter,
+    LobbyListing, PublicListingMeta, DEFAULT_LOBBY_TTL_MS, LOBBY_HEARTBEAT_INTERVAL,
+    PUBLIC_HOST_NAME_LIMIT, PUBLIC_REGION_LIMIT,
 };
 pub use lockstep::{Lockstep, StateReport};
 pub use message::{

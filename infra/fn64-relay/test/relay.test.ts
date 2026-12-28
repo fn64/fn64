@@ -33,12 +33,17 @@ const {
   WS_CLOSE_BANNED,
   WS_CLOSE_KICKED,
 } = await import("../src/room.ts");
-const { LOBBY_QUERY_WINDOW_MS, MAX_PENDING_CHALLENGES, WINDOW_MS } = await import(
-  "../src/limiter.ts"
-);
+const {
+  LOBBY_MUTATION_WINDOW_MS,
+  LOBBY_QUERY_WINDOW_MS,
+  MAX_PENDING_CHALLENGES,
+  WINDOW_MS,
+} = await import("../src/limiter.ts");
 const {
   DEFAULT_LOBBY_LISTING_TTL_MS,
+  isWellFormedUnicode,
   LOBBY_ALARM_MIN_INTERVAL_MS,
+  MIN_UNCHANGED_HEARTBEAT_REWRITE_MS,
   sanitizeHostName,
   sanitizeRegion,
   validateLobbyUpsertBody,
@@ -257,6 +262,7 @@ function makeHarnessEnv(overrides: Record<string, string> = {}) {
     MAX_LOBBY_LISTINGS_PER_IP: "2",
     LOBBY_LISTING_TTL_MS: "90000",
     MAX_LOBBY_QUERIES_PER_WINDOW: "120",
+    MAX_LOBBY_MUTATIONS_PER_WINDOW: "30",
     ...overrides,
   };
 
@@ -1303,13 +1309,25 @@ describe("PublicLobby hash-only directory, auth, sanitization, and DoS caps", ()
     };
   }
 
-  it("sanitizes host_name and region and rejects unknown title-bearing fields", () => {
-    assert.equal(sanitizeHostName("  \x00Alice\x07\r\n\u202EBob\x7F  "), "AliceBob");
+  it("sanitizes host_name (including all \\p{Cf} format chars) and region, rejects lone surrogates and unknown fields", () => {
+    assert.equal(
+      sanitizeHostName("  \x00Alice\x07\r\n\u061C\u200B\u200D\u202E\u2060\uFEFF\u{E0041}Bob\x7F  "),
+      "AliceBob",
+    );
     assert.equal(sanitizeHostName("ABCDEFGHIJKLMNOPQRSTUVWXYZ12345"), "ABCDEFGHIJKLMNOPQRSTUVWX");
-    assert.equal(sanitizeHostName("\x00\x01\t\n   "), "Host");
+    assert.equal(sanitizeHostName("\x00\x01\t\n\u200B\uFEFF   "), "Host");
 
     assert.equal(sanitizeRegion("  US-EAST\x00\n\u2603-LONG-REGION-TAG  "), "US-EAST-LONG-REG");
     assert.equal(sanitizeRegion("\x00\x07"), "");
+
+    assert.equal(isWellFormedUnicode("Alice \u{1F3AE}"), true);
+    assert.equal(isWellFormedUnicode("\ud800"), false);
+    assert.equal(isWellFormedUnicode("\udfff"), false);
+    assert.equal(isWellFormedUnicode("a\ud800b"), false);
+
+    // Lone UTF-16 surrogates in host_name or region are rejected fail-closed.
+    assert.equal(validateLobbyUpsertBody(samplePayload({ host_name: "\ud800" })).ok, false);
+    assert.equal(validateLobbyUpsertBody(samplePayload({ region: "US\udc00" })).ok, false);
 
     // Unknown fields such as game_title, box_art, or rom_bytes are refused fail-closed.
     for (const badField of ["game_title", "title", "box_art", "rom_bytes", "ip"]) {
@@ -1640,5 +1658,133 @@ describe("PublicLobby hash-only directory, auth, sanitization, and DoS caps", ()
     assert.equal((await lobbyState.obj.listRooms()).total, 0);
     assert.equal(lobbyState.ctx.storage.keys().length, 0);
     assert.equal(lobbyState.ctx.storage.alarmAt, null);
+  });
+
+  it("rejects lone UTF-16 surrogate JSON with 400, rate-limits PUT/DELETE before waking RelayRoom, and skips redundant unchanged heartbeats within 10s", async () => {
+    installMocks();
+    const { env, rooms, lobbies } = makeHarnessEnv({
+      CREATE_POW_BITS: "0",
+      MAX_LOBBY_MUTATIONS_PER_WINDOW: "4",
+    });
+
+    const hostIp = "198.51.100.40";
+    const pub = await createRoomViaWorker(env, rooms, hostIp, false);
+
+    // 1. Raw JSON containing lone UTF-16 surrogate `"host_name": "\ud800"` is rejected with 400.
+    const loneSurrogateBody = `{"rom_sha256":"${ROM_A}","protocol_version":32,"room_protocol_version":3,"region":"US-EAST","seats_filled":1,"seats_max":4,"cold_aot_ready":true,"voice_enabled":false,"host_name":"\\ud800"}`;
+    const surrogateRes = await worker.fetch(
+      new Request(`https://relay.fn64.app/lobby/${pub.code}`, {
+        method: "PUT",
+        headers: {
+          "cf-connecting-ip": hostIp,
+          authorization: `Bearer ${pub.hostSecret}`,
+          "content-type": "application/json",
+        },
+        body: loneSurrogateBody,
+      }),
+      env as never,
+    );
+    assert.equal(surrogateRes.status, 400);
+
+    // 2. Register room cleanly, then send an unchanged heartbeat within 10s -> 200 with ZERO storage writes!
+    const validPut = (overrides: Record<string, unknown> = {}) =>
+      worker.fetch(
+        new Request(`https://relay.fn64.app/lobby/${pub.code}`, {
+          method: "PUT",
+          headers: {
+            "cf-connecting-ip": hostIp,
+            authorization: `Bearer ${pub.hostSecret}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(samplePayload(overrides)),
+        }),
+        env as never,
+      );
+
+    const firstPut = await validPut();
+    assert.equal(firstPut.status, 200);
+    const firstListing = (await firstPut.json()) as { updated_at_ms: number };
+    const lobbyState = lobbies.get("global")!;
+    const putsAfterFirst = lobbyState.ctx.storage.putCalls;
+    const alarmsAfterFirst = lobbyState.ctx.storage.setAlarmCalls;
+
+    mockNowMs += MIN_UNCHANGED_HEARTBEAT_REWRITE_MS - 1_000;
+    const rapidHeartbeat = await validPut();
+    assert.equal(rapidHeartbeat.status, 200);
+    const rapidListing = (await rapidHeartbeat.json()) as { updated_at_ms: number };
+    assert.equal(rapidListing.updated_at_ms, firstListing.updated_at_ms);
+    assert.equal(
+      lobbyState.ctx.storage.putCalls,
+      putsAfterFirst,
+      "unchanged heartbeat within 10s must skip redundant DO storage writes",
+    );
+    assert.equal(
+      lobbyState.ctx.storage.setAlarmCalls,
+      alarmsAfterFirst,
+      "unchanged heartbeat within 10s must skip redundant alarm writes",
+    );
+
+    // A changed field (seats_filled=2) DOES persist immediately even within 10s!
+    const changedPut = await validPut({ seats_filled: 2 });
+    assert.equal(changedPut.status, 200);
+    assert.equal(lobbyState.ctx.storage.putCalls, putsAfterFirst + 1);
+
+    // 3. Mutation rate limit (4/60s) rejects excess PUT & DELETE with 429 BEFORE waking RelayRoom!
+    const floodIp = "203.0.113.55";
+    const neverWokenCode = "QWE234";
+    assert.equal(rooms.has(neverWokenCode), false);
+    for (let i = 0; i < 4; i++) {
+      const probe = await worker.fetch(
+        new Request(`https://relay.fn64.app/lobby/ZZZ99${i + 2}`, {
+          method: "DELETE",
+          headers: {
+            "cf-connecting-ip": floodIp,
+            authorization: "Bearer bogus-secret",
+          },
+        }),
+        env as never,
+      );
+      assert.equal(probe.status, 404);
+    }
+    const cappedPut = await worker.fetch(
+      new Request(`https://relay.fn64.app/lobby/${neverWokenCode}`, {
+        method: "PUT",
+        headers: {
+          "cf-connecting-ip": floodIp,
+          authorization: "Bearer bogus-secret",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(samplePayload()),
+      }),
+      env as never,
+    );
+    assert.equal(cappedPut.status, 429);
+    assert.equal(
+      rooms.has(neverWokenCode),
+      false,
+      "rate-limited PUT must return 429 before waking RelayRoom",
+    );
+
+    const cappedDelete = await worker.fetch(
+      new Request(`https://relay.fn64.app/lobby/${neverWokenCode}`, {
+        method: "DELETE",
+        headers: {
+          "cf-connecting-ip": floodIp,
+          authorization: "Bearer bogus-secret",
+        },
+      }),
+      env as never,
+    );
+    assert.equal(cappedDelete.status, 429);
+    assert.equal(
+      rooms.has(neverWokenCode),
+      false,
+      "rate-limited DELETE must return 429 before waking RelayRoom",
+    );
+
+    // After mutation window elapses, requests resume cleanly.
+    mockNowMs += LOBBY_MUTATION_WINDOW_MS;
+    const afterWindow = await validPut();
+    assert.equal(afterWindow.status, 200);
   });
 });

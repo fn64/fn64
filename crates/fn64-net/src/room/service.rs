@@ -1217,6 +1217,20 @@ impl RoomService {
 
     // --- View -------------------------------------------------------------
 
+    /// Current match phase without allocating a full [`RoomView`].
+    pub fn phase(&self) -> MatchPhase {
+        let mine = self
+            .active
+            .as_ref()
+            .filter(|active| active.lockstep.is_some());
+        match mine {
+            Some(active) if active.started => MatchPhase::Playing,
+            Some(_) => MatchPhase::Preparing,
+            None if self.roster.playing || self.active.is_some() => MatchPhase::OthersPlaying,
+            None => MatchPhase::Lobby,
+        }
+    }
+
     pub fn view(&self) -> RoomView {
         let playing = |id: MemberId| {
             self.active
@@ -1251,12 +1265,7 @@ impl RoomService {
             .active
             .as_ref()
             .filter(|active| active.lockstep.is_some());
-        let phase = match mine {
-            Some(active) if active.started => MatchPhase::Playing,
-            Some(_) => MatchPhase::Preparing,
-            None if self.roster.playing || self.active.is_some() => MatchPhase::OthersPlaying,
-            None => MatchPhase::Lobby,
-        };
+        let phase = self.phase();
         let ping_ms = self
             .peers
             .iter()

@@ -406,8 +406,11 @@ struct PublicLobbySync {
     listed: Arc<AtomicBool>,
     retry_after: Arc<Mutex<Option<Instant>>>,
     last_sent: Option<LobbyUpsertPayload>,
+    /// True once an `Unlist` has been queued without an intervening `Upsert`,
+    /// preventing repeated channel sends while an earlier request is in flight.
+    unlist_dispatched: bool,
     next_heartbeat: Instant,
-    thread: Option<JoinHandle<()>>,
+    _thread: Option<JoinHandle<()>>,
 }
 
 impl PublicLobbySync {
@@ -461,8 +464,9 @@ impl PublicLobbySync {
             listed,
             retry_after,
             last_sent: None,
+            unlist_dispatched: false,
             next_heartbeat: Instant::now(),
-            thread,
+            _thread: thread,
         }
     }
 
@@ -490,27 +494,33 @@ impl PublicLobbySync {
                     && tx.send(LobbySyncCmd::Upsert(payload.clone())).is_ok()
                 {
                     self.last_sent = Some(payload);
+                    self.unlist_dispatched = false;
                     self.next_heartbeat = now + LOBBY_HEARTBEAT_INTERVAL;
                 }
             }
             None => {
-                if self.last_sent.take().is_some() || self.is_listed() {
+                let had_sent = self.last_sent.take().is_some();
+                if (had_sent || self.is_listed()) && !self.unlist_dispatched {
                     let _ = tx.send(LobbySyncCmd::Unlist);
+                    self.unlist_dispatched = true;
                 }
             }
         }
     }
 
+    /// Signal unlist non-blockingly and detach the worker thread so dropping
+    /// `RoomClient` never stalls on an 8-second remote HTTP `DELETE` timeout
+    /// (`RelayRoom` also auto-unlists immediately when the host socket closes).
     fn shutdown(mut self) {
         if let Some(tx) = self.tx.take() {
-            if self.last_sent.take().is_some() || self.is_listed() {
+            let had_sent = self.last_sent.take().is_some();
+            if (had_sent || self.is_listed()) && !self.unlist_dispatched {
                 let _ = tx.send(LobbySyncCmd::Unlist);
+                self.unlist_dispatched = true;
             }
             drop(tx);
         }
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
+        // Intentionally drop `_thread` without joining so UI/room teardown is non-blocking.
     }
 }
 
@@ -563,8 +573,7 @@ impl Supervisor {
         let Some(lobby) = self.public_lobby.as_mut() else {
             return;
         };
-        let desired = if self.service.is_closed() || self.service.view().phase != MatchPhase::Lobby
-        {
+        let desired = if self.service.is_closed() || self.service.phase() != MatchPhase::Lobby {
             None
         } else {
             lobby.meta.as_ref().and_then(|meta| {

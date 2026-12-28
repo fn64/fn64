@@ -754,26 +754,32 @@ mirrored by `fn64-relay-local`):
   (64 lowercase hex characters), `protocol_version` (`SIMULATION_PROTOCOL_VERSION`),
   `room_protocol_version` (`ROOM_PROTOCOL_VERSION`), sanitized `region` (<= 16 printable ASCII
   chars), `seats_filled`, `seats_max`, `cold_aot_ready`, `voice_enabled`, sanitized `host_name`
-  (<= 24 printable chars with control and bidi-override characters stripped), `created_at_ms`, and
-  `updated_at_ms`. Unknown JSON fields are rejected fail-closed (`400`). **Zero game titles, box
-  art, ROM bytes, host secrets, or client IP addresses ever touch or leave the relay.**
+  (<= 24 printable chars with control chars and Unicode `\p{Cf}` format/bidi characters stripped;
+  unpaired UTF-16 surrogates rejected with `400`), `created_at_ms`, and `updated_at_ms`. Unknown
+  JSON fields on `PUT /lobby/<CODE>` are rejected fail-closed (`400`). **Zero game titles, box
+  art, or ROM bytes ever touch the relay**, and host secrets and internal IP rate-limit buckets are
+  **never returned** in directory responses.
 - **Local library hash matching:** guests query `GET /lobby` (with optional `?rom_sha256=`,
   `?protocol_version=`, `?room_protocol_version=`, and `?region=` filters) via
-  `fn64_net::room::fetch_public_rooms()` and match entries strictly locally against their own
-  indexed ROM hashes using `fn64_net::room::match_rooms_to_library()` (and
-  `room_ui::resolve_public_lobby_entries()` for local title display). Mismatched ROM hashes,
-  mismatched simulation/room protocol versions, and full rooms are excluded locally.
-- **Host authority & automatic lifecycle:** `PUT /lobby/<CODE>` and `DELETE /lobby/<CODE>` require
-  the room's `Authorization: Bearer <host_secret>`, verified in constant time against the live
-  `RelayRoom` (guests and wrong secrets fail closed with `403`; private rooms fail closed with
-  `403 private_room_cannot_be_listed`). `RoomClient` heartbeats every 30 s while in
-  `MatchPhase::Lobby`, updates seat counts automatically, and unlists immediately on match start or
-  room close; `RelayRoom` also auto-unlists on host disconnect or idle timeout, and `PublicLobby`
-  enforces a 90 s heartbeat TTL via lazy pruning and throttled alarm cleanup.
+  `fn64_net::room::fetch_public_rooms()` (which parses rows resiliently so one malformed row never
+  breaks the directory) and match entries strictly locally against their own indexed ROM hashes
+  using `fn64_net::room::match_rooms_to_library()` (and `room_ui::resolve_public_lobby_entries()`
+  for local title display). Mismatched ROM hashes, mismatched simulation/room protocol versions,
+  and full rooms are excluded locally.
+- **Host authority & automatic lifecycle:** `PUT /lobby/<CODE>` and `DELETE /lobby/<CODE>` are
+  rate-limited per IP bucket before waking `RelayRoom` (`30` mutations per `60 s` -> `429`), then
+  verified in constant time against the live `RelayRoom`'s `host_secret` (guests and wrong secrets
+  fail closed with `403`; private rooms fail closed with `403 private_room_cannot_be_listed`).
+  Identical unchanged heartbeats within `10 s` return `200` without rewriting storage. `RoomClient`
+  heartbeats every 30 s while in `MatchPhase::Lobby`, updates seat counts automatically, and
+  unlists on match start or room close without blocking `Drop`; `RelayRoom` also auto-unlists on
+  host disconnect or idle timeout, and `PublicLobby` enforces a 90 s heartbeat TTL via lazy pruning
+  and throttled alarm cleanup.
 - **Anti-DoS caps:** at most `256` active listings globally (`503 lobby_capacity_reached`), at most
-  `2` active listings per normalized IP bucket (`429 per_ip_lobby_cap_exceeded`; IPv6 `/64`), and
-  at most `120` `GET /lobby` queries per IP bucket per 60 s (`429`, metered in `JoinLimiter` before
-  waking `LOBBY`).
+  `2` active listings per normalized IP bucket (`429 per_ip_lobby_cap_exceeded`; IPv6 `/64`), at
+  most `120` `GET /lobby` queries per IP bucket per 60 s (`429`), and at most `30`
+  `PUT`/`DELETE /lobby/<CODE>` mutations per IP bucket per 60 s (`429`, metered in `JoinLimiter`
+  before waking `RelayRoom` or `LOBBY`).
 
 ### Room evidence
 

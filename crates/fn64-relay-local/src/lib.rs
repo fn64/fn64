@@ -15,8 +15,9 @@ pub use lobby::{
     is_valid_sha256_hex, sanitize_host_name, sanitize_region, LobbyListEnvelope,
     LobbyListingRecord, LobbyQuery, LobbyUpsertPayload, DEFAULT_LOBBY_LISTING_TTL,
     DEFAULT_MAX_LOBBY_ENTRIES, DEFAULT_MAX_LOBBY_LISTINGS_PER_IP,
-    DEFAULT_MAX_LOBBY_QUERIES_PER_WINDOW, LOBBY_QUERY_WINDOW, MAX_HOST_NAME_CHARS,
-    MAX_LOBBY_BODY_BYTES, MAX_REGION_CHARS,
+    DEFAULT_MAX_LOBBY_MUTATIONS_PER_WINDOW, DEFAULT_MAX_LOBBY_QUERIES_PER_WINDOW,
+    LOBBY_MUTATION_WINDOW, LOBBY_QUERY_WINDOW, MAX_HOST_NAME_CHARS, MAX_LOBBY_BODY_BYTES,
+    MAX_REGION_CHARS, MIN_UNCHANGED_HEARTBEAT_REWRITE,
 };
 pub use pow::{
     count_leading_zero_bits, parse_pow_header, solve_pow, verify_pow_hash, PowChallenge,

@@ -11,16 +11,41 @@ pub const DEFAULT_MAX_LOBBY_ENTRIES: usize = 256;
 pub const DEFAULT_MAX_LOBBY_LISTINGS_PER_IP: usize = 2;
 pub const DEFAULT_LOBBY_LISTING_TTL: Duration = Duration::from_secs(90);
 pub const DEFAULT_MAX_LOBBY_QUERIES_PER_WINDOW: u32 = 120;
+pub const DEFAULT_MAX_LOBBY_MUTATIONS_PER_WINDOW: u32 = 30;
 pub const LOBBY_QUERY_WINDOW: Duration = Duration::from_secs(60);
+pub const LOBBY_MUTATION_WINDOW: Duration = Duration::from_secs(60);
+/// Skip redundant storage/timestamp rewrites for identical heartbeats within this interval.
+pub const MIN_UNCHANGED_HEARTBEAT_REWRITE: Duration = Duration::from_secs(10);
 pub const MAX_LOBBY_BODY_BYTES: usize = 2048;
 pub const MAX_HOST_NAME_CHARS: usize = 24;
 pub const MAX_REGION_CHARS: usize = 16;
 
+/// Mirror JS `/[\u0000-\u001F\u007F-\u009F\u2028\u2029]/` + `/\p{Cf}/u`
+/// (ASCII/C1 controls, line/paragraph separators, and all Unicode Format chars).
 fn is_disruptive_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            '\u{00AD}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E007F}'
         )
 }
 
@@ -107,8 +132,8 @@ impl LobbyUpsertPayload {
 }
 
 /// Public room directory record returned by `GET /lobby` and `PUT /lobby/<CODE>`.
+/// Forward-compatible: unknown fields from future relay versions are ignored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LobbyListingRecord {
     pub room_code: String,
     pub rom_sha256: String,
@@ -125,8 +150,8 @@ pub struct LobbyListingRecord {
 }
 
 /// Response envelope returned by `GET /lobby`.
+/// Forward-compatible: unknown fields from future relay versions are ignored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LobbyListEnvelope {
     pub rooms: Vec<LobbyListingRecord>,
     pub total: usize,
@@ -228,7 +253,7 @@ mod tests {
     #[test]
     fn host_name_and_region_sanitization_match_worker_rules() {
         assert_eq!(
-            sanitize_host_name("  \x00Alice\x07\r\n\u{202E}Bob\x7F  "),
+            sanitize_host_name("  \x00Alice\x07\r\n\u{061C}\u{200B}\u{200D}\u{202E}\u{2060}\u{FEFF}\u{E0041}Bob\x7F  "),
             "AliceBob"
         );
         assert_eq!(

@@ -970,3 +970,132 @@ fn local_relay_public_lobby_auth_caps_ttl_and_zero_ip_leakage() {
     drop(pub3);
     drop(priv_host);
 }
+
+#[test]
+fn local_relay_public_lobby_mutation_rate_limit_and_unchanged_heartbeat_dedup() {
+    use fn64_relay_local::{
+        relay_http_request, LobbyListingRecord, LobbyUpsertPayload, ManualClock,
+        LOBBY_MUTATION_WINDOW, MIN_UNCHANGED_HEARTBEAT_REWRITE,
+    };
+
+    let clock = Arc::new(ManualClock::new());
+    let server = LocalRelayServer::bind_with_clock(
+        "127.0.0.1:0".parse().unwrap(),
+        RelayConfig {
+            max_lobby_mutations_per_window: 4,
+            ..RelayConfig::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    let url = server.ws_base_url();
+    let rom_a = "c".repeat(64);
+    let host = WsRelayTransport::connect(&url, RoomEntry::Create { private: false }).unwrap();
+    let creds = host.credentials().unwrap().clone();
+
+    let make_body = |seats: u8| {
+        serde_json::to_vec(&LobbyUpsertPayload {
+            rom_sha256: rom_a.clone(),
+            protocol_version: 32,
+            room_protocol_version: 3,
+            region: "US-EAST".to_owned(),
+            seats_filled: seats,
+            seats_max: 4,
+            cold_aot_ready: true,
+            voice_enabled: false,
+            host_name: "Host".to_owned(),
+        })
+        .unwrap()
+    };
+
+    // Mutation 1: initial PUT succeeds.
+    let (st, body1) = relay_http_request(
+        &url,
+        "PUT",
+        &format!("/lobby/{}", creds.code),
+        Some(&creds.host_secret),
+        Some(&make_body(1)),
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let rec1: LobbyListingRecord = serde_json::from_str(&body1).unwrap();
+
+    // Mutation 2: rapid unchanged heartbeat within 10s skips rewrite (preserves updated_at_ms).
+    std::thread::sleep(Duration::from_millis(15));
+    clock.advance(MIN_UNCHANGED_HEARTBEAT_REWRITE - Duration::from_secs(1));
+    let (st, body2) = relay_http_request(
+        &url,
+        "PUT",
+        &format!("/lobby/{}", creds.code),
+        Some(&creds.host_secret),
+        Some(&make_body(1)),
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let rec2: LobbyListingRecord = serde_json::from_str(&body2).unwrap();
+    assert_eq!(rec2.updated_at_ms, rec1.updated_at_ms);
+
+    // Mutation 3: changed seats_filled persists immediately even within 10s.
+    let (st, body3) = relay_http_request(
+        &url,
+        "PUT",
+        &format!("/lobby/{}", creds.code),
+        Some(&creds.host_secret),
+        Some(&make_body(2)),
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let rec3: LobbyListingRecord = serde_json::from_str(&body3).unwrap();
+    assert_eq!(rec3.seats_filled, 2);
+
+    // Mutation 4: DELETE uses the last mutation slot in this window.
+    let (st, _) = relay_http_request(
+        &url,
+        "DELETE",
+        &format!("/lobby/{}", creds.code),
+        Some(&creds.host_secret),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+
+    // Mutation 5 & 6: excess PUT and DELETE rejected with 429 before touching rooms.
+    let (st, _) = relay_http_request(
+        &url,
+        "PUT",
+        "/lobby/ZZZ999",
+        Some("wrong-secret"),
+        Some(&make_body(1)),
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 429);
+    let (st, _) = relay_http_request(
+        &url,
+        "DELETE",
+        "/lobby/ZZZ999",
+        Some("wrong-secret"),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 429);
+
+    // After mutation window elapses, PUT succeeds again.
+    clock.advance(LOBBY_MUTATION_WINDOW);
+    let (st, _) = relay_http_request(
+        &url,
+        "PUT",
+        &format!("/lobby/{}", creds.code),
+        Some(&creds.host_secret),
+        Some(&make_body(1)),
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    drop(host);
+}

@@ -6,6 +6,8 @@ import { CHALLENGE_TTL_MS, MAX_POW_BITS } from "./pow";
 export const WINDOW_MS = 600_000;
 /** Window duration for public lobby directory queries per IP bucket. */
 export const LOBBY_QUERY_WINDOW_MS = 60_000;
+/** Window duration for public lobby PUT/DELETE mutations per IP bucket. */
+export const LOBBY_MUTATION_WINDOW_MS = 60_000;
 /** Cap on outstanding PoW challenges per IP bucket to bound DO storage. */
 export const MAX_PENDING_CHALLENGES = 8;
 
@@ -14,6 +16,7 @@ const KEY_CREATES = "creates";
 const KEY_CHALLENGES = "challenges";
 const KEY_CHALLENGE_COUNT = "challenge_count";
 const KEY_LOBBY_QUERIES = "lobby_queries";
+const KEY_LOBBY_MUTATIONS = "lobby_mutations";
 
 interface WindowCounter {
   count: number;
@@ -57,6 +60,10 @@ export class JoinLimiter extends DurableObject<Env> {
 
   private lobbyQueryLimit(): number {
     return Math.max(1, Number(this.env.MAX_LOBBY_QUERIES_PER_WINDOW ?? "120"));
+  }
+
+  private lobbyMutationLimit(): number {
+    return Math.max(1, Number(this.env.MAX_LOBBY_MUTATIONS_PER_WINDOW ?? "30"));
   }
 
   private async currentCounter(
@@ -193,6 +200,28 @@ export class JoinLimiter extends DurableObject<Env> {
     return true;
   }
 
+  /**
+   * Rate-limit `PUT` / `DELETE /lobby/<CODE>` mutations per IP bucket BEFORE
+   * waking `RelayRoom` or `PublicLobby`.
+   */
+  async beginLobbyMutation(): Promise<boolean> {
+    const now = Date.now();
+    const mutations = await this.currentCounter(
+      KEY_LOBBY_MUTATIONS,
+      now,
+      LOBBY_MUTATION_WINDOW_MS,
+    );
+    if (mutations.count >= this.lobbyMutationLimit()) {
+      return false;
+    }
+    await this.ctx.storage.put(KEY_LOBBY_MUTATIONS, {
+      ...mutations,
+      count: mutations.count + 1,
+    });
+    await this.ensureAlarmBy(mutations.sinceMs + LOBBY_MUTATION_WINDOW_MS);
+    return true;
+  }
+
   async alarm(): Promise<void> {
     const now = Date.now();
     let nextExpiry: number | null = null;
@@ -237,6 +266,16 @@ export class JoinLimiter extends DurableObject<Env> {
       const expiry = lobbyQueries.sinceMs + LOBBY_QUERY_WINDOW_MS;
       if (now >= expiry || lobbyQueries.count === 0) {
         await this.ctx.storage.delete(KEY_LOBBY_QUERIES);
+      } else {
+        track(expiry);
+      }
+    }
+
+    const lobbyMutations = await this.ctx.storage.get<WindowCounter>(KEY_LOBBY_MUTATIONS);
+    if (lobbyMutations) {
+      const expiry = lobbyMutations.sinceMs + LOBBY_MUTATION_WINDOW_MS;
+      if (now >= expiry || lobbyMutations.count === 0) {
+        await this.ctx.storage.delete(KEY_LOBBY_MUTATIONS);
       } else {
         track(expiry);
       }

@@ -8,6 +8,8 @@ export const MAX_LOBBY_BODY_BYTES = 2048;
 export const MAX_HOST_NAME_CHARS = 24;
 export const MAX_REGION_CHARS = 16;
 export const LOBBY_ALARM_MIN_INTERVAL_MS = 15_000;
+/** Skip redundant DO storage rewrites for identical heartbeats within this interval. */
+export const MIN_UNCHANGED_HEARTBEAT_REWRITE_MS = 10_000;
 
 const LOBBY_STORAGE_KEY = "listings";
 const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
@@ -79,12 +81,33 @@ interface StoredLobbyEntry {
 }
 
 /**
- * Strip ASCII/C1 control characters and Unicode bidi/line-separator overrides,
- * then cap to `MAX_HOST_NAME_CHARS` printable Unicode code points.
+ * Return false if `raw` contains any unpaired UTF-16 surrogate code unit
+ * (e.g. lone `\\ud800`..`\\udfff`), which would produce invalid UTF-8 JSON.
+ */
+export function isWellFormedUnicode(raw: string): boolean {
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= raw.length) return false;
+      const next = raw.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) return false;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Strip ASCII/C1 control characters, Unicode line/paragraph separators, and
+ * all Unicode Format (`\\p{Cf}`) characters (bidi overrides/isolates, zero-width
+ * joiners/spaces, BOM, tag chars), then cap to `MAX_HOST_NAME_CHARS` code points.
  */
 export function sanitizeHostName(raw: string): string {
   const cleaned = raw
-    .replace(/[\u0000-\u001F\u007F-\u009F\u200E\u200F\u2028-\u202E\u2066-\u2069]/g, "")
+    .replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029]/g, "")
+    .replace(/\p{Cf}/gu, "")
     .trim();
   const sliced = Array.from(cleaned).slice(0, MAX_HOST_NAME_CHARS).join("").trimEnd();
   return sliced === "" ? "Host" : sliced;
@@ -147,11 +170,21 @@ export function validateLobbyUpsertBody(
   if (typeof obj.voice_enabled !== "boolean") {
     return { ok: false, error: "voice_enabled must be a boolean" };
   }
-  if (obj.region !== undefined && typeof obj.region !== "string") {
-    return { ok: false, error: "region must be a string" };
+  if (obj.region !== undefined) {
+    if (typeof obj.region !== "string") {
+      return { ok: false, error: "region must be a string" };
+    }
+    if (!isWellFormedUnicode(obj.region)) {
+      return { ok: false, error: "region contains unpaired UTF-16 surrogate" };
+    }
   }
-  if (obj.host_name !== undefined && typeof obj.host_name !== "string") {
-    return { ok: false, error: "host_name must be a string" };
+  if (obj.host_name !== undefined) {
+    if (typeof obj.host_name !== "string") {
+      return { ok: false, error: "host_name must be a string" };
+    }
+    if (!isWellFormedUnicode(obj.host_name)) {
+      return { ok: false, error: "host_name contains unpaired UTF-16 surrogate" };
+    }
   }
 
   return {
@@ -186,6 +219,20 @@ function toPublicListing(entry: PublicLobbyListing): PublicLobbyListing {
     created_at_ms: entry.created_at_ms,
     updated_at_ms: entry.updated_at_ms,
   };
+}
+
+function samePublicFields(existing: PublicLobbyListing, input: ValidatedLobbyInput): boolean {
+  return (
+    existing.rom_sha256 === input.rom_sha256 &&
+    existing.protocol_version === input.protocol_version &&
+    existing.room_protocol_version === input.room_protocol_version &&
+    existing.region === input.region &&
+    existing.seats_filled === input.seats_filled &&
+    existing.seats_max === input.seats_max &&
+    existing.cold_aot_ready === input.cold_aot_ready &&
+    existing.voice_enabled === input.voice_enabled &&
+    existing.host_name === input.host_name
+  );
 }
 
 /**
@@ -297,6 +344,14 @@ export class PublicLobby extends DurableObject<Env> {
     this.pruneExpired(now);
 
     const existing = this.entries.get(roomCode);
+    if (
+      existing &&
+      existing.ipBucket === ipBucket &&
+      samePublicFields(existing.listing, input) &&
+      now - existing.listing.updated_at_ms < MIN_UNCHANGED_HEARTBEAT_REWRITE_MS
+    ) {
+      return { status: "ok", listing: toPublicListing(existing.listing) };
+    }
     if (!existing) {
       let ipCount = 0;
       for (const entry of this.entries.values()) {

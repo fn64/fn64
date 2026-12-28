@@ -9,7 +9,8 @@
 use crate::lobby::{
     LobbyListEnvelope, LobbyListingRecord, LobbyQuery, LobbyUpsertPayload,
     DEFAULT_LOBBY_LISTING_TTL, DEFAULT_MAX_LOBBY_ENTRIES, DEFAULT_MAX_LOBBY_LISTINGS_PER_IP,
-    DEFAULT_MAX_LOBBY_QUERIES_PER_WINDOW, LOBBY_QUERY_WINDOW,
+    DEFAULT_MAX_LOBBY_MUTATIONS_PER_WINDOW, DEFAULT_MAX_LOBBY_QUERIES_PER_WINDOW,
+    LOBBY_MUTATION_WINDOW, LOBBY_QUERY_WINDOW, MIN_UNCHANGED_HEARTBEAT_REWRITE,
 };
 use crate::pow::{
     parse_pow_header, verify_pow_hash, PowChallenge, DEFAULT_CREATE_POW_BITS,
@@ -90,6 +91,8 @@ pub struct RelayConfig {
     pub lobby_listing_ttl: Duration,
     /// Maximum `GET /lobby` queries per IP bucket per 60-second window.
     pub max_lobby_queries_per_window: u32,
+    /// Maximum `PUT` / `DELETE /lobby/<CODE>` mutations per IP bucket per 60-second window.
+    pub max_lobby_mutations_per_window: u32,
     /// Take client addresses from `X-Forwarded-For`. Only safe behind a proxy
     /// that sets it; otherwise clients choose their own address.
     pub trust_forwarded_for: bool,
@@ -112,6 +115,7 @@ impl Default for RelayConfig {
             max_lobby_listings_per_ip: DEFAULT_MAX_LOBBY_LISTINGS_PER_IP,
             lobby_listing_ttl: DEFAULT_LOBBY_LISTING_TTL,
             max_lobby_queries_per_window: DEFAULT_MAX_LOBBY_QUERIES_PER_WINDOW,
+            max_lobby_mutations_per_window: DEFAULT_MAX_LOBBY_MUTATIONS_PER_WINDOW,
             trust_forwarded_for: false,
         }
     }
@@ -322,6 +326,7 @@ struct RelayState {
     pow_challenges: HashMap<String, Vec<PendingChallenge>>,
     lobby_listings: HashMap<String, StoredLobbyListing>,
     lobby_queries: HashMap<String, WindowCount>,
+    lobby_mutations: HashMap<String, WindowCount>,
 }
 
 impl RelayState {
@@ -337,6 +342,9 @@ impl RelayState {
             .retain(|_, issued| now.saturating_duration_since(issued.since) < CREATE_WINDOW);
         self.lobby_queries
             .retain(|_, queries| now.saturating_duration_since(queries.since) < LOBBY_QUERY_WINDOW);
+        self.lobby_mutations.retain(|_, mutations| {
+            now.saturating_duration_since(mutations.since) < LOBBY_MUTATION_WINDOW
+        });
         self.lobby_listings
             .retain(|_, entry| now.saturating_duration_since(entry.updated_at) < lobby_ttl);
         self.pow_challenges.retain(|_, pending| {
@@ -591,6 +599,23 @@ impl RelayState {
         true
     }
 
+    fn count_lobby_mutation(&mut self, ip_bucket: &str) -> bool {
+        let now = self.clock.now();
+        let limit = self.config.max_lobby_mutations_per_window.max(1);
+        let entry = self
+            .lobby_mutations
+            .entry(ip_bucket.to_owned())
+            .or_insert(WindowCount {
+                count: 0,
+                since: now,
+            });
+        if entry.count >= limit {
+            return false;
+        }
+        entry.count += 1;
+        true
+    }
+
     fn list_lobby_rooms(
         &mut self,
         query: &str,
@@ -656,6 +681,9 @@ impl RelayState {
         if !is_valid_token(secret) {
             return Err(Refusal::new(400, "Invalid secret"));
         }
+        if !self.count_lobby_mutation(ip_bucket) {
+            return Err(Refusal::new(429, "Too many lobby mutations"));
+        }
         let payload: LobbyUpsertPayload =
             serde_json::from_slice(body).map_err(|_| Refusal::new(400, "Invalid JSON body"))?;
         let payload = payload
@@ -675,9 +703,27 @@ impl RelayState {
             return Err(Refusal::new(403, "private_room_cannot_be_listed"));
         }
 
+        let now_instant = self.clock.now();
         let max_per_ip = self.config.max_lobby_listings_per_ip.max(1);
         let max_entries = self.config.max_lobby_entries.clamp(1, 256);
         let existing = self.lobby_listings.get(&code);
+        if let Some(existing) = existing {
+            if existing.ip_bucket == ip_bucket
+                && existing.listing.rom_sha256 == payload.rom_sha256
+                && existing.listing.protocol_version == payload.protocol_version
+                && existing.listing.room_protocol_version == payload.room_protocol_version
+                && existing.listing.region == payload.region
+                && existing.listing.seats_filled == payload.seats_filled
+                && existing.listing.seats_max == payload.seats_max
+                && existing.listing.cold_aot_ready == payload.cold_aot_ready
+                && existing.listing.voice_enabled == payload.voice_enabled
+                && existing.listing.host_name == payload.host_name
+                && now_instant.saturating_duration_since(existing.updated_at)
+                    < MIN_UNCHANGED_HEARTBEAT_REWRITE
+            {
+                return Ok(existing.listing.clone());
+            }
+        }
         if existing.is_none() {
             let ip_count = self
                 .lobby_listings
@@ -701,7 +747,6 @@ impl RelayState {
             }
         }
 
-        let now_instant = self.clock.now();
         let now_ms = epoch_ms_now();
         let created_at_ms = existing.map_or(now_ms, |e| e.listing.created_at_ms);
         let listing = LobbyListingRecord {
@@ -729,7 +774,12 @@ impl RelayState {
         Ok(listing)
     }
 
-    fn delete_lobby_room(&mut self, raw_code: &str, secret: Option<&str>) -> Result<(), Refusal> {
+    fn delete_lobby_room(
+        &mut self,
+        raw_code: &str,
+        secret: Option<&str>,
+        ip_bucket: &str,
+    ) -> Result<(), Refusal> {
         let code = raw_code.to_ascii_uppercase();
         if !is_valid_room_code(&code) {
             return Err(Refusal::new(
@@ -743,6 +793,9 @@ impl RelayState {
         }
         if !is_valid_token(secret) {
             return Err(Refusal::new(400, "Invalid secret"));
+        }
+        if !self.count_lobby_mutation(ip_bucket) {
+            return Err(Refusal::new(429, "Too many lobby mutations"));
         }
         let Some(room) = self.rooms.get(&code) else {
             return Err(Refusal::new(404, "Room not found"));
@@ -911,6 +964,7 @@ impl LocalRelayServer {
             pow_challenges: HashMap::new(),
             lobby_listings: HashMap::new(),
             lobby_queries: HashMap::new(),
+            lobby_mutations: HashMap::new(),
         }));
 
         let stop_bg = Arc::clone(&stop);
@@ -1161,12 +1215,17 @@ fn handle_connection(
         Ok(IncomingServerRequest::LobbyDelete {
             code,
             secret,
-            forwarded_for: _,
+            forwarded_for,
         }) => {
             let result = {
                 let mut guard = state.lock().unwrap();
                 guard.evict_idle_rooms();
-                guard.delete_lobby_room(&code, secret.as_deref())
+                let ip_bucket = resolve_ip_bucket(
+                    forwarded_for.as_deref(),
+                    guard.config.trust_forwarded_for,
+                    peer_addr,
+                );
+                guard.delete_lobby_room(&code, secret.as_deref(), &ip_bucket)
             };
             match result {
                 Ok(()) => {
