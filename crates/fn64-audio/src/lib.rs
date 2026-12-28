@@ -71,6 +71,7 @@ pub mod standard_abi;
 pub mod task_capture;
 mod time_splice;
 mod units;
+pub mod voice;
 pub mod whole_task;
 
 pub use audio_pack::{

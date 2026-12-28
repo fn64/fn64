@@ -1,8 +1,10 @@
 //! What members may say to each other through the relay.
 //!
-//! Three encodings exist: bounded JSON control messages, fixed-layout match
-//! frames, and boot saves. Anything else fails to decode.
+//! Four encodings exist: bounded JSON control messages, fixed-layout match
+//! frames, boot saves, and bounded best-effort voice frames. Anything else
+//! fails to decode.
 
+use super::voice::{VoiceCodecId, VoiceFrame};
 use fn64_runtime::multiplayer::wire::WireDatagram;
 use fn64_runtime::{ContInput, ControllerPort, ControllerPortSet, SimulationStateDigest};
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,7 @@ const MAGIC: [u8; 5] = *b"FN6R\x01";
 const KIND_CONTROL: u8 = 1;
 const KIND_MATCH_FRAME: u8 = 2;
 const KIND_BOOT_SAVE: u8 = 3;
+const KIND_VOICE_FRAME: u8 = 4;
 const NAME_CHAR_LIMIT: usize = 24;
 const TITLE_CHAR_LIMIT: usize = 64;
 const PAD_BYTES: usize = 4;
@@ -522,6 +525,7 @@ pub enum RoomMessage {
     Control(ControlMessage),
     Frame { id: MatchId, frame: MatchFrame },
     BootSave { id: MatchId, save: BootSave },
+    Voice(VoiceFrame),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -540,6 +544,8 @@ pub enum MessageError {
     Frame,
     #[error("a boot save must be exactly one save device")]
     BootSave,
+    #[error("malformed voice frame")]
+    Voice,
 }
 
 impl RoomMessage {
@@ -570,6 +576,15 @@ impl RoomMessage {
                 out.push(save.kind as u8);
                 out.extend(&save.bytes);
             }
+            Self::Voice(frame) => {
+                out.push(KIND_VOICE_FRAME);
+                out.push(frame.codec.as_u8());
+                out.push(frame.flags);
+                out.extend(frame.seq.to_le_bytes());
+                out.extend(frame.timestamp_samples.to_le_bytes());
+                out.extend((frame.payload.len() as u16).to_le_bytes());
+                out.extend(&frame.payload);
+            }
         }
         out
     }
@@ -593,6 +608,7 @@ impl RoomMessage {
             }
             KIND_MATCH_FRAME => decode_frame(body).ok_or(MessageError::Frame),
             KIND_BOOT_SAVE => decode_boot_save(body).ok_or(MessageError::BootSave),
+            KIND_VOICE_FRAME => decode_voice_frame(body).ok_or(MessageError::Voice),
             kind => Err(MessageError::UnknownKind(kind)),
         }
     }
@@ -649,6 +665,26 @@ fn decode_boot_save(mut body: &[u8]) -> Option<RoomMessage> {
     };
     let save = BootSave::new(kind, body.to_vec())?;
     Some(RoomMessage::BootSave { id, save })
+}
+
+fn decode_voice_frame(mut body: &[u8]) -> Option<RoomMessage> {
+    let [codec_raw] = take(&mut body)?;
+    let codec = VoiceCodecId::from_u8(codec_raw)?;
+    let [flags] = take(&mut body)?;
+    let seq = u16::from_le_bytes(take(&mut body)?);
+    let timestamp_samples = u32::from_le_bytes(take(&mut body)?);
+    let payload_len = usize::from(u16::from_le_bytes(take(&mut body)?));
+    if body.len() != payload_len {
+        return None;
+    }
+    let frame = VoiceFrame {
+        codec,
+        flags,
+        seq,
+        timestamp_samples,
+        payload: body.to_vec(),
+    };
+    frame.is_valid().then_some(RoomMessage::Voice(frame))
 }
 
 /// Decode a [`ControlMessage::MatchReady`] offer.
@@ -722,6 +758,20 @@ mod tests {
                 id: id(),
                 save: BootSave::new(SaveKind::Cartridge, vec![1; 2048]).unwrap(),
             },
+            RoomMessage::Voice(VoiceFrame {
+                codec: VoiceCodecId::ImaAdpcm16kMono,
+                flags: 0,
+                seq: 42,
+                timestamp_samples: 6400,
+                payload: vec![0x34; super::super::voice::IMA_ADPCM_16K_MONO_PAYLOAD_BYTES],
+            }),
+            RoomMessage::Voice(VoiceFrame {
+                codec: VoiceCodecId::ImaAdpcm16kMono,
+                flags: super::super::voice::VOICE_FLAG_END_OF_TALKSPURT,
+                seq: 43,
+                timestamp_samples: 6720,
+                payload: Vec::new(),
+            }),
         ] {
             let bytes = message.encode();
             assert_eq!(RoomMessage::decode(&bytes).unwrap(), message);

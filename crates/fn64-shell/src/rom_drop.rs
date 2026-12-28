@@ -1149,6 +1149,7 @@ impl RomDropApp {
             name: self.player_name.clone(),
         };
         let games = ShellGames::new(self.paths.clone(), self.config.clone(), self.known.clone());
+        let voice = crate::room_voice::ShellVoiceHost::new();
         let proxy = std::sync::Mutex::new(self.proxy.clone());
         let changed = move || {
             let _ = proxy
@@ -1156,7 +1157,7 @@ impl RomDropApp {
                 .expect("event-loop proxy poisoned")
                 .send_event(Wake::Room);
         };
-        match RoomClient::open(config, Box::new(games), changed) {
+        match RoomClient::open_with_voice(config, Box::new(games), Box::new(voice), changed) {
             Ok(client) => {
                 self.room = Some(Room {
                     client,
@@ -1374,6 +1375,10 @@ impl RomDropApp {
             .is_some_and(|view| view.status == RoomStatus::Connecting);
         let screen = view.filter(|view| view.is_open()).map(RoomScreen::new);
         let members = screen.as_ref().map(RoomScreen::members).unwrap_or_default();
+        let input_devices = screen
+            .as_ref()
+            .map(RoomScreen::input_devices)
+            .unwrap_or_default();
         let chat = screen.as_ref().map(RoomScreen::chat).unwrap_or_default();
         let local = || {
             std::array::from_fn(|port| {
@@ -1436,7 +1441,9 @@ impl RomDropApp {
             mod_profile_preview,
             ports: screen.as_ref().map_or_else(local, RoomScreen::ports),
             controller: controller.as_deref(),
-            room: screen.as_ref().map(|screen| screen.info(&members)),
+            room: screen
+                .as_ref()
+                .map(|screen| screen.info(&members, &input_devices)),
             chat: &chat,
             status: self
                 .vetting

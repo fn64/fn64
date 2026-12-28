@@ -352,6 +352,79 @@ pub enum RoomNotice<'a> {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VoiceModeChoice {
+    #[default]
+    Muted,
+    PushToTalk,
+    OpenMic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoicePeerUi {
+    pub member_id: u8,
+    pub speaking: bool,
+    /// Smoothed RMS activity meter (`0..=100`).
+    pub level_pct: u8,
+    pub muted: bool,
+    /// Local volume multiplier in percent (`0..=200`).
+    pub volume_pct: u16,
+}
+
+impl Default for VoicePeerUi {
+    fn default() -> Self {
+        Self {
+            member_id: 0,
+            speaking: false,
+            level_pct: 0,
+            muted: false,
+            volume_pct: 100,
+        }
+    }
+}
+
+impl VoicePeerUi {
+    pub fn level(self) -> f32 {
+        f32::from(self.level_pct.min(100)) / 100.0
+    }
+
+    pub fn volume(self) -> f32 {
+        f32::from(self.volume_pct.min(200)) / 100.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VoiceState<'a> {
+    pub mode: VoiceModeChoice,
+    pub muted: bool,
+    pub deafened: bool,
+    pub ptt_active: bool,
+    pub local_speaking: bool,
+    /// Smoothed local mic RMS activity meter (`0..=100`).
+    pub local_level_pct: u8,
+    pub input_device: Option<&'a str>,
+    pub input_devices: &'a [&'a str],
+    pub status: Option<&'a str>,
+    pub peers: &'a [VoicePeerUi],
+}
+
+impl VoiceState<'_> {
+    pub fn local_level(&self) -> f32 {
+        f32::from(self.local_level_pct.min(100)) / 100.0
+    }
+
+    pub fn peer(&self, member_id: u8) -> VoicePeerUi {
+        self.peers
+            .iter()
+            .copied()
+            .find(|peer| peer.member_id == member_id)
+            .unwrap_or(VoicePeerUi {
+                member_id,
+                ..VoicePeerUi::default()
+            })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RoomInfo<'a> {
     pub code: &'a str,
     pub is_host: bool,
@@ -362,6 +435,7 @@ pub struct RoomInfo<'a> {
     pub start_block: Option<&'a str>,
     pub link: Option<LinkQuality>,
     pub notice: Option<RoomNotice<'a>>,
+    pub voice: Option<VoiceState<'a>>,
 }
 
 /// A game the player started that waits for its native build. Shown in place
@@ -1155,6 +1229,18 @@ pub enum CouchCommand {
     SetDeafened(bool),
     /// Emitted on press (`true`) and release (`false`).
     SetPushToTalk(bool),
+    SetVoiceMode(VoiceModeChoice),
+    SetPeerVoiceMuted {
+        member: u8,
+        muted: bool,
+    },
+    /// Per-peer voice volume in percent (`0..=200`, `100` = `1.0x`).
+    SetPeerVoiceVolumePercent {
+        member: u8,
+        volume_pct: u16,
+    },
+    /// Preferred microphone device name (`None` = system default).
+    SetVoiceInputDevice(Option<String>),
     SendChat(String),
     SetResolution(InternalResolution),
     SetAspect(GameAspect),

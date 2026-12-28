@@ -2025,11 +2025,17 @@ impl WindowApp {
                     }
                 }
             }
-            // Mute state lives in the dock (there is no voice chat to mute);
-            // the rest are home-view commands.
+            // In-room voice commands route via `dock.send_to_room` to the home
+            // window's `RoomClient` voice host before reaching this match; the
+            // remaining arms below apply only outside an online room or in the
+            // home view.
             CouchCommand::SetMuted(_)
             | CouchCommand::SetDeafened(_)
             | CouchCommand::SetPushToTalk(_)
+            | CouchCommand::SetVoiceMode(_)
+            | CouchCommand::SetPeerVoiceMuted { .. }
+            | CouchCommand::SetPeerVoiceVolumePercent { .. }
+            | CouchCommand::SetVoiceInputDevice(_)
             | CouchCommand::OpenRomDialog
             | CouchCommand::PathDropped(_)
             | CouchCommand::CancelLaunch

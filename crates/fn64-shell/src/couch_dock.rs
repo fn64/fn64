@@ -492,6 +492,10 @@ impl CouchDock {
             .filter(|view| view.status == RoomStatus::Open)
             .map(|view| RoomScreen::new(Arc::clone(view)));
         let members = screen.as_ref().map(RoomScreen::members).unwrap_or_default();
+        let input_devices = screen
+            .as_ref()
+            .map(RoomScreen::input_devices)
+            .unwrap_or_default();
         let mut chat = screen.as_ref().map(RoomScreen::chat).unwrap_or_default();
         chat.extend(self.notes.iter().map(|text| ChatLine { author: "", text }));
         let names = ["You", "Player 2", "Player 3", "Player 4"];
@@ -619,10 +623,14 @@ impl CouchDock {
             warning: warning.as_deref(),
             toast: self.toasts.shown(),
             ports: screen.as_ref().map_or(local, RoomScreen::ports),
-            room: screen.as_ref().map(|screen| screen.info(&members)),
+            room: screen
+                .as_ref()
+                .map(|screen| screen.info(&members, &input_devices)),
             chat: &chat,
-            muted: self.muted,
-            deafened: self.deafened,
+            muted: screen.as_ref().map_or(self.muted, RoomScreen::voice_muted),
+            deafened: screen
+                .as_ref()
+                .map_or(self.deafened, RoomScreen::voice_deafened),
             save_chip: host.save_chip,
             fps: self.fps,
             engine: host.engine,
@@ -1748,6 +1756,7 @@ mod tests {
                 ping_ms: 24,
             }),
             notice: None,
+            voice: None,
         };
         {
             let mut ui = CouchUi::new();

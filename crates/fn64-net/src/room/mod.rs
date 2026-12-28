@@ -24,6 +24,7 @@ mod message;
 mod runner;
 mod service;
 mod view;
+mod voice;
 
 pub use client::{GameHost, RoomClient, RoomConfig, RoomSupervisor, RoomTarget};
 pub use crypto::{CryptoError, CryptoEvent, ENVELOPE_MAGIC, PREVIOUS_EPOCH_GRACE, RoomCipher};
@@ -48,4 +49,10 @@ pub use service::{
 pub use view::{
     ChatEntry, LinkStats, MatchOutcome, MatchPhase, MemberView, PeerView, RoomStatus, RoomView,
     StallAttribution, StartBlock,
+};
+pub use voice::{
+    IMA_ADPCM_16K_MONO_PAYLOAD_BYTES, MAX_VOICE_PAYLOAD_BYTES, NoopVoiceHost,
+    RELAY_VOICE_SAFE_BUDGET_PER_SEC, RelayRateBudget, VOICE_FLAG_END_OF_TALKSPURT,
+    VOICE_MAX_PACKETS_PER_SEC, VoiceCodecId, VoiceCommand, VoiceFrame, VoiceHost, VoiceMode,
+    VoicePeerView, VoiceView,
 };

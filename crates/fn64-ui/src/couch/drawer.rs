@@ -14,14 +14,14 @@ use super::model::{
     AccessoriesState, ControlsState, CouchCommand, DrawerTab, EngineMode, ExportStatus,
     FastForwardHotkey, GameAspect, GameSnapshot, InternalResolution, LatencyPresetChoice,
     LiveStats, MouseRouteMode, P1AccessoryChoice, PortOccupant, PresentModeOption, RoomPhase,
-    TextureAction, TextureImportAction, ViewFilter, VisualPreset,
+    TextureAction, TextureImportAction, ViewFilter, VisualPreset, VoiceModeChoice,
 };
 use super::room::{chat_composer, chat_lines, link_indicator, notice_card};
 use super::save_cards::{
     draw_active_save_summary, draw_quick_save_strip, draw_saves_tab, SaveCardsState,
 };
 use super::theme::{
-    display_font, mono_medium, ui_medium, ui_regular, ui_semibold, ALERT, BUILDING, CANVAS,
+    display_font, mono_medium, ui_medium, ui_regular, ui_semibold, ALERT, AMBER, BUILDING, CANVAS,
     FOCUS_RING, GLASS, HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT,
     TEXT_MUTED, TEXT_SECONDARY,
 };
@@ -977,6 +977,48 @@ fn draw_couch_tab(
                                 )
                                 .truncate(),
                             );
+                            if port.occupant == PortOccupant::Remote {
+                                if let Some((member_id, voice)) = snapshot.room.and_then(|room| {
+                                    let voice = room.voice?;
+                                    let member = room
+                                        .members
+                                        .iter()
+                                        .find(|m| !m.me && m.seat == Some(index as u8 + 1))?;
+                                    Some((member.id, voice))
+                                }) {
+                                    let peer = voice.peer(member_id);
+                                    ui.horizontal(|ui| {
+                                        let label = if peer.muted { "Unmute" } else { "Mute" };
+                                        if ui.small_button(label).clicked() {
+                                            commands.push(CouchCommand::SetPeerVoiceMuted {
+                                                member: member_id,
+                                                muted: !peer.muted,
+                                            });
+                                        }
+                                        if ui.small_button("-").clicked() {
+                                            commands.push(
+                                                CouchCommand::SetPeerVoiceVolumePercent {
+                                                    member: member_id,
+                                                    volume_pct: peer.volume_pct.saturating_sub(25),
+                                                },
+                                            );
+                                        }
+                                        ui.label(
+                                            RichText::new(format!("{}%", peer.volume_pct))
+                                                .small()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        if ui.small_button("+").clicked() {
+                                            commands.push(
+                                                CouchCommand::SetPeerVoiceVolumePercent {
+                                                    member: member_id,
+                                                    volume_pct: (peer.volume_pct + 25).min(200),
+                                                },
+                                            );
+                                        }
+                                    });
+                                }
+                            }
                         }
                     });
                 });
@@ -1029,12 +1071,31 @@ fn draw_couch_tab(
                 if ui.selectable_label(snapshot.deafened, "Deafen").clicked() {
                     commands.push(CouchCommand::SetDeafened(!snapshot.deafened));
                 }
+                if let Some(voice) = snapshot.room.and_then(|room| room.voice) {
+                    let open_mic =
+                        voice.mode == VoiceModeChoice::OpenMic && !voice.muted && !voice.deafened;
+                    if ui.selectable_label(open_mic, "Open Mic").clicked() {
+                        let next = if open_mic {
+                            VoiceModeChoice::PushToTalk
+                        } else {
+                            VoiceModeChoice::OpenMic
+                        };
+                        commands.push(CouchCommand::SetVoiceMode(next));
+                    }
+                }
                 let ptt = ui.add_enabled(
-                    snapshot.room.is_some() && !snapshot.muted,
+                    snapshot.room.is_some() && !snapshot.muted && !snapshot.deafened,
                     egui::Button::new("PTT").sense(Sense::click_and_drag()),
                 );
                 ptt_held = ptt.is_pointer_button_down_on() && ptt.enabled();
             });
+            if let Some(status) = snapshot
+                .room
+                .and_then(|room| room.voice)
+                .and_then(|voice| voice.status)
+            {
+                ui.label(RichText::new(status).small().color(AMBER));
+            }
             if let Some(states) = snapshot.save_states.as_ref() {
                 ui.add_space(6.0);
                 if draw_active_save_summary(ui, states, &mut state.save_cards, commands) {

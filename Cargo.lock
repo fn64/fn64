@@ -1202,6 +1202,7 @@ version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
  "clap",
+ "fn64-audio",
  "fn64-relay-local",
  "fn64-runtime",
  "getrandom 0.3.4",

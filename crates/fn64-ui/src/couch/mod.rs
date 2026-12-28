@@ -45,7 +45,8 @@ pub use model::{
     SaveStatesAvailability, ScaleRecovery, SlotCardState, SmoothMotionState, StateSlot,
     TextureAction, TextureConflictItem, TextureImportAction, TextureImportNrmInfo,
     TextureImportPreview, TextureImportRowItem, TextureInvalidItem, TextureMatchedItem,
-    ThumbnailImage, Toast, UndoBanner, ViewFilter, VisualPreset, VisualsState,
+    ThumbnailImage, Toast, UndoBanner, ViewFilter, VisualPreset, VisualsState, VoiceModeChoice,
+    VoicePeerUi, VoiceState,
 };
 pub use save_model::{THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH};
 pub use theme::{

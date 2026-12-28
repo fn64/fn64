@@ -2516,3 +2516,151 @@ fn visuals_tab_smooth_3d_motion_toggle_discloses_latency_and_truthful_inactive_r
         [CouchCommand::SetSmoothMotion(true)]
     );
 }
+
+#[test]
+fn lobby_voice_bar_and_per_peer_controls_emit_typed_voice_commands() {
+    use crate::couch::{VoiceModeChoice, VoicePeerUi, VoiceState};
+
+    let mut ui = multiplayer_tab();
+    const PEERS: [VoicePeerUi; 1] = [VoicePeerUi {
+        member_id: 1,
+        speaking: true,
+        level_pct: 64,
+        muted: false,
+        volume_pct: 100,
+    }];
+    const DEVICES: [&str; 1] = ["USB Headset"];
+    let voice = VoiceState {
+        mode: VoiceModeChoice::PushToTalk,
+        muted: false,
+        deafened: false,
+        ptt_active: false,
+        local_speaking: false,
+        local_level_pct: 0,
+        input_device: None,
+        input_devices: &DEVICES,
+        status: None,
+        peers: &PEERS,
+    };
+    let snap = lobby(RoomInfo {
+        voice: Some(voice),
+        ..hosted()
+    });
+    let frame = home_frame(&mut ui, &snap);
+    assert!(label(&frame, "Open Mic").is_some());
+    assert!(label(&frame, "100%").is_some());
+
+    click(&mut ui, &frame, "Open Mic");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::SetVoiceMode(VoiceModeChoice::OpenMic)]
+    );
+
+    let frame = home_frame(&mut ui, &snap);
+    click(&mut ui, &frame, "+");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::SetPeerVoiceVolumePercent {
+            member: 1,
+            volume_pct: 125,
+        }]
+    );
+
+    // Holding PTT in the lobby emits press and release cleanly.
+    let frame = home_frame(&mut ui, &snap);
+    let pos = label(&frame, "PTT").unwrap();
+    ui.push_event(egui::Event::PointerMoved(pos));
+    ui.push_event(button(pos, true));
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::SetPushToTalk(true)]
+    );
+    ui.push_event(button(pos, false));
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::SetPushToTalk(false)]
+    );
+}
+
+#[test]
+fn drawer_voice_controls_support_open_mic_and_remote_peer_mute() {
+    use crate::couch::{VoiceModeChoice, VoicePeerUi, VoiceState};
+
+    let mut ui = CouchUi::new();
+    let members = [
+        RoomMember {
+            id: 0,
+            name: "You",
+            seat: Some(1),
+            game: MemberGame::Ready,
+            ping_ms: None,
+            me: true,
+            host: true,
+        },
+        RoomMember {
+            id: 1,
+            name: "Blake",
+            seat: Some(2),
+            game: MemberGame::Ready,
+            ping_ms: Some(32),
+            me: false,
+            host: false,
+        },
+    ];
+    let peers = [VoicePeerUi {
+        member_id: 1,
+        speaking: true,
+        level_pct: 80,
+        muted: false,
+        volume_pct: 100,
+    }];
+    let voice = VoiceState {
+        mode: VoiceModeChoice::PushToTalk,
+        muted: false,
+        deafened: false,
+        ptt_active: false,
+        local_speaking: false,
+        local_level_pct: 0,
+        input_device: None,
+        input_devices: &[],
+        status: Some("No microphone detected."),
+        peers: &peers,
+    };
+    let snap = GameSnapshot {
+        ports: [
+            CouchPort {
+                occupant: PortOccupant::Local,
+                name: "You",
+                ready: true,
+                speaking: false,
+                ping_ms: None,
+            },
+            CouchPort {
+                occupant: PortOccupant::Remote,
+                name: "Blake",
+                ready: true,
+                speaking: true,
+                ping_ms: Some(32),
+            },
+            CouchPort::default(),
+            CouchPort::default(),
+        ],
+        room: Some(RoomInfo {
+            code: "ROOM-1",
+            members: &members,
+            voice: Some(voice),
+            ..RoomInfo::default()
+        }),
+        ..game()
+    };
+    let frame = game_frame(&mut ui, &snap);
+    assert!(label(&frame, "Open Mic").is_some());
+    assert!(label(&frame, "No microphone detected.").is_some());
+    assert!(label(&frame, "100%").is_some());
+
+    click(&mut ui, &frame, "Open Mic");
+    assert_eq!(
+        game_frame(&mut ui, &snap).commands,
+        [CouchCommand::SetVoiceMode(VoiceModeChoice::OpenMic)]
+    );
+}

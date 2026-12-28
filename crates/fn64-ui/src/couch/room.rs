@@ -5,9 +5,10 @@ use egui::{CornerRadius, RichText, Sense, Stroke, Ui, Vec2};
 use super::cover::{cover_art, paint_cover};
 use super::model::{
     ChatLine, CouchCommand, LinkQuality, MemberGame, RoomInfo, RoomMember, RoomNotice, RoomPhase,
+    VoiceModeChoice, VoiceState,
 };
 use super::theme::{
-    display_font, mono_medium, mono_semibold, ui_medium, ui_regular, ui_semibold, ALERT, BUILDING,
+    display_font, mono_medium, mono_semibold, ui_medium, ui_regular, ui_semibold, ALERT, AMBER, BUILDING, EMERALD,
     HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED,
     TEXT_SECONDARY,
 };
@@ -134,7 +135,8 @@ pub(super) fn draw_lobby(
     chat: &[ChatLine<'_>],
     chat_input: &mut String,
     commands: &mut Vec<CouchCommand>,
-) {
+) -> bool {
+    let mut ptt_held = false;
     if let Some(notice) = room.notice {
         notice_card(ui, notice);
         ui.add_space(10.0);
@@ -226,6 +228,9 @@ pub(super) fn draw_lobby(
                 });
         });
     });
+    if let Some(voice) = room.voice {
+        ptt_held = draw_lobby_voice_bar(ui, voice, commands);
+    }
 
     ui.add_space(16.0);
 
@@ -287,6 +292,104 @@ pub(super) fn draw_lobby(
         ui.add_space(12.0);
         draw_room_chat_stage(ui, chat, chat_input, commands);
     }
+    ptt_held
+}
+
+pub(super) fn paint_speaking_dot(ui: &mut Ui, speaking: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+    let color = if speaking { EMERALD } else { HAIRLINE };
+    ui.painter().circle_filled(rect.center(), 4.0, color);
+}
+
+fn draw_lobby_voice_bar(
+    ui: &mut Ui,
+    voice: VoiceState<'_>,
+    commands: &mut Vec<CouchCommand>,
+) -> bool {
+    let mut ptt_held = false;
+    ui.horizontal_wrapped(|ui| {
+        paint_speaking_dot(ui, voice.local_speaking);
+        ui.label(RichText::new("Voice").small().strong().color(TEXT_MUTED));
+        if ui.selectable_label(voice.muted, "Mute").clicked() {
+            commands.push(CouchCommand::SetMuted(!voice.muted));
+        }
+        if ui.selectable_label(voice.deafened, "Deafen").clicked() {
+            commands.push(CouchCommand::SetDeafened(!voice.deafened));
+        }
+        let open_mic = voice.mode == VoiceModeChoice::OpenMic && !voice.muted && !voice.deafened;
+        if ui.selectable_label(open_mic, "Open Mic").clicked() {
+            let next = if open_mic {
+                VoiceModeChoice::PushToTalk
+            } else {
+                VoiceModeChoice::OpenMic
+            };
+            commands.push(CouchCommand::SetVoiceMode(next));
+        }
+        let ptt = ui.add_enabled(
+            !voice.muted && !voice.deafened,
+            egui::Button::new("PTT").sense(Sense::click_and_drag()),
+        );
+        ptt_held = ptt.is_pointer_button_down_on() && ptt.enabled();
+        if !voice.input_devices.is_empty() {
+            let selected = voice.input_device.unwrap_or("Default mic");
+            egui::ComboBox::from_id_salt("fn64-voice-input-device")
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(voice.input_device.is_none(), "Default mic")
+                        .clicked()
+                    {
+                        commands.push(CouchCommand::SetVoiceInputDevice(None));
+                    }
+                    for &device in voice.input_devices {
+                        let is_selected = voice.input_device == Some(device);
+                        if ui.selectable_label(is_selected, device).clicked() {
+                            commands.push(CouchCommand::SetVoiceInputDevice(Some(
+                                device.to_owned(),
+                            )));
+                        }
+                    }
+                });
+        }
+    });
+    if let Some(status) = voice.status {
+        ui.label(RichText::new(status).small().color(AMBER));
+    }
+    ptt_held
+}
+
+fn member_voice(ui: &mut Ui, room: &RoomInfo<'_>, member: &RoomMember<'_>, commands: &mut Vec<CouchCommand>) {
+    let Some(voice) = room.voice else { return };
+    ui.horizontal_wrapped(|ui| {
+        paint_speaking_dot(ui, if member.me { voice.local_speaking } else { voice.peer(member.id).speaking });
+        if let Some(voice) = room.voice.filter(|_| !member.me) {
+            let peer = voice.peer(member.id);
+            let mute_label = if peer.muted { "Unmute" } else { "Mute" };
+            if ui.small_button(mute_label).clicked() {
+                commands.push(CouchCommand::SetPeerVoiceMuted {
+                    member: member.id,
+                    muted: !peer.muted,
+                });
+            }
+            if ui.small_button("-").clicked() {
+                commands.push(CouchCommand::SetPeerVoiceVolumePercent {
+                    member: member.id,
+                    volume_pct: peer.volume_pct.saturating_sub(25),
+                });
+            }
+            ui.label(
+                RichText::new(format!("{}%", peer.volume_pct))
+                    .small()
+                    .color(TEXT_MUTED),
+            );
+            if ui.small_button("+").clicked() {
+                commands.push(CouchCommand::SetPeerVoiceVolumePercent {
+                    member: member.id,
+                    volume_pct: (peer.volume_pct + 25).min(200),
+                });
+            }
+        }
+    });
 }
 
 fn draw_seat_tile(
@@ -371,6 +474,7 @@ fn draw_seat_tile(
                     });
                 }
 
+                member_voice(ui, room, member, commands);
                 // Lobby seat controls (real shipped actions only — zero fake #1253 controls).
                 if room.phase == RoomPhase::Lobby {
                     ui.horizontal_wrapped(|ui| {
@@ -502,6 +606,7 @@ fn draw_match_setup_column(
                 .color(TEXT_MUTED),
         );
         for member in spectators {
+            member_voice(ui, room, member, commands);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(

@@ -19,6 +19,7 @@ use fn64_relay_local::{
     WsRelayTransport,
 };
 use std::collections::VecDeque;
+use super::voice::{NoopVoiceHost, RelayRateBudget, VoiceHost, VoiceMode, VoiceView};
 use std::io;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +29,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const MATCH_WAKE: Duration = Duration::from_millis(1);
+const VOICE_WAKE: Duration = Duration::from_millis(5);
 const LOBBY_WAKE: Duration = Duration::from_millis(10);
 /// The relay cuts off members above 240 messages a second.
 const FRAME_INTERVAL: Duration = Duration::from_millis(5);
@@ -96,10 +98,20 @@ impl RoomClient {
         games: Box<dyn GameHost>,
         changed: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
+        Self::open_with_voice(config, games, Box::new(NoopVoiceHost::default()), changed)
+    }
+
+    /// Open a room with a custom [`VoiceHost`] for built-in room voice chat.
+    pub fn open_with_voice(
+        config: RoomConfig,
+        games: Box<dyn GameHost>,
+        voice: Box<dyn VoiceHost>,
+        changed: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
         let mut id_bytes = [0u8; 16];
         getrandom::fill(&mut id_bytes).map_err(|e| io::Error::other(e.to_string()))?;
         let client_id = crate::hex(&id_bytes);
-        Self::open_with_client_id(config, Some(client_id), games, changed)
+        Self::open_inner(config, Some(client_id), games, voice, changed)
     }
 
     /// Same as [`Self::open`], supplying an explicit `X-Fn64-Client-Id` identity token.
@@ -107,6 +119,16 @@ impl RoomClient {
         config: RoomConfig,
         client_id: Option<String>,
         games: Box<dyn GameHost>,
+        changed: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::open_inner(config, client_id, games, Box::new(NoopVoiceHost::default()), changed)
+    }
+
+    fn open_inner(
+        config: RoomConfig,
+        client_id: Option<String>,
+        games: Box<dyn GameHost>,
+        voice: Box<dyn VoiceHost>,
         changed: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
         let (requests, inbox) = channel();
@@ -122,7 +144,7 @@ impl RoomClient {
         };
         let thread = std::thread::Builder::new()
             .name("fn64-room".into())
-            .spawn(move || run(config, client_id, games, &inbox, &publish))?;
+            .spawn(move || run(config, client_id, games, voice, &inbox, &publish))?;
         Ok(Self {
             requests: Some(requests),
             view,
@@ -181,6 +203,7 @@ fn run(
     config: RoomConfig,
     client_id: Option<String>,
     games: Box<dyn GameHost>,
+    mut voice: Box<dyn VoiceHost>,
     inbox: &Receiver<Request>,
     publish: &dyn Fn(RoomView),
 ) {
@@ -246,13 +269,15 @@ fn run(
         }),
         _ => None,
     };
+    let now = Instant::now();
     let service = RoomService::new(
         me,
         config.name,
         invite.code.clone(),
         invite.link(),
-        Instant::now(),
+        now,
     );
+    let voice_view = voice.snapshot();
     let mut supervisor = Supervisor {
         transport,
         cipher,
@@ -260,16 +285,22 @@ fn run(
         pending_future: VecDeque::new(),
         service,
         games,
+        voice,
+        voice_view,
+        rate_budget: RelayRateBudget::new(),
         runner: None,
         public_lobby,
         last_published_listed: false,
-        next_frame: Instant::now(),
-        view_due: Some(Instant::now()),
+        next_frame: now,
+        next_voice_snapshot: now,
+        view_due: Some(now),
     };
     while !supervisor.service.is_closed() {
         supervisor.step(inbox, publish);
         std::thread::sleep(if supervisor.runner.is_some() {
             MATCH_WAKE
+        } else if supervisor.voice_active() {
+            VOICE_WAKE
         } else {
             LOBBY_WAKE
         });
@@ -280,7 +311,7 @@ fn run(
     if let Some(lobby) = supervisor.public_lobby.take() {
         lobby.shutdown();
     }
-    let mut view = supervisor.service.view();
+    let mut view = supervisor.current_view();
     view.public_listed = false;
     drop(supervisor);
     publish(view);
@@ -531,15 +562,42 @@ struct Supervisor {
     pending_future: VecDeque<(MemberId, Vec<u8>)>,
     service: RoomService,
     games: Box<dyn GameHost>,
+    voice: Box<dyn VoiceHost>,
+    voice_view: VoiceView,
+    rate_budget: RelayRateBudget,
     runner: Option<Runner>,
     public_lobby: Option<PublicLobbySync>,
     last_published_listed: bool,
     next_frame: Instant,
+    next_voice_snapshot: Instant,
     /// When to publish a changed view.
     view_due: Option<Instant>,
 }
 
 impl Supervisor {
+    fn voice_active(&self) -> bool {
+        !matches!(self.voice_view.mode, VoiceMode::Muted)
+            || self.voice_view.local_speaking
+            || self.voice_view.peers.values().any(|peer| peer.speaking)
+    }
+
+    fn current_view(&self) -> RoomView {
+        let mut view = self.service.view();
+        view.voice = self.voice_view.clone();
+        view
+    }
+
+    fn apply_command(&mut self, command: RoomCommand, now: Instant) {
+        match command {
+            RoomCommand::Voice(voice_cmd) => {
+                self.voice.apply_command(voice_cmd);
+                self.voice_view = self.voice.snapshot();
+                self.next_voice_snapshot = now + VIEW_INTERVAL;
+            }
+            other => self.service.command(other, now),
+        }
+    }
+
     fn step(&mut self, inbox: &Receiver<Request>, publish: &dyn Fn(RoomView)) {
         let now = Instant::now();
         self.cipher.expire_previous(now);
@@ -552,11 +610,13 @@ impl Supervisor {
         if now >= self.next_frame {
             self.service.flush_match_frame();
         }
+        // Flush lockstep/control outputs strictly before best-effort voice.
         self.perform_outputs(now);
         self.sync_public_lobby(now);
+        self.pump_voice(now);
         if self.view_due.is_some_and(|due| now >= due) {
             self.view_due = None;
-            let mut view = self.service.view();
+            let mut view = self.current_view();
             view.public_listed = self
                 .public_lobby
                 .as_ref()
@@ -617,6 +677,35 @@ impl Supervisor {
         }
     }
 
+    fn pump_voice(&mut self, now: Instant) {
+        if self.service.is_closed() {
+            return;
+        }
+        for frame in self.voice.poll_outbound(now, 4) {
+            if !frame.is_valid() {
+                continue;
+            }
+            if !self.rate_budget.try_admit_voice(now) {
+                continue;
+            }
+            let encoded = RoomMessage::Voice(frame).encode();
+            if self.cipher.is_established() {
+                self.send_encrypted(None, &encoded, now);
+                if self.service.is_closed() {
+                    return;
+                }
+            }
+        }
+        if now >= self.next_voice_snapshot {
+            self.next_voice_snapshot = now + VIEW_INTERVAL;
+            let next = self.voice.snapshot();
+            if next != self.voice_view {
+                self.voice_view = next;
+                self.mark_changed(now);
+            }
+        }
+    }
+
     fn mark_changed(&mut self, now: Instant) {
         self.view_due.get_or_insert(now + VIEW_INTERVAL);
     }
@@ -631,6 +720,7 @@ impl Supervisor {
             match event {
                 RelayEvent::PeerJoined(id) => self.service.peer_joined(MemberId(id), now),
                 RelayEvent::PeerLeft(id) => {
+                    self.voice.peer_left(MemberId(id));
                     let was_member = self.cipher.drop_peer(MemberId(id));
                     if self.service.is_host() && was_member {
                         self.rotate_after_departure(now);
@@ -686,6 +776,12 @@ impl Supervisor {
                 true
             }
             Ok(CryptoEvent::Plaintext(plain)) => match RoomMessage::decode(&plain) {
+                Ok(RoomMessage::Voice(frame)) => {
+                    if self.service.roster().member(from).is_some() {
+                        self.voice.receive_frame(from, frame);
+                    }
+                    false
+                }
                 Ok(message) => {
                     let is_frame = matches!(message, RoomMessage::Frame { .. });
                     self.service.receive(from, message, now);
@@ -737,7 +833,7 @@ impl Supervisor {
     fn receive_requests(&mut self, inbox: &Receiver<Request>, now: Instant) {
         loop {
             match inbox.try_recv() {
-                Ok(Request::Command(command)) => self.service.command(command, now),
+                Ok(Request::Command(command)) => self.apply_command(command, now),
                 Ok(Request::RomStatus(rom_sha256, status, cold_aot)) => {
                     self.service
                         .set_rom_status_with_cold_aot(Hex(rom_sha256), status, cold_aot.map(Hex));
@@ -763,8 +859,11 @@ impl Supervisor {
         let (commands, connected) = runner.link.poll();
         let mut changed = connected || !commands.is_empty();
         for command in commands {
-            self.service.command(command, now);
+            self.apply_command(command, now);
         }
+        let Some(runner) = &mut self.runner else {
+            return;
+        };
         if let Some(lockstep) = self.service.lockstep() {
             match runner.port.pump(lockstep, now) {
                 None => {}
@@ -832,6 +931,7 @@ impl Supervisor {
                     self.service.close("Lost the connection to the relay.");
                     return;
                 }
+                self.voice.peer_left(member);
                 self.cipher.drop_peer(member);
                 self.rotate_after_departure(now);
             }
@@ -840,6 +940,7 @@ impl Supervisor {
                     self.service.close("Lost the connection to the relay.");
                     return;
                 }
+                self.voice.peer_left(member);
                 self.cipher.drop_peer(member);
                 self.rotate_after_departure(now);
             }
@@ -890,6 +991,11 @@ impl Supervisor {
             }
             return;
         }
+        self.rate_budget.record_priority_send(now);
+        self.send_encrypted(to, plain, now);
+    }
+
+    fn send_encrypted(&mut self, to: Option<MemberId>, plain: &[u8], now: Instant) {
         let Ok(sealed) = self.cipher.seal(plain, now) else {
             self.service.close("Room encryption failed.");
             return;

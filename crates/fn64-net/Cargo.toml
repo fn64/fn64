@@ -22,4 +22,5 @@ sha2 = "0.10"
 thiserror.workspace = true
 
 [dev-dependencies]
+fn64-audio = { path = "../fn64-audio" }
 tempfile = "3"

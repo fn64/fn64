@@ -592,8 +592,9 @@ impl CouchUi {
             self.hovering_file,
             &self.notice,
         );
+        let mut ptt = false;
         let full_output = ctx.run_ui(raw, |ui| {
-            draw_home(
+            ptt = draw_home(
                 ui,
                 snapshot,
                 home,
@@ -603,6 +604,10 @@ impl CouchUi {
                 &mut commands,
             );
         });
+        if ptt != self.ptt_held {
+            self.ptt_held = ptt;
+            commands.push(CouchCommand::SetPushToTalk(ptt));
+        }
         let post_visible = filtered_indices(
             snapshot.games,
             &self.home.search_query,

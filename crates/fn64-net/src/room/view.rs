@@ -2,6 +2,7 @@
 
 pub use super::message::StartBlock;
 use super::message::{GameRef, GoneReason, MemberId, RomStatus, Seat};
+use super::voice::VoiceView;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +109,9 @@ pub struct RoomView {
     #[serde(default)]
     pub public_listed: bool,
     pub outcome: Option<MatchOutcome>,
+    /// Live local & per-peer room voice state.
+    #[serde(default)]
+    pub voice: VoiceView,
 }
 
 impl Default for MemberId {
@@ -156,6 +160,22 @@ impl RoomView {
         Some(format!(
             "Waiting for {who} (paused · {secs:.1}s, timeout in {remain:.1}s)"
         ))
+    }
+
+    pub fn is_speaking(&self, id: MemberId) -> bool {
+        if id == self.me {
+            self.voice.local_speaking
+        } else {
+            self.voice.peers.get(&id).is_some_and(|peer| peer.speaking)
+        }
+    }
+
+    pub fn voice_level(&self, id: MemberId) -> f32 {
+        if id == self.me {
+            self.voice.local_level()
+        } else {
+            self.voice.peers.get(&id).map_or(0.0, |peer| peer.level())
+        }
     }
 
     /// One sentence telling the player what stands in the way.

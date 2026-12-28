@@ -14,6 +14,7 @@ use super::view::{
     ChatEntry, LinkStats, MatchOutcome, MatchPhase, MemberView, RoomStatus, RoomView,
     StallAttribution,
 };
+use super::voice::VoiceCommand;
 use crate::PeerId;
 use crate::admission::{compare, validate_offer};
 use fn64_runtime::multiplayer::wire::{HandshakeConfig, NetplayPeer, WireDatagram};
@@ -68,6 +69,7 @@ pub enum RoomCommand {
     StartMatch,
     EndMatch,
     LeaveRoom,
+    Voice(VoiceCommand),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -472,6 +474,7 @@ impl RoomService {
                 }
             }
             RoomCommand::LeaveRoom => self.close("You left the room."),
+            RoomCommand::Voice(_) => {}
             RoomCommand::AssignSeat { .. }
             | RoomCommand::SetPeerChatMuted { .. }
             | RoomCommand::KickPeer { .. }
@@ -855,7 +858,7 @@ impl RoomService {
             RoomMessage::BootSave { id, save } if from == MemberId::HOST => {
                 self.receive_save(id, save);
             }
-            RoomMessage::BootSave { .. } => {}
+            RoomMessage::BootSave { .. } | RoomMessage::Voice(_) => {}
             RoomMessage::Control(message) => self.receive_control(from, message, now),
         }
     }
@@ -1289,6 +1292,7 @@ impl RoomService {
             stall,
             public_listed: false,
             outcome: self.outcome.clone(),
+            voice: super::voice::VoiceView::default(),
         }
     }
 }

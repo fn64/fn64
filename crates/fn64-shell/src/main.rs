@@ -234,6 +234,9 @@ mod rom_linker;
 mod room_games;
 /// Room state and commands in the Couch UI's terms.
 mod room_ui;
+/// Built-in online room voice host bridging `fn64-audio::voice` to `RoomClient`.
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+mod room_voice;
 /// Recent and discovered ROMs for the home view.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod rom_shelf;

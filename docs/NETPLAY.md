@@ -641,6 +641,7 @@ Inside the encrypted envelope, a `RoomMessage` is `FN6R`, version byte `1`, a ki
 | 1 | Control | JSON of at most 16 KiB. Unknown types and unknown fields are refused |
 | 2 | Match frame | Match ID, then the sender's pads by poll and its state digests by poll |
 | 3 | Boot save | Match ID, save kind, and exactly 512, 2,048, 32,768 or 131,072 bytes (cartridge) or 32,768 bytes (Controller Pak) |
+| 4 | Voice frame | Codec tag (`VoiceCodecId`), flags (`0x01` = end-of-talkspurt), `u16` sequence, `u32` 16 kHz sample timestamp, `u16` payload length (`<= 512` B), and encoded audio bytes |
 
 Every `RoomMessage` (control, chat, match frames, and boot saves) is encrypted and authenticated
 end-to-end with **ChaCha20-Poly1305 AEAD** inside an `FN6E\x01` envelope before crossing the relay:
@@ -781,7 +782,40 @@ mirrored by `fn64-relay-local`):
   `PUT`/`DELETE /lobby/<CODE>` mutations per IP bucket per 60 s (`429`, metered in `JoinLimiter`
   before waking `RelayRoom` or `LOBBY`).
 
+### Built-in room voice chat
+
+Rooms include optional voice chat routed through the existing room WebSocket (`KIND_VOICE_FRAME = 4`)
+with zero external voice servers, zero peer-IP exposure, and no relay wire-format change
+(`infra/fn64-relay` forwards opaque `0xF7` binary frames verbatim, so the deployed Worker supports
+room voice without redeploying):
+
+- **Codec:** Pure-Rust 16 kHz wideband mono IMA-ADPCM behind a typed `VoiceCodecId` enum (`1` =
+  `ImaAdpcm16kMono`). Each 20 ms frame (320 samples) encodes into a self-contained 164-byte payload
+  (~65.6 kbps) with its own predictor and step index so packet loss never corrupts later frames and
+  builds stay zero-C across macOS, Linux, Windows MSVC, and Android.
+- **Rate budget & lockstep priority:** Outbound voice frames are broadcast (`dest = 0xFF`, 1 relay
+  message per 20 ms regardless of room size) and capped at 50 pkt/s inside a sliding 1-second
+  `RelayRateBudget` (`<= 220` total outbound messages/s, reserving headroom below the relay's
+  `MAX_MSGS_PER_SEC = 240` cutoff). Excess voice packets are dropped best-effort and never block or
+  delay lockstep inputs or control messages.
+- **Privacy & controls:** Capture defaults strictly to `VoiceMode::Muted` on room join — no host
+  microphone stream is opened until the player unmutes into `PushToTalk` or `OpenMic` (RMS VAD gate
+  with hysteresis and 240 ms hangover). `Deafen` silences all incoming peers and forces outbound
+  capture off. Per-peer mute, per-peer volume (`0%..=200%`), input device selection, and live
+  speaking indicators are available in both the Multiplayer lobby and the in-game Couch Drawer (over
+  `RoomLink`).
+- **Zero simulation coupling:** Voice capture, per-peer jitter buffering (2-frame / 40 ms prime,
+  6-frame drop-oldest burst cap, smooth fade-to-silence concealment), mixing, and its dedicated
+  `cpal` playback stream run on the home window's `RoomClient` thread — completely off the guest
+  emulation/lockstep thread and separate from the game audio `CpalBackend` and its underrun
+  counters. Machines without a microphone or output device degrade cleanly with a status note.
+
 ### Room evidence
+
+`cargo test -p fn64-net --test room_voice` exercises synthetic 440 Hz PCM across 2-peer and 4-peer
+loopback `RoomClient` sessions over `fn64-relay-local` (zero hardware audio required), verifying the
+muted privacy default, PTT/OpenMic VAD gating, per-peer mute isolation, deafen inbound/outbound
+silence, and 4-peer concurrent lockstep input/digest parity with zero desyncs or stalls.
 
 `cargo test -p fn64-net --test room_match` runs four apps against `fn64-relay-local` through the fault
 proxy. Each supervises a real child process that speaks `FN64NP01` around a SHA-256 chain, so no ROM is
@@ -811,7 +845,6 @@ public Internet.
 - Nobody can join a running match; newcomers wait in the room.
 - A lost relay connection ends the room for that member. The host secret would let a host return, but
   the app does not do so yet.
-- There is no voice chat. The drawer's Mute, Deafen and PTT controls have no effect.
 - `fn64-relay-local`'s two-party `LockstepNetplaySession`, with its mid-match port handoff and Direct
   LAN transport, is tested but not used by the app.
 

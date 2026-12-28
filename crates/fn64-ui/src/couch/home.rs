@@ -239,7 +239,8 @@ pub(super) fn draw_home(
     hovering_file: bool,
     notice: Option<&str>,
     commands: &mut Vec<CouchCommand>,
-) {
+) -> bool {
+    let mut ptt_held = false;
     let screen = ui.ctx().content_rect();
     ui.painter().rect_filled(screen, CornerRadius::ZERO, CANVAS);
 
@@ -311,7 +312,9 @@ pub(super) fn draw_home(
                 HomeTab::Library => {
                     draw_library(ui, snapshot, state, hovering_file, commands);
                 }
-                HomeTab::Multiplayer => draw_multiplayer(ui, snapshot, state, commands),
+                HomeTab::Multiplayer => {
+                    ptt_held = draw_multiplayer(ui, snapshot, state, commands);
+                }
                 HomeTab::AddRom => {
                     let height = (ui.available_height() - 4.0).max(180.0);
                     draw_drop_prompt(
@@ -333,6 +336,7 @@ pub(super) fn draw_home(
         snapshot,
         commands,
     );
+    ptt_held
 }
 
 fn draw_top_bar(
@@ -1447,11 +1451,10 @@ fn draw_multiplayer(
     snapshot: &CouchHomeSnapshot<'_>,
     state: &mut HomeState,
     commands: &mut Vec<CouchCommand>,
-) {
+) -> bool {
     ui.add_space(6.0);
     if let Some(room) = &snapshot.room {
-        draw_lobby(ui, room, snapshot.chat, &mut state.chat_input, commands);
-        return;
+        return draw_lobby(ui, room, snapshot.chat, &mut state.chat_input, commands);
     }
 
     if state.relay_url.is_empty() && !snapshot.relay_url.is_empty() {
@@ -1600,6 +1603,7 @@ fn draw_multiplayer(
             draw_invite_preflight(ui, preflight, commands);
         }
     });
+    false
 }
 
 fn draw_invite_preflight(

@@ -12,8 +12,8 @@ use fn64_net::fingerprint::SemanticIdentity;
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 use fn64_net::fingerprint::{SaveTypeMode, SIMULATION_PROTOCOL_VERSION};
 use fn64_net::room::{
-    ChatText, GoneReason, MatchOutcome, MatchPhase, MemberName, RomStatus, RoomCommand, RoomView,
-    Seat, StartBlock,
+    ChatText, GoneReason, MatchOutcome, MatchPhase, MemberId, MemberName, RomStatus, RoomCommand,
+    RoomView, Seat, StartBlock, VoiceCommand, VoiceMode,
 };
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 use fn64_net::room::{
@@ -26,7 +26,7 @@ use fn64_runtime::multiplayer::wire::{SimulationPolicyDigest, NETPLAY_PROTOCOL_V
 use fn64_runtime::TvType;
 use fn64_ui::couch::{
     ChatLine, CouchCommand, CouchPort, LinkQuality, MemberGame, PortOccupant, RoomInfo, RoomMember,
-    RoomNotice, RoomPhase,
+    RoomNotice, RoomPhase, VoiceModeChoice, VoicePeerUi, VoiceState,
 };
 
 /// Round trips a delay-based lockstep match hides well, and barely.
@@ -1032,6 +1032,7 @@ pub struct RoomScreen {
     view: Arc<RoomView>,
     start_block: Option<String>,
     notice: Option<Notice>,
+    voice_peers: Vec<VoicePeerUi>,
 }
 
 enum Notice {
@@ -1042,11 +1043,47 @@ enum Notice {
 
 impl RoomScreen {
     pub fn new(view: Arc<RoomView>) -> Self {
+        let voice_peers = view
+            .members
+            .iter()
+            .map(|member| {
+                let peer = view.voice.peer(member.id);
+                VoicePeerUi {
+                    member_id: member.id.0,
+                    speaking: view.is_speaking(member.id),
+                    level_pct: if member.id == view.me {
+                        view.voice.local_level_pct
+                    } else {
+                        peer.level_pct
+                    },
+                    muted: peer.muted,
+                    volume_pct: peer.volume_pct,
+                }
+            })
+            .collect();
         Self {
             start_block: view.start_block.as_ref().map(|block| view.explain(block)),
             notice: view.outcome.as_ref().map(|outcome| notice(&view, outcome)),
+            voice_peers,
             view,
         }
+    }
+
+    pub fn voice_muted(&self) -> bool {
+        self.view.voice.muted
+    }
+
+    pub fn voice_deafened(&self) -> bool {
+        self.view.voice.deafened
+    }
+
+    pub fn input_devices(&self) -> Vec<&str> {
+        self.view
+            .voice
+            .input_devices
+            .iter()
+            .map(String::as_str)
+            .collect()
     }
 
     pub fn members(&self) -> Vec<RoomMember<'_>> {
@@ -1070,8 +1107,29 @@ impl RoomScreen {
             .collect()
     }
 
-    /// `members` comes from [`Self::members`].
-    pub fn info<'a>(&'a self, members: &'a [RoomMember<'a>]) -> RoomInfo<'a> {
+    /// `members` comes from [`Self::members`] and `input_devices` from
+    /// [`Self::input_devices`].
+    pub fn info<'a>(
+        &'a self,
+        members: &'a [RoomMember<'a>],
+        input_devices: &'a [&'a str],
+    ) -> RoomInfo<'a> {
+        let voice = VoiceState {
+            mode: match self.view.voice.mode {
+                VoiceMode::Muted => VoiceModeChoice::Muted,
+                VoiceMode::PushToTalk => VoiceModeChoice::PushToTalk,
+                VoiceMode::OpenMic => VoiceModeChoice::OpenMic,
+            },
+            muted: self.view.voice.muted,
+            deafened: self.view.voice.deafened,
+            ptt_active: self.view.voice.ptt_active,
+            local_speaking: self.view.voice.local_speaking,
+            local_level_pct: self.view.voice.local_level_pct,
+            input_device: self.view.voice.input_device.as_deref(),
+            input_devices,
+            status: self.view.voice.status.as_deref(),
+            peers: &self.voice_peers,
+        };
         RoomInfo {
             code: &self.view.code,
             is_host: self.view.is_host(),
@@ -1093,6 +1151,7 @@ impl RoomScreen {
                 Notice::RunnerGone { title, detail } => RoomNotice::RunnerGone { title, detail },
                 Notice::Refused(detail) => RoomNotice::Refused { detail },
             }),
+            voice: Some(voice),
         }
     }
 
@@ -1119,7 +1178,7 @@ impl RoomScreen {
                     },
                     name: &member.name,
                     ready: member.rom == RomStatus::HasGame,
-                    speaking: false,
+                    speaking: self.view.is_speaking(member.id),
                     ping_ms: member.ping_ms,
                 })
         })
@@ -1189,6 +1248,33 @@ pub fn room_command(command: &CouchCommand) -> Option<RoomCommand> {
         CouchCommand::StartMatch => RoomCommand::StartMatch,
         CouchCommand::EndMatch => RoomCommand::EndMatch,
         CouchCommand::LeaveRoom => RoomCommand::LeaveRoom,
+        CouchCommand::SetMuted(muted) => RoomCommand::Voice(VoiceCommand::SetMuted(*muted)),
+        CouchCommand::SetDeafened(deafened) => {
+            RoomCommand::Voice(VoiceCommand::SetDeafened(*deafened))
+        }
+        CouchCommand::SetPushToTalk(held) => {
+            RoomCommand::Voice(VoiceCommand::SetPushToTalk(*held))
+        }
+        CouchCommand::SetVoiceMode(mode) => RoomCommand::Voice(VoiceCommand::SetMode(match mode {
+            VoiceModeChoice::Muted => VoiceMode::Muted,
+            VoiceModeChoice::PushToTalk => VoiceMode::PushToTalk,
+            VoiceModeChoice::OpenMic => VoiceMode::OpenMic,
+        })),
+        CouchCommand::SetPeerVoiceMuted { member, muted } => {
+            RoomCommand::Voice(VoiceCommand::SetPeerMuted {
+                member: MemberId(*member),
+                muted: *muted,
+            })
+        }
+        CouchCommand::SetPeerVoiceVolumePercent { member, volume_pct } => {
+            RoomCommand::Voice(VoiceCommand::SetPeerVolumePercent {
+                member: MemberId(*member),
+                volume_pct: *volume_pct,
+            })
+        }
+        CouchCommand::SetVoiceInputDevice(device) => {
+            RoomCommand::Voice(VoiceCommand::SetInputDevice(device.clone()))
+        }
         _ => return None,
     })
 }
@@ -1238,7 +1324,8 @@ pub mod tests {
     fn the_screen_names_the_member_who_blocks_the_start() {
         let screen = RoomScreen::new(Arc::new(sample_view()));
         let members = screen.members();
-        let info = screen.info(&members);
+        let input_devices = screen.input_devices();
+        let info = screen.info(&members, &input_devices);
         assert_eq!(info.start_block, Some("Blake does not have this game."));
         assert_eq!(info.members[1].game, MemberGame::Missing);
         assert!(info.members[0].me && info.members[0].host);
@@ -1257,7 +1344,7 @@ pub mod tests {
                 outcome: Some(outcome),
                 ..sample_view()
             }));
-            match screen.info(&[]).notice.unwrap() {
+            match screen.info(&[], &[]).notice.unwrap() {
                 RoomNotice::RunnerGone { title, detail } => format!("{title}: {detail}"),
                 RoomNotice::Desync { detail } | RoomNotice::Refused { detail } => detail.into(),
             }
@@ -1640,7 +1727,7 @@ pub mod tests {
             found: "peer 2 has bbbb".into(),
         }));
         let screen = RoomScreen::new(Arc::new(view.clone()));
-        let Some(RoomNotice::Refused { detail }) = screen.info(&[]).notice else {
+        let Some(RoomNotice::Refused { detail }) = screen.info(&[], &[]).notice else {
             panic!("expected Refused notice");
         };
         assert!(detail.contains("Remedy:"));
@@ -1736,6 +1823,88 @@ pub mod tests {
         assert_eq!(
             resolved[0].invite.relay_url.as_deref(),
             Some("wss://relay.fn64.app")
+        );
+    }
+
+    #[test]
+    fn voice_state_projects_speaking_indicators_and_commands_map_cleanly() {
+        use fn64_net::room::{VoiceCommand, VoiceMode, VoicePeerView};
+
+        let mut view = sample_view();
+        view.voice.mode = VoiceMode::OpenMic;
+        view.voice.muted = false;
+        view.voice.local_speaking = true;
+        view.voice.local_level_pct = 55;
+        view.voice.input_devices = vec!["Studio Mic".into()];
+        view.voice.peers.insert(
+            MemberId(1),
+            VoicePeerView {
+                speaking: true,
+                level_pct: 72,
+                muted: false,
+                volume_pct: 125,
+            },
+        );
+
+        let screen = RoomScreen::new(Arc::new(view));
+        let ports = screen.ports();
+        assert!(ports[0].speaking);
+        assert!(ports[1].speaking);
+        assert!(!ports[2].speaking);
+
+        let members = screen.members();
+        let devices = screen.input_devices();
+        let info = screen.info(&members, &devices);
+        let voice = info.voice.expect("voice state projected");
+        assert_eq!(voice.mode, VoiceModeChoice::OpenMic);
+        assert!(voice.local_speaking);
+        assert_eq!(voice.input_devices, ["Studio Mic"]);
+        assert_eq!(voice.peer(1).volume_pct, 125);
+        assert!(voice.peer(1).speaking);
+
+        assert_eq!(
+            room_command(&CouchCommand::SetMuted(true)),
+            Some(RoomCommand::Voice(VoiceCommand::SetMuted(true)))
+        );
+        assert_eq!(
+            room_command(&CouchCommand::SetDeafened(true)),
+            Some(RoomCommand::Voice(VoiceCommand::SetDeafened(true)))
+        );
+        assert_eq!(
+            room_command(&CouchCommand::SetPushToTalk(true)),
+            Some(RoomCommand::Voice(VoiceCommand::SetPushToTalk(true)))
+        );
+        assert_eq!(
+            room_command(&CouchCommand::SetVoiceMode(VoiceModeChoice::OpenMic)),
+            Some(RoomCommand::Voice(VoiceCommand::SetMode(
+                VoiceMode::OpenMic
+            )))
+        );
+        assert_eq!(
+            room_command(&CouchCommand::SetPeerVoiceMuted {
+                member: 1,
+                muted: true,
+            }),
+            Some(RoomCommand::Voice(VoiceCommand::SetPeerMuted {
+                member: MemberId(1),
+                muted: true,
+            }))
+        );
+        assert_eq!(
+            room_command(&CouchCommand::SetPeerVoiceVolumePercent {
+                member: 1,
+                volume_pct: 150,
+            }),
+            Some(RoomCommand::Voice(VoiceCommand::SetPeerVolumePercent {
+                member: MemberId(1),
+                volume_pct: 150,
+            }))
+        );
+        assert_eq!(
+            room_command(&CouchCommand::SetVoiceInputDevice(Some("Studio Mic".into()))),
+            Some(RoomCommand::Voice(VoiceCommand::SetInputDevice(Some(
+                "Studio Mic".into()
+            ))))
         );
     }
 }
