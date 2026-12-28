@@ -1854,3 +1854,115 @@ fn configure_defers_codec_decoding_off_boot_thread_and_enforces_blocking_rejecti
             .generation
     );
 }
+
+#[test]
+fn rejected_commit_preserves_deferred_boot_stage_when_overrides_start_disabled() {
+    let dir = TempDir::new("reject-keeps-deferred-boot");
+    let rom_sha = RomSha256::try_new("5".repeat(64)).unwrap();
+    let mut cfg = TexturePackConfig::for_rom(dir.path(), &rom_sha);
+    cfg.overrides_enabled = false;
+    fs::create_dir_all(&cfg.override_dir).unwrap();
+
+    let hash_a = TextureHash::from_rgba8(2, 2, &[42u8; 16]).unwrap();
+    let valid_png = encode_rgba8_png(4, 4, &[88u8; 64]).unwrap();
+    fs::write(cfg.override_dir.join(format!("{hash_a}.png")), &valid_png).unwrap();
+
+    let bad_dir = dir.path().join("bad_external_pack");
+    fs::create_dir_all(&bad_dir).unwrap();
+    fs::write(bad_dir.join(format!("{hash_a}.png")), b"corrupt png").unwrap();
+
+    let control = TexturePackControl::new();
+    assert_eq!(control.configure(cfg).unwrap(), 0);
+    assert!(control.0.initial_stage_pending.load(Ordering::Acquire));
+
+    // A rejected commit of an external malformed folder must NOT clear
+    // `initial_stage_pending`.
+    let bad_staged = control.stage_override_dir(&bad_dir, None, false).unwrap();
+    assert!(matches!(
+        control.commit_staged(bad_staged),
+        Err(TexturePackError::ValidationRejected { count: 1, .. })
+    ));
+    assert!(control.0.initial_stage_pending.load(Ordering::Acquire));
+
+    // Enabling overrides afterwards still triggers background staging of the
+    // valid default per-ROM pack!
+    control.set_overrides_enabled(true);
+    assert!(control.wait_for_boot_staging(Duration::from_secs(5)));
+    assert_eq!(control.indexed_override_count(), 1);
+    let active = control
+        .diagnostics()
+        .active_report
+        .expect("default pack validated after enable");
+    assert_eq!(active.matched.len(), 1);
+    assert_eq!((active.matched[0].width, active.matched[0].height), (4, 4));
+}
+
+#[test]
+fn rejected_commit_does_not_cancel_in_flight_boot_validation() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = TempDir::new("reject-keeps-inflight-boot");
+    let rom_sha = RomSha256::try_new("6".repeat(64)).unwrap();
+    let cfg = TexturePackConfig::for_rom(dir.path(), &rom_sha);
+    fs::create_dir_all(&cfg.override_dir).unwrap();
+
+    let hash_a = TextureHash::from_rgba8(2, 2, &[66u8; 16]).unwrap();
+    let valid_png = encode_rgba8_png(8, 4, &[77u8; 128]).unwrap();
+    fs::write(cfg.override_dir.join(format!("{hash_a}.png")), &valid_png).unwrap();
+
+    let bad_dir = dir.path().join("bad_external_pack");
+    fs::create_dir_all(&bad_dir).unwrap();
+    fs::write(bad_dir.join(format!("{hash_a}.png")), b"corrupt png").unwrap();
+
+    let control = TexturePackControl::new();
+    // Configure with overrides enabled and wait for initial boot pass, then
+    // start a barrier-gated boot validation pass to force the exact in-flight
+    // interleaving deterministically.
+    assert_eq!(control.configure(cfg.clone()).unwrap(), 1);
+    assert!(control.wait_for_boot_staging(Duration::from_secs(5)));
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let entered_w = Arc::clone(&entered);
+    let release_w = Arc::clone(&release);
+    {
+        let _guard = control.0.commit_lock.lock().unwrap();
+        // Reset active_report dimensions to 0x0 (metadata-only) to observe the
+        // in-flight boot validation completing cleanly afterwards.
+        *control.0.active_report.write().unwrap() = None;
+        let mut paused = false;
+        control.spawn_boot_stage_with_hook_locked(
+            cfg.override_dir.clone(),
+            Some(cfg.dump_dir.clone()),
+            Some(Box::new(move |_| {
+                if !paused {
+                    paused = true;
+                    entered_w.wait();
+                    release_w.wait();
+                }
+            })),
+        );
+    }
+
+    // Pause boot validation mid-scan, then attempt a rejected malformed commit.
+    entered.wait();
+    let bad_staged = control.stage_override_dir(&bad_dir, None, false).unwrap();
+    assert!(matches!(
+        control.commit_staged(bad_staged),
+        Err(TexturePackError::ValidationRejected { count: 1, .. })
+    ));
+
+    // Release boot validation: it must NOT have been canceled and must populate
+    // the validated 8x4 active_report cleanly while keeping the rejected drop's
+    // diagnostics intact.
+    release.wait();
+    assert!(control.wait_for_boot_staging(Duration::from_secs(5)));
+    assert_eq!(control.indexed_override_count(), 1);
+    let diag = control.diagnostics();
+    let active = diag
+        .active_report
+        .expect("in-flight boot validation completed without cancellation");
+    assert_eq!(active.matched.len(), 1);
+    assert_eq!((active.matched[0].width, active.matched[0].height), (8, 4));
+    assert!(diag.last_rejected_report.is_some());
+}

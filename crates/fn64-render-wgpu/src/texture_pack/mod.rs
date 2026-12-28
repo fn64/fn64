@@ -1173,6 +1173,15 @@ impl TexturePackControl {
     }
 
     fn spawn_boot_stage_locked(&self, dir: PathBuf, dump_dir: Option<PathBuf>) {
+        self.spawn_boot_stage_with_hook_locked(dir, dump_dir, None);
+    }
+
+    fn spawn_boot_stage_with_hook_locked(
+        &self,
+        dir: PathBuf,
+        dump_dir: Option<PathBuf>,
+        on_entry: Option<Box<dyn FnMut(&str) + Send>>,
+    ) {
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut bs = self
@@ -1189,7 +1198,7 @@ impl TexturePackControl {
         if thread::Builder::new()
             .name("fn64-texture-boot-stage".into())
             .spawn(move || {
-                control.run_boot_stage(dir, dump_dir, cancel);
+                control.run_boot_stage(dir, dump_dir, cancel, on_entry);
             })
             .is_err()
         {
@@ -1203,8 +1212,21 @@ impl TexturePackControl {
         }
     }
 
-    fn run_boot_stage(&self, dir: PathBuf, dump_dir: Option<PathBuf>, cancel: Arc<AtomicBool>) {
-        let result = TexturePackIndex::stage_dir(&dir, dump_dir.as_deref(), Some(&cancel), true);
+    fn run_boot_stage(
+        &self,
+        dir: PathBuf,
+        dump_dir: Option<PathBuf>,
+        cancel: Arc<AtomicBool>,
+        mut on_entry: Option<Box<dyn FnMut(&str) + Send>>,
+    ) {
+        let result = staging::stage_dir_inner(
+            &dir,
+            dump_dir.as_deref(),
+            Some(&cancel),
+            true,
+            true,
+            on_entry.as_deref_mut().map(|f| f as &mut dyn FnMut(&str)),
+        );
         let mut notify_ready = false;
         {
             let _commit_guard = self
@@ -1271,12 +1293,20 @@ impl TexturePackControl {
                             .active_report
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some(staged.report);
-                        *self
-                            .0
-                            .last_rejected_report
-                            .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                            Some(staged.report.clone());
+                        {
+                            let mut rejected = self
+                                .0
+                                .last_rejected_report
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if rejected
+                                .as_ref()
+                                .is_some_and(|r| r.pack_dir == staged.report.pack_dir)
+                            {
+                                *rejected = None;
+                            }
+                        }
                         self.0.diagnostics_revision.fetch_add(1, Ordering::AcqRel);
                     }
                     Err(TexturePackError::StagingCanceled) => {}
@@ -1406,8 +1436,6 @@ impl TexturePackControl {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(TexturePackError::StagingCanceled);
         }
-        self.cancel_boot_stage_locked();
-        self.0.initial_stage_pending.store(false, Ordering::Release);
         if staged.has_blocking_errors() {
             let count = staged.report.blocking_error_count();
             let summary = staged
@@ -1425,6 +1453,10 @@ impl TexturePackControl {
             self.0.diagnostics_revision.fetch_add(1, Ordering::AcqRel);
             return Err(TexturePackError::ValidationRejected { count, summary });
         }
+
+        // Only a successful commit supersedes in-flight or deferred boot staging.
+        self.cancel_boot_stage_locked();
+        self.0.initial_stage_pending.store(false, Ordering::Release);
 
         let count = staged.index.len();
         let report = staged.report;
