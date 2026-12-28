@@ -584,7 +584,7 @@ pub fn run_wide_unit(bank: BankId, ctx: &mut RecompContext, mem: &mut Rdram<'_>)
         };
         stalls += at.fetch_cost(live.physical_address)
             + crate::cpi::instruction_stall(previous.replace(live.word), live.word);
-        Ok(live.word)
+        Ok((live.word, live.physical_address))
     };
     let no_words = InstructionUnit {
         bank,
@@ -597,40 +597,59 @@ pub fn run_wide_unit(bank: BankId, ctx: &mut RecompContext, mem: &mut Rdram<'_>)
         turn: None,
     };
     let site = FaultSite::straight(wide.low().get());
-    let run = fetch(InstructionFetchSite::primary(wide.low()), pc, ctx, mem).and_then(|word| {
-        let instr = decode(word);
-        let mut mmio = NoMmio;
-        let port = &mut MemoryPort::mmio_only(&mut mmio);
-        let ran = if instr.has_delay_slot() {
-            let slot = pc.plus(4);
-            let site = InstructionFetchSite::DelaySlot {
-                branch_pc: pc.low(),
-                pc: slot.low(),
+    let run = fetch(InstructionFetchSite::primary(wide.low()), pc, ctx, mem).and_then(
+        |(word, primary_pa)| {
+            let instr = decode(word);
+            let mut mmio = NoMmio;
+            let port = &mut MemoryPort::mmio_only(&mut mmio);
+            let ran = if instr.has_delay_slot() {
+                let slot = pc.plus(4);
+                let site = InstructionFetchSite::DelaySlot {
+                    branch_pc: pc.low(),
+                    pc: slot.low(),
+                };
+                match fetch(site, slot, ctx, mem) {
+                    Ok((second, slot_pa)) => interp.jump_chain(
+                        pc,
+                        instr,
+                        (second, decode(second)),
+                        [Some(primary_pa), Some(slot_pa)],
+                        true,
+                        ctx,
+                        mem,
+                        port,
+                        0,
+                    ),
+                    Err((missing, 2)) => {
+                        let result =
+                            crate::step::branch_with_missing_slot(bank, pc, word, missing, ctx);
+                        if !matches!(result, Err((_, 1))) {
+                            note_executed_chain_or_wide_physical(primary_pa);
+                        }
+                        result
+                            .map(|exit| Step::Exit { exit, retired: 2 })
+                            .map_err(|(fault, attempted)| StepFault::Cpu { fault, attempted })
+                    }
+                    Err(stop) => return Err(stop),
+                }
+            } else {
+                let straight = interp.straight(site, word, instr, ctx, mem, port, 0);
+                if straight.is_ok() {
+                    note_executed_chain_or_wide_physical(primary_pa);
+                }
+                straight
             };
-            match fetch(site, slot, ctx, mem) {
-                Ok(second) => {
-                    interp.jump_chain(pc, instr, (second, decode(second)), true, ctx, mem, port, 0)
+            Ok(match ran {
+                Ok(Step::Fallthrough { retired, .. }) => (pc.plus(4).enter(bank, ctx), retired),
+                Ok(Step::Exit { exit, retired }) => (exit, retired),
+                Err(StepFault::Cpu { fault, attempted }) => {
+                    report_memory_fault(ctx, fault, instr, None);
+                    (BlockExit::Fault(fault), attempted)
                 }
-                Err((missing, 2)) => {
-                    crate::step::branch_with_missing_slot(bank, pc, word, missing, ctx)
-                        .map(|exit| Step::Exit { exit, retired: 2 })
-                        .map_err(|(fault, attempted)| StepFault::Cpu { fault, attempted })
-                }
-                Err(stop) => return Err(stop),
-            }
-        } else {
-            interp.straight(site, word, instr, ctx, mem, port, 0)
-        };
-        Ok(match ran {
-            Ok(Step::Fallthrough { retired, .. }) => (pc.plus(4).enter(bank, ctx), retired),
-            Ok(Step::Exit { exit, retired }) => (exit, retired),
-            Err(StepFault::Cpu { fault, attempted }) => {
-                report_memory_fault(ctx, fault, instr, None);
-                (BlockExit::Fault(fault), attempted)
-            }
-            Err(StepFault::Unsupported(op)) => (BlockExit::Fault(op.into_cpu_fault()), 0),
-        })
-    });
+                Err(StepFault::Unsupported(op)) => (BlockExit::Fault(op.into_cpu_fault()), 0),
+            })
+        },
+    );
     let (exit, retired) = run.unwrap_or_else(|(fault, attempted)| {
         (BlockExit::Fault(fault), attempted)
     });
@@ -639,6 +658,41 @@ pub fn run_wide_unit(bank: BankId, ctx: &mut RecompContext, mem: &mut Rdram<'_>)
     }
     let at = ExecutionKey::new(bank, wide.low());
     BlockRun::new(crate::execution::finish_stepped_word(at, exit), retired)
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+thread_local! {
+    /// Physical RDRAM addresses of instructions executed via `run_wide_unit`
+    /// or `jump_chain` nested delay-slot fetches (`step >= 2`), drained by
+    /// `fn64-abi` into its dynamic executed-word bitmap.
+    static EXECUTED_CHAIN_AND_WIDE_PHYSICAL_WORDS: std::cell::RefCell<Vec<u32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+fn note_executed_chain_or_wide_physical(pa: u32) {
+    if pa < crate::RDRAM_LEN as u32 {
+        EXECUTED_CHAIN_AND_WIDE_PHYSICAL_WORDS.with(|cell| {
+            let mut words = cell.borrow_mut();
+            if !words.contains(&pa) {
+                words.push(pa);
+            }
+        });
+    }
+}
+
+/// Drain every physical RDRAM instruction word executed via [`run_wide_unit`]
+/// or a nested delay-slot fetch in [`run_jump_chain`] since the last drain.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+pub fn drain_executed_chain_or_wide_physical_words(mut visit: impl FnMut(u32)) {
+    EXECUTED_CHAIN_AND_WIDE_PHYSICAL_WORDS.with(|cell| {
+        if cell.borrow().is_empty() {
+            return;
+        }
+        for pa in cell.borrow_mut().drain(..) {
+            visit(pa);
+        }
+    });
 }
 
 /// A production build runs only code that it has admitted, and the instruction
@@ -1684,6 +1738,7 @@ impl Interp<'_> {
                 CodeAddress::new(GuestPc::new(pc).sign_extended()),
                 instr,
                 (delay_word, delay),
+                [None, None],
                 attempt_runtime_fetch,
                 ctx,
                 mem,
@@ -1854,6 +1909,7 @@ impl Interp<'_> {
         first_pc: CodeAddress,
         first: Instruction,
         second: (u32, Instruction),
+        initial_physicals: [Option<u32>; 2],
         attempt_runtime_fetch: bool,
         ctx: &mut RecompContext,
         mem: &mut Rdram<'_>,
@@ -1868,14 +1924,15 @@ impl Interp<'_> {
             let pc = pending.map_or(first_pc, |jump| jump.slot());
             // Where an exception in this instruction returns to.
             ctx.wide_pc = pending.map_or(first_pc, |jump| jump.branch()).wide();
-            let (word, instr) = match step {
+            let (word, instr, fetched_pa) = match step {
                 // Only the issue clock looks at the word of a branch.
-                0 => (0, first),
-                1 => second,
+                0 => (0, first, initial_physicals[0]),
+                1 => (second.0, second.1, initial_physicals[1]),
                 _ => {
-                    let (word, stall) = self.jump_target_word(site, pc, ctx, mem)?;
+                    let (word, stall, physical_address) =
+                        self.jump_target_word(site, pc, ctx, mem)?;
                     crate::charge_cpu_stall_cycles(1 + stall);
-                    (word, decode(word))
+                    (word, decode(word), Some(physical_address))
                 }
             };
             if instr.has_delay_slot() {
@@ -1885,6 +1942,9 @@ impl Interp<'_> {
                         attempted: if site.branch_delay { 2 } else { 1 },
                     },
                 )?;
+                if let Some(pa) = fetched_pa {
+                    note_executed_chain_or_wide_physical(pa);
+                }
                 if jump.annulled() {
                     ctx.advance_cop0_random(1);
                     crate::charge_cpu_stall_cycles(step.min(1));
@@ -1907,9 +1967,11 @@ impl Interp<'_> {
             } else {
                 *self
             };
-            if let Step::Exit { exit, .. } =
-                last.straight(site, word, instr, ctx, mem, port, retired_before)?
-            {
+            let straight = last.straight(site, word, instr, ctx, mem, port, retired_before)?;
+            if let Some(pa) = fetched_pa {
+                note_executed_chain_or_wide_physical(pa);
+            }
+            if let Step::Exit { exit, .. } = straight {
                 return Ok(Step::Exit { exit, retired: 2 });
             }
             let jump = pending.expect("the first instruction is a jump");
@@ -1964,7 +2026,7 @@ impl Interp<'_> {
         pc: CodeAddress,
         ctx: &RecompContext,
         mem: &Rdram<'_>,
-    ) -> Result<(u32, u32), StepFault> {
+    ) -> Result<(u32, u32, u32), StepFault> {
         let fetch = crate::fetch::InstructionFetchSite::DelaySlot {
             branch_pc: GuestPc::new(site.epc),
             pc: pc.low(),
@@ -1983,7 +2045,7 @@ impl Interp<'_> {
         let fetch_pa = physical_address ^ (ctx.re_xor(4) as u32);
         in_bank
             .or_else(|| mem.try_load_physical_w(fetch_pa))
-            .map(|word| (word, pc.fetch_cost(physical_address)))
+            .map(|word| (word, pc.fetch_cost(physical_address), physical_address))
             .ok_or(StepFault::Cpu {
                 fault: CpuFault {
                     at: self.key(site.pc),

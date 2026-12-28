@@ -684,6 +684,11 @@ impl UndoRing {
             if safety_meta.play_time_secs.is_none() {
                 safety_meta.play_time_secs = Some(fn64_abi::sim_time() / MASTER_CLOCK_HZ);
             }
+            // Capture the active memory-rules manifest digest and WriteOnce
+            // fired latches AFTER settlement, at the exact instant `captured`
+            // was snapshotted, so any WriteOnce that fired during settlement
+            // is recorded in the safety entry and will not re-fire on undo.
+            safety_meta = safety_meta.with_live_memory_rules();
             let written = self
                 .stage_write(dest, safety_meta, &captured)
                 .map_err(HookError::SafetyStore)?;

@@ -2278,3 +2278,116 @@ fn memory_rules_save_state_header_has_zero_delta_when_inactive_and_enforces_matc
     assert!(summaries[0].as_ref().expect("slot 1").loadable);
     assert!(!summaries[1].as_ref().expect("slot 2").loadable);
 }
+
+#[test]
+fn undo_captures_write_once_latch_after_settlement_and_does_not_refire_on_undo() {
+    use fn64_abi::memory_rules::{
+        fired_write_once_sequence_numbers, install_rule_group, MemoryRule, MemoryRuleAction,
+        MemoryRuleEvent, MemoryRuleGroup, MemoryRulePredicate, MemoryRuleWidth, RdramRuleAddress,
+    };
+
+    on_session_thread(|| {
+        let root = tempfile::tempdir().expect("temp dir");
+        let mut ring = UndoRing::new(root.path().join("undo"), ROM);
+
+        boot_with_eeprom();
+        run_field();
+
+        // Install a WriteOnce rule (sequence 77) gated by trigger byte 0x8030_0004 == 0x01.
+        // While 0x8030_0004 == 0, it does not fire on VI boundaries.
+        let group = MemoryRuleGroup::new(
+            "undo-write-once",
+            "Undo WriteOnce",
+            vec![MemoryRule {
+                rule_id: "once-77".to_owned(),
+                label: "Once 77".to_owned(),
+                enabled: true,
+                sequence_number: 77,
+                event: MemoryRuleEvent::OnViBoundary,
+                address: RdramRuleAddress::parse(0x8030_0000, MemoryRuleWidth::U16).unwrap(),
+                width: MemoryRuleWidth::U16,
+                predicate: MemoryRulePredicate::eq(0x8030_0004, MemoryRuleWidth::U8, 0x01)
+                    .unwrap(),
+                action: MemoryRuleAction::WriteOnce { value: 0xCAFE },
+            }],
+        )
+        .unwrap();
+        let expected_digest = install_rule_group(group)
+            .expect("install WriteOnce rule")
+            .expect("active digest");
+
+        run_field();
+        assert!(
+            fired_write_once_sequence_numbers().is_empty(),
+            "rule must not fire while trigger is 0"
+        );
+        let state_a = capture_session().expect("capture A before WriteOnce fired");
+
+        // Advance past the midpoint of the current field (without crossing the
+        // next VI boundary), arm the trigger byte, and latch a pending EEPROM
+        // write (~15 ms) so `load_with_undo`'s settlement MUST cross the next
+        // VI boundary (firing WriteOnce rule 77) before capturing the safety
+        // snapshot.
+        let field_start_time = fn64_abi::sim_time();
+        let vi_before = fn64_abi::device_trace_summary().vi_interrupts;
+        while fn64_abi::sim_time() < field_start_time + 800_000
+            && fn64_abi::device_trace_summary().vi_interrupts == vi_before
+        {
+            assert!(fn64_abi::run_one_step());
+        }
+        assert_eq!(
+            fn64_abi::device_trace_summary().vi_interrupts,
+            vi_before,
+            "still inside the same VI field before latching EEPROM write"
+        );
+        assert!(fn64_abi::recompiled::write_guest_physical(0x0030_0004, &[0x01]));
+        write_eeprom_block(*b"settle99");
+        assert!(
+            fired_write_once_sequence_numbers().is_empty(),
+            "WriteOnce has not fired yet before settlement"
+        );
+        let pre_settlement_meta = SlotMeta::default().with_live_memory_rules();
+        assert!(pre_settlement_meta.memory_rules_fired_sequences.is_empty());
+
+        let load_a = LoadableState::decode(&state_a).expect("decode A");
+        let entry = ring
+            .load_with_undo(load_a, pre_settlement_meta, |_| Ok::<(), std::io::Error>(()))
+            .expect("load A with undo");
+        // Verify settlement actually crossed a VI boundary and fired rule 77
+        // BEFORE the safety snapshot was written!
+        assert_eq!(entry.meta.memory_rules_digest, Some(expected_digest));
+        assert_eq!(
+            entry.meta.memory_rules_fired_sequences,
+            vec![77],
+            "safety snapshot metadata must capture post-settlement WriteOnce latch"
+        );
+
+        // Now undo back to the settled safety snapshot where rule 77 already fired.
+        ring.undo_load(SlotMeta::default(), |_: &LoadableState| {
+            Ok::<(), std::io::Error>(())
+        })
+        .expect("undo back to post-settlement state");
+        assert_eq!(
+            fired_write_once_sequence_numbers(),
+            vec![77],
+            "undo must restore the fired WriteOnce latch from safety metadata"
+        );
+        assert_eq!(
+            fn64_abi::recompiled::read_guest_physical(0x0030_0000, 2).unwrap(),
+            0xCAFEu16.to_be_bytes()
+        );
+
+        // Overwrite the target address to a sentinel value and advance another
+        // VI boundary: WriteOnce must NOT fire a second time!
+        assert!(fn64_abi::recompiled::write_guest_physical(
+            0x0030_0000,
+            &0x1111u16.to_be_bytes()
+        ));
+        run_field();
+        assert_eq!(
+            fn64_abi::recompiled::read_guest_physical(0x0030_0000, 2).unwrap(),
+            0x1111u16.to_be_bytes(),
+            "WriteOnce rule must not re-fire after undoing to post-settlement snapshot"
+        );
+    });
+}

@@ -110,9 +110,9 @@ fn write_guest_physical_inner(
     if len == 0 {
         return true;
     }
-    if !allow_post_yield_span_only && crate::task_dispatch::has_gpu_resident_ranges() {
+    if !allow_post_yield_span_only {
         if let Ok(range) = fn64_render::ir::PhysicalRange::try_new(physical_start, physical_end) {
-            crate::task_dispatch::sync_and_invalidate_gpu_resident_rdram_range(range);
+            crate::task_dispatch::sync_and_always_invalidate_gpu_rdram_range(range);
         }
     }
 

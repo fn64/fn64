@@ -1938,5 +1938,366 @@ fn graphics_ostask_poll_resume_before_async_retirement_completes_without_worker_
     teardown_gated();
 }
 
+#[test]
+fn memory_rules_predicate_read_and_write_do_not_panic_while_async_dpc_worker_owns_backend() {
+    use crate::memory_rules::{
+        clear_rule_group, install_rule_group, try_execute_on_vi_boundary, MemoryRule,
+        MemoryRuleAction, MemoryRuleEvent, MemoryRuleGroup, MemoryRulePredicate, MemoryRuleWidth,
+        RdramRuleAddress,
+    };
+
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend(rdram.len());
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    clear_rule_group();
+
+    let batch = start_gated_batch(&mut rdram, &gate, SP_RSP_CYCLES);
+    assert!(async_lle_render_pending());
+    assert!(!dp_pending());
+
+    // Register a GPU-resident surface overlapping `0x0010_0000..0x0010_0100`,
+    // and seed both the overlapping target and a separate non-overlapping word.
+    let gpu_range = fn64_render::ir::PhysicalRange::try_new(0x0010_0000, 0x0010_0100).unwrap();
+    crate::task_dispatch::rsp_commit::record_test_gpu_resident_range(gpu_range);
+    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram.as_mut_ptr()) };
+    unsafe {
+        storage.write_u8(RdramAddr::from_offset(0x0010_0000), 0x12);
+        storage.write_u8(RdramAddr::from_offset(0x0010_0001), 0x34);
+        storage.write_u8(RdramAddr::from_offset(0x0010_0200), 0x00);
+        storage.write_u8(RdramAddr::from_offset(0x0010_0201), 0x00);
+    }
+
+    // Phase 1: write to a non-GPU-resident address while the worker is still
+    // actively blocked on `gate.release`. Must NOT block or panic; queues
+    // invalidation for drain when the backend returns.
+    let non_overlap_group = MemoryRuleGroup::new(
+        "async-non-overlap",
+        "async-non-overlap",
+        vec![MemoryRule {
+            rule_id: "write-non-overlap".to_owned(),
+            label: "write-non-overlap".to_owned(),
+            enabled: true,
+            sequence_number: 0,
+            event: MemoryRuleEvent::OnViBoundary,
+            address: RdramRuleAddress::parse(0x8010_0200, MemoryRuleWidth::U16).unwrap(),
+            width: MemoryRuleWidth::U16,
+            predicate: MemoryRulePredicate::Always,
+            action: MemoryRuleAction::WriteOnce { value: 0xCAFE },
+        }],
+    )
+    .unwrap();
+    install_rule_group(non_overlap_group).unwrap();
+    let forbidden = forbid_blocking_join("non-overlapping memory-rule write while worker blocked");
+    let report = try_execute_on_vi_boundary(fn64_runtime::EmulatedInstant::new(1))
+        .expect("non-overlapping write must succeed while async DPC worker is blocked");
+    forbidden.disarm();
+    assert_eq!(report.applied.len(), 1);
+    let non_overlap_val = u16::from_be_bytes(unsafe {
+        [
+            storage.read_u8(RdramAddr::from_offset(0x0010_0200)),
+            storage.read_u8(RdramAddr::from_offset(0x0010_0201)),
+        ]
+    });
+    assert_eq!(non_overlap_val, 0xCAFE);
+    assert!(async_lle_render_pending());
+
+    // Phase 2: worker finishes its batch on the worker thread, but backend
+    // ownership is still unreturned (`ready == None`, `in_flight == true`).
+    // A rule with BOTH a predicate read and write overlapping `gpu_range`
+    // must safely reclaim the worker into `CompletedWorker` without panicking
+    // at `backend_mut` and without prematurely retiring DP.
+    gate.release.send(()).unwrap();
+    gate.finished
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("worker must finish batch body");
+    assert!(async_lle_render_pending());
+    assert!(!dp_pending());
+
+    let overlap_addr = RdramRuleAddress::parse(0x8010_0000, MemoryRuleWidth::U16).unwrap();
+    let overlap_group = MemoryRuleGroup::new(
+        "async-overlap-pred-and-write",
+        "async-overlap-pred-and-write",
+        vec![MemoryRule {
+            rule_id: "pred-and-write".to_owned(),
+            label: "pred-and-write".to_owned(),
+            enabled: true,
+            sequence_number: 0,
+            event: MemoryRuleEvent::OnViBoundary,
+            address: overlap_addr,
+            width: MemoryRuleWidth::U16,
+            predicate: MemoryRulePredicate::Eq {
+                address: overlap_addr,
+                width: MemoryRuleWidth::U16,
+                value: 0x1234,
+            },
+            action: MemoryRuleAction::WriteOnce { value: 0xBEEF },
+        }],
+    )
+    .unwrap();
+    install_rule_group(overlap_group).unwrap();
+    let report = try_execute_on_vi_boundary(fn64_runtime::EmulatedInstant::new(2))
+        .expect("overlapping predicate read + write must reclaim worker without panicking");
+    assert_eq!(report.applied.len(), 1);
+    let overlap_val = u16::from_be_bytes(unsafe {
+        [
+            storage.read_u8(RdramAddr::from_offset(0x0010_0000)),
+            storage.read_u8(RdramAddr::from_offset(0x0010_0001)),
+        ]
+    });
+    assert_eq!(overlap_val, 0xBEEF);
+    assert!(
+        async_lle_render_pending(),
+        "reclaiming backend for GPU sync must not retire the async batch early"
+    );
+    assert!(
+        !dp_pending(),
+        "DP interrupt must stay scheduled for the deterministic batch deadline"
+    );
+
+    // Phase 3: advancing to the scheduled retirement deadline completes the
+    // reclaimed `CompletedWorker` batch and raises DP cleanly.
+    crate::advance_virtual_time(batch.deadline);
+    assert!(!async_lle_render_pending());
+    assert!(dp_pending());
+
+    clear_rule_group();
+    teardown_gated();
+}
+
+/// Real two-batch predecessor-target regression test:
+/// Batch 1 publishes a real `WgpuBackend` color target `T1` (`0xF801`) at
+/// `FILL_TARGET_ADDR`. Batch 2 draws `0x07C1` onto the SAME color target, so
+/// `WgpuBackend` plans Batch 2 with `predecessor: Some(G1)`. While Batch 2 is
+/// parked on the async `fn64-rdp` worker, an overlapping memory-rule predicate
+/// read + write executes at `FILL_TARGET_ADDR`. Invalidations MUST be deferred
+/// until AFTER `publish_raw_dpc` completes so `validate_install` never fails
+/// with `StaleCandidateGeneration`, and the post-publish drain must preserve
+/// Batch 2's published pixels in RDRAM and leave GPU state coherent.
+#[test]
+fn memory_rules_overlapping_gpu_predecessor_target_publishes_cleanly_at_deadline() {
+    use crate::memory_rules::{
+        clear_rule_group, install_rule_group, try_execute_on_vi_boundary, MemoryRule,
+        MemoryRuleAction, MemoryRuleEvent, MemoryRuleGroup, MemoryRulePredicate, MemoryRuleWidth,
+        RdramRuleAddress,
+    };
+
+    const DRAM_DPC_START: u32 = 0x0002_0000;
+    const RED_RGBA16: u16 = 0xF801;
+    const GREEN_RGBA16: u16 = 0x07C1;
+
+    let stage_fill_batch = |rdram: &mut [u8], fill_color_word: u32| {
+        let mut words = fill_half_words(fill_color_word);
+        words.extend([0x2900_0000, 0x0000_0000]); // SYNC_FULL
+        let cmd_bytes = words_to_be_bytes(&words);
+        let dram_dpc_end = DRAM_DPC_START + cmd_bytes.len() as u32;
+        fn64_runtime::RdramViewMut::from_storage(rdram).write_logical_bytes(
+            fn64_runtime::RdramAddr::from_offset(DRAM_DPC_START),
+            &cmd_bytes,
+        );
+        with_host(|host| {
+            let memory = host.device_fabric.rsp_memory_mut();
+            let lui = |rt: u32, imm: u32| (0x0f << 26) | (rt << 16) | (imm & 0xffff);
+            let ori = |rt: u32, rs: u32, imm: u32| {
+                (0x0d << 26) | (rs << 21) | (rt << 16) | (imm & 0xffff)
+            };
+            let program = [
+                addiu_zero(3, 0b01), // CLR_XBUS_DMEM_DMA
+                mtc0(3, 11),
+                lui(2, DRAM_DPC_START >> 16),
+                ori(2, 2, DRAM_DPC_START & 0xffff),
+                mtc0(2, 8),
+                lui(4, dram_dpc_end >> 16),
+                ori(4, 4, dram_dpc_end & 0xffff),
+                mtc0(4, 9),
+                0x0000_000d,
+            ];
+            write_imem_program(memory, &program);
+        });
+    };
+
+    let read_pixel_be = |rdram: &[u8], offset: u32| -> u16 {
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram.as_ptr() as *mut u8) };
+        u16::from_be_bytes(unsafe {
+            [
+                storage.read_u8(RdramAddr::from_offset(offset)),
+                storage.read_u8(RdramAddr::from_offset(offset + 1)),
+            ]
+        })
+    };
+
+    for deferred_gpu_resident in [false, true] {
+        let _ = crate::teardown_and_reset_session();
+        crate::load_rom(Vec::new());
+        let mut rdram = rdram_with_texture_source();
+        let gate = if deferred_gpu_resident {
+            let knobs = fn64_render_wgpu::WgpuKnobs {
+                dpc_readback_mode: fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident,
+                ..fn64_render_wgpu::WgpuKnobs::default()
+            };
+            let (mut inner, session) =
+                fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+            if inner
+                .create(&fn64_render::RenderConfig {
+                    width: FILL_TARGET_WIDTH,
+                    height: FILL_TARGET_HEIGHT,
+                    tv_type: fn64_runtime::TvType::default(),
+                })
+                .is_err()
+            {
+                teardown_gated();
+                continue;
+            }
+            inner.enable_presented_source_field_delivery();
+            let (backend, gate) = gated_backend(inner, false, GatedBatchOutcome::Real);
+            set_threaded_render_backend(backend, rdram.len());
+            set_raw_dpc_session(session);
+            gate
+        } else {
+            register_gated_threaded_backend(rdram.len())
+        };
+        with_host(|host| {
+            host.runtime_rdram = rdram.as_mut_ptr();
+            host.runtime_rdram_len = rdram.len();
+        });
+        clear_rule_group();
+
+        // Batch 1: establish a real resident color target `T1` (`RED_RGBA16`) in
+        // `WgpuBackend`'s `ColorTargetRegistry`.
+        stage_fill_batch(&mut rdram, 0xF801_F801);
+        let batch1 = dispatch_and_park_gated_task(&mut rdram, &gate, SP_RSP_CYCLES);
+        gate.release.send(()).unwrap();
+        wait_for_batch_body(&gate);
+        crate::advance_virtual_time(batch1.deadline);
+        assert!(!async_lle_render_pending());
+        assert!(dp_pending());
+        if deferred_gpu_resident {
+            assert!(
+                crate::task_dispatch::has_gpu_resident_ranges(),
+                "Batch 1 must leave a real DeferredGpuResident target"
+            );
+        } else {
+            assert_eq!(read_pixel_be(&rdram, FILL_TARGET_ADDR), RED_RGBA16);
+        }
+
+        // Clear DP interrupt before launching Batch 2.
+        with_host(|host| host.device_fabric.clear_interrupt(fn64_runtime::InterruptSource::Dp));
+        assert!(!dp_pending());
+
+        // Batch 2: draw `GREEN_RGBA16` onto the SAME `FILL_TARGET_ADDR` so
+        // `WgpuBackend` plans Batch 2 with `predecessor: Some(G1)`.
+        stage_fill_batch(&mut rdram, 0x07C1_07C1);
+        let batch2 = dispatch_and_park_gated_task(&mut rdram, &gate, SP_RSP_CYCLES);
+        assert!(async_lle_render_pending());
+        assert!(!dp_pending());
+
+        // Release the worker body so it finishes executing Batch 2 on the worker
+        // thread while backend ownership is still unreturned (`ready == None`).
+        gate.release.send(()).unwrap();
+        wait_for_batch_body(&gate);
+        assert!(async_lle_render_pending());
+
+        // Run an overlapping memory-rule predicate read + write on `FILL_TARGET_ADDR`
+        // while Batch 2 is parked awaiting publication. Must NOT evict `T1` (`G1`)
+        // before Batch 2 publishes!
+        let target_kseg0 = 0x8000_0000 | FILL_TARGET_ADDR;
+        let rule_addr = RdramRuleAddress::parse(target_kseg0, MemoryRuleWidth::U16).unwrap();
+        let predicate = if deferred_gpu_resident {
+            MemoryRulePredicate::Ne {
+                address: rule_addr,
+                width: MemoryRuleWidth::U16,
+                value: 0xBEEF,
+            }
+        } else {
+            MemoryRulePredicate::Eq {
+                address: rule_addr,
+                width: MemoryRuleWidth::U16,
+                value: RED_RGBA16,
+            }
+        };
+        let rule_group = MemoryRuleGroup::new(
+            "predecessor-overlap",
+            "predecessor-overlap",
+            vec![MemoryRule {
+                rule_id: "pred-read-and-write-predecessor".to_owned(),
+                label: "pred-read-and-write-predecessor".to_owned(),
+                enabled: true,
+                sequence_number: 0,
+                event: MemoryRuleEvent::OnViBoundary,
+                address: rule_addr,
+                width: MemoryRuleWidth::U16,
+                predicate,
+                action: MemoryRuleAction::WriteOnce { value: 0xBEEF },
+            }],
+        )
+        .unwrap();
+        install_rule_group(rule_group).unwrap();
+        let report = try_execute_on_vi_boundary(fn64_runtime::EmulatedInstant::new(1))
+            .expect("overlapping rule while Batch 2 is parked must not panic");
+        assert_eq!(report.applied.len(), 1);
+        assert_eq!(read_pixel_be(&rdram, FILL_TARGET_ADDR), 0xBEEF);
+        assert!(
+            async_lle_render_pending(),
+            "Batch 2 must remain parked until its deterministic deadline"
+        );
+        assert!(!dp_pending());
+
+        // Advance to `batch2.deadline`: Batch 2 MUST publish with ZERO
+        // `StaleCandidateGeneration` panic, materialize `GREEN_RGBA16` into RDRAM,
+        // and drain the deferred GPU invalidation cleanly afterward.
+        crate::advance_virtual_time(batch2.deadline);
+        assert!(!async_lle_render_pending());
+        assert!(dp_pending());
+        assert_eq!(
+            read_pixel_be(&rdram, FILL_TARGET_ADDR),
+            GREEN_RGBA16,
+            "deferred={deferred_gpu_resident}: Batch 2 published pixel 0 must land cleanly in RDRAM"
+        );
+        assert_eq!(
+            read_pixel_be(&rdram, FILL_TARGET_ADDR + 2),
+            GREEN_RGBA16,
+            "deferred={deferred_gpu_resident}: Batch 2 published pixel 1 must remain intact in RDRAM"
+        );
+        assert!(
+            !crate::task_dispatch::has_gpu_resident_ranges(),
+            "deferred={deferred_gpu_resident}: post-publish invalidation drain must leave no stale GPU-resident entry"
+        );
+
+        // Follow-up post-publication rule write confirms GPU/RDRAM state stays
+        // completely coherent after the deferred invalidation drained.
+        let followup_group = MemoryRuleGroup::new(
+            "post-publish-write",
+            "post-publish-write",
+            vec![MemoryRule {
+                rule_id: "post-publish-write".to_owned(),
+                label: "post-publish-write".to_owned(),
+                enabled: true,
+                sequence_number: 1,
+                event: MemoryRuleEvent::OnViBoundary,
+                address: rule_addr,
+                width: MemoryRuleWidth::U16,
+                predicate: MemoryRulePredicate::Eq {
+                    address: rule_addr,
+                    width: MemoryRuleWidth::U16,
+                    value: GREEN_RGBA16,
+                },
+                action: MemoryRuleAction::WriteOnce { value: 0xCAFE },
+            }],
+        )
+        .unwrap();
+        install_rule_group(followup_group).unwrap();
+        let report = try_execute_on_vi_boundary(fn64_runtime::EmulatedInstant::new(2))
+            .expect("post-publish rule must observe GREEN_RGBA16 and write 0xCAFE");
+        assert_eq!(report.applied.len(), 1);
+        assert_eq!(read_pixel_be(&rdram, FILL_TARGET_ADDR), 0xCAFE);
+
+        clear_rule_group();
+        teardown_gated();
+    }
+}
+
 #[cfg(feature = "recomp-rs")]
 mod trace_tests;

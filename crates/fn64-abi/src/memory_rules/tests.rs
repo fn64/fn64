@@ -743,3 +743,160 @@ fn recompiled_executable_write_ranges_are_refused_for_mutating_rules() {
         assert!(!has_installed_rules());
     });
 }
+
+#[test]
+fn predicate_read_on_gpu_resident_surface_does_not_suppress_subsequent_write_invalidation() {
+    use std::sync::{Arc, Mutex};
+
+    struct GpuCoherenceRecorder {
+        inner: fn64_render_reference::ReferenceBackend,
+        sync_ranges: Arc<Mutex<Vec<(u32, u32)>>>,
+        invalidated_ranges: Arc<Mutex<Vec<(u32, u32)>>>,
+        gpu_value: u16,
+    }
+
+    impl fn64_render::RenderBackend for GpuCoherenceRecorder {
+        fn create(
+            &mut self,
+            config: &fn64_render::RenderConfig,
+        ) -> Result<(), fn64_render::RenderError> {
+            self.inner.create(config)
+        }
+        fn process_task(
+            &mut self,
+            rdram: &mut [u8],
+            rsp: &mut fn64_runtime::RspMemory,
+            task: &fn64_render::OsTask,
+            task_addr: u32,
+        ) -> Result<fn64_render::FrameStatus, fn64_render::RenderError> {
+            self.inner.process_task(rdram, rsp, task, task_addr)
+        }
+        fn present(
+            &mut self,
+            request: fn64_render::PresentRequest<'_>,
+        ) -> Result<(), fn64_render::RenderError> {
+            self.inner.present(request)
+        }
+        fn resize(&mut self, width: u32, height: u32) {
+            self.inner.resize(width, height);
+        }
+        fn observe_non_rdp_write16(
+            &mut self,
+            write: fn64_render::NonRdpWrite16,
+        ) -> fn64_render::NonRdpWrite16Disposition {
+            self.inner.observe_non_rdp_write16(write)
+        }
+        fn supported_ucodes(&self) -> &[fn64_render::UcodeId] {
+            self.inner.supported_ucodes()
+        }
+    }
+
+    impl fn64_render::RawDpcBackend for GpuCoherenceRecorder {
+        fn sync_gpu_resident_rdram_range(
+            &mut self,
+            range: fn64_render::ir::PhysicalRange,
+            rdram: &mut [u8],
+        ) -> Result<fn64_render::GpuRangeSyncOutcome, fn64_render::RenderError> {
+            self.sync_ranges
+                .lock()
+                .unwrap()
+                .push((range.start().get(), range.end()));
+            // Materialize the GPU-resident big-endian U16 into RDRAM so the
+            // rule's predicate observes the synced GPU bytes.
+            let storage = unsafe { RdramPtr::from_storage_ptr(rdram.as_mut_ptr()) };
+            let [hi, lo] = self.gpu_value.to_be_bytes();
+            unsafe {
+                storage.write_u8(RdramAddr::from_offset(0x0010_0000), hi);
+                storage.write_u8(RdramAddr::from_offset(0x0010_0001), lo);
+            }
+            Ok(fn64_render::GpuRangeSyncOutcome::Synchronized {
+                color_targets_synced: 1,
+                z_buffers_synced: 0,
+            })
+        }
+
+        fn invalidate_gpu_resident_rdram_range(
+            &mut self,
+            range: fn64_render::ir::PhysicalRange,
+        ) -> usize {
+            self.invalidated_ranges
+                .lock()
+                .unwrap()
+                .push((range.start().get(), range.end()));
+            1
+        }
+    }
+
+    impl fn64_render::SettingsSink for GpuCoherenceRecorder {
+        fn apply_runtime_settings(
+            &mut self,
+            settings: &fn64_render::RenderRuntimeSettings,
+        ) -> Result<fn64_render::RenderSettingsApply, fn64_render::RenderError> {
+            self.inner.apply_runtime_settings(settings)
+        }
+    }
+
+    run_on_fresh_session(|| {
+        let mut rdram = vec![0u8; DEFAULT_RDRAM_SIZE];
+        unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+
+        let sync_ranges = Arc::new(Mutex::new(Vec::new()));
+        let invalidated_ranges = Arc::new(Mutex::new(Vec::new()));
+        let mut inner = fn64_render_reference::ReferenceBackend::new();
+        use fn64_render::RenderBackend as _;
+        inner
+            .create(&fn64_render::RenderConfig::ntsc(320, 240))
+            .expect("create inner backend");
+        crate::set_render_backend(
+            Box::new(GpuCoherenceRecorder {
+                inner,
+                sync_ranges: Arc::clone(&sync_ranges),
+                invalidated_ranges: Arc::clone(&invalidated_ranges),
+                gpu_value: 0x1234,
+            }),
+            rdram.len(),
+        );
+
+        // Register a GPU-resident surface covering [0x0010_0000, 0x0010_0100).
+        let surface = fn64_render::ir::PhysicalRange::try_new(0x0010_0000, 0x0010_0100).unwrap();
+        crate::task_dispatch::record_test_gpu_resident_range(surface);
+        assert!(crate::task_dispatch::has_gpu_resident_ranges());
+
+        // Rule predicate reads 0x8010_0000 (which syncs and clears the
+        // GPU-resident entry) and then writes 0x5678 to 0x8010_0004 in the
+        // same surface. Invalidation MUST still fire on the write!
+        let group = MemoryRuleGroup::new(
+            "gpu-pred-write",
+            "GPU Pred Write",
+            vec![rule(
+                "pred-then-write",
+                1,
+                0x8010_0004,
+                MemoryRuleWidth::U16,
+                MemoryRulePredicate::eq(0x8010_0000, MemoryRuleWidth::U16, 0x1234).unwrap(),
+                MemoryRuleAction::Freeze { value: 0x5678 },
+            )],
+        )
+        .unwrap();
+        install_rule_group(group).unwrap();
+
+        crate::vi::arm_vi_retrace(10);
+        assert_eq!(crate::advance_virtual_time(10).vi_retrace_ticks(), 1);
+
+        assert_eq!(
+            *sync_ranges.lock().unwrap(),
+            vec![(0x0010_0000, 0x0010_0002)],
+            "predicate read must sync the overlapping GPU-resident range"
+        );
+        assert_eq!(
+            *invalidated_ranges.lock().unwrap(),
+            vec![(0x0010_0004, 0x0010_0006)],
+            "write must invalidate GPU cache even after predicate read cleared the residency marker"
+        );
+        let storage = unsafe { RdramPtr::from_storage_ptr(rdram.as_mut_ptr()) };
+        assert_eq!(
+            unsafe { storage.read_u16(RdramAddr::from_offset(0x0010_0004)) },
+            0x5678
+        );
+    });
+}

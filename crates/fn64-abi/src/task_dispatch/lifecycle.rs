@@ -602,6 +602,16 @@ impl RegisteredRenderBackend {
         }
     }
 
+    pub(crate) fn try_backend_mut(&mut self) -> Option<&mut dyn FullBackend> {
+        match self {
+            Self::Local(backend) => Some(backend.as_mut()),
+            Self::Threaded(backend) => backend
+                .ready
+                .as_deref_mut()
+                .map(|backend| backend as &mut dyn FullBackend),
+        }
+    }
+
     pub(crate) fn backend(&self, operation: &'static str) -> &dyn FullBackend {
         match self {
             Self::Local(backend) => backend.as_ref(),
@@ -1242,6 +1252,14 @@ enum ScheduledRawDpcStage {
         pending: Box<PendingRawDpcTaskBatch>,
         early_groups: Vec<ScheduledEarlyRunGroup>,
     },
+    /// Worker execution has returned the backend to `RENDER_BACKEND`, while
+    /// RDRAM publication and DPC retirement remain parked until their
+    /// deterministic deadline or a later graphics join.
+    CompletedWorker {
+        pending: Box<PendingRawDpcTaskBatch>,
+        early_groups: Vec<ScheduledEarlyRunGroup>,
+        prepared: ThreadedRawDpcBatchExecution,
+    },
     Joined(Box<JoinedRawDpcTaskBatch>),
 }
 
@@ -1262,7 +1280,8 @@ impl ScheduledRawDpcTaskBatch {
 
     fn next_early_publish_deadline(&self) -> Option<fn64_runtime::EmulatedInstant> {
         match self.stage.as_ref()? {
-            ScheduledRawDpcStage::Running { early_groups, .. } => {
+            ScheduledRawDpcStage::Running { early_groups, .. }
+            | ScheduledRawDpcStage::CompletedWorker { early_groups, .. } => {
                 early_groups.first().map(|group| group.deadline)
             }
             ScheduledRawDpcStage::Joined(joined) => joined.next_early_publish_deadline(),
@@ -1271,7 +1290,10 @@ impl ScheduledRawDpcTaskBatch {
 
     fn census_command_words(&self) -> &[u32] {
         match self.stage.as_ref() {
-            Some(ScheduledRawDpcStage::Running { pending, .. }) => pending.census_command_words(),
+            Some(
+                ScheduledRawDpcStage::Running { pending, .. }
+                | ScheduledRawDpcStage::CompletedWorker { pending, .. },
+            ) => pending.census_command_words(),
             Some(ScheduledRawDpcStage::Joined(joined)) => joined.census_command_words(),
             None => &[],
         }
@@ -1281,14 +1303,18 @@ impl ScheduledRawDpcTaskBatch {
         &mut self,
     ) -> Option<crate::render_observation::PendingRenderBatchObservation> {
         match self.stage.as_mut()? {
-            ScheduledRawDpcStage::Running { pending, .. } => pending.render_observation.take(),
+            ScheduledRawDpcStage::Running { pending, .. }
+            | ScheduledRawDpcStage::CompletedWorker { pending, .. } => {
+                pending.render_observation.take()
+            }
             ScheduledRawDpcStage::Joined(joined) => joined.render_observation.take(),
         }
     }
 
     fn take_process_exit_guest_task_observation(&mut self) -> Option<crate::GuestTaskObservation> {
         match self.stage.as_mut()? {
-            ScheduledRawDpcStage::Running { pending, .. } => {
+            ScheduledRawDpcStage::Running { pending, .. }
+            | ScheduledRawDpcStage::CompletedWorker { pending, .. } => {
                 pending.take_process_exit_guest_task_observation()
             }
             ScheduledRawDpcStage::Joined(joined) => {
@@ -1514,6 +1540,15 @@ pub(crate) fn publish_due_async_lle_render_runs(boundary: u64) {
                 early_groups,
             ))
         }
+        ScheduledRawDpcStage::CompletedWorker {
+            pending,
+            early_groups,
+            prepared,
+        } => Box::new(prepare_joined_raw_dpc_task_batch(
+            *pending,
+            prepared,
+            early_groups,
+        )),
         ScheduledRawDpcStage::Joined(joined) => joined,
     };
     let retirement = scheduled
@@ -1601,8 +1636,24 @@ pub(crate) fn join_async_lle_render_task(cause: crate::RenderBatchJoinCause) {
             };
             (full_sync, render_observation)
         }
+        ScheduledRawDpcStage::CompletedWorker {
+            mut pending,
+            prepared,
+            ..
+        } => {
+            pending.note_join(cause);
+            match finish_prepared_raw_dpc_task_batch(*pending, prepared) {
+                Err(done) => done,
+                Ok(_) => (fn64_render::DpFullSyncStatus::NotReached, None),
+            }
+        }
         ScheduledRawDpcStage::Joined(joined) => joined.finalize(),
     };
+    // Interleaving closed here: GPU range invalidations queued while this batch
+    // was in flight or parked in `CompletedWorker`/`Joined` must NOT evict
+    // predecessor color targets before `publish_raw_dpc` validates and installs
+    // the batch's candidates. Drain them only now that publication is complete.
+    super::rsp_commit::flush_pending_gpu_invalidations_after_publish();
     assert_eq!(
         full_sync == fn64_render::DpFullSyncStatus::Reached,
         retirement.completion() == fn64_runtime::DpcRetirementCompletion::FullSync,
@@ -1709,6 +1760,62 @@ fn note_render_join_census(
 
 pub(crate) fn async_lle_render_pending() -> bool {
     ASYNC_LLE_RENDER_CONTINUATION.with(|cell| cell.borrow().is_some())
+}
+
+/// Privately wait for an in-flight raw-DPC worker to return backend ownership
+/// to `RENDER_BACKEND` without prematurely publishing its RDRAM writes or
+/// redeeming its deterministic DP retirement.
+///
+/// Interleaving closed here: a host memory-rule predicate read or coherent
+/// write can overlap an active GPU-resident range while the persistent raw-DPC
+/// worker owns the backend (`ThreadedRenderBackend::ready == None`). Moving
+/// the continuation to `ScheduledRawDpcStage::CompletedWorker` restores
+/// emulation-thread backend access for readback/invalidation without shifting
+/// guest time, RDRAM publication, or DPC retirement.
+pub(crate) fn reclaim_async_raw_dpc_backend_if_running() {
+    let is_running = ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
+        matches!(
+            cell.borrow().as_ref().and_then(|s| s.stage.as_ref()),
+            Some(ScheduledRawDpcStage::Running { .. })
+        )
+    });
+    if !is_running {
+        return;
+    }
+    let Some(mut scheduled) = ASYNC_LLE_RENDER_CONTINUATION.with(|cell| cell.borrow_mut().take())
+    else {
+        return;
+    };
+    let Some(stage) = scheduled.stage.take() else {
+        ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
+            cell.replace(Some(scheduled));
+        });
+        return;
+    };
+    let next_stage = match stage {
+        ScheduledRawDpcStage::Running {
+            pending,
+            early_groups,
+        } => {
+            if let Some(prepared) = poll_raw_dpc_worker(true) {
+                ScheduledRawDpcStage::CompletedWorker {
+                    pending,
+                    early_groups,
+                    prepared,
+                }
+            } else {
+                ScheduledRawDpcStage::Running {
+                    pending,
+                    early_groups,
+                }
+            }
+        }
+        other => other,
+    };
+    scheduled.stage = Some(next_stage);
+    ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
+        cell.replace(Some(scheduled));
+    });
 }
 
 pub(crate) fn rspboot_waits_for_live_dmem_dpc(status: u32) -> bool {

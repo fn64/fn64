@@ -565,4 +565,112 @@ mod tests {
             })
         ));
     }
+
+    #[test]
+    fn memory_rules_refuse_dynamically_executed_instruction_addresses_outside_entry_word() {
+        use fn64_abi::memory_rules::{
+            clear_rule_group, install_rule_group, parse_gameshark_rules,
+            try_execute_on_vi_boundary, MemoryRuleError,
+        };
+        use fn64_render::RenderBackend as _;
+
+        // Case 1: dynamic code executes first, then installing a rule targeting
+        // a dynamically executed instruction word outside the 1-word static
+        // entry bank (`0x8000_0400..0x8000_0404`) must fail loudly.
+        crate::on_session_thread(|| {
+            let prepared = synthetic_kernel();
+            let installed = prepared.install();
+            let mut backend = fn64_render_reference::ReferenceBackend::new();
+            backend
+                .create(&fn64_render::RenderConfig::ntsc(320, 240))
+                .expect("create ReferenceBackend");
+            fn64_abi::set_render_backend(Box::new(backend), crate::GUEST_RDRAM_LEN);
+            installed.start(StartOptions::default()).expect("start dynamic");
+
+            // Step until the synthetic kernel executes past the entry word and
+            // performs its first store (`FIRST_STORE`).
+            for _ in 0..32 {
+                assert!(fn64_abi::run_one_step());
+                let stored = fn64_abi::with_registered_physical_rdram_read(|rdram| {
+                    rdram.read_u32(fn64_runtime::RdramAddr::from_offset(
+                        FIRST_STORE.0 & 0x1FFF_FFFF,
+                    ))
+                })
+                .expect("live RDRAM");
+                if stored == FIRST_STORE.1 {
+                    break;
+                }
+            }
+
+            // `0x8000_0408` is outside the 1-word static entry bank (`0x8000_0400`),
+            // so only dynamic executed-word tracking catches it.
+            let hits_dynamic_code =
+                parse_gameshark_rules("dyn-code", "DynCode", "81000408 0000").unwrap();
+            let err = install_rule_group(hits_dynamic_code).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    MemoryRuleError::ExecutableAddressNotAllowed {
+                        physical_start: 0x0000_0408,
+                        physical_end: 0x0000_040A,
+                        ..
+                    }
+                ),
+                "expected ExecutableAddressNotAllowed for dynamically executed word, got {err:?}"
+            );
+
+            // An unexecuted data word (`0x8030_0010`) is still accepted.
+            let data_rule = parse_gameshark_rules("data-ok", "DataOk", "81300010 1234").unwrap();
+            assert!(install_rule_group(data_rule).is_ok());
+            clear_rule_group();
+        });
+
+        // Case 2: rule is installed BEFORE execution targeting `0x8000_040C`
+        // (not yet executed), then dynamic code executes `0x8000_040C`; a
+        // subsequent VI-boundary execution must refuse loudly without writing.
+        crate::on_session_thread(|| {
+            let prepared = synthetic_kernel();
+            let installed = prepared.install();
+            let mut backend = fn64_render_reference::ReferenceBackend::new();
+            backend
+                .create(&fn64_render::RenderConfig::ntsc(320, 240))
+                .expect("create ReferenceBackend");
+            fn64_abi::set_render_backend(Box::new(backend), crate::GUEST_RDRAM_LEN);
+            installed.start(StartOptions::default()).expect("start dynamic");
+
+            let before_word = fn64_abi::with_registered_physical_rdram_read(|rdram| {
+                rdram.read_u32(fn64_runtime::RdramAddr::from_offset(0x0000_040C))
+            })
+            .expect("live RDRAM");
+            let pre_rule = parse_gameshark_rules("pre-dyn", "PreDyn", "8100040C FFFF").unwrap();
+            install_rule_group(pre_rule).expect("not yet executed at boot");
+
+            // Step once dynamically (without crossing a VI boundary) so
+            // `0x8000_040C` retires dynamically.
+            assert!(fn64_abi::run_one_step());
+
+            let runtime_err =
+                try_execute_on_vi_boundary(fn64_runtime::EmulatedInstant::new(100)).unwrap_err();
+            assert!(
+                matches!(
+                    runtime_err,
+                    MemoryRuleError::ExecutableAddressNotAllowed {
+                        physical_start: 0x0000_040C,
+                        physical_end: 0x0000_040E,
+                        ..
+                    }
+                ),
+                "expected runtime ExecutableAddressNotAllowed, got {runtime_err:?}"
+            );
+            let after_word = fn64_abi::with_registered_physical_rdram_read(|rdram| {
+                rdram.read_u32(fn64_runtime::RdramAddr::from_offset(0x0000_040C))
+            })
+            .expect("live RDRAM");
+            assert_eq!(
+                after_word, before_word,
+                "refused write must leave dynamically executed instruction untouched"
+            );
+            clear_rule_group();
+        });
+    }
 }

@@ -483,10 +483,81 @@ thread_local! {
     /// the GPU under `DpcReadbackMode::DeferredGpuResident`.
     static GPU_RESIDENT_RANGES: std::cell::RefCell<Vec<fn64_render::ir::PhysicalRange>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// GPU invalidations deferred while an async raw-DPC batch is in flight or
+    /// parked awaiting publication; drained only after `publish_raw_dpc`
+    /// finishes so predecessor target validation is never broken.
+    static PENDING_GPU_INVALIDATIONS: std::cell::RefCell<Vec<fn64_render::ir::PhysicalRange>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn clear_gpu_resident_ranges() {
     GPU_RESIDENT_RANGES.with(|cell| cell.borrow_mut().clear());
+    PENDING_GPU_INVALIDATIONS.with(|cell| cell.borrow_mut().clear());
+}
+
+fn drain_pending_gpu_invalidations() -> Vec<fn64_render::ir::PhysicalRange> {
+    PENDING_GPU_INVALIDATIONS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+fn enqueue_pending_gpu_invalidation(range: fn64_render::ir::PhysicalRange) {
+    PENDING_GPU_INVALIDATIONS.with(|cell| {
+        let mut pending = cell.borrow_mut();
+        if !pending.contains(&range) {
+            pending.push(range);
+        }
+    });
+}
+
+/// Drain deferred GPU range invalidations after an async raw-DPC batch has
+/// completed `publish_raw_dpc`.
+///
+/// Any range that overlaps a newly published deferred GPU-resident target is
+/// first synchronized into live RDRAM so the batch's published pixels are
+/// preserved before the GPU cache entry is evicted.
+pub(crate) fn flush_pending_gpu_invalidations_after_publish() {
+    let pending = drain_pending_gpu_invalidations();
+    if pending.is_empty() {
+        return;
+    }
+    if has_gpu_resident_ranges() {
+        let (rdram, len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
+        if !rdram.is_null() && len != 0 {
+            // SAFETY: called on the emulation thread after batch publication
+            // against the single live process RDRAM allocation.
+            let real = unsafe { std::slice::from_raw_parts_mut(rdram, len) };
+            for &range in &pending {
+                let _ = sync_gpu_resident_range_if_overlapping(real, range);
+            }
+        }
+    }
+    let invalidated_now = RENDER_BACKEND.with(|cell| {
+        let mut backend = cell.borrow_mut();
+        let Some(slot) = backend.as_mut() else {
+            return true;
+        };
+        if let Some(active) = slot.try_backend_mut() {
+            for &range in &pending {
+                let _ = active.invalidate_gpu_resident_rdram_range(range);
+            }
+            true
+        } else {
+            false
+        }
+    });
+    if !invalidated_now {
+        for range in pending {
+            enqueue_pending_gpu_invalidation(range);
+        }
+    } else if has_gpu_resident_ranges() {
+        for range in pending {
+            remove_gpu_resident_overlapping(range.start().get(), range.end());
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn record_test_gpu_resident_range(range: fn64_render::ir::PhysicalRange) {
+    record_gpu_resident_range(range);
 }
 
 pub(crate) fn has_gpu_resident_ranges() -> bool {
@@ -542,19 +613,25 @@ pub(super) fn sync_gpu_resident_range_if_overlapping(
     if !overlaps {
         return fn64_render::GpuRangeSyncOutcome::AlreadyCoherent;
     }
+    super::super::reclaim_async_raw_dpc_backend_if_running();
+    let mut synced = false;
     let outcome = RENDER_BACKEND.with(|cell| {
         let mut backend = cell.borrow_mut();
         let Some(backend) = backend.as_mut() else {
             return fn64_render::GpuRangeSyncOutcome::AlreadyCoherent;
         };
+        let Some(active) = backend.try_backend_mut() else {
+            return fn64_render::GpuRangeSyncOutcome::AlreadyCoherent;
+        };
+        synced = true;
         attribute_renderer_write(real, |real| {
-            backend
-                .backend_mut("sync_gpu_resident_rdram_range")
-                .sync_gpu_resident_rdram_range(range, real)
+            active.sync_gpu_resident_rdram_range(range, real)
         })
         .unwrap_or_else(|error| panic!("sync_gpu_resident_rdram_range: {error}"))
     });
-    remove_gpu_resident_overlapping(range.start().get(), range.end());
+    if synced {
+        remove_gpu_resident_overlapping(range.start().get(), range.end());
+    }
     outcome
 }
 
@@ -597,14 +674,29 @@ pub(super) fn sync_and_invalidate_gpu_resident_range_on_slice(
         return;
     }
     let _ = sync_gpu_resident_range_if_overlapping(real, range);
-    RENDER_BACKEND.with(|cell| {
+    if super::super::async_lle_render_pending() {
+        enqueue_pending_gpu_invalidation(range);
+        remove_gpu_resident_overlapping(range.start().get(), range.end());
+        return;
+    }
+    let invalidated_now = RENDER_BACKEND.with(|cell| {
         let mut backend = cell.borrow_mut();
-        if let Some(backend) = backend.as_mut() {
-            let _ = backend
-                .backend_mut("invalidate_gpu_resident_rdram_range")
-                .invalidate_gpu_resident_rdram_range(range);
+        let Some(slot) = backend.as_mut() else {
+            return true;
+        };
+        if let Some(active) = slot.try_backend_mut() {
+            for pending in drain_pending_gpu_invalidations() {
+                let _ = active.invalidate_gpu_resident_rdram_range(pending);
+            }
+            let _ = active.invalidate_gpu_resident_rdram_range(range);
+            true
+        } else {
+            false
         }
     });
+    if !invalidated_now {
+        enqueue_pending_gpu_invalidation(range);
+    }
     remove_gpu_resident_overlapping(range.start().get(), range.end());
 }
 
@@ -628,6 +720,59 @@ pub(crate) fn sync_and_invalidate_gpu_resident_rdram_range(
     // against the single live process RDRAM allocation.
     let real = unsafe { std::slice::from_raw_parts_mut(rdram, len) };
     sync_and_invalidate_gpu_resident_range_on_slice(real, range);
+}
+
+/// Synchronizes any overlapping GPU-resident surfaces into live process RDRAM
+/// and unconditionally notifies the render backend to invalidate cached GPU
+/// state for `range` before a host write overwrites those RDRAM bytes.
+///
+/// Even when a preceding read (such as a memory-rule predicate) already synced
+/// and cleared the residency entry in `GPU_RESIDENT_RANGES`, the render backend
+/// can still hold cached GPU resources for that range, so invalidation must not
+/// short-circuit on `has_gpu_resident_ranges()`.
+pub(crate) fn sync_and_always_invalidate_gpu_rdram_range(
+    range: fn64_render::ir::PhysicalRange,
+) {
+    if has_gpu_resident_ranges() {
+        let (rdram, len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
+        if !rdram.is_null() && len != 0 {
+            // SAFETY: called on the emulation thread outside guest coroutine
+            // execution against the single live process RDRAM allocation.
+            let real = unsafe { std::slice::from_raw_parts_mut(rdram, len) };
+            let _ = sync_gpu_resident_range_if_overlapping(real, range);
+        }
+    }
+    if super::super::async_lle_render_pending() {
+        // Defer GPU target invalidation until after `join_async_lle_render_task`
+        // publishes the parked batch; evicting predecessor targets beforehand
+        // breaks candidate generation validation in `publish_raw_dpc`.
+        enqueue_pending_gpu_invalidation(range);
+        if has_gpu_resident_ranges() {
+            remove_gpu_resident_overlapping(range.start().get(), range.end());
+        }
+        return;
+    }
+    let invalidated_now = RENDER_BACKEND.with(|cell| {
+        let mut backend = cell.borrow_mut();
+        let Some(slot) = backend.as_mut() else {
+            return true;
+        };
+        if let Some(active) = slot.try_backend_mut() {
+            for pending in drain_pending_gpu_invalidations() {
+                let _ = active.invalidate_gpu_resident_rdram_range(pending);
+            }
+            let _ = active.invalidate_gpu_resident_rdram_range(range);
+            true
+        } else {
+            false
+        }
+    });
+    if !invalidated_now {
+        enqueue_pending_gpu_invalidation(range);
+    }
+    if has_gpu_resident_ranges() {
+        remove_gpu_resident_overlapping(range.start().get(), range.end());
+    }
 }
 
 #[derive(Clone)]

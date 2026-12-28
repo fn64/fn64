@@ -1086,12 +1086,6 @@ fn write_coherent_rdram(
         MemoryRuleWidth::U16 => &bytes_u16,
     };
 
-    if crate::task_dispatch::has_gpu_resident_ranges() {
-        if let Ok(range) = fn64_render::ir::PhysicalRange::try_new(physical, end) {
-            crate::task_dispatch::sync_and_invalidate_gpu_resident_rdram_range(range);
-        }
-    }
-
     #[cfg(feature = "recomp-rs")]
     {
         if !crate::recompiled::write_guest_physical(physical, bytes) {
@@ -1102,6 +1096,9 @@ fn write_coherent_rdram(
 
     #[cfg(not(feature = "recomp-rs"))]
     {
+        if let Ok(range) = fn64_render::ir::PhysicalRange::try_new(physical, end) {
+            crate::task_dispatch::sync_and_always_invalidate_gpu_rdram_range(range);
+        }
         // SAFETY: called strictly between guest steps on the simulation thread
         // against the live registered RDRAM allocation; bounds checked above.
         let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };

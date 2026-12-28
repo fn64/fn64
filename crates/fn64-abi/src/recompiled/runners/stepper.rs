@@ -87,6 +87,7 @@ pub(super) fn step(
 ) -> DispatchRun {
     load_shared_tlb(ctx);
     let is_dynamic = matches!(target, UnifiedCatalogTargetV1::Dynamic { .. });
+    let is_wide = matches!(target, UnifiedCatalogTargetV1::Wide(_));
     let ExecutionKey { mut bank, pc } = target.key();
     let mut at = CodeAddress::current(ctx, pc);
     let mut slot = None;
@@ -94,7 +95,7 @@ pub(super) fn step(
     loop {
         let ran = match slot {
             Some(slot) if PendingSlot::annulled(&slot) => annul(live, slot, ctx, mem),
-            _ => run_word(live, bank, at, slot, is_dynamic, ctx, mem),
+            _ => run_word(live, bank, at, slot, is_dynamic, is_wide, ctx, mem),
         };
         instructions += ran.instructions;
         match ran.then {
@@ -142,6 +143,7 @@ fn run_word(
     at: CodeAddress,
     slot: Option<PendingSlot>,
     is_dynamic: bool,
+    is_wide: bool,
     ctx: &mut RsContext,
     mem: &mut Rdram<'_>,
 ) -> Ran {
@@ -182,6 +184,17 @@ fn run_word(
 
     clean_handoff::clear_proven_clean_for_next_reconcile();
     let tlb_at_start = load_shared_tlb(ctx);
+    let executed_dynamic_pa = if is_dynamic
+        || is_wide
+        || word
+            .as_ref()
+            .ok()
+            .is_some_and(|stepped| stepped.pc().wide().is_some())
+    {
+        word.as_ref().ok().map(SteppedWord::physical)
+    } else {
+        None
+    };
     let observed_dynamic_word = if is_dynamic {
         word.as_ref()
             .ok()
@@ -200,14 +213,15 @@ fn run_word(
     publish_shared_tlb(ctx, &tlb_at_start);
     live.revalidate_running_thread_global(ctx, mem.as_slice().len());
     live.invalidate_pending_physical_writes(mem);
-    if let Some((pc, pa)) = observed_dynamic_word {
-        let retired_cleanly = match &ran {
-            Stepped::Branch(_) => true,
-            Stepped::Done(run) => {
-                run.instructions > 0 && !matches!(run.exit, BlockExit::Fault(_))
-            }
-        };
-        if retired_cleanly {
+    let retired_cleanly = match &ran {
+        Stepped::Branch(_) => true,
+        Stepped::Done(run) => run.instructions > 0 && !matches!(run.exit, BlockExit::Fault(_)),
+    };
+    if retired_cleanly {
+        if let Some(pa) = executed_dynamic_pa {
+            super::super::note_dynamic_executed_word(pa);
+        }
+        if let Some((pc, pa)) = observed_dynamic_word {
             super::super::observed_code::record_dynamic_word(pc, pa, ctx, mem);
         }
     }

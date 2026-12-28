@@ -249,6 +249,10 @@ pub struct Cli {
     #[arg(long, value_name = "PATH")]
     pub memory_rules: Option<PathBuf>,
 
+    /// Ignore any `memory-rules` configured in `fn64.toml` for this launch.
+    #[arg(long, conflicts_with = "memory_rules")]
+    pub no_memory_rules: bool,
+
     /// Recompiler lane this binary was BUILT with -- `rs` (fn64-cpu-runtime)
     /// or `c` (N64Recomp bodies). Assert-only: the lane is fixed at compile
     /// time by `FN64_RECOMP` in build.rs, so passing a lane this binary was
@@ -1799,12 +1803,22 @@ impl Knobs {
         }
         games.retain(|_, entry| !entry.is_empty());
 
+        let memory_rules = if cli.no_memory_rules {
+            None
+        } else if cli.memory_rules.is_some() {
+            cli.memory_rules
+        } else if cli_switches_configured_rom {
+            None
+        } else {
+            file.memory_rules
+        };
+
         Ok(Knobs {
             rom,
             patch,
             shard_root,
             boot_context,
-            memory_rules: cli.memory_rules.or(file.memory_rules),
+            memory_rules,
             recomp,
             render: RenderKnobs { backend, wgpu },
             audio: AudioKnobs {
@@ -4662,6 +4676,72 @@ session = \"0123456789abcdef0123456789abcdef\"
         assert_eq!(
             demo_conflict.check_launch_mode(),
             Err(LaunchConflict::MemoryRulesWith("--demo"))
+        );
+
+        // `--no-memory-rules` suppresses `fn64.toml` `memory-rules`
+        let file: FileConfig = toml::from_str("memory-rules = \"/tmp/from-toml.gs\"\n").unwrap();
+        let suppressed = Knobs::resolve(
+            Cli::parse_from(["fn64", "--no-memory-rules"]),
+            Some(file),
+            |_| None,
+        );
+        assert_eq!(suppressed.memory_rules, None);
+
+        // `--no-memory-rules` conflicts with `--memory-rules`
+        assert!(Cli::try_parse_from([
+            "fn64",
+            "--no-memory-rules",
+            "--memory-rules",
+            "/tmp/rules.gs",
+        ])
+        .is_err());
+
+        // CLI `--rom` overriding a different `file.rom` drops `file.memory_rules`
+        let file_for_a: FileConfig = toml::from_str(
+            "rom = \"/roms/game-a.z64\"\nmemory-rules = \"/rules/game-a.gs\"\n",
+        )
+        .unwrap();
+        let switched_rom = Knobs::resolve(
+            Cli::parse_from(["fn64", "--rom", "/roms/game-b.z64"]),
+            Some(file_for_a),
+            |_| None,
+        );
+        assert_eq!(switched_rom.rom.as_deref(), Some(Path::new("/roms/game-b.z64")));
+        assert_eq!(switched_rom.memory_rules, None);
+
+        // Same ROM keeps `file.memory_rules`, and explicit CLI `--memory-rules` still wins
+        let file_same: FileConfig = toml::from_str(
+            "rom = \"/roms/game-a.z64\"\nmemory-rules = \"/rules/game-a.gs\"\n",
+        )
+        .unwrap();
+        let same_rom = Knobs::resolve(
+            Cli::parse_from(["fn64", "--rom", "/roms/game-a.z64"]),
+            Some(file_same),
+            |_| None,
+        );
+        assert_eq!(
+            same_rom.memory_rules.as_deref(),
+            Some(Path::new("/rules/game-a.gs"))
+        );
+
+        let file_override: FileConfig = toml::from_str(
+            "rom = \"/roms/game-a.z64\"\nmemory-rules = \"/rules/game-a.gs\"\n",
+        )
+        .unwrap();
+        let explicit_for_b = Knobs::resolve(
+            Cli::parse_from([
+                "fn64",
+                "--rom",
+                "/roms/game-b.z64",
+                "--memory-rules",
+                "/rules/game-b.gs",
+            ]),
+            Some(file_override),
+            |_| None,
+        );
+        assert_eq!(
+            explicit_for_b.memory_rules.as_deref(),
+            Some(Path::new("/rules/game-b.gs"))
         );
     }
 }

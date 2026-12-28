@@ -79,6 +79,13 @@ thread_local! {
     static NATIVE_IMAGE_RANGES: RefCell<ExecutableRanges> = const {
         RefCell::new(ExecutableRanges::new())
     };
+    /// Per-4-byte-word bitmap of dynamically executed RDRAM instruction words
+    /// (8 MiB / 4 bytes / 64 bits = 32,768 u64s), allocated lazily only when
+    /// dynamic execution retires an instruction. Keeps data-only enforcement
+    /// sound on the dynamic-mapped lane where only the entry word is static.
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    static DYNAMIC_EXECUTED_WORDS: RefCell<Option<Box<[u64; DYNAMIC_EXECUTED_WORD_SLOTS]>>> =
+        const { RefCell::new(None) };
     static FUNCTION_LANE_ARTIFACT_IDENTITY: std::cell::Cell<Option<ProgramArtifactIdentity>> =
         const { std::cell::Cell::new(None) };
     static FUNCTION_LANE_ENTRY_OBSERVATION_SCHEMA:
@@ -116,20 +123,128 @@ thread_local! {
 #[cfg(feature = "dynamic-mapped-runtime")]
 const DYNAMIC_EXECUTION_TELEMETRY_DEFAULT: bool = cfg!(test);
 
+#[cfg(feature = "dynamic-mapped-runtime")]
+const DYNAMIC_EXECUTED_WORD_SLOTS: usize = fn64_cpu_runtime::RDRAM_LEN / (4 * 64);
+
 fn clear_executable_write_ranges() {
     EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow_mut().clear());
     NATIVE_IMAGE_RANGES.with(|ranges| ranges.borrow_mut().clear());
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    {
+        fn64_cpu_runtime::drain_executed_chain_or_wide_physical_words(|_| {});
+        DYNAMIC_EXECUTED_WORDS.with(|words| {
+            if let Some(bitmap) = words.borrow_mut().as_mut() {
+                bitmap.fill(0);
+            }
+        });
+    }
     fn64_cpu_runtime::take_native_image_lookup();
 }
 
-/// True when `[start, end)` overlaps any watched executable range or native
-/// overlay backing image on this thread.
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[inline]
+pub(super) fn drain_cpu_executed_chain_or_wide_words() {
+    fn64_cpu_runtime::drain_executed_chain_or_wide_physical_words(note_dynamic_executed_word);
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[inline]
+pub(super) fn note_dynamic_executed_word(pa: u32) {
+    if pa >= fn64_cpu_runtime::RDRAM_LEN as u32 {
+        return;
+    }
+    let word_idx = (pa >> 2) as usize;
+    DYNAMIC_EXECUTED_WORDS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let bitmap = guard.get_or_insert_with(|| {
+            vec![0u64; DYNAMIC_EXECUTED_WORD_SLOTS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("dynamic executed word bitmap length")
+        });
+        bitmap[word_idx >> 6] |= 1u64 << (word_idx & 63);
+    });
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[inline]
+pub(super) fn note_dynamic_executed_block(
+    dynamic: &fn64_cpu_runtime::DynamicMappedBlockViewV1<'_>,
+) {
+    if dynamic.run.instructions == 0 {
+        return;
+    }
+    if !dynamic.disposition().is_newly_admitted()
+        && !crate::memory_rules::has_installed_rules()
+    {
+        return;
+    }
+    let rdram_len = fn64_cpu_runtime::RDRAM_LEN as u32;
+    DYNAMIC_EXECUTED_WORDS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let bitmap = guard.get_or_insert_with(|| {
+            vec![0u64; DYNAMIC_EXECUTED_WORD_SLOTS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("dynamic executed word bitmap length")
+        });
+        for pa in dynamic.instruction_physical_addrs() {
+            let raw = pa.get();
+            if raw < rdram_len {
+                let word_idx = (raw >> 2) as usize;
+                bitmap[word_idx >> 6] |= 1u64 << (word_idx & 63);
+            }
+        }
+    });
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+fn dynamic_executed_words_overlap(start: u32, end: u32) -> bool {
+    if start >= end {
+        return false;
+    }
+    let rdram_len = fn64_cpu_runtime::RDRAM_LEN as u32;
+    let clamped_start = start.min(rdram_len);
+    let clamped_end = end.min(rdram_len);
+    if clamped_start >= clamped_end {
+        return false;
+    }
+    let first_word = (clamped_start >> 2) as usize;
+    let last_word = ((clamped_end - 1) >> 2) as usize;
+    DYNAMIC_EXECUTED_WORDS.with(|cell| {
+        let guard = cell.borrow();
+        let Some(bitmap) = guard.as_deref() else {
+            return false;
+        };
+        for word_idx in first_word..=last_word {
+            if (bitmap[word_idx >> 6] & (1u64 << (word_idx & 63))) != 0 {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// True when `[start, end)` overlaps any watched executable range, native
+/// overlay backing image, or dynamically executed instruction word on this
+/// thread.
 pub(crate) fn is_executable_physical_range(start: u32, end: u32) -> bool {
     if start >= end {
         return false;
     }
-    EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow().overlaps(start, end))
+    if EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow().overlaps(start, end))
         || NATIVE_IMAGE_RANGES.with(|ranges| ranges.borrow().overlaps(start, end))
+    {
+        return true;
+    }
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    {
+        drain_cpu_executed_chain_or_wide_words();
+        if dynamic_executed_words_overlap(start, end) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

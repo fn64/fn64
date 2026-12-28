@@ -19,8 +19,11 @@ pub(crate) use scheduled::*;
 pub(in crate::task_dispatch) use dispatch_lle::GpuResidentRspCoherenceHook;
 pub(crate) use session_dispatch::clear_gpu_resident_ranges;
 pub(crate) use session_dispatch::{
-    has_gpu_resident_ranges, sync_and_invalidate_gpu_resident_rdram_range,
+    flush_pending_gpu_invalidations_after_publish, has_gpu_resident_ranges,
+    sync_and_always_invalidate_gpu_rdram_range, sync_and_invalidate_gpu_resident_rdram_range,
 };
+#[cfg(test)]
+pub(crate) use session_dispatch::record_test_gpu_resident_range;
 pub use session_dispatch::sync_gpu_resident_rdram_range;
 use session_dispatch::*;
 pub use task_batch::*;

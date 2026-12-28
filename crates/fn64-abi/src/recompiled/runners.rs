@@ -909,6 +909,7 @@ fn run_wide_slice(
         let _dispatch_guard = super::execution::TranslatedDispatchGuard::enter();
         fn64_cpu_runtime::run_wide_unit(source_bank, ctx, mem)
     });
+    super::drain_cpu_executed_chain_or_wide_words();
     let exit = match run.exit {
         BlockExit::ResolveCall { .. } => stepper::destination(live, run.exit, ctx, mem),
         exit => exit,
@@ -1147,6 +1148,7 @@ pub(super) fn dispatch_unified_catalog_slice_within(
                             ));
                         }
                         live.record_dynamic_block_execution_fast(attempted, dynamic);
+                        super::note_dynamic_executed_block(dynamic);
                         observed_code::record_dynamic_block(attempted.pc, dynamic, ctx, mem);
                         if dynamic.run.instructions > 0
                             && live.dynamic_withheld_static_key.get() == Some(attempted)

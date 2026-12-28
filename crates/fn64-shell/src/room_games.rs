@@ -177,7 +177,9 @@ fn runner_args(
         args = crate::relaunch::with_players_game_flag(args);
     }
     // Members may differ in which native builds they have, and peers must run
-    // the same engine.
+    // the same engine. Online rooms also forbid memory rules, including any
+    // configured in `fn64.toml`.
+    args = crate::relaunch::without_memory_rules(args);
     args.push("--no-native".into());
     args.extend(spec.netplay_args().into_iter().map(OsString::from));
     args
@@ -459,5 +461,30 @@ mod tests {
             assert_eq!(netplay.local_ports().bits(), 1 << me);
             assert_eq!(netplay.ports().bits(), 0b11);
         }
+    }
+
+    #[test]
+    fn room_runner_strips_memory_rules_and_suppresses_toml_memory_rules() {
+        use clap::Parser as _;
+        let own = [
+            "fn64",
+            "--profile-dir",
+            "/own",
+            "--memory-rules",
+            "/tmp/local.gs",
+            "--relay-url",
+            "ws://a:1",
+        ]
+        .map(OsString::from);
+        let args = runner_args(&own, Path::new("/g.z64"), None, &spec(0, vec![], [0; 32]));
+        let cli = crate::cli::Cli::parse_from(std::iter::once("fn64".into()).chain(args));
+        assert!(cli.no_memory_rules);
+        assert!(cli.memory_rules.is_none());
+        let file: crate::cli::FileConfig =
+            toml::from_str("memory-rules = \"/tmp/from-toml.gs\"\n").unwrap();
+        let knobs = crate::cli::Knobs::resolve(cli, Some(file), |_| None);
+        assert!(knobs.memory_rules.is_none());
+        assert!(knobs.netplay.is_some());
+        assert_eq!(knobs.check_launch_mode(), Ok(()));
     }
 }

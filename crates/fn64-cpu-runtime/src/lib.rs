@@ -509,7 +509,7 @@ pub use semantic::{
 pub use turn::VerifiedTurn;
 pub use semantic::run_jump_chain;
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
-pub use semantic::run_wide_unit;
+pub use semantic::{drain_executed_chain_or_wide_physical_words, run_wide_unit};
 pub use static_micro_op::{
     static_micro_op_format_source_receipt_v1, static_micro_op_format_source_receipt_v2,
     StaticMicroOpFormatSourceReceiptV1, StaticMicroOpFormatSourceReceiptV2,

@@ -102,6 +102,12 @@ Or in `fn64.toml`:
 memory-rules = "/path/to/rules.toml"
 ```
 
+Pass `--no-memory-rules` to ignore any `memory-rules` configured in `fn64.toml`
+for a single launch. Switching ROMs from the home window, dropping a new ROM,
+launching an online room runner, or overriding a different `rom` from `fn64.toml`
+on the command line without an explicit `--memory-rules` automatically suppresses
+inherited rules so rules cannot leak across games or into online matches.
+
 Example clean-room synthetic TOML rule file:
 
 ```toml

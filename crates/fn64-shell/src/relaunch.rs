@@ -10,14 +10,67 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::Path;
 
+/// Suppress any `memory-rules` from `fn64.toml` when launching a different ROM
+/// from the home window, dropping a ROM, or spawning an online room runner.
+pub const NO_MEMORY_RULES_FLAG: &str = "--no-memory-rules";
+
+/// Strip any `--memory-rules` argument (in either spelling) and ensure
+/// `--no-memory-rules` is present so `fn64.toml` rules cannot leak into this
+/// launch.
+pub fn without_memory_rules(argv: Vec<OsString>) -> Vec<OsString> {
+    let mut args = without_option(&argv, "--memory-rules");
+    if !args.iter().any(|arg| arg == NO_MEMORY_RULES_FLAG) {
+        args.push(NO_MEMORY_RULES_FLAG.into());
+    }
+    args
+}
+
+/// Extract the last `--rom` argument value in `args`, if any.
+fn existing_rom_arg(args: &[OsString]) -> Option<OsString> {
+    let mut found = None;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--rom" {
+            if let Some(val) = args.get(i + 1) {
+                found = Some(val.clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(s) = arg.to_str().and_then(|s| s.strip_prefix("--rom=")) {
+            found = Some(OsString::from(s));
+        }
+        i += 1;
+    }
+    found
+}
+
 /// Construct the argv list for relaunching the current executable.
 ///
 /// When `rom_override` is `Some(path)`, any existing `--rom <val>` or
 /// `--rom=<val>` argument in `current_args` is stripped and replaced with
 /// `--rom <path>`, while preserving all other flags (`--profile-dir`,
-/// `--render`, `--boot-context`, `--settings`, etc.).
+/// `--render`, `--boot-context`, `--settings`, etc.). If `rom_override`
+/// switches away from a different `--rom` while `--patch` or `--memory-rules`
+/// was passed, those flags are stripped and `--no-patch` / `--no-memory-rules`
+/// are emitted so patches and rules cannot leak across ROMs.
 pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path>) -> Vec<OsString> {
-    let mut out = Vec::with_capacity(current_args.len() + 2);
+    let rom_changed = rom_override.is_some_and(|new_rom| {
+        existing_rom_arg(current_args).is_none_or(|old| Path::new(&old) != new_rom)
+    });
+    let had_patch = current_args.iter().any(|arg| {
+        arg == "--patch" || arg.to_str().is_some_and(|s| s.starts_with("--patch="))
+    });
+    let strip_patch = rom_changed && had_patch;
+    let had_memory_rules = current_args.iter().any(|arg| {
+        arg == "--memory-rules"
+            || arg
+                .to_str()
+                .is_some_and(|s| s.starts_with("--memory-rules="))
+    });
+    let strip_memory_rules = rom_changed && had_memory_rules;
+
+    let mut out = Vec::with_capacity(current_args.len() + 4);
     if let Some(first) = current_args.first() {
         out.push(first.clone());
     }
@@ -28,6 +81,29 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
         if arg == "--no-native" {
             i += 1;
             continue;
+        }
+        if strip_patch {
+            if arg == "--patch" {
+                i += if i + 1 < current_args.len() { 2 } else { 1 };
+                continue;
+            }
+            if arg.to_str().is_some_and(|s| s.starts_with("--patch=")) {
+                i += 1;
+                continue;
+            }
+        }
+        if strip_memory_rules {
+            if arg == "--memory-rules" {
+                i += if i + 1 < current_args.len() { 2 } else { 1 };
+                continue;
+            }
+            if arg
+                .to_str()
+                .is_some_and(|s| s.starts_with("--memory-rules="))
+            {
+                i += 1;
+                continue;
+            }
         }
         if rom_override.is_some() {
             if arg == "--rom" {
@@ -44,6 +120,12 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
         }
         out.push(arg.clone());
         i += 1;
+    }
+    if strip_patch && !out.iter().any(|arg| arg == NO_PATCH_FLAG) {
+        out.push(NO_PATCH_FLAG.into());
+    }
+    if strip_memory_rules && !out.iter().any(|arg| arg == NO_MEMORY_RULES_FLAG) {
+        out.push(NO_MEMORY_RULES_FLAG.into());
     }
     if let Some(rom) = rom_override {
         out.push(OsString::from("--rom"));
@@ -138,8 +220,9 @@ pub fn start_from_home(rom: &Path, started_by: StartedBy, build_first: bool) -> 
 
 /// Construct the argv list for launching a soft-patched ROM on the isolated
 /// offline dynamic runtime: replaces `--rom` and `--patch`, strips any prior
-/// `--no-patch`, forces `--no-native`, and strips any stale `--netplay-*`
-/// options.
+/// `--no-patch` and `--memory-rules`, emits `--no-memory-rules` so `fn64.toml`
+/// rules cannot leak into a home-launched patched ROM, forces `--no-native`,
+/// and strips any stale `--netplay-*` options.
 pub fn build_patched_relaunch_argv(
     current_args: &[OsString],
     rom: &Path,
@@ -148,6 +231,7 @@ pub fn build_patched_relaunch_argv(
     let mut argv = build_relaunch_argv(current_args, Some(rom));
     argv = without_option(&argv, "--patch");
     argv.retain(|arg| arg != NO_PATCH_FLAG);
+    argv = without_memory_rules(argv);
     for opt in [
         "--netplay-role",
         "--netplay-bind",
@@ -192,6 +276,7 @@ fn home_argv(mut argv: Vec<OsString>, started_by: StartedBy, build_first: bool) 
     if !build_first {
         argv.push(NO_BUILD_FIRST_FLAG.into());
     }
+    let argv = without_memory_rules(argv);
     match started_by {
         StartedBy::Player => with_players_game_flag(argv),
         StartedBy::CommandLine => argv,
@@ -342,6 +427,7 @@ mod tests {
                 "--rom",
                 "/a.z64",
                 "--no-build-first",
+                "--no-memory-rules",
                 "--players-game"
             ])
         );
@@ -354,10 +440,65 @@ mod tests {
         let next = home_argv(now, StartedBy::Player, true);
         assert!(!next.iter().any(|arg| arg == NO_BUILD_FIRST_FLAG));
 
-        // A script's launch stays one.
+        // A script's launch stays non-player while still stripping memory rules.
         assert_eq!(
             home_argv(shelf.clone(), StartedBy::CommandLine, true),
-            shelf
+            os(&["/app/fn64", "--rom", "/a.z64", "--no-memory-rules"])
+        );
+    }
+
+    #[test]
+    fn switching_roms_strips_patch_and_memory_rules_and_emits_no_flags() {
+        let with_both = os(&[
+            "/app/fn64",
+            "--rom",
+            "/a.z64",
+            "--patch",
+            "/patches/a.bps",
+            "--memory-rules",
+            "/rules/a.gs",
+            "--render=wgpu",
+        ]);
+        // Same-ROM restart keeps explicit `--patch` and `--memory-rules`.
+        let same_restart = build_relaunch_argv(&with_both, Some(Path::new("/a.z64")));
+        assert!(same_restart.iter().any(|arg| arg == "--patch"));
+        assert!(!same_restart.iter().any(|arg| arg == NO_PATCH_FLAG));
+        assert!(same_restart.iter().any(|arg| arg == "--memory-rules"));
+        assert!(!same_restart.iter().any(|arg| arg == NO_MEMORY_RULES_FLAG));
+
+        // Switching to a different ROM strips both and emits both `--no-*` flags.
+        let switched = build_relaunch_argv(&with_both, Some(Path::new("/b.z64")));
+        assert!(!switched.iter().any(|arg| arg == "--patch" || arg == "/patches/a.bps"));
+        assert!(switched.iter().any(|arg| arg == NO_PATCH_FLAG));
+        assert!(!switched.iter().any(|arg| arg == "--memory-rules"));
+        assert!(!switched.iter().any(|arg| arg == "/rules/a.gs"));
+        assert!(switched.iter().any(|arg| arg == NO_MEMORY_RULES_FLAG));
+        assert!(switched.ends_with(&os(&["--rom", "/b.z64"])));
+
+        // Home/player launches always strip both `=` forms and emit both `--no-*` flags once.
+        let eq_both = os(&[
+            "/app/fn64",
+            "--patch=/patches/a.ips",
+            "--memory-rules=/rules/a.toml",
+            "--rom",
+            "/a.z64",
+        ]);
+        let home = build_unpatched_home_argv(
+            &eq_both,
+            Path::new("/b.z64"),
+            StartedBy::Player,
+            true,
+        );
+        assert!(!home
+            .iter()
+            .any(|arg| arg.to_str().is_some_and(|s| s.starts_with("--patch"))));
+        assert!(!home
+            .iter()
+            .any(|arg| arg.to_str().is_some_and(|s| s.starts_with("--memory-rules"))));
+        assert_eq!(home.iter().filter(|arg| *arg == NO_PATCH_FLAG).count(), 1);
+        assert_eq!(
+            home.iter().filter(|arg| *arg == NO_MEMORY_RULES_FLAG).count(),
+            1
         );
     }
 
@@ -409,6 +550,7 @@ mod tests {
             "/old.z64",
             "--no-patch",
             "--patch=/old.bps",
+            "--memory-rules=/old.gs",
             "--netplay-role",
             "host",
         ]);
@@ -419,6 +561,7 @@ mod tests {
                 "/app/fn64",
                 "--profile-dir",
                 "/tmp/p1",
+                "--no-memory-rules",
                 "--rom",
                 "/base.v64",
                 "--patch",
@@ -427,7 +570,7 @@ mod tests {
             ])
         );
         // Switching back to an unpatched ROM drops `--patch` and adds `--no-patch`
-        // once so a configured TOML `patch` cannot leak onto the new ROM.
+        // and `--no-memory-rules` once each so configured TOML values cannot leak.
         let unpatched =
             build_unpatched_home_argv(&next, Path::new("/clean.z64"), StartedBy::Player, true);
         assert!(!unpatched.iter().any(|arg| arg == "--patch" || arg == "/mod.bps"));
@@ -435,11 +578,25 @@ mod tests {
             unpatched.iter().filter(|arg| *arg == NO_PATCH_FLAG).count(),
             1
         );
-        // Switching again does not duplicate `--no-patch`.
+        assert_eq!(
+            unpatched
+                .iter()
+                .filter(|arg| *arg == NO_MEMORY_RULES_FLAG)
+                .count(),
+            1
+        );
+        // Switching again does not duplicate `--no-patch` or `--no-memory-rules`.
         let unpatched2 =
             build_unpatched_home_argv(&unpatched, Path::new("/other.z64"), StartedBy::Player, true);
         assert_eq!(
             unpatched2.iter().filter(|arg| *arg == NO_PATCH_FLAG).count(),
+            1
+        );
+        assert_eq!(
+            unpatched2
+                .iter()
+                .filter(|arg| *arg == NO_MEMORY_RULES_FLAG)
+                .count(),
             1
         );
     }
