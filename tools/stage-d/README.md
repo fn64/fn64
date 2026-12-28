@@ -130,8 +130,9 @@ One capture by hand:
 
 The default and runtime guard policy stays `policy/explore.toml`. For an
 isolated policy comparison, pass `--policy tools/stage-d/policy/explore-v4.toml`,
-`--policy tools/stage-d/policy/explore-v5.toml`, or
-`--policy tools/stage-d/policy/explore-v6.toml` to the probe. `explore-v5.toml`
+`--policy tools/stage-d/policy/explore-v5.toml`,
+`--policy tools/stage-d/policy/explore-v6.toml`, or
+`--policy tools/stage-d/policy/explore-v7.toml` to the probe. `explore-v5.toml`
 adds strictly general, opt-in driver and recovery knobs (all defaulting to `v4`
 behavior when omitted): guest-observed neutral release after a read `START`,
 budgeted multi-shot recovery with 30 Hz/brief-fade-safe audio-drop and
@@ -143,13 +144,15 @@ single clean centered `B` `CutsceneSkip` tap inside `[6360, 6600]`.
 visual features (`src/driver/visual.rs`, `8×6` tile grid + letterbox/subtitle
 bands computed in-process on changed lit fields) and four opt-in mechanisms
 (all off by default so `v4`/`v5` stay bit-identical): unread menu confirm retry
-(`START`/`A`, capped at 2) with abrupt-cut backoff reset, blank-fade menu tap
-suppression with relight settle, and semi-static animated menu backoff capping;
-pulsing-menu default `START` confirm + static-backdrop `MenuExit` (prioritized
-after periodic-loop `Shoulder` recovery with post-tap window reset) and `B`-noop
-vertical-exit sweep; attract-exit scene-cut follow-up `START` (cancelling on
-intervening menu taps and requiring a fade in wander phase); and blank-tolerant,
-visual-gated `CutsceneSkip`. Pass
+(`START`/`A`, capped at 2) with post-cut backoff reset, pulsing-menu default
+`START` confirm + static-backdrop `MenuExit` with `B`-noop vertical-exit sweep,
+attract-exit scene-cut follow-up `START`, and blank-tolerant, visual-gated
+`CutsceneSkip`. `explore-v7.toml` layers opt-in refinements atop `v6` (all off
+by default so `v4`/`v5`/`v6` stay bit-identical): span-gated abrupt scene-cut
+detection across the tap and release window, blank-fade menu tap suppression
+with relight settle, semi-static animated menu backoff capping, `AttractFollowUp`
+intervening-tap cancellation and wander-fade gating, and `Shoulder`-before-spatial-menu
+priority with post-tap loop-window reset. Pass
 `--save-chips PATH` on both arms and every role to supply declared Controller
 Pak hardware (see `docs/STAGE-D.md`). Keep cartridge `--save-manifest` usage
 fixed per input. The stock Python runners do not forward the chip table or bind

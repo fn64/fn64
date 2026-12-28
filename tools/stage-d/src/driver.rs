@@ -444,6 +444,40 @@ struct PendingWanderStartCut {
     saw_blank: bool,
 }
 
+#[derive(Clone, Copy)]
+struct ConfirmVisualWatch {
+    pre_visual: visual::FrameVisualSummary,
+    span_start: u64,
+    saw_abrupt_cut: bool,
+}
+
+fn update_abrupt_cut_watch(
+    watch: &mut ConfirmVisualWatch,
+    field: u64,
+    cur_v: visual::FrameVisualSummary,
+    window: &VecDeque<Option<visual::FrameVisualSummary>>,
+    max_span: u64,
+    min_tiles: u8,
+) {
+    if watch.saw_abrupt_cut || field < watch.span_start {
+        return;
+    }
+    // Clamp lookback to `span_start - 1` so pre-tap cuts never leak in, while still
+    // catching abrupt cuts anywhere during the tap or release window (e.g. tap+8).
+    let lookback = field
+        .saturating_sub(watch.span_start)
+        .saturating_add(1)
+        .min(max_span) as usize;
+    let ref_v = window
+        .len()
+        .checked_sub(lookback)
+        .and_then(|idx| window[idx])
+        .unwrap_or(watch.pre_visual);
+    if visual::scene_cut_tiles(&ref_v, &cur_v, visual::SCENE_CUT_TILE_L1) >= min_tiles {
+        watch.saw_abrupt_cut = true;
+    }
+}
+
 pub struct Driver {
     policy: Policy,
     recovery: Option<Recovery>,
@@ -477,8 +511,8 @@ pub struct Driver {
     menu_visual_window: VecDeque<Option<visual::FrameVisualSummary>>,
     menu_unpolled_run: u64,
     pending_poll_gap_cut: bool,
-    pending_confirm_visual: Option<visual::FrameVisualSummary>,
-    pre_confirm_visual: Option<visual::FrameVisualSummary>,
+    pending_confirm_visual: Option<ConfirmVisualWatch>,
+    pre_confirm_visual: Option<ConfirmVisualWatch>,
     confirm_visual_check_from: u64,
     confirm_visual_check_until: u64,
     post_cut_confirm_armed: bool,
@@ -575,15 +609,37 @@ impl Driver {
         if let Some(v) = obs.visual {
             self.last_visual = Some(v);
         }
-        let prev_visual_span = if self.policy.scene_cut_max_span_fields > 0 {
-            let span = self.policy.scene_cut_max_span_fields as usize;
-            self.menu_visual_window
-                .len()
-                .checked_sub(span)
-                .and_then(|idx| self.menu_visual_window[idx])
-        } else {
-            None
-        };
+        if self.policy.reset_menu_backoff_on_cut
+            && self.policy.scene_cut_max_span_fields > 0
+            && field < self.policy.menu_until_field
+        {
+            if let Some(cur_v) = obs.visual {
+                let max_span = self.policy.scene_cut_max_span_fields;
+                let min_tiles = self.policy.scene_cut_min_tiles;
+                if let Some(w) = &mut self.pending_confirm_visual {
+                    update_abrupt_cut_watch(
+                        w,
+                        field,
+                        cur_v,
+                        &self.menu_visual_window,
+                        max_span,
+                        min_tiles,
+                    );
+                }
+                if let Some(w) = &mut self.pre_confirm_visual {
+                    if field <= self.confirm_visual_check_until {
+                        update_abrupt_cut_watch(
+                            w,
+                            field,
+                            cur_v,
+                            &self.menu_visual_window,
+                            max_span,
+                            min_tiles,
+                        );
+                    }
+                }
+            }
+        }
         if self.policy.semi_static_menu_min_tiles > 0 || self.policy.scene_cut_max_span_fields > 0 {
             if field < self.policy.menu_until_field {
                 if self.menu_visual_window.len() == FIELDS_PER_SECOND as usize {
@@ -630,22 +686,24 @@ impl Driver {
                 self.pending_poll_gap_cut = false;
                 self.pre_confirm_visual = None;
                 self.arm_post_cut_menu_reset();
-            } else if let Some(pre_v) = self.pre_confirm_visual {
+            } else if let Some(watch) = self.pre_confirm_visual {
                 if field > self.confirm_visual_check_until {
                     self.pre_confirm_visual = None;
                 } else if field >= self.confirm_visual_check_from {
-                    if let Some(cur_v) = obs.visual {
-                        let ref_v = if self.policy.scene_cut_max_span_fields > 0 {
-                            prev_visual_span.unwrap_or(pre_v)
-                        } else {
-                            pre_v
-                        };
-                        if visual::scene_cut_tiles(&ref_v, &cur_v, visual::SCENE_CUT_TILE_L1)
-                            >= self.policy.scene_cut_min_tiles
-                        {
-                            self.pre_confirm_visual = None;
-                            self.arm_post_cut_menu_reset();
-                        }
+                    let triggered = if self.policy.scene_cut_max_span_fields > 0 {
+                        watch.saw_abrupt_cut
+                    } else {
+                        obs.visual.is_some_and(|cur_v| {
+                            visual::scene_cut_tiles(
+                                &watch.pre_visual,
+                                &cur_v,
+                                visual::SCENE_CUT_TILE_L1,
+                            ) >= self.policy.scene_cut_min_tiles
+                        })
+                    };
+                    if triggered {
+                        self.pre_confirm_visual = None;
+                        self.arm_post_cut_menu_reset();
                     }
                 }
             }
@@ -938,7 +996,11 @@ impl Driver {
                 let confirm_visual = if p.reset_menu_backoff_on_cut
                     && (b == A_MASK || b == START_MASK)
                 {
-                    self.last_visual
+                    self.last_visual.map(|pre_visual| ConfirmVisualWatch {
+                        pre_visual,
+                        span_start: field,
+                        saw_abrupt_cut: false,
+                    })
                 } else {
                     None
                 };

@@ -39,13 +39,6 @@ retry_unread_menu_confirm = true
 max_unread_confirm_retries = 2
 reset_menu_backoff_on_cut = true
 scene_cut_min_tiles = 32
-scene_cut_max_span_fields = 6
-skip_blank_menu_taps = true
-max_blank_menu_skip_fields = 300
-blank_relight_settle_fields = 15
-semi_static_menu_min_tiles = 30
-semi_static_menu_tile_l1 = 18
-semi_static_nudge_max_s = 2.0
 # After a delivered static confirm advances to a disjoint screen, confirm the
 # newly highlighted default item before stepping with D-pad.
 confirm_before_dpad = true
@@ -97,11 +90,10 @@ selection_taps = ["A", "A"]
 # Ignored static or long-period looping dialogue: try shoulder buttons once,
 # cancelling immediately if frames diverge from the loop.
 shoulder_taps = ["R", "L"]
-shoulder_loop_window = 900
+shoulder_loop_window = 1200
 shoulder_loop_min_period = 120
-shoulder_loop_max_period = 600
-shoulder_loop_min_frames = 150
-shoulder_reset_after_tap = true
+shoulder_loop_max_period = 900
+shoulder_loop_min_frames = 250
 tap_spacing = 45
 # Abandon remaining taps once the scene starts moving.
 cancel_frames = 12
@@ -127,8 +119,6 @@ attract_followup_enabled = true
 attract_followup_delay = 75
 attract_followup_max = 3
 attract_scene_cut_min_tiles = 32
-attract_followup_cancel_on_tap = true
-attract_followup_wander_requires_fade = true
 # Late-D1 prompt: a moving intro settling onto a polled prompt (or re-probing
 # the controller bus before settling back to steady cadence) gets one START
 # before field 5,400 when no START was delivered recently.

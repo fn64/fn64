@@ -105,6 +105,8 @@ pub(super) struct Rules {
     shoulder_loop_max_period: usize,
     shoulder_loop_min_frames: usize,
     #[serde(default)]
+    shoulder_before_spatial_menu: bool,
+    #[serde(default)]
     shoulder_reset_after_tap: bool,
     tap_spacing: u64,
     cancel_frames: usize,
@@ -974,11 +976,18 @@ impl Recovery {
             self.pending_audio_resume_from_nudge = from_nudge;
             Reason::AudioResume
         } else if budget_ready && now.is_multiple_of(r.check_every) {
-            if let Some(reason) = h
-                .menu(r, self.poll_window_fields)
-                .or_else(|| h.shoulder(r))
-                .or_else(|| h.spatial_menu(r, self.poll_window_fields))
-            {
+            let menu_or_shoulder = if r.shoulder_before_spatial_menu {
+                h.hash_menu(r, self.poll_window_fields)
+                    .or_else(|| h.selection_confirm(r))
+                    .or_else(|| h.shoulder(r))
+                    .or_else(|| h.spatial_menu(r, self.poll_window_fields))
+            } else {
+                h.hash_menu(r, self.poll_window_fields)
+                    .or_else(|| h.spatial_menu(r, self.poll_window_fields))
+                    .or_else(|| h.selection_confirm(r))
+                    .or_else(|| h.shoulder(r))
+            };
+            if let Some(reason) = menu_or_shoulder {
                 reason
             } else if self.letterbox_cutscene_ready(now, obs) {
                 self.letterbox_skip_used = true;
@@ -1784,30 +1793,37 @@ impl History {
             .then_some(self.samples[start].delivered_wander_nudge)
     }
 
-    fn menu(&self, r: &Rules, poll_window_fields: u64) -> Option<Reason> {
+    fn hash_menu(&self, r: &Rules, poll_window_fields: u64) -> Option<Reason> {
         let s = &self.samples;
         let mw = if r.menu_window == 0 { r.window } else { r.menu_window };
-        if s.len() >= mw {
-            let start = s.len() - mw;
-            if s.range(start..).filter(|s| s.delivered.is_some()).count() >= r.min_deliveries {
-                let all_lit = s.range(start..).all(|s| s.lit.is_some());
-                let polled_ok = if r.menu_allow_sparse_poll {
-                    max_unpolled_run(s.range(start..)) <= poll_window_fields as usize
-                } else {
-                    s.range(start..).all(|s| s.polled)
-                };
-                if all_lit && polled_ok {
-                    let frames = s
-                        .range(start..)
-                        .filter_map(|s| s.lit)
-                        .collect::<BTreeSet<_>>()
-                        .len();
-                    if (2..=r.menu_max_frames).contains(&frames) {
-                        return Some(Reason::MenuExit);
-                    }
-                }
-            }
+        if s.len() < mw {
+            return None;
         }
+        let start = s.len() - mw;
+        if s.range(start..).filter(|s| s.delivered.is_some()).count() < r.min_deliveries {
+            return None;
+        }
+        let all_lit = s.range(start..).all(|s| s.lit.is_some());
+        let polled_ok = if r.menu_allow_sparse_poll {
+            max_unpolled_run(s.range(start..)) <= poll_window_fields as usize
+        } else {
+            s.range(start..).all(|s| s.polled)
+        };
+        if !all_lit || !polled_ok {
+            return None;
+        }
+        let frames = s
+            .range(start..)
+            .filter_map(|s| s.lit)
+            .collect::<BTreeSet<_>>()
+            .len();
+        (2..=r.menu_max_frames)
+            .contains(&frames)
+            .then_some(Reason::MenuExit)
+    }
+
+    fn selection_confirm(&self, r: &Rules) -> Option<Reason> {
+        let s = &self.samples;
         if s.len() < r.window || s.iter().filter(|s| s.delivered.is_some()).count() < r.min_deliveries {
             return None;
         }
