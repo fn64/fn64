@@ -435,7 +435,8 @@ mod tests {
 
         runner.tick().unwrap();
         let mut ready = false;
-        for _ in 0..50 {
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < ready_deadline {
             if matches!(port.pump(&mut lockstep, now), Some(RunnerEvent::Ready(_))) {
                 ready = true;
                 break;
@@ -446,7 +447,8 @@ mod tests {
         port.start(now).unwrap();
 
         let mut t = now;
-        for _ in 0..50 {
+        let handshake_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < handshake_deadline {
             assert!(port.pump(&mut lockstep, t).is_none());
             while runner.receive().unwrap() != UdpTransportEvent::Idle {}
             if !runner.is_established() {
@@ -482,12 +484,41 @@ mod tests {
 
     #[test]
     fn a_scheduling_pause_past_the_silence_limit_probes_before_ending_a_live_runner() {
-        let (mut port, mut lockstep, mut runner, start) = established_pair(Instant::now());
-        let resumed = start + SILENCE_LIMIT + Duration::from_secs(5);
-        // First pump after a long scheduling pause sends a probe instead of immediately failing.
-        assert!(port.pump(&mut lockstep, resumed).is_none());
+        let (mut port, mut lockstep, mut runner, mut now) = established_pair(Instant::now());
+        // Interleaving closed: `established_pair` returns as soon as both sides
+        // observe `is_established()`, while the runner's final handshake reply
+        // may still be in flight on loopback UDP. If `port.pump(..., resumed)`
+        // drains that late datagram, `Playing::pump` refreshes `last_heard` to
+        // `resumed` and legitimately skips emitting a probe (`silent == 0`).
+        // Re-advance past `SILENCE_LIMIT` from the updated `last_heard` until
+        // the paused pump actually enters the probed state.
+        const MAX_INFLIGHT_DRAINS: usize = 16;
+        let resumed = {
+            let mut probe_at = None;
+            for _ in 0..MAX_INFLIGHT_DRAINS {
+                let candidate = now + SILENCE_LIMIT + Duration::from_secs(5);
+                // First pump after a long scheduling pause sends a probe instead of immediately failing.
+                assert!(port.pump(&mut lockstep, candidate).is_none());
+                let State::Playing(playing) = &port.state else {
+                    panic!("expected Playing state");
+                };
+                if playing.probed_since.is_some() {
+                    probe_at = Some(candidate);
+                    break;
+                }
+                assert!(
+                    playing.last_heard > now,
+                    "paused pump neither emitted a keepalive probe nor drained an in-flight datagram"
+                );
+                now = playing.last_heard;
+            }
+            probe_at.expect(
+                "paused pump did not emit a keepalive probe after draining in-flight datagrams",
+            )
+        };
         let mut answered = false;
-        for _ in 0..500 {
+        let probe_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < probe_deadline {
             if runner.receive().unwrap() != UdpTransportEvent::Idle {
                 answered = true;
                 break;
@@ -496,7 +527,8 @@ mod tests {
         }
         assert!(answered, "runner did not receive keepalive probe");
         let after_reply = resumed + Duration::from_millis(10);
-        for _ in 0..500 {
+        let reply_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < reply_deadline {
             assert!(port.pump(&mut lockstep, after_reply).is_none());
             let State::Playing(playing) = &port.state else {
                 panic!("expected Playing state");

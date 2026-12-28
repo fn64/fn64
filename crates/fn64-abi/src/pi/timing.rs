@@ -1721,14 +1721,30 @@ pub(crate) unsafe fn epi_read_io_impl(rdram: *mut u8, ctx: *mut RecompContext, u
     };
     let dram_addr = RdramAddr::from_gpr(ctx.r6).offset() as usize;
     if let fn64_runtime::PiDeviceAddress::SramOffset(offset) = target {
-        if with_host(classify_pi_dom2_addr2_device) == PiDom2Addr2Device::FlashRam {
-            let buf = crate::save::flash_mmio_read_word(offset).to_be_bytes();
-            let swz = [buf[3], buf[2], buf[1], buf[0]];
-            unsafe {
-                std::ptr::copy_nonoverlapping(swz.as_ptr(), rdram.add(dram_addr), 4);
+        match with_host(classify_pi_dom2_addr2_device) {
+            PiDom2Addr2Device::FlashRam => {
+                let buf = crate::save::flash_mmio_read_word(offset).to_be_bytes();
+                let swz = [buf[3], buf[2], buf[1], buf[0]];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(swz.as_ptr(), rdram.add(dram_addr), 4);
+                }
+                ctx.r2 = 0;
+                return;
             }
-            ctx.r2 = 0;
-            return;
+            PiDom2Addr2Device::Unpopulated => {
+                fn64_diag::hit(fn64_diag::Kind::Unmodeled, "read.pi_open_bus.dom2_addr2");
+                let buf = pi_open_bus_word(
+                    fn64_runtime::rom::PI_DOM2_ADDR2_BASE.wrapping_add(offset),
+                )
+                .to_be_bytes();
+                let swz = [buf[3], buf[2], buf[1], buf[0]];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(swz.as_ptr(), rdram.add(dram_addr), 4);
+                }
+                ctx.r2 = 0;
+                return;
+            }
+            PiDom2Addr2Device::SramBanked => {}
         }
     }
     let record_sram = with_pi_dma("osEPiReadIo_recomp", |dma| {
@@ -1888,10 +1904,18 @@ pub unsafe extern "C" fn osEPiWriteIo_recomp(rdram: *mut u8, ctx: *mut RecompCon
             unsafe { resolve_epi_device_address(rdram, ctx.r4, ctx.r5 as u32, "osEPiWriteIo_recomp") };
         match target {
             fn64_runtime::PiDeviceAddress::SramOffset(offset) => {
-                if with_host(classify_pi_dom2_addr2_device) == PiDom2Addr2Device::FlashRam {
-                    crate::save::flash_mmio_write_word(offset, ctx.r6 as u32);
-                    ctx.r2 = 0;
-                    return;
+                match with_host(classify_pi_dom2_addr2_device) {
+                    PiDom2Addr2Device::FlashRam => {
+                        crate::save::flash_mmio_write_word(offset, ctx.r6 as u32);
+                        ctx.r2 = 0;
+                        return;
+                    }
+                    PiDom2Addr2Device::Unpopulated => {
+                        fn64_diag::hit(fn64_diag::Kind::Unmodeled, "write.pi_dom2_addr2_discard");
+                        ctx.r2 = 0;
+                        return;
+                    }
+                    PiDom2Addr2Device::SramBanked => {}
                 }
                 let record_sram = with_pi_dma("osEPiWriteIo_recomp", |dma| {
                     dma.sram_write_from(offset, &(ctx.r6 as u32).to_be_bytes());

@@ -606,7 +606,12 @@ impl ViScanoutState {
 impl ViResampleControl {
     pub fn from_registers(x_scale: u32, y_scale: u32, status: u32, field: u32) -> Self {
         let field = if status & (1 << 6) == 0 {
-            assert_eq!(field, 0, "progressive VI scanout cannot carry an odd field");
+            // `VI_CURRENT` bit 0 alternates whenever `VI_V_SYNC` is even,
+            // independently of `VI_CTRL.SERRATE` (bit 6). A guest transitioning
+            // from interlaced to progressive (or blanking `VI_CTRL` on an odd
+            // field) can present a live snapshot with `SERRATE == 0` and
+            // `VI_CURRENT & 1 == 1`; progressive scanout ignores the interlaced
+            // field parity bit.
             ViScanoutField::Progressive
         } else {
             match field {
@@ -2444,6 +2449,21 @@ mod tests {
         assert_eq!(
             ViResampleControl::from_registers(0, 0, 1 << 6, 1).field,
             ViScanoutField::InterlacedOdd
+        );
+        // Clearing `VI_CTRL.SERRATE` on an odd field (while `VI_V_SYNC` is
+        // still even) must decode as progressive without panicking.
+        assert_eq!(
+            ViResampleControl::from_registers(0, 0, 0, 1).field,
+            ViScanoutField::Progressive
+        );
+        let mut transition_words = [0u32; ViScanoutRegisters::WORD_COUNT];
+        transition_words[0] = 2; // RGBA16, SERRATE = 0
+        transition_words[4] = 1; // odd field parity from prior even VI_V_SYNC
+        transition_words[6] = 524;
+        let transition_regs = ViScanoutRegisters::from_words(transition_words);
+        assert_eq!(
+            transition_regs.resample().field,
+            ViScanoutField::Progressive
         );
     }
 

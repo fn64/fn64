@@ -1876,4 +1876,68 @@ mod tests {
         drop(captured);
         with_host(|host| *host = HostState::default());
     }
+
+    #[test]
+    fn interlaced_odd_field_to_progressive_transition_presents_progressively() {
+        let presentations = install_vi_capture_backend();
+        // Program interlaced VI (SERRATE=1, VI_V_SYNC=524 even) so odd fields
+        // carry `VI_CURRENT & 1 == 1`.
+        for (offset, value) in [
+            (0x00u64, 2 | (1 << 6)),
+            (0x04, 0x0010_0000),
+            (0x08, 320),
+            (0x0c, 0),
+            (0x18, 524),
+            (0x24, 0x006c_02ec),
+            (0x28, 0x0025_01ff),
+            (0x30, 0x0000_0400),
+            (0x34, 0x0000_0400),
+        ] {
+            assert!(crate::pi::write_live_device_mmio(
+                0xFFFF_FFFF_A440_0000 + offset,
+                value,
+            ));
+        }
+
+        let base = with_host(|host| host.device_fabric.now().get());
+        arm_vi_retrace(10);
+        // First retrace lands on an odd interlaced field (`VI_CURRENT & 1 == 1`).
+        crate::advance_virtual_time(base + 10);
+        {
+            let captured = presentations.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            let regs = captured[0].scanout.registers().unwrap();
+            assert_eq!(regs.words()[4] & 1, 1);
+            assert_eq!(
+                regs.resample().field,
+                fn64_render::ViScanoutField::InterlacedOdd
+            );
+        }
+
+        // Guest clears `VI_CTRL.SERRATE` while `VI_V_SYNC` is still even (524)
+        // on the odd field, simulating a non-atomic interlaced -> progressive
+        // mode switch before the next retrace.
+        assert!(crate::pi::write_live_device_mmio(0xFFFF_FFFF_A440_0000, 2));
+        let regs_mid = with_host(|host| crate::pi::read_vi_scanout_registers(&mut host.device_fabric));
+        assert_eq!(regs_mid.words()[4] & 1, 1);
+        assert_eq!(
+            regs_mid.resample().field,
+            fn64_render::ViScanoutField::Progressive
+        );
+
+        // Next odd retrace with SERRATE=0 and even VI_V_SYNC presents
+        // progressively without panicking.
+        crate::advance_virtual_time(base + 30);
+        let captured = presentations.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        let odd_progressive = captured[2].scanout.registers().unwrap();
+        assert_eq!(odd_progressive.words()[4] & 1, 1);
+        assert_eq!(
+            odd_progressive.resample().field,
+            fn64_render::ViScanoutField::Progressive
+        );
+        assert_eq!(last_render_error(), None);
+        drop(captured);
+        with_host(|host| *host = HostState::default());
+    }
 }

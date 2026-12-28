@@ -208,6 +208,10 @@ pub enum PiDeviceAddress {
     Dom1Addr3Offset(u32),
 }
 
+/// Physical PI bus base of Domain-2 Address-2 (`0x0800_0000..=0x0FFF_FFFF`,
+/// cartridge SRAM / FlashRAM space).
+pub const PI_DOM2_ADDR2_BASE: u32 = 0x0800_0000;
+
 /// Physical PI bus base of Domain-1 Address-3.
 pub const PI_DOM1_ADDR3_BASE: u32 = 0x1FD0_0000;
 
@@ -232,7 +236,7 @@ impl PiDeviceAddress {
 /// `pbusAddress` by two per halfword). A DMA that straddles the end of ROM
 /// reads ROM bytes up to the end and these halfwords after it; see
 /// [`PiDma::read_rom_dma_bytes`].
-fn fill_open_bus_dma(bus_start: u32, buf: &mut [u8]) {
+pub fn fill_open_bus_dma(bus_start: u32, buf: &mut [u8]) {
     // AD16 bus cycles address whole halfwords.
     let bus_start = bus_start & !1;
     for (index, byte) in buf.iter_mut().enumerate() {
@@ -351,10 +355,10 @@ pub enum PiDmaError {
 /// calls to reason about interleaved transfers.
 pub struct PiDma<R: RomStorage> {
     rom: R,
-    /// The save-backing store domain-2 (SRAM) DMAs route to, `None` until a
-    /// caller registers one via `set_save`. A domain-2 DMA with no save
-    /// registered is a loud trap (see `sram_read_into`/`sram_write_from`),
-    /// not a silent ROM read past its end -- the old bug this fix removes.
+    /// The save-backing store domain-2 (SRAM/FlashRAM) DMAs route to, `None`
+    /// when no cartridge save store is installed. When unpopulated, domain-2
+    /// reads return AD16 open-bus halfwords and writes discard cleanly (never
+    /// routing to the ROM image or panicking the host).
     save: Option<Box<dyn SaveStorage>>,
     pending_eeprom_write: Option<PendingEepromWrite>,
     /// Successful EEPROM storage actions and timed SRAM DMA commits observed
@@ -631,11 +635,18 @@ impl<R: RomStorage> PiDma<R> {
 
     /// Read `buf.len()` SRAM bytes at the device-relative `sram_offset`
     /// carried by [`PiDeviceAddress::SramOffset`] into `buf` as FLAT bytes -- the save chip is a
-    /// plain byte buffer. The caller word-swizzles into rdram (see
+    /// plain byte buffer. When no save store is installed, Domain-2 Address-2
+    /// is unpopulated on the cartridge bus and returns AD16 open-bus halfwords
+    /// (`PI_DOM2_ADDR2_BASE + sram_offset`). The caller word-swizzles into rdram (see
     /// `osEPiStartDma_recomp`), exactly like a ROM DMA-in, because the guest
     /// reads the destination back via `MEM_BU` (`^3` byte-lane XOR, recomp.h)
     /// -- a flat rdram write would read back byte-swapped within each word.
     pub fn sram_read_into(&mut self, sram_offset: u32, buf: &mut [u8]) {
+        if self.save.is_none() {
+            fn64_diag::hit(fn64_diag::Kind::Unmodeled, "read.pi_open_bus.dom2_addr2");
+            fill_open_bus_dma(PI_DOM2_ADDR2_BASE.wrapping_add(sram_offset), buf);
+            return;
+        }
         let (start, device_len) = self.sram_decode("read", sram_offset, buf.len());
         let first = buf.len().min(device_len - start);
         let (head, tail) = buf.split_at_mut(first);
@@ -646,10 +657,16 @@ impl<R: RomStorage> PiDma<R> {
     }
 
     /// Write FLAT `data` bytes to the save chip at the device-relative
-    /// `sram_offset` carried by [`PiDeviceAddress::SramOffset`]. The caller un-swizzles rdram's
-    /// native-word bytes back to flat save order first (see
-    /// `osEPiStartDma_recomp`'s FromRdram arm).
+    /// `sram_offset` carried by [`PiDeviceAddress::SramOffset`]. When no save
+    /// store is installed, Domain-2 Address-2 is unpopulated and writes are
+    /// discarded cleanly. The caller un-swizzles rdram's native-word bytes
+    /// back to flat save order first (see `osEPiStartDma_recomp`'s FromRdram
+    /// arm).
     pub fn sram_write_from(&mut self, sram_offset: u32, data: &[u8]) {
+        if self.save.is_none() {
+            fn64_diag::hit(fn64_diag::Kind::Unmodeled, "write.pi_dom2_addr2_discard");
+            return;
+        }
         let (start, device_len) = self.sram_decode("write", sram_offset, data.len());
         let first = data.len().min(device_len - start);
         self.save_write_from(start, &data[..first]);
@@ -1452,16 +1469,43 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "no save store is registered")]
-    fn sram_dma_without_registered_save_traps_loudly() {
-        let mut dma = PiDma::new(InMemoryRom::new(vec![0u8; 0x100]));
+    fn dom2_dma_without_registered_save_returns_open_bus_and_discards_writes() {
+        let mut rom_bytes = vec![0xAA; 0x100];
+        rom_bytes[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut dma = PiDma::new(InMemoryRom::new(rom_bytes));
         let mut rdram = Rdram::new(0x1000);
-        dma.start_dma(
-            &mut rdram,
-            DmaDirection::ToRdram,
-            RdramAddr::from_offset(0x40),
-            PiDeviceAddress::SramOffset(0),
-            4,
-        );
+
+        // Read DMA from unpopulated Domain-2 Address-2 (0x0800_0020) delivers
+        // AD16 open-bus halfwords (0x0020, 0x0022), never ROM bytes and never a panic.
+        let completion = dma
+            .try_start_dma(
+                &mut rdram,
+                DmaDirection::ToRdram,
+                RdramAddr::from_offset(0x40),
+                PiDeviceAddress::SramOffset(0x20),
+                4,
+            )
+            .expect("unpopulated Domain-2 read DMA must complete");
+        assert_eq!(completion.len, 4);
+        assert_eq!(rdram.read_w(RdramAddr::from_offset(0x40)), 0x0020_0022);
+
+        // Write DMA to unpopulated Domain-2 Address-2 discards cleanly.
+        rdram.write_w(RdramAddr::from_offset(0x80), 0x1234_5678);
+        let write_completion = dma
+            .try_start_dma(
+                &mut rdram,
+                DmaDirection::FromRdram,
+                RdramAddr::from_offset(0x80),
+                PiDeviceAddress::SramOffset(0x20),
+                4,
+            )
+            .expect("unpopulated Domain-2 write DMA must discard cleanly");
+        assert_eq!(write_completion.len, 4);
+        assert!(dma.save_operations().is_empty());
+
+        // Subsequent read still observes open-bus (write was discarded, not stored).
+        let mut buf = [0u8; 4];
+        dma.sram_read_into(0x20, &mut buf);
+        assert_eq!(buf, [0x00, 0x20, 0x00, 0x22]);
     }
 }

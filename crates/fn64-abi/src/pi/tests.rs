@@ -2552,6 +2552,106 @@ fn pi_dom2_addr2_direct_cpu_writes_route_to_sram_or_discard_when_unpopulated() {
 }
 
 #[test]
+fn pi_dom2_addr2_dma_and_epi_io_return_open_bus_and_discard_when_unpopulated_or_eeprom() {
+    for with_eeprom in [false, true] {
+        with_executor(|exec| *exec = fn64_runtime::Executor::new());
+        with_host(|host| *host = HostState::default());
+        load_rom(vec![0xAA; 0x1000]);
+        if with_eeprom {
+            use fn64_runtime::SaveStorage;
+            let mut eep = fn64_runtime::InMemorySaveStorage::for_device(
+                fn64_runtime::SaveType::Eeprom4k,
+            );
+            eep.write_from(0, &[0x55; 16]);
+            crate::set_cartridge_save(crate::CartridgeSaveType::Eeprom4k, Box::new(eep));
+        }
+
+        let mut rdram = vec![0u8; 0x2000];
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram.as_mut_ptr()) };
+        let handle = RdramAddr::from_gpr(0x8000_0100);
+        unsafe {
+            storage.write_u32(handle, 0);
+            storage.write_u8(handle.checked_add(4).unwrap(), 3); // SRAM type
+            storage.write_u8(handle.checked_add(5).unwrap(), 5);
+            storage.write_u8(handle.checked_add(6).unwrap(), 0x0d);
+            storage.write_u8(handle.checked_add(7).unwrap(), 2);
+            storage.write_u8(handle.checked_add(8).unwrap(), 0x0c);
+            storage.write_u8(handle.checked_add(9).unwrap(), 1);
+            storage.write_u16(handle.checked_add(10).unwrap(), 0);
+            storage.write_u32(handle.checked_add(12).unwrap(), 0xa800_0000);
+        }
+
+        // osEPiWriteIo + osEPiReadIo on Domain-2 Address-2 discard writes and return open-bus.
+        let mut wio = ctx_zeroed();
+        wio.r4 = handle.to_kseg0() as i32 as u64;
+        wio.r5 = 0x10;
+        wio.r6 = 0x1234_5678;
+        unsafe { osEPiWriteIo_recomp(rdram.as_mut_ptr(), &mut wio) };
+        assert_eq!(wio.r2, 0);
+
+        let mut rio = ctx_zeroed();
+        rio.r4 = handle.to_kseg0() as i32 as u64;
+        rio.r5 = 0x10;
+        rio.r6 = 0x8000_0300u32 as i32 as u64;
+        unsafe { osEPiReadIo_recomp(rdram.as_mut_ptr(), &mut rio) };
+        assert_eq!(rio.r2, 0);
+        assert_eq!(
+            unsafe { storage.read_u32(RdramAddr::from_offset(0x300)) },
+            0x0010_0010
+        );
+
+        // Raw PI DMA read and write against Domain-2 Address-2 (0x0800_0020)
+        // must never panic and must deliver AD16 open-bus halfwords.
+        with_host(|host| {
+            let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+            let mut dom2 = crate::save::FlashDom2DmaHandler::new(&mut host.flash);
+            host.device_fabric
+                .pi_dma_mut()
+                .try_start_dma_with_dom2_handler(
+                    Cycles::new(100),
+                    &mut view,
+                    fn64_runtime::DmaDirection::FromRdram,
+                    RdramAddr::from_offset(0x400),
+                    fn64_runtime::PiDeviceAddress::SramOffset(0x20),
+                    0x400, // exceeds 512-byte EEPROM capacity!
+                    &mut dom2,
+                )
+                .expect("unpopulated/EEPROM Domain-2 write DMA must discard cleanly");
+            host.device_fabric
+                .pi_dma_mut()
+                .try_start_dma_with_dom2_handler(
+                    Cycles::new(200),
+                    &mut view,
+                    fn64_runtime::DmaDirection::ToRdram,
+                    RdramAddr::from_offset(0x400),
+                    fn64_runtime::PiDeviceAddress::SramOffset(0x20),
+                    8,
+                    &mut dom2,
+                )
+                .expect("unpopulated/EEPROM Domain-2 read DMA must return open-bus");
+        });
+        assert_eq!(
+            unsafe { storage.read_u32(RdramAddr::from_offset(0x400)) },
+            0x0020_0022
+        );
+        assert_eq!(
+            unsafe { storage.read_u32(RdramAddr::from_offset(0x404)) },
+            0x0024_0026
+        );
+        if with_eeprom {
+            // Confirm EEPROM backing store was completely untouched.
+            let mut eep_bytes = [0u8; 8];
+            with_host(|host| {
+                host.device_fabric
+                    .pi_dma_mut()
+                    .save_read_into(0, &mut eep_bytes);
+            });
+            assert_eq!(eep_bytes, [0x55; 8]);
+        }
+    }
+}
+
+#[test]
 fn flashram_hardware_mmio_epi_and_dma_round_trip_silicon_id_status_program_erase_and_read_array() {
     with_executor(|exec| *exec = fn64_runtime::Executor::new());
     with_host(|host| *host = HostState::default());

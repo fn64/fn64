@@ -513,6 +513,31 @@ impl fn64_runtime::PiDom2DmaHandler for FlashDom2DmaHandler<'_> {
         len: u32,
     ) -> fn64_runtime::PiDom2DmaHandling {
         if pi_dma.save_len() != Some(FLASH_LEN) {
+            // An EEPROM save chip lives on Joybus channel 4, not PI Domain-2
+            // Address-2 (`0x0800_0000`). Keep Domain-2 unpopulated for EEPROM
+            // cartridges so a guest Domain-2 probe cannot read, overwrite, or
+            // trap on the EEPROM backing store.
+            if pi_dma
+                .save_len()
+                .is_some_and(|n| fn64_runtime::EepromKind::from_byte_len(n).is_some())
+            {
+                match direction {
+                    fn64_runtime::DmaDirection::ToRdram => {
+                        fn64_diag::hit(fn64_diag::Kind::Unmodeled, "read.pi_open_bus.dom2_addr2");
+                        let blocks = fn64_runtime::pi_blocks::PiBlocks::new(dram_addr.offset(), len);
+                        let mut buf = vec![0u8; blocks.fetched() as usize];
+                        fn64_runtime::rom::fill_open_bus_dma(
+                            fn64_runtime::rom::PI_DOM2_ADDR2_BASE.wrapping_add(dom2_offset),
+                            &mut buf,
+                        );
+                        blocks.write(rdram, &buf);
+                    }
+                    fn64_runtime::DmaDirection::FromRdram => {
+                        fn64_diag::hit(fn64_diag::Kind::Unmodeled, "write.pi_dom2_addr2_discard");
+                    }
+                }
+                return fn64_runtime::PiDom2DmaHandling::Handled;
+            }
             return fn64_runtime::PiDom2DmaHandling::DefaultSram;
         }
         if let Some(event) = self.flash.settle_at_with_pi_dma(at, pi_dma) {

@@ -542,6 +542,12 @@ read-only `DPC_CURRENT` writes, and returns zero for write-only SI register
 reads. Save format 22 and digest v8 retain the same fields
 ([HARDWARE-AMBIGUITY.md](HARDWARE-AMBIGUITY.md) #53, #65).
 
+Protocol 32 models unpopulated PI Domain-2 Address-2 (`0x0800_0000`) DMA and
+EPI I/O reads as AD16 open bus with write discard instead of host panics,
+ignores the interlaced `VI_CURRENT` field bit during progressive (`SERRATE=0`)
+VI scanout, and refines clean-room boot-bank cartridge save-chip auto-detection.
+Save format 22 and digest v8 retain the same fields.
+
 ### Bridge
 
 `fn64-net-bridge` stands between two runners. Each runner still speaks the

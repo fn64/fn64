@@ -46,6 +46,9 @@ impl InferredCartridgeSave {
 pub enum SaveChipInferenceProvenance {
     /// `osFlash*` bindings discovered in the boot bank.
     FlashBindings,
+    /// Public libultra FlashRAM `OSPiHandle` (`baseAddress = 0xA800_0000`,
+    /// `pageSize = 0x0F`, `domain = 1`) paired with FlashRAM command words.
+    FlashPiHandle,
     /// Pre-16K libultra `osEepromProbe` (checks `CONT_EEPROM = 0x8000` only).
     Eeprom4kOnlySdk,
     /// 16K-capable libultra `osEepromProbe` narrowed to 4K by boot-bank caller
@@ -113,21 +116,40 @@ pub fn infer_cartridge_save_chip(
         };
     }
 
-    if let Some(eeprom) = detect_eeprom_inference(boot_words, va_start) {
+    let flash_handle_driver = detect_flash_pi_handle_driver(boot_words, va_start);
+    if flash_handle_driver == Some(FlashDriverCallState::Called) {
+        return CartridgeSaveInference {
+            chip: InferredCartridgeSave::FlashRam,
+            provenance: SaveChipInferenceProvenance::FlashPiHandle,
+        };
+    }
+
+    let sram_handles = find_sram_pi_handles(boot_words, va_start);
+    let sram_handle_called = sram_handles
+        .iter()
+        .any(|&vram| has_direct_caller_near(boot_words, va_start, vram));
+
+    if let Some(eeprom) = detect_eeprom_inference(boot_words, va_start, sram_handle_called) {
         return eeprom;
     }
 
-    // An unreferenced `osFlashInit` with no EEPROM drivers still indicates a
-    // FlashRAM cartridge whose command wrappers live in an overlay or
-    // compressed segment.
+    // An unreferenced `osFlashInit` or FlashRAM `OSPiHandle` with no EEPROM
+    // drivers still indicates a FlashRAM cartridge whose command wrappers live
+    // in an overlay or compressed segment.
     if flash_init_vram.is_some() {
         return CartridgeSaveInference {
             chip: InferredCartridgeSave::FlashRam,
             provenance: SaveChipInferenceProvenance::FlashBindings,
         };
     }
+    if flash_handle_driver.is_some() {
+        return CartridgeSaveInference {
+            chip: InferredCartridgeSave::FlashRam,
+            provenance: SaveChipInferenceProvenance::FlashPiHandle,
+        };
+    }
 
-    if has_sram_pi_handle(boot_words) {
+    if !sram_handles.is_empty() {
         return CartridgeSaveInference {
             chip: InferredCartridgeSave::SramBanked,
             provenance: SaveChipInferenceProvenance::SramPiHandle,
@@ -223,7 +245,11 @@ fn is_eep_status_callee(words: &[u32], va_start: u32, target_vram: u32) -> bool 
     sb_count >= 4 && jal_count >= 2 && has_fe && has_tx_1 && has_rx_3
 }
 
-fn detect_eeprom_inference(words: &[u32], va_start: u32) -> Option<CartridgeSaveInference> {
+fn detect_eeprom_inference(
+    words: &[u32],
+    va_start: u32,
+    sram_handle_called: bool,
+) -> Option<CartridgeSaveInference> {
     let mut probes_16: Vec<u32> = Vec::new();
     let mut probes_4: Vec<u32> = Vec::new();
     let mut eep_statuses: BTreeSet<u32> = BTreeSet::new();
@@ -302,7 +328,7 @@ fn detect_eeprom_inference(words: &[u32], va_start: u32) -> Option<CartridgeSave
         // Public Joybus channel-4 EEPROM packet builders:
         // - Read (`cmd 0x04`): `tx=2, rx=8, cmd=4, end=0xFE, exe=1`
         // - Write (`cmd 0x05`): `tx=10, rx=1, cmd=5, end=0xFE, exe=1`
-        if sb_count >= 5 && blen <= 65 {
+        if sb_count >= 5 && blen <= 80 {
             let has_fe = body
                 .iter()
                 .any(|&w| is_zero_imm(w, 0x00fe) || is_zero_imm(w, 0xfffe));
@@ -331,12 +357,13 @@ fn detect_eeprom_inference(words: &[u32], va_start: u32) -> Option<CartridgeSave
     }
 
     if !probes_16.is_empty() {
-        return Some(classify_16k_capable_eeprom(
+        return classify_16k_capable_eeprom(
             words,
             va_start,
             &probes_16,
             &eep_statuses,
-        ));
+            sram_handle_called,
+        );
     }
 
     if has_pack_read && has_pack_write {
@@ -415,12 +442,141 @@ fn eval_call_arg_regs(words: &[u32], call_idx: usize) -> [Option<u32>; 32] {
     regs
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WrapperArgSource {
+    /// Fixed constant computed inside the wrapper before the callee `jal`.
+    Const(u32),
+    /// Wrapper incoming o32 argument register (`4..=7`) forwarded unmodified.
+    DirectParam(usize),
+    /// Wrapper incoming o32 byte-offset argument (`4..=7`) divided by 8
+    /// (`srl`/`sra` by 3, optionally masked with `andi 0xff`/`0xffff`).
+    Div8Param(usize),
+    /// Dynamic value whose bound cannot be determined statically.
+    Unknown,
+}
+
+/// Trace how a wrapper starting at `func_start` populates `target_reg` at
+/// `call_idx` from its incoming o32 argument registers (`$a0..$a3`, registers
+/// `4..=7`), including stack-homed slots and `>> 3` byte-to-block conversion.
+fn trace_wrapper_arg_source(
+    words: &[u32],
+    func_start: usize,
+    call_idx: usize,
+    target_reg: usize,
+) -> WrapperArgSource {
+    let mut origin = [WrapperArgSource::Unknown; 32];
+    for r in 4..=7 {
+        origin[r] = WrapperArgSource::DirectParam(r);
+    }
+    let mut stack_slots: std::collections::BTreeMap<i16, WrapperArgSource> =
+        std::collections::BTreeMap::new();
+    // o32 caller-allocated argument home slots sit at `$sp + frame_size + {0,4,8,12}`.
+    let frame_size = i32::from(imm(words[func_start])).unsigned_abs();
+    if let Ok(base) = i16::try_from(frame_size) {
+        for (i, r) in (4..=7).enumerate() {
+            if let Some(off) = base.checked_add((i as i16) * 4) {
+                stack_slots.insert(off, WrapperArgSource::DirectParam(r));
+            }
+        }
+    }
+    let end = words.len().min(call_idx.saturating_add(2));
+    for (idx, &w) in words[func_start..end].iter().enumerate() {
+        if func_start + idx == call_idx {
+            // Delay slot at `call_idx + 1` still executes before the callee.
+            continue;
+        }
+        let opcode = op(w);
+        let r_rs = rs(w) as usize;
+        let r_rt = rt(w) as usize;
+        let r_rd = rd(w) as usize;
+        let simm = imm(w);
+        match opcode {
+            0x2b if r_rs == 29 => {
+                stack_slots.insert(simm, origin[r_rt]);
+            }
+            0x23 if r_rs == 29 => {
+                if r_rt != 0 {
+                    origin[r_rt] = stack_slots
+                        .get(&simm)
+                        .copied()
+                        .unwrap_or(WrapperArgSource::Unknown);
+                }
+            }
+            0x00 => match w & 0x3f {
+                0x21 | 0x25 if r_rd != 0 => {
+                    origin[r_rd] = if r_rt == 0 {
+                        origin[r_rs]
+                    } else if r_rs == 0 {
+                        origin[r_rt]
+                    } else {
+                        WrapperArgSource::Unknown
+                    };
+                }
+                0x02 | 0x03 if r_rd != 0 => {
+                    let shamt = (w >> 6) & 0x1f;
+                    origin[r_rd] = match (shamt, origin[r_rt]) {
+                        (3, WrapperArgSource::DirectParam(p)) => WrapperArgSource::Div8Param(p),
+                        _ => WrapperArgSource::Unknown,
+                    };
+                }
+                _ if r_rd != 0 => {
+                    origin[r_rd] = WrapperArgSource::Unknown;
+                }
+                _ => {}
+            },
+            0x03 => {
+                for r in (1..=15).chain(24..=25) {
+                    origin[r] = WrapperArgSource::Unknown;
+                }
+            }
+            0x09 if r_rt != 0 => {
+                origin[r_rt] = if simm == 0 {
+                    origin[r_rs]
+                } else {
+                    WrapperArgSource::Unknown
+                };
+            }
+            0x0c if r_rt != 0 => {
+                let mask = w as u16;
+                origin[r_rt] = if matches!(mask, 0x00ff | 0xffff) {
+                    origin[r_rs]
+                } else {
+                    WrapperArgSource::Unknown
+                };
+            }
+            0x0a | 0x0b | 0x0d | 0x0f | 0x20..=0x25 if r_rt != 0 => {
+                origin[r_rt] = WrapperArgSource::Unknown;
+            }
+            _ => {}
+        }
+        origin[0] = WrapperArgSource::Unknown;
+    }
+    origin[target_reg]
+}
+
+fn resolve_wrapper_arg(source: WrapperArgSource, regs: &[Option<u32>; 32], is_block: bool) -> Option<u32> {
+    match source {
+        WrapperArgSource::Const(v) => Some(v),
+        WrapperArgSource::DirectParam(r) => {
+            let limit = if is_block { 0x1000 } else { 0x1_0001 };
+            regs[r].filter(|&v| v < limit)
+        }
+        // Preserve the full unmasked `byte_offset >> 3` block index so an
+        // out-of-4K offset such as `2048 >> 3 == 256` never wraps to block 0.
+        WrapperArgSource::Div8Param(r) if is_block => {
+            regs[r].filter(|&v| v <= 0x1_0000).map(|v| v >> 3)
+        }
+        WrapperArgSource::Div8Param(_) | WrapperArgSource::Unknown => None,
+    }
+}
+
 fn classify_16k_capable_eeprom(
     words: &[u32],
     va_start: u32,
     probes_16: &[u32],
     eep_statuses: &BTreeSet<u32>,
-) -> CartridgeSaveInference {
+    sram_handle_called: bool,
+) -> Option<CartridgeSaveInference> {
     // 1. Locate `osEepromRead` / `osEepromWrite` via callers of `__osEepStatus`.
     let probe_set: BTreeSet<u32> = probes_16.iter().copied().collect();
     let mut rw_funcs: BTreeSet<u32> = BTreeSet::new();
@@ -467,25 +623,117 @@ fn classify_16k_capable_eeprom(
         long_jals.extend(caller_jal_words(fva));
     }
     let mut save_funcs: BTreeSet<u32> = BTreeSet::new();
+    let mut wrapper_calls: Vec<(u32, WrapperArgSource, WrapperArgSource)> = Vec::new();
     let mut max_end_byte: u32 = 0;
     let mut max_block: u32 = 0;
+    let mut saw_proven_4k_transfer = false;
+    let mut saw_whole_4k_transfer = false;
+    let mut saw_unbounded_transfer = false;
+    let mut saw_unbounded_512_transfer = false;
 
     for (ci, &word) in words.iter().enumerate() {
         if long_jals.contains(&word) {
-            if let Some(f0) = func_start_before(words, ci, 50) {
-                save_funcs.insert(va_start + (f0 as u32) * 4);
-            }
             let regs = eval_call_arg_regs(words, ci);
             let a1 = regs[5].filter(|&v| v < 0x1000);
-            let a3 = regs[7].filter(|&v| v <= 0x1_0000);
+            let a3 = regs[7].filter(|&v| v > 0 && v <= 0x1_0000);
             if let Some(block) = a1 {
                 max_block = max_block.max(block);
             }
             if let Some(nbytes) = a3 {
                 max_end_byte = max_end_byte.max(nbytes);
             }
-            if let (Some(block), Some(nbytes)) = (a1, a3) {
-                max_end_byte = max_end_byte.max(block.saturating_mul(8).saturating_add(nbytes));
+            let mut forwarded_wrapper = false;
+            if let Some(f0) = func_start_before(words, ci, 50) {
+                let fva = va_start + (f0 as u32) * 4;
+                save_funcs.insert(fva);
+                let len_src = match a3 {
+                    Some(n) => WrapperArgSource::Const(n),
+                    None => trace_wrapper_arg_source(words, f0, ci, 7),
+                };
+                let block_src = match a1 {
+                    Some(b) => WrapperArgSource::Const(b),
+                    None => trace_wrapper_arg_source(words, f0, ci, 5),
+                };
+                if (!matches!(len_src, WrapperArgSource::Const(_))
+                    || !matches!(block_src, WrapperArgSource::Const(_)))
+                    && (matches!(len_src, WrapperArgSource::DirectParam(_))
+                        || matches!(
+                            block_src,
+                            WrapperArgSource::DirectParam(_) | WrapperArgSource::Div8Param(_)
+                        ))
+                {
+                    wrapper_calls.push((fva, block_src, len_src));
+                    forwarded_wrapper = true;
+                }
+            }
+            match (a1, a3) {
+                (Some(block), Some(nbytes)) => {
+                    let end_byte = block.saturating_mul(8).saturating_add(nbytes);
+                    max_end_byte = max_end_byte.max(end_byte);
+                    if end_byte > 0 && end_byte <= 512 {
+                        saw_proven_4k_transfer = true;
+                    }
+                    if end_byte == 512 {
+                        saw_whole_4k_transfer = true;
+                    }
+                }
+                (None, Some(512)) if !forwarded_wrapper => {
+                    saw_unbounded_transfer = true;
+                    saw_unbounded_512_transfer = true;
+                }
+                _ if !forwarded_wrapper => {
+                    saw_unbounded_transfer = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 3b. Inspect callers of thin wrappers that forward their starting block
+    //     (`$a1`) and/or byte-length (`$a3`) parameters into
+    //     `osEepromLongRead`/`osEepromLongWrite`. Only transfers whose starting
+    //     block AND byte length are both statically known (`block * 8 + len <= 512`)
+    //     can narrow a 16K-capable SDK to 4K; unknown starting blocks fail closed.
+    for (wrapper_vram, block_src, len_src) in wrapper_calls {
+        let targets = caller_jal_words(wrapper_vram);
+        let mut saw_caller = false;
+        for (ci, &word) in words.iter().enumerate() {
+            if targets.contains(&word) {
+                saw_caller = true;
+                let regs = eval_call_arg_regs(words, ci);
+                let block = resolve_wrapper_arg(block_src, &regs, true);
+                let nbytes = resolve_wrapper_arg(len_src, &regs, false).filter(|&v| v > 0);
+                if let Some(b) = block {
+                    max_block = max_block.max(b);
+                }
+                if let Some(n) = nbytes {
+                    max_end_byte = max_end_byte.max(n);
+                }
+                match (block, nbytes) {
+                    (Some(b), Some(n)) => {
+                        let end_byte = b.saturating_mul(8).saturating_add(n);
+                        max_end_byte = max_end_byte.max(end_byte);
+                        if end_byte > 0 && end_byte <= 512 {
+                            saw_proven_4k_transfer = true;
+                        }
+                        if end_byte == 512 {
+                            saw_whole_4k_transfer = true;
+                        }
+                    }
+                    (None, Some(512)) => {
+                        saw_unbounded_transfer = true;
+                        saw_unbounded_512_transfer = true;
+                    }
+                    _ => {
+                        saw_unbounded_transfer = true;
+                    }
+                }
+            }
+        }
+        if !saw_caller {
+            saw_unbounded_transfer = true;
+            if matches!(len_src, WrapperArgSource::Const(512)) {
+                saw_unbounded_512_transfer = true;
             }
         }
     }
@@ -507,7 +755,7 @@ fn classify_16k_capable_eeprom(
             save_funcs.insert(va_start + (f0 as u32) * 4);
         }
         let win_start = words.len().min(ci + 2);
-        let win_end = words.len().min(ci + 32);
+        let win_end = words.len().min(ci + 48);
         let mut v_regs = [false; 32];
         v_regs[2] = true;
         let mut v_slots: BTreeSet<i16> = BTreeSet::new();
@@ -515,6 +763,9 @@ fn classify_16k_capable_eeprom(
         consts[0] = Some(0);
 
         for &w in &words[win_start..win_end] {
+            if is_jr_ra(w) {
+                break;
+            }
             let opcode = op(w);
             let r_rs = rs(w) as usize;
             let r_rt = rt(w) as usize;
@@ -566,6 +817,12 @@ fn classify_16k_capable_eeprom(
                         v_regs[r_rt] = false;
                     }
                 }
+                0x0c => {
+                    if r_rt != 0 {
+                        v_regs[r_rt] = v_regs[r_rs] && (w as u16) >= 3;
+                        consts[r_rt] = None;
+                    }
+                }
                 0x0d => {
                     if r_rs == 0 {
                         if r_rt != 0 {
@@ -588,6 +845,14 @@ fn classify_16k_capable_eeprom(
                     if let (Some(src), true) = (src, r_rd != 0) {
                         v_regs[r_rd] = v_regs[src];
                         consts[r_rd] = consts[src];
+                    }
+                }
+                // Narrowing/widening shifts (`sll`/`srl`/`sra`, e.g. C `(s8)`/`(u8)`
+                // sign/zero-extension of `osEepromProbe`'s return value).
+                0x00 if matches!(w & 0x3f, 0x00 | 0x02 | 0x03) => {
+                    if r_rd != 0 {
+                        v_regs[r_rd] = v_regs[r_rt];
+                        consts[r_rd] = None;
                     }
                 }
                 0x04 | 0x05 | 0x14 | 0x15 => {
@@ -629,12 +894,22 @@ fn classify_16k_capable_eeprom(
         }
     }
 
-    if cmp_2 || max_end_byte > 512 || max_block >= 64 || saw_2048 {
+    // A generic runtime-dispatching EEPROM probe that branches on both 4K (`1`/512)
+    // and 16K (`2`/2048) alongside a directly called SRAM PI handle belongs to a
+    // multi-device save engine running on an SRAM cartridge.
+    if cmp_1 && cmp_2 && saw_512 && saw_2048 && sram_handle_called {
+        return None;
+    }
+
+    Some(if cmp_2 || max_end_byte > 512 || max_block >= 64 || saw_2048 {
         CartridgeSaveInference {
             chip: InferredCartridgeSave::Eeprom16k,
             provenance: SaveChipInferenceProvenance::Eeprom16kCallerBounds,
         }
-    } else if cmp_1 || saw_512 {
+    } else if cmp_1
+        || (saw_whole_4k_transfer && !saw_unbounded_512_transfer)
+        || ((saw_512 || saw_proven_4k_transfer) && !saw_unbounded_transfer)
+    {
         CartridgeSaveInference {
             chip: InferredCartridgeSave::Eeprom4k,
             provenance: SaveChipInferenceProvenance::Eeprom4kCallerBounds,
@@ -644,6 +919,65 @@ fn classify_16k_capable_eeprom(
             chip: InferredCartridgeSave::Eeprom16k,
             provenance: SaveChipInferenceProvenance::Eeprom16kSdkDefault,
         }
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlashDriverCallState {
+    Called,
+    Uncalled,
+}
+
+/// Public libultra FlashRAM `OSPiHandle` initializer (`baseAddress = 0xA800_0000`
+/// or `0x0800_0000`, `latency = 5`, `pulse = 0x0C`, `pageSize = 0x0F`,
+/// `relDuration = 2`, `domain = 1`) paired with FlashRAM command words
+/// (`0xE100_0000` Read ID, `0xD200_0000` Status, and `0x4B00_0000` Sector Erase
+/// or `0x7800_0000` Clear Status).
+fn detect_flash_pi_handle_driver(words: &[u32], va_start: u32) -> Option<FlashDriverCallState> {
+    let mut handle_vrams = Vec::new();
+    for i in 0..words.len().saturating_sub(6) {
+        if !is_frame_prologue(words[i]) {
+            continue;
+        }
+        let Some(end) = func_end(words, i, 120) else {
+            continue;
+        };
+        let body = &words[i..end];
+        let has_dom2_base = body
+            .iter()
+            .any(|&w| is_lui_imm(w, 0xa800) || is_lui_imm(w, 0x0800));
+        if !has_dom2_base {
+            continue;
+        }
+        let sb_count = body.iter().filter(|&&w| op(w) == 0x28).count();
+        if sb_count < 5 {
+            continue;
+        }
+        let has_flash_fields = [5u16, 0x0c, 0x0f, 2, 1]
+            .into_iter()
+            .all(|v| body.iter().any(|&w| is_zero_imm(w, v)));
+        if has_flash_fields {
+            handle_vrams.push(va_start + (i as u32) * 4);
+        }
+    }
+    if handle_vrams.is_empty() {
+        return None;
+    }
+    let has_read_id = words.iter().any(|&w| is_lui_imm(w, 0xe100));
+    let has_status = words.iter().any(|&w| is_lui_imm(w, 0xd200));
+    let has_erase_or_clear = words
+        .iter()
+        .any(|&w| is_lui_imm(w, 0x4b00) || is_lui_imm(w, 0x7800));
+    if !(has_read_id && has_status && has_erase_or_clear) {
+        return None;
+    }
+    if handle_vrams
+        .iter()
+        .any(|&vram| has_direct_caller_near(words, va_start, vram))
+    {
+        Some(FlashDriverCallState::Called)
+    } else {
+        Some(FlashDriverCallState::Uncalled)
     }
 }
 
@@ -651,7 +985,8 @@ fn classify_16k_capable_eeprom(
 /// `sram.c`): sets `baseAddress = 0xA800_0000` (or physical `0x0800_0000`) and
 /// byte-width handle fields `latency=5`, `pulse=0x0C`, `pageSize=0x0D`,
 /// `relDuration=2`, `domain=1` without FlashRAM command immediates.
-fn has_sram_pi_handle(words: &[u32]) -> bool {
+fn find_sram_pi_handles(words: &[u32], va_start: u32) -> Vec<u32> {
+    let mut handles = Vec::new();
     for i in 0..words.len().saturating_sub(6) {
         if !is_frame_prologue(words[i]) {
             continue;
@@ -674,10 +1009,10 @@ fn has_sram_pi_handle(words: &[u32]) -> bool {
             .into_iter()
             .all(|v| body.iter().any(|&w| is_zero_imm(w, v)));
         if has_sram_fields {
-            return true;
+            handles.push(va_start + (i as u32) * 4);
         }
     }
-    false
+    handles
 }
 
 /// Bare-metal / direct PI DMA targeting PI Domain 2 Address 2 (`0x0800_0000`):
@@ -1207,5 +1542,439 @@ mod tests {
             result.provenance,
             SaveChipInferenceProvenance::SramDirectPiDma
         );
+    }
+
+    fn append_flash_pi_handle_and_cmds(words: &mut Vec<u32>) -> u32 {
+        let handle_vram = VA_START + (words.len() as u32) * 4;
+        words.extend([
+            addiu(29, 29, -24),
+            lui(8, 0xa800),
+            sw(8, 12, 4),
+            addiu(9, 0, 5),
+            sb(9, 4, 4),
+            sb(9, 5, 4),
+            addiu(10, 0, 0x0f),
+            sb(10, 6, 4),
+            addiu(11, 0, 2),
+            sb(11, 7, 4),
+            addiu(12, 0, 0x0c),
+            sb(12, 8, 4),
+            addiu(13, 0, 1),
+            sb(13, 9, 4),
+            JR_RA,
+            addiu(29, 29, 24),
+        ]);
+        // FlashRAM command words: Read ID (0xE100), Status (0xD200), Sector Erase (0x4B00).
+        words.extend([
+            lui(8, 0xe100),
+            lui(9, 0xd200),
+            lui(10, 0x4b00),
+            JR_RA,
+            NOP,
+        ]);
+        handle_vram
+    }
+
+    #[test]
+    fn called_flash_pi_handle_overrides_generic_eeprom_probe() {
+        let mut words = vec![NOP; 8];
+        let helper = VA_START;
+        let status_vram = VA_START + (words.len() as u32) * 4;
+        words.extend(synthetic_eep_status(helper));
+        words.extend(synthetic_probe_16k(helper, status_vram, helper));
+        let flash_handle_vram = append_flash_pi_handle_and_cmds(&mut words);
+        words.extend([
+            addiu(29, 29, -24),
+            sw(31, 20, 29),
+            jal(flash_handle_vram),
+            NOP,
+            lw(31, 20, 29),
+            JR_RA,
+            addiu(29, 29, 24),
+        ]);
+        let result = infer_cartridge_save_chip(&words, VA_START, &[]);
+        assert_eq!(result.chip, InferredCartridgeSave::FlashRam);
+        assert_eq!(result.provenance, SaveChipInferenceProvenance::FlashPiHandle);
+    }
+
+    #[test]
+    fn uncalled_flash_pi_handle_infers_flash_without_eeprom_and_yields_with_eeprom() {
+        let mut only_flash = vec![NOP; 8];
+        append_flash_pi_handle_and_cmds(&mut only_flash);
+        let result = infer_cartridge_save_chip(&only_flash, VA_START, &[]);
+        assert_eq!(result.chip, InferredCartridgeSave::FlashRam);
+        assert_eq!(result.provenance, SaveChipInferenceProvenance::FlashPiHandle);
+
+        let mut with_eeprom = vec![NOP; 8];
+        append_flash_pi_handle_and_cmds(&mut with_eeprom);
+        append_joybus_eeprom_packers(&mut with_eeprom);
+        let result = infer_cartridge_save_chip(&with_eeprom, VA_START, &[]);
+        assert_eq!(result.chip, InferredCartridgeSave::Eeprom4k);
+        assert_eq!(
+            result.provenance,
+            SaveChipInferenceProvenance::Eeprom4kJoybusPack
+        );
+    }
+
+    #[test]
+    fn extended_joybus_eeprom_packers_up_to_80_words_infer_eeprom4k() {
+        let mut words = vec![NOP; 8];
+        // Pad each packer body to 70 words (above old 65-word cutoff, within 80).
+        words.push(addiu(29, 29, -24));
+        words.extend([
+            addiu(8, 0, 2),
+            sb(8, 4, 4),
+            addiu(9, 0, 8),
+            sb(9, 5, 4),
+            addiu(10, 0, 4),
+            sb(10, 6, 4),
+            ori(11, 0, 0x00fe),
+            sb(11, 16, 4),
+            addiu(12, 0, 1),
+            sb(12, 63, 4),
+        ]);
+        words.extend(std::iter::repeat_n(NOP, 57));
+        words.extend([JR_RA, addiu(29, 29, 24)]);
+
+        words.push(addiu(29, 29, -24));
+        words.extend([
+            addiu(8, 0, 10),
+            sb(8, 4, 4),
+            addiu(9, 0, 1),
+            sb(9, 5, 4),
+            addiu(10, 0, 5),
+            sb(10, 6, 4),
+            ori(11, 0, 0x00fe),
+            sb(11, 16, 4),
+            sb(9, 63, 4),
+        ]);
+        words.extend(std::iter::repeat_n(NOP, 58));
+        words.extend([JR_RA, addiu(29, 29, 24)]);
+
+        let result = infer_cartridge_save_chip(&words, VA_START, &[]);
+        assert_eq!(result.chip, InferredCartridgeSave::Eeprom4k);
+        assert_eq!(
+            result.provenance,
+            SaveChipInferenceProvenance::Eeprom4kJoybusPack
+        );
+    }
+
+    #[test]
+    fn shift_extended_probe_type_2_check_infers_eeprom16k() {
+        let mut words = vec![NOP; 8];
+        let helper = VA_START;
+        let status_vram = VA_START + (words.len() as u32) * 4;
+        words.extend(synthetic_eep_status(helper));
+        let probe_vram = VA_START + (words.len() as u32) * 4;
+        words.extend(synthetic_probe_16k(helper, status_vram, helper));
+        let sll_v0_a0_24 = (4u32 << 16) | (2u32 << 11) | (24u32 << 6);
+        let sra_v0_v0_24 = (2u32 << 16) | (2u32 << 11) | (24u32 << 6) | 0x03;
+        words.extend([
+            addiu(29, 29, -32),
+            sw(31, 20, 29),
+            jal(probe_vram),
+            NOP,
+            addu(4, 2, 0),
+            sll_v0_a0_24,
+            sra_v0_v0_24,
+            addiu(3, 0, 2),
+            beq(2, 3, 1),
+            NOP,
+            lw(31, 20, 29),
+            JR_RA,
+            addiu(29, 29, 32),
+        ]);
+        let result = infer_cartridge_save_chip(&words, VA_START, &[]);
+        assert_eq!(result.chip, InferredCartridgeSave::Eeprom16k);
+        assert_eq!(
+            result.provenance,
+            SaveChipInferenceProvenance::Eeprom16kCallerBounds
+        );
+    }
+
+    #[test]
+    fn small_direct_and_wrapper_eeprom_long_bounds_narrow_4k_and_16k() {
+        for (block, len, expected_chip, expected_prov) in [
+            // Positive control: fixed starting block `$a1 = 0`, forwarded `len = 64`
+            // accesses bytes `0..64` (<= 512) -> narrows to 4K.
+            (
+                Some(0i16),
+                64i16,
+                InferredCartridgeSave::Eeprom4k,
+                SaveChipInferenceProvenance::Eeprom4kCallerBounds,
+            ),
+            // High starting block `$a1 = 60` + forwarded `len = 64` accesses
+            // bytes `480..544` (> 512) -> must detect 16K, never narrow to 4K.
+            (
+                Some(60i16),
+                64i16,
+                InferredCartridgeSave::Eeprom16k,
+                SaveChipInferenceProvenance::Eeprom16kCallerBounds,
+            ),
+            // Unknown starting block + forwarded `len = 64` -> fails closed
+            // (`Eeprom16kSdkDefault`), never narrows to 4K.
+            (
+                None,
+                64i16,
+                InferredCartridgeSave::Eeprom16k,
+                SaveChipInferenceProvenance::Eeprom16kSdkDefault,
+            ),
+            // Unknown starting block + fixed `len = 512` (would trigger `saw_512`)
+            // -> still fails closed (`Eeprom16kSdkDefault`), never narrows to 4K.
+            (
+                None,
+                512i16,
+                InferredCartridgeSave::Eeprom16k,
+                SaveChipInferenceProvenance::Eeprom16kSdkDefault,
+            ),
+            // Forwarded length > 512 (`1928`) proves 16K even with unknown block.
+            (
+                None,
+                1928i16,
+                InferredCartridgeSave::Eeprom16k,
+                SaveChipInferenceProvenance::Eeprom16kCallerBounds,
+            ),
+        ] {
+            let mut words = vec![NOP; 8];
+            let helper = VA_START;
+            let status_vram = VA_START + (words.len() as u32) * 4;
+            words.extend(synthetic_eep_status(helper));
+            words.extend(synthetic_probe_16k(helper, status_vram, helper));
+            let long_vram = append_eep_rw_and_long(&mut words, status_vram);
+            // Thin wrapper forwarding o32 stack-homed `$a2` (frame 32 + 8 = 40) to `$a3`
+            // and setting `$a1` to `block` (or leaving `$a1` dynamic when `None`).
+            let wrapper_vram = VA_START + (words.len() as u32) * 4;
+            words.push(addiu(29, 29, -32));
+            words.push(sw(31, 20, 29));
+            words.push(sw(6, 40, 29));
+            if let Some(b) = block {
+                words.push(addiu(5, 0, b));
+            } else {
+                // Load `$a1` dynamically from memory so starting block is unknown.
+                words.push(lw(5, 0, 4));
+            }
+            words.extend([
+                jal(long_vram),
+                lw(7, 40, 29),
+                lw(31, 20, 29),
+                JR_RA,
+                addiu(29, 29, 32),
+            ]);
+            // Caller passes `len` in `$a2` (reg 6).
+            words.extend([
+                addiu(29, 29, -24),
+                sw(31, 20, 29),
+                jal(wrapper_vram),
+                addiu(6, 0, len),
+                lw(31, 20, 29),
+                JR_RA,
+                addiu(29, 29, 24),
+            ]);
+            let result = infer_cartridge_save_chip(&words, VA_START, &[]);
+            assert_eq!(result.chip, expected_chip, "block={block:?} len={len}");
+            assert_eq!(result.provenance, expected_prov, "block={block:?} len={len}");
+        }
+    }
+
+    #[test]
+    fn wrapper_forwarding_byte_offset_shift3_and_length_respects_combined_end_byte() {
+        for (byte_offset, len, expected_chip, expected_prov) in [
+            (
+                0i16,
+                64i16,
+                InferredCartridgeSave::Eeprom4k,
+                SaveChipInferenceProvenance::Eeprom4kCallerBounds,
+            ),
+            (
+                480i16,
+                64i16,
+                InferredCartridgeSave::Eeprom16k,
+                SaveChipInferenceProvenance::Eeprom16kCallerBounds,
+            ),
+            // Byte offset 2048 (`2048 >> 3 == 256`) must NOT wrap to block 0;
+            // even without an `andi 0xff` mask or with one, it stays 16K.
+            (
+                2048i16,
+                64i16,
+                InferredCartridgeSave::Eeprom16k,
+                SaveChipInferenceProvenance::Eeprom16kCallerBounds,
+            ),
+        ] {
+            let mut words = vec![NOP; 8];
+            let helper = VA_START;
+            let status_vram = VA_START + (words.len() as u32) * 4;
+            words.extend(synthetic_eep_status(helper));
+            words.extend(synthetic_probe_16k(helper, status_vram, helper));
+            let long_vram = append_eep_rw_and_long(&mut words, status_vram);
+            // Wrapper: `$a0` = byte_offset -> `$a1 = $a0 >> 3`, `$a2` = len -> `$a3`.
+            let sra_a1_a0_3 = (4u32 << 16) | (5u32 << 11) | (3u32 << 6) | 0x03;
+            let wrapper_vram = VA_START + (words.len() as u32) * 4;
+            words.extend([
+                addiu(29, 29, -32),
+                sw(31, 20, 29),
+                sra_a1_a0_3,
+                jal(long_vram),
+                addu(7, 6, 0),
+                lw(31, 20, 29),
+                JR_RA,
+                addiu(29, 29, 32),
+            ]);
+            words.extend([
+                addiu(29, 29, -24),
+                sw(31, 20, 29),
+                addiu(4, 0, byte_offset),
+                jal(wrapper_vram),
+                addiu(6, 0, len),
+                lw(31, 20, 29),
+                JR_RA,
+                addiu(29, 29, 24),
+            ]);
+            let result = infer_cartridge_save_chip(&words, VA_START, &[]);
+            assert_eq!(result.chip, expected_chip, "offset={byte_offset} len={len}");
+            assert_eq!(
+                result.provenance, expected_prov,
+                "offset={byte_offset} len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_long_call_with_dynamic_block_and_len_512_does_not_narrow_to_4k() {
+        let mut words = vec![NOP; 8];
+        let helper = VA_START;
+        let status_vram = VA_START + (words.len() as u32) * 4;
+        words.extend(synthetic_eep_status(helper));
+        words.extend(synthetic_probe_16k(helper, status_vram, helper));
+        let long_vram = append_eep_rw_and_long(&mut words, status_vram);
+        // Caller loads `$a1` dynamically (unknown starting block) and passes fixed `len = 512`.
+        words.extend([
+            addiu(29, 29, -32),
+            sw(31, 20, 29),
+            lw(5, 0, 4),
+            jal(long_vram),
+            addiu(7, 0, 512),
+            lw(31, 20, 29),
+            JR_RA,
+            addiu(29, 29, 32),
+        ]);
+        let result = infer_cartridge_save_chip(&words, VA_START, &[]);
+        assert_eq!(result.chip, InferredCartridgeSave::Eeprom16k);
+        assert_eq!(
+            result.provenance,
+            SaveChipInferenceProvenance::Eeprom16kSdkDefault
+        );
+    }
+
+    #[test]
+    fn unresolved_512_wrapper_with_forwarded_block_blocks_4k_narrowing_beside_512_transfer() {
+        for use_div8 in [false, true] {
+            let mut words = vec![NOP; 8];
+            let helper = VA_START;
+            let status_vram = VA_START + (words.len() as u32) * 4;
+            words.extend(synthetic_eep_status(helper));
+            words.extend(synthetic_probe_16k(helper, status_vram, helper));
+            let long_vram = append_eep_rw_and_long(&mut words, status_vram);
+
+            // One statically bounded transfer ending at 512 (`block=0, len=512`).
+            words.extend([
+                addiu(29, 29, -32),
+                sw(31, 20, 29),
+                addiu(5, 0, 0),
+                jal(long_vram),
+                addiu(7, 0, 512),
+                lw(31, 20, 29),
+                JR_RA,
+                addiu(29, 29, 32),
+            ]);
+
+            // Plus an unresolved (no boot-bank caller) wrapper with fixed `len=512`
+            // and forwarded starting block (`DirectParam` or `Div8Param`).
+            let sra_a1_a0_3 = (4u32 << 16) | (5u32 << 11) | (3u32 << 6) | 0x03;
+            words.push(addiu(29, 29, -32));
+            words.push(sw(31, 20, 29));
+            if use_div8 {
+                words.push(sra_a1_a0_3);
+            } else {
+                words.push(addu(5, 4, 0));
+            }
+            words.extend([
+                jal(long_vram),
+                addiu(7, 0, 512),
+                lw(31, 20, 29),
+                JR_RA,
+                addiu(29, 29, 32),
+            ]);
+
+            let result = infer_cartridge_save_chip(&words, VA_START, &[]);
+            assert_eq!(
+                result.chip,
+                InferredCartridgeSave::Eeprom16k,
+                "use_div8={use_div8}"
+            );
+            assert_eq!(
+                result.provenance,
+                SaveChipInferenceProvenance::Eeprom16kSdkDefault,
+                "use_div8={use_div8}"
+            );
+        }
+    }
+
+    #[test]
+    fn dual_size_eeprom_probe_with_called_sram_pi_handle_infers_sram() {
+        let mut words = vec![NOP; 8];
+        let helper = VA_START;
+        let status_vram = VA_START + (words.len() as u32) * 4;
+        words.extend(synthetic_eep_status(helper));
+        let probe_vram = VA_START + (words.len() as u32) * 4;
+        words.extend(synthetic_probe_16k(helper, status_vram, helper));
+        // Generic dual-size EEPROM probe caller handling both 4K (1 -> 512) and 16K (2 -> 2048).
+        words.extend([
+            addiu(29, 29, -32),
+            sw(31, 20, 29),
+            jal(probe_vram),
+            NOP,
+            addiu(1, 0, 1),
+            beq(2, 1, 3),
+            addiu(1, 0, 2),
+            beq(2, 1, 3),
+            NOP,
+            addiu(8, 0, 512),
+            addiu(9, 0, 2048),
+            lw(31, 20, 29),
+            JR_RA,
+            addiu(29, 29, 32),
+        ]);
+        // Called SRAM PI handle initializer.
+        let sram_vram = VA_START + (words.len() as u32) * 4;
+        words.extend([
+            addiu(29, 29, -24),
+            lui(8, 0xa800),
+            sw(8, 12, 4),
+            addiu(9, 0, 5),
+            sb(9, 4, 4),
+            sb(9, 5, 4),
+            addiu(10, 0, 0x0d),
+            sb(10, 6, 4),
+            addiu(11, 0, 2),
+            sb(11, 7, 4),
+            addiu(12, 0, 0x0c),
+            sb(12, 8, 4),
+            addiu(13, 0, 1),
+            sb(13, 9, 4),
+            JR_RA,
+            addiu(29, 29, 24),
+        ]);
+        words.extend([
+            addiu(29, 29, -24),
+            sw(31, 20, 29),
+            jal(sram_vram),
+            NOP,
+            lw(31, 20, 29),
+            JR_RA,
+            addiu(29, 29, 24),
+        ]);
+        let result = infer_cartridge_save_chip(&words, VA_START, &[]);
+        assert_eq!(result.chip, InferredCartridgeSave::SramBanked);
+        assert_eq!(result.provenance, SaveChipInferenceProvenance::SramPiHandle);
     }
 }
