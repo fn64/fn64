@@ -202,6 +202,9 @@ pub enum MaterializationEvaluatorV1 {
     /// Single RNC method 1 stream (`RNC\x01`, 18-byte header, both CRC-16s checked).
     #[serde(rename = "rnc_method1_v1")]
     RncMethod1V1,
+    /// Exact byte copy of a physical ROM interval `[rom_start, rom_end)` (`cursor == 0`).
+    #[serde(rename = "raw_physical_rom_copy_v1")]
+    RawPhysicalRomCopyV1,
     /// Deterministic two-run guest-CPU boot capture under `instruction_budget`,
     /// extracting `[physical_start, physical_start + byte_len)` for
     /// `generation` from RDRAM.
@@ -331,6 +334,9 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
         }
         MaterializationEvaluatorV1::RncMethod1V1 => {
             hasher.update([9]);
+        }
+        MaterializationEvaluatorV1::RawPhysicalRomCopyV1 => {
+            hasher.update([12]);
         }
         MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
             instruction_budget,

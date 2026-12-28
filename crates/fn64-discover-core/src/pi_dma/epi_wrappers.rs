@@ -191,10 +191,20 @@ pub fn discover_proven_cart_handles(
             if let Some(base) = consts[rs(word) as usize] {
                 let addr = base.wrapping_add(i32::from(imm(word)) as u32);
                 if let Some(pa) = direct_mapped_physical_address(addr) {
-                    let store_end = pa.saturating_add(8);
+                    let (store_start, store_end) = match opcode {
+                        0x28 => (pa, pa.saturating_add(1)),
+                        0x29 => (pa, pa.saturating_add(2)),
+                        0x2b | 0x38 | 0x39 | 0x3a => (pa, pa.saturating_add(4)),
+                        0x2a | 0x2e => (pa & !3, (pa & !3).saturating_add(4)),
+                        0x2c | 0x2d => (pa & !7, (pa & !7).saturating_add(8)),
+                        _ => (pa, pa.saturating_add(8)),
+                    };
                     for (&slot_pa, (_, allowed_indices)) in &candidate_slots {
                         let slot_end = slot_pa + 4;
-                        if pa < slot_end && slot_pa < store_end && !allowed_indices.contains(&idx) {
+                        if store_start < slot_end
+                            && slot_pa < store_end
+                            && !allowed_indices.contains(&idx)
+                        {
                             rejected_phys.insert(slot_pa);
                         }
                     }
@@ -203,10 +213,14 @@ pub fn discover_proven_cart_handles(
         }
         step_const_regs(consts, word);
         if matches!(opcode, 0x09 | 0x0d | 0x19) {
-            if let Some(addr) = consts[rt(word) as usize] {
+            let dst = rt(word);
+            if let Some(addr) = consts[dst as usize] {
                 if let Some(pa) = direct_mapped_physical_address(addr) {
                     for &slot_pa in candidate_slots.keys() {
-                        if pa >= slot_pa && pa < slot_pa + 4 {
+                        if pa >= slot_pa
+                            && pa < slot_pa + 4
+                            && !is_hoisted_readonly_slot_pointer(boot_words, boot_va_start, idx, dst)
+                        {
                             rejected_phys.insert(slot_pa);
                         }
                     }
@@ -295,6 +309,222 @@ pub fn discover_proven_cart_handles(
         }
     }
     proven
+}
+
+fn reads_gpr(word: u32, reg: u8) -> bool {
+    if reg == 0 {
+        return false;
+    }
+    match op(word) {
+        0x00 => match word & 0x3f {
+            0x00 | 0x02 | 0x03 | 0x38 | 0x3a | 0x3b | 0x3c | 0x3e | 0x3f => rt(word) == reg,
+            0x0c | 0x0d | 0x0f | 0x10 | 0x12 => false,
+            0x08 | 0x09 | 0x11 | 0x13 => rs(word) == reg,
+            _ => rs(word) == reg || rt(word) == reg,
+        },
+        0x01 => rs(word) == reg,
+        0x02 | 0x03 | 0x0f => false,
+        0x04 | 0x05 | 0x14 | 0x15 => rs(word) == reg || rt(word) == reg,
+        0x06 | 0x07 | 0x16 | 0x17 => rs(word) == reg,
+        0x08..=0x0e | 0x18..=0x1b => rs(word) == reg,
+        0x10..=0x12 => match rs(word) {
+            0 | 1 | 2 => false,
+            4 | 5 | 6 => rt(word) == reg,
+            _ => rs(word) == reg || rt(word) == reg,
+        },
+        0x20 | 0x21 | 0x23 | 0x24 | 0x25 | 0x27 | 0x2f | 0x30 | 0x31 | 0x34 | 0x35 | 0x37 => {
+            rs(word) == reg
+        }
+        0x22 | 0x26 | 0x28..=0x2e | 0x38..=0x3f => rs(word) == reg || rt(word) == reg,
+        _ => true,
+    }
+}
+
+/// Prove that a hoisted callee-saved register (`$s0..$s7`) initialized to a
+/// candidate `gCartHandle` slot address is used strictly as the base of plain
+/// load instructions until unconditionally killed/restored on every reachable
+/// path inside a bounded local function window (zero stores, zero copies, zero
+/// escapes across `jr $ra` or indirect jumps).
+fn is_hoisted_readonly_slot_pointer(
+    boot_words: &[u32],
+    boot_va_start: u32,
+    def_idx: usize,
+    reg: u8,
+) -> bool {
+    const MAX_HOIST_WINDOW: usize = 160;
+    if !(16..=23).contains(&reg) {
+        return false;
+    }
+    if def_idx > 0 && !matches!(classify_control(boot_words[def_idx - 1]), ControlOp::Plain) {
+        return false;
+    }
+    let min_idx = def_idx + 1;
+    let max_idx = (def_idx + MAX_HOIST_WINDOW).min(boot_words.len());
+    if min_idx >= max_idx {
+        return false;
+    }
+
+    let check_word = |word: u32| -> Result<bool, ()> {
+        if matches!(op(word), 0x20 | 0x21 | 0x23 | 0x24 | 0x25 | 0x27) {
+            return Ok(rt(word) == reg);
+        }
+        if reads_gpr(word, reg) {
+            return Err(());
+        }
+        Ok(written_gpr(word) == Some(reg))
+    };
+
+    let branch_target_idx = |pc_idx: usize, offset_words: i32| -> Option<usize> {
+        let target = (pc_idx as isize + 1).checked_add(offset_words as isize)?;
+        let idx = usize::try_from(target).ok()?;
+        (min_idx..max_idx).contains(&idx).then_some(idx)
+    };
+
+    let mut visited = BTreeSet::new();
+    let mut worklist = vec![min_idx];
+    while let Some(pc_idx) = worklist.pop() {
+        if !(min_idx..max_idx).contains(&pc_idx) {
+            return false;
+        }
+        if !visited.insert(pc_idx) {
+            continue;
+        }
+        let word = boot_words[pc_idx];
+        match classify_control(word) {
+            ControlOp::Plain => {
+                let Ok(killed) = check_word(word) else {
+                    return false;
+                };
+                if !killed {
+                    worklist.push(pc_idx + 1);
+                }
+            }
+            ControlOp::Jal { .. } => {
+                let Some(&delay) = boot_words.get(pc_idx + 1) else {
+                    return false;
+                };
+                if !matches!(classify_control(delay), ControlOp::Plain) {
+                    return false;
+                }
+                let Ok(killed) = check_word(delay) else {
+                    return false;
+                };
+                if !killed {
+                    worklist.push(pc_idx + 2);
+                }
+            }
+            ControlOp::Branch { .. } | ControlOp::BranchLikely { .. } => {
+                if reads_gpr(word, reg) {
+                    return false;
+                }
+                let Some(&delay) = boot_words.get(pc_idx + 1) else {
+                    return false;
+                };
+                if !matches!(classify_control(delay), ControlOp::Plain) {
+                    return false;
+                }
+                let Some(target) = branch_target_idx(pc_idx, i32::from(imm(word))) else {
+                    return false;
+                };
+                let Ok(killed_in_delay) = check_word(delay) else {
+                    return false;
+                };
+                if matches!(classify_control(word), ControlOp::BranchLikely { .. }) {
+                    if !killed_in_delay {
+                        worklist.push(target);
+                    }
+                    worklist.push(pc_idx + 2);
+                } else if !killed_in_delay {
+                    worklist.push(target);
+                    worklist.push(pc_idx + 2);
+                }
+            }
+            ControlOp::UntakenBranch { likely, .. } => {
+                if reads_gpr(word, reg) {
+                    return false;
+                }
+                let Some(&delay) = boot_words.get(pc_idx + 1) else {
+                    return false;
+                };
+                if !matches!(classify_control(delay), ControlOp::Plain) {
+                    return false;
+                }
+                if likely {
+                    worklist.push(pc_idx + 2);
+                } else {
+                    let Ok(killed_in_delay) = check_word(delay) else {
+                        return false;
+                    };
+                    if !killed_in_delay {
+                        worklist.push(pc_idx + 2);
+                    }
+                }
+            }
+            ControlOp::UnconditionalBranch { .. } => {
+                let Some(&delay) = boot_words.get(pc_idx + 1) else {
+                    return false;
+                };
+                if !matches!(classify_control(delay), ControlOp::Plain) {
+                    return false;
+                }
+                let Ok(killed_in_delay) = check_word(delay) else {
+                    return false;
+                };
+                if !killed_in_delay {
+                    let Some(target) = branch_target_idx(pc_idx, i32::from(imm(word))) else {
+                        return false;
+                    };
+                    worklist.push(target);
+                }
+            }
+            ControlOp::J { target } => {
+                let Some(&delay) = boot_words.get(pc_idx + 1) else {
+                    return false;
+                };
+                if !matches!(classify_control(delay), ControlOp::Plain) {
+                    return false;
+                }
+                let Ok(killed_in_delay) = check_word(delay) else {
+                    return false;
+                };
+                if !killed_in_delay {
+                    let pc = boot_va_start.wrapping_add((pc_idx as u32).wrapping_mul(4));
+                    let target_va = crate::cfg::region_target(pc, target);
+                    let Some(delta) = target_va.checked_sub(boot_va_start) else {
+                        return false;
+                    };
+                    if !delta.is_multiple_of(4) {
+                        return false;
+                    }
+                    let target_idx = (delta / 4) as usize;
+                    if !(min_idx..max_idx).contains(&target_idx) {
+                        return false;
+                    }
+                    worklist.push(target_idx);
+                }
+            }
+            ControlOp::Jr { rs: 31 } => {
+                let Some(&delay) = boot_words.get(pc_idx + 1) else {
+                    return false;
+                };
+                if !matches!(classify_control(delay), ControlOp::Plain) {
+                    return false;
+                }
+                let Ok(killed_in_delay) = check_word(delay) else {
+                    return false;
+                };
+                if !killed_in_delay {
+                    return false;
+                }
+            }
+            ControlOp::Jr { .. }
+            | ControlOp::Jalr { .. }
+            | ControlOp::Trap
+            | ControlOp::Eret
+            | ControlOp::Invalid { .. } => return false,
+        }
+    }
+    true
 }
 
 fn step_const_regs(consts: &mut [Option<u32>; 32], word: u32) {

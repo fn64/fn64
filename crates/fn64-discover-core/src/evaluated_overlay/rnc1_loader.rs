@@ -1692,7 +1692,7 @@ impl<'a> GuestRnc1DecoderVerifier<'a> {
 /// mutable `.data` (included in physical replacement invalidation without
 /// retiring activation on data writes). Falls back to the full aligned image
 /// when no `jr $ra` exists (e.g. compact synthetic leaf overlays).
-fn compute_single_blob_text_end(start: u32, decoded_bytes: &[u8]) -> Option<u32> {
+pub(super) fn compute_single_blob_text_end(start: u32, decoded_bytes: &[u8]) -> Option<u32> {
     let aligned_len = align_down_4(u32::try_from(decoded_bytes.len()).ok()?);
     if aligned_len < 4 {
         return None;

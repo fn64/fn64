@@ -654,21 +654,19 @@ pub fn build_generation_topology_with_evaluated_overlays_v1(
                 index: overlays.len() + captured_banks.len() + index,
             });
         }
+        let captures_disjoint = captured_banks.iter().all(|bank| {
+            bank.va_end
+                .checked_sub(bank.va_start)
+                .and_then(|len| bank.physical_start.checked_add(len))
+                .is_some_and(|cap_end| span.end <= bank.physical_start || cap_end <= span.start)
+        });
         let caller_ok = if stage.caller == resident_bank {
-            let captures_disjoint = captured_banks.iter().all(|bank| {
-                bank.va_end
-                    .checked_sub(bank.va_start)
-                    .and_then(|len| bank.physical_start.checked_add(len))
-                    .is_some_and(|cap_end| span.end <= bank.physical_start || cap_end <= span.start)
-            });
             resident.loaded_sha256 == stage.caller_digest && captures_disjoint
-        } else if let [caller] = captured_banks {
-            caller.bank == stage.caller
-                && caller.bytes_sha256 == stage.caller_digest
-                && caller.va_end == stage.start
-                && caller.physical_start + caller.bytes.len() as u32 <= span.start
         } else {
-            false
+            captures_disjoint
+                && captured_banks.iter().any(|caller| {
+                    caller.bank == stage.caller && caller.bytes_sha256 == stage.caller_digest
+                })
         };
         if !caller_ok
             || !overlays.is_empty()
@@ -1555,7 +1553,10 @@ fn verify_catalog_bound_exact_transfer_prevalidated_v1(
     if targets_evaluated {
         let mut members = Vec::new();
         for stage in &topology.evaluated {
-            if request.target_pc < stage.start || request.target_pc >= stage.text_end {
+            if request.target_pc < stage.start
+                || request.target_pc >= stage.text_end
+                || evaluated_target_is_delay_slot(stage, request.target_pc)
+            {
                 continue;
             }
             if source.role != CatalogGenerationRoleV1::BootCapture

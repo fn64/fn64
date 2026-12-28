@@ -1099,7 +1099,7 @@ fn is_control_transfer(word: u32) -> bool {
     }
 }
 
-fn direct_jal_target(word: u32, pc: VirtualAddress) -> Option<u32> {
+pub(crate) fn direct_jal_target(word: u32, pc: VirtualAddress) -> Option<u32> {
     (word >> 26 == 0x03)
         .then(|| ((pc.get().wrapping_add(4)) & 0xf000_0000) | ((word & 0x03ff_ffff) << 2))
 }

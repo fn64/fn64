@@ -36,6 +36,7 @@ use fn64_cpu_runtime::{
     TranslatedInstructionAddress, RDRAM_LEN,
 };
 use fn64_runtime::pi_blocks::PiBlocks;
+use fn64_runtime::rom::{fill_open_bus_dma, PI_DOM1_ADDR3_BASE};
 use fn64_abi::{BootCaptureDom2, BootDeviceProfile};
 use fn64_runtime::{
     Cycles, DmaDirection, Ipl3Build, IplBootGlobals, PiDomainTiming, RcpPiTiming, TvType,
@@ -2388,26 +2389,39 @@ struct RomOffset(u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Dom2Offset(u32);
 
+/// Byte offset into the PI Domain 1 Address 3 window (`0x1fd0_0000..0x8000_0000`,
+/// public N64 Programming Manual §27.1; absent on retail cartridges, returning
+/// AD16 open bus).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Dom1Addr3Offset(u32);
+
 /// The device a PI bus address selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PiBusTarget {
     CartRom(RomOffset),
     Dom2Save(Dom2Offset),
+    Dom1Addr3(Dom1Addr3Offset),
 }
 
 const PI_SAVE_WINDOW: std::ops::Range<u32> = 0x0800_0000..0x1000_0000;
 const PI_ROM_WINDOW: std::ops::Range<u32> = 0x1000_0000..0x1fc0_0000;
+const PI_DOM1_ADDR3_WINDOW: std::ops::Range<u32> = PI_DOM1_ADDR3_BASE..0x8000_0000;
 
 impl PiBusTarget {
     /// Decode a PI bus address: the raw `PI_CART_ADDR` latch, or the physical
     /// address a CPU access translated to. The bus has no 29-bit mirrors, so a
-    /// latch holding a KSEG address selects nothing, as on the live path.
-    /// `None` is a window this capture models neither ROM nor save behind.
+    /// latch holding a KSEG address selects nothing and never aliases ROM or
+    /// save. `None` is a window this capture refuses (including PIF space and
+    /// raw addresses at or above `0x8000_0000`).
     fn decode(address: u32) -> Option<Self> {
         if PI_SAVE_WINDOW.contains(&address) {
             Some(Self::Dom2Save(Dom2Offset(address - PI_SAVE_WINDOW.start)))
         } else if PI_ROM_WINDOW.contains(&address) {
             Some(Self::CartRom(RomOffset(address - PI_ROM_WINDOW.start)))
+        } else if PI_DOM1_ADDR3_WINDOW.contains(&address) {
+            Some(Self::Dom1Addr3(Dom1Addr3Offset(
+                address - PI_DOM1_ADDR3_WINDOW.start,
+            )))
         } else {
             None
         }
@@ -2420,6 +2434,7 @@ impl PiBusTarget {
         let window = match target {
             Self::CartRom(_) => PI_ROM_WINDOW,
             Self::Dom2Save(_) => PI_SAVE_WINDOW,
+            Self::Dom1Addr3(_) => PI_DOM1_ADDR3_WINDOW,
         };
         address
             .checked_add(len)
@@ -2903,15 +2918,16 @@ impl CaptureThreadState {
                     .with_dom2(|dom2, now| Ok(dom2.read_word(now, offset.0)))
                     .ok();
             }
+            Some(PiBusTarget::Dom1Addr3(_)) => {
+                // Absent PI_DOM1_ADDR3 (IS-Viewer / devkit): AD16 open-bus
+                // repeated-halfword programmed read.
+                return Some(pi_open_bus_word(low));
+            }
             None => {}
         }
         if (0x1fc0_07c0..0x1fc0_0800).contains(&phys) {
             let idx = ((phys - 0x1fc0_07c0) >> 2) as usize;
             return Some(u32::from_be_bytes(self.pif_ram.as_chunks::<4>().0[idx]));
-        }
-        if (0x1fd0_0000..=0x1fff_ffff).contains(&phys) {
-            // Absent PI_DOM1_ADDR3 (IS-Viewer / devkit): AD16 open-bus.
-            return Some(pi_open_bus_word(low));
         }
         if (0x0500_0000..0x0600_0000).contains(&phys) {
             // Absent N64DD ASIC (PI_DOM2_ADDR1): AD16 open-bus leaves bits 23:16 nonzero.
@@ -4400,8 +4416,6 @@ fn apply_synchronous_pi_dma(
         dram_phys: dma.dram_phys,
         len: dma.len,
     };
-    let target =
-        PiBusTarget::decode_transfer(dma.cart_addr, dma.len).ok_or_else(out_of_bounds)?;
     let save_access = |access: &mut dyn FnMut(
         &mut BootCaptureDom2,
         Cycles,
@@ -4416,6 +4430,8 @@ fn apply_synchronous_pi_dma(
             .map_err(|detail| BootCaptureError::SaveDeviceRefused { detail })
     };
     if dma.direction == DmaDirection::FromRdram {
+        let target =
+            PiBusTarget::decode_transfer(dma.cart_addr, dma.len).ok_or_else(out_of_bounds)?;
         let PiBusTarget::Dom2Save(offset) = target else {
             return Err(out_of_bounds());
         };
@@ -4434,6 +4450,8 @@ fn apply_synchronous_pi_dma(
     if dram_end > MAX_BOOT_CAPTURE_RDRAM_BYTES {
         return Err(out_of_bounds());
     }
+    let target =
+        PiBusTarget::decode_transfer(dma.cart_addr, blocks.fetched()).ok_or_else(out_of_bounds)?;
     let fetched = match target {
         PiBusTarget::CartRom(RomOffset(start)) => {
             let end = start.checked_add(blocks.fetched()).ok_or_else(out_of_bounds)?;
@@ -4446,6 +4464,11 @@ fn apply_synchronous_pi_dma(
         PiBusTarget::Dom2Save(offset) => {
             let mut buf = vec![0; blocks.fetched() as usize];
             save_access(&mut |dom2, now| dom2.read_dma(now, offset.0, &mut buf))?;
+            std::borrow::Cow::Owned(buf)
+        }
+        PiBusTarget::Dom1Addr3(Dom1Addr3Offset(offset)) => {
+            let mut buf = vec![0; blocks.fetched() as usize];
+            fill_open_bus_dma(PI_DOM1_ADDR3_BASE.wrapping_add(offset), &mut buf);
             std::borrow::Cow::Owned(buf)
         }
     };
@@ -13011,5 +13034,582 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dom1_addr3_open_bus_pi_dma_returns_ad16_pattern_advances_addresses_and_sets_pi_intr() {
+        const CART_START: u32 = 0x1fff_e000;
+        const DRAM_START: u32 = 0x000d_acc0;
+        const LEN: u32 = 0x80;
+
+        // Direct unit check on apply_synchronous_pi_dma.
+        let mut storage = vec![0u8; MAX_BOOT_CAPTURE_RDRAM_BYTES as usize];
+        let mut mem = Rdram::new(&mut storage);
+        let dma = PendingPiDma {
+            dram_phys: DRAM_START,
+            cart_addr: CART_START,
+            len: LEN,
+            direction: DmaDirection::ToRdram,
+        };
+        let blocks = apply_synchronous_pi_dma(&[], &mut mem, dma)
+            .expect("Domain-1 Address-3 ToRdram DMA must succeed")
+            .expect("ToRdram DMA must return PiBlocks");
+        assert_eq!(blocks.fetched(), LEN);
+        assert_eq!(blocks.dram_end(), DRAM_START + LEN);
+        let raw = mem.as_mut_slice();
+        for idx in 0..(LEN / 2) {
+            let addr = (DRAM_START + idx * 2) as usize;
+            let expected = (0xe000u16.wrapping_add((idx * 2) as u16)).to_be_bytes();
+            assert_eq!(
+                [raw[addr ^ 3], raw[(addr + 1) ^ 3]],
+                expected,
+                "halfword mismatch at offset {:#x}",
+                idx * 2
+            );
+        }
+
+        // End-to-end boot-capture check: verify exact AD16 pattern, address
+        // advancement, and MI_INTR_PI latching inside the captured guest run.
+        let load_imm = |reg: u32, val: u32| -> [u32; 2] {
+            [
+                0x3c00_0000 | (reg << 16) | (val >> 16),
+                0x3400_0000 | (reg << 21) | (reg << 16) | (val & 0xffff),
+            ]
+        };
+        let mut boot = Vec::<u32>::new();
+        let mut fail_branches = Vec::<usize>::new();
+        let emit_bne_fail = |boot: &mut Vec<u32>, patches: &mut Vec<usize>, rs: u32, rt: u32| {
+            patches.push(boot.len());
+            boot.push(0x1400_0000 | (rs << 21) | (rt << 16)); // bne rs, rt, fail (patched)
+            boot.push(0x0000_0000); // nop
+        };
+
+        // Clear any prior PI interrupt, then run PI_WR_LEN from 0x1fffe000 -> 0xdacc0, len 0x80.
+        boot.extend_from_slice(&[
+            0x3c08_a460, // lui $t0, 0xa460
+            0x2409_0002, // addiu $t1, $zero, 2 (PI_CLR_INTR)
+            0xad09_0010, // sw $t1, 0x10($t0)
+        ]);
+        boot.extend(pi_transfer(DRAM_START, CART_START, LEN, PI_WR_LEN));
+
+        // Verify PI_DRAM_ADDR == 0x000d_ad40 and PI_CART_ADDR == 0x1fff_e080.
+        boot.push(0x8d0a_0000); // lw $t2, 0x00($t0) (PI_DRAM_ADDR)
+        boot.extend_from_slice(&load_imm(11, DRAM_START + LEN)); // $t3
+        emit_bne_fail(&mut boot, &mut fail_branches, 10, 11);
+
+        boot.push(0x8d0a_0004); // lw $t2, 0x04($t0) (PI_CART_ADDR)
+        boot.extend_from_slice(&load_imm(11, CART_START + LEN)); // $t3
+        emit_bne_fail(&mut boot, &mut fail_branches, 10, 11);
+
+        // Verify MI_INTR & MI_INTR_PI (0x10) == 0x10.
+        boot.extend_from_slice(&[
+            0x3c08_a430, // lui $t0, 0xa430
+            0x8d0a_0008, // lw  $t2, 0x08($t0) (MI_INTR)
+            0x314a_0010, // andi $t2, $t2, 0x0010
+            0x240b_0010, // addiu $t3, $zero, 0x0010
+        ]);
+        emit_bne_fail(&mut boot, &mut fail_branches, 10, 11);
+
+        // Verify all 32 words at [0x800d_acc0, 0x800d_ad40) equal e000e002, e004e006, ..., e07ce07e.
+        boot.extend_from_slice(&load_imm(10, 0x8000_0000 | DRAM_START)); // $t2 = ptr
+        boot.extend_from_slice(&load_imm(11, 0x8000_0000 | (DRAM_START + LEN))); // $t3 = end
+        boot.extend_from_slice(&load_imm(12, 0xe000_e002)); // $t4 = expected word
+        boot.extend_from_slice(&load_imm(13, 0x0004_0004)); // $t5 = word step
+        let loop_idx = boot.len();
+        boot.push(0x8d4e_0000); // lw $t6, 0($t2)
+        emit_bne_fail(&mut boot, &mut fail_branches, 14, 12);
+        boot.push(0x254a_0004); // addiu $t2, $t2, 4
+        boot.push(0x018d_6021); // addu $t4, $t4, $t5
+        let back_offset = (loop_idx as i32 - (boot.len() as i32 + 1)) as u16;
+        boot.push(0x154b_0000 | u32::from(back_offset)); // bne $t2, $t3, loop
+        boot.push(0x0000_0000); // nop
+
+        // All assertions passed: DMA and enter RETURNING_PAYLOAD so capture materializes a bank.
+        boot.extend_from_slice(&PAYLOAD_DMA);
+        boot.extend_from_slice(&ENTER_PAYLOAD);
+
+        let fail_idx = boot.len();
+        boot.extend_from_slice(&[0x03e0_0008, 0x0000_0000]); // jr $ra; nop
+        for patch_idx in fail_branches {
+            let rel = (fail_idx as i32 - (patch_idx as i32 + 1)) as u16;
+            boot[patch_idx] |= u32::from(rel);
+        }
+
+        let rom = rom_with_boot_and_payload(&boot, &RETURNING_PAYLOAD);
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .expect("Domain-1 Address-3 open-bus PI DMA guest checks must capture cleanly");
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].va_start, 0x8020_0000);
+    }
+
+    #[test]
+    fn dom1_addr3_open_bus_dma_wraps_low_halfword_while_programmed_reads_repeat_halfword() {
+        let load_imm = |reg: u32, val: u32| -> [u32; 2] {
+            [
+                0x3c00_0000 | (reg << 16) | (val >> 16),
+                0x3400_0000 | (reg << 21) | (reg << 16) | (val & 0xffff),
+            ]
+        };
+        let mut boot = Vec::<u32>::new();
+        let mut fail_branches = Vec::<usize>::new();
+        let emit_bne_fail = |boot: &mut Vec<u32>, patches: &mut Vec<usize>, rs: u32, rt: u32| {
+            patches.push(boot.len());
+            boot.push(0x1400_0000 | (rs << 21) | (rt << 16));
+            boot.push(0x0000_0000);
+        };
+
+        // 1. DMA crossing 0x1fff_fffc -> 0x2000_0004 (fffc fffe 0000 0002).
+        boot.extend(pi_transfer(0x000d_ad00, 0x1fff_fffc, 8, PI_WR_LEN));
+        boot.push(0x8d0a_0004); // lw $t2, 4($t0) (PI_CART_ADDR)
+        boot.extend_from_slice(&load_imm(11, 0x2000_0004));
+        emit_bne_fail(&mut boot, &mut fail_branches, 10, 11);
+
+        boot.extend_from_slice(&load_imm(12, 0x800d_ad00));
+        boot.push(0x8d8a_0000); // lw $t2, 0($t4)
+        boot.extend_from_slice(&load_imm(11, 0xfffc_fffe));
+        emit_bne_fail(&mut boot, &mut fail_branches, 10, 11);
+
+        boot.push(0x8d8a_0004); // lw $t2, 4($t4)
+        boot.extend_from_slice(&load_imm(11, 0x0000_0002));
+        emit_bne_fail(&mut boot, &mut fail_branches, 10, 11);
+
+        // 2. DMA crossing an interior 64 KiB boundary 0x1fdf_fffc -> 0x1fe0_0004.
+        boot.extend(pi_transfer(0x000d_ad10, 0x1fdf_fffc, 8, PI_WR_LEN));
+        boot.extend_from_slice(&load_imm(12, 0x800d_ad10));
+        boot.push(0x8d8a_0000);
+        boot.extend_from_slice(&load_imm(11, 0xfffc_fffe));
+        emit_bne_fail(&mut boot, &mut fail_branches, 10, 11);
+        boot.push(0x8d8a_0004);
+        boot.extend_from_slice(&load_imm(11, 0x0000_0002));
+        emit_bne_fail(&mut boot, &mut fail_branches, 10, 11);
+
+        // 3. Programmed CPU reads from 0xbfff_fffc and 0xbfdf_fffc retain repeated-halfword
+        //    behavior (0xfffc_fffc), distinct from DMA's incrementing 0xfffc_fffe.
+        for addr in [0xbfff_fffcu32, 0xbfdf_fffc] {
+            boot.extend_from_slice(&load_imm(12, addr));
+            boot.push(0x8d8a_0000); // lw $t2, 0($t4)
+            boot.extend_from_slice(&load_imm(11, 0xfffc_fffc));
+            emit_bne_fail(&mut boot, &mut fail_branches, 10, 11);
+        }
+
+        boot.extend_from_slice(&PAYLOAD_DMA);
+        boot.extend_from_slice(&ENTER_PAYLOAD);
+
+        let fail_idx = boot.len();
+        boot.extend_from_slice(&[0x03e0_0008, 0x0000_0000]);
+        for patch_idx in fail_branches {
+            let rel = (fail_idx as i32 - (patch_idx as i32 + 1)) as u16;
+            boot[patch_idx] |= u32::from(rel);
+        }
+
+        let rom = rom_with_boot_and_payload(&boot, &RETURNING_PAYLOAD);
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(4_096),
+        )
+        .expect("low-halfword wrap and distinct programmed-read checks must pass");
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].va_start, 0x8020_0000);
+    }
+
+    #[test]
+    fn dom1_addr3_pi_dma_preserves_pif_cross_window_rdram_and_high_address_refusals() {
+        use PiBusTarget::Dom1Addr3;
+
+        // Decode checks: Domain-1 Address-3 covers 0x1fd0_0000..0x8000_0000 only;
+        // PIF space and raw high addresses never decode or mirror ROM/save.
+        assert_eq!(
+            PiBusTarget::decode(0x1fd0_0000),
+            Some(Dom1Addr3(Dom1Addr3Offset(0)))
+        );
+        assert_eq!(
+            PiBusTarget::decode(0x1fff_e000),
+            Some(Dom1Addr3(Dom1Addr3Offset(0x002f_e000)))
+        );
+        assert_eq!(
+            PiBusTarget::decode(0x7fff_fffe),
+            Some(Dom1Addr3(Dom1Addr3Offset(0x602f_fffe)))
+        );
+        for refused_addr in [
+            0x1fc0_0000u32,
+            0x1fc0_07c0,
+            0x1fcf_fffe,
+            0x8000_0000,
+            0xa801_0000,
+            0xb000_2000,
+        ] {
+            assert_eq!(
+                PiBusTarget::decode(refused_addr),
+                None,
+                "address {refused_addr:#x} must stay refused"
+            );
+        }
+
+        // Exact upper-edge transfer fits; crossing by even 1 byte (or odd length rounding past end) refuses.
+        assert!(PiBusTarget::decode_transfer(0x7fff_fffe, 2).is_some());
+        assert!(PiBusTarget::decode_transfer(0x7fff_fffe, 4).is_none());
+
+        let rom = vec![0xabu8; 0x10_0000];
+        let mut storage = vec![0u8; MAX_BOOT_CAPTURE_RDRAM_BYTES as usize];
+        let mut mem = Rdram::new(&mut storage);
+
+        // Valid upper-edge 2-byte transfer lands [0xff, 0xfe].
+        let ok = apply_synchronous_pi_dma(
+            &rom,
+            &mut mem,
+            PendingPiDma {
+                dram_phys: 0x0001_0000,
+                cart_addr: 0x7fff_fffe,
+                len: 2,
+                direction: DmaDirection::ToRdram,
+            },
+        )
+        .expect("upper-edge Domain-1 Address-3 transfer must fit")
+        .unwrap();
+        assert_eq!(ok.fetched(), 2);
+        let raw = mem.as_mut_slice();
+        assert_eq!([raw[0x0001_0000 ^ 3], raw[0x0001_0001 ^ 3]], [0xff, 0xfe]);
+
+        // Every disallowed case must fail closed with InvalidPiDma.
+        for (cart_addr, dram_phys, len, direction, label) in [
+            // PIF space
+            (0x1fc0_0000u32, 0x0001_0000u32, 4u32, DmaDirection::ToRdram, "PIF ROM"),
+            (0x1fc0_07c0, 0x0001_0000, 4, DmaDirection::ToRdram, "PIF RAM"),
+            // Ranges crossing save/ROM/PIF/Dom1Addr3 boundaries
+            (0x0fff_fffe, 0x0001_0000, 4, DmaDirection::ToRdram, "save->ROM"),
+            (0x1fbf_fffe, 0x0001_0000, 4, DmaDirection::ToRdram, "ROM->PIF"),
+            (0x1fcf_fffe, 0x0001_0000, 4, DmaDirection::ToRdram, "PIF->Dom1Addr3"),
+            (0x7fff_fffe, 0x0001_0000, 4, DmaDirection::ToRdram, "Dom1Addr3->high"),
+            (0x7fff_fffe, 0x0001_0000, 3, DmaDirection::ToRdram, "Dom1Addr3 odd-round->high"),
+            // Overflowing 8 MiB RDRAM
+            (
+                0x1fff_e000,
+                MAX_BOOT_CAPTURE_RDRAM_BYTES - 4,
+                8,
+                DmaDirection::ToRdram,
+                "RDRAM overflow",
+            ),
+            // Raw high addresses must never mirror ROM or save
+            (0x8000_0000, 0x0001_0000, 8, DmaDirection::ToRdram, "raw 0x8000_0000"),
+            (0xa801_0000, 0x0001_0000, 8, DmaDirection::ToRdram, "raw KSEG1 save alias"),
+            (0xb000_2000, 0x0001_0000, 8, DmaDirection::ToRdram, "raw KSEG1 ROM alias"),
+            // PI_RD_LEN (FromRdram) into Domain-1 Address-3 remains refused
+            (0x1fff_e000, 0x0001_0000, 8, DmaDirection::FromRdram, "FromRdram Dom1Addr3"),
+        ] {
+            let err = apply_synchronous_pi_dma(
+                &rom,
+                &mut mem,
+                PendingPiDma {
+                    dram_phys,
+                    cart_addr,
+                    len,
+                    direction,
+                },
+            )
+            .expect_err(label);
+            assert!(
+                matches!(err, BootCaptureError::InvalidPiDma { .. }),
+                "{label}: expected InvalidPiDma, got {err:?}"
+            );
+        }
+
+        // End-to-end PI_RD_LEN targeting 0x1fff_e000 faults loudly at MMIO write.
+        let mut rd_boot = pi_transfer(0x0001_0000, 0x1fff_e000, 8, PI_RD_LEN);
+        rd_boot.extend_from_slice(&[0x03e0_0008, 0x0000_0000]);
+        let rd_err = run_deterministic_boot_capture(
+            &rom_with_boot_and_payload(&rd_boot, &[]),
+            BootCaptureConfigV1::stop_at_first_launch(256),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(rd_err, BootCaptureError::ExecutionFault { .. }),
+            "expected ExecutionFault for PI_RD_LEN to Dom1Addr3, got {rd_err:?}"
+        );
+    }
+
+    #[test]
+    fn captured_caller_four_conditional_jals_into_shared_slot_resolves_with_four_generations() {
+        use crate::catalog_transfer_fixed_point::{
+            compose_catalog_bound_direct_transfer_fixed_point_with_boot_captures_v1,
+            CatalogTransferFixedPointLimitsV1,
+        };
+        use crate::dense_aot_pack::{build_dense_aot_pack_v1, DenseAotGenerationInput};
+        use crate::generation_topology::{
+            boot_capture_generation_id_v1, build_generation_topology_with_boot_captures_v1,
+        };
+        use crate::runtime_generation_catalog::build_backed_dense_generation_catalog_with_boot_captures_v1;
+        use fn64_cpu_runtime::GenerationLookupError;
+
+        const BOOT_START: u32 = 0x8000_0400;
+        const CALLER_VA: u32 = 0x800d_0000;
+        const CALLER_PA: u32 = 0x000d_0000;
+        const CALLER_ROM: usize = 0x2000;
+        const CALLER_LEN: u32 = 0x100;
+        const SLOT_VA: u32 = 0x802b_7000;
+        const SLOT_PA: u32 = 0x002b_7000;
+        const SLOT_LEN: u32 = 0x200;
+        const TARGETS: [u32; 4] = [0x802b_7000, 0x802b_71d4, 0x802b_71c8, 0x802b_71e8];
+        const IMAGE_ROMS: [usize; 4] = [0x3000, 0x3200, 0x3400, 0x3600];
+
+        // Captured caller at 0x800d_0000 dispatches on $a0 in {0,1,2,3} via 4
+        // conditional JALs into shared slot 0x802b_7000; $a0 >= 4 skips all 4.
+        let mut caller_words = vec![
+            0x03e0_8825u32, // or $s1, $ra, $zero
+        ];
+        for (idx, &target) in TARGETS.iter().enumerate() {
+            let jal_word = 0x0c00_0000 | ((target >> 2) & 0x03ff_ffff);
+            caller_words.extend_from_slice(&[
+                0x2409_0000 | (idx as u32), // addiu $t1, $zero, idx
+                0x1489_0003,                // bne $a0, $t1, +3 (skip jal + nop + nop)
+                0x0000_0000,                // nop
+                jal_word,                   // jal target
+                0x0000_0000,                // nop
+                0x0000_0000,                // nop
+            ]);
+        }
+        caller_words.extend_from_slice(&[
+            0x0220_f825, // or $ra, $s1, $zero
+            0x03e0_0008, // jr $ra
+            0x0000_0000, // nop
+        ]);
+
+        let build_rom = |materialize_all_four: bool| -> NormalizedRom {
+            let mut raw = vec![0u8; 0x4000];
+            put_u32(&mut raw, 0x00, 0x8037_1240);
+            put_u32(&mut raw, 0x08, BOOT_START);
+
+            let mut boot = vec![0x03e0_8025u32]; // or $s0, $ra, $zero
+            boot.extend(pi_transfer(
+                CALLER_PA,
+                0x1000_0000 + CALLER_ROM as u32,
+                CALLER_LEN,
+                PI_WR_LEN,
+            ));
+            let jal_caller = 0x0c00_0000 | ((CALLER_VA >> 2) & 0x03ff_ffff);
+            if materialize_all_four {
+                for (idx, &img_rom) in IMAGE_ROMS.iter().enumerate() {
+                    boot.extend(pi_transfer(
+                        SLOT_PA,
+                        0x1000_0000 + img_rom as u32,
+                        SLOT_LEN,
+                        PI_WR_LEN,
+                    ));
+                    boot.extend_from_slice(&[
+                        0x2404_0000 | (idx as u32), // addiu $a0, $zero, idx
+                        jal_caller,
+                        0x0000_0000,
+                    ]);
+                }
+            } else {
+                // Execute the captured caller with $a0 = 4 so the slot stays unloaded.
+                boot.extend_from_slice(&[
+                    0x2404_0004, // addiu $a0, $zero, 4
+                    jal_caller,
+                    0x0000_0000,
+                ]);
+            }
+            boot.extend_from_slice(&[
+                0x0200_f825, // or $ra, $s0, $zero
+                0x03e0_0008, // jr $ra
+                0x0000_0000, // nop
+            ]);
+            for (i, &w) in boot.iter().enumerate() {
+                put_u32(&mut raw, 0x1000 + i * 4, w);
+            }
+            for (i, &w) in caller_words.iter().enumerate() {
+                put_u32(&mut raw, CALLER_ROM + i * 4, w);
+            }
+            for (idx, (&img_rom, &target)) in IMAGE_ROMS.iter().zip(&TARGETS).enumerate() {
+                let offset = (target - SLOT_VA) as usize;
+                let ret_val = 0x11 * (idx as u32 + 1);
+                put_u32(&mut raw, img_rom + offset, returns(ret_val));
+                put_u32(&mut raw, img_rom + offset + 4, 0x03e0_0008); // jr $ra
+                put_u32(&mut raw, img_rom + offset + 8, 0x0000_0000); // nop
+                // Distinct trailing signature word so all 4 images differ cleanly.
+                put_u32(&mut raw, img_rom + (SLOT_LEN as usize - 4), 0x1234_0000 | (idx as u32 + 1));
+            }
+            normalize(&raw).unwrap()
+        };
+
+        // 1. Negative baseline: unloaded shared slot leaves all 4 conditional JALs unsupported.
+        let baseline_rom = build_rom(false);
+        let baseline_receipt = run_deterministic_boot_capture(
+            &baseline_rom,
+            BootCaptureConfigV1::stop_at_first_launch(8_192),
+        )
+        .expect("unloaded-slot caller capture must succeed");
+        assert_eq!(baseline_receipt.banks.len(), 1);
+        assert_eq!(baseline_receipt.banks[0].va_start, CALLER_VA);
+
+        let mut baseline_facts = crate::run_discovery_auto(&baseline_rom.bytes).unwrap().facts;
+        seed_synthetic_boot_bank_facts(&mut baseline_facts);
+        admit_boot_capture_receipt(&baseline_rom, &mut baseline_facts, &baseline_receipt).unwrap();
+        let boot_roots = [BOOT_START];
+        let baseline_composed = compose_materialized_banks_validated_v2_with_limits(
+            &baseline_rom,
+            &baseline_facts,
+            &[
+                MaterializedBankInput {
+                    bank: BOOT_BANK,
+                    va_start: BOOT_START,
+                    bytes: &baseline_rom.bytes[0x1000..0x2000],
+                    seed_roots: &boot_roots,
+                },
+                MaterializedBankInput {
+                    bank: &baseline_receipt.banks[0].bank,
+                    va_start: baseline_receipt.banks[0].va_start,
+                    bytes: &baseline_receipt.banks[0].bytes,
+                    seed_roots: &baseline_receipt.banks[0].seed_roots,
+                },
+            ],
+            MultiBankCompositionLimits::default(),
+        )
+        .unwrap();
+        let baseline_board = scoreboard(baseline_composed.snapshots());
+        assert_eq!(
+            baseline_board.unsupported, 4,
+            "4 conditional JALs into unloaded shared slot must report 4 unsupported destinations"
+        );
+        let unsupported_vas: BTreeSet<u32> =
+            classified_destinations(baseline_composed.snapshots())
+                .into_iter()
+                .filter(|d| d.reason == DestinationReason::OutsideAllMappings)
+                .map(|d| d.va)
+                .collect();
+        assert_eq!(unsupported_vas, TARGETS.into_iter().collect::<BTreeSet<_>>());
+
+        // 2. Positive resolution: materializing all 4 independently proven overlapping
+        //    generations into 0x802b_7000 achieves u=0 with generation-correct dispatch.
+        let full_rom = build_rom(true);
+        let full_receipt = run_deterministic_boot_capture(
+            &full_rom,
+            BootCaptureConfigV1::stop_at_first_launch(16_384),
+        )
+        .expect("four-generation shared-slot capture must succeed");
+        assert_eq!(full_receipt.banks.len(), 5);
+        assert_eq!(full_receipt.superseded_banks, 3);
+
+        let slot_banks: Vec<&BootCaptureBankV1> = full_receipt
+            .banks
+            .iter()
+            .filter(|b| b.va_start == SLOT_VA)
+            .collect();
+        assert_eq!(slot_banks.len(), 4);
+        for (gen, (&bank, &target)) in slot_banks.iter().zip(&TARGETS).enumerate() {
+            assert_eq!(bank.generation, gen as u32);
+            assert_eq!(bank.seed_roots, vec![target]);
+        }
+
+        let mut full_facts = crate::run_discovery_auto(&full_rom.bytes).unwrap().facts;
+        seed_synthetic_boot_bank_facts(&mut full_facts);
+        admit_boot_capture_receipt(&full_rom, &mut full_facts, &full_receipt).unwrap();
+
+        let dense_pack = build_dense_aot_pack_v1(
+            &full_rom,
+            &[DenseAotGenerationInput {
+                name: BOOT_BANK,
+                source_rom_start: 0x1000,
+                source_rom_end: 0x2000,
+                load_start: BOOT_START,
+                text_start: BOOT_START,
+                text_end: BOOT_START + 0x1000,
+                data_start: BOOT_START + 0x1000,
+                data_end: BOOT_START + 0x1000,
+                bss_start: BOOT_START + 0x1000,
+                bss_end: BOOT_START + 0x1000,
+            }],
+        )
+        .unwrap();
+        let topology = build_generation_topology_with_boot_captures_v1(
+            &full_rom,
+            &dense_pack,
+            BOOT_BANK,
+            b"fn64:test-dom1-four-gen:v1:",
+            &[],
+            &full_receipt.banks,
+        )
+        .unwrap();
+        let mut catalog = build_backed_dense_generation_catalog_with_boot_captures_v1(
+            &full_rom,
+            &dense_pack,
+            &topology,
+            &full_receipt.banks,
+        )
+        .unwrap();
+
+        let mut inputs = vec![MaterializedBankInput {
+            bank: BOOT_BANK,
+            va_start: BOOT_START,
+            bytes: &full_rom.bytes[0x1000..0x2000],
+            seed_roots: &boot_roots,
+        }];
+        for bank in &full_receipt.banks {
+            inputs.push(MaterializedBankInput {
+                bank: &bank.bank,
+                va_start: bank.va_start,
+                bytes: &bank.bytes,
+                seed_roots: &bank.seed_roots,
+            });
+        }
+
+        let fixed_point = compose_catalog_bound_direct_transfer_fixed_point_with_boot_captures_v1(
+            &full_rom,
+            &full_facts,
+            &inputs,
+            &dense_pack,
+            &topology,
+            &catalog,
+            &full_receipt.banks,
+            CatalogTransferFixedPointLimitsV1::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            scoreboard(fixed_point.validated().snapshots()).unsupported,
+            0,
+            "four materialized generations must close all 4 shared-slot JALs to u=0"
+        );
+
+        // Verify generation-correct dispatch on Rdram: unloaded slot fails closed,
+        // and each loaded image activates its exact distinct generation.
+        let mut storage = vec![0u8; RDRAM_LEN];
+        {
+            let mem = Rdram::new(&mut storage);
+            assert!(matches!(
+                catalog.activate_for_fetch(GuestPc::new(TARGETS[0]), &mem),
+                Err(GenerationLookupError::NoGenerationMatched { .. })
+            ));
+        }
+        let mut seen_generations = BTreeSet::new();
+        for (idx, (&bank, &target)) in slot_banks.iter().zip(&TARGETS).enumerate() {
+            if idx > 0 {
+                let retired = catalog
+                    .invalidate_physical_write(SLOT_PA, SLOT_PA + SLOT_LEN)
+                    .unwrap();
+                assert_eq!(retired.len(), 1);
+            }
+            for (i, &byte) in bank.bytes.iter().enumerate() {
+                storage[(SLOT_PA as usize + i) ^ 3] = byte;
+            }
+            let mem = Rdram::new(&mut storage);
+            let resolved = catalog
+                .activate_for_fetch(GuestPc::new(target), &mem)
+                .expect("loaded slot generation must activate cleanly");
+            assert_eq!(
+                resolved.generation.get(),
+                boot_capture_generation_id_v1(&full_rom.sha256, bank)
+            );
+            assert_eq!(
+                catalog.resolve_active(GuestPc::new(target)),
+                Ok(resolved.entry)
+            );
+            assert!(
+                seen_generations.insert(resolved.generation.get()),
+                "each of the 4 slot images must dispatch to a distinct generation"
+            );
+        }
+        assert_eq!(seen_generations.len(), 4);
     }
 }

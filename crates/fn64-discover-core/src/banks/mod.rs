@@ -1795,7 +1795,7 @@ fn decompress_yaz0(
     Ok(output)
 }
 
-mod boot_tail;
+pub(crate) mod boot_tail;
 pub use boot_tail::{
     validate_resident_boot_overwrites, validate_resident_boot_prefix_trim,
     validate_resident_boot_prefix_trim_with_overwrites, validate_static_boot_tail_trim,

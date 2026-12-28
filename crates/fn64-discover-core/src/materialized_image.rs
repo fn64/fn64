@@ -380,6 +380,61 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
                 source_backing_evidence: materialized.backing_evidence,
             });
         }
+        MaterializationEvaluatorV1::RawPhysicalRomCopyV1 => {
+            if source.rom_space != RomAddressSpace::Physical
+                || source_cursor != 0
+                || materialized.bytes.is_empty()
+            {
+                return Err(MaterializedImageErrorV1::SourceMaterialization {
+                    reason: format!(
+                        "raw physical ROM copy requires physical rom_space, cursor=0, and non-empty bytes (got {:?} cursor={:#x} len={})",
+                        source.rom_space,
+                        source.cursor,
+                        materialized.bytes.len()
+                    ),
+                });
+            }
+            let max_output = limits
+                .max_source_bytes
+                .min(limits.max_stream_output_bytes)
+                .min(limits.max_aggregate_output_bytes);
+            if materialized.bytes.len() > max_output {
+                return Err(MaterializedImageErrorV1::SourceExtentLimitExceeded {
+                    bytes: materialized.bytes.len(),
+                    limit: max_output,
+                });
+            }
+            let len = narrow("raw physical ROM copy length", materialized.bytes.len())?;
+            let digest = sha256(&materialized.bytes);
+            let full_range = MaterializedByteRangeV1 { start: 0, end: len };
+            let stream = MaterializedImageStreamV1 {
+                source_range: full_range,
+                encoded_range: full_range,
+                output_range: full_range,
+                declared_output_len: len,
+                source_sha256: digest.clone(),
+                output_sha256: digest.clone(),
+            };
+            let trailing_suffix = MaterializedImageSuffixV1 {
+                offset: len,
+                len: 0,
+                sha256: sha256(&[]),
+            };
+            let receipt = EvaluatedImageReceiptV1 {
+                evaluator: evaluator.clone(),
+                source: source.clone(),
+                source_sha256: digest.clone(),
+                output_len: len,
+                output_sha256: digest,
+                streams: vec![stream],
+                trailing_suffix,
+            };
+            return Ok(MaterializedImageEvaluationV1 {
+                receipt,
+                bytes: materialized.bytes,
+                source_backing_evidence: materialized.backing_evidence,
+            });
+        }
         MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
             instruction_budget,
             rsp_launch_policy,
