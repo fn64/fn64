@@ -1765,6 +1765,124 @@ mod lockstep {
         }
     }
 
+    /// A polling RSP wait (`RspWait::Poll(_)`) commits its memory, registers,
+    /// and DPC submissions before yielding to the CPU, so a controller poll
+    /// during any poll wait (`Signal`, `ReadDma`, `FrozenDpc`) must produce a
+    /// deterministic, bit-identical digest across independent peers while
+    /// still distinguishing poll kinds/registers and rejecting unquiesced
+    /// `InFlight` phases without a suspended snapshot (#1264).
+    #[test]
+    fn simulation_state_digest_covers_a_polling_rsp_wait() {
+        const SP_STATUS: u64 = 0xFFFF_FFFF_A404_0010;
+        const DPC_STATUS: u64 = 0xFFFF_FFFF_A410_000C;
+        const DPC_SET_FREEZE: u32 = 1 << 3;
+
+        // Prefix `ori r3, r0, imm` lets us perturb only an RSP GPR while
+        // keeping the loop shape and DMEM/RDRAM identical.
+        let signal_loop = |tag: u16| {
+            [
+                0x3403_0000 | u32::from(tag), // ori r3, r0, tag
+                0x4002_2000,                  // mfc0 r2, SP_STATUS
+                0x1000_fffe,                  // beq r0, r0, -2 (back to mfc0)
+                0x0000_0000,                  // nop
+            ]
+        };
+        let read_dma_loop = |tag: u16| {
+            [
+                0x3403_0000 | u32::from(tag), // ori r3, r0, tag
+                0x4080_0000,                  // mtc0 r0, SP_MEM_ADDR
+                0x4080_0800,                  // mtc0 r0, SP_DRAM_ADDR
+                0x4080_1000,                  // mtc0 r0, SP_RD_LEN (8 bytes)
+                0x1000_fffc,                  // beq r0, r0, -4 (back to mtc0 SP_MEM_ADDR)
+                0x0000_0000,                  // nop
+            ]
+        };
+        let frozen_dpc_loop = |tag: u16| {
+            [
+                0x3403_0000 | u32::from(tag), // ori r3, r0, tag
+                0x4002_5800,                  // mfc0 r2, DPC_STATUS
+                0x1000_fffe,                  // beq r0, r0, -2 (back to mfc0)
+                0x0000_0000,                  // nop
+            ]
+        };
+
+        let digest_for = |words: &[u32], freeze_dpc: bool, expected_poll: fn64_audio::rsp::interpreter::RspPoll| {
+            reset();
+            crate::load_rom(vec![0; 64]);
+            let mut rdram = physical_rdram();
+            register_rdram(&mut rdram);
+            let (_ingress, _gate) = install_digest_gate(0);
+            if freeze_dpc {
+                assert!(crate::pi::write_live_device_mmio(DPC_STATUS, DPC_SET_FREEZE));
+            }
+            with_host(|host| {
+                let bytes: Vec<u8> = words.iter().copied().flat_map(u32::to_be_bytes).collect();
+                let at = fn64_runtime::RspMemAddr::from_parts(fn64_runtime::RspMemoryBank::Imem, 0);
+                host.device_fabric
+                    .rsp_memory_mut()
+                    .write_bytes(at, &bytes)
+                    .unwrap();
+            });
+            crate::pi::set_live_sp_pc(0);
+            // Clear SP_HALT via raw MMIO kick to enter the poll loop.
+            assert!(crate::pi::write_live_device_mmio(SP_STATUS, 1));
+            assert!(crate::task_dispatch::lle_poll_pending());
+            let wait_kind = crate::task_dispatch::with_suspended_rsp(|_, wait, _, _| wait)
+                .expect("suspended polling task must be observable");
+            assert_eq!(
+                wait_kind,
+                crate::task_dispatch::SuspendedRspWait::Poll(expected_poll)
+            );
+            let digest = simulation_state_digest()
+                .expect("a controller poll during RspWait::Poll must produce a valid digest");
+            crate::task_dispatch::abandon_lle_poll();
+            reset();
+            digest
+        };
+
+        use fn64_audio::rsp::interpreter::RspPoll;
+        let sig_a = digest_for(&signal_loop(1), false, RspPoll::Signal);
+        let sig_b = digest_for(&signal_loop(1), false, RspPoll::Signal);
+        let sig_perturbed = digest_for(&signal_loop(2), false, RspPoll::Signal);
+        assert_eq!(sig_a, sig_b, "two peers in RspPoll::Signal must match");
+        assert_ne!(
+            sig_a, sig_perturbed,
+            "perturbing an RSP register in RspPoll::Signal must change the digest"
+        );
+
+        let dma_a = digest_for(&read_dma_loop(1), false, RspPoll::ReadDma);
+        let dma_b = digest_for(&read_dma_loop(1), false, RspPoll::ReadDma);
+        assert_eq!(dma_a, dma_b, "two peers in RspPoll::ReadDma must match");
+        assert_ne!(sig_a, dma_a, "Signal and ReadDma waits must differ");
+
+        let dpc_a = digest_for(&frozen_dpc_loop(1), true, RspPoll::FrozenDpc);
+        let dpc_b = digest_for(&frozen_dpc_loop(1), true, RspPoll::FrozenDpc);
+        assert_eq!(dpc_a, dpc_b, "two peers in RspPoll::FrozenDpc must match");
+        assert_ne!(sig_a, dpc_a, "Signal and FrozenDpc waits must differ");
+
+        // An unquiesced InFlight phase without a suspended PollingTask must
+        // still trap loudly with `RspInFlight`.
+        reset();
+        crate::load_rom(vec![0; 64]);
+        let mut rdram = physical_rdram();
+        register_rdram(&mut rdram);
+        let (_ingress, _gate) = install_digest_gate(0);
+        with_host(|host| {
+            let admission_generation = host.next_rsp_task_admission_generation.advance();
+            host.rsp_interpreter_state =
+                crate::task_dispatch::RspInterpreterStateEvidenceSnapshot::InFlight {
+                    owner: crate::task_dispatch::RspInterpreterOwner::RawKick {
+                        admission_generation,
+                    },
+                };
+        });
+        assert_eq!(
+            simulation_state_digest(),
+            Err(SimulationStateDigestError::RspInFlight)
+        );
+        reset();
+    }
+
     #[test]
     fn simulation_state_digest_perturbation_matrix() {
         use fn64_runtime::{ControllerPak, Cycles, InMemorySaveStorage, InterruptSource, SaveType};

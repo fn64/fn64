@@ -669,6 +669,84 @@ fn the_delay_covers_the_slowest_pair_of_members() {
 }
 
 #[test]
+fn single_outlier_ping_spike_does_not_inflate_initial_delay() {
+    // 1. Direct host-to-guest link: steady 16 ms RTT with a single transient
+    //    outlier spike (60 ms, which alone yields delay=3, or 465 ms -> delay=16)
+    //    must keep median 16 ms and delay=2.
+    let mut room = Room::new(3);
+    room.pick_game(&[RomStatus::HasGame; 3]);
+    let record_pong = |room: &mut Room, receiver: u8, peer: MemberId, rtt_ms: u64| {
+        let before = room.now;
+        let sent_ms = room.at(receiver).clock_ms(before);
+        room.now += Duration::from_millis(rtt_ms);
+        let now = room.now;
+        room.at(receiver)
+            .receive(peer, RoomMessage::Control(ControlMessage::Pong { sent_ms }), now);
+    };
+
+    // Host measures Member 1 with a 1-packet 60 ms spike and two 16 ms samples.
+    record_pong(&mut room, 0, MemberId(1), 60);
+    assert_eq!(
+        room.at(0).view().members[1].ping_ms,
+        None,
+        "lobby view waits for warmup median before reporting settled ping"
+    );
+    record_pong(&mut room, 0, MemberId(1), 16);
+    record_pong(&mut room, 0, MemberId(1), 16);
+    assert_eq!(room.at(0).view().members[1].ping_ms, Some(16));
+
+    // Host measures Member 2 with a 465 ms cold-connection spike first, then 16 ms, 16 ms.
+    record_pong(&mut room, 0, MemberId(2), 465);
+    record_pong(&mut room, 0, MemberId(2), 16);
+    record_pong(&mut room, 0, MemberId(2), 16);
+    assert_eq!(room.at(0).view().members[2].ping_ms, Some(16));
+
+    // Guest 1 also sees a single 60 ms spike to Guest 2 alongside steady 16 ms samples.
+    record_pong(&mut room, 1, MemberId(2), 16);
+    record_pong(&mut room, 1, MemberId(2), 60);
+    record_pong(&mut room, 1, MemberId(2), 16);
+    room.settle();
+
+    room.propose(vec![]);
+    let launched = room.taken(1);
+    let [Output::LaunchRunner { plan, .. }] = &launched[..] else {
+        panic!("{launched:?}");
+    };
+    assert_eq!(
+        plan.delay, 2,
+        "single outlier spike must not inflate delay above steady 16 ms (delay=2)"
+    );
+
+    // 2. Two-sample spike ([16, 60]) also rejects the upward outlier.
+    let mut two_sample = Room::new(2);
+    two_sample.pick_game(&[RomStatus::HasGame; 2]);
+    record_pong(&mut two_sample, 0, MemberId(1), 60);
+    record_pong(&mut two_sample, 0, MemberId(1), 16);
+    two_sample.propose(vec![]);
+    let launched = two_sample.taken(1);
+    let [Output::LaunchRunner { plan, .. }] = &launched[..] else {
+        panic!("{launched:?}");
+    };
+    assert_eq!(plan.delay, 2);
+
+    // 3. Sustained high latency across a pair still sizes delay for the slowest pair.
+    let mut slow = Room::new(3);
+    slow.pick_game(&[RomStatus::HasGame; 3]);
+    for _ in 0..3 {
+        record_pong(&mut slow, 0, MemberId(1), 16);
+        record_pong(&mut slow, 0, MemberId(2), 16);
+        record_pong(&mut slow, 1, MemberId(2), 180);
+    }
+    slow.settle();
+    slow.propose(vec![]);
+    let launched = slow.taken(1);
+    let [Output::LaunchRunner { plan, .. }] = &launched[..] else {
+        panic!("{launched:?}");
+    };
+    assert_eq!(plan.delay, 7);
+}
+
+#[test]
 fn cold_aot_negotiates_only_when_every_player_matches_and_refuses_mismatched_artifacts() {
     let cold_key = Hex([0x42; 32]);
     let other_key = Hex([0x99; 32]);

@@ -211,8 +211,11 @@ poll ordinal.
 
 The digest requires an installed authoritative gate and a registered physical
 RDRAM device. An input wait, poisoned source, uncommitted time target, active
-guest, HLE render continuation, half-admitted DPC submission, or unpaced RSP
-transaction returns a typed error. Digest
+guest, HLE render continuation, half-admitted DPC submission, or non-suspended
+in-flight RSP transaction returns a typed error; every suspended RSP phase
+(paced slice, counted wait, or polling wait) has already committed its memory,
+registers, and DPC submissions and is bound into the digest (`SuspendedRspWait`
+tags `0 = Paced`, `1 = Counted(at)`, `2 = Poll(kind)`). Digest
 capture leaves the source, guest clock, and devices at the same boundary.
 See [Real-game evidence](#real-game-evidence) for its measured cost. Choosing
 per-poll or periodic cadence belongs to the session layer.

@@ -2339,14 +2339,17 @@ mod simulation_digest {
                 host.rsp_interpreter_state,
                 RspInterpreterStateEvidenceSnapshot::InFlight { .. }
             ) {
-                // A paced phase and a counted wait stop at an exact instruction
-                // with their memory and registers committed, so peers can
-                // compare them. The fields exist only then; every other digest
-                // keeps its encoding.
-                crate::task_dispatch::with_paced_rsp(|resume_at, at, steps, machine| {
+                // Every suspended RSP phase (paced slice, counted wait, or
+                // polling wait) commits its RDRAM, DMEM, IMEM, DPC submissions,
+                // and device registers before yielding to the CPU, so peers can
+                // compare it deterministically. The fields exist only then;
+                // every other digest (including Paced/Counted tags 0 and 1)
+                // keeps its exact v9 encoding. An unquiesced in-flight phase
+                // without a suspended snapshot still fails loudly with
+                // `RspInFlight`.
+                crate::task_dispatch::with_suspended_rsp(|resume_at, wait, steps, machine| {
                     state.field(&resume_at);
-                    // Its tag tells a counted wait from a paced phase.
-                    state.field(&at);
+                    state.field(&wait);
                     state.field(&steps);
                     state.field(machine);
                 })
@@ -3308,7 +3311,12 @@ mod simulation_digest {
     structure!(RegisteredRdramEvidenceSnapshot { present, byte_len });
     variants!(DebugHardware { 0 => None, 1 => Msp, 2 => Kmc, 3 => Isv });
 
+    use crate::task_dispatch::SuspendedRspWait;
+    use fn64_audio::rsp::interpreter::RspPoll;
     use fn64_audio::rsp::runtime::{RspArchitecturalState, RspDpCommandSource, RspDpSubmission};
+
+    variants!(SuspendedRspWait { 0 => Paced, 1 => Counted(at), 2 => Poll(poll) });
+    variants!(RspPoll { 0 => Signal, 1 => ReadDma, 2 => FrozenDpc });
 
     // External getter-only type from `fn64-audio::rsp::runtime`. Intentionally
     // excludes host-internal replay bookkeeping (`rdram_read_epoch`,

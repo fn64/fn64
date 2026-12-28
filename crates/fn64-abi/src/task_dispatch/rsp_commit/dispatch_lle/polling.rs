@@ -147,23 +147,39 @@ pub(crate) fn advance_due_rsp_waits() {
     }
 }
 
-/// Observe the retained state of a paced phase or a counted wait: `(resume
-/// instant, the instant of the state if that is another, steps, machine)`. Its
-/// RDRAM, DMEM, IMEM and device registers are already committed.
-pub(crate) fn with_paced_rsp<T>(
-    observe: impl FnOnce(u64, Option<u64>, u64, &fn64_audio::rsp::runtime::RspArchitecturalState) -> T,
+/// Which suspended wait holds the retained RSP interpreter phase, for
+/// [`crate::simulation_state_digest`]. Variant order preserves the v9 wire tags
+/// (`0 = Paced`, `1 = Counted(at)`, `2 = Poll(kind)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SuspendedRspWait {
+    Paced,
+    Counted(u64),
+    Poll(RspPoll),
+}
+
+/// Observe the retained state of a suspended RSP phase (paced slice, counted
+/// wait, or polling wait): `(resume instant, wait kind, steps, machine)`. Its
+/// RDRAM, DMEM, IMEM, DPC submissions, and device registers are already
+/// committed.
+pub(crate) fn with_suspended_rsp<T>(
+    observe: impl FnOnce(
+        u64,
+        SuspendedRspWait,
+        u64,
+        &fn64_audio::rsp::runtime::RspArchitecturalState,
+    ) -> T,
 ) -> Option<T> {
     POLLING.with(|pending| {
         let pending = pending.borrow();
         let task = pending.as_ref()?;
-        let at = match task.wait {
-            RspWait::Poll(_) => return None,
-            RspWait::Paced => None,
-            RspWait::Counted(wait) => Some(wait.at),
+        let wait = match task.wait {
+            RspWait::Paced => SuspendedRspWait::Paced,
+            RspWait::Counted(wait) => SuspendedRspWait::Counted(wait.at),
+            RspWait::Poll(poll) => SuspendedRspWait::Poll(poll),
         };
         Some(observe(
             task.next_poll,
-            at,
+            wait,
             task.steps,
             task.state.architectural_state(),
         ))

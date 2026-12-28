@@ -59,8 +59,8 @@ use fn64_audio::rsp::{interpreter::RspSliceWait, rsp_cycles_to_master};
 use polling::{CountedWait, PollingTask, RspWait};
 pub(crate) use polling::{
     abandon_lle_poll, advance_due_rsp_waits, advance_lle_poll, cancel_lle_poll_on_cpu_halt,
-    lle_poll_pending, rsp_wait_deadline, take_poll_observation,
-    wake_rsp_poll_on_cpu_write, with_paced_rsp,
+    lle_poll_pending, rsp_wait_deadline, take_poll_observation, wake_rsp_poll_on_cpu_write,
+    with_suspended_rsp, SuspendedRspWait,
 };
 #[cfg(feature = "recomp-rs")]
 pub(crate) use polling::{load_lle_poll, save_lle_poll, SavedPollingTask};

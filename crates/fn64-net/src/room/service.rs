@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 
 const CHAT_HISTORY: usize = 100;
 const PING_INTERVAL: Duration = Duration::from_secs(1);
+/// Faster lobby cadence until every link has enough samples for a median to
+/// filter out a single cold-connection or transient jitter spike.
+const WARMUP_PING_INTERVAL: Duration = Duration::from_millis(200);
+const WARMUP_PING_SAMPLES: usize = 3;
 /// Recent round trips that size the input delay.
 const PING_SAMPLES: usize = 8;
 /// Members ping every second, so one silent this long during a match is gone.
@@ -97,15 +101,30 @@ struct Link {
 }
 
 impl Link {
-    /// Middle sample, so one stall does not flicker the display.
+    /// Median of recent RTT samples, so a single outlier spike neither
+    /// flickers the display nor inflates initial lockstep delay. With two
+    /// samples, choose the lower one: network RTT outliers are positive
+    /// queueing/warmup spikes, never below the physical path.
     fn typical(&self) -> Option<u32> {
+        let len = self.recent_ms.len();
+        if len == 0 {
+            return None;
+        }
         let mut sorted: Vec<u32> = self.recent_ms.iter().copied().collect();
         sorted.sort_unstable();
-        sorted.get(sorted.len() / 2).copied()
+        if len == 2 {
+            Some(sorted[0])
+        } else {
+            let lo = sorted[(len - 1) / 2];
+            let hi = sorted[len / 2];
+            Some(lo + (hi - lo) / 2)
+        }
     }
 
-    fn worst(&self) -> Option<u32> {
-        self.recent_ms.iter().copied().max()
+    fn warmed_typical(&self) -> Option<u32> {
+        (self.recent_ms.len() >= WARMUP_PING_SAMPLES)
+            .then(|| self.typical())
+            .flatten()
     }
 }
 
@@ -274,6 +293,9 @@ impl RoomService {
             ..Link::default()
         };
         self.peers.insert(id, link);
+        if self.active.is_none() {
+            self.next_ping = self.next_ping.min(now + WARMUP_PING_INTERVAL);
+        }
     }
 
     pub fn peer_left(&mut self, id: MemberId, now: Instant) {
@@ -472,7 +494,7 @@ impl RoomService {
             return;
         }
         let game = self.roster.game.as_ref().expect("checked by start_block");
-        let own = self.peers.values().filter_map(Link::worst);
+        let own = self.peers.values().filter_map(Link::typical);
         let worst = self.reported_ms.values().copied().chain(own).max();
         let plan = MatchPlan {
             id,
@@ -755,11 +777,20 @@ impl RoomService {
             }
             ControlMessage::Pong { sent_ms } => {
                 let rtt = self.clock_ms(now).saturating_sub(sent_ms);
+                let mut settled_link = false;
                 if let Some(link) = self.peers.get_mut(&from) {
                     if link.recent_ms.len() == PING_SAMPLES {
                         link.recent_ms.pop_front();
                     }
                     link.recent_ms.push_back(rtt.min(60_000) as u32);
+                    settled_link =
+                        self.active.is_none() && link.recent_ms.len() == WARMUP_PING_SAMPLES;
+                }
+                if settled_link {
+                    if let Some(worst_ping_ms) = self.peers.values().filter_map(Link::typical).max()
+                    {
+                        self.send_to_host(ControlMessage::LinkReport { worst_ping_ms });
+                    }
                 }
             }
             ControlMessage::RunnerGone { id, reason } if current(&id) => {
@@ -951,13 +982,18 @@ impl RoomService {
         if self.is_closed() || now < self.next_ping {
             return;
         }
-        self.next_ping = now + PING_INTERVAL;
+        let warming = self.active.is_none()
+            && self
+                .peers
+                .values()
+                .any(|link| link.recent_ms.len() < WARMUP_PING_SAMPLES);
+        self.next_ping = now + if warming { WARMUP_PING_INTERVAL } else { PING_INTERVAL };
         if !self.peers.is_empty() {
             let sent_ms = self.clock_ms(now);
             self.out
                 .push(Output::Announce(ControlMessage::Ping { sent_ms }));
         }
-        if let Some(worst_ping_ms) = self.peers.values().filter_map(Link::worst).max() {
+        if let Some(worst_ping_ms) = self.peers.values().filter_map(Link::typical).max() {
             self.send_to_host(ControlMessage::LinkReport { worst_ping_ms });
         }
         if self.is_host() {
@@ -1008,7 +1044,13 @@ impl RoomService {
                 name: member.name.as_str().to_owned(),
                 seat: member.seat,
                 rom: member.rom,
-                ping_ms: self.peers.get(&member.id).and_then(Link::typical),
+                ping_ms: self.peers.get(&member.id).and_then(|link| {
+                    if self.active.is_none() {
+                        link.warmed_typical()
+                    } else {
+                        link.typical()
+                    }
+                }),
                 playing: playing(member.id),
             })
             .collect();
