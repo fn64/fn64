@@ -170,9 +170,12 @@ impl RspDeferredDpcHistory {
 
     /// Returns true if any recorded RDRAM write after `epoch` overlaps `[start, end)`.
     pub fn has_writes_after(&self, epoch: RspRdramReadEpoch, start: usize, end: usize) -> bool {
+        // `before_images` is appended in strictly increasing `after_epoch` order
+        // by `write_rsp_memory_to_rdram`, so reverse iteration stops as soon as
+        // `after_epoch <= epoch`.
         for image in self.before_images.iter().rev() {
             if image.after_epoch <= epoch {
-                continue;
+                break;
             }
             let image_end = image
                 .start
@@ -225,7 +228,7 @@ impl RspDeferredDpcHistory {
         out.copy_from_slice(source);
         for image in self.before_images.iter().rev() {
             if image.after_epoch <= epoch {
-                continue;
+                break;
             }
             let image_end = image
                 .start
@@ -1608,7 +1611,7 @@ impl<'a> RspMachine<'a> {
         self.signal_writes.take().unwrap_or_default()
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn issue_instruction(
         &mut self,
         timing: &crate::rsp::pipeline::OpTiming,
@@ -1616,6 +1619,14 @@ impl<'a> RspMachine<'a> {
         slot: crate::rsp::pipeline::Slot,
     ) {
         let end = self.pipeline.issue_resolving_previous(timing, pc, slot);
+        if self.pending_release || self.pending_signal.is_some() {
+            self.finish_pending_events(end);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_pending_events(&mut self, end: u64) {
         self.finish_signal(end);
         self.finish_release(end);
     }
@@ -2107,19 +2118,31 @@ impl<'a> RspMachine<'a> {
                 hook.before_dma(RspDmaAccessKind::ReadFromRdram, span, self.rdram);
             }
         }
-        let mut backing = [0u8; DMEM_SIZE];
-        for logical in 0..DMEM_SIZE {
-            backing[logical ^ 3] = imem[logical];
-        }
+        // Write directly into logical (big-endian) IMEM via the word-XOR-3
+        // address mapping instead of byte-swapping the entire 4 KiB bank twice.
         for _ in 0..lines {
-            for i in 0..line_len {
-                backing[(mem + i) & (DMEM_SIZE - 1)] = self.rdram.get(dram + i).copied().unwrap_or(0);
+            let mut i = 0;
+            // Fast 4-byte word path when both addresses are word-aligned and
+            // stay inside RDRAM without wrapping past IMEM end.
+            if (mem & 3) == 0 && (dram & 3) == 0 && mem + line_len <= DMEM_SIZE && dram + line_len <= self.rdram.len() {
+                while i + 4 <= line_len {
+                    let word = u32::from_ne_bytes([
+                        self.rdram[dram + i],
+                        self.rdram[dram + i + 1],
+                        self.rdram[dram + i + 2],
+                        self.rdram[dram + i + 3],
+                    ]);
+                    imem[mem + i..mem + i + 4].copy_from_slice(&word.to_be_bytes());
+                    i += 4;
+                }
+            }
+            while i < line_len {
+                imem[((mem + i) & (DMEM_SIZE - 1)) ^ 3] =
+                    self.rdram.get(dram + i).copied().unwrap_or(0);
+                i += 1;
             }
             dram = dram.wrapping_add(line_len + skip);
             mem = (mem + line_len) & (DMEM_SIZE - 1);
-        }
-        for logical in 0..DMEM_SIZE {
-            imem[logical] = backing[logical ^ 3];
         }
         self.retire_dma(fn64_runtime::SpDmaDirection::RdramToRsp, self.dma_read_length);
     }

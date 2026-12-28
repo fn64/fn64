@@ -109,7 +109,9 @@ pub struct CachedImemProgram {
     raw_bytes: Box<[u8; IMEM_BYTES]>,
     words: Box<[u32; IMEM_WORDS]>,
     decoded: Box<[Instr; IMEM_WORDS]>,
-    timings: Box<[OpTiming]>,
+    /// Interleaved `(Instr, OpTiming)` table for single-cache-line fetch in the
+    /// hot interpreter loop.
+    ops: Box<[(Instr, OpTiming); IMEM_WORDS]>,
     fast_hash: u64,
 }
 
@@ -122,15 +124,22 @@ impl CachedImemProgram {
             *dst = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         let mut decoded = Box::new([Instr::Nop; IMEM_WORDS]);
-        for (i, (&word, dst)) in words.iter().zip(decoded.iter_mut()).enumerate() {
-            *dst = decode(word, 0x1000 + (i as u32) * 4);
+        let mut ops = Box::new([(Instr::Nop, OpTiming::of(&Instr::Nop)); IMEM_WORDS]);
+        for (i, ((&word, dst), op_slot)) in words
+            .iter()
+            .zip(decoded.iter_mut())
+            .zip(ops.iter_mut())
+            .enumerate()
+        {
+            let instr = decode(word, 0x1000 + (i as u32) * 4);
+            *dst = instr;
+            *op_slot = (instr, OpTiming::of(&instr));
         }
-        let timings = predecode_timings(decoded.as_slice()).into_boxed_slice();
         Self {
             raw_bytes: Box::new(*imem),
             words,
             decoded,
-            timings,
+            ops,
             fast_hash,
         }
     }
@@ -162,7 +171,7 @@ pub struct ImemProgramCache {
 }
 
 impl ImemProgramCache {
-    const MAX_ENTRIES: usize = 16;
+    const MAX_ENTRIES: usize = 64;
 
     pub fn new() -> Self {
         Self::default()
@@ -214,18 +223,25 @@ impl ImemProgramCache {
     }
 }
 
-/// Fast 64-bit word-wise FNV-style hash used solely as a pre-filter before
+/// Fast 64-bit 4-way unrolled FNV-style hash used solely as a pre-filter before
 /// exact 4 KiB byte comparison in [`CachedImemProgram::matches`].
 fn hash_imem_words_fnv64(bytes: &[u8; IMEM_BYTES]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for chunk in bytes.chunks_exact(8) {
-        let lane = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        hash ^= lane;
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mut h0 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h1 = 0x8422_2325_cbf2_9ce4u64;
+    let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
+    let mut h3 = 0xbf58_476d_1ce4_e5b9u64;
+    for chunk in bytes.chunks_exact(32) {
+        let w0 = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        let w2 = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+        let w3 = u64::from_le_bytes(chunk[24..32].try_into().unwrap());
+        h0 = (h0 ^ w0).wrapping_mul(PRIME);
+        h1 = (h1 ^ w1).wrapping_mul(PRIME);
+        h2 = (h2 ^ w2).wrapping_mul(PRIME);
+        h3 = (h3 ^ w3).wrapping_mul(PRIME);
     }
-    hash
+    ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME)) ^ (h2 ^ h3.rotate_left(31))
 }
 
 /// Execute one pre-decoded [`CachedImemProgram`] from `pc` until an
@@ -237,14 +253,412 @@ pub fn run_cached_imem(
     machine: &mut RspMachine<'_>,
     step_budget: u64,
 ) -> InterpreterResult {
+    let trace_active = !crate::rsp::recomp::content_safe_diagnostics()
+        && matches!(rsp_execution_trace(), RspExecutionTrace::Enabled { .. });
+    if !trace_active {
+        return run_cached_imem_fast(program.ops.as_ref(), pc, machine, step_budget);
+    }
     run_predecoded_imem(
         program.words.as_slice(),
         program.decoded.as_slice(),
-        |idx| program.timings.get(idx),
+        |idx| program.ops.get(idx).map(|(_, timing)| timing),
         pc,
         machine,
         step_budget,
     )
+}
+
+/// Fast path for [`run_cached_imem`] over a full 4 KiB IMEM bank when execution
+/// tracing is inactive: eliminates per-step trace/bounds checks and hoists the
+/// one-shot `resume_delay` check out of the instruction loop.
+fn run_cached_imem_fast(
+    ops: &[(Instr, OpTiming); IMEM_WORDS],
+    pc: u32,
+    machine: &mut RspMachine<'_>,
+    step_budget: u64,
+) -> InterpreterResult {
+    assert!(step_budget > 0, "RSP interpreter budget must be nonzero");
+
+    let mut pc = if machine.ctx.resume_address != 0 {
+        let resume = canonical_rsp_pc(machine.ctx.resume_address);
+        machine.ctx.resume_address = 0;
+        resume
+    } else {
+        canonical_rsp_pc(pc)
+    };
+    let step_base = machine.ctx.steps;
+    let cycle_base = machine.pipeline.cycles();
+    let mut steps = 0u64;
+
+    if std::mem::take(&mut machine.ctx.resume_delay) {
+        let idx = ((pc as usize) >> 2) & (IMEM_WORDS - 1);
+        steps = 1;
+        let target = machine.ctx.jump_target;
+        let step = RspDpEndStep::new(step_base.saturating_add(1));
+        let (delay_instr, ref delay_timing) = ops[idx];
+        let reason = run_delay(machine, Some((delay_instr, delay_timing)), pc, target, step);
+        machine.ctx.steps = machine.ctx.steps.saturating_add(steps);
+        return InterpreterResult {
+            reason: reason.unwrap_or(RspExitReason::StepLimit),
+            pc: target,
+            steps,
+            rsp_cycles: machine.pipeline.cycles() - cycle_base,
+        };
+    }
+
+    let rcp_trace = fn64_runtime::rcp_trace::active();
+    let single_step_budget = step_budget == 1;
+
+    loop {
+        if steps == step_budget {
+            machine.ctx.steps = machine.ctx.steps.saturating_add(steps);
+            return InterpreterResult {
+                reason: RspExitReason::StepLimit,
+                pc,
+                steps,
+                rsp_cycles: machine.pipeline.cycles() - cycle_base,
+            };
+        }
+        let idx = ((pc as usize) >> 2) & (IMEM_WORDS - 1);
+        steps += 1;
+        let (instr, ref timing) = ops[idx];
+        machine.issue_instruction(timing, pc, Slot::Sequential);
+        let reason = match instr {
+            Instr::Break => {
+                machine.break_rsp();
+                pc = next_pc(pc);
+                Some(RspExitReason::Broke)
+            }
+            Instr::Nop => {
+                pc = next_pc(pc);
+                None
+            }
+            Instr::Lui { rt, imm } => {
+                machine.set_reg(rt, (imm as u32) << 16);
+                pc = next_pc(pc);
+                None
+            }
+            Instr::AluImm { op, rt, rs, imm } => {
+                exec_alu_imm(machine, op, rt, rs, imm);
+                pc = next_pc(pc);
+                None
+            }
+            Instr::AluReg { op, rd, rs, rt } => {
+                exec_alu_reg(machine, op, rd, rs, rt);
+                pc = next_pc(pc);
+                None
+            }
+            Instr::Shift { op, rd, rt, sa } => {
+                exec_shift(machine, op, rd, rt, sa as u32, None);
+                pc = next_pc(pc);
+                None
+            }
+            Instr::ShiftVar { op, rd, rt, rs } => {
+                exec_shift(machine, op, rd, rt, 0, Some(rs));
+                pc = next_pc(pc);
+                None
+            }
+            Instr::Load { op, rt, base, off } => {
+                exec_load(machine, op, rt, base, off);
+                pc = next_pc(pc);
+                None
+            }
+            Instr::Store { op, rt, base, off } => {
+                exec_store(machine, op, rt, base, off);
+                pc = next_pc(pc);
+                None
+            }
+            Instr::Mfc0 { rt, cop0 } => {
+                let value = machine.read_cp0(cop0);
+                machine.set_reg(rt, value);
+                pc = next_pc(pc);
+                None
+            }
+            Instr::Mtc0 { rt, cop0 } => {
+                let value = machine.reg(rt);
+                if cop0 == 4 {
+                    machine.record_signal_write(value);
+                }
+                let reason = machine.write_cp0_at_step(
+                    cop0,
+                    value,
+                    RspDpEndStep::new(step_base.saturating_add(steps)),
+                );
+                if waits_for_host(reason) {
+                    machine.ctx.resume_address = next_pc(pc);
+                } else {
+                    pc = next_pc(pc);
+                }
+                reason
+            }
+            Instr::Mfc2 { rt, vs, elem } => {
+                let value = machine.mfc2(vs, elem);
+                machine.set_reg(rt, value);
+                pc = next_pc(pc);
+                None
+            }
+            Instr::Mtc2 { rt, vs, elem } => {
+                let value = machine.reg(rt);
+                machine.mtc2(vs, elem, value);
+                pc = next_pc(pc);
+                None
+            }
+            Instr::Cfc2 { rt, cd } => {
+                let value = machine.cfc2(cd);
+                machine.set_reg(rt, value);
+                pc = next_pc(pc);
+                None
+            }
+            Instr::Ctc2 { rt, cd } => {
+                let value = machine.reg(rt);
+                machine.ctc2(cd, value);
+                pc = next_pc(pc);
+                None
+            }
+            Instr::VLoad {
+                op,
+                vt,
+                elem,
+                base,
+                off,
+            } => {
+                let value = machine.reg(base);
+                machine.vload(op, vt, elem, value, off);
+                pc = next_pc(pc);
+                None
+            }
+            Instr::VStore {
+                op,
+                vt,
+                elem,
+                base,
+                off,
+            } => {
+                let value = machine.reg(base);
+                machine.vstore(op, vt, elem, value, off);
+                pc = next_pc(pc);
+                None
+            }
+            Instr::Vu {
+                op,
+                vd,
+                vs,
+                vt,
+                e,
+                de,
+            } => {
+                let invocation = OpInvocation {
+                    vd: vd as usize,
+                    vs: vs as usize,
+                    vt: vt as usize,
+                    e: e as usize,
+                    de: de as usize,
+                    vs_index: vs as usize,
+                };
+                match dispatch(machine.vu(), op, invocation) {
+                    OpStatus::Executed => {
+                        pc = next_pc(pc);
+                        None
+                    }
+                    OpStatus::Unimplemented(op) => Some(trap_unknown_vu(pc, op)),
+                }
+            }
+            Instr::Branch { op, rs, rt, target } => {
+                let taken = match op {
+                    BranchOp::Beq => machine.reg(rs) == machine.reg(rt),
+                    BranchOp::Bne => machine.reg(rs) != machine.reg(rt),
+                };
+                let resume = if taken {
+                    target as u32
+                } else {
+                    canonical_rsp_pc(pc.wrapping_add(8))
+                };
+                if rcp_trace {
+                    fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Branch {
+                        pc,
+                        taken,
+                        resume,
+                        cycle: machine.pipeline.cycles(),
+                    });
+                }
+                let delay_pc = next_pc(pc);
+                if single_step_budget
+                    && machine.sp_status() & fn64_runtime::SP_STATUS_SINGLE_STEP != 0
+                {
+                    machine.ctx.jump_target = resume;
+                    machine.ctx.resume_delay = true;
+                    pc = delay_pc;
+                    None
+                } else {
+                    let delay_idx = (idx + 1) & (IMEM_WORDS - 1);
+                    let (delay_instr, ref delay_timing) = ops[delay_idx];
+                    pc = resume;
+                    run_delay(
+                        machine,
+                        Some((delay_instr, delay_timing)),
+                        delay_pc,
+                        resume,
+                        RspDpEndStep::new(step_base.saturating_add(steps)),
+                    )
+                }
+            }
+            Instr::BranchZ {
+                op,
+                rs,
+                target,
+                link,
+            } => {
+                let value = machine.reg(rs) as i32;
+                let taken = match op {
+                    BranchZOp::Blez => value <= 0,
+                    BranchZOp::Bgtz => value > 0,
+                    BranchZOp::Bltz => value < 0,
+                    BranchZOp::Bgez => value >= 0,
+                };
+                if let Some(ret) = link {
+                    machine.set_reg(31, ret as u32);
+                }
+                let resume = if taken {
+                    target as u32
+                } else {
+                    canonical_rsp_pc(pc.wrapping_add(8))
+                };
+                if rcp_trace {
+                    fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Branch {
+                        pc,
+                        taken,
+                        resume,
+                        cycle: machine.pipeline.cycles(),
+                    });
+                }
+                let delay_pc = next_pc(pc);
+                if single_step_budget
+                    && machine.sp_status() & fn64_runtime::SP_STATUS_SINGLE_STEP != 0
+                {
+                    machine.ctx.jump_target = resume;
+                    machine.ctx.resume_delay = true;
+                    pc = delay_pc;
+                    None
+                } else {
+                    let delay_idx = (idx + 1) & (IMEM_WORDS - 1);
+                    let (delay_instr, ref delay_timing) = ops[delay_idx];
+                    pc = resume;
+                    run_delay(
+                        machine,
+                        Some((delay_instr, delay_timing)),
+                        delay_pc,
+                        resume,
+                        RspDpEndStep::new(step_base.saturating_add(steps)),
+                    )
+                }
+            }
+            Instr::Jump { target } => {
+                let resume = target as u32;
+                let delay_pc = next_pc(pc);
+                if single_step_budget
+                    && machine.sp_status() & fn64_runtime::SP_STATUS_SINGLE_STEP != 0
+                {
+                    machine.ctx.jump_target = resume;
+                    machine.ctx.resume_delay = true;
+                    pc = delay_pc;
+                    None
+                } else {
+                    let delay_idx = (idx + 1) & (IMEM_WORDS - 1);
+                    let (delay_instr, ref delay_timing) = ops[delay_idx];
+                    pc = resume;
+                    run_delay(
+                        machine,
+                        Some((delay_instr, delay_timing)),
+                        delay_pc,
+                        resume,
+                        RspDpEndStep::new(step_base.saturating_add(steps)),
+                    )
+                }
+            }
+            Instr::Jal { target, ret } => {
+                machine.set_reg(31, ret as u32);
+                let resume = target as u32;
+                let delay_pc = next_pc(pc);
+                if single_step_budget
+                    && machine.sp_status() & fn64_runtime::SP_STATUS_SINGLE_STEP != 0
+                {
+                    machine.ctx.jump_target = resume;
+                    machine.ctx.resume_delay = true;
+                    pc = delay_pc;
+                    None
+                } else {
+                    let delay_idx = (idx + 1) & (IMEM_WORDS - 1);
+                    let (delay_instr, ref delay_timing) = ops[delay_idx];
+                    pc = resume;
+                    run_delay(
+                        machine,
+                        Some((delay_instr, delay_timing)),
+                        delay_pc,
+                        resume,
+                        RspDpEndStep::new(step_base.saturating_add(steps)),
+                    )
+                }
+            }
+            Instr::Jr { rs } => {
+                let resume = canonical_rsp_pc(machine.reg(rs));
+                let delay_pc = next_pc(pc);
+                if single_step_budget
+                    && machine.sp_status() & fn64_runtime::SP_STATUS_SINGLE_STEP != 0
+                {
+                    machine.ctx.jump_target = resume;
+                    machine.ctx.resume_delay = true;
+                    pc = delay_pc;
+                    None
+                } else {
+                    let delay_idx = (idx + 1) & (IMEM_WORDS - 1);
+                    let (delay_instr, ref delay_timing) = ops[delay_idx];
+                    pc = resume;
+                    run_delay(
+                        machine,
+                        Some((delay_instr, delay_timing)),
+                        delay_pc,
+                        resume,
+                        RspDpEndStep::new(step_base.saturating_add(steps)),
+                    )
+                }
+            }
+            Instr::Jalr { rd, rs, ret } => {
+                let resume = canonical_rsp_pc(machine.reg(rs));
+                machine.set_reg(rd, ret as u32);
+                let delay_pc = next_pc(pc);
+                if single_step_budget
+                    && machine.sp_status() & fn64_runtime::SP_STATUS_SINGLE_STEP != 0
+                {
+                    machine.ctx.jump_target = resume;
+                    machine.ctx.resume_delay = true;
+                    pc = delay_pc;
+                    None
+                } else {
+                    let delay_idx = (idx + 1) & (IMEM_WORDS - 1);
+                    let (delay_instr, ref delay_timing) = ops[delay_idx];
+                    pc = resume;
+                    run_delay(
+                        machine,
+                        Some((delay_instr, delay_timing)),
+                        delay_pc,
+                        resume,
+                        RspDpEndStep::new(step_base.saturating_add(steps)),
+                    )
+                }
+            }
+            Instr::Unknown { word } => Some(trap_unknown(pc, word)),
+        };
+
+        if let Some(reason) = reason {
+            machine.ctx.steps = machine.ctx.steps.saturating_add(steps);
+            return InterpreterResult {
+                reason,
+                pc,
+                steps,
+                rsp_cycles: machine.pipeline.cycles() - cycle_base,
+            };
+        }
+    }
 }
 
 /// Execute one complete 4 KiB IMEM image from `pc` until an architectural
@@ -644,11 +1058,6 @@ pub fn predecode_imem(words: &[u32]) -> Vec<Instr> {
         .collect()
 }
 
-/// The pipeline timing of each entry of a [`predecode_imem`] table.
-fn predecode_timings(decoded: &[Instr]) -> Vec<OpTiming> {
-    decoded.iter().map(OpTiming::of).collect()
-}
-
 /// N64 RSP hardware `SP_PC` is a 10-bit word index into 4 KiB IMEM, so bits
 /// `0..1` are ignored on loads, `JR`/`JALR` targets, and sequential wrap.
 #[inline]
@@ -667,6 +1076,7 @@ fn waits_for_host(reason: Option<RspExitReason>) -> bool {
     !matches!(reason, None | Some(RspExitReason::Halted))
 }
 
+#[inline(always)]
 fn run_delay(
     machine: &mut RspMachine<'_>,
     delay: Option<(Instr, impl std::borrow::Borrow<OpTiming>)>,
@@ -1147,8 +1557,8 @@ mod tests {
         assert_eq!(cache.hits(), 1);
         assert!(!std::sync::Arc::ptr_eq(&p1, &p3));
 
-        // Filling beyond MAX_ENTRIES (16) evicts LRU without exceeding cap.
-        for i in 0..24u8 {
+        // Filling beyond MAX_ENTRIES evicts LRU without exceeding cap.
+        for i in 0..(ImemProgramCache::MAX_ENTRIES + 8) as u8 {
             let mut img = [0u8; IMEM_BYTES];
             img[16] = i;
             let _ = cache.get_or_compile(&img);

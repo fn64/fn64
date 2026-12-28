@@ -1439,6 +1439,8 @@ enum BoundOneCycleAlphaOp {
     Const(u8),
     Texel0Passthrough,
     Texel0MulConst(f32),
+    Texel1Passthrough,
+    Texel1MulConst(f32),
     ShadePassthrough,
     General([BoundAlphaOperand; 4]),
 }
@@ -1458,6 +1460,7 @@ impl BoundOneCycleAlphaOp {
         if c.is_zero_const() && a.diff_is_finite_const(b) {
             match d {
                 BoundAlphaOperand::Texel0Alpha => return Self::Texel0Passthrough,
+                BoundAlphaOperand::Texel1Alpha => return Self::Texel1Passthrough,
                 BoundAlphaOperand::ShadeAlpha => return Self::ShadePassthrough,
                 _ => {}
             }
@@ -1479,6 +1482,22 @@ impl BoundOneCycleAlphaOp {
                     return Self::Texel0MulConst(k);
                 }
             }
+            if matches!(a, BoundAlphaOperand::Texel1Alpha) {
+                if c.is_one_const() {
+                    return Self::Texel1Passthrough;
+                }
+                if let Some(k) = c.unit_interval_const() {
+                    return Self::Texel1MulConst(k);
+                }
+            }
+            if matches!(c, BoundAlphaOperand::Texel1Alpha) {
+                if a.is_one_const() {
+                    return Self::Texel1Passthrough;
+                }
+                if let Some(k) = a.unit_interval_const() {
+                    return Self::Texel1MulConst(k);
+                }
+            }
             if (matches!(a, BoundAlphaOperand::ShadeAlpha) && c.is_one_const())
                 || (matches!(c, BoundAlphaOperand::ShadeAlpha) && a.is_one_const())
             {
@@ -1495,6 +1514,10 @@ impl BoundOneCycleAlphaOp {
             Self::Texel0Passthrough => texel0[3],
             Self::Texel0MulConst(k) => {
                 ((COMBINER_U8_NORM_F32[texel0[3] as usize] * k) * 255.0).round() as u8
+            }
+            Self::Texel1Passthrough => texel1[3],
+            Self::Texel1MulConst(k) => {
+                ((COMBINER_U8_NORM_F32[texel1[3] as usize] * k) * 255.0).round() as u8
             }
             Self::ShadePassthrough => (wrap_clamp(shade[3]) * 255.0).round() as u8,
             Self::General([aa, ab, ac, ad]) => {
@@ -1825,7 +1848,63 @@ impl PreparedCombiner {
         let kind = if all_const {
             PreparedCombinerKind::Constant(prog.eval_u8([0; 4], [0; 4], [0.0; 4], 0.0))
         } else {
-            PreparedCombinerKind::TwoCycle(prog)
+            // Collapse 2-cycle PASS2 / independent Cycle-1 programs into the
+            // direct OneCycle fast path whenever the intermediate cycle-0
+            // `wrap_input_abd` is guaranteed identical to the final `wrap_clamp`
+            // (all inputs in [0, 1], or cycle 1 does not consume cycle 0).
+            let c1_color_independent = !c1_color.iter().any(|op| {
+                matches!(
+                    op,
+                    BoundColorOperand::CombinedRgb | BoundColorOperand::CombinedAlpha
+                )
+            });
+            let c1_alpha_independent = !c1_alpha
+                .iter()
+                .any(|op| matches!(op, BoundAlphaOperand::CombinedAlpha));
+            let collapsed_rgb = if c1_color_independent {
+                let op = BoundOneCycleRgbOp::compile(c1_color);
+                (!matches!(op, BoundOneCycleRgbOp::General(_))).then_some(op)
+            } else if c1_color_is_pass2 && !c1_cc_is_combined {
+                let op = BoundOneCycleRgbOp::compile(c0_color);
+                match op {
+                    BoundOneCycleRgbOp::Texel0Passthrough
+                    | BoundOneCycleRgbOp::Texel0MulConst(_)
+                    | BoundOneCycleRgbOp::Texel0MulShadeRgb
+                    | BoundOneCycleRgbOp::Texel0MulShadeAlpha
+                    | BoundOneCycleRgbOp::ShadePassthrough => Some(op),
+                    BoundOneCycleRgbOp::Const(_) => {
+                        let [r, g, b, _] = prog.eval_u8([0; 4], [0; 4], [0.0; 4], 0.0);
+                        Some(BoundOneCycleRgbOp::Const([r, g, b]))
+                    }
+                    BoundOneCycleRgbOp::General(_) => None,
+                }
+            } else {
+                None
+            };
+            let collapsed_alpha = if c1_alpha_independent {
+                let op = BoundOneCycleAlphaOp::compile(c1_alpha);
+                (!matches!(op, BoundOneCycleAlphaOp::General(_))).then_some(op)
+            } else if c1_alpha_is_pass2 && !c1_ac_is_combined {
+                let op = BoundOneCycleAlphaOp::compile(c0_alpha);
+                match op {
+                    BoundOneCycleAlphaOp::Texel0Passthrough
+                    | BoundOneCycleAlphaOp::Texel0MulConst(_)
+                    | BoundOneCycleAlphaOp::Texel1Passthrough
+                    | BoundOneCycleAlphaOp::Texel1MulConst(_)
+                    | BoundOneCycleAlphaOp::ShadePassthrough => Some(op),
+                    BoundOneCycleAlphaOp::Const(_) => {
+                        let [_, _, _, a] = prog.eval_u8([0; 4], [0; 4], [0.0; 4], 0.0);
+                        Some(BoundOneCycleAlphaOp::Const(a))
+                    }
+                    BoundOneCycleAlphaOp::General(_) => None,
+                }
+            } else {
+                None
+            };
+            match (collapsed_rgb, collapsed_alpha) {
+                (Some(rgb), Some(alpha)) => PreparedCombinerKind::OneCycle { rgb, alpha },
+                _ => PreparedCombinerKind::TwoCycle(prog),
+            }
         };
         let reads_noise = (need_c0_rgb
             && color_has(&c0_color, |op| matches!(op, BoundColorOperand::Noise)))

@@ -1124,6 +1124,31 @@ enum FastRgba16ExactPath {
         alpha_dither: PreparedAlphaDither,
         rgb_dither: PreparedRgbDither,
     },
+    TwoCycleFogOpaque {
+        force_blend: bool,
+        aa_en: bool,
+        coverage_dest: crate::state::CoverageDestination,
+        alpha_cvg_sel: bool,
+        threshold: Option<u8>,
+        fog_rgb: [u8; 3],
+        fog_alpha_reg: u8,
+        fog_alpha_input: crate::blend::BlendAlphaInput,
+        alpha_dither: PreparedAlphaDither,
+        rgb_dither: PreparedRgbDither,
+    },
+    TwoCycleFogAlphaBlend {
+        force_blend: bool,
+        aa_en: bool,
+        coverage_dest: crate::state::CoverageDestination,
+        alpha_cvg_sel: bool,
+        threshold: Option<u8>,
+        clear_on_coverage: bool,
+        fog_rgb: [u8; 3],
+        fog_alpha_reg: u8,
+        fog_alpha_input: crate::blend::BlendAlphaInput,
+        alpha_dither: PreparedAlphaDither,
+        rgb_dither: PreparedRgbDither,
+    },
     General,
 }
 
@@ -1233,6 +1258,123 @@ impl PreparedFragmentTerminal {
                     alpha_cvg_sel: stages.alpha_coverage_select,
                     threshold,
                     clear_on_coverage,
+                    alpha_dither,
+                    rgb_dither,
+                }
+            }
+            (ColorTargetFormat::Rgba16, Some(threshold))
+                if !image_read_enabled
+                    && (!clear_on_coverage
+                        || !stages.coverage_times_alpha
+                        || stages.coverage_mode.antialias_enabled)
+                    && matches!(
+                        blender.plan(non_exact_blend_enabled),
+                        crate::blend::PreparedBlendPlan::TwoCycle {
+                            step0: crate::blend::CompiledCycleStep::General {
+                                p: crate::blend::BlendColorInput::Fog,
+                                m: crate::blend::BlendColorInput::Combined,
+                                b: crate::blend::BlendBInput::OneMinusA,
+                                numerator_overflow: false,
+                                ..
+                            },
+                            step1: crate::blend::CompiledCycleStep::Bypass {
+                                p: crate::blend::BlendColorInput::Combined,
+                            }
+                            | crate::blend::CompiledCycleStep::Passthrough {
+                                selected: crate::blend::BlendColorInput::Combined,
+                            },
+                            ..
+                        }
+                    ) =>
+            {
+                let crate::blend::PreparedBlendPlan::TwoCycle {
+                    step0:
+                        crate::blend::CompiledCycleStep::General {
+                            a: fog_alpha_input, ..
+                        },
+                    fog_alpha: fog_alpha_reg,
+                    ..
+                } = *blender.plan(non_exact_blend_enabled)
+                else {
+                    unreachable!();
+                };
+                FastRgba16ExactPath::TwoCycleFogOpaque {
+                    force_blend: stages.coverage_mode.force_blend,
+                    aa_en: stages.coverage_mode.antialias_enabled,
+                    coverage_dest: stages.coverage_mode.coverage_destination,
+                    alpha_cvg_sel: stages.alpha_coverage_select,
+                    threshold,
+                    fog_rgb: [state.fog_color[0], state.fog_color[1], state.fog_color[2]],
+                    fog_alpha_reg,
+                    fog_alpha_input,
+                    alpha_dither,
+                    rgb_dither,
+                }
+            }
+            (ColorTargetFormat::Rgba16, Some(threshold))
+                if image_read_enabled
+                    && (!clear_on_coverage
+                        || matches!(clear_on_coverage_source, ClearOnCoverageSource::Framebuffer))
+                    && matches!(
+                        blender.on_plan(),
+                        crate::blend::PreparedBlendPlan::TwoCycle {
+                            step0: crate::blend::CompiledCycleStep::General {
+                                p: crate::blend::BlendColorInput::Fog,
+                                m: crate::blend::BlendColorInput::Combined,
+                                b: crate::blend::BlendBInput::OneMinusA,
+                                numerator_overflow: false,
+                                ..
+                            },
+                            step1: crate::blend::CompiledCycleStep::DualSource {
+                                fg: crate::blend::BlendColorInput::Combined,
+                                a: crate::blend::BlendAlphaInput::Combined,
+                                invert_alpha: false,
+                            },
+                            ..
+                        }
+                    )
+                    && (stages.coverage_mode.force_blend
+                        || matches!(
+                            blender.off_plan(),
+                            crate::blend::PreparedBlendPlan::TwoCycle {
+                                step0: crate::blend::CompiledCycleStep::General {
+                                    p: crate::blend::BlendColorInput::Fog,
+                                    m: crate::blend::BlendColorInput::Combined,
+                                    b: crate::blend::BlendBInput::OneMinusA,
+                                    numerator_overflow: false,
+                                    ..
+                                },
+                                step1: crate::blend::CompiledCycleStep::Bypass {
+                                    p: crate::blend::BlendColorInput::Combined,
+                                }
+                                | crate::blend::CompiledCycleStep::Passthrough {
+                                    selected: crate::blend::BlendColorInput::Combined,
+                                },
+                                ..
+                            }
+                        )) =>
+            {
+                let crate::blend::PreparedBlendPlan::TwoCycle {
+                    step0:
+                        crate::blend::CompiledCycleStep::General {
+                            a: fog_alpha_input, ..
+                        },
+                    fog_alpha: fog_alpha_reg,
+                    ..
+                } = *blender.on_plan()
+                else {
+                    unreachable!();
+                };
+                FastRgba16ExactPath::TwoCycleFogAlphaBlend {
+                    force_blend: stages.coverage_mode.force_blend,
+                    aa_en: stages.coverage_mode.antialias_enabled,
+                    coverage_dest: stages.coverage_mode.coverage_destination,
+                    alpha_cvg_sel: stages.alpha_coverage_select,
+                    threshold,
+                    clear_on_coverage,
+                    fog_rgb: [state.fog_color[0], state.fog_color[1], state.fog_color[2]],
+                    fog_alpha_reg,
+                    fog_alpha_input,
                     alpha_dither,
                     rgb_dither,
                 }
@@ -1510,6 +1652,206 @@ impl PreparedFragmentTerminal {
                     let out_r = crate::blend::round_clamp_u8(combined[0] as f32 * fa + dr * inv);
                     let out_g = crate::blend::round_clamp_u8(combined[1] as f32 * fa + dg * inv);
                     let out_b = crate::blend::round_clamp_u8(combined[2] as f32 * fa + db * inv);
+                    let (r, g, b) = rgb_dither.apply_rgb(out_r, out_g, out_b, column, row);
+                    write_rgba16_packed(dest, r, g, b, cov_bit);
+                }
+                Ok(FragmentWriteOutcome {
+                    destination,
+                    wrote_color: true,
+                    commit_depth: true,
+                })
+            }
+            FastRgba16ExactPath::TwoCycleFogOpaque {
+                force_blend,
+                aa_en,
+                coverage_dest,
+                alpha_cvg_sel,
+                threshold,
+                fog_rgb,
+                fog_alpha_reg,
+                fog_alpha_input,
+                alpha_dither,
+                rgb_dither,
+            } => {
+                let p = pixel_coverage.count();
+                if aa_en && p == 0 {
+                    return Ok(FragmentWriteOutcome {
+                        destination: memory_coverage,
+                        wrote_color: false,
+                        commit_depth: false,
+                    });
+                }
+                let alpha = if alpha_cvg_sel {
+                    pixel_coverage.alpha()
+                } else {
+                    combined[3]
+                };
+                if let Some(t) = threshold {
+                    if alpha < t {
+                        return Ok(FragmentWriteOutcome {
+                            destination: memory_coverage,
+                            wrote_color: false,
+                            commit_depth: false,
+                        });
+                    }
+                }
+                let destination = match coverage_dest {
+                    crate::state::CoverageDestination::Clamp if force_blend => Coverage::FULL,
+                    crate::state::CoverageDestination::Clamp
+                    | crate::state::CoverageDestination::Wrap => {
+                        if p == 0 {
+                            Coverage::FULL
+                        } else {
+                            pixel_coverage
+                        }
+                    }
+                    crate::state::CoverageDestination::Full
+                    | crate::state::CoverageDestination::Save => Coverage::FULL,
+                };
+                let cov_bit = (destination.stored() >> 2) & 1;
+                let src_alpha = if matches!(fog_alpha_input, crate::blend::BlendAlphaInput::Combined)
+                {
+                    alpha_dither.apply(alpha, column, row)
+                } else {
+                    alpha
+                };
+                let a_val = crate::blend::blend_a_fast(
+                    fog_alpha_input,
+                    src_alpha,
+                    shade_alpha,
+                    fog_alpha_reg,
+                );
+                let b_val = 1.0 - a_val;
+                let out_r = crate::blend::round_clamp_u8(
+                    (crate::combiner::combiner_u8_norm_f32(fog_rgb[0]) * a_val
+                        + crate::combiner::combiner_u8_norm_f32(combined[0]) * b_val)
+                        * 255.0,
+                );
+                let out_g = crate::blend::round_clamp_u8(
+                    (crate::combiner::combiner_u8_norm_f32(fog_rgb[1]) * a_val
+                        + crate::combiner::combiner_u8_norm_f32(combined[1]) * b_val)
+                        * 255.0,
+                );
+                let out_b = crate::blend::round_clamp_u8(
+                    (crate::combiner::combiner_u8_norm_f32(fog_rgb[2]) * a_val
+                        + crate::combiner::combiner_u8_norm_f32(combined[2]) * b_val)
+                        * 255.0,
+                );
+                let (r, g, b) = rgb_dither.apply_rgb(out_r, out_g, out_b, column, row);
+                write_rgba16_packed(dest, r, g, b, cov_bit);
+                Ok(FragmentWriteOutcome {
+                    destination,
+                    wrote_color: true,
+                    commit_depth: true,
+                })
+            }
+            FastRgba16ExactPath::TwoCycleFogAlphaBlend {
+                force_blend,
+                aa_en,
+                coverage_dest,
+                alpha_cvg_sel,
+                threshold,
+                clear_on_coverage,
+                fog_rgb,
+                fog_alpha_reg,
+                fog_alpha_input,
+                alpha_dither,
+                rgb_dither,
+            } => {
+                let p = pixel_coverage.count();
+                if aa_en && p == 0 {
+                    return Ok(FragmentWriteOutcome {
+                        destination: memory_coverage,
+                        wrote_color: false,
+                        commit_depth: false,
+                    });
+                }
+                let alpha = if alpha_cvg_sel {
+                    pixel_coverage.alpha()
+                } else {
+                    combined[3]
+                };
+                if let Some(t) = threshold {
+                    if alpha < t {
+                        return Ok(FragmentWriteOutcome {
+                            destination: memory_coverage,
+                            wrote_color: false,
+                            commit_depth: false,
+                        });
+                    }
+                }
+                let sum = p + memory_coverage.count();
+                let wraps = sum > Coverage::FULL.count();
+                let blend_enabled = force_blend || (aa_en && !wraps);
+                let destination = match coverage_dest {
+                    crate::state::CoverageDestination::Clamp => {
+                        if blend_enabled {
+                            Coverage::new(if sum > 8 { 8 } else { sum })
+                        } else if p == 0 {
+                            Coverage::FULL
+                        } else {
+                            pixel_coverage
+                        }
+                    }
+                    crate::state::CoverageDestination::Wrap => {
+                        Coverage::new(if wraps { sum - 8 } else { sum })
+                    }
+                    crate::state::CoverageDestination::Full => Coverage::FULL,
+                    crate::state::CoverageDestination::Save => memory_coverage,
+                };
+                let cov_bit = (destination.stored() >> 2) & 1;
+                if clear_on_coverage && !wraps {
+                    dest[1] = (dest[1] & !1) | cov_bit;
+                    return Ok(FragmentWriteOutcome {
+                        destination,
+                        wrote_color: false,
+                        commit_depth: true,
+                    });
+                }
+                let a_u8 = alpha_dither.apply(alpha, column, row);
+                if blend_enabled && a_u8 == 0 {
+                    dest[1] = (dest[1] & !1) | cov_bit;
+                    return Ok(FragmentWriteOutcome {
+                        destination,
+                        wrote_color: true,
+                        commit_depth: true,
+                    });
+                }
+                let a_val = crate::blend::blend_a_fast(
+                    fog_alpha_input,
+                    a_u8,
+                    shade_alpha,
+                    fog_alpha_reg,
+                );
+                let b_val = 1.0 - a_val;
+                let c0_r = (crate::combiner::combiner_u8_norm_f32(fog_rgb[0]) * a_val
+                    + crate::combiner::combiner_u8_norm_f32(combined[0]) * b_val)
+                    * 255.0;
+                let c0_g = (crate::combiner::combiner_u8_norm_f32(fog_rgb[1]) * a_val
+                    + crate::combiner::combiner_u8_norm_f32(combined[1]) * b_val)
+                    * 255.0;
+                let c0_b = (crate::combiner::combiner_u8_norm_f32(fog_rgb[2]) * a_val
+                    + crate::combiner::combiner_u8_norm_f32(combined[2]) * b_val)
+                    * 255.0;
+                if !blend_enabled || a_u8 == 255 {
+                    let (r, g, b) = rgb_dither.apply_rgb(
+                        crate::blend::round_clamp_u8(c0_r),
+                        crate::blend::round_clamp_u8(c0_g),
+                        crate::blend::round_clamp_u8(c0_b),
+                        column,
+                        row,
+                    );
+                    write_rgba16_packed(dest, r, g, b, cov_bit);
+                } else {
+                    let packed = u16::from_be_bytes([dest[0], dest[1]]);
+                    let dr = (((packed >> 11) & 0x1f) << 3) as f32;
+                    let dg = (((packed >> 6) & 0x1f) << 3) as f32;
+                    let db = (((packed >> 1) & 0x1f) << 3) as f32;
+                    let fa = crate::combiner::combiner_u8_norm_f32(a_u8);
+                    let inv = 1.0 - fa;
+                    let out_r = crate::blend::round_clamp_u8(c0_r * fa + dr * inv);
+                    let out_g = crate::blend::round_clamp_u8(c0_g * fa + dg * inv);
+                    let out_b = crate::blend::round_clamp_u8(c0_b * fa + db * inv);
                     let (r, g, b) = rgb_dither.apply_rgb(out_r, out_g, out_b, column, row);
                     write_rgba16_packed(dest, r, g, b, cov_bit);
                 }
@@ -2580,5 +2922,95 @@ mod prepared_terminal_differential_tests {
         assert!((rgb[0] as i16 - 120).abs() <= 1, "R={}", rgb[0]);
         assert!((rgb[1] as i16 - 120).abs() <= 1, "G={}", rgb[1]);
         assert!((rgb[2] as i16 - 128).abs() <= 1, "B={}", rgb[2]);
+    }
+
+    #[test]
+    fn two_cycle_fog_fast_paths_match_general_oracle_bit_for_bit() {
+        // Modes covering 2-cycle Fog+Opaque (ShadeAlpha / FogAlpha / Combined)
+        // and 2-cycle Fog+AlphaBlend across RGB/Alpha dither & coverage combos.
+        let modes = [
+            // Fog * ShadeAlpha + Combined * (1 - A); Cycle 1 Bypass (opaque Z-buf)
+            (0x0018_acc0u32, 0xc811_2220u32),
+            (0x0018_ac00u32, 0xc811_2230u32),
+            // Fog * FogAlpha + Combined * (1 - A); Cycle 1 Source-Over XLU
+            (0x0010_2ca0u32, 0xc410_4a54u32),
+            // Fog * ShadeAlpha + Combined * (1 - A); Cycle 1 Source-Over XLU
+            (0x0018_2ca0u32, 0xc810_4a50u32),
+            // AA + IM_RD + Fog + Source-Over (tests both blend_enabled=true and false)
+            (0x0018_2ca0u32, 0xc810_4a58u32),
+            // CLR_ON_CVG + Fog + Source-Over
+            (0x0018_2ca0u32, 0xc810_4ad8u32),
+        ];
+        for (hi, lo) in modes {
+            let other_mode = OtherMode::from_wire(hi, lo);
+            let state = BlendModeState {
+                other_mode,
+                blend_color_register: [12, 34, 56, 78],
+                fog_color: [200, 140, 80, 117],
+            };
+            let stages = TexrectFragmentStages::try_new(
+                other_mode,
+                crate::state::Color4::from_wire(u32::from_be_bytes(state.blend_color_register)),
+            )
+            .expect("admitted mode");
+            let terminal = PreparedFragmentTerminal::new(ColorTargetFormat::Rgba16, state, stages);
+            assert!(
+                matches!(
+                    terminal.fast_rgba16,
+                    FastRgba16ExactPath::TwoCycleFogOpaque { .. }
+                        | FastRgba16ExactPath::TwoCycleFogAlphaBlend { .. }
+                ),
+                "expected 2-cycle fog fast path for {hi:#010x}/{lo:#010x}, got {:?}",
+                terminal.fast_rgba16
+            );
+
+            for &(combined, shade_alpha, prim_cov, mem_cov, x, y, seed_rgb) in &[
+                ([255, 0, 128, 0], 0u8, 8u8, 8u8, 0u32, 0u32, [40u8, 80, 120]),
+                ([12, 234, 56, 128], 127, 4, 4, 1, 2, [200, 100, 50]),
+                ([240, 200, 160, 255], 255, 8, 2, 3, 3, [16, 32, 64]),
+                ([99, 177, 45, 73], 191, 3, 6, 2, 1, [248, 8, 136]),
+                ([0, 0, 0, 255], 64, 0, 8, 0, 3, [120, 120, 120]),
+            ] {
+                let mut seed = [0u8; 2];
+                write_pixel(
+                    ColorTargetFormat::Rgba16,
+                    &mut seed,
+                    [seed_rgb[0], seed_rgb[1], seed_rgb[2], 255],
+                    Coverage::new(mem_cov),
+                );
+                let mut fast_buf = seed;
+                let fast = terminal
+                    .execute_exact_coverage_outcome_with_shade_alpha(
+                        &mut fast_buf,
+                        combined,
+                        x,
+                        y,
+                        Coverage::new(prim_cov),
+                        Coverage::new(mem_cov),
+                        shade_alpha,
+                    )
+                    .unwrap();
+                let mut general_buf = seed;
+                let general = terminal
+                    .execute_exact_coverage_outcome_general(
+                        &mut general_buf,
+                        combined,
+                        x,
+                        y,
+                        terminal.pixel_coverage(Coverage::new(prim_cov), combined[3]),
+                        Coverage::new(mem_cov),
+                        shade_alpha,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    fast, general,
+                    "outcome mismatch for {hi:#010x}/{lo:#010x} combined={combined:?} shade_a={shade_alpha}"
+                );
+                assert_eq!(
+                    fast_buf, general_buf,
+                    "bytes mismatch for {hi:#010x}/{lo:#010x} combined={combined:?} shade_a={shade_alpha}"
+                );
+            }
+        }
     }
 }

@@ -107,6 +107,347 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     )
 }
 
+/// Depth parameters for a strip-prepared `TextureRectangle`.
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedRectDepthConfig {
+    pub(crate) compare: bool,
+    pub(crate) update: bool,
+    pub(crate) mode: crate::state::DepthMode,
+    pub(crate) source_is_primitive: bool,
+    pub(crate) prim_depth: Option<crate::PrimDepth>,
+}
+
+/// One `TextureRectangle` validated and prepared for horizontal strip-parallel
+/// execution across `band_pool`.
+pub(crate) struct PreparedTexrectStrip<S: crate::TmemByteSource + Sync> {
+    row_pixels: usize,
+    row_bytes: usize,
+    bytes_per_pixel: usize,
+    clipped: super::geometry::ClippedTexrectExtent,
+    draw: TexrectDraw,
+    drawn: TargetRectangle,
+    y_min: u32,
+    y_max: u32,
+    drawn_pixels: u64,
+    rank_one: Option<RankOneCi4Rgba16>,
+    prepared_sampler: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
+    prepared_sampler1: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
+    tmem: S,
+    prepared_combiner: Option<PreparedCombiner>,
+    copy_index8: bool,
+    noise: Option<crate::targets::fragment::FragmentNoise>,
+    prepared_terminal: PreparedFragmentTerminal,
+    texel_convert: [Option<crate::state::CombinerConstantRegisters>; 2],
+    aa_en: bool,
+    im_rd: bool,
+    depth_config: Option<PreparedRectDepthConfig>,
+}
+
+impl<S: crate::TmemByteSource + Sync> PreparedTexrectStrip<S> {
+    #[inline]
+    pub(crate) const fn drawn(&self) -> TargetRectangle {
+        self.drawn
+    }
+
+    #[inline]
+    pub(crate) const fn y_bounds(&self) -> (u32, u32) {
+        (self.y_min, self.y_max)
+    }
+
+    #[inline]
+    pub(crate) const fn drawn_pixels(&self) -> u64 {
+        self.drawn_pixels
+    }
+
+    #[inline]
+    pub(crate) const fn uses_depth(&self) -> bool {
+        self.depth_config.is_some()
+    }
+
+    #[inline]
+    pub(crate) const fn writes_depth(&self) -> bool {
+        matches!(self.depth_config, Some(cfg) if cfg.update)
+    }
+
+    pub(crate) fn raster_strip(
+        &self,
+        strip_bytes: &mut [u8],
+        strip_coverage: Option<&mut [u8]>,
+        strip_depth: Option<crate::targets::DepthCells<'_>>,
+        strip_y0: u32,
+        strip_y1: u32,
+    ) -> Result<(), TexrectExecutionError> {
+        if self.y_max <= strip_y0 || self.y_min >= strip_y1 {
+            return Ok(());
+        }
+        let overlap_y0 = self.y_min.max(strip_y0);
+        let overlap_y1 = self.y_max.min(strip_y1);
+        if overlap_y0 >= overlap_y1 {
+            return Ok(());
+        }
+        let local_row0 = (overlap_y0 - strip_y0) as usize;
+        let local_row1 = (overlap_y1 - strip_y0) as usize;
+        let band_bytes = &mut strip_bytes[local_row0 * self.row_bytes..local_row1 * self.row_bytes];
+        let band_coverage = strip_coverage
+            .map(|cov| &mut cov[local_row0 * self.row_pixels..local_row1 * self.row_pixels]);
+        let mut depth = self.depth_config.map(|cfg| {
+            let cells = match (cfg.update, strip_depth) {
+                (true, Some(crate::targets::DepthCells::ReadWrite(cells))) => {
+                    crate::targets::DepthCells::ReadWrite(cells)
+                }
+                (false, Some(crate::targets::DepthCells::ReadWrite(cells))) => {
+                    crate::targets::DepthCells::ReadOnly(cells)
+                }
+                (false, Some(crate::targets::DepthCells::ReadOnly(cells))) => {
+                    crate::targets::DepthCells::ReadOnly(cells)
+                }
+                (true, Some(crate::targets::DepthCells::ReadOnly(_))) => {
+                    unreachable!("segment bound ReadWrite depth whenever any draw updates Z")
+                }
+                (_, None) => unreachable!("segment depth slice bound for depth texrect"),
+            };
+            crate::targets::RectangleDepth {
+                cells,
+                compare: cfg.compare,
+                mode: cfg.mode,
+                source_is_primitive: cfg.source_is_primitive,
+                prim_depth: cfg.prim_depth,
+            }
+        });
+        raster_texrect_rows(
+            band_bytes,
+            band_coverage,
+            depth.as_mut(),
+            strip_y0,
+            self.row_pixels,
+            self.row_bytes,
+            overlap_y0 - self.draw.top(),
+            overlap_y1 - self.draw.top(),
+            self.clipped,
+            self.draw,
+            self.bytes_per_pixel,
+            self.rank_one,
+            self.prepared_sampler,
+            self.prepared_sampler1,
+            &self.tmem,
+            self.prepared_combiner,
+            self.copy_index8,
+            self.noise,
+            self.prepared_terminal,
+            self.texel_convert,
+            self.aa_en,
+            self.im_rd,
+        )
+    }
+}
+
+pub(crate) fn texrect_timing_census_enabled() -> bool {
+    texrect_timing_census::enabled()
+}
+
+/// Validates and prepares one `TextureRectangle` for horizontal strip-parallel
+/// execution without mutating the target buffers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_texrect_strip<S: crate::TmemByteSource + Sync>(
+    candidate: &CandidateColorTarget,
+    other_mode: OtherMode,
+    draw: TexrectDraw,
+    tiles: TexrectTileBindings,
+    tmem: S,
+    lut_mode: TextureLutMode,
+    shading: TexrectShading,
+    blend_registers: TexrectBlendRegisters,
+    scissor: Option<RdpScissorRect>,
+    coverage_present: bool,
+    depth_config: Option<PreparedRectDepthConfig>,
+) -> Result<crate::targets::PrimitiveClip<PreparedTexrectStrip<S>>, TexrectExecutionError> {
+    let evaluation = admitted_cycle_evaluation(other_mode.cycle_type())?;
+    let draw_noise = shading
+        .with_noise_target_generation(candidate.generation().get())
+        .draw_noise();
+    let (base_inputs, tile_usage, noise) = match evaluation.validated_cycles() {
+        Some(cycles) => {
+            let validated = shading.validate_combiner_program(cycles)?;
+            (
+                Some(validated.base_inputs()),
+                validated.tile_usage(cycles),
+                validated
+                    .with_noise_target_generation(candidate.generation().get())
+                    .fragment_noise(),
+            )
+        }
+        None => (None, CombinerTileUsage::Tile0Only, None),
+    };
+    let active_tile0 = if tile_usage.needs_tile0() {
+        Some(TexrectTileBinding::or_power_on(tiles.tile0, "rdp.tile_unset"))
+    } else {
+        None
+    };
+    let active_tile1 = if tile_usage.needs_tile1() {
+        if other_mode.texture_lod() {
+            return Err(TexrectExecutionError::UnsupportedLodTexel1);
+        }
+        Some(TexrectTileBinding::or_power_on(tiles.tile1, "rdp.tile_unset"))
+    } else {
+        None
+    };
+    let blend_state = blend_registers.mode_state(other_mode);
+    require_blendable_mode_for(
+        blend_state,
+        BlendCoverageAvailability::from_sidecar_present(coverage_present),
+        BlendShadeAlphaSource::RectangleZero,
+    )?;
+    let stages = TexrectFragmentStages::try_new_with_dither(
+        other_mode,
+        blend_registers.blend_color,
+        Some(DitherSample::new(draw_noise, 0, 0)),
+    )?;
+
+    let key = candidate.key();
+    let format = key.format();
+    let yuv_tile = |tile: Option<TexrectTileBinding>| {
+        tile.is_some_and(|tile| tile.descriptor().format() == ImageFormat::Yuv)
+    };
+    let converts = [yuv_tile(active_tile0), yuv_tile(active_tile1)];
+    let (texture_filter, texel_convert) = match evaluation {
+        TexrectCombinerEvaluation::BlitsTheTexel => (TextureFilter::Point, [None; 2]),
+        TexrectCombinerEvaluation::OneCycle | TexrectCombinerEvaluation::TwoCycle
+            if converts == [false; 2] =>
+        {
+            (other_mode.texture_filter(), [None; 2])
+        }
+        TexrectCombinerEvaluation::OneCycle | TexrectCombinerEvaluation::TwoCycle => {
+            match other_mode.texture_convert() {
+                6 => (other_mode.texture_filter(), [None; 2]),
+                mode @ (0 | 5) => {
+                    let constants = shading.constants().unwrap_or_default();
+                    if !constants.convert_written() {
+                        fn64_diag::hit(fn64_diag::Kind::NeverWritten, "rdp.convert_unset");
+                    }
+                    let filter = if mode == 0 {
+                        TextureFilter::Point
+                    } else {
+                        other_mode.texture_filter()
+                    };
+                    (filter, converts.map(|yuv| yuv.then_some(constants)))
+                }
+                mode => return Err(TexrectExecutionError::ReservedTextureConvert { mode }),
+            }
+        }
+    };
+    let rank_one = active_tile0
+        .filter(|_| active_tile1.is_none() && texture_filter == TextureFilter::Point)
+        .and_then(|tile| {
+            RankOneCi4Rgba16::admit(shading.combine(), other_mode, format, lut_mode, tile, draw)
+        });
+    let prepared_sampler = match active_tile0 {
+        Some(tile) if rank_one.is_none() => {
+            let sampler = PreparedTextureSampler::try_new(
+                tile.descriptor(),
+                tile.size(),
+                lut_mode,
+                texture_filter,
+            )
+            .map_err(|source| TexrectExecutionError::Sample {
+                column: 0,
+                row: 0,
+                source,
+            })?;
+            let parity = if tile.size().low_t().integer() & 1 == 1 {
+                TmemFirstRowParity::Odd
+            } else {
+                TmemFirstRowParity::Even
+            };
+            Some((sampler, parity))
+        }
+        _ => None,
+    };
+    let prepared_sampler1 = match active_tile1 {
+        Some(tile1) => {
+            let sampler1 = PreparedTextureSampler::try_new(
+                tile1.descriptor(),
+                tile1.size(),
+                lut_mode,
+                texture_filter,
+            )
+            .map_err(|source| TexrectExecutionError::Sample {
+                column: 0,
+                row: 0,
+                source,
+            })?;
+            let parity1 = if tile1.size().low_t().integer() & 1 == 1 {
+                TmemFirstRowParity::Odd
+            } else {
+                TmemFirstRowParity::Even
+            };
+            Some((sampler1, parity1))
+        }
+        None => None,
+    };
+    let extent = key.extent();
+    let crate::targets::PrimitiveClip::Visible(clipped) = clip_texrect_extent_for_cycle(
+        draw,
+        scissor,
+        extent.width(),
+        extent.height(),
+        other_mode.cycle_type(),
+    ) else {
+        return Ok(crate::targets::PrimitiveClip::Empty);
+    };
+    let copy_index8 =
+        key.format() == ColorTargetFormat::Index8 && evaluation.validated_cycles().is_none();
+    validate_visible_rectangle_blend(blend_state)?;
+    let drawn = TargetRectangle::try_new(
+        draw.left() + clipped.first_column,
+        draw.top() + clipped.first_row,
+        clipped.column_limit - clipped.first_column,
+        clipped.row_limit - clipped.first_row,
+    )?;
+    let _plan = candidate.plan_rows(drawn)?;
+    let bytes_per_pixel = format.bytes_per_pixel() as usize;
+    let row_pixels = extent.width() as usize;
+    let row_bytes = row_pixels * bytes_per_pixel;
+    let drawn_pixels =
+        u64::from(drawn.width()) * u64::from(drawn.height().div_ceil(clipped.row_step));
+    let prepared_combiner = base_inputs.map(|base| {
+        PreparedCombiner::new_with_texel1(
+            shading.combine(),
+            base,
+            matches!(evaluation, TexrectCombinerEvaluation::TwoCycle),
+            true,
+            !tile_usage.needs_tile1(),
+        )
+    });
+    let prepared_terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
+    let y_min = draw.top() + clipped.first_row;
+    let y_max = draw.top() + clipped.row_limit;
+    Ok(crate::targets::PrimitiveClip::Visible(
+        PreparedTexrectStrip {
+            row_pixels,
+            row_bytes,
+            bytes_per_pixel,
+            clipped,
+            draw,
+            drawn,
+            y_min,
+            y_max,
+            drawn_pixels,
+            rank_one,
+            prepared_sampler,
+            prepared_sampler1,
+            tmem,
+            prepared_combiner,
+            copy_index8,
+            noise,
+            prepared_terminal,
+            texel_convert,
+            aa_en: other_mode.antialias_enabled(),
+            im_rd: other_mode.image_read_enabled(),
+            depth_config,
+        },
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sync + ?Sized>(
     candidate: &CandidateColorTarget,
@@ -406,6 +747,7 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
                         band_bytes,
                         Some(band_cov),
                         None,
+                        0,
                         row_pixels,
                         row_bytes,
                         band_first_row,
@@ -444,6 +786,7 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
                         band_bytes,
                         None,
                         None,
+                        0,
                         row_pixels,
                         row_bytes,
                         band_first_row,
@@ -471,6 +814,7 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
             screen_slice,
             screen_coverage.as_deref_mut(),
             depth.as_mut(),
+            0,
             row_pixels,
             row_bytes,
             clipped.first_row,
@@ -533,6 +877,7 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
     band_bytes: &mut [u8],
     mut band_coverage: Option<&mut [u8]>,
     mut depth: Option<&mut crate::targets::RectangleDepth<'_>>,
+    depth_base_y: u32,
     row_pixels: usize,
     row_bytes: usize,
     first_row: u32,
@@ -625,7 +970,7 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
             };
             let pixel_x = screen_x as usize;
             let offset = pixel_x * bytes_per_pixel;
-            let global_pixel = screen_y as usize * row_pixels + pixel_x;
+            let global_pixel = (screen_y - depth_base_y) as usize * row_pixels + pixel_x;
             if let Some(cov_row) = row_cov.as_deref_mut() {
                 let mem_cov = Coverage::new(cov_row[pixel_x]);
                 let eff_cov = prepared_terminal.pixel_coverage(Coverage::FULL, rgba[3]);
@@ -899,7 +1244,7 @@ mod texrect_timing_census {
         value.is_some_and(|value| value != "0")
     }
 
-    fn enabled() -> bool {
+    pub(super) fn enabled() -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *ENABLED.get_or_init(|| {
             env_value_enables(crate::diag_env::diag_env("FN64_TEXRECT_TIMING_CENSUS").as_deref())

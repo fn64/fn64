@@ -87,6 +87,7 @@ const Z_ADD: [u32; 8] = [
 /// Decode a visible 14-bit exponent/mantissa Z field to the RDP's unsigned
 /// 18-bit 15.3 working value. Literal port of `depth::decode_z`
 /// (`depth.rs:38-42`).
+#[inline(always)]
 pub fn decode_z(encoded_z: u16) -> u32 {
     let exponent = usize::from((encoded_z >> 11) & 7);
     let mantissa = u32::from(encoded_z & 0x07ff);
@@ -99,6 +100,7 @@ pub fn decode_z(encoded_z: u16) -> u32 {
 /// depth is committed, so a later fragment compares against the SAME
 /// quantized value the hardware would have stored, not the pre-quantization
 /// float.
+#[inline(always)]
 pub fn encode_z(z: u32) -> u16 {
     let z = z.min(0x3ffff);
     let exponent = match z {

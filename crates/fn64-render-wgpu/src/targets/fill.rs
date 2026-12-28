@@ -805,42 +805,93 @@ pub(crate) fn execute_fill_rectangle_owned(
         assert_eq!(cov.len(), extent.pixels() as usize);
     }
 
+    let fill_word = fill_color.value();
+    let fill_be = fill_word.to_be_bytes();
+    let rgba16_even_cov = if (fill_word >> 16) & 1 != 0 {
+        crate::Coverage::FULL
+    } else {
+        crate::Coverage::new(1)
+    };
+    let rgba16_odd_cov = if fill_word & 1 != 0 {
+        crate::Coverage::FULL
+    } else {
+        crate::Coverage::new(1)
+    };
+    let rgba32_cov = crate::Coverage::from_stored(fill_be[3] >> 5);
+
     for row in plan.rows().step_by(clipped.row_step() as usize) {
+        let first_pixel = row.first_pixel() as usize;
+        let pixel_count = row.pixel_count() as usize;
         let target_x0 = row.first_pixel() % extent.width();
-        for column in 0..row.pixel_count() {
-            let target_x = target_x0 + column;
-            let pixel_index = row.first_pixel() as usize + column as usize;
-            let pixel = decode_fill_cycle_pixel(fill_color, format, target_x);
-            let byte_offset = pixel_index * bytes_per_pixel;
-            write_pixel(
-                format,
-                &mut bytes[byte_offset..byte_offset + bytes_per_pixel],
-                pixel,
-            );
-            if let Some(cov) = coverage_state.as_mut() {
-                // Matches `fn64-render-reference/src/raster/draw.rs:159-189`:
-                // Fill cycle writes exact coverage derived from the fill word
-                // (RGBA16 bit 0 -> 8 or 1; RGBA32 top 3 bits of byte 3 -> 1..=8),
-                // overwriting any stale partial coverage in RdramHiddenCoverage.
-                let fill_cov = match format {
-                    ColorTargetFormat::Index8 => crate::Coverage::FULL,
-                    ColorTargetFormat::Rgba16 => {
-                        let halfword = if target_x.is_multiple_of(2) {
-                            (fill_color.value() >> 16) as u16
-                        } else {
-                            fill_color.value() as u16
-                        };
-                        if halfword & 1 != 0 {
-                            crate::Coverage::FULL
-                        } else {
-                            crate::Coverage::new(1)
-                        }
-                    }
-                    ColorTargetFormat::Rgba32 => {
-                        crate::Coverage::from_stored(fill_color.rgba32()[3] >> 5)
-                    }
+        let row_slice =
+            &mut bytes[first_pixel * bytes_per_pixel..(first_pixel + pixel_count) * bytes_per_pixel];
+        match format {
+            ColorTargetFormat::Index8 => {
+                let mut pattern = fill_be;
+                pattern.rotate_left((target_x0 & 3) as usize);
+                let mut chunks = row_slice.chunks_exact_mut(4);
+                for chunk in &mut chunks {
+                    chunk.copy_from_slice(&pattern);
+                }
+                let rem = chunks.into_remainder();
+                rem.copy_from_slice(&pattern[..rem.len()]);
+                if let Some(cov) = coverage_state.as_mut() {
+                    cov.fill_exact_range(first_pixel, pixel_count, crate::Coverage::FULL);
+                }
+            }
+            ColorTargetFormat::Rgba16 => {
+                let pattern = if target_x0.is_multiple_of(2) {
+                    fill_be
+                } else {
+                    [fill_be[2], fill_be[3], fill_be[0], fill_be[1]]
                 };
-                cov.set_exact(pixel_index, fill_cov);
+                if pattern[0] == pattern[2] && pattern[1] == pattern[3] && pattern[0] == pattern[1]
+                {
+                    row_slice.fill(pattern[0]);
+                } else {
+                    let mut chunks = row_slice.chunks_exact_mut(4);
+                    for chunk in &mut chunks {
+                        chunk.copy_from_slice(&pattern);
+                    }
+                    let rem = chunks.into_remainder();
+                    if rem.len() == 2 {
+                        rem[0] = pattern[0];
+                        rem[1] = pattern[1];
+                    }
+                }
+                if let Some(cov) = coverage_state.as_mut() {
+                    if rgba16_even_cov == rgba16_odd_cov {
+                        cov.fill_exact_range(first_pixel, pixel_count, rgba16_even_cov);
+                    } else if target_x0.is_multiple_of(2) {
+                        cov.fill_exact_alternating(
+                            first_pixel,
+                            pixel_count,
+                            rgba16_even_cov,
+                            rgba16_odd_cov,
+                        );
+                    } else {
+                        cov.fill_exact_alternating(
+                            first_pixel,
+                            pixel_count,
+                            rgba16_odd_cov,
+                            rgba16_even_cov,
+                        );
+                    }
+                }
+            }
+            ColorTargetFormat::Rgba32 => {
+                let pattern = [
+                    fill_be[0],
+                    fill_be[1],
+                    fill_be[2],
+                    expand_five(fill_be[3] & 0x1f),
+                ];
+                for chunk in row_slice.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&pattern);
+                }
+                if let Some(cov) = coverage_state.as_mut() {
+                    cov.fill_exact_range(first_pixel, pixel_count, rgba32_cov);
+                }
             }
         }
     }
@@ -857,31 +908,6 @@ pub(crate) fn execute_fill_rectangle_owned(
             coverage_state,
         ),
     ))
-}
-
-/// Packs the decoded fill-register pixel without introducing pixel-pipeline
-/// state. The Programming Manual Chapter 12 "Fill Mode" says the programmable
-/// fill color is written while the arithmetic pipeline is largely unused, and
-/// §12.8.2 "Fill Color" identifies the 32-bit fill register as the FILL-cycle
-/// source. RT64 f0728a2 independently routes `G_CYC_FILL` through
-/// `InstanceDrawCall::FillRect`/`clearColor` after `RGBA16::toRGBAF` decodes
-/// source bit 0 as alpha, bypassing `RasterPS` coverage generation. RGBA16 bit
-/// 0 is therefore the selected fill halfword's bit verbatim; only one-/two-
-/// cycle pixel-pipeline packers replace it with stored coverage bit 2.
-fn write_pixel(format: ColorTargetFormat, dest: &mut [u8], pixel: Rgba8) {
-    match format {
-        ColorTargetFormat::Index8 => dest[0] = pixel.red,
-        ColorTargetFormat::Rgba16 => {
-            let packed = (u16::from(pixel.red >> 3) << 11)
-                | (u16::from(pixel.green >> 3) << 6)
-                | (u16::from(pixel.blue >> 3) << 1)
-                | u16::from(pixel.alpha >> 7);
-            dest.copy_from_slice(&packed.to_be_bytes());
-        }
-        ColorTargetFormat::Rgba32 => {
-            dest.copy_from_slice(&[pixel.red, pixel.green, pixel.blue, pixel.alpha]);
-        }
-    }
 }
 
 #[cfg(test)]

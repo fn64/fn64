@@ -264,33 +264,6 @@ impl Default for RspPipeline {
     }
 }
 
-/// All ones when `condition` holds.
-#[inline(always)]
-fn mask(condition: bool) -> u64 {
-    0u64.wrapping_sub(u64::from(condition))
-}
-
-/// `busy` renamed for a `next_issue` that moved `cycles` forward.
-#[inline(always)]
-fn aged(busy: [u64; MAX_LATENCY], cycles: u64) -> [u64; MAX_LATENCY] {
-    let [zero, one, two, three] = busy;
-    let by_one = mask(cycles & 1 != 0);
-    let [zero, one, two, three] = [
-        (one & by_one) | (zero & !by_one),
-        (two & by_one) | (one & !by_one),
-        (three & by_one) | (two & !by_one),
-        three & !by_one,
-    ];
-    let by_two = mask(cycles & 2 != 0);
-    let within = mask(cycles < MAX_LATENCY as u64);
-    [
-        ((two & by_two) | (zero & !by_two)) & within,
-        ((three & by_two) | (one & !by_two)) & within,
-        two & !by_two & within,
-        three & !by_two & within,
-    ]
-}
-
 impl RspPipeline {
     /// RSP cycles elapsed: the first cycle at which another instruction could
     /// issue.
@@ -319,27 +292,51 @@ impl RspPipeline {
         let paired = (self.pairs_with == Some(op.unit))
             & !unpairable
             & !self.open_writes.intersects(touched);
-        // Both waits count from `next_issue - 1`, the open pair's cycle.
-        let [zero, one, two, three] = self.busy.map(|busy| u64::from(busy & op.reads.regs != 0));
-        let operands = zero + one + two + three;
+        // `busy[3] ⊆ busy[2] ⊆ busy[1] ⊆ busy[0]` is an invariant, so a
+        // zero intersection with `busy[0]` guarantees zero RAW wait.
+        let reads = op.reads.regs;
+        let operands = if self.busy[0] & reads == 0 {
+            0
+        } else {
+            1 + u64::from(self.busy[1] & reads != 0)
+                + u64::from(self.busy[2] & reads != 0)
+                + u64::from(self.busy[3] & reads != 0)
+        };
         let mut wait = operands.max(u64::from(!paired));
-        wait += u64::from(op.store & (self.load_hazard == self.next_issue + wait - 1));
+        if op.store && self.load_hazard == self.next_issue + wait - 1 {
+            wait += 1;
+        }
         let cycle = self.next_issue + wait - 1;
         self.next_issue = cycle + 1;
-        self.load_hazard = if op.load { cycle + 2 } else { self.load_hazard };
+        if op.load {
+            self.load_hazard = cycle + 2;
+        }
 
-        let latency = op.result.latency();
-        let busy = aged(self.busy, wait);
-        self.busy = std::array::from_fn(|k| {
-            (busy[k] & !op.writes.regs) | (op.writes.regs & mask((k as u64) < latency))
-        });
+        let busy = match wait {
+            0 => self.busy,
+            1 => [self.busy[1], self.busy[2], self.busy[3], 0],
+            2 => [self.busy[2], self.busy[3], 0, 0],
+            3 => [self.busy[3], 0, 0, 0],
+            _ => [0, 0, 0, 0],
+        };
+        let w = op.writes.regs;
+        self.busy = if w == 0 {
+            busy
+        } else {
+            let nw = !w;
+            match op.result {
+                ResultClass::Alu => [busy[0] | w, busy[1] & nw, busy[2] & nw, busy[3] & nw],
+                ResultClass::Load => [busy[0] | w, busy[1] | w, busy[2] | w, busy[3] & nw],
+                ResultClass::Vector => [busy[0] | w, busy[1] | w, busy[2] | w, busy[3] | w],
+            }
+        };
         let pairable = !paired & !unpairable & !(self.at_branch_target & (pc & 4 != 0));
         self.pairs_with = if pairable { Some(op.unit.other()) } else { None };
         self.open_writes = op.writes;
         self.at_branch_target = false;
         if let Slot::Delay { taken: true } = slot {
             self.next_issue += 1;
-            self.busy = aged(self.busy, 1);
+            self.busy = [self.busy[1], self.busy[2], self.busy[3], 0];
             self.at_branch_target = true;
         }
         if paired { cycle + 1 } else { previous }

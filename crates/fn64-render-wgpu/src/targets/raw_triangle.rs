@@ -419,6 +419,450 @@ pub fn execute_raw_triangle<'a, S: TmemByteSource + ?Sized>(
     )
 }
 
+/// Depth parameters for a strip-prepared raw triangle (without borrowing the
+/// shared depth slice so multiple triangles can be prepared before strip
+/// splitting).
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedTriangleDepthConfig {
+    pub(crate) compare: bool,
+    pub(crate) update: bool,
+    pub(crate) mode: DepthMode,
+    pub(crate) source_is_primitive: bool,
+    pub(crate) prim_depth: Option<PrimDepth>,
+}
+
+/// One raw triangle validated and prepared for horizontal strip-parallel
+/// execution across `band_pool`.
+pub(crate) struct PreparedRawTriangleStrip<S: TmemByteSource + Sync> {
+    format: ColorTargetFormat,
+    width: u32,
+    triangle: RawTriangle,
+    rows: Vec<triangle_span::CoveredRow>,
+    rectangle: TargetRectangle,
+    y_min: u32,
+    y_max: u32,
+    declared_pixels: u64,
+    shading: TexrectShading,
+    base_inputs: crate::CombinerInputs,
+    shade: Option<[triangle_span::AttributePlane; 4]>,
+    texture_planes: Option<[triangle_span::AttributePlane; 3]>,
+    texture_binding: Option<(TexrectTileBinding, TextureLutMode)>,
+    tmem: Option<S>,
+    lod_raster: Option<LodRaster>,
+    perspective: bool,
+    blend_state: crate::BlendModeState,
+    stages: TexrectFragmentStages,
+    evaluation: TexrectCombinerEvaluation,
+    fragment_program: RawTriangleFragmentProgram,
+    incremental_texture_planes: bool,
+    use_span_programs: bool,
+    prepared_sampler: Option<PreparedTextureSampler>,
+    prepared_sampler1: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
+    depth_config: Option<PreparedTriangleDepthConfig>,
+}
+
+impl<S: TmemByteSource + Sync> PreparedRawTriangleStrip<S> {
+    #[inline]
+    pub(crate) const fn rectangle(&self) -> TargetRectangle {
+        self.rectangle
+    }
+
+    #[inline]
+    pub(crate) const fn y_bounds(&self) -> (u32, u32) {
+        (self.y_min, self.y_max)
+    }
+
+    #[inline]
+    pub(crate) const fn declared_pixels(&self) -> u64 {
+        self.declared_pixels
+    }
+
+    #[inline]
+    pub(crate) const fn uses_depth(&self) -> bool {
+        self.depth_config.is_some()
+    }
+
+    #[inline]
+    pub(crate) const fn writes_depth(&self) -> bool {
+        matches!(self.depth_config, Some(cfg) if cfg.update)
+    }
+
+    /// Rasterizes every row of this triangle within `[strip_y0, strip_y1)`
+    /// into the strip-local color, coverage, and depth slices.
+    pub(crate) fn raster_strip(
+        &self,
+        strip_bytes: &mut [u8],
+        strip_coverage: Option<&mut [u8]>,
+        strip_depth: Option<DepthCells<'_>>,
+        strip_y0: u32,
+        strip_y1: u32,
+    ) -> Result<(), TexrectExecutionError> {
+        if self.y_max <= strip_y0 || self.y_min >= strip_y1 {
+            return Ok(());
+        }
+        let start = if self.y_min >= strip_y0 {
+            0
+        } else {
+            self.rows.partition_point(|row| row.y < strip_y0)
+        };
+        let end = if self.y_max <= strip_y1 {
+            self.rows.len()
+        } else {
+            start + self.rows[start..].partition_point(|row| row.y < strip_y1)
+        };
+        if start >= end {
+            return Ok(());
+        }
+        let texture = self.texture_binding.map(|(tile, lut_mode)| RawTriangleTexture {
+            tile,
+            tmem: self
+                .tmem
+                .as_ref()
+                .expect("prepared texture binding carries tmem"),
+            lut_mode,
+        });
+        let lod = self.lod_raster.map(|raster| LodInput {
+            raster,
+            tmem: self.tmem.as_ref().expect("prepared lod carries tmem"),
+        });
+        let depth = self.depth_config.map(|cfg| {
+            let cells = match (cfg.update, strip_depth) {
+                (true, Some(DepthCells::ReadWrite(cells))) => DepthCells::ReadWrite(cells),
+                (false, Some(DepthCells::ReadWrite(cells))) => DepthCells::ReadOnly(cells),
+                (false, Some(DepthCells::ReadOnly(cells))) => DepthCells::ReadOnly(cells),
+                (true, Some(DepthCells::ReadOnly(_))) => {
+                    unreachable!("segment bound ReadWrite depth whenever any draw updates Z")
+                }
+                (_, None) => unreachable!("segment depth slice bound for depth draw"),
+            };
+            RawTriangleDepth {
+                cells,
+                compare: cfg.compare,
+                mode: cfg.mode,
+                source_is_primitive: cfg.source_is_primitive,
+                prim_depth: cfg.prim_depth,
+            }
+        });
+        raster_triangle_scalar(
+            strip_bytes,
+            self.format,
+            self.width,
+            &self.triangle,
+            &self.rows[start..end],
+            self.shading,
+            self.base_inputs,
+            self.shade,
+            self.texture_planes,
+            texture,
+            self.perspective,
+            self.blend_state,
+            self.stages,
+            self.evaluation,
+            self.fragment_program,
+            self.incremental_texture_planes,
+            self.use_span_programs,
+            self.prepared_sampler,
+            self.prepared_sampler1,
+            lod,
+            strip_coverage,
+            depth,
+            strip_y0,
+        )
+    }
+}
+
+/// Validates and prepares one raw triangle for strip-parallel execution
+/// without mutating the target buffers. Runs the exact same admission,
+/// journal-range verification, and sampler preparation as
+/// [`execute_raw_triangle_with_tile_table`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_raw_triangle_strip<S: TmemByteSource + Sync>(
+    candidate: &CandidateColorTarget,
+    other_mode: OtherMode,
+    triangle: RawTriangle,
+    scissor: Option<crate::targets::RdpScissorRect>,
+    shading: TexrectShading,
+    blend_registers: TexrectBlendRegisters,
+    declared: &[fn64_render_ir::ResourceAccess],
+    texels: Option<(S, TextureLutMode)>,
+    tiles: TriangleTileTable,
+    depth_config: Option<PreparedTriangleDepthConfig>,
+    coverage_present: bool,
+) -> Result<PreparedRawTriangleStrip<S>, TexrectExecutionError> {
+    let evaluation = admitted_cycle_evaluation(other_mode.cycle_type())?;
+    if matches!(evaluation, TexrectCombinerEvaluation::BlitsTheTexel) {
+        return Err(TexrectExecutionError::UnsupportedCycleType {
+            cycle_type: CycleType::Copy,
+        });
+    }
+    let cycles = evaluation
+        .validated_cycles()
+        .expect("Copy cycle was refused above, and Fill by admitted_cycle_evaluation");
+    let textured = triangle.flags().textured();
+    if !textured && texels.is_some() {
+        return Err(
+            TexrectExecutionError::TriangleTextureBindingDisagreesWithOpcode {
+                opcode_textured: textured,
+                binding_present: true,
+            },
+        );
+    }
+    let texel_available = textured && texels.is_some();
+    let lod_stage = if texel_available || (!textured && shading.reads_lod_fraction(cycles)) {
+        LodStage::try_admit(other_mode, &triangle, shading, cycles)?
+    } else {
+        None
+    };
+    let validated = shading
+        .validate_combiner_program_for_tiles(
+            CombinerPrimitive::Triangle,
+            cycles,
+            texel_available,
+            texel_available,
+            if lod_stage.is_some() {
+                LodFractionSource::PerPixelLodStage
+            } else {
+                LodFractionSource::Unavailable
+            },
+        )
+        .map_err(|err| {
+            let reads_texture_source = shading.tile_usage(cycles).needs_any()
+                || triangle_runs_lod_stage(other_mode, &triangle, shading);
+            if textured && !texel_available && reads_texture_source {
+                TexrectExecutionError::TriangleTextureBindingDisagreesWithOpcode {
+                    opcode_textured: true,
+                    binding_present: false,
+                }
+            } else {
+                err
+            }
+        })?;
+    let mut base_inputs = validated.base_inputs();
+    let validated = validated.with_noise_target_generation(candidate.generation().get());
+    let tile_usage = validated.tile_usage(cycles);
+    if tile_usage.needs_tile1() && other_mode.texture_convert() != 6 {
+        return Err(TexrectExecutionError::UnsupportedTextureConvertForTexel1 {
+            mode: other_mode.texture_convert(),
+        });
+    }
+    let (texture_binding, tmem, active_tile1, lod_raster) = match (lod_stage, texels) {
+        (Some(stage), Some((tmem, lut_mode))) => (
+            None,
+            Some(tmem),
+            None,
+            Some(LodRaster::prepare(
+                stage,
+                tile_usage,
+                &tiles,
+                lut_mode,
+                other_mode.texture_filter(),
+                first_row_parity,
+            )),
+        ),
+        (Some(stage), None) => {
+            base_inputs.lod_fraction = stage.select_untextured().fraction.combiner_input();
+            (None, None, None, None)
+        }
+        (None, Some((tmem, lut_mode))) if tile_usage.needs_any() => {
+            let tile =
+                TexrectTileBinding::or_power_on(tiles.get(triangle.tile()), "rdp.tile_unset");
+            let tile1 = if tile_usage.needs_tile1() {
+                Some(TexrectTileBinding::or_power_on(
+                    tiles.get(triangle.tile().wrapping_add(1)),
+                    "rdp.tile_unset",
+                ))
+            } else {
+                None
+            };
+            (Some((tile, lut_mode)), Some(tmem), tile1, None)
+        }
+        (None, _) => (None, None, None, None),
+    };
+    let blend_state = blend_registers.mode_state(other_mode);
+    let shade_alpha_source = if triangle.flags().shaded() {
+        BlendShadeAlphaSource::InterpolatedVertexShade
+    } else {
+        BlendShadeAlphaSource::Unavailable
+    };
+    require_blendable_mode_for(
+        blend_state,
+        BlendCoverageAvailability::from_sidecar_present(coverage_present),
+        shade_alpha_source,
+    )?;
+    let stages = TexrectFragmentStages::try_new_with_dither(
+        other_mode,
+        blend_registers.blend_color(),
+        Some(DitherSample::new(validated.draw_noise(), 0, 0)),
+    )?;
+
+    let key = candidate.key();
+    let format = key.format();
+    let extent = key.extent();
+    let rows = triangle_span::scissored_rows(&triangle, extent.width(), extent.height(), scissor);
+    if rows.len() != declared.len() {
+        return Err(
+            TexrectExecutionError::TriangleRowCountDisagreesWithJournal {
+                declared: declared.len(),
+                rasterized: rows.len(),
+            },
+        );
+    }
+    let base = key.address().get();
+    let bpp = format.bytes_per_pixel();
+    for (position, (row, access)) in rows.iter().zip(declared.iter()).enumerate() {
+        let start = base + (row.y * extent.width() + row.x0) * bpp;
+        let len = (row.x1 - row.x0) * bpp;
+        let fn64_render_ir::ResourceRegion::Rdram { range, .. } = access.region() else {
+            return Err(
+                TexrectExecutionError::TriangleRowRangeDisagreesWithJournal {
+                    position,
+                    declared: (0, 0),
+                    rasterized: (start, len),
+                },
+            );
+        };
+        let declared_range = (range.start().get(), range.len());
+        if declared_range != (start, len) {
+            return Err(
+                TexrectExecutionError::TriangleRowRangeDisagreesWithJournal {
+                    position,
+                    declared: declared_range,
+                    rasterized: (start, len),
+                },
+            );
+        }
+    }
+    if rows.is_empty() {
+        return Err(TexrectExecutionError::Target(TargetError::ZeroRectangle {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }));
+    }
+    if blend_state.unresolved_two_cycle_memory_handoff().is_some()
+        && rows.iter().any(|row| {
+            let samples = row.samples(&triangle);
+            (row.x0..row.x1).any(|x| {
+                samples
+                    .fragment_mask(x as i32, other_mode.antialias_enabled())
+                    .is_some()
+            })
+        })
+    {
+        require_resolved_two_cycle_memory_handoff(blend_state)?;
+    }
+    let y_min = rows[0].y;
+    let last = rows.last().expect("rows is non-empty");
+    let y_max = last.y + 1;
+    let mut min_x = u32::MAX;
+    let mut max_x = 0u32;
+    let mut declared_pixels = 0u64;
+    for row in &rows {
+        min_x = min_x.min(row.x0);
+        max_x = max_x.max(row.x1);
+        declared_pixels += u64::from(row.x1 - row.x0);
+    }
+    let rectangle = TargetRectangle::try_new(min_x, y_min, max_x - min_x, y_max - y_min)?;
+    if rectangle.x() + rectangle.width() > extent.width()
+        || rectangle.y() + rectangle.height() > extent.height()
+    {
+        return Err(TexrectExecutionError::OutsideTarget { key, rectangle });
+    }
+    let shade = triangle.shade().map(triangle_span::shade_planes);
+    let texture_planes = (texel_available && (tile_usage.needs_any() || lod_raster.is_some()))
+        .then(|| triangle.texture().map(triangle_span::texture_planes))
+        .flatten();
+    let fragment_program =
+        if active_tile1.is_some() || lod_raster.is_some() || blend_state_reads_shade_alpha(blend_state) {
+            RawTriangleFragmentProgram::GenericTerminal(TriangleCombiner::Generic)
+        } else {
+            select_fragment_program(
+                format,
+                &triangle,
+                validated,
+                blend_state,
+                evaluation,
+                FragmentProgramSelection::AdmitExact,
+            )
+        };
+    let texture_filter = blend_state.other_mode.texture_filter();
+    let prepared_sampler = if tile_usage.needs_tile0() && lod_raster.is_none() {
+        texture_binding
+            .map(|(tile, lut_mode)| {
+                PreparedTextureSampler::try_new(
+                    tile.descriptor(),
+                    tile.size(),
+                    lut_mode,
+                    texture_filter,
+                )
+            })
+            .transpose()
+            .map_err(|source| TexrectExecutionError::Sample {
+                column: rows[0].x0,
+                row: rows[0].y,
+                source,
+            })?
+    } else {
+        None
+    };
+    let prepared_sampler1 = match (active_tile1, texture_binding) {
+        (Some(tile1), Some((_, lut_mode))) => {
+            let sampler1 = PreparedTextureSampler::try_new(
+                tile1.descriptor(),
+                tile1.size(),
+                lut_mode,
+                texture_filter,
+            )
+            .map_err(|source| TexrectExecutionError::Sample {
+                column: rows[0].x0,
+                row: rows[0].y,
+                source,
+            })?;
+            Some((sampler1, first_row_parity(tile1)))
+        }
+        (None, _) => None,
+        (Some(_), None) => {
+            unreachable!("active_tile1 is admitted only with a primary texture binding")
+        }
+    };
+    let exact_stepping = force_exact_stepping();
+    let incremental_texture_planes = incremental_texture_planes_enabled() && !exact_stepping;
+    let use_span_programs = span_programs::enabled();
+
+    Ok(PreparedRawTriangleStrip {
+        format,
+        width: extent.width(),
+        triangle,
+        rows,
+        rectangle,
+        y_min,
+        y_max,
+        declared_pixels,
+        shading: validated,
+        base_inputs,
+        shade,
+        texture_planes,
+        texture_binding,
+        tmem,
+        lod_raster,
+        perspective: other_mode.texture_perspective(),
+        blend_state,
+        stages,
+        evaluation,
+        fragment_program,
+        incremental_texture_planes,
+        use_span_programs,
+        prepared_sampler,
+        prepared_sampler1,
+        depth_config,
+    })
+}
+
+pub(crate) fn draw_census_enabled() -> bool {
+    draw_census::enabled()
+}
+
 /// [`execute_raw_triangle`] with every tile descriptor current at the
 /// triangle's stream position, which `TEXEL1` and the per-pixel LOD stage
 /// select from, and the optional exact coverage sidecar.

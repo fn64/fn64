@@ -291,6 +291,7 @@ impl TmemByteSource for PhysicalTmemState {
 /// `texel.snapshot()` and required a durable pair now reads
 /// `texel.snapshot().committed()` and handles the proposal case, rather
 /// than being handed a fabricated durable pair.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodedPhysicalTexel {
     snapshot: TmemSnapshotIdentity,
@@ -304,11 +305,45 @@ pub struct DecodedPhysicalTexel {
 /// invalid source byte or the first invalid palette byte keeps the uncached
 /// reader's error order. The cache is private to one bound session: neither a
 /// second reader nor a second physical-TMEM prefix can reuse its entries.
-struct TlutDecodeCache([Option<DecodedTexel>; 256]);
+///
+/// Sized to the reader's kind so non-indexed draws write only a 1-byte
+/// discriminant and CI4 draws zero 16 slots instead of 256.
+enum TlutDecodeCache {
+    None,
+    Ci4([Option<DecodedTexel>; 16]),
+    Ci8([Option<DecodedTexel>; 256]),
+}
 
 impl TlutDecodeCache {
-    pub const fn new() -> Self {
-        Self([None; 256])
+    #[inline]
+    fn for_kind(kind: PreparedReadKind) -> Self {
+        match kind {
+            PreparedReadKind::General(ReadKind::Direct | ReadKind::Yuv) => Self::None,
+            PreparedReadKind::Ci4Rgba16 { .. } | PreparedReadKind::Ci4Ia16 { .. } => {
+                Self::Ci4([None; 16])
+            }
+            PreparedReadKind::Ci8Rgba16 | PreparedReadKind::General(ReadKind::Indexed { .. }) => {
+                Self::Ci8([None; 256])
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, index: u8) -> Option<DecodedTexel> {
+        match self {
+            Self::None => None,
+            Self::Ci4(slots) => slots[usize::from(index & 0x0f)],
+            Self::Ci8(slots) => slots[usize::from(index)],
+        }
+    }
+
+    #[inline(always)]
+    fn set(&mut self, index: u8, texel: DecodedTexel) {
+        match self {
+            Self::None => {}
+            Self::Ci4(slots) => slots[usize::from(index & 0x0f)] = Some(texel),
+            Self::Ci8(slots) => slots[usize::from(index)] = Some(texel),
+        }
     }
 }
 
@@ -399,9 +434,9 @@ impl PreparedTexelReader {
         state: &'a S,
     ) -> BoundPreparedTexelReader<'a, S> {
         BoundPreparedTexelReader {
+            cache: TlutDecodeCache::for_kind(self.kind),
             reader: self,
             state,
-            cache: TlutDecodeCache::new(),
         }
     }
 
@@ -414,15 +449,16 @@ impl PreparedTexelReader {
         projection: &'a super::TmemGpuProjection,
     ) -> BoundProjectedTexelReader<'a> {
         BoundProjectedTexelReader {
+            cache: TlutDecodeCache::for_kind(self.kind),
             reader: self,
             projection: HashingProjection {
                 projection,
                 first_unwritten: std::cell::Cell::new(None),
             },
-            cache: TlutDecodeCache::new(),
         }
     }
 
+    #[cfg(test)]
     fn read_cached<S: TmemByteSource + ?Sized>(
         self,
         state: &S,
@@ -453,14 +489,14 @@ impl PreparedTexelReader {
                 {
                     ResolvedIndexedTexel::Direct(texel) => texel,
                     ResolvedIndexedTexel::Tlut(lookup) => {
-                        if let Some(texel) = cache.0[usize::from(lookup.index())] {
+                        if let Some(texel) = cache.get(lookup.index()) {
                             texel
                         } else {
                             let decoded = decode_tlut_entry(
                                 lookup,
                                 read_tlut_entry(state, lookup.byte_address())?,
                             )?;
-                            cache.0[usize::from(lookup.index())] = Some(decoded);
+                            cache.set(lookup.index(), decoded);
                             decoded
                         }
                     }
@@ -617,6 +653,7 @@ pub struct BoundPreparedTexelReader<'a, S: TmemByteSource + ?Sized> {
 }
 
 impl<S: TmemByteSource + ?Sized> BoundPreparedTexelReader<'_, S> {
+    #[cfg(test)]
     #[inline]
     pub fn read(
         &mut self,
@@ -624,6 +661,18 @@ impl<S: TmemByteSource + ?Sized> BoundPreparedTexelReader<'_, S> {
     ) -> Result<DecodedPhysicalTexel, PhysicalTexelReadError> {
         self.reader
             .read_cached(self.state, addressed, &mut self.cache)
+    }
+
+    /// Reads the decoded RGBA8888 texel without cloning the 56-byte snapshot
+    /// identity when the caller only consumes the pixel color.
+    #[inline]
+    pub(crate) fn read_rgba8888(
+        &mut self,
+        addressed: AddressedTmemTexel,
+    ) -> Result<[u8; 4], PhysicalTexelReadError> {
+        self.reader
+            .read_cached_raw(&ByteSourceAdapter(self.state), addressed, &mut self.cache)
+            .map(DecodedTexel::rgba8888)
     }
 
     #[inline]
@@ -642,12 +691,12 @@ fn read_cached_rgba16<B: RawTmemBytes + ?Sized>(
     index: u8,
     cache: &mut TlutDecodeCache,
 ) -> Result<DecodedTexel, PhysicalTexelReadError> {
-    if let Some(texel) = cache.0[usize::from(index)] {
+    if let Some(texel) = cache.get(index) {
         return Ok(texel);
     }
     let lookup = TlutLookup::rgba16(index);
     let decoded = decode_tlut_entry(lookup, read_tlut_entry(state, lookup.byte_address())?)?;
-    cache.0[usize::from(index)] = Some(decoded);
+    cache.set(index, decoded);
     Ok(decoded)
 }
 
@@ -657,12 +706,12 @@ fn read_cached_ia16<B: RawTmemBytes + ?Sized>(
     index: u8,
     cache: &mut TlutDecodeCache,
 ) -> Result<DecodedTexel, PhysicalTexelReadError> {
-    if let Some(texel) = cache.0[usize::from(index)] {
+    if let Some(texel) = cache.get(index) {
         return Ok(texel);
     }
     let lookup = TlutLookup::ia16(index);
     let decoded = decode_tlut_entry(lookup, read_tlut_entry(state, lookup.byte_address())?)?;
-    cache.0[usize::from(index)] = Some(decoded);
+    cache.set(index, decoded);
     Ok(decoded)
 }
 
@@ -690,8 +739,8 @@ fn prepared_index_byte_address(
     }
 }
 
+#[cfg(test)]
 impl DecodedPhysicalTexel {
-    #[cfg(test)]
     pub const fn snapshot(self) -> TmemSnapshotIdentity {
         self.snapshot
     }

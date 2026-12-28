@@ -468,6 +468,96 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
     Ok((completed, accesses))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_scheduled_raw_triangle_strip<S: crate::TmemByteSource + Sync>(
+    collector: &ExecutionCollector<'_>,
+    candidate: &CandidateColorTarget,
+    index: CommandIndex,
+    tmem: S,
+    expect_proposed: bool,
+    uses_depth: bool,
+    coverage_present: bool,
+) -> Result<(crate::targets::PreparedRawTriangleStrip<S>, Vec<ResourceAccess>), WgpuRawDpcExecutionError> {
+    let scheduled = &collector.plan.raw_triangle_commands[index];
+    let triangle_index = scheduled.triangle_index;
+    let draw_state = &collector.plan.triangles[triangle_index].draw;
+
+    let triangle = decode_scheduled_raw_triangle(collector, index)?;
+    let accesses = scheduled_raw_triangle_accesses(collector, candidate, index)?;
+
+    let shading = crate::targets::TexrectShading::new(
+        draw_state.combine_params,
+        draw_state.env_color,
+        draw_state.prim_color,
+    )
+    .with_constants(draw_state.combiner_constants)
+    .with_noise_draw((1 << 32) | triangle_index.get() as u64);
+    let tile_usage = shading.tile_usage_for_combined_cycle(draw_state.other_mode.cycle_type());
+    let runs_lod_stage =
+        crate::targets::triangle_runs_lod_stage(draw_state.other_mode, &triangle, shading);
+    let texels = if triangle.flags().textured() && (tile_usage.needs_any() || runs_lod_stage) {
+        if !runs_lod_stage {
+            let tile_index = usize::from(triangle.tile().get());
+            crate::targets::TexrectTileBinding::try_from_neutral_slot(
+                collector.plan.triangles[triangle_index].neutral_tiles[tile_index],
+            )
+            .map_err(|_| WgpuRawDpcExecutionError::TexrectInvalidTile {
+                triangle_index: triangle_index.get(),
+            })?;
+        }
+        verify_tmem_identity(&tmem, expect_proposed, triangle_index.get())?;
+        Some((tmem, draw_state.other_mode.texture_lut_mode()))
+    } else {
+        None
+    };
+
+    let tiles = if triangle.flags().textured() {
+        collector.plan.triangles[triangle_index]
+            .neutral_tiles
+            .iter()
+            .enumerate()
+            .fold(
+                crate::targets::TriangleTileTable::default(),
+                |table, (index, slot)| {
+                    match crate::targets::TexrectTileBinding::try_from_neutral_slot(*slot) {
+                        Ok(Some(binding)) => table.with(
+                            crate::TileIndex::try_new(index as u8)
+                                .expect("neutral_tiles has eight slots"),
+                            binding,
+                        ),
+                        _ => table,
+                    }
+                },
+            )
+    } else {
+        crate::targets::TriangleTileTable::default()
+    };
+
+    let blend_registers =
+        crate::targets::TexrectBlendRegisters::new(draw_state.blend_color, draw_state.fog_color);
+    let depth_config = uses_depth.then_some(crate::targets::PreparedTriangleDepthConfig {
+        compare: draw_state.other_mode.depth_compare_enabled(),
+        update: draw_state.other_mode.depth_update_enabled(),
+        mode: draw_state.other_mode.depth_mode(),
+        source_is_primitive: draw_state.other_mode.primitive_depth_source(),
+        prim_depth: draw_state.prim_depth,
+    });
+    let prepared = crate::targets::prepare_raw_triangle_strip(
+        candidate,
+        draw_state.other_mode,
+        triangle,
+        draw_state.scissor,
+        shading,
+        blend_registers,
+        &accesses,
+        texels,
+        tiles,
+        depth_config,
+        coverage_present,
+    )?;
+    Ok((prepared, accesses))
+}
+
 /// Executes the texrect at `index` of the plan's own texrect list against
 /// the accumulated buffer, returning its completion and declared accesses.
 ///
@@ -694,6 +784,102 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
         return Ok(crate::PrimitiveClip::Empty);
     };
     Ok(crate::PrimitiveClip::Visible((completed, accesses)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_scheduled_texrect_strip<S: crate::TmemByteSource + Sync>(
+    collector: &ExecutionCollector<'_>,
+    candidate: &CandidateColorTarget,
+    tmem: S,
+    expect_proposed: bool,
+    index: usize,
+    uses_depth: bool,
+    coverage_present: bool,
+) -> Result<
+    crate::PrimitiveClip<(crate::targets::PreparedTexrectStrip<S>, Vec<ResourceAccess>)>,
+    WgpuRawDpcExecutionError,
+> {
+    let (span, triangle_index, tile_index, _, flipped_axes, _, raw_rect, _) =
+        collector.plan.texrect_commands[index];
+    let span = span.ok_or(WgpuRawDpcExecutionError::TexrectDeclaredNoWrite { triangle_index })?;
+    let draw_state = &collector.plan.triangles[triangle_index].draw;
+    let viewport = draw_state
+        .viewport
+        .ok_or(WgpuRawDpcExecutionError::TexrectMissingViewport { triangle_index })?;
+    let other_mode = draw_state.other_mode;
+
+    let slot = |index: u8| {
+        crate::targets::TexrectTileBinding::try_from_neutral_slot(
+            collector.plan.triangles[triangle_index].neutral_tiles[usize::from(index)],
+        )
+        .map_err(|_| WgpuRawDpcExecutionError::TexrectInvalidTile { triangle_index })
+    };
+    let tile0 = slot(tile_index)?;
+    let tile1 = slot((tile_index + 1) & 7)?;
+    let tiles = crate::targets::TexrectTileBindings::new(tile0, tile1);
+
+    let upper_left = draw_state.vertices[0].texcoord;
+    let second = &collector.plan.triangles[triangle_index + 1].draw;
+    let lower_right = second.vertices[0].texcoord;
+    let draw = build_scheduled_texrect_draw(
+        viewport,
+        upper_left,
+        lower_right,
+        other_mode,
+        flipped_axes,
+        raw_rect,
+    )?;
+
+    let start = span.first_access_index as usize;
+    let end = start
+        .checked_add(span.access_count as usize)
+        .ok_or(WgpuRawDpcExecutionError::TexrectDeclaredNoWrite { triangle_index })?;
+    let accesses = collector
+        .plan
+        .accesses
+        .get(start..end)
+        .filter(|slice| !slice.is_empty())
+        .ok_or(WgpuRawDpcExecutionError::TexrectDeclaredNoWrite { triangle_index })?
+        .to_vec();
+
+    let key = candidate.key();
+    verify_accesses_inside(&accesses, key)?;
+    let lut_mode = other_mode.texture_lut_mode();
+    verify_tmem_identity(&tmem, expect_proposed, triangle_index)?;
+    let shading = crate::targets::TexrectShading::new(
+        draw_state.combine_params,
+        draw_state.env_color,
+        draw_state.prim_color,
+    )
+    .with_constants(draw_state.combiner_constants)
+    .with_noise_draw((1 << 32) | triangle_index as u64);
+    let blend_registers =
+        crate::targets::TexrectBlendRegisters::new(draw_state.blend_color, draw_state.fog_color);
+    let depth_config = uses_depth.then_some(crate::targets::PreparedRectDepthConfig {
+        compare: other_mode.depth_compare_enabled(),
+        update: other_mode.depth_update_enabled(),
+        mode: other_mode.depth_mode(),
+        source_is_primitive: other_mode.primitive_depth_source(),
+        prim_depth: draw_state.prim_depth,
+    });
+    let outcome = crate::targets::prepare_texrect_strip(
+        candidate,
+        other_mode,
+        draw,
+        tiles,
+        tmem,
+        lut_mode,
+        shading,
+        blend_registers,
+        draw_state.scissor,
+        coverage_present,
+        depth_config,
+    )
+    .map_err(WgpuRawDpcExecutionError::from)?;
+    let crate::PrimitiveClip::Visible(prepared) = outcome else {
+        return Ok(crate::PrimitiveClip::Empty);
+    };
+    Ok(crate::PrimitiveClip::Visible((prepared, accesses)))
 }
 
 /// The scissor one fill is clipped against: the rect latched at its own

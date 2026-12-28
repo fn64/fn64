@@ -1293,6 +1293,7 @@ impl fmt::Debug for TmemPrefixSnapshot {
 /// sealed proposal in existence. The
 /// prefix is a position inside that proposal, not a rival to it.
 #[derive(Debug)]
+#[derive(Clone, Copy)]
 pub(crate) struct PendingTmemPrefixImage<'pending> {
     pending: &'pending PendingTmemTransaction,
     prefix: &'pending TmemPrefixSnapshot,
@@ -2523,6 +2524,33 @@ fn validate_gpu(
 /// rejected becomes accepted -- a superset in journal order is admitted, an
 /// omission, a reorder, a substitution and a duplicate are each still a
 /// named error.
+#[derive(Default)]
+struct Fnv1a(u64);
+
+impl std::hash::Hasher for Fnv1a {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+type FastAccessMap<V> =
+    std::collections::HashMap<fn64_render_ir::ResourceAccess, V, std::hash::BuildHasherDefault<Fnv1a>>;
+
 fn validate_backend_effects(
     reported: &[CompletedWrite],
     proposed: &[CompletedWrite],
@@ -2532,24 +2560,72 @@ fn validate_backend_effects(
             field: "write count",
         });
     }
+    if reported.len() <= 16 {
+        let mut cursor = 0;
+        for expected in proposed.iter().copied() {
+            let matching = reported[cursor..]
+                .iter()
+                .position(|actual| actual.access() == expected.access())
+                .map(|offset| cursor + offset)
+                .ok_or(PhysicalTmemError::BackendEffectMismatch {
+                    field: "missing proposed write",
+                })?;
+            if reported[matching] != expected {
+                return Err(PhysicalTmemError::BackendEffectMismatch {
+                    field: "write content",
+                });
+            }
+            if reported[matching + 1..]
+                .iter()
+                .any(|actual| actual.access() == expected.access())
+            {
+                return Err(PhysicalTmemError::BackendEffectMismatch {
+                    field: "duplicate proposed access",
+                });
+            }
+            cursor = matching + 1;
+        }
+        return Ok(());
+    }
+
+    // O(N) path for large packets: record the last position of each access in
+    // `reported` using a fast FNV-1a hasher (non-adversarial internal IR
+    // accesses) so duplicate-after-match is O(1) instead of O(N^2).
+    let mut last_position: FastAccessMap<usize> =
+        FastAccessMap::with_capacity_and_hasher(reported.len(), Default::default());
+    for (index, actual) in reported.iter().enumerate() {
+        last_position.insert(actual.access(), index);
+    }
     let mut cursor = 0;
     for expected in proposed.iter().copied() {
-        let matching = reported[cursor..]
-            .iter()
-            .position(|actual| actual.access() == expected.access())
-            .map(|offset| cursor + offset)
-            .ok_or(PhysicalTmemError::BackendEffectMismatch {
+        let access = expected.access();
+        let Some(&last_idx) = last_position.get(&access) else {
+            return Err(PhysicalTmemError::BackendEffectMismatch {
                 field: "missing proposed write",
-            })?;
+            });
+        };
+        if last_idx < cursor {
+            return Err(PhysicalTmemError::BackendEffectMismatch {
+                field: "missing proposed write",
+            });
+        }
+        let matching = if reported[cursor].access() == access {
+            cursor
+        } else {
+            reported[cursor..=last_idx]
+                .iter()
+                .position(|actual| actual.access() == access)
+                .map(|offset| cursor + offset)
+                .ok_or(PhysicalTmemError::BackendEffectMismatch {
+                    field: "missing proposed write",
+                })?
+        };
         if reported[matching] != expected {
             return Err(PhysicalTmemError::BackendEffectMismatch {
                 field: "write content",
             });
         }
-        if reported[matching + 1..]
-            .iter()
-            .any(|actual| actual.access() == expected.access())
-        {
+        if last_idx > matching {
             return Err(PhysicalTmemError::BackendEffectMismatch {
                 field: "duplicate proposed access",
             });
@@ -2568,20 +2644,60 @@ fn validate_expected_backend_accesses(
             field: "write count",
         });
     }
+    if expected.len() <= 16 {
+        let mut cursor = 0;
+        for proposed in proposed {
+            let access = proposed.access();
+            let matching = expected[cursor..]
+                .iter()
+                .position(|actual| *actual == access)
+                .map(|offset| cursor + offset)
+                .ok_or(PhysicalTmemError::BackendEffectMismatch {
+                    field: "missing proposed write",
+                })?;
+            if expected[matching + 1..]
+                .iter()
+                .any(|actual| *actual == access)
+            {
+                return Err(PhysicalTmemError::BackendEffectMismatch {
+                    field: "duplicate proposed access",
+                });
+            }
+            cursor = matching + 1;
+        }
+        return Ok(());
+    }
+
+    let mut last_position: FastAccessMap<usize> =
+        FastAccessMap::with_capacity_and_hasher(expected.len(), Default::default());
+    for (index, &actual) in expected.iter().enumerate() {
+        last_position.insert(actual, index);
+    }
     let mut cursor = 0;
     for proposed in proposed {
         let access = proposed.access();
-        let matching = expected[cursor..]
-            .iter()
-            .position(|actual| *actual == access)
-            .map(|offset| cursor + offset)
-            .ok_or(PhysicalTmemError::BackendEffectMismatch {
+        let Some(&last_idx) = last_position.get(&access) else {
+            return Err(PhysicalTmemError::BackendEffectMismatch {
                 field: "missing proposed write",
-            })?;
-        if expected[matching + 1..]
-            .iter()
-            .any(|actual| *actual == access)
-        {
+            });
+        };
+        if last_idx < cursor {
+            return Err(PhysicalTmemError::BackendEffectMismatch {
+                field: "missing proposed write",
+            });
+        }
+        let matching = if expected[cursor] == access {
+            cursor
+        } else {
+            expected[cursor..=last_idx]
+                .iter()
+                .position(|actual| *actual == access)
+                .map(|offset| cursor + offset)
+                .ok_or(PhysicalTmemError::BackendEffectMismatch {
+                    field: "missing proposed write",
+                })?
+        };
+        if last_idx > matching {
             return Err(PhysicalTmemError::BackendEffectMismatch {
                 field: "duplicate proposed access",
             });

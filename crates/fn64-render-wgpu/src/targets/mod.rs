@@ -66,12 +66,15 @@ pub(crate) use hidden_coverage::{
 pub(crate) use oracle::{pack_device_pixels, unpack_device_pixels};
 pub use oracle::{DeviceColorBytes, Rgba8};
 pub(crate) use raw_triangle::{
-    execute_raw_triangle_with_tile_table, triangle_runs_lod_stage, RawTriangleTexels,
-    TriangleTileTable,
+    band_pool, draw_census_enabled, execute_raw_triangle_with_tile_table, force_exact_stepping,
+    parallel_raster_enabled, prepare_raw_triangle_strip, triangle_runs_lod_stage,
+    PreparedRawTriangleStrip, PreparedTriangleDepthConfig, RawTriangleTexels, TriangleTileTable,
 };
 pub use raw_triangle::{DepthCell, DepthCellSource, DepthCells, RawTriangleDepth};
 pub(crate) use texrect::{
     clip_texrect_pixel_bounds_for_cycle, execute_texture_rectangle_with_depth,
+    prepare_texrect_strip, texrect_timing_census_enabled, PreparedRectDepthConfig,
+    PreparedTexrectStrip,
 };
 #[cfg(test)]
 pub(crate) use texrect::execute_texture_rectangle_owned;
@@ -1451,6 +1454,7 @@ impl ResidentColorTarget {
 /// Unpacks one 16-bit big-endian fill halfword into a [`DepthCell`]
 /// owned by the colour path, matching `fn64-render-reference/src/depth.rs`'s
 /// `EncodedDepth::from_fill_halfword` and `unpack` (Programming Manual Ch. 12.8 Fig. 12.8.2 & Ch. 16).
+#[inline(always)]
 pub(crate) fn unpack_fill_depth_halfword(visible: u16) -> DepthCell {
     let encoded_z = visible >> 2;
     let hidden = if visible & 1 == 0 { 0u8 } else { 3u8 };
@@ -1488,17 +1492,82 @@ pub(crate) fn overlay_color_on_depth(
 ) {
     let end = start + bytes.len() as u32;
     let span = depth_cell_span(address, cells.len(), start, end);
-    for (index, cell) in cells[span.clone()].iter_mut().enumerate() {
-        let at = address + (span.start + index) as u32 * 2;
-        let halfword = if start <= at && at + 2 <= end {
-            let offset = (at - start) as usize;
-            [bytes[offset], bytes[offset + 1]]
-        } else if at < start {
-            [cell.visible_bytes()[0], bytes[0]]
-        } else {
-            [bytes[(at - start) as usize], cell.visible_bytes()[1]]
-        };
+    if span.is_empty() {
+        return;
+    }
+    let slice = &mut cells[span.clone()];
+    let mut idx = 0;
+    let mut at = address + span.start as u32 * 2;
+    // Peel at most one leading half-covered cell.
+    if at < start {
+        let cell = &mut slice[0];
+        let halfword = [cell.visible_bytes()[0], bytes[0]];
         *cell = unpack_fill_depth_halfword(u16::from_be_bytes(halfword));
+        idx = 1;
+        at += 2;
+    }
+    // Tight interior loop over completely covered 2-byte cells.
+    let remaining_cells = slice.len() - idx;
+    if remaining_cells > 0 {
+        let mut full_cells = remaining_cells;
+        let last_at = at + (remaining_cells as u32 - 1) * 2;
+        let has_trailing_partial = last_at + 2 > end;
+        if has_trailing_partial {
+            full_cells -= 1;
+        }
+        if full_cells > 0 {
+            let offset = (at - start) as usize;
+            let full_bytes = &bytes[offset..offset + full_cells * 2];
+            let mut prev_hw = u16::from_be_bytes([full_bytes[0], full_bytes[1]]);
+            let mut prev_cell = unpack_fill_depth_halfword(prev_hw);
+            let dst = &mut slice[idx..idx + full_cells];
+            // Process 4 cells at a time so uniform Z-clear fills skip per-cell
+            // decode_z completely while mixed scenes still amortize repeated
+            // runs (e.g. sky / background).
+            let mut dst_chunks = dst.chunks_exact_mut(4);
+            let mut src_chunks = full_bytes.chunks_exact(8);
+            for (out4, in8) in (&mut dst_chunks).zip(&mut src_chunks) {
+                let hw0 = u16::from_be_bytes([in8[0], in8[1]]);
+                let hw1 = u16::from_be_bytes([in8[2], in8[3]]);
+                let hw2 = u16::from_be_bytes([in8[4], in8[5]]);
+                let hw3 = u16::from_be_bytes([in8[6], in8[7]]);
+                if hw0 == prev_hw && hw1 == prev_hw && hw2 == prev_hw && hw3 == prev_hw {
+                    out4[0] = prev_cell;
+                    out4[1] = prev_cell;
+                    out4[2] = prev_cell;
+                    out4[3] = prev_cell;
+                } else {
+                    let mut decode = |hw: u16| -> DepthCell {
+                        if hw != prev_hw {
+                            prev_hw = hw;
+                            prev_cell = unpack_fill_depth_halfword(hw);
+                        }
+                        prev_cell
+                    };
+                    out4[0] = decode(hw0);
+                    out4[1] = decode(hw1);
+                    out4[2] = decode(hw2);
+                    out4[3] = decode(hw3);
+                }
+            }
+            for (cell, chunk) in dst_chunks
+                .into_remainder()
+                .iter_mut()
+                .zip(src_chunks.remainder().chunks_exact(2))
+            {
+                let hw = u16::from_be_bytes([chunk[0], chunk[1]]);
+                if hw != prev_hw {
+                    prev_hw = hw;
+                    prev_cell = unpack_fill_depth_halfword(hw);
+                }
+                *cell = prev_cell;
+            }
+        }
+        if has_trailing_partial {
+            let cell = &mut slice[idx + full_cells];
+            let halfword = [bytes[(last_at - start) as usize], cell.visible_bytes()[1]];
+            *cell = unpack_fill_depth_halfword(u16::from_be_bytes(halfword));
+        }
     }
 }
 

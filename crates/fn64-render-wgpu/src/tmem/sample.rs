@@ -127,6 +127,7 @@ pub struct TextureCellFractions {
     t: u8,
 }
 
+#[cfg(test)]
 impl TextureCellFractions {
     pub const fn s_five_bit(self) -> u8 {
         self.s
@@ -146,6 +147,7 @@ pub enum TextureCellCorner {
     LowerRight,
 }
 
+#[cfg(test)]
 impl TextureCellCorner {
     const fn index(self) -> usize {
         match self {
@@ -175,6 +177,7 @@ pub struct AddressedTextureCell {
     corners: [AddressedTmemTexel; 4],
 }
 
+#[cfg(test)]
 impl AddressedTextureCell {
     pub const fn fractions(self) -> TextureCellFractions {
         self.fractions
@@ -184,7 +187,6 @@ impl AddressedTextureCell {
         self.corners[corner.index()]
     }
 
-    #[cfg(test)]
     pub const fn corners(self) -> [AddressedTmemTexel; 4] {
         self.corners
     }
@@ -450,8 +452,8 @@ pub fn sample_texture<S: TmemByteSource + ?Sized>(
                     read(TextureCellCorner::UpperLeft, TEXEL_FRACTION_SCALE - sf - tf)?,
                     read(TextureCellCorner::UpperRight, sf)?,
                     read(TextureCellCorner::LowerLeft, tf)?,
-                    sf,
-                    tf,
+                    sf as i32,
+                    tf as i32,
                 ))
             } else {
                 Ok(filter_three_nearest_upper(
@@ -461,8 +463,8 @@ pub fn sample_texture<S: TmemByteSource + ?Sized>(
                     )?,
                     read(TextureCellCorner::LowerLeft, TEXEL_FRACTION_SCALE - sf)?,
                     read(TextureCellCorner::UpperRight, TEXEL_FRACTION_SCALE - tf)?,
-                    sf,
-                    tf,
+                    sf as i32,
+                    tf as i32,
                 ))
             }
         }
@@ -564,13 +566,13 @@ impl ReversedClamp {
 #[derive(Clone, Copy)]
 struct PreparedAxisAddress {
     shift: u8,
-    origin: i64,
+    origin: i32,
     clamps: bool,
-    clamp_max: i64,
+    clamp_max: i32,
     reversed: Option<ReversedClamp>,
     mask: u8,
-    low_mask: i64,
-    mirror_bit: i64,
+    low_mask: i32,
+    mirror_bit: i32,
     mirror: bool,
 }
 
@@ -587,16 +589,16 @@ impl PreparedAxisAddress {
         debug_assert!(mask <= 15);
         let clamps = mask == 0 || mode.clamp();
         let reversed = ReversedClamp::from_tile(axis, low, high, mode, mask);
-        let clamp_max = i64::from(high.integer()) - i64::from(low.integer());
+        let clamp_max = i32::from(high.integer()) - i32::from(low.integer());
         Self {
             shift,
-            origin: i64::from(low.raw()) * TILE_TO_TEXEL_FRACTION_SCALE,
+            origin: i32::from(low.raw()) * (TILE_TO_TEXEL_FRACTION_SCALE as i32),
             clamps: clamps && reversed.is_none(),
             clamp_max,
             reversed,
             mask,
-            low_mask: (1_i64 << mask) - 1,
-            mirror_bit: 1_i64 << mask,
+            low_mask: (1_i32 << mask) - 1,
+            mirror_bit: 1_i32 << mask,
             mirror: mode.mirror(),
         }
     }
@@ -604,31 +606,47 @@ impl PreparedAxisAddress {
     /// Post-shift, post-origin coordinate split into base texel and five-bit
     /// fraction. `>> 5` is floor division and `& 31` the nonnegative remainder
     /// for the positive divisor 32, matching `div_euclid`/`rem_euclid` over
-    /// every i64 (pinned by `prepared_relative_fraction_replaces_euclidean_division_exactly`).
+    /// every reachable coordinate (i16 shifted by at most 5 fits in i32).
     #[inline(always)]
     fn resolve(&self, coordinate: TextureCoordinateS10_5) -> AxisSample {
-        let raw = i64::from(coordinate.raw());
+        let raw = i32::from(coordinate.raw());
         let shifted = match self.shift {
             0 => raw,
             1..=10 => raw >> self.shift,
-            11..=15 => raw * (1_i64 << (16 - self.shift)),
+            11..=15 => raw << (16 - self.shift),
             _ => unreachable!("G_SETTILE shift is a four-bit field"),
         };
         if let Some(clamp) = self.reversed {
-            return clamp.sample(shifted);
+            return clamp.sample(i64::from(shifted));
         }
         let relative = shifted - self.origin;
         let base = relative >> TEXEL_FRACTION_BITS;
         AxisSample {
             taps: [self.address(base), self.address(base + 1)],
-            fraction: (relative & (TEXEL_FRACTION_SCALE - 1)) as u8,
+            fraction: (relative & ((TEXEL_FRACTION_SCALE - 1) as i32)) as u8,
         }
+    }
+
+    #[inline(always)]
+    fn resolve_point(&self, coordinate: TextureCoordinateS10_5) -> u16 {
+        let raw = i32::from(coordinate.raw());
+        let shifted = match self.shift {
+            0 => raw,
+            1..=10 => raw >> self.shift,
+            11..=15 => raw << (16 - self.shift),
+            _ => unreachable!("G_SETTILE shift is a four-bit field"),
+        };
+        if let Some(clamp) = self.reversed {
+            return clamp.sample(i64::from(shifted)).taps[0];
+        }
+        let relative = shifted - self.origin;
+        self.address(relative >> TEXEL_FRACTION_BITS)
     }
 
     /// Clamp, then mirror/mask, one base texel; mirrors `address_axis_texel`
     /// with the per-axis parameters precomputed.
     #[inline(always)]
-    fn address(&self, coordinate: i64) -> u16 {
+    fn address(&self, coordinate: i32) -> u16 {
         let coordinate = if self.clamps {
             coordinate.clamp(0, self.clamp_max)
         } else {
@@ -729,21 +747,44 @@ impl<S: TmemByteSource + ?Sized> BoundPreparedTextureSampler<'_, S> {
         addressed: AddressedTmemTexel,
         slot: Option<(u32, usize)>,
     ) -> Result<[u8; 4], PhysicalTexelReadError> {
-        let rgba8888 = self.reader.read(addressed)?.texel().rgba8888();
+        let rgba8888 = self.reader.read_rgba8888(addressed)?;
         if let Some((tag, index)) = slot {
             self.texel_cache[index] = PreparedTexelCacheEntry { tag, rgba8888 };
         }
         Ok(rgba8888)
     }
 
+    #[inline(always)]
+    fn read_coord(
+        &mut self,
+        column: u16,
+        row: u16,
+        parity: TmemFirstRowParity,
+        parity_bit: u32,
+    ) -> Result<[u8; 4], PhysicalTexelReadError> {
+        if column <= PREPARED_TEXEL_CACHE_AXIS_LIMIT && row <= PREPARED_TEXEL_CACHE_AXIS_LIMIT {
+            let tag = (u32::from(column) | (u32::from(row) << 15) | parity_bit) + 1;
+            let index = (usize::from(row & PREPARED_TEXEL_CACHE_ROW_MASK)
+                << PREPARED_TEXEL_CACHE_COLUMN_BITS)
+                | usize::from(column & PREPARED_TEXEL_CACHE_COLUMN_MASK);
+            let cached = self.texel_cache[index];
+            if cached.tag == tag {
+                return Ok(cached.rgba8888);
+            }
+            return self.read_miss(AddressedTmemTexel::new(column, row, parity), Some((tag, index)));
+        }
+        self.read_miss(AddressedTmemTexel::new(column, row, parity), None)
+    }
+
     #[inline]
     fn address_point(&self, request: PointSampleRequest) -> AddressedTmemTexel {
         let coordinates = request.coordinates();
-        let s = self.s_axis.resolve(coordinates.s());
-        let t = self.t_axis.resolve(coordinates.t());
-        AddressedTmemTexel::new(s.taps[0], t.taps[0], request.first_row_parity())
+        let s0 = self.s_axis.resolve_point(coordinates.s());
+        let t0 = self.t_axis.resolve_point(coordinates.t());
+        AddressedTmemTexel::new(s0, t0, request.first_row_parity())
     }
 
+    #[cfg(test)]
     #[inline]
     fn address_cell(&self, request: PointSampleRequest) -> AddressedTextureCell {
         let coordinates = request.coordinates();
@@ -788,55 +829,115 @@ impl<S: TmemByteSource + ?Sized> BoundPreparedTextureSampler<'_, S> {
                 .map_err(Into::into);
         }
 
-        let addressed = self.address_cell(request);
-        let fractions = addressed.fractions();
-        let sf = i64::from(fractions.s_five_bit());
-        let tf = i64::from(fractions.t_five_bit());
+        let coordinates = request.coordinates();
+        let s = self.s_axis.resolve(coordinates.s());
+        let t = self.t_axis.resolve(coordinates.t());
+        let [s0, s1] = s.taps;
+        let [t0, t1] = t.taps;
+        let parity = request.first_row_parity();
+        let parity_bit = match parity {
+            TmemFirstRowParity::Even => 0u32,
+            TmemFirstRowParity::Odd => 1u32 << 30,
+        };
+        let sf = i32::from(s.fraction);
+        let tf = i32::from(t.fraction);
+        if sf == 0 && tf == 0 {
+            return self
+                .read_coord(s0, t0, parity, parity_bit)
+                .map_err(|source| TextureCellSampleError::Read {
+                    corner: TextureCellCorner::UpperLeft,
+                    source,
+                })
+                .map_err(Into::into);
+        }
         if self.filter == TextureFilter::Average
-            && sf == TEXEL_FRACTION_HALF_SCALE
-            && tf == TEXEL_FRACTION_HALF_SCALE
+            && sf == TEXEL_FRACTION_HALF_SCALE as i32
+            && tf == TEXEL_FRACTION_HALF_SCALE as i32
         {
             let c00 = self
-                .read(addressed.corner(TextureCellCorner::UpperLeft))
+                .read_coord(s0, t0, parity, parity_bit)
                 .map_err(|source| TextureCellSampleError::Read {
                     corner: TextureCellCorner::UpperLeft,
                     source,
                 })?;
             let c01 = self
-                .read(addressed.corner(TextureCellCorner::LowerLeft))
+                .read_coord(s0, t1, parity, parity_bit)
                 .map_err(|source| TextureCellSampleError::Read {
                     corner: TextureCellCorner::LowerLeft,
                     source,
                 })?;
             let c10 = self
-                .read(addressed.corner(TextureCellCorner::UpperRight))
+                .read_coord(s1, t0, parity, parity_bit)
                 .map_err(|source| TextureCellSampleError::Read {
                     corner: TextureCellCorner::UpperRight,
                     source,
                 })?;
             let c11 = self
-                .read(addressed.corner(TextureCellCorner::LowerRight))
+                .read_coord(s1, t1, parity, parity_bit)
                 .map_err(|source| TextureCellSampleError::Read {
                     corner: TextureCellCorner::LowerRight,
                     source,
                 })?;
             return Ok(average_rgba_texture_cell([c00, c01, c10, c11]));
         }
-        let mut read_corner = |corner, weight| {
-            weighted_corner(|| self.read(addressed.corner(corner)), corner, weight)
-        };
-        if sf + tf <= TEXEL_FRACTION_SCALE {
-            let c00 = read_corner(TextureCellCorner::UpperLeft, TEXEL_FRACTION_SCALE - sf - tf)?;
-            let c10 = read_corner(TextureCellCorner::UpperRight, sf)?;
-            let c01 = read_corner(TextureCellCorner::LowerLeft, tf)?;
+        const SCALE: i32 = TEXEL_FRACTION_SCALE as i32;
+        if sf + tf <= SCALE {
+            let c00 = if SCALE - sf - tf == 0 {
+                [0; 4]
+            } else {
+                self.read_coord(s0, t0, parity, parity_bit)
+                    .map_err(|source| TextureCellSampleError::Read {
+                        corner: TextureCellCorner::UpperLeft,
+                        source,
+                    })?
+            };
+            let c10 = if sf == 0 {
+                [0; 4]
+            } else {
+                self.read_coord(s1, t0, parity, parity_bit)
+                    .map_err(|source| TextureCellSampleError::Read {
+                        corner: TextureCellCorner::UpperRight,
+                        source,
+                    })?
+            };
+            let c01 = if tf == 0 {
+                [0; 4]
+            } else {
+                self.read_coord(s0, t1, parity, parity_bit)
+                    .map_err(|source| TextureCellSampleError::Read {
+                        corner: TextureCellCorner::LowerLeft,
+                        source,
+                    })?
+            };
             Ok(filter_three_nearest_lower(c00, c10, c01, sf, tf))
         } else {
-            let c11 = read_corner(
-                TextureCellCorner::LowerRight,
-                sf + tf - TEXEL_FRACTION_SCALE,
-            )?;
-            let c01 = read_corner(TextureCellCorner::LowerLeft, TEXEL_FRACTION_SCALE - sf)?;
-            let c10 = read_corner(TextureCellCorner::UpperRight, TEXEL_FRACTION_SCALE - tf)?;
+            let c11 = if sf + tf - SCALE == 0 {
+                [0; 4]
+            } else {
+                self.read_coord(s1, t1, parity, parity_bit)
+                    .map_err(|source| TextureCellSampleError::Read {
+                        corner: TextureCellCorner::LowerRight,
+                        source,
+                    })?
+            };
+            let c01 = if SCALE - sf == 0 {
+                [0; 4]
+            } else {
+                self.read_coord(s0, t1, parity, parity_bit)
+                    .map_err(|source| TextureCellSampleError::Read {
+                        corner: TextureCellCorner::LowerLeft,
+                        source,
+                    })?
+            };
+            let c10 = if SCALE - tf == 0 {
+                [0; 4]
+            } else {
+                self.read_coord(s1, t0, parity, parity_bit)
+                    .map_err(|source| TextureCellSampleError::Read {
+                        corner: TextureCellCorner::UpperRight,
+                        source,
+                    })?
+            };
             Ok(filter_three_nearest_upper(c11, c01, c10, sf, tf))
         }
     }
@@ -963,15 +1064,17 @@ fn filter_three_nearest(corners: [[u8; 4]; 4], sf: i64, tf: i64) -> [u8; 4] {
     debug_assert!((0..TEXEL_FRACTION_SCALE).contains(&tf));
     let [c00, c10, c01, c11] = corners;
     if sf + tf <= TEXEL_FRACTION_SCALE {
-        filter_three_nearest_lower(c00, c10, c01, sf, tf)
+        filter_three_nearest_lower(c00, c10, c01, sf as i32, tf as i32)
     } else {
-        filter_three_nearest_upper(c11, c01, c10, sf, tf)
+        filter_three_nearest_upper(c11, c01, c10, sf as i32, tf as i32)
     }
 }
 
 /// The three-nearest filter multiplies each corner by `weight`, so a corner
 /// with zero weight cannot change the sample and is not read: its texels
 /// never reach the power-on-zero census as a dependence on undefined TMEM.
+#[cfg(test)]
+#[inline(always)]
 fn weighted_corner(
     read: impl FnOnce() -> Result<[u8; 4], PhysicalTexelReadError>,
     corner: TextureCellCorner,
@@ -988,16 +1091,19 @@ fn filter_three_nearest_lower(
     c00: [u8; 4],
     c10: [u8; 4],
     c01: [u8; 4],
-    sf: i64,
-    tf: i64,
+    sf: i32,
+    tf: i32,
 ) -> [u8; 4] {
+    const SCALE: i32 = TEXEL_FRACTION_SCALE as i32;
+    const HALF: i32 = TEXEL_FRACTION_HALF_SCALE as i32;
     let eval = |channel: usize| -> u8 {
-        let c00 = i64::from(c00[channel]);
-        let value = c00 * TEXEL_FRACTION_SCALE
-            + sf * (i64::from(c10[channel]) - c00)
-            + tf * (i64::from(c01[channel]) - c00);
-        debug_assert!(value >= 0);
-        ((value + TEXEL_FRACTION_HALF_SCALE) >> TEXEL_FRACTION_BITS).clamp(0, 255) as u8
+        let c00 = i32::from(c00[channel]);
+        let value = c00 * SCALE
+            + sf * (i32::from(c10[channel]) - c00)
+            + tf * (i32::from(c01[channel]) - c00);
+        let out = (value + HALF) >> TEXEL_FRACTION_BITS;
+        debug_assert!((0..=255).contains(&out));
+        out as u8
     };
     [eval(0), eval(1), eval(2), eval(3)]
 }
@@ -1007,18 +1113,21 @@ fn filter_three_nearest_upper(
     c11: [u8; 4],
     c01: [u8; 4],
     c10: [u8; 4],
-    sf: i64,
-    tf: i64,
+    sf: i32,
+    tf: i32,
 ) -> [u8; 4] {
-    let inv_sf = TEXEL_FRACTION_SCALE - sf;
-    let inv_tf = TEXEL_FRACTION_SCALE - tf;
+    const SCALE: i32 = TEXEL_FRACTION_SCALE as i32;
+    const HALF: i32 = TEXEL_FRACTION_HALF_SCALE as i32;
+    let inv_sf = SCALE - sf;
+    let inv_tf = SCALE - tf;
     let eval = |channel: usize| -> u8 {
-        let c11 = i64::from(c11[channel]);
-        let value = c11 * TEXEL_FRACTION_SCALE
-            + inv_sf * (i64::from(c01[channel]) - c11)
-            + inv_tf * (i64::from(c10[channel]) - c11);
-        debug_assert!(value >= 0);
-        ((value + TEXEL_FRACTION_HALF_SCALE) >> TEXEL_FRACTION_BITS).clamp(0, 255) as u8
+        let c11 = i32::from(c11[channel]);
+        let value = c11 * SCALE
+            + inv_sf * (i32::from(c01[channel]) - c11)
+            + inv_tf * (i32::from(c10[channel]) - c11);
+        let out = (value + HALF) >> TEXEL_FRACTION_BITS;
+        debug_assert!((0..=255).contains(&out));
+        out as u8
     };
     [eval(0), eval(1), eval(2), eval(3)]
 }

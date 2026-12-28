@@ -253,7 +253,10 @@ mod rank_one;
 pub(crate) use execute::execute_texture_rectangle;
 #[cfg(test)]
 pub(crate) use execute::execute_texture_rectangle_owned;
-pub(crate) use execute::execute_texture_rectangle_with_depth;
+pub(crate) use execute::{
+    execute_texture_rectangle_with_depth, prepare_texrect_strip, texrect_timing_census_enabled,
+    PreparedRectDepthConfig, PreparedTexrectStrip,
+};
 pub(crate) use geometry::clip_texrect_extent_for_cycle;
 #[cfg(test)]
 pub(crate) use geometry::clip_texrect_pixel_bounds;

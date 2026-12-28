@@ -1090,13 +1090,17 @@ fn apply_gamma(rgba8: &mut [u8]) {
 }
 
 fn apply_gamma_dither(rgba8: &mut [u8], seed: u64) {
+    // Unroll the three RGB channels per pixel so LLVM shares `seed ^ (idx * K)`
+    // and schedules the three independent SplitMix64 mixes in parallel while
+    // keeping `fn64_render::vi_public_filters` as the single source of truth.
     for (pixel_index, pixel) in rgba8.chunks_exact_mut(4).enumerate() {
-        for (channel_index, channel) in pixel[..3].iter_mut().enumerate() {
-            *channel = gamma_dither_quantize_bounded_v1(
-                *channel,
-                reference_noise_bit_v1(seed, pixel_index as u64, channel_index as u8),
-            );
-        }
+        let idx = pixel_index as u64;
+        pixel[0] =
+            gamma_dither_quantize_bounded_v1(pixel[0], reference_noise_bit_v1(seed, idx, 0));
+        pixel[1] =
+            gamma_dither_quantize_bounded_v1(pixel[1], reference_noise_bit_v1(seed, idx, 1));
+        pixel[2] =
+            gamma_dither_quantize_bounded_v1(pixel[2], reference_noise_bit_v1(seed, idx, 2));
     }
 }
 

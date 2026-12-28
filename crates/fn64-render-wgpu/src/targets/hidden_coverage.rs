@@ -810,6 +810,42 @@ impl ColorCoverageState {
         self.cells[pixel] = coverage.count();
     }
 
+    pub(crate) fn fill_exact_range(&mut self, start: usize, len: usize, coverage: Coverage) {
+        let count = coverage.count();
+        assert!(count != 0, "zero fragment coverage is never stored");
+        let slice = &mut self.cells[start..start + len];
+        if self.unknown_cells != 0 {
+            let newly_known = slice.iter().filter(|&&c| c == 0).count();
+            self.unknown_cells -= newly_known;
+        }
+        slice.fill(count);
+    }
+
+    pub(crate) fn fill_exact_alternating(
+        &mut self,
+        start: usize,
+        len: usize,
+        first: Coverage,
+        second: Coverage,
+    ) {
+        let c0 = first.count();
+        let c1 = second.count();
+        assert!(c0 != 0 && c1 != 0, "zero fragment coverage is never stored");
+        let slice = &mut self.cells[start..start + len];
+        if self.unknown_cells != 0 {
+            let newly_known = slice.iter().filter(|&&c| c == 0).count();
+            self.unknown_cells -= newly_known;
+        }
+        let pair = [c0, c1];
+        let mut chunks = slice.chunks_exact_mut(2);
+        for chunk in &mut chunks {
+            chunk.copy_from_slice(&pair);
+        }
+        if let Some(last) = chunks.into_remainder().first_mut() {
+            *last = c0;
+        }
+    }
+
     pub(crate) fn cells_mut(&mut self) -> &mut [u8] {
         assert_eq!(
             self.unknown_cells, 0,

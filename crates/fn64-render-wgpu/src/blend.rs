@@ -513,7 +513,19 @@ fn blend_memory_alpha_channels(
 }
 
 #[inline(always)]
-fn blend_a_fast(input: BlendAlphaInput, combined: u8, shade: u8, fog: u8) -> f32 {
+fn wrap_blend_numerator(raw_numerator: f32) -> f32 {
+    const OVERFLOW: f32 = 1.0 + 8.0 / 255.0;
+    if raw_numerator >= 0.0 && raw_numerator < OVERFLOW {
+        raw_numerator
+    } else if raw_numerator >= OVERFLOW && raw_numerator < 2.0 * OVERFLOW {
+        raw_numerator - OVERFLOW
+    } else {
+        raw_numerator % OVERFLOW
+    }
+}
+
+#[inline(always)]
+pub(crate) fn blend_a_fast(input: BlendAlphaInput, combined: u8, shade: u8, fog: u8) -> f32 {
     let value = blend_a_byte(input, combined, shade, fog);
     crate::combiner::combiner_u8_norm_f32(value)
 }
@@ -1084,13 +1096,12 @@ impl PreparedBlendPlan {
                     fog_rgb,
                 )?;
                 const COLOR_SCALE: f32 = 255.0;
-                const OVERFLOW: f32 = 1.0 + 8.0 / COLOR_SCALE;
                 let divisor = (a_val + b_val).max(1.0 / 255.0);
                 for channel in 0..3 {
                     let raw_numerator =
                         (p_rgb[channel] / COLOR_SCALE) * a_val + (m_rgb[channel] / COLOR_SCALE) * b_val;
                     let numerator = if numerator_overflow {
-                        raw_numerator % OVERFLOW
+                        wrap_blend_numerator(raw_numerator)
                     } else {
                         raw_numerator
                     };
@@ -1199,14 +1210,13 @@ impl PreparedBlendPlan {
                 let p_rgb = Self::resolve_single_rgb(p, src, &mut memory)?;
                 let m_rgb = Self::resolve_single_rgb(m, src, &mut memory)?;
                 const COLOR_SCALE: f32 = 255.0;
-                const OVERFLOW: f32 = 1.0 + 8.0 / COLOR_SCALE;
                 let divisor = (a_val + b_val).max(1.0 / 255.0);
                 let mut out_rgb = [0u8; 3];
                 for channel in 0..3 {
                     let raw_numerator =
                         (p_rgb[channel] / COLOR_SCALE) * a_val + (m_rgb[channel] / COLOR_SCALE) * b_val;
                     let numerator = if numerator_overflow {
-                        raw_numerator % OVERFLOW
+                        wrap_blend_numerator(raw_numerator)
                     } else {
                         raw_numerator
                     };
@@ -1543,13 +1553,12 @@ where
                 blender_rgb,
             )?;
             const COLOR_SCALE: f32 = 255.0;
-            const OVERFLOW: f32 = 1.0 + 8.0 / COLOR_SCALE;
             let divisor = (a + b).max(1.0 / 255.0);
             for channel in 0..3 {
                 let raw_numerator = (p[channel] / COLOR_SCALE) * a
                     + (m[channel] / COLOR_SCALE) * b;
                 let numerator = if numerator_overflow {
-                    raw_numerator % OVERFLOW
+                    wrap_blend_numerator(raw_numerator)
                 } else {
                     raw_numerator
                 };
@@ -1928,7 +1937,36 @@ mod prepared_blender_differential_tests {
         };
         let aa_result = blend_fragment(src, || Ok::<_, ()>(memory), 0, aa_state, true).unwrap();
         assert!(aa_result.rgba[1] > 100, "non-FORCE_BL must divide, not wrap");
+        assert_plan_matches_oracle(state, true, src, memory, 0);
         assert_plan_matches_oracle(aa_state, true, src, memory, 0);
+    }
+
+    #[test]
+    fn wrap_blend_numerator_matches_fmod_bit_for_bit() {
+        const OVERFLOW: f32 = 1.0 + 8.0 / 255.0;
+        for p in (0u8..=255).step_by(17) {
+            for m in (0u8..=255).step_by(17) {
+                for a in (0u8..=255).step_by(17) {
+                    for b in (0u8..=255).step_by(17) {
+                        let raw = (f32::from(p) / 255.0) * (f32::from(a) / 255.0)
+                            + (f32::from(m) / 255.0) * (f32::from(b) / 255.0);
+                        assert_eq!(
+                            wrap_blend_numerator(raw).to_bits(),
+                            (raw % OVERFLOW).to_bits(),
+                            "raw={raw} (p={p}, m={m}, a={a}, b={b})"
+                        );
+                    }
+                }
+            }
+        }
+        // Boundary and out-of-range fallback cases.
+        for raw in [-0.25f32, 0.0, OVERFLOW, 2.0 * OVERFLOW, 3.5] {
+            assert_eq!(
+                wrap_blend_numerator(raw).to_bits(),
+                (raw % OVERFLOW).to_bits(),
+                "boundary raw={raw}"
+            );
+        }
     }
 }
 

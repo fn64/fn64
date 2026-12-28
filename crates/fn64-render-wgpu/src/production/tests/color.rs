@@ -5813,3 +5813,176 @@ fn batch_run_schedule_matches_wgpu_staged_writes_across_targets_and_full_sync() 
     assert!(payloads[0][0].iter().all(|&b| b == 0x44));
     assert!(payloads[0][1].iter().all(|&b| b == 0x55));
 }
+
+#[test]
+fn strip_parallel_multi_draw_z_buffered_segment_is_bit_identical_to_sequential() {
+    // 32x32 RGBA16 color target + 32x32 Z-buffer (2 KiB each inside LAYOUT_BYTES):
+    // 4 overlapping draws sum to >2,048 pixels across 32 rows, exceeding both
+    // MIN_STRIP_PARALLEL_PIXELS (2,048) and MIN_STRIP_PARALLEL_ROWS (16) so
+    // `band_pool::drain` executes multiple horizontal strips in parallel.
+    const W: u32 = 32;
+    const H: u32 = 32;
+    const COLOR_ADDR: u32 = 0x2000;
+    const Z_ADDR: u32 = 0x2800;
+    const TEX_ADDR: u32 = 0x0200;
+
+    const SET_Z_IMAGE_OP: u8 = 0x3e;
+    const SET_PRIM_DEPTH_OP: u8 = 0x2e;
+    const SET_OTHER_MODE_OP: u8 = 0x2f;
+
+    let mut words: Vec<u32> = Vec::new();
+    // Clear Z buffer to max depth (0xFFFC).
+    words.extend([word(0x2d, 0), ((W * 4) << 12) | (H * 4)]);
+    words.extend(fill_cycle_other_mode(0));
+    words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (W - 1)), Z_ADDR]);
+    words.extend(set_fill_color(0xfffc_fffc));
+    words.extend(fill_rectangle(0, 0, W - 1, H - 1));
+    // Clear color buffer.
+    words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (W - 1)), COLOR_ADDR]);
+    words.extend([word(SET_Z_IMAGE_OP, 0), Z_ADDR]);
+    words.extend(set_fill_color(0x0001_0001));
+    words.extend(fill_rectangle(0, 0, W - 1, H - 1));
+    // Load a 16-bit RGBA texture into TMEM for the overlapping texrect.
+    words.extend(set_texture_image(0, 2, 8, TEX_ADDR));
+    words.extend(set_tile(0, 2, 0));
+    words.extend(set_tile_size_words(0, 7 * 4, 7 * 4));
+    words.extend(load_sync());
+    words.extend([word(LOAD_BLOCK, 0), (0 << 24) | (63 << 12) | 0x0800]);
+    // 1-cycle opaque Z-buffered triangles using Primitive depth (G_ZS_PRIM).
+    // Low bits: Z_CMP (0x10) | Z_UPD (0x20) | ZSRCSEL_PRIM (0x04) | FORCE_BL (0x4000)
+    // Combine: Primitive color & alpha.
+    let z_opaque_other = [word(SET_OTHER_MODE_OP, 0x0008_ac00), 0x0050_4234];
+    let (prim_low, prim_high) =
+        crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_PRIMITIVE);
+    let prim_combine = crate::wire_words::set_combine(prim_low, prim_high);
+    let make_tri = |x0: i32, x1: i32, y0: i16, y1: i16| -> [u32; 8] {
+        crate::wire_words::EdgeWords {
+            lft: true,
+            tile: 0,
+            level: 0,
+            yl: crate::wire_words::line(y1),
+            ym: crate::wire_words::line(y1),
+            yh: crate::wire_words::line(y0),
+            xl: crate::wire_words::px(x1),
+            dxldy: 0,
+            xh: crate::wire_words::px(x0),
+            dxhdy: 0,
+            xm: crate::wire_words::px(x1),
+            dxmdy: 0,
+        }
+        .words(0, RAW_TRIANGLE_BASE_EDGE)
+    };
+
+    // Draw 1: Far red triangle covering y=0..32, x=2..30 (depth z=0x4000).
+    words.extend(z_opaque_other);
+    words.extend(prim_combine);
+    words.extend([word(SET_PRIM_DEPTH_OP, 0), (0x4000 << 16) | 0x0000]);
+    words.extend(crate::wire_words::set_prim_color(0, 0, 0xf800_00ff));
+    words.extend(make_tri(2, 30, 0, 32));
+
+    // Draw 2: Nearer green triangle covering y=4..28, x=6..26 (depth z=0x2000 -> wins Z).
+    words.extend([word(SET_PRIM_DEPTH_OP, 0), (0x2000 << 16) | 0x0000]);
+    words.extend(crate::wire_words::set_prim_color(0, 0, 0x00f8_00ff));
+    words.extend(make_tri(6, 26, 4, 28));
+
+    // Draw 3: Farther blue triangle covering y=0..32, x=4..28 (depth z=0x6000 -> rejected where Draw 1/2 drew).
+    words.extend([word(SET_PRIM_DEPTH_OP, 0), (0x6000 << 16) | 0x0000]);
+    words.extend(crate::wire_words::set_prim_color(0, 0, 0x0000_f8ff));
+    words.extend(make_tri(4, 28, 0, 32));
+
+    // Draw 4: Z-tested translucent texrect at depth z=0x3000 (passes over Draw 1, rejected over Draw 2).
+    // 1-cycle Texel0 RGB * Prim alpha source-over, Z_CMP=1, Z_UPD=0, G_ZS_PRIM=1, IM_RD=1, FORCE_BL=1.
+    words.extend([word(SET_OTHER_MODE_OP, 0x0008_ac00), 0x0050_4a54]);
+    words.extend(crate::wire_words::set_combine(0x00ff_ffff, 0xffff_f3f8));
+    words.extend([word(SET_PRIM_DEPTH_OP, 0), (0x3000 << 16) | 0x0000]);
+    words.extend(crate::wire_words::set_prim_color(0, 0, 0xffff_ff80));
+    words.extend([
+        word(crate::wire_words::TEXTURE_RECTANGLE, ((30 * 4) << 12) | (30 * 4)),
+        ((2 * 4) << 12) | (2 * 4),
+        0,
+        (0x0400 << 16) | 0x0400,
+    ]);
+
+    let run = |disable_strip_parallel: bool| {
+        let exec = || {
+            let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+            match backend.create_inner(&fn64_render::RenderConfig {
+                width: W,
+                height: H,
+                tv_type: fn64_runtime::TvType::default(),
+            }) {
+                Ok(()) => {}
+                Err(WgpuCreateError::NoAdapter(_)) => {
+                    backend.disable_adapterless_gpu_diagnostic();
+                }
+                Err(error) => panic!("unexpected create_inner error: {error}"),
+            }
+            // Force CPU raster path so the test exercises `stage_strip_parallel_segment`
+            // even on machines with an active GPU adapter.
+            backend.rdp_raster_session = None;
+            let (planned, source_bytes) =
+                plan_with_deterministic_reads(&mut backend, &mut session, words.clone());
+            let read_capture = guest_read_capture(&planned, &source_bytes);
+            let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+            let submission = bound.submission();
+            let prepared = backend.execute_raw_dpc(bound).unwrap();
+            let writes = backend.staged_guest_render_target_writes(submission);
+            let committed = session
+                .commit_guest_render_target_writes(prepared, writes.clone())
+                .unwrap();
+            let mut fabric = admitted_fabric();
+            let token = fabric.pending_dpc_submission().unwrap().token;
+            let ready = fabric.prepare_dpc_commit(token).unwrap();
+            backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+            let registry = backend.color_targets.as_ref().unwrap();
+            let color_key = crate::targets::ColorTargetKey::try_new(
+                fn64_render_ir::PhysicalMemoryLayout::try_new(LAYOUT_BYTES)
+                    .unwrap()
+                    .address(COLOR_ADDR)
+                    .unwrap(),
+                crate::targets::ColorTargetExtent::try_new(W, H).unwrap(),
+                ColorTargetFormat::Rgba16,
+            )
+            .unwrap();
+            let resident = registry
+                .residents()
+                .iter()
+                .find(|r| r.key() == color_key)
+                .expect("color target published");
+            let color_bytes = resident.device_bytes().device_bytes().to_vec();
+            let coverage_cells = resident.coverage().cells().to_vec();
+            let (_, depth_cells) = registry.depth_at(Z_ADDR).expect("z-buffer published");
+            (color_bytes, coverage_cells, depth_cells.to_vec(), writes)
+        };
+        if disable_strip_parallel {
+            crate::production::color::with_strip_parallel_disabled(exec)
+        } else {
+            exec()
+        }
+    };
+
+    let (par_color, par_cov, par_depth, par_writes) = run(false);
+    let (seq_color, seq_cov, seq_depth, seq_writes) = run(true);
+    assert_eq!(par_color, seq_color, "color bytes must be bit-identical");
+    assert_eq!(par_cov, seq_cov, "coverage sidecar must be bit-identical");
+    assert_eq!(par_depth, seq_depth, "depth cells must be bit-identical");
+    assert_eq!(par_writes, seq_writes, "guest write digests must be bit-identical");
+    // Positive control: prove multiple draws actually rendered distinct colors
+    // and Z-buffered depths across the 32x32 surface.
+    let distinct_pixels: std::collections::HashSet<[u8; 2]> = par_color
+        .chunks_exact(2)
+        .map(|c| [c[0], c[1]])
+        .collect();
+    assert!(
+        distinct_pixels.len() >= 3,
+        "scene must render background + multiple Z-sorted draws, got {} distinct colors",
+        distinct_pixels.len(),
+    );
+    let distinct_depths: std::collections::HashSet<u32> =
+        par_depth.iter().map(|cell| cell.z).collect();
+    assert!(
+        distinct_depths.len() >= 3,
+        "scene must record clear Z + multiple Z_UPD draws, got {} distinct depths",
+        distinct_depths.len(),
+    );
+}
