@@ -749,6 +749,18 @@
             "-p",
             "fn64-net"
           ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-extension-host",
+            "-p",
+            "fn64-shell",
+            "--features",
+            "fn64-shell/wasm-extensions"
+          ]
         }
       ],
       "local": "full"
