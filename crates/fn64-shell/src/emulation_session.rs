@@ -144,6 +144,7 @@ struct MouseLatchInner {
     sensitivity_milli: AtomicU32,
     deadzone_q: AtomicU32,
     invert_flags: AtomicU8,
+    accepts_live_input: AtomicBool,
 }
 
 impl Default for MouseLatchInner {
@@ -156,6 +157,7 @@ impl Default for MouseLatchInner {
             sensitivity_milli: AtomicU32::new((cfg.sensitivity * 1000.0).round() as u32),
             deadzone_q: AtomicU32::new((cfg.deadzone_px * MOUSE_DELTA_SCALE as f32).round() as u32),
             invert_flags: AtomicU8::new(encode_mouse_inverts(cfg.invert_x, cfg.invert_y)),
+            accepts_live_input: AtomicBool::new(true),
         }
     }
 }
@@ -269,6 +271,20 @@ impl MouseDeltaLatch {
     pub fn clear(&self) {
         self.0.dx_q.store(0, Ordering::Release);
         self.0.dy_q.store(0, Ordering::Release);
+    }
+
+    /// Advertise whether `fn64-emu` is currently consuming live mouse input
+    /// (false during play-recording, controller replay, or netplay). Setting
+    /// `false` clears any queued deltas immediately.
+    pub fn set_accepts_live_input(&self, allowed: bool) {
+        self.0.accepts_live_input.store(allowed, Ordering::Release);
+        if !allowed {
+            self.clear();
+        }
+    }
+
+    pub fn accepts_live_input(&self) -> bool {
+        self.0.accepts_live_input.load(Ordering::Acquire)
     }
 }
 
@@ -1553,6 +1569,13 @@ mod tests {
         // Clearing on capture release drops pending motion immediately.
         latch.push_raw_delta(50.0, 50.0);
         latch.clear();
+        assert_eq!(latch.take_quantized_delta(), (0, 0));
+
+        // Disabling live input (recording/replay/netplay bypass) clears deltas and advertises false.
+        latch.push_raw_delta(16.0, -8.0);
+        assert!(latch.accepts_live_input());
+        latch.set_accepts_live_input(false);
+        assert!(!latch.accepts_live_input());
         assert_eq!(latch.take_quantized_delta(), (0, 0));
 
         // Merging saturates within N64 +/-STICK_FULL bounds.

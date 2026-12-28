@@ -70,14 +70,14 @@ impl ResolvedSaveBindings {
 
 fn bound_control_label(config: &InputConfig, code: KeyCode) -> Option<&'static str> {
     if let Some(button) = config
-        .keyboard
+        .effective_keyboard()
         .iter()
         .find_map(|(button, &bound)| (bound == code).then_some(button.label()))
     {
         return Some(button);
     }
     config
-        .keyboard_stick
+        .effective_keyboard_stick()
         .iter()
         .find_map(|(dir, &bound)| (bound == code).then_some(dir.label()))
 }
@@ -705,12 +705,31 @@ impl WindowApp {
         }
     }
 
+    fn live_mouse_input_allowed(&self) -> bool {
+        #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+        let recording_active = self.recording.strong_count() != 0;
+        #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
+        let recording_active = false;
+        !recording_active
+            && self
+                .session
+                .as_ref()
+                .is_none_or(|s| s.mouse().accepts_live_input())
+    }
+
     fn reconcile_mouse_capture(&mut self) {
         let drawer_visible = self.drawer_visible();
         let target = self.config.effective_mouse_routing().target;
+        let live_allowed = self.live_mouse_input_allowed();
         if self
             .mouse_capture
-            .reconcile(target, self.window_focused, self.overlay.open, drawer_visible)
+            .reconcile(
+                target,
+                self.window_focused,
+                self.overlay.open,
+                drawer_visible,
+                live_allowed,
+            )
             .is_some()
         {
             self.release_mouse_capture();
@@ -780,7 +799,12 @@ impl WindowApp {
     /// may have changed it: the pad level, the UI state, the video settings.
     fn sync(&mut self) {
         self.reconcile_mouse_capture();
-        if self.fast_forward_held && self.effective_fast_forward_block_reason().is_some() {
+        if self.fast_forward_held
+            && (self.overlay.open
+                || !self.window_focused
+                || self.drawer_visible()
+                || self.effective_fast_forward_block_reason().is_some())
+        {
             self.set_fast_forward_held(false);
         }
         let restore_done = self
@@ -2128,11 +2152,13 @@ impl WindowApp {
             } => {
                 let drawer_visible = self.drawer_visible();
                 let target = self.config.effective_mouse_routing().target;
+                let live_allowed = self.live_mouse_input_allowed();
                 if self.mouse_capture.try_engage(
                     target,
                     self.window_focused,
                     self.overlay.open,
                     drawer_visible,
+                    live_allowed,
                 ) && !self.apply_cursor_capture_to_window(true)
                 {
                     let _ = self
@@ -2653,21 +2679,21 @@ fn initially_occluded(window: &Window) -> bool {
     window.is_visible() == Some(false) || window.is_minimized() == Some(true)
 }
 
-fn key_to_fast_forward_hotkey(key: Option<KeyCode>) -> FastForwardHotkey {
+fn key_to_fast_forward_hotkey(key: crate::input_map::FastForwardKey) -> FastForwardHotkey {
     match key {
-        Some(KeyCode::Space) => FastForwardHotkey::Space,
-        Some(KeyCode::Backquote) => FastForwardHotkey::Backquote,
-        Some(KeyCode::F8) => FastForwardHotkey::F8,
+        crate::input_map::FastForwardKey::Key(KeyCode::Space) => FastForwardHotkey::Space,
+        crate::input_map::FastForwardKey::Key(KeyCode::Backquote) => FastForwardHotkey::Backquote,
+        crate::input_map::FastForwardKey::Key(KeyCode::F8) => FastForwardHotkey::F8,
         _ => FastForwardHotkey::Disabled,
     }
 }
 
-fn fast_forward_hotkey_to_key(hotkey: FastForwardHotkey) -> Option<KeyCode> {
+fn fast_forward_hotkey_to_key(hotkey: FastForwardHotkey) -> crate::input_map::FastForwardKey {
     match hotkey {
-        FastForwardHotkey::Space => Some(KeyCode::Space),
-        FastForwardHotkey::Backquote => Some(KeyCode::Backquote),
-        FastForwardHotkey::F8 => Some(KeyCode::F8),
-        FastForwardHotkey::Disabled => None,
+        FastForwardHotkey::Space => crate::input_map::FastForwardKey::Key(KeyCode::Space),
+        FastForwardHotkey::Backquote => crate::input_map::FastForwardKey::Key(KeyCode::Backquote),
+        FastForwardHotkey::F8 => crate::input_map::FastForwardKey::Key(KeyCode::F8),
+        FastForwardHotkey::Disabled => crate::input_map::FastForwardKey::Disabled,
     }
 }
 
@@ -3149,5 +3175,35 @@ mod tests {
             recording.note.as_deref(),
             Some("Save/load hotkeys disabled while recording.")
         );
+    }
+
+    #[test]
+    fn f3_save_state_binding_conflict_label_reads_active_per_game_profile() {
+        use crate::input_map::{BindTarget, InputConfig, N64Button, StickDir};
+        use winit::keyboard::KeyCode;
+
+        let rom_a = "c".repeat(64);
+        let rom_b = "d".repeat(64);
+        let mut cfg = InputConfig::default();
+        cfg.set_active_game(Some(rom_a.clone()));
+        cfg.enable_active_game_profile();
+        cfg.bind_key(BindTarget::Button(N64Button::B), KeyCode::F5);
+        cfg.bind_key(BindTarget::Stick(StickDir::Left), KeyCode::F9);
+
+        // Active ROM A sees exact per-game conflict labels (not generic "controller input").
+        let resolved_a = super::resolve_save_state_bindings(&cfg, false);
+        assert_eq!(resolved_a.save_key, None);
+        assert_eq!(resolved_a.load_key, None);
+        assert_eq!(
+            resolved_a.note.as_deref(),
+            Some("F5 is bound to B; F9 is bound to Stick Left")
+        );
+
+        // ROM B (no per-game profile) sees clean global F5/F9 with no conflict.
+        cfg.set_active_game(Some(rom_b));
+        let resolved_b = super::resolve_save_state_bindings(&cfg, false);
+        assert_eq!(resolved_b.save_key.as_deref(), Some("F5"));
+        assert_eq!(resolved_b.load_key.as_deref(), Some("F9"));
+        assert_eq!(resolved_b.note, None);
     }
 }

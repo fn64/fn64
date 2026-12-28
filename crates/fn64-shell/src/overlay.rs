@@ -537,17 +537,20 @@ fn build_snapshot<'a>(
     restart_pending: bool,
     debug: Option<DebugSnapshot<'a>>,
 ) -> fn64_ui::UiSnapshot<'a> {
+    let effective_stick = config.effective_keyboard_stick();
+    let effective_keyboard = config.effective_keyboard();
+    let effective_gamepad = config.effective_gamepad_map_for_port(0);
     let key_stick_labels = std::array::from_fn(|i| {
         let dir = stick_dir_from_ui(fn64_ui::StickDir::ALL[i]);
-        config.keyboard_stick.get(&dir).map(|&k| key_label(k))
+        effective_stick.get(&dir).map(|&k| key_label(k))
     });
     let key_button_labels = std::array::from_fn(|i| {
         let btn = n64_button_from_ui(fn64_ui::N64Button::ALL[i]);
-        config.keyboard.get(&btn).map(|&k| key_label(k))
+        effective_keyboard.get(&btn).map(|&k| key_label(k))
     });
     let pad_button_labels = std::array::from_fn(|i| {
         let btn = n64_button_from_ui(fn64_ui::N64Button::ALL[i]);
-        config.gamepad.get(&btn).map(|&b| format!("{b:?}"))
+        effective_gamepad.get(&btn).map(|&b| format!("{b:?}"))
     });
 
     fn64_ui::UiSnapshot {
@@ -555,7 +558,7 @@ fn build_snapshot<'a>(
             active_pad_name,
             raw_stick,
             calibration: Default::default(),
-            deadzone: config.deadzone,
+            deadzone: config.effective_deadzone(),
             key_stick_labels,
             key_button_labels,
             pad_button_labels,
@@ -643,7 +646,7 @@ pub fn apply_commands_with_lock(
     for command in commands {
         match command {
             fn64_ui::UiCommand::SetDeadzone { deadzone, commit } => {
-                config.deadzone = deadzone.clamp(0.0, 0.5);
+                config.set_deadzone(*deadzone);
                 if *commit {
                     input_dirty = true;
                 }
@@ -1667,5 +1670,97 @@ mod tests {
             video.frame_rate_compatibility(),
             fn64_render_wgpu::FrameRateCompatibility::Supported { .. }
         ));
+    }
+
+    #[test]
+    fn f3_overlay_input_snapshot_and_commands_respect_per_game_profile_and_preserve_other_roms() {
+        let rom_a = "e".repeat(64);
+        let rom_b = "f".repeat(64);
+        let mut config = scratch_config();
+        let mut video = VideoConfig {
+            persist: false,
+            ..VideoConfig::default()
+        };
+        let mut audio = scratch_audio();
+
+        // Save a distinct per-game profile for ROM B.
+        config.set_active_game(Some(rom_b.clone()));
+        config.enable_active_game_profile();
+        config.bind_key(crate::input_map::BindTarget::Button(N64Button::A), KeyCode::KeyM);
+        config.set_deadzone(0.31);
+
+        // Activate ROM A with per-game overrides and check F1 build_snapshot reads effective values.
+        config.set_active_game(Some(rom_a.clone()));
+        config.enable_active_game_profile();
+        config.bind_key(crate::input_map::BindTarget::Button(N64Button::A), KeyCode::KeyC);
+        config.bind_key(
+            crate::input_map::BindTarget::Stick(StickDir::Up),
+            KeyCode::ArrowUp,
+        );
+        config.bind_pad(N64Button::Start, gilrs::Button::East);
+        apply_commands(
+            &[fn64_ui::UiCommand::SetDeadzone {
+                deadzone: 0.27,
+                commit: false,
+            }],
+            &mut config,
+            &mut video,
+            &mut audio,
+            None,
+            true,
+            None,
+        );
+
+        let snap = build_snapshot(
+            &config,
+            &video,
+            false,
+            fn64_ui::AudioSnapshot::default(),
+            fn64_ui::NetplaySnapshot::default(),
+            None,
+            (0.0, 0.0),
+            None,
+            None,
+            &[],
+            false,
+            None,
+        );
+        let a_idx = fn64_ui::N64Button::ALL
+            .iter()
+            .position(|b| *b == fn64_ui::N64Button::A)
+            .unwrap();
+        let start_idx = fn64_ui::N64Button::ALL
+            .iter()
+            .position(|b| *b == fn64_ui::N64Button::Start)
+            .unwrap();
+        let up_idx = fn64_ui::StickDir::ALL
+            .iter()
+            .position(|d| *d == fn64_ui::StickDir::Up)
+            .unwrap();
+        assert_eq!(snap.input.key_button_labels[a_idx].as_deref(), Some("C"));
+        assert_eq!(
+            snap.input.key_stick_labels[up_idx].as_deref(),
+            Some("ArrowUp")
+        );
+        assert_eq!(snap.input.pad_button_labels[start_idx].as_deref(), Some("East"));
+        assert!((snap.input.deadzone - 0.27).abs() < 1e-6);
+        // Global deadzone stays untouched at 0.15.
+        assert!((config.deadzone - 0.15).abs() < 1e-6);
+
+        // RestoreInputDefaults resets ROM A's profile cleanly while preserving ROM B's profile.
+        apply_commands(
+            &[fn64_ui::UiCommand::RestoreInputDefaults],
+            &mut config,
+            &mut video,
+            &mut audio,
+            None,
+            true,
+            None,
+        );
+        assert!(!config.has_active_game_profile());
+        config.set_active_game(Some(rom_b));
+        assert!(config.has_active_game_profile());
+        assert_eq!(config.button_for_key(KeyCode::KeyM), Some(crate::input_map::BTN_A));
+        assert!((config.effective_deadzone() - 0.31).abs() < 1e-6);
     }
 }

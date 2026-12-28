@@ -2901,6 +2901,37 @@ mod game {
             self.pump_to_vi_edge()
         }
 
+        fn live_mouse_input_allowed(&self) -> bool {
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            let recording = self.recording.is_some();
+            #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
+            let recording = false;
+            self.controller_replay.is_none()
+                && self.netplay.is_none()
+                && !recording
+                && !self.capture_mode
+        }
+
+        fn prepare_field_live_input(&mut self) {
+            let live_mouse = self.live_mouse_input_allowed();
+            self.mouse_latch.set_accepts_live_input(live_mouse);
+            if self.controller_replay.is_none() && self.netplay.is_none() {
+                self.applied_port_mask = sync_pif_ports(
+                    self.applied_port_mask,
+                    self.port_mask.load_mask(),
+                    self.port_count,
+                    fn64_abi::set_controller_port_state,
+                );
+            }
+            if live_mouse {
+                let (dx_q, dy_q) = self.mouse_latch.take_quantized_delta();
+                self.field_mouse_input =
+                    quantize_mouse_input(dx_q, dy_q, self.mouse_latch.load_config());
+            } else {
+                self.field_mouse_input = (0, 0, 0);
+            }
+        }
+
         /// One field that ends where the guest's execution carries the clock
         /// across a VI interrupt.
         ///
@@ -2918,19 +2949,7 @@ mod game {
             let vi_interrupts = || fn64_abi::device_trace_summary().vi_interrupts;
             let lockstep = self.netplay.is_some();
             let mut field = self.in_flight_field.take().unwrap_or_else(|| {
-                if self.controller_replay.is_none() && !lockstep {
-                    self.applied_port_mask = sync_pif_ports(
-                        self.applied_port_mask,
-                        self.port_mask.load_mask(),
-                        self.port_count,
-                        fn64_abi::set_controller_port_state,
-                    );
-                    let (dx_q, dy_q) = self.mouse_latch.take_quantized_delta();
-                    self.field_mouse_input =
-                        quantize_mouse_input(dx_q, dy_q, self.mouse_latch.load_config());
-                } else {
-                    self.field_mouse_input = (0, 0, 0);
-                }
+                self.prepare_field_live_input();
                 InFlightFieldPump {
                     drain: RetraceDrain::new(fn64_abi::vi_swap_count()),
                     start_interval: fn64_abi::vi_field_interval(),
@@ -3036,14 +3055,7 @@ mod game {
         #[cfg(fn64_game_linked)]
         fn pump_edge_then_drain(&mut self) -> Result<Option<RetraceOutcome>, NetplayError> {
             let mut field = self.in_flight_field.take().unwrap_or_else(|| {
-                if self.controller_replay.is_none() && self.netplay.is_none() {
-                    self.applied_port_mask = sync_pif_ports(
-                        self.applied_port_mask,
-                        self.port_mask.load_mask(),
-                        self.port_count,
-                        fn64_abi::set_controller_port_state,
-                    );
-                }
+                self.prepare_field_live_input();
                 InFlightFieldPump {
                     drain: RetraceDrain::new(fn64_abi::vi_swap_count()),
                     start_interval: fn64_abi::vi_field_interval(),
@@ -4551,6 +4563,8 @@ mod game {
         }
 
         fn sync_fast_forward(&mut self, now: std::time::Instant) -> bool {
+            self.mouse_latch
+                .set_accepts_live_input(self.live_mouse_input_allowed());
             let block = if self.netplay.is_some() {
                 FastForwardBlockReason::Netplay
             } else if {
@@ -6075,20 +6089,48 @@ mod game {
 
     /// Wraps the host `AudioBackend` so fast-forward drops intermediate host PCM
     /// cleanly and restarts the host audio timeline/ring on both entry and
-    /// release without modifying guest AI DMA state.
+    /// release without modifying guest AI DMA state or violating `CpalBackend`'s
+    /// `queue_dma -> notify_dma_started` presentation-marker and stream-start
+    /// invariants.
     struct FastForwardAudioBackend<B> {
         inner: B,
         control: FastForwardAudioControl,
+        /// `AiDmaId`s admitted to `inner.queue_dma` since the last
+        /// `inner.restart_timeline()`. Any `notify_dma_started` whose id is
+        /// absent here belonged to a DMA dropped during fast-forward or cleared
+        /// by `restart_timeline()` and must be suppressed instead of panicking
+        /// `CpalBackend`'s presentation marker or stream-start gate.
+        admitted_dmas: std::collections::BTreeSet<fn64_runtime::AiDmaId>,
+        last_forwarded_start: Option<fn64_runtime::AiDmaId>,
+        /// Mirrors `CpalBackend`'s `HostStreamStartGate::Waiting` state (which
+        /// holds at most the 2 hardware AI FIFO slots before stream start).
+        inner_waiting_for_start: bool,
     }
 
-    impl<B> FastForwardAudioBackend<B> {
+    impl<B: fn64_audio::AudioBackend> FastForwardAudioBackend<B> {
         fn new(inner: B, control: FastForwardAudioControl) -> Self {
-            Self { inner, control }
+            Self {
+                inner,
+                control,
+                admitted_dmas: std::collections::BTreeSet::new(),
+                last_forwarded_start: None,
+                inner_waiting_for_start: true,
+            }
+        }
+
+        fn restart_inner_timeline(&mut self) {
+            self.inner.restart_timeline();
+            self.admitted_dmas.clear();
+            self.last_forwarded_start = None;
+            self.inner_waiting_for_start = true;
         }
     }
 
     impl<B: fn64_audio::AudioBackend> fn64_audio::AudioBackend for FastForwardAudioBackend<B> {
         fn create(&mut self, cfg: &fn64_audio::AudioConfig) -> Result<(), fn64_audio::AudioError> {
+            self.admitted_dmas.clear();
+            self.last_forwarded_start = None;
+            self.inner_waiting_for_start = true;
             self.inner.create(cfg)
         }
 
@@ -6097,7 +6139,7 @@ mod game {
             pcm: fn64_audio::GuestPcm16<'_>,
         ) -> Result<(), fn64_audio::AudioError> {
             if self.control.take_flush_pending() {
-                self.inner.restart_timeline();
+                self.restart_inner_timeline();
             }
             if self.control.is_active() {
                 return Ok(());
@@ -6111,12 +6153,20 @@ mod game {
             pcm: fn64_audio::GuestPcm16<'_>,
         ) -> Result<(), fn64_audio::AudioError> {
             if self.control.take_flush_pending() {
-                self.inner.restart_timeline();
+                self.restart_inner_timeline();
             }
             if self.control.is_active() {
                 return Ok(());
             }
-            self.inner.queue_dma(id, pcm)
+            // Hardware AI FIFO holds at most 2 queued DMAs before stream start;
+            // if an earlier queued DMA never started (e.g. retimed/replaced),
+            // reset the waiting start gate cleanly before admitting a third.
+            if self.inner_waiting_for_start && self.admitted_dmas.len() >= 2 {
+                self.restart_inner_timeline();
+            }
+            self.inner.queue_dma(id, pcm)?;
+            self.admitted_dmas.insert(id);
+            Ok(())
         }
 
         fn notify_dma_started(
@@ -6124,20 +6174,37 @@ mod game {
             start: fn64_runtime::AiDmaStart,
         ) -> Result<(), fn64_audio::AudioError> {
             if self.control.take_flush_pending() {
-                self.inner.restart_timeline();
+                self.restart_inner_timeline();
             }
             if self.control.is_active() {
                 return Ok(());
             }
-            self.inner.notify_dma_started(start)
+            // Suppress starts for DMAs dropped during fast-forward or wiped by
+            // `restart_timeline()`, and preserve strict monotonicity required
+            // by `HostStreamStartGate::notify_dma_started`.
+            if !self.admitted_dmas.contains(&start.id)
+                || self
+                    .last_forwarded_start
+                    .is_some_and(|prior| start.id <= prior)
+            {
+                return Ok(());
+            }
+            self.inner.notify_dma_started(start)?;
+            self.inner_waiting_for_start = false;
+            self.last_forwarded_start = Some(start.id);
+            self.admitted_dmas.retain(|&queued| queued > start.id);
+            Ok(())
         }
 
         fn notify_dma_retimed(&mut self, id: fn64_runtime::AiDmaId) {
+            if self.control.is_active() {
+                return;
+            }
             self.inner.notify_dma_retimed(id);
         }
 
         fn restart_timeline(&mut self) {
-            self.inner.restart_timeline();
+            self.restart_inner_timeline();
         }
 
         fn sync_landmark(&self) -> Option<fn64_audio::AudioSyncLandmark> {
@@ -6262,6 +6329,152 @@ mod game {
             backend.queue_samples(pcm).unwrap();
             assert_eq!(backend.inner.queued_batches, 2);
             assert_eq!(backend.inner.restarts, 2);
+        }
+
+        /// Enforces the exact `CpalBackend` presentation-marker + stream-start
+        /// gate assertions (`fn64-audio/src/lib.rs:1487,1776`):
+        /// 1. `notify_dma_started` panics if `id` was not admitted via `queue_dma`
+        ///    (presentation-marker queue admission).
+        /// 2. `notify_dma_started` panics if `id` is not strictly monotonic since
+        ///    the last `restart_timeline()`.
+        /// 3. While `waiting`, `notify_dma_started` panics if `id` is not in the
+        ///    2-slot `queued_before_start` FIFO, and `queue_dma` panics if > 2
+        ///    DMAs are queued before start.
+        struct CpalContractAudio {
+            presentation_slots: [u64; 64],
+            waiting: bool,
+            queued_before_start: [Option<fn64_runtime::AiDmaId>; 2],
+            last_started: Option<fn64_runtime::AiDmaId>,
+            restarts: usize,
+            started_ids: Vec<u64>,
+        }
+
+        impl Default for CpalContractAudio {
+            fn default() -> Self {
+                Self {
+                    presentation_slots: [0; 64],
+                    waiting: true,
+                    queued_before_start: [None, None],
+                    last_started: None,
+                    restarts: 0,
+                    started_ids: Vec::new(),
+                }
+            }
+        }
+
+        impl AudioBackend for CpalContractAudio {
+            fn create(&mut self, _: &AudioConfig) -> Result<(), AudioError> {
+                *self = Self::default();
+                Ok(())
+            }
+            fn queue_samples(&mut self, _: GuestPcm16<'_>) -> Result<(), AudioError> {
+                Ok(())
+            }
+            fn queue_dma(
+                &mut self,
+                id: fn64_runtime::AiDmaId,
+                _: GuestPcm16<'_>,
+            ) -> Result<(), AudioError> {
+                self.presentation_slots[(id.get() as usize) & 63] = id.get();
+                if self.waiting {
+                    let slot = self
+                        .queued_before_start
+                        .iter_mut()
+                        .find(|s| s.is_none())
+                        .expect("host audio startup cannot queue more than the hardware AI FIFO");
+                    *slot = Some(id);
+                }
+                Ok(())
+            }
+            fn notify_dma_started(
+                &mut self,
+                start: fn64_runtime::AiDmaStart,
+            ) -> Result<(), AudioError> {
+                assert!(
+                    self.last_started.is_none_or(|prior| start.id > prior),
+                    "host audio start notifications must have unique monotonic DMA identities"
+                );
+                self.last_started = Some(start.id);
+                if self.waiting {
+                    assert!(
+                        self.queued_before_start.contains(&Some(start.id)),
+                        "active AI DMA {} has no queued host payload",
+                        start.id.get()
+                    );
+                    self.waiting = false;
+                }
+                assert_eq!(
+                    self.presentation_slots[(start.id.get() as usize) & 63],
+                    start.id.get(),
+                    "AI DMA start must follow presentation-marker queue admission"
+                );
+                self.started_ids.push(start.id.get());
+                Ok(())
+            }
+            fn restart_timeline(&mut self) {
+                self.waiting = true;
+                self.queued_before_start = [None, None];
+                self.last_started = None;
+                self.restarts += 1;
+            }
+            fn frames_remaining(&self) -> Result<HostFrameCount, AudioError> {
+                Ok(HostFrameCount::ZERO)
+            }
+            fn set_frequency(&mut self, _: GuestSampleRateHz) {}
+        }
+
+        fn dma_start(id: u64, cycle: u64) -> fn64_runtime::AiDmaStart {
+            fn64_runtime::AiDmaStart {
+                id: fn64_runtime::AiDmaId::new(id),
+                request: fn64_runtime::AiDmaRequest {
+                    dram_addr: fn64_runtime::RdramAddr::from_offset(0x1000),
+                    len: 1024,
+                    sample_rate_hz: 32_000,
+                },
+                started_at: fn64_runtime::EmulatedInstant::new(cycle),
+                dacrate: 1500,
+            }
+        }
+
+        #[test]
+        fn f7_fast_forward_release_preserves_cpal_double_buffered_ai_dma_markers() {
+            let control = FastForwardAudioControl::default();
+            let mut backend =
+                FastForwardAudioBackend::new(CpalContractAudio::default(), control.clone());
+            let samples = [0i16; 8];
+            let pcm = GuestPcm16::new(&samples, fn64_audio::ChannelCount::STEREO);
+            let id = fn64_runtime::AiDmaId::new;
+
+            // Normal double-buffered playback: DMA 1 starts while DMA 2 is queued-not-started.
+            backend.queue_dma(id(1), pcm).unwrap();
+            backend.queue_dma(id(2), pcm).unwrap();
+            backend.notify_dma_started(dma_start(1, 1000)).unwrap();
+            assert_eq!(backend.inner.started_ids, [1]);
+
+            // Enter fast-forward while DMA 2 is still queued-not-started; DMA 2 starts and
+            // DMAs 3 & 4 are queued during fast-forward (all dropped on host).
+            control.set_active(true);
+            backend.notify_dma_started(dma_start(2, 2000)).unwrap();
+            backend.queue_dma(id(3), pcm).unwrap();
+            backend.notify_dma_started(dma_start(3, 3000)).unwrap();
+            backend.queue_dma(id(4), pcm).unwrap();
+            assert_eq!(backend.inner.started_ids, [1]);
+            assert_eq!(backend.inner.restarts, 1);
+
+            // Release fast-forward: previously-dropped DMA 4 now starts on the guest!
+            // Without tracking admitted DMAs, forwarding notify_dma_started(4) would panic
+            // CpalBackend ("active AI DMA 4 has no queued host payload" / presentation marker).
+            control.set_active(false);
+            backend.notify_dma_started(dma_start(4, 4000)).unwrap();
+            assert_eq!(backend.inner.restarts, 2);
+            assert_eq!(backend.inner.started_ids, [1]);
+
+            // Post-release double-buffered DMAs 5 and 6 queue and start cleanly with zero panic.
+            backend.queue_dma(id(5), pcm).unwrap();
+            backend.queue_dma(id(6), pcm).unwrap();
+            backend.notify_dma_started(dma_start(5, 5000)).unwrap();
+            backend.notify_dma_started(dma_start(6, 6000)).unwrap();
+            assert_eq!(backend.inner.started_ids, [1, 5, 6]);
         }
     }
 

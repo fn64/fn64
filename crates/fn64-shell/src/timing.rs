@@ -1007,85 +1007,162 @@ mod tests {
 
     #[test]
     fn f7_deterministic_poll_equivalence_under_fast_forward_vs_normal_pacing() {
-        use fn64_runtime::{ContInput, ControllerPort, EmulatedInstant};
+        use crate::emulation_session::{
+            run_paced, EmulationEndpoint, EmulationSession, Flow, PacedEmulator, Schedule,
+        };
+        use fn64_runtime::{ContInput, EmulatedInstant, PifModel, PortState};
+        use std::sync::Arc;
 
-        // Run an identical scripted sequence of controller polls across 60 VI
-        // fields under (a) normal 1x wall pacing and (b) fast-forward (relaxed
-        // host wait + skipped intermediate presentation + wall-clock re-anchor).
-        // Guest event order, poll quantization, and accumulated state hash at
-        // the exact same guest boundary must be bit-identical.
-        let field_cycles = fn64_runtime::TvType::Ntsc.nominal_field_cycles();
-        let scripted_polls: Vec<(u64, ContInput)> = (0..60u64)
-            .map(|field| {
-                let button = if field % 3 == 0 { 0x8000 } else { 0x4000 };
-                let stick_x = ((field as i8).wrapping_mul(7)) % 80;
-                let stick_y = -(((field as i8).wrapping_mul(5)) % 80);
-                (
-                    field,
-                    ContInput {
-                        button,
-                        stick_x,
-                        stick_y,
-                    },
-                )
+        // Drive the real `run_paced` loop + `EmulatedWallClock` + `FastForwardLatch` +
+        // `FastForwardPresentGate` + `RetraceDrain` + `PifModel` across 24 VI fields
+        // under (a) normal 1x wall pacing and (b) hold-to-fast-forward (fields 6..18
+        // relaxed via `Schedule::Now`, then wall-clock re-anchored on release at field 18).
+        // Guest poll bytes, RetraceDrain outcomes, and final emulated clock at the exact
+        // same guest boundary must be bit-identical.
+        let field_cycles = 93_750u64; // 1 ms emulated test slice so 24 normal fields run fast
+        let scripted_polls: Vec<ContInput> = (0..24u64)
+            .map(|field| ContInput {
+                button: if field % 3 == 0 { 0x8000 } else { 0x4000 },
+                stick_x: ((field as i8).wrapping_mul(7)) % 80,
+                stick_y: -(((field as i8).wrapping_mul(5)) % 80),
             })
             .collect();
 
-        let simulate = |fast_forward: bool| -> (u64, EmulatedInstant, Vec<(u64, ContInput)>, u64) {
-            let wall0 = std::time::Instant::now();
-            let mut wall_now = wall0;
-            let mut emu_now = EmulatedInstant::new(0);
-            let mut clock = EmulatedWallClock::new(emu_now, wall_now);
-            let mut gate = FastForwardPresentGate::new();
-            let mut state_hash = 0xcbf2_9ce4_8422_2325u64;
-            let mut observed = Vec::new();
-            let mut presents = 0u64;
+        struct PollPacedRunner {
+            scripted: Vec<ContInput>,
+            field_cycles: u64,
+            field: usize,
+            emu_now: EmulatedInstant,
+            clock: EmulatedWallClock,
+            ff_enabled: bool,
+            ff_active: bool,
+            gate: FastForwardPresentGate,
+            pif: PifModel,
+            observed: Vec<(u64, [u8; 4], RetraceOutcome)>,
+            presents: u64,
+            reanchored_at_release: bool,
+        }
 
-            for &(field, pad) in &scripted_polls {
-                let next_vi = EmulatedInstant::new((field + 1) * field_cycles);
-                let ff_this_field = fast_forward && (10..50).contains(&field);
-                if fast_forward && field == 50 {
-                    // Release fast-forward: re-anchor wall clock to current guest boundary.
-                    clock.reanchor(emu_now, wall_now);
+        impl PacedEmulator<(), (), ()> for PollPacedRunner {
+            fn schedule(&mut self) -> Schedule {
+                if self.field >= self.scripted.len() {
+                    return Schedule::Idle;
                 }
-                if ff_this_field {
-                    // Fast-forward relaxes host wait (simulated 1 ms per field).
-                    wall_now += Duration::from_millis(1);
-                } else {
-                    let deadline = clock.deadline(next_vi);
-                    if wall_now < deadline {
-                        wall_now = deadline;
+                let want_ff = self.ff_enabled && (6..18).contains(&self.field);
+                let now = std::time::Instant::now();
+                if want_ff != self.ff_active {
+                    self.ff_active = want_ff;
+                    if !want_ff {
+                        self.clock.reanchor(self.emu_now, now);
+                        self.gate.reset();
+                        self.reanchored_at_release = true;
                     }
                 }
-                // Deterministic guest field boundary & poll quantization.
-                emu_now = next_vi;
-                observed.push((emu_now.get(), pad));
-                for byte in emu_now
-                    .get()
-                    .to_le_bytes()
-                    .into_iter()
-                    .chain(pad.button.to_le_bytes())
-                    .chain([pad.stick_x as u8, pad.stick_y as u8, ControllerPort::PORT_1.index() as u8])
-                {
-                    state_hash ^= u64::from(byte);
-                    state_hash = state_hash.wrapping_mul(0x0000_0100_0000_01b3);
-                }
-                if gate.should_publish(wall_now, ff_this_field) {
-                    presents += 1;
+                if self.ff_active {
+                    Schedule::Now
+                } else {
+                    let next_vi = EmulatedInstant::new(self.emu_now.get() + self.field_cycles);
+                    Schedule::At(self.clock.deadline(next_vi))
                 }
             }
-            (state_hash, emu_now, observed, presents)
+
+            fn pump(&mut self, endpoint: &EmulationEndpoint<(), (), ()>) -> Flow {
+                let ff_latch = endpoint.fast_forward();
+                ff_latch.set_requested(self.ff_active);
+                ff_latch.set_active(self.ff_active);
+
+                let input = self.scripted[self.field];
+                self.pif.set_input(0, input);
+                let mut drain = RetraceDrain::new(self.field as u64);
+                assert_eq!(drain.before_step(Some(10), true), DrainDecision::Step);
+                drain.record_step(10, true);
+                assert_eq!(drain.before_step(None, true), DrainDecision::Quiescent);
+                let outcome = drain.finish(self.field as u64 + 1);
+
+                self.emu_now = EmulatedInstant::new(self.emu_now.get() + self.field_cycles);
+                let read_bytes = self.pif.read_data_response(0);
+                self.observed.push((self.emu_now.get(), read_bytes, outcome));
+
+                if self
+                    .gate
+                    .should_publish(std::time::Instant::now(), self.ff_active)
+                {
+                    self.presents += 1;
+                }
+                self.field += 1;
+                if self.field >= self.scripted.len() {
+                    Flow::Exit
+                } else {
+                    Flow::Continue
+                }
+            }
+
+            fn command(&mut self, _: &EmulationEndpoint<(), (), ()>, _: ()) -> Flow {
+                Flow::Continue
+            }
+        }
+
+        let run_case = |ff_enabled: bool| {
+            let scripted = scripted_polls.clone();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let session = EmulationSession::<(), (), (), _>::spawn(
+                Arc::new(|_| {}),
+                move |mut endpoint| {
+                    endpoint.announce_ready(());
+                    let mut pif = PifModel::new();
+                    pif.set_port_state(0, PortState::StandardControllerRumblePak);
+                    let mut runner = PollPacedRunner {
+                        scripted,
+                        field_cycles,
+                        field: 0,
+                        emu_now: EmulatedInstant::new(0),
+                        clock: EmulatedWallClock::new(
+                            EmulatedInstant::new(0),
+                            std::time::Instant::now(),
+                        ),
+                        ff_enabled,
+                        ff_active: false,
+                        gate: FastForwardPresentGate::new(),
+                        pif,
+                        observed: Vec::new(),
+                        presents: 0,
+                        reanchored_at_release: false,
+                    };
+                    run_paced(&mut runner, &endpoint);
+                    let _ = done_tx.send(());
+                    (
+                        runner.emu_now,
+                        runner.observed,
+                        runner.presents,
+                        runner.gate.skipped_frames(),
+                        runner.reanchored_at_release,
+                    )
+                },
+            )
+            .unwrap();
+            session.wait_ready().unwrap();
+            // Wait for `run_paced` to finish all 24 fields before `join()` drops the command channel.
+            done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("paced runner must complete all scripted fields");
+            session.join().unwrap()
         };
 
-        let (normal_hash, normal_emu, normal_polls, normal_presents) = simulate(false);
-        let (ff_hash, ff_emu, ff_polls, ff_presents) = simulate(true);
+        let (normal_emu, normal_obs, normal_presents, normal_skipped, normal_reanchored) =
+            run_case(false);
+        let (ff_emu, ff_obs, ff_presents, ff_skipped, ff_reanchored) = run_case(true);
 
-        assert_eq!(ff_hash, normal_hash, "guest state digest must be bit-identical");
-        assert_eq!(ff_emu, normal_emu, "emulated boundary must be identical");
-        assert_eq!(ff_polls, normal_polls, "poll sequence must be bit-identical");
-        assert!(
-            ff_presents < normal_presents,
-            "fast-forward must skip redundant presentations ({ff_presents} < {normal_presents})"
+        assert_eq!(normal_obs.len(), scripted_polls.len());
+        assert_eq!(ff_emu, normal_emu, "emulated boundary must be bit-identical");
+        assert_eq!(
+            ff_obs, normal_obs,
+            "every PIF poll response and RetraceDrain outcome must be bit-identical"
         );
+        assert_eq!(normal_skipped, 0);
+        assert!(
+            ff_skipped > 0 && ff_presents < normal_presents,
+            "fast-forward must skip redundant presentations ({ff_presents} < {normal_presents}, skipped={ff_skipped})"
+        );
+        assert!(!normal_reanchored && ff_reanchored);
     }
 }

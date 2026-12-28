@@ -321,11 +321,13 @@ pub enum MouseReleaseReason {
     OverlayOpened,
     EscapePressed,
     RoutingDisabled,
+    InputBypassed,
 }
 
 /// Pure opt-in mouse capture state machine enforcing strict release on window
-/// focus loss, Couch Drawer open, settings overlay open, Escape, or disabling
-/// mouse routing.
+/// focus loss, Couch Drawer open, settings overlay open, Escape, disabling
+/// mouse routing, or entering a mode that bypasses live P1 input (recording,
+/// replay, or netplay).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MouseCaptureController {
     captured: bool,
@@ -348,18 +350,20 @@ impl MouseCaptureController {
         self.last_release
     }
 
-    /// Engage capture only when opt-in routing is active and the game canvas
-    /// has exclusive interactive focus. Returns `true` when capture transitions
-    /// from released to active.
+    /// Engage capture only when opt-in routing is active, live mouse input is
+    /// accepted by `fn64-emu`, and the game canvas has exclusive interactive
+    /// focus. Returns `true` when capture transitions from released to active.
     pub fn try_engage(
         &mut self,
         target: MouseRoutingTarget,
         focused: bool,
         overlay_open: bool,
         drawer_visible: bool,
+        live_input_allowed: bool,
     ) -> bool {
         if self.captured
             || target == MouseRoutingTarget::Off
+            || !live_input_allowed
             || !focused
             || overlay_open
             || drawer_visible
@@ -380,17 +384,20 @@ impl MouseCaptureController {
         true
     }
 
-    /// Reconcile capture against live window/UI state. Returns the release
-    /// reason if capture had to be dropped.
+    /// Reconcile capture against live window/UI/session state. Returns the
+    /// release reason if capture had to be dropped.
     pub fn reconcile(
         &mut self,
         target: MouseRoutingTarget,
         focused: bool,
         overlay_open: bool,
         drawer_visible: bool,
+        live_input_allowed: bool,
     ) -> Option<MouseReleaseReason> {
         let reason = if target == MouseRoutingTarget::Off {
             MouseReleaseReason::RoutingDisabled
+        } else if !live_input_allowed {
+            MouseReleaseReason::InputBypassed
         } else if !focused {
             MouseReleaseReason::FocusLost
         } else if overlay_open {
@@ -498,8 +505,52 @@ impl GameInputProfile {
     }
 }
 
-pub(crate) fn default_fast_forward_key() -> Option<KeyCode> {
-    Some(KeyCode::Space)
+/// Persisted hold-to-fast-forward keyboard hotkey in `input.toml`.
+///
+/// Serializes [`Self::Disabled`] explicitly as `"off"` rather than omitting
+/// the key (as `Option<KeyCode>` would in TOML), so disabling fast-forward
+/// persists cleanly across save/reload while older `input.toml` files without
+/// the key still default to `Space`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FastForwardKey {
+    Key(KeyCode),
+    Disabled,
+}
+
+impl Default for FastForwardKey {
+    fn default() -> Self {
+        Self::Key(KeyCode::Space)
+    }
+}
+
+impl FastForwardKey {
+    pub const fn key_code(self) -> Option<KeyCode> {
+        match self {
+            Self::Key(code) => Some(code),
+            Self::Disabled => None,
+        }
+    }
+}
+
+impl Serialize for FastForwardKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Key(code) => code.serialize(serializer),
+            Self::Disabled => serializer.serialize_str("off"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FastForwardKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::IntoDeserializer;
+        let raw = String::deserialize(deserializer)?;
+        if raw.is_empty() || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("disabled")
+        {
+            return Ok(Self::Disabled);
+        }
+        KeyCode::deserialize(raw.into_deserializer()).map(Self::Key)
+    }
 }
 
 /// User-editable input bindings + tuning. One binding per control
@@ -540,8 +591,8 @@ pub struct InputConfig {
     #[serde(default)]
     pub mouse_routing: MouseRoutingConfig,
     /// Hold-to-fast-forward keyboard hotkey for eligible offline sessions.
-    #[serde(default = "crate::input_map::default_fast_forward_key")]
-    pub fast_forward_key: Option<KeyCode>,
+    #[serde(default)]
+    pub fast_forward_key: FastForwardKey,
     /// Sparse per-game controller profiles layered over global settings, keyed
     /// by canonical normalized ROM SHA-256 hex digest.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -632,7 +683,7 @@ impl Default for InputConfig {
             octagonal_gate: default_octagonal_gate(),
             right_stick: RightStickConfig::default(),
             mouse_routing: MouseRoutingConfig::default(),
-            fast_forward_key: default_fast_forward_key(),
+            fast_forward_key: FastForwardKey::default(),
             game_profiles: BTreeMap::new(),
             active_game_id: None,
             persist: true,
@@ -800,6 +851,23 @@ impl InputConfig {
             .sanitized()
     }
 
+    /// Update deadzone in the active per-game profile when enabled, otherwise
+    /// in global `input.toml`.
+    pub fn set_deadzone(&mut self, deadzone: f32) {
+        let clamped = if deadzone.is_finite() {
+            deadzone.clamp(0.0, 0.5)
+        } else {
+            0.15
+        };
+        if let Some(id) = self.active_game_id.as_deref() {
+            if let Some(profile) = self.game_profiles.get_mut(id) {
+                profile.deadzone = Some(clamped);
+                return;
+            }
+        }
+        self.deadzone = clamped;
+    }
+
     /// Update right-stick tuning in the active per-game profile when enabled,
     /// otherwise in global `input.toml`.
     pub fn set_right_stick(&mut self, cfg: RightStickConfig) {
@@ -829,7 +897,7 @@ impl InputConfig {
     /// Active hold-to-fast-forward keyboard hotkey, yielding `None` if the
     /// configured key is currently bound to an N64 button or stick direction.
     pub fn effective_fast_forward_key(&self) -> Option<KeyCode> {
-        let key = self.fast_forward_key?;
+        let key = self.fast_forward_key.key_code()?;
         if self.button_for_key(key).is_some() || self.stick_axis(key).is_some() {
             return None;
         }
@@ -1084,18 +1152,29 @@ impl InputConfig {
         self.gamepad.remove(&target);
     }
 
-    /// Restore the shipped bindings and tuning without changing whether this
-    /// in-memory config is allowed to persist. The content-free UI demo uses a
-    /// non-persisting config; replacing it with [`Self::default`] directly
-    /// would silently grant it permission to overwrite the user's real file.
+    /// Restore shipped defaults cleanly without destroying unrelated ROMs'
+    /// per-game profiles or changing persistence authority.
+    ///
+    /// - When a per-game profile is active for the running ROM, resets ONLY
+    ///   that active ROM's profile (reverting to global inheritance) while
+    ///   leaving global settings and all other ROMs' profiles intact.
+    /// - When no per-game profile is active, resets global settings to shipped
+    ///   defaults while preserving every saved per-game profile in
+    ///   [`Self::game_profiles`].
     pub fn restore_defaults(&mut self) {
+        if self.has_active_game_profile() {
+            self.reset_active_game_profile();
+            return;
+        }
         let persist = self.persist;
         let config_dir_override = self.config_dir_override.clone();
         let active_game_id = self.active_game_id.clone();
+        let game_profiles = std::mem::take(&mut self.game_profiles);
         *self = Self {
             persist,
             config_dir_override,
             active_game_id,
+            game_profiles,
             ..Self::default()
         };
     }
@@ -1729,26 +1808,35 @@ mod tests {
         let mut cap = MouseCaptureController::new();
 
         // Off target cannot capture.
-        assert!(!cap.try_engage(MouseRoutingTarget::Off, true, false, false));
+        assert!(!cap.try_engage(MouseRoutingTarget::Off, true, false, false, true));
         assert!(!cap.is_captured());
 
-        // Unfocused, drawer open, or overlay open cannot capture.
-        assert!(!cap.try_engage(MouseRoutingTarget::AnalogStick, false, false, false));
-        assert!(!cap.try_engage(MouseRoutingTarget::AnalogStick, true, true, false));
-        assert!(!cap.try_engage(MouseRoutingTarget::AnalogStick, true, false, true));
+        // Unfocused, drawer open, overlay open, or bypassed input (recording/replay/netplay) cannot capture.
+        assert!(!cap.try_engage(MouseRoutingTarget::AnalogStick, false, false, false, true));
+        assert!(!cap.try_engage(MouseRoutingTarget::AnalogStick, true, true, false, true));
+        assert!(!cap.try_engage(MouseRoutingTarget::AnalogStick, true, false, true, true));
+        assert!(!cap.try_engage(MouseRoutingTarget::AnalogStick, true, false, false, false));
         assert!(!cap.is_captured());
 
-        // Opt-in engage succeeds when focused and UI closed.
-        assert!(cap.try_engage(MouseRoutingTarget::AnalogStick, true, false, false));
+        // Opt-in engage succeeds when focused, UI closed, and live input allowed.
+        assert!(cap.try_engage(MouseRoutingTarget::AnalogStick, true, false, false, true));
         assert!(cap.is_captured());
 
+        // Entering bypassed input mode (e.g. play-recording) strictly releases capture.
+        assert_eq!(
+            cap.reconcile(MouseRoutingTarget::AnalogStick, true, false, false, false),
+            Some(MouseReleaseReason::InputBypassed)
+        );
+        assert!(!cap.is_captured());
+
         // Focus loss strictly releases capture.
+        assert!(cap.try_engage(MouseRoutingTarget::AnalogStick, true, false, false, true));
         assert!(cap.on_focus_changed(false));
         assert!(!cap.is_captured());
         assert_eq!(cap.last_release_reason(), Some(MouseReleaseReason::FocusLost));
 
         // Re-engage, then drawer open strictly releases capture.
-        assert!(cap.try_engage(MouseRoutingTarget::CButtons, true, false, false));
+        assert!(cap.try_engage(MouseRoutingTarget::CButtons, true, false, false, true));
         assert!(cap.on_drawer_visibility_changed(true));
         assert!(!cap.is_captured());
         assert_eq!(
@@ -1757,7 +1845,7 @@ mod tests {
         );
 
         // Re-engage, then overlay open strictly releases capture.
-        assert!(cap.try_engage(MouseRoutingTarget::CButtons, true, false, false));
+        assert!(cap.try_engage(MouseRoutingTarget::CButtons, true, false, false, true));
         assert!(cap.on_overlay_visibility_changed(true));
         assert!(!cap.is_captured());
         assert_eq!(
@@ -1766,7 +1854,7 @@ mod tests {
         );
 
         // Re-engage, then Escape strictly releases capture (consuming the first Escape only).
-        assert!(cap.try_engage(MouseRoutingTarget::CButtons, true, false, false));
+        assert!(cap.try_engage(MouseRoutingTarget::CButtons, true, false, false, true));
         assert!(cap.on_escape_pressed());
         assert!(!cap.is_captured());
         assert_eq!(
@@ -1776,21 +1864,85 @@ mod tests {
         assert!(!cap.on_escape_pressed());
 
         // Switching mouse routing off while captured releases immediately.
-        assert!(cap.try_engage(MouseRoutingTarget::AnalogStick, true, false, false));
+        assert!(cap.try_engage(MouseRoutingTarget::AnalogStick, true, false, false, true));
         assert_eq!(
-            cap.reconcile(MouseRoutingTarget::Off, true, false, false),
+            cap.reconcile(MouseRoutingTarget::Off, true, false, false, true),
             Some(MouseReleaseReason::RoutingDisabled)
         );
         assert!(!cap.is_captured());
     }
 
     #[test]
-    fn f7_fast_forward_key_yields_when_rebound_to_n64_control() {
+    fn f7_fast_forward_key_yields_when_rebound_and_persists_disabled_through_toml() {
         let mut cfg = InputConfig::default();
         assert_eq!(cfg.effective_fast_forward_key(), Some(KeyCode::Space));
         cfg.bind_key(BindTarget::Button(N64Button::A), KeyCode::Space);
         assert_eq!(cfg.effective_fast_forward_key(), None);
-        cfg.fast_forward_key = Some(KeyCode::F8);
+        cfg.fast_forward_key = FastForwardKey::Key(KeyCode::F8);
         assert_eq!(cfg.effective_fast_forward_key(), Some(KeyCode::F8));
+
+        // Disabling fast-forward must survive TOML save -> reload as Disabled (not Space!).
+        cfg.fast_forward_key = FastForwardKey::Disabled;
+        let text = toml::to_string_pretty(&cfg).expect("serialize disabled ff key");
+        assert!(
+            text.contains("fast_forward_key = \"off\""),
+            "expected explicit off sentinel in TOML:\n{text}"
+        );
+        let reloaded: InputConfig = toml::from_str(&text).expect("deserialize disabled ff key");
+        assert_eq!(reloaded.fast_forward_key, FastForwardKey::Disabled);
+        assert_eq!(reloaded.effective_fast_forward_key(), None);
+
+        // Legacy TOML files without `fast_forward_key` still default cleanly to Space.
+        let legacy: InputConfig = toml::from_str("deadzone = 0.2\n").expect("deserialize legacy");
+        assert_eq!(legacy.fast_forward_key, FastForwardKey::Key(KeyCode::Space));
+        assert_eq!(legacy.effective_fast_forward_key(), Some(KeyCode::Space));
+    }
+
+    #[test]
+    fn f3_restore_defaults_preserves_other_roms_per_game_profiles() {
+        let rom_a = "a".repeat(64);
+        let rom_b = "b".repeat(64);
+
+        let mut cfg = InputConfig::default();
+        cfg.deadzone = 0.35;
+        cfg.bind_key(BindTarget::Button(N64Button::B), KeyCode::KeyV);
+
+        // Create profiles for both ROM A and ROM B.
+        cfg.set_active_game(Some(rom_a.clone()));
+        cfg.enable_active_game_profile();
+        cfg.bind_key(BindTarget::Button(N64Button::A), KeyCode::KeyC);
+        cfg.set_deadzone(0.40);
+
+        cfg.set_active_game(Some(rom_b.clone()));
+        cfg.enable_active_game_profile();
+        cfg.bind_key(BindTarget::Button(N64Button::Start), KeyCode::KeyP);
+        cfg.set_deadzone(0.22);
+
+        // Case 1: restore_defaults while ROM A's per-game profile is active resets ONLY ROM A,
+        // preserving both global custom settings and ROM B's profile.
+        cfg.set_active_game(Some(rom_a.clone()));
+        cfg.restore_defaults();
+        assert!(!cfg.has_active_game_profile());
+        assert_eq!(cfg.button_for_key(KeyCode::KeyX), Some(BTN_A));
+        assert_eq!(cfg.button_for_key(KeyCode::KeyV), Some(BTN_B));
+        assert!((cfg.effective_deadzone() - 0.35).abs() < 1e-6);
+
+        // ROM B is completely untouched.
+        cfg.set_active_game(Some(rom_b.clone()));
+        assert!(cfg.has_active_game_profile());
+        assert_eq!(cfg.button_for_key(KeyCode::KeyP), Some(BTN_START));
+        assert!((cfg.effective_deadzone() - 0.22).abs() < 1e-6);
+
+        // Case 2: restore_defaults while NO per-game profile is active (ROM A now inherits global)
+        // resets global defaults while STILL preserving ROM B's saved profile.
+        cfg.set_active_game(Some(rom_a));
+        cfg.restore_defaults();
+        assert_eq!(cfg.button_for_key(KeyCode::KeyZ), Some(BTN_B));
+        assert!((cfg.deadzone - 0.15).abs() < 1e-6);
+
+        cfg.set_active_game(Some(rom_b));
+        assert!(cfg.has_active_game_profile());
+        assert_eq!(cfg.button_for_key(KeyCode::KeyP), Some(BTN_START));
+        assert!((cfg.effective_deadzone() - 0.22).abs() < 1e-6);
     }
 }
