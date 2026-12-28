@@ -10,7 +10,7 @@
 //! `BackedPrecompiledGenerationCatalogV1`.
 
 use super::{RecognizedIpl3, BOOT_BANK};
-use crate::cfg::{BlockTerminator, Cfg};
+use crate::cfg::{BlockTerminator, Cfg, WordClass};
 use crate::facts::FactDb;
 use crate::hardware_address::direct_mapped_physical_span;
 use crate::resolve::{build_cfg_value_set_closed, resolve_value_sets, IndirectProofState};
@@ -68,6 +68,7 @@ pub enum BootTailTrimRefusal {
     BlockRunsIntoTail { block_start: u32 },
     BranchIntoTail { block_start: u32, target: u32 },
     JumpTableMemoryInTail { site_pc: u32, memory_va: u32 },
+    OverwrittenResidentPrefixWord { va: u32 },
     UncoveredTailTarget { target: u32 },
     TailHoldsCleanResidentCode,
 }
@@ -115,6 +116,12 @@ impl std::fmt::Display for BootTailTrimRefusal {
                 write!(
                     f,
                     "resident boot indirect site 0x{site_pc:08x} reads jump-table memory 0x{memory_va:08x} in trimmed tail"
+                )
+            }
+            Self::OverwrittenResidentPrefixWord { va } => {
+                write!(
+                    f,
+                    "trimmed in-boot overwrite at 0x{va:08x} overlaps resident boot code, entry, or table"
                 )
             }
             Self::UncoveredTailTarget { target } => {
@@ -193,6 +200,33 @@ pub fn validate_resident_boot_prefix_trim(
     boot: BootRomSpan,
     split: u32,
     boot_executed_max_pa: Option<u32>,
+) -> Result<ResidentBootPrefixCheck, BootTailTrimRefusal> {
+    validate_resident_boot_prefix_trim_with_overwrites(
+        rom,
+        facts,
+        boot,
+        split,
+        boot_executed_max_pa,
+        &[],
+        &[],
+    )
+}
+
+/// Like [`validate_resident_boot_prefix_trim`], additionally proving that none
+/// of the discarded/overwritten in-boot VA intervals in `trimmed_overwrites`
+/// overlap any resident `boot` entry, executable range, reachable CFG block or
+/// branch target, or indirect table/memory source inside `[boot.va_start, split)`,
+/// and permitting an `Open` indirect call (`jalr`) whose tail memory slot is
+/// provably non-executable in cold `boot` bytes (unaligned) and superseded in
+/// `overlays` by a clean overlay function pointer.
+pub fn validate_resident_boot_prefix_trim_with_overwrites(
+    rom: &NormalizedRom,
+    facts: &FactDb,
+    boot: BootRomSpan,
+    split: u32,
+    boot_executed_max_pa: Option<u32>,
+    overlays: &[OverlaySlice<'_>],
+    trimmed_overwrites: &[(u32, u32)],
 ) -> Result<ResidentBootPrefixCheck, BootTailTrimRefusal> {
     if !split.is_multiple_of(4)
         || !boot.va_start.is_multiple_of(4)
@@ -342,23 +376,21 @@ pub fn validate_resident_boot_prefix_trim(
     }
 
     // Resolve indirect sites in `closure.cfg` (strictly `< split`) against the
-    // FULL `boot_bytes` image so certified jump tables or `.rodata` pointer
-    // arrays (`Exhaustive` or `Bounded`) living inside `[split, boot.va_end)`
-    // are visible and fail closed rather than silently degrading to open
-    // indirects on truncated `prefix_bytes`. Unbounded `Open` sites (empty
-    // target set even on full `boot_bytes`, such as mutable function-pointer
-    // slots or empty `__CTOR_LIST__` end-of-segment loops) do not certify
-    // immutable ROM table bytes and stay open at runtime.
-    for resolution in closure
-        .indirect
-        .iter()
-        .chain(resolve_value_sets(&closure.cfg, boot_bytes, boot.va_start).iter())
-    {
-        if resolution.state == IndirectProofState::Open {
-            continue;
-        }
+    // FULL `boot_bytes` image so jump tables or `.rodata` pointer arrays living
+    // inside `[split, boot.va_end)` are visible and fail closed rather than
+    // silently degrading to open indirects on truncated `prefix_bytes`.
+    let full_indirect = resolve_value_sets(&closure.cfg, boot_bytes, boot.va_start);
+    for resolution in closure.indirect.iter().chain(full_indirect.iter()) {
         for &memory_va in &resolution.memory_sources {
-            if in_tail(memory_va) {
+            if in_tail(memory_va)
+                && !is_overlay_owned_open_indirect_call_slot(
+                    resolution,
+                    memory_va,
+                    boot.va_start,
+                    boot_bytes,
+                    overlays,
+                )
+            {
                 return Err(BootTailTrimRefusal::JumpTableMemoryInTail {
                     site_pc: resolution.site_pc,
                     memory_va,
@@ -367,10 +399,273 @@ pub fn validate_resident_boot_prefix_trim(
         }
     }
 
+    check_overwrites_against_resident_prefix(
+        facts,
+        boot.va_start,
+        split,
+        entry_point,
+        &closure.cfg,
+        closure.indirect.iter().chain(full_indirect.iter()),
+        trimmed_overwrites,
+    )?;
+
     Ok(ResidentBootPrefixCheck {
         tail_targets,
         prefix_cfg: closure.cfg,
     })
+}
+
+/// Validate that discarded/overwritten in-boot VA intervals (for example, when
+/// a leading trim shortened an in-boot-shadow span all the way to `boot.va_end`)
+/// do not overlap any resident `boot` entry, executable range, CFG block/branch
+/// target, or indirect table/memory source across the full `boot` bank.
+pub fn validate_resident_boot_overwrites(
+    rom: &NormalizedRom,
+    facts: &FactDb,
+    boot: BootRomSpan,
+    trimmed_overwrites: &[(u32, u32)],
+) -> Result<(), BootTailTrimRefusal> {
+    if trimmed_overwrites.is_empty() {
+        return Ok(());
+    }
+    if !boot.va_start.is_multiple_of(4)
+        || !boot.va_end.is_multiple_of(4)
+        || boot.va_start >= boot.va_end
+    {
+        return Err(BootTailTrimRefusal::InvalidSplit);
+    }
+    let expected_len = boot.va_end - boot.va_start;
+    if boot.rom_end.checked_sub(boot.rom_start) != Some(expected_len) {
+        return Err(BootTailTrimRefusal::BootBytesUnavailable);
+    }
+    let Some(boot_bytes) = rom
+        .bytes
+        .get(boot.rom_start as usize..boot.rom_end as usize)
+    else {
+        return Err(BootTailTrimRefusal::BootBytesUnavailable);
+    };
+    let load_delta =
+        RecognizedIpl3::from_build(fn64_runtime::Ipl3Build::identify(&rom.bytes))
+            .map_or(0, RecognizedIpl3::load_delta);
+    let Some(entry_point) = rom.header.entry_point.checked_sub(load_delta) else {
+        return Err(BootTailTrimRefusal::EntryOutsidePrefix);
+    };
+    if !(boot.va_start <= entry_point && entry_point < boot.va_end)
+        || !entry_point.is_multiple_of(4)
+    {
+        return Err(BootTailTrimRefusal::EntryOutsidePrefix);
+    }
+    let Some(derived_roots) =
+        derive_boot_authority_roots(boot_bytes, boot.va_start, boot.va_end, entry_point)
+    else {
+        return Err(BootTailTrimRefusal::AuthorityRootDerivationFailed);
+    };
+    let mut roots: BTreeSet<u32> = derived_roots.into_iter().collect();
+    roots.extend(facts.proven_function_entries(BOOT_BANK));
+    let root_vec: Vec<u32> = roots.into_iter().collect();
+    let closure = build_cfg_value_set_closed(BOOT_BANK, boot_bytes, boot.va_start, &root_vec);
+    check_overwrites_against_resident_prefix(
+        facts,
+        boot.va_start,
+        boot.va_end,
+        entry_point,
+        &closure.cfg,
+        closure.indirect.iter(),
+        trimmed_overwrites,
+    )
+}
+
+fn check_overwrites_against_resident_prefix<'a>(
+    facts: &FactDb,
+    prefix_start: u32,
+    prefix_end: u32,
+    entry_point: u32,
+    prefix_cfg: &Cfg,
+    resolutions: impl Iterator<Item = &'a crate::resolve::IndirectResolution>,
+    trimmed_overwrites: &[(u32, u32)],
+) -> Result<(), BootTailTrimRefusal> {
+    if trimmed_overwrites.is_empty() {
+        return Ok(());
+    }
+    let in_prefix = |va: u32| prefix_start <= va && va < prefix_end;
+    let is_overwritten = |va: u32| {
+        in_prefix(va)
+            && trimmed_overwrites
+                .iter()
+                .any(|&(s, e)| s <= va && va < e)
+    };
+    let range_overwritten = |start: u32, end: u32| -> Option<u32> {
+        let clamped_start = start.max(prefix_start);
+        let clamped_end = end.min(prefix_end);
+        if clamped_start >= clamped_end {
+            return None;
+        }
+        trimmed_overwrites
+            .iter()
+            .filter_map(|&(s, e)| {
+                let ov_s = clamped_start.max(s);
+                let ov_e = clamped_end.min(e);
+                (ov_s < ov_e).then_some(ov_s)
+            })
+            .min()
+    };
+
+    if is_overwritten(entry_point) {
+        return Err(BootTailTrimRefusal::OverwrittenResidentPrefixWord { va: entry_point });
+    }
+    for pc in facts.proven_function_entries(BOOT_BANK) {
+        if is_overwritten(pc) {
+            return Err(BootTailTrimRefusal::OverwrittenResidentPrefixWord { va: pc });
+        }
+    }
+    for (start, end) in facts.proven_executable_ranges(BOOT_BANK) {
+        if let Some(va) = range_overwritten(start, end) {
+            return Err(BootTailTrimRefusal::OverwrittenResidentPrefixWord { va });
+        }
+    }
+    for block in &prefix_cfg.blocks {
+        if let Some(va) = range_overwritten(block.start_va, block.end_va) {
+            return Err(BootTailTrimRefusal::OverwrittenResidentPrefixWord { va });
+        }
+        match &block.terminator {
+            BlockTerminator::Fallthrough { next }
+            | BlockTerminator::UntakenBranch {
+                fallthrough: next, ..
+            } => {
+                if is_overwritten(*next) {
+                    return Err(BootTailTrimRefusal::OverwrittenResidentPrefixWord { va: *next });
+                }
+            }
+            BlockTerminator::Branch {
+                target,
+                fallthrough,
+                ..
+            }
+            | BlockTerminator::BranchLikely {
+                target,
+                fallthrough,
+                ..
+            } => {
+                if is_overwritten(*target) {
+                    return Err(BootTailTrimRefusal::OverwrittenResidentPrefixWord { va: *target });
+                }
+                if is_overwritten(*fallthrough) {
+                    return Err(BootTailTrimRefusal::OverwrittenResidentPrefixWord {
+                        va: *fallthrough,
+                    });
+                }
+            }
+            BlockTerminator::UnconditionalBranch { target }
+            | BlockTerminator::Tail { target } => {
+                if is_overwritten(*target) {
+                    return Err(BootTailTrimRefusal::OverwrittenResidentPrefixWord { va: *target });
+                }
+            }
+            BlockTerminator::Call { target, next } => {
+                if is_overwritten(*target) {
+                    return Err(BootTailTrimRefusal::OverwrittenResidentPrefixWord { va: *target });
+                }
+                if is_overwritten(*next) {
+                    return Err(BootTailTrimRefusal::OverwrittenResidentPrefixWord { va: *next });
+                }
+            }
+            BlockTerminator::ResolvedIndirect { targets, .. } => {
+                for &target in targets {
+                    if is_overwritten(target) {
+                        return Err(BootTailTrimRefusal::OverwrittenResidentPrefixWord {
+                            va: target,
+                        });
+                    }
+                }
+            }
+            BlockTerminator::Return
+            | BlockTerminator::Indirect { .. }
+            | BlockTerminator::Eret
+            | BlockTerminator::Trap
+            | BlockTerminator::InvalidInstruction { .. }
+            | BlockTerminator::MissingDelaySlot { .. }
+            | BlockTerminator::ProhibitedDelaySlot { .. }
+            | BlockTerminator::RanOffEnd
+            | BlockTerminator::DataFence { .. }
+            | BlockTerminator::SelfReferentialBranch { .. } => {}
+        }
+    }
+    for (&va, &class) in &prefix_cfg.word_class {
+        if class != WordClass::Unknown && is_overwritten(va) {
+            return Err(BootTailTrimRefusal::OverwrittenResidentPrefixWord { va });
+        }
+    }
+    for resolution in resolutions {
+        for &memory_va in &resolution.memory_sources {
+            let aligned = memory_va & !3;
+            if is_overwritten(aligned) {
+                return Err(BootTailTrimRefusal::OverwrittenResidentPrefixWord { va: aligned });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_overlay_owned_open_indirect_call_slot(
+    resolution: &crate::resolve::IndirectResolution,
+    memory_va: u32,
+    boot_va_start: u32,
+    boot_bytes: &[u8],
+    overlays: &[OverlaySlice<'_>],
+) -> bool {
+    if resolution.state != IndirectProofState::Open || !resolution.via_call {
+        return false;
+    }
+    if overlays.is_empty() || !memory_va.is_multiple_of(4) {
+        return false;
+    }
+    let Some(cold_off) = memory_va.checked_sub(boot_va_start) else {
+        return false;
+    };
+    let Some(cold_bytes) = boot_bytes.get(cold_off as usize..cold_off as usize + 4) else {
+        return false;
+    };
+    let cold_word = u32::from_be_bytes(cold_bytes.try_into().expect("four-byte cold word"));
+    // VR4300 instruction fetch unconditionally traps with AdEL on any
+    // non-4-byte-aligned PC under every virtual-memory / TLB configuration, so
+    // an unaligned cold-ROM word cannot be a valid resident boot function
+    // pointer; the call can execute without trapping only after an overlay
+    // overwrites `memory_va`.
+    if cold_word.is_multiple_of(4) {
+        return false;
+    }
+
+    let mut covered_count = 0usize;
+    for slot_ov in overlays {
+        let Some(ov_off) = memory_va.checked_sub(slot_ov.va_start) else {
+            continue;
+        };
+        let Some(ov_bytes) = slot_ov.bytes.get(ov_off as usize..ov_off as usize + 4) else {
+            continue;
+        };
+        covered_count += 1;
+        let target = u32::from_be_bytes(ov_bytes.try_into().expect("four-byte overlay word"));
+        if target == cold_word || !target.is_multiple_of(4) {
+            return false;
+        }
+        let target_clean = overlays.iter().any(|target_ov| {
+            if !target_ov.contains(target) {
+                return false;
+            }
+            let closure = build_cfg_value_set_closed(
+                "boot_tail_overlay_indirect_probe",
+                target_ov.bytes,
+                target_ov.va_start,
+                &[target],
+            );
+            cfg_blocks_decode_cleanly(&closure.cfg, target_ov.bytes, target_ov.va_start)
+                && entry_has_nonzero_word(&closure.cfg, target_ov.bytes, target_ov.va_start, target)
+        });
+        if !target_clean {
+            return false;
+        }
+    }
+    covered_count > 0
 }
 
 fn entry_has_nonzero_word(cfg: &Cfg, bank_bytes: &[u8], va_start: u32, entry: u32) -> bool {
@@ -416,7 +711,15 @@ pub fn validate_static_boot_tail_trim(
     overlays: &[OverlaySlice<'_>],
     boot_executed_max_pa: Option<u32>,
 ) -> Result<ResidentBootPrefixCheck, BootTailTrimRefusal> {
-    let check = validate_resident_boot_prefix_trim(rom, facts, boot, split, boot_executed_max_pa)?;
+    let check = validate_resident_boot_prefix_trim_with_overwrites(
+        rom,
+        facts,
+        boot,
+        split,
+        boot_executed_max_pa,
+        overlays,
+        &[],
+    )?;
     if check.tail_targets.is_empty() {
         return Ok(check);
     }
@@ -734,23 +1037,157 @@ mod tests {
     }
 
     #[test]
-    fn boot_tail_trim_ignores_open_indirect_slot_at_split_and_formats_refusals() {
-        // Resident boot carries an unbounded `Open` indirect call loop
-        // (`$s0 == $s1 == SPLIT`, `lw $v0, 0($s0); jalr $v0`) like an empty
-        // linker `__CTOR_LIST__` terminator right at `SPLIT`. Because
-        // `resolve_value_sets` classifies this site as `Open` (not a certified
-        // jump table or static pointer array), trimming at `SPLIT` must succeed.
+    fn boot_tail_trim_refuses_reachable_open_indirect_but_allows_provably_unreachable_empty_loop() {
+        let boot_span = BootRomSpan {
+            rom_start: 0x1000,
+            rom_end: 0x1000 + BOOT_LEN,
+            va_start: BOOT_START,
+            va_end: BOOT_START + BOOT_LEN,
+        };
+        let facts = boot_facts_with_entry(None);
+
+        // 1. Negative control: a reachable `Open` indirect call reading a
+        //    resident tail pointer (`lw $t9, 0x1400($t0); jalr $t9`) MUST fail
+        //    closed with JumpTableMemoryInTail (no blanket Open exemption).
+        let mut raw_open = vec![0u8; 0x3000];
+        put_u32(&mut raw_open, 0x00, 0x8037_1240);
+        put_u32(&mut raw_open, 0x08, BOOT_START);
+        let reachable_open = [
+            0x3c08_8000u32, // 0x8000_0400: lui  $t0, 0x8000
+            0x8d19_1400,    // 0x8000_0404: lw   $t9, 0x1400($t0) (reads SPLIT)
+            0x0320_f809,    // 0x8000_0408: jalr $t9
+            0x0000_0000,    // 0x8000_040c: nop
+            0x03e0_0008,    // 0x8000_0410: jr   $ra
+            0x0000_0000,    // 0x8000_0414: nop
+        ];
+        for (idx, &w) in reachable_open.iter().enumerate() {
+            put_u32(&mut raw_open, 0x1000 + idx * 4, w);
+        }
+        put_u32(&mut raw_open, 0x2000, 0x8000_0410);
+        let rom_open = normalize(&raw_open).unwrap();
+        let mut clean_overlay = vec![0u8; 0x100];
+        put_u32(&mut clean_overlay, 0x00, SPLIT + 0x10);
+        put_u32(&mut clean_overlay, 0x10, 0x2402_0007); // addiu $v0, $zero, 7
+        put_u32(&mut clean_overlay, 0x14, 0x03e0_0008); // jr    $ra
+        put_u32(&mut clean_overlay, 0x18, 0x0000_0000); // nop
+        let overlays = [OverlaySlice {
+            va_start: SPLIT,
+            bytes: &clean_overlay,
+        }];
+        assert_eq!(
+            validate_resident_boot_prefix_trim(&rom_open, &facts, boot_span, SPLIT, None)
+                .unwrap_err(),
+            BootTailTrimRefusal::JumpTableMemoryInTail {
+                site_pc: BOOT_START + 8,
+                memory_va: SPLIT,
+            }
+        );
+        // Even with a clean overlay covering SPLIT, an aligned cold-ROM pointer
+        // (`0x8000_0410`) is still rejected as JumpTableMemoryInTail.
+        assert_eq!(
+            validate_resident_boot_prefix_trim_with_overwrites(
+                &rom_open,
+                &facts,
+                boot_span,
+                SPLIT,
+                None,
+                &overlays,
+                &[],
+            )
+            .unwrap_err(),
+            BootTailTrimRefusal::JumpTableMemoryInTail {
+                site_pc: BOOT_START + 8,
+                memory_va: SPLIT,
+            }
+        );
+
+        // 1b. Negative control: an unaligned cold-ROM word (`0x1440_0011`) still
+        //     fails closed when there is no covering overlay, when the site is an
+        //     intra-function `jr` (not `jalr`), or when the overlay word does not
+        //     point to clean overlay code.
+        let mut raw_unaligned = raw_open.clone();
+        put_u32(&mut raw_unaligned, 0x2000, 0x1440_0011);
+        let rom_unaligned = normalize(&raw_unaligned).unwrap();
+        assert_eq!(
+            validate_resident_boot_prefix_trim(&rom_unaligned, &facts, boot_span, SPLIT, None)
+                .unwrap_err(),
+            BootTailTrimRefusal::JumpTableMemoryInTail {
+                site_pc: BOOT_START + 8,
+                memory_va: SPLIT,
+            }
+        );
+        let mut bad_overlay = clean_overlay.clone();
+        put_u32(&mut bad_overlay, 0x00, BOOT_START); // points outside overlay
+        let bad_overlays = [OverlaySlice {
+            va_start: SPLIT,
+            bytes: &bad_overlay,
+        }];
+        assert_eq!(
+            validate_resident_boot_prefix_trim_with_overwrites(
+                &rom_unaligned,
+                &facts,
+                boot_span,
+                SPLIT,
+                None,
+                &bad_overlays,
+                &[],
+            )
+            .unwrap_err(),
+            BootTailTrimRefusal::JumpTableMemoryInTail {
+                site_pc: BOOT_START + 8,
+                memory_va: SPLIT,
+            }
+        );
+        let mut raw_jr = raw_unaligned.clone();
+        put_u32(&mut raw_jr, 0x1008, 0x0320_0008); // jr $t9 (via_call = false)
+        let rom_jr = normalize(&raw_jr).unwrap();
+        assert_eq!(
+            validate_resident_boot_prefix_trim_with_overwrites(
+                &rom_jr,
+                &facts,
+                boot_span,
+                SPLIT,
+                None,
+                &overlays,
+                &[],
+            )
+            .unwrap_err(),
+            BootTailTrimRefusal::JumpTableMemoryInTail {
+                site_pc: BOOT_START + 8,
+                memory_va: SPLIT,
+            }
+        );
+
+        // 1c. Positive control: a reachable `Open` `jalr` reading a tail slot
+        //     whose cold-ROM word is unaligned (`0x1440_0011`, hardware-impossible
+        //     resident PC) AND whose covering overlay replaces it with a clean
+        //     overlay entry (`SPLIT + 0x10`) passes.
+        assert!(validate_resident_boot_prefix_trim_with_overwrites(
+            &rom_unaligned,
+            &facts,
+            boot_span,
+            SPLIT,
+            None,
+            &overlays,
+            &[],
+        )
+        .is_ok());
+
+        // 2. Positive control: a statically provable empty `[start, end)` loop
+        //    (`$s0 == $s1 == SPLIT`, `sltu $v0, $s0, $s1; beq $v0, $zero, exit`)
+        //    folds `sltu` on canonical sign-extended 32-bit addresses to 0 and
+        //    proves the loop body unreachable, so trimming at `SPLIT` succeeds.
         let mut raw = vec![0u8; 0x3000];
         put_u32(&mut raw, 0x00, 0x8037_1240);
         put_u32(&mut raw, 0x08, BOOT_START);
-        let open_ctor_loop = [
+        let empty_ctor_loop = [
             0x3c02_8000u32, // lui   $v0, 0x8000
             0x2450_1400,    // addiu $s0, $v0, 0x1400 (SPLIT)
             0x2451_1400,    // addiu $s1, $v0, 0x1400 (SPLIT)
-            0x0211_102b,    // sltu  $v0, $s0, $s1
-            0x1040_0007,    // beq   $v0, $zero, +7 -> exit
+            0x0211_102b,    // sltu  $v0, $s0, $s1 (folds to 0!)
+            0x1040_0007,    // beq   $v0, $zero, +7 -> exit (always taken)
             0x0000_0000,    // nop
-            0x8e02_0000,    // lw    $v0, 0($s0)
+            0x8e02_0000,    // lw    $v0, 0($s0) (provably unreachable)
             0x1040_0003,    // beq   $v0, $zero, +3
             0x2610_0010,    // addiu $s0, $s0, 16
             0x0040_f809,    // jalr  $v0
@@ -761,18 +1198,11 @@ mod tests {
             0x03e0_0008,    // jr    $ra
             0x0000_0000,    // nop
         ];
-        for (idx, &w) in open_ctor_loop.iter().enumerate() {
+        for (idx, &w) in empty_ctor_loop.iter().enumerate() {
             put_u32(&mut raw, 0x1000 + idx * 4, w);
         }
         put_u32(&mut raw, 0x2000, 0x1440_000d);
         let rom = normalize(&raw).unwrap();
-        let facts = boot_facts_with_entry(None);
-        let boot_span = BootRomSpan {
-            rom_start: 0x1000,
-            rom_end: 0x1000 + BOOT_LEN,
-            va_start: BOOT_START,
-            va_end: BOOT_START + BOOT_LEN,
-        };
         assert!(validate_resident_boot_prefix_trim(&rom, &facts, boot_span, SPLIT, None).is_ok());
 
         // Typed Display formatting preserves refusal kind and offending hex address.
@@ -782,5 +1212,9 @@ mod tests {
         };
         let rendered = refusal.to_string();
         assert!(rendered.contains("0x80000418") && rendered.contains("0x80001400"));
+        let overwrite_refusal = BootTailTrimRefusal::OverwrittenResidentPrefixWord {
+            va: SPLIT - 0x10,
+        };
+        assert!(overwrite_refusal.to_string().contains("0x800013f0"));
     }
 }

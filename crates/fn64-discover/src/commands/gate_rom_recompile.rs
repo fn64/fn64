@@ -52,7 +52,8 @@ use fn64_cpu_runtime_codegen::{
     emit_dense_bank_shard_runner_function_with_guarded_exits, DenseBankShardInput, LinkCallLowering,
 };
 use fn64_discover::banks::{
-    validate_resident_boot_prefix_trim, validate_static_boot_tail_trim, BootRomSpan, OverlaySlice,
+    validate_resident_boot_prefix_trim_with_overwrites, validate_static_boot_tail_trim,
+    BootRomSpan, OverlaySlice,
     BOOT_BANK,
 };
 use fn64_discover::block_pack::{
@@ -791,6 +792,23 @@ fn prepare_rom_recompile(
         }
     }
     if let Some(trim_end) = boot_trim_va_end {
+        let mut overlay_slices: Vec<OverlaySlice<'_>> = physical
+            .iter()
+            .filter(|bank| bank.bank != BOOT_BANK)
+            .filter_map(|bank| {
+                let bytes = rom
+                    .bytes
+                    .get(bank.rom_start as usize..bank.rom_end as usize)?;
+                Some(OverlaySlice {
+                    va_start: bank.va_start,
+                    bytes,
+                })
+            })
+            .collect();
+        overlay_slices.extend(admitted_capture_banks.iter().map(|bank| OverlaySlice {
+            va_start: bank.va_start,
+            bytes: bank.bytes.as_slice(),
+        }));
         if let Some(boot) = physical.iter_mut().find(|bank| bank.bank == BOOT_BANK) {
             if boot.va_start < trim_end && trim_end < boot.va_end {
                 let boot_span = BootRomSpan {
@@ -799,12 +817,14 @@ fn prepare_rom_recompile(
                     va_start: boot.va_start,
                     va_end: boot.va_end,
                 };
-                validate_resident_boot_prefix_trim(
+                validate_resident_boot_prefix_trim_with_overwrites(
                     rom,
                     &facts,
                     boot_span,
                     trim_end,
                     capture_boot_executed_max_pa,
+                    &overlay_slices,
+                    &[],
                 )
                 .map_err(|refusal| {
                     format!(

@@ -295,6 +295,9 @@ pub(super) struct GenerationLedger {
     /// The last boundary at which captured code ran.
     latest_run: u32,
     superseded: Vec<Superseded>,
+    /// In-boot VA words overwritten relative to cold IPL3 ROM that were
+    /// discarded by leading prefix trimming on superseded in-boot-shadow banks.
+    trimmed_in_boot_overwrites: BTreeSet<u32>,
 }
 
 /// What one instruction boundary did.
@@ -315,7 +318,12 @@ impl GenerationLedger {
             history: WordHistory::new(),
             latest_run: 0,
             superseded: Vec::new(),
+            trimmed_in_boot_overwrites: BTreeSet::new(),
         }
+    }
+
+    pub(super) fn trimmed_in_boot_overwrites(&self) -> &BTreeSet<u32> {
+        &self.trimmed_in_boot_overwrites
     }
 
     pub(super) fn has_superseded(&self) -> bool {
@@ -393,7 +401,15 @@ impl GenerationLedger {
                 };
                 let image = Rdram::new(&mut self.settled);
                 let fences = fences_in(&self.superseded, &image);
-                executed_span_drafts(&image, &backing, executed_by_pa, roots.addresses(), &fences)?
+                let mut discarded_probe = BTreeSet::new();
+                executed_span_drafts(
+                    &image,
+                    &backing,
+                    executed_by_pa,
+                    roots.addresses(),
+                    &fences,
+                    &mut discarded_probe,
+                )?
                     .into_iter()
                     .map(|draft| draft.geometry.physical)
                     .filter(|span| replaced.range(span.start..span.end).next().is_some())
@@ -436,9 +452,21 @@ impl GenerationLedger {
                 // rebuilt bank is also held to the span's present bounds.
                 let mut fences = fences_in(&self.superseded, &image);
                 fences.extend(Fence::outside(span));
-                let drafts = executed_span_drafts(&image, &backing, &ran, &roots, &fences)?;
+                let drafts = executed_span_drafts(
+                    &image,
+                    &backing,
+                    &ran,
+                    &roots,
+                    &fences,
+                    &mut self.trimmed_in_boot_overwrites,
+                )?;
                 for mut draft in drafts {
-                    trim_in_boot_leading_non_code_prefix(&mut draft, &ran, boot_ctx.boot_va);
+                    trim_in_boot_leading_non_code_prefix(
+                        &mut draft,
+                        &ran,
+                        &backing,
+                        &mut self.trimmed_in_boot_overwrites,
+                    );
                     let physical = draft.geometry.physical;
                     let words = ran.range(physical.start..physical.end);
                     let words = words.map(|(&pa, _)| pa).collect();

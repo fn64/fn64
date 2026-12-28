@@ -57,8 +57,9 @@ Each SP word is in one of three states:
   DMA faults.
 
 **Code-only fill-independence contrast & `.bss` trimming (`crates/fn64-discover-core/src/boot_capture/contrast.rs`):**
-When a contrast rerun produces raw byte-identical banks and `superseded_banks`,
-capture keeps the fast path unchanged. When a bank's raw bytes differ between
+When a contrast rerun produces raw byte-identical banks, identical
+`superseded_banks`, and identical `executed_vas_by_bank`, capture keeps the
+fast path unchanged. When a bank's raw bytes or executed VAs differ between
 canonical and contrast fills (for example, a scheduler telemetry ring buffer or
 save scratch buffer inside `.bss` within a captured span), contrast verification
 still requires identical bank set, geometry, generations, `seed_roots`,
@@ -278,9 +279,12 @@ unchanged. During span extraction, only spans genuinely anchored inside `boot_va
 bank (live or superseded), capture trims demonstrably non-code leading material
 inside `boot_va` strictly before the bank's earliest protected word (executed
 words, `seed_roots`, reachable CFG blocks/classified words, and indirect/jump-table
-memory sources) so contiguous guest-written `boot` `.data`/`.bss`/heap does not
-encroach on resident `boot` or trip play-time write-watches. Before trimming
-`boot`'s unexecuted tail at `split`, `validate_resident_boot_prefix_trim`
+memory sources) while recording every trimmed in-boot word mutated away from
+cold IPL3 ROM bytes (`trimmed_in_boot_overwrites`, verified deterministic across
+runs and conservatively unioned across contrast runs) so contiguous guest-written
+`boot` `.data`/`.bss`/heap does not encroach on resident `boot` or trip play-time
+write-watches without ever hiding overwritten resident code. Before trimming
+`boot`'s unexecuted tail at `split`, `validate_resident_boot_prefix_trim_with_overwrites`
 (`crates/fn64-discover-core/src/banks/boot_tail.rs`) proves that the hardware
 boot entry point (`rom.header.entry_point - load_delta`, handling CIC-6103/6106
 relocations), every proven `boot` entry/executable range, every empirically
@@ -288,12 +292,17 @@ executed `DirectBootBank` word (checked across both canonical two-run replays,
 folded via conservative maximum across contrast-fill runs, and threaded
 in-memory via `BootCaptureAdmissionV1::boot_executed_max_pa` into both
 capture-time and downstream static tail trims), every intra-function
-branch/fallthrough, and every certified (`Exhaustive` or `Bounded`) jump-table
-or static pointer-array memory source stays strictly inside
-`[boot_va_start, split)`. Any catalog-bound capture that aliases resident
-`boot` physical memory — or fails prefix-trim validation — fails closed
-atomically (`BootCaptureError::GenerationalBootPhysicalAlias`, preserving the
-typed `BootTailTrimRefusal`, and `GenerationTopologyError::ResidentAliasConflict`). Static `RecoveredOverlays`
+branch/fallthrough, and every reachable indirect memory source stays strictly
+inside `[boot_va_start, split)` (an `Open` indirect call `jalr` reading a tail
+slot is permitted only when the cold `boot` word at that slot is non-4-byte-aligned
+— hardware-impossible as a VR4300 PC — and every covering overlay replaces it
+with a clean overlay entry) — and that zero trimmed in-boot overwrites
+overlap any resident `boot` entry, executable range, CFG block/branch target,
+or indirect table/memory source (`BootTailTrimRefusal::OverwrittenResidentPrefixWord`).
+Any catalog-bound capture that aliases resident `boot` physical memory — or
+fails prefix-trim validation — fails closed atomically
+(`BootCaptureError::GenerationalBootPhysicalAlias`, preserving the typed
+`BootTailTrimRefusal`, and `GenerationTopologyError::ResidentAliasConflict`). Static `RecoveredOverlays`
 and `BootPiDma` overlays targeting `boot`'s unexecuted stale tail use the same
 prefix-trim proof plus `validate_static_boot_tail_trim` (requiring raw IPL3
 tail bytes at `boot`'s outgoing calls into `[split, boot_va_end)` to fail clean

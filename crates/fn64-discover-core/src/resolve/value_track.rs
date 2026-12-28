@@ -246,6 +246,10 @@ pub(super) struct TrackedValue {
     /// True when MIPS-III 64-bit GPR bits `63..=32` are proven zero, so the
     /// tracked 32-bit value equals the full 64-bit unsigned GPR value.
     upper32_zero: bool,
+    /// True when MIPS-III 64-bit GPR bits `63..=32` are proven equal to the
+    /// sign-extension of bit 31 (`i64::from(low32 as i32) as u64`), as produced
+    /// by canonical 32-bit MIPS instructions (`lui`, `addiu`, `addu`, `lw`, etc.).
+    sign_ext32: bool,
     /// True when MIPS-III 64-bit GPR bit 63 is proven zero (`(gpr as i64) >= 0`).
     /// Strictly implied by `upper32_zero` and also established by zero-compare
     /// branches (`bltz`/`bgez`/`blez`/`bgtz`).
@@ -279,6 +283,7 @@ impl TrackedValue {
             through_memory: false,
             from_static_memory: false,
             upper32_zero: false,
+            sign_ext32: false,
             nonneg_64: false,
             zero_equiv_32: false,
             compare_bound: None,
@@ -297,6 +302,7 @@ impl TrackedValue {
             && !self.through_memory
             && !self.from_static_memory
             && !self.upper32_zero
+            && !self.sign_ext32
             && !self.nonneg_64
             && !self.zero_equiv_32
             && self.compare_bound.is_none()
@@ -317,6 +323,7 @@ impl TrackedValue {
             through_memory: false,
             from_static_memory: false,
             upper32_zero: true,
+            sign_ext32: true,
             nonneg_64: true,
             zero_equiv_32: true,
             compare_bound,
@@ -329,6 +336,7 @@ impl TrackedValue {
     fn with_sign_ext32_width(mut self) -> Self {
         let bit31_zero = !self.from_static_memory && (self.known_zero & 0x8000_0000) != 0;
         self.upper32_zero = bit31_zero;
+        self.sign_ext32 = !self.from_static_memory;
         self.nonneg_64 = bit31_zero;
         self.zero_equiv_32 = true;
         self
@@ -337,10 +345,27 @@ impl TrackedValue {
     /// Apply 32-bit zero-extension to bits `63..=32` (MIPS-III `lbu`/`lhu`/
     /// `lwu`/`andi`/`srl > 0`/`slt*` semantics).
     fn with_zero_ext32_width(mut self) -> Self {
+        let bit31_zero = !self.from_static_memory && (self.known_zero & 0x8000_0000) != 0;
         self.upper32_zero = true;
+        self.sign_ext32 = bit31_zero;
         self.nonneg_64 = true;
         self.zero_equiv_32 = true;
         self
+    }
+
+    /// Exact full 64-bit VR4300 GPR representation of a tracked 32-bit value
+    /// when upper 32 bits are proven zero-extended or sign-extended.
+    fn exact_u64_of(&self, low32: u32) -> Option<u64> {
+        if self.from_static_memory {
+            return None;
+        }
+        if self.upper32_zero {
+            Some(u64::from(low32))
+        } else if self.sign_ext32 {
+            Some(i64::from(low32 as i32) as u64)
+        } else {
+            None
+        }
     }
 
     fn is_exact_zero_64(&self) -> bool {
@@ -399,6 +424,7 @@ impl TrackedValue {
             through_memory: false,
             from_static_memory: false,
             upper32_zero: false,
+            sign_ext32: false,
             nonneg_64: false,
             zero_equiv_32: false,
             compare_bound: None,
@@ -420,6 +446,7 @@ impl TrackedValue {
             through_memory: false,
             from_static_memory: false,
             upper32_zero: false,
+            sign_ext32: false,
             nonneg_64: false,
             zero_equiv_32: false,
             compare_bound: None,
@@ -479,6 +506,7 @@ impl TrackedValue {
             through_memory: self.through_memory || other.through_memory,
             from_static_memory: self.from_static_memory || other.from_static_memory,
             upper32_zero: self.upper32_zero && other.upper32_zero,
+            sign_ext32: self.sign_ext32 && other.sign_ext32,
             nonneg_64: self.nonneg_64 && other.nonneg_64,
             zero_equiv_32: self.zero_equiv_32 && other.zero_equiv_32,
             // A joined value keeps its compare bound only when both sides agree
@@ -559,6 +587,7 @@ impl TrackedValue {
         known_zero: u32,
         known_one: u32,
         upper32_zero: bool,
+        sign_ext32: bool,
         nonneg_64: bool,
         zero_equiv_32: bool,
     ) -> Self {
@@ -573,6 +602,8 @@ impl TrackedValue {
         result.through_memory = self.through_memory || other.through_memory;
         result.from_static_memory = from_static_memory;
         result.upper32_zero = upper32_zero;
+        result.sign_ext32 = !from_static_memory
+            && (sign_ext32 || (upper32_zero && (known_zero & 0x8000_0000) != 0));
         result.nonneg_64 = nonneg_64;
         result.zero_equiv_32 = zero_equiv_32;
         result
@@ -586,6 +617,7 @@ impl TrackedValue {
             self.known_zero | other.known_zero,
             self.known_one & other.known_one,
             upper32_zero,
+            self.sign_ext32 && other.sign_ext32,
             self.nonneg_64 || other.nonneg_64,
             upper32_zero,
         )
@@ -602,6 +634,7 @@ impl TrackedValue {
             self.known_zero & other.known_zero,
             self.known_one | other.known_one,
             upper32_zero,
+            self.sign_ext32 && other.sign_ext32,
             self.nonneg_64 && other.nonneg_64,
             zero_equiv_32,
         )
@@ -618,6 +651,7 @@ impl TrackedValue {
             (self.known_zero & other.known_zero) | (self.known_one & other.known_one),
             (self.known_zero & other.known_one) | (self.known_one & other.known_zero),
             upper32_zero,
+            self.sign_ext32 && other.sign_ext32,
             self.nonneg_64 && other.nonneg_64,
             zero_equiv_32,
         )
@@ -666,6 +700,7 @@ impl TrackedValue {
                         through_memory: self.through_memory,
                         from_static_memory: self.from_static_memory,
                         upper32_zero: false,
+                        sign_ext32: false,
                         nonneg_64: false,
                         zero_equiv_32: false,
                         compare_bound: None,
@@ -1519,16 +1554,20 @@ pub(super) fn execute_instruction(
                         });
                     if !lhs.from_static_memory
                         && !rhs.from_static_memory
-                        && lhs.upper32_zero
-                        && rhs.upper32_zero
+                        && (lhs.upper32_zero || lhs.sign_ext32)
+                        && (rhs.upper32_zero || rhs.sign_ext32)
                     {
                         if let (Some(l), Some(r)) = (lhs.concrete_values(), rhs.concrete_values()) {
                             if l.len().saturating_mul(r.len()) <= MAX_VALUE_SET {
-                                // Both operands have upper 32 bits proven zero, so their
-                                // full 64-bit signed values are `i64::from(u32)` (>= 0).
+                                // Both operands have exact 64-bit representations (either
+                                // 32-bit zero-extended or canonical 32-bit sign-extended).
                                 let mut res = TrackedValue::concrete(l.iter().flat_map(|&lv| {
-                                    r.iter()
-                                        .map(move |&rv| u32::from(i64::from(lv) < i64::from(rv)))
+                                    let l64 = lhs.exact_u64_of(lv).expect("exact 64-bit lhs") as i64;
+                                    r.iter().map(move |&rv| {
+                                        let r64 =
+                                            rhs.exact_u64_of(rv).expect("exact 64-bit rhs") as i64;
+                                        u32::from(l64 < r64)
+                                    })
                                 }))
                                 .with_zero_ext32_width();
                                 res.compare_bound = bound;
@@ -1570,15 +1609,18 @@ pub(super) fn execute_instruction(
                         });
                     if !lhs.from_static_memory
                         && !rhs.from_static_memory
-                        && lhs.upper32_zero
-                        && rhs.upper32_zero
+                        && (lhs.upper32_zero || lhs.sign_ext32)
+                        && (rhs.upper32_zero || rhs.sign_ext32)
                     {
                         if let (Some(l), Some(r)) = (lhs.concrete_values(), rhs.concrete_values()) {
                             if l.len().saturating_mul(r.len()) <= MAX_VALUE_SET {
-                                let mut res = TrackedValue::concrete(
-                                    l.iter()
-                                        .flat_map(|&lv| r.iter().map(move |&rv| u32::from(lv < rv))),
-                                )
+                                let mut res = TrackedValue::concrete(l.iter().flat_map(|&lv| {
+                                    let l64 = lhs.exact_u64_of(lv).expect("exact 64-bit lhs");
+                                    r.iter().map(move |&rv| {
+                                        let r64 = rhs.exact_u64_of(rv).expect("exact 64-bit rhs");
+                                        u32::from(l64 < r64)
+                                    })
+                                }))
                                 .with_zero_ext32_width();
                                 res.compare_bound = bound;
                                 res
@@ -2148,6 +2190,8 @@ fn apply_zero_guard_outcome(state: &mut AnalysisState, register: u8, outcome: Ze
                     refined.zero_equiv_32 = current.zero_equiv_32;
                     refined.upper32_zero = current.upper32_zero
                         || (current.zero_equiv_32 && (refined.known_zero & 0x8000_0000) != 0);
+                    refined.sign_ext32 = current.sign_ext32
+                        || (refined.upper32_zero && (refined.known_zero & 0x8000_0000) != 0);
                     refined.nonneg_64 = current.nonneg_64 || refined.upper32_zero;
                     refined.compare_bound = current.compare_bound;
                     state.registers[register as usize] = refined;

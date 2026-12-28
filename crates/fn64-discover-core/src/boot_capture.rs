@@ -9,8 +9,9 @@
 //! content-free [`EvaluatedImageReceiptV1`] records for static Rust codegen.
 
 use crate::banks::{
-    discover_boot_bank, validate_resident_boot_prefix_trim, BootBankDiscovery, BootRomSpan,
-    BootTailTrimRefusal, BOOT_BANK, BOOT_COPY_ROM_START, BOOT_COPY_SIZE,
+    discover_boot_bank, validate_resident_boot_overwrites,
+    validate_resident_boot_prefix_trim_with_overwrites, BootBankDiscovery, BootRomSpan,
+    BootTailTrimRefusal, OverlaySlice, BOOT_BANK, BOOT_COPY_ROM_START, BOOT_COPY_SIZE,
 };
 use crate::cfg::{classify_control, BlockTerminator, Cfg, ControlOp};
 use crate::facts::{
@@ -1110,6 +1111,12 @@ struct IsolatedRun {
     observation: BootCaptureObservationV1,
     /// Highest physical RDRAM word executed as original IPL3 `DirectBootBank` code.
     boot_executed_max_pa: Option<u32>,
+    /// Coalesced half-open `[va_start, va_end)` intervals inside `boot_va` where
+    /// guest writes mutated cold IPL3 ROM bytes and leading prefix trimming
+    /// (live or superseded) discarded those words before sealing the bank.
+    /// Conservatively unioned across contrast runs so admission always proves
+    /// zero overlap with resident `boot` code, entries, branches, or tables.
+    trimmed_in_boot_overwrites: Vec<(u32, u32)>,
 }
 
 /// Physical RDRAM write and fetch observations gathered during a verified
@@ -1305,6 +1312,12 @@ fn require_fill_independence(
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
         };
+        if !contrast.trimmed_in_boot_overwrites.is_empty() {
+            canonical.trimmed_in_boot_overwrites = merge_va_intervals(
+                &canonical.trimmed_in_boot_overwrites,
+                &contrast.trimmed_in_boot_overwrites,
+            );
+        }
         read.cold_sp |= contrast.read.cold_sp;
         read.save |= contrast.read.save;
         read.modeled_dpc |= contrast.read.modeled_dpc;
@@ -1343,10 +1356,11 @@ fn two_run_boot_capture_with_trace(
         || run1.guest_written.words != run2.guest_written.words
         || run1.observation != run2.observation
         || run1.boot_executed_max_pa != run2.boot_executed_max_pa
+        || run1.trimmed_in_boot_overwrites != run2.trimmed_in_boot_overwrites
     {
         return Err(BootCaptureError::NonDeterministicCapture {
             reason:
-                "executed VAs, guest-written/observation bitmaps, or boot_executed_max_pa diverged between runs"
+                "executed VAs, guest-written/observation bitmaps, trimmed in-boot overwrites, or boot_executed_max_pa diverged between runs"
                     .to_owned(),
         });
     }
@@ -1522,31 +1536,8 @@ fn admit_with_pi(
         .iter()
         .filter(|bank| bank.va_start < boot_va_end && boot_va_start < bank.va_end)
         .collect();
-    let boot_trim_va_end = if boot_va_overlapping.is_empty() {
-        None
-    } else {
-        for bank in &boot_va_overlapping {
-            let physical_end = bank.physical_start + (bank.va_end - bank.va_start);
-            let same_kseg = (bank.va_start & 0xe000_0000) == (boot_va_start & 0xe000_0000);
-            let direct_phys = bank.physical_start == (bank.va_start & 0x1fff_ffff);
-            if !same_kseg || !direct_phys {
-                return Err(BootCaptureError::GenerationalBootPhysicalAlias {
-                    bank: bank.bank.clone(),
-                    physical_start: bank.physical_start,
-                    physical_end,
-                    boot_physical_start: boot_phys_start,
-                    boot_physical_end: boot_phys_end,
-                    trim_refusal: None,
-                });
-            }
-        }
-        let earliest = boot_va_overlapping
-            .iter()
-            .copied()
-            .min_by_key(|bank| bank.va_start)
-            .expect("non-empty overlap");
-        let split = earliest.va_start;
-        let boot_span = facts
+    let resolve_boot_span = || {
+        facts
             .proven_rom_mappings()
             .into_iter()
             .find_map(|fact| {
@@ -1573,13 +1564,68 @@ fn admit_with_pi(
                 rom_end: BOOT_COPY_ROM_START + boot_copy_len,
                 va_start: boot_va_start,
                 va_end: boot_va_end,
-            });
-        if let Err(refusal) = validate_resident_boot_prefix_trim(
+            })
+    };
+    let boot_trim_va_end = if boot_va_overlapping.is_empty() {
+        if !replay_run.trimmed_in_boot_overwrites.is_empty() {
+            let boot_span = resolve_boot_span();
+            if let Err(refusal) = validate_resident_boot_overwrites(
+                rom,
+                facts,
+                boot_span,
+                &replay_run.trimmed_in_boot_overwrites,
+            ) {
+                let first = images.first().unwrap_or(&receipt.banks[0]);
+                let (ov_start, ov_end) = replay_run.trimmed_in_boot_overwrites[0];
+                return Err(BootCaptureError::GenerationalBootPhysicalAlias {
+                    bank: first.bank.clone(),
+                    physical_start: ov_start & 0x1fff_ffff,
+                    physical_end: ov_end & 0x1fff_ffff,
+                    boot_physical_start: boot_phys_start,
+                    boot_physical_end: boot_phys_end,
+                    trim_refusal: Some(refusal),
+                });
+            }
+        }
+        None
+    } else {
+        for bank in &boot_va_overlapping {
+            let physical_end = bank.physical_start + (bank.va_end - bank.va_start);
+            let same_kseg = (bank.va_start & 0xe000_0000) == (boot_va_start & 0xe000_0000);
+            let direct_phys = bank.physical_start == (bank.va_start & 0x1fff_ffff);
+            if !same_kseg || !direct_phys {
+                return Err(BootCaptureError::GenerationalBootPhysicalAlias {
+                    bank: bank.bank.clone(),
+                    physical_start: bank.physical_start,
+                    physical_end,
+                    boot_physical_start: boot_phys_start,
+                    boot_physical_end: boot_phys_end,
+                    trim_refusal: None,
+                });
+            }
+        }
+        let earliest = boot_va_overlapping
+            .iter()
+            .copied()
+            .min_by_key(|bank| bank.va_start)
+            .expect("non-empty overlap");
+        let split = earliest.va_start;
+        let boot_span = resolve_boot_span();
+        let overlay_slices: Vec<OverlaySlice<'_>> = images
+            .iter()
+            .map(|bank| OverlaySlice {
+                va_start: bank.va_start,
+                bytes: bank.bytes.as_slice(),
+            })
+            .collect();
+        if let Err(refusal) = validate_resident_boot_prefix_trim_with_overwrites(
             rom,
             facts,
             boot_span,
             split,
             replay_run.boot_executed_max_pa,
+            &overlay_slices,
+            &replay_run.trimmed_in_boot_overwrites,
         ) {
             let physical_end = earliest.physical_start + (earliest.va_end - earliest.va_start);
             return Err(BootCaptureError::GenerationalBootPhysicalAlias {
@@ -4235,19 +4281,22 @@ fn execute_boot_capture_run_isolated(
         boot_va_start
     };
     let fences = ledger.fences(&mem);
-    let live_banks = extract_captured_banks(&CapturedBankExtractionInput {
-        mem: &mem,
-        boot_rom_bytes: boot_rom_slice,
-        boot_entry_point: boot_entry_for_roots,
-        boot_executed_max_pa,
-        backing_view: &backing_view,
-        executed_by_pa: &executed_by_pa,
-        observed_roots: observed_roots.addresses(),
-        observed_boot_roots: &observed_boot_roots,
-        final_translation: &final_translation,
-        fences: &fences,
-        ledger: &ledger,
-    })?;
+    let (live_banks, mut all_trimmed_in_boot_overwrites) =
+        extract_captured_banks(&CapturedBankExtractionInput {
+            mem: &mem,
+            boot_rom_bytes: boot_rom_slice,
+            boot_entry_point: boot_entry_for_roots,
+            boot_executed_max_pa,
+            backing_view: &backing_view,
+            executed_by_pa: &executed_by_pa,
+            observed_roots: observed_roots.addresses(),
+            observed_boot_roots: &observed_boot_roots,
+            final_translation: &final_translation,
+            fences: &fences,
+            ledger: &ledger,
+        })?;
+    all_trimmed_in_boot_overwrites.extend(ledger.trimmed_in_boot_overwrites().iter().copied());
+    let trimmed_in_boot_overwrites = coalesce_va_words(&all_trimmed_in_boot_overwrites);
     let (banks, superseded_banks, executed_vas_by_bank) =
         ledger.finish(live_banks, &executed_by_pa)?;
 
@@ -4306,6 +4355,7 @@ fn execute_boot_capture_run_isolated(
         },
         guest_written,
         boot_executed_max_pa,
+        trimmed_in_boot_overwrites,
     })
 }
 
@@ -4581,13 +4631,77 @@ fn trim_trailing_zero_bss_tail(
     .expect("trimmed virtual span stays valid");
 }
 
+fn coalesce_va_words(words: &BTreeSet<u32>) -> Vec<(u32, u32)> {
+    let mut intervals: Vec<(u32, u32)> = Vec::new();
+    for &va in words {
+        match intervals.last_mut() {
+            Some((_, end)) if *end == va => *end = va.saturating_add(4),
+            _ => intervals.push((va, va.saturating_add(4))),
+        }
+    }
+    intervals
+}
+
+fn merge_va_intervals(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut all: Vec<(u32, u32)> = a.iter().chain(b.iter()).copied().collect();
+    all.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(all.len());
+    for (start, end) in all {
+        if start >= end {
+            continue;
+        }
+        match merged.last_mut() {
+            Some((_, prev_end)) if start <= *prev_end => {
+                *prev_end = (*prev_end).max(end);
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+fn record_trimmed_in_boot_overwrites(
+    va_start: u32,
+    phys_start: u32,
+    trimmed_bytes: &[u8],
+    backing_view: &BootBackingView<'_>,
+    out: &mut BTreeSet<u32>,
+) {
+    for (word_idx, chunk) in trimmed_bytes.chunks_exact(4).enumerate() {
+        let off = (word_idx as u32) * 4;
+        let Some(va) = va_start.checked_add(off) else {
+            break;
+        };
+        if !backing_view.boot_va.contains(va) {
+            continue;
+        }
+        let Some(pa) = phys_start
+            .checked_add(off)
+            .and_then(RdramPhysAddr::from_word_aligned)
+        else {
+            continue;
+        };
+        let live_word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if backing_view
+            .cold_boot_word(pa)
+            .is_some_and(|cold| cold != live_word)
+        {
+            out.insert(va);
+        }
+    }
+}
+
 /// Trim leading all-zero BSS/memset runs on an in-boot-shadow span before the
 /// first non-zero word, executed word, or seed root so a `bzero`'d `boot` `.bss`
 /// region preceding an overlay does not encroach toward resident `boot` code.
+/// Records any trimmed in-boot word whose cold IPL3 ROM bytes were non-zero
+/// into `trimmed_overwrites` so admission rejects overwrites of resident code.
 fn trim_leading_zero_bss_prefix(
     geometry: &mut CapturedSpanGeometry,
     bytes: &mut Vec<u8>,
     max_required_va_start: u32,
+    backing_view: &BootBackingView<'_>,
+    trimmed_overwrites: &mut BTreeSet<u32>,
 ) {
     let total_len = bytes.len();
     let Ok(total_len_u32) = u32::try_from(total_len) else {
@@ -4608,6 +4722,13 @@ fn trim_leading_zero_bss_prefix(
         return;
     }
     let trim_u32 = u32::try_from(trim_end).expect("trim_end < total_len_u32");
+    record_trimmed_in_boot_overwrites(
+        geometry.virtual_span.start,
+        geometry.physical.start,
+        &bytes[..trim_end],
+        backing_view,
+        trimmed_overwrites,
+    );
     bytes.drain(..trim_end);
     geometry.physical =
         PhysicalSpan::try_new(geometry.physical.start + trim_u32, geometry.physical.end)
@@ -4653,12 +4774,17 @@ fn earliest_protected_in_boot_va(
 /// in-boot-shadow overlay) strictly before the draft's earliest protected word
 /// (`executed_vas`, `seed_roots`, reachable CFG blocks/classified words, and
 /// indirect/jump-table memory sources). Never trims past `boot_va.end` and
-/// never alters banks that do not overlap `boot_va`.
+/// never alters banks that do not overlap `boot_va`. Records every trimmed
+/// in-boot word that differs from cold IPL3 ROM into `trimmed_overwrites` so
+/// admission proves zero overlap with resident `boot` code, entries, branches,
+/// or tables.
 fn trim_in_boot_leading_non_code_prefix(
     draft: &mut DraftCapturedBank,
     executed_by_pa: &BTreeMap<u32, ExecutedObservation>,
-    boot_va: VirtualSpan,
+    backing_view: &BootBackingView<'_>,
+    trimmed_overwrites: &mut BTreeSet<u32>,
 ) {
+    let boot_va = backing_view.boot_va;
     let va = draft.geometry.virtual_span;
     if !(va.start < boot_va.end && boot_va.start < va.end) {
         return;
@@ -4671,6 +4797,13 @@ fn trim_in_boot_leading_non_code_prefix(
         return;
     }
     let trim_u32 = target_start - va.start;
+    record_trimmed_in_boot_overwrites(
+        va.start,
+        draft.geometry.physical.start,
+        &draft.bytes[..trim_u32 as usize],
+        backing_view,
+        trimmed_overwrites,
+    );
     draft.bytes.drain(..trim_u32 as usize);
     draft.geometry.physical = PhysicalSpan::try_new(
         draft.geometry.physical.start + trim_u32,
@@ -4944,6 +5077,7 @@ fn executed_span_drafts(
     executed_by_pa: &BTreeMap<u32, ExecutedObservation>,
     observed_roots: &BTreeSet<u32>,
     fences: &[Fence],
+    trimmed_overwrites: &mut BTreeSet<u32>,
 ) -> Result<Vec<DraftCapturedBank>, BootCaptureError> {
     let mut drafts: Vec<DraftCapturedBank> = Vec::new();
     let mut claimed_phys: Vec<PhysicalSpan> = Vec::new();
@@ -5009,7 +5143,13 @@ fn executed_span_drafts(
         if geometry.virtual_span.start < backing_view.boot_va.end
             && backing_view.boot_va.start < geometry.virtual_span.end
         {
-            trim_leading_zero_bss_prefix(&mut geometry, &mut bytes, max_required_va_start);
+            trim_leading_zero_bss_prefix(
+                &mut geometry,
+                &mut bytes,
+                max_required_va_start,
+                backing_view,
+                trimmed_overwrites,
+            );
         }
 
         let va_start = geometry.virtual_span.start;
@@ -5036,7 +5176,7 @@ fn executed_span_drafts(
 
 fn extract_captured_banks(
     input: &CapturedBankExtractionInput<'_>,
-) -> Result<Vec<BootCaptureBankV1>, BootCaptureError> {
+) -> Result<(Vec<BootCaptureBankV1>, BTreeSet<u32>), BootCaptureError> {
     let mem = input.mem;
     let boot_rom_bytes = input.boot_rom_bytes;
     let boot_entry_point = input.boot_entry_point;
@@ -5048,8 +5188,15 @@ fn extract_captured_banks(
     let final_translation = input.final_translation;
 
     let fences = input.fences;
-    let mut drafts =
-        executed_span_drafts(mem, backing_view, executed_by_pa, observed_roots, fences)?;
+    let mut trimmed_overwrites = BTreeSet::new();
+    let mut drafts = executed_span_drafts(
+        mem,
+        backing_view,
+        executed_by_pa,
+        observed_roots,
+        fences,
+        &mut trimmed_overwrites,
+    )?;
     let mut claimed_phys: Vec<PhysicalSpan> =
         drafts.iter().map(|draft| draft.geometry.physical).collect();
     let mut claimed_va: Vec<VirtualSpan> = drafts
@@ -5273,11 +5420,18 @@ fn extract_captured_banks(
             {
                 min_required_va_end = min_required_va_end.max(last_root.saturating_add(8));
             }
+            let mut step2_trimmed = BTreeSet::new();
             trim_trailing_zero_bss_tail(&mut geometry, &mut bytes, min_required_va_end);
             if geometry.virtual_span.start < backing_view.boot_va.end
                 && backing_view.boot_va.start < geometry.virtual_span.end
             {
-                trim_leading_zero_bss_prefix(&mut geometry, &mut bytes, max_required_va_start);
+                trim_leading_zero_bss_prefix(
+                    &mut geometry,
+                    &mut bytes,
+                    max_required_va_start,
+                    backing_view,
+                    &mut step2_trimmed,
+                );
             }
             let va_start = geometry.virtual_span.start;
             let va_end = geometry.virtual_span.end;
@@ -5286,6 +5440,7 @@ fn extract_captured_banks(
             if !promoted_target_has_nonzero_valid_code(va_start, &bytes, target_va) {
                 continue;
             }
+            trimmed_overwrites.extend(step2_trimmed);
 
             let mut seed_roots: BTreeSet<u32> = observed_roots
                 .range(va_start..va_end)
@@ -5312,10 +5467,18 @@ fn extract_captured_banks(
     }
 
     for draft in &mut drafts {
-        trim_in_boot_leading_non_code_prefix(draft, executed_by_pa, backing_view.boot_va);
+        trim_in_boot_leading_non_code_prefix(
+            draft,
+            executed_by_pa,
+            backing_view,
+            &mut trimmed_overwrites,
+        );
     }
 
-    Ok(drafts.into_iter().map(DraftCapturedBank::into_bank).collect())
+    Ok((
+        drafts.into_iter().map(DraftCapturedBank::into_bank).collect(),
+        trimmed_overwrites,
+    ))
 }
 
 /// Whether IPL3 leaves RSP output anywhere in this physical span, after the
@@ -6973,10 +7136,12 @@ mod tests {
         // RDRAM `0x0030_0000` -> PIF -> RDRAM `0x0030_0000`, and optionally
         // patches an executable word of the captured payload with the first
         // returned EEPROM byte (exercising save-fill dependence).
-        fn build_eeprom_si_rom(
+        fn build_eeprom_si_rom_with_payload(
             is_16k: bool,
             pif_frame_words: &[(u16, u32)],
             patch_code_from_pif_offset: Option<u16>,
+            pass_pif_byte_in_a0: Option<u16>,
+            payload: &[u32],
         ) -> NormalizedRom {
             let mut boot = Vec::<u32>::new();
             // Store the 64-byte PIF request at RDRAM `0x8030_0000`.
@@ -6995,15 +7160,15 @@ mod tests {
             boot.push(0xad0a_0010); // sw $t2, 0x0010($t0) (SI_PIF_ADDR_WR64B)
             boot.push(0xad09_0000); // sw $t1, 0x0000($t0) (SI_DRAM_ADDR)
             boot.push(0xad0a_0004); // sw $t2, 0x0004($t0) (SI_PIF_ADDR_RD64B)
-            // After SI completes, DMA a 4-word payload from ROM 0x2000 into RDRAM
-            // 0x0020_0000.
+            // After SI completes, DMA the payload from ROM 0x2000 into RDRAM 0x0020_0000.
+            let payload_len_minus_1 = (payload.len() as u32 * 4) - 1;
             boot.push(0x3c08_a460); // lui $t0, 0xa460
             boot.push(0x3c09_0020); // lui $t1, 0x0020
             boot.push(0xad09_0000); // sw $t1, 0x0000($t0) (PI_DRAM_ADDR)
             boot.push(0x3c09_1000); // lui $t1, 0x1000
             boot.push(0x3529_2000); // ori $t1, $t1, 0x2000
             boot.push(0xad09_0004); // sw $t1, 0x0004($t0) (PI_CART_ADDR)
-            boot.push(0x2409_000f); // addiu $t1, $zero, 15
+            boot.push(0x2409_0000 | payload_len_minus_1); // addiu $t1, $zero, len-1
             boot.push(0xad09_000c); // sw $t1, 0x000c($t0) (PI_WR_LEN)
             if let Some(byte_off) = patch_code_from_pif_offset {
                 // Rewrite payload word 0 (`addiu $v0, $zero, <byte>`) using the
@@ -7014,6 +7179,10 @@ mod tests {
                 boot.push(0x0149_5025); // or  $t2, $t2, $t1
                 boot.push(0x3c0b_8020); // lui $t3, 0x8020
                 boot.push(0xad6a_0000); // sw  $t2, 0($t3)
+            }
+            if let Some(byte_off) = pass_pif_byte_in_a0 {
+                boot.push(0x3c08_8030); // lui $t0, 0x8030
+                boot.push(0x9104_0000 | u32::from(byte_off)); // lbu $a0, byte_off($t0)
             }
             boot.push(0x3c09_8020); // lui $t1, 0x8020
             boot.push(0x0120_0008); // jr $t1
@@ -7086,13 +7255,27 @@ mod tests {
                     0x27bd_0020, // addiu $sp, $sp, 32
                 ]);
             }
+            rom_with_boot_and_payload(&boot, payload)
+        }
+
+        fn build_eeprom_si_rom(
+            is_16k: bool,
+            pif_frame_words: &[(u16, u32)],
+            patch_code_from_pif_offset: Option<u16>,
+        ) -> NormalizedRom {
             let payload = [
                 0x2402_0001, // addiu $v0, $zero, 1
                 0x03e0_0008, // jr $ra
                 0x0000_0000, // nop
                 0x0000_0000, // nop
             ];
-            rom_with_boot_and_payload(&boot, &payload)
+            build_eeprom_si_rom_with_payload(
+                is_16k,
+                pif_frame_words,
+                patch_code_from_pif_offset,
+                None,
+                &payload,
+            )
         }
 
         for (is_16k, expected_save, expected_id_lo) in [
@@ -7186,6 +7369,43 @@ mod tests {
             assert!(
                 matches!(err, BootCaptureError::SaveDependentCapture { .. }),
                 "expected SaveDependentCapture for {expected_save:?}, got {err:?}"
+            );
+
+            // 5. Save-dependent branch inside a 100% byte-identical captured bank
+            //    (canonical 0xff takes arm A at 0x8020_0014; contrast 0x5a takes
+            //    arm B at 0x8020_000c) MUST still fail closed with SaveDependentCapture.
+            let branch_payload = [
+                0x2408_00ffu32, // 0x8020_0000: addiu $t0, $zero, 0xff
+                0x1088_0003,    // 0x8020_0004: beq   $a0, $t0, +3 -> 0x8020_0014
+                0x0000_0000,    // 0x8020_0008: nop
+                0x03e0_0008,    // 0x8020_000c: jr    $ra (contrast arm: 0x5a)
+                0x2402_0002,    // 0x8020_0010: addiu $v0, $zero, 2
+                0x03e0_0008,    // 0x8020_0014: jr    $ra (canonical arm: 0xff)
+                0x2402_0001,    // 0x8020_0018: addiu $v0, $zero, 1
+                0x0000_0000,    // 0x8020_001c: nop
+            ];
+            let branch_dependent_rom = build_eeprom_si_rom_with_payload(
+                is_16k,
+                &[
+                    (0x00, 0x0000_0000), // skip ports 0..3
+                    (0x04, 0x0208_0400), // channel 4 read block 0
+                    (0x08, 0x0000_0000), // rx bytes 0..3 (offset 8..12)
+                    (0x0c, 0x0000_0000), // rx bytes 4..7
+                    (0x10, 0xfe00_0000), // 0xFE end
+                    (0x3c, 0x0000_0001), // PIF control byte 0x01
+                ],
+                None,
+                Some(0x08), // pass EEPROM byte 0 in $a0
+                &branch_payload,
+            );
+            let branch_err = run_deterministic_boot_capture(
+                &branch_dependent_rom,
+                BootCaptureConfigV1::stop_at_first_launch(256),
+            )
+            .expect_err("EEPROM save-dependent branch inside identical bank must fail closed");
+            assert!(
+                matches!(branch_err, BootCaptureError::SaveDependentCapture { .. }),
+                "expected SaveDependentCapture on branch divergence for {expected_save:?}, got {branch_err:?}"
             );
         }
     }
@@ -11378,66 +11598,124 @@ mod tests {
             facts
         };
 
-        // 1. Crossing `boot_va_end` geometry with nonzero leading data inside
-        //    `boot` ([0x8000_13f0, 0x8000_1400)): overlay spans
-        //    [0x8000_1400, 0x8000_2410) across `boot_va_end = 0x8000_2400`.
-        //    Leading non-code data MUST trim so bank starts at 0x8000_1400 and
-        //    admits with `boot_trim_va_end == Some(0x8000_1400)`.
+        // 1. Genuine crossing-`boot_va_end` geometry with nonzero leading data
+        //    inside `boot` ([0x8000_1bf0, 0x8000_1c00)): ROM is 0x3000 bytes so
+        //    `resolve_initial_boot_geometry` establishes `boot_va_end = 0x8000_2400`.
+        //    Overlay spans [0x8000_1c00, 0x8000_2410) genuinely crossing 0x8000_2400.
         {
-            const OVERLAY_LEN: u32 = 0x1010;
-            const OVERLAY_ROM: u32 = 0x4000;
+            const CROSS_VA: u32 = 0x8000_1c00;
+            const CROSS_PA: u32 = 0x0000_1c00;
+            const CROSS_LEN: u32 = 0x0810; // [0x8000_1c00, 0x8000_2410), crosses 0x8000_2400!
             let mut boot = vec![
                 0x03e0_8025u32, // or    $s0, $ra, $zero
                 0x3c08_8000,    // lui   $t0, 0x8000
                 0x3c09_dead,    // lui   $t1, 0xdead
                 0x3529_beef,    // ori   $t1, $t1, 0xbeef
-                0xad09_13f0,    // sw    $t1, 0x13f0($t0) (nonzero leading data!)
-                0xad09_13f4,    // sw    $t1, 0x13f4($t0)
-                0xad09_13f8,    // sw    $t1, 0x13f8($t0)
-                0xad09_13fc,    // sw    $t1, 0x13fc($t0)
+                0xad09_1bf0,    // sw    $t1, 0x1bf0($t0) (nonzero leading data!)
+                0xad09_1bf4,    // sw    $t1, 0x1bf4($t0)
+                0xad09_1bf8,    // sw    $t1, 0x1bf8($t0)
+                0xad09_1bfc,    // sw    $t1, 0x1bfc($t0)
             ];
-            boot.extend(pi_transfer(
-                OVERLAY_PA,
-                0x1000_0000 | OVERLAY_ROM,
-                OVERLAY_LEN,
-                PI_WR_LEN,
-            ));
+            // Fill [0x8000_1c00, 0x8000_2410) contiguously via PI DMA from ROM 0x1000,
+            // then patch crossing entry (0x8000_1c00 -> j 0x8000_2404) and return tail.
+            boot.extend(pi_transfer(CROSS_PA, 0x1000_1000, CROSS_LEN, PI_WR_LEN));
             boot.extend_from_slice(&[
-                0x0c00_0500, // jal   0x8000_1400
+                0x3c08_8000, // lui   $t0, 0x8000
+                0x3c09_0800, // lui   $t1, 0x0800
+                0x3529_0901, // ori   $t1, $t1, 0x0901 (`j 0x8000_2404`)
+                0xad09_1c00, // sw    $t1, 0x1c00($t0)
+                0xad00_1c04, // sw    $zero, 0x1c04($t0) (`nop`)
+                0x3c09_2402, // lui   $t1, 0x2402
+                0x3529_0055, // ori   $t1, $t1, 0x0055 (`addiu $v0, $zero, 0x55`)
+                0xad09_2404, // sw    $t1, 0x2404($t0)
+                0x3c09_03e0, // lui   $t1, 0x03e0
+                0x3529_0008, // ori   $t1, $t1, 0x0008 (`jr $ra`)
+                0xad09_2408, // sw    $t1, 0x2408($t0)
+                0xad00_240c, // sw    $zero, 0x240c($t0) (`nop`)
+                0x0c00_0700, // jal   0x8000_1c00
                 0x0000_0000, // nop
                 0x0200_f825, // or    $ra, $s0, $zero
                 0x03e0_0008, // jr    $ra
                 0x0000_0000, // nop
             ]);
-            let mut raw = vec![0u8; 0x6000];
+            let mut raw = vec![0u8; 0x3000];
             put_u32(&mut raw, 0x00, 0x8037_1240);
             put_u32(&mut raw, 0x08, BOOT_START);
             for (idx, &w) in boot.iter().enumerate() {
                 put_u32(&mut raw, 0x1000 + idx * 4, w);
             }
-            // Crossing overlay: 0x8000_1400 jumps to 0x8000_2404 (past boot_va_end) and returns.
-            put_u32(&mut raw, OVERLAY_ROM as usize, 0x0800_0901); // j 0x8000_2404
-            put_u32(&mut raw, OVERLAY_ROM as usize + 4, 0x0000_0000); // nop
-            put_u32(&mut raw, OVERLAY_ROM as usize + 0x1004, 0x2402_0055); // addiu $v0, $zero, 0x55
-            put_u32(&mut raw, OVERLAY_ROM as usize + 0x1008, 0x03e0_0008); // jr $ra
-            put_u32(&mut raw, OVERLAY_ROM as usize + 0x100c, 0x0000_0000); // nop
 
             let rom = normalize(&raw).unwrap();
+            let (actual_boot_va, _, actual_boot_len) = resolve_initial_boot_geometry(&rom).unwrap();
+            let actual_boot_end = actual_boot_va + actual_boot_len;
+            assert_eq!(actual_boot_end, BOOT_END);
+
             let receipt = run_deterministic_boot_capture(
                 &rom,
                 BootCaptureConfigV1::stop_at_first_launch(4_096),
             )
-            .expect("crossing in-boot-shadow overlay with nonzero leading data must capture");
+            .expect("genuine crossing in-boot-shadow overlay must capture");
             assert_eq!(receipt.banks.len(), 1);
-            assert_eq!(receipt.banks[0].va_start, OVERLAY_VA);
-            assert_eq!(receipt.banks[0].va_end, OVERLAY_VA + OVERLAY_LEN);
+            assert_eq!(receipt.banks[0].va_start, CROSS_VA);
+            assert_eq!(receipt.banks[0].va_end, CROSS_VA + CROSS_LEN);
+            assert!(receipt.banks[0].va_start < actual_boot_end);
+            assert!(actual_boot_end < receipt.banks[0].va_end);
 
             let mut facts = make_boot_facts(None);
             let admission = admit_boot_capture_receipt_reconciled(&rom, &mut facts, &receipt)
-                .expect("crossing in-boot-shadow overlay must admit cleanly");
-            assert_eq!(admission.boot_trim_va_end, Some(OVERLAY_VA));
+                .expect("genuine crossing in-boot-shadow overlay must admit cleanly");
+            assert_eq!(admission.boot_trim_va_end, Some(CROSS_VA));
             assert!(admission.requires_guarded_catalog);
             assert_eq!(admission.admitted_banks.len(), 1);
+
+            // 1b. Superseded-generation crossing counterpart: boot runs gen-0
+            //     crossing overlay [0x8000_1c00, 0x8000_2410), then overwrites
+            //     0x8000_2404 (past `boot_va_end`) with gen-1 instructions and
+            //     re-executes 0x8000_1c00. Both superseded gen-0 and live gen-1
+            //     must trim leading [0x8000_1bf0, 0x8000_1c00), genuinely cross
+            //     `actual_boot_end`, and admit cleanly.
+            let mut boot_sup = boot[..boot.len() - 3].to_vec();
+            boot_sup.extend_from_slice(&[
+                0x3c08_8000, // lui   $t0, 0x8000
+                0x3c09_2402, // lui   $t1, 0x2402
+                0x3529_0066, // ori   $t1, $t1, 0x0066 (`addiu $v0, $zero, 0x66`)
+                0xad09_2404, // sw    $t1, 0x2404($t0) (supersedes gen-0!)
+                0x0c00_0700, // jal   0x8000_1c00 (runs gen-1!)
+                0x0000_0000, // nop
+                0x0200_f825, // or    $ra, $s0, $zero
+                0x03e0_0008, // jr    $ra
+                0x0000_0000, // nop
+            ]);
+            let mut raw_sup = vec![0u8; 0x3000];
+            put_u32(&mut raw_sup, 0x00, 0x8037_1240);
+            put_u32(&mut raw_sup, 0x08, BOOT_START);
+            for (idx, &w) in boot_sup.iter().enumerate() {
+                put_u32(&mut raw_sup, 0x1000 + idx * 4, w);
+            }
+            let rom_sup = normalize(&raw_sup).unwrap();
+            assert_eq!(
+                resolve_initial_boot_geometry(&rom_sup).unwrap(),
+                (BOOT_START, BOOT_START & 0x1fff_ffff, BOOT_LEN)
+            );
+            let sup_receipt = run_deterministic_boot_capture(
+                &rom_sup,
+                BootCaptureConfigV1::stop_at_first_launch(4_096),
+            )
+            .expect("superseded crossing in-boot-shadow overlay must capture");
+            assert_eq!(sup_receipt.superseded_banks, 1);
+            assert_eq!(sup_receipt.banks.len(), 2);
+            for bank in &sup_receipt.banks {
+                assert_eq!(bank.va_start, CROSS_VA);
+                assert_eq!(bank.va_end, CROSS_VA + CROSS_LEN);
+                assert!(bank.va_start < actual_boot_end && actual_boot_end < bank.va_end);
+            }
+            let mut sup_facts = make_boot_facts(None);
+            let sup_admission =
+                admit_boot_capture_receipt_reconciled(&rom_sup, &mut sup_facts, &sup_receipt)
+                    .expect("superseded crossing in-boot-shadow overlay must admit cleanly");
+            assert_eq!(sup_admission.boot_trim_va_end, Some(CROSS_VA));
+            assert!(sup_admission.requires_guarded_catalog);
+            assert_eq!(sup_admission.admitted_banks.len(), 2);
         }
 
         // 2. Wholly-contained-within-boot geometry + nonzero leading data +
@@ -11703,6 +11981,211 @@ mod tests {
             );
             assert_eq!(facts.facts().len(), facts_before);
             assert_eq!(facts.proven_bank_images(), banks_before);
+        }
+
+        // 3e. Negative controls (B1): leading trim MUST NOT hide overwritten
+        //     resident code — both for a proven resident entry and for an
+        //     untaken resident branch target at 0x8000_13f0, across BOTH live
+        //     and superseded banks.
+        {
+            const OVERWRITTEN_RESIDENT_VA: u32 = 0x8000_13f0;
+            const OVERLAY_ROM: u32 = 0x4000;
+
+            // (i) Proven resident entry at 0x8000_13f0 overwritten before
+            //     overlay entry at 0x8000_1400.
+            let mut boot_proven = vec![
+                0x03e0_8025u32, // or  $s0, $ra, $zero
+                0x3c08_8000,    // lui $t0, 0x8000
+                0x3c09_dead,    // lui $t1, 0xdead
+                0x3529_beef,    // ori $t1, $t1, 0xbeef
+                0xad09_13f0,    // sw  $t1, 0x13f0($t0) (overwrites resident 0x8000_13f0!)
+                0xad09_13f4,    // sw  $t1, 0x13f4($t0)
+                0xad09_13f8,    // sw  $t1, 0x13f8($t0)
+                0xad09_13fc,    // sw  $t1, 0x13fc($t0)
+            ];
+            boot_proven.extend(pi_transfer(OVERLAY_PA, 0x1000_0000 | OVERLAY_ROM, 16, PI_WR_LEN));
+            boot_proven.extend_from_slice(&[
+                0x0c00_0500, // jal 0x8000_1400
+                0x0000_0000, // nop
+                0x0200_f825, // or  $ra, $s0, $zero
+                0x03e0_0008, // jr  $ra
+                0x0000_0000, // nop
+            ]);
+            let mut raw_proven = vec![0u8; 0x5000];
+            put_u32(&mut raw_proven, 0x00, 0x8037_1240);
+            put_u32(&mut raw_proven, 0x08, BOOT_START);
+            for (idx, &w) in boot_proven.iter().enumerate() {
+                put_u32(&mut raw_proven, 0x1000 + idx * 4, w);
+            }
+            put_u32(
+                &mut raw_proven,
+                0x1000 + (OVERWRITTEN_RESIDENT_VA - BOOT_START) as usize,
+                0x03e0_0008, // resident `jr $ra` at 0x8000_13f0
+            );
+            put_u32(&mut raw_proven, OVERLAY_ROM as usize, 0x2402_0077);
+            put_u32(&mut raw_proven, OVERLAY_ROM as usize + 4, 0x03e0_0008);
+            let rom_proven = normalize(&raw_proven).unwrap();
+            let receipt_proven = run_deterministic_boot_capture(
+                &rom_proven,
+                BootCaptureConfigV1::stop_at_first_launch(4_096),
+            )
+            .expect("capture trims [0x8000_13f0, 0x8000_1400) before admission");
+            assert_eq!(receipt_proven.banks[0].va_start, OVERLAY_VA);
+
+            let mut facts_proven = make_boot_facts(Some(OVERWRITTEN_RESIDENT_VA));
+            let facts_before = facts_proven.facts().len();
+            let banks_before = facts_proven.proven_bank_images();
+            let err_proven =
+                admit_boot_capture_receipt_reconciled(&rom_proven, &mut facts_proven, &receipt_proven)
+                    .unwrap_err();
+            assert!(
+                matches!(
+                    err_proven,
+                    BootCaptureError::GenerationalBootPhysicalAlias {
+                        trim_refusal: Some(BootTailTrimRefusal::OverwrittenResidentPrefixWord {
+                            va: OVERWRITTEN_RESIDENT_VA
+                        }),
+                        ..
+                    }
+                ),
+                "trimmed overwrite of proven resident entry must fail closed, got {err_proven:?}"
+            );
+            assert_eq!(facts_proven.facts().len(), facts_before);
+            assert_eq!(facts_proven.proven_bank_images(), banks_before);
+
+            // (ii) Untaken resident branch target at 0x8000_13f0 overwritten
+            //      before overlay at 0x8000_1400.
+            //      At 0x8000_0404: `bne $a0, $zero, +0x3fa` -> target = 0x8000_0408 + 0x0fe8 = 0x8000_13f0
+            //      ($a0 == 0 at boot so branch is untaken at capture time).
+            let mut boot_branch = vec![
+                0x03e0_8025u32, // 0x8000_0400: or  $s0, $ra, $zero
+                0x1480_03fa,    // 0x8000_0404: bne $a0, $zero, 0x8000_13f0 (untaken!)
+                0x0000_0000,    // 0x8000_0408: nop
+                0x3c08_8000,    // lui $t0, 0x8000
+                0x3c09_dead,    // lui $t1, 0xdead
+                0x3529_beef,    // ori $t1, $t1, 0xbeef
+                0xad09_13f0,    // sw  $t1, 0x13f0($t0) (overwrites untaken branch target!)
+                0xad09_13f4,    // sw  $t1, 0x13f4($t0)
+                0xad09_13f8,    // sw  $t1, 0x13f8($t0)
+                0xad09_13fc,    // sw  $t1, 0x13fc($t0)
+            ];
+            boot_branch.extend(pi_transfer(OVERLAY_PA, 0x1000_0000 | OVERLAY_ROM, 16, PI_WR_LEN));
+            boot_branch.extend_from_slice(&[
+                0x0c00_0500, // jal 0x8000_1400
+                0x0000_0000, // nop
+                0x0200_f825, // or  $ra, $s0, $zero
+                0x03e0_0008, // jr  $ra
+                0x0000_0000, // nop
+            ]);
+            let mut raw_branch = vec![0u8; 0x5000];
+            put_u32(&mut raw_branch, 0x00, 0x8037_1240);
+            put_u32(&mut raw_branch, 0x08, BOOT_START);
+            for (idx, &w) in boot_branch.iter().enumerate() {
+                put_u32(&mut raw_branch, 0x1000 + idx * 4, w);
+            }
+            put_u32(
+                &mut raw_branch,
+                0x1000 + (OVERWRITTEN_RESIDENT_VA - BOOT_START) as usize,
+                0x03e0_0008, // resident `jr $ra` at 0x8000_13f0
+            );
+            put_u32(&mut raw_branch, OVERLAY_ROM as usize, 0x2402_0077);
+            put_u32(&mut raw_branch, OVERLAY_ROM as usize + 4, 0x03e0_0008);
+            let rom_branch = normalize(&raw_branch).unwrap();
+            let receipt_branch = run_deterministic_boot_capture(
+                &rom_branch,
+                BootCaptureConfigV1::stop_at_first_launch(4_096),
+            )
+            .expect("capture trims overwritten untaken branch prefix");
+            assert_eq!(receipt_branch.banks[0].va_start, OVERLAY_VA);
+
+            let mut facts_branch = make_boot_facts(None);
+            let facts_before = facts_branch.facts().len();
+            let banks_before = facts_branch.proven_bank_images();
+            let err_branch =
+                admit_boot_capture_receipt_reconciled(&rom_branch, &mut facts_branch, &receipt_branch)
+                    .unwrap_err();
+            assert!(
+                matches!(
+                    err_branch,
+                    BootCaptureError::GenerationalBootPhysicalAlias {
+                        trim_refusal: Some(BootTailTrimRefusal::OverwrittenResidentPrefixWord {
+                            va: OVERWRITTEN_RESIDENT_VA
+                        }),
+                        ..
+                    }
+                ),
+                "trimmed overwrite of untaken resident branch target must fail closed, got {err_branch:?}"
+            );
+            assert_eq!(facts_branch.facts().len(), facts_before);
+            assert_eq!(facts_branch.proven_bank_images(), banks_before);
+
+            // (iii) Superseded-bank variant: overwrite 0x8000_13f0 before gen-0
+            //       runs, then restore 0x8000_13f0 to cold bytes (`jr $ra; nop`)
+            //       and replace 0x8000_1400 with gen-1 so ONLY the superseded
+            //       gen-0 trim saw the overwrite. Admission MUST still fail
+            //       closed with OverwrittenResidentPrefixWord and zero facts.
+            let mut boot_sup_ov = boot_branch[..boot_branch.len() - 3].to_vec();
+            boot_sup_ov.extend_from_slice(&[
+                0x3c08_8000, // lui $t0, 0x8000
+                0x3c09_03e0, // lui $t1, 0x03e0
+                0x3529_0008, // ori $t1, $t1, 0x0008 (`jr $ra`)
+                0xad09_13f0, // sw  $t1, 0x13f0($t0) (restores cold word before gen-1!)
+                0xad00_13f4, // sw  $zero, 0x13f4($t0)
+                0xad00_13f8, // sw  $zero, 0x13f8($t0)
+                0xad00_13fc, // sw  $zero, 0x13fc($t0)
+                0x3c09_2402, // lui $t1, 0x2402
+                0x3529_0088, // ori $t1, $t1, 0x0088 (`addiu $v0, $zero, 0x88`)
+                0xad09_1400, // sw  $t1, 0x1400($t0) (supersedes gen-0!)
+                0x0c00_0500, // jal 0x8000_1400 (runs gen-1!)
+                0x0000_0000, // nop
+                0x0200_f825, // or  $ra, $s0, $zero
+                0x03e0_0008, // jr  $ra
+                0x0000_0000, // nop
+            ]);
+            let mut raw_sup_ov = vec![0u8; 0x5000];
+            put_u32(&mut raw_sup_ov, 0x00, 0x8037_1240);
+            put_u32(&mut raw_sup_ov, 0x08, BOOT_START);
+            for (idx, &w) in boot_sup_ov.iter().enumerate() {
+                put_u32(&mut raw_sup_ov, 0x1000 + idx * 4, w);
+            }
+            put_u32(
+                &mut raw_sup_ov,
+                0x1000 + (OVERWRITTEN_RESIDENT_VA - BOOT_START) as usize,
+                0x03e0_0008,
+            );
+            put_u32(&mut raw_sup_ov, OVERLAY_ROM as usize, 0x2402_0077);
+            put_u32(&mut raw_sup_ov, OVERLAY_ROM as usize + 4, 0x03e0_0008);
+            let rom_sup_ov = normalize(&raw_sup_ov).unwrap();
+            let receipt_sup_ov = run_deterministic_boot_capture(
+                &rom_sup_ov,
+                BootCaptureConfigV1::stop_at_first_launch(4_096),
+            )
+            .expect("superseded variant captures both generations");
+            assert_eq!(receipt_sup_ov.superseded_banks, 1);
+
+            let mut facts_sup_ov = make_boot_facts(None);
+            let facts_before = facts_sup_ov.facts().len();
+            let banks_before = facts_sup_ov.proven_bank_images();
+            let err_sup_ov = admit_boot_capture_receipt_reconciled(
+                &rom_sup_ov,
+                &mut facts_sup_ov,
+                &receipt_sup_ov,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err_sup_ov,
+                    BootCaptureError::GenerationalBootPhysicalAlias {
+                        trim_refusal: Some(BootTailTrimRefusal::OverwrittenResidentPrefixWord {
+                            va: OVERWRITTEN_RESIDENT_VA
+                        }),
+                        ..
+                    }
+                ),
+                "superseded trimmed overwrite of resident branch target must fail closed, got {err_sup_ov:?}"
+            );
+            assert_eq!(facts_sup_ov.facts().len(), facts_before);
+            assert_eq!(facts_sup_ov.proven_bank_images(), banks_before);
         }
     }
 

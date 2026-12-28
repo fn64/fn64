@@ -274,9 +274,12 @@ pub(super) fn verify_contrast_and_collect_diffs(
     accumulated_diffs: &mut BTreeMap<String, BTreeSet<u32>>,
     first_diff_vary: &mut BTreeMap<String, Unestablished>,
 ) -> Result<(), BootCaptureError> {
-    // Fast path: raw byte-identical banks and superseded count.
+    // Fast path: raw byte-identical banks, identical superseded count, AND
+    // identical per-bank executed VAs (so a save/fill-dependent branch inside
+    // an identical bank cannot bypass contrast verification).
     if contrast.snapshot.banks == canonical.snapshot.banks
         && contrast.snapshot.superseded_banks == canonical.snapshot.superseded_banks
+        && contrast.executed_vas_by_bank == canonical.executed_vas_by_bank
     {
         return Ok(());
     }
