@@ -42,7 +42,7 @@ use aws_lc_rs::agreement::{EphemeralPrivateKey, UnparsedPublicKey, X25519, agree
 use aws_lc_rs::hkdf::{HKDF_SHA256, KeyType, Salt};
 use aws_lc_rs::rand::SystemRandom;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Disjoint from plaintext `FN6R\x01`: plaintext frames are rejected fail-closed.
@@ -212,7 +212,7 @@ pub struct RoomCipher {
     e2ee_secret: Option<[u8; KEY_LEN]>,
     role: Role,
     current: Option<EpochKeys>,
-    previous: Option<PreviousEpoch>,
+    previous: VecDeque<PreviousEpoch>,
     outbound_counter: u64,
 }
 
@@ -237,7 +237,7 @@ impl RoomCipher {
                 pairwise: BTreeMap::new(),
             },
             current: Some(EpochKeys::new(1, room_key, allowed)),
-            previous: None,
+            previous: VecDeque::new(),
             outbound_counter: 0,
         })
     }
@@ -279,7 +279,7 @@ impl RoomCipher {
                 local_binding: None,
             },
             current: None,
-            previous: None,
+            previous: VecDeque::new(),
             outbound_counter: 0,
         };
         Ok((cipher, hello))
@@ -293,19 +293,24 @@ impl RoomCipher {
         self.current.as_ref().map(|e| e.epoch)
     }
 
-    /// Expire the previous-epoch grace window once [`PREVIOUS_EPOCH_GRACE`] has elapsed.
+    /// Expire previous epochs whose [`PREVIOUS_EPOCH_GRACE`] window has elapsed.
     pub fn expire_previous(&mut self, now: Instant) {
-        if self
-            .previous
-            .as_ref()
-            .is_some_and(|prev| now >= prev.expires_at)
-        {
-            self.previous = None;
+        self.previous.retain(|prev| now < prev.expires_at);
+    }
+
+    fn push_previous(&mut self, keys: EpochKeys, now: Instant) {
+        self.expire_previous(now);
+        self.previous.push_back(PreviousEpoch {
+            keys,
+            expires_at: now + PREVIOUS_EPOCH_GRACE,
+        });
+        while self.previous.len() > MAX_FUTURE_EPOCH_AHEAD as usize {
+            self.previous.pop_front();
         }
     }
 
     /// Remove a departed/kicked/banned peer's pairwise key and exclude it
-    /// immediately from BOTH `current` and `previous` epoch `allowed_senders`.
+    /// immediately from `current` and every retained `previous` epoch.
     /// Returns `true` if the peer had an active key or authorization entry.
     pub fn drop_peer(&mut self, peer: MemberId) -> bool {
         let mut removed = false;
@@ -316,7 +321,7 @@ impl RoomCipher {
             removed |= cur.allowed_senders.contains_key(&peer);
             cur.drop_peer(peer);
         }
-        if let Some(prev) = &mut self.previous {
+        for prev in &mut self.previous {
             removed |= prev.keys.allowed_senders.contains_key(&peer);
             prev.keys.drop_peer(peer);
         }
@@ -325,7 +330,10 @@ impl RoomCipher {
 
     /// Host-only: rotate the room key to `epoch + 1` (after a departure, kick,
     /// or ban) and return `(peer, rekey_packet)` frames for every remaining peer.
-    pub fn rotate_room_key(&mut self, now: Instant) -> Result<Vec<(MemberId, Vec<u8>)>, CryptoError> {
+    pub fn rotate_room_key(
+        &mut self,
+        now: Instant,
+    ) -> Result<Vec<(MemberId, Vec<u8>)>, CryptoError> {
         self.expire_previous(now);
         let Role::Host { pairwise } = &mut self.role else {
             return Err(CryptoError::UnexpectedHandshake(self.me));
@@ -344,10 +352,7 @@ impl RoomCipher {
             &next_allowed,
         )?;
 
-        self.previous = Some(PreviousEpoch {
-            keys: prev,
-            expires_at: now + PREVIOUS_EPOCH_GRACE,
-        });
+        self.push_previous(prev, now);
         self.current = Some(EpochKeys::new(next_epoch, next_key, next_allowed));
         self.outbound_counter = 0;
         Ok(packets)
@@ -529,10 +534,7 @@ impl RoomCipher {
             ),
         ));
 
-        self.previous = Some(PreviousEpoch {
-            keys: prev,
-            expires_at: now + PREVIOUS_EPOCH_GRACE,
-        });
+        self.push_previous(prev, now);
         self.current = Some(EpochKeys::new(next_epoch, next_room_key, next_allowed));
         self.outbound_counter = 0;
 
@@ -613,7 +615,7 @@ impl RoomCipher {
             next_rekey_seq: 1,
         });
         *local_binding = Some(expected_binding);
-        self.previous = None;
+        self.previous.clear();
         self.current = Some(EpochKeys::new(epoch, room_key, allowed_senders));
         self.outbound_counter = 0;
         Ok(CryptoEvent::KeyEstablished)
@@ -663,16 +665,16 @@ impl RoomCipher {
         link.next_rekey_seq = rekey_seq
             .checked_add(1)
             .ok_or(CryptoError::CounterExhausted)?;
-        self.previous = self.current.take().map(|mut prev| {
-            // Immediately drop any evicted/departed peers from the previous
-            // epoch's allowed_senders so they cannot inject old-epoch frames
-            // during the 5-second grace window.
+        // Immediately drop any evicted/departed peers from every retained
+        // previous epoch's allowed_senders so they cannot inject old-epoch
+        // frames during the 5-second grace window.
+        for retained in &mut self.previous {
+            retained.keys.retain_senders(&next_allowed);
+        }
+        if let Some(mut prev) = self.current.take() {
             prev.retain_senders(&next_allowed);
-            PreviousEpoch {
-                keys: prev,
-                expires_at: now + PREVIOUS_EPOCH_GRACE,
-            }
-        });
+            self.push_previous(prev, now);
+        }
         self.current = Some(EpochKeys::new(epoch, next_key, next_allowed));
         self.outbound_counter = 0;
         Ok(CryptoEvent::Rekeyed { epoch })
@@ -702,18 +704,21 @@ impl RoomCipher {
         let ciphertext = &body[12..];
 
         let is_guest = matches!(self.role, Role::Guest { .. });
-        let epoch_keys = match (&mut self.current, &mut self.previous) {
-            (Some(cur), _) if cur.epoch == epoch => cur,
-            (_, Some(prev)) if prev.keys.epoch == epoch => &mut prev.keys,
-            (Some(cur), _)
-                if is_guest
-                    && epoch > cur.epoch
-                    && epoch <= cur.epoch.saturating_add(MAX_FUTURE_EPOCH_AHEAD) =>
-            {
-                return Err(CryptoError::FutureEpoch(epoch));
-            }
-            (None, None) => return Err(CryptoError::NotEstablished),
-            _ => return Err(CryptoError::UnknownEpoch(epoch)),
+        let epoch_keys = if let Some(cur) = self.current.as_mut().filter(|c| c.epoch == epoch) {
+            cur
+        } else if let Some(prev) = self.previous.iter_mut().find(|p| p.keys.epoch == epoch) {
+            &mut prev.keys
+        } else if is_guest
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|cur| epoch > cur.epoch && epoch <= cur.epoch.saturating_add(MAX_FUTURE_EPOCH_AHEAD))
+        {
+            return Err(CryptoError::FutureEpoch(epoch));
+        } else if self.current.is_none() && self.previous.is_empty() {
+            return Err(CryptoError::NotEstablished);
+        } else {
+            return Err(CryptoError::UnknownEpoch(epoch));
         };
 
         let last = epoch_keys.last_counter.get(&from).copied().unwrap_or(0);
@@ -1259,62 +1264,148 @@ mod tests {
     fn active_relay_mitm_without_e2ee_secret_cannot_decrypt_or_forge_private_room() {
         let now = Instant::now();
         let psk = [0x9E; 32];
-        let mut real_host = RoomCipher::new_host(
-            "MITM23".into(),
-            Some("relay-known-join-key".into()),
-            Some(psk),
-        )
-        .unwrap();
-        let (mut real_guest, guest_hello) = RoomCipher::new_guest(
-            MemberId(1),
-            "MITM23".into(),
-            Some("relay-known-join-key".into()),
-            Some(psk),
-        )
-        .unwrap();
+        let wrong_psk = [0x9F; 32];
 
-        // Malicious relay knows `room_code` and `join_key`, intercepts Guest's
-        // KeyHello, and impersonates the host with its own X25519 keypair but
-        // without the out-of-band `e2ee_secret` fragment.
-        let mut mitm_relay_as_host = RoomCipher::new_host(
-            "MITM23".into(),
-            Some("relay-known-join-key".into()),
-            None,
-        )
-        .unwrap();
-        let CryptoEvent::SendHandshakes(forged_packets) = mitm_relay_as_host
-            .receive(MemberId(1), &guest_hello, now)
-            .unwrap()
-        else {
-            panic!();
-        };
-        // Real guest rejects the MITM relay's forged KeyGrant fail-closed!
-        assert_eq!(
-            real_guest.receive(MemberId::HOST, &forged_packets[0].1, now),
-            Err(CryptoError::AuthenticationFailed)
-        );
-        assert!(!real_guest.is_established());
+        // Test both absent PSK (None) AND a wrong non-None PSK (Some(wrong_psk))
+        // in both directions so removing the PSK bytes from HKDF IKM would fail.
+        for (idx, attacker_psk) in [None, Some(wrong_psk)].into_iter().enumerate() {
+            let mut real_host = RoomCipher::new_host(
+                "MITM23".into(),
+                Some("relay-known-join-key".into()),
+                Some(psk),
+            )
+            .unwrap();
+            let (mut real_guest, guest_hello) = RoomCipher::new_guest(
+                MemberId(1),
+                "MITM23".into(),
+                Some("relay-known-join-key".into()),
+                Some(psk),
+            )
+            .unwrap();
 
-        // Likewise, a MITM relay impersonating the guest (knowing room_code + join_key
-        // but not e2ee_secret) cannot unwrap the real host's KeyGrant or decrypt frames.
-        let (mut mitm_relay_as_guest, mitm_hello) = RoomCipher::new_guest(
+            // Malicious relay knows `room_code` and `join_key`, intercepts Guest's
+            // KeyHello, and impersonates the host with its own X25519 keypair.
+            let mut mitm_relay_as_host = RoomCipher::new_host(
+                "MITM23".into(),
+                Some("relay-known-join-key".into()),
+                attacker_psk,
+            )
+            .unwrap();
+            let CryptoEvent::SendHandshakes(forged_packets) = mitm_relay_as_host
+                .receive(MemberId(1), &guest_hello, now)
+                .unwrap()
+            else {
+                panic!();
+            };
+            assert_eq!(
+                real_guest.receive(MemberId::HOST, &forged_packets[0].1, now),
+                Err(CryptoError::AuthenticationFailed),
+                "guest accepted forged host KeyGrant for case {idx}"
+            );
+            assert!(!real_guest.is_established());
+
+            // Likewise, a MITM relay impersonating the guest (knowing room_code + join_key)
+            // cannot unwrap the real host's KeyGrant or decrypt frames.
+            let (mut mitm_relay_as_guest, mitm_hello) = RoomCipher::new_guest(
+                MemberId(2),
+                "MITM23".into(),
+                Some("relay-known-join-key".into()),
+                attacker_psk,
+            )
+            .unwrap();
+            let CryptoEvent::SendHandshakes(host_packets) = real_host
+                .receive(MemberId(2), &mitm_hello, now)
+                .unwrap()
+            else {
+                panic!();
+            };
+            assert_eq!(
+                mitm_relay_as_guest.receive(MemberId::HOST, &host_packets[0].1, now),
+                Err(CryptoError::AuthenticationFailed),
+                "attacker unwrapped host KeyGrant for case {idx}"
+            );
+            assert!(!mitm_relay_as_guest.is_established());
+        }
+    }
+
+    #[test]
+    fn back_to_back_rotations_retain_bounded_previous_epochs_and_exclude_kicked_peer() {
+        let t0 = Instant::now();
+        let mut host = RoomCipher::new_host("B2B234".into(), None, None).unwrap();
+        let mut g1 = join_guest(&mut host, &mut [], MemberId(1), "B2B234", None, None, t0);
+        let mut g2 = join_guest(
+            &mut host,
+            &mut [(MemberId(1), &mut g1)],
             MemberId(2),
-            "MITM23".into(),
-            Some("relay-known-join-key".into()),
+            "B2B234",
             None,
-        )
-        .unwrap();
-        let CryptoEvent::SendHandshakes(host_packets) = real_host
-            .receive(MemberId(2), &mitm_hello, now)
-            .unwrap()
-        else {
-            panic!();
-        };
-        assert_eq!(
-            mitm_relay_as_guest.receive(MemberId::HOST, &host_packets[0].1, now),
-            Err(CryptoError::AuthenticationFailed)
+            None,
+            t0,
         );
-        assert!(!mitm_relay_as_guest.is_established());
+        let epoch_e = host.current_epoch().unwrap();
+
+        // Both Guest 1 and Guest 2 seal frames at epoch E.
+        let g1_epoch_e = g1.seal(b"kicked-epoch-e", t0).unwrap();
+        let g2_epoch_e_1 = g2.seal(b"survivor-epoch-e-1", t0).unwrap();
+        let g2_epoch_e_2 = g2.seal(b"survivor-epoch-e-2", t0).unwrap();
+
+        // Rotation 1 (E -> E+1): Guest 3 joins.
+        let mut g3 = join_guest(
+            &mut host,
+            &mut [(MemberId(1), &mut g1), (MemberId(2), &mut g2)],
+            MemberId(3),
+            "B2B234",
+            None,
+            None,
+            t0 + Duration::from_millis(200),
+        );
+        assert_eq!(host.current_epoch(), Some(epoch_e + 1));
+
+        // Rotation 2 (E+1 -> E+2): Host immediately kicks Guest 1!
+        let t_kick = t0 + Duration::from_millis(400);
+        assert!(host.drop_peer(MemberId(1)));
+        let rekeys = host.rotate_room_key(t_kick).unwrap();
+        assert_eq!(host.current_epoch(), Some(epoch_e + 2));
+        for (to, bytes) in rekeys {
+            match to {
+                MemberId(2) => assert!(matches!(
+                    g2.receive(MemberId::HOST, &bytes, t_kick).unwrap(),
+                    CryptoEvent::Rekeyed { .. }
+                )),
+                MemberId(3) => assert!(matches!(
+                    g3.receive(MemberId::HOST, &bytes, t_kick).unwrap(),
+                    CryptoEvent::Rekeyed { .. }
+                )),
+                other => panic!("unexpected rekey recipient {other:?}"),
+            }
+        }
+
+        // Surviving Guest 2's in-flight epoch-E frame STILL decrypts on Host after two
+        // back-to-back rotations within the 5-second grace window!
+        assert_eq!(
+            host.receive(MemberId(2), &g2_epoch_e_1, t0 + Duration::from_secs(2))
+                .unwrap(),
+            CryptoEvent::Plaintext(b"survivor-epoch-e-1".to_vec())
+        );
+
+        // Kicked Guest 1's epoch-E frame is REJECTED with UnauthorizedSender on BOTH
+        // Host and Guest 2 across every retained previous epoch!
+        assert_eq!(
+            host.receive(MemberId(1), &g1_epoch_e, t0 + Duration::from_secs(2)),
+            Err(CryptoError::UnauthorizedSender(MemberId(1)))
+        );
+        assert_eq!(
+            g2.receive(MemberId(1), &g1_epoch_e, t0 + Duration::from_secs(2)),
+            Err(CryptoError::UnauthorizedSender(MemberId(1)))
+        );
+
+        // After PREVIOUS_EPOCH_GRACE (5s) from when epoch E was pushed (t0 + 200ms),
+        // epoch E expires and even surviving Guest 2's remaining epoch-E frame fails with UnknownEpoch.
+        let after_expiry = t0 + Duration::from_millis(200) + PREVIOUS_EPOCH_GRACE + Duration::from_millis(1);
+        assert_eq!(
+            host.receive(MemberId(2), &g2_epoch_e_2, after_expiry),
+            Err(CryptoError::UnknownEpoch(epoch_e))
+        );
     }
 
     #[test]
