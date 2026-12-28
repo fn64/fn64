@@ -104,7 +104,10 @@ pub struct LinkedRomResult {
 }
 
 /// Loud intake failure with actionable diagnostic text.
-#[derive(Debug, thiserror::Error)]
+///
+/// Implements [`fmt::Debug`] manually so [`Self::UnknownMagic`] never prints
+/// raw ROM or derived-image payload bytes in either `Display` or `Debug` logs.
+#[derive(thiserror::Error)]
 pub enum RomIntakeError {
     #[error("failed to read {}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
@@ -133,6 +136,55 @@ pub enum RomIntakeError {
     ManifestRejected(String),
     #[error("cached ROM {} failed integrity check: {reason}", path.display())]
     CachedRomCorrupt { path: PathBuf, reason: String },
+}
+
+impl fmt::Debug for RomIntakeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => f
+                .debug_struct("Io")
+                .field("path", path)
+                .field("source", source)
+                .finish(),
+            Self::NotRegularFile { path } => f
+                .debug_struct("NotRegularFile")
+                .field("path", path)
+                .finish(),
+            Self::ExceedsSizeLimit {
+                limit_bytes,
+                context,
+            } => f
+                .debug_struct("ExceedsSizeLimit")
+                .field("limit_bytes", limit_bytes)
+                .field("context", context)
+                .finish(),
+            Self::TooSmall { len } => f.debug_struct("TooSmall").field("len", len).finish(),
+            Self::NotWordAligned { len } => {
+                f.debug_struct("NotWordAligned").field("len", len).finish()
+            }
+            Self::UnknownMagic { .. } => f
+                .debug_struct("UnknownMagic")
+                .field("magic", &"<redacted>")
+                .finish(),
+            Self::ArchiveEmpty => f.write_str("ArchiveEmpty"),
+            Self::AmbiguousArchive { entries } => f
+                .debug_struct("AmbiguousArchive")
+                .field("entries", entries)
+                .finish(),
+            Self::ArchiveCorrupt(msg) => f.debug_tuple("ArchiveCorrupt").field(msg).finish(),
+            Self::UnsupportedArchiveFormat { format, hint } => f
+                .debug_struct("UnsupportedArchiveFormat")
+                .field("format", format)
+                .field("hint", hint)
+                .finish(),
+            Self::ManifestRejected(msg) => f.debug_tuple("ManifestRejected").field(msg).finish(),
+            Self::CachedRomCorrupt { path, reason } => f
+                .debug_struct("CachedRomCorrupt")
+                .field("path", path)
+                .field("reason", reason)
+                .finish(),
+        }
+    }
 }
 
 /// Normalize raw N64 ROM bytes (`.z64`, `.v64`, or `.n64`) to canonical

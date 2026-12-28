@@ -2565,3 +2565,49 @@ fn undo_ring_reload_from_disk_recovers_profiled_history_after_m1_rules_install()
         fn64_abi::memory_rules::clear_rule_group();
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn confined_states_lock_rejects_symlinked_states_rom_dir_and_undo_dir() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let child_root = tmp.path().join("child");
+    let states_dir = child_root.join("states");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&states_dir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let rom_sha = [0xAAu8; 32];
+    let rom_hex: String = rom_sha.iter().map(|b| format!("{b:02x}")).collect();
+
+    // 1. Symlinked `states/<D>/` must be rejected by `slots_confined`.
+    symlink(&outside, states_dir.join(&rom_hex)).unwrap();
+    let lock = StatesLock::acquire_confined(&child_root, &states_dir).unwrap();
+    assert!(
+        lock.slots_confined(rom_sha).is_err(),
+        "symlinked states/<D> must fail closed"
+    );
+    drop(lock);
+    std::fs::remove_file(states_dir.join(&rom_hex)).unwrap();
+
+    // 2. Real `states/<D>/` with symlinked `states/<D>/undo` must fail closed.
+    std::fs::create_dir_all(states_dir.join(&rom_hex)).unwrap();
+    symlink(&outside, states_dir.join(&rom_hex).join("undo")).unwrap();
+    let lock = StatesLock::acquire_confined(&child_root, &states_dir).unwrap();
+    assert!(
+        lock.slots_confined(rom_sha).is_err(),
+        "symlinked states/<D>/undo must fail closed"
+    );
+    drop(lock);
+    std::fs::remove_file(states_dir.join(&rom_hex).join("undo")).unwrap();
+
+    // 3. Clean real dirs succeed and write/read strictly inside pinned handles.
+    let lock = StatesLock::acquire_confined(&child_root, &states_dir).unwrap();
+    let slots = lock.slots_confined(rom_sha).unwrap();
+    slots.write(StateSlot::One, b"confined-slot-bytes").unwrap();
+    assert_eq!(slots.read(StateSlot::One).unwrap(), b"confined-slot-bytes");
+    let mut undo = slots.open_undo_ring();
+    undo.push(SlotMeta::default(), b"confined-undo-bytes").unwrap();
+    assert_eq!(undo.read_newest().unwrap().1, b"confined-undo-bytes");
+}

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::cartridge_file::destination;
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
-use crate::cartridge_file::{confined_destination, follow};
+use crate::cartridge_file::{follow, open_confined_saves_dir};
 #[cfg(any(fn64_game_linked, test))]
 use crate::save_file::{
     legacy_save_to_migrate, prepare_save_path, save_path_for_sha, SavePathOutcome,
@@ -135,7 +135,7 @@ impl SaveLock {
                 self.save = save;
                 return Ok(());
             }
-            let file = lock_by(&save, deadline, false)?;
+            let file = lock_by(&save, deadline)?;
             self.held.push((save, file));
         }
     }
@@ -148,19 +148,12 @@ impl SaveLock {
         patience: Duration,
     ) -> Result<(), SaveLockError> {
         let deadline = Instant::now() + patience;
-        let save = confined_destination(confined_root, path)?;
-        let lock_path = lock_file(&save);
-        if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(SaveLockError::Io(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "confined save lock file is a symlink or non-regular file",
-                )));
-            }
-        }
-        let file = lock_by(&save, deadline, true)?;
-        // Re-verify confinement while holding the lock.
-        let verified = confined_destination(confined_root, path)?;
+        let (saves_dir, save_name, save) = open_confined_saves_dir(confined_root, path)?;
+        let lock_name = format!("{save_name}.lock");
+        let file = saves_dir.open_or_create_lock(&lock_name)?;
+        wait_for_lock(&file, deadline)?;
+        // Re-verify confinement through a fresh pinned walk while holding the lock.
+        let (_, _, verified) = open_confined_saves_dir(confined_root, path)?;
         if verified != save {
             return Err(SaveLockError::Io(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -173,20 +166,21 @@ impl SaveLock {
     }
 }
 
-fn lock_by(save: &Path, deadline: Instant, no_follow: bool) -> Result<File, SaveLockError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    if no_follow {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(not(unix))]
-    let _ = no_follow;
-    let file = opts.open(lock_file(save))?;
+fn lock_by(save: &Path, deadline: Instant) -> Result<File, SaveLockError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_file(save))?;
+    wait_for_lock(&file, deadline)?;
+    Ok(file)
+}
+
+fn wait_for_lock(file: &File, deadline: Instant) -> Result<(), SaveLockError> {
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(()),
             Err(TryLockError::Error(error)) => return Err(error.into()),
             Err(TryLockError::WouldBlock) if Instant::now() >= deadline => {
                 return Err(SaveLockError::InUse)

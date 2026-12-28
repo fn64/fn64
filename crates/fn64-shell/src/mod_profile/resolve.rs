@@ -30,11 +30,11 @@ use fn64_ui::{
 use sha2::{Digest, Sha256};
 
 #[cfg(fn64_runtime_rom)]
-use super::manifest::load_manifest_file;
+use super::manifest::load_manifest_with_dir;
 use super::manifest::{
-    open_confined_rel_dir, parse_manifest_bytes, read_confined_rel_file_once, read_file_bounded,
-    ManifestError, ModProfileManifest, Permission, PinnedDirHandle, ProfileSettingValue, RelPath,
-    MAX_MANIFEST_BYTES,
+    open_confined_rel_dir_from, parse_manifest_bytes, read_confined_rel_file_once_from,
+    read_file_bounded, ManifestError, ModProfileManifest, Permission, PinnedDirHandle,
+    ProfileSettingValue, RelPath, MAX_MANIFEST_BYTES,
 };
 use super::preview::{ModProfilePackagePreview, ModProfilePatchPreview, ModProfilePreview};
 use super::receipt::{
@@ -616,6 +616,15 @@ pub fn materialize_approved_child_profile(
             resolved.child_profile_paths.states_dir(),
             resolved
                 .child_profile_paths
+                .states_dir()
+                .join(&derived_hex),
+            resolved
+                .child_profile_paths
+                .states_dir()
+                .join(&derived_hex)
+                .join("undo"),
+            resolved
+                .child_profile_paths
                 .config_dir()
                 .expect("isolated child profile has config dir")
                 .to_path_buf(),
@@ -666,21 +675,53 @@ pub fn materialize_approved_child_profile(
             path: root.join("saves"),
             detail: "existing child profile is missing required `saves/` directory".into(),
         })?;
-    for required_dir in ["states", "config"] {
-        let dir_path = root.join(required_dir);
-        child_handle
-            .open_subdir_component(required_dir, &dir_path.display().to_string())
+    let states_path = root.join("states");
+    let states_handle = child_handle
+        .open_subdir_component("states", &states_path.display().to_string())
+        .map_err(|e| ModProfileError::CorruptStoredArtifact {
+            path: states_path.clone(),
+            detail: e.to_string(),
+        })?
+        .ok_or_else(|| ModProfileError::CorruptStoredArtifact {
+            path: states_path.clone(),
+            detail: "existing child profile is missing required `states/` directory".into(),
+        })?;
+    // Verify `states/profile.lock` (if present), `states/<D>/`, and
+    // `states/<D>/undo/` through pinned handles so symlinks cannot escape.
+    let states_lock_path = states_path.join("profile.lock");
+    let _ = states_handle
+        .open_regular_file_component("profile.lock", &states_lock_path.display().to_string())
+        .map_err(|e| ModProfileError::CorruptStoredArtifact {
+            path: states_lock_path,
+            detail: e.to_string(),
+        })?;
+    let derived_states_path = states_path.join(&derived_hex);
+    if let Some(derived_states_handle) = states_handle
+        .open_subdir_component(&derived_hex, &derived_states_path.display().to_string())
+        .map_err(|e| ModProfileError::CorruptStoredArtifact {
+            path: derived_states_path.clone(),
+            detail: e.to_string(),
+        })?
+    {
+        let undo_path = derived_states_path.join("undo");
+        let _ = derived_states_handle
+            .open_subdir_component("undo", &undo_path.display().to_string())
             .map_err(|e| ModProfileError::CorruptStoredArtifact {
-                path: dir_path.clone(),
+                path: undo_path,
                 detail: e.to_string(),
-            })?
-            .ok_or_else(|| ModProfileError::CorruptStoredArtifact {
-                path: dir_path,
-                detail: format!(
-                    "existing child profile is missing required `{required_dir}/` directory"
-                ),
             })?;
     }
+    let config_path = root.join("config");
+    child_handle
+        .open_subdir_component("config", &config_path.display().to_string())
+        .map_err(|e| ModProfileError::CorruptStoredArtifact {
+            path: config_path.clone(),
+            detail: e.to_string(),
+        })?
+        .ok_or_else(|| ModProfileError::CorruptStoredArtifact {
+            path: config_path,
+            detail: "existing child profile is missing required `config/` directory".into(),
+        })?;
     let textures_handle = child_handle
         .open_subdir_component("textures", &root.join("textures").display().to_string())
         .map_err(|e| ModProfileError::CorruptStoredArtifact {
@@ -775,6 +816,10 @@ pub fn materialize_approved_child_profile(
 }
 
 /// Resolve a mod profile from disk using production `PreparedRom::discover`.
+///
+/// Opens ONE pinned directory handle for the manifest directory up front,
+/// reads the manifest through that same handle, and passes that same pinned
+/// handle to every patch, memory-rule, and texture-pack read.
 #[cfg(fn64_runtime_rom)]
 pub fn resolve_mod_profile(
     rom_path: &Path,
@@ -783,15 +828,11 @@ pub fn resolve_mod_profile(
     render_backend: RenderBackendKind,
     log_tag: Option<&'static str>,
 ) -> Result<ResolvedModProfile, ModProfileError> {
-    let manifest = load_manifest_file(profile_path)?;
-    let manifest_dir = profile_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let (manifest, manifest_dir_handle) = load_manifest_with_dir(profile_path)?;
     let source = ingest_rom_file(rom_path)?;
-    resolve_mod_profile_with(
+    resolve_mod_profile_with_handle(
         manifest,
-        manifest_dir,
+        &manifest_dir_handle,
         rom_path,
         profile_path,
         source,
@@ -886,6 +927,31 @@ pub fn resolve_mod_profile_with(
     render_backend: RenderBackendKind,
     discover: impl FnOnce(&NormalizedRomImage) -> Result<DiscoveredDerivedRom, ModProfileError>,
 ) -> Result<ResolvedModProfile, ModProfileError> {
+    let manifest_dir_handle =
+        PinnedDirHandle::open_root(manifest_dir, &manifest_dir.display().to_string())?;
+    resolve_mod_profile_with_handle(
+        manifest,
+        &manifest_dir_handle,
+        rom_path,
+        profile_path,
+        source,
+        outer_paths,
+        render_backend,
+        discover,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_mod_profile_with_handle(
+    manifest: ModProfileManifest,
+    manifest_dir_handle: &PinnedDirHandle,
+    rom_path: &Path,
+    profile_path: &Path,
+    source: NormalizedRomImage,
+    outer_paths: &ProfilePaths,
+    render_backend: RenderBackendKind,
+    discover: impl FnOnce(&NormalizedRomImage) -> Result<DiscoveredDerivedRom, ModProfileError>,
+) -> Result<ResolvedModProfile, ModProfileError> {
     // Mode check: if any package declares a texture pack, wgpu must be selected.
     let has_texture_pack = manifest.packages.iter().any(|p| p.texture_pack.is_some());
     if has_texture_pack && render_backend != RenderBackendKind::Wgpu {
@@ -927,8 +993,8 @@ pub fn resolve_mod_profile_with(
                 ));
             }
             let max_step_read = remaining_patch.min(MAX_PATCH_BYTES as u64) as usize;
-            let bytes = match read_confined_rel_file_once(manifest_dir, &patch.path, max_step_read)
-            {
+            let bytes =
+                match read_confined_rel_file_once_from(manifest_dir_handle, &patch.path, max_step_read) {
                 Ok(b) => b,
                 Err(ManifestError::LimitExceeded { .. })
                     if max_step_read < MAX_PATCH_BYTES =>
@@ -1063,8 +1129,8 @@ pub fn resolve_mod_profile_with(
     for (pkg_idx, pkg) in manifest.packages.iter().enumerate() {
         for (file_idx, rule_decl) in pkg.memory_rules.iter().enumerate() {
             pkg_required_perms[pkg_idx].insert(Permission::MemoryRead);
-            let bytes = read_confined_rel_file_once(
-                manifest_dir,
+            let bytes = read_confined_rel_file_once_from(
+                manifest_dir_handle,
                 &rule_decl.path,
                 MAX_RULE_FILE_BYTES as usize,
             )?;
@@ -1173,7 +1239,7 @@ pub fn resolve_mod_profile_with(
         };
         pkg_required_perms[pkg_idx].insert(Permission::TexturesPresent);
         let pack = resolve_strict_f1_pack(
-            manifest_dir,
+            manifest_dir_handle,
             pkg.id.as_str(),
             &pack_decl.path,
             pack_decl.tree_sha256,
@@ -1416,7 +1482,7 @@ fn validate_disjoint_writer_spans(rules: &[MemoryRule]) -> Result<(), ModProfile
 }
 
 fn resolve_strict_f1_pack(
-    manifest_dir: &Path,
+    manifest_dir_handle: &PinnedDirHandle,
     package_id: &str,
     rel: &RelPath,
     expected_tree_sha256: [u8; 32],
@@ -1428,9 +1494,9 @@ fn resolve_strict_f1_pack(
         detail,
     };
 
-    // Walk and pin the pack directory strictly through pinned directory handles,
-    // and enumerate at most MAX_PACK_FILES entries during the directory walk.
-    let pack_handle = open_confined_rel_dir(manifest_dir, rel)?;
+    // Walk and pin the pack directory strictly from the single pinned manifest
+    // directory handle, and enumerate at most MAX_PACK_FILES entries during walk.
+    let pack_handle = open_confined_rel_dir_from(manifest_dir_handle, rel)?;
     let entry_names = pack_handle
         .list_entries_bounded(rel.as_str(), MAX_PACK_FILES)
         .map_err(|e| err(e.to_string()))?;
@@ -1655,30 +1721,47 @@ fn create_dir_owner_only(dir: &Path) -> Result<(), ModProfileError> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::MetadataExt as _;
         fs::create_dir_all(dir).map_err(|source| ModProfileError::StorageIo {
             path: dir.to_path_buf(),
             source,
         })?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
-            ModProfileError::StorageIo {
-                path: dir.to_path_buf(),
-                source,
-            }
-        })?;
-        let handle = PinnedDirHandle::open_root(dir, &dir.display().to_string()).map_err(|e| {
+        // Open the pinned directory handle FIRST (`O_DIRECTORY | O_NOFOLLOW`),
+        // verify ownership via `fstat`, apply `fchmod(fd, 0o700)` on that exact
+        // handle, and re-verify owner-only `fstat` metadata — never chmodding by path.
+        let label = dir.display().to_string();
+        let handle = PinnedDirHandle::open_root(dir, &label).map_err(|e| {
             ModProfileError::CorruptStoredArtifact {
                 path: dir.to_path_buf(),
                 detail: e.to_string(),
             }
         })?;
-        let meta = handle
-            .metadata(&dir.display().to_string())
+        let pre_meta = handle
+            .metadata(&label)
             .map_err(|e| ModProfileError::CorruptStoredArtifact {
                 path: dir.to_path_buf(),
                 detail: e.to_string(),
             })?;
-        verify_owner_only_metadata(&meta, dir, "approval directory")?;
+        let euid = unsafe { libc::geteuid() };
+        if pre_meta.uid() != euid {
+            return Err(ModProfileError::CorruptStoredArtifact {
+                path: dir.to_path_buf(),
+                detail: "approval directory is not owned by the current user".into(),
+            });
+        }
+        handle
+            .fchmod_owner_only(&label)
+            .map_err(|e| ModProfileError::CorruptStoredArtifact {
+                path: dir.to_path_buf(),
+                detail: e.to_string(),
+            })?;
+        let post_meta = handle
+            .metadata(&label)
+            .map_err(|e| ModProfileError::CorruptStoredArtifact {
+                path: dir.to_path_buf(),
+                detail: e.to_string(),
+            })?;
+        verify_owner_only_metadata(&post_meta, dir, "approval directory")?;
         Ok(())
     }
 }

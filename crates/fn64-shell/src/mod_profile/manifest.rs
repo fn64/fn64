@@ -391,27 +391,28 @@ impl PinnedDirHandle {
         }
         #[cfg(not(unix))]
         {
-            let sym = fs::symlink_metadata(root_dir).map_err(|source| ManifestError::Confinement {
+            let _ = root_dir;
+            Err(ManifestError::Confinement {
                 path: label.to_owned(),
-                detail: format!("root directory inaccessible: {source}"),
-            })?;
-            #[cfg(windows)]
-            if is_reparse_point(&sym) {
-                return Err(ManifestError::Confinement {
-                    path: label.to_owned(),
-                    detail: "root directory is a reparse point (forbidden)".into(),
-                });
-            }
-            if sym.file_type().is_symlink() || !sym.file_type().is_dir() {
-                return Err(ManifestError::Confinement {
-                    path: label.to_owned(),
-                    detail: "root directory is not a real non-symlink directory".into(),
-                });
-            }
-            Ok(Self {
-                path: root_dir.to_path_buf(),
+                detail: "pinned handle-relative path confinement is unavailable on this platform"
+                    .into(),
             })
         }
+    }
+
+    /// Set owner-only directory permissions (`0700`) directly on this opened
+    /// directory file descriptor (`fchmod`), never by pathname.
+    #[cfg(unix)]
+    pub(crate) fn fchmod_owner_only(&self, label: &str) -> Result<(), ManifestError> {
+        use std::os::unix::io::AsRawFd as _;
+        let rc = unsafe { libc::fchmod(self.fd.as_raw_fd(), 0o700) };
+        if rc != 0 {
+            return Err(ManifestError::Io {
+                path: PathBuf::from(label),
+                source: io::Error::last_os_error(),
+            });
+        }
+        Ok(())
     }
 
     /// Return `fstat`-backed metadata for this pinned directory handle.
@@ -819,33 +820,40 @@ impl PinnedDirHandle {
     }
 }
 
-/// Walk `rel` beneath `root_dir` strictly through pinned directory handles and
-/// return the pinned handle of the target directory.
-pub(crate) fn open_confined_rel_dir(
-    root_dir: &Path,
+/// Walk `rel` beneath an already-pinned `root` directory handle and return the
+/// pinned handle of the target directory without reopening `root` by pathname.
+pub(crate) fn open_confined_rel_dir_from(
+    root: &PinnedDirHandle,
     rel: &RelPath,
 ) -> Result<PinnedDirHandle, ManifestError> {
-    let mut dir = PinnedDirHandle::open_root(root_dir, rel.as_str())?;
-    for comp in &rel.components {
+    let mut iter = rel.components.iter();
+    let first = iter.next().ok_or_else(|| ManifestError::Confinement {
+        path: rel.as_str().to_owned(),
+        detail: "empty relative path".into(),
+    })?;
+    let mut dir = root.open_subdir_exact(first, rel.as_str())?;
+    for comp in iter {
         dir = dir.open_subdir_exact(comp, rel.as_str())?;
     }
     Ok(dir)
 }
 
-/// Walk `rel` beneath `root_dir` strictly through pinned directory handles,
-/// open the target regular file through `openat(..., O_NOFOLLOW)`, and read at
-/// most `max_bytes` bytes once from that opened handle.
-pub(crate) fn read_confined_rel_file_once(
-    root_dir: &Path,
+/// Walk `rel` beneath an already-pinned `root` directory handle, open the
+/// target regular file through `openat(..., O_NOFOLLOW)`, and read at most
+/// `max_bytes` bytes once from that opened handle (never reopening `root` by path).
+pub(crate) fn read_confined_rel_file_once_from(
+    root: &PinnedDirHandle,
     rel: &RelPath,
     max_bytes: usize,
 ) -> Result<Vec<u8>, ManifestError> {
-    let mut dir = PinnedDirHandle::open_root(root_dir, rel.as_str())?;
+    let mut sub: Option<PinnedDirHandle> = None;
     let total = rel.components.len();
     for comp in &rel.components[..total - 1] {
-        dir = dir.open_subdir_exact(comp, rel.as_str())?;
+        let cur = sub.as_ref().unwrap_or(root);
+        sub = Some(cur.open_subdir_exact(comp, rel.as_str())?);
     }
-    let file = dir.open_regular_file_exact(&rel.components[total - 1], rel.as_str())?;
+    let parent = sub.as_ref().unwrap_or(root);
+    let file = parent.open_regular_file_exact(&rel.components[total - 1], rel.as_str())?;
     read_file_bounded(file, rel.as_str(), max_bytes)
 }
 
@@ -887,84 +895,6 @@ pub(crate) fn read_file_bounded(
         });
     }
     Ok(out)
-}
-
-/// Open a standalone regular file (such as the top-level profile manifest)
-/// without following a final symlink and read at most `max_bytes` bytes once.
-pub(crate) fn read_confined_file_once(
-    path: &Path,
-    label: &str,
-    max_bytes: usize,
-) -> Result<Vec<u8>, ManifestError> {
-    let file = open_regular_no_follow(path, label)?;
-    read_file_bounded(file, label, max_bytes)
-}
-
-fn open_regular_no_follow(path: &Path, label: &str) -> Result<File, ManifestError> {
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-            .map_err(|source| {
-                if source.raw_os_error() == Some(libc::ELOOP) {
-                    ManifestError::Confinement {
-                        path: label.to_owned(),
-                        detail: "target is a symlink (forbidden)".into(),
-                    }
-                } else {
-                    ManifestError::Io {
-                        path: PathBuf::from(label),
-                        source,
-                    }
-                }
-            })?
-    };
-    #[cfg(not(unix))]
-    let file = {
-        let sym = fs::symlink_metadata(path).map_err(|source| ManifestError::Io {
-            path: PathBuf::from(label),
-            source,
-        })?;
-        #[cfg(windows)]
-        if is_reparse_point(&sym) {
-            return Err(ManifestError::Confinement {
-                path: label.to_owned(),
-                detail: "target is a reparse point (forbidden)".into(),
-            });
-        }
-        if sym.file_type().is_symlink() || !sym.file_type().is_file() {
-            return Err(ManifestError::Confinement {
-                path: label.to_owned(),
-                detail: "target is not a regular non-symlink file".into(),
-            });
-        }
-        File::open(path).map_err(|source| ManifestError::Io {
-            path: PathBuf::from(label),
-            source,
-        })?
-    };
-
-    let meta = file.metadata().map_err(|source| ManifestError::Io {
-        path: PathBuf::from(label),
-        source,
-    })?;
-    #[cfg(windows)]
-    if is_reparse_point(&meta) {
-        return Err(ManifestError::Confinement {
-            path: label.to_owned(),
-            detail: "opened handle is a reparse point".into(),
-        });
-    }
-    if !meta.file_type().is_file() {
-        return Err(ManifestError::Confinement {
-            path: label.to_owned(),
-            detail: "opened handle is not a regular file".into(),
-        });
-    }
-    Ok(file)
 }
 
 /// Strictly typed setting value parsed without implicit coercion.
@@ -1196,12 +1126,41 @@ fn check_toml_nesting(val: &toml::Value, depth: usize) -> Result<(), ManifestErr
     Ok(())
 }
 
-/// Read and strictly parse a mod-profile manifest from disk (bounded <= 256 KiB,
-/// non-blocking regular file, no symlink follow).
-pub fn load_manifest_file(path: &Path) -> Result<ModProfileManifest, ManifestError> {
+/// Open the manifest's parent directory ONCE as a pinned directory handle, read
+/// the manifest file itself through that same handle (`openat(..., O_NOFOLLOW)`),
+/// parse it, and return `(manifest, pinned_manifest_dir)` so every subsequent
+/// patch, rule, and texture-pack read resolves from the exact same pinned handle.
+pub(crate) fn load_manifest_with_dir(
+    path: &Path,
+) -> Result<(ModProfileManifest, PinnedDirHandle), ManifestError> {
     let label = path.display().to_string();
-    let bytes = read_confined_file_once(path, &label, MAX_MANIFEST_BYTES)?;
-    parse_manifest_bytes(&bytes)
+    let dir_path = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| ManifestError::Confinement {
+            path: label.clone(),
+            detail: "manifest path missing valid UTF-8 filename".into(),
+        })?;
+    let dir_handle = PinnedDirHandle::open_root(dir_path, &label)?;
+    let file = dir_handle
+        .open_regular_file_component(file_name, &label)?
+        .ok_or_else(|| ManifestError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::NotFound, "mod profile manifest not found"),
+        })?;
+    let bytes = read_file_bounded(file, &label, MAX_MANIFEST_BYTES)?;
+    let manifest = parse_manifest_bytes(&bytes)?;
+    Ok((manifest, dir_handle))
+}
+
+/// Read and strictly parse a mod-profile manifest from disk (bounded <= 256 KiB,
+/// non-blocking regular file opened through its pinned parent directory handle).
+pub fn load_manifest_file(path: &Path) -> Result<ModProfileManifest, ManifestError> {
+    load_manifest_with_dir(path).map(|(manifest, _)| manifest)
 }
 
 /// Strictly parse and validate a `fn64.mod-profile.v1` manifest from UTF-8 bytes.

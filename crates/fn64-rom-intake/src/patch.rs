@@ -1366,11 +1366,35 @@ mod tests {
             }
         ));
         let rendered = format!("{corrupt_err}");
-        // Diagnostics must never expose raw payload bytes from UnknownMagic.
-        assert!(
-            !rendered.contains("37") && !rendered.contains("80") && !rendered.contains("40"),
-            "diagnostic leaked raw magic bytes: {rendered}"
+        let rendered_dbg = format!("{corrupt_err:?}");
+        // Diagnostics must never expose raw payload bytes from UnknownMagic in Display OR Debug.
+        for forbidden in ["37", "80", "40", "12", "55", "128", "18"] {
+            assert!(
+                !rendered.contains(forbidden),
+                "Display diagnostic leaked raw magic byte token `{forbidden}`: {rendered}"
+            );
+            assert!(
+                !rendered_dbg.contains(forbidden),
+                "Debug diagnostic leaked raw magic byte token `{forbidden}`: {rendered_dbg}"
+            );
+        }
+        assert!(rendered_dbg.contains("<redacted>"), "{rendered_dbg}");
+
+        // Also test arbitrary non-N64 magic bytes [0x9B, 0xFE, 0x71, 0x5C] in Display & Debug.
+        let secret_magic = build_ips(
+            &[IpsRecord::Standard {
+                offset: 0,
+                data: &[0x9B, 0xFE, 0x71, 0x5C],
+            }],
+            None,
         );
+        let secret_err = apply_soft_patch_to_image(&source, &secret_magic).unwrap_err();
+        let secret_disp = format!("{secret_err}").to_ascii_lowercase();
+        let secret_dbg = format!("{secret_err:?}").to_ascii_lowercase();
+        for forbidden in ["9b", "fe", "71", "5c", "155", "254", "113", "92"] {
+            assert!(!secret_disp.contains(forbidden), "{secret_disp}");
+            assert!(!secret_dbg.contains(forbidden), "{secret_dbg}");
+        }
 
         // IPS truncation to non-4-byte-aligned size must fail revalidation.
         let unaligned = build_ips(&[], Some(4095));

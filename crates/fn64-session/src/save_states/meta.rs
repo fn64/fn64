@@ -400,10 +400,17 @@ pub(super) fn state_checksum(file: &[u8]) -> Option<[u8; 32]> {
 /// session payload. Legacy `fn64stat` files return their filesystem modified
 /// time with no thumbnail or play time.
 pub fn read_file_meta(rom_sha256: [u8; 32], path: &Path) -> Result<SlotMeta, StateFileError> {
-    let mut file = std::fs::File::open(path).map_err(|error| match error.kind() {
+    let file = std::fs::File::open(path).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => StateFileError::Empty,
         _ => error.into(),
     })?;
+    read_opened_file_meta(rom_sha256, file)
+}
+
+pub(super) fn read_opened_file_meta(
+    rom_sha256: [u8; 32],
+    mut file: std::fs::File,
+) -> Result<SlotMeta, StateFileError> {
     let fs_meta = file.metadata()?;
     let file_len = fs_meta.len();
     if file_len > MAX_FILE_BYTES {
@@ -482,10 +489,17 @@ pub(super) fn verify_file_integrity_and_meta(
     rom_sha256: [u8; 32],
     path: &Path,
 ) -> Result<(SlotMeta, [u8; 32]), StateFileError> {
-    let mut file = std::fs::File::open(path).map_err(|error| match error.kind() {
+    let file = std::fs::File::open(path).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => StateFileError::Empty,
         _ => error.into(),
     })?;
+    verify_opened_file_integrity_and_meta(rom_sha256, file)
+}
+
+pub(super) fn verify_opened_file_integrity_and_meta(
+    rom_sha256: [u8; 32],
+    mut file: std::fs::File,
+) -> Result<(SlotMeta, [u8; 32]), StateFileError> {
     let fs_meta = file.metadata()?;
     let file_len = fs_meta.len();
     if file_len > MAX_FILE_BYTES {

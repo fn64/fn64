@@ -8,7 +8,7 @@ use fn64_rom_intake::normalize_rom_bytes;
 use fn64_ui::{SettingDecl, SettingDefault, SettingKind, SettingScope, SettingValue};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 static TEST_SETTINGS: &[SettingDecl] = &[
     SettingDecl {
@@ -914,6 +914,131 @@ value = true
         materialize_approved_child_profile(&resolved, &outer),
         Err(ModProfileError::CorruptStoredArtifact { .. })
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn b2_relative_profile_dir_confined_save_lock_and_cartridge_file_roundtrip_and_undo_symlink_rejection()
+{
+    use fn64_runtime::SaveStorage as _;
+    use std::os::unix::fs::symlink;
+
+    // Create a unique relative profile directory under cwd's temp parent using
+    // a relative path (like `--profile-dir ./rel_prof`) to catch any mismatch
+    // between canonicalized `SaveLock::save()` and relative `child_profile_root`.
+    let cwd = std::env::current_dir().unwrap();
+    let rel_name = format!(
+        ".tmp_m2_rel_prof_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let rel_outer_root = PathBuf::from(&rel_name);
+    let abs_outer_root = cwd.join(&rel_outer_root);
+    struct CleanDir(PathBuf);
+    impl Drop for CleanDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = CleanDir(abs_outer_root.clone());
+
+    let rom = make_synthetic_z64(0x29);
+    let src = normalize_rom_bytes(rom).unwrap();
+    let b_hex = sha_hex(&src.bytes);
+    let manifest_text = format!(
+        r#"
+schema = "fn64.mod-profile.v1"
+id = "rel-profile-test"
+source_sha256 = "{b_hex}"
+output_sha256 = "{b_hex}"
+
+[[packages]]
+id = "cfg"
+version = "1.0.0"
+dependencies = []
+permissions = ["settings.simulation"]
+patches = []
+memory_rules = []
+
+[[packages.settings]]
+key = "controller-pak"
+kind = "bool"
+value = false
+"#
+    );
+    fs::create_dir_all(&abs_outer_root).unwrap();
+    let manifest = parse_manifest_bytes(manifest_text.as_bytes()).unwrap();
+    let outer = ProfilePaths::resolve(Some(&rel_outer_root));
+    assert!(outer.saves_dir().is_relative(), "outer profile must be relative");
+
+    let resolved = resolve_mod_profile_with(
+        manifest,
+        &abs_outer_root,
+        &abs_outer_root.join("base.z64"),
+        &abs_outer_root.join("profile.toml"),
+        src,
+        &outer,
+        RenderBackendKind::Wgpu,
+        synthetic_discover(CartridgeSaveChip::SramBanked, TvType::Ntsc),
+    )
+    .unwrap();
+    assert!(
+        resolved.child_profile_root.is_relative(),
+        "child_profile_root must stay relative under relative --profile-dir"
+    );
+
+    record_receipt_approval(&outer, resolved.receipt_sha256, &resolved.canonical_receipt_bytes)
+        .unwrap();
+    materialize_approved_child_profile(&resolved, &outer).unwrap();
+
+    let d_hex = resolved.derived_sha256.to_hex();
+    let save_path = resolved
+        .child_profile_paths
+        .saves_dir()
+        .join(format!("{d_hex}.sav"));
+
+    // Acquire confined lock on the relative path -> returns canonical absolute `lock.save()`,
+    // then open CartridgeFile::open_confined with relative `child_profile_root` and `lock.save()`!
+    let lock = crate::save_lock::SaveLock::acquire_confined(
+        &resolved.child_profile_root,
+        &save_path,
+    )
+    .expect("confined save lock must work with relative --profile-dir");
+    let mut cart = crate::cartridge_file::CartridgeFile::open_confined(
+        &resolved.child_profile_root,
+        lock.save(),
+        fn64_runtime::SaveType::SramBanked,
+    )
+    .expect("CartridgeFile::open_confined must accept canonical lock.save() with relative child_profile_root");
+    cart.write_from(0, &[0xDE, 0xAD, 0xBE, 0xEF]);
+    cart.flush().unwrap();
+    drop(cart);
+    drop(lock);
+
+    // Reopen and verify persisted bytes strictly inside child `saves/<D>.sav`.
+    let persisted = fs::read(&save_path).unwrap();
+    assert_eq!(&persisted[..4], &[0xDE, 0xAD, 0xBE, 0xEF]);
+
+    // Symlinked `states/<D>/undo` must be rejected by `materialize_approved_child_profile`!
+    let undo_dir = resolved
+        .child_profile_paths
+        .states_dir()
+        .join(&d_hex)
+        .join("undo");
+    let escape = abs_outer_root.join("escape_undo");
+    fs::create_dir_all(&escape).unwrap();
+    fs::remove_dir_all(&undo_dir).unwrap();
+    symlink(&escape, &undo_dir).unwrap();
+    assert!(
+        matches!(
+            materialize_approved_child_profile(&resolved, &outer),
+            Err(ModProfileError::CorruptStoredArtifact { .. })
+        ),
+        "symlinked states/<D>/undo must fail closed in materialize_approved_child_profile"
+    );
 }
 
 #[cfg(unix)]

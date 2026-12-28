@@ -421,16 +421,28 @@ mod session {
             }
         }
 
+        /// Open confined mod-profile save states strictly through pinned
+        /// directory handles for `states/<D>` and `states/<D>/undo`.
+        pub fn open_confined_with_policy(
+            lock: StatesLock,
+            rom_sha256: [u8; 32],
+            cartridge_save: PathBuf,
+            controller_pak: Weak<ControllerPakFile>,
+            policy: SaveStatePolicy,
+        ) -> Result<Self, StatesLockError> {
+            let slots = lock.slots_confined(rom_sha256)?.with_policy(policy);
+            Ok(Self {
+                _lock: Some(lock),
+                ..Self::new(slots, cartridge_save, controller_pak)
+            })
+        }
+
         fn new(
             slots: StateSlots,
             cartridge_save: PathBuf,
             controller_pak: Weak<ControllerPakFile>,
         ) -> Self {
-            let undo = UndoRing::open_with_policy(
-                slots.undo_dir(),
-                slots.rom_sha256(),
-                slots.policy().clone(),
-            );
+            let undo = slots.open_undo_ring();
             let board = SaveStateBoard::default();
             let initial_slots = summaries_to_board_slots(slots.slot_summaries());
             let initial_banner = (!undo.is_empty() || undo.has_redo()).then(|| {

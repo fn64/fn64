@@ -42,7 +42,8 @@
 
 use super::meta::{
     decode_file_with_meta, encode_file_with_meta, now_unix_ms, state_checksum,
-    verify_file_integrity_and_meta, SlotMeta, MASTER_CLOCK_HZ,
+    verify_file_integrity_and_meta, verify_opened_file_integrity_and_meta, SlotMeta,
+    MASTER_CLOCK_HZ,
 };
 use super::profile::SaveStatePolicy;
 use super::{
@@ -54,6 +55,7 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Newest usable safety snapshots always kept in the undo stack. Older ones are
 /// dropped only when another entry holds the same in-game saves.
@@ -284,6 +286,7 @@ pub struct UndoRing {
     directory: PathBuf,
     rom_sha256: [u8; 32],
     policy: SaveStatePolicy,
+    confined_dir: Option<Arc<files::PinnedStateDir>>,
     undo_entries: VecDeque<HistoryEntry>,
     redo_entries: VecDeque<HistoryEntry>,
     next_seq: u64,
@@ -306,11 +309,32 @@ impl UndoRing {
             directory,
             rom_sha256,
             policy,
+            confined_dir: None,
             undo_entries: VecDeque::new(),
             redo_entries: VecDeque::new(),
             next_seq: 1,
             other_versions: 0,
         }
+    }
+
+    pub(super) fn open_confined(
+        directory: PathBuf,
+        rom_sha256: [u8; 32],
+        policy: SaveStatePolicy,
+        confined_dir: Arc<files::PinnedStateDir>,
+    ) -> Self {
+        let mut ring = Self {
+            directory,
+            rom_sha256,
+            policy,
+            confined_dir: Some(confined_dir),
+            undo_entries: VecDeque::new(),
+            redo_entries: VecDeque::new(),
+            next_seq: 1,
+            other_versions: 0,
+        };
+        ring.reload_from_disk();
+        ring
     }
 
     /// Open an existing undo directory (if present). Deletes and moves nothing:
@@ -407,9 +431,28 @@ impl UndoRing {
         self.path_for_kind(StackKind::Redo, seq)
     }
 
+    fn file_name_for_kind(kind: StackKind, seq: u64) -> String {
+        format!("{}{seq}.fn64state", kind.prefix())
+    }
+
     fn path_for_kind(&self, kind: StackKind, seq: u64) -> PathBuf {
-        self.directory
-            .join(format!("{}{seq}.fn64state", kind.prefix()))
+        self.directory.join(Self::file_name_for_kind(kind, seq))
+    }
+
+    fn sync_directory(&self) {
+        if let Some(dir) = &self.confined_dir {
+            dir.sync();
+        } else {
+            files::sync_dir(&self.directory);
+        }
+    }
+
+    fn remove_entry_file(&self, kind: StackKind, seq: u64) -> bool {
+        if let Some(dir) = &self.confined_dir {
+            dir.unlink(&Self::file_name_for_kind(kind, seq)).is_ok()
+        } else {
+            std::fs::remove_file(self.path_for_kind(kind, seq)).is_ok()
+        }
     }
 
     fn stack(&self, kind: StackKind) -> &VecDeque<HistoryEntry> {
@@ -485,18 +528,37 @@ impl UndoRing {
 
     /// Read the raw session payload for an undo entry sequence number.
     pub fn read_seq(&self, seq: u64) -> Result<Vec<u8>, StateFileError> {
-        self.read_path(&self.path_for(seq))
+        self.read_kind_seq(StackKind::Undo, seq)
     }
 
     /// Read the raw session payload for a redo entry sequence number.
     pub fn read_redo_seq(&self, seq: u64) -> Result<Vec<u8>, StateFileError> {
-        self.read_path(&self.redo_path_for(seq))
+        self.read_kind_seq(StackKind::Redo, seq)
     }
 
-    fn read_path(&self, path: &Path) -> Result<Vec<u8>, StateFileError> {
-        let bytes = read_regular_file(path)?;
+    fn read_kind_seq(&self, kind: StackKind, seq: u64) -> Result<Vec<u8>, StateFileError> {
+        let bytes = self.read_entry_bytes(kind, seq)?;
         let (_, payload) = decode_file_with_meta(self.rom_sha256, &bytes)?;
         Ok(payload)
+    }
+
+    fn read_entry_bytes(&self, kind: StackKind, seq: u64) -> Result<Vec<u8>, StateFileError> {
+        if let Some(dir) = &self.confined_dir {
+            let file = dir
+                .open_read(&Self::file_name_for_kind(kind, seq))
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::NotFound => StateFileError::Empty,
+                    _ => error.into(),
+                })?;
+            let mut bytes = Vec::new();
+            file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_FILE_BYTES {
+                return Err(StateFileError::Damaged);
+            }
+            Ok(bytes)
+        } else {
+            read_regular_file(&self.path_for_kind(kind, seq))
+        }
     }
 
     /// Load `target` after safety-capturing the current settled session onto
@@ -678,8 +740,8 @@ impl UndoRing {
                 state_checksum: checksum,
             };
             if not_persisted.is_none() && self.holds(&restored) {
-                let _ = std::fs::remove_file(self.path_for_kind(source, seq));
-                files::sync_dir(&self.directory);
+                let _ = self.remove_entry_file(source, seq);
+                self.sync_directory();
             }
             let stored = staged.entry.clone();
             self.push_stored(dest, staged);
@@ -772,8 +834,13 @@ impl UndoRing {
         loop {
             let first_reserved_seq = self.free_seqs(moved_below + 1)?;
             let seq = first_reserved_seq + moved_below;
-            let path = self.path_for_kind(kind, seq);
-            match files::write_new(&path, &bytes) {
+            let write_res = if let Some(dir) = &self.confined_dir {
+                dir.write_new(&Self::file_name_for_kind(kind, seq), &bytes)
+            } else {
+                let path = self.path_for_kind(kind, seq);
+                files::write_new(&path, &bytes)
+            };
+            match write_res {
                 Err(error)
                     if error.kind() == io::ErrorKind::AlreadyExists && self.is_taken(seq) => {}
                 written => {
@@ -806,9 +873,15 @@ impl UndoRing {
     }
 
     fn is_taken(&self, seq: u64) -> bool {
-        [StackKind::Undo, StackKind::Redo]
-            .into_iter()
-            .any(|kind| self.path_for_kind(kind, seq).symlink_metadata().is_ok())
+        if let Some(dir) = &self.confined_dir {
+            [StackKind::Undo, StackKind::Redo]
+                .into_iter()
+                .any(|kind| dir.entry_exists(&Self::file_name_for_kind(kind, seq)))
+        } else {
+            [StackKind::Undo, StackKind::Redo]
+                .into_iter()
+                .any(|kind| self.path_for_kind(kind, seq).symlink_metadata().is_ok())
+        }
     }
 
     /// If an entry's number leaves no room above it, give every entry the
@@ -864,8 +937,14 @@ impl UndoRing {
     /// First half of a move: give the file its new name. `false` if that name is
     /// taken or cannot be made; the file then keeps only its old one.
     fn link(&self, old: &SeenFile, new: &SeenFile) -> bool {
-        let [old, new] = [old, new].map(|file| self.path_for_kind(file.kind, file.seq));
-        files::link_new(&old, &new).is_ok()
+        if let Some(dir) = &self.confined_dir {
+            let old_name = Self::file_name_for_kind(old.kind, old.seq);
+            let new_name = Self::file_name_for_kind(new.kind, new.seq);
+            dir.link_new(&old_name, &new_name).is_ok()
+        } else {
+            let [old, new] = [old, new].map(|file| self.path_for_kind(file.kind, file.seq));
+            files::link_new(&old, &new).is_ok()
+        }
     }
 
     /// Second half of the moves, once the new names are durable. A stop in
@@ -875,12 +954,12 @@ impl UndoRing {
         if moves.is_empty() {
             return moves;
         }
-        files::sync_dir(&self.directory);
+        self.sync_directory();
         let undone = moves
             .into_iter()
             .filter(|(old, new)| !self.retire(old, new) && !self.holds(new) && self.holds(old))
             .collect();
-        files::sync_dir(&self.directory);
+        self.sync_directory();
         undone
     }
 
@@ -888,12 +967,12 @@ impl UndoRing {
     /// If `old` cannot go, `new` goes instead: left behind, the higher number
     /// would put this entry above newer ones in the next run.
     fn finish_renumbering(&self, old: SeenFile, new: SeenFile) -> SeenFile {
-        files::sync_dir(&self.directory);
+        self.sync_directory();
         let moved = self.retire(&old, &new) || !self.holds(&old);
         if !moved {
             self.retire(&new, &old);
         }
-        files::sync_dir(&self.directory);
+        self.sync_directory();
         if moved {
             new
         } else {
@@ -908,14 +987,14 @@ impl UndoRing {
         super::tests::run_before_removal();
         self.holds(survivor)
             && self.holds(file)
-            && std::fs::remove_file(self.path_for_kind(file.kind, file.seq)).is_ok()
+            && self.remove_entry_file(file.kind, file.seq)
     }
 
     /// Remove an entry whose step failed, unless its file is no longer the one
     /// this step published.
     fn withdraw(&self, staged: &StagedEntry) {
         if self.holds(&staged.file) {
-            let _ = std::fs::remove_file(self.path_for_kind(staged.file.kind, staged.file.seq));
+            let _ = self.remove_entry_file(staged.file.kind, staged.file.seq);
         }
     }
 
@@ -984,9 +1063,19 @@ impl UndoRing {
 
     /// Check a file's regular type, header and SHA-256 without inflating it.
     fn verify(&self, kind: StackKind, seq: u64) -> Result<(SlotMeta, [u8; 32]), StateFileError> {
-        let path = self.path_for_kind(kind, seq);
-        require_regular_file(&path)?;
-        verify_file_integrity_and_meta(self.rom_sha256, &path)
+        if let Some(dir) = &self.confined_dir {
+            let file = dir
+                .open_read(&Self::file_name_for_kind(kind, seq))
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::NotFound => StateFileError::Empty,
+                    _ => error.into(),
+                })?;
+            verify_opened_file_integrity_and_meta(self.rom_sha256, file)
+        } else {
+            let path = self.path_for_kind(kind, seq);
+            require_regular_file(&path)?;
+            verify_file_integrity_and_meta(self.rom_sha256, &path)
+        }
     }
 
     /// The session in a file and the state SHA-256 of the bytes it came from.
@@ -995,7 +1084,7 @@ impl UndoRing {
         kind: StackKind,
         seq: u64,
     ) -> Result<(SlotMeta, LoadableState, [u8; 32]), StateFileError> {
-        let bytes = read_regular_file(&self.path_for_kind(kind, seq))?;
+        let bytes = self.read_entry_bytes(kind, seq)?;
         let (meta, payload) = decode_file_with_meta(self.rom_sha256, &bytes)?;
         super::check_save_state_policy(&meta, &self.policy)?;
         let checksum = state_checksum(&bytes).ok_or(StateFileError::Damaged)?;

@@ -2646,7 +2646,16 @@ mod game {
                     .has_saves_dir(knobs)
                     .map_err(Into::into)
                     .and_then(|()| {
-                        fn64_session::save_states::StatesLock::acquire(&profile_paths.states_dir())
+                        if let Some(resolved) = resolved_mod_profile.as_ref() {
+                            fn64_session::save_states::StatesLock::acquire_confined(
+                                &resolved.child_profile_root,
+                                &profile_paths.states_dir(),
+                            )
+                        } else {
+                            fn64_session::save_states::StatesLock::acquire(
+                                &profile_paths.states_dir(),
+                            )
+                        }
                     })
                     .map_err(|error| crate::save_states::locked_out(&error))
             };
@@ -2729,9 +2738,21 @@ mod game {
                     } else {
                         fn64_session::save_states::SaveStatePolicy::default()
                     };
-                    let states = crate::save_states::SaveStates::open_with_policy(
-                        lock, digest, save, pak, policy,
-                    );
+                    let states = if mod_profile_pinned {
+                        crate::save_states::SaveStates::open_confined_with_policy(
+                            lock, digest, save, pak, policy,
+                        )
+                        .unwrap_or_else(|error| {
+                            eprintln!(
+                                "[fn64-shell] mod-profile save-state confinement failed ({error}); aborting launch"
+                            );
+                            std::process::exit(1);
+                        })
+                    } else {
+                        crate::save_states::SaveStates::open_with_policy(
+                            lock, digest, save, pak, policy,
+                        )
+                    };
                     let board = states.board();
                     (Some(states), board)
                 }

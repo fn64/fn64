@@ -22,6 +22,7 @@ pub use profile::{validate_slot_meta_policy, ModProfileStatePolicy, SaveStatePol
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 pub use undo::{
     InGameSaves, SaveFiles, UndoEntry, UndoLoadError, UndoOutcome, UndoRing, REDO_RING_CAPACITY,
@@ -183,6 +184,8 @@ pub struct StateSlots {
     directory: PathBuf,
     rom_sha256: [u8; 32],
     policy: SaveStatePolicy,
+    confined_rom_dir: Option<Arc<files::PinnedStateDir>>,
+    confined_undo_dir: Option<Arc<files::PinnedStateDir>>,
 }
 
 impl StateSlots {
@@ -192,6 +195,24 @@ impl StateSlots {
             directory: states_dir.join(digest),
             rom_sha256,
             policy: SaveStatePolicy::default(),
+            confined_rom_dir: None,
+            confined_undo_dir: None,
+        }
+    }
+
+    fn new_confined(
+        states_dir: &Path,
+        rom_sha256: [u8; 32],
+        rom_dir: Arc<files::PinnedStateDir>,
+        undo_dir: Arc<files::PinnedStateDir>,
+    ) -> Self {
+        let digest: String = rom_sha256.iter().map(|byte| format!("{byte:02x}")).collect();
+        Self {
+            directory: states_dir.join(digest),
+            rom_sha256,
+            policy: SaveStatePolicy::default(),
+            confined_rom_dir: Some(rom_dir),
+            confined_undo_dir: Some(undo_dir),
         }
     }
 
@@ -208,21 +229,65 @@ impl StateSlots {
         &self.policy
     }
 
+    fn slot_file_name(slot: StateSlot) -> String {
+        format!("slot-{}.fn64state", slot.number())
+    }
+
     pub fn path(&self, slot: StateSlot) -> PathBuf {
-        self.directory.join(format!("slot-{}.fn64state", slot.number()))
+        self.directory.join(Self::slot_file_name(slot))
     }
 
     pub fn undo_dir(&self) -> PathBuf {
         self.directory.join("undo")
     }
 
+    /// Open the paired [`UndoRing`] for this ROM, preserving pinned directory
+    /// confinement when these slots were opened via [`StatesLock::slots_confined`].
+    pub fn open_undo_ring(&self) -> UndoRing {
+        match &self.confined_undo_dir {
+            Some(dir) => UndoRing::open_confined(
+                self.undo_dir(),
+                self.rom_sha256,
+                self.policy.clone(),
+                Arc::clone(dir),
+            ),
+            None => UndoRing::open_with_policy(
+                self.undo_dir(),
+                self.rom_sha256,
+                self.policy.clone(),
+            ),
+        }
+    }
+
     pub fn rom_sha256(&self) -> [u8; 32] {
         self.rom_sha256
     }
 
+    fn open_slot_read(&self, slot: StateSlot) -> Result<std::fs::File, StateFileError> {
+        let res = match &self.confined_rom_dir {
+            Some(dir) => dir.open_read(&Self::slot_file_name(slot)),
+            None => std::fs::File::open(self.path(slot)),
+        };
+        res.map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => StateFileError::Empty,
+            _ => error.into(),
+        })
+    }
+
     /// When each slot was last saved; `None` for an empty one.
     pub fn saved_at(&self) -> [Option<SystemTime>; 4] {
-        StateSlot::ALL.map(|slot| std::fs::metadata(self.path(slot)).ok()?.modified().ok())
+        StateSlot::ALL.map(|slot| {
+            if let Some(dir) = &self.confined_rom_dir {
+                dir.open_read(&Self::slot_file_name(slot))
+                    .ok()?
+                    .metadata()
+                    .ok()?
+                    .modified()
+                    .ok()
+            } else {
+                std::fs::metadata(self.path(slot)).ok()?.modified().ok()
+            }
+        })
     }
 
     /// Read card metadata for every slot without decompressing any session
@@ -240,8 +305,10 @@ impl StateSlots {
     pub fn slot_summaries(&self) -> [Option<SlotSummary>; 4] {
         let live_rules = fn64_abi::memory_rules::active_simulation_rules_digest();
         StateSlot::ALL.map(|slot| {
-            let path = self.path(slot);
-            match meta::verify_file_integrity_and_meta(self.rom_sha256, &path) {
+            let verify_res = self
+                .open_slot_read(slot)
+                .and_then(|file| meta::verify_opened_file_integrity_and_meta(self.rom_sha256, file));
+            match verify_res {
                 Ok((meta, _)) => {
                     let loadable =
                         validate_slot_meta_policy(&meta, live_rules, &self.policy).is_ok();
@@ -249,8 +316,10 @@ impl StateSlots {
                 }
                 Err(StateFileError::Empty) => None,
                 Err(_) => {
-                    let saved_at_unix_ms = std::fs::metadata(&path)
+                    let saved_at_unix_ms = self
+                        .open_slot_read(slot)
                         .ok()
+                        .and_then(|f| f.metadata().ok())
                         .and_then(|m| m.modified().ok())
                         .and_then(meta::system_time_to_unix_ms);
                     Some(SlotSummary {
@@ -270,12 +339,16 @@ impl StateSlots {
     }
 
     pub fn read_meta(&self, slot: StateSlot) -> Result<SlotMeta, StateFileError> {
-        read_file_meta(self.rom_sha256, &self.path(slot))
+        let file = self.open_slot_read(slot)?;
+        meta::read_opened_file_meta(self.rom_sha256, file)
     }
 
     pub fn write(&self, slot: StateSlot, payload: &[u8]) -> Result<(), StateFileError> {
         let file = encode_file(self.rom_sha256, payload);
-        Ok(write_atomically(&self.path(slot), &file)?)
+        match &self.confined_rom_dir {
+            Some(dir) => Ok(dir.write_atomically(&Self::slot_file_name(slot), &file)?),
+            None => Ok(write_atomically(&self.path(slot), &file)?),
+        }
     }
 
     pub fn write_with_meta(
@@ -285,7 +358,10 @@ impl StateSlots {
         payload: &[u8],
     ) -> Result<(), StateFileError> {
         let file = encode_file_with_meta(self.rom_sha256, meta, payload);
-        Ok(write_atomically(&self.path(slot), &file)?)
+        match &self.confined_rom_dir {
+            Some(dir) => Ok(dir.write_atomically(&Self::slot_file_name(slot), &file)?),
+            None => Ok(write_atomically(&self.path(slot), &file)?),
+        }
     }
 
     pub fn read(&self, slot: StateSlot) -> Result<Vec<u8>, StateFileError> {
@@ -294,10 +370,7 @@ impl StateSlots {
     }
 
     pub fn read_with_meta(&self, slot: StateSlot) -> Result<(SlotMeta, Vec<u8>), StateFileError> {
-        let file = std::fs::File::open(self.path(slot)).map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => StateFileError::Empty,
-            _ => error.into(),
-        })?;
+        let file = self.open_slot_read(slot)?;
         let mut bytes = Vec::new();
         file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_FILE_BYTES {
