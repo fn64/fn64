@@ -2569,7 +2569,6 @@ fn undo_ring_reload_from_disk_recovers_profiled_history_after_m1_rules_install()
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
-    target_os = "freebsd",
     all(
         target_os = "linux",
         any(
@@ -2627,7 +2626,6 @@ fn confined_states_lock_rejects_symlinked_states_rom_dir_and_undo_dir() {
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
-    target_os = "freebsd",
     all(
         target_os = "linux",
         any(

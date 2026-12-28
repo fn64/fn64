@@ -115,7 +115,6 @@ pub(super) use pinned_dir::PinnedStateDir;
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
-    target_os = "freebsd",
     all(
         target_os = "linux",
         any(
@@ -140,22 +139,20 @@ mod pinned_dir {
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     const F_DUPFD_CLOEXEC: c_int = 67;
-    #[cfg(target_os = "freebsd")]
-    const F_DUPFD_CLOEXEC: c_int = 17;
     #[cfg(target_os = "linux")]
     const F_DUPFD_CLOEXEC: c_int = 1030;
 
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     const O_NONBLOCK: c_int = 0x0004;
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     const O_NOFOLLOW: c_int = 0x0100;
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     const O_CREAT: c_int = 0x0200;
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     const O_EXCL: c_int = 0x0800;
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     const O_DIRECTORY: c_int = 0x0010_0000;
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     const O_CLOEXEC: c_int = 0x0100_0000;
 
     #[cfg(target_os = "linux")]
@@ -184,19 +181,6 @@ mod pinned_dir {
         d_namlen: u16,
         d_type: u8,
         d_name: [c_char; 1024],
-    }
-
-    #[cfg(target_os = "freebsd")]
-    #[repr(C)]
-    struct Dirent {
-        d_fileno: u64,
-        d_off: i64,
-        d_reclen: u16,
-        d_type: u8,
-        d_pad0: u8,
-        d_namlen: u16,
-        d_pad1: u16,
-        d_name: [c_char; 256],
     }
 
     #[cfg(target_os = "linux")]
@@ -263,14 +247,14 @@ mod pinned_dir {
         )]
         fn closedir(dirp: *mut c_void) -> c_int;
 
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         fn __error() -> *mut c_int;
         #[cfg(target_os = "linux")]
         fn __errno_location() -> *mut c_int;
     }
 
     fn set_errno(value: c_int) {
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         unsafe {
             *__error() = value;
         }
@@ -576,7 +560,6 @@ mod pinned_dir {
 #[cfg(not(any(
     target_os = "macos",
     target_os = "ios",
-    target_os = "freebsd",
     all(
         target_os = "linux",
         any(
