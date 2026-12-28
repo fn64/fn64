@@ -447,6 +447,7 @@ struct PendingWanderStartCut {
 #[derive(Clone, Copy)]
 struct ConfirmVisualWatch {
     pre_visual: visual::FrameVisualSummary,
+    pre_visual_field: u64,
     span_start: u64,
     saw_abrupt_cut: bool,
 }
@@ -464,17 +465,24 @@ fn update_abrupt_cut_watch(
     }
     // Clamp lookback to `span_start - 1` so pre-tap cuts never leak in, while still
     // catching abrupt cuts anywhere during the tap or release window (e.g. tap+8).
+    // Never compare across a span wider than `max_span` when a window slot is missing.
     let lookback = field
         .saturating_sub(watch.span_start)
         .saturating_add(1)
         .min(max_span) as usize;
+    let start_idx = window.len().saturating_sub(lookback);
     let ref_v = window
-        .len()
-        .checked_sub(lookback)
-        .and_then(|idx| window[idx])
-        .unwrap_or(watch.pre_visual);
-    if visual::scene_cut_tiles(&ref_v, &cur_v, visual::SCENE_CUT_TILE_L1) >= min_tiles {
-        watch.saw_abrupt_cut = true;
+        .range(start_idx..)
+        .copied()
+        .flatten()
+        .next()
+        .or_else(|| {
+            (field.saturating_sub(watch.pre_visual_field) <= max_span).then_some(watch.pre_visual)
+        });
+    if let Some(ref_v) = ref_v {
+        if visual::scene_cut_tiles(&ref_v, &cur_v, visual::SCENE_CUT_TILE_L1) >= min_tiles {
+            watch.saw_abrupt_cut = true;
+        }
     }
 }
 
@@ -498,6 +506,7 @@ pub struct Driver {
     awaiting_neutral_poll: bool,
     last_lit_hash: Option<u64>,
     last_visual: Option<visual::FrameVisualSummary>,
+    last_visual_field: u64,
     menu_static_hash: Option<u64>,
     menu_static_run: u64,
     pending_confirm_hash: Option<u64>,
@@ -544,6 +553,7 @@ impl Driver {
             awaiting_neutral_poll: false,
             last_lit_hash: None,
             last_visual: None,
+            last_visual_field: 0,
             menu_static_hash: None,
             menu_static_run: 0,
             pending_confirm_hash: None,
@@ -608,6 +618,7 @@ impl Driver {
         self.last_lit_hash = obs.lit_hash;
         if let Some(v) = obs.visual {
             self.last_visual = Some(v);
+            self.last_visual_field = field;
         }
         if self.policy.reset_menu_backoff_on_cut
             && self.policy.scene_cut_max_span_fields > 0
@@ -998,6 +1009,7 @@ impl Driver {
                 {
                     self.last_visual.map(|pre_visual| ConfirmVisualWatch {
                         pre_visual,
+                        pre_visual_field: self.last_visual_field,
                         span_start: field,
                         saw_abrupt_cut: false,
                     })

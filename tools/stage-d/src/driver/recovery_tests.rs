@@ -2444,6 +2444,38 @@ fn v7_m1_scene_cut_max_span_rejects_smooth_3d_pan_and_detects_early_release_cut(
         next_after_second_a.pad.buttons, ddown_btn,
         "pre-tap cut at tap-2 must not be credited as a post-tap cut of 2nd A: {pre_cut_holds:?}"
     );
+
+    // Case D: Missing/blank visual at tap+8 during a smooth +2/channel/field pan (L1 over 6f
+    // = 36 < 72, but L1 over 15f between tap-1 and tap+14 = 90 > 72). Dropping visual at tap+8
+    // (1-field blank) or across [tap+8, tap+14) (6-field blank) must NOT fall back to pre_visual
+    // across > scene_cut_max_span_fields and falsely trigger an abrupt cut.
+    let pan_vis = |f: u64| {
+        let step = ((f.saturating_sub(second_a.from_field.saturating_sub(1))) * 2).min(200) as u8;
+        solid_visual(20 + step, 20 + step, 20 + step)
+    };
+    for blank_range in [
+        (second_a.from_field + 8)..(second_a.from_field + 9),
+        (second_a.from_field + 8)..(second_a.from_field + 14),
+    ] {
+        let pan_holds = holds_until(&v7_no_attract_no_semi, 1400, |f| {
+            let blank = blank_range.contains(&f);
+            FieldObservation {
+                polled: true,
+                frame_changed: !blank,
+                lit_hash: (!blank).then_some(f),
+                visual: (!blank).then(|| pan_vis(f)),
+                ..Default::default()
+            }
+        });
+        let next_after = pan_holds
+            .iter()
+            .find(|h| h.from_field > second_a.from_field)
+            .expect("expected hold after 2nd A during smooth pan with blank slot");
+        assert_eq!(
+            next_after.pad.buttons, ddown_btn,
+            "missing visual in {blank_range:?} during smooth +2/ch/f pan must not fall back past max_span and withhold DDOWN: {pan_holds:?}"
+        );
+    }
 }
 
 #[test]
