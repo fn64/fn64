@@ -90,6 +90,147 @@ impl PresentOutcome {
     }
 }
 
+/// Concrete swapchain present mode actually negotiated with the surface.
+/// Never advertises VRR or unsupported modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NegotiatedPresentMode {
+    Fifo,
+    Mailbox,
+    FifoRelaxed,
+    Immediate,
+}
+
+impl NegotiatedPresentMode {
+    pub const fn from_wgpu(mode: wgpu::PresentMode) -> Option<Self> {
+        match mode {
+            wgpu::PresentMode::Fifo => Some(Self::Fifo),
+            wgpu::PresentMode::Mailbox => Some(Self::Mailbox),
+            wgpu::PresentMode::FifoRelaxed => Some(Self::FifoRelaxed),
+            wgpu::PresentMode::Immediate => Some(Self::Immediate),
+            _ => None,
+        }
+    }
+
+    pub const fn to_wgpu(self) -> wgpu::PresentMode {
+        match self {
+            Self::Fifo => wgpu::PresentMode::Fifo,
+            Self::Mailbox => wgpu::PresentMode::Mailbox,
+            Self::FifoRelaxed => wgpu::PresentMode::FifoRelaxed,
+            Self::Immediate => wgpu::PresentMode::Immediate,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fifo => "FIFO",
+            Self::Mailbox => "Mailbox",
+            Self::FifoRelaxed => "FIFO Relaxed",
+            Self::Immediate => "Immediate",
+        }
+    }
+
+    pub const fn is_vsync(self) -> bool {
+        !matches!(self, Self::Immediate)
+    }
+}
+
+/// Negotiated swapchain latency configuration derived strictly from the
+/// surface's reported `present_modes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NegotiatedPresentConfig {
+    pub mode: NegotiatedPresentMode,
+    pub desired_maximum_frame_latency: u32,
+}
+
+/// Filter `surface.get_capabilities(&adapter).present_modes` into the concrete
+/// supported modes we expose to the player in canonical order (never VRR).
+pub fn supported_concrete_present_modes(
+    supported: &[wgpu::PresentMode],
+) -> Vec<NegotiatedPresentMode> {
+    let mut out = Vec::with_capacity(4);
+    for candidate in [
+        NegotiatedPresentMode::Fifo,
+        NegotiatedPresentMode::Mailbox,
+        NegotiatedPresentMode::FifoRelaxed,
+        NegotiatedPresentMode::Immediate,
+    ] {
+        if supported.contains(&candidate.to_wgpu()) {
+            out.push(candidate);
+        }
+    }
+    if out.is_empty() {
+        out.push(NegotiatedPresentMode::Fifo);
+    }
+    out
+}
+
+/// Select the swapchain present mode and frame latency bound from actually
+/// supported surface modes.
+///
+/// - [`crate::audio_config::LatencyPreset::Safe`] with `Auto` preserves the
+///   exact `Fifo` + `desired_maximum_frame_latency = 2` baseline verbatim.
+/// - [`crate::audio_config::LatencyPreset::Low`] lowers
+///   `desired_maximum_frame_latency` to `1` and prefers tear-free low-latency
+///   modes (`Mailbox` -> `FifoRelaxed` -> `Fifo`) when actually supported.
+/// - Explicit mode preferences are honored only when present in `supported`.
+pub fn select_present_config(
+    supported: &[wgpu::PresentMode],
+    preset: crate::audio_config::LatencyPreset,
+    preference: crate::video_config::PresentModePreference,
+) -> NegotiatedPresentConfig {
+    use crate::audio_config::LatencyPreset;
+    use crate::video_config::PresentModePreference;
+
+    let desired_maximum_frame_latency = match preset {
+        LatencyPreset::Safe => 2,
+        LatencyPreset::Low => 1,
+    };
+    let explicit = match preference {
+        PresentModePreference::Auto => None,
+        PresentModePreference::Fifo => Some(NegotiatedPresentMode::Fifo),
+        PresentModePreference::Mailbox => Some(NegotiatedPresentMode::Mailbox),
+        PresentModePreference::FifoRelaxed => Some(NegotiatedPresentMode::FifoRelaxed),
+        PresentModePreference::Immediate => Some(NegotiatedPresentMode::Immediate),
+    };
+    if let Some(requested) = explicit {
+        if supported.contains(&requested.to_wgpu()) {
+            return NegotiatedPresentConfig {
+                mode: requested,
+                desired_maximum_frame_latency,
+            };
+        }
+    }
+    let fallback_order: &[NegotiatedPresentMode] = match preset {
+        LatencyPreset::Safe => &[
+            NegotiatedPresentMode::Fifo,
+            NegotiatedPresentMode::Mailbox,
+            NegotiatedPresentMode::FifoRelaxed,
+            NegotiatedPresentMode::Immediate,
+        ],
+        LatencyPreset::Low => &[
+            NegotiatedPresentMode::Mailbox,
+            NegotiatedPresentMode::FifoRelaxed,
+            NegotiatedPresentMode::Fifo,
+            NegotiatedPresentMode::Immediate,
+        ],
+    };
+    let mode = fallback_order
+        .iter()
+        .copied()
+        .find(|candidate| supported.contains(&candidate.to_wgpu()))
+        .or_else(|| {
+            supported
+                .iter()
+                .copied()
+                .find_map(NegotiatedPresentMode::from_wgpu)
+        })
+        .unwrap_or(NegotiatedPresentMode::Fifo);
+    NegotiatedPresentConfig {
+        mode,
+        desired_maximum_frame_latency,
+    }
+}
+
 /// The window's presentation resources.
 ///
 /// Field order matters for drop: wgpu requires the surface to be dropped
@@ -107,6 +248,11 @@ pub struct Presenter {
     hdr_active: bool,
     surface_formats: Vec<wgpu::TextureFormat>,
     surface_format_caps: Vec<wgpu::SurfaceFormatCapabilities>,
+    surface_present_modes: Vec<wgpu::PresentMode>,
+    present_mode: NegotiatedPresentMode,
+    desired_maximum_frame_latency: u32,
+    latency_preset: crate::audio_config::LatencyPreset,
+    present_mode_preference: crate::video_config::PresentModePreference,
     surface_size: (u32, u32),
     occluded: bool,
     /// The staging texture the guest field is uploaded into. Its extent is
@@ -240,6 +386,115 @@ mod tests {
     fn an_empty_capability_list_selects_nothing() {
         assert_eq!(select_surface_format(&[]), None);
     }
+
+    #[test]
+    fn present_mode_selection_preserves_safe_fifo_and_only_exposes_supported_modes() {
+        use super::{
+            select_present_config, supported_concrete_present_modes, NegotiatedPresentConfig,
+            NegotiatedPresentMode,
+        };
+        use crate::audio_config::LatencyPreset;
+        use crate::video_config::PresentModePreference;
+        use wgpu::PresentMode;
+
+        // FIFO-only surface (e.g. macOS Metal): Safe stays FIFO L2, Low stays FIFO L1,
+        // and unsupported Mailbox/Immediate requests fall back cleanly to FIFO.
+        let fifo_only = [PresentMode::Fifo];
+        assert_eq!(
+            supported_concrete_present_modes(&fifo_only),
+            [NegotiatedPresentMode::Fifo]
+        );
+        assert_eq!(
+            select_present_config(&fifo_only, LatencyPreset::Safe, PresentModePreference::Auto),
+            NegotiatedPresentConfig {
+                mode: NegotiatedPresentMode::Fifo,
+                desired_maximum_frame_latency: 2,
+            }
+        );
+        assert_eq!(
+            select_present_config(&fifo_only, LatencyPreset::Low, PresentModePreference::Auto),
+            NegotiatedPresentConfig {
+                mode: NegotiatedPresentMode::Fifo,
+                desired_maximum_frame_latency: 1,
+            }
+        );
+        assert_eq!(
+            select_present_config(
+                &fifo_only,
+                LatencyPreset::Low,
+                PresentModePreference::Mailbox
+            ),
+            NegotiatedPresentConfig {
+                mode: NegotiatedPresentMode::Fifo,
+                desired_maximum_frame_latency: 1,
+            }
+        );
+
+        // Multi-mode surface: Safe still preserves FIFO L2 verbatim; Low auto-selects
+        // tear-free Mailbox L1; explicit Immediate works only when actually supported.
+        let desktop_modes = [
+            PresentMode::Fifo,
+            PresentMode::FifoRelaxed,
+            PresentMode::Mailbox,
+            PresentMode::Immediate,
+        ];
+        assert_eq!(
+            supported_concrete_present_modes(&desktop_modes),
+            [
+                NegotiatedPresentMode::Fifo,
+                NegotiatedPresentMode::Mailbox,
+                NegotiatedPresentMode::FifoRelaxed,
+                NegotiatedPresentMode::Immediate,
+            ]
+        );
+        assert_eq!(
+            select_present_config(
+                &desktop_modes,
+                LatencyPreset::Safe,
+                PresentModePreference::Auto
+            ),
+            NegotiatedPresentConfig {
+                mode: NegotiatedPresentMode::Fifo,
+                desired_maximum_frame_latency: 2,
+            }
+        );
+        assert_eq!(
+            select_present_config(
+                &desktop_modes,
+                LatencyPreset::Low,
+                PresentModePreference::Auto
+            ),
+            NegotiatedPresentConfig {
+                mode: NegotiatedPresentMode::Mailbox,
+                desired_maximum_frame_latency: 1,
+            }
+        );
+        assert_eq!(
+            select_present_config(
+                &desktop_modes,
+                LatencyPreset::Low,
+                PresentModePreference::Immediate
+            ),
+            NegotiatedPresentConfig {
+                mode: NegotiatedPresentMode::Immediate,
+                desired_maximum_frame_latency: 1,
+            }
+        );
+
+        // When Mailbox is absent but FifoRelaxed is present, Low prefers FifoRelaxed over Fifo.
+        let relaxed_modes = [PresentMode::Fifo, PresentMode::FifoRelaxed];
+        assert_eq!(
+            select_present_config(
+                &relaxed_modes,
+                LatencyPreset::Low,
+                PresentModePreference::Auto
+            ),
+            NegotiatedPresentConfig {
+                mode: NegotiatedPresentMode::FifoRelaxed,
+                desired_maximum_frame_latency: 1,
+            }
+        );
+    }
 }
 
 impl Presenter {
@@ -322,6 +577,11 @@ impl Presenter {
             );
         }
 
+        let initial_present = select_present_config(
+            &capabilities.present_modes,
+            crate::audio_config::LatencyPreset::Safe,
+            crate::video_config::PresentModePreference::Auto,
+        );
         let (width, height) = (width.max(1), height.max(1));
         let texture = Self::make_texture(&device, width, height);
         let mut presenter = Self {
@@ -344,6 +604,11 @@ impl Presenter {
             hdr_active: selected.hdr_active,
             surface_formats: capabilities.formats,
             surface_format_caps: capabilities.format_capabilities,
+            surface_present_modes: capabilities.present_modes,
+            present_mode: initial_present.mode,
+            desired_maximum_frame_latency: initial_present.desired_maximum_frame_latency,
+            latency_preset: crate::audio_config::LatencyPreset::Safe,
+            present_mode_preference: crate::video_config::PresentModePreference::Auto,
             surface_size: (surface_width, surface_height),
             occluded: false,
             texture,
@@ -379,9 +644,9 @@ impl Presenter {
             format: self.surface_format,
             width: self.surface_size.0,
             height: self.surface_size.1,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: self.present_mode.to_wgpu(),
             color_space: self.surface_color_space,
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: self.desired_maximum_frame_latency,
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: vec![],
         }
@@ -401,6 +666,8 @@ impl Presenter {
                 self.surface_size,
                 self.surface_format,
                 self.surface_color_space,
+                self.present_mode.to_wgpu(),
+                self.desired_maximum_frame_latency,
             ),
         }
     }
@@ -424,12 +691,16 @@ impl Presenter {
             self.surface_size,
             self.surface_format,
             self.surface_color_space,
+            self.present_mode.to_wgpu(),
+            self.desired_maximum_frame_latency,
             self.occluded,
             move |request| {
                 if generation != Some(request.generation) {
                     (config.width, config.height) = request.size;
                     config.format = request.format;
                     config.color_space = request.color_space;
+                    config.present_mode = request.present_mode;
+                    config.desired_maximum_frame_latency = request.desired_maximum_frame_latency;
                     if !acquisition::configure_surface(&surface, &device, &config) {
                         return wgpu::CurrentSurfaceTexture::Timeout;
                     }
@@ -554,6 +825,50 @@ impl Presenter {
     /// Whether the active presentation surface actually negotiated HDR output.
     pub fn hdr_active(&self) -> bool {
         self.hdr_active
+    }
+
+    /// Concrete swapchain present mode actually negotiated with the surface.
+    pub fn negotiated_present_mode(&self) -> NegotiatedPresentMode {
+        self.present_mode
+    }
+
+    /// Negotiated `desired_maximum_frame_latency` configured on the swapchain.
+    pub fn desired_maximum_frame_latency(&self) -> u32 {
+        self.desired_maximum_frame_latency
+    }
+
+    /// Concrete present modes reported as supported by this surface (never VRR).
+    pub fn supported_present_modes(&self) -> Vec<NegotiatedPresentMode> {
+        supported_concrete_present_modes(&self.surface_present_modes)
+    }
+
+    /// Apply a latency preset and present-mode preference against the surface's
+    /// actually supported modes, reconfiguring the swapchain only if changed.
+    pub fn set_latency_policy(
+        &mut self,
+        preset: crate::audio_config::LatencyPreset,
+        preference: crate::video_config::PresentModePreference,
+    ) -> bool {
+        if self.latency_preset == preset && self.present_mode_preference == preference {
+            return false;
+        }
+        self.latency_preset = preset;
+        self.present_mode_preference = preference;
+        let selected = select_present_config(&self.surface_present_modes, preset, preference);
+        let changed = selected.mode != self.present_mode
+            || selected.desired_maximum_frame_latency != self.desired_maximum_frame_latency;
+        if changed {
+            self.present_mode = selected.mode;
+            self.desired_maximum_frame_latency = selected.desired_maximum_frame_latency;
+            println!(
+                "[fn64-shell] presentation latency reconfigured: preset={}, present_mode={}, max_frame_latency={}",
+                preset.label(),
+                self.present_mode.label(),
+                self.desired_maximum_frame_latency
+            );
+            self.configure_surface();
+        }
+        changed
     }
 
     /// Negotiate SDR vs HDR swapchain formatting from the surface's reported

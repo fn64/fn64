@@ -65,7 +65,7 @@ pub(super) fn run(shell: &mut Shell, directory: &Path) -> io::Result<()> {
     let mut log = BufWriter::new(File::create_new(directory.join("fields.jsonl"))?);
     let mut previous = None;
     let mut count = 0;
-    let requested_scale = shell.video.game_resolution().factor();
+    let requested_scale = shell.video.effective_scale_factor();
     let mut saved_geometry = false;
     let mut last_refusal = None;
     for _ in 0..2_000_000 {

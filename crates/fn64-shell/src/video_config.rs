@@ -135,6 +135,33 @@ impl DisplayFilter {
     }
 }
 
+/// Concrete legal presentation geometry scale factor (`1×`, `2×`, or `4×`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResolvedScale {
+    #[default]
+    X1,
+    X2,
+    X4,
+}
+
+impl ResolvedScale {
+    pub const fn factor(self) -> u32 {
+        match self {
+            Self::X1 => 1,
+            Self::X2 => 2,
+            Self::X4 => 4,
+        }
+    }
+
+    pub const fn geometry_scale(self) -> Option<fn64_render_wgpu::PresentationGeometryScale> {
+        match self {
+            Self::X1 => None,
+            Self::X2 => Some(fn64_render_wgpu::PresentationGeometryScale::X2),
+            Self::X4 => Some(fn64_render_wgpu::PresentationGeometryScale::X4),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 pub enum RenderResolution {
     #[default]
@@ -147,16 +174,46 @@ pub enum RenderResolution {
     #[serde(rename = "4x", alias = "8x")]
     #[value(name = "4x")]
     Quadruple,
+    #[serde(rename = "auto")]
+    #[value(name = "auto")]
+    Auto,
 }
 
 impl RenderResolution {
-    pub fn factor(self) -> u32 {
+    /// Fixed scale when explicit; `None` when [`Self::Auto`] delegates to
+    /// display-fit sizing.
+    pub const fn fixed_scale(self) -> Option<ResolvedScale> {
         match self {
-            Self::Native => 1,
-            Self::Double => 2,
-            Self::Quadruple => 4,
+            Self::Native => Some(ResolvedScale::X1),
+            Self::Double => Some(ResolvedScale::X2),
+            Self::Quadruple => Some(ResolvedScale::X4),
+            Self::Auto => None,
         }
     }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Native => "1×",
+            Self::Double => "2×",
+            Self::Quadruple => "4×",
+            Self::Auto => "Auto",
+        }
+    }
+}
+
+/// Optional swapchain present mode preference (`[video] present-mode` or
+/// `--present-mode`). `Auto` follows the active [`crate::audio_config::LatencyPreset`];
+/// explicit choices are honored only when reported as supported by the active
+/// `wgpu::Surface` (VRR is never advertised or requested).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum PresentModePreference {
+    #[default]
+    Auto,
+    Fifo,
+    Mailbox,
+    FifoRelaxed,
+    Immediate,
 }
 
 /// How a higher-resolution geometry raster becomes the presented image.
@@ -374,6 +431,7 @@ pub struct VideoConfig {
     pub integer_scale: bool,
     pub hdr: HdrMode,
     pub frame_rate: FrameRateTarget,
+    pub present_mode: PresentModePreference,
     #[serde(skip)]
     pub geometry_control: Option<fn64_render_wgpu::PresentationGeometryControl>,
     /// Thread-safe Presentation-only frame-rate & compatibility handle attached
@@ -382,6 +440,9 @@ pub struct VideoConfig {
     pub interpolation_control: Option<fn64_render_wgpu::PresentationInterpolationControl>,
     #[serde(skip)]
     pub resolution_override: Option<RenderResolution>,
+    /// Debounced display-fit target scale used when `game_resolution() == Auto`.
+    #[serde(skip)]
+    pub auto_resolved_scale: ResolvedScale,
     /// Session override for `upscale_style`; never saved.
     #[serde(skip)]
     pub upscale_style_override: Option<UpscaleStyle>,
@@ -409,6 +470,9 @@ pub struct VideoConfig {
     /// Session override for `frame_rate`; never saved.
     #[serde(skip)]
     pub frame_rate_override: Option<FrameRateTarget>,
+    /// Session override for `present_mode`; never saved.
+    #[serde(skip)]
+    pub present_mode_override: Option<PresentModePreference>,
     /// Normalized SHA-256 of the booted ROM, which keys its saved 3D
     /// resolution in `game_resolutions`.
     #[serde(skip)]
@@ -456,9 +520,11 @@ impl Default for VideoConfig {
             integer_scale: false,
             hdr: HdrMode::Off,
             frame_rate: FrameRateTarget::Native,
+            present_mode: PresentModePreference::Auto,
             geometry_control: None,
             interpolation_control: None,
             resolution_override: None,
+            auto_resolved_scale: ResolvedScale::X1,
             upscale_style_override: None,
             sprite_filter_override: None,
             msaa_override: None,
@@ -468,6 +534,7 @@ impl Default for VideoConfig {
             integer_scale_override: None,
             hdr_override: None,
             frame_rate_override: None,
+            present_mode_override: None,
             rom_sha: None,
             field_camera: CameraAspect::Original,
             staged_render_scale: 1,
@@ -525,6 +592,41 @@ impl VideoConfig {
         self.resolution_override = None;
         self.game_resolutions.insert(id.into(), resolution);
         self.apply_resolution();
+    }
+
+    pub fn is_auto_resolution(&self) -> bool {
+        self.game_resolution() == RenderResolution::Auto
+    }
+
+    pub fn effective_scale(&self) -> ResolvedScale {
+        self.game_resolution()
+            .fixed_scale()
+            .unwrap_or(self.auto_resolved_scale)
+    }
+
+    pub fn effective_scale_factor(&self) -> u32 {
+        self.effective_scale().factor()
+    }
+
+    /// Update the debounced display-fit scale target. Applies immediately to
+    /// geometry control only when Auto mode is active.
+    pub fn set_auto_resolved_scale(&mut self, scale: ResolvedScale) {
+        if self.auto_resolved_scale == scale {
+            return;
+        }
+        self.auto_resolved_scale = scale;
+        if self.is_auto_resolution() {
+            self.apply_resolution();
+        }
+    }
+
+    pub fn effective_present_mode(&self) -> PresentModePreference {
+        self.present_mode_override.unwrap_or(self.present_mode)
+    }
+
+    pub fn set_present_mode(&mut self, mode: PresentModePreference) {
+        self.present_mode_override = None;
+        self.present_mode = mode;
     }
 
     pub fn effective_upscale_style(&self) -> UpscaleStyle {
@@ -658,17 +760,12 @@ impl VideoConfig {
 
     pub fn apply_resolution(&self) {
         if let Some(control) = &self.geometry_control {
-            use fn64_render_wgpu::PresentationGeometryScale;
             control.set_compose_mode(self.effective_upscale_style().compose_mode());
             control.set_sprite_filter(self.effective_sprite_filter().presentation());
             control.set_msaa(self.effective_msaa().presentation());
             control.set_vi_deblur(self.effective_vi_deblur());
             control.set_frame_rate_target(self.effective_frame_rate().presentation());
-            control.set_scale(match self.game_resolution() {
-                RenderResolution::Native => None,
-                RenderResolution::Double => Some(PresentationGeometryScale::X2),
-                RenderResolution::Quadruple => Some(PresentationGeometryScale::X4),
-            });
+            control.set_scale(self.effective_scale().geometry_scale());
         }
     }
 
@@ -792,6 +889,9 @@ impl VideoConfig {
                         }
                         if let Some(frame_rate) = file.video.frame_rate {
                             config.frame_rate = frame_rate;
+                        }
+                        if let Some(present_mode) = file.video.present_mode {
+                            config.present_mode = present_mode;
                         }
                         for (sha, game) in file.game {
                             if let Some(cam) = game.camera {
@@ -925,6 +1025,10 @@ impl VideoConfig {
         video_table.insert(
             "frame-rate".into(),
             toml::Value::try_from(self.frame_rate).expect("serialize frame_rate"),
+        );
+        video_table.insert(
+            "present-mode".into(),
+            toml::Value::try_from(self.present_mode).expect("serialize present_mode"),
         );
 
         let has_valid_game_entries = self
@@ -1136,9 +1240,11 @@ mod tests {
             integer_scale: true,
             hdr: HdrMode::Auto,
             frame_rate: FrameRateTarget::Hz120,
+            present_mode: PresentModePreference::Mailbox,
             geometry_control: None,
             interpolation_control: None,
             resolution_override: None,
+            auto_resolved_scale: ResolvedScale::X2,
             upscale_style_override: None,
             sprite_filter_override: None,
             msaa_override: None,
@@ -1148,6 +1254,7 @@ mod tests {
             integer_scale_override: None,
             hdr_override: None,
             frame_rate_override: None,
+            present_mode_override: None,
             rom_sha: None,
             persist: true,
             config_dir_override: None,
@@ -1174,6 +1281,8 @@ mod tests {
         assert!(back.integer_scale);
         assert_eq!(back.hdr, HdrMode::Auto);
         assert_eq!(back.frame_rate, FrameRateTarget::Hz120);
+        assert_eq!(back.present_mode, PresentModePreference::Mailbox);
+        assert_eq!(back.auto_resolved_scale, ResolvedScale::X1);
         assert!(text.contains("sprite_filter = \"edge-smooth\""), "{text}");
         assert!(text.contains("msaa = \"off\""), "{text}");
         assert!(text.contains("anti_aliasing = \"fxaa\""), "{text}");
@@ -1383,5 +1492,40 @@ mod tests {
             video.post_process_config().vi_deblur,
             "native 1x field without CPU VI bypass must enable WGSL VI de-blur"
         );
+    }
+
+    #[test]
+    fn auto_resolution_and_present_mode_roundtrip_without_persisting_resolved_scale_or_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fn64.toml");
+        fs::write(&path, "[audio]\nvolume = 0.75\n").unwrap();
+        let sha = "e".repeat(64);
+        let control = fn64_render_wgpu::PresentationGeometryControl::default();
+        let mut video = VideoConfig {
+            rom_sha: Some(sha.clone()),
+            config_dir_override: Some(dir.path().to_path_buf()),
+            geometry_control: Some(control.clone()),
+            present_mode: PresentModePreference::Fifo,
+            present_mode_override: Some(PresentModePreference::Mailbox),
+            ..VideoConfig::default()
+        };
+        video.set_game_resolution(&sha, RenderResolution::Auto);
+        video.set_auto_resolved_scale(ResolvedScale::X4);
+        assert_eq!(video.game_resolution(), RenderResolution::Auto);
+        assert_eq!(video.effective_scale(), ResolvedScale::X4);
+        assert_eq!(video.effective_scale_factor(), 4);
+        assert_eq!(video.effective_present_mode(), PresentModePreference::Mailbox);
+
+        video.save();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("render-scale = \"auto\""), "{text}");
+        assert!(text.contains("present-mode = \"fifo\""), "{text}");
+        assert!(text.contains("volume = 0.75"), "unrelated [audio] preserved:\n{text}");
+
+        let mut reloaded = VideoConfig::load_in(Some(dir.path()), None);
+        reloaded.rom_sha = Some(sha);
+        assert_eq!(reloaded.game_resolution(), RenderResolution::Auto);
+        assert_eq!(reloaded.effective_present_mode(), PresentModePreference::Fifo);
+        assert_eq!(reloaded.auto_resolved_scale, ResolvedScale::X1);
     }
 }

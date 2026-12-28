@@ -333,6 +333,84 @@ pub enum InternalResolution {
     Original,
     Double,
     Quadruple,
+    Auto,
+}
+
+/// Rolling HD presentation coverage over unique guest fields (never counting
+/// repeated window redraws or holds as new guest motion).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HdCoverageStats {
+    pub total_fields: u16,
+    pub enhanced_fields: u16,
+    pub refused_fields: u16,
+    pub suppressed_fields: u16,
+}
+
+impl HdCoverageStats {
+    pub const fn hd_share_percent(self) -> Option<u8> {
+        if self.total_fields == 0 {
+            None
+        } else {
+            Some(
+                ((self.enhanced_fields as u32 * 100 + self.total_fields as u32 / 2)
+                    / self.total_fields as u32) as u8,
+            )
+        }
+    }
+}
+
+/// Host audio queue & display latency preset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LatencyPresetChoice {
+    #[default]
+    Safe,
+    Low,
+}
+
+impl LatencyPresetChoice {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Safe => "Safe",
+            Self::Low => "Low",
+        }
+    }
+}
+
+/// Concrete present mode preference exposed to the drawer. Only modes actually
+/// reported by the active swapchain surface are offered (never VRR).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PresentModeOption {
+    #[default]
+    Auto,
+    Fifo,
+    Mailbox,
+    FifoRelaxed,
+    Immediate,
+}
+
+impl PresentModeOption {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Fifo => "FIFO",
+            Self::Mailbox => "Mailbox",
+            Self::FifoRelaxed => "FIFO Relaxed",
+            Self::Immediate => "Immediate",
+        }
+    }
+}
+
+/// Live audio & display latency state shown in the drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatencyState<'a> {
+    pub preset: LatencyPresetChoice,
+    pub audio_target_ms: u32,
+    pub audio_available: bool,
+    pub audio_underrun_delta: Option<u64>,
+    pub negotiated_present_mode: &'a str,
+    pub max_frame_latency: u32,
+    pub selected_present_mode: PresentModeOption,
+    pub supported_present_modes: &'a [PresentModeOption],
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -400,6 +478,22 @@ pub struct LiveStats<'a> {
     /// `"unsupported scene"`, `"timed out"`, `"warming up"`).
     pub scale_fallback_reason: Option<&'a str>,
     pub recovery: Option<ScaleRecovery>,
+    /// True when the player selected Auto display-fit resolution mode.
+    pub auto_scale: bool,
+    /// Predicted raster dimensions `(width, height)` for the active request.
+    pub predicted_raster: Option<(u32, u32)>,
+    /// True when Auto capped scale to stay within the 8,388,608-pixel raster limit.
+    pub raster_budget_capped: bool,
+    /// Rolling HD coverage over unique guest fields while >1× is requested.
+    pub hd_coverage: Option<HdCoverageStats>,
+    /// Negotiated swapchain present mode label (e.g. `"FIFO"`, `"Mailbox"`).
+    pub negotiated_present_mode: Option<&'a str>,
+    /// Negotiated swapchain `desired_maximum_frame_latency`.
+    pub max_frame_latency: Option<u32>,
+    /// Active latency preset label (`"Safe"` or `"Low"`).
+    pub latency_preset_label: Option<&'a str>,
+    /// Underrun callbacks observed since the active latency preset took effect.
+    pub audio_underrun_delta: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,6 +568,12 @@ pub struct LocalTextures<'a> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VisualsState {
     pub resolution: InternalResolution,
+    /// Resolved scale factor (`1`, `2`, `4`) when `resolution == Auto`.
+    pub resolved_scale: Option<u32>,
+    /// Predicted host raster dimensions `(width, height)`.
+    pub predicted_raster: Option<(u32, u32)>,
+    /// True when Auto rejected a higher viewport-fitting scale due to the 8.4M px cap.
+    pub raster_budget_capped: bool,
     pub aspect: GameAspect,
     /// A camera profile owns framing when present.
     pub camera: Option<&'static str>,
@@ -555,6 +655,7 @@ pub struct GameSnapshot<'a> {
     pub fps: Option<f32>,
     pub engine: EngineMode,
     pub visuals: VisualsState,
+    pub latency: Option<LatencyState<'a>>,
     pub motion: Option<&'a str>,
     pub preset_message: Option<&'a str>,
     pub can_restore: bool,
@@ -655,6 +756,8 @@ pub enum CouchCommand {
     SetAspect(GameAspect),
     SetFilter(ViewFilter),
     SetVsync(bool),
+    SetLatencyPreset(LatencyPresetChoice),
+    SetPresentMode(PresentModeOption),
     ApplyPreset(VisualPreset),
     RestorePreset,
     Texture(TextureAction),

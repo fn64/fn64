@@ -79,6 +79,7 @@ pub use audio_pack::{
     AudioPackManifest, AudioPackTrackMetadata, AudioTrackId, AudioTrackRequest, DecodedAudioTrack,
     PreparedMusicTrack, AUDIO_PACK_MANIFEST_SCHEMA_V1,
 };
+pub use rate_control::AudioLatencyPreset;
 pub use units::{
     ChannelCount, GuestDmaByteCount, GuestPcm16, GuestSampleRateHz, GuestSampleSlotCount,
     HostFrameCount, HostSampleRateHz, HostSampleSlotCount,
@@ -984,9 +985,7 @@ struct RealtimeOutputConsumer {
 
 /// Length of the fade into and out of a dropout.
 const DECLICK_RAMP_MS: usize = 5;
-/// Runway the ring must rebuild after a dropout before playback resumes, so a
-/// slow producer yields a few clean gaps instead of a buzz of tiny ones.
-const DECLICK_REPRIME_MS: usize = 50;
+const _: () = assert!(AudioLatencyPreset::Safe.declick_reprime_ms() == 50);
 
 #[derive(Clone, Copy, Debug, Default)]
 struct DeclickLane {
@@ -1188,16 +1187,31 @@ impl RealtimeOutputProducer {
 }
 
 impl RealtimeOutputConsumer {
-    /// Smooth underruns for an interleaved stream. A bare transport passes
-    /// samples through and zero-fills gaps.
-    fn with_declick(mut self, channels: ChannelCount, rate: HostSampleRateHz) -> Self {
+    /// Smooth underruns for an interleaved stream using the Safe baseline
+    /// reprime runway. A bare transport passes samples through and zero-fills gaps.
+    #[cfg(test)]
+    fn with_declick(self, channels: ChannelCount, rate: HostSampleRateHz) -> Self {
+        self.with_declick_for_preset(channels, rate, AudioLatencyPreset::Safe)
+    }
+
+    /// Smooth underruns with the reprime runway matching `preset`.
+    pub(crate) fn with_declick_for_preset(
+        mut self,
+        channels: ChannelCount,
+        rate: HostSampleRateHz,
+        preset: AudioLatencyPreset,
+    ) -> Self {
         let frames = |ms: usize| rate.get() as usize * ms / 1000;
         self.declick = Declick::new(
             channels.as_usize(),
             frames(DECLICK_RAMP_MS),
-            frames(DECLICK_REPRIME_MS) * channels.as_usize(),
+            frames(preset.declick_reprime_ms()) * channels.as_usize(),
         );
         self
+    }
+
+    pub(crate) fn set_declick_reprime_slots(&mut self, reprime_slots: usize) {
+        self.declick.reprime_slots = reprime_slots;
     }
 
     /// Current runway in the ring, in sample slots — read by the warmup gate before draining.
@@ -1642,15 +1656,29 @@ struct HostPcmDeliveryGate {
 }
 
 impl HostPcmDeliveryGate {
+    #[cfg(test)]
     fn warmup_floor_slots(
         rate: HostSampleRateHz,
         channels: ChannelCount,
         capacity: usize,
     ) -> usize {
-        // A measured 67.38 ms producer gap crossed seven 512-frame device pulls
-        // at 48 kHz. Those pulls require 74.67 ms of PCM after the first drain.
-        const WARMUP_FLOOR_MS: usize = 75;
-        (rate.get() as usize * WARMUP_FLOOR_MS / 1000 * channels.as_usize()).min(capacity / 2)
+        Self::warmup_floor_slots_for_ms(
+            rate,
+            channels,
+            capacity,
+            AudioLatencyPreset::Safe.warmup_floor_ms(),
+        )
+    }
+
+    fn warmup_floor_slots_for_ms(
+        rate: HostSampleRateHz,
+        channels: ChannelCount,
+        capacity: usize,
+        warmup_floor_ms: usize,
+    ) -> usize {
+        // Safe baseline uses 75 ms (measured 67.38 ms producer gap crossed seven
+        // 512-frame pulls at 48 kHz = 74.67 ms); Low preset uses 35 ms.
+        (rate.get() as usize * warmup_floor_ms / 1000 * channels.as_usize()).min(capacity / 2)
     }
 
     fn activate(&self) {
@@ -2016,6 +2044,9 @@ struct AudioPresentationControlsInner {
     unfocused_muted: AtomicBool,
     limiter_enabled: AtomicBool,
     custom_audio_pack_enabled: AtomicBool,
+    latency_preset: AtomicU8,
+    underrun_events: AtomicU64,
+    underrun_sample_slots: AtomicU64,
     audio_pack_tracks_indexed: std::sync::atomic::AtomicUsize,
     device_recovery_count: AtomicU64,
     host_sample_rate_hz: std::sync::atomic::AtomicU32,
@@ -2094,6 +2125,9 @@ impl AudioPresentationControls {
                 unfocused_muted: AtomicBool::new(false),
                 limiter_enabled: AtomicBool::new(false),
                 custom_audio_pack_enabled: AtomicBool::new(true),
+                latency_preset: AtomicU8::new(AudioLatencyPreset::Safe.encode()),
+                underrun_events: AtomicU64::new(0),
+                underrun_sample_slots: AtomicU64::new(0),
                 audio_pack_tracks_indexed: std::sync::atomic::AtomicUsize::new(0),
                 device_recovery_count: AtomicU64::new(0),
                 host_sample_rate_hz: std::sync::atomic::AtomicU32::new(48_000),
@@ -2201,6 +2235,35 @@ impl AudioPresentationControls {
         self.inner
             .custom_audio_pack_enabled
             .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn latency_preset(&self) -> AudioLatencyPreset {
+        AudioLatencyPreset::decode(self.inner.latency_preset.load(Ordering::Acquire))
+    }
+
+    pub fn set_latency_preset(&self, preset: AudioLatencyPreset) {
+        self.inner
+            .latency_preset
+            .store(preset.encode(), Ordering::Release);
+    }
+
+    /// Cumulative realtime callbacks that inserted host silence due to underrun.
+    pub fn underrun_events(&self) -> u64 {
+        self.inner.underrun_events.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative host output sample slots filled with silence due to underrun.
+    pub fn underrun_sample_slots(&self) -> u64 {
+        self.inner.underrun_sample_slots.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_underrun(&self, sample_slots: u64) {
+        if sample_slots != 0 {
+            self.inner.underrun_events.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .underrun_sample_slots
+                .fetch_add(sample_slots, Ordering::Relaxed);
+        }
     }
 
     pub fn audio_pack_tracks_indexed(&self) -> usize {
@@ -3390,10 +3453,11 @@ impl CpalBackend {
             // its callback. `OutputRing::push_dma` evicts before appending, so
             // neither sample nor DMA-span storage grows on either thread.
             let ring_capacity = (rate_hz.get() as usize / 4).max(1) * cfg.channels.as_usize();
-            let warmup_floor_slots =
-                HostPcmDeliveryGate::warmup_floor_slots(rate_hz, cfg.channels, ring_capacity);
+            let initial_preset = self.output_controls.latency_preset();
             let (ring, callback_ring) = realtime_output_transport(ring_capacity);
-            let mut callback_ring = callback_ring.with_declick(cfg.channels, rate_hz);
+            let mut callback_ring =
+                callback_ring.with_declick_for_preset(cfg.channels, rate_hz, initial_preset);
+            let stream_channels = cfg.channels;
             let pcm_delivery_gate = Arc::clone(&wiring.pcm_delivery_gate);
             let callback_count = Arc::clone(&self.callback_count);
             let requested_sample_slots = Arc::clone(&self.requested_sample_slots);
@@ -3422,6 +3486,19 @@ impl CpalBackend {
                         if !admit_host_pcm_delivery(&pcm_delivery_gate, data) {
                             return;
                         }
+                        let active_preset = output_controls.latency_preset();
+                        let warmup_floor_slots = HostPcmDeliveryGate::warmup_floor_slots_for_ms(
+                            rate_hz,
+                            stream_channels,
+                            ring_capacity,
+                            active_preset.warmup_floor_ms(),
+                        );
+                        callback_ring.set_declick_reprime_slots(
+                            rate_hz.get() as usize
+                                * active_preset.declick_reprime_ms()
+                                / 1000
+                                * stream_channels.as_usize(),
+                        );
                         // Warmup floor: even once the first DMA has activated the gate, hold playback
                         // (output silence) until the ring has FIRST built the warmup runway. This
                         // removes the startup underrun without masking any later dip — it latches once.
@@ -3519,6 +3596,9 @@ impl CpalBackend {
                             || outcome.contention_sample_slots != 0
                         {
                             presentation_shared.invalidate();
+                        }
+                        if outcome.underrun_sample_slots != 0 {
+                            output_controls.record_underrun(outcome.underrun_sample_slots as u64);
                         }
                         underrun_sample_slots
                             .fetch_add(outcome.underrun_sample_slots as u64, Ordering::Relaxed);
@@ -3655,6 +3735,8 @@ impl CpalBackend {
             .pcm_delivery_gate
             .is_draining()
             .then(|| self.ring.len() / self.channels.as_usize());
+        self.depth_control
+            .set_preset(self.output_controls.latency_preset());
         output_landmarks.shift(self.depth_control.steer(
             &mut self.resample_output,
             depth,

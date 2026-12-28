@@ -4,8 +4,8 @@ use egui::{CornerRadius, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::model::{
     CouchCommand, DrawerTab, EngineMode, ExportStatus, GameAspect, GameSnapshot,
-    InternalResolution, LiveStats, PortOccupant, RoomPhase, TextureAction, ViewFilter,
-    VisualPreset,
+    InternalResolution, LatencyPresetChoice, LiveStats, PortOccupant, PresentModeOption, RoomPhase,
+    TextureAction, ViewFilter, VisualPreset,
 };
 use super::room::{chat_composer, chat_lines, link_indicator, notice_card};
 use super::save_cards::{draw_active_save_summary, draw_saves_tab, SaveCardsState};
@@ -18,7 +18,8 @@ use super::widgets::{
 const CHAT_MIN_HEIGHT: f32 = 96.0;
 /// Fixed height reserved at the bottom of the side panel for the live stats
 /// card so fallback reasons never cause vertical layout jumps.
-const LIVE_STATS_HEIGHT: f32 = 112.0;
+const LIVE_STATS_BASE_HEIGHT: f32 = 112.0;
+const LIVE_STATS_EXTENDED_HEIGHT: f32 = 148.0;
 
 #[derive(Debug, Default)]
 pub(super) struct DrawerState {
@@ -63,9 +64,18 @@ pub(super) fn draw_drawer(
     hline(ui, rect, ui.cursor().top());
     ui.add_space(6.0);
 
-    let (body_rect, stats_rect) = if snapshot.live_stats.is_some() {
+    let (body_rect, stats_rect) = if let Some(stats) = snapshot.live_stats {
+        let extra_rows = usize::from(stats.predicted_raster.is_some() || stats.hd_coverage.is_some())
+            + usize::from(
+                stats.negotiated_present_mode.is_some() || stats.audio_underrun_delta.is_some(),
+            );
+        let panel_height = if extra_rows > 0 {
+            LIVE_STATS_EXTENDED_HEIGHT
+        } else {
+            LIVE_STATS_BASE_HEIGHT
+        };
         let available = ui.available_rect_before_wrap();
-        let split = (available.bottom() - LIVE_STATS_HEIGHT).max(available.top());
+        let split = (available.bottom() - panel_height).max(available.top());
         (
             Rect::from_min_max(available.min, egui::pos2(available.right(), split)),
             Some(Rect::from_min_max(
@@ -303,6 +313,49 @@ fn format_scale_line(stats: &LiveStats<'_>) -> (String, ScaleTone) {
     }
 }
 
+fn format_hd_line(stats: &LiveStats<'_>) -> Option<(&'static str, String)> {
+    let raster = stats
+        .predicted_raster
+        .map(|(w, h)| match (stats.auto_scale, stats.raster_budget_capped) {
+            (true, true) => format!("{w}×{h} (Auto, cap)"),
+            (true, false) => format!("{w}×{h} (Auto)"),
+            (false, _) => format!("{w}×{h}"),
+        });
+    let coverage = stats.hd_coverage.and_then(|cov| {
+        cov.hd_share_percent().map(|pct| {
+            format!(
+                "HD {pct}% ({}/{}/{})",
+                cov.enhanced_fields, cov.refused_fields, cov.suppressed_fields
+            )
+        })
+    });
+    match (raster, coverage) {
+        (Some(r), Some(c)) => Some(("HD", format!("{r} · {c}"))),
+        (None, Some(c)) => Some(("HD", c)),
+        (Some(r), None) => Some(("Raster", r)),
+        (None, None) => None,
+    }
+}
+
+fn format_latency_line(stats: &LiveStats<'_>) -> Option<(String, bool)> {
+    let mut parts = Vec::new();
+    if let Some(mode) = stats.negotiated_present_mode {
+        if let Some(latency) = stats.max_frame_latency {
+            parts.push(format!("{mode} (L{latency})"));
+        } else {
+            parts.push(mode.to_owned());
+        }
+    }
+    if let Some(preset) = stats.latency_preset_label {
+        parts.push(preset.to_owned());
+    }
+    let underrun_warn = stats.audio_underrun_delta.is_some_and(|delta| delta > 0);
+    if let Some(delta) = stats.audio_underrun_delta {
+        parts.push(format!("underruns +{delta}"));
+    }
+    (!parts.is_empty()).then(|| (parts.join(" · "), underrun_warn))
+}
+
 fn draw_live_stats_panel(
     ui: &mut Ui,
     drawer_rect: Rect,
@@ -331,6 +384,8 @@ fn draw_live_stats_panel(
         ScaleTone::Active => EMERALD,
         ScaleTone::Fallback => AMBER,
     };
+    let hd_line = format_hd_line(&stats);
+    let latency_line = format_latency_line(&stats);
 
     egui::Frame::new()
         .fill(SURFACE)
@@ -367,6 +422,25 @@ fn draw_live_stats_panel(
                         .color(scale_color),
                 );
             });
+            if let Some((prefix, text)) = hd_line {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new(prefix).small().color(TEXT_MUTED));
+                    ui.label(RichText::new(text).monospace().small().color(TEXT));
+                });
+            }
+            if let Some((text, underrun_warn)) = latency_line {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("Latency").small().color(TEXT_MUTED));
+                    ui.label(
+                        RichText::new(text)
+                            .monospace()
+                            .small()
+                            .color(if underrun_warn { AMBER } else { TEXT }),
+                    );
+                });
+            }
         });
 }
 
@@ -420,12 +494,25 @@ fn draw_visuals_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec
         ui,
         visuals.resolution,
         &[
+            (InternalResolution::Auto, "Auto"),
             (InternalResolution::Original, "1×"),
             (InternalResolution::Double, "2×"),
             (InternalResolution::Quadruple, "4×"),
         ],
     ) {
         commands.push(CouchCommand::SetResolution(value));
+    }
+    if let Some((w, h)) = visuals.predicted_raster {
+        let note = match (
+            visuals.resolution == InternalResolution::Auto,
+            visuals.resolved_scale,
+            visuals.raster_budget_capped,
+        ) {
+            (true, Some(scale), true) => format!("Auto -> {scale}× · {w}×{h} (8.4M px cap)"),
+            (true, Some(scale), false) => format!("Auto -> {scale}× · {w}×{h}"),
+            _ => format!("Predicted raster: {w}×{h}"),
+        };
+        ui.small(note);
     }
     section(ui, "ASPECT");
     if let Some(camera) = visuals.camera {
@@ -474,6 +561,44 @@ fn draw_visuals_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec
     }
     if let Some(motion) = snapshot.motion {
         ui.label(motion);
+    }
+    if let Some(latency) = snapshot.latency {
+        section(ui, "LATENCY");
+        if let Some(value) = segmented(
+            ui,
+            latency.preset,
+            &[
+                (LatencyPresetChoice::Safe, "Safe (80 ms)"),
+                (LatencyPresetChoice::Low, "Low (40 ms)"),
+            ],
+        ) {
+            commands.push(CouchCommand::SetLatencyPreset(value));
+        }
+        ui.small(format!(
+            "Present: {} (max latency {})",
+            latency.negotiated_present_mode, latency.max_frame_latency
+        ));
+        if latency.audio_available {
+            let delta = latency.audio_underrun_delta.unwrap_or(0);
+            ui.small(format!(
+                "Audio queue target: {} ms · underrun delta +{delta}",
+                latency.audio_target_ms
+            ));
+        } else {
+            ui.small("Audio output inactive.");
+        }
+        if latency.supported_present_modes.len() > 1 {
+            let mut options = Vec::with_capacity(latency.supported_present_modes.len() + 1);
+            options.push((PresentModeOption::Auto, PresentModeOption::Auto.label()));
+            for &mode in latency.supported_present_modes {
+                if mode != PresentModeOption::Auto {
+                    options.push((mode, mode.label()));
+                }
+            }
+            if let Some(value) = segmented(ui, latency.selected_present_mode, &options) {
+                commands.push(CouchCommand::SetPresentMode(value));
+            }
+        }
     }
 
     section(ui, "LOCAL TEXTURES");

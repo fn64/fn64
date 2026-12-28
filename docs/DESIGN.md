@@ -1087,9 +1087,21 @@ choice, there or a drop on a running game, is vetted and then relaunches the
 process with `--rom`. In game, the Couch Drawer (`couch_dock.rs`, `Tab`)
 takes the right quarter of the window and the frame is fitted into the rest;
 opening the settings overlay hides it. A saved HUD choice is not applied at
-launch on this lane, so nothing covers the game until F3. Chat is a local echo, and the drawer
-says so for online play, texture packs, standalone export and V-Sync, none of
-which it drives. The save chip is a guess unless
+launch on this lane, so nothing covers the game until F3. Resolution supports
+explicit `1×`/`2×`/`4×` plus opt-in `Auto` display-fit mode (`zoom_fill.rs`),
+which picks the highest legal `{1×, 2×, 4×}` scale fitting the actual viewport,
+guest source size, and `8,388,608`-pixel raster cap and recomputes only after
+a 250 ms stable resize debounce (never per field or mid-resize-storm). The
+drawer's side-panel live stats surface predicted raster dimensions, rolling HD
+coverage over unique guest fields (`geometry_playback.rs`, excluding repeated
+redraws and holds), negotiated swapchain present mode, and audio underrun
+deltas. Latency presets (`[audio] latency-preset`) offer `Safe` (the 80 ms host
+audio queue and FIFO `desired_maximum_frame_latency = 2` baseline verbatim) and
+`Low` (40 ms host audio queue, `desired_maximum_frame_latency = 1`, and only
+concrete present modes reported by the active surface — never advertising VRR).
+V-Sync stays locked when the surface reports only V-Sync modes, and toggles
+`Immediate` only when actually supported. Standalone export remains unavailable
+in this build. The save chip is a guess unless
 `fn64.toml` names one, so the save file is created on the guest's first write
 and a file of another device's size is refused (`cartridge_file.rs`). One window
 at a time plays a game that has a save file (`save_lock.rs`).
@@ -1357,7 +1369,8 @@ enabled AI starts its first accepted DMA immediately in emulated time.
 Letting host depth leak into `AI_LEN` would make guest buffer sizing depend on
 host latency rather than N64 hardware state. The host ring allocates its full
 250 ms bound before playback and keeps the producer's drop-oldest policy as a
-last resort; ring depth control (below) holds it near 80 ms. A
+last resort; ring depth control (below) holds it near 80 ms in the `Safe`
+preset (default) or 40 ms in the `Low` preset. A
 preallocated lock-free queue gives the emulation thread unique admission
 ownership and the cpal closure unique normal-consumption ownership;
 producer-side overflow eviction is the only second pop authority. Every
@@ -3654,17 +3667,20 @@ Acquire that state before it can inspect the ring. Host device activation is
 therefore setup, while guest AI start remains the sole authority that admits
 tracked PCM to playback.
 Ring depth control (`fn64_audio::rate_control`) runs on the producer once per
-AI DMA and aims for 80 ms. It bends the resampling ratio by at most 1%, enough
-for clock drift. The resampler keeps its phase and filter history through every
-ratio change, including `osAiSetFrequency`. A game that misses its frame rate
-needs more: a DMA that would leave less than 65 ms queued is preceded by a
-repeat of up to three signal periods, and one that would leave more than 130 ms
-skips a period (`fn64_audio::time_splice`). Splices keep pitch and are chosen
+AI DMA and aims for 80 ms under the `Safe` latency preset (verbatim baseline)
+or 40 ms under the `Low` latency preset. It bends the resampling ratio by at
+most 1%, enough for clock drift. The resampler keeps its phase and filter
+history through every ratio change, including `osAiSetFrequency`. A game that
+misses its frame rate needs more: under `Safe`, a DMA that would leave less
+than 65 ms queued is preceded by a repeat of up to three signal periods (45 ms
+urgent threshold), and one that would leave more than 130 ms skips a period
+(`fn64_audio::time_splice`); `Low` scales those thresholds proportionally
+(32 ms stretch, 22 ms urgent, 75 ms squeeze). Splices keep pitch and are chosen
 where the waveform matches itself. None of this changes guest time or `AI_LEN`.
 When the ring still runs short, the callback takes whole frames only, fades each
-channel from its last sample to silence over 5 ms, waits until 50 ms of PCM is
-queued again, and fades back in over 5 ms. Silence during that wait counts as
-underrun.
+channel from its last sample to silence over 5 ms, waits until the preset
+reprime runway (50 ms for `Safe`, 25 ms for `Low`) is queued again, and fades
+back in over 5 ms. Silence during that wait counts as underrun.
 The cpal adapter uses the device's default callback geometry. Schema v9 records
 the first callback size and every observed change together with each tracked
 DMA's resampled payload and resulting ring depth. These are host measurements,

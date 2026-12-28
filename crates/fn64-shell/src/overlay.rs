@@ -501,7 +501,7 @@ pub fn frame_rate_readout(
 }
 
 pub fn geometry_readout(
-    selected: Option<RenderResolution>,
+    selected: Option<crate::video_config::ResolvedScale>,
     staged_scale: u32,
     width: u32,
     height: u32,
@@ -568,7 +568,7 @@ fn build_snapshot<'a>(
             camera_aspect: aspect_to_ui(crate::widescreen::requested_aspect()),
             resolution_id: video.resolution_key(),
             geometry_supported: video.geometry_control.is_some(),
-            game_resolution: resolution_to_ui(video.game_resolution()),
+            game_resolution: resolution_to_ui(video.effective_scale()),
             upscale_style: upscale_style_to_ui(video.effective_upscale_style()),
             sprite_filter: sprite_filter_to_ui(video.effective_sprite_filter()),
             msaa: msaa_to_ui(video.effective_msaa()),
@@ -917,11 +917,11 @@ fn display_filter_from_ui(filter: fn64_ui::DisplayFilter) -> DisplayFilter {
     }
 }
 
-fn resolution_to_ui(resolution: RenderResolution) -> fn64_ui::RenderResolution {
-    match resolution {
-        RenderResolution::Native => fn64_ui::RenderResolution::Native,
-        RenderResolution::Double => fn64_ui::RenderResolution::Double,
-        RenderResolution::Quadruple => fn64_ui::RenderResolution::Quadruple,
+fn resolution_to_ui(scale: crate::video_config::ResolvedScale) -> fn64_ui::RenderResolution {
+    match scale {
+        crate::video_config::ResolvedScale::X1 => fn64_ui::RenderResolution::Native,
+        crate::video_config::ResolvedScale::X2 => fn64_ui::RenderResolution::Double,
+        crate::video_config::ResolvedScale::X4 => fn64_ui::RenderResolution::Quadruple,
     }
 }
 

@@ -11,8 +11,192 @@
 use crate::present::{PresentError, PresentOutcome, Presenter};
 #[cfg(test)]
 use crate::video_config::{AntiAliasing, DisplayFilter};
-use crate::video_config::{FrameShape, VideoConfig};
+use crate::video_config::{FrameShape, ResolvedScale, VideoConfig};
 pub use fn64_render_wgpu::PresentationViewport;
+use std::time::{Duration, Instant};
+
+/// Maximum scaled presentation raster extent admitted by `fn64-render-wgpu`
+/// (`4096 * 2048 = 8,388,608` pixels; see `presentation_geometry.rs`).
+pub const MAX_PRESENTATION_RASTER_PIXELS: u64 = 4096 * 2048;
+
+/// Stability window before a viewport resize commits a new Auto display-fit
+/// scale target. Prevents repeated geometry playback resets during interactive
+/// window drag storms.
+pub const AUTO_SCALE_RESIZE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Result of fitting legal `{1×, 2×, 4×}` presentation scales against the
+/// actual viewport, guest source extent, and [`MAX_PRESENTATION_RASTER_PIXELS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayFitDecision {
+    pub scale: ResolvedScale,
+    pub predicted_raster: (u32, u32),
+    /// True when a higher scale fit the viewport but was rejected solely by
+    /// [`MAX_PRESENTATION_RASTER_PIXELS`].
+    pub capped_by_raster_budget: bool,
+}
+
+/// Predicted raster dimensions `(width, height)` for `source_size` at `scale`.
+pub fn predicted_raster_size(source_size: (u32, u32), scale: ResolvedScale) -> (u32, u32) {
+    let sw = source_size.0.max(1);
+    let sh = source_size.1.max(1);
+    let factor = scale.factor();
+    (sw.saturating_mul(factor), sh.saturating_mul(factor))
+}
+
+/// Choose the highest legal `{1×, 2×, 4×}` presentation scale whose raster
+/// fits both `viewport_size` and [`MAX_PRESENTATION_RASTER_PIXELS`].
+pub fn compute_display_fit(
+    viewport_size: (u32, u32),
+    source_size: (u32, u32),
+) -> DisplayFitDecision {
+    let vw = viewport_size.0.max(1);
+    let vh = viewport_size.1.max(1);
+    let sw = source_size.0.max(1);
+    let sh = source_size.1.max(1);
+    let mut capped_by_raster_budget = false;
+    for candidate in [ResolvedScale::X4, ResolvedScale::X2, ResolvedScale::X1] {
+        let factor = candidate.factor();
+        let Some(rw) = sw.checked_mul(factor) else {
+            if candidate != ResolvedScale::X1 {
+                capped_by_raster_budget = true;
+            }
+            continue;
+        };
+        let Some(rh) = sh.checked_mul(factor) else {
+            if candidate != ResolvedScale::X1 {
+                capped_by_raster_budget = true;
+            }
+            continue;
+        };
+        let fits_viewport = rw <= vw && rh <= vh;
+        let pixels = u64::from(rw).saturating_mul(u64::from(rh));
+        let fits_budget = pixels <= MAX_PRESENTATION_RASTER_PIXELS;
+        if candidate == ResolvedScale::X1 {
+            return DisplayFitDecision {
+                scale: ResolvedScale::X1,
+                predicted_raster: (sw, sh),
+                capped_by_raster_budget,
+            };
+        }
+        if fits_viewport {
+            if fits_budget {
+                return DisplayFitDecision {
+                    scale: candidate,
+                    predicted_raster: (rw, rh),
+                    capped_by_raster_budget,
+                };
+            }
+            capped_by_raster_budget = true;
+        }
+    }
+    DisplayFitDecision {
+        scale: ResolvedScale::X1,
+        predicted_raster: (sw, sh),
+        capped_by_raster_budget,
+    }
+}
+
+/// Debounced controller for Auto display-fit scale selection.
+///
+/// Recomputes target scale only on explicit initial activation or after a
+/// viewport/source change has remained stable for [`AUTO_SCALE_RESIZE_DEBOUNCE`],
+/// never per field and never mid-resize-storm.
+#[derive(Debug, Default)]
+pub struct AutoScaleController {
+    committed: Option<DisplayFitDecision>,
+    committed_input: Option<((u32, u32), (u32, u32))>,
+    pending_input: Option<((u32, u32), (u32, u32))>,
+    pending_since: Option<Instant>,
+    recomputations: u64,
+}
+
+impl AutoScaleController {
+    /// Immediately evaluate and commit display-fit scale (used at window open
+    /// or when the player explicitly switches into Auto mode).
+    pub fn commit_now(
+        &mut self,
+        viewport_size: (u32, u32),
+        source_size: (u32, u32),
+    ) -> DisplayFitDecision {
+        let input = (
+            (viewport_size.0.max(1), viewport_size.1.max(1)),
+            (source_size.0.max(1), source_size.1.max(1)),
+        );
+        self.pending_input = None;
+        self.pending_since = None;
+        if self.committed_input == Some(input) {
+            if let Some(decision) = self.committed {
+                return decision;
+            }
+        }
+        let decision = compute_display_fit(input.0, input.1);
+        self.committed_input = Some(input);
+        if self.committed.map(|d| d.scale) != Some(decision.scale) {
+            self.recomputations += 1;
+        }
+        self.committed = Some(decision);
+        decision
+    }
+
+    /// Record a viewport or source size change without immediately changing the
+    /// active scale. Repeated resize events restart the debounce timer; moving
+    /// back to the already-committed dimensions cancels the pending change.
+    pub fn note_viewport_change(
+        &mut self,
+        viewport_size: (u32, u32),
+        source_size: (u32, u32),
+        now: Instant,
+    ) {
+        let input = (
+            (viewport_size.0.max(1), viewport_size.1.max(1)),
+            (source_size.0.max(1), source_size.1.max(1)),
+        );
+        if self.committed_input == Some(input) {
+            self.pending_input = None;
+            self.pending_since = None;
+            return;
+        }
+        if self.pending_input != Some(input) {
+            self.pending_input = Some(input);
+            self.pending_since = Some(now);
+        }
+    }
+
+    /// Advance the debounce timer. Returns `Some(decision)` ONLY once a
+    /// pending resize has been stable for [`AUTO_SCALE_RESIZE_DEBOUNCE`] AND
+    /// produces a different resolved scale (or initial decision).
+    pub fn poll(&mut self, now: Instant) -> Option<DisplayFitDecision> {
+        let (input, since) = (self.pending_input?, self.pending_since?);
+        if now.saturating_duration_since(since) < AUTO_SCALE_RESIZE_DEBOUNCE {
+            return None;
+        }
+        self.pending_input = None;
+        self.pending_since = None;
+        let decision = compute_display_fit(input.0, input.1);
+        self.committed_input = Some(input);
+        let scale_changed = self.committed.map(|d| d.scale) != Some(decision.scale);
+        self.committed = Some(decision);
+        if scale_changed {
+            self.recomputations += 1;
+            Some(decision)
+        } else {
+            None
+        }
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.pending_since.map(|since| since + AUTO_SCALE_RESIZE_DEBOUNCE)
+    }
+
+    pub fn current(&self) -> Option<DisplayFitDecision> {
+        self.committed
+    }
+
+    #[cfg(test)]
+    pub fn recomputations(&self) -> u64 {
+        self.recomputations
+    }
+}
 
 /// Derive host composition bounds without consulting the VI sample extent.
 pub fn presentation_viewport(surface_size: (u32, u32), shape: FrameShape) -> PresentationViewport {
@@ -440,6 +624,148 @@ mod tests {
                 height: 960,
             }
         );
+    }
+
+    #[test]
+    fn display_fit_selects_highest_legal_scale_fitting_viewport_and_raster_cap() {
+        use super::{
+            compute_display_fit, predicted_raster_size, DisplayFitDecision, ResolvedScale,
+            MAX_PRESENTATION_RASTER_PIXELS,
+        };
+        assert_eq!(MAX_PRESENTATION_RASTER_PIXELS, 8_388_608);
+
+        // Standard 320x240 source across 1x, 2x, 3x (720p), 4x (1080p), and 4K viewports.
+        assert_eq!(
+            compute_display_fit((480, 360), (320, 240)),
+            DisplayFitDecision {
+                scale: ResolvedScale::X1,
+                predicted_raster: (320, 240),
+                capped_by_raster_budget: false,
+            }
+        );
+        assert_eq!(
+            compute_display_fit((640, 480), (320, 240)),
+            DisplayFitDecision {
+                scale: ResolvedScale::X2,
+                predicted_raster: (640, 480),
+                capped_by_raster_budget: false,
+            }
+        );
+        assert_eq!(
+            compute_display_fit((960, 720), (320, 240)),
+            DisplayFitDecision {
+                scale: ResolvedScale::X2,
+                predicted_raster: (640, 480),
+                capped_by_raster_budget: false,
+            }
+        );
+        assert_eq!(
+            compute_display_fit((1440, 1080), (320, 240)),
+            DisplayFitDecision {
+                scale: ResolvedScale::X4,
+                predicted_raster: (1280, 960),
+                capped_by_raster_budget: false,
+            }
+        );
+        // Hi-res 640x480 source: 2x fits 1080p, 4x (4.9M px <= 8.39M px) fits 4K.
+        assert_eq!(
+            compute_display_fit((1440, 1080), (640, 480)).scale,
+            ResolvedScale::X2
+        );
+        assert_eq!(
+            compute_display_fit((2880, 2160), (640, 480)),
+            DisplayFitDecision {
+                scale: ResolvedScale::X4,
+                predicted_raster: (2560, 1920),
+                capped_by_raster_budget: false,
+            }
+        );
+
+        // 4x over-budget cap fallback: 1024x520 at 4x is 4096x2080 = 8,519,680 > 8,388,608.
+        // Even on a huge viewport, Auto must fall back to 2x (2048x1040) and flag the cap.
+        assert_eq!(
+            compute_display_fit((5000, 3000), (1024, 520)),
+            DisplayFitDecision {
+                scale: ResolvedScale::X2,
+                predicted_raster: (2048, 1040),
+                capped_by_raster_budget: true,
+            }
+        );
+        // 2x also over budget: 2048x1200 at 2x is 4096x2400 = 9,830,400 > 8,388,608 -> 1x.
+        assert_eq!(
+            compute_display_fit((5000, 3000), (2048, 1200)),
+            DisplayFitDecision {
+                scale: ResolvedScale::X1,
+                predicted_raster: (2048, 1200),
+                capped_by_raster_budget: true,
+            }
+        );
+        assert_eq!(predicted_raster_size((320, 240), ResolvedScale::X4), (1280, 960));
+    }
+
+    #[test]
+    fn auto_scale_resize_storm_debounces_and_never_triggers_repeated_resets() {
+        use super::{AutoScaleController, ResolvedScale, AUTO_SCALE_RESIZE_DEBOUNCE};
+        use std::time::{Duration, Instant};
+
+        let mut controller = AutoScaleController::default();
+        let t0 = Instant::now();
+        let initial = controller.commit_now((960, 720), (320, 240));
+        assert_eq!(initial.scale, ResolvedScale::X2);
+        assert_eq!(controller.recomputations(), 1);
+
+        // Simulate 100 rapid resize events across 1x/2x/4x boundaries every 15 ms (1.5 s storm).
+        let mut now = t0;
+        for step in 1..=100u32 {
+            now += Duration::from_millis(15);
+            let width = match step % 3 {
+                0 => 480,
+                1 => 960,
+                _ => 1600,
+            };
+            let height = width * 3 / 4;
+            controller.note_viewport_change((width, height), (320, 240), now);
+            assert_eq!(
+                controller.poll(now),
+                None,
+                "resize storm step {step} must never commit mid-storm"
+            );
+        }
+        assert_eq!(
+            controller.recomputations(),
+            1,
+            "entire resize storm must cause zero scale resets"
+        );
+
+        // Final settled viewport at 1440x1080 (4x). Just before debounce expires: still no change.
+        now += Duration::from_millis(15);
+        controller.note_viewport_change((1440, 1080), (320, 240), now);
+        assert_eq!(
+            controller.poll(now + AUTO_SCALE_RESIZE_DEBOUNCE - Duration::from_millis(1)),
+            None
+        );
+        // Once stable for the full debounce window: commits exactly once to 4x.
+        let settled = controller
+            .poll(now + AUTO_SCALE_RESIZE_DEBOUNCE)
+            .expect("stable resize should commit");
+        assert_eq!(settled.scale, ResolvedScale::X4);
+        assert_eq!(settled.predicted_raster, (1280, 960));
+        assert_eq!(controller.recomputations(), 2);
+
+        // Subsequent resize that lands in the SAME 4x bucket triggers zero scale reset.
+        let t_same = now + Duration::from_secs(2);
+        controller.note_viewport_change((1600, 1200), (320, 240), t_same);
+        assert_eq!(controller.poll(t_same + AUTO_SCALE_RESIZE_DEBOUNCE), None);
+        assert_eq!(controller.recomputations(), 2);
+
+        // Per-field calls with unchanged viewport/source do zero work and never reset.
+        for i in 1..=200u64 {
+            let t = t_same + Duration::from_secs(3) + Duration::from_millis(i * 16);
+            controller.note_viewport_change((1600, 1200), (320, 240), t);
+            assert_eq!(controller.poll(t), None);
+            assert_eq!(controller.next_deadline(), None);
+        }
+        assert_eq!(controller.recomputations(), 2);
     }
 
     #[test]

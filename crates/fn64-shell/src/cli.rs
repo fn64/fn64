@@ -43,10 +43,11 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use crate::aot_policy::BesideGame;
+use crate::audio_config::LatencyPreset;
 use crate::netplay::{NetplayCliRaw, NetplayConfig, NetplayConfigError};
 use crate::video_config::{
     AntiAliasing, CameraAspect, CrtMode, DisplayFilter, FrameRateTarget, HdrMode, MsaaMode,
-    RenderResolution, SpriteFilter, UpscaleStyle,
+    PresentModePreference, RenderResolution, SpriteFilter, UpscaleStyle,
 };
 use clap::Parser;
 
@@ -281,6 +282,17 @@ pub struct Cli {
     /// Disable audio output entirely. (`FN64_NO_AUDIO`)
     #[arg(long)]
     pub no_audio: bool,
+
+    /// Host audio queue & display-latency preset for this session (`safe` = 80 ms
+    /// + FIFO baseline, `low` = 40 ms + lowest supported tear-free present mode).
+    #[arg(long, value_enum, value_name = "PRESET")]
+    pub latency_preset: Option<LatencyPreset>,
+
+    /// Swapchain present-mode preference for this session (`auto`, `fifo`,
+    /// `mailbox`, `fifo-relaxed`, or `immediate`). Honored only if reported as
+    /// supported by the active display surface.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub present_mode: Option<PresentModePreference>,
 
     /// Bring the stack/framerate HUD up with the window, without synthesizing
     /// an F3 keypress. (`FN64_HUD`)
@@ -683,6 +695,8 @@ pub struct FileAudio {
     pub limiter: Option<bool>,
     #[serde(default)]
     pub audio_pack: Option<bool>,
+    #[serde(default)]
+    pub latency_preset: Option<LatencyPreset>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -720,6 +734,8 @@ pub struct FileVideo {
     pub hdr: Option<HdrMode>,
     #[serde(default)]
     pub frame_rate: Option<FrameRateTarget>,
+    #[serde(default)]
+    pub present_mode: Option<PresentModePreference>,
     #[serde(default)]
     pub screenshot_dir: Option<PathBuf>,
 }
@@ -973,6 +989,8 @@ pub struct Knobs {
     /// `fn64.toml` stay editable in the UI rather than acting as immutable
     /// session overrides.
     pub video_cli_overrides: VideoKnobs,
+    /// Audio latency preset override originating strictly from `--latency-preset`.
+    pub audio_cli_latency_preset: Option<LatencyPreset>,
     /// Path of the `fn64.toml` file loaded during process startup, if any.
     pub config_source_path: Option<PathBuf>,
 }
@@ -1054,6 +1072,8 @@ pub struct AudioKnobs {
     pub limiter: Option<bool>,
     /// Optional Presentation-only custom audio pack toggle from `fn64.toml` `[audio]`.
     pub audio_pack: Option<bool>,
+    /// Optional host audio & display latency preset from `--latency-preset` or `[audio]`.
+    pub latency_preset: Option<LatencyPreset>,
 }
 
 impl AudioKnobs {
@@ -1099,6 +1119,8 @@ pub struct VideoKnobs {
     pub hdr: Option<HdrMode>,
     /// A session override for the saved Presentation-only frame rate target.
     pub frame_rate: Option<FrameRateTarget>,
+    /// A session override for the swapchain present mode preference.
+    pub present_mode: Option<PresentModePreference>,
     /// `None` means `screenshot::resolve_dir`'s own default.
     pub screenshot_dir: Option<PathBuf>,
 }
@@ -1263,6 +1285,7 @@ impl Default for Knobs {
                 mute_on_unfocus: None,
                 limiter: None,
                 audio_pack: None,
+                latency_preset: None,
             },
             video: VideoKnobs {
                 hud: None,
@@ -1279,6 +1302,7 @@ impl Default for Knobs {
                 integer_scale: None,
                 hdr: None,
                 frame_rate: None,
+                present_mode: None,
                 screenshot_dir: None,
             },
             boot: BootKnobs {
@@ -1333,8 +1357,10 @@ impl Default for Knobs {
                 integer_scale: None,
                 hdr: None,
                 frame_rate: None,
+                present_mode: None,
                 screenshot_dir: None,
             },
+            audio_cli_latency_preset: None,
             config_source_path: None,
         }
     }
@@ -1832,6 +1858,7 @@ impl Knobs {
                 mute_on_unfocus: file.audio.mute_on_unfocus,
                 limiter: file.audio.limiter,
                 audio_pack: file.audio.audio_pack,
+                latency_preset: cli.latency_preset.or(file.audio.latency_preset),
             },
             video: VideoKnobs {
                 hud,
@@ -1848,6 +1875,7 @@ impl Knobs {
                 integer_scale: cli.integer_scale.or(file.video.integer_scale),
                 hdr: cli.hdr.or(file.video.hdr),
                 frame_rate: cli.frame_rate.or(file.video.frame_rate),
+                present_mode: cli.present_mode.or(file.video.present_mode),
                 screenshot_dir,
             },
             boot: BootKnobs {
@@ -1928,8 +1956,10 @@ impl Knobs {
                 integer_scale: cli.integer_scale,
                 hdr: cli.hdr,
                 frame_rate: cli.frame_rate,
+                present_mode: cli.present_mode,
                 screenshot_dir: cli_screenshot_dir,
             },
+            audio_cli_latency_preset: cli.latency_preset,
             config_source_path: None,
         })
     }
@@ -1955,6 +1985,7 @@ impl Knobs {
             integer_scale: game.integer_scale.or(self.video.integer_scale),
             hdr: game.hdr.or(self.video.hdr),
             frame_rate: game.frame_rate.or(self.video.frame_rate),
+            present_mode: self.video.present_mode,
             screenshot_dir: self.video.screenshot_dir.clone(),
         }
     }
@@ -2025,7 +2056,10 @@ impl Knobs {
             (Some(_), None) => false,
         };
         if loaded_from_own_profile {
-            crate::audio_config::AudioOverrides::default()
+            crate::audio_config::AudioOverrides {
+                latency_preset: self.audio_cli_latency_preset,
+                ..crate::audio_config::AudioOverrides::default()
+            }
         } else {
             crate::audio_config::AudioOverrides {
                 volume: self.audio.volume(),
@@ -2035,6 +2069,7 @@ impl Knobs {
                 mute_on_unfocus: self.audio.mute_on_unfocus,
                 limiter: self.audio.limiter,
                 audio_pack: self.audio.audio_pack,
+                latency_preset: self.audio.latency_preset,
             }
         }
     }
@@ -2377,6 +2412,10 @@ impl Knobs {
         if let Some(audio_pack) = self.audio.audio_pack {
             out.push_str(&format!("audio-pack = {audio_pack}\n"));
         }
+        if let Some(preset) = self.audio.latency_preset {
+            let preset = toml::Value::try_from(preset).expect("serialize latency-preset");
+            out.push_str(&format!("latency-preset = {preset}\n"));
+        }
 
         out.push_str("\n[video]\n");
         match self.video.hud {
@@ -2398,7 +2437,8 @@ impl Knobs {
             None => out.push_str("# camera = \"original\"   (unset: use the saved camera)\n"),
         }
         if let Some(scale) = self.video.render_scale {
-            out.push_str(&format!("render-scale = \"{}x\"\n", scale.factor()));
+            let scale = toml::Value::try_from(scale).expect("serialize render-scale");
+            out.push_str(&format!("render-scale = {scale}\n"));
         }
         if let Some(style) = self.video.upscale_style {
             let style = toml::Value::try_from(style).expect("serialize upscale style");
@@ -2433,6 +2473,11 @@ impl Knobs {
         if let Some(frame_rate) = self.video.frame_rate {
             let frame_rate = toml::Value::try_from(frame_rate).expect("serialize frame-rate");
             out.push_str(&format!("frame-rate = {frame_rate}\n"));
+        }
+        if let Some(present_mode) = self.video.present_mode {
+            let present_mode =
+                toml::Value::try_from(present_mode).expect("serialize present-mode");
+            out.push_str(&format!("present-mode = {present_mode}\n"));
         }
         out.push_str(&path_line("screenshot-dir", &self.video.screenshot_dir));
 
@@ -2508,7 +2553,8 @@ impl Knobs {
                 out.push_str(&format!("camera = {v}\n"));
             }
             if let Some(scale) = game.render_scale {
-                out.push_str(&format!("render-scale = \"{}x\"\n", scale.factor()));
+                let scale = toml::Value::try_from(scale).expect("serialize game render-scale");
+                out.push_str(&format!("render-scale = {scale}\n"));
             }
             if let Some(style) = game.upscale_style {
                 let v = toml::Value::try_from(style).expect("serialize game upscale-style");
@@ -4743,5 +4789,55 @@ session = \"0123456789abcdef0123456789abcdef\"
             explicit_for_b.memory_rules.as_deref(),
             Some(Path::new("/rules/game-b.gs"))
         );
+    }
+
+    #[test]
+    fn cli_toml_precedence_for_auto_render_scale_latency_preset_and_present_mode() {
+        let toml_text = r#"
+[audio]
+latency-preset = "low"
+
+[video]
+render-scale = "auto"
+present-mode = "mailbox"
+"#;
+        let file: FileConfig = toml::from_str(toml_text).expect("valid fn64.toml");
+        let from_toml = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None);
+        assert_eq!(from_toml.video.render_scale, Some(RenderResolution::Auto));
+        assert_eq!(from_toml.audio.latency_preset, Some(LatencyPreset::Low));
+        assert_eq!(
+            from_toml.video.present_mode,
+            Some(PresentModePreference::Mailbox)
+        );
+        let rendered = from_toml.to_toml();
+        assert!(rendered.contains("render-scale = \"auto\""), "{rendered}");
+        assert!(rendered.contains("latency-preset = \"low\""), "{rendered}");
+        assert!(rendered.contains("present-mode = \"mailbox\""), "{rendered}");
+
+        // CLI beats TOML cleanly, and own-profile config only propagates CLI overrides.
+        let file2: FileConfig = toml::from_str(toml_text).unwrap();
+        let mut from_cli = Knobs::resolve(
+            Cli::parse_from([
+                "fn64",
+                "--render-scale",
+                "2x",
+                "--latency-preset",
+                "safe",
+                "--present-mode",
+                "fifo",
+            ]),
+            Some(file2),
+            |_| None,
+        );
+        assert_eq!(from_cli.video.render_scale, Some(RenderResolution::Double));
+        assert_eq!(from_cli.audio.latency_preset, Some(LatencyPreset::Safe));
+        assert_eq!(
+            from_cli.video.present_mode,
+            Some(PresentModePreference::Fifo)
+        );
+        let profile = PathBuf::from("/tmp/fn64-profile-test");
+        from_cli.config_source_path = Some(profile.join("fn64.toml"));
+        let audio_ov = from_cli.session_audio_overrides(Some(&profile));
+        assert_eq!(audio_ov.latency_preset, Some(LatencyPreset::Safe));
     }
 }

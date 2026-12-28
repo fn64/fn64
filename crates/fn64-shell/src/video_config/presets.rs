@@ -171,8 +171,8 @@ impl PresetHistory {
         let mut changed = Vec::new();
         if before.resolution != next.resolution {
             changed.push(format!(
-                "resolution {}×",
-                next.resolution.unwrap_or_default().factor()
+                "resolution {}",
+                next.resolution.unwrap_or_default().label()
             ));
         }
         let old = before.shared();

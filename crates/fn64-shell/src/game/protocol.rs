@@ -63,6 +63,11 @@ pub(super) struct FramePayload {
     pub stage: Stage,
     pub field_camera: CameraAspect,
     pub staged_render_scale: u32,
+    /// Native VI field dimensions `(width, height)` for predicted raster and
+    /// Auto display-fit scale calculations.
+    pub native_source_size: (u32, u32),
+    /// Rolling HD coverage over unique guest fields while >1× is requested.
+    pub hd_coverage: Option<crate::geometry_playback::HdCoverageSnapshot>,
     /// Why this field dropped back to native 1× when a higher presentation
     /// scale was requested; `None` when native was requested or the requested
     /// scale is active.
@@ -173,6 +178,7 @@ pub(super) type VideoKey = (
     bool,
     bool,
     crate::video_config::RenderResolution,
+    crate::video_config::ResolvedScale,
     crate::video_config::UpscaleStyle,
     crate::video_config::SpriteFilter,
     crate::video_config::AntiAliasing,
@@ -187,6 +193,7 @@ pub(super) fn video_key(video: &VideoConfig) -> VideoKey {
         video.hud_visible(),
         video.input_overlay_visible(),
         video.game_resolution(),
+        video.effective_scale(),
         video.effective_upscale_style(),
         video.effective_sprite_filter(),
         video.effective_anti_aliasing(),

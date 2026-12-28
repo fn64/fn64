@@ -151,7 +151,10 @@ pub(super) struct WindowApp {
     display_pacer: crate::timing::HostDisplayPacer,
     staged_seq: Option<u64>,
     staged_render_scale: u32,
+    staged_source_size: (u32, u32),
+    staged_hd_coverage: Option<crate::geometry_playback::HdCoverageSnapshot>,
     staged_scale_fallback: Option<crate::stack::ScaleFallbackReason>,
+    auto_scale: crate::zoom_fill::AutoScaleController,
     staged_timing_sample: Option<crate::stack::HudSample>,
     staged_heartbeat_due: bool,
     staged_visualizer_state: Option<ControllerVisualizerState>,
@@ -353,7 +356,10 @@ impl WindowApp {
             display_pacer,
             staged_seq: None,
             staged_render_scale: 1,
+            staged_source_size: (FB_WIDTH as u32, FB_HEIGHT as u32),
+            staged_hd_coverage: None,
             staged_scale_fallback: None,
+            auto_scale: crate::zoom_fill::AutoScaleController::default(),
             staged_timing_sample: None,
             staged_heartbeat_due: false,
             staged_visualizer_state: None,
@@ -815,6 +821,12 @@ impl WindowApp {
             self.video.field_camera = frame.field_camera;
             self.video.staged_render_scale = frame.staged_render_scale;
             self.staged_render_scale = frame.staged_render_scale;
+            self.staged_hd_coverage = frame.hd_coverage;
+            let source_changed = self.staged_source_size != frame.native_source_size;
+            self.staged_source_size = frame.native_source_size;
+            if source_changed {
+                self.note_auto_scale_viewport(started);
+            }
             self.staged_scale_fallback = frame.scale_fallback;
             self.staged_timing_sample = frame.timing_sample;
             self.staged_heartbeat_due = frame.heartbeat_due;
@@ -870,7 +882,7 @@ impl WindowApp {
                         self.video
                             .geometry_control
                             .as_ref()
-                            .map(|_| self.video.game_resolution()),
+                            .map(|_| self.video.effective_scale()),
                         self.staged_render_scale,
                         texture.width(),
                         texture.height(),
@@ -1096,6 +1108,22 @@ impl WindowApp {
         #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
         let recording_active = false;
         let save_bindings = resolve_save_state_bindings(&self.config, recording_active);
+        let predicted_raster = Some(crate::zoom_fill::predicted_raster_size(
+            self.staged_source_size,
+            self.video.effective_scale(),
+        ));
+        let auto_scale_capped = self.video.is_auto_resolution()
+            && self
+                .auto_scale
+                .current()
+                .is_some_and(|decision| decision.capped_by_raster_budget);
+        let negotiated_present_mode = presenter.negotiated_present_mode();
+        let max_frame_latency = presenter.desired_maximum_frame_latency();
+        let supported_present_modes = presenter.supported_present_modes();
+        let audio_underrun_events = self
+            .audio_controls
+            .as_ref()
+            .map(fn64_audio::AudioPresentationControls::underrun_events);
         let (commands, repaint) = presenter.run_dock(
             (size.width.max(1), size.height.max(1)),
             scale,
@@ -1115,6 +1143,15 @@ impl WindowApp {
                 timing_sample: self.staged_timing_sample,
                 actual_scale: self.staged_render_scale,
                 scale_fallback: self.staged_scale_fallback,
+                predicted_raster,
+                auto_scale_capped,
+                hd_coverage: self.staged_hd_coverage,
+                latency_preset: self.audio.effective_latency_preset(),
+                audio_available: self.audio_controls.is_some(),
+                audio_underrun_events,
+                negotiated_present_mode,
+                max_frame_latency,
+                supported_present_modes: &supported_present_modes,
             },
         );
         if repaint {
@@ -1185,6 +1222,7 @@ impl WindowApp {
             }
             CouchCommand::SetDrawerOpen(open) => {
                 self.invalidate_present_cache();
+                self.note_auto_scale_viewport(Instant::now());
                 #[cfg(not(fn64_game_linked))]
                 if let Some(native) = self.native.as_ref().filter(|_| open) {
                     native.builds.recheck_soon(&native.rom);
@@ -1197,10 +1235,14 @@ impl WindowApp {
                     InternalResolution::Original => RenderResolution::Native,
                     InternalResolution::Double => RenderResolution::Double,
                     InternalResolution::Quadruple => RenderResolution::Quadruple,
+                    InternalResolution::Auto => RenderResolution::Auto,
                 };
                 match self.video.resolution_key().map(str::to_owned) {
                     Some(id) if self.video.geometry_control.is_some() => {
                         self.video.set_game_resolution(&id, resolution);
+                        if resolution == RenderResolution::Auto {
+                            self.commit_auto_scale_now();
+                        }
                         self.video.save();
                         self.invalidate_present_cache();
                         if resolution != RenderResolution::Native {
@@ -1218,6 +1260,7 @@ impl WindowApp {
                 } else {
                     self.video.zoom_fill = aspect == GameAspect::Fill;
                     self.video.save();
+                    self.note_auto_scale_viewport(Instant::now());
                     self.invalidate_present_cache();
                 }
             }
@@ -1226,8 +1269,73 @@ impl WindowApp {
                 self.video.save();
                 self.invalidate_present_cache();
             }
-            CouchCommand::SetVsync(_) => {
-                self.couch_note("V-Sync stays on in this build.");
+            CouchCommand::SetVsync(enabled) => {
+                let supports_immediate = self.presenter.as_ref().is_some_and(|px| {
+                    px.supported_present_modes()
+                        .contains(&crate::present::NegotiatedPresentMode::Immediate)
+                });
+                if supports_immediate {
+                    let pref = if enabled {
+                        crate::video_config::PresentModePreference::Auto
+                    } else {
+                        crate::video_config::PresentModePreference::Immediate
+                    };
+                    self.video.set_present_mode(pref);
+                    self.video.save();
+                    if let Some(px) = self.presenter.as_mut() {
+                        px.set_latency_policy(self.audio.effective_latency_preset(), pref);
+                    }
+                    self.invalidate_present_cache();
+                } else {
+                    self.couch_note("V-Sync stays on in this build.");
+                }
+            }
+            CouchCommand::SetLatencyPreset(preset) => {
+                let preset = match preset {
+                    fn64_ui::couch::LatencyPresetChoice::Safe => {
+                        crate::audio_config::LatencyPreset::Safe
+                    }
+                    fn64_ui::couch::LatencyPresetChoice::Low => {
+                        crate::audio_config::LatencyPreset::Low
+                    }
+                };
+                self.audio.set_latency_preset(preset);
+                self.audio.save();
+                if let Some(controls) = self.audio_controls.as_ref() {
+                    self.audio.apply_to(controls, self.window_focused);
+                }
+                self.video
+                    .set_present_mode(crate::video_config::PresentModePreference::Auto);
+                self.video.save();
+                if let Some(px) = self.presenter.as_mut() {
+                    px.set_latency_policy(preset, self.video.effective_present_mode());
+                }
+                self.invalidate_present_cache();
+            }
+            CouchCommand::SetPresentMode(mode) => {
+                let pref = match mode {
+                    fn64_ui::couch::PresentModeOption::Auto => {
+                        crate::video_config::PresentModePreference::Auto
+                    }
+                    fn64_ui::couch::PresentModeOption::Fifo => {
+                        crate::video_config::PresentModePreference::Fifo
+                    }
+                    fn64_ui::couch::PresentModeOption::Mailbox => {
+                        crate::video_config::PresentModePreference::Mailbox
+                    }
+                    fn64_ui::couch::PresentModeOption::FifoRelaxed => {
+                        crate::video_config::PresentModePreference::FifoRelaxed
+                    }
+                    fn64_ui::couch::PresentModeOption::Immediate => {
+                        crate::video_config::PresentModePreference::Immediate
+                    }
+                };
+                self.video.set_present_mode(pref);
+                self.video.save();
+                if let Some(px) = self.presenter.as_mut() {
+                    px.set_latency_policy(self.audio.effective_latency_preset(), pref);
+                }
+                self.invalidate_present_cache();
             }
             CouchCommand::CopyRoomLink | CouchCommand::InvitePort { .. } => {
                 let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);
@@ -1457,12 +1565,17 @@ impl WindowApp {
                 if docked {
                     px.set_dock(CouchDock::new(self.room.take()));
                 }
+                px.set_latency_policy(
+                    self.audio.effective_latency_preset(),
+                    self.video.effective_present_mode(),
+                );
                 self.presenter = Some(px);
                 self.frame_presenter = Some(frame_presenter);
                 if self.overlay.before_game && !self.surface_occluded {
                     window.request_redraw();
                 }
                 self.window = Some(window);
+                self.commit_auto_scale_now();
                 self.begin_game(event_loop);
             }
             Err(e) => {
@@ -1571,9 +1684,13 @@ impl WindowApp {
                 // How Windows reports a minimized window.
                 let gone = new_size.width == 0 || new_size.height == 0;
                 self.cover_warnings(gone || self.surface_occluded);
+                if !gone {
+                    self.note_auto_scale_viewport(Instant::now());
+                }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 self.invalidate_present_cache();
+                self.note_auto_scale_viewport(Instant::now());
             }
             #[cfg(not(fn64_game_linked))]
             WindowEvent::DroppedFile(path) => self.switch_rom(path),
@@ -1708,13 +1825,17 @@ impl WindowApp {
         {
             if let Some(id) = self.video.resolution_key().map(str::to_owned) {
                 if pressed {
-                    use crate::video_config::RenderResolution::{Double, Native, Quadruple};
+                    use crate::video_config::RenderResolution::{Auto, Double, Native, Quadruple};
                     let next = match self.video.game_resolution() {
                         Native => Double,
                         Double => Quadruple,
-                        Quadruple => Native,
+                        Quadruple => Auto,
+                        Auto => Native,
                     };
                     self.video.set_game_resolution(&id, next);
+                    if next == Auto {
+                        self.commit_auto_scale_now();
+                    }
                     self.video.save();
                     self.invalidate_present_cache();
                     self.request_redraw_if_visible();
@@ -1901,6 +2022,16 @@ impl WindowApp {
         }
         let now = Instant::now();
         let mut next_wake = now + GAMEPAD_POLL;
+        if self.video.is_auto_resolution() {
+            if let Some(decision) = self.auto_scale.poll(now) {
+                self.video.set_auto_resolved_scale(decision.scale);
+                self.invalidate_present_cache();
+                self.request_redraw_if_visible();
+            }
+            if let Some(deadline) = self.auto_scale.next_deadline() {
+                next_wake = next_wake.min(deadline);
+            }
+        }
         // Drive timer-based host display ticks only when a throttled fresh
         // guest frame is waiting in `self.pending` and the settings overlay is
         // closed (avoids burning 120 Hz redraws on static/paused frames or an
@@ -1927,6 +2058,43 @@ impl WindowApp {
             }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
+    }
+
+    fn current_game_viewport(&self) -> Option<(u32, u32)> {
+        let window = self.window.as_ref()?;
+        let size = window.inner_size();
+        let surface = (size.width.max(1), size.height.max(1));
+        let area = self
+            .presenter
+            .as_ref()
+            .and_then(|px| px.game_area(surface, self.video.frame_shape()));
+        let vp = crate::zoom_fill::docked_viewport(
+            surface,
+            area,
+            self.staged_source_size,
+            &self.video,
+        );
+        Some((vp.width.max(1), vp.height.max(1)))
+    }
+
+    fn note_auto_scale_viewport(&mut self, now: Instant) {
+        if !self.video.is_auto_resolution() {
+            return;
+        }
+        if let Some(vp) = self.current_game_viewport() {
+            self.auto_scale
+                .note_viewport_change(vp, self.staged_source_size, now);
+        }
+    }
+
+    fn commit_auto_scale_now(&mut self) {
+        if !self.video.is_auto_resolution() {
+            return;
+        }
+        if let Some(vp) = self.current_game_viewport() {
+            let decision = self.auto_scale.commit_now(vp, self.staged_source_size);
+            self.video.set_auto_resolved_scale(decision.scale);
+        }
     }
 
     fn handle_session_event(&mut self, event_loop: &ActiveEventLoop, event: SessionEvent) {

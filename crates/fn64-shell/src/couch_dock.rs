@@ -9,18 +9,24 @@ use std::time::{Duration, Instant, SystemTime};
 use fn64_net::room::{RoomLinkClient, RoomStatus, RoomView};
 use fn64_ui::couch::{
     compute_game_viewport_rect, ChatLine, CouchCommand, CouchPort, CouchUi, DrawerTab, EngineMode,
-    GameAspect, GameSnapshot, InternalResolution, LiveStats, NativeStatus, PortOccupant,
-    SaveStateBindings, SaveStates, SaveStatesAvailability, SlotCardState, StateSlot, Toast,
-    UndoBanner, ViewFilter, ViewportRect, VisualsState,
+    GameAspect, GameSnapshot, HdCoverageStats, InternalResolution, LatencyPresetChoice,
+    LatencyState, LiveStats, NativeStatus, PortOccupant, PresentModeOption, SaveStateBindings,
+    SaveStates, SaveStatesAvailability, SlotCardState, StateSlot, Toast, UndoBanner, ViewFilter,
+    ViewportRect, VisualsState,
 };
 use fn64_ui::PreparedOverlayPaint;
 
+use crate::audio_config::LatencyPreset;
+use crate::geometry_playback::HdCoverageSnapshot;
 use crate::leave::Warnings;
+use crate::present::NegotiatedPresentMode;
 use crate::room_ui::{room_command, RoomScreen};
 use crate::save_preview::{format_absolute_utc, format_play_time, PreviewSampler, Thumbnail};
 use crate::save_states::{age, BoardAvailability, BoardSnapshot, Notice, SaveStateBoard};
 use crate::stack::{HudSample, ScaleFallbackReason};
-use crate::video_config::{CrtMode, DisplayFilter, FrameShape, RenderResolution, VideoConfig};
+use crate::video_config::{
+    CrtMode, DisplayFilter, FrameShape, PresentModePreference, RenderResolution, VideoConfig,
+};
 
 const NOTE_HISTORY: usize = 20;
 const TOAST_TIME: Duration = Duration::from_secs(2);
@@ -48,6 +54,15 @@ pub struct DockHost<'a> {
     pub timing_sample: Option<HudSample>,
     pub actual_scale: u32,
     pub scale_fallback: Option<ScaleFallbackReason>,
+    pub predicted_raster: Option<(u32, u32)>,
+    pub auto_scale_capped: bool,
+    pub hd_coverage: Option<HdCoverageSnapshot>,
+    pub latency_preset: LatencyPreset,
+    pub audio_available: bool,
+    pub audio_underrun_events: Option<u64>,
+    pub negotiated_present_mode: NegotiatedPresentMode,
+    pub max_frame_latency: u32,
+    pub supported_present_modes: &'a [NegotiatedPresentMode],
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -58,6 +73,14 @@ struct PublishedLiveStats {
     requested_scale: u32,
     actual_scale: u32,
     scale_fallback: Option<ScaleFallbackReason>,
+    auto_scale: bool,
+    predicted_raster: Option<(u32, u32)>,
+    raster_budget_capped: bool,
+    hd_coverage: Option<HdCoverageStats>,
+    negotiated_present_mode: Option<&'static str>,
+    max_frame_latency: Option<u32>,
+    latency_preset_label: Option<&'static str>,
+    audio_underrun_delta: Option<u64>,
 }
 
 impl PublishedLiveStats {
@@ -73,8 +96,33 @@ impl PublishedLiveStats {
                 _ => None,
             },
             scale_fallback_reason: self.scale_fallback.map(ScaleFallbackReason::label),
+            auto_scale: self.auto_scale,
+            predicted_raster: self.predicted_raster,
+            raster_budget_capped: self.raster_budget_capped,
+            hd_coverage: self.hd_coverage,
+            negotiated_present_mode: self.negotiated_present_mode,
+            max_frame_latency: self.max_frame_latency,
+            latency_preset_label: self.latency_preset_label,
+            audio_underrun_delta: self.audio_underrun_delta,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LiveStatsInput {
+    present_fps: Option<f32>,
+    timing: Option<HudSample>,
+    requested_scale: u32,
+    actual_scale: u32,
+    scale_fallback: Option<ScaleFallbackReason>,
+    auto_scale: bool,
+    predicted_raster: Option<(u32, u32)>,
+    raster_budget_capped: bool,
+    hd_coverage: Option<HdCoverageStats>,
+    negotiated_present_mode: Option<&'static str>,
+    max_frame_latency: Option<u32>,
+    latency_preset_label: Option<&'static str>,
+    audio_underrun_delta: Option<u64>,
 }
 
 /// Throttles side-panel stats publication to [`STATS_REFRESH`] (4 Hz) so
@@ -87,39 +135,62 @@ struct LiveStatsThrottle {
 }
 
 impl LiveStatsThrottle {
-    fn sample(
-        &mut self,
-        visible: bool,
-        now: Instant,
-        present_fps: Option<f32>,
-        timing: Option<HudSample>,
-        requested_scale: u32,
-        actual_scale: u32,
-        scale_fallback: Option<ScaleFallbackReason>,
-    ) -> LiveStats<'static> {
+    fn sample(&mut self, visible: bool, now: Instant, input: LiveStatsInput) -> LiveStats<'static> {
         if !visible {
             return self.published.as_ui();
         }
-        let requested_changed =
-            self.last_published.is_some() && self.published.requested_scale != requested_scale;
+        let immediate_change = self.last_published.is_some()
+            && (self.published.requested_scale != input.requested_scale
+                || self.published.auto_scale != input.auto_scale
+                || self.published.negotiated_present_mode != input.negotiated_present_mode
+                || self.published.max_frame_latency != input.max_frame_latency
+                || self.published.latency_preset_label != input.latency_preset_label);
         let due = self
             .last_published
             .is_none_or(|last| now.duration_since(last) >= STATS_REFRESH);
-        if due || requested_changed {
+        if due || immediate_change {
             self.last_published = Some(now);
             self.published = PublishedLiveStats {
-                present_fps,
-                vi_fps: timing.map(|s| s.fps as f32),
-                frame_time_ms: timing.map(|s| s.interval_p50_ms as f32),
-                requested_scale,
-                actual_scale,
-                scale_fallback: (requested_scale > 1 && actual_scale < requested_scale)
-                    .then_some(scale_fallback)
+                present_fps: input.present_fps,
+                vi_fps: input.timing.map(|s| s.fps as f32),
+                frame_time_ms: input.timing.map(|s| s.interval_p50_ms as f32),
+                requested_scale: input.requested_scale,
+                actual_scale: input.actual_scale,
+                scale_fallback: (input.requested_scale > 1
+                    && input.actual_scale < input.requested_scale)
+                    .then_some(input.scale_fallback)
                     .flatten(),
+                auto_scale: input.auto_scale,
+                predicted_raster: input.predicted_raster,
+                raster_budget_capped: input.raster_budget_capped,
+                hd_coverage: input.hd_coverage,
+                negotiated_present_mode: input.negotiated_present_mode,
+                max_frame_latency: input.max_frame_latency,
+                latency_preset_label: input.latency_preset_label,
+                audio_underrun_delta: input.audio_underrun_delta,
             };
             self.publishes += 1;
         }
         self.published.as_ui()
+    }
+}
+
+/// Tracks underrun event delta relative to the currently active latency preset
+/// so switching Safe <-> Low gives a clean `+0` baseline for comparison.
+#[derive(Debug, Default)]
+struct UnderrunDeltaTracker {
+    active_preset: Option<LatencyPreset>,
+    baseline_events: u64,
+}
+
+impl UnderrunDeltaTracker {
+    fn observe(&mut self, preset: LatencyPreset, total_events: Option<u64>) -> Option<u64> {
+        let total = total_events?;
+        if self.active_preset != Some(preset) {
+            self.active_preset = Some(preset);
+            self.baseline_events = total;
+        }
+        Some(total.saturating_sub(self.baseline_events))
     }
 }
 
@@ -171,6 +242,7 @@ pub struct CouchDock {
     frames_since: Instant,
     fps: Option<f32>,
     stats: LiveStatsThrottle,
+    underruns: UnderrunDeltaTracker,
     toasts: Toasts,
     /// What the prepared frame says. Nothing while suspended.
     warnings: Warnings,
@@ -192,6 +264,7 @@ impl CouchDock {
             frames_since: Instant::now(),
             fps: None,
             stats: LiveStatsThrottle::default(),
+            underruns: UnderrunDeltaTracker::default(),
             toasts: Toasts::default(),
             warnings: Warnings::new(),
             preview: PreviewSampler::default(),
@@ -421,15 +494,44 @@ impl CouchDock {
             busy: b.busy,
         });
         let warning = standing_warning(&board);
+        let underrun_delta = self
+            .underruns
+            .observe(host.latency_preset, host.audio_underrun_events);
         let live_stats = self.stats.sample(
             self.visible(),
             Instant::now(),
-            self.fps,
-            host.timing_sample,
-            host.video.game_resolution().factor(),
-            host.actual_scale.max(1),
-            host.scale_fallback,
+            LiveStatsInput {
+                present_fps: self.fps,
+                timing: host.timing_sample,
+                requested_scale: host.video.effective_scale_factor(),
+                actual_scale: host.actual_scale.max(1),
+                scale_fallback: host.scale_fallback,
+                auto_scale: host.video.is_auto_resolution(),
+                predicted_raster: host.predicted_raster,
+                raster_budget_capped: host.auto_scale_capped,
+                hd_coverage: host.hd_coverage.map(HdCoverageSnapshot::as_ui),
+                negotiated_present_mode: Some(host.negotiated_present_mode.label()),
+                max_frame_latency: Some(host.max_frame_latency),
+                latency_preset_label: Some(host.latency_preset.label()),
+                audio_underrun_delta: underrun_delta,
+            },
         );
+        let supported_modes: Vec<PresentModeOption> = host
+            .supported_present_modes
+            .iter()
+            .copied()
+            .map(present_mode_to_ui)
+            .collect();
+        let latency = Some(LatencyState {
+            preset: latency_preset_to_ui(host.latency_preset),
+            audio_target_ms: host.latency_preset.target_depth_ms(),
+            audio_available: host.audio_available,
+            audio_underrun_delta: underrun_delta,
+            negotiated_present_mode: host.negotiated_present_mode.label(),
+            max_frame_latency: host.max_frame_latency,
+            selected_present_mode: present_mode_pref_to_ui(host.video.effective_present_mode()),
+            supported_present_modes: &supported_modes,
+        });
         let motion = self.showing_visuals().then(|| {
             host.video
                 .frame_rate_compatibility()
@@ -461,7 +563,14 @@ impl CouchDock {
             native: host.native,
             automatic_native: host.automatic_native,
             in_match: host.in_match,
-            visuals: visuals(host.video),
+            visuals: visuals(
+                host.video,
+                host.predicted_raster,
+                host.auto_scale_capped,
+                host.negotiated_present_mode,
+                host.supported_present_modes,
+            ),
+            latency,
             motion: motion.as_deref(),
             preset_message: host.presets.message.as_deref(),
             can_restore: host.presets.can_restore(),
@@ -513,13 +622,59 @@ impl CouchDock {
     }
 }
 
-fn visuals(video: &VideoConfig) -> VisualsState {
+fn latency_preset_to_ui(preset: LatencyPreset) -> LatencyPresetChoice {
+    match preset {
+        LatencyPreset::Safe => LatencyPresetChoice::Safe,
+        LatencyPreset::Low => LatencyPresetChoice::Low,
+    }
+}
+
+fn present_mode_to_ui(mode: NegotiatedPresentMode) -> PresentModeOption {
+    match mode {
+        NegotiatedPresentMode::Fifo => PresentModeOption::Fifo,
+        NegotiatedPresentMode::Mailbox => PresentModeOption::Mailbox,
+        NegotiatedPresentMode::FifoRelaxed => PresentModeOption::FifoRelaxed,
+        NegotiatedPresentMode::Immediate => PresentModeOption::Immediate,
+    }
+}
+
+fn present_mode_pref_to_ui(pref: PresentModePreference) -> PresentModeOption {
+    match pref {
+        PresentModePreference::Auto => PresentModeOption::Auto,
+        PresentModePreference::Fifo => PresentModeOption::Fifo,
+        PresentModePreference::Mailbox => PresentModeOption::Mailbox,
+        PresentModePreference::FifoRelaxed => PresentModeOption::FifoRelaxed,
+        PresentModePreference::Immediate => PresentModeOption::Immediate,
+    }
+}
+
+fn visuals(
+    video: &VideoConfig,
+    predicted_raster: Option<(u32, u32)>,
+    raster_budget_capped: bool,
+    negotiated_present_mode: NegotiatedPresentMode,
+    supported_present_modes: &[NegotiatedPresentMode],
+) -> VisualsState {
+    let supports_immediate = supported_present_modes.contains(&NegotiatedPresentMode::Immediate);
+    let vsync_locked = if supports_immediate {
+        None
+    } else if supported_present_modes.len() <= 1 {
+        Some("The window uses FIFO, so V-Sync stays on.")
+    } else {
+        Some("Only V-Sync present modes are supported on this surface.")
+    };
     VisualsState {
         resolution: match video.game_resolution() {
             RenderResolution::Native => InternalResolution::Original,
             RenderResolution::Double => InternalResolution::Double,
             RenderResolution::Quadruple => InternalResolution::Quadruple,
+            RenderResolution::Auto => InternalResolution::Auto,
         },
+        resolved_scale: video
+            .is_auto_resolution()
+            .then(|| video.effective_scale_factor()),
+        predicted_raster,
+        raster_budget_capped,
         aspect: if video.frame_shape() == FrameShape::Stretch {
             GameAspect::Fill
         } else {
@@ -539,8 +694,8 @@ fn visuals(video: &VideoConfig) -> VisualsState {
             CrtMode::Off if video.display_filter == DisplayFilter::Smooth => ViewFilter::N64Blur,
             CrtMode::Off => ViewFilter::Clean,
         },
-        vsync: true,
-        vsync_locked: Some("The window uses FIFO, so V-Sync stays on."),
+        vsync: negotiated_present_mode.is_vsync(),
+        vsync_locked,
     }
 }
 
@@ -702,7 +857,13 @@ mod tests {
             frame_rate_override: Some(crate::video_config::FrameRateTarget::Hz120),
             ..Default::default()
         };
-        let state = visuals(&video);
+        let state = visuals(
+            &video,
+            Some((320, 240)),
+            false,
+            NegotiatedPresentMode::Fifo,
+            &[NegotiatedPresentMode::Fifo],
+        );
         assert_eq!(state.aspect, GameAspect::Fill);
         assert_eq!(state.camera, None);
         assert!(state.vsync && state.vsync_locked.unwrap().contains("FIFO"));
@@ -713,9 +874,29 @@ mod tests {
             "120 Hz target · native motion"
         );
         video.field_camera = crate::video_config::CameraAspect::Ultrawide;
-        assert_eq!(visuals(&video).camera, Some("21:9 camera active"));
+        assert_eq!(
+            visuals(
+                &video,
+                None,
+                false,
+                NegotiatedPresentMode::Fifo,
+                &[NegotiatedPresentMode::Fifo]
+            )
+            .camera,
+            Some("21:9 camera active")
+        );
         video.field_camera = crate::video_config::CameraAspect::Widescreen;
-        assert_eq!(visuals(&video).camera, Some("16:9 camera active"));
+        assert_eq!(
+            visuals(
+                &video,
+                None,
+                false,
+                NegotiatedPresentMode::Fifo,
+                &[NegotiatedPresentMode::Fifo]
+            )
+            .camera,
+            Some("16:9 camera active")
+        );
     }
 
     #[test]
@@ -728,7 +909,17 @@ mod tests {
             ViewFilter::Clean,
         ] {
             apply_filter(&mut video, filter);
-            assert_eq!(visuals(&video).filter, filter);
+            assert_eq!(
+                visuals(
+                    &video,
+                    None,
+                    false,
+                    NegotiatedPresentMode::Fifo,
+                    &[NegotiatedPresentMode::Fifo]
+                )
+                .filter,
+                filter
+            );
         }
     }
 
@@ -809,11 +1000,31 @@ mod tests {
         };
 
         // Hidden drawer does zero publication work.
-        let _ = throttle.sample(false, t0, Some(60.0), Some(sample60), 4, 4, None);
+        let _ = throttle.sample(
+            false,
+            t0,
+            LiveStatsInput {
+                present_fps: Some(60.0),
+                timing: Some(sample60),
+                requested_scale: 4,
+                actual_scale: 4,
+                ..Default::default()
+            },
+        );
         assert_eq!(throttle.publishes, 0);
 
         // First visible frame publishes immediately.
-        let first = throttle.sample(true, t0, Some(60.0), Some(sample60), 4, 4, None);
+        let first = throttle.sample(
+            true,
+            t0,
+            LiveStatsInput {
+                present_fps: Some(60.0),
+                timing: Some(sample60),
+                requested_scale: 4,
+                actual_scale: 4,
+                ..Default::default()
+            },
+        );
         assert_eq!(throttle.publishes, 1);
         assert_eq!(first.present_fps, Some(60.0));
         assert_eq!(first.vi_fps, Some(60.0));
@@ -826,13 +1037,16 @@ mod tests {
         let mid = throttle.sample(
             true,
             t0 + Duration::from_millis(120),
-            Some(30.0),
-            Some(sample30),
-            4,
-            1,
-            Some(ScaleFallbackReason::Unavailable(
-                fn64_render::PresentationGeometryUnavailable::UnsupportedTask,
-            )),
+            LiveStatsInput {
+                present_fps: Some(30.0),
+                timing: Some(sample30),
+                requested_scale: 4,
+                actual_scale: 1,
+                scale_fallback: Some(ScaleFallbackReason::Unavailable(
+                    fn64_render::PresentationGeometryUnavailable::UnsupportedTask,
+                )),
+                ..Default::default()
+            },
         );
         assert_eq!(throttle.publishes, 1);
         assert_eq!(mid, first);
@@ -841,13 +1055,16 @@ mod tests {
         let refreshed = throttle.sample(
             true,
             t0 + STATS_REFRESH,
-            Some(30.0),
-            Some(sample30),
-            4,
-            1,
-            Some(ScaleFallbackReason::Unavailable(
-                fn64_render::PresentationGeometryUnavailable::UnsupportedTask,
-            )),
+            LiveStatsInput {
+                present_fps: Some(30.0),
+                timing: Some(sample30),
+                requested_scale: 4,
+                actual_scale: 1,
+                scale_fallback: Some(ScaleFallbackReason::Unavailable(
+                    fn64_render::PresentationGeometryUnavailable::UnsupportedTask,
+                )),
+                ..Default::default()
+            },
         );
         assert_eq!(throttle.publishes, 2);
         assert_eq!(refreshed.present_fps, Some(30.0));
@@ -861,16 +1078,32 @@ mod tests {
         let rescaled = throttle.sample(
             true,
             t0 + STATS_REFRESH + Duration::from_millis(16),
-            Some(30.0),
-            Some(sample30),
-            1,
-            1,
-            Some(ScaleFallbackReason::Priming),
+            LiveStatsInput {
+                present_fps: Some(30.0),
+                timing: Some(sample30),
+                requested_scale: 1,
+                actual_scale: 1,
+                scale_fallback: Some(ScaleFallbackReason::Priming),
+                ..Default::default()
+            },
         );
         assert_eq!(throttle.publishes, 3);
         assert_eq!(rescaled.requested_scale, 1);
         assert_eq!(rescaled.actual_scale, 1);
         assert_eq!(rescaled.scale_fallback_reason, None);
+    }
+
+    #[test]
+    fn underrun_delta_tracker_resets_cleanly_on_latency_preset_switch() {
+        let mut tracker = UnderrunDeltaTracker::default();
+        assert_eq!(tracker.observe(LatencyPreset::Safe, None), None);
+        assert_eq!(tracker.observe(LatencyPreset::Safe, Some(10)), Some(0));
+        assert_eq!(tracker.observe(LatencyPreset::Safe, Some(13)), Some(3));
+        // Switching to Low starts a fresh +0 delta from the current counter.
+        assert_eq!(tracker.observe(LatencyPreset::Low, Some(13)), Some(0));
+        assert_eq!(tracker.observe(LatencyPreset::Low, Some(15)), Some(2));
+        // Switching back to Safe resets cleanly again.
+        assert_eq!(tracker.observe(LatencyPreset::Safe, Some(15)), Some(0));
     }
 
     fn synthetic_scene_thumb(hue: u8) -> Thumbnail {
@@ -957,6 +1190,15 @@ mod tests {
             timing_sample: None,
             actual_scale: 1,
             scale_fallback: None,
+            predicted_raster: Some((320, 240)),
+            auto_scale_capped: false,
+            hd_coverage: None,
+            latency_preset: LatencyPreset::Safe,
+            audio_available: true,
+            audio_underrun_events: Some(0),
+            negotiated_present_mode: NegotiatedPresentMode::Fifo,
+            max_frame_latency: 2,
+            supported_present_modes: &[NegotiatedPresentMode::Fifo],
         };
 
         // Run two frames so egui finishes layout measurement and texture uploads.

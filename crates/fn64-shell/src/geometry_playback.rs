@@ -5,6 +5,120 @@ use fn64_render::{PresentationGeometryUnavailable, PresentedPostViField};
 use fn64_render_wgpu::{GeometryTraceSelect, PresentationGeometryControl};
 
 pub(crate) const MAX_LAG_FIELDS: usize = 1;
+/// Rolling window of unique guest fields tracked for HD coverage share (~2 s at 60 Hz).
+pub const HD_COVERAGE_WINDOW: usize = 120;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldHdOutcome {
+    /// Unique guest field presented on time at the requested enhanced scale.
+    Enhanced,
+    /// Unique guest field refused or missed (unavailable, rejected, timed out).
+    Refused,
+    /// Unique guest field held at 1× by priming, recovery backoff, resync, or
+    /// shell suppression (diagnostic / non-wgpu).
+    Suppressed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HdCoverageSnapshot {
+    pub total_fields: u16,
+    pub enhanced_fields: u16,
+    pub refused_fields: u16,
+    pub suppressed_fields: u16,
+}
+
+impl HdCoverageSnapshot {
+    #[cfg(test)]
+    pub const fn hd_share_percent(self) -> Option<u8> {
+        if self.total_fields == 0 {
+            None
+        } else {
+            Some(
+                ((self.enhanced_fields as u32 * 100 + self.total_fields as u32 / 2)
+                    / self.total_fields as u32) as u8,
+            )
+        }
+    }
+
+    pub const fn as_ui(self) -> fn64_ui::couch::HdCoverageStats {
+        fn64_ui::couch::HdCoverageStats {
+            total_fields: self.total_fields,
+            enhanced_fields: self.enhanced_fields,
+            refused_fields: self.refused_fields,
+            suppressed_fields: self.suppressed_fields,
+        }
+    }
+}
+
+struct RollingHdCoverage {
+    ring: [FieldHdOutcome; HD_COVERAGE_WINDOW],
+    next: usize,
+    filled: usize,
+    enhanced: u16,
+    refused: u16,
+    suppressed: u16,
+    last_recorded_tick: Option<u64>,
+}
+
+impl Default for RollingHdCoverage {
+    fn default() -> Self {
+        Self {
+            ring: [FieldHdOutcome::Suppressed; HD_COVERAGE_WINDOW],
+            next: 0,
+            filled: 0,
+            enhanced: 0,
+            refused: 0,
+            suppressed: 0,
+            last_recorded_tick: None,
+        }
+    }
+}
+
+impl RollingHdCoverage {
+    fn clear(&mut self) {
+        self.next = 0;
+        self.filled = 0;
+        self.enhanced = 0;
+        self.refused = 0;
+        self.suppressed = 0;
+        self.last_recorded_tick = None;
+    }
+
+    /// Record one unique guest field outcome. Repeated calls with the same
+    /// `tick` (held fields or window redraws) are ignored so redraws never
+    /// inflate guest-field coverage counts.
+    fn record(&mut self, tick: u64, outcome: FieldHdOutcome) {
+        if self.last_recorded_tick == Some(tick) {
+            return;
+        }
+        self.last_recorded_tick = Some(tick);
+        if self.filled == HD_COVERAGE_WINDOW {
+            match self.ring[self.next] {
+                FieldHdOutcome::Enhanced => self.enhanced -= 1,
+                FieldHdOutcome::Refused => self.refused -= 1,
+                FieldHdOutcome::Suppressed => self.suppressed -= 1,
+            }
+        } else {
+            self.filled += 1;
+        }
+        self.ring[self.next] = outcome;
+        match outcome {
+            FieldHdOutcome::Enhanced => self.enhanced += 1,
+            FieldHdOutcome::Refused => self.refused += 1,
+            FieldHdOutcome::Suppressed => self.suppressed += 1,
+        }
+        self.next = (self.next + 1) % HD_COVERAGE_WINDOW;
+    }
+
+    fn snapshot(&self) -> HdCoverageSnapshot {
+        HdCoverageSnapshot {
+            total_fields: self.filled as u16,
+            enhanced_fields: self.enhanced,
+            refused_fields: self.refused,
+            suppressed_fields: self.suppressed,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DisplayMode {
@@ -78,6 +192,7 @@ pub struct GeometryPlayback {
     pub enhanced: u64,
     pub native: u64,
     pub held: u64,
+    coverage: RollingHdCoverage,
 }
 
 pub enum FrameChoice {
@@ -95,6 +210,17 @@ impl GeometryPlayback {
         self.current_fallback = None;
         self.last_blocker = None;
         self.last_native_reason = None;
+        self.coverage.clear();
+    }
+
+    pub fn coverage(&self) -> HdCoverageSnapshot {
+        self.coverage.snapshot()
+    }
+
+    /// Record one unique guest field suppressed outside geometry selection
+    /// (e.g. non-wgpu renderer or diagnostic mode while >1× is requested).
+    pub fn record_suppressed_field(&mut self, unique_id: u64) {
+        self.coverage.record(unique_id, FieldHdOutcome::Suppressed);
     }
 
     fn miss(&mut self, reason: ScaleFallbackReason) {
@@ -242,8 +368,19 @@ impl GeometryPlayback {
             refusal,
         }) = self.pending.replace(next)
         else {
-            self.displayed_tick = Some(tick(current));
+            let current_tick = tick(current);
+            self.displayed_tick = Some(current_tick);
             self.current_fallback = Some(ScaleFallbackReason::Priming);
+            let outcome = if self
+                .pending
+                .as_ref()
+                .is_some_and(|queued| queued.refusal.is_some())
+            {
+                FieldHdOutcome::Refused
+            } else {
+                FieldHdOutcome::Suppressed
+            };
+            self.coverage.record(current_tick, outcome);
             return FrameChoice::Current;
         };
 
@@ -253,26 +390,31 @@ impl GeometryPlayback {
         if (current.width(), current.height()) != (due.width(), due.height())
             || elapsed.is_none_or(|d| d == 0 || d > interval.saturating_mul(MAX_LAG_FIELDS as u64))
         {
-            self.displayed_tick = Some(tick(current));
+            let current_tick = tick(current);
+            self.displayed_tick = Some(current_tick);
             self.miss(ScaleFallbackReason::Resyncing);
+            self.coverage.record(current_tick, FieldHdOutcome::Suppressed);
             return FrameChoice::Current;
         }
 
         if let Some(result) = &completed {
             *completion = if tick(result) < tick(&due) { 3 } else { 2 };
         }
+        let due_tick = tick(&due);
         if let Some(reason) = refusal {
             self.unavailable += 1;
             self.last_native_reason = Some(reason);
             self.miss(ScaleFallbackReason::Unavailable(reason));
+            self.coverage.record(due_tick, FieldHdOutcome::Refused);
         } else if let Some(field) = completed.filter(|field| field.same_native_field(&due)) {
             match field.presentation_geometry() {
                 Ok(image) if image.scale() == scale => {
                     if self.recovery.on_time() {
                         *completion = 1;
-                        self.displayed_tick = Some(tick(&due));
+                        self.displayed_tick = Some(due_tick);
                         self.enhanced += 1;
                         self.current_fallback = None;
+                        self.coverage.record(due_tick, FieldHdOutcome::Enhanced);
                         return FrameChoice::Buffered(field);
                     }
                     self.warming += 1;
@@ -284,6 +426,7 @@ impl GeometryPlayback {
                         },
                     ));
                     *completion = 8;
+                    self.coverage.record(due_tick, FieldHdOutcome::Suppressed);
                 }
                 other => {
                     let (code, reason) = match other {
@@ -295,19 +438,21 @@ impl GeometryPlayback {
                     self.rejected += 1;
                     self.last_native_reason = Some(reason);
                     self.miss(ScaleFallbackReason::Unavailable(reason));
+                    self.coverage.record(due_tick, FieldHdOutcome::Refused);
                 }
             }
         } else {
             self.late += 1;
             self.last_native_reason = Some(Reason::TimedOut);
             self.miss(ScaleFallbackReason::Unavailable(Reason::TimedOut));
+            self.coverage.record(due_tick, FieldHdOutcome::Refused);
         }
 
-        if self.displayed_tick == Some(tick(&due)) {
+        if self.displayed_tick == Some(due_tick) {
             self.held += 1;
             return FrameChoice::Hold;
         }
-        self.displayed_tick = Some(tick(&due));
+        self.displayed_tick = Some(due_tick);
         self.native += 1;
         FrameChoice::Buffered(due)
     }
@@ -738,5 +883,86 @@ pub(crate) mod tests {
             buffer.current_fallback().map(ScaleFallbackReason::label),
             Some("unsupported scene")
         );
+    }
+
+    #[test]
+    fn rolling_hd_coverage_tracks_unique_fields_and_ignores_repeated_redraws() {
+        use PresentationGeometryUnavailable::UnsupportedTask;
+
+        let mut buffer = GeometryPlayback::default();
+        let mut previous = field(0);
+        // Field 0 (tick 0): priming -> Suppressed.
+        let _ = choose(&mut buffer, &previous, None);
+        assert_eq!(
+            buffer.coverage(),
+            HdCoverageSnapshot {
+                total_fields: 1,
+                enhanced_fields: 0,
+                refused_fields: 0,
+                suppressed_fields: 1,
+            }
+        );
+
+        // 50 repeated window redraws (current = None) must NOT count as new guest fields.
+        for _ in 0..50 {
+            let choice = buffer.select(None, None, 2, 1, CameraAspect::Original, 10);
+            assert!(matches!(choice, FrameChoice::Hold));
+        }
+        assert_eq!(buffer.coverage().total_fields, 1);
+
+        // Advance through PRIME (8) on-time completions plus 10 more steady HD fields.
+        // Tick 0 was already counted at priming; ticks 10..=60 (6 ticks) are warming
+        // (Suppressed); ticks 70..=170 (11 ticks) are Enhanced.
+        for i in 1..=u64::from(PRIME) + 10 {
+            let current = field(i * 10);
+            // Interleave redraws on every guest field.
+            let _ = buffer.select(None, None, 2, 1, CameraAspect::Original, 10);
+            let _ = choose(&mut buffer, &current, Some(complete(&previous)));
+            previous = current;
+        }
+        assert_eq!(
+            buffer.coverage(),
+            HdCoverageSnapshot {
+                total_fields: 18,
+                enhanced_fields: 11,
+                refused_fields: 0,
+                suppressed_fields: 7,
+            }
+        );
+        assert_eq!(buffer.coverage().hd_share_percent(), Some(61));
+
+        // Queue one refused field (UnsupportedTask) and one late/timed-out field.
+        let mut refused = field((u64::from(PRIME) + 11) * 10);
+        refused.set_presentation_geometry(Err(UnsupportedTask));
+        let _ = choose(&mut buffer, &refused, Some(complete(&previous)));
+        let next_after_refused = field((u64::from(PRIME) + 12) * 10);
+        let _ = choose(&mut buffer, &next_after_refused, None);
+        let next_after_late = field((u64::from(PRIME) + 13) * 10);
+        let _ = choose(&mut buffer, &next_after_late, None);
+
+        let snap = buffer.coverage();
+        assert_eq!(
+            snap.total_fields,
+            snap.enhanced_fields + snap.refused_fields + snap.suppressed_fields
+        );
+        assert_eq!(snap.enhanced_fields, 12);
+        assert_eq!(snap.refused_fields, 2);
+        assert_eq!(snap.suppressed_fields, 7);
+
+        // Rolling window caps cleanly at HD_COVERAGE_WINDOW and drops old regime.
+        let mut cur = next_after_late;
+        let mut tick_idx = u64::from(PRIME) + 14;
+        for _ in 0..HD_COVERAGE_WINDOW + usize::from(RECOVER) + 10 {
+            let next = field(tick_idx * 10);
+            tick_idx += 1;
+            let _ = choose(&mut buffer, &next, Some(complete(&cur)));
+            cur = next;
+        }
+        let steady = buffer.coverage();
+        assert_eq!(steady.total_fields as usize, HD_COVERAGE_WINDOW);
+        assert_eq!(steady.enhanced_fields as usize, HD_COVERAGE_WINDOW);
+        assert_eq!(steady.refused_fields, 0);
+        assert_eq!(steady.suppressed_fields, 0);
+        assert_eq!(steady.hd_share_percent(), Some(100));
     }
 }

@@ -16,9 +16,97 @@
 use crate::time_splice::{MatchPolicy, TimeSplicer};
 use crate::{ChannelCount, HostSampleRateHz};
 
-/// Ring depth the controller holds, midway between DMA arrivals. Measured
-/// arrival gaps of a full-speed game reach 54 ms.
-const TARGET_DEPTH_SECS: f64 = 0.080;
+/// Host audio queue target preset. Host-delivery only — never touches guest AI
+/// timing, DMA pacing, or determinism.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AudioLatencyPreset {
+    /// Conservative baseline: 80 ms host queue target (identical to the
+    /// historical default) with wide jitter headroom.
+    #[default]
+    Safe = 0,
+    /// Lower-latency host queue target: 40 ms target depth with tighter splice
+    /// and reprime thresholds for responsive playback on steady hosts.
+    Low = 1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AudioLatencyParams {
+    pub(crate) target_depth_secs: f64,
+    pub(crate) stretch_below_secs: f64,
+    pub(crate) urgent_below_secs: f64,
+    pub(crate) squeeze_above_secs: f64,
+    pub(crate) warmup_floor_ms: usize,
+    pub(crate) declick_reprime_ms: usize,
+}
+
+impl AudioLatencyPreset {
+    pub(crate) const fn encode(self) -> u8 {
+        self as u8
+    }
+
+    pub(crate) fn decode(value: u8) -> Self {
+        match value {
+            0 => Self::Safe,
+            1 => Self::Low,
+            other => panic!("invalid audio latency preset encoding {other}"),
+        }
+    }
+
+    pub(crate) const fn params(self) -> AudioLatencyParams {
+        match self {
+            Self::Safe => AudioLatencyParams {
+                target_depth_secs: SAFE_TARGET_DEPTH_SECS,
+                stretch_below_secs: SAFE_STRETCH_BELOW_SECS,
+                urgent_below_secs: SAFE_URGENT_BELOW_SECS,
+                squeeze_above_secs: SAFE_SQUEEZE_ABOVE_SECS,
+                warmup_floor_ms: 75,
+                declick_reprime_ms: 50,
+            },
+            Self::Low => AudioLatencyParams {
+                target_depth_secs: 0.040,
+                stretch_below_secs: 0.032,
+                urgent_below_secs: 0.022,
+                squeeze_above_secs: 0.075,
+                warmup_floor_ms: 35,
+                declick_reprime_ms: 25,
+            },
+        }
+    }
+
+    pub const fn target_depth_ms(self) -> u32 {
+        match self {
+            Self::Safe => 80,
+            Self::Low => 40,
+        }
+    }
+
+    pub const fn warmup_floor_ms(self) -> usize {
+        self.params().warmup_floor_ms
+    }
+
+    pub const fn declick_reprime_ms(self) -> usize {
+        self.params().declick_reprime_ms
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::Low => "low",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Safe => "Safe",
+            Self::Low => "Low",
+        }
+    }
+}
+
+/// Safe baseline ring depth the controller holds, midway between DMA arrivals.
+/// Measured arrival gaps of a full-speed game reach 54 ms.
+const SAFE_TARGET_DEPTH_SECS: f64 = 0.080;
 /// Pitch stays within 17 cents. [`splice_for`] covers larger mismatches.
 const MAX_CORRECTION: f64 = 0.01;
 const SMOOTHING_SECS: f64 = 0.15;
@@ -26,12 +114,12 @@ const SMOOTHING_SECS: f64 = 0.15;
 const PROPORTIONAL: f64 = 0.6;
 const INTEGRAL: f64 = 0.09;
 
-/// A DMA must leave at least this much queued, or periods are repeated.
-const STRETCH_BELOW_SECS: f64 = 0.065;
-/// Below this the next long arrival gap is a dropout.
-const URGENT_BELOW_SECS: f64 = 0.045;
-/// A DMA that leaves more than this queued skips a period.
-const SQUEEZE_ABOVE_SECS: f64 = 0.130;
+/// Safe baseline: a DMA must leave at least this much queued, or periods are repeated.
+const SAFE_STRETCH_BELOW_SECS: f64 = 0.065;
+/// Safe baseline: below this the next long arrival gap is a dropout.
+const SAFE_URGENT_BELOW_SECS: f64 = 0.045;
+/// Safe baseline: a DMA that leaves more than this queued skips a period.
+const SAFE_SQUEEZE_ABOVE_SECS: f64 = 0.130;
 
 /// What the splicer should do to the DMA about to be queued.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,13 +130,13 @@ enum Splice {
 }
 
 /// Judge the depth the ring will have once this DMA is queued.
-fn splice_for(depth_after: usize, rate: HostSampleRateHz) -> Splice {
+fn splice_for(depth_after: usize, rate: HostSampleRateHz, params: AudioLatencyParams) -> Splice {
     let depth = depth_after as f64 / f64::from(rate.get());
-    if depth < URGENT_BELOW_SECS {
+    if depth < params.urgent_below_secs {
         Splice::Stretch(MatchPolicy::Any)
-    } else if depth < STRETCH_BELOW_SECS {
+    } else if depth < params.stretch_below_secs {
         Splice::Stretch(MatchPolicy::GoodOnly)
-    } else if depth > SQUEEZE_ABOVE_SECS {
+    } else if depth > params.squeeze_above_secs {
         Splice::Squeeze(MatchPolicy::GoodOnly)
     } else {
         Splice::Keep
@@ -82,6 +170,7 @@ impl Default for RateCorrection {
 /// empty or full.
 #[derive(Debug, Default)]
 pub(crate) struct RingDepthControl {
+    preset: AudioLatencyPreset,
     rate: RateController,
     correction: RateCorrection,
     splicer: Option<TimeSplicer>,
@@ -91,6 +180,15 @@ pub(crate) struct RingDepthControl {
 }
 
 impl RingDepthControl {
+    /// Switch the active host queue target preset live without discarding the
+    /// integral clock-skew estimate or splicer history.
+    pub(crate) fn set_preset(&mut self, preset: AudioLatencyPreset) {
+        if self.preset != preset {
+            self.preset = preset;
+            self.rate.smoothed_error = None;
+        }
+    }
+
     /// Correction the resampler applies to the next DMA.
     pub(crate) fn correction(&self) -> RateCorrection {
         self.correction
@@ -108,6 +206,7 @@ impl RingDepthControl {
         host_rate: HostSampleRateHz,
     ) -> isize {
         const MAX_SPLICES: usize = 3;
+        let params = self.preset.params();
         let slots = channels.as_usize();
         let splicer = self
             .splicer
@@ -116,9 +215,11 @@ impl RingDepthControl {
         let mut added = 0;
         let mut removed = 0;
         if let Some(depth) = depth {
-            self.correction = self.rate.observe(depth, dma.len() / slots, host_rate);
+            self.correction = self
+                .rate
+                .observe(depth, dma.len() / slots, host_rate, params.target_depth_secs);
             for _ in 0..MAX_SPLICES {
-                match splice_for(depth + dma.len() / slots, host_rate) {
+                match splice_for(depth + dma.len() / slots, host_rate, params) {
                     Splice::Keep => break,
                     Splice::Stretch(policy) => match splicer.stretch(dma, policy) {
                         0 => break,
@@ -157,10 +258,11 @@ impl RateController {
         before: usize,
         pushed: usize,
         rate: HostSampleRateHz,
+        target_depth_secs: f64,
     ) -> RateCorrection {
         let seconds = |frames: f64| frames / f64::from(rate.get());
         let elapsed = seconds(pushed as f64);
-        let error = TARGET_DEPTH_SECS - seconds(before as f64 + pushed as f64 / 2.0);
+        let error = target_depth_secs - seconds(before as f64 + pushed as f64 / 2.0);
         let smoothed = self.smoothed_error.get_or_insert(error);
         *smoothed += (error - *smoothed) * (1.0 - (-elapsed / SMOOTHING_SECS).exp());
         let error = *smoothed;
@@ -328,5 +430,241 @@ mod tests {
         for correction in settled {
             assert!(correction.parts().abs_diff(RateCorrection::PARTS) < 2_000, "{correction:?}");
         }
+    }
+
+    struct CadenceRun {
+        heard: Vec<f32>,
+        dropouts: usize,
+        late_dropouts: usize,
+        depth_samples_ms: Vec<f64>,
+    }
+
+    fn simulate_with_config(
+        seconds: f64,
+        period: crate::AiSamplePeriod,
+        guest_frames_per_dma: usize,
+        mut preset_at: impl FnMut(f64) -> AudioLatencyPreset,
+        mut jitter_at: impl FnMut(usize, f64) -> f64,
+    ) -> CadenceRun {
+        let guest_rate = f64::from(period.video_clock_hz()) / f64::from(period.dacrate_plus_one());
+        let dma_seconds = guest_frames_per_dma as f64 / guest_rate;
+        let host_rate = HostSampleRateHz::new(RATE);
+        let stereo = ChannelCount::STEREO;
+        let initial_preset = preset_at(0.0);
+
+        let (mut ring, consumer) = crate::realtime_output_transport(RATE as usize / 4 * 2);
+        let mut consumer = consumer.with_declick_for_preset(stereo, host_rate, initial_preset);
+        let mut resampler = crate::BandlimitedResampler::new();
+        let mut control = RingDepthControl::default();
+        control.set_preset(initial_preset);
+        let start_drain = initial_preset.warmup_floor_ms() as f64 / 1000.0 + 0.006;
+        let (mut next_push, mut next_pull) = (0.0, start_drain);
+        let mut run = CadenceRun {
+            heard: Vec::new(),
+            dropouts: 0,
+            late_dropouts: 0,
+            depth_samples_ms: Vec::new(),
+        };
+        let mut guest_frame = 0usize;
+        for index in 0.. {
+            let push_at = next_push + jitter_at(index, next_push);
+            if push_at >= seconds {
+                break;
+            }
+            let active_preset = preset_at(push_at);
+            control.set_preset(active_preset);
+            consumer.set_declick_reprime_slots(
+                RATE as usize * active_preset.declick_reprime_ms() / 1000 * stereo.as_usize(),
+            );
+            while next_pull <= push_at {
+                let mut data = [0.0; CALLBACK * 2];
+                let outcome = consumer.drain_into_f32(&mut data);
+                if outcome.underrun_sample_slots != 0 {
+                    run.dropouts += 1;
+                    if next_pull > seconds * 0.6 {
+                        run.late_dropouts += 1;
+                    }
+                }
+                if next_pull > 1.0 {
+                    run.heard.extend(data.iter().step_by(2));
+                    let depth_ms = (ring.len() / 2) as f64 * 1000.0 / f64::from(RATE);
+                    run.depth_samples_ms.push(depth_ms);
+                }
+                next_pull += CALLBACK as f64 / f64::from(RATE);
+            }
+            let input: Vec<i16> = (guest_frame..guest_frame + guest_frames_per_dma)
+                .flat_map(|n| {
+                    let turns = TONE_HZ * n as f64 / guest_rate;
+                    [(20_000.0 * (std::f64::consts::TAU * turns).sin()).round() as i16; 2]
+                })
+                .collect();
+            guest_frame += guest_frames_per_dma;
+            let mut output = Vec::new();
+            resampler.process_tagged(
+                crate::GuestPcm16::new(&input, stereo),
+                period,
+                host_rate,
+                control.correction(),
+                Default::default(),
+                &mut output,
+            );
+            let depth = (next_pull > start_drain).then(|| ring.len() / 2);
+            control.steer(&mut output, depth, stereo, host_rate);
+            let dropped = ring.push_dma(
+                &output,
+                crate::GuestDmaByteCount::new(guest_frames_per_dma as u32 * 4),
+                Default::default(),
+            );
+            assert_eq!(dropped.dropped_sample_slots, 0, "ring overflow at {push_at}");
+            next_push += dma_seconds;
+        }
+        run
+    }
+
+    fn mean_tail(samples: &[f64]) -> f64 {
+        let tail = &samples[samples.len() / 2..];
+        tail.iter().sum::<f64>() / tail.len().max(1) as f64
+    }
+
+    #[test]
+    fn safe_and_low_presets_hold_distinct_host_queue_depths() {
+        let ntsc = crate::AiSamplePeriod::new(48_681_812, 1690);
+        let safe = simulate_with_config(
+            25.0,
+            ntsc,
+            480,
+            |_| AudioLatencyPreset::Safe,
+            |i, _| if i % 2 == 1 { 0.004 } else { 0.0 },
+        );
+        let low = simulate_with_config(
+            25.0,
+            ntsc,
+            480,
+            |_| AudioLatencyPreset::Low,
+            |i, _| if i % 2 == 1 { 0.004 } else { 0.0 },
+        );
+        assert_eq!(safe.dropouts, 0, "Safe preset should have zero dropouts");
+        assert_eq!(low.dropouts, 0, "Low preset should have zero dropouts");
+        let safe_ms = mean_tail(&safe.depth_samples_ms);
+        let low_ms = mean_tail(&low.depth_samples_ms);
+        assert!(
+            (65.0..=95.0).contains(&safe_ms),
+            "Safe preset should hold near 80 ms baseline, got {safe_ms:.1} ms"
+        );
+        assert!(
+            (25.0..=55.0).contains(&low_ms),
+            "Low preset should hold near 40 ms target, got {low_ms:.1} ms"
+        );
+        assert!(
+            safe_ms - low_ms >= 25.0,
+            "Low preset must materially lower queue depth vs Safe (safe={safe_ms:.1} ms, low={low_ms:.1} ms)"
+        );
+    }
+
+    #[test]
+    fn pal_and_ntsc_cadence_stay_dropout_free_in_safe_and_low_presets() {
+        let cadences = [
+            ("NTSC 60Hz", crate::AiSamplePeriod::new(48_681_812, 1690), 480),
+            ("PAL 50Hz", crate::AiSamplePeriod::new(49_656_530, 1552), 640),
+        ];
+        for (name, period, frames_per_dma) in cadences {
+            for preset in [AudioLatencyPreset::Safe, AudioLatencyPreset::Low] {
+                let run = simulate_with_config(
+                    20.0,
+                    period,
+                    frames_per_dma,
+                    |_| preset,
+                    |i, _| if i % 3 == 1 { 0.006 } else { 0.0 },
+                );
+                assert_eq!(
+                    run.dropouts, 0,
+                    "{name} in {preset:?} preset must remain dropout-free under normal jitter"
+                );
+                let steepest =
+                    std::f64::consts::TAU * TONE_HZ / f64::from(RATE) * 20_000.0 / 32_768.0;
+                let worst = run
+                    .heard
+                    .windows(2)
+                    .map(|x| f64::from((x[1] - x[0]).abs()))
+                    .fold(0.0, f64::max);
+                assert!(
+                    worst < steepest * 1.15,
+                    "{name} {preset:?}: unexpected audio click step {worst} vs {steepest}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn audio_underflow_and_recovery_under_heavy_jitter_in_low_preset() {
+        let ntsc = crate::AiSamplePeriod::new(48_681_812, 1690);
+        // Inject a 95 ms producer stall around t=8s that exceeds Low's 40 ms queue,
+        // forcing real underflow callbacks, then resume normal cadence and verify clean recovery.
+        let run = simulate_with_config(
+            24.0,
+            ntsc,
+            480,
+            |_| AudioLatencyPreset::Low,
+            |i, t| {
+                if (8.0..8.15).contains(&t) {
+                    0.095
+                } else if i % 2 == 1 {
+                    0.005
+                } else {
+                    0.0
+                }
+            },
+        );
+        assert!(
+            run.dropouts > 0,
+            "95 ms stall must force an observable underrun in Low (40 ms) preset"
+        );
+        assert_eq!(
+            run.late_dropouts, 0,
+            "Low preset must recover cleanly after the stall with zero ongoing dropouts"
+        );
+        let recovered_ms = mean_tail(&run.depth_samples_ms);
+        assert!(
+            (25.0..=55.0).contains(&recovered_ms),
+            "recovered Low preset depth should settle back near 40 ms, got {recovered_ms:.1} ms"
+        );
+        let steepest = std::f64::consts::TAU * TONE_HZ / f64::from(RATE) * 20_000.0 / 32_768.0;
+        let worst = run
+            .heard
+            .windows(2)
+            .map(|x| f64::from((x[1] - x[0]).abs()))
+            .fold(0.0, f64::max);
+        assert!(
+            worst < steepest * 1.25,
+            "declick fade must prevent a hard click across underflow/recovery: step {worst} vs {steepest}"
+        );
+    }
+
+    #[test]
+    fn live_preset_switch_converges_between_safe_and_low_without_dropouts() {
+        let ntsc = crate::AiSamplePeriod::new(48_681_812, 1690);
+        let run = simulate_with_config(
+            36.0,
+            ntsc,
+            480,
+            |t| {
+                if (12.0..24.0).contains(&t) {
+                    AudioLatencyPreset::Low
+                } else {
+                    AudioLatencyPreset::Safe
+                }
+            },
+            |i, _| if i % 2 == 1 { 0.004 } else { 0.0 },
+        );
+        assert_eq!(run.dropouts, 0, "live Safe <-> Low switching must not underrun");
+        let third = run.depth_samples_ms.len() / 3;
+        let low_window = &run.depth_samples_ms[third + third / 2..2 * third];
+        let back_safe_window = &run.depth_samples_ms[2 * third + third / 2..];
+        let low_mean = low_window.iter().sum::<f64>() / low_window.len().max(1) as f64;
+        let safe_mean = back_safe_window.iter().sum::<f64>() / back_safe_window.len().max(1) as f64;
+        assert!(
+            low_mean < 55.0 && safe_mean > 65.0 && safe_mean - low_mean >= 20.0,
+            "live preset switch did not converge: low={low_mean:.1} ms, safe={safe_mean:.1} ms"
+        );
     }
 }

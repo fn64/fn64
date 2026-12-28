@@ -1174,6 +1174,7 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
             actual_scale: 4,
             recovery: None,
             scale_fallback_reason: None,
+            ..Default::default()
         }),
         ..game()
     };
@@ -1223,6 +1224,7 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
             actual_scale: 1,
             recovery: None,
             scale_fallback_reason: Some("unsupported scene"),
+            ..Default::default()
         }),
         ..game()
     };
@@ -1256,6 +1258,86 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
     assert!(label(&collapsed, "LIVE STATS · SRAM").is_none());
     assert!(label(&collapsed, "Dynamic").is_none());
     assert!(label(&collapsed, "4x -> 1x (fallback: unsupported scene)").is_none());
+}
+
+#[test]
+fn drawer_surfaces_auto_scale_hd_coverage_and_latency_presets_honestly() {
+    use crate::couch::{
+        HdCoverageStats, InternalResolution, LatencyPresetChoice, LatencyState, PresentModeOption,
+        VisualsState,
+    };
+    let mut ui = CouchUi::new();
+    ui.select_drawer_tab(DrawerTab::VisualsAndMods);
+    let supported = [PresentModeOption::Fifo, PresentModeOption::Mailbox];
+    let snapshot = GameSnapshot {
+        visuals: VisualsState {
+            resolution: InternalResolution::Auto,
+            resolved_scale: Some(2),
+            predicted_raster: Some((2048, 1040)),
+            raster_budget_capped: true,
+            ..Default::default()
+        },
+        latency: Some(LatencyState {
+            preset: LatencyPresetChoice::Low,
+            audio_target_ms: 40,
+            audio_available: true,
+            audio_underrun_delta: Some(2),
+            negotiated_present_mode: "Mailbox",
+            max_frame_latency: 1,
+            selected_present_mode: PresentModeOption::Auto,
+            supported_present_modes: &supported,
+        }),
+        live_stats: Some(LiveStats {
+            present_fps: Some(60.0),
+            vi_fps: Some(60.0),
+            frame_time_ms: Some(16.7),
+            requested_scale: 2,
+            actual_scale: 2,
+            auto_scale: true,
+            predicted_raster: Some((2048, 1040)),
+            raster_budget_capped: true,
+            hd_coverage: Some(HdCoverageStats {
+                total_fields: 120,
+                enhanced_fields: 110,
+                refused_fields: 4,
+                suppressed_fields: 6,
+            }),
+            negotiated_present_mode: Some("Mailbox"),
+            max_frame_latency: Some(1),
+            latency_preset_label: Some("Low"),
+            audio_underrun_delta: Some(2),
+            ..Default::default()
+        }),
+        ..game()
+    };
+    let frame = game_frame(&mut ui, &snapshot);
+    for expected in [
+        "Auto -> 2× · 2048×1040 (8.4M px cap)",
+        "Present: Mailbox (max latency 1)",
+        "Audio queue target: 40 ms · underrun delta +2",
+        "2048×1040 (Auto, cap) · HD 92% (110/4/6)",
+        "Mailbox (L1) · Low · underruns +2",
+    ] {
+        assert!(
+            label(&frame, expected).is_some(),
+            "missing expected F2/F4 UI text {expected:?}"
+        );
+    }
+    // Unsupported modes (Immediate, FIFO Relaxed) and VRR must never appear.
+    assert!(label(&frame, "Immediate").is_none());
+    assert!(label(&frame, "FIFO Relaxed").is_none());
+    assert!(label(&frame, "VRR").is_none());
+
+    click(&mut ui, &frame, "Safe (80 ms)");
+    assert_eq!(
+        game_frame(&mut ui, &snapshot).commands,
+        [CouchCommand::SetLatencyPreset(LatencyPresetChoice::Safe)]
+    );
+    click(&mut ui, &frame, "Mailbox");
+    assert_eq!(
+        game_frame(&mut ui, &snapshot).commands,
+        [CouchCommand::SetPresentMode(PresentModeOption::Mailbox)]
+    );
 }
 
 #[test]

@@ -1566,6 +1566,7 @@ mod game {
             video.integer_scale_override = session_video.integer_scale;
             video.hdr_override = session_video.hdr;
             video.frame_rate_override = session_video.frame_rate;
+            video.present_mode_override = session_video.present_mode;
             crate::widescreen::initialize(identity.id());
             let flash_handle_setting = raw_title_settings
                 .get("flash-handle-vram")
@@ -2087,7 +2088,7 @@ mod game {
             if knobs
                 .video
                 .render_scale
-                .is_some_and(|scale| scale.factor() > 1)
+                .is_some_and(|scale| scale != crate::video_config::RenderResolution::Native)
                 && video.geometry_control.is_none()
             {
                 panic!("fn64-shell: --render-scale above 1 needs the wgpu renderer");
@@ -3316,7 +3317,7 @@ mod game {
                     ..
                 }) = post_vi
                 {
-                    if self.video.game_resolution().factor() > 1 || self.staged_render_scale != 1 {
+                    if self.video.effective_scale_factor() > 1 || self.staged_render_scale != 1 {
                         return Some(false);
                     }
                     let origin = field.presentation().scanout.registers().map(|r| r.origin());
@@ -3687,10 +3688,11 @@ mod game {
                     }
                 }
             }
-            let requested = self.video.game_resolution().factor();
+            let requested = self.video.effective_scale_factor();
             use crate::geometry_playback::FrameChoice;
             let selection = if requested > 1
                 && !native_diagnostic
+                && self.video.geometry_control.is_some()
                 && (presented_post_vi.is_some() || reuse_owned_rgba || reuse_resident_post_vi)
             {
                 let completed = presented_post_vi
@@ -3710,6 +3712,14 @@ mod game {
                     self.video.field_camera,
                     fn64_abi::vi_field_interval().unwrap_or(0),
                 )
+            } else if requested > 1 {
+                if presented_post_vi.is_some() || (!reuse_owned_rgba && !reuse_resident_post_vi) {
+                    let unique_id = presented_post_vi
+                        .as_ref()
+                        .map_or(swap_count, |field| field.presentation().noise_seed);
+                    self.geometry_playback.record_suppressed_field(unique_id);
+                }
+                FrameChoice::Current
             } else {
                 self.geometry_playback.reset();
                 FrameChoice::Current
@@ -3907,6 +3917,8 @@ mod game {
                 stage,
                 field_camera: self.video.field_camera,
                 staged_render_scale: self.staged_render_scale,
+                native_source_size: (self.fb_width as u32, self.fb_height as u32),
+                hd_coverage: (requested > 1).then(|| self.geometry_playback.coverage()),
                 scale_fallback: self.staged_scale_fallback,
                 timing_sample,
                 hud_line,

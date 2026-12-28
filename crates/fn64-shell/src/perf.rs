@@ -709,7 +709,7 @@ impl Recorder {
                     _ => None,
                 },
                 "audio_enabled": audio_enabled,
-                "render_scale": video.game_resolution().factor(),
+                "render_scale": video.effective_scale_factor(),
                 "msaa": video.effective_msaa(),
                 "frame_rate": video.effective_frame_rate(),
                 "vi_deblur": video.effective_vi_deblur(),

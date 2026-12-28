@@ -39,6 +39,8 @@ pub(super) struct SurfaceRequest {
     pub(super) size: (u32, u32),
     pub(super) format: wgpu::TextureFormat,
     pub(super) color_space: wgpu::SurfaceColorSpace,
+    pub(super) present_mode: wgpu::PresentMode,
+    pub(super) desired_maximum_frame_latency: u32,
     pub(super) generation: u64,
 }
 
@@ -79,6 +81,8 @@ impl<T: Send + 'static> Acquisition<T> {
         size: (u32, u32),
         format: wgpu::TextureFormat,
         color_space: wgpu::SurfaceColorSpace,
+        present_mode: wgpu::PresentMode,
+        desired_maximum_frame_latency: u32,
         occluded: bool,
         mut acquire: impl FnMut(SurfaceRequest) -> T + Send + 'static,
     ) -> Result<Self, PresentError> {
@@ -88,6 +92,8 @@ impl<T: Send + 'static> Acquisition<T> {
                     size,
                     format,
                     color_space,
+                    present_mode,
+                    desired_maximum_frame_latency,
                     generation: 0,
                 },
                 occluded,
@@ -183,12 +189,16 @@ impl<T: Send + 'static> Acquisition<T> {
         size: (u32, u32),
         format: wgpu::TextureFormat,
         color_space: wgpu::SurfaceColorSpace,
+        present_mode: wgpu::PresentMode,
+        desired_maximum_frame_latency: u32,
     ) {
         let (lock, signal) = &*self.shared;
         let mut state = lock.lock().unwrap();
         state.request.size = size;
         state.request.format = format;
         state.request.color_space = color_space;
+        state.request.present_mode = present_mode;
+        state.request.desired_maximum_frame_latency = desired_maximum_frame_latency;
         state.request.generation += 1;
         state.invalidate();
         signal.notify_one();
@@ -246,6 +256,8 @@ mod tests {
             (10, 20),
             wgpu::TextureFormat::Bgra8UnormSrgb,
             wgpu::SurfaceColorSpace::Srgb,
+            wgpu::PresentMode::Fifo,
+            2,
             false,
             move |request| {
                 started.send((request.generation, request.size)).unwrap();
@@ -260,11 +272,15 @@ mod tests {
             (30, 40),
             wgpu::TextureFormat::Bgra8UnormSrgb,
             wgpu::SurfaceColorSpace::Srgb,
+            wgpu::PresentMode::Fifo,
+            2,
         );
         worker.reconfigure(
             (50, 60),
             wgpu::TextureFormat::Rgba16Float,
             wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+            wgpu::PresentMode::Mailbox,
+            1,
         );
         for _ in 0..20 {
             assert!(worker.take_or_request().unwrap().is_none());
@@ -293,6 +309,8 @@ mod tests {
             (10, 20),
             wgpu::TextureFormat::Bgra8UnormSrgb,
             wgpu::SurfaceColorSpace::Srgb,
+            wgpu::PresentMode::Fifo,
+            2,
             true,
             move |r| {
                 started.send(r.generation).unwrap();
@@ -326,6 +344,8 @@ mod tests {
             (10, 20),
             wgpu::TextureFormat::Bgra8UnormSrgb,
             wgpu::SurfaceColorSpace::Srgb,
+            wgpu::PresentMode::Fifo,
+            2,
             false,
             move |r| {
                 started.send(r.generation).unwrap();
@@ -357,6 +377,8 @@ mod tests {
             (10, 20),
             wgpu::TextureFormat::Bgra8UnormSrgb,
             wgpu::SurfaceColorSpace::Srgb,
+            wgpu::PresentMode::Fifo,
+            2,
             false,
             |_| -> () { panic!("injected acquisition failure") },
         )
