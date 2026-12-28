@@ -468,6 +468,7 @@ pub struct LocalTextures<'a> {
     pub inactive_reason: Option<&'a str>,
     pub busy: bool,
     pub message: Option<&'a str>,
+    pub message_is_error: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -596,8 +596,9 @@ fn draw_visuals_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec
     ui.small(format!("Dumps in {}", pack.dumps));
     if pack.busy {
         ui.label("Working…");
-    } else if let Some(message) = pack.message {
-        let color = if pack.rejected_preview { ALERT } else { TEXT };
+    }
+    if let Some(message) = pack.message {
+        let color = if pack.message_is_error { ALERT } else { TEXT };
         ui.label(RichText::new(message).color(color));
     }
 
@@ -679,15 +680,15 @@ fn draw_visuals_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec
         );
         for item in pack.matched {
             let short_hash = &item.hash[..item.hash.len().min(12)];
-            ui.label(
-                RichText::new(format!(
+            let label = if item.width > 0 && item.height > 0 {
+                format!(
                     "{short_hash}… · {} · {}×{}",
                     item.format, item.width, item.height
-                ))
-                .monospace()
-                .small()
-                .color(TEXT),
-            );
+                )
+            } else {
+                format!("{short_hash}… · {} · validating…", item.format)
+            };
+            ui.label(RichText::new(label).monospace().small().color(TEXT));
         }
         if pack.matched_total > pack.matched.len() {
             ui.label(

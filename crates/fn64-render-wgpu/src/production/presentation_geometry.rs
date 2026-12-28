@@ -586,6 +586,18 @@ impl PresentationGeometryControl {
         self.0.texture_pack.diagnostics()
     }
 
+    pub fn texture_pack_diagnostics_revision(&self) -> u64 {
+        self.0.texture_pack.diagnostics_revision()
+    }
+
+    pub fn texture_pack_loaded_override_count(&self) -> usize {
+        self.0.texture_pack.loaded_override_count()
+    }
+
+    pub fn wait_for_boot_texture_staging(&self, timeout: std::time::Duration) -> bool {
+        self.0.texture_pack.wait_for_boot_staging(timeout)
+    }
+
     pub fn texture_pack_stats(&self) -> crate::texture_pack::TexturePackStats {
         self.0.texture_pack.stats()
     }

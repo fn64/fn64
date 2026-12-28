@@ -208,6 +208,7 @@ pub(super) fn stage_dir_inner(
     dump_dir: Option<&Path>,
     cancel: Option<&AtomicBool>,
     allow_missing: bool,
+    decode_contents: bool,
     mut on_entry: Option<&mut dyn FnMut(&str)>,
 ) -> Result<StagedTexturePack, TexturePackError> {
     if is_canceled(cancel) {
@@ -442,58 +443,62 @@ pub(super) fn stage_dir_inner(
             continue;
         }
 
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                invalid.push(InvalidTextureFile {
-                    file_name,
-                    reason: InvalidTextureFileReason::Unreadable {
-                        detail: err.to_string(),
-                    },
-                });
-                continue;
-            }
-        };
+        let (width, height, mip_levels) = if decode_contents {
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    invalid.push(InvalidTextureFile {
+                        file_name,
+                        reason: InvalidTextureFileReason::Unreadable {
+                            detail: err.to_string(),
+                        },
+                    });
+                    continue;
+                }
+            };
 
-        let validated = match format {
-            TextureOverrideFormat::Png => decode_png(&bytes).map(|img| {
-                let mips = 32 - img.width().max(img.height()).leading_zeros();
-                (img.width(), img.height(), mips)
-            }),
-            TextureOverrideFormat::Ktx2 => {
-                decode_ktx2(&bytes).map(|img| (img.width(), img.height(), img.mip_level_count()))
-            }
-        };
-        let (width, height, mip_levels) = match validated {
-            Ok(dims) => dims,
-            Err(err) => {
-                let reason = match err {
-                    TexturePackError::InvalidDimensions { width, height } => {
-                        InvalidTextureFileReason::InvalidDimensions {
+            let validated = match format {
+                TextureOverrideFormat::Png => decode_png(&bytes).map(|img| {
+                    let mips = 32 - img.width().max(img.height()).leading_zeros();
+                    (img.width(), img.height(), mips)
+                }),
+                TextureOverrideFormat::Ktx2 => {
+                    decode_ktx2(&bytes).map(|img| (img.width(), img.height(), img.mip_level_count()))
+                }
+            };
+            match validated {
+                Ok(dims) => dims,
+                Err(err) => {
+                    let reason = match err {
+                        TexturePackError::InvalidDimensions { width, height } => {
+                            InvalidTextureFileReason::InvalidDimensions {
+                                width,
+                                height,
+                                max_dim: MAX_OVERRIDE_TEXTURE_DIM,
+                            }
+                        }
+                        TexturePackError::DimensionsExceedLimit {
                             width,
                             height,
-                            max_dim: MAX_OVERRIDE_TEXTURE_DIM,
+                            max_dim,
+                        } => InvalidTextureFileReason::InvalidDimensions {
+                            width,
+                            height,
+                            max_dim,
+                        },
+                        TexturePackError::PngCodec(detail) | TexturePackError::Ktx2Codec(detail) => {
+                            InvalidTextureFileReason::MalformedImage { detail }
                         }
-                    }
-                    TexturePackError::DimensionsExceedLimit {
-                        width,
-                        height,
-                        max_dim,
-                    } => InvalidTextureFileReason::InvalidDimensions {
-                        width,
-                        height,
-                        max_dim,
-                    },
-                    TexturePackError::PngCodec(detail) | TexturePackError::Ktx2Codec(detail) => {
-                        InvalidTextureFileReason::MalformedImage { detail }
-                    }
-                    other => InvalidTextureFileReason::MalformedImage {
-                        detail: other.to_string(),
-                    },
-                };
-                invalid.push(InvalidTextureFile { file_name, reason });
-                continue;
+                        other => InvalidTextureFileReason::MalformedImage {
+                            detail: other.to_string(),
+                        },
+                    };
+                    invalid.push(InvalidTextureFile { file_name, reason });
+                    continue;
+                }
             }
+        } else {
+            (0, 0, 0)
         };
 
         let priority = format_priority(format, ext_raw);

@@ -1170,6 +1170,7 @@ fn staged_index_validates_keys_dimensions_bounds_malformed_symlinks_archives_and
 
     let control = TexturePackControl::new();
     assert_eq!(control.configure(cfg.clone()).unwrap(), 2);
+    assert!(control.wait_for_boot_staging(Duration::from_secs(5)));
     let active_gen = control.overrides_generation();
     let diag = control.diagnostics();
     let report = diag.active_report.expect("active report");
@@ -1308,6 +1309,7 @@ fn staged_reindex_cancellation_barrier_preserves_previous_generation() {
 
     let control = TexturePackControl::new();
     assert_eq!(control.configure(cfg.clone()).unwrap(), 1);
+    assert!(control.wait_for_boot_staging(Duration::from_secs(5)));
     let initial_gen = control.overrides_generation();
 
     // Add a second file, then pause mid-staging on a barrier and cancel from the caller.
@@ -1762,5 +1764,93 @@ fn end_to_end_synthetic_tile_dump_override_hot_reload_malformed_conflict_palette
         tmem_pal_b.bytes,
         build_ci4_tmem(0x003F).bytes,
         "native TMEM bytes remain immutable"
+    );
+}
+
+#[test]
+fn configure_defers_codec_decoding_off_boot_thread_and_enforces_blocking_rejections() {
+    let dir = TempDir::new("boot-nonblocking");
+    let rom_sha = RomSha256::try_new("7".repeat(64)).unwrap();
+    let mut cfg = TexturePackConfig::for_rom(dir.path(), &rom_sha);
+    fs::create_dir_all(&cfg.override_dir).unwrap();
+
+    let hash_a = TextureHash::from_rgba8(2, 2, &[11u8; 16]).unwrap();
+    let hash_b = TextureHash::from_rgba8(2, 2, &[22u8; 16]).unwrap();
+    let valid_png = encode_rgba8_png(4, 4, &[123u8; 64]).unwrap();
+    fs::write(cfg.override_dir.join(format!("{hash_a}.png")), &valid_png).unwrap();
+
+    // 1. When overrides_enabled is false, configure() performs zero scanning/decoding
+    // and returns Ok(0); enabling overrides later triggers off-thread boot staging.
+    cfg.overrides_enabled = false;
+    let control_disabled = TexturePackControl::new();
+    let rev_before = control_disabled.diagnostics_revision();
+    assert_eq!(control_disabled.configure(cfg.clone()).unwrap(), 0);
+    assert_eq!(control_disabled.indexed_override_count(), 0);
+    assert!(control_disabled.diagnostics().active_report.is_none());
+    assert!(control_disabled.diagnostics_revision() > rev_before);
+
+    control_disabled.set_overrides_enabled(true);
+    assert!(control_disabled.wait_for_boot_staging(Duration::from_secs(5)));
+    assert_eq!(control_disabled.indexed_override_count(), 1);
+    let active = control_disabled
+        .diagnostics()
+        .active_report
+        .expect("lazy boot staging populated active_report");
+    assert_eq!(active.matched.len(), 1);
+    assert_eq!((active.matched[0].width, active.matched[0].height), (4, 4));
+
+    // 2. When overrides_enabled is true and a corrupt PNG exists alongside a valid PNG:
+    // configure() does NOT decode payloads on the caller thread (so it returns without
+    // error), and background boot staging then catches the corrupt PNG and rejects it
+    // identically to reload (clearing the unvalidated index and recording last_rejected_report).
+    fs::write(
+        cfg.override_dir.join(format!("{hash_b}.png")),
+        b"corrupt png payload not decoded on boot thread",
+    )
+    .unwrap();
+    cfg.overrides_enabled = true;
+    let control_corrupt = TexturePackControl::new();
+    let ready_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ready_hits_cb = std::sync::Arc::clone(&ready_hits);
+    control_corrupt.set_on_override_ready(move || {
+        ready_hits_cb.fetch_add(1, Ordering::Relaxed);
+    });
+    // Caller thread returns immediately with metadata count (no synchronous PNG decode).
+    let meta_count = control_corrupt.configure(cfg.clone()).unwrap();
+    assert_eq!(meta_count, 2);
+    // Background boot validation finishes off-thread, catches the corrupt file, and
+    // rolls back to 0 active overrides with blocking rejection diagnostics.
+    assert!(control_corrupt.wait_for_boot_staging(Duration::from_secs(5)));
+    assert_eq!(control_corrupt.indexed_override_count(), 0);
+    assert!(ready_hits.load(Ordering::Relaxed) >= 1);
+    let diag = control_corrupt.diagnostics();
+    assert!(diag.active_report.is_none());
+    let rejected = diag
+        .last_rejected_report
+        .expect("boot staging must record rejected report identically to reload");
+    assert!(rejected.invalid.iter().any(|item| {
+        item.file_name == format!("{hash_b}.png")
+            && matches!(item.reason, InvalidTextureFileReason::MalformedImage { .. })
+    }));
+
+    // 3. Removing the corrupt file and configuring with a valid pack populates exact
+    // dimensions off-thread and keeps index_state generation coupled with overrides_generation.
+    fs::remove_file(cfg.override_dir.join(format!("{hash_b}.png"))).unwrap();
+    let rev_before_valid = control_corrupt.diagnostics_revision();
+    assert_eq!(control_corrupt.configure(cfg.clone()).unwrap(), 1);
+    assert!(control_corrupt.wait_for_boot_staging(Duration::from_secs(5)));
+    assert!(control_corrupt.diagnostics_revision() > rev_before_valid);
+    let diag_ok = control_corrupt.diagnostics();
+    assert!(diag_ok.last_rejected_report.is_none());
+    let active_ok = diag_ok.active_report.expect("validated active report");
+    assert_eq!((active_ok.matched[0].width, active_ok.matched[0].height), (4, 4));
+    assert_eq!(
+        control_corrupt.overrides_generation(),
+        control_corrupt
+            .0
+            .index_state
+            .read()
+            .unwrap()
+            .generation
     );
 }

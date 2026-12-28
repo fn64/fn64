@@ -51,8 +51,7 @@ struct PendingJob {
 #[derive(Default)]
 struct PreviewCache {
     initialized: bool,
-    synced_generation: u64,
-    synced_rejected_count: Option<usize>,
+    synced_revision: u64,
     matched: Vec<(String, String, &'static str, u32, u32)>,
     matched_total: usize,
     invalid: Vec<(String, &'static str, String)>,
@@ -63,60 +62,66 @@ struct PreviewCache {
 }
 
 impl PreviewCache {
-    fn update_from_diagnostics(&mut self, diag: &TexturePackDiagnostics) {
+    fn update_from_diagnostics(&mut self, revision: u64, diag: &TexturePackDiagnostics) {
         self.initialized = true;
-        self.synced_generation = diag.active_generation;
-        self.synced_rejected_count = diag.last_rejected_report.as_ref().map(|r| r.invalid.len());
-        let (report, rejected) = match (&diag.last_rejected_report, &diag.active_report) {
+        self.synced_revision = revision;
+        self.matched.clear();
+        self.invalid.clear();
+        self.conflicts.clear();
+
+        // Keep matched keys and format conflicts tied to the currently active
+        // working pack so a rejected scan never obscures active pack state.
+        if let Some(active) = diag.active_report.as_ref() {
+            self.matched_total = active.matched.len();
+            self.matched
+                .extend(active.matched.iter().take(PREVIEW_LIMIT).map(|m| {
+                    let fmt = match m.format {
+                        TextureOverrideFormat::Ktx2 => "KTX2",
+                        TextureOverrideFormat::Png => "PNG",
+                    };
+                    (m.hash.to_hex(), m.file_name.clone(), fmt, m.width, m.height)
+                }));
+            self.conflicts_total = active.conflicts.len();
+            self.conflicts
+                .extend(active.conflicts.iter().take(PREVIEW_LIMIT).map(|c| {
+                    (
+                        c.hash.to_hex(),
+                        c.winner_file.clone(),
+                        c.shadowed_file.clone(),
+                    )
+                }));
+        } else {
+            self.matched_total = 0;
+            self.conflicts_total = 0;
+        }
+
+        // Surface blocking errors from the last rejected scan when present;
+        // otherwise show non-blocking skipped files from the active pack.
+        let (invalid_source, rejected) = match (&diag.last_rejected_report, &diag.active_report) {
             (Some(rejected), _) => (Some(rejected), true),
             (None, active) => (active.as_ref(), false),
         };
         self.rejected_preview = rejected;
-        self.matched.clear();
-        self.invalid.clear();
-        self.conflicts.clear();
-        let Some(report) = report else {
-            self.matched_total = 0;
+        if let Some(report) = invalid_source {
+            self.invalid_total = report.invalid.len();
+            self.invalid
+                .extend(report.invalid.iter().take(PREVIEW_LIMIT).map(|bad| {
+                    (
+                        bad.file_name.clone(),
+                        bad.reason.category(),
+                        bad.reason.detail_message(),
+                    )
+                }));
+        } else {
             self.invalid_total = 0;
-            self.conflicts_total = 0;
-            return;
-        };
-        self.matched_total = report.matched.len();
-        self.matched
-            .extend(report.matched.iter().take(PREVIEW_LIMIT).map(|m| {
-                let fmt = match m.format {
-                    TextureOverrideFormat::Ktx2 => "KTX2",
-                    TextureOverrideFormat::Png => "PNG",
-                };
-                (m.hash.to_hex(), m.file_name.clone(), fmt, m.width, m.height)
-            }));
-        self.invalid_total = report.invalid.len();
-        self.invalid
-            .extend(report.invalid.iter().take(PREVIEW_LIMIT).map(|bad| {
-                (
-                    bad.file_name.clone(),
-                    bad.reason.category(),
-                    bad.reason.detail_message(),
-                )
-            }));
-        self.conflicts_total = report.conflicts.len();
-        self.conflicts
-            .extend(report.conflicts.iter().take(PREVIEW_LIMIT).map(|c| {
-                (
-                    c.hash.to_hex(),
-                    c.winner_file.clone(),
-                    c.shadowed_file.clone(),
-                )
-            }));
+        }
     }
 
-    fn sync_if_needed(&mut self, diag: &TexturePackDiagnostics) {
-        let rejected_count = diag.last_rejected_report.as_ref().map(|r| r.invalid.len());
-        if !self.initialized
-            || self.synced_generation != diag.active_generation
-            || self.synced_rejected_count != rejected_count
-        {
-            self.update_from_diagnostics(diag);
+    fn sync_if_needed(&mut self, control: &PresentationGeometryControl) {
+        let rev = control.texture_pack_diagnostics_revision();
+        if !self.initialized || self.synced_revision != rev {
+            let diag = control.texture_pack_diagnostics();
+            self.update_from_diagnostics(rev, &diag);
         }
     }
 }
@@ -144,6 +149,7 @@ pub(super) struct TextureSnapshot<'a> {
     inactive_reason: Option<&'static str>,
     busy: bool,
     message: Option<&'a str>,
+    message_is_error: bool,
 }
 
 impl TextureSnapshot<'_> {
@@ -171,6 +177,7 @@ impl TextureSnapshot<'_> {
             inactive_reason: self.inactive_reason,
             busy: self.busy,
             message: self.message,
+            message_is_error: self.message_is_error,
         }
     }
 }
@@ -182,6 +189,7 @@ pub(super) struct TextureFolder {
     drop_hovered: bool,
     pending: Option<PendingJob>,
     message: Option<String>,
+    message_is_error: bool,
     preview: PreviewCache,
 }
 
@@ -200,7 +208,7 @@ impl TextureFolder {
         let dumps = std::path::absolute(&config.dump_dir).unwrap_or(config.dump_dir);
         let mut preview = PreviewCache::default();
         if let Some(control) = video.geometry_control.as_ref() {
-            preview.update_from_diagnostics(&control.texture_pack_diagnostics());
+            preview.sync_if_needed(control);
         }
         Some(Self {
             default_folder,
@@ -209,6 +217,7 @@ impl TextureFolder {
             drop_hovered: false,
             pending: None,
             message: None,
+            message_is_error: false,
             preview,
         })
     }
@@ -217,19 +226,33 @@ impl TextureFolder {
         self.drop_hovered = hovered;
     }
 
+    fn set_info_message(&mut self, message: impl Into<String>) {
+        self.message = Some(message.into());
+        self.message_is_error = false;
+    }
+
+    fn set_error_message(&mut self, message: impl Into<String>) {
+        self.message = Some(message.into());
+        self.message_is_error = true;
+    }
+
     pub fn snapshot(&mut self, video: &VideoConfig) -> TextureSnapshot<'_> {
         let stats = video
             .geometry_control
             .as_ref()
             .map(|c| c.texture_pack_stats())
             .filter(|s| s.override_dir.is_some());
-        let diag = video
+        if let Some(control) = video.geometry_control.as_ref() {
+            self.preview.sync_if_needed(control);
+        }
+        let loaded_on_gpu = video
             .geometry_control
             .as_ref()
-            .map(|c| c.texture_pack_diagnostics());
-        if let Some(diag) = diag.as_ref() {
-            self.preview.sync_if_needed(diag);
-        }
+            .map_or(0, |c| c.texture_pack_loaded_override_count());
+        let generation = video
+            .geometry_control
+            .as_ref()
+            .map_or(0, |c| c.texture_pack().overrides_generation());
         let inactive_reason = match &stats {
             None if video.geometry_control.is_none() => {
                 Some("Overrides and dumps need the wgpu renderer.")
@@ -288,8 +311,8 @@ impl TextureFolder {
             dumps: self.dumps.to_str().unwrap_or("Path is not valid Unicode"),
             overrides_enabled: stats.as_ref().is_some_and(|s| s.overrides_enabled),
             indexed: stats.as_ref().map(|s| s.indexed_overrides),
-            loaded_on_gpu: diag.as_ref().map_or(0, |d| d.loaded_override_count),
-            generation: diag.as_ref().map_or(0, |d| d.active_generation),
+            loaded_on_gpu,
+            generation,
             dumping: stats.as_ref().is_some_and(|s| s.dump_enabled),
             dumped_count: stats.as_ref().map_or(0, |s| s.dumped_count),
             skipped_existing_dumps: stats.as_ref().map_or(0, |s| s.skipped_existing_count),
@@ -307,6 +330,7 @@ impl TextureFolder {
             inactive_reason,
             busy: self.pending.is_some(),
             message: self.message.as_deref(),
+            message_is_error: self.message_is_error,
         }
     }
 
@@ -321,7 +345,7 @@ impl TextureFolder {
         if action == TextureAction::Cancel {
             if let Some(pending) = self.pending.take() {
                 pending.cancel.store(true, Ordering::Release);
-                self.message = Some("Texture scan canceled; previous pack kept active.".into());
+                self.set_info_message("Texture scan canceled; previous pack kept active.");
             }
             return false;
         }
@@ -330,18 +354,15 @@ impl TextureFolder {
                 return false;
             }
             let Some(control) = control else {
-                self.message = Some("Overrides require the wgpu renderer.".into());
+                self.set_error_message("Overrides require the wgpu renderer.");
                 return false;
             };
             control.set_texture_overrides_enabled(enabled);
-            self.message = Some(
-                if enabled {
-                    "Texture overrides enabled."
-                } else {
-                    "Texture overrides disabled."
-                }
-                .into(),
-            );
+            self.set_info_message(if enabled {
+                "Texture overrides enabled."
+            } else {
+                "Texture overrides disabled."
+            });
             return true;
         }
         if self.pending.is_some() {
@@ -349,12 +370,17 @@ impl TextureFolder {
         }
         let active_path = self.active_folder.clone();
         let default_path = self.default_folder.clone();
-        self.spawn_worker(move |cancel| run(action, active_path, default_path, control, &cancel), wake);
+        self.spawn_worker(
+            move |cancel| run(action, active_path, default_path, control, &cancel),
+            wake,
+        );
         false
     }
 
     /// Stage a dropped local texture pack directory off the window and
-    /// emulation threads. Cancels any in-flight scan so the latest drop wins.
+    /// emulation threads. Validates that the drop is actually a directory pack
+    /// BEFORE canceling any in-flight scan so accidental non-directory or
+    /// archive drops never interrupt a valid active scan.
     pub fn drop_path(
         &mut self,
         path: PathBuf,
@@ -362,11 +388,27 @@ impl TextureFolder {
         wake: impl FnOnce() + Send + 'static,
     ) {
         self.drop_hovered = false;
+        if let Some(ext) = unsupported_archive_extension(&path) {
+            self.set_error_message(format!(
+                "Archive .{ext} files are not supported; drop an unpacked folder of fn64-keyed PNG/KTX2 files."
+            ));
+            return;
+        }
+        if !path.is_dir() {
+            self.set_error_message(
+                "Drop a directory containing fn64-keyed PNG or KTX2 textures.",
+            );
+            return;
+        }
+        let Some(control) = control else {
+            self.set_error_message("Texture packs require the wgpu renderer.");
+            return;
+        };
         if let Some(prev) = self.pending.take() {
             prev.cancel.store(true, Ordering::Release);
         }
         self.spawn_worker(
-            move |cancel| (stage_dropped_path(path, control, &cancel), None),
+            move |cancel| (stage_dropped_path(path, Some(control), &cancel), None),
             wake,
         );
     }
@@ -380,6 +422,7 @@ impl TextureFolder {
         let worker_cancel = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
         self.message = None;
+        self.message_is_error = false;
         match std::thread::Builder::new()
             .name("fn64-texture-folder".into())
             .spawn(move || {
@@ -393,7 +436,7 @@ impl TextureFolder {
                 }
             }) {
             Ok(_) => self.pending = Some(PendingJob { cancel, rx }),
-            Err(err) => self.message = Some(format!("Could not start texture action. {err}")),
+            Err(err) => self.set_error_message(format!("Could not start texture action. {err}")),
         }
     }
 
@@ -406,7 +449,9 @@ impl TextureFolder {
         };
         let outcome = match pending.rx.try_recv() {
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => WorkerOutcome::Error("Texture worker stopped.".into()),
+            Err(TryRecvError::Disconnected) => {
+                WorkerOutcome::Error("Texture worker stopped.".into())
+            }
             Ok(outcome) => outcome,
         };
         self.pending = None;
@@ -415,7 +460,7 @@ impl TextureFolder {
                 message,
                 invalidate,
             } => {
-                self.message = Some(message);
+                self.set_info_message(message);
                 invalidate
             }
             WorkerOutcome::Staged {
@@ -424,7 +469,7 @@ impl TextureFolder {
                 verb,
             } => {
                 let Some(control) = control else {
-                    self.message = Some("Reload requires wgpu.".into());
+                    self.set_error_message("Reload requires wgpu.");
                     return false;
                 };
                 match control.commit_staged_texture_pack(staged) {
@@ -433,11 +478,11 @@ impl TextureFolder {
                             self.active_folder = std::path::absolute(&report.pack_dir)
                                 .unwrap_or_else(|_| report.pack_dir.clone());
                         }
-                        self.message = Some(format_commit_summary(verb, &report));
+                        self.set_info_message(format_commit_summary(verb, &report));
                         true
                     }
                     Err(err) => {
-                        self.message = Some(format!(
+                        self.set_error_message(format!(
                             "Reload rejected; previous pack kept active. {err}"
                         ));
                         false
@@ -445,13 +490,12 @@ impl TextureFolder {
                 }
             }
             WorkerOutcome::Error(error) => {
-                self.message = Some(error);
+                self.set_error_message(error);
                 false
             }
         };
         if let Some(control) = control {
-            self.preview
-                .update_from_diagnostics(&control.texture_pack_diagnostics());
+            self.preview.sync_if_needed(control);
         }
         invalidate
     }
@@ -528,7 +572,8 @@ fn pick_folder() -> Result<Option<PathBuf>, String> {
 
 #[cfg(windows)]
 fn pick_folder() -> Result<Option<PathBuf>, String> {
-    let script = "Add-Type -AssemblyName System.Windows.Forms; \
+    let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        Add-Type -AssemblyName System.Windows.Forms; \
         $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
         $d.Description = 'Choose a local HD texture pack folder'; \
         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
@@ -750,7 +795,9 @@ mod tests {
         folder.drop_path(path, Some(control.clone()), move || {
             tx.send(std::thread::current().id()).unwrap()
         });
-        assert!(folder.pending.is_some());
+        if folder.pending.is_none() {
+            return false;
+        }
         assert_ne!(
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             std::thread::current().id()
@@ -874,6 +921,7 @@ mod tests {
         assert_ne!(generation, control.texture_pack().overrides_generation());
 
         // Malformed keyed PNG rejects the reload and preserves previous working generation!
+        // Active pack's matched & conflict previews stay visible alongside the rejected error list.
         fs::write(&png, b"corrupt png payload").unwrap();
         let preserved_gen = control.texture_pack().overrides_generation();
         assert!(!complete(&mut folder, &control, TextureAction::Reload));
@@ -882,7 +930,10 @@ mod tests {
             let snap = folder.snapshot(&video);
             let ui = snap.as_ui();
             assert_eq!(ui.indexed, Some(1));
+            assert_eq!(ui.matched_total, 1);
+            assert_eq!(ui.conflicts_total, 1);
             assert!(ui.rejected_preview);
+            assert!(ui.message_is_error);
             assert!(ui
                 .invalid
                 .iter()
@@ -890,6 +941,23 @@ mod tests {
                     && item.category == "malformed image"));
             assert!(ui.message.unwrap().contains("previous pack kept active"));
         }
+        // Unrelated info actions while rejected_preview is shown must not set message_is_error.
+        assert!(complete(
+            &mut folder,
+            &control,
+            TextureAction::SetOverridesEnabled(false)
+        ));
+        {
+            let snap = folder.snapshot(&video);
+            let ui = snap.as_ui();
+            assert!(ui.rejected_preview);
+            assert!(!ui.message_is_error);
+        }
+        assert!(complete(
+            &mut folder,
+            &control,
+            TextureAction::SetOverridesEnabled(true)
+        ));
 
         // Fix PNG back and verify toggle overrides + dump cleanly.
         fs::write(&png, valid_png_bytes([10, 20, 30, 255])).unwrap();
@@ -1015,6 +1083,46 @@ mod tests {
             assert!(ui.default_folder);
             assert_eq!(ui.indexed, Some(0));
         }
+
+        // Accidental non-directory or archive drops during an in-flight scan
+        // must NOT cancel the active scan.
+        let stray_file = dir.path().join("notes.txt");
+        fs::write(&stray_file, b"hello").unwrap();
+        let stray_zip = dir.path().join("ignored.zip");
+        fs::write(&stray_zip, b"PK\x03\x04").unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let ext_pack_keep = ext_pack.clone();
+        let control_keep = control.clone();
+        folder.spawn_worker(
+            move |cancel| {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                (
+                    stage_dropped_path(ext_pack_keep, Some(control_keep), &cancel),
+                    None,
+                )
+            },
+            move || {
+                let _ = done_tx.send(());
+            },
+        );
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        folder.drop_path(stray_file, Some(control.clone()), || {});
+        assert!(folder.pending.is_some(), "non-dir drop must not cancel in-flight scan");
+        assert!(folder.message_is_error);
+        folder.drop_path(stray_zip, Some(control.clone()), || {});
+        assert!(folder.pending.is_some(), "archive drop must not cancel in-flight scan");
+        let _ = release_tx.send(());
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(folder.poll(Some(&control)));
+        assert_eq!(folder.snapshot(&video).as_ui().indexed, Some(2));
+
+        // Reset back to default before testing explicit cancel.
+        assert!(complete(&mut folder, &control, TextureAction::ResetFolder));
+        assert_eq!(folder.snapshot(&video).as_ui().indexed, Some(0));
 
         // Canceling an in-flight staged job prevents any generation swap even if
         // the background worker subsequently finishes.

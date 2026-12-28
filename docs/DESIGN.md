@@ -254,10 +254,14 @@ Measurements live in the
   default per-ROM profile folder, open or copy the active path, toggle
   overrides cleanly without altering guest RDRAM/TMEM bytes, and monitor live
   dump progress (dumped tile count, skipped existing count, error count, and
-  active `dumps/` path). Re-indexing and folder selection run off the window
-  and emulation threads via `PresentationGeometryControl::stage_texture_pack_dir`
-  and `commit_staged_texture_pack` (`crates/fn64-render-wgpu/src/texture_pack/staging.rs`):
-  staging validates keys, file sizes, PNG/KTX2 headers/payloads/dimensions,
+  active `dumps/` path). Re-indexing, boot validation, and folder selection run
+  off the boot, window, and emulation threads via
+  `PresentationGeometryControl::stage_texture_pack_dir` and
+  `commit_staged_texture_pack` (`crates/fn64-render-wgpu/src/texture_pack/staging.rs`):
+  startup `configure` skips scanning when overrides start disabled and never
+  decodes PNG/KTX2 payloads on the boot thread (spawning a background
+  `fn64-texture-boot-stage` pass that enforces the same blocking-error policy as
+  reload); staging validates keys, file sizes, PNG/KTX2 headers/payloads/dimensions,
   symlink containment, and `.ktx2`-over-`.png` conflicts before an atomic
   generation swap, preserving the previous working generation intact if staging
   fails, hits a blocking integrity/safety error, or is canceled. Reload is

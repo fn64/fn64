@@ -370,6 +370,7 @@ fn drawer_visuals_actions_and_disabled_reasons() {
             inactive_reason: Some("Replay inactive"),
             busy: false,
             message: Some("Reload rejected"),
+            message_is_error: true,
         }),
         can_restore: true,
         preset_message: Some("Changed overscan"),
