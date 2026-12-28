@@ -170,8 +170,9 @@ pub fn supported_concrete_present_modes(
 /// - [`crate::audio_config::LatencyPreset::Safe`] with `Auto` preserves the
 ///   exact `Fifo` + `desired_maximum_frame_latency = 2` baseline verbatim.
 /// - [`crate::audio_config::LatencyPreset::Low`] lowers
-///   `desired_maximum_frame_latency` to `1` and prefers tear-free low-latency
-///   modes (`Mailbox` -> `FifoRelaxed` -> `Fifo`) when actually supported.
+///   `desired_maximum_frame_latency` to `1` and prefers `Mailbox` (tear-free)
+///   when supported, else `FifoRelaxed` (may tear on late frames), falling back
+///   to `Fifo`.
 /// - Explicit mode preferences are honored only when present in `supported`.
 pub fn select_present_config(
     supported: &[wgpu::PresentMode],

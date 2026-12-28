@@ -19,7 +19,8 @@ pub enum LatencyPreset {
     #[default]
     Safe,
     /// Lower host audio queue target (40 ms) and lower display latency
-    /// (`desired_maximum_frame_latency = 1` + best supported tear-free mode).
+    /// (`desired_maximum_frame_latency = 1`, preferring `Mailbox` when
+    /// supported, or `FifoRelaxed` with late-frame tearing, falling back to `Fifo`).
     Low,
 }
 

@@ -202,7 +202,10 @@ pub enum FrameChoice {
 }
 
 impl GeometryPlayback {
-    pub fn reset(&mut self) {
+    /// Reset pipeline and recovery state to fresh 8-field priming while keeping
+    /// the rolling HD coverage window intact (used when shell suppression such
+    /// as diagnostic mode temporarily pauses geometry selection).
+    pub fn reset_preserving_coverage(&mut self) {
         self.pending = None;
         self.displayed_tick = None;
         self.mode = None;
@@ -210,6 +213,10 @@ impl GeometryPlayback {
         self.current_fallback = None;
         self.last_blocker = None;
         self.last_native_reason = None;
+    }
+
+    pub fn reset(&mut self) {
+        self.reset_preserving_coverage();
         self.coverage.clear();
     }
 
@@ -964,5 +971,42 @@ pub(crate) mod tests {
         assert_eq!(steady.refused_fields, 0);
         assert_eq!(steady.suppressed_fields, 0);
         assert_eq!(steady.hd_share_percent(), Some(100));
+    }
+
+    #[test]
+    fn reset_preserving_coverage_retains_window_and_restores_8_field_prime() {
+        let mut buffer = GeometryPlayback::default();
+        let mut prev = field(0);
+        let _ = choose(&mut buffer, &prev, None);
+        for i in 1..=u64::from(PRIME) + 2 {
+            let next = field(i * 10);
+            let _ = choose(&mut buffer, &next, Some(complete(&prev)));
+            prev = next;
+        }
+        let before = buffer.coverage();
+        assert_eq!(before.enhanced_fields, 3);
+
+        // Enter temporary suppression (e.g. diagnostic mode): pipeline resets
+        // to fresh PRIME without wiping coverage, and suppressed ticks record cleanly.
+        buffer.reset_preserving_coverage();
+        buffer.record_suppressed_field(500);
+        buffer.record_suppressed_field(510);
+        let during = buffer.coverage();
+        assert_eq!(during.enhanced_fields, before.enhanced_fields);
+        assert_eq!(during.suppressed_fields, before.suppressed_fields + 2);
+
+        // Resuming HD recovers in exactly PRIME (8) on-time fields, not 32-field backoff.
+        let mut cur = field(600);
+        assert!(matches!(choose(&mut buffer, &cur, None), FrameChoice::Current));
+        for i in 1..=u64::from(PRIME) {
+            let next = field(600 + i * 10);
+            let choice = choose(&mut buffer, &next, Some(complete(&cur)));
+            assert_eq!(
+                enhanced(&choice),
+                i == u64::from(PRIME),
+                "resumed field {i} should re-enter HD at PRIME={PRIME}"
+            );
+            cur = next;
+        }
     }
 }

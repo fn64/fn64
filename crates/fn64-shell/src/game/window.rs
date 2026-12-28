@@ -1145,7 +1145,9 @@ impl WindowApp {
                 scale_fallback: self.staged_scale_fallback,
                 predicted_raster,
                 auto_scale_capped,
-                hd_coverage: self.staged_hd_coverage,
+                hd_coverage: self
+                    .staged_hd_coverage
+                    .map(crate::geometry_playback::HdCoverageSnapshot::as_ui),
                 latency_preset: self.audio.effective_latency_preset(),
                 audio_available: self.audio_controls.is_some(),
                 audio_underrun_events,
@@ -1291,24 +1293,14 @@ impl WindowApp {
                 }
             }
             CouchCommand::SetLatencyPreset(preset) => {
-                let preset = match preset {
-                    fn64_ui::couch::LatencyPresetChoice::Safe => {
-                        crate::audio_config::LatencyPreset::Safe
-                    }
-                    fn64_ui::couch::LatencyPresetChoice::Low => {
-                        crate::audio_config::LatencyPreset::Low
-                    }
-                };
-                self.audio.set_latency_preset(preset);
-                self.audio.save();
-                if let Some(controls) = self.audio_controls.as_ref() {
-                    self.audio.apply_to(controls, self.window_focused);
-                }
-                self.video
-                    .set_present_mode(crate::video_config::PresentModePreference::Auto);
-                self.video.save();
+                let effective_preset = apply_latency_preset_choice(
+                    &mut self.audio,
+                    self.audio_controls.as_ref(),
+                    self.window_focused,
+                    preset,
+                );
                 if let Some(px) = self.presenter.as_mut() {
-                    px.set_latency_policy(preset, self.video.effective_present_mode());
+                    px.set_latency_policy(effective_preset, self.video.effective_present_mode());
                 }
                 self.invalidate_present_cache();
             }
@@ -1364,11 +1356,27 @@ impl WindowApp {
                 }
             }
             CouchCommand::ApplyPreset(preset) => {
-                self.presets.select(&mut self.video, Some(preset));
+                let vp = self.current_game_viewport();
+                apply_visual_preset_choice(
+                    &mut self.presets,
+                    &mut self.video,
+                    &mut self.auto_scale,
+                    vp,
+                    self.staged_source_size,
+                    Some(preset),
+                );
                 self.invalidate_present_cache();
             }
             CouchCommand::RestorePreset => {
-                self.presets.select(&mut self.video, None);
+                let vp = self.current_game_viewport();
+                apply_visual_preset_choice(
+                    &mut self.presets,
+                    &mut self.video,
+                    &mut self.auto_scale,
+                    vp,
+                    self.staged_source_size,
+                    None,
+                );
                 self.invalidate_present_cache();
             }
             #[cfg(not(fn64_game_linked))]
@@ -2217,6 +2225,144 @@ impl ApplicationHandler<SessionEvent> for WindowApp {
         // AppKit frames.
         self.join_session();
         self.gamepads.sticks.finish(&mut self.config);
+    }
+}
+
+fn apply_latency_preset_choice(
+    audio: &mut crate::audio_config::AudioConfig,
+    audio_controls: Option<&fn64_audio::AudioPresentationControls>,
+    window_focused: bool,
+    choice: fn64_ui::couch::LatencyPresetChoice,
+) -> crate::audio_config::LatencyPreset {
+    let preset = match choice {
+        fn64_ui::couch::LatencyPresetChoice::Safe => crate::audio_config::LatencyPreset::Safe,
+        fn64_ui::couch::LatencyPresetChoice::Low => crate::audio_config::LatencyPreset::Low,
+    };
+    audio.set_latency_preset(preset);
+    audio.save();
+    if let Some(controls) = audio_controls {
+        audio.apply_to(controls, window_focused);
+    }
+    preset
+}
+
+fn apply_visual_preset_choice(
+    presets: &mut crate::video_config::PresetHistory,
+    video: &mut crate::video_config::VideoConfig,
+    auto_scale: &mut crate::zoom_fill::AutoScaleController,
+    viewport: Option<(u32, u32)>,
+    source_size: (u32, u32),
+    choice: Option<fn64_ui::couch::VisualPreset>,
+) {
+    presets.select(video, choice);
+    if video.is_auto_resolution() {
+        if let Some(vp) = viewport {
+            let decision = auto_scale.commit_now(vp, source_size);
+            video.set_auto_resolved_scale(decision.scale);
+        }
+    }
+}
+
+#[cfg(test)]
+mod latency_and_auto_tests {
+    #[test]
+    fn restore_preset_to_auto_recomputes_current_viewport_scale() {
+        use crate::video_config::{PresetHistory, RenderResolution, ResolvedScale, VideoConfig};
+        use crate::zoom_fill::AutoScaleController;
+        use fn64_ui::couch::VisualPreset;
+
+        let sha = "a".repeat(64);
+        let mut video = VideoConfig {
+            rom_sha: Some(sha.clone()),
+            persist: false,
+            ..VideoConfig::default()
+        };
+        let mut presets = PresetHistory::default();
+        let mut auto_scale = AutoScaleController::default();
+
+        // Start in Auto at 640x480 -> resolves to 2x.
+        video.set_game_resolution(&sha, RenderResolution::Auto);
+        let initial = auto_scale.commit_now((640, 480), (320, 240));
+        video.set_auto_resolved_scale(initial.scale);
+        assert_eq!(video.effective_scale(), ResolvedScale::X2);
+
+        // Apply Original preset (forces 1x), then resize window to 1440x1080 while fixed.
+        super::apply_visual_preset_choice(
+            &mut presets,
+            &mut video,
+            &mut auto_scale,
+            Some((640, 480)),
+            (320, 240),
+            Some(VisualPreset::Original),
+        );
+        assert_eq!(video.game_resolution(), RenderResolution::Native);
+        assert_eq!(video.effective_scale(), ResolvedScale::X1);
+
+        // Restoring returns to Auto AND immediately fits the new 1440x1080 viewport (4x).
+        super::apply_visual_preset_choice(
+            &mut presets,
+            &mut video,
+            &mut auto_scale,
+            Some((1440, 1080)),
+            (320, 240),
+            None,
+        );
+        assert_eq!(video.game_resolution(), RenderResolution::Auto);
+        assert_eq!(video.effective_scale(), ResolvedScale::X4);
+    }
+
+    #[test]
+    fn toggling_latency_preset_preserves_explicit_and_cli_present_mode() {
+        use crate::audio_config::{AudioConfig, LatencyPreset};
+        use crate::present::{select_present_config, NegotiatedPresentMode};
+        use crate::video_config::{PresentModePreference, VideoConfig};
+        use fn64_ui::couch::LatencyPresetChoice;
+
+        let dir = tempfile::tempdir().unwrap();
+        let video = VideoConfig {
+            present_mode: PresentModePreference::Mailbox,
+            present_mode_override: Some(PresentModePreference::Immediate),
+            config_dir_override: Some(dir.path().to_path_buf()),
+            ..VideoConfig::default()
+        };
+        video.save();
+
+        let mut audio = AudioConfig {
+            config_dir_override: Some(dir.path().to_path_buf()),
+            ..AudioConfig::default()
+        };
+        let controls = fn64_audio::AudioPresentationControls::new();
+
+        for (choice, expected_preset, expected_latency) in [
+            (LatencyPresetChoice::Low, LatencyPreset::Low, 1),
+            (LatencyPresetChoice::Safe, LatencyPreset::Safe, 2),
+        ] {
+            let preset =
+                super::apply_latency_preset_choice(&mut audio, Some(&controls), true, choice);
+            assert_eq!(preset, expected_preset);
+            assert_eq!(controls.latency_preset(), expected_preset.audio_preset());
+            // Neither the CLI override nor the saved explicit present-mode may be clobbered.
+            assert_eq!(
+                video.present_mode_override,
+                Some(PresentModePreference::Immediate)
+            );
+            assert_eq!(video.present_mode, PresentModePreference::Mailbox);
+            let negotiated = select_present_config(
+                &[
+                    wgpu::PresentMode::Fifo,
+                    wgpu::PresentMode::Mailbox,
+                    wgpu::PresentMode::Immediate,
+                ],
+                preset,
+                video.effective_present_mode(),
+            );
+            assert_eq!(negotiated.mode, NegotiatedPresentMode::Immediate);
+            assert_eq!(negotiated.desired_maximum_frame_latency, expected_latency);
+        }
+
+        // Saved `[video] present-mode = "mailbox"` remains untouched on disk.
+        let reloaded = VideoConfig::load_in(Some(dir.path()), None);
+        assert_eq!(reloaded.present_mode, PresentModePreference::Mailbox);
     }
 }
 

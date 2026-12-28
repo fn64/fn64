@@ -17,7 +17,6 @@ use fn64_ui::couch::{
 use fn64_ui::PreparedOverlayPaint;
 
 use crate::audio_config::LatencyPreset;
-use crate::geometry_playback::HdCoverageSnapshot;
 use crate::leave::Warnings;
 use crate::present::NegotiatedPresentMode;
 use crate::room_ui::{room_command, RoomScreen};
@@ -56,7 +55,7 @@ pub struct DockHost<'a> {
     pub scale_fallback: Option<ScaleFallbackReason>,
     pub predicted_raster: Option<(u32, u32)>,
     pub auto_scale_capped: bool,
-    pub hd_coverage: Option<HdCoverageSnapshot>,
+    pub hd_coverage: Option<HdCoverageStats>,
     pub latency_preset: LatencyPreset,
     pub audio_available: bool,
     pub audio_underrun_events: Option<u64>,
@@ -509,7 +508,7 @@ impl CouchDock {
                 auto_scale: host.video.is_auto_resolution(),
                 predicted_raster: host.predicted_raster,
                 raster_budget_capped: host.auto_scale_capped,
-                hd_coverage: host.hd_coverage.map(HdCoverageSnapshot::as_ui),
+                hd_coverage: host.hd_coverage,
                 negotiated_present_mode: Some(host.negotiated_present_mode.label()),
                 max_frame_latency: Some(host.max_frame_latency),
                 latency_preset_label: Some(host.latency_preset.label()),

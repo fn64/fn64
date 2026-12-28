@@ -3713,6 +3713,7 @@ mod game {
                     fn64_abi::vi_field_interval().unwrap_or(0),
                 )
             } else if requested > 1 {
+                self.geometry_playback.reset_preserving_coverage();
                 if presented_post_vi.is_some() || (!reuse_owned_rgba && !reuse_resident_post_vi) {
                     let unique_id = presented_post_vi
                         .as_ref()

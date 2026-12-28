@@ -284,7 +284,8 @@ pub struct Cli {
     pub no_audio: bool,
 
     /// Host audio queue & display-latency preset for this session (`safe` = 80 ms
-    /// + FIFO baseline, `low` = 40 ms + lowest supported tear-free present mode).
+    /// + FIFO baseline, `low` = 40 ms + max-latency-1 preferring `Mailbox`,
+    /// else `FifoRelaxed` which may tear on late frames, falling back to `Fifo`).
     #[arg(long, value_enum, value_name = "PRESET")]
     pub latency_preset: Option<LatencyPreset>,
 
