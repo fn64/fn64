@@ -199,9 +199,11 @@ class Results:
         expected_keys = {*base_keys, "emitted_banks", "unreached_overlay_banks"} if has_bank_breakdown else base_keys
         current = "boot_capture_rsp_modeled_tasks" in report
         stubs = 0
-        for field in ("impossible_target_stubs", "absent_device_target_stubs"):
+        for field in ("impossible_target_stubs", "absent_device_target_stubs", "guarded_unmapped_exits"):
             if field in report:
                 check(current)
+                if field == "guarded_unmapped_exits":
+                    check(report.get("gate_input") == "capture")
                 expected_keys.add(field)
                 stubs += cold.require_u64(report[field], field)
         if current:

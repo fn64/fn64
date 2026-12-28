@@ -46,6 +46,25 @@
     }
 
     #[test]
+    fn guarded_unmapped_transfer_never_enters_guest_exception() {
+        let fault = CpuFault {
+            at: ExecutionKey::new(BankId::new(1), GuestPc::new(0x8040_1200)),
+            kind: CpuFaultKind::GuardedUnmappedTransfer {
+                transfer_pc: GuestPc::new(0x8000_2010),
+                link_register: Some(31),
+                delay_slot_executed: true,
+            },
+        };
+        let mut ctx = RecompContext::new();
+        assert_eq!(fault.enter_exception(&mut ctx), None);
+        let msg = fault.to_string();
+        assert!(msg.contains("stagea:guarded-unmapped-exit 0x80401200"), "{msg}");
+        assert!(msg.contains("0x80002010"), "{msg}");
+        assert!(msg.contains("link_register=Some(31)"), "{msg}");
+        assert!(msg.contains("delay_slot_executed=true"), "{msg}");
+    }
+
+    #[test]
     fn generated_lane_post_steps_return_at_an_opened_interrupt_window() {
         let bank = BankId::new(0x1234);
         let resume = GuestPc::new(0x8000_1004);

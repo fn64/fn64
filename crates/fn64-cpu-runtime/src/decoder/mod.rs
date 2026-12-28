@@ -1360,6 +1360,221 @@ impl Instruction {
         }
     }
 
+    /// The GPR written by this instruction (including `$ra` for link
+    /// transfers), or `None` when it writes no GPR. Exhaustive over all
+    /// decoded variants so newly added instructions cannot silently skip
+    /// register-clobber tracking.
+    pub const fn written_gpr(&self) -> Option<Reg> {
+        use Instruction::*;
+        match *self {
+            Lb { rt, .. }
+            | Lbu { rt, .. }
+            | Lh { rt, .. }
+            | Lhu { rt, .. }
+            | Lw { rt, .. }
+            | Lwu { rt, .. }
+            | Lwl { rt, .. }
+            | Lwr { rt, .. }
+            | Ld { rt, .. }
+            | Ldl { rt, .. }
+            | Ldr { rt, .. }
+            | Lld { rt, .. }
+            | Ll { rt, .. }
+            | Sc { rt, .. }
+            | Scd { rt, .. }
+            | Daddi { rt, .. }
+            | Daddiu { rt, .. }
+            | Addi { rt, .. }
+            | Addiu { rt, .. }
+            | Slti { rt, .. }
+            | Sltiu { rt, .. }
+            | Andi { rt, .. }
+            | Ori { rt, .. }
+            | Xori { rt, .. }
+            | Lui { rt, .. }
+            | Mfc1 { rt, .. }
+            | Dmfc1 { rt, .. }
+            | Cfc1 { rt, .. }
+            | Mfc0 { rt, .. }
+            | Dmfc0 { rt, .. }
+            | Mfc2 { rt, .. }
+            | Dmfc2 { rt, .. }
+            | Cfc2 { rt, .. } => Some(rt),
+
+            Dadd { rd, .. }
+            | Daddu { rd, .. }
+            | Dsub { rd, .. }
+            | Dsubu { rd, .. }
+            | Dsll { rd, .. }
+            | Dsrl { rd, .. }
+            | Dsra { rd, .. }
+            | Dsll32 { rd, .. }
+            | Dsrl32 { rd, .. }
+            | Dsra32 { rd, .. }
+            | Dsllv { rd, .. }
+            | Dsrlv { rd, .. }
+            | Dsrav { rd, .. }
+            | Add { rd, .. }
+            | Addu { rd, .. }
+            | Sub { rd, .. }
+            | Subu { rd, .. }
+            | And { rd, .. }
+            | Or { rd, .. }
+            | Xor { rd, .. }
+            | Nor { rd, .. }
+            | Slt { rd, .. }
+            | Sltu { rd, .. }
+            | Sll { rd, .. }
+            | Srl { rd, .. }
+            | Sra { rd, .. }
+            | Sllv { rd, .. }
+            | Srlv { rd, .. }
+            | Srav { rd, .. }
+            | Mfhi { rd }
+            | Mflo { rd }
+            | Jalr { rd, .. } => Some(rd),
+
+            Jal { .. }
+            | Bltzal { .. }
+            | Bgezal { .. }
+            | Bltzall { .. }
+            | Bgezall { .. } => Some(31),
+
+            Nop
+            | Sb { .. }
+            | Sh { .. }
+            | Sw { .. }
+            | Swl { .. }
+            | Swr { .. }
+            | Sd { .. }
+            | Sdl { .. }
+            | Sdr { .. }
+            | Dmult { .. }
+            | Dmultu { .. }
+            | Ddiv { .. }
+            | Ddivu { .. }
+            | Mult { .. }
+            | Multu { .. }
+            | Div { .. }
+            | Divu { .. }
+            | Mthi { .. }
+            | Mtlo { .. }
+            | Beq { .. }
+            | Bne { .. }
+            | Blez { .. }
+            | Bgtz { .. }
+            | Bltz { .. }
+            | Bgez { .. }
+            | Beql { .. }
+            | Bnel { .. }
+            | Blezl { .. }
+            | Bgtzl { .. }
+            | Bltzl { .. }
+            | Bgezl { .. }
+            | J { .. }
+            | Jr { .. }
+            | Mtc1 { .. }
+            | Dmtc1 { .. }
+            | Ctc1 { .. }
+            | Lwc1 { .. }
+            | Swc1 { .. }
+            | Ldc1 { .. }
+            | Sdc1 { .. }
+            | AddS { .. }
+            | SubS { .. }
+            | MulS { .. }
+            | DivS { .. }
+            | AbsS { .. }
+            | NegS { .. }
+            | SqrtS { .. }
+            | MovS { .. }
+            | AddD { .. }
+            | SubD { .. }
+            | MulD { .. }
+            | DivD { .. }
+            | AbsD { .. }
+            | NegD { .. }
+            | SqrtD { .. }
+            | MovD { .. }
+            | CvtSW { .. }
+            | CvtDW { .. }
+            | CvtSD { .. }
+            | CvtDS { .. }
+            | CvtSL { .. }
+            | CvtDL { .. }
+            | CvtWS { .. }
+            | CvtWD { .. }
+            | CvtLS { .. }
+            | CvtLD { .. }
+            | TruncWS { .. }
+            | TruncWD { .. }
+            | TruncLS { .. }
+            | TruncLD { .. }
+            | RoundWS { .. }
+            | CeilWS { .. }
+            | FloorWS { .. }
+            | RoundLS { .. }
+            | CeilLS { .. }
+            | FloorLS { .. }
+            | RoundWD { .. }
+            | CeilWD { .. }
+            | FloorWD { .. }
+            | RoundLD { .. }
+            | CeilLD { .. }
+            | FloorLD { .. }
+            | CEqS { .. }
+            | CLtS { .. }
+            | CLeS { .. }
+            | CEqD { .. }
+            | CLtD { .. }
+            | CLeD { .. }
+            | CCondS { .. }
+            | CCondD { .. }
+            | Bc1t { .. }
+            | Bc1f { .. }
+            | Bc1tl { .. }
+            | Bc1fl { .. }
+            | Mtc0 { .. }
+            | Dmtc0 { .. }
+            | Bc0f { .. }
+            | Bc0t { .. }
+            | Bc0fl { .. }
+            | Bc0tl { .. }
+            | Eret
+            | Tlbwi
+            | Tlbwr
+            | Tlbp
+            | Tlbr
+            | ReservedCop0 { .. }
+            | ReservedCop1 { .. }
+            | Cache { .. }
+            | Sync
+            | Mtc2 { .. }
+            | Ctc2 { .. }
+            | Dmtc2 { .. }
+            | Cop2Op { .. }
+            | Lwc2 { .. }
+            | Ldc2 { .. }
+            | Swc2 { .. }
+            | Sdc2 { .. }
+            | Tge { .. }
+            | Tgeu { .. }
+            | Tlt { .. }
+            | Tltu { .. }
+            | Teq { .. }
+            | Tne { .. }
+            | Tgei { .. }
+            | Tgeiu { .. }
+            | Tlti { .. }
+            | Tltiu { .. }
+            | Teqi { .. }
+            | Tnei { .. }
+            | Syscall { .. }
+            | Break { .. }
+            | Unknown { .. } => None,
+        }
+    }
+
     /// Whether this instruction is a control-transfer whose *following*
     /// instruction is in its delay slot (all branches and jumps on MIPS).
     pub fn has_delay_slot(&self) -> bool {

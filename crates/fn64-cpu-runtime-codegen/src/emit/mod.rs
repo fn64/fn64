@@ -512,7 +512,7 @@ pub fn emit_bank_runner(bank: &BankInput<'_>, calls: LinkCallLowering<'_>) -> St
         .expect("bank virtual interval exceeds u32");
     emit_dense_bank_runner_inner(
         bank.name, bank.bank, bank.vram, image_end, bank.vram, image_end, bank.vram, bank.words,
-        None, false, calls, true, false, None, TurnClock::PLAY,
+        None, false, calls, true, false, None, TurnClock::PLAY, &[],
     )
     .unwrap_or_else(|error| match error {
         DenseEmitError::MissingArchitecturalDelayWord { pc } => panic!(
@@ -555,6 +555,7 @@ impl TurnClock {
             shard.verify_live_words,
             None,
             self,
+            &[],
         )
     }
 }
@@ -568,6 +569,26 @@ pub fn emit_dense_bank_shard_runner_function_with_delay_predecessor(
     shard: &DenseBankShardInput<'_>,
     preceding_word_has_delay_slot: bool,
     calls: LinkCallLowering<'_>,
+) -> Result<String, DenseEmitError> {
+    emit_dense_bank_shard_runner_function_with_guarded_exits(
+        shard,
+        preceding_word_has_delay_slot,
+        calls,
+        &[],
+    )
+}
+
+/// Variant of [`emit_dense_bank_shard_runner_function_with_delay_predecessor`]
+/// that lowers every static direct transfer targeting an address in
+/// `guarded_unmapped_targets` to a fail-closed
+/// [`fn64_cpu_runtime::CpuFaultKind::GuardedUnmappedTransfer`] exit at the
+/// post-delay architectural boundary, while keeping the real guest guard load,
+/// branch, and delay slot executing natively.
+pub fn emit_dense_bank_shard_runner_function_with_guarded_exits(
+    shard: &DenseBankShardInput<'_>,
+    preceding_word_has_delay_slot: bool,
+    calls: LinkCallLowering<'_>,
+    guarded_unmapped_targets: &[u32],
 ) -> Result<String, DenseEmitError> {
     emit_dense_bank_runner_inner(
         shard.name,
@@ -585,6 +606,7 @@ pub fn emit_dense_bank_shard_runner_function_with_delay_predecessor(
         shard.verify_live_words,
         None,
         TurnClock::PLAY,
+        guarded_unmapped_targets,
     )
 }
 
@@ -643,6 +665,7 @@ pub(crate) fn emit_dense_bank_shard_runner_function_with_turns(
         true,
         Some(turns),
         clock,
+        &[],
     )
 }
 
@@ -752,6 +775,7 @@ fn emit_dense_bank_runner_inner(
     verify_live_words: bool,
     turns: Option<&[FixedTurn]>,
     clock: TurnClock,
+    guarded_unmapped_targets: &[u32],
 ) -> Result<String, DenseEmitError> {
     if words.is_empty() {
         return Err(DenseEmitError::EmptyShard);
@@ -788,6 +812,7 @@ fn emit_dense_bank_runner_inner(
         calls,
         dynamic_turns: turns.is_some(),
         clock,
+        guarded_unmapped_targets,
     };
 
     let mut out = String::new();
@@ -1265,6 +1290,7 @@ fn emit_sparse_bank_runner_inner(
         calls,
         dynamic_turns: false,
         clock,
+        guarded_unmapped_targets: &[],
     };
     let (bank_start, bank_end) = domain.bounds();
     let mut out = String::new();
@@ -1869,6 +1895,10 @@ struct ExecutionDomain<'a> {
     /// The clock of the enclosing bank runner. On `Issue`, words run inside a
     /// span and a static target is fetched as a turn of its own.
     clock: TurnClock,
+    /// Unmapped targets admitted only as guarded fail-closed exits. Every
+    /// static direct transfer targeting one emits `GuardedUnmappedTransfer`
+    /// after retiring its link write (if any) and architectural delay slot.
+    guarded_unmapped_targets: &'a [u32],
 }
 
 impl ExecutionDomain<'_> {
@@ -1923,6 +1953,32 @@ fn unbacked_transfer_fault(
     ))
 }
 
+/// The fail-closed fault exit for a static transfer to an admitted guarded
+/// unmapped destination. Every static transfer to that target (including any
+/// alternate direct entry that bypassed the guard branch) emits this exact
+/// post-delay trap instead of executing unmapped memory or routing to
+/// `ResolveCall`/`ResolveTransfer`.
+fn guarded_unmapped_transfer_fault(
+    target: u32,
+    transfer_pc: u32,
+    link_register: Option<u8>,
+    domain: &ExecutionDomain<'_>,
+) -> Option<String> {
+    if domain.is_issue()
+        || domain.contains(target)
+        || !domain.guarded_unmapped_targets.contains(&target)
+    {
+        return None;
+    }
+    let link = match link_register {
+        Some(reg) => format!("Some({reg})"),
+        None => "None".to_owned(),
+    };
+    Some(format!(
+        "BlockExit::Fault(CpuFault {{ at: ExecutionKey::new(expected_bank, GuestPc::new({target:#010X})), kind: CpuFaultKind::GuardedUnmappedTransfer {{ transfer_pc: GuestPc::new({transfer_pc:#010X}), link_register: {link}, delay_slot_executed: true }} }})"
+    ))
+}
+
 fn emit_proven_or_resolved_transfer(
     out: &mut String,
     target: u32,
@@ -1943,11 +1999,14 @@ fn emit_proven_or_resolved_transfer(
 fn emit_call_transfer(
     out: &mut String,
     target: u32,
+    transfer_pc: u32,
     resume: u32,
     domain: &ExecutionDomain<'_>,
     indent: usize,
 ) {
-    if let Some(fault) = unbacked_transfer_fault(target, domain) {
+    if let Some(fault) = unbacked_transfer_fault(target, domain)
+        .or_else(|| guarded_unmapped_transfer_fault(target, transfer_pc, Some(31), domain))
+    {
         let pad = " ".repeat(indent);
         let _ = writeln!(out, "{pad}break 'turn {fault};");
     } else if domain.calls.pinned_host(target) {
@@ -2116,7 +2175,7 @@ fn emit_bank_control_transfer(
         }
         J { .. } => {
             emit_delay(out);
-            let exit = static_target_expression(target.expect("J has target"), domain);
+            let exit = static_target_expression(target.expect("J has target"), vram, None, domain);
             let _ = writeln!(out, "            break 'turn {exit};");
         }
         Jal { .. } => {
@@ -2128,6 +2187,7 @@ fn emit_bank_control_transfer(
             emit_call_transfer(
                 out,
                 target.expect("JAL has target"),
+                vram,
                 fallthrough,
                 domain,
                 12,
@@ -2144,7 +2204,7 @@ fn emit_bank_control_transfer(
             if instr.is_branch_likely() {
                 let _ = writeln!(out, "            if take {{");
                 emit_delay(out);
-                emit_call_transfer(out, target, fallthrough, domain, 16);
+                emit_call_transfer(out, target, vram, fallthrough, domain, 16);
                 let _ = writeln!(out, "            }}");
                 emit_annul(out, domain);
                 emit_proven_or_resolved_transfer(out, fallthrough, domain, 12);
@@ -2152,13 +2212,13 @@ fn emit_bank_control_transfer(
                 if domain.calls.exits_as_call(target) {
                     let _ = writeln!(out, "            if take {{");
                     emit_delay(out);
-                    emit_call_transfer(out, target, fallthrough, domain, 16);
+                    emit_call_transfer(out, target, vram, fallthrough, domain, 16);
                     let _ = writeln!(out, "            }}");
                     emit_delay(out);
                     emit_proven_or_resolved_transfer(out, fallthrough, domain, 12);
                 } else {
                     emit_delay(out);
-                    emit_conditional_transfer(out, target, fallthrough, domain);
+                    emit_conditional_transfer(out, target, vram, Some(31), fallthrough, domain);
                 }
             }
         }
@@ -2167,7 +2227,7 @@ fn emit_bank_control_transfer(
             let target = target.expect("likely branch has target");
             let _ = writeln!(out, "            if {condition} {{");
             emit_delay(out);
-            let exit = static_target_expression(target, domain);
+            let exit = static_target_expression(target, vram, None, domain);
             let _ = writeln!(out, "                break 'turn {exit};");
             let _ = writeln!(out, "            }}");
             emit_annul(out, domain);
@@ -2178,7 +2238,7 @@ fn emit_bank_control_transfer(
             let target = target.expect("branch has target");
             let _ = writeln!(out, "            let take = {condition};");
             emit_delay(out);
-            emit_conditional_transfer(out, target, fallthrough, domain);
+            emit_conditional_transfer(out, target, vram, None, fallthrough, domain);
         }
     }
 }
@@ -2262,10 +2322,12 @@ fn emit_runtime_transfer(
 fn emit_conditional_transfer(
     out: &mut String,
     target: u32,
+    transfer_pc: u32,
+    link_register: Option<u8>,
     fallthrough: u32,
     domain: &ExecutionDomain<'_>,
 ) {
-    let target_expr = static_target_expression(target, domain);
+    let target_expr = static_target_expression(target, transfer_pc, link_register, domain);
     let fallthrough_expr = transfer_expression(fallthrough, domain);
     let _ = writeln!(
         out,
@@ -2273,8 +2335,14 @@ fn emit_conditional_transfer(
     );
 }
 
-fn static_target_expression(target: u32, domain: &ExecutionDomain<'_>) -> String {
+fn static_target_expression(
+    target: u32,
+    transfer_pc: u32,
+    link_register: Option<u8>,
+    domain: &ExecutionDomain<'_>,
+) -> String {
     unbacked_transfer_fault(target, domain)
+        .or_else(|| guarded_unmapped_transfer_fault(target, transfer_pc, link_register, domain))
         .unwrap_or_else(|| transfer_expression(target, domain))
 }
 
@@ -3396,5 +3464,70 @@ mod link_call_lowering_tests {
             assert_eq!(src.matches(&host(IN_BANK)).count(), 2, "{src}");
             assert!(!src.contains(&direct(IN_BANK)), "{src}");
         }
+    }
+
+    #[test]
+    fn guarded_unmapped_targets_emit_fail_closed_exit_and_keep_branch_native() {
+        let base = 0x8000_1000u32;
+        let target = 0x8040_1200u32;
+        let jal = 0x0C00_0000 | ((target >> 2) & 0x03FF_FFFF);
+        let j = 0x0800_0000 | ((target >> 2) & 0x03FF_FFFF);
+        let words = [
+            0x3C02_8000, // lui $v0, 0x8000
+            0x8C42_1040, // lw  $v0, 0x1040($v0)
+            0x1040_0003, // beq $v0, $zero, base + 0x18
+            0x0000_0000, // nop
+            jal,         // base + 0x10: jal 0x80401200
+            0x2408_002A, // base + 0x14: addiu $t0, $zero, 42
+            0x03E0_0008, // base + 0x18: jr $ra
+            0x0000_0000, // nop
+            j,           // base + 0x20: j 0x80401200
+            0x0000_0000, // nop
+        ];
+        let shard = DenseBankShardInput {
+            name: "run_guarded",
+            bank: BankId::new(7),
+            image_vram_start: base,
+            image_vram_end: base + (words.len() as u32) * 4,
+            artifact_vram_start: base,
+            artifact_vram_end: base + (words.len() as u32) * 4,
+            shard_vram_start: base,
+            words: &words,
+            delay_lookahead: None,
+            verify_live_words: false,
+        };
+        let without = emit_dense_bank_shard_runner_function_with_guarded_exits(
+            &shard,
+            false,
+            LinkCallLowering::RuntimeResolved,
+            &[],
+        )
+        .unwrap();
+        assert!(!without.contains("GuardedUnmappedTransfer"));
+        assert!(without.contains(&call(target)));
+        assert!(without.contains(&resolved_transfer(target)));
+
+        let with = emit_dense_bank_shard_runner_function_with_guarded_exits(
+            &shard,
+            false,
+            LinkCallLowering::RuntimeResolved,
+            &[target],
+        )
+        .unwrap();
+        // Real load and branch stay native.
+        assert!(with.contains("ctx.r(2) == 0"), "{with}");
+        assert!(with.contains(&direct(base + 0x18)), "{with}");
+        // Both JAL (link_register: Some(31)) and J (link_register: None) trap cleanly
+        // and never emit ResolveCall/ResolveTransfer for the guarded unmapped target.
+        assert!(!with.contains(&call(target)), "{with}");
+        assert!(!with.contains(&resolved_transfer(target)), "{with}");
+        assert!(
+            with.contains("CpuFaultKind::GuardedUnmappedTransfer { transfer_pc: GuestPc::new(0x80001010), link_register: Some(31), delay_slot_executed: true }"),
+            "{with}"
+        );
+        assert!(
+            with.contains("CpuFaultKind::GuardedUnmappedTransfer { transfer_pc: GuestPc::new(0x80001020), link_register: None, delay_slot_executed: true }"),
+            "{with}"
+        );
     }
 }

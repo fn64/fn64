@@ -212,6 +212,22 @@ pub(super) fn encode_cpu_fault_v1(out: &mut Vec<u8>, fault: fn64_cpu_runtime::Cp
                 UnbackedFetchRegion::AbsentDevice => 1,
             });
         }
+        CpuFaultKind::GuardedUnmappedTransfer {
+            transfer_pc,
+            link_register,
+            delay_slot_executed,
+        } => {
+            out.push(12);
+            push_u32(out, transfer_pc.get());
+            match link_register {
+                Some(reg) => {
+                    out.push(1);
+                    out.push(reg);
+                }
+                None => out.push(0),
+            }
+            out.push(u8::from(delay_slot_executed));
+        }
     }
 }
 

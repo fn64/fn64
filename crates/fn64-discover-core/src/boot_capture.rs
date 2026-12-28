@@ -1093,10 +1093,98 @@ struct IsolatedRun {
     read: Unestablished,
     /// Per-bank non-boot instruction VAs executed during the run.
     executed_vas_by_bank: BTreeMap<String, BTreeSet<u32>>,
-    /// Physical RDRAM words written by guest CPU stores, PI DMA, or SI DMA.
+    /// Physical RDRAM words written by guest CPU stores, PI DMA, SI DMA, or SP DMA.
     guest_written: WordBitmap,
+    /// Physical RDRAM words fetched/executed during the run.
+    guest_executed: WordBitmap,
     /// Highest physical RDRAM word executed as original IPL3 `DirectBootBank` code.
     boot_executed_max_pa: Option<u32>,
+}
+
+/// Physical RDRAM write and fetch observations gathered during a verified
+/// deterministic boot-capture replay (conservatively unioned across any
+/// contrast reruns). In-memory only — never serialized into receipt JSON.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootCaptureObservationV1 {
+    guest_written: WordBitmap,
+    guest_executed: WordBitmap,
+}
+
+impl BootCaptureObservationV1 {
+    /// Construct an observation from explicit word-aligned physical RDRAM
+    /// addresses (primarily for synthetic closure tests).
+    pub fn from_observed_phys_words(written_phys: &[u32], executed_phys: &[u32]) -> Self {
+        let mut guest_written = WordBitmap::new();
+        for &pa in written_phys {
+            if pa.is_multiple_of(4) && pa < MAX_BOOT_CAPTURE_RDRAM_BYTES {
+                guest_written.set((pa >> 2) as usize);
+            }
+        }
+        let mut guest_executed = WordBitmap::new();
+        for &pa in executed_phys {
+            if pa.is_multiple_of(4) && pa < MAX_BOOT_CAPTURE_RDRAM_BYTES {
+                guest_executed.set((pa >> 2) as usize);
+            }
+        }
+        Self {
+            guest_written,
+            guest_executed,
+        }
+    }
+
+    /// True if `pa` was written during capture (or is outside the tracked
+    /// `[0x400, 8 MiB)` aligned RDRAM domain — fails closed).
+    pub fn was_phys_word_written(&self, pa: u32) -> bool {
+        if !pa.is_multiple_of(4)
+            || pa < LOW_MEM_EXCEPTION_PAGE_END
+            || pa >= MAX_BOOT_CAPTURE_RDRAM_BYTES
+        {
+            return true;
+        }
+        self.guest_written.get((pa >> 2) as usize)
+    }
+
+    /// True if any aligned word in `[start_pa, end_pa)` was written during
+    /// capture (fails closed on unaligned, inverted, or out-of-range bounds).
+    pub fn was_phys_range_written(&self, start_pa: u32, end_pa: u32) -> bool {
+        if !start_pa.is_multiple_of(4)
+            || !end_pa.is_multiple_of(4)
+            || start_pa >= end_pa
+            || start_pa < LOW_MEM_EXCEPTION_PAGE_END
+            || end_pa > MAX_BOOT_CAPTURE_RDRAM_BYTES
+        {
+            return true;
+        }
+        let mut pa = start_pa;
+        while pa < end_pa {
+            if self.guest_written.get((pa >> 2) as usize) {
+                return true;
+            }
+            pa += 4;
+        }
+        false
+    }
+
+    /// True if any aligned word in `[start_pa, end_pa)` was fetched/executed
+    /// during capture (fails closed on unaligned, inverted, or out-of-range
+    /// bounds).
+    pub fn was_phys_range_executed(&self, start_pa: u32, end_pa: u32) -> bool {
+        if !start_pa.is_multiple_of(4)
+            || !end_pa.is_multiple_of(4)
+            || start_pa >= end_pa
+            || end_pa > MAX_BOOT_CAPTURE_RDRAM_BYTES
+        {
+            return true;
+        }
+        let mut pa = start_pa;
+        while pa < end_pa {
+            if self.guest_executed.get((pa >> 2) as usize) {
+                return true;
+            }
+            pa += 4;
+        }
+        false
+    }
 }
 
 /// Rerun a capture that read unestablished state with contrast fills, and
@@ -1169,6 +1257,13 @@ fn require_fill_independence(
             &mut accumulated_diffs,
             &mut first_diff_vary,
         )?;
+        // Conservatively union write/fetch observations across contrast runs so
+        // any write or fetch observed on any contrast path blocks immutable-zero
+        // / unexecuted assumptions downstream.
+        canonical.guest_written.union_with(&contrast.guest_written);
+        canonical
+            .guest_executed
+            .union_with(&contrast.guest_executed);
         // Preserve the conservative max executed original `boot` PA across
         // contrast runs so a contrast path executing higher in `boot` still
         // bounds both capture-time and downstream static tail trims.
@@ -1216,11 +1311,12 @@ fn two_run_boot_capture_with_trace(
     if run1.executed_vas_by_bank != run2.executed_vas_by_bank
         || run1.vector_saves != run2.vector_saves
         || run1.guest_written.words != run2.guest_written.words
+        || run1.guest_executed.words != run2.guest_executed.words
         || run1.boot_executed_max_pa != run2.boot_executed_max_pa
     {
         return Err(BootCaptureError::NonDeterministicCapture {
             reason:
-                "executed VAs, guest-written word bitmap, or boot_executed_max_pa diverged between runs"
+                "executed VAs, guest-written/executed word bitmaps, or boot_executed_max_pa diverged between runs"
                     .to_owned(),
         });
     }
@@ -1693,6 +1789,10 @@ fn admit_with_pi(
         boot_trim_va_end,
         boot_executed_max_pa: replay_run.boot_executed_max_pa,
         requires_guarded_catalog,
+        observation: BootCaptureObservationV1 {
+            guest_written: replay_run.guest_written,
+            guest_executed: replay_run.guest_executed,
+        },
     };
     Ok((admission, cache))
 }
@@ -2175,7 +2275,7 @@ impl<'a> BootBackingView<'a> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct WordBitmap {
     words: Vec<u64>,
 }
@@ -2197,6 +2297,12 @@ impl WordBitmap {
     #[inline]
     fn get(&self, word_index: usize) -> bool {
         word_index < RDRAM_WORDS && (self.words[word_index >> 6] & (1u64 << (word_index & 63))) != 0
+    }
+
+    fn union_with(&mut self, other: &Self) {
+        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
+            *dst |= src;
+        }
     }
 }
 
@@ -3501,6 +3607,7 @@ fn execute_boot_capture_run_isolated(
 
     let boot_rom_slice = &rom.bytes[rom_boot_start..rom_boot_end];
     let mut boot_executed = WordBitmap::new();
+    let mut guest_executed = WordBitmap::new();
     let mut boot_executed_max_pa: Option<u32> = None;
     let mut executed_by_pa: BTreeMap<u32, ExecutedObservation> = BTreeMap::new();
     let mut observed_roots = ObservedRoots::default();
@@ -3751,6 +3858,7 @@ fn execute_boot_capture_run_isolated(
                 );
                 slot0_was_captured = matches!(region, FetchRegion::CapturedCandidate { .. });
             }
+            guest_executed.set(word_pa.word_index());
             match region {
                 FetchRegion::LowMemExceptionPage => continue,
                 FetchRegion::DirectBootBank => {
@@ -4148,6 +4256,7 @@ fn execute_boot_capture_run_isolated(
         read,
         executed_vas_by_bank,
         guest_written,
+        guest_executed,
         boot_executed_max_pa,
     })
 }

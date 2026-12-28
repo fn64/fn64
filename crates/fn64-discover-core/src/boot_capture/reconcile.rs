@@ -29,8 +29,8 @@
 //!    `DeterministicBootCaptureV1`.
 
 use super::{
-    captured_bank_name, sha256_hex, BootCaptureBankV1, BootCaptureError, WordBitmap,
-    MAX_BOOT_CAPTURE_RDRAM_BYTES,
+    captured_bank_name, sha256_hex, BootCaptureBankV1, BootCaptureError, BootCaptureObservationV1,
+    WordBitmap, MAX_BOOT_CAPTURE_RDRAM_BYTES,
 };
 use crate::banks::{
     discover_boot_bank, materialize_rom_range_bounded, BootBankDiscovery, BOOT_BANK,
@@ -85,6 +85,9 @@ pub struct BootCaptureAdmissionV1 {
     /// (`boot_trim_va_end.is_some()`), and captures that introduce competing
     /// code into a proven swappable overlay slot.
     pub requires_guarded_catalog: bool,
+    /// Physical RDRAM write/fetch observations from the verified capture replay
+    /// (conservatively unioned across any contrast reruns). In-memory only.
+    pub observation: BootCaptureObservationV1,
 }
 
 pub(super) struct ReconciliationPlan {

@@ -17,6 +17,7 @@ pub use body_reuse::{inventory_dense_body_reuse, DenseBodyReuseInventory};
 pub use emit::{
     branch_target, classify_bank_words, emit_bank_runner, emit_dense_bank_shard_runner_function,
     emit_dense_bank_shard_runner_function_with_delay_predecessor,
+    emit_dense_bank_shard_runner_function_with_guarded_exits,
     emit_function, emit_function_resolved, emit_sparse_bank_runner, emit_sparse_bank_runner_function,
     BankBlockInput, BankInput, BankWordCatalog, BankWordRun, CallResolver, CallTarget,
     DenseBankShardInput, DenseEmitError, FuncInput, LinkCallLowering, NullResolver,

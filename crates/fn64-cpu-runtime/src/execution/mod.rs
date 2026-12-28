@@ -514,6 +514,23 @@ pub enum CpuFaultKind {
     UnbackedTransferTarget {
         region: UnbackedFetchRegion,
     },
+    /// A static transfer to an unmapped destination admitted only as a guarded
+    /// fail-closed exit (all static edges into the target were strictly
+    /// dominated by a zero-initialized, capture-unwritten resident-boot guard
+    /// word, and every static transfer to that target emits this trap —
+    /// including alternate direct entries).
+    ///
+    /// Precise post-delay architectural boundary: the transfer instruction,
+    /// its link write (when `link_register` is `Some`), and its delay slot at
+    /// `transfer_pc + 4` have retired exactly once; `at` names the
+    /// transferring bank and the unmapped target VA, `transfer_pc` names the
+    /// transferring instruction, and caller-owned `RecompContext`/`Rdram` hold
+    /// the full post-delay guest machine state.
+    GuardedUnmappedTransfer {
+        transfer_pc: GuestPc,
+        link_register: Option<u8>,
+        delay_slot_executed: bool,
+    },
     Exception {
         exception: CpuException,
         epc: GuestPc,
@@ -710,6 +727,19 @@ impl fmt::Display for CpuFault {
                 region.signature(),
                 self.at.pc.get(),
                 self.at.bank
+            ),
+            CpuFaultKind::GuardedUnmappedTransfer {
+                transfer_pc,
+                link_register,
+                delay_slot_executed,
+            } => write!(
+                f,
+                "stagea:guarded-unmapped-exit {:#010X}: guarded fail-closed transfer from {} at {} (link_register={:?}, delay_slot_executed={})",
+                self.at.pc.get(),
+                self.at.bank,
+                transfer_pc,
+                link_register,
+                delay_slot_executed
             ),
             CpuFaultKind::Exception {
                 exception,

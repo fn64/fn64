@@ -9,7 +9,7 @@ use fn64_discover::closure::{
     ConcreteTransferKind, UnmappedHardwareDomain, UnsupportedDestinationAuditV1,
 };
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Bounded aggregate breakdown of blocking unsupported destinations.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -39,12 +39,16 @@ impl UnsupportedDestinationReasonsSummaryV1 {
 
 pub(super) fn summarize_blocking_unsupported(
     audit: &[UnsupportedDestinationAuditV1],
+    guarded_exit_targets: &BTreeSet<u32>,
 ) -> UnsupportedDestinationReasonsSummaryV1 {
     let mut summary = UnsupportedDestinationReasonsSummaryV1::default();
     for entry in audit {
-        // Static unbacked-target stubs are tracked separately in
-        // `impossible_target_stubs` / `absent_device_target_stubs`.
-        if entry.trap_stub_region().is_some() {
+        // Static unbacked-target stubs and guarded fail-closed unmapped exits
+        // are tracked separately in `impossible_target_stubs` /
+        // `absent_device_target_stubs` / `guarded_unmapped_exits`.
+        if entry.trap_stub_region().is_some()
+            || guarded_exit_targets.contains(&entry.destination_va)
+        {
             continue;
         }
         let reason = entry.reason.label();
@@ -148,7 +152,7 @@ mod tests {
             },
         ];
 
-        let summary = summarize_blocking_unsupported(&audit);
+        let summary = summarize_blocking_unsupported(&audit, &BTreeSet::new());
         assert!(!summary.is_empty());
         assert_eq!(summary.by_reason.get("outside_all_mappings"), Some(&1));
         assert_eq!(summary.by_reason.get("into_proven_data"), Some(&1));
@@ -191,7 +195,16 @@ mod tests {
             reason: DestinationReason::OutsideAllMappings,
             incoming: vec![edge(ConcreteTransferKind::Tail, 0x8000_0408)],
         }];
-        let summary = summarize_blocking_unsupported(&audit);
+        let summary = summarize_blocking_unsupported(&audit, &BTreeSet::new());
         assert!(summary.is_empty());
+
+        let guarded_audit = vec![UnsupportedDestinationAuditV1 {
+            destination_va: 0x8040_2000,
+            reason: DestinationReason::OutsideAllMappings,
+            incoming: vec![edge(ConcreteTransferKind::Call, 0x8000_0408)],
+        }];
+        let guarded_summary =
+            summarize_blocking_unsupported(&guarded_audit, &BTreeSet::from([0x8040_2000]));
+        assert!(guarded_summary.is_empty());
     }
 }

@@ -9,8 +9,9 @@ use support::current_dev_interpreter_link_spec;
 use fn64_cpu_runtime::{BankId, BankWordKind};
 use fn64_cpu_runtime_codegen::{
     classify_bank_words, emit_bank_runner, emit_dense_bank_shard_runner_function,
-    emit_sparse_bank_runner, emit_sparse_bank_runner_function, BankBlockInput, BankInput,
-    BankWordCatalog, DenseBankShardInput, DenseEmitError, LinkCallLowering, SparseBankInput,
+    emit_dense_bank_shard_runner_function_with_guarded_exits, emit_sparse_bank_runner,
+    emit_sparse_bank_runner_function, BankBlockInput, BankInput, BankWordCatalog,
+    DenseBankShardInput, DenseEmitError, LinkCallLowering, SparseBankInput,
 };
 
 const BASE: u32 = 0x8000_1000;
@@ -1785,4 +1786,184 @@ for budget in [2, 3, 64] {{
     );
     // Three budgets, each to the address error.
     assert_eq!(stdout.matches("AddressErrorLoad").count(), 3, "{stdout}");
+}
+
+#[test]
+fn guarded_unmapped_exit_runs_native_for_zero_and_fails_closed_on_nonzero_dma_alias_or_alt_entry() {
+    const BASE: u32 = 0x8000_1000;
+    const GUARD_PA: u32 = 0x1040;
+    const UNMAPPED_TARGET: u32 = 0x8040_2400;
+    let jal_target = 0x0C00_0000 | ((UNMAPPED_TARGET >> 2) & 0x03FF_FFFF);
+    let j_target = 0x0800_0000 | ((UNMAPPED_TARGET >> 2) & 0x03FF_FFFF);
+    // Program layout at BASE (0x8000_1000):
+    //   0x1000: lui   $v0, 0x8000
+    //   0x1004: lw    $v0, 0x1040($v0)        ; real live load of resident guard word
+    //   0x1008: beq   $v0, $zero, 0x1018      ; (+3 words from 0x100c) skip when guard == 0
+    //   0x100C: addiu $t1, $zero, 0x11        ; branch delay slot (always runs)
+    //   0x1010: jal   0x8040_2400             ; guarded fail-closed exit (links $ra = 0x1018)
+    //   0x1014: addiu $t2, $t2, 1             ; call delay slot (must run exactly once)
+    //   0x1018: addiu $t3, $zero, 0x77        ; post-branch native continuation
+    //   0x101C: jr    $ra                     ; thread return when $ra == sentinel
+    //   0x1020: nop
+    //   0x1024: j     0x8040_2400             ; non-linking guarded jump (alternate site)
+    //   0x1028: addiu $t4, $t4, 5             ; jump delay slot (runs once)
+    //   0x102C: nop
+    let words = [
+        0x3C02_8000u32,
+        0x8C42_1040,
+        0x1040_0003,
+        0x2409_0011,
+        jal_target,
+        0x254A_0001,
+        0x240B_0077,
+        0x03E0_0008,
+        0x0000_0000,
+        j_target,
+        0x258C_0005,
+        0x0000_0000,
+    ];
+    let bank = BankId::new(0xE701);
+    let end = BASE + 4 * words.len() as u32;
+    let emitted = emit_dense_bank_shard_runner_function_with_guarded_exits(
+        &DenseBankShardInput {
+            name: "run_guarded_bank",
+            bank,
+            image_vram_start: BASE,
+            image_vram_end: end,
+            artifact_vram_start: BASE,
+            artifact_vram_end: end,
+            shard_vram_start: BASE,
+            words: &words,
+            delay_lookahead: None,
+            verify_live_words: true,
+        },
+        false,
+        LinkCallLowering::RuntimeResolved,
+        &[UNMAPPED_TARGET],
+    )
+    .unwrap();
+
+    let stdout = compile_and_run(
+        &emitted,
+        &format!(
+            r#"
+const WORDS: [u32; {count}] = {words:?};
+const BANK: BankId = BankId::new({bank});
+const BASE: u32 = {BASE:#010x};
+const GUARD_PA: u32 = {GUARD_PA:#010x};
+const UNMAPPED: u32 = {UNMAPPED_TARGET:#010x};
+const SENTINEL_RA: u32 = 0xFFFF_FFFC;
+
+fn fresh_storage() -> Vec<u8> {{
+    let mut storage = vec![0u8; 0x2000];
+    for (index, word) in WORDS.iter().enumerate() {{
+        storage[0x1000 + 4 * index..][..4].copy_from_slice(&word.to_ne_bytes());
+    }}
+    storage
+}}
+
+fn run_from(start_pc: u32, mutate: impl FnOnce(&mut Rdram<'_>)) -> (BlockExit, u32, RecompContext) {{
+    let mut storage = fresh_storage();
+    let mut mem = Rdram::new(&mut storage);
+    mutate(&mut mem);
+    let mut ctx = RecompContext::new();
+    ctx.set_r32(31, SENTINEL_RA as i32);
+    ctx.set_thread_return_pc(Some(SENTINEL_RA));
+    let mut key = ExecutionKey::new(BANK, GuestPc::new(start_pc));
+    let mut total = 0u32;
+    for _ in 0..32 {{
+        let run = run_guarded_bank(key, InstructionBudget::new(64).unwrap(), &mut ctx, &mut mem);
+        total += run.instructions;
+        match run.exit {{
+            BlockExit::Transfer(next) if next.bank == BANK => key = next,
+            exit => return (exit, total, ctx),
+        }}
+    }}
+    panic!("did not terminate within 32 turns");
+}}
+
+// 1. Guard == 0: 100% native execution reaches post-branch continuation and returns cleanly.
+let (exit0, retired0, ctx0) = run_from(BASE, |_| {{}});
+assert_eq!(exit0, BlockExit::ThreadReturn);
+assert_eq!(ctx0.r_u32(9), 0x11, "branch delay slot executed");
+assert_eq!(ctx0.r_u32(10), 0, "guarded JAL delay slot must NOT run when guard == 0");
+assert_eq!(ctx0.r_u32(11), 0x77, "post-branch continuation executed natively");
+assert_eq!(ctx0.r_u32(31), SENTINEL_RA);
+assert_eq!(retired0, 7);
+
+// 2. Guard == 1 via KSEG0 CPU store: takes guarded JAL and returns exact typed fail-closed exit.
+let (exit1, retired1, ctx1) = run_from(BASE, |mem| {{
+    mem.store_w(0xFFFF_FFFF_8000_0000 | u64::from(GUARD_PA), 1);
+}});
+assert_eq!(
+    exit1,
+    BlockExit::Fault(CpuFault {{
+        at: ExecutionKey::new(BANK, GuestPc::new(UNMAPPED)),
+        kind: CpuFaultKind::GuardedUnmappedTransfer {{
+            transfer_pc: GuestPc::new(BASE + 0x10),
+            link_register: Some(31),
+            delay_slot_executed: true,
+        }},
+    }})
+);
+assert_eq!(ctx1.r_u32(2), 1, "loaded live guard value preserved");
+assert_eq!(ctx1.r_u32(9), 0x11, "branch delay slot preserved");
+assert_eq!(ctx1.r_u32(10), 1, "JAL delay slot executed exactly once");
+assert_eq!(ctx1.r_u32(11), 0, "post-branch continuation must not run");
+assert_eq!(ctx1.r_u32(31), BASE + 0x18, "$ra linked to JAL + 8");
+assert_eq!(retired1, 6);
+
+// 3. Guard == 2 via KSEG1 uncached alias store: exact same fail-closed exit.
+let (exit2, retired2, ctx2) = run_from(BASE, |mem| {{
+    mem.store_w(0xFFFF_FFFF_A000_0000 | u64::from(GUARD_PA), 2);
+}});
+assert_eq!(exit2, exit1);
+assert_eq!(ctx2.r_u32(2), 2);
+assert_eq!(ctx2.r_u32(10), 1);
+assert_eq!(ctx2.r_u32(31), BASE + 0x18);
+assert_eq!(retired2, 6);
+
+// 4. Guard == 2 via PI DMA write notification: exact same fail-closed exit.
+let (exit_dma, retired_dma, ctx_dma) = run_from(BASE, |mem| {{
+    mem.store_w(0xFFFF_FFFF_8000_0000 | u64::from(GUARD_PA), 2);
+    fn64_cpu_runtime::notify_pi_dma_write(GUARD_PA, 4);
+}});
+assert_eq!(exit_dma, exit1);
+assert_eq!(ctx_dma.r_u32(2), 2);
+assert_eq!(ctx_dma.r_u32(10), 1);
+assert_eq!(ctx_dma.r_u32(31), BASE + 0x18);
+assert_eq!(retired_dma, 6);
+
+// 5. Alternate direct entry at JAL PC bypassing the guard (even with guard == 0 in RAM!):
+//    still hits the exact fail-closed exit with $ra and delay-slot effect committed once.
+let (exit_alt, retired_alt, ctx_alt) = run_from(BASE + 0x10, |_| {{}});
+assert_eq!(exit_alt, exit1);
+assert_eq!(ctx_alt.r_u32(10), 1);
+assert_eq!(ctx_alt.r_u32(31), BASE + 0x18);
+assert_eq!(retired_alt, 2);
+
+// 6. Non-linking J site targeting the same guarded unmapped address: link_register == None.
+let (exit_j, retired_j, ctx_j) = run_from(BASE + 0x24, |_| {{}});
+assert_eq!(
+    exit_j,
+    BlockExit::Fault(CpuFault {{
+        at: ExecutionKey::new(BANK, GuestPc::new(UNMAPPED)),
+        kind: CpuFaultKind::GuardedUnmappedTransfer {{
+            transfer_pc: GuestPc::new(BASE + 0x24),
+            link_register: None,
+            delay_slot_executed: true,
+        }},
+    }})
+);
+assert_eq!(ctx_j.r_u32(12), 5, "J delay slot executed exactly once");
+assert_eq!(ctx_j.r_u32(31), SENTINEL_RA, "non-linking J must not clobber $ra");
+assert_eq!(retired_j, 2);
+
+println!("ALL_GUARDED_EXITS_VERIFIED");
+"#,
+            count = words.len(),
+            bank = bank.get(),
+        ),
+    );
+    assert!(stdout.contains("ALL_GUARDED_EXITS_VERIFIED"), "{stdout}");
 }

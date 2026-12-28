@@ -2203,7 +2203,11 @@ pub(crate) fn enter_guest_exception(
     ctx: &mut RsContext,
     mem: &Rdram<'_>,
 ) -> Option<fn64_cpu_runtime::GuestPc> {
-    if matches!(fault.kind, fn64_cpu_runtime::CpuFaultKind::UnbackedTransferTarget { .. }) {
+    if matches!(
+        fault.kind,
+        fn64_cpu_runtime::CpuFaultKind::UnbackedTransferTarget { .. }
+            | fn64_cpu_runtime::CpuFaultKind::GuardedUnmappedTransfer { .. }
+    ) {
         recompiled_gap_panic(fault.to_string());
     }
     let status = ctx.cop0_status;

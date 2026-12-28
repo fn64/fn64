@@ -170,7 +170,16 @@ must be new.
 Selection does not compile or run a runner. Pass the receipt through
 `FN64_BOOT_CAPTURE_RECEIPT` to `gate-rom-recompile` for the full gate.
 Only a successful compilation and harness run with zero unsupported
-destinations counts as a Stage A pass.
+destinations counts as a Stage A pass. When capture observations establish zero
+writes to a resident-boot zero-initialized guard word and zero writes or
+fetches to an unmapped direct-mapped RDRAM target page whose static incoming
+transfers are all strictly edge-dominated by that guard branch, the Stage A
+gate may admit the destination as a fail-closed `guarded_unmapped_exits` trap
+(`CpuFaultKind::GuardedUnmappedTransfer`) and record `guarded_unmapped_exits`
+explicitly in `RecompileReportV1` (omitted when zero) so strict unconditional
+closure (`guarded_unmapped_exits == 0`) remains distinct from guarded
+fail-closed closure (`guarded_unmapped_exits > 0`); see
+[DISCOVER-PLAN.md](../DISCOVER-PLAN.md#guarded-fail-closed-unmapped-exits).
 
 ### 2.7 Generations
 

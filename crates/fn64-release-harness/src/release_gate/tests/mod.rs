@@ -40,6 +40,31 @@ fn publication_distinguishes_unbacked_transfer_regions() {
 }
 
 #[cfg(feature = "recomp-rs")]
+#[test]
+fn publication_distinguishes_guarded_unmapped_transfer_link_state() {
+    use fn64_cpu_runtime::{BankId, CpuFault, CpuFaultKind, ExecutionKey, GuestPc};
+
+    let encode = |link_register| {
+        let mut bytes = Vec::new();
+        let fault = CpuFault {
+            at: ExecutionKey::new(BankId::new(1), GuestPc::new(0x8040_1200)),
+            kind: CpuFaultKind::GuardedUnmappedTransfer {
+                transfer_pc: GuestPc::new(0x8000_2010),
+                link_register,
+                delay_slot_executed: true,
+            },
+        };
+        publication::encode_cpu_fault_v1(&mut bytes, fault);
+        bytes
+    };
+    let linked = encode(Some(31));
+    let unlinked = encode(None);
+    assert!(linked.ends_with(&[12, 0x80, 0x00, 0x20, 0x10, 1, 31, 1]));
+    assert!(unlinked.ends_with(&[12, 0x80, 0x00, 0x20, 0x10, 0, 1]));
+    assert_ne!(Sha256::digest(linked), Sha256::digest(unlinked));
+}
+
+#[cfg(feature = "recomp-rs")]
 fn publication_cpu_snapshot(seed: u64) -> fn64_cpu_runtime::RecompContextEvidenceSnapshotV1 {
     let mut gprs = [0_u64; 32];
     let mut physical_fgrs = [0_u64; 32];

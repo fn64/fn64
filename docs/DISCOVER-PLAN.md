@@ -2618,6 +2618,50 @@ their encodings. It cannot trigger unmapped-PC recovery. Affected generated
 sources change the runner digest and AOT cache keys. The separate resident
 AOT field probe still requires a zero-unsupported scoreboard.
 
+#### Guarded fail-closed unmapped exits
+
+The boot-capture Stage A gate may admit an `outside_all_mappings` direct-mapped
+RDRAM target (such as unbacked Expansion Pak space with no proven loader or
+mapping) as a **guarded fail-closed unmapped exit** (`guarded_unmapped_exits`)
+only when all of the following hold generically:
+
+1. Verified boot-capture observations exist (`FN64_BOOT_CAPTURE_RECEIPT`, never
+   cold discovery) and record zero writes and zero instruction fetches across
+   the target's 4 KiB physical RDRAM page (conservatively unioned across any
+   fill-independence contrast reruns).
+2. Every authority-projected incoming edge to the target is a static direct
+   transfer (`names_static_target()`), never an indirect edge, continuation, or
+   fallthrough.
+3. Every such incoming transfer is strictly edge-dominated (across both the
+   broad and authority CFGs, considering all proven/seed roots, indirect
+   targets, cross-bank targets, delay-entry aliases, and zero-indegree blocks)
+   by the nonzero arm of a conditional branch whose condition loads an aligned
+   resident-boot memory word (`pa >= 0x400`) proven initially zero in the
+   immutable boot image and observed unwritten across capture.
+
+Neither discovery nor codegen ever elides the branch, predicts zero, or copies
+candidate bytes into guest memory. Generated code executes the real guest load,
+real branch, and real delay slot natively (zero runtime overhead while the
+guard stays zero). Every static transfer targeting an admitted destination —
+including any alternate direct entry bypassing the guard — lowers to a
+fail-closed `CpuFaultKind::GuardedUnmappedTransfer` exit (`stagea:guarded-unmapped-exit`)
+at the precise post-delay architectural boundary: the transfer instruction, its
+link write (if any, recorded in `link_register`), and its delay slot at
+`transfer_pc + 4` have retired exactly once, and the caller's `RecompContext`
+and `Rdram` retain the full post-delay guest state. It never enters a synthetic
+guest exception, never triggers unmapped-PC recovery, never silently routes to
+`DynamicMips`, and increments `unsupported_destinations` in CPU run receipts
+even across generation retries. The release harness encodes it as fault tag 12
+(`transfer_pc`, optional `link_register`, `delay_slot_executed`).
+
+The closure scoreboard retains `outside_all_mappings`. The Stage A gate
+subtracts each admitted destination once from `unsupported_destinations` and
+surfaces the exact count in `RecompileReportV1.guarded_unmapped_exits` (omitted
+when zero so strict unconditional closure reports remain byte-identical),
+keeping strict unconditional closure (`guarded_unmapped_exits == 0`) explicitly
+distinguishable from guarded fail-closed closure (`guarded_unmapped_exits > 0`).
+The cold resident AOT field probe still requires a zero-unsupported scoreboard.
+
 ## Feedback loops
 
 | Loop | Target time | Gate |

@@ -3040,6 +3040,22 @@ mod fault_telemetry_tests {
     }
 
     #[test]
+    #[should_panic(expected = "stagea:guarded-unmapped-exit 0x80401200")]
+    fn guarded_unmapped_target_is_a_loud_gap_even_with_dynamic_execution() {
+        let fault = CpuFault {
+            at: ExecutionKey::new(BankId::new(7), GuestPc::new(0x8040_1200)),
+            kind: CpuFaultKind::GuardedUnmappedTransfer {
+                transfer_pc: GuestPc::new(0x8000_2010),
+                link_register: Some(31),
+                delay_slot_executed: true,
+            },
+        };
+        #[cfg(feature = "dynamic-mapped-runtime")]
+        assert!(!dynamic_fallback_eligible(fault));
+        super::super::enter_guest_exception(fault, &mut RsContext::new(), &Rdram::new(&mut []));
+    }
+
+    #[test]
     fn non_architectural_fault_telemetry_preserves_cop0_destinations_indirect_and_spin() {
         spin_telemetry::reset_for_session();
         let mut ctx = RsContext::default();

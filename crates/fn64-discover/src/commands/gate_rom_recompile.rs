@@ -49,8 +49,7 @@ use unsupported_summary::{
 };
 use fn64_cpu_runtime::execution::{BankId, UnbackedFetchRegion};
 use fn64_cpu_runtime_codegen::{
-    emit_dense_bank_shard_runner_function_with_delay_predecessor, DenseBankShardInput,
-    LinkCallLowering,
+    emit_dense_bank_shard_runner_function_with_guarded_exits, DenseBankShardInput, LinkCallLowering,
 };
 use fn64_discover::banks::{
     validate_resident_boot_prefix_trim, validate_static_boot_tail_trim, BootRomSpan, OverlaySlice,
@@ -64,8 +63,8 @@ use fn64_discover::block_pack::{
 use fn64_discover::boot_capture::admit_boot_capture_receipt_reconciled;
 use fn64_discover::boot_capture::{
     admit_boot_capture_with_pi_generations_and_cache, validate_boot_capture_receipt,
-    BootCaptureBankV1, BootCaptureReceiptV1, BootCaptureViCadenceV2, BootInputScheduleV1,
-    RspLaunchPolicyV1,
+    BootCaptureBankV1, BootCaptureObservationV1, BootCaptureReceiptV1, BootCaptureViCadenceV2,
+    BootInputScheduleV1, RspLaunchPolicyV1,
 };
 use fn64_discover::catalog_transfer_fixed_point::{
     compose_catalog_bound_direct_transfer_fixed_point_v1,
@@ -73,8 +72,9 @@ use fn64_discover::catalog_transfer_fixed_point::{
     CatalogTransferFixedPointLimitsV1,
 };
 use fn64_discover::closure::{
-    classified_destinations, scoreboard, unbacked_target_stubs, unsupported_destination_audit_v1,
-    ClosureScoreboard, DestinationClass, UnbackedTargetStubs,
+    classified_destinations, guarded_unmapped_exits_v1, scoreboard, unbacked_target_stubs,
+    unsupported_destination_audit_v1, BankCodeView, ClosureScoreboard, DestinationClass,
+    GuardedUnmappedExitV1, UnbackedTargetStubs,
 };
 #[cfg(test)]
 use fn64_discover::delta_vote::DeltaVoteConfig;
@@ -216,6 +216,12 @@ struct RecompileReportV1 {
     impossible_target_stubs: u64,
     #[serde(skip_serializing_if = "is_zero")]
     absent_device_target_stubs: u64,
+    /// `outside_all_mappings` targets strictly dominated by a zero-initialized,
+    /// capture-unwritten resident-boot guard word and compiled to fail-closed
+    /// `stagea:guarded-unmapped-exit` traps; not in `unsupported_destinations`.
+    /// Omitted when zero so strict unconditional closure reports stay byte-identical.
+    #[serde(skip_serializing_if = "is_zero")]
+    guarded_unmapped_exits: u64,
     total_destinations: u64,
     gate_input: GateInput,
     /// RSP tasks completed by boot capture's capture-only model (`#765e`);
@@ -285,6 +291,8 @@ fn run_impl() -> Result<(), String> {
         unsupported_reasons,
         stubs,
         stub_regions,
+        guarded_exits,
+        guarded_exit_targets,
         whole_pack,
         materialized,
         emitted_bank_snapshot_indices,
@@ -347,6 +355,12 @@ fn run_impl() -> Result<(), String> {
         "unbacked_target_stubs impossible={} absent_device={} blocking_unsupported={blocking_unsupported}",
         stubs.no_device, stubs.absent_device
     );
+    if !guarded_exits.is_empty() {
+        println!(
+            "guarded_unmapped_exits={} (fail-closed conditional closure; strict unconditional closure requires guarded_unmapped_exits=0)",
+            guarded_exits.len()
+        );
+    }
     let unsupported: Vec<String> = classified_destinations(snapshots)
         .into_iter()
         .filter(|destination| destination.class() == DestinationClass::Unsupported)
@@ -357,16 +371,19 @@ fn run_impl() -> Result<(), String> {
             }
             if let Some(region) = stub_regions.get(&destination.va) {
                 item.push_str(&format!("({})", region.signature()));
+            } else if guarded_exit_targets.contains(&destination.va) {
+                item.push_str("(stagea:guarded-unmapped-exit)");
             }
             item
         })
         .collect();
     println!("unsupported_punch_list=[{}]", unsupported.join(", "));
 
+    let guarded_targets_vec: Vec<u32> = guarded_exit_targets.iter().copied().collect();
     let mut bank_shards = Vec::with_capacity(materialized.len());
     for (index, bank) in materialized.iter().enumerate() {
         bank_shards.push(
-            plan_bank_shards(bank, index)
+            plan_bank_shards_with_guarded_exits(bank, index, &guarded_targets_vec)
                 .map_err(|error| format!("sharding bank {}: {error}", bank.bank))?,
         );
     }
@@ -419,6 +436,7 @@ fn run_impl() -> Result<(), String> {
             unsupported_destination_reasons: unsupported_reasons,
             impossible_target_stubs: stubs.no_device,
             absent_device_target_stubs: stubs.absent_device,
+            guarded_unmapped_exits: guarded_exits.len() as u64,
             total_destinations: board.total_destinations,
             gate_input,
             boot_capture_rsp_modeled_tasks,
@@ -595,6 +613,8 @@ struct PreparedRomRecompile {
     unsupported_reasons: UnsupportedDestinationReasonsSummaryV1,
     stubs: UnbackedTargetStubs,
     stub_regions: BTreeMap<u32, UnbackedFetchRegion>,
+    guarded_exits: Vec<GuardedUnmappedExitV1>,
+    guarded_exit_targets: BTreeSet<u32>,
     whole_pack: BlockPackV1,
     materialized: Vec<MaterializedPackedBank>,
     emitted_bank_snapshot_indices: Vec<usize>,
@@ -670,28 +690,35 @@ fn prepare_rom_recompile(
         capture_boot_trim_va_end,
         capture_boot_executed_max_pa,
         capture_requires_guarded_catalog,
-    ): (Vec<BootCaptureBankV1>, Option<u32>, Option<u32>, bool) =
-        if let Some(receipt) = boot_capture_receipt {
-            validate_boot_capture_receipt(receipt, rom)
-                .map_err(|error| format!("validating boot-capture receipt: {error}"))?;
-            let (admission, cache) =
-                admit_boot_capture_with_pi_generations_and_cache(rom, &mut facts, receipt)
-                    .map_err(|error| format!("admitting boot-capture receipt: {error}"))?;
-            pack_cache = cache;
-            pi_recipes = admission.pi_generations;
-            (
-                admission
-                    .admitted_banks
-                    .into_iter()
-                    .map(|entry| entry.bank)
-                    .collect(),
-                admission.boot_trim_va_end,
-                admission.boot_executed_max_pa,
-                admission.requires_guarded_catalog,
-            )
-        } else {
-            (Vec::new(), None, None, false)
-        };
+        capture_observation,
+    ): (
+        Vec<BootCaptureBankV1>,
+        Option<u32>,
+        Option<u32>,
+        bool,
+        Option<BootCaptureObservationV1>,
+    ) = if let Some(receipt) = boot_capture_receipt {
+        validate_boot_capture_receipt(receipt, rom)
+            .map_err(|error| format!("validating boot-capture receipt: {error}"))?;
+        let (admission, cache) =
+            admit_boot_capture_with_pi_generations_and_cache(rom, &mut facts, receipt)
+                .map_err(|error| format!("admitting boot-capture receipt: {error}"))?;
+        pack_cache = cache;
+        pi_recipes = admission.pi_generations;
+        (
+            admission
+                .admitted_banks
+                .into_iter()
+                .map(|entry| entry.bank)
+                .collect(),
+            admission.boot_trim_va_end,
+            admission.boot_executed_max_pa,
+            admission.requires_guarded_catalog,
+            Some(admission.observation),
+        )
+    } else {
+        (Vec::new(), None, None, false, None)
+    };
 
     let mut physical = physical_banks(&facts)?;
     if physical.is_empty() {
@@ -976,16 +1003,37 @@ fn prepare_rom_recompile(
         (compose_start.elapsed().as_secs_f64() - overlay_recovery_secs).max(0.0);
     let board = scoreboard(composed.snapshots());
     let audit = unsupported_destination_audit_v1(composed.snapshots());
-    let unsupported_reasons = summarize_blocking_unsupported(&audit);
+    let bank_views: Vec<BankCodeView<'_>> = inputs
+        .iter()
+        .map(|input| BankCodeView {
+            bank: input.bank,
+            va_start: input.va_start,
+            bytes: input.bytes,
+            is_resident_boot: input.bank == resident && input.bank == BOOT_BANK,
+        })
+        .collect();
+    let guarded_exits = guarded_unmapped_exits_v1(
+        composed.snapshots(),
+        &audit,
+        &bank_views,
+        capture_observation.as_ref(),
+    );
+    let guarded_exit_targets: BTreeSet<u32> = guarded_exits
+        .iter()
+        .map(|exit| exit.destination_va)
+        .collect();
+    let unsupported_reasons = summarize_blocking_unsupported(&audit, &guarded_exit_targets);
     let stubs = unbacked_target_stubs(&audit);
     let stub_regions: BTreeMap<u32, UnbackedFetchRegion> = audit
         .iter()
         .filter_map(|d| Some((d.destination_va, d.trap_stub_region()?)))
         .collect();
-    let blocking_unsupported = board.unsupported.checked_sub(stubs.total()).ok_or_else(|| {
+    let deducted = stubs.total() + guarded_exits.len() as u64;
+    let blocking_unsupported = board.unsupported.checked_sub(deducted).ok_or_else(|| {
         format!(
-            "{} unbacked-target stubs exceed {} unsupported destinations",
+            "{} unbacked-target stubs + {} guarded unmapped exits exceed {} unsupported destinations",
             stubs.total(),
+            guarded_exits.len(),
             board.unsupported
         )
     })?;
@@ -1012,6 +1060,8 @@ fn prepare_rom_recompile(
         unsupported_reasons,
         stubs,
         stub_regions,
+        guarded_exits,
+        guarded_exit_targets,
         whole_pack,
         materialized,
         emitted_bank_snapshot_indices,
@@ -1885,11 +1935,27 @@ impl BankShard {
 /// generic emitter probes may leave code out of guest memory"). The probe
 /// harness never loads bank words into its `Rdram`, so live-word
 /// verification would spuriously fault on every probed instruction.
+#[cfg(test)]
 fn plan_bank_shards(
     bank: &MaterializedPackedBank,
     bank_index: usize,
 ) -> Result<Vec<BankShard>, String> {
-    plan_bank_shards_with_bound(bank, bank_index, MAX_SHARD_WORDS)
+    plan_bank_shards_with_guarded_exits(bank, bank_index, &[])
+}
+
+fn plan_bank_shards_with_guarded_exits(
+    bank: &MaterializedPackedBank,
+    bank_index: usize,
+    guarded_unmapped_targets: &[u32],
+) -> Result<Vec<BankShard>, String> {
+    emit_bank_shards_with_guarded_exits(
+        bank,
+        bank_index,
+        MAX_SHARD_WORDS,
+        ExecutionImage::Probe,
+        ShardBackend::Rust,
+        guarded_unmapped_targets,
+    )
 }
 
 /// [`plan_bank_shards`] with an explicit word bound.
@@ -1898,6 +1964,7 @@ fn plan_bank_shards(
 /// without a ROM whose blocks exceed [`MAX_SHARD_WORDS`]. Every corpus ROM
 /// measured so far has blocks far smaller than the production bound, so the
 /// split loop's second iteration would otherwise never run under test.
+#[cfg(test)]
 fn plan_bank_shards_with_bound(
     bank: &MaterializedPackedBank,
     bank_index: usize,
@@ -1924,6 +1991,7 @@ impl ExecutionImage {
     }
 }
 
+#[cfg(test)]
 fn emit_bank_shards(
     bank: &MaterializedPackedBank,
     bank_index: usize,
@@ -1939,6 +2007,17 @@ fn emit_bank_shards_with_backend(
     max_shard_words: usize,
     image: ExecutionImage,
     backend: ShardBackend,
+) -> Result<Vec<BankShard>, String> {
+    emit_bank_shards_with_guarded_exits(bank, bank_index, max_shard_words, image, backend, &[])
+}
+
+fn emit_bank_shards_with_guarded_exits(
+    bank: &MaterializedPackedBank,
+    bank_index: usize,
+    max_shard_words: usize,
+    image: ExecutionImage,
+    backend: ShardBackend,
+    guarded_unmapped_targets: &[u32],
 ) -> Result<Vec<BankShard>, String> {
     assert!(
         max_shard_words > 0,
@@ -2019,6 +2098,11 @@ fn emit_bank_shards_with_backend(
             };
             let (source, c_wrapper) = match backend {
                 ShardBackend::C => {
+                    if !guarded_unmapped_targets.is_empty() {
+                        return Err(
+                            "C shard backend does not support guarded unmapped exits".to_owned()
+                        );
+                    }
                     let c = fn64_cpu_runtime_codegen::turns::c::resident(
                         input,
                         preceding_word_has_delay_slot,
@@ -2027,10 +2111,11 @@ fn emit_bank_shards_with_backend(
                     (c.source, Some(c.descriptor))
                 }
                 ShardBackend::Rust => {
-                    let source = emit_dense_bank_shard_runner_function_with_delay_predecessor(
+                    let source = emit_dense_bank_shard_runner_function_with_guarded_exits(
                         input,
                         preceding_word_has_delay_slot,
                         image.link_calls(),
+                        guarded_unmapped_targets,
                     )
                     .map_err(|error| {
                         format!(

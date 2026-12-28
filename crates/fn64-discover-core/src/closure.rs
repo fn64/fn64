@@ -35,6 +35,9 @@ use crate::resolve::{IndirectProofState, IndirectResolutionKind};
 use crate::snapshot::{
     BankSnapshotV1, OwnerBlockerKind, ProgramSnapshotV1, ProvenPhysicalRdramExtentV1,
 };
+pub use crate::guarded_unmapped_exit::{
+    guarded_unmapped_exits_v1, BankCodeView, GuardedUnmappedExitV1,
+};
 use fn64_cpu_runtime::{CpuRunCounts, CpuRunMode, CpuRunReceipt, UnbackedFetchRegion};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

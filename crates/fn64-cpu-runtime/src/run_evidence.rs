@@ -210,6 +210,7 @@ pub(crate) fn unsupported(ctx: &mut RecompContext, fault: CpuFault) {
             CpuFaultKind::AmbiguousPc { .. }
             | CpuFaultKind::MissingAotEntry
             | CpuFaultKind::UnbackedTransferTarget { .. }
+            | CpuFaultKind::GuardedUnmappedTransfer { .. }
             | CpuFaultKind::StaleInstructionIdentity { .. } => {}
             _ => return,
         }
@@ -400,6 +401,27 @@ mod tests {
                 });
                 assert_eq!(receipt.counts().unsupported_destinations, 1);
             }
+        }
+    }
+
+    #[test]
+    fn guarded_unmapped_transfer_is_counted_and_cannot_be_reclaimed() {
+        let entry = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1000));
+        let fault = CpuFault {
+            at: ExecutionKey::new(entry.bank, GuestPc::new(0x8040_1200)),
+            kind: CpuFaultKind::GuardedUnmappedTransfer {
+                transfer_pc: GuestPc::new(0x8000_1008),
+                link_register: Some(31),
+                delay_slot_executed: true,
+            },
+        };
+        for exit in [BlockExit::Fault(fault), BlockExit::ExecutableWriteFault(fault)] {
+            let mut ctx = RecompContext::new();
+            let (_, receipt) = measure_cpu_run(|| {
+                generated(&mut ctx, entry, true, |_| BlockRun::new(exit, 2));
+                generation_retry(&mut ctx, fault, Some(entry));
+            });
+            assert_eq!(receipt.counts().unsupported_destinations, 1);
         }
     }
 
