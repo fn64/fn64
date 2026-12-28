@@ -1,11 +1,1469 @@
 //! Floating Quick Drawer — Controllers & Paks studio panel.
+//!
+//! Renders the Obsidian Cinema
+//! controller preset picker (`Classic 6-Button` / `Modern Dual-Stick` /
+//! `Keyboard`), live octagonal-gate stick visualizer reusing
+//! [`N64_OCTAGON_DIAGONAL_RATIO`], deadzone stepper (`5%..=25%`), interactive
+//! button remapper with warm amber listening state, Port 1 Pak selector,
+//! Host Haptics toggle + `Test Rumble`, P1–P4 status bar, and single-device-pure
+//! glyph hints.
 
-use egui::Ui;
+use egui::{
+    Align2, Color32, CornerRadius, Id, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
+    Vec2,
+};
 
-use super::model::{CouchCommand, GameSnapshot};
+use super::focus::{FocusGraph, FocusZone, FocusZoneId};
+use super::glyphs::{draw_footer_hint_bar, UiAction, UiActionHint};
+use super::model::{
+    AccessoriesState, ControllerFamily, ControllerPreset, ControllerStudioState, CouchCommand,
+    GameSnapshot, InputGlyphSet, LivePadPreview, P1AccessoryChoice, PortAccessoryStatus,
+    PortHapticCapability, RemapListeningState, StickCalibrationUiState,
+};
+use super::theme::{
+    mono_medium, mono_semibold, ui_medium, ui_regular, ui_semibold, BUILDING, CANVAS, FOCUS_RING,
+    HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED,
+    TEXT_SECONDARY,
+};
+use super::widgets::{card_frame, secondary_button, status_dot};
+use crate::input_visualizer::{N64_OCTAGON_DIAGONAL_RATIO, N64_STICK_VISUAL_SCALE};
+use crate::model::N64Button;
 
-/// Render the Controllers & Paks sub-view. Returns `true` when rendered;
-/// returns `false` while stubbed so `drawer.rs` preserves existing behavior.
-pub fn draw(_ui: &mut Ui, _snapshot: &GameSnapshot<'_>, _commands: &mut Vec<CouchCommand>) -> bool {
-    false
+const DEADZONE_MIN_PERCENT: u8 = 5;
+const DEADZONE_MAX_PERCENT: u8 = 25;
+
+/// Primary remappable buttons surfaced in the 2-column remapper grid.
+const PRIMARY_REMAP_BUTTONS: [N64Button; 10] = [
+    N64Button::A,
+    N64Button::B,
+    N64Button::Z,
+    N64Button::Start,
+    N64Button::L,
+    N64Button::R,
+    N64Button::CUp,
+    N64Button::CDown,
+    N64Button::CLeft,
+    N64Button::CRight,
+];
+
+/// D-Pad buttons tucked inside the `All 14 bindings & Mouse routing` disclosure.
+const DPAD_REMAP_BUTTONS: [N64Button; 4] = [
+    N64Button::DUp,
+    N64Button::DDown,
+    N64Button::DLeft,
+    N64Button::DRight,
+];
+
+/// Render the Controllers & Paks sub-view inside the Floating `F1` Quick Drawer.
+/// Always returns `true` so `drawer.rs` delegates exclusively to this studio panel.
+pub fn draw(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<CouchCommand>) -> bool {
+    let mut zone = FocusZone::new(FocusZoneId::CONTROLLERS);
+    draw_inner(ui, snapshot, commands, &mut zone);
+    true
+}
+
+/// Render the Controllers & Paks sub-view and register every interactive control
+/// into `focus_graph` under [`FocusZoneId::CONTROLLERS`].
+pub fn draw_with_focus(
+    ui: &mut Ui,
+    snapshot: &GameSnapshot<'_>,
+    commands: &mut Vec<CouchCommand>,
+    focus_graph: &mut FocusGraph,
+) -> bool {
+    let mut zone = FocusZone::new(FocusZoneId::CONTROLLERS);
+    draw_inner(ui, snapshot, commands, &mut zone);
+    focus_graph.register_zone(zone);
+    true
+}
+
+fn resolved_studio<'a>(snapshot: &'a GameSnapshot<'a>) -> ControllerStudioState<'a> {
+    if let Some(studio) = snapshot.controller_studio {
+        return studio;
+    }
+    let p1 = snapshot.accessories.as_ref().map(|acc| acc.ports[0]);
+    let connected = p1.is_some_and(|p| p.gamepad_connected);
+    let device_name = p1
+        .and_then(|p| p.device_name)
+        .unwrap_or(if connected { "Gamepad" } else { "Keyboard" });
+    let family = match snapshot.glyph_set {
+        InputGlyphSet::ClassicSixButton => ControllerFamily::ClassicSixButton,
+        InputGlyphSet::ShapeButtons => ControllerFamily::ShapeButtons,
+        InputGlyphSet::StandardAbxy => ControllerFamily::StandardAbxy,
+        InputGlyphSet::KeyboardMouse => {
+            if connected {
+                ControllerFamily::Generic
+            } else {
+                ControllerFamily::Unknown
+            }
+        }
+    };
+    let active_preset = match family {
+        ControllerFamily::ClassicSixButton => ControllerPreset::ClassicSixButton,
+        ControllerFamily::Unknown => ControllerPreset::Keyboard,
+        _ => ControllerPreset::ModernDualStick,
+    };
+    ControllerStudioState {
+        pad_preview: LivePadPreview {
+            device_name,
+            family,
+            connected,
+            preset: active_preset,
+            raw_stick_x: 0.0,
+            raw_stick_y: 0.0,
+            n64_stick_x: 0,
+            n64_stick_y: 0,
+            buttons_mask: 0,
+        },
+        active_preset,
+        deadzone_percent: 15,
+        calibration: StickCalibrationUiState::Idle,
+        has_custom_calibration: false,
+        remap_listening: None,
+        bindings: &[],
+        rumble_enabled: true,
+        glyph_set: snapshot.glyph_set,
+    }
+}
+
+fn draw_inner(
+    ui: &mut Ui,
+    snapshot: &GameSnapshot<'_>,
+    commands: &mut Vec<CouchCommand>,
+    zone: &mut FocusZone,
+) {
+    let studio = resolved_studio(snapshot);
+    let glyph_set = studio.glyph_set;
+
+    // 1. Device Header Card + Per-Game profile toggle.
+    draw_device_header(ui, &studio, snapshot, commands, zone);
+    ui.add_space(10.0);
+
+    // 2. Neutral 3-up Layout Preset Picker.
+    section_heading(ui, "LAYOUT PRESET");
+    draw_preset_picker(ui, studio.active_preset, commands, zone);
+    ui.add_space(10.0);
+
+    // 3. Octagonal Stick Calibration Card (144x144 canvas + readout + Deadzone stepper).
+    section_heading(ui, "OCTAGONAL STICK CALIBRATION");
+    draw_stick_calibration_card(ui, &studio, commands, zone);
+    ui.add_space(10.0);
+
+    // 4. Interactive Button Remapper + All 14 bindings & Mouse routing disclosure.
+    section_heading(ui, "BUTTON REMAPPER");
+    draw_button_remapper(ui, &studio, snapshot, glyph_set, commands, zone);
+    ui.add_space(10.0);
+
+    // 5. Port 1 Pak & Rumble + P1-P4 status bar + Pak backups.
+    section_heading(ui, "PORT 1 PAK & RUMBLE");
+    draw_pak_and_rumble(ui, &studio, snapshot, commands, zone);
+    ui.add_space(10.0);
+
+    // 6. Single-device-pure Footer Hint Bar.
+    let hints = [
+        UiActionHint::new(UiAction::Navigate, "Navigate"),
+        UiActionHint::new(UiAction::Select, "Rebind"),
+        UiActionHint::new(UiAction::Back, "Back"),
+    ];
+    draw_footer_hint_bar(ui, glyph_set, &hints);
+}
+
+fn section_heading(ui: &mut Ui, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .font(ui_semibold(10.5))
+            .color(TEXT_MUTED),
+    );
+    ui.add_space(4.0);
+}
+
+fn draw_device_header(
+    ui: &mut Ui,
+    studio: &ControllerStudioState<'_>,
+    snapshot: &GameSnapshot<'_>,
+    commands: &mut Vec<CouchCommand>,
+    zone: &mut FocusZone,
+) {
+    let preview = studio.pad_preview;
+    let device_name = if preview.device_name.is_empty() {
+        preview.family.label()
+    } else {
+        preview.device_name
+    };
+    let subtitle = if studio.has_custom_calibration {
+        format!("Port 1 · {} · Calibrated", preview.family.label())
+    } else {
+        format!("Port 1 · {}", preview.family.label())
+    };
+    let dot_color = if preview.connected { READY } else { TEXT_MUTED };
+
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            status_dot(ui, dot_color);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.add(
+                    egui::Label::new(RichText::new(device_name).font(ui_semibold(13.5)).color(TEXT))
+                        .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(subtitle)
+                            .font(ui_regular(11.5))
+                            .color(TEXT_MUTED),
+                    )
+                    .truncate(),
+                );
+            });
+
+            if let Some(controls) = snapshot.controls {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let active = controls.per_game_profile;
+                    let fill = if active { RAISED } else { SURFACE_ELEVATED };
+                    let stroke = if active {
+                        Stroke::new(1.0, FOCUS_RING)
+                    } else {
+                        Stroke::new(1.0, HAIRLINE_STRONG)
+                    };
+                    let btn = egui::Button::new(
+                        RichText::new("Per-Game")
+                            .font(if active { ui_semibold(11.5) } else { ui_medium(11.5) })
+                            .color(if active { TEXT } else { TEXT_SECONDARY }),
+                    )
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(CornerRadius::same(7));
+                    let resp = ui.add_enabled(controls.can_use_per_game, btn);
+                    zone.register_enabled(resp.id, controls.can_use_per_game);
+                    if resp.clicked() {
+                        commands.push(CouchCommand::SetPerGameInputProfile(!active));
+                    }
+                });
+            }
+        });
+    });
+}
+
+fn draw_preset_picker(
+    ui: &mut Ui,
+    active_preset: ControllerPreset,
+    commands: &mut Vec<CouchCommand>,
+    zone: &mut FocusZone,
+) {
+    let choices = [
+        ControllerPreset::ClassicSixButton,
+        ControllerPreset::ModernDualStick,
+        ControllerPreset::Keyboard,
+    ];
+    draw_fullwidth_segmented(
+        ui,
+        active_preset,
+        &choices.map(|p| (p, p.label())),
+        true,
+        zone,
+        |picked| commands.push(CouchCommand::SelectControllerPreset(picked)),
+    );
+}
+
+fn draw_fullwidth_segmented<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    current: T,
+    choices: &[(T, &str)],
+    enabled: bool,
+    zone: &mut FocusZone,
+    mut on_pick: impl FnMut(T),
+) {
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let gap = 4.0;
+            let count = choices.len().max(1) as f32;
+            let cell_w = ((ui.available_width() - gap * (count - 1.0)) / count).max(52.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &(value, label) in choices {
+                    let active = value == current;
+                    let fill = if active { RAISED } else { Color32::TRANSPARENT };
+                    let stroke = if active {
+                        Stroke::new(1.0, HAIRLINE_STRONG)
+                    } else {
+                        Stroke::NONE
+                    };
+                    let text_color = if !enabled {
+                        TEXT_MUTED
+                    } else if active {
+                        TEXT
+                    } else {
+                        TEXT_SECONDARY
+                    };
+                    let btn = egui::Button::new(
+                        RichText::new(label)
+                            .font(if active { ui_semibold(11.5) } else { ui_medium(11.5) })
+                            .color(text_color),
+                    )
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(cell_w, 28.0));
+                    let resp = ui.add_enabled(enabled, btn);
+                    zone.register_enabled(resp.id, enabled);
+                    if resp.clicked() && !active {
+                        on_pick(value);
+                    }
+                }
+            });
+        });
+}
+
+fn draw_stick_calibration_card(
+    ui: &mut Ui,
+    studio: &ControllerStudioState<'_>,
+    commands: &mut Vec<CouchCommand>,
+    zone: &mut FocusZone,
+) {
+    let dz = studio
+        .deadzone_percent
+        .clamp(DEADZONE_MIN_PERCENT, DEADZONE_MAX_PERCENT);
+    let preview = studio.pad_preview;
+
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let avail_w = ui.available_width();
+        let canvas_side = (avail_w * 0.44).clamp(112.0, 144.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            paint_octagonal_stick_canvas(ui, canvas_side, &preview, dz, studio.calibration);
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(
+                    RichText::new(format!(
+                        "X:{:+04}  Y:{:+04}",
+                        preview.n64_stick_x, preview.n64_stick_y
+                    ))
+                    .font(mono_semibold(12.5))
+                    .color(TEXT),
+                );
+                let gate_caption = match studio.calibration {
+                    StickCalibrationUiState::Idle => {
+                        if studio.has_custom_calibration {
+                            "Gate: Custom Octagon · +/-80 max".to_owned()
+                        } else {
+                            "Gate: Octagonal · +/-80 max".to_owned()
+                        }
+                    }
+                    StickCalibrationUiState::Sweeping { progress_percent } => {
+                        format!("Rotate stick full 360 deg ({progress_percent}%)")
+                    }
+                };
+                ui.label(
+                    RichText::new(gate_caption)
+                        .font(ui_regular(11.0))
+                        .color(match studio.calibration {
+                            StickCalibrationUiState::Idle => TEXT_MUTED,
+                            StickCalibrationUiState::Sweeping { .. } => BUILDING,
+                        }),
+                );
+
+                ui.add_space(4.0);
+                let cal_label = match studio.calibration {
+                    StickCalibrationUiState::Idle => "Calibrate Stick...",
+                    StickCalibrationUiState::Sweeping { .. } => "Calibrating...",
+                };
+                let cal_enabled = matches!(studio.calibration, StickCalibrationUiState::Idle);
+                let cal_resp = ui
+                    .add_enabled_ui(cal_enabled, |ui| secondary_button(ui, cal_label))
+                    .inner;
+                zone.register_enabled(cal_resp.id, cal_enabled);
+                if cal_resp.clicked() {
+                    commands.push(CouchCommand::BeginStickCalibration);
+                }
+
+                let reset_resp = secondary_button(ui, "Reset");
+                zone.register(reset_resp.id);
+                if reset_resp.clicked() {
+                    commands.push(CouchCommand::ResetStickCalibration);
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        let dz_label = format!("{dz}%");
+        let can_dec = dz > DEADZONE_MIN_PERCENT;
+        let can_inc = dz < DEADZONE_MAX_PERCENT;
+        egui::Frame::new()
+            .fill(SURFACE_ELEVATED)
+            .stroke(Stroke::new(1.0, HAIRLINE))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Deadzone").font(ui_medium(13.0)).color(TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let plus = ui.add_enabled(
+                            can_inc,
+                            egui::Button::new(
+                                RichText::new("+").font(mono_medium(13.0)).color(TEXT),
+                            )
+                            .fill(RAISED)
+                            .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(26.0, 24.0)),
+                        );
+                        ui.label(
+                            RichText::new(&dz_label)
+                                .font(mono_medium(12.5))
+                                .color(TEXT),
+                        );
+                        let minus = ui.add_enabled(
+                            can_dec,
+                            egui::Button::new(
+                                RichText::new("-").font(mono_medium(13.0)).color(TEXT),
+                            )
+                            .fill(RAISED)
+                            .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(26.0, 24.0)),
+                        );
+                        zone.register_enabled(minus.id, can_dec);
+                        zone.register_enabled(plus.id, can_inc);
+                        if minus.clicked() {
+                            let next = dz.saturating_sub(1).max(DEADZONE_MIN_PERCENT);
+                            if next != dz {
+                                commands.push(CouchCommand::SetStickDeadzonePercent(next));
+                            }
+                        }
+                        if plus.clicked() {
+                            let next = dz.saturating_add(1).min(DEADZONE_MAX_PERCENT);
+                            if next != dz {
+                                commands.push(CouchCommand::SetStickDeadzonePercent(next));
+                            }
+                        }
+                    });
+                });
+            });
+    });
+}
+
+/// Paint the embedded octagonal-gate stick visualizer reusing
+/// [`N64_OCTAGON_DIAGONAL_RATIO`] (`0.85`).
+fn paint_octagonal_stick_canvas(
+    ui: &mut Ui,
+    side: f32,
+    preview: &LivePadPreview<'_>,
+    deadzone_percent: u8,
+    calibration: StickCalibrationUiState,
+) {
+    let (rect, _resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+    let painter = ui.painter();
+
+    painter.rect(
+        rect,
+        CornerRadius::same(10),
+        CANVAS,
+        Stroke::new(1.0, HAIRLINE),
+        StrokeKind::Inside,
+    );
+
+    let center = rect.center();
+    let radius = side * 0.39;
+    let d = radius * N64_OCTAGON_DIAGONAL_RATIO;
+
+    // Outer raw circular reference ring.
+    painter.circle_stroke(center, radius, Stroke::new(1.0, HAIRLINE));
+
+    // Authentic 8-vertex N64 octagonal gate polygon.
+    let vertices = vec![
+        center + Vec2::new(0.0, -radius),
+        center + Vec2::new(d, -d),
+        center + Vec2::new(radius, 0.0),
+        center + Vec2::new(d, d),
+        center + Vec2::new(0.0, radius),
+        center + Vec2::new(-d, d),
+        center + Vec2::new(-radius, 0.0),
+        center + Vec2::new(-d, -d),
+    ];
+    let gate_stroke = match calibration {
+        StickCalibrationUiState::Idle => Stroke::new(1.25, TEXT_MUTED),
+        StickCalibrationUiState::Sweeping { .. } => Stroke::new(1.5, BUILDING),
+    };
+    painter.add(Shape::convex_polygon(
+        vertices.clone(),
+        SURFACE_ELEVATED,
+        gate_stroke,
+    ));
+
+    // Subtle radial spokes to each octagonal vertex.
+    for &vertex in &vertices {
+        painter.line_segment([center, vertex], Stroke::new(0.75, HAIRLINE));
+    }
+
+    // Deadzone ring.
+    let dz_frac = (f32::from(deadzone_percent) / 100.0).clamp(0.05, 0.25);
+    let dz_radius = (radius * dz_frac).max(4.0);
+    painter.circle_stroke(center, dz_radius, Stroke::new(1.0, HAIRLINE_STRONG));
+
+    // Optional sweeping progress highlight ring.
+    if let StickCalibrationUiState::Sweeping { progress_percent } = calibration {
+        let steps = ((usize::from(progress_percent) * 32) / 100).max(1);
+        let mut arc = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let angle = -std::f32::consts::FRAC_PI_2
+                + (i as f32 / 32.0) * std::f32::consts::TAU;
+            arc.push(center + Vec2::new(angle.cos(), angle.sin()) * (radius + 3.0));
+        }
+        if arc.len() >= 2 {
+            painter.add(Shape::line(arc, Stroke::new(2.0, BUILDING)));
+        }
+    }
+
+    // Raw stick ghost indicator (muted) when non-zero.
+    let raw_x = if preview.raw_stick_x.is_finite() {
+        preview.raw_stick_x.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let raw_y = if preview.raw_stick_y.is_finite() {
+        preview.raw_stick_y.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    if raw_x.abs() > 0.01 || raw_y.abs() > 0.01 {
+        let raw_pos = center + Vec2::new(raw_x, -raw_y) * radius;
+        painter.circle_filled(raw_pos, 2.5, TEXT_MUTED);
+    }
+
+    // Live calibrated N64 deflection vector and tip dot.
+    let nx = (f32::from(preview.n64_stick_x) / N64_STICK_VISUAL_SCALE).clamp(-1.0, 1.0);
+    let ny = (f32::from(preview.n64_stick_y) / N64_STICK_VISUAL_SCALE).clamp(-1.0, 1.0);
+    let tip = center + Vec2::new(nx, -ny) * radius;
+    let deflected = preview.n64_stick_x != 0 || preview.n64_stick_y != 0;
+    if deflected {
+        painter.line_segment([center, tip], Stroke::new(2.2, BUILDING));
+        painter.circle(tip, 5.0, BUILDING, Stroke::new(1.5, FOCUS_RING));
+    } else {
+        painter.circle(center, 4.0, TEXT_SECONDARY, Stroke::new(1.0, CANVAS));
+    }
+}
+
+fn binding_for<'a>(studio: &ControllerStudioState<'a>, button: N64Button) -> &'a str {
+    studio
+        .bindings
+        .iter()
+        .find_map(|&(b, label)| (b == button).then_some(label))
+        .unwrap_or("--")
+}
+
+fn draw_button_remapper(
+    ui: &mut Ui,
+    studio: &ControllerStudioState<'_>,
+    snapshot: &GameSnapshot<'_>,
+    glyph_set: InputGlyphSet,
+    commands: &mut Vec<CouchCommand>,
+    zone: &mut FocusZone,
+) {
+    // Keyboard Esc cancels an active remap; on gamepad, B must remain bindable
+    // so only clicking Cancel or the 5-second timeout cancels listening.
+    if studio.remap_listening.is_some()
+        && !glyph_set.is_gamepad()
+        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        commands.push(CouchCommand::CancelButtonRemap);
+    }
+
+    draw_remap_grid(
+        ui,
+        &PRIMARY_REMAP_BUTTONS,
+        studio,
+        glyph_set,
+        commands,
+        zone,
+    );
+
+    ui.add_space(6.0);
+    let disclosure = egui::CollapsingHeader::new(
+        RichText::new("All 14 bindings & Mouse routing")
+            .font(ui_medium(12.0))
+            .color(TEXT_MUTED),
+    )
+    .id_salt(Id::new("fn64-ctrl-all-bindings"))
+    .default_open(false)
+    .show(ui, |ui| {
+        ui.add_space(4.0);
+        draw_remap_grid(ui, &DPAD_REMAP_BUTTONS, studio, glyph_set, commands, zone);
+        if let Some(controls) = snapshot.controls {
+            ui.add_space(8.0);
+            super::drawer::draw_controls_body(ui, controls, commands);
+        }
+    });
+    zone.register(disclosure.header_response.id);
+}
+
+fn draw_remap_grid(
+    ui: &mut Ui,
+    buttons: &[N64Button],
+    studio: &ControllerStudioState<'_>,
+    glyph_set: InputGlyphSet,
+    commands: &mut Vec<CouchCommand>,
+    zone: &mut FocusZone,
+) {
+    let listening = studio.remap_listening;
+    let mut i = 0;
+    while i < buttons.len() {
+        let left = buttons[i];
+        if listening.is_some_and(|l| l.button == left) {
+            draw_listening_row(ui, listening.unwrap(), commands, zone);
+            i += 1;
+            continue;
+        }
+        if i + 1 < buttons.len() {
+            let right = buttons[i + 1];
+            if listening.is_some_and(|l| l.button == right) {
+                draw_remap_cell(ui, left, binding_for(studio, left), glyph_set, ui.available_width(), commands, zone);
+                draw_listening_row(ui, listening.unwrap(), commands, zone);
+                i += 2;
+                continue;
+            }
+            let gap = 6.0;
+            let cell_w = ((ui.available_width() - gap) * 0.5).max(110.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                draw_remap_cell(ui, left, binding_for(studio, left), glyph_set, cell_w, commands, zone);
+                draw_remap_cell(ui, right, binding_for(studio, right), glyph_set, cell_w, commands, zone);
+            });
+            i += 2;
+        } else {
+            draw_remap_cell(ui, left, binding_for(studio, left), glyph_set, ui.available_width(), commands, zone);
+            i += 1;
+        }
+    }
+}
+
+fn draw_remap_cell(
+    ui: &mut Ui,
+    button: N64Button,
+    bound_label: &str,
+    glyph_set: InputGlyphSet,
+    width: f32,
+    commands: &mut Vec<CouchCommand>,
+    zone: &mut FocusZone,
+) {
+    let size = Vec2::new(width, 32.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::CLICK | Sense::FOCUSABLE);
+    zone.register(resp.id);
+
+    let fill = if resp.hovered() {
+        RAISED
+    } else {
+        SURFACE_ELEVATED
+    };
+    let stroke = if resp.has_focus() {
+        Stroke::new(1.5, FOCUS_RING)
+    } else if resp.hovered() {
+        Stroke::new(1.0, HAIRLINE_STRONG)
+    } else {
+        Stroke::new(1.0, HAIRLINE)
+    };
+    ui.painter()
+        .rect(rect, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
+
+    ui.painter().text(
+        Pos2::new(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        button.label(),
+        ui_medium(12.5),
+        TEXT,
+    );
+
+    // Device-pure cap on the right: rounded pill for gamepad, keycap for keyboard.
+    let cap_galley = ui
+        .painter()
+        .layout_no_wrap(bound_label.to_owned(), mono_medium(11.0), TEXT_SECONDARY);
+    let cap_pad = if glyph_set.is_gamepad() { 8.0 } else { 6.0 };
+    let cap_w = (cap_galley.size().x + cap_pad * 2.0).max(24.0);
+    let cap_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - 8.0 - cap_w * 0.5, rect.center().y),
+        Vec2::new(cap_w, 20.0),
+    );
+    let cap_radius = if glyph_set.is_gamepad() { 10 } else { 5 };
+    ui.painter().rect(
+        cap_rect,
+        CornerRadius::same(cap_radius),
+        RAISED,
+        Stroke::new(1.0, HAIRLINE_STRONG),
+        StrokeKind::Inside,
+    );
+    let text_rect = Align2::CENTER_CENTER.align_size_within_rect(cap_galley.size(), cap_rect);
+    ui.painter().galley(text_rect.min, cap_galley, TEXT_SECONDARY);
+
+    if resp.clicked() {
+        commands.push(CouchCommand::BeginButtonRemap(button));
+    }
+}
+
+fn draw_listening_row(
+    ui: &mut Ui,
+    listening: RemapListeningState,
+    commands: &mut Vec<CouchCommand>,
+    zone: &mut FocusZone,
+) {
+    let tint = Color32::from_rgba_unmultiplied(BUILDING.r(), BUILDING.g(), BUILDING.b(), 26);
+    egui::Frame::new()
+        .fill(tint)
+        .stroke(Stroke::new(1.5, BUILDING))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(listening.button.label())
+                        .font(ui_semibold(12.5))
+                        .color(BUILDING),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cancel_resp = ui.add(
+                        egui::Button::new(
+                            RichText::new("Cancel")
+                                .font(ui_medium(11.0))
+                                .color(TEXT),
+                        )
+                        .fill(RAISED)
+                        .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                        .corner_radius(CornerRadius::same(6)),
+                    );
+                    zone.register(cancel_resp.id);
+                    if cancel_resp.clicked() {
+                        commands.push(CouchCommand::CancelButtonRemap);
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "Press any button... ({}s)",
+                            listening.remaining_secs
+                        ))
+                        .font(mono_medium(11.0))
+                        .color(BUILDING),
+                    );
+                });
+            });
+        });
+}
+
+fn draw_pak_and_rumble(
+    ui: &mut Ui,
+    studio: &ControllerStudioState<'_>,
+    snapshot: &GameSnapshot<'_>,
+    commands: &mut Vec<CouchCommand>,
+    zone: &mut FocusZone,
+) {
+    let default_acc = AccessoriesState::default();
+    let accessories = snapshot.accessories.as_ref().unwrap_or(&default_acc);
+    let locked = accessories.p1_locked_reason.is_some();
+
+    draw_fullwidth_segmented(
+        ui,
+        accessories.saved_p1,
+        &[
+            (
+                P1AccessoryChoice::RumblePak,
+                P1AccessoryChoice::RumblePak.label(),
+            ),
+            (
+                P1AccessoryChoice::ControllerPak,
+                P1AccessoryChoice::ControllerPak.label(),
+            ),
+            (P1AccessoryChoice::None, P1AccessoryChoice::None.label()),
+        ],
+        !locked,
+        zone,
+        |choice| commands.push(CouchCommand::SetP1Accessory(choice)),
+    );
+
+    if let Some(reason) = accessories.p1_locked_reason {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(reason)
+                .font(ui_regular(11.5))
+                .color(TEXT_SECONDARY),
+        );
+    } else if accessories.p1_restart_required {
+        ui.add_space(6.0);
+        let banner_fill =
+            Color32::from_rgba_unmultiplied(BUILDING.r(), BUILDING.g(), BUILDING.b(), 20);
+        egui::Frame::new()
+            .fill(banner_fill)
+            .stroke(Stroke::new(1.0, BUILDING))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Active: {}. Restart required to switch to {}.",
+                            accessories.active_p1.label(),
+                            accessories.saved_p1.label()
+                        ))
+                        .font(ui_regular(11.5))
+                        .color(BUILDING),
+                    );
+                    let restart_resp = secondary_button(ui, "Restart Now");
+                    zone.register(restart_resp.id);
+                    if restart_resp.clicked() {
+                        commands.push(CouchCommand::RestartForAccessory);
+                    }
+                });
+            });
+    }
+
+    ui.add_space(8.0);
+    let p1 = accessories.ports[0];
+    let motor_text = if p1.guest_motor_active {
+        "Motor active"
+    } else {
+        "Motor idle"
+    };
+    let haptics_sub = format!("{} · {motor_text}", p1.host_haptics.label());
+    egui::Frame::new()
+        .fill(SURFACE_ELEVATED)
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        RichText::new("Host Haptics")
+                            .font(ui_medium(13.0))
+                            .color(TEXT),
+                    );
+                    ui.label(
+                        RichText::new(&haptics_sub)
+                            .font(ui_regular(11.5))
+                            .color(TEXT_MUTED),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (rect, response) =
+                        ui.allocate_exact_size(Vec2::new(34.0, 18.0), Sense::CLICK | Sense::FOCUSABLE);
+                    let track_fill = if studio.rumble_enabled { READY } else { RAISED };
+                    let track_stroke = if response.has_focus() {
+                        Stroke::new(1.5, FOCUS_RING)
+                    } else if response.hovered() {
+                        Stroke::new(1.0, HAIRLINE_STRONG)
+                    } else {
+                        Stroke::new(1.0, HAIRLINE)
+                    };
+                    ui.painter().rect(
+                        rect,
+                        CornerRadius::same(9),
+                        track_fill,
+                        track_stroke,
+                        StrokeKind::Inside,
+                    );
+                    let knob_x = if studio.rumble_enabled {
+                        rect.right() - 9.0
+                    } else {
+                        rect.left() + 9.0
+                    };
+                    let knob_color = if studio.rumble_enabled {
+                        CANVAS
+                    } else {
+                        TEXT_SECONDARY
+                    };
+                    ui.painter()
+                        .circle_filled(Pos2::new(knob_x, rect.center().y), 6.0, knob_color);
+                    zone.register(response.id);
+                    if response.clicked() {
+                        commands.push(CouchCommand::SetRumbleEnabled(!studio.rumble_enabled));
+                    }
+                });
+            });
+        });
+
+    ui.add_space(6.0);
+    let can_test = studio.rumble_enabled
+        && p1.host_haptics.can_test()
+        && !p1.test_rumble_active;
+    ui.horizontal(|ui| {
+        let status_color = if studio.rumble_enabled && p1.host_haptics.can_test() {
+            READY
+        } else {
+            TEXT_MUTED
+        };
+        status_dot(ui, status_color);
+        ui.label(
+            RichText::new(if studio.rumble_enabled {
+                p1.host_haptics.label()
+            } else {
+                "Host haptics muted"
+            })
+            .font(ui_regular(11.5))
+            .color(TEXT_MUTED),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let test_label = if p1.test_rumble_active {
+                "Testing..."
+            } else {
+                "Test Rumble"
+            };
+            let test_resp = ui
+                .add_enabled_ui(can_test, |ui| secondary_button(ui, test_label))
+                .inner;
+            zone.register_enabled(test_resp.id, can_test);
+            if test_resp.clicked() {
+                commands.push(CouchCommand::TestPortRumble { port: 1 });
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+    draw_port_status_bar(ui, &accessories.ports, studio.pad_preview.connected);
+
+    if snapshot.accessories.is_some() {
+        ui.add_space(6.0);
+        let backups_disclosure = egui::CollapsingHeader::new(
+            RichText::new("Controller Pak Backups")
+                .font(ui_medium(12.0))
+                .color(TEXT_MUTED),
+        )
+        .id_salt(Id::new("fn64-ctrl-pak-backups"))
+        .default_open(false)
+        .show(ui, |ui| {
+            let refresh_resp = ui.add_enabled(
+                !accessories.pak_restore_busy,
+                egui::Button::new("Refresh").small(),
+            );
+            zone.register_enabled(refresh_resp.id, !accessories.pak_restore_busy);
+            if refresh_resp.clicked() {
+                commands.push(CouchCommand::RefreshPakBackups);
+            }
+            if accessories.pak_backups.is_empty() {
+                ui.label(
+                    RichText::new("No Controller Pak recovery copies found for this game yet.")
+                        .font(ui_regular(11.5))
+                        .color(TEXT_MUTED),
+                );
+            } else {
+                for item in accessories.pak_backups {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} ({} KiB)", item.label, item.size_kib))
+                                .font(ui_regular(12.0))
+                                .color(TEXT_SECONDARY),
+                        );
+                        let restore_enabled = !accessories.pak_restore_busy && !locked;
+                        let restore_resp = ui.add_enabled(
+                            restore_enabled,
+                            egui::Button::new("Restore").small(),
+                        );
+                        zone.register_enabled(restore_resp.id, restore_enabled);
+                        if restore_resp.clicked() {
+                            commands.push(CouchCommand::RestorePakBackup {
+                                file_name: item.file_name.to_owned(),
+                            });
+                        }
+                    });
+                }
+            }
+            if let Some(status) = accessories.pak_status {
+                ui.label(
+                    RichText::new(status)
+                        .font(ui_regular(11.5))
+                        .color(TEXT_MUTED),
+                );
+            }
+        });
+        zone.register(backups_disclosure.header_response.id);
+    }
+}
+
+fn draw_port_status_bar(
+    ui: &mut Ui,
+    ports: &[PortAccessoryStatus<'_>; 4],
+    p1_studio_connected: bool,
+) {
+    let gap = 6.0;
+    let pill_w = ((ui.available_width() - gap * 3.0) * 0.25).max(52.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (idx, port) in ports.iter().enumerate() {
+            let connected = if idx == 0 {
+                port.gamepad_connected || port.guest_connected || p1_studio_connected
+            } else {
+                port.gamepad_connected || port.guest_connected
+            };
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill_w, 26.0), Sense::hover());
+            let fill = if connected {
+                SURFACE_ELEVATED
+            } else {
+                SURFACE
+            };
+            let stroke = if connected {
+                Stroke::new(1.0, HAIRLINE_STRONG)
+            } else {
+                Stroke::new(1.0, HAIRLINE)
+            };
+            ui.painter()
+                .rect(rect, CornerRadius::same(7), fill, stroke, StrokeKind::Inside);
+
+            ui.painter().text(
+                Pos2::new(rect.left() + 9.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                format!("P{}", idx + 1),
+                mono_medium(11.0),
+                if connected { TEXT } else { TEXT_MUTED },
+            );
+            let dot_color = if port.guest_motor_active {
+                BUILDING
+            } else if connected {
+                READY
+            } else {
+                TEXT_MUTED
+            };
+            ui.painter().circle_filled(
+                Pos2::new(rect.right() - 10.0, rect.center().y),
+                3.5,
+                dot_color,
+            );
+
+            let tip = match port.device_name {
+                Some(name) => format!("P{}: {name} ({})", idx + 1, port.host_haptics.label()),
+                None if connected => format!("P{}: Connected", idx + 1),
+                None => format!(
+                    "P{}: Disconnected ({})",
+                    idx + 1,
+                    PortHapticCapability::NoGamepad.label()
+                ),
+            };
+            resp.on_hover_text(tip);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::couch::focus::FocusDirection;
+    use crate::couch::model::{ControlsState, PakBackupItem};
+    use crate::couch::theme::apply_couch_theme;
+
+    fn sample_bindings() -> [(N64Button, &'static str); 14] {
+        [
+            (N64Button::A, "A"),
+            (N64Button::B, "B"),
+            (N64Button::Start, "Start"),
+            (N64Button::Z, "Z"),
+            (N64Button::L, "L"),
+            (N64Button::R, "R"),
+            (N64Button::CUp, "C-Up"),
+            (N64Button::CDown, "C-Down"),
+            (N64Button::CLeft, "C-Left"),
+            (N64Button::CRight, "C-Right"),
+            (N64Button::DUp, "D-Up"),
+            (N64Button::DDown, "D-Down"),
+            (N64Button::DLeft, "D-Left"),
+            (N64Button::DRight, "D-Right"),
+        ]
+    }
+
+    fn sample_snapshot<'a>(
+        bindings: &'a [(N64Button, &'a str)],
+        backups: &'a [PakBackupItem<'a>],
+        listening: Option<RemapListeningState>,
+        glyph_set: InputGlyphSet,
+    ) -> GameSnapshot<'a> {
+        GameSnapshot {
+            controls: Some(ControlsState {
+                per_game_profile: false,
+                can_use_per_game: true,
+                ..ControlsState::default()
+            }),
+            accessories: Some(AccessoriesState {
+                ports: [
+                    PortAccessoryStatus {
+                        port: 1,
+                        device_name: Some("Classic 6-Button Controller"),
+                        gamepad_connected: true,
+                        guest_connected: true,
+                        guest_motor_active: false,
+                        host_haptics: PortHapticCapability::Supported,
+                        test_rumble_active: false,
+                    },
+                    PortAccessoryStatus {
+                        port: 2,
+                        ..Default::default()
+                    },
+                    PortAccessoryStatus {
+                        port: 3,
+                        ..Default::default()
+                    },
+                    PortAccessoryStatus {
+                        port: 4,
+                        ..Default::default()
+                    },
+                ],
+                active_p1: P1AccessoryChoice::RumblePak,
+                saved_p1: P1AccessoryChoice::RumblePak,
+                p1_restart_required: false,
+                p1_locked_reason: None,
+                pak_backups: backups,
+                pak_status: None,
+                pak_restore_busy: false,
+            }),
+            controller_studio: Some(ControllerStudioState {
+                pad_preview: LivePadPreview {
+                    device_name: "Classic 6-Button Controller",
+                    family: ControllerFamily::ClassicSixButton,
+                    connected: true,
+                    preset: ControllerPreset::ClassicSixButton,
+                    raw_stick_x: 0.65,
+                    raw_stick_y: 0.72,
+                    n64_stick_x: 54,
+                    n64_stick_y: 62,
+                    buttons_mask: N64Button::A.bit(),
+                },
+                active_preset: ControllerPreset::ClassicSixButton,
+                deadzone_percent: 12,
+                calibration: StickCalibrationUiState::Idle,
+                has_custom_calibration: true,
+                remap_listening: listening,
+                bindings,
+                rumble_enabled: true,
+                glyph_set,
+            }),
+            glyph_set,
+            ..GameSnapshot::default()
+        }
+    }
+
+    fn collect_text(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<Pos2> {
+        fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    if t.galley.text().trim() == needle {
+                        let rect = Rect::from_min_size(t.pos, t.galley.size());
+                        Some(rect.center())
+                    } else {
+                        None
+                    }
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|c| walk(&c.shape, needle))
+    }
+
+    fn click_pos_and_collect(
+        ctx: &egui::Context,
+        pos: Pos2,
+        snapshot: &GameSnapshot<'_>,
+    ) -> Vec<CouchCommand> {
+        let mut cmds = Vec::new();
+        let make_input = |pressed: bool| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 960.0))),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(make_input(true), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                assert!(draw(ui, snapshot, &mut cmds));
+            });
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(make_input(false), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                assert!(draw(ui, snapshot, &mut cmds));
+            });
+        });
+        out.textures_delta.clear();
+        cmds
+    }
+
+    fn layout_pass(
+        ctx: &egui::Context,
+        snapshot: &GameSnapshot<'_>,
+    ) -> (Vec<egui::epaint::ClippedShape>, FocusGraph) {
+        let mut cmds = Vec::new();
+        let mut graph = FocusGraph::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 960.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                assert!(draw_with_focus(ui, snapshot, &mut cmds, &mut graph));
+            });
+        });
+        out.textures_delta.clear();
+        (out.shapes, graph)
+    }
+
+    #[test]
+    fn draw_returns_true_registers_focus_zone_and_stays_trademark_free() {
+        let ctx = egui::Context::default();
+        apply_couch_theme(&ctx);
+        let bindings = sample_bindings();
+        let backups = [PakBackupItem {
+            file_name: "before-last-save.mpk",
+            label: "Before last save",
+            size_kib: 32,
+        }];
+        let snapshot = sample_snapshot(&bindings, &backups, None, InputGlyphSet::ClassicSixButton);
+
+        let (shapes, mut graph) = layout_pass(&ctx, &snapshot);
+        let texts = collect_text(&shapes);
+        assert!(texts.iter().any(|t| t.contains("Classic 6-Button")));
+        assert!(texts.iter().any(|t| t.contains("Modern Dual-Stick")));
+        assert!(texts.iter().any(|t| t.contains("X:+054  Y:+062")));
+        assert!(texts.iter().any(|t| t.contains("Host Haptics")));
+
+        // Verify all preset & device labels remain strictly neutral.
+        for expected in [
+            "Classic 6-Button",
+            "Modern Dual-Stick",
+            "Keyboard",
+            "Rumble Pak",
+            "Controller Pak",
+            "Host Haptics",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "expected neutral label {expected:?} in {texts:?}"
+            );
+        }
+
+        // Verify FocusZoneId::CONTROLLERS registered real rendered interactive widget IDs
+        // (including deadzone stepper buttons, haptics toggle, and disclosure headers)
+        // and traverses cleanly with zero dead ends.
+        assert_eq!(graph.zones().len(), 1);
+        assert_eq!(graph.zones()[0].id(), FocusZoneId::CONTROLLERS);
+        assert!(graph.zones()[0].len() >= 20);
+        let registered: Vec<_> = graph.zones()[0].controls().to_vec();
+        for ctrl in &registered {
+            let resp = ctx.read_response(ctrl.id).unwrap_or_else(|| {
+                panic!(
+                    "FocusZone control {:?} does not match any rendered egui widget",
+                    ctrl.id
+                )
+            });
+            assert!(
+                resp.rect.is_positive(),
+                "FocusZone control {:?} has non-positive rect {:?}",
+                ctrl.id,
+                resp.rect
+            );
+            if ctrl.enabled {
+                assert!(
+                    resp.sense.interactive(),
+                    "enabled FocusZone control {:?} is not interactive (sense={:?})",
+                    ctrl.id,
+                    resp.sense
+                );
+            }
+        }
+        // Confirm clicking the exact FocusZone-registered rects for the deadzone '+'
+        // stepper and Host Haptics toggle emits their commands (using an isolated
+        // egui::Context per click so opening a collapsing disclosure never shifts
+        // subsequent widget positions).
+        let mut saw_deadzone_inc = false;
+        let mut saw_rumble_toggle = false;
+        for ctrl in &registered {
+            if !ctrl.enabled {
+                continue;
+            }
+            let center = ctx.read_response(ctrl.id).unwrap().rect.center();
+            let probe_ctx = egui::Context::default();
+            apply_couch_theme(&probe_ctx);
+            let _ = layout_pass(&probe_ctx, &snapshot);
+            let cmds = click_pos_and_collect(&probe_ctx, center, &snapshot);
+            if cmds.contains(&CouchCommand::SetStickDeadzonePercent(13)) {
+                saw_deadzone_inc = true;
+            }
+            if cmds.contains(&CouchCommand::SetRumbleEnabled(false)) {
+                saw_rumble_toggle = true;
+            }
+        }
+        assert!(
+            saw_deadzone_inc,
+            "expected deadzone '+' FocusZone control ID to resolve to the clickable '+' button"
+        );
+        assert!(
+            saw_rumble_toggle,
+            "expected Host Haptics FocusZone control ID to resolve to the clickable toggle switch"
+        );
+
+        let first = graph.ensure_valid_focus().expect("must focus first control");
+        let second = graph
+            .navigate(FocusDirection::Down)
+            .expect("must advance focus");
+        assert_ne!(first, second);
+
+        // Fallback path when controller_studio is None still renders cleanly and returns true.
+        let fallback_snap = GameSnapshot::default();
+        let mut fallback_cmds = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                assert!(draw(ui, &fallback_snap, &mut fallback_cmds));
+            });
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn controller_panel_emits_preset_deadzone_rumble_pak_and_remap_commands() {
+        let ctx = egui::Context::default();
+        apply_couch_theme(&ctx);
+        let bindings = sample_bindings();
+        let snapshot = sample_snapshot(&bindings, &[], None, InputGlyphSet::ClassicSixButton);
+        let (shapes, _) = layout_pass(&ctx, &snapshot);
+
+        // 1. SelectControllerPreset(ModernDualStick)
+        let modern_pos = find_text_center(&shapes, "Modern Dual-Stick").expect("Modern preset btn");
+        let cmds = click_pos_and_collect(&ctx, modern_pos, &snapshot);
+        assert!(
+            cmds.contains(&CouchCommand::SelectControllerPreset(
+                ControllerPreset::ModernDualStick
+            )),
+            "expected SelectControllerPreset(ModernDualStick), got {cmds:?}"
+        );
+
+        // 2. SetStickDeadzonePercent (clicking "+" increments 12% -> 13%)
+        let plus_pos = find_text_center(&shapes, "+").expect("deadzone + button");
+        let cmds = click_pos_and_collect(&ctx, plus_pos, &snapshot);
+        assert!(
+            cmds.contains(&CouchCommand::SetStickDeadzonePercent(13)),
+            "expected SetStickDeadzonePercent(13), got {cmds:?}"
+        );
+
+        // 3. BeginStickCalibration & ResetStickCalibration
+        let cal_pos = find_text_center(&shapes, "Calibrate Stick...").expect("calibrate button");
+        let cmds = click_pos_and_collect(&ctx, cal_pos, &snapshot);
+        assert!(cmds.contains(&CouchCommand::BeginStickCalibration));
+
+        let reset_pos = find_text_center(&shapes, "Reset").expect("reset button");
+        let cmds = click_pos_and_collect(&ctx, reset_pos, &snapshot);
+        assert!(cmds.contains(&CouchCommand::ResetStickCalibration));
+
+        // 4. SetP1Accessory(ControllerPak)
+        let pak_pos = find_text_center(&shapes, "Controller Pak").expect("Controller Pak btn");
+        let cmds = click_pos_and_collect(&ctx, pak_pos, &snapshot);
+        assert!(
+            cmds.contains(&CouchCommand::SetP1Accessory(
+                P1AccessoryChoice::ControllerPak
+            )),
+            "expected SetP1Accessory(ControllerPak), got {cmds:?}"
+        );
+
+        // 5. TestPortRumble { port: 1 }
+        let test_pos = find_text_center(&shapes, "Test Rumble").expect("Test Rumble btn");
+        let cmds = click_pos_and_collect(&ctx, test_pos, &snapshot);
+        assert!(
+            cmds.contains(&CouchCommand::TestPortRumble { port: 1 }),
+            "expected TestPortRumble(1), got {cmds:?}"
+        );
+
+        // 6. SetRumbleEnabled(false) by clicking the toggle switch aligned with "Host Haptics"
+        let haptics_pos = find_text_center(&shapes, "Host Haptics").expect("Host Haptics row");
+        let toggle_pos = Pos2::new(365.0, haptics_pos.y + 6.0);
+        let cmds = click_pos_and_collect(&ctx, toggle_pos, &snapshot);
+        assert!(
+            cmds.contains(&CouchCommand::SetRumbleEnabled(false)),
+            "expected SetRumbleEnabled(false), got {cmds:?}"
+        );
+
+        // 7. BeginButtonRemap(N64Button::Z)
+        let z_pos = find_text_center(&shapes, "Z").expect("Z remap row");
+        let cmds = click_pos_and_collect(&ctx, z_pos, &snapshot);
+        assert!(
+            cmds.contains(&CouchCommand::BeginButtonRemap(N64Button::Z)),
+            "expected BeginButtonRemap(Z), got {cmds:?}"
+        );
+
+        // 8. CancelButtonRemap via clicking Cancel in listening state
+        let listening_snap = sample_snapshot(
+            &bindings,
+            &[],
+            Some(RemapListeningState {
+                button: N64Button::Z,
+                remaining_secs: 4,
+            }),
+            InputGlyphSet::ClassicSixButton,
+        );
+        let (listening_shapes, _) = layout_pass(&ctx, &listening_snap);
+        let listening_texts = collect_text(&listening_shapes);
+        assert!(
+            listening_texts
+                .iter()
+                .any(|t| t.contains("Press any button... (4s)")),
+            "expected amber listening prompt in {listening_texts:?}"
+        );
+        let cancel_pos = find_text_center(&listening_shapes, "Cancel").expect("Cancel button");
+        let cmds = click_pos_and_collect(&ctx, cancel_pos, &listening_snap);
+        assert!(
+            cmds.contains(&CouchCommand::CancelButtonRemap),
+            "expected CancelButtonRemap, got {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn footer_glyphs_stay_single_device_pure_for_keyboard_and_gamepad() {
+        let ctx = egui::Context::default();
+        apply_couch_theme(&ctx);
+        let bindings = sample_bindings();
+
+        let kb_snap = sample_snapshot(&bindings, &[], None, InputGlyphSet::KeyboardMouse);
+        let (kb_shapes, _) = layout_pass(&ctx, &kb_snap);
+        let kb_texts = collect_text(&kb_shapes);
+        assert!(kb_texts.iter().any(|t| t == "Arrows"));
+        assert!(kb_texts.iter().any(|t| t == "Esc"));
+        assert!(!kb_texts.iter().any(|t| t == "D-Pad"));
+
+        let pad_snap = sample_snapshot(&bindings, &[], None, InputGlyphSet::ShapeButtons);
+        let (pad_shapes, _) = layout_pass(&ctx, &pad_snap);
+        let pad_texts = collect_text(&pad_shapes);
+        assert!(pad_texts.iter().any(|t| t == "D-Pad"));
+        assert!(pad_texts.iter().any(|t| t == "Cross"));
+        assert!(pad_texts.iter().any(|t| t == "Circle"));
+        assert!(!pad_texts.iter().any(|t| t == "Esc"));
+        assert!(!pad_texts.iter().any(|t| t == "Arrows"));
+    }
 }

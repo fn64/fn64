@@ -98,6 +98,46 @@ impl N64Button {
         }
     }
 
+    /// Convert to `fn64_ui::N64Button`.
+    pub const fn to_ui(self) -> fn64_ui::N64Button {
+        match self {
+            N64Button::A => fn64_ui::N64Button::A,
+            N64Button::B => fn64_ui::N64Button::B,
+            N64Button::Start => fn64_ui::N64Button::Start,
+            N64Button::Z => fn64_ui::N64Button::Z,
+            N64Button::L => fn64_ui::N64Button::L,
+            N64Button::R => fn64_ui::N64Button::R,
+            N64Button::CUp => fn64_ui::N64Button::CUp,
+            N64Button::CDown => fn64_ui::N64Button::CDown,
+            N64Button::CLeft => fn64_ui::N64Button::CLeft,
+            N64Button::CRight => fn64_ui::N64Button::CRight,
+            N64Button::DUp => fn64_ui::N64Button::DUp,
+            N64Button::DDown => fn64_ui::N64Button::DDown,
+            N64Button::DLeft => fn64_ui::N64Button::DLeft,
+            N64Button::DRight => fn64_ui::N64Button::DRight,
+        }
+    }
+
+    /// Convert from `fn64_ui::N64Button`.
+    pub const fn from_ui(button: fn64_ui::N64Button) -> Self {
+        match button {
+            fn64_ui::N64Button::A => N64Button::A,
+            fn64_ui::N64Button::B => N64Button::B,
+            fn64_ui::N64Button::Start => N64Button::Start,
+            fn64_ui::N64Button::Z => N64Button::Z,
+            fn64_ui::N64Button::L => N64Button::L,
+            fn64_ui::N64Button::R => N64Button::R,
+            fn64_ui::N64Button::CUp => N64Button::CUp,
+            fn64_ui::N64Button::CDown => N64Button::CDown,
+            fn64_ui::N64Button::CLeft => N64Button::CLeft,
+            fn64_ui::N64Button::CRight => N64Button::CRight,
+            fn64_ui::N64Button::DUp => N64Button::DUp,
+            fn64_ui::N64Button::DDown => N64Button::DDown,
+            fn64_ui::N64Button::DLeft => N64Button::DLeft,
+            fn64_ui::N64Button::DRight => N64Button::DRight,
+        }
+    }
+
     /// Display label, matching the console's own labeling.
     pub fn label(self) -> &'static str {
         match self {
@@ -434,6 +474,36 @@ impl MouseCaptureController {
     }
 }
 
+/// Persisted controller preset choice serialized cleanly into `input.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StoredControllerPreset {
+    ClassicSixButton,
+    #[default]
+    ModernDualStick,
+    Keyboard,
+}
+
+impl From<fn64_ui::couch::ControllerPreset> for StoredControllerPreset {
+    fn from(preset: fn64_ui::couch::ControllerPreset) -> Self {
+        match preset {
+            fn64_ui::couch::ControllerPreset::ClassicSixButton => Self::ClassicSixButton,
+            fn64_ui::couch::ControllerPreset::ModernDualStick => Self::ModernDualStick,
+            fn64_ui::couch::ControllerPreset::Keyboard => Self::Keyboard,
+        }
+    }
+}
+
+impl From<StoredControllerPreset> for fn64_ui::couch::ControllerPreset {
+    fn from(preset: StoredControllerPreset) -> Self {
+        match preset {
+            StoredControllerPreset::ClassicSixButton => Self::ClassicSixButton,
+            StoredControllerPreset::ModernDualStick => Self::ModernDualStick,
+            StoredControllerPreset::Keyboard => Self::Keyboard,
+        }
+    }
+}
+
 /// Sparse per-game controller profile layered on top of global `input.toml`
 /// settings and keyed by canonical normalized ROM SHA-256 identity.
 ///
@@ -454,6 +524,8 @@ pub struct GameInputProfile {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub gamepad_unbound: BTreeSet<N64Button>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_preset: Option<StoredControllerPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadzone: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stick_sensitivity: Option<f32>,
@@ -463,6 +535,10 @@ pub struct GameInputProfile {
     pub right_stick: Option<RightStickConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mouse_routing: Option<MouseRoutingConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rumble_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rumble_intensity: Option<f32>,
 }
 
 impl GameInputProfile {
@@ -487,6 +563,13 @@ impl GameInputProfile {
         if let Some(mr) = self.mouse_routing {
             self.mouse_routing = Some(mr.sanitized());
         }
+        if let Some(intensity) = self.rumble_intensity {
+            self.rumble_intensity = Some(if intensity.is_finite() {
+                intensity.clamp(0.0, 1.0)
+            } else {
+                default_rumble_intensity()
+            });
+        }
         self
     }
 
@@ -497,11 +580,14 @@ impl GameInputProfile {
             && self.keyboard_stick_unbound.is_empty()
             && self.gamepad.is_empty()
             && self.gamepad_unbound.is_empty()
+            && self.controller_preset.is_none()
             && self.deadzone.is_none()
             && self.stick_sensitivity.is_none()
             && self.octagonal_gate.is_none()
             && self.right_stick.is_none()
             && self.mouse_routing.is_none()
+            && self.rumble_enabled.is_none()
+            && self.rumble_intensity.is_none()
     }
 }
 
@@ -587,6 +673,15 @@ pub struct InputConfig {
     /// Global right-stick-to-C-buttons threshold, hysteresis, and axis invert.
     #[serde(default)]
     pub right_stick: RightStickConfig,
+    /// Global active controller layout preset.
+    #[serde(default)]
+    pub controller_preset: StoredControllerPreset,
+    /// Global host gamepad haptic rumble enable switch.
+    #[serde(default = "crate::input_map::default_rumble_enabled")]
+    pub rumble_enabled: bool,
+    /// Global host gamepad haptic rumble intensity multiplier (`0.0..=1.0`).
+    #[serde(default = "crate::input_map::default_rumble_intensity")]
+    pub rumble_intensity: f32,
     /// Global opt-in relative mouse capture & routing settings.
     #[serde(default)]
     pub mouse_routing: MouseRoutingConfig,
@@ -636,6 +731,14 @@ pub(crate) fn default_stick_sensitivity() -> f32 {
 
 pub(crate) fn default_octagonal_gate() -> bool {
     true
+}
+
+pub(crate) fn default_rumble_enabled() -> bool {
+    true
+}
+
+pub(crate) fn default_rumble_intensity() -> f32 {
+    1.0
 }
 
 pub(crate) fn default_screenshot_key() -> Option<KeyCode> {
@@ -745,6 +848,9 @@ impl Default for InputConfig {
             stick_sensitivity: default_stick_sensitivity(),
             octagonal_gate: default_octagonal_gate(),
             right_stick: RightStickConfig::default(),
+            controller_preset: StoredControllerPreset::default(),
+            rumble_enabled: default_rumble_enabled(),
+            rumble_intensity: default_rumble_intensity(),
             mouse_routing: MouseRoutingConfig::default(),
             fast_forward_key: FastForwardKey::default(),
             screenshot_key: default_screenshot_key(),
@@ -915,6 +1021,92 @@ impl InputConfig {
             .sanitized()
     }
 
+    pub fn effective_controller_preset(&self) -> fn64_ui::couch::ControllerPreset {
+        self.active_game_profile()
+            .and_then(|p| p.controller_preset)
+            .unwrap_or(self.controller_preset)
+            .into()
+    }
+
+    pub fn set_controller_preset(&mut self, preset: fn64_ui::couch::ControllerPreset) {
+        let stored = StoredControllerPreset::from(preset);
+        if let Some(id) = self.active_game_id.as_deref() {
+            if let Some(profile) = self.game_profiles.get_mut(id) {
+                profile.controller_preset = Some(stored);
+                return;
+            }
+        }
+        self.controller_preset = stored;
+    }
+
+    pub fn effective_rumble_enabled(&self) -> bool {
+        self.active_game_profile()
+            .and_then(|p| p.rumble_enabled)
+            .unwrap_or(self.rumble_enabled)
+    }
+
+    pub fn set_rumble_enabled(&mut self, enabled: bool) {
+        if let Some(id) = self.active_game_id.as_deref() {
+            if let Some(profile) = self.game_profiles.get_mut(id) {
+                profile.rumble_enabled = Some(enabled);
+                return;
+            }
+        }
+        self.rumble_enabled = enabled;
+    }
+
+    pub fn effective_rumble_intensity(&self) -> f32 {
+        let raw = self
+            .active_game_profile()
+            .and_then(|p| p.rumble_intensity)
+            .unwrap_or(self.rumble_intensity);
+        if raw.is_finite() {
+            raw.clamp(0.0, 1.0)
+        } else {
+            default_rumble_intensity()
+        }
+    }
+
+    pub fn set_rumble_intensity(&mut self, intensity: f32) {
+        let clean = if intensity.is_finite() {
+            intensity.clamp(0.0, 1.0)
+        } else {
+            default_rumble_intensity()
+        };
+        if let Some(id) = self.active_game_id.as_deref() {
+            if let Some(profile) = self.game_profiles.get_mut(id) {
+                profile.rumble_intensity = Some(clean);
+                return;
+            }
+        }
+        self.rumble_intensity = clean;
+    }
+
+    /// Rounded deadzone percentage (`0..=50`) reflecting the active effective deadzone.
+    pub fn effective_deadzone_percent(&self) -> u8 {
+        (self.effective_deadzone() * 100.0)
+            .round()
+            .clamp(0.0, 50.0) as u8
+    }
+
+    /// Set deadzone from the controller studio's 5%..=25% stepper.
+    pub fn set_deadzone_percent(&mut self, percent: u8) {
+        let clamped = percent.clamp(5, 25);
+        self.set_deadzone(f32::from(clamped) / 100.0);
+    }
+
+    /// Update octagonal gate mode in the active per-game profile when enabled,
+    /// otherwise in global `input.toml`.
+    pub fn set_octagonal_gate(&mut self, enabled: bool) {
+        if let Some(id) = self.active_game_id.as_deref() {
+            if let Some(profile) = self.game_profiles.get_mut(id) {
+                profile.octagonal_gate = Some(enabled);
+                return;
+            }
+        }
+        self.octagonal_gate = enabled;
+    }
+
     /// Update deadzone in the active per-game profile when enabled, otherwise
     /// in global `input.toml`.
     pub fn set_deadzone(&mut self, deadzone: f32) {
@@ -1033,6 +1225,11 @@ impl InputConfig {
                     };
                     config.right_stick = config.right_stick.sanitized();
                     config.mouse_routing = config.mouse_routing.sanitized();
+                    config.rumble_intensity = if config.rumble_intensity.is_finite() {
+                        config.rumble_intensity.clamp(0.0, 1.0)
+                    } else {
+                        default_rumble_intensity()
+                    };
                     config.game_profiles = config
                         .game_profiles
                         .into_iter()
@@ -1224,6 +1421,84 @@ impl InputConfig {
         self.gamepad.remove(&target);
     }
 
+    /// Interactive keyboard remap with conflict swapping: if `new_key` is
+    /// already bound to another N64 button, that button receives `target`'s
+    /// previous key instead of becoming silently unbound. Returns the swapped
+    /// button when a conflict swap took place.
+    pub fn remap_key_swap(&mut self, target: N64Button, new_key: KeyCode) -> Option<N64Button> {
+        let effective = self.effective_keyboard().into_owned();
+        let prev_key = effective.get(&target).copied();
+        let conflict = effective
+            .iter()
+            .find_map(|(&btn, &key)| (btn != target && key == new_key).then_some(btn));
+        self.bind_key(BindTarget::Button(target), new_key);
+        if let (Some(other), Some(old)) = (conflict, prev_key) {
+            if old != new_key {
+                self.bind_key(BindTarget::Button(other), old);
+            }
+        }
+        conflict
+    }
+
+    /// Interactive gamepad remap with conflict swapping: if `new_button` is
+    /// already bound to another N64 button, that button receives `target`'s
+    /// previous gamepad button instead of becoming silently unbound. Returns
+    /// the swapped button when a conflict swap took place.
+    pub fn remap_pad_swap(
+        &mut self,
+        target: N64Button,
+        new_button: gilrs::Button,
+    ) -> Option<N64Button> {
+        let effective = self.effective_gamepad_map_for_port(0).into_owned();
+        let prev_button = effective.get(&target).copied();
+        let conflict = effective
+            .iter()
+            .find_map(|(&btn, &pad)| (btn != target && pad == new_button).then_some(btn));
+        self.bind_pad(target, new_button);
+        if let (Some(other), Some(old)) = (conflict, prev_button) {
+            if old != new_button {
+                self.bind_pad(other, old);
+            }
+        }
+        conflict
+    }
+
+    /// Activate `rom_sha256` and return its persisted per-game profile if one exists.
+    pub fn load_game_profile_for_rom(&mut self, rom_sha256: &str) -> Option<&GameInputProfile> {
+        self.set_active_game(Some(rom_sha256.to_owned()));
+        self.active_game_profile()
+    }
+
+    /// Ensure a per-game profile exists for `rom_sha256` and persist `input.toml`.
+    pub fn save_game_profile_for_rom(&mut self, rom_sha256: &str) -> bool {
+        self.set_active_game(Some(rom_sha256.to_owned()));
+        if self.enable_active_game_profile().is_none() {
+            return false;
+        }
+        self.try_save()
+    }
+
+    /// Short ASCII display label for `button`'s active binding in the
+    /// Controllers & Paks studio panel.
+    pub fn binding_label_for_button(&self, button: N64Button, prefer_gamepad: bool) -> String {
+        if prefer_gamepad {
+            if let Some(&pad) = self.effective_gamepad_map_for_port(0).get(&button) {
+                return format_pad_button_label(pad).to_owned();
+            }
+            return match button {
+                N64Button::CUp => "R-Stick Up".to_owned(),
+                N64Button::CDown => "R-Stick Down".to_owned(),
+                N64Button::CLeft => "R-Stick Left".to_owned(),
+                N64Button::CRight => "R-Stick Right".to_owned(),
+                _ => "--".to_owned(),
+            };
+        }
+        self.effective_keyboard()
+            .get(&button)
+            .map(|&code| format_key_code_label(code))
+            .unwrap_or_else(|| "--".to_owned())
+    }
+
     /// Restore shipped defaults cleanly without destroying unrelated ROMs'
     /// per-game profiles or changing persistence authority.
     ///
@@ -1249,6 +1524,62 @@ impl InputConfig {
             game_profiles,
             ..Self::default()
         };
+    }
+}
+
+/// Human-readable neutral ASCII label for a physical gamepad button.
+pub fn format_pad_button_label(button: gilrs::Button) -> &'static str {
+    match button {
+        gilrs::Button::South => "South",
+        gilrs::Button::East => "East",
+        gilrs::Button::West => "West",
+        gilrs::Button::North => "North",
+        gilrs::Button::C => "C",
+        gilrs::Button::Z => "Z",
+        gilrs::Button::LeftTrigger => "L1",
+        gilrs::Button::LeftTrigger2 => "L2",
+        gilrs::Button::RightTrigger => "R1",
+        gilrs::Button::RightTrigger2 => "R2",
+        gilrs::Button::Select => "Select",
+        gilrs::Button::Start => "Start",
+        gilrs::Button::Mode => "Home",
+        gilrs::Button::LeftThumb => "L3",
+        gilrs::Button::RightThumb => "R3",
+        gilrs::Button::DPadUp => "D-Up",
+        gilrs::Button::DPadDown => "D-Down",
+        gilrs::Button::DPadLeft => "D-Left",
+        gilrs::Button::DPadRight => "D-Right",
+        gilrs::Button::Unknown => "Btn",
+    }
+}
+
+/// Human-readable neutral ASCII label for a keyboard `KeyCode`.
+pub fn format_key_code_label(code: KeyCode) -> String {
+    match code {
+        KeyCode::ShiftLeft => "L-Shift".to_owned(),
+        KeyCode::ShiftRight => "R-Shift".to_owned(),
+        KeyCode::ControlLeft => "L-Ctrl".to_owned(),
+        KeyCode::ControlRight => "R-Ctrl".to_owned(),
+        KeyCode::AltLeft => "L-Alt".to_owned(),
+        KeyCode::AltRight => "R-Alt".to_owned(),
+        KeyCode::Enter => "Enter".to_owned(),
+        KeyCode::Space => "Space".to_owned(),
+        KeyCode::Tab => "Tab".to_owned(),
+        KeyCode::Backspace => "Bksp".to_owned(),
+        KeyCode::ArrowUp => "Up".to_owned(),
+        KeyCode::ArrowDown => "Down".to_owned(),
+        KeyCode::ArrowLeft => "Left".to_owned(),
+        KeyCode::ArrowRight => "Right".to_owned(),
+        other => {
+            let dbg = format!("{other:?}");
+            if let Some(ch) = dbg.strip_prefix("Key") {
+                ch.to_owned()
+            } else if let Some(d) = dbg.strip_prefix("Digit") {
+                d.to_owned()
+            } else {
+                dbg
+            }
+        }
     }
 }
 
@@ -2085,5 +2416,85 @@ mod tests {
         loaded_bound.unbind_key(BindTarget::Button(N64Button::A));
         assert!(shortcut_unbound(&loaded_bound, KeyCode::F12));
         assert_eq!(loaded_bound.effective_screenshot_key(), Some(KeyCode::F12));
+    }
+
+    #[test]
+    fn remap_swap_exchanges_conflicting_bindings_in_global_and_per_game_profiles() {
+        let mut cfg = InputConfig::default();
+        // Default keyboard: A=KeyX, B=KeyZ. Swapping A -> KeyZ puts KeyX on B.
+        assert_eq!(cfg.remap_key_swap(N64Button::A, KeyCode::KeyZ), Some(N64Button::B));
+        assert_eq!(cfg.button_for_key(KeyCode::KeyZ), Some(BTN_A));
+        assert_eq!(cfg.button_for_key(KeyCode::KeyX), Some(BTN_B));
+
+        // Default gamepad: A=South, B=West. Swapping A -> West puts South on B.
+        assert_eq!(
+            cfg.remap_pad_swap(N64Button::A, gilrs::Button::West),
+            Some(N64Button::B)
+        );
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::A),
+            Some(&gilrs::Button::West)
+        );
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::B),
+            Some(&gilrs::Button::South)
+        );
+
+        // Per-game profile swap leaves global map untouched.
+        let rom_sha = "c".repeat(64);
+        cfg.set_active_game(Some(rom_sha));
+        cfg.enable_active_game_profile();
+        assert_eq!(
+            cfg.remap_pad_swap(N64Button::A, gilrs::Button::South),
+            Some(N64Button::B)
+        );
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::A),
+            Some(&gilrs::Button::South)
+        );
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::B),
+            Some(&gilrs::Button::West)
+        );
+        // Global map still holds the global swap.
+        assert_eq!(cfg.gamepad.get(&N64Button::A), Some(&gilrs::Button::West));
+    }
+
+    #[test]
+    fn rumble_and_preset_settings_persist_per_game_and_sanitize_nan() {
+        let dir = tempfile::tempdir().unwrap();
+        let rom_sha = "d".repeat(64);
+        let mut cfg = InputConfig::load_in(Some(dir.path()));
+        cfg.set_rumble_enabled(false);
+        cfg.set_rumble_intensity(0.65);
+        cfg.set_deadzone_percent(18);
+        cfg.set_controller_preset(fn64_ui::couch::ControllerPreset::ClassicSixButton);
+        cfg.save();
+
+        let mut loaded = InputConfig::load_in(Some(dir.path()));
+        assert!(!loaded.effective_rumble_enabled());
+        assert!((loaded.effective_rumble_intensity() - 0.65).abs() < 1e-6);
+        assert_eq!(loaded.effective_deadzone_percent(), 18);
+        assert_eq!(
+            loaded.effective_controller_preset(),
+            fn64_ui::couch::ControllerPreset::ClassicSixButton
+        );
+
+        // Per-game override persists cleanly for ROM hash without mutating global.
+        loaded.set_active_game(Some(rom_sha.clone()));
+        loaded.enable_active_game_profile();
+        loaded.set_rumble_enabled(true);
+        loaded.set_rumble_intensity(f32::NAN);
+        assert!((loaded.effective_rumble_intensity() - 1.0).abs() < 1e-6);
+        loaded.set_rumble_intensity(0.4);
+        assert!(loaded.save_game_profile_for_rom(&rom_sha));
+
+        let mut reloaded = InputConfig::load_in(Some(dir.path()));
+        assert!(!reloaded.effective_rumble_enabled());
+        assert!(reloaded.load_game_profile_for_rom(&rom_sha).is_some());
+        assert!(reloaded.effective_rumble_enabled());
+        assert!((reloaded.effective_rumble_intensity() - 0.4).abs() < 1e-6);
+        // The screenshot_key remains untouched.
+        assert_eq!(reloaded.effective_screenshot_key(), Some(KeyCode::F12));
     }
 }

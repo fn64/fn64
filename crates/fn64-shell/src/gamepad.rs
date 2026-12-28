@@ -16,20 +16,333 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+use fn64_ui::couch::{ControllerFamily, RemapListeningState};
 use fn64_ui::GamepadNavEvent;
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 use gilrs::{Axis, Button, Event, EventType, GamepadId, Gilrs};
+use winit::keyboard::KeyCode;
 
 use crate::input_map::{
     InputConfig, N64Button, RightStickConfig, BTN_CDOWN, BTN_CLEFT, BTN_CRIGHT, BTN_CUP, BTN_START,
-    STICK_FULL,
 };
+use crate::input_presets::preset_for_family;
 
 /// Default right-stick deflection past which a C-button registers.
 const C_STICK_THRESHOLD: f32 = 0.5;
 
 /// Duration of a manual host rumble test pulse triggered from the Accessories UI.
 pub const RUMBLE_TEST_DURATION: Duration = Duration::from_millis(350);
+
+/// Timeout window for interactive button remap capture (lets every gamepad
+/// button — including East/B — be rebound without accidentally cancelling).
+pub const REMAP_CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Nominal host force-feedback actuator magnitudes at 100% intensity.
+pub const RUMBLE_STRONG_BASE: u16 = 45_000;
+pub const RUMBLE_WEAK_BASE: u16 = 30_000;
+
+/// Host haptic rumble policy: master enable switch + `0.0..=1.0` intensity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RumblePolicy {
+    pub enabled: bool,
+    pub intensity: f32,
+}
+
+impl Default for RumblePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            intensity: 1.0,
+        }
+    }
+}
+
+impl RumblePolicy {
+    pub fn from_config(config: &InputConfig) -> Self {
+        Self {
+            enabled: config.effective_rumble_enabled(),
+            intensity: config.effective_rumble_intensity(),
+        }
+        .sanitized()
+    }
+
+    pub fn sanitized(self) -> Self {
+        let intensity = if self.intensity.is_finite() {
+            self.intensity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        Self {
+            enabled: self.enabled,
+            intensity,
+        }
+    }
+
+    /// Scaled `(strong, weak)` force-feedback magnitudes, or `(0, 0)` when muted.
+    pub fn scaled_magnitudes(self) -> (u16, u16) {
+        let clean = self.sanitized();
+        if !clean.enabled || clean.intensity <= 0.0 {
+            return (0, 0);
+        }
+        let strong = (f32::from(RUMBLE_STRONG_BASE) * clean.intensity)
+            .round()
+            .clamp(0.0, f32::from(u16::MAX)) as u16;
+        let weak = (f32::from(RUMBLE_WEAK_BASE) * clean.intensity)
+            .round()
+            .clamp(0.0, f32::from(u16::MAX)) as u16;
+        (strong, weak)
+    }
+}
+
+/// Pure resolved host force-feedback dispatch plan computed from guest motor
+/// state, manual test pulses, and [`RumblePolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RumbleDispatchPlan {
+    pub active_mask: u8,
+    pub strong_magnitude: u16,
+    pub weak_magnitude: u16,
+}
+
+/// Combine guest Rumble Pak motor bits (`0..4`), manual host test bits
+/// (`0..4`), and [`RumblePolicy`] into an exact host actuator dispatch plan.
+pub fn evaluate_rumble_dispatch(
+    policy: RumblePolicy,
+    guest_mask: u8,
+    test_mask: u8,
+) -> RumbleDispatchPlan {
+    let (strong_magnitude, weak_magnitude) = policy.scaled_magnitudes();
+    if strong_magnitude == 0 && weak_magnitude == 0 {
+        return RumbleDispatchPlan {
+            active_mask: 0,
+            strong_magnitude: 0,
+            weak_magnitude: 0,
+        };
+    }
+    RumbleDispatchPlan {
+        active_mask: (guest_mask | test_mask) & 0x0F,
+        strong_magnitude,
+        weak_magnitude,
+    }
+}
+
+/// Input device mode active when interactive button remapping begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemapInputMode {
+    KeyboardMouse,
+    Gamepad,
+}
+
+/// Outcome recorded when an interactive remap capture completes or exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemapCaptureOutcome {
+    BoundKey {
+        button: N64Button,
+        code: KeyCode,
+        swapped_with: Option<N64Button>,
+    },
+    BoundPad {
+        button: N64Button,
+        pad_button: Button,
+        swapped_with: Option<N64Button>,
+    },
+    Cancelled {
+        button: N64Button,
+    },
+    TimedOut {
+        button: N64Button,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveRemap {
+    button: N64Button,
+    mode: RemapInputMode,
+    deadline: Instant,
+}
+
+/// Interactive button remapper matching `window::RemapCaptureHook`
+/// surface (`is_listening`, `on_key_press`, `on_pad_press`, `poll`).
+///
+/// Cancel contract:
+/// - In [`RemapInputMode::KeyboardMouse`], `Escape` cancels cleanly; reserved
+///   shell keys (`F1`, `F2`, `F3`, `F11`) are ignored; any other key binds
+///   with conflict swapping via [`InputConfig::remap_key_swap`].
+/// - In [`RemapInputMode::Gamepad`], **every** gamepad button — including
+///   `Button::East` (`B`) — can be bound cleanly via
+///   [`InputConfig::remap_pad_swap`] without accidentally cancelling; cancel
+///   occurs via explicit [`Self::cancel`] or the 5-second countdown expiring.
+#[derive(Debug, Default)]
+pub struct InteractiveRemapCapture {
+    active: Option<ActiveRemap>,
+    last_outcome: Option<RemapCaptureOutcome>,
+}
+
+impl InteractiveRemapCapture {
+    pub const fn new() -> Self {
+        Self {
+            active: None,
+            last_outcome: None,
+        }
+    }
+
+    pub fn begin(&mut self, button: N64Button, mode: RemapInputMode, now: Instant) {
+        self.last_outcome = None;
+        self.active = Some(ActiveRemap {
+            button,
+            mode,
+            deadline: now + REMAP_CAPTURE_TIMEOUT,
+        });
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        let Some(active) = self.active.take() else {
+            return false;
+        };
+        self.last_outcome = Some(RemapCaptureOutcome::Cancelled {
+            button: active.button,
+        });
+        true
+    }
+
+    pub fn is_listening(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn listening_state(&self, now: Instant) -> Option<RemapListeningState> {
+        let active = self.active?;
+        let remaining = active.deadline.saturating_duration_since(now);
+        let secs = remaining.as_secs().min(u8::MAX as u64) as u8;
+        let display_secs = if remaining > Duration::ZERO {
+            secs.max(1)
+        } else {
+            0
+        };
+        Some(RemapListeningState {
+            button: active.button.to_ui(),
+            remaining_secs: display_secs,
+        })
+    }
+
+    pub fn take_outcome(&mut self) -> Option<RemapCaptureOutcome> {
+        self.last_outcome.take()
+    }
+
+    /// Intercept a keyboard press while listening. Returns `true` when the
+    /// keystroke was consumed by the active remap capture.
+    pub fn on_key_press(&mut self, config: &mut InputConfig, code: KeyCode) -> bool {
+        let Some(active) = self.active else {
+            return false;
+        };
+        if code == KeyCode::Escape {
+            self.active = None;
+            self.last_outcome = Some(RemapCaptureOutcome::Cancelled {
+                button: active.button,
+            });
+            return true;
+        }
+        if active.mode != RemapInputMode::KeyboardMouse {
+            return false;
+        }
+        if matches!(code, KeyCode::F1 | KeyCode::F2 | KeyCode::F3 | KeyCode::F11) {
+            return true;
+        }
+        let swapped_with = config.remap_key_swap(active.button, code);
+        config.save();
+        self.active = None;
+        self.last_outcome = Some(RemapCaptureOutcome::BoundKey {
+            button: active.button,
+            code,
+            swapped_with,
+        });
+        true
+    }
+
+    /// Intercept a gamepad button press while listening. Binds every button —
+    /// including `Button::East` (`B`) — cleanly with conflict swapping.
+    pub fn on_pad_press(&mut self, config: &mut InputConfig, button: Button) -> bool {
+        let Some(active) = self.active else {
+            return false;
+        };
+        if active.mode != RemapInputMode::Gamepad {
+            return false;
+        }
+        if button == Button::Unknown {
+            return true;
+        }
+        let swapped_with = config.remap_pad_swap(active.button, button);
+        config.save();
+        self.active = None;
+        self.last_outcome = Some(RemapCaptureOutcome::BoundPad {
+            button: active.button,
+            pad_button: button,
+            swapped_with,
+        });
+        true
+    }
+
+    /// Advance the 5-second remap countdown. Returns `true` if listening
+    /// expired on this tick so the caller can refresh UI state.
+    pub fn poll(&mut self, now: Instant) -> bool {
+        let Some(active) = self.active else {
+            return false;
+        };
+        if now >= active.deadline {
+            self.active = None;
+            self.last_outcome = Some(RemapCaptureOutcome::TimedOut {
+                button: active.button,
+            });
+            return true;
+        }
+        false
+    }
+
+    pub fn active_mode(&self) -> Option<RemapInputMode> {
+        self.active.map(|a| a.mode)
+    }
+}
+
+/// Stable reconnect fingerprint derived from a gamepad's HID UUID and name
+/// so mid-session unplug/replug reattaches to the original player port even
+/// when the host OS assigns a new `GamepadId`.
+pub fn device_reconnect_key(uuid: [u8; 16], name: &str) -> Option<u64> {
+    if uuid == [0; 16] && name.trim().is_empty() {
+        return None;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in uuid {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(hash)
+}
+
+/// Detect the neutral [`ControllerFamily`] from HID GUID vendor/product bytes
+/// and structural layout without relying on vendor trademark strings.
+pub fn detect_controller_family(
+    uuid: [u8; 16],
+    map_name: Option<&str>,
+    has_button: impl Fn(Button) -> bool,
+) -> ControllerFamily {
+    let vid = u16::from_le_bytes([uuid[4], uuid[5]]);
+    let pid = u16::from_le_bytes([uuid[8], uuid[9]]);
+    let layout = Layout::detect(map_name, has_button);
+    if (vid == 0x057E && pid == 0x2019) || matches!(layout, Layout::N64 | Layout::DigitalC) {
+        return ControllerFamily::ClassicSixButton;
+    }
+    match vid {
+        0x054C => ControllerFamily::ShapeButtons,
+        0x045E => ControllerFamily::StandardAbxy,
+        0x057E => ControllerFamily::InvertedAbxy,
+        0x0000 => ControllerFamily::Generic,
+        _ => ControllerFamily::StandardAbxy,
+    }
+}
 
 pub mod calibration;
 pub mod database;
@@ -301,11 +614,6 @@ fn mapped_buttons(
     bits
 }
 
-/// Normalized 45° diagonal notch coordinate on the N64 octagonal gate:
-/// `68 / 80 = 0.85`, so vertices sit at `(±1, 0)`, `(0, ±1)`, and `(±0.85, ±0.85)`
-/// joined by straight edges (`0.85 * hi + 0.15 * lo = 0.85`).
-const OCTAGON_DIAG_NOTCH: f32 = fn64_ui::input_visualizer::N64_OCTAGON_DIAGONAL_RATIO;
-
 /// Hold duration for Start+Select chord to toggle the settings overlay without
 /// touching a keyboard.
 const OVERLAY_CHORD_HOLD: Duration = Duration::from_secs(1);
@@ -319,11 +627,16 @@ const NAV_STICK_OFF: f32 = 0.35;
 ///
 /// Tracks whether each slot has received real user input so a phantom/virtual
 /// device that happened to enumerate first into slot 0 yields P1 to the first
-/// real controller the player picks up and presses.
+/// real controller the player picks up and presses, AND remembers disconnected
+/// device fingerprints per port so mid-session hotplug/reconnect reattaches
+/// automatically to the player's original port without restarting the game or
+/// dropping an online room.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortSlots<Id: Copy + Eq> {
     slots: [Option<Id>; 4],
     slot_used: [bool; 4],
+    slot_keys: [Option<u64>; 4],
+    remembered_keys: [Option<u64>; 4],
 }
 
 impl<Id: Copy + Eq> Default for PortSlots<Id> {
@@ -331,18 +644,53 @@ impl<Id: Copy + Eq> Default for PortSlots<Id> {
         Self {
             slots: [None; 4],
             slot_used: [false; 4],
+            slot_keys: [None; 4],
+            remembered_keys: [None; 4],
         }
     }
 }
 
 impl<Id: Copy + Eq> PortSlots<Id> {
     pub fn assign(&mut self, id: Id) -> Option<usize> {
+        self.assign_with_key(id, None)
+    }
+
+    /// Assign `id` to a player port, automatically reattaching to its previous
+    /// port when `reconnect_key` matches a recently disconnected occupant.
+    pub fn assign_with_key(&mut self, id: Id, reconnect_key: Option<u64>) -> Option<usize> {
         if let Some(existing) = self.port_of(id) {
+            if reconnect_key.is_some() {
+                self.slot_keys[existing] = reconnect_key;
+            }
             return Some(existing);
         }
-        for (port, slot) in self.slots.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(id);
+        // 1. Reattach directly to the controller's remembered port if free.
+        if let Some(key) = reconnect_key {
+            for port in 0..4 {
+                if self.slots[port].is_none() && self.remembered_keys[port] == Some(key) {
+                    self.slots[port] = Some(id);
+                    self.slot_keys[port] = Some(key);
+                    self.remembered_keys[port] = None;
+                    self.slot_used[port] = true;
+                    return Some(port);
+                }
+            }
+        }
+        // 2. Prefer an empty port that is not reserved for another disconnected pad.
+        for port in 0..4 {
+            if self.slots[port].is_none() && self.remembered_keys[port].is_none() {
+                self.slots[port] = Some(id);
+                self.slot_keys[port] = reconnect_key;
+                self.slot_used[port] = false;
+                return Some(port);
+            }
+        }
+        // 3. Fall back to any empty port if all remaining empty ports hold old reservations.
+        for port in 0..4 {
+            if self.slots[port].is_none() {
+                self.slots[port] = Some(id);
+                self.slot_keys[port] = reconnect_key;
+                self.remembered_keys[port] = None;
                 self.slot_used[port] = false;
                 return Some(port);
             }
@@ -362,9 +710,11 @@ impl<Id: Copy + Eq> PortSlots<Id> {
                 None => return (None, None),
             },
         };
-        if port > 0 && !self.slot_used[0] {
+        if port > 0 && !self.slot_used[0] && self.remembered_keys[0].is_none() {
             self.slots.swap(0, port);
             self.slot_used.swap(0, port);
+            self.slot_keys.swap(0, port);
+            self.remembered_keys.swap(0, port);
             self.slot_used[0] = true;
             return (Some(0), Some(port));
         }
@@ -377,10 +727,20 @@ impl<Id: Copy + Eq> PortSlots<Id> {
             if *slot == Some(id) {
                 *slot = None;
                 self.slot_used[port] = false;
+                if let Some(key) = self.slot_keys[port].take() {
+                    self.remembered_keys[port] = Some(key);
+                }
                 return Some(port);
             }
         }
         None
+    }
+
+    /// Port currently remembering a disconnected device `key`, if any.
+    pub fn remembered_port_of_key(&self, key: u64) -> Option<usize> {
+        self.remembered_keys
+            .iter()
+            .position(|remembered| *remembered == Some(key))
     }
 
     pub fn port_of(&self, id: Id) -> Option<usize> {
@@ -496,6 +856,11 @@ pub struct Gamepads {
     last_rumble_mask: u8,
     /// Last observed guest 4-bit Rumble Pak motor mask (separate from manual test pulses).
     guest_rumble_mask: u8,
+    /// Host haptic policy (on/off toggle + intensity multiplier).
+    rumble_policy: RumblePolicy,
+    /// Uploaded `(strong, weak)` magnitudes cached per port so intensity changes
+    /// rebuild the infinite-repeat effect cleanly.
+    uploaded_rumble_magnitudes: [(u16, u16); 4],
     /// Active manual host rumble test pulse deadlines per port.
     test_rumble_until: [Option<Instant>; 4],
     /// Per-port right-stick Schmitt-trigger state for C-button hysteresis.
@@ -518,7 +883,8 @@ impl Gamepads {
                     if !pad.is_connected() {
                         continue;
                     }
-                    if let Some(port) = ports.assign(id) {
+                    let key = device_reconnect_key(pad.uuid(), pad.name());
+                    if let Some(port) = ports.assign_with_key(id, key) {
                         names.push(format!("P{}={}", port + 1, pad.name()));
                     }
                 }
@@ -544,11 +910,61 @@ impl Gamepads {
             suppress_p1_until_nav_release: false,
             last_rumble_mask: 0,
             guest_rumble_mask: 0,
+            rumble_policy: RumblePolicy::default(),
+            uploaded_rumble_magnitudes: [(0, 0); 4],
             test_rumble_until: [None; 4],
             right_sticks: std::array::from_fn(|_| Cell::new(RightStickTracker::default())),
             rumble_effects: [None, None, None, None],
             rumble_failed: [false; 4],
         }
+    }
+
+    pub fn rumble_policy(&self) -> RumblePolicy {
+        self.rumble_policy
+    }
+
+    /// Enable or mute host gamepad haptic playback without altering guest N64
+    /// Rumble Pak motor state. Turning haptics off stops active motors at once.
+    pub fn set_rumble_enabled(&mut self, enabled: bool) {
+        if self.rumble_policy.enabled == enabled {
+            return;
+        }
+        self.rumble_policy.enabled = enabled;
+        if !enabled {
+            for effect in &mut self.rumble_effects {
+                if let Some(effect) = effect.as_ref() {
+                    let _ = effect.stop();
+                }
+            }
+            self.last_rumble_mask = 0;
+        }
+    }
+
+    /// Scale host haptic rumble intensity (`0.0..=1.0`). Invalidates cached
+    /// effects when magnitudes change so the next pulse plays at the new level.
+    pub fn set_rumble_intensity(&mut self, intensity: f32) {
+        let next = RumblePolicy {
+            enabled: self.rumble_policy.enabled,
+            intensity,
+        }
+        .sanitized();
+        if next.scaled_magnitudes() != self.rumble_policy.scaled_magnitudes() {
+            for port in 0..4 {
+                if let Some(effect) = self.rumble_effects[port].take() {
+                    let _ = effect.stop();
+                }
+                self.uploaded_rumble_magnitudes[port] = (0, 0);
+            }
+            self.last_rumble_mask = 0;
+        }
+        self.rumble_policy = next;
+    }
+
+    /// Synchronize host haptic enable/intensity settings from [`InputConfig`].
+    pub fn apply_rumble_config(&mut self, config: &InputConfig) {
+        let next = RumblePolicy::from_config(config);
+        self.set_rumble_enabled(next.enabled);
+        self.set_rumble_intensity(next.intensity);
     }
 
     /// Arm post-overlay-close input suppression until UI nav buttons release.
@@ -601,10 +1017,18 @@ impl Gamepads {
                     }
                 }
                 EventType::Connected => {
-                    let name = gilrs.gamepad(id).name().to_string();
-                    match self.ports.assign(id) {
+                    let pad = gilrs.gamepad(id);
+                    let name = pad.name().to_string();
+                    let key = device_reconnect_key(pad.uuid(), &name);
+                    match self.ports.assign_with_key(id, key) {
                         Some(port) => {
+                            if let Some(effect) = self.rumble_effects[port].take() {
+                                let _ = effect.stop();
+                            }
+                            self.uploaded_rumble_magnitudes[port] = (0, 0);
                             self.rumble_failed[port] = false;
+                            self.right_sticks[port].set(RightStickTracker::default());
+                            self.last_rumble_mask &= !(1u8 << port);
                             println!("[fn64-shell] gamepad connected on P{}: {name}", port + 1);
                         }
                         None => {
@@ -620,6 +1044,7 @@ impl Gamepads {
                         if let Some(effect) = self.rumble_effects[port].take() {
                             let _ = effect.stop();
                         }
+                        self.uploaded_rumble_magnitudes[port] = (0, 0);
                         self.rumble_failed[port] = false;
                         self.test_rumble_until[port] = None;
                         self.right_sticks[port].set(RightStickTracker::default());
@@ -701,7 +1126,9 @@ impl Gamepads {
                 }
             }
         }
-        let mask = (self.guest_rumble_mask | test_mask) & 0x0F;
+        let plan = evaluate_rumble_dispatch(self.rumble_policy, self.guest_rumble_mask, test_mask);
+        let mask = plan.active_mask;
+        let target_mags = (plan.strong_magnitude, plan.weak_magnitude);
         if mask == self.last_rumble_mask {
             return;
         }
@@ -728,10 +1155,17 @@ impl Gamepads {
                 if !gilrs.gamepad(id).is_ff_supported() {
                     continue;
                 }
+                if self.uploaded_rumble_magnitudes[port] != target_mags {
+                    if let Some(old) = self.rumble_effects[port].take() {
+                        let _ = old.stop();
+                    }
+                }
                 if self.rumble_effects[port].is_none() && !self.rumble_failed[port] {
                     let built = EffectBuilder::new()
                         .add_effect(BaseEffect {
-                            kind: BaseEffectType::Strong { magnitude: 45_000 },
+                            kind: BaseEffectType::Strong {
+                                magnitude: plan.strong_magnitude,
+                            },
                             scheduling: Replay {
                                 play_for: Ticks::from_ms(1_000),
                                 with_delay: Ticks::from_ms(0),
@@ -740,7 +1174,9 @@ impl Gamepads {
                             ..Default::default()
                         })
                         .add_effect(BaseEffect {
-                            kind: BaseEffectType::Weak { magnitude: 30_000 },
+                            kind: BaseEffectType::Weak {
+                                magnitude: plan.weak_magnitude,
+                            },
                             scheduling: Replay {
                                 play_for: Ticks::from_ms(1_000),
                                 with_delay: Ticks::from_ms(0),
@@ -752,7 +1188,10 @@ impl Gamepads {
                         .gamepads(&[id])
                         .finish(gilrs);
                     match built {
-                        Ok(effect) => self.rumble_effects[port] = Some(effect),
+                        Ok(effect) => {
+                            self.rumble_effects[port] = Some(effect);
+                            self.uploaded_rumble_magnitudes[port] = target_mags;
+                        }
                         Err(err) => {
                             self.rumble_failed[port] = true;
                             eprintln!(
@@ -900,6 +1339,41 @@ impl Gamepads {
         self.p1_pad().map(|p| p.name().to_string())
     }
 
+    /// Detected hardware family of P1's connected gamepad, or
+    /// [`ControllerFamily::Unknown`] when playing on keyboard.
+    pub fn p1_family(&self) -> ControllerFamily {
+        let Some(pad) = self.p1_pad() else {
+            return ControllerFamily::Unknown;
+        };
+        detect_controller_family(pad.uuid(), pad.map_name(), |b| pad.button_code(b).is_some())
+    }
+
+    /// Build a live P1 [`calibration::OwnedLivePadPreview`] snapshot for FTUE
+    /// Step 02 and the Quick Drawer octagonal calibration visualizer.
+    pub fn live_pad_preview(&self, config: &InputConfig) -> calibration::OwnedLivePadPreview {
+        let family = self.p1_family();
+        let connected = self.p1_pad().is_some();
+        let name = self
+            .active_name()
+            .unwrap_or_else(|| family.label().to_owned());
+        let preset = if connected {
+            config.effective_controller_preset()
+        } else {
+            preset_for_family(family)
+        };
+        let raw_stick = self.raw_stick();
+        let (buttons_mask, _, _) = self.resolve(config);
+        calibration::build_owned_live_pad_preview(
+            name,
+            family,
+            connected,
+            preset,
+            raw_stick,
+            buttons_mask,
+            calibration::StickTuning::from_config(config),
+        )
+    }
+
     fn pad_for_port(&self, port: usize) -> Option<gilrs::Gamepad<'_>> {
         let gilrs = self.gilrs.as_ref()?;
         let id = self.ports.get(port)?;
@@ -939,10 +1413,8 @@ fn button_to_ui_nav(button: Button) -> Option<GamepadNavEvent> {
 
 /// Radial deadzone + sensitivity curve + optional N64 octagonal-gate projection.
 ///
-/// Maps circular modern stick inputs `(x, y)` in `[-1, 1]^2` onto N64
-/// `OSContPad` stick coordinates (`±STICK_FULL` at cardinals, `±68` at 45°
-/// diagonals, connected by straight octagonal edges when `octagonal_gate` is
-/// true).
+/// Delegates to [`calibration::scale_n64_stick`] so gameplay and live UI
+/// previews share one exact math implementation.
 pub fn map_n64_stick(
     x: f32,
     y: f32,
@@ -950,43 +1422,15 @@ pub fn map_n64_stick(
     sensitivity: f32,
     octagonal_gate: bool,
 ) -> (i8, i8) {
-    if !x.is_finite() || !y.is_finite() {
-        return (0, 0);
-    }
-    let dz = deadzone.clamp(0.0, 0.9);
-    let mag = (x * x + y * y).sqrt();
-    if mag <= dz || mag == 0.0 {
-        return (0, 0);
-    }
-    let norm_mag = ((mag - dz) / (1.0 - dz)).clamp(0.0, 1.0);
-    let sens = if sensitivity.is_finite() {
-        sensitivity.clamp(0.5, 2.0)
-    } else {
-        1.0
-    };
-    let curved = norm_mag.powf(1.0 / sens);
-    let ux = x / mag;
-    let uy = y / mag;
-
-    let (mx, my) = if octagonal_gate {
-        // Exact 8-vertex octagon joining cardinal vertices (1, 0) and diagonal
-        // notch vertices (d, d) where d = OCTAGON_DIAG_NOTCH (0.85 = 68/80):
-        // along the first-octant edge, d*hi + (1 - d)*lo = d.
-        let ax = ux.abs();
-        let ay = uy.abs();
-        let hi = ax.max(ay);
-        let lo = ax.min(ay);
-        let d = OCTAGON_DIAG_NOTCH;
-        let r_oct = d / (d * hi + (1.0 - d) * lo);
-        let r = curved * r_oct;
-        (ux * r, uy * r)
-    } else {
-        (ux * curved, uy * curved)
-    };
-
-    let full = STICK_FULL as f32;
-    let to_n64 = |v: f32| (v * full).round().clamp(-full, full) as i8;
-    (to_n64(mx), to_n64(my))
+    calibration::scale_n64_stick(
+        x,
+        y,
+        calibration::StickTuning {
+            deadzone,
+            sensitivity,
+            octagonal_gate,
+        },
+    )
 }
 
 /// Radial deadzone + linear circular rescale (legacy compatibility helper).
@@ -997,6 +1441,7 @@ pub fn apply_deadzone(x: f32, y: f32, deadzone: f32) -> (i8, i8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input_map::STICK_FULL;
 
     #[test]
     #[ignore = "physical controller check, read P1 levels with --nocapture"]
@@ -1241,6 +1686,249 @@ mod tests {
         assert_eq!(
             evaluate_rumble_test(p4_failed.host_haptic_support),
             RumbleTestOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn rumble_pak_routing_respects_mute_toggle_and_intensity_scaling() {
+        let full = RumblePolicy {
+            enabled: true,
+            intensity: 1.0,
+        };
+        assert_eq!(
+            evaluate_rumble_dispatch(full, 0b0101, 0b0010),
+            RumbleDispatchPlan {
+                active_mask: 0b0111,
+                strong_magnitude: RUMBLE_STRONG_BASE,
+                weak_magnitude: RUMBLE_WEAK_BASE,
+            }
+        );
+
+        let half = RumblePolicy {
+            enabled: true,
+            intensity: 0.5,
+        };
+        assert_eq!(
+            evaluate_rumble_dispatch(half, 0b0001, 0),
+            RumbleDispatchPlan {
+                active_mask: 0b0001,
+                strong_magnitude: RUMBLE_STRONG_BASE / 2,
+                weak_magnitude: RUMBLE_WEAK_BASE / 2,
+            }
+        );
+
+        // Master mute suppresses host actuators even when guest motor & test are active.
+        let muted = RumblePolicy {
+            enabled: false,
+            intensity: 1.0,
+        };
+        assert_eq!(
+            evaluate_rumble_dispatch(muted, 0b1111, 0b0001),
+            RumbleDispatchPlan {
+                active_mask: 0,
+                strong_magnitude: 0,
+                weak_magnitude: 0,
+            }
+        );
+
+        // Zero intensity also dispatches neutral magnitudes and mask 0.
+        let zero = RumblePolicy {
+            enabled: true,
+            intensity: 0.0,
+        };
+        assert_eq!(
+            evaluate_rumble_dispatch(zero, 0b0011, 0),
+            RumbleDispatchPlan {
+                active_mask: 0,
+                strong_magnitude: 0,
+                weak_magnitude: 0,
+            }
+        );
+
+        // NaN intensity sanitizes cleanly to full 1.0 instead of corrupting actuators.
+        let nan_policy = RumblePolicy {
+            enabled: true,
+            intensity: f32::NAN,
+        };
+        assert_eq!(
+            evaluate_rumble_dispatch(nan_policy, 0b0001, 0),
+            RumbleDispatchPlan {
+                active_mask: 0b0001,
+                strong_magnitude: RUMBLE_STRONG_BASE,
+                weak_magnitude: RUMBLE_WEAK_BASE,
+            }
+        );
+    }
+
+    #[test]
+    fn mid_session_disconnect_and_reconnect_reattaches_to_original_port() {
+        let key_p1 = device_reconnect_key([1; 16], "Pad One");
+        let key_p2 = device_reconnect_key([2; 16], "Pad Two");
+        let key_p3 = device_reconnect_key([3; 16], "Pad Three");
+        let key_new = device_reconnect_key([9; 16], "Guest Pad");
+
+        let mut slots = PortSlots::<u32>::default();
+        assert_eq!(slots.assign_with_key(100, key_p1), Some(0));
+        assert_eq!(slots.assign_with_key(200, key_p2), Some(1));
+        assert_eq!(slots.assign_with_key(300, key_p3), Some(2));
+        slots.note_input(100);
+        slots.note_input(200);
+        slots.note_input(300);
+
+        // Both P1 and P2 disconnect mid-match (e.g. wireless sleep).
+        assert_eq!(slots.remove(100), Some(0));
+        assert_eq!(slots.remove(200), Some(1));
+        assert_eq!(slots.remembered_port_of_key(key_p1.unwrap()), Some(0));
+        assert_eq!(slots.remembered_port_of_key(key_p2.unwrap()), Some(1));
+        // P3 stays undisturbed on port 2.
+        assert_eq!(slots.get(2), Some(300));
+
+        // P2 reconnects FIRST with a brand-new OS id (201): it MUST snap back
+        // to Port 2 (index 1) rather than stealing Port 1 (index 0).
+        assert_eq!(slots.assign_with_key(201, key_p2), Some(1));
+        assert_eq!(slots.get(0), None);
+        assert_eq!(slots.get(1), Some(201));
+
+        // A brand-new guest pad connects while P1 is still away: prefers unreserved Port 4 (index 3).
+        assert_eq!(slots.assign_with_key(400, key_new), Some(3));
+        assert_eq!(slots.get(3), Some(400));
+
+        // P1 reconnects with a brand-new OS id (101): snaps directly back to Port 1 (index 0).
+        assert_eq!(slots.assign_with_key(101, key_p1), Some(0));
+        assert_eq!(slots.get(0), Some(101));
+        assert_eq!(slots.get(1), Some(201));
+        assert_eq!(slots.get(2), Some(300));
+        assert_eq!(slots.get(3), Some(400));
+    }
+
+    #[test]
+    fn p2_input_does_not_steal_p1_port_while_remembered_p1_is_absent() {
+        let key_p1 = device_reconnect_key([0x11; 16], "Primary Pad");
+        let key_p2 = device_reconnect_key([0x22; 16], "Secondary Pad");
+
+        let mut slots = PortSlots::<u32>::default();
+        assert_eq!(slots.assign_with_key(10, key_p1), Some(0));
+        assert_eq!(slots.assign_with_key(20, key_p2), Some(1));
+        assert_eq!(slots.note_input(10), (Some(0), None));
+        assert_eq!(slots.note_input(20), (Some(1), None));
+
+        // P1 unplugs / sleeps mid-session.
+        assert_eq!(slots.remove(10), Some(0));
+        assert_eq!(slots.get(0), None);
+        assert_eq!(slots.remembered_port_of_key(key_p1.unwrap()), Some(0));
+
+        // P2 presses buttons while P1 is away: P2 MUST stay on port 1 and never steal port 0.
+        assert_eq!(slots.note_input(20), (Some(1), None));
+        assert_eq!(slots.get(0), None);
+        assert_eq!(slots.get(1), Some(20));
+
+        // When P1 reconnects with a new OS id (11), P1 returns to port 0 and P2 stays on port 1.
+        assert_eq!(slots.assign_with_key(11, key_p1), Some(0));
+        assert_eq!(slots.get(0), Some(11));
+        assert_eq!(slots.get(1), Some(20));
+    }
+
+    #[test]
+    fn interactive_remap_capture_swaps_conflicts_allows_binding_east_and_times_out() {
+        let mut cfg = InputConfig {
+            persist: false,
+            ..InputConfig::default()
+        };
+        let mut capture = InteractiveRemapCapture::new();
+        let t0 = Instant::now();
+
+        // Keyboard capture: stray gamepad presses are ignored; Escape cancels cleanly.
+        capture.begin(N64Button::A, RemapInputMode::KeyboardMouse, t0);
+        assert!(capture.is_listening());
+        assert!(!capture.on_pad_press(&mut cfg, Button::East));
+        assert!(capture.is_listening());
+        assert_eq!(
+            capture.listening_state(t0 + Duration::from_secs(1)),
+            Some(RemapListeningState {
+                button: fn64_ui::N64Button::A,
+                remaining_secs: 4,
+            })
+        );
+        assert!(capture.on_key_press(&mut cfg, KeyCode::Escape));
+        assert!(!capture.is_listening());
+        assert_eq!(
+            capture.take_outcome(),
+            Some(RemapCaptureOutcome::Cancelled {
+                button: N64Button::A
+            })
+        );
+
+        // Keyboard capture: pressing an already-bound key (KeyZ = B) cleanly swaps A and B.
+        capture.begin(N64Button::A, RemapInputMode::KeyboardMouse, t0);
+        assert!(capture.on_key_press(&mut cfg, KeyCode::KeyZ));
+        assert!(!capture.is_listening());
+        assert_eq!(
+            capture.take_outcome(),
+            Some(RemapCaptureOutcome::BoundKey {
+                button: N64Button::A,
+                code: KeyCode::KeyZ,
+                swapped_with: Some(N64Button::B),
+            })
+        );
+        assert_eq!(cfg.button_for_key(KeyCode::KeyZ), Some(crate::input_map::BTN_A));
+        assert_eq!(cfg.button_for_key(KeyCode::KeyX), Some(crate::input_map::BTN_B));
+
+        // Gamepad capture: stray keyboard keys (except Escape) are ignored, while
+        // pressing Button::East (B) binds cleanly instead of cancelling!
+        capture.begin(N64Button::Z, RemapInputMode::Gamepad, t0);
+        assert!(!capture.on_key_press(&mut cfg, KeyCode::KeyQ));
+        assert!(capture.is_listening());
+        assert!(capture.on_pad_press(&mut cfg, Button::East));
+        assert!(!capture.is_listening());
+        assert_eq!(
+            capture.take_outcome(),
+            Some(RemapCaptureOutcome::BoundPad {
+                button: N64Button::Z,
+                pad_button: Button::East,
+                swapped_with: None,
+            })
+        );
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::Z),
+            Some(&Button::East)
+        );
+
+        // Gamepad capture: 5-second timeout exits cleanly without mutating bindings.
+        capture.begin(N64Button::L, RemapInputMode::Gamepad, t0);
+        assert!(!capture.poll(t0 + Duration::from_secs(4)));
+        assert!(capture.is_listening());
+        assert!(capture.poll(t0 + REMAP_CAPTURE_TIMEOUT));
+        assert!(!capture.is_listening());
+        assert_eq!(
+            capture.take_outcome(),
+            Some(RemapCaptureOutcome::TimedOut {
+                button: N64Button::L
+            })
+        );
+    }
+
+    #[test]
+    fn controller_family_detection_classifies_usb_vids_and_six_button_layout() {
+        let mut classic_guid = [0u8; 16];
+        classic_guid[4..6].copy_from_slice(&0x057Eu16.to_le_bytes());
+        classic_guid[8..10].copy_from_slice(&0x2019u16.to_le_bytes());
+        assert_eq!(
+            detect_controller_family(classic_guid, None, |_| true),
+            ControllerFamily::ClassicSixButton
+        );
+
+        let mut shape_guid = [0u8; 16];
+        shape_guid[4..6].copy_from_slice(&0x054Cu16.to_le_bytes());
+        assert_eq!(
+            detect_controller_family(shape_guid, None, |_| true),
+            ControllerFamily::ShapeButtons
+        );
+
+        let mut abxy_guid = [0u8; 16];
+        abxy_guid[4..6].copy_from_slice(&0x045Eu16.to_le_bytes());
+        assert_eq!(
+            detect_controller_family(abxy_guid, None, |_| true),
+            ControllerFamily::StandardAbxy
         );
     }
 }
