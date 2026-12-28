@@ -731,8 +731,9 @@ presentation only; guest audio timing is unaffected.
 
 ### Entering a room
 
-The relay issues a code of six characters and a host secret. A private room also requires a join key
-and generates a client-side 256-bit E2EE secret in the link fragment (never sent to the relay):
+The relay issues a code of six characters and a host secret. Hosts default strictly to **Private**
+(`private: true`, `public_listing: None`): a private room requires a join key and generates a
+client-side 256-bit E2EE secret in the link fragment (never sent to the relay):
 `fn64://room/<CODE>?key=<KEY>&relay=<URL>#key=<64-hex>`. The Join field accepts a code or a
 link. Creating a room is capped at 30 per ten minutes per IP bucket (`429`), and relays with
 `CREATE_POW_BITS > 0` (16 bits on the public Worker) return `428` so `WsRelayTransport` silently
@@ -742,6 +743,37 @@ UI). A second connection as host without the host secret gets `403`, banned peer
 ten minutes get `429`. `infra/fn64-relay/README.md` lists the relay's requests, limits, and the
 Cloudflare WAF rate-limiting (`relay.fn64.app/room*`) + billing usage-alert operations runbook.
 `wss://` connections use rustls and the system's root certificates.
+
+### Hash-matched public room directory (`LOBBY`)
+
+Hosts may explicitly opt a non-private room (`RoomTarget::Create { private: false, public_listing: Some(meta) }`)
+into the relay's bounded `LOBBY` directory (`PublicLobby` Durable Object on Cloudflare Workers,
+mirrored by `fn64-relay-local`):
+
+- **Hash-only privacy guarantee:** public directory records carry ONLY `room_code`, `rom_sha256`
+  (64 lowercase hex characters), `protocol_version` (`SIMULATION_PROTOCOL_VERSION`),
+  `room_protocol_version` (`ROOM_PROTOCOL_VERSION`), sanitized `region` (<= 16 printable ASCII
+  chars), `seats_filled`, `seats_max`, `cold_aot_ready`, `voice_enabled`, sanitized `host_name`
+  (<= 24 printable chars with control and bidi-override characters stripped), `created_at_ms`, and
+  `updated_at_ms`. Unknown JSON fields are rejected fail-closed (`400`). **Zero game titles, box
+  art, ROM bytes, host secrets, or client IP addresses ever touch or leave the relay.**
+- **Local library hash matching:** guests query `GET /lobby` (with optional `?rom_sha256=`,
+  `?protocol_version=`, `?room_protocol_version=`, and `?region=` filters) via
+  `fn64_net::room::fetch_public_rooms()` and match entries strictly locally against their own
+  indexed ROM hashes using `fn64_net::room::match_rooms_to_library()` (and
+  `room_ui::resolve_public_lobby_entries()` for local title display). Mismatched ROM hashes,
+  mismatched simulation/room protocol versions, and full rooms are excluded locally.
+- **Host authority & automatic lifecycle:** `PUT /lobby/<CODE>` and `DELETE /lobby/<CODE>` require
+  the room's `Authorization: Bearer <host_secret>`, verified in constant time against the live
+  `RelayRoom` (guests and wrong secrets fail closed with `403`; private rooms fail closed with
+  `403 private_room_cannot_be_listed`). `RoomClient` heartbeats every 30 s while in
+  `MatchPhase::Lobby`, updates seat counts automatically, and unlists immediately on match start or
+  room close; `RelayRoom` also auto-unlists on host disconnect or idle timeout, and `PublicLobby`
+  enforces a 90 s heartbeat TTL via lazy pruning and throttled alarm cleanup.
+- **Anti-DoS caps:** at most `256` active listings globally (`503 lobby_capacity_reached`), at most
+  `2` active listings per normalized IP bucket (`429 per_ip_lobby_cap_exceeded`; IPv6 `/64`), and
+  at most `120` `GET /lobby` queries per IP bucket per 60 s (`429`, metered in `JoinLimiter` before
+  waking `LOBBY`).
 
 ### Room evidence
 

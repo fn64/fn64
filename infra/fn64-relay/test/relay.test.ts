@@ -22,7 +22,7 @@ registerHooks({
   },
 });
 
-const { default: worker, JoinLimiter, RelayRoom } = await import("../src/index.ts");
+const { default: worker, JoinLimiter, PublicLobby, RelayRoom } = await import("../src/index.ts");
 const {
   ALARM_THROTTLE_MS,
   CTRL_BAN_PEER,
@@ -33,7 +33,16 @@ const {
   WS_CLOSE_BANNED,
   WS_CLOSE_KICKED,
 } = await import("../src/room.ts");
-const { MAX_PENDING_CHALLENGES, WINDOW_MS } = await import("../src/limiter.ts");
+const { LOBBY_QUERY_WINDOW_MS, MAX_PENDING_CHALLENGES, WINDOW_MS } = await import(
+  "../src/limiter.ts"
+);
+const {
+  DEFAULT_LOBBY_LISTING_TTL_MS,
+  LOBBY_ALARM_MIN_INTERVAL_MS,
+  sanitizeHostName,
+  sanitizeRegion,
+  validateLobbyUpsertBody,
+} = await import("../src/lobby.ts");
 const { CHALLENGE_TTL_MS, countLeadingZeroBits, parsePowHeader, solvePow, verifyPowHash } =
   await import("../src/pow.ts");
 
@@ -230,6 +239,10 @@ function makeHarnessEnv(overrides: Record<string, string> = {}) {
     string,
     { ctx: MockDurableObjectState; obj: InstanceType<typeof JoinLimiter> }
   >();
+  const lobbies = new Map<
+    string,
+    { ctx: MockDurableObjectState; obj: InstanceType<typeof PublicLobby> }
+  >();
 
   const env: Record<string, unknown> = {
     MAX_PEERS_PER_ROOM: "4",
@@ -240,6 +253,10 @@ function makeHarnessEnv(overrides: Record<string, string> = {}) {
     MAX_FAILED_JOINS: "20",
     MAX_CREATES_PER_WINDOW: "30",
     CREATE_POW_BITS: "16",
+    MAX_LOBBY_ENTRIES: "256",
+    MAX_LOBBY_LISTINGS_PER_IP: "2",
+    LOBBY_LISTING_TTL_MS: "90000",
+    MAX_LOBBY_QUERIES_PER_WINDOW: "120",
     ...overrides,
   };
 
@@ -257,6 +274,14 @@ function makeHarnessEnv(overrides: Record<string, string> = {}) {
         fetch: async (req: Request) => {
           await entry.ctx.ready();
           return entry.obj.fetch(req);
+        },
+        verifyHostAuthority: async (offeredSecret: string) => {
+          await entry.ctx.ready();
+          return entry.obj.verifyHostAuthority(offeredSecret);
+        },
+        setLobbyListed: async (listed: boolean) => {
+          await entry.ctx.ready();
+          return entry.obj.setLobbyListed(listed);
         },
       };
     },
@@ -276,7 +301,34 @@ function makeHarnessEnv(overrides: Record<string, string> = {}) {
     },
   };
 
-  return { env, rooms, limiters };
+  env.LOBBY = {
+    idFromName: (name: string) => ({ name }),
+    get: (id: { name: string }) => {
+      let entry = lobbies.get(id.name);
+      if (!entry) {
+        const ctx = new MockDurableObjectState();
+        const obj = new PublicLobby(ctx as never, env as never);
+        entry = { ctx, obj };
+        lobbies.set(id.name, entry);
+      }
+      return {
+        upsertRoom: async (...args: Parameters<InstanceType<typeof PublicLobby>["upsertRoom"]>) => {
+          await entry.ctx.ready();
+          return entry.obj.upsertRoom(...args);
+        },
+        removeRoom: async (code: string) => {
+          await entry.ctx.ready();
+          return entry.obj.removeRoom(code);
+        },
+        listRooms: async (filter?: Parameters<InstanceType<typeof PublicLobby>["listRooms"]>[0]) => {
+          await entry.ctx.ready();
+          return entry.obj.listRooms(filter);
+        },
+      };
+    },
+  };
+
+  return { env, rooms, limiters, lobbies };
 }
 
 describe("pow helpers", () => {
@@ -1195,5 +1247,398 @@ describe("RelayRoom host moderation (kick, ban across hibernation, fail-closed g
       makeModerationFrame(CTRL_KICK_PEER, 2, "wrong-secret"),
     );
     assert.equal(hostWs.closed?.code, 1008);
+  });
+});
+
+async function createRoomViaWorker(
+  env: Record<string, unknown>,
+  rooms: Map<string, { ctx: MockDurableObjectState; obj: InstanceType<typeof RelayRoom> }>,
+  ip: string,
+  isPrivate: boolean,
+): Promise<{
+  code: string;
+  hostSecret: string;
+  joinKey: string;
+  hostWs: MockWebSocket;
+  roomEntry: { ctx: MockDurableObjectState; obj: InstanceType<typeof RelayRoom> };
+}> {
+  const beforeCodes = new Set(rooms.keys());
+  const res = await worker.fetch(
+    new Request(`https://relay.fn64.app/room?role=host&private=${isPrivate ? "1" : "0"}`, {
+      method: "GET",
+      headers: { upgrade: "websocket", "cf-connecting-ip": ip },
+    }),
+    env as never,
+  );
+  assert.equal(res.status, 101);
+  // Find the newly created room entry added by this create call.
+  for (const [code, entry] of rooms) {
+    if (beforeCodes.has(code)) continue;
+    const sockets = entry.ctx.openWebSockets();
+    if (sockets.length === 1) {
+      const created = parseRoomCreated(sockets[0]);
+      assert.equal(created.code, code);
+      return { ...created, hostWs: sockets[0], roomEntry: entry };
+    }
+  }
+  throw new Error("created room not found in harness");
+}
+
+describe("PublicLobby hash-only directory, auth, sanitization, and DoS caps", () => {
+  const ROM_A = "a".repeat(64);
+  const ROM_B = "b".repeat(64);
+
+  function samplePayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      rom_sha256: ROM_A,
+      protocol_version: 32,
+      room_protocol_version: 3,
+      region: "US-EAST",
+      seats_filled: 1,
+      seats_max: 4,
+      cold_aot_ready: true,
+      voice_enabled: false,
+      host_name: "PlayerOne",
+      ...overrides,
+    };
+  }
+
+  it("sanitizes host_name and region and rejects unknown title-bearing fields", () => {
+    assert.equal(sanitizeHostName("  \x00Alice\x07\r\n\u202EBob\x7F  "), "AliceBob");
+    assert.equal(sanitizeHostName("ABCDEFGHIJKLMNOPQRSTUVWXYZ12345"), "ABCDEFGHIJKLMNOPQRSTUVWX");
+    assert.equal(sanitizeHostName("\x00\x01\t\n   "), "Host");
+
+    assert.equal(sanitizeRegion("  US-EAST\x00\n\u2603-LONG-REGION-TAG  "), "US-EAST-LONG-REG");
+    assert.equal(sanitizeRegion("\x00\x07"), "");
+
+    // Unknown fields such as game_title, box_art, or rom_bytes are refused fail-closed.
+    for (const badField of ["game_title", "title", "box_art", "rom_bytes", "ip"]) {
+      const checked = validateLobbyUpsertBody({
+        ...samplePayload(),
+        [badField]: "forbidden",
+      });
+      assert.equal(checked.ok, false, `expected ${badField} to be rejected`);
+    }
+
+    // Invalid SHA-256 or seats out of bounds are rejected.
+    assert.equal(validateLobbyUpsertBody(samplePayload({ rom_sha256: "not-hex" })).ok, false);
+    assert.equal(validateLobbyUpsertBody(samplePayload({ seats_filled: 5, seats_max: 4 })).ok, false);
+    assert.equal(validateLobbyUpsertBody(samplePayload({ seats_max: 1 })).ok, false);
+    assert.equal(validateLobbyUpsertBody(samplePayload({ rom_sha256: "A".repeat(64) })).ok, true);
+  });
+
+  it("supports public CRUD, enforces constant-time host auth, blocks private rooms, and leaks zero IPs", async () => {
+    installMocks();
+    const { env, rooms } = makeHarnessEnv({ CREATE_POW_BITS: "0" });
+    const hostIp = "2001:db8:42:7::99";
+
+    // Default private room cannot be listed in LOBBY.
+    const priv = await createRoomViaWorker(env, rooms, hostIp, true);
+    const privAttempt = await worker.fetch(
+      new Request(`https://relay.fn64.app/lobby/${priv.code}`, {
+        method: "PUT",
+        headers: {
+          "cf-connecting-ip": hostIp,
+          authorization: `Bearer ${priv.hostSecret}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(samplePayload()),
+      }),
+      env as never,
+    );
+    assert.equal(privAttempt.status, 403);
+    assert.equal(await privAttempt.text(), "private_room_cannot_be_listed");
+
+    // Public room registers with valid host_secret.
+    const pub = await createRoomViaWorker(env, rooms, hostIp, false);
+    const createdAt = mockNowMs;
+
+    // Guest / missing / wrong host_secret rejected fail-closed with 403.
+    const noAuth = await worker.fetch(
+      new Request(`https://relay.fn64.app/lobby/${pub.code}`, {
+        method: "PUT",
+        headers: { "cf-connecting-ip": "198.51.100.5", "content-type": "application/json" },
+        body: JSON.stringify(samplePayload()),
+      }),
+      env as never,
+    );
+    assert.equal(noAuth.status, 403);
+
+    const wrongAuth = await worker.fetch(
+      new Request(`https://relay.fn64.app/lobby/${pub.code}`, {
+        method: "PUT",
+        headers: {
+          "cf-connecting-ip": "198.51.100.5",
+          authorization: "Bearer wrong-guest-secret",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(samplePayload()),
+      }),
+      env as never,
+    );
+    assert.equal(wrongAuth.status, 403);
+
+    // Non-existent room rejected with 404.
+    const missingRoom = await worker.fetch(
+      new Request("https://relay.fn64.app/lobby/ZZZ999", {
+        method: "PUT",
+        headers: {
+          "cf-connecting-ip": hostIp,
+          authorization: `Bearer ${pub.hostSecret}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(samplePayload()),
+      }),
+      env as never,
+    );
+    assert.equal(missingRoom.status, 404);
+
+    // Authenticated host registers with dirty host_name & region -> sanitized cleanly.
+    const put1 = await worker.fetch(
+      new Request(`https://relay.fn64.app/lobby/${pub.code}`, {
+        method: "PUT",
+        headers: {
+          "cf-connecting-ip": hostIp,
+          authorization: `Bearer ${pub.hostSecret}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(
+          samplePayload({
+            rom_sha256: ROM_A.toUpperCase(),
+            host_name: "\x00Host\x07\r\nName\u202E12345678901234567890",
+            region: "US-EAST\x00\u2603",
+          }),
+        ),
+      }),
+      env as never,
+    );
+    assert.equal(put1.status, 200);
+    const listed1 = (await put1.json()) as Record<string, unknown>;
+    assert.equal(listed1.room_code, pub.code);
+    assert.equal(listed1.rom_sha256, ROM_A);
+    assert.equal(listed1.host_name, "HostName1234567890123456");
+    assert.equal(listed1.region, "US-EAST");
+    assert.equal(listed1.created_at_ms, createdAt);
+    assert.equal(listed1.updated_at_ms, createdAt);
+
+    // Heartbeat / update preserves created_at_ms and updates seats + updated_at_ms.
+    mockNowMs += 30_000;
+    const put2 = await worker.fetch(
+      new Request(`https://relay.fn64.app/lobby/${pub.code}`, {
+        method: "PUT",
+        headers: {
+          "cf-connecting-ip": hostIp,
+          authorization: `Bearer ${pub.hostSecret}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(samplePayload({ seats_filled: 2, voice_enabled: true })),
+      }),
+      env as never,
+    );
+    assert.equal(put2.status, 200);
+    const listed2 = (await put2.json()) as Record<string, unknown>;
+    assert.equal(listed2.created_at_ms, createdAt);
+    assert.equal(listed2.updated_at_ms, createdAt + 30_000);
+    assert.equal(listed2.seats_filled, 2);
+    assert.equal(listed2.voice_enabled, true);
+
+    // GET /lobby filters by rom_sha256 and protocol_version and leaks ZERO IP addresses.
+    const getAll = await worker.fetch(
+      new Request("https://relay.fn64.app/lobby", {
+        headers: { "cf-connecting-ip": "198.51.100.77" },
+      }),
+      env as never,
+    );
+    assert.equal(getAll.status, 200);
+    const rawJson = await getAll.text();
+    assert.ok(!rawJson.includes("2001"), "IPv6 prefix must never appear in GET /lobby");
+    assert.ok(!rawJson.includes("ipBucket"), "internal ipBucket key must never leak");
+    assert.ok(!rawJson.includes(pub.hostSecret), "host secret must never leak");
+    const bodyAll = JSON.parse(rawJson) as { rooms: Record<string, unknown>[]; total: number };
+    assert.equal(bodyAll.total, 1);
+    assert.equal(bodyAll.rooms[0].room_code, pub.code);
+
+    const getMatch = await worker.fetch(
+      new Request(
+        `https://relay.fn64.app/lobby?rom_sha256=${ROM_A}&protocol_version=32&room_protocol_version=3`,
+        { headers: { "cf-connecting-ip": "198.51.100.77" } },
+      ),
+      env as never,
+    );
+    assert.equal(((await getMatch.json()) as { total: number }).total, 1);
+
+    const getWrongRom = await worker.fetch(
+      new Request(`https://relay.fn64.app/lobby?rom_sha256=${ROM_B}`, {
+        headers: { "cf-connecting-ip": "198.51.100.77" },
+      }),
+      env as never,
+    );
+    assert.equal(((await getWrongRom.json()) as { total: number }).total, 0);
+
+    const getWrongProto = await worker.fetch(
+      new Request(`https://relay.fn64.app/lobby?rom_sha256=${ROM_A}&protocol_version=31`, {
+        headers: { "cf-connecting-ip": "198.51.100.77" },
+      }),
+      env as never,
+    );
+    assert.equal(((await getWrongProto.json()) as { total: number }).total, 0);
+
+    // Invalid filter rejected with 400.
+    const badFilter = await worker.fetch(
+      new Request("https://relay.fn64.app/lobby?rom_sha256=deadbeef", {
+        headers: { "cf-connecting-ip": "198.51.100.77" },
+      }),
+      env as never,
+    );
+    assert.equal(badFilter.status, 400);
+
+    // Guest DELETE with wrong secret fails closed (403); listing remains intact.
+    const guestDelete = await worker.fetch(
+      new Request(`https://relay.fn64.app/lobby/${pub.code}`, {
+        method: "DELETE",
+        headers: {
+          "cf-connecting-ip": "198.51.100.77",
+          authorization: "Bearer wrong-secret",
+        },
+      }),
+      env as never,
+    );
+    assert.equal(guestDelete.status, 403);
+
+    // Host DELETE succeeds and removes listing.
+    const hostDelete = await worker.fetch(
+      new Request(`https://relay.fn64.app/lobby/${pub.code}`, {
+        method: "DELETE",
+        headers: {
+          "cf-connecting-ip": hostIp,
+          authorization: `Bearer ${pub.hostSecret}`,
+        },
+      }),
+      env as never,
+    );
+    assert.equal(hostDelete.status, 200);
+    const afterDelete = (await (
+      await worker.fetch(
+        new Request("https://relay.fn64.app/lobby", {
+          headers: { "cf-connecting-ip": "198.51.100.77" },
+        }),
+        env as never,
+      )
+    ).json()) as { total: number };
+    assert.equal(afterDelete.total, 0);
+  });
+
+  it("enforces per-IP cap, max-entries cap, GET /lobby rate limit, TTL alarm eviction, and auto-unlist on room close", async () => {
+    installMocks();
+    const { env, rooms, lobbies } = makeHarnessEnv({
+      CREATE_POW_BITS: "0",
+      MAX_LOBBY_ENTRIES: "3",
+      MAX_LOBBY_LISTINGS_PER_IP: "2",
+      LOBBY_LISTING_TTL_MS: String(DEFAULT_LOBBY_LISTING_TTL_MS),
+      MAX_LOBBY_QUERIES_PER_WINDOW: "3",
+    });
+
+    const ip1a = "2001:db8:aaaa:0001::1";
+    const ip1b = "2001:db8:aaaa:0001::2"; // same /64 bucket as ip1a
+    const ip2 = "198.51.100.20";
+    const ip3 = "198.51.100.30";
+
+    const r1 = await createRoomViaWorker(env, rooms, ip1a, false);
+    const r2 = await createRoomViaWorker(env, rooms, ip1b, false);
+    const r3 = await createRoomViaWorker(env, rooms, ip1b, false);
+    const r4 = await createRoomViaWorker(env, rooms, ip2, false);
+    const r5 = await createRoomViaWorker(env, rooms, ip3, false);
+
+    const put = (code: string, secret: string, ip: string, rom = ROM_A) =>
+      worker.fetch(
+        new Request(`https://relay.fn64.app/lobby/${code}`, {
+          method: "PUT",
+          headers: {
+            "cf-connecting-ip": ip,
+            authorization: `Bearer ${secret}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(samplePayload({ rom_sha256: rom })),
+        }),
+        env as never,
+      );
+
+    // 2 listings from same IPv6 /64 succeed; 3rd hits per-IP cap (429).
+    assert.equal((await put(r1.code, r1.hostSecret, ip1a)).status, 200);
+    assert.equal((await put(r2.code, r2.hostSecret, ip1b)).status, 200);
+    assert.equal((await put(r3.code, r3.hostSecret, ip1b)).status, 429);
+
+    // Heartbeat on existing listing still succeeds while at per-IP cap.
+    assert.equal((await put(r1.code, r1.hostSecret, ip1a)).status, 200);
+
+    // 3rd total listing from distinct IP fills MAX_LOBBY_ENTRIES=3; 4th hits 503.
+    assert.equal((await put(r4.code, r4.hostSecret, ip2, ROM_B)).status, 200);
+    assert.equal((await put(r5.code, r5.hostSecret, ip3, ROM_B)).status, 503);
+
+    // Auto-unlist when host disconnects from r4 (even after DO hibernation).
+    const r4Hibernated = new RelayRoom(r4.roomEntry.ctx as never, env as never);
+    await r4.roomEntry.ctx.ready();
+    await r4Hibernated.webSocketClose(r4.hostWs as never, 1000, "host closed", true);
+    r4.hostWs.finishClose();
+
+    // Now r5 can list cleanly because r4 auto-unlisted.
+    assert.equal((await put(r5.code, r5.hostSecret, ip3, ROM_B)).status, 200);
+
+    // GET /lobby rate limiting (3 queries allowed per 60s window, 4th returns 429).
+    for (let i = 0; i < 3; i++) {
+      const res = await worker.fetch(
+        new Request("https://relay.fn64.app/lobby", {
+          headers: { "cf-connecting-ip": "203.0.113.10" },
+        }),
+        env as never,
+      );
+      assert.equal(res.status, 200);
+    }
+    const rateLimited = await worker.fetch(
+      new Request("https://relay.fn64.app/lobby", {
+        headers: { "cf-connecting-ip": "203.0.113.10" },
+      }),
+      env as never,
+    );
+    assert.equal(rateLimited.status, 429);
+
+    // Advance past query window -> query allowed again.
+    mockNowMs += LOBBY_QUERY_WINDOW_MS;
+    const afterWindow = await worker.fetch(
+      new Request("https://relay.fn64.app/lobby", {
+        headers: { "cf-connecting-ip": "203.0.113.10" },
+      }),
+      env as never,
+    );
+    assert.equal(afterWindow.status, 200);
+
+    // Heartbeat r5 at +60s while r1 & r2 go silent; verify throttled alarm does not spam setAlarm.
+    const lobbyState = lobbies.get("global")!;
+    const alarmsBeforeHeartbeat = lobbyState.ctx.storage.setAlarmCalls;
+    assert.equal((await put(r5.code, r5.hostSecret, ip3, ROM_B)).status, 200);
+    assert.equal(
+      lobbyState.ctx.storage.setAlarmCalls,
+      alarmsBeforeHeartbeat,
+      "heartbeat should not rewrite an already-earlier scheduled alarm",
+    );
+
+    // Advance past 90s TTL for r1 & r2 (still within r5's renewed TTL) and trigger alarm.
+    mockNowMs += 31_000;
+    await lobbyState.obj.alarm();
+    const afterPartialExpiry = await lobbyState.obj.listRooms();
+    assert.equal(afterPartialExpiry.total, 1);
+    assert.equal(afterPartialExpiry.rooms[0].room_code, r5.code);
+    assert.ok(
+      lobbyState.ctx.storage.alarmAt !== null &&
+        lobbyState.ctx.storage.alarmAt >= mockNowMs + LOBBY_ALARM_MIN_INTERVAL_MS,
+      "next alarm should be scheduled with throttling",
+    );
+
+    // Advance past r5's TTL and trigger alarm -> storage and alarm cleaned up completely.
+    mockNowMs += DEFAULT_LOBBY_LISTING_TTL_MS;
+    await lobbyState.obj.alarm();
+    assert.equal((await lobbyState.obj.listRooms()).total, 0);
+    assert.equal(lobbyState.ctx.storage.keys().length, 0);
+    assert.equal(lobbyState.ctx.storage.alarmAt, null);
   });
 });

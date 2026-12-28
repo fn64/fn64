@@ -16,7 +16,10 @@ use fn64_net::room::{
     Seat, StartBlock,
 };
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
-use fn64_net::room::{GameRef, Invite};
+use fn64_net::room::{
+    classify_lobby_rooms, fetch_public_rooms, match_rooms_to_library, GameRef, Invite,
+    LibraryMatchStatus, LobbyError, LobbyFilter, LobbyListing, PublicListingMeta, RoomTarget,
+};
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 use fn64_runtime::multiplayer::wire::{SimulationPolicyDigest, NETPLAY_PROTOCOL_VERSION};
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
@@ -895,6 +898,140 @@ pub fn parse_invite_target(raw: &str, default_relay_url: &str) -> Result<(Invite
     Ok((invite, relay))
 }
 
+/// Local-only mapping from a player's indexed normalized ROM SHA-256 to its
+/// local library display title. Never transmitted to the relay.
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalLibraryGame {
+    pub rom_sha256: [u8; 32],
+    pub title: String,
+}
+
+/// UI-ready public lobby row resolved strictly against the player's local ROM
+/// library by exact `rom_sha256` match.
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicLobbyEntry {
+    pub listing: LobbyListing,
+    /// Display title resolved locally from the player's own ROM library (never from the relay).
+    pub local_title: String,
+    /// Code-only public [`Invite`] ready for `RoomTarget::Join`.
+    pub invite: Invite,
+    pub seats_label: String,
+    pub status: LibraryMatchStatus,
+}
+
+/// Extract indexed `(rom_sha256, title)` entries from the local ROM shelf for
+/// hash-only public lobby matching.
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+#[allow(dead_code)]
+pub fn local_library_games_from_shelf(
+    shelf: &[crate::rom_shelf::ShelfRom],
+) -> Vec<LocalLibraryGame> {
+    shelf
+        .iter()
+        .filter(|rom| rom.available)
+        .filter_map(|rom| {
+            let hex = rom.canonical_sha256.as_deref()?;
+            let sha = fn64_net::parse_hex::<32>(hex)?;
+            Some(LocalLibraryGame {
+                rom_sha256: sha,
+                title: rom.title.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Default host target: strictly private (`private: true`, unlisted in `LOBBY`).
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+#[allow(dead_code)]
+pub fn private_room_target() -> RoomTarget {
+    RoomTarget::Create {
+        private: true,
+        public_listing: None,
+    }
+}
+
+/// Explicit host opt-in target for a hash-only public room listed in `LOBBY`.
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+#[allow(dead_code)]
+pub fn public_room_target(
+    rom_sha256: Option<[u8; 32]>,
+    region: &str,
+    seats_max: u8,
+    cold_aot_ready: bool,
+) -> RoomTarget {
+    RoomTarget::Create {
+        private: false,
+        public_listing: Some(
+            PublicListingMeta::new(rom_sha256)
+                .with_region(region)
+                .with_seats_max(seats_max)
+                .with_cold_aot_ready(cold_aot_ready),
+        ),
+    }
+}
+
+/// Match raw hash-only `LobbyListing`s from the relay against the player's
+/// local library and protocol version, resolving local titles strictly on-device.
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+#[allow(dead_code)]
+pub fn resolve_public_lobby_entries(
+    listings: &[LobbyListing],
+    local_games: &[LocalLibraryGame],
+    relay_url: &str,
+    protocol_version: u16,
+) -> Vec<PublicLobbyEntry> {
+    let hashes: Vec<[u8; 32]> = local_games.iter().map(|g| g.rom_sha256).collect();
+    let matched = match_rooms_to_library(listings, hashes, protocol_version);
+    matched
+        .into_iter()
+        .filter_map(|listing| {
+            let sha = listing.rom_sha256_bytes()?;
+            let local = local_games.iter().find(|g| g.rom_sha256 == sha)?;
+            let invite = listing.invite(Some(relay_url.to_owned()))?;
+            let seats_label = format!("{}/{}", listing.seats_filled, listing.seats_max);
+            Some(PublicLobbyEntry {
+                local_title: local.title.clone(),
+                invite,
+                seats_label,
+                status: LibraryMatchStatus::ReadyToJoin,
+                listing,
+            })
+        })
+        .collect()
+}
+
+/// Fetch open rooms from `relay_url` filtered to this build's simulation
+/// protocol and resolve only rooms matching the player's local ROM library.
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+#[allow(dead_code)]
+pub fn fetch_matching_public_rooms(
+    relay_url: &str,
+    local_games: &[LocalLibraryGame],
+    region: Option<String>,
+) -> Result<Vec<PublicLobbyEntry>, LobbyError> {
+    let filter = LobbyFilter {
+        protocol_version: Some(SIMULATION_PROTOCOL_VERSION),
+        region,
+        ..LobbyFilter::default()
+    };
+    let listings = fetch_public_rooms(relay_url, &filter)?;
+    let _ = classify_lobby_rooms(
+        &listings,
+        local_games.iter().map(|g| g.rom_sha256),
+        SIMULATION_PROTOCOL_VERSION,
+    );
+    Ok(resolve_public_lobby_entries(
+        &listings,
+        local_games,
+        relay_url,
+        SIMULATION_PROTOCOL_VERSION,
+    ))
+}
+
 /// A room view with every sentence the UI borrows already written.
 pub struct RoomScreen {
     view: Arc<RoomView>,
@@ -1518,5 +1655,92 @@ pub mod tests {
         let rom_fail = live_report.check(PreflightCheckKind::LocalRom).unwrap();
         assert_eq!(rom_fail.status, PreflightStatus::Fail);
         assert!(rom_fail.remedy.as_deref().unwrap().contains("SHA-256"));
+    }
+
+    #[test]
+    fn public_lobby_room_ui_hooks_default_private_and_resolve_titles_locally() {
+        assert!(matches!(
+            private_room_target(),
+            RoomTarget::Create {
+                private: true,
+                public_listing: None
+            }
+        ));
+
+        let owned_sha = [0x55u8; 32];
+        let missing_sha = [0xaa; 32];
+        assert!(matches!(
+            public_room_target(Some(owned_sha), "US-EAST", 4, true),
+            RoomTarget::Create {
+                private: false,
+                public_listing: Some(ref meta)
+            } if meta.rom_sha256 == Some(owned_sha) && meta.region == "US-EAST" && meta.cold_aot_ready
+        ));
+
+        let local_games = vec![LocalLibraryGame {
+            rom_sha256: owned_sha,
+            title: "Local Homebrew Title".to_owned(),
+        }];
+        let listings = vec![
+            LobbyListing {
+                room_code: "PUB234".to_owned(),
+                rom_sha256: fn64_net::hex(&owned_sha),
+                protocol_version: SIMULATION_PROTOCOL_VERSION,
+                room_protocol_version: fn64_net::room::ROOM_PROTOCOL_VERSION,
+                region: "US-EAST".to_owned(),
+                seats_filled: 1,
+                seats_max: 4,
+                cold_aot_ready: true,
+                voice_enabled: false,
+                host_name: "Host".to_owned(),
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_001_000,
+            },
+            LobbyListing {
+                room_code: "MIS234".to_owned(),
+                rom_sha256: fn64_net::hex(&missing_sha),
+                protocol_version: SIMULATION_PROTOCOL_VERSION,
+                room_protocol_version: fn64_net::room::ROOM_PROTOCOL_VERSION,
+                region: "EU-WEST".to_owned(),
+                seats_filled: 1,
+                seats_max: 4,
+                cold_aot_ready: false,
+                voice_enabled: false,
+                host_name: "Other".to_owned(),
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_001_000,
+            },
+            LobbyListing {
+                room_code: "OLD234".to_owned(),
+                rom_sha256: fn64_net::hex(&owned_sha),
+                protocol_version: SIMULATION_PROTOCOL_VERSION - 1,
+                room_protocol_version: fn64_net::room::ROOM_PROTOCOL_VERSION,
+                region: "US-EAST".to_owned(),
+                seats_filled: 1,
+                seats_max: 4,
+                cold_aot_ready: false,
+                voice_enabled: false,
+                host_name: "OldBuild".to_owned(),
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_001_000,
+            },
+        ];
+
+        let resolved = resolve_public_lobby_entries(
+            &listings,
+            &local_games,
+            "wss://relay.fn64.app",
+            SIMULATION_PROTOCOL_VERSION,
+        );
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].listing.room_code, "PUB234");
+        assert_eq!(resolved[0].local_title, "Local Homebrew Title");
+        assert_eq!(resolved[0].seats_label, "1/4");
+        assert_eq!(resolved[0].invite.code, "PUB234");
+        assert_eq!(resolved[0].invite.join_key, None);
+        assert_eq!(
+            resolved[0].invite.relay_url.as_deref(),
+            Some("wss://relay.fn64.app")
+        );
     }
 }

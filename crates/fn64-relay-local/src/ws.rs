@@ -153,6 +153,9 @@ pub fn client_handshake_with_client_id(
     Ok(())
 }
 
+/// Maximum HTTP response body accepted by `client_http_request` (128 KiB).
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 131_072;
+
 /// Perform a bounded plain HTTP/1.1 `GET` request (e.g. `GET /challenge`),
 /// supporting both `Content-Length` and `Transfer-Encoding: chunked` replies.
 pub fn client_http_get(
@@ -161,14 +164,53 @@ pub fn client_http_get(
     host_header: &str,
     path_and_query: &str,
 ) -> Result<(u16, String), WsError> {
-    const MAX_HTTP_BODY_BYTES: usize = 8192;
+    client_http_request(
+        reader,
+        writer,
+        "GET",
+        host_header,
+        path_and_query,
+        None,
+        None,
+        8192,
+    )
+}
+
+/// Perform a bounded HTTP/1.1 request (`GET`, `PUT`, `DELETE`) with optional
+/// `Authorization: Bearer <secret>` and JSON body, supporting both
+/// `Content-Length` and `Transfer-Encoding: chunked` responses.
+#[allow(clippy::too_many_arguments)]
+pub fn client_http_request(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    method: &str,
+    host_header: &str,
+    path_and_query: &str,
+    bearer_secret: Option<&str>,
+    json_body: Option<&[u8]>,
+    max_response_bytes: usize,
+) -> Result<(u16, String), WsError> {
+    let authorization = bearer_secret
+        .filter(|s| !s.is_empty())
+        .map_or_else(String::new, |s| format!("Authorization: Bearer {s}\r\n"));
+    let body_headers = match json_body {
+        Some(body) => format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ),
+        None => String::new(),
+    };
     let req = format!(
-        "GET {path_and_query} HTTP/1.1\r\n\
+        "{method} {path_and_query} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
          Accept: application/json\r\n\
+         {authorization}{body_headers}\
          Connection: close\r\n\r\n"
     );
     writer.write_all(req.as_bytes())?;
+    if let Some(body) = json_body {
+        writer.write_all(body)?;
+    }
     writer.flush()?;
 
     let headers_raw = read_http_headers(reader)?;
@@ -200,12 +242,12 @@ pub fn client_http_get(
     }
 
     let body_bytes = if chunked {
-        read_chunked_body(reader, MAX_HTTP_BODY_BYTES)?
+        read_chunked_body(reader, max_response_bytes)?
     } else if let Some(len) = content_length {
-        if len > MAX_HTTP_BODY_BYTES {
+        if len > max_response_bytes {
             return Err(WsError::PayloadTooLarge {
                 len,
-                max: MAX_HTTP_BODY_BYTES,
+                max: max_response_bytes,
             });
         }
         let mut buf = vec![0u8; len];
@@ -218,10 +260,10 @@ pub fn client_http_get(
             match reader.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if buf.len() + n > MAX_HTTP_BODY_BYTES {
+                    if buf.len() + n > max_response_bytes {
                         return Err(WsError::PayloadTooLarge {
                             len: buf.len() + n,
-                            max: MAX_HTTP_BODY_BYTES,
+                            max: max_response_bytes,
                         });
                     }
                     buf.extend_from_slice(&chunk[..n]);
@@ -298,16 +340,36 @@ pub struct ServerUpgradeRequest {
     pub client_id: Option<String>,
 }
 
-/// Incoming HTTP request on the relay server socket: a plain `GET /health`,
-/// `GET /challenge`, or a WebSocket upgrade request.
+/// Incoming HTTP request on the relay server socket: plain HTTP endpoints
+/// (`/health`, `/challenge`, `/lobby`) or a WebSocket upgrade request.
 #[derive(Debug, Clone)]
 pub enum IncomingServerRequest {
     Health,
-    Challenge { forwarded_for: Option<String> },
+    Challenge {
+        forwarded_for: Option<String>,
+    },
+    LobbyList {
+        query: String,
+        forwarded_for: Option<String>,
+    },
+    LobbyUpsert {
+        code: String,
+        secret: Option<String>,
+        forwarded_for: Option<String>,
+        body: Vec<u8>,
+    },
+    LobbyDelete {
+        code: String,
+        secret: Option<String>,
+        forwarded_for: Option<String>,
+    },
+    MethodNotAllowed,
+    PayloadTooLarge,
     Upgrade(ServerUpgradeRequest),
 }
 
-/// Read and parse an incoming HTTP request (`GET /health`, `GET /challenge`, or WebSocket Upgrade).
+/// Read and parse an incoming HTTP request (`/health`, `/challenge`, `/lobby`,
+/// or WebSocket Upgrade).
 pub fn read_server_request(stream: &mut TcpStream) -> Result<IncomingServerRequest, WsError> {
     let raw = read_http_headers(stream)?;
     let text = String::from_utf8_lossy(&raw);
@@ -321,15 +383,9 @@ pub fn read_server_request(stream: &mut TcpStream) -> Result<IncomingServerReque
         .next()
         .ok_or_else(|| WsError::Handshake("missing request path".to_owned()))?
         .to_owned();
-    if method != "GET" {
-        return Err(WsError::Handshake(format!("unsupported method `{method}`")));
-    }
-    let path = path_and_query
+    let (path, query) = path_and_query
         .split_once('?')
-        .map_or(path_and_query.as_str(), |(p, _)| p);
-    if path == "/health" {
-        return Ok(IncomingServerRequest::Health);
-    }
+        .unwrap_or((path_and_query.as_str(), ""));
 
     let mut upgrade_ws = false;
     let mut client_key = None;
@@ -337,6 +393,7 @@ pub fn read_server_request(stream: &mut TcpStream) -> Result<IncomingServerReque
     let mut secret = None;
     let mut pow = None;
     let mut client_id = None;
+    let mut content_length: usize = 0;
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
             let key = name.trim();
@@ -353,11 +410,60 @@ pub fn read_server_request(stream: &mut TcpStream) -> Result<IncomingServerReque
                 pow = Some(val.to_owned());
             } else if key.eq_ignore_ascii_case("x-fn64-client-id") {
                 client_id = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case("content-length") {
+                content_length = val
+                    .parse::<usize>()
+                    .map_err(|_| WsError::Handshake("invalid Content-Length".to_owned()))?;
             }
         }
     }
+
+    if path == "/health" {
+        return Ok(IncomingServerRequest::Health);
+    }
     if path == "/challenge" {
+        if method != "GET" {
+            return Ok(IncomingServerRequest::MethodNotAllowed);
+        }
         return Ok(IncomingServerRequest::Challenge { forwarded_for });
+    }
+    if path == "/lobby" {
+        if method != "GET" {
+            return Ok(IncomingServerRequest::MethodNotAllowed);
+        }
+        return Ok(IncomingServerRequest::LobbyList {
+            query: query.to_owned(),
+            forwarded_for,
+        });
+    }
+    if let Some(raw_code) = path.strip_prefix("/lobby/").filter(|c| !c.contains('/')) {
+        return match method {
+            "PUT" => {
+                if content_length > crate::lobby::MAX_LOBBY_BODY_BYTES {
+                    return Ok(IncomingServerRequest::PayloadTooLarge);
+                }
+                let mut body = vec![0u8; content_length];
+                if content_length > 0 {
+                    stream.read_exact(&mut body)?;
+                }
+                Ok(IncomingServerRequest::LobbyUpsert {
+                    code: raw_code.to_owned(),
+                    secret,
+                    forwarded_for,
+                    body,
+                })
+            }
+            "DELETE" => Ok(IncomingServerRequest::LobbyDelete {
+                code: raw_code.to_owned(),
+                secret,
+                forwarded_for,
+            }),
+            _ => Ok(IncomingServerRequest::MethodNotAllowed),
+        };
+    }
+
+    if method != "GET" {
+        return Err(WsError::Handshake(format!("unsupported method `{method}`")));
     }
     if !upgrade_ws {
         return Err(WsError::Handshake("missing Upgrade: websocket".to_owned()));
@@ -378,9 +484,7 @@ pub fn read_server_request(stream: &mut TcpStream) -> Result<IncomingServerReque
 pub fn read_server_upgrade(stream: &mut TcpStream) -> Result<ServerUpgradeRequest, WsError> {
     match read_server_request(stream)? {
         IncomingServerRequest::Upgrade(req) => Ok(req),
-        IncomingServerRequest::Health | IncomingServerRequest::Challenge { .. } => {
-            Err(WsError::Handshake("expected WebSocket upgrade".to_owned()))
-        }
+        _ => Err(WsError::Handshake("expected WebSocket upgrade".to_owned())),
     }
 }
 

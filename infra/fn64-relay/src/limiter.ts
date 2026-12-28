@@ -4,6 +4,8 @@ import { CHALLENGE_TTL_MS, MAX_POW_BITS } from "./pow";
 
 /** Window duration for both failed-join and room-create caps per IP bucket. */
 export const WINDOW_MS = 600_000;
+/** Window duration for public lobby directory queries per IP bucket. */
+export const LOBBY_QUERY_WINDOW_MS = 60_000;
 /** Cap on outstanding PoW challenges per IP bucket to bound DO storage. */
 export const MAX_PENDING_CHALLENGES = 8;
 
@@ -11,6 +13,7 @@ const KEY_FAILED = "failed";
 const KEY_CREATES = "creates";
 const KEY_CHALLENGES = "challenges";
 const KEY_CHALLENGE_COUNT = "challenge_count";
+const KEY_LOBBY_QUERIES = "lobby_queries";
 
 interface WindowCounter {
   count: number;
@@ -52,9 +55,17 @@ export class JoinLimiter extends DurableObject<Env> {
     return Math.max(1, Number(this.env.MAX_CHALLENGES_PER_WINDOW ?? "60"));
   }
 
-  private async currentCounter(key: string, now: number): Promise<WindowCounter> {
+  private lobbyQueryLimit(): number {
+    return Math.max(1, Number(this.env.MAX_LOBBY_QUERIES_PER_WINDOW ?? "120"));
+  }
+
+  private async currentCounter(
+    key: string,
+    now: number,
+    windowMs = WINDOW_MS,
+  ): Promise<WindowCounter> {
     const stored = await this.ctx.storage.get<WindowCounter>(key);
-    return stored && now - stored.sinceMs < WINDOW_MS ? stored : { count: 0, sinceMs: now };
+    return stored && now - stored.sinceMs < windowMs ? stored : { count: 0, sinceMs: now };
   }
 
   private async currentChallenges(now: number): Promise<PendingChallenge[]> {
@@ -167,6 +178,21 @@ export class JoinLimiter extends DurableObject<Env> {
     }
   }
 
+  /** Rate-limit `GET /lobby` queries per IP bucket before waking the directory DO. */
+  async beginLobbyQuery(): Promise<boolean> {
+    const now = Date.now();
+    const queries = await this.currentCounter(KEY_LOBBY_QUERIES, now, LOBBY_QUERY_WINDOW_MS);
+    if (queries.count >= this.lobbyQueryLimit()) {
+      return false;
+    }
+    await this.ctx.storage.put(KEY_LOBBY_QUERIES, {
+      ...queries,
+      count: queries.count + 1,
+    });
+    await this.ensureAlarmBy(queries.sinceMs + LOBBY_QUERY_WINDOW_MS);
+    return true;
+  }
+
   async alarm(): Promise<void> {
     const now = Date.now();
     let nextExpiry: number | null = null;
@@ -201,6 +227,16 @@ export class JoinLimiter extends DurableObject<Env> {
       const expiry = challengeCount.sinceMs + WINDOW_MS;
       if (now >= expiry || challengeCount.count === 0) {
         await this.ctx.storage.delete(KEY_CHALLENGE_COUNT);
+      } else {
+        track(expiry);
+      }
+    }
+
+    const lobbyQueries = await this.ctx.storage.get<WindowCounter>(KEY_LOBBY_QUERIES);
+    if (lobbyQueries) {
+      const expiry = lobbyQueries.sinceMs + LOBBY_QUERY_WINDOW_MS;
+      if (now >= expiry || lobbyQueries.count === 0) {
+        await this.ctx.storage.delete(KEY_LOBBY_QUERIES);
       } else {
         track(expiry);
       }

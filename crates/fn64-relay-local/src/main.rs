@@ -63,6 +63,7 @@ fn main() {
         max_challenges_per_window: cli.max_challenges_per_window,
         create_pow_bits: cli.create_pow_bits,
         trust_forwarded_for: cli.trust_forwarded_for,
+        ..RelayConfig::default()
     };
     let server = match LocalRelayServer::bind(cli.bind, cfg) {
         Ok(s) => s,

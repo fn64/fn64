@@ -38,6 +38,7 @@ interface PeerState {
 }
 
 interface RoomMeta {
+  roomCode?: string;
   hostSecret: string;
   joinKey: string;
   lastGuestId: number;
@@ -45,7 +46,12 @@ interface RoomMeta {
   lastAlarmSetMs: number;
   bannedIpBuckets?: string[];
   bannedClientIds?: string[];
+  listedInLobby?: boolean;
 }
+
+export type HostAuthorityResult =
+  | { ok: true; isPrivate: boolean }
+  | { ok: false; status: 403 | 404; message: string };
 
 function randomSecret(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -141,6 +147,8 @@ export class RelayRoom extends DurableObject<Env> {
   private hostSecret: string | null = null;
   /** Empty when the room code alone admits a guest. */
   private joinKey = "";
+  private roomCode = "";
+  private listedInLobby = false;
   private lastGuestId = 0;
   private lastActivityMs = Date.now();
   private lastAlarmSetMs = 0;
@@ -193,6 +201,8 @@ export class RelayRoom extends DurableObject<Env> {
     if (sockets.length === 0) {
       this.hostSecret = null;
       this.joinKey = "";
+      this.roomCode = "";
+      this.listedInLobby = false;
       this.lastGuestId = 0;
       this.lastActivityMs = now;
       this.lastAlarmSetMs = 0;
@@ -204,8 +214,10 @@ export class RelayRoom extends DurableObject<Env> {
     }
 
     if (meta) {
+      this.roomCode = meta.roomCode ?? "";
       this.hostSecret = meta.hostSecret;
       this.joinKey = meta.joinKey;
+      this.listedInLobby = meta.listedInLobby === true;
       this.lastGuestId = meta.lastGuestId;
       this.lastActivityMs = meta.lastActivityMs;
       this.lastAlarmSetMs = meta.lastAlarmSetMs;
@@ -237,6 +249,7 @@ export class RelayRoom extends DurableObject<Env> {
   private async saveMeta(): Promise<void> {
     if (this.hostSecret === null) return;
     const meta: RoomMeta = {
+      ...(this.roomCode !== "" ? { roomCode: this.roomCode } : {}),
       hostSecret: this.hostSecret,
       joinKey: this.joinKey,
       lastGuestId: this.lastGuestId,
@@ -244,13 +257,50 @@ export class RelayRoom extends DurableObject<Env> {
       lastAlarmSetMs: this.lastAlarmSetMs,
       bannedIpBuckets: Array.from(this.bannedIpBuckets),
       bannedClientIds: Array.from(this.bannedClientIds),
+      listedInLobby: this.listedInLobby,
     };
     await this.ctx.storage.put(ROOM_META_KEY, meta);
+  }
+
+  private async unlistFromLobby(): Promise<void> {
+    if (!this.listedInLobby) return;
+    const code = this.roomCode;
+    this.listedInLobby = false;
+    if (code === "" || !this.env.LOBBY) return;
+    try {
+      const lobby = this.env.LOBBY.get(this.env.LOBBY.idFromName("global"));
+      await lobby.removeRoom(code);
+    } catch {
+      // Best-effort cleanup; TTL expiry in PublicLobby guarantees eventual eviction.
+    }
+  }
+
+  /**
+   * Verify constant-time host authority for public lobby register/heartbeat/unlist.
+   * Fail-closed: returns 404 when the room has no active host and 403 on secret mismatch.
+   */
+  async verifyHostAuthority(offeredSecret: string): Promise<HostAuthorityResult> {
+    if (this.hostSecret === null || !this.peers.has(0)) {
+      return { ok: false, status: 404, message: "Room not found" };
+    }
+    if (!secretsMatch(this.hostSecret, offeredSecret)) {
+      return { ok: false, status: 403, message: "Host secret required" };
+    }
+    return { ok: true, isPrivate: this.joinKey !== "" };
+  }
+
+  /** Track whether this room currently has an entry in `LOBBY` for auto-unlist on close. */
+  async setLobbyListed(listed: boolean): Promise<void> {
+    if (this.hostSecret === null || this.listedInLobby === listed) return;
+    this.listedInLobby = listed;
+    await this.saveMeta();
   }
 
   private async clearRoomStorage(): Promise<void> {
     this.hostSecret = null;
     this.joinKey = "";
+    this.roomCode = "";
+    this.listedInLobby = false;
     this.lastGuestId = 0;
     this.lastAlarmSetMs = 0;
     this.bannedIpBuckets.clear();
@@ -284,10 +334,12 @@ export class RelayRoom extends DurableObject<Env> {
       peerId = 0;
       this.hostSecret = randomSecret();
       this.joinKey = request.headers.get("x-fn64-private") === "1" ? randomSecret() : "";
+      this.listedInLobby = false;
       this.lastGuestId = 0;
       this.bannedIpBuckets.clear();
       this.bannedClientIds.clear();
       const code = request.headers.get("x-fn64-room-code") ?? "";
+      this.roomCode = code;
       created = roomCreatedFrame(code, this.hostSecret, this.joinKey);
       metaChanged = true;
     } else if (this.hostSecret === null) {
@@ -564,8 +616,13 @@ export class RelayRoom extends DurableObject<Env> {
     for (const remaining of this.peers.values()) {
       safeSend(remaining.ws, new Uint8Array([CTRL_MAGIC, CTRL_PEER_LEFT, peer.peerId]));
     }
+    if (peer.peerId === 0 || this.peers.size === 0) {
+      await this.unlistFromLobby();
+    }
     if (this.peers.size === 0) {
       await this.clearRoomStorage();
+    } else if (peer.peerId === 0) {
+      await this.saveMeta();
     }
   }
 
@@ -616,6 +673,7 @@ export class RelayRoom extends DurableObject<Env> {
     this.peers.clear();
     this.wsToPeer.clear();
     this.ipCounts.clear();
+    await this.unlistFromLobby();
     await this.clearRoomStorage();
   }
 }

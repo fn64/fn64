@@ -103,6 +103,10 @@ pub struct RoomView {
     /// Present while lockstep is auto-paused waiting on stalled peer input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall: Option<StallAttribution>,
+    /// True when this host room is currently advertised in the relay's hash-only
+    /// public `LOBBY` directory. Always `false` for private rooms and guests.
+    #[serde(default)]
+    pub public_listed: bool,
     pub outcome: Option<MatchOutcome>,
 }
 

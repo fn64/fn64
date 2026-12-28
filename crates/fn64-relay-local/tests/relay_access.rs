@@ -780,3 +780,193 @@ fn a_running_worker_follows_the_same_access_rules() {
     let (capped_status, _) = fetch_challenge();
     assert_eq!(capped_status, 429);
 }
+
+#[test]
+fn local_relay_public_lobby_auth_caps_ttl_and_zero_ip_leakage() {
+    use fn64_relay_local::{
+        relay_http_request, LobbyListEnvelope, LobbyListingRecord, LobbyUpsertPayload, ManualClock,
+    };
+
+    let clock = Arc::new(ManualClock::new());
+    let server = LocalRelayServer::bind_with_clock(
+        "127.0.0.1:0".parse().unwrap(),
+        RelayConfig {
+            max_lobby_entries: 3,
+            max_lobby_listings_per_ip: 2,
+            lobby_listing_ttl: Duration::from_secs(90),
+            max_lobby_queries_per_window: 10,
+            ..RelayConfig::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    let url = server.ws_base_url();
+    let rom_a = "a".repeat(64);
+    let rom_b = "b".repeat(64);
+
+    let payload = |rom: &str, name: &str| {
+        serde_json::to_vec(&LobbyUpsertPayload {
+            rom_sha256: rom.to_owned(),
+            protocol_version: 32,
+            room_protocol_version: 3,
+            region: "US-EAST\x00\u{2603}".to_owned(),
+            seats_filled: 1,
+            seats_max: 4,
+            cold_aot_ready: true,
+            voice_enabled: false,
+            host_name: name.to_owned(),
+        })
+        .unwrap()
+    };
+
+    // Private room cannot be publicly listed (403 private_room_cannot_be_listed).
+    let priv_host = WsRelayTransport::connect(&url, RoomEntry::Create { private: true }).unwrap();
+    let priv_creds = priv_host.credentials().unwrap().clone();
+    let (st, body) = relay_http_request(
+        &url,
+        "PUT",
+        &format!("/lobby/{}", priv_creds.code),
+        Some(&priv_creds.host_secret),
+        Some(&payload(&rom_a, "PrivHost")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 403);
+    assert!(body.contains("private_room_cannot_be_listed"));
+
+    // Public room 1: wrong secret / missing secret rejected fail-closed with 403.
+    let pub1 = WsRelayTransport::connect(&url, RoomEntry::Create { private: false }).unwrap();
+    let creds1 = pub1.credentials().unwrap().clone();
+    let (st, _) = relay_http_request(
+        &url,
+        "PUT",
+        &format!("/lobby/{}", creds1.code),
+        None,
+        Some(&payload(&rom_a, "Host1")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 403);
+    let (st, _) = relay_http_request(
+        &url,
+        "PUT",
+        &format!("/lobby/{}", creds1.code),
+        Some("wrong-secret"),
+        Some(&payload(&rom_a, "Host1")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 403);
+
+    // Unknown field (game_title) rejected with 400.
+    let bad_json = format!(
+        r#"{{"rom_sha256":"{rom_a}","protocol_version":32,"room_protocol_version":3,"region":"US","seats_filled":1,"seats_max":4,"cold_aot_ready":false,"voice_enabled":false,"host_name":"Host","game_title":"forbidden"}}"#
+    );
+    let (st, _) = relay_http_request(
+        &url,
+        "PUT",
+        &format!("/lobby/{}", creds1.code),
+        Some(&creds1.host_secret),
+        Some(bad_json.as_bytes()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 400);
+
+    // Valid host PUT succeeds and sanitizes host_name & region.
+    let (st, body) = relay_http_request(
+        &url,
+        "PUT",
+        &format!("/lobby/{}", creds1.code),
+        Some(&creds1.host_secret),
+        Some(&payload(&rom_a, "\x00Alice\r\n\u{202E}Bob")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    let rec1: LobbyListingRecord = serde_json::from_str(&body).unwrap();
+    assert_eq!(rec1.host_name, "AliceBob");
+    assert_eq!(rec1.region, "US-EAST");
+
+    // Second public room from same IP succeeds; third hits per-IP cap (429).
+    let pub2 = WsRelayTransport::connect(&url, RoomEntry::Create { private: false }).unwrap();
+    let creds2 = pub2.credentials().unwrap().clone();
+    let pub3 = WsRelayTransport::connect(&url, RoomEntry::Create { private: false }).unwrap();
+    let creds3 = pub3.credentials().unwrap().clone();
+
+    let (st, _) = relay_http_request(
+        &url,
+        "PUT",
+        &format!("/lobby/{}", creds2.code),
+        Some(&creds2.host_secret),
+        Some(&payload(&rom_b, "Host2")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+
+    let (st, body) = relay_http_request(
+        &url,
+        "PUT",
+        &format!("/lobby/{}", creds3.code),
+        Some(&creds3.host_secret),
+        Some(&payload(&rom_b, "Host3")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 429);
+    assert!(body.contains("per_ip_lobby_cap_exceeded"));
+
+    // GET /lobby filters by rom_sha256 and never leaks IP or host_secret.
+    let (st, raw) = relay_http_request(
+        &url,
+        "GET",
+        &format!("/lobby?rom_sha256={rom_a}&protocol_version=32"),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+    assert!(!raw.contains("127.0.0.1"), "client IP must never leak");
+    assert!(!raw.contains(&creds1.host_secret), "host_secret must never leak");
+    let env: LobbyListEnvelope = serde_json::from_str(&raw).unwrap();
+    assert_eq!(env.total, 1);
+    assert_eq!(env.rooms[0].room_code, creds1.code);
+
+    // Guest DELETE with wrong secret fails closed (403).
+    let (st, _) = relay_http_request(
+        &url,
+        "DELETE",
+        &format!("/lobby/{}", creds1.code),
+        Some("wrong-secret"),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 403);
+
+    // Host DELETE succeeds and removes room 1.
+    let (st, _) = relay_http_request(
+        &url,
+        "DELETE",
+        &format!("/lobby/{}", creds1.code),
+        Some(&creds1.host_secret),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st, 200);
+
+    // Advance ManualClock past 90s TTL -> room 2 expires automatically.
+    clock.advance(Duration::from_secs(91));
+    let (st, raw) = relay_http_request(&url, "GET", "/lobby", None, None, None).unwrap();
+    assert_eq!(st, 200);
+    let env: LobbyListEnvelope = serde_json::from_str(&raw).unwrap();
+    assert_eq!(env.total, 0);
+
+    drop(pub1);
+    drop(pub2);
+    drop(pub3);
+    drop(priv_host);
+}

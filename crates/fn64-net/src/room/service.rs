@@ -1278,6 +1278,7 @@ impl RoomService {
                 ping_ms: ping_ms.unwrap_or(0),
             }),
             stall,
+            public_listed: false,
             outcome: self.outcome.clone(),
         }
     }

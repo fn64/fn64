@@ -123,7 +123,10 @@ fn main() -> ExitCode {
     };
     for id in 0..cli.members {
         let target = match rooms.first() {
-            None => RoomTarget::Create { private: true },
+            None => RoomTarget::Create {
+                private: true,
+                public_listing: None,
+            },
             Some(host) => {
                 let host: &RoomClient = host;
                 RoomTarget::Join(Invite::parse(&host.view().invite).unwrap())

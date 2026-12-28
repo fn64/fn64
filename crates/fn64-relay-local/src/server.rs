@@ -6,6 +6,11 @@
 //! size, per-IP cap with IPv6 `/64` bucket normalization, idle TTL, per-peer
 //! message rate cap).
 
+use crate::lobby::{
+    LobbyListEnvelope, LobbyListingRecord, LobbyQuery, LobbyUpsertPayload,
+    DEFAULT_LOBBY_LISTING_TTL, DEFAULT_MAX_LOBBY_ENTRIES, DEFAULT_MAX_LOBBY_LISTINGS_PER_IP,
+    DEFAULT_MAX_LOBBY_QUERIES_PER_WINDOW, LOBBY_QUERY_WINDOW,
+};
 use crate::pow::{
     parse_pow_header, verify_pow_hash, PowChallenge, DEFAULT_CREATE_POW_BITS,
     MAX_PENDING_CHALLENGES_PER_IP, MAX_POW_BITS, POW_CHALLENGE_TTL,
@@ -22,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const CTRL_MAGIC: u8 = 0xF6;
 pub const DATA_MAGIC: u8 = 0xF7;
@@ -77,6 +82,14 @@ pub struct RelayConfig {
     pub max_challenges_per_window: u32,
     /// Leading zero bits required on `X-Fn64-Pow` for room creation (`0` disables PoW).
     pub create_pow_bits: u8,
+    /// Maximum total active public lobby listings across all rooms.
+    pub max_lobby_entries: usize,
+    /// Maximum active public lobby listings per normalized client IP bucket.
+    pub max_lobby_listings_per_ip: usize,
+    /// Heartbeat TTL for public lobby listings before automatic expiry.
+    pub lobby_listing_ttl: Duration,
+    /// Maximum `GET /lobby` queries per IP bucket per 60-second window.
+    pub max_lobby_queries_per_window: u32,
     /// Take client addresses from `X-Forwarded-For`. Only safe behind a proxy
     /// that sets it; otherwise clients choose their own address.
     pub trust_forwarded_for: bool,
@@ -95,6 +108,10 @@ impl Default for RelayConfig {
             max_creates_per_window: DEFAULT_MAX_CREATES_PER_WINDOW,
             max_challenges_per_window: DEFAULT_MAX_CHALLENGES_PER_WINDOW,
             create_pow_bits: DEFAULT_CREATE_POW_BITS,
+            max_lobby_entries: DEFAULT_MAX_LOBBY_ENTRIES,
+            max_lobby_listings_per_ip: DEFAULT_MAX_LOBBY_LISTINGS_PER_IP,
+            lobby_listing_ttl: DEFAULT_LOBBY_LISTING_TTL,
+            max_lobby_queries_per_window: DEFAULT_MAX_LOBBY_QUERIES_PER_WINDOW,
             trust_forwarded_for: false,
         }
     }
@@ -280,6 +297,20 @@ struct PendingChallenge {
     expires_at: Instant,
 }
 
+struct StoredLobbyListing {
+    listing: LobbyListingRecord,
+    /// Internal only for per-IP listing cap; never returned in `GET /lobby`.
+    ip_bucket: String,
+    updated_at: Instant,
+}
+
+fn epoch_ms_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 struct RelayState {
     config: RelayConfig,
     clock: Arc<dyn RelayClock>,
@@ -289,18 +320,25 @@ struct RelayState {
     room_creates: HashMap<String, WindowCount>,
     challenge_requests: HashMap<String, WindowCount>,
     pow_challenges: HashMap<String, Vec<PendingChallenge>>,
+    lobby_listings: HashMap<String, StoredLobbyListing>,
+    lobby_queries: HashMap<String, WindowCount>,
 }
 
 impl RelayState {
     fn evict_idle_rooms(&mut self) {
         let now = self.clock.now();
         let ttl = self.config.idle_room_ttl;
+        let lobby_ttl = self.config.lobby_listing_ttl;
         self.failed_joins
             .retain(|_, failed| now.saturating_duration_since(failed.since) < FAILED_JOIN_WINDOW);
         self.room_creates
             .retain(|_, creates| now.saturating_duration_since(creates.since) < CREATE_WINDOW);
         self.challenge_requests
             .retain(|_, issued| now.saturating_duration_since(issued.since) < CREATE_WINDOW);
+        self.lobby_queries
+            .retain(|_, queries| now.saturating_duration_since(queries.since) < LOBBY_QUERY_WINDOW);
+        self.lobby_listings
+            .retain(|_, entry| now.saturating_duration_since(entry.updated_at) < lobby_ttl);
         self.pow_challenges.retain(|_, pending| {
             pending.retain(|entry| now < entry.expires_at);
             !pending.is_empty()
@@ -312,6 +350,7 @@ impl RelayState {
             .map(|(code, _)| code.clone())
             .collect();
         for code in expired {
+            self.lobby_listings.remove(&code);
             if let Some(room) = self.rooms.remove(&code) {
                 for (_, peer) in room.peers {
                     peer.send(OPCODE_CLOSE, &1001u16.to_be_bytes());
@@ -527,9 +566,195 @@ impl RelayState {
         for remaining in room.peers.values() {
             remaining.send(OPCODE_BINARY, &[CTRL_MAGIC, CTRL_PEER_LEFT, peer_id]);
         }
+        if peer_id == 0 || room.peers.is_empty() {
+            self.lobby_listings.remove(code);
+        }
         if room.peers.is_empty() {
             self.rooms.remove(code);
         }
+    }
+
+    fn count_lobby_query(&mut self, ip_bucket: &str) -> bool {
+        let now = self.clock.now();
+        let limit = self.config.max_lobby_queries_per_window.max(1);
+        let entry = self
+            .lobby_queries
+            .entry(ip_bucket.to_owned())
+            .or_insert(WindowCount {
+                count: 0,
+                since: now,
+            });
+        if entry.count >= limit {
+            return false;
+        }
+        entry.count += 1;
+        true
+    }
+
+    fn list_lobby_rooms(
+        &mut self,
+        query: &str,
+        ip_bucket: &str,
+    ) -> Result<LobbyListEnvelope, Refusal> {
+        if !self.count_lobby_query(ip_bucket) {
+            return Err(Refusal::new(429, "Too many lobby queries"));
+        }
+        let filter = LobbyQuery::parse(query).map_err(|msg| Refusal::new(400, msg))?;
+        let mut rooms: Vec<LobbyListingRecord> = self
+            .lobby_listings
+            .values()
+            .map(|entry| &entry.listing)
+            .filter(|l| {
+                filter
+                    .rom_sha256
+                    .as_deref()
+                    .is_none_or(|sha| l.rom_sha256 == sha)
+                    && filter
+                        .protocol_version
+                        .is_none_or(|v| l.protocol_version == v)
+                    && filter
+                        .room_protocol_version
+                        .is_none_or(|v| l.room_protocol_version == v)
+                    && filter
+                        .region
+                        .as_deref()
+                        .is_none_or(|r| l.region.eq_ignore_ascii_case(r))
+            })
+            .cloned()
+            .collect();
+        rooms.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.room_code.cmp(&b.room_code))
+        });
+        let total = rooms.len();
+        Ok(LobbyListEnvelope {
+            rooms,
+            total,
+            ttl_ms: self.config.lobby_listing_ttl.as_millis() as u64,
+        })
+    }
+
+    fn upsert_lobby_room(
+        &mut self,
+        raw_code: &str,
+        secret: Option<&str>,
+        ip_bucket: &str,
+        body: &[u8],
+    ) -> Result<LobbyListingRecord, Refusal> {
+        let code = raw_code.to_ascii_uppercase();
+        if !is_valid_room_code(&code) {
+            return Err(Refusal::new(
+                400,
+                "Invalid room code (expected 6 chars in [2-9A-HJ-NP-Z])",
+            ));
+        }
+        let secret = secret.map(str::trim).unwrap_or("");
+        if secret.is_empty() {
+            return Err(Refusal::new(403, "Host secret required"));
+        }
+        if !is_valid_token(secret) {
+            return Err(Refusal::new(400, "Invalid secret"));
+        }
+        let payload: LobbyUpsertPayload =
+            serde_json::from_slice(body).map_err(|_| Refusal::new(400, "Invalid JSON body"))?;
+        let payload = payload
+            .validate_and_normalize()
+            .map_err(|msg| Refusal::new(400, msg))?;
+
+        let Some(room) = self.rooms.get(&code) else {
+            return Err(Refusal::new(404, "Room not found"));
+        };
+        if !room.peers.contains_key(&0) {
+            return Err(Refusal::new(404, "Room not found"));
+        }
+        if !secrets_match(&room.host_secret, secret) {
+            return Err(Refusal::new(403, "Host secret required"));
+        }
+        if !room.join_key.is_empty() {
+            return Err(Refusal::new(403, "private_room_cannot_be_listed"));
+        }
+
+        let max_per_ip = self.config.max_lobby_listings_per_ip.max(1);
+        let max_entries = self.config.max_lobby_entries.clamp(1, 256);
+        let existing = self.lobby_listings.get(&code);
+        if existing.is_none() {
+            let ip_count = self
+                .lobby_listings
+                .values()
+                .filter(|entry| entry.ip_bucket == ip_bucket)
+                .count();
+            if ip_count >= max_per_ip {
+                return Err(Refusal::new(429, "per_ip_lobby_cap_exceeded"));
+            }
+            if self.lobby_listings.len() >= max_entries {
+                return Err(Refusal::new(503, "lobby_capacity_reached"));
+            }
+        } else if existing.is_some_and(|e| e.ip_bucket != ip_bucket) {
+            let ip_count = self
+                .lobby_listings
+                .values()
+                .filter(|entry| entry.ip_bucket == ip_bucket)
+                .count();
+            if ip_count >= max_per_ip {
+                return Err(Refusal::new(429, "per_ip_lobby_cap_exceeded"));
+            }
+        }
+
+        let now_instant = self.clock.now();
+        let now_ms = epoch_ms_now();
+        let created_at_ms = existing.map_or(now_ms, |e| e.listing.created_at_ms);
+        let listing = LobbyListingRecord {
+            room_code: code.clone(),
+            rom_sha256: payload.rom_sha256,
+            protocol_version: payload.protocol_version,
+            room_protocol_version: payload.room_protocol_version,
+            region: payload.region,
+            seats_filled: payload.seats_filled,
+            seats_max: payload.seats_max,
+            cold_aot_ready: payload.cold_aot_ready,
+            voice_enabled: payload.voice_enabled,
+            host_name: payload.host_name,
+            created_at_ms,
+            updated_at_ms: now_ms,
+        };
+        self.lobby_listings.insert(
+            code,
+            StoredLobbyListing {
+                listing: listing.clone(),
+                ip_bucket: ip_bucket.to_owned(),
+                updated_at: now_instant,
+            },
+        );
+        Ok(listing)
+    }
+
+    fn delete_lobby_room(&mut self, raw_code: &str, secret: Option<&str>) -> Result<(), Refusal> {
+        let code = raw_code.to_ascii_uppercase();
+        if !is_valid_room_code(&code) {
+            return Err(Refusal::new(
+                400,
+                "Invalid room code (expected 6 chars in [2-9A-HJ-NP-Z])",
+            ));
+        }
+        let secret = secret.map(str::trim).unwrap_or("");
+        if secret.is_empty() {
+            return Err(Refusal::new(403, "Host secret required"));
+        }
+        if !is_valid_token(secret) {
+            return Err(Refusal::new(400, "Invalid secret"));
+        }
+        let Some(room) = self.rooms.get(&code) else {
+            return Err(Refusal::new(404, "Room not found"));
+        };
+        if !room.peers.contains_key(&0) {
+            return Err(Refusal::new(404, "Room not found"));
+        }
+        if !secrets_match(&room.host_secret, secret) {
+            return Err(Refusal::new(403, "Host secret required"));
+        }
+        self.lobby_listings.remove(&code);
+        Ok(())
     }
 
     /// Host-only moderation (`CTRL_KICK_PEER` / `CTRL_BAN_PEER`).
@@ -597,6 +822,7 @@ impl RelayState {
             }
         }
         self.ip_counts.clear();
+        self.lobby_listings.clear();
     }
 }
 
@@ -683,6 +909,8 @@ impl LocalRelayServer {
             room_creates: HashMap::new(),
             challenge_requests: HashMap::new(),
             pow_challenges: HashMap::new(),
+            lobby_listings: HashMap::new(),
+            lobby_queries: HashMap::new(),
         }));
 
         let stop_bg = Arc::clone(&stop);
@@ -874,6 +1102,88 @@ fn handle_connection(
                     );
                 }
             }
+            return;
+        }
+        Ok(IncomingServerRequest::LobbyList {
+            query,
+            forwarded_for,
+        }) => {
+            let result = {
+                let mut guard = state.lock().unwrap();
+                guard.evict_idle_rooms();
+                let ip_bucket = resolve_ip_bucket(
+                    forwarded_for.as_deref(),
+                    guard.config.trust_forwarded_for,
+                    peer_addr,
+                );
+                guard.list_lobby_rooms(&query, &ip_bucket)
+            };
+            match result {
+                Ok(envelope) => {
+                    let body = serde_json::to_string(&envelope)
+                        .expect("LobbyListEnvelope serializes to JSON");
+                    write_http_json(&mut stream, 200, "OK", &body);
+                }
+                Err(refusal) => {
+                    write_http_error(&mut stream, refusal.status, refusal.reason(), refusal.message);
+                }
+            }
+            return;
+        }
+        Ok(IncomingServerRequest::LobbyUpsert {
+            code,
+            secret,
+            forwarded_for,
+            body,
+        }) => {
+            let result = {
+                let mut guard = state.lock().unwrap();
+                guard.evict_idle_rooms();
+                let ip_bucket = resolve_ip_bucket(
+                    forwarded_for.as_deref(),
+                    guard.config.trust_forwarded_for,
+                    peer_addr,
+                );
+                guard.upsert_lobby_room(&code, secret.as_deref(), &ip_bucket, &body)
+            };
+            match result {
+                Ok(listing) => {
+                    let body = serde_json::to_string(&listing)
+                        .expect("LobbyListingRecord serializes to JSON");
+                    write_http_json(&mut stream, 200, "OK", &body);
+                }
+                Err(refusal) => {
+                    write_http_error(&mut stream, refusal.status, refusal.reason(), refusal.message);
+                }
+            }
+            return;
+        }
+        Ok(IncomingServerRequest::LobbyDelete {
+            code,
+            secret,
+            forwarded_for: _,
+        }) => {
+            let result = {
+                let mut guard = state.lock().unwrap();
+                guard.evict_idle_rooms();
+                guard.delete_lobby_room(&code, secret.as_deref())
+            };
+            match result {
+                Ok(()) => {
+                    write_http_json(&mut stream, 200, "OK", r#"{"unlisted":true}"#);
+                }
+                Err(refusal) => {
+                    write_http_error(&mut stream, refusal.status, refusal.reason(), refusal.message);
+                }
+            }
+            return;
+        }
+        Ok(IncomingServerRequest::MethodNotAllowed) => {
+            write_http_error(&mut stream, 405, "Method Not Allowed", "Method Not Allowed");
+            return;
+        }
+        Ok(IncomingServerRequest::PayloadTooLarge) => {
+            write_http_error(&mut stream, 413, "Payload Too Large", "Lobby payload too large");
             return;
         }
         Ok(IncomingServerRequest::Upgrade(upgrade)) => upgrade,

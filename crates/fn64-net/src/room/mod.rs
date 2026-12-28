@@ -18,6 +18,7 @@ mod client;
 mod crypto;
 mod invite;
 mod link;
+mod lobby;
 mod lockstep;
 mod message;
 mod runner;
@@ -28,6 +29,12 @@ pub use client::{GameHost, RoomClient, RoomConfig, RoomSupervisor, RoomTarget};
 pub use crypto::{CryptoError, CryptoEvent, ENVELOPE_MAGIC, PREVIOUS_EPOCH_GRACE, RoomCipher};
 pub use invite::Invite;
 pub use link::RoomLinkClient;
+pub use lobby::{
+    classify_lobby_rooms, fetch_public_rooms, match_rooms_to_library, unlist_public_room,
+    upsert_public_room, LibraryMatchStatus, LobbyError, LobbyFilter, LobbyListing,
+    PublicListingMeta, DEFAULT_LOBBY_TTL_MS, LOBBY_HEARTBEAT_INTERVAL, PUBLIC_HOST_NAME_LIMIT,
+    PUBLIC_REGION_LIMIT,
+};
 pub use lockstep::{Lockstep, StateReport};
 pub use message::{
     BootSave, CHAT_CHAR_LIMIT, ChatText, ControlMessage, GameRef, GameTitle, GoneReason, Hex,

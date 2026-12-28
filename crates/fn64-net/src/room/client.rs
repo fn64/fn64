@@ -4,18 +4,24 @@
 use super::crypto::{CryptoError, CryptoEvent, RoomCipher};
 use super::invite::Invite;
 use super::link::RoomLinkServer;
+use super::lobby::{
+    unlist_public_room, upsert_public_room, PublicListingMeta, LOBBY_HEARTBEAT_INTERVAL,
+};
 use super::message::{
     BootSave, Hex, MatchPlan, MemberId, MemberName, ROOM_PROTOCOL_VERSION, RomStatus, RoomMessage,
 };
 use super::runner::{RunnerEvent, RunnerPort, RunnerSpec};
 use super::service::{Output, RoomCommand, RoomService, RunnerExit};
-use super::view::{RoomStatus, RoomView};
+use super::view::{MatchPhase, RoomStatus, RoomView};
+use crate::fingerprint::SIMULATION_PROTOCOL_VERSION;
 use fn64_relay_local::{
-    NetplayTransport, RelayEvent, RemovalReason, RoomEntry, TransportError, WsRelayTransport,
+    LobbyUpsertPayload, NetplayTransport, RelayEvent, RemovalReason, RoomEntry, TransportError,
+    WsRelayTransport,
 };
 use std::collections::VecDeque;
 use std::io;
 use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -28,6 +34,9 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(5);
 const VIEW_INTERVAL: Duration = Duration::from_millis(30);
 /// How long a runner may take to exit after its match ends.
 const STOP_GRACE: Duration = Duration::from_secs(3);
+/// Backoff before retrying a failed public-lobby upsert so transient relay errors
+/// do not hammer the directory on every supervisor tick.
+const LOBBY_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 /// Maximum outbound messages queued on a guest while awaiting the X25519 key grant.
 const MAX_PENDING_OUTBOUND: usize = 64;
 /// Maximum future-epoch frames buffered on a guest while a host KeyRekey is in flight.
@@ -35,8 +44,13 @@ const MAX_PENDING_FUTURE: usize = 64;
 
 pub enum RoomTarget {
     /// Host a new room. A `private` one opens only with its invite link.
+    /// Hosts default to unlisted (`public_listing: None`); when `private` is
+    /// `false` and `public_listing` is `Some(...)`, the host automatically
+    /// lists, heartbeats, updates, and unlists this room in the relay's
+    /// hash-only `LOBBY` directory.
     Create {
         private: bool,
+        public_listing: Option<PublicListingMeta>,
     },
     Join(Invite),
 }
@@ -61,6 +75,7 @@ pub trait GameHost: Send {
 enum Request {
     Command(RoomCommand),
     RomStatus([u8; 32], RomStatus, Option<[u8; 32]>),
+    PublicListing(Option<PublicListingMeta>),
 }
 
 /// A room this app is in, or is trying to enter. Dropping it leaves the room
@@ -139,6 +154,12 @@ impl RoomClient {
         self.request(Request::RomStatus(rom_sha256, status, cold_aot));
     }
 
+    /// Host-only: opt in or out of listing a public room in the relay's
+    /// hash-only `LOBBY` directory. Ignored for guests and private rooms.
+    pub fn set_public_listing(&self, meta: Option<PublicListingMeta>) {
+        self.request(Request::PublicListing(meta));
+    }
+
     fn request(&self, request: Request) {
         // A closed room has nobody left to ask.
         if let Some(requests) = &self.requests {
@@ -211,6 +232,20 @@ fn run(
             }
         }
     };
+    let public_lobby = match &config.target {
+        RoomTarget::Create {
+            private: false,
+            public_listing,
+        } if me == MemberId::HOST => transport.host_secret().map(|secret| {
+            PublicLobbySync::spawn(
+                config.relay_url.clone(),
+                invite.code.clone(),
+                secret.to_owned(),
+                public_listing.clone(),
+            )
+        }),
+        _ => None,
+    };
     let service = RoomService::new(
         me,
         config.name,
@@ -226,6 +261,8 @@ fn run(
         service,
         games,
         runner: None,
+        public_lobby,
+        last_published_listed: false,
         next_frame: Instant::now(),
         view_due: Some(Instant::now()),
     };
@@ -240,7 +277,11 @@ fn run(
     if let Some(runner) = &mut supervisor.runner {
         runner.finish(Instant::now());
     }
-    let view = supervisor.service.view();
+    if let Some(lobby) = supervisor.public_lobby.take() {
+        lobby.shutdown();
+    }
+    let mut view = supervisor.service.view();
+    view.public_listed = false;
     drop(supervisor);
     publish(view);
 }
@@ -250,7 +291,7 @@ fn enter(
     client_id: Option<&str>,
 ) -> Result<(WsRelayTransport, Invite), TransportError> {
     match &config.target {
-        RoomTarget::Create { private } => {
+        RoomTarget::Create { private, .. } => {
             let entry = RoomEntry::Create { private: *private };
             let transport =
                 WsRelayTransport::connect_with_client_id(&config.relay_url, entry, client_id)?;
@@ -352,6 +393,127 @@ impl Drop for Runner {
     }
 }
 
+enum LobbySyncCmd {
+    Upsert(LobbyUpsertPayload),
+    Unlist,
+}
+
+/// Off-thread public lobby heartbeat/update/unlist worker so HTTP I/O never
+/// stalls the room supervisor or active lockstep frame delivery.
+struct PublicLobbySync {
+    meta: Option<PublicListingMeta>,
+    tx: Option<Sender<LobbySyncCmd>>,
+    listed: Arc<AtomicBool>,
+    retry_after: Arc<Mutex<Option<Instant>>>,
+    last_sent: Option<LobbyUpsertPayload>,
+    next_heartbeat: Instant,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PublicLobbySync {
+    fn spawn(
+        relay_url: String,
+        room_code: String,
+        host_secret: String,
+        meta: Option<PublicListingMeta>,
+    ) -> Self {
+        let (tx, rx) = channel::<LobbySyncCmd>();
+        let listed = Arc::new(AtomicBool::new(false));
+        let retry_after = Arc::new(Mutex::new(None));
+        let listed_bg = Arc::clone(&listed);
+        let retry_bg = Arc::clone(&retry_after);
+        let thread = std::thread::Builder::new()
+            .name("fn64-lobby-sync".into())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    // Coalesce bursty updates: execute only the most recent command.
+                    let mut latest = cmd;
+                    while let Ok(newer) = rx.try_recv() {
+                        latest = newer;
+                    }
+                    match latest {
+                        LobbySyncCmd::Upsert(payload) => {
+                            match upsert_public_room(&relay_url, &room_code, &host_secret, &payload)
+                            {
+                                Ok(_) => {
+                                    listed_bg.store(true, Ordering::Release);
+                                    *retry_bg.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                                }
+                                Err(_) => {
+                                    *retry_bg.lock().unwrap_or_else(PoisonError::into_inner) =
+                                        Some(Instant::now() + LOBBY_RETRY_BACKOFF);
+                                }
+                            }
+                        }
+                        LobbySyncCmd::Unlist => {
+                            if listed_bg.swap(false, Ordering::AcqRel) {
+                                let _ = unlist_public_room(&relay_url, &room_code, &host_secret);
+                            }
+                            *retry_bg.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            meta,
+            tx: Some(tx),
+            listed,
+            retry_after,
+            last_sent: None,
+            next_heartbeat: Instant::now(),
+            thread,
+        }
+    }
+
+    fn is_listed(&self) -> bool {
+        self.listed.load(Ordering::Acquire)
+    }
+
+    fn sync(&mut self, desired: Option<LobbyUpsertPayload>, now: Instant) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        match desired {
+            Some(payload) => {
+                let in_backoff = self
+                    .retry_after
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some_and(|until| now < until);
+                if in_backoff {
+                    return;
+                }
+                let changed = self.last_sent.as_ref() != Some(&payload);
+                let heartbeat_due = now >= self.next_heartbeat;
+                if (changed || heartbeat_due)
+                    && tx.send(LobbySyncCmd::Upsert(payload.clone())).is_ok()
+                {
+                    self.last_sent = Some(payload);
+                    self.next_heartbeat = now + LOBBY_HEARTBEAT_INTERVAL;
+                }
+            }
+            None => {
+                if self.last_sent.take().is_some() || self.is_listed() {
+                    let _ = tx.send(LobbySyncCmd::Unlist);
+                }
+            }
+        }
+    }
+
+    fn shutdown(mut self) {
+        if let Some(tx) = self.tx.take() {
+            if self.last_sent.take().is_some() || self.is_listed() {
+                let _ = tx.send(LobbySyncCmd::Unlist);
+            }
+            drop(tx);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 struct Supervisor {
     transport: WsRelayTransport,
     cipher: RoomCipher,
@@ -360,6 +522,8 @@ struct Supervisor {
     service: RoomService,
     games: Box<dyn GameHost>,
     runner: Option<Runner>,
+    public_lobby: Option<PublicLobbySync>,
+    last_published_listed: bool,
     next_frame: Instant,
     /// When to publish a changed view.
     view_due: Option<Instant>,
@@ -379,13 +543,68 @@ impl Supervisor {
             self.service.flush_match_frame();
         }
         self.perform_outputs(now);
+        self.sync_public_lobby(now);
         if self.view_due.is_some_and(|due| now >= due) {
             self.view_due = None;
-            let view = self.service.view();
+            let mut view = self.service.view();
+            view.public_listed = self
+                .public_lobby
+                .as_ref()
+                .is_some_and(PublicLobbySync::is_listed);
+            self.last_published_listed = view.public_listed;
             if let Some(runner) = &mut self.runner {
                 runner.link.show(&view);
             }
             publish(view);
+        }
+    }
+
+    fn sync_public_lobby(&mut self, now: Instant) {
+        let Some(lobby) = self.public_lobby.as_mut() else {
+            return;
+        };
+        let desired = if self.service.is_closed() || self.service.view().phase != MatchPhase::Lobby
+        {
+            None
+        } else {
+            lobby.meta.as_ref().and_then(|meta| {
+                let roster = self.service.roster();
+                let rom_sha = roster
+                    .game
+                    .as_ref()
+                    .map(|g| g.rom_sha256.0)
+                    .or(meta.rom_sha256)?;
+                let seats_max = meta.seats_max.clamp(2, 4);
+                let seats_filled = roster
+                    .members
+                    .iter()
+                    .filter(|m| m.seat.is_some())
+                    .count()
+                    .clamp(1, usize::from(seats_max)) as u8;
+                let host_member = roster.member(MemberId::HOST);
+                let host_name = host_member
+                    .map(|m| m.name.as_str().to_owned())
+                    .unwrap_or_else(|| "Host".to_owned());
+                let cold_aot_ready = match host_member {
+                    Some(member) if roster.game.is_some() => member.cold_aot.is_some(),
+                    _ => meta.cold_aot_ready,
+                };
+                Some(LobbyUpsertPayload {
+                    rom_sha256: crate::hex(&rom_sha),
+                    protocol_version: SIMULATION_PROTOCOL_VERSION,
+                    room_protocol_version: ROOM_PROTOCOL_VERSION,
+                    region: meta.region.clone(),
+                    seats_filled,
+                    seats_max,
+                    cold_aot_ready,
+                    voice_enabled: meta.voice_enabled,
+                    host_name,
+                })
+            })
+        };
+        lobby.sync(desired, now);
+        if lobby.is_listed() != self.last_published_listed {
+            self.mark_changed(now);
         }
     }
 
@@ -513,6 +732,11 @@ impl Supervisor {
                 Ok(Request::RomStatus(rom_sha256, status, cold_aot)) => {
                     self.service
                         .set_rom_status_with_cold_aot(Hex(rom_sha256), status, cold_aot.map(Hex));
+                }
+                Ok(Request::PublicListing(meta)) => {
+                    if let Some(lobby) = &mut self.public_lobby {
+                        lobby.meta = meta;
+                    }
                 }
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
@@ -753,7 +977,10 @@ mod tests {
         let host = RoomClient::open(
             RoomConfig {
                 relay_url: relay.ws_base_url(),
-                target: RoomTarget::Create { private: true },
+                target: RoomTarget::Create {
+                    private: true,
+                    public_listing: None,
+                },
                 name: None,
             },
             Box::new(NoopHost),
@@ -766,7 +993,10 @@ mod tests {
         let second = RoomClient::open(
             RoomConfig {
                 relay_url: relay.ws_base_url(),
-                target: RoomTarget::Create { private: false },
+                target: RoomTarget::Create {
+                    private: false,
+                    public_listing: None,
+                },
                 name: None,
             },
             Box::new(NoopHost),
@@ -809,7 +1039,10 @@ mod tests {
         let host = RoomClient::open(
             RoomConfig {
                 relay_url: relay.ws_base_url(),
-                target: RoomTarget::Create { private: true },
+                target: RoomTarget::Create {
+                    private: true,
+                    public_listing: None,
+                },
                 name: MemberName::new("Host"),
             },
             Box::new(NoopHost),
@@ -968,5 +1201,188 @@ mod tests {
         wait_view(&host, "host receives guest2 post-ban chat", |v| {
             v.chat.iter().any(|c| c.text == "still playing cleanly")
         });
+    }
+
+    #[test]
+    fn public_lobby_loopback_e2e_hash_match_join_and_auto_unlist() {
+        use super::super::lobby::{
+            fetch_public_rooms, match_rooms_to_library, LobbyFilter, PublicListingMeta,
+        };
+        use super::super::message::ChatText;
+
+        let relay = LocalRelayServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            RelayConfig::default(),
+        )
+        .unwrap();
+        let relay_url = relay.ws_base_url();
+
+        let rom_owned = [0x42u8; 32];
+        let rom_other = [0x99u8; 32];
+
+        // 1. Private host room NEVER appears in public lobby even if metadata is passed.
+        let private_host = RoomClient::open(
+            RoomConfig {
+                relay_url: relay_url.clone(),
+                target: RoomTarget::Create {
+                    private: true,
+                    public_listing: Some(PublicListingMeta::new(Some(rom_owned)).with_region("US-WEST")),
+                },
+                name: MemberName::new("PrivateHost"),
+            },
+            Box::new(NoopHost),
+            || {},
+        )
+        .unwrap();
+        let priv_view = wait_status(&private_host, |s| matches!(s, RoomStatus::Open));
+        assert!(!priv_view.public_listed);
+
+        // 2. Public host lists room with exact rom_sha256, region, and cold_aot_ready.
+        let host = RoomClient::open(
+            RoomConfig {
+                relay_url: relay_url.clone(),
+                target: RoomTarget::Create {
+                    private: false,
+                    public_listing: Some(
+                        PublicListingMeta::new(Some(rom_owned))
+                            .with_region("US-EAST")
+                            .with_seats_max(4)
+                            .with_cold_aot_ready(true),
+                    ),
+                },
+                name: MemberName::new("PublicHost"),
+            },
+            Box::new(NoopHost),
+            || {},
+        )
+        .unwrap();
+        let host_view = wait_view(&host, "host room listed in public lobby", |v| {
+            v.is_open() && v.public_listed
+        });
+        let host_code = host_view.code.clone();
+
+        // Second public host advertises a different ROM hash (should be skipped by guest matcher).
+        let other_host = RoomClient::open(
+            RoomConfig {
+                relay_url: relay_url.clone(),
+                target: RoomTarget::Create {
+                    private: false,
+                    public_listing: Some(
+                        PublicListingMeta::new(Some(rom_other)).with_region("EU-WEST"),
+                    ),
+                },
+                name: MemberName::new("OtherHost"),
+            },
+            Box::new(NoopHost),
+            || {},
+        )
+        .unwrap();
+        wait_view(&other_host, "other host listed in public lobby", |v| {
+            v.is_open() && v.public_listed
+        });
+
+        // 3. Guest fetches public lobby via http:// and ws:// URLs -> sees both public rooms,
+        //    never the private room!
+        let http_url = relay_url.replacen("ws://", "http://", 1);
+        let all_rooms = fetch_public_rooms(&http_url, &LobbyFilter::default()).unwrap();
+        assert_eq!(all_rooms.len(), 2);
+        assert!(all_rooms.iter().all(|r| r.room_code != priv_view.code));
+
+        // 4. Local library hash matcher matches exact rom_sha256 & skips mismatched ROM/protocol.
+        let matched_wrong_proto =
+            match_rooms_to_library(&all_rooms, [rom_owned], SIMULATION_PROTOCOL_VERSION - 1);
+        assert!(matched_wrong_proto.is_empty());
+
+        let matched = match_rooms_to_library(&all_rooms, [rom_owned], SIMULATION_PROTOCOL_VERSION);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].room_code, host_code);
+        assert_eq!(matched[0].rom_sha256, crate::hex(&rom_owned));
+        assert_eq!(matched[0].region, "US-EAST");
+        assert_eq!(matched[0].seats_filled, 1);
+        assert_eq!(matched[0].seats_max, 4);
+        assert!(matched[0].cold_aot_ready);
+        assert_eq!(matched[0].host_name, "PublicHost");
+
+        // 5. Guest joins cleanly using the public room's Invite (no join key needed!).
+        let join_invite = matched[0].invite(Some(relay_url.clone())).unwrap();
+        let guest = RoomClient::open(
+            RoomConfig {
+                relay_url: relay_url.clone(),
+                target: RoomTarget::Join(join_invite),
+                name: MemberName::new("MatchGuest"),
+            },
+            Box::new(NoopHost),
+            || {},
+        )
+        .unwrap();
+        wait_view(&host, "host sees guest joined", |v| v.members.len() == 2);
+        wait_view(&guest, "guest sees host in room", |v| v.members.len() == 2);
+
+        // Host automatically updates seats_filled=2 in the public lobby!
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let filtered = fetch_public_rooms(
+                &relay_url,
+                &LobbyFilter {
+                    rom_sha256: Some(rom_owned),
+                    protocol_version: Some(SIMULATION_PROTOCOL_VERSION),
+                    ..LobbyFilter::default()
+                },
+            )
+            .unwrap();
+            if filtered.len() == 1 && filtered[0].seats_filled == 2 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for seats_filled=2; got {filtered:?}"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // Verify encrypted room chat works cleanly between matched host and guest.
+        guest.command(RoomCommand::Chat(ChatText::new("joined from public lobby").unwrap()));
+        wait_view(&host, "host receives public guest chat", |v| {
+            v.chat.iter().any(|c| c.text == "joined from public lobby")
+        });
+
+        // 6. Closing host room automatically unlists it from the relay directory.
+        drop(host);
+        drop(guest);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = fetch_public_rooms(
+                &relay_url,
+                &LobbyFilter {
+                    rom_sha256: Some(rom_owned),
+                    ..LobbyFilter::default()
+                },
+            )
+            .unwrap();
+            if remaining.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for auto-unlist after host close; remaining={remaining:?}"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // Clean up remaining rooms and verify empty directory.
+        drop(other_host);
+        drop(private_host);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = fetch_public_rooms(&relay_url, &LobbyFilter::default()).unwrap();
+            if remaining.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for other_host auto-unlist; remaining={remaining:?}"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
     }
 }

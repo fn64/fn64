@@ -9,7 +9,8 @@ routes = [
 [durable_objects]
 bindings = [
   { name = "ROOMS", class_name = "RelayRoom" },
-  { name = "JOIN_LIMITS", class_name = "JoinLimiter" }
+  { name = "JOIN_LIMITS", class_name = "JoinLimiter" },
+  { name = "LOBBY", class_name = "PublicLobby" }
 ]
 
 [[migrations]]
@@ -19,6 +20,10 @@ new_sqlite_classes = ["RelayRoom"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["JoinLimiter"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["PublicLobby"]
 
 [vars]
 MAX_PEERS_PER_ROOM = "4"
@@ -30,3 +35,7 @@ MAX_FAILED_JOINS = "20"
 MAX_CREATES_PER_WINDOW = "30"
 MAX_CHALLENGES_PER_WINDOW = "60"
 CREATE_POW_BITS = "16"
+MAX_LOBBY_ENTRIES = "256"
+MAX_LOBBY_LISTINGS_PER_IP = "2"
+LOBBY_LISTING_TTL_MS = "90000"
+MAX_LOBBY_QUERIES_PER_WINDOW = "120"

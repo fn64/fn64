@@ -349,7 +349,10 @@ fn party(polls: u64, policies: &[u8], profile: FaultProfile) -> (Party, FaultPro
     let proxy = FaultProxy::start(relay.local_addr(), profile).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let url = proxy.ws_base_url();
-    let create = RoomTarget::Create { private: true };
+    let create = RoomTarget::Create {
+        private: true,
+        public_listing: None,
+    };
     let mut members = vec![Member::open(
         &url,
         create,

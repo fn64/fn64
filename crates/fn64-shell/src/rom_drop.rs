@@ -1123,7 +1123,10 @@ impl RomDropApp {
     /// Host this game: in the current room, or in a new one.
     fn host(&mut self, game: GameRef, private: bool) {
         if self.room.is_none() {
-            self.enter_room(RoomTarget::Create { private });
+            self.enter_room(RoomTarget::Create {
+                private,
+                public_listing: None,
+            });
         }
         let Some(room) = &mut self.room else {
             return;

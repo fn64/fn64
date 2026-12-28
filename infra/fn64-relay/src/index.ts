@@ -1,12 +1,21 @@
 import { JoinLimiter } from "./limiter";
+import {
+  isValidSha256Hex,
+  MAX_LOBBY_BODY_BYTES,
+  PublicLobby,
+  sanitizeRegion,
+  validateLobbyUpsertBody,
+  type LobbyQueryFilter,
+} from "./lobby";
 import { parsePowBits, parsePowHeader, verifyPowHash } from "./pow";
 import { RelayRoom } from "./room";
 
-export { JoinLimiter, RelayRoom };
+export { JoinLimiter, PublicLobby, RelayRoom };
 
 export interface Env {
   ROOMS: DurableObjectNamespace<RelayRoom>;
   JOIN_LIMITS: DurableObjectNamespace<JoinLimiter>;
+  LOBBY: DurableObjectNamespace<PublicLobby>;
   MAX_PEERS_PER_ROOM?: string;
   MAX_PAYLOAD_BYTES?: string;
   ROOM_IDLE_TTL_MS?: string;
@@ -16,6 +25,10 @@ export interface Env {
   MAX_CREATES_PER_WINDOW?: string;
   MAX_CHALLENGES_PER_WINDOW?: string;
   CREATE_POW_BITS?: string;
+  MAX_LOBBY_ENTRIES?: string;
+  MAX_LOBBY_LISTINGS_PER_IP?: string;
+  LOBBY_LISTING_TTL_MS?: string;
+  MAX_LOBBY_QUERIES_PER_WINDOW?: string;
 }
 
 const ROOM_CODE_RE = /^[2-9A-HJ-NP-Z]{6}$/;
@@ -93,6 +106,11 @@ export default {
           },
         },
       );
+    }
+
+    const lobbyMatch = /^\/lobby(?:\/([^/]+))?$/.exec(url.pathname);
+    if (lobbyMatch) {
+      return handleLobbyRequest(request, url, lobbyMatch[1], ipBucket, env);
     }
 
     const match = /^\/room(?:\/([^/]+))?$/.exec(url.pathname);
@@ -201,3 +219,175 @@ export default {
     return response;
   },
 };
+
+function parseUint16Query(raw: string | null): number | null | "invalid" {
+  if (raw === null || raw === "") return null;
+  if (!/^\d{1,5}$/.test(raw)) return "invalid";
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0 || value > 65535) return "invalid";
+  return value;
+}
+
+async function readBoundedText(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; text: string } | { ok: false; status: 400 | 413; message: string }> {
+  const lenHeader = request.headers.get("content-length");
+  if (lenHeader !== null) {
+    const declared = Number(lenHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return { ok: false, status: 413, message: "Lobby payload too large" };
+    }
+  }
+  const bytes = new Uint8Array(await request.arrayBuffer());
+  if (bytes.byteLength > maxBytes) {
+    return { ok: false, status: 413, message: "Lobby payload too large" };
+  }
+  try {
+    return {
+      ok: true,
+      text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes),
+    };
+  } catch {
+    return { ok: false, status: 400, message: "Invalid UTF-8 body" };
+  }
+}
+
+async function handleLobbyRequest(
+  request: Request,
+  url: URL,
+  rawCode: string | undefined,
+  ipBucket: string,
+  env: Env,
+): Promise<Response> {
+  const getLobby = () => env.LOBBY.get(env.LOBBY.idFromName("global"));
+
+  if (rawCode === undefined) {
+    if (request.method !== "GET") {
+      return new Response("Method Not Allowed", { status: 405 });
+    }
+    const limiter = env.JOIN_LIMITS.get(env.JOIN_LIMITS.idFromName(ipBucket));
+    if (!(await limiter.beginLobbyQuery())) {
+      return new Response("Too many lobby queries", { status: 429 });
+    }
+
+    const filter: LobbyQueryFilter = {};
+    const romSha = url.searchParams.get("rom_sha256");
+    if (romSha !== null && romSha !== "") {
+      if (!isValidSha256Hex(romSha)) {
+        return new Response("Invalid rom_sha256 filter (expected 64 hex chars)", { status: 400 });
+      }
+      filter.romSha256 = romSha.toLowerCase();
+    }
+
+    const proto = parseUint16Query(url.searchParams.get("protocol_version"));
+    if (proto === "invalid") {
+      return new Response("Invalid protocol_version filter", { status: 400 });
+    }
+    if (proto !== null) {
+      filter.protocolVersion = proto;
+    }
+
+    const roomProto = parseUint16Query(url.searchParams.get("room_protocol_version"));
+    if (roomProto === "invalid") {
+      return new Response("Invalid room_protocol_version filter", { status: 400 });
+    }
+    if (roomProto !== null) {
+      filter.roomProtocolVersion = roomProto;
+    }
+
+    const rawRegion = url.searchParams.get("region");
+    if (rawRegion !== null && rawRegion !== "") {
+      const region = sanitizeRegion(rawRegion);
+      if (region !== "") {
+        filter.region = region;
+      }
+    }
+
+    const listing = await getLobby().listRooms(filter);
+    return new Response(JSON.stringify(listing), {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "cache-control": "no-store",
+      },
+    });
+  }
+
+  if (request.method !== "PUT" && request.method !== "DELETE") {
+    return new Response("Method Not Allowed", { status: 405 });
+  }
+
+  const roomCode = rawCode.toUpperCase();
+  if (!ROOM_CODE_RE.test(roomCode)) {
+    return new Response("Invalid room code (expected 6 chars in [2-9A-HJ-NP-Z])", { status: 400 });
+  }
+
+  const authorization = request.headers.get("authorization") ?? "";
+  const secret = authorization.startsWith("Bearer ") ? authorization.slice(7).trim() : "";
+  if (secret === "") {
+    return new Response("Host secret required", { status: 403 });
+  }
+  if (!SECRET_RE.test(secret)) {
+    return new Response("Invalid secret", { status: 400 });
+  }
+
+  const roomStub = env.ROOMS.get(env.ROOMS.idFromName(roomCode));
+
+  if (request.method === "DELETE") {
+    const auth = await roomStub.verifyHostAuthority(secret);
+    if (!auth.ok) {
+      return new Response(auth.message, { status: auth.status });
+    }
+    await getLobby().removeRoom(roomCode);
+    await roomStub.setLobbyListed(false);
+    return new Response(JSON.stringify({ unlisted: true }), {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "cache-control": "no-store",
+      },
+    });
+  }
+
+  // PUT /lobby/<CODE>: register, heartbeat, or update public room metadata.
+  const bodyRead = await readBoundedText(request, MAX_LOBBY_BODY_BYTES);
+  if (!bodyRead.ok) {
+    return new Response(bodyRead.message, { status: bodyRead.status });
+  }
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(bodyRead.text);
+  } catch {
+    return new Response("Invalid JSON body", { status: 400 });
+  }
+  const validated = validateLobbyUpsertBody(parsedJson);
+  if (!validated.ok) {
+    return new Response(validated.error, { status: 400 });
+  }
+
+  const auth = await roomStub.verifyHostAuthority(secret);
+  if (!auth.ok) {
+    return new Response(auth.message, { status: auth.status });
+  }
+  if (auth.isPrivate) {
+    return new Response("private_room_cannot_be_listed", { status: 403 });
+  }
+
+  const result = await getLobby().upsertRoom(roomCode, ipBucket, validated.value);
+  if (result.status === "per_ip_cap") {
+    return new Response("per_ip_lobby_cap_exceeded", { status: 429 });
+  }
+  if (result.status === "capacity_reached") {
+    return new Response("lobby_capacity_reached", { status: 503 });
+  }
+
+  await roomStub.setLobbyListed(true);
+  return new Response(JSON.stringify(result.listing), {
+    status: 200,
+    headers: {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+    },
+  });
+}

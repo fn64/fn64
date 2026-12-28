@@ -10,8 +10,8 @@ use crate::server::{
 };
 use crate::stream::{system_tls_config, ReadHalf, RelayStream, WriteHalf};
 use crate::ws::{
-    client_handshake_with_client_id, client_http_get, write_ws_frame, WsError, WsFrameReader,
-    OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG,
+    client_handshake_with_client_id, client_http_get, client_http_request, write_ws_frame, WsError,
+    WsFrameReader, MAX_HTTP_RESPONSE_BYTES, OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG,
 };
 use rustls::ClientConfig;
 use std::collections::{BTreeSet, VecDeque};
@@ -304,6 +304,13 @@ impl WsRelayTransport {
     /// Present only on the connection that created the room.
     pub fn credentials(&self) -> Option<&RoomCredentials> {
         self.credentials.as_ref()
+    }
+
+    /// Host secret when this connection is the authenticated room host (`peer_id == 0`).
+    pub fn host_secret(&self) -> Option<&str> {
+        self.host_secret
+            .as_deref()
+            .filter(|_| self.local_peer_id == 0)
     }
 
     /// The next membership change or data frame, in relay order.
@@ -767,6 +774,38 @@ impl Drop for DirectLanTransport {
     }
 }
 
+/// Send a bounded HTTP/1.1 request (`GET`, `PUT`, `DELETE`) to a relay URL.
+/// Accepts `ws://`, `wss://`, `http://`, and `https://` base URLs so callers
+/// can use the same configured relay endpoint for both WebSocket rooms and
+/// plain HTTP endpoints such as `/lobby`.
+pub fn relay_http_request(
+    relay_url: &str,
+    method: &str,
+    path_and_query: &str,
+    bearer_secret: Option<&str>,
+    json_body: Option<&[u8]>,
+    tls_override: Option<Arc<ClientConfig>>,
+) -> Result<(u16, String), TransportError> {
+    let url = RelayUrl::parse_http_or_ws(relay_url)?;
+    let tls = match tls_override {
+        Some(cfg) if url.secure => Some(cfg),
+        _ => url.secure.then(system_tls_config).transpose()?,
+    };
+    let (mut reader, mut writer) = open_stream(&url, tls.as_ref())?;
+    let full_path = format!("{}{path_and_query}", url.base_path);
+    let resp = client_http_request(
+        &mut reader,
+        &mut writer,
+        method,
+        &url.authority,
+        &full_path,
+        bearer_secret,
+        json_body,
+        MAX_HTTP_RESPONSE_BYTES,
+    )?;
+    Ok(resp)
+}
+
 struct RelayUrl {
     secure: bool,
     /// Host without brackets, for resolution and certificate checks.
@@ -779,11 +818,21 @@ struct RelayUrl {
 
 impl RelayUrl {
     fn parse(url: &str) -> Result<Self, TransportError> {
+        Self::parse_inner(url, false)
+    }
+
+    fn parse_http_or_ws(url: &str) -> Result<Self, TransportError> {
+        Self::parse_inner(url, true)
+    }
+
+    fn parse_inner(url: &str, allow_http: bool) -> Result<Self, TransportError> {
         let invalid = || TransportError::InvalidUrl(url.to_owned());
         let (scheme, rest) = url.trim().split_once("://").ok_or_else(invalid)?;
         let secure = match scheme {
             "ws" => false,
             "wss" => true,
+            "http" if allow_http => false,
+            "https" if allow_http => true,
             _ => return Err(invalid()),
         };
         let rest = rest.trim_end_matches('/');
