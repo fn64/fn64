@@ -231,6 +231,52 @@ class CompatPanelTests(unittest.TestCase):
                                                  total_destinations=3))
         self.assertEqual(public["stages"]["probe"]["pass"], 1)
 
+    def test_mixed_guarded_and_blocking_report_with_unsupported_destination_reasons(self):
+        current = dict(emitted_banks=1, unreached_overlay_banks=[], boot_capture_rsp_modeled_tasks=0)
+        mixed_reasons = {
+            "by_reason": {"outside_all_mappings": 1},
+            "by_edge_kind": {"call": 1},
+            "by_reason_and_edge_kind": {"outside_all_mappings:call": 1},
+            "by_hardware_domain": {"expansion_pak_rdram": 1},
+        }
+        mixed = dict(
+            **current,
+            gate_input="capture",
+            guarded_unmapped_exits=1,
+            unsupported_destinations=1,
+            unsupported_destination_reasons=mixed_reasons,
+            total_destinations=2,
+            rustc_compiles=False,
+            harness_runs=False,
+        )
+        for bad_reasons in (
+            # Present when unsupported_destinations == 0.
+            dict(
+                **current,
+                gate_input="capture",
+                guarded_unmapped_exits=1,
+                unsupported_destinations=0,
+                unsupported_destination_reasons=mixed_reasons,
+                total_destinations=2,
+            ),
+            # Sum of by_reason != unsupported_destinations.
+            {
+                **mixed,
+                "unsupported_destination_reasons": {
+                    **mixed_reasons,
+                    "by_reason": {"outside_all_mappings": 2},
+                },
+            },
+            # Unknown extra key inside unsupported_destination_reasons.
+            {
+                **mixed,
+                "unsupported_destination_reasons": {**mixed_reasons, "extra": {"x": 1}},
+            },
+        ):
+            self.report("--gate", self.gate("alpha", **bad_reasons), ok=False)
+        public_mixed = self.report("--gate", self.gate("alpha", **mixed))
+        self.assertEqual(public_mixed["stages"]["probe"]["causes"], {"unsupported_destinations": 1})
+
     def test_gate_exit_frontier_and_independent_compile_probe_evidence(self):
         public = self.report(
             "--gate", self.gate("alpha", unsupported_destinations=1),

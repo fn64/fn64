@@ -2626,18 +2626,24 @@ mapping) as a **guarded fail-closed unmapped exit** (`guarded_unmapped_exits`)
 only when all of the following hold generically:
 
 1. Verified boot-capture observations exist (`FN64_BOOT_CAPTURE_RECEIPT`, never
-   cold discovery) and record zero writes and zero instruction fetches across
-   the target's 4 KiB physical RDRAM page (conservatively unioned across any
-   fill-independence contrast reruns).
+   cold discovery), observed no jump-chain runtime fetches outside the
+   per-step fetched slice, and record zero writes and zero instruction fetches
+   across the target's 4 KiB physical RDRAM page (conservatively unioned across
+   any fill-independence contrast reruns without mutating canonical
+   `guest_written`). Physical page 0 (`pa < 0x1000`) is excluded because
+   vector/boot-global writes below `0x400` sit outside the general guest-write
+   bitmap.
 2. Every authority-projected incoming edge to the target is a static direct
    transfer (`names_static_target()`), never an indirect edge, continuation, or
    fallthrough.
 3. Every such incoming transfer is strictly edge-dominated (across both the
    broad and authority CFGs, considering all proven/seed roots, indirect
    targets, cross-bank targets, delay-entry aliases, and zero-indegree blocks)
-   by the nonzero arm of a conditional branch whose condition loads an aligned
-   resident-boot memory word (`pa >= 0x400`) proven initially zero in the
-   immutable boot image and observed unwritten across capture.
+   by the nonzero arm of a non-linking conditional branch (excluding
+   `BGEZAL`/`BGEZALL`/`BLTZAL`/`BLTZALL`) whose condition loads an aligned
+   resident-boot memory word (`pa >= 0x400`) with no preceding store in the
+   guard block, proven initially zero in the immutable boot image and observed
+   unwritten across capture.
 
 Neither discovery nor codegen ever elides the branch, predicts zero, or copies
 candidate bytes into guest memory. Generated code executes the real guest load,

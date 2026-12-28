@@ -1093,10 +1093,13 @@ struct IsolatedRun {
     read: Unestablished,
     /// Per-bank non-boot instruction VAs executed during the run.
     executed_vas_by_bank: BTreeMap<String, BTreeSet<u32>>,
-    /// Physical RDRAM words written by guest CPU stores, PI DMA, SI DMA, or SP DMA.
+    /// Physical RDRAM words written by the canonical run ONLY (never mutated by
+    /// contrast reruns so fill-independence and reconciliation checks remain
+    /// isolated to canonical writes).
     guest_written: WordBitmap,
-    /// Physical RDRAM words fetched/executed during the run.
-    guest_executed: WordBitmap,
+    /// Conservative write/fetch observation unioned across canonical + contrast
+    /// reruns for downstream guarded-unmapped-exit admission.
+    observation: BootCaptureObservationV1,
     /// Highest physical RDRAM word executed as original IPL3 `DirectBootBank` code.
     boot_executed_max_pa: Option<u32>,
 }
@@ -1108,6 +1111,12 @@ struct IsolatedRun {
 pub struct BootCaptureObservationV1 {
     guest_written: WordBitmap,
     guest_executed: WordBitmap,
+    /// True if any step executed a branch/jump inside a delay slot (a runtime
+    /// jump chain) or retired more instructions than `fast_run.instruction_slice()`,
+    /// meaning additional instruction fetches may have occurred outside the
+    /// per-step fetched slice. Forces guarded-unmapped-exit admission to fail
+    /// closed.
+    unobservable_jump_chain_fetch: bool,
 }
 
 impl BootCaptureObservationV1 {
@@ -1129,7 +1138,21 @@ impl BootCaptureObservationV1 {
         Self {
             guest_written,
             guest_executed,
+            unobservable_jump_chain_fetch: false,
         }
+    }
+
+    fn union_with(&mut self, other: &Self) {
+        self.guest_written.union_with(&other.guest_written);
+        self.guest_executed.union_with(&other.guest_executed);
+        self.unobservable_jump_chain_fetch |= other.unobservable_jump_chain_fetch;
+    }
+
+    /// True if capture encountered a runtime jump chain whose target fetches
+    /// sit outside the 2-word fast-run slice. Guarded unmapped exit admission
+    /// fails closed whenever this is true.
+    pub fn has_unobservable_jump_chain_fetch(&self) -> bool {
+        self.unobservable_jump_chain_fetch
     }
 
     /// True if `pa` was written during capture (or is outside the tracked
@@ -1166,10 +1189,11 @@ impl BootCaptureObservationV1 {
     }
 
     /// True if any aligned word in `[start_pa, end_pa)` was fetched/executed
-    /// during capture (fails closed on unaligned, inverted, or out-of-range
-    /// bounds).
+    /// during capture, or if an unobservable jump-chain fetch occurred (fails
+    /// closed on unaligned, inverted, out-of-range, or incomplete-fetch runs).
     pub fn was_phys_range_executed(&self, start_pa: u32, end_pa: u32) -> bool {
-        if !start_pa.is_multiple_of(4)
+        if self.unobservable_jump_chain_fetch
+            || !start_pa.is_multiple_of(4)
             || !end_pa.is_multiple_of(4)
             || start_pa >= end_pa
             || end_pa > MAX_BOOT_CAPTURE_RDRAM_BYTES
@@ -1257,13 +1281,11 @@ fn require_fill_independence(
             &mut accumulated_diffs,
             &mut first_diff_vary,
         )?;
-        // Conservatively union write/fetch observations across contrast runs so
-        // any write or fetch observed on any contrast path blocks immutable-zero
-        // / unexecuted assumptions downstream.
-        canonical.guest_written.union_with(&contrast.guest_written);
-        canonical
-            .guest_executed
-            .union_with(&contrast.guest_executed);
+        // Conservatively union write/fetch observations into the separate
+        // guarded-exit observation ONLY; keep `canonical.guest_written` strictly
+        // isolated to the canonical run so contrast-only writes can never leak
+        // into `contrast.rs` or `reconcile.rs`.
+        canonical.observation.union_with(&contrast.observation);
         // Preserve the conservative max executed original `boot` PA across
         // contrast runs so a contrast path executing higher in `boot` still
         // bounds both capture-time and downstream static tail trims.
@@ -1311,12 +1333,12 @@ fn two_run_boot_capture_with_trace(
     if run1.executed_vas_by_bank != run2.executed_vas_by_bank
         || run1.vector_saves != run2.vector_saves
         || run1.guest_written.words != run2.guest_written.words
-        || run1.guest_executed.words != run2.guest_executed.words
+        || run1.observation != run2.observation
         || run1.boot_executed_max_pa != run2.boot_executed_max_pa
     {
         return Err(BootCaptureError::NonDeterministicCapture {
             reason:
-                "executed VAs, guest-written/executed word bitmaps, or boot_executed_max_pa diverged between runs"
+                "executed VAs, guest-written/observation bitmaps, or boot_executed_max_pa diverged between runs"
                     .to_owned(),
         });
     }
@@ -1789,10 +1811,7 @@ fn admit_with_pi(
         boot_trim_va_end,
         boot_executed_max_pa: replay_run.boot_executed_max_pa,
         requires_guarded_catalog,
-        observation: BootCaptureObservationV1 {
-            guest_written: replay_run.guest_written,
-            guest_executed: replay_run.guest_executed,
-        },
+        observation: replay_run.observation,
     };
     Ok((admission, cache))
 }
@@ -3608,6 +3627,7 @@ fn execute_boot_capture_run_isolated(
     let boot_rom_slice = &rom.bytes[rom_boot_start..rom_boot_end];
     let mut boot_executed = WordBitmap::new();
     let mut guest_executed = WordBitmap::new();
+    let mut unobservable_jump_chain_fetch = false;
     let mut boot_executed_max_pa: Option<u32> = None;
     let mut executed_by_pa: BTreeMap<u32, ExecutedObservation> = BTreeMap::new();
     let mut observed_roots = ObservedRoots::default();
@@ -3783,6 +3803,16 @@ fn execute_boot_capture_run_isolated(
         }
 
         let fetched = fast_run.instruction_slice();
+        if (fetched.len() == 2
+            && RdramPhysAddr::from_word_aligned(fetched[1].physical_address)
+                .is_none_or(|pa| decode(ledger.settled_word(pa.get())).has_delay_slot()))
+            || fast_run.run.instructions as usize > fetched.len()
+        {
+            // A branch/jump inside a delay slot enters `semantic::jump_chain`,
+            // which may fetch target instructions outside the 2-word `fetched`
+            // slice. Fail closed on guarded-unmapped-exit observation.
+            unobservable_jump_chain_fetch = true;
+        }
         let primary_pa = fetched[0].physical_address;
 
         // Reconcile every executed instruction word against:
@@ -4255,8 +4285,12 @@ fn execute_boot_capture_run_isolated(
         },
         read,
         executed_vas_by_bank,
+        observation: BootCaptureObservationV1 {
+            guest_written: guest_written.clone(),
+            guest_executed,
+            unobservable_jump_chain_fetch,
+        },
         guest_written,
-        guest_executed,
         boot_executed_max_pa,
     })
 }
@@ -11623,5 +11657,217 @@ mod tests {
 
         payload[0x20..0x23].copy_from_slice(&[returns(2), 0x03e0_0008, 0]);
         assert_eq!(capture(&payload), [SLOT, SLOT + 0x80]);
+    }
+
+    #[test]
+    fn contrast_writes_isolate_canonical_guest_written_while_tainting_observation() {
+        // Synthetic ROM that reads unestablished cold SP DMEM (`0xa400_0000`),
+        // loads and calls a deterministic payload at `SLOT`, and ONLY when the
+        // cold SP word is nonzero (contrast fill) writes a resident-boot guard
+        // word at `0x8000_0600` (phys `0x600`).
+        //
+        // Canonical run must NOT record phys `0x600` in `canonical.guest_written`
+        // (contrast isolation), while `admission.observation` MUST record phys
+        // `0x600` written (conservative union across contrast runs).
+        let guard_pa = 0x600u32;
+        let mut boot = vec![0x03e0_8025]; // or $s0, $ra, $zero
+        boot.extend(pi_transfer(0x0020_0000, 0x1000_2000, 0x40, PI_WR_LEN));
+        boot.extend(call(0));
+        boot.extend([
+            0x3c08_a400, // lui $t0, 0xa400 (cold SP DMEM)
+            0x8d08_0000, // lw  $t0, 0($t0) (reads unestablished cold SP word)
+            0x1100_0003, // beq $t0, $zero, +3 (skip store on canonical 0 fill)
+            0x0000_0000, // nop
+            0x3c09_8000, // lui $t1, 0x8000
+            0xad28_0600, // sw  $t0, 0x0600($t1) (contrast-only store to guard)
+            0x0200_f825, // or  $ra, $s0, $zero
+            0x03e0_0008, // jr  $ra
+            0x0000_0000, // nop
+        ]);
+        let payload = [returns(7), 0x03e0_0008, 0];
+        let rom = rom_with_boot_and_payload(&boot, &payload);
+        let config = BootCaptureConfigV1::stop_at_first_launch(4_096);
+
+        let (receipt, run) = two_run_boot_capture_with_trace(&rom, config).unwrap();
+        assert!(
+            !run.guest_written.get((guard_pa >> 2) as usize),
+            "contrast-only write must not contaminate canonical.guest_written"
+        );
+        assert!(
+            run.observation.was_phys_word_written(guard_pa),
+            "contrast-only write must be conservatively unioned into observation"
+        );
+
+        let mut facts = FactDb::new();
+        let admission = admit_boot_capture_receipt_reconciled(&rom, &mut facts, &receipt).unwrap();
+        assert!(admission.observation.was_phys_word_written(guard_pa));
+        assert!(!admission.observation.has_unobservable_jump_chain_fetch());
+    }
+
+    #[test]
+    fn jump_chain_fetch_marks_observation_unobservable_and_disables_guarded_exits() {
+        // Synthetic ROM that loads a payload via PI DMA and executes a
+        // branch-in-delay-slot jump chain (`j +2` with `j +3` in its delay
+        // slot). `semantic::jump_chain` fetches a target word outside the
+        // 2-word fast-run slice, so observation must mark
+        // `unobservable_jump_chain_fetch` and fail closed on guarded exits.
+        let mut boot = vec![0x03e0_8025]; // or $s0, $ra, $zero
+        boot.extend(pi_transfer(0x0020_0000, 0x1000_2000, 0x40, PI_WR_LEN));
+        boot.extend(call(0));
+        let chain_base = 0x8000_0400 + (boot.len() as u32) * 4;
+        let target_a = chain_base + 8;
+        let target_b = chain_base + 12;
+        boot.extend([
+            0x0800_0000 | ((target_a >> 2) & 0x03ff_ffff), // j target_a
+            0x0800_0000 | ((target_b >> 2) & 0x03ff_ffff), // delay slot: j target_b (jump chain!)
+            0x0000_0000,                                   // target_a: nop (fetched inside jump_chain)
+            0x0200_f825,                                   // target_b: or $ra, $s0, $zero
+            0x03e0_0008,                                   // jr $ra
+            0x0000_0000,                                   // nop
+        ]);
+        let payload = [returns(1), 0x03e0_0008, 0];
+        let rom = rom_with_boot_and_payload(&boot, &payload);
+        let config = BootCaptureConfigV1::stop_at_first_launch(4_096);
+        let receipt = run_deterministic_boot_capture(&rom, config).unwrap();
+        let mut facts = FactDb::new();
+        let admission = admit_boot_capture_receipt_reconciled(&rom, &mut facts, &receipt).unwrap();
+        assert!(
+            admission.observation.has_unobservable_jump_chain_fetch(),
+            "branch-in-delay-slot jump chain must flag unobservable_jump_chain_fetch"
+        );
+        assert!(
+            admission.observation.was_phys_range_executed(0x0040_2000, 0x0040_3000),
+            "unobservable jump-chain observation must fail closed on range execution checks"
+        );
+    }
+
+    #[test]
+    fn real_boot_capture_observation_admits_guarded_exit_only_when_guard_unwritten() {
+        use crate::closure::{
+            guarded_unmapped_exits_v1, unsupported_destination_audit_v1, BankCodeView,
+        };
+        use crate::facts::executable_range_subject;
+        use crate::snapshot::{compose_materialized_bank_v1, MaterializedBankInput};
+
+        const UNMAPPED_TARGET: u32 = 0x8040_2000;
+        const GUARD_VA: u32 = 0x8000_0600;
+        let make_rom = |write_guard_during_boot: bool| {
+            let mut boot = vec![0x03e0_8025]; // or $s0, $ra, $zero
+            boot.extend(pi_transfer(0x0020_0000, 0x1000_2000, 0x40, PI_WR_LEN));
+            boot.extend(call(0));
+            if write_guard_during_boot {
+                boot.extend([
+                    0x3c08_8000, // lui $t0, 0x8000
+                    0xad00_0600, // sw  $zero, 0x0600($t0) (writes guard even with 0!)
+                ]);
+            }
+            // Guarded call block at end of boot:
+            //   lui $v0, 0x8000
+            //   lw  $v0, 0x0600($v0)
+            //   beq $v0, $zero, +3 (skips jal unmapped)
+            //   nop
+            //   jal UNMAPPED_TARGET
+            //   nop
+            //   or  $ra, $s0, $zero
+            //   jr  $ra
+            //   nop
+            boot.extend([
+                0x3c02_8000,
+                0x8c42_0600,
+                0x1040_0003,
+                0x0000_0000,
+                0x0c00_0000 | ((UNMAPPED_TARGET >> 2) & 0x03ff_ffff),
+                0x0000_0000,
+                0x0200_f825,
+                0x03e0_0008,
+                0x0000_0000,
+            ]);
+            let payload = [returns(3), 0x03e0_0008, 0];
+            rom_with_boot_and_payload(&boot, &payload)
+        };
+
+        for (write_guard, expect_admitted) in [(false, true), (true, false)] {
+            let rom = make_rom(write_guard);
+            let config = BootCaptureConfigV1::stop_at_first_launch(4_096);
+            let receipt = run_deterministic_boot_capture(&rom, config).unwrap();
+            let mut facts = FactDb::new();
+            let boot_len = 0x1000u32;
+            let mapping = facts.insert(Fact::RomMapping {
+                bank: BOOT_BANK.into(),
+                rom_space: RomAddressSpace::Physical,
+                rom_start: 0x1000,
+                rom_end: 0x1000 + boot_len,
+                va_start: 0x8000_0400,
+                va_end: 0x8000_0400 + boot_len,
+            });
+            facts
+                .conclude("bank:boot", ProofState::Proven, vec![mapping], "test")
+                .unwrap();
+            let exec = facts.insert(Fact::ExecutableRange {
+                bank: BOOT_BANK.into(),
+                va_start: 0x8000_0400,
+                va_end: 0x8000_0400 + boot_len,
+            });
+            facts
+                .conclude(
+                    executable_range_subject(BOOT_BANK, 0x8000_0400, 0x8000_0400 + boot_len),
+                    ProofState::Proven,
+                    vec![exec],
+                    "test",
+                )
+                .unwrap();
+            let entry = BankAddr::new(BOOT_BANK, 0x8000_0400);
+            let claim = facts.insert(Fact::FunctionEntryClaim {
+                target: entry.clone(),
+                detector: CandidateDetector::HardwareEntrypoint,
+                evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+                proposed_state: ProofState::Proven,
+            });
+            facts
+                .conclude(
+                    function_entry_subject(&entry),
+                    ProofState::Proven,
+                    vec![claim],
+                    "test",
+                )
+                .unwrap();
+            let admission =
+                admit_boot_capture_receipt_reconciled(&rom, &mut facts, &receipt).unwrap();
+
+            let boot_bytes = &rom.bytes[0x1000..0x2000];
+            let snap = compose_materialized_bank_v1(
+                &rom,
+                &facts,
+                MaterializedBankInput {
+                    bank: BOOT_BANK,
+                    va_start: 0x8000_0400,
+                    bytes: boot_bytes,
+                    seed_roots: &[0x8000_0400],
+                },
+            )
+            .unwrap();
+            let audit = unsupported_destination_audit_v1(std::slice::from_ref(&snap));
+            let admitted = guarded_unmapped_exits_v1(
+                std::slice::from_ref(&snap),
+                &audit,
+                &[BankCodeView {
+                    bank: BOOT_BANK,
+                    va_start: 0x8000_0400,
+                    bytes: boot_bytes,
+                    is_resident_boot: true,
+                }],
+                Some(&admission.observation),
+            );
+            if expect_admitted {
+                assert_eq!(admitted.len(), 1, "clean capture must admit guarded exit");
+                assert_eq!(admitted[0].destination_va, UNMAPPED_TARGET);
+                assert_eq!(admitted[0].guard_word_vas, vec![GUARD_VA]);
+            } else {
+                assert!(
+                    admitted.is_empty(),
+                    "capture-written guard word must reject guarded exit: {admitted:?}"
+                );
+            }
+        }
     }
 }

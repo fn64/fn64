@@ -1923,10 +1923,33 @@ assert_eq!(ctx2.r_u32(10), 1);
 assert_eq!(ctx2.r_u32(31), BASE + 0x18);
 assert_eq!(retired2, 6);
 
-// 4. Guard == 2 via PI DMA write notification: exact same fail-closed exit.
+// 4. Guard == 2 via real physical PI DMA byte transfer (bypassing CPU store_w) + notification:
+//    verified through set_write_observer seeing GuestWriteEvent::PiDma, exact same fail-closed exit.
 let (exit_dma, retired_dma, ctx_dma) = run_from(BASE, |mem| {{
-    mem.store_w(0xFFFF_FFFF_8000_0000 | u64::from(GUARD_PA), 2);
+    use std::cell::Cell;
+    thread_local! {{
+        static SAW_PI_DMA: Cell<bool> = const {{ Cell::new(false) }};
+    }}
+    fn obs(event: GuestWriteEvent) {{
+        if matches!(
+            event,
+            GuestWriteEvent::Range {{
+                channel: fn64_cpu_runtime::WriterChannel::PiDma,
+                physical_offset: GUARD_PA,
+                len: 4,
+            }}
+        ) {{
+            SAW_PI_DMA.with(|flag| flag.set(true));
+        }}
+    }}
+    fn64_cpu_runtime::set_write_observer(Some(obs));
+    let raw = mem.as_mut_slice();
+    for (offset, &byte) in 2u32.to_be_bytes().iter().enumerate() {{
+        raw[(GUARD_PA as usize + offset) ^ 3] = byte;
+    }}
     fn64_cpu_runtime::notify_pi_dma_write(GUARD_PA, 4);
+    fn64_cpu_runtime::set_write_observer(None);
+    assert!(SAW_PI_DMA.with(Cell::get), "expected PiDma write observer event");
 }});
 assert_eq!(exit_dma, exit1);
 assert_eq!(ctx_dma.r_u32(2), 2);
@@ -1966,4 +1989,137 @@ println!("ALL_GUARDED_EXITS_VERIFIED");
         ),
     );
     assert!(stdout.contains("ALL_GUARDED_EXITS_VERIFIED"), "{stdout}");
+}
+
+#[test]
+fn guarded_unmapped_direct_conditional_and_branch_likely_execute_natively_or_trap() {
+    // Place bank right below an unmapped page boundary so PC-relative BNE / BNEL
+    // directly target UNMAPPED_TARGET = 0x8040_2000 while keeping distinct in-bank
+    // fallthrough continuations.
+    const BASE: u32 = 0x8040_1FC8;
+    const GUARD_PA: u32 = 0x1040;
+    const UNMAPPED_TARGET: u32 = 0x8040_2000;
+    // Layout:
+    //   0x8040_1FC8: lui   $v0, 0x8000
+    //   0x8040_1FCC: lw    $v0, 0x1040($v0)
+    //   0x8040_1FD0: bne   $v0, $zero, +11 (0x8040_1FD4 + 44 = 0x8040_2000)
+    //   0x8040_1FD4: addiu $t0, $t0, 3     (delay slot: always runs on BNE)
+    //   0x8040_1FD8: jr    $ra
+    //   0x8040_1FDC: nop
+    //   0x8040_1FE0: lui   $v0, 0x8000
+    //   0x8040_1FE4: lw    $v0, 0x1040($v0)
+    //   0x8040_1FE8: bnel  $v0, $zero, +5  (0x8040_1FEC + 20 = 0x8040_2000)
+    //   0x8040_1FEC: addiu $t1, $t1, 9     (delay slot: annulled when guard == 0, runs once when guard != 0)
+    //   0x8040_1FF0: jr    $ra
+    //   0x8040_1FF4: nop
+    let words = [
+        0x3C02_8000u32,
+        0x8C42_1040,
+        0x1440_000B,
+        0x2508_0003,
+        0x03E0_0008,
+        0x0000_0000,
+        0x3C02_8000,
+        0x8C42_1040,
+        0x5440_0005,
+        0x2529_0009,
+        0x03E0_0008,
+        0x0000_0000,
+    ];
+    let bank = BankId::new(0xE702);
+    let end = BASE + 4 * words.len() as u32;
+    let emitted = emit_dense_bank_shard_runner_function_with_guarded_exits(
+        &DenseBankShardInput {
+            name: "run_guarded_branch",
+            bank,
+            image_vram_start: BASE,
+            image_vram_end: end,
+            artifact_vram_start: BASE,
+            artifact_vram_end: end,
+            shard_vram_start: BASE,
+            words: &words,
+            delay_lookahead: None,
+            verify_live_words: false,
+        },
+        false,
+        LinkCallLowering::RuntimeResolved,
+        &[UNMAPPED_TARGET],
+    )
+    .unwrap();
+
+    let stdout = compile_and_run(
+        &emitted,
+        &format!(
+            r#"
+const BANK: BankId = BankId::new({bank});
+const BASE: u32 = {BASE:#010x};
+const GUARD_PA: u32 = {GUARD_PA:#010x};
+const UNMAPPED: u32 = {UNMAPPED_TARGET:#010x};
+const SENTINEL_RA: u32 = 0xFFFF_FFFC;
+
+fn run(start_pc: u32, guard_val: u32) -> (BlockExit, RecompContext) {{
+    let mut storage = vec![0u8; 0x2000];
+    let mut mem = Rdram::new(&mut storage);
+    mem.store_w(0xFFFF_FFFF_8000_0000 | u64::from(GUARD_PA), guard_val);
+    let mut ctx = RecompContext::new();
+    ctx.set_r32(31, SENTINEL_RA as i32);
+    ctx.set_thread_return_pc(Some(SENTINEL_RA));
+    let mut key = ExecutionKey::new(BANK, GuestPc::new(start_pc));
+    for _ in 0..8 {{
+        let run = run_guarded_branch(key, InstructionBudget::new(64).unwrap(), &mut ctx, &mut mem);
+        match run.exit {{
+            BlockExit::Transfer(next) if next.bank == BANK => key = next,
+            exit => return (exit, ctx),
+        }}
+    }}
+    panic!("did not terminate");
+}}
+
+// BNE guard == 0: falls through natively to jr $ra, delay slot ran once.
+let (exit_bne0, ctx_bne0) = run(BASE, 0);
+assert_eq!(exit_bne0, BlockExit::ThreadReturn);
+assert_eq!(ctx_bne0.r_u32(8), 3);
+
+// BNE guard == 1: takes guarded branch and traps post-delay with link_register: None.
+let (exit_bne1, ctx_bne1) = run(BASE, 1);
+assert_eq!(
+    exit_bne1,
+    BlockExit::Fault(CpuFault {{
+        at: ExecutionKey::new(BANK, GuestPc::new(UNMAPPED)),
+        kind: CpuFaultKind::GuardedUnmappedTransfer {{
+            transfer_pc: GuestPc::new(BASE + 8),
+            link_register: None,
+            delay_slot_executed: true,
+        }},
+    }})
+);
+assert_eq!(ctx_bne1.r_u32(8), 3);
+assert_eq!(ctx_bne1.r_u32(31), SENTINEL_RA);
+
+// BNEL guard == 0: untaken branch-likely annuls delay slot ($t1 stays 0) and returns natively.
+let (exit_bnel0, ctx_bnel0) = run(BASE + 0x18, 0);
+assert_eq!(exit_bnel0, BlockExit::ThreadReturn);
+assert_eq!(ctx_bnel0.r_u32(9), 0, "untaken BNEL must annul delay slot");
+
+// BNEL guard == 1: taken branch-likely runs delay slot once and traps with GuardedUnmappedTransfer.
+let (exit_bnel1, ctx_bnel1) = run(BASE + 0x18, 1);
+assert_eq!(
+    exit_bnel1,
+    BlockExit::Fault(CpuFault {{
+        at: ExecutionKey::new(BANK, GuestPc::new(UNMAPPED)),
+        kind: CpuFaultKind::GuardedUnmappedTransfer {{
+            transfer_pc: GuestPc::new(BASE + 0x20),
+            link_register: None,
+            delay_slot_executed: true,
+        }},
+    }})
+);
+assert_eq!(ctx_bnel1.r_u32(9), 9, "taken BNEL delay slot must run exactly once");
+
+println!("DIRECT_BRANCHES_VERIFIED");
+"#,
+            bank = bank.get(),
+        ),
+    );
+    assert!(stdout.contains("DIRECT_BRANCHES_VERIFIED"), "{stdout}");
 }

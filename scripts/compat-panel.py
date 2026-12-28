@@ -238,6 +238,9 @@ class Results:
                 and report["boot_capture_vi_cadence"] == "realistic250k"
             )
             expected_keys.add("boot_capture_vi_cadence")
+        if "unsupported_destination_reasons" in report:
+            check(current)
+            expected_keys.add("unsupported_destination_reasons")
         cold.exact_keys(report, expected_keys, "gate")
         check(report["schema"] == "fn64.rom-recompile-report.v1")
         check(cold.require_u64(report["schema_version"], "gate version") == 1)
@@ -248,6 +251,20 @@ class Results:
         cold.require_digest(report["runner_sha256"], "runner")
         for field in counts:
             cold.require_u64(report[field], field)
+        if "unsupported_destination_reasons" in report:
+            reasons = report["unsupported_destination_reasons"]
+            check(isinstance(reasons, dict) and report["unsupported_destinations"] > 0)
+            reason_keys = {"by_reason", "by_edge_kind", "by_reason_and_edge_kind"}
+            if "by_hardware_domain" in reasons:
+                reason_keys.add("by_hardware_domain")
+            cold.exact_keys(reasons, reason_keys, "unsupported_destination_reasons")
+            for subkey in reason_keys:
+                bucket = reasons[subkey]
+                check(isinstance(bucket, dict) and len(bucket) > 0)
+                for label, count in bucket.items():
+                    check(isinstance(label, str) and bool(label))
+                    check(cold.require_u64(count, f"unsupported_destination_reasons.{subkey}") > 0)
+            check(sum(reasons["by_reason"].values()) == report["unsupported_destinations"])
         if has_bank_breakdown:
             emitted_banks = cold.require_u64(report["emitted_banks"], "emitted_banks")
             unreached = report["unreached_overlay_banks"]

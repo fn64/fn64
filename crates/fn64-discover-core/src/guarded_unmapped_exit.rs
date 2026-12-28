@@ -152,12 +152,12 @@ fn analyze_zero_guard_branch(
         BlockTerminator::Branch {
             target,
             fallthrough,
-            ..
+            link: false,
         }
         | BlockTerminator::BranchLikely {
             target,
             fallthrough,
-            ..
+            link: false,
         } => (target, fallthrough),
         _ => return None,
     };
@@ -192,14 +192,11 @@ fn analyze_zero_guard_branch(
         }
 
         if matches!(span::data_access(instr), Some((DataAccessKind::Store, _))) {
-            let base = span::encoded_base(word);
-            // Allow ordinary stack-frame saves via `$sp` (`r29`) when `$sp` is
-            // not a materialized constant; any other store taints trusting
-            // immutable-zero resident-boot bytes for subsequent loads in this
-            // block.
-            if !(base == 29 && matches!(regs[29], RegVal::Unknown)) {
-                tainted_by_store = true;
-            }
+            // Any pre-load store (including through an unknown `$sp`) could
+            // alias the resident-boot guard word on an unobserved path; taint
+            // subsequent loads in this block. Post-load stores do not affect
+            // already-loaded registers.
+            tainted_by_store = true;
         }
 
         match instr {
@@ -286,6 +283,9 @@ fn analyze_zero_guard_branch(
     }
 
     let branch_instr = decode(bank_code.word_at_va(branch_pc)?);
+    // Exclude all linking branches (`BGEZAL`, `BGEZALL`, `BLTZAL`, `BLTZALL`):
+    // a called target on the zero arm can return via `$ra` directly into the
+    // fallthrough arm, bypassing single-edge CFG domination.
     let (tested_reg, taken_when_zero) = match branch_instr {
         Instruction::Beq { rs, rt: 0, .. }
         | Instruction::Beq { rs: 0, rt: rs, .. }
@@ -294,9 +294,7 @@ fn analyze_zero_guard_branch(
         | Instruction::Blez { rs, .. }
         | Instruction::Blezl { rs, .. }
         | Instruction::Bgez { rs, .. }
-        | Instruction::Bgezl { rs, .. }
-        | Instruction::Bgezal { rs, .. }
-        | Instruction::Bgezall { rs, .. } => (rs, true),
+        | Instruction::Bgezl { rs, .. } => (rs, true),
 
         Instruction::Bne { rs, rt: 0, .. }
         | Instruction::Bne { rs: 0, rt: rs, .. }
@@ -305,9 +303,7 @@ fn analyze_zero_guard_branch(
         | Instruction::Bgtz { rs, .. }
         | Instruction::Bgtzl { rs, .. }
         | Instruction::Bltz { rs, .. }
-        | Instruction::Bltzl { rs, .. }
-        | Instruction::Bltzal { rs, .. }
-        | Instruction::Bltzall { rs, .. } => (rs, false),
+        | Instruction::Bltzl { rs, .. } => (rs, false),
 
         _ => return None,
     };
@@ -667,6 +663,9 @@ pub fn guarded_unmapped_exits_v1(
     let Some(observation) = observation else {
         return Vec::new();
     };
+    if observation.has_unobservable_jump_chain_fetch() {
+        return Vec::new();
+    }
     let Some(resident_boot) = ResidentBootView::from_banks(banks) else {
         return Vec::new();
     };
@@ -695,7 +694,10 @@ pub fn guarded_unmapped_exits_v1(
         let Some(target_pa) = direct_mapped_physical_address(entry.destination_va) else {
             continue;
         };
-        if !(LOW_MEM_END..MAX_BOOT_CAPTURE_RDRAM_BYTES).contains(&target_pa) {
+        // Reject physical page 0 (`[0x0000, 0x1000)`): vector/boot-global
+        // writes below `0x400` are outside the general guest-write bitmap, so
+        // page 0 cannot be certified completely unwritten.
+        if !(PAGE_BYTES..MAX_BOOT_CAPTURE_RDRAM_BYTES).contains(&target_pa) {
             continue;
         }
         let page_start = target_pa & !(PAGE_BYTES - 1);
@@ -703,7 +705,7 @@ pub fn guarded_unmapped_exits_v1(
             continue;
         };
         if page_end > MAX_BOOT_CAPTURE_RDRAM_BYTES
-            || observation.was_phys_range_written(page_start.max(LOW_MEM_END), page_end)
+            || observation.was_phys_range_written(page_start, page_end)
             || observation.was_phys_range_executed(page_start, page_end)
         {
             continue;
@@ -1089,5 +1091,119 @@ mod tests {
             );
             assert!(admitted.is_empty(), "must reject {label}: {admitted:?}");
         }
+    }
+
+    #[test]
+    fn rejects_linking_branch_guard_whose_callee_returns_to_fallthrough() {
+        // BGEZAL $v0, +3 calls the returning helper at BASE+0x18 when guard == 0;
+        // that helper executes `jr $ra` and returns directly into `jal unmapped`
+        // at BASE+0x10, bypassing domination if link branches were admitted.
+        let mut words = vec![
+            0x3c02_8000, // lui $v0, 0x8000
+            0x8c42_1040, // lw  $v0, 0x1040($v0)
+            0x0451_0003, // bgezal $v0, BASE + 0x18
+            NOP,
+            jal(UNMAPPED_EXPANSION_TARGET), // BASE + 0x10
+            NOP,
+            JR_RA, // BASE + 0x18: returning callee
+            NOP,
+        ];
+        words.resize(16, 0);
+        words.push(0); // guard word = 0 at BASE + 0x40
+        let bytes = asm(&words);
+        let snap = compose_boot(&bytes, &[BASE]);
+        let audit = unsupported_destination_audit_v1(std::slice::from_ref(&snap));
+        assert_eq!(audit.len(), 1);
+        let clean_obs = BootCaptureObservationV1::from_observed_phys_words(&[], &[]);
+        let admitted = guarded_unmapped_exits_v1(
+            std::slice::from_ref(&snap),
+            &audit,
+            &[BankCodeView {
+                bank: "boot",
+                va_start: BASE,
+                bytes: &bytes,
+                is_resident_boot: true,
+            }],
+            Some(&clean_obs),
+        );
+        assert!(admitted.is_empty(), "link branch must be rejected: {admitted:?}");
+    }
+
+    #[test]
+    fn rejects_pre_load_stack_store_before_guard_load() {
+        // Pre-load `sw $t0, 0($sp)` before `lw $v0, guard` must taint the load
+        // because an unobserved caller could point `$sp` at the guard word.
+        let mut words = vec![
+            0x3c02_8000, // lui $v0, 0x8000
+            0xafa8_0000, // sw  $t0, 0($sp)  <-- pre-load store via $sp
+            0x8c42_1040, // lw  $v0, 0x1040($v0)
+            0x1040_0003, // beq $v0, $zero, BASE + 0x1C
+            NOP,
+            jal(UNMAPPED_EXPANSION_TARGET),
+            NOP,
+            JR_RA,
+            NOP,
+        ];
+        words.resize(16, 0);
+        words.push(0); // guard word = 0 at BASE + 0x40
+        let bytes = asm(&words);
+        let snap = compose_boot(&bytes, &[BASE]);
+        let audit = unsupported_destination_audit_v1(std::slice::from_ref(&snap));
+        assert_eq!(audit.len(), 1);
+        let clean_obs = BootCaptureObservationV1::from_observed_phys_words(&[], &[]);
+        let admitted = guarded_unmapped_exits_v1(
+            std::slice::from_ref(&snap),
+            &audit,
+            &[BankCodeView {
+                bank: "boot",
+                va_start: BASE,
+                bytes: &bytes,
+                is_resident_boot: true,
+            }],
+            Some(&clean_obs),
+        );
+        assert!(
+            admitted.is_empty(),
+            "pre-load $sp store must reject guard admission: {admitted:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_unmapped_target_on_physical_page_zero() {
+        // Unmapped target 0x8000_0800 lies on physical page 0 ([0x0000, 0x1000)),
+        // which shares a page with low-memory exception vectors below 0x400.
+        let page0_target = 0x8000_0800u32;
+        let mut words = vec![
+            0x3c02_8000, // lui $v0, 0x8000
+            0x8c42_1040, // lw  $v0, 0x1040($v0)
+            0x1040_0003, // beq $v0, $zero, BASE + 0x18
+            NOP,
+            jal(page0_target),
+            NOP,
+            JR_RA,
+            NOP,
+        ];
+        words.resize(16, 0);
+        words.push(0);
+        let bytes = asm(&words);
+        let snap = compose_boot(&bytes, &[BASE]);
+        let audit = unsupported_destination_audit_v1(std::slice::from_ref(&snap));
+        assert_eq!(audit.len(), 1);
+        let clean_obs = BootCaptureObservationV1::from_observed_phys_words(&[], &[]);
+        let admitted = guarded_unmapped_exits_v1(
+            std::slice::from_ref(&snap),
+            &audit,
+            &[BankCodeView {
+                bank: "boot",
+                va_start: BASE,
+                bytes: &bytes,
+                is_resident_boot: true,
+            }],
+            Some(&clean_obs),
+        );
+        assert!(
+            admitted.is_empty(),
+            "physical page 0 target must be rejected: {admitted:?}"
+        );
     }
 }
