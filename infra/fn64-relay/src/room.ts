@@ -9,12 +9,29 @@ const CTRL_PEER_LEFT = 0x03;
 const CTRL_ROOM_CREATED = 0x04;
 const BROADCAST_PEER = 0xff;
 
+const ROOM_META_KEY = "room";
+/** Minimum interval between DO alarm updates during active message traffic. */
+export const ALARM_THROTTLE_MS = 60_000;
+
+interface PeerAttachment {
+  peerId: number;
+  ipBucket: string;
+}
+
 interface PeerState {
   peerId: number;
   ipBucket: string;
   ws: WebSocket;
   windowStartMs: number;
   windowCount: number;
+}
+
+interface RoomMeta {
+  hostSecret: string;
+  joinKey: string;
+  lastGuestId: number;
+  lastActivityMs: number;
+  lastAlarmSetMs: number;
 }
 
 function randomSecret(): string {
@@ -46,8 +63,35 @@ function roomCreatedFrame(code: string, hostSecret: string, joinKey: string): Ui
   return new Uint8Array([CTRL_MAGIC, CTRL_ROOM_CREATED, ...parts.flatMap((part) => [...part])]);
 }
 
+function isPeerAttachment(value: unknown): value is PeerAttachment {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  return typeof candidate.peerId === "number" && typeof candidate.ipBucket === "string";
+}
+
+function safeSend(ws: WebSocket, payload: Uint8Array): void {
+  try {
+    ws.send(payload);
+  } catch {
+    // Peer socket may already be closing; disconnect cleanup runs via close/error.
+  }
+}
+
+function safeClose(ws: WebSocket, code: number, reason: string): void {
+  const validCode =
+    code >= 1000 && code <= 4999 && code !== 1005 && code !== 1006 && code !== 1015
+      ? code
+      : 1000;
+  try {
+    ws.close(validCode, reason);
+  } catch {
+    // Socket may already be closed.
+  }
+}
+
 export class RelayRoom extends DurableObject<Env> {
   private peers = new Map<number, PeerState>();
+  private wsToPeer = new Map<WebSocket, PeerState>();
   private ipCounts = new Map<string, number>();
   /** Null until a host creates the room, and again once everyone has left. */
   private hostSecret: string | null = null;
@@ -55,6 +99,14 @@ export class RelayRoom extends DurableObject<Env> {
   private joinKey = "";
   private lastGuestId = 0;
   private lastActivityMs = Date.now();
+  private lastAlarmSetMs = 0;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.ctx.blockConcurrencyWhile(async () => {
+      await this.hydrate();
+    });
+  }
 
   private maxPeers(): number {
     return Math.max(2, Math.min(4, Number(this.env.MAX_PEERS_PER_ROOM ?? "4")));
@@ -76,6 +128,73 @@ export class RelayRoom extends DurableObject<Env> {
     return Math.max(10, Number(this.env.MAX_MSGS_PER_SEC ?? "240"));
   }
 
+  private async hydrate(): Promise<void> {
+    this.peers.clear();
+    this.wsToPeer.clear();
+    this.ipCounts.clear();
+
+    const sockets = this.ctx.getWebSockets();
+    const meta = await this.ctx.storage.get<RoomMeta>(ROOM_META_KEY);
+    const now = Date.now();
+
+    if (sockets.length === 0) {
+      this.hostSecret = null;
+      this.joinKey = "";
+      this.lastGuestId = 0;
+      this.lastActivityMs = now;
+      this.lastAlarmSetMs = 0;
+      if (meta !== undefined) {
+        await this.ctx.storage.deleteAlarm();
+        await this.ctx.storage.deleteAll();
+      }
+      return;
+    }
+
+    if (meta) {
+      this.hostSecret = meta.hostSecret;
+      this.joinKey = meta.joinKey;
+      this.lastGuestId = meta.lastGuestId;
+      this.lastActivityMs = meta.lastActivityMs;
+      this.lastAlarmSetMs = meta.lastAlarmSetMs;
+    }
+
+    for (const ws of sockets) {
+      const attachment = ws.deserializeAttachment();
+      if (!isPeerAttachment(attachment)) continue;
+      const peer: PeerState = {
+        peerId: attachment.peerId,
+        ipBucket: attachment.ipBucket,
+        ws,
+        windowStartMs: now,
+        windowCount: 0,
+      };
+      this.peers.set(peer.peerId, peer);
+      this.wsToPeer.set(ws, peer);
+      this.ipCounts.set(peer.ipBucket, (this.ipCounts.get(peer.ipBucket) ?? 0) + 1);
+    }
+  }
+
+  private async saveMeta(): Promise<void> {
+    if (this.hostSecret === null) return;
+    const meta: RoomMeta = {
+      hostSecret: this.hostSecret,
+      joinKey: this.joinKey,
+      lastGuestId: this.lastGuestId,
+      lastActivityMs: this.lastActivityMs,
+      lastAlarmSetMs: this.lastAlarmSetMs,
+    };
+    await this.ctx.storage.put(ROOM_META_KEY, meta);
+  }
+
+  private async clearRoomStorage(): Promise<void> {
+    this.hostSecret = null;
+    this.joinKey = "";
+    this.lastGuestId = 0;
+    this.lastAlarmSetMs = 0;
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+  }
+
   async fetch(request: Request): Promise<Response> {
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket upgrade", { status: 426 });
@@ -92,6 +211,7 @@ export class RelayRoom extends DurableObject<Env> {
 
     let peerId: number;
     let created: Uint8Array | null = null;
+    let metaChanged = false;
     if (action === "create") {
       if (this.hostSecret !== null) {
         return new Response("Room code in use", { status: 409 });
@@ -99,8 +219,10 @@ export class RelayRoom extends DurableObject<Env> {
       peerId = 0;
       this.hostSecret = randomSecret();
       this.joinKey = request.headers.get("x-fn64-private") === "1" ? randomSecret() : "";
+      this.lastGuestId = 0;
       const code = request.headers.get("x-fn64-room-code") ?? "";
       created = roomCreatedFrame(code, this.hostSecret, this.joinKey);
+      metaChanged = true;
     } else if (this.hostSecret === null) {
       return failedJoin("Room not found", 404);
     } else if (action === "host") {
@@ -122,44 +244,45 @@ export class RelayRoom extends DurableObject<Env> {
       if (peerId < 0) {
         return new Response("Room is full", { status: 409 });
       }
+      metaChanged = true;
     }
 
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
-    server.accept();
+    this.ctx.acceptWebSocket(server);
+    const attachment: PeerAttachment = { peerId, ipBucket };
+    server.serializeAttachment(attachment);
 
+    const now = Date.now();
     const peer: PeerState = {
       peerId,
       ipBucket,
       ws: server,
-      windowStartMs: Date.now(),
+      windowStartMs: now,
       windowCount: 0,
     };
 
     // Notify existing peers of the joiner and tell the joiner its assigned ID + existing peers.
     const existingIds = Array.from(this.peers.keys());
     this.peers.set(peerId, peer);
+    this.wsToPeer.set(server, peer);
     this.ipCounts.set(ipBucket, currentIpCount + 1);
-    this.touchActivity();
 
-    server.send(new Uint8Array([CTRL_MAGIC, CTRL_ASSIGN_ID, peerId]));
-    if (created) server.send(created);
-    for (const existingId of existingIds) {
-      server.send(new Uint8Array([CTRL_MAGIC, CTRL_PEER_JOINED, existingId]));
-      const existing = this.peers.get(existingId);
-      existing?.ws.send(new Uint8Array([CTRL_MAGIC, CTRL_PEER_JOINED, peerId]));
+    const alarmUpdated = await this.touchActivityAsync(now);
+    if (metaChanged && !alarmUpdated) {
+      await this.saveMeta();
     }
 
-    server.addEventListener("message", (event) => {
-      this.onMessage(peer, event.data);
-    });
-    server.addEventListener("close", () => {
-      this.removePeer(peer);
-    });
-    server.addEventListener("error", () => {
-      this.removePeer(peer);
-    });
+    safeSend(server, new Uint8Array([CTRL_MAGIC, CTRL_ASSIGN_ID, peerId]));
+    if (created) safeSend(server, created);
+    for (const existingId of existingIds) {
+      safeSend(server, new Uint8Array([CTRL_MAGIC, CTRL_PEER_JOINED, existingId]));
+      const existing = this.peers.get(existingId);
+      if (existing) {
+        safeSend(existing.ws, new Uint8Array([CTRL_MAGIC, CTRL_PEER_JOINED, peerId]));
+      }
+    }
 
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -178,7 +301,31 @@ export class RelayRoom extends DurableObject<Env> {
     return id;
   }
 
-  private onMessage(sender: PeerState, raw: string | ArrayBuffer): void {
+  private resolvePeer(ws: WebSocket): PeerState | null {
+    const cached = this.wsToPeer.get(ws);
+    if (cached) return cached;
+    const attachment = ws.deserializeAttachment();
+    if (!isPeerAttachment(attachment)) return null;
+    const peer: PeerState = {
+      peerId: attachment.peerId,
+      ipBucket: attachment.ipBucket,
+      ws,
+      windowStartMs: Date.now(),
+      windowCount: 0,
+    };
+    this.peers.set(peer.peerId, peer);
+    this.wsToPeer.set(ws, peer);
+    this.ipCounts.set(peer.ipBucket, (this.ipCounts.get(peer.ipBucket) ?? 0) + 1);
+    return peer;
+  }
+
+  async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
+    const sender = this.resolvePeer(ws);
+    if (!sender) {
+      safeClose(ws, 1011, "missing peer attachment");
+      return;
+    }
+
     const now = Date.now();
     if (now - sender.windowStartMs >= 1000) {
       sender.windowStartMs = now;
@@ -186,30 +333,30 @@ export class RelayRoom extends DurableObject<Env> {
     }
     sender.windowCount += 1;
     if (sender.windowCount > this.maxMsgsPerSec()) {
-      sender.ws.close(1008, "message rate limit exceeded");
-      this.removePeer(sender);
+      safeClose(ws, 1008, "message rate limit exceeded");
+      await this.removePeer(ws);
       return;
     }
 
     if (!(raw instanceof ArrayBuffer)) {
-      sender.ws.close(1003, "binary frames only");
-      this.removePeer(sender);
+      safeClose(ws, 1003, "binary frames only");
+      await this.removePeer(ws);
       return;
     }
     if (raw.byteLength < 2 || raw.byteLength > this.maxPayloadBytes()) {
-      sender.ws.close(1009, "frame payload size out of bounds");
-      this.removePeer(sender);
+      safeClose(ws, 1009, "frame payload size out of bounds");
+      await this.removePeer(ws);
       return;
     }
 
     const view = new Uint8Array(raw);
     if (view[0] !== DATA_MAGIC) {
-      sender.ws.close(1008, "invalid relay frame header");
-      this.removePeer(sender);
+      safeClose(ws, 1008, "invalid relay frame header");
+      await this.removePeer(ws);
       return;
     }
 
-    this.touchActivity();
+    this.touchActivity(now);
     const dest = view[1];
     const forwarded = new Uint8Array(view.byteLength);
     forwarded[0] = DATA_MAGIC;
@@ -219,19 +366,39 @@ export class RelayRoom extends DurableObject<Env> {
     if (dest === BROADCAST_PEER) {
       for (const [id, peer] of this.peers) {
         if (id !== sender.peerId) {
-          peer.ws.send(forwarded);
+          safeSend(peer.ws, forwarded);
         }
       }
     } else {
       const target = this.peers.get(dest);
       if (target && target.peerId !== sender.peerId) {
-        target.ws.send(forwarded);
+        safeSend(target.ws, forwarded);
       }
     }
   }
 
-  private removePeer(peer: PeerState): void {
-    if (!this.peers.delete(peer.peerId)) return;
+  async webSocketClose(
+    ws: WebSocket,
+    code: number,
+    reason: string,
+    _wasClean: boolean,
+  ): Promise<void> {
+    safeClose(ws, code, reason);
+    await this.removePeer(ws);
+  }
+
+  async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
+    safeClose(ws, 1011, "socket error");
+    await this.removePeer(ws);
+  }
+
+  private async removePeer(ws: WebSocket): Promise<void> {
+    const peer = this.wsToPeer.get(ws);
+    if (!peer) return;
+    this.wsToPeer.delete(ws);
+    if (this.peers.get(peer.peerId)?.ws === ws) {
+      this.peers.delete(peer.peerId);
+    }
     const count = (this.ipCounts.get(peer.ipBucket) ?? 1) - 1;
     if (count <= 0) {
       this.ipCounts.delete(peer.ipBucket);
@@ -239,26 +406,56 @@ export class RelayRoom extends DurableObject<Env> {
       this.ipCounts.set(peer.ipBucket, count);
     }
     for (const remaining of this.peers.values()) {
-      remaining.ws.send(new Uint8Array([CTRL_MAGIC, CTRL_PEER_LEFT, peer.peerId]));
+      safeSend(remaining.ws, new Uint8Array([CTRL_MAGIC, CTRL_PEER_LEFT, peer.peerId]));
     }
     if (this.peers.size === 0) {
-      this.hostSecret = null;
-      this.joinKey = "";
+      await this.clearRoomStorage();
     }
   }
 
-  private touchActivity(): void {
-    this.lastActivityMs = Date.now();
-    void this.ctx.storage.setAlarm(this.lastActivityMs + this.idleTtlMs());
+  private shouldUpdateAlarm(now: number, ttl: number): boolean {
+    const throttleMs = Math.min(ALARM_THROTTLE_MS, Math.floor(ttl / 2));
+    return this.lastAlarmSetMs === 0 || now - this.lastAlarmSetMs >= throttleMs;
+  }
+
+  private touchActivity(now: number): void {
+    this.lastActivityMs = now;
+    const ttl = this.idleTtlMs();
+    if (this.shouldUpdateAlarm(now, ttl)) {
+      this.lastAlarmSetMs = now;
+      void this.ctx.storage.setAlarm(now + ttl);
+      void this.saveMeta();
+    }
+  }
+
+  private async touchActivityAsync(now: number): Promise<boolean> {
+    this.lastActivityMs = now;
+    const ttl = this.idleTtlMs();
+    if (this.shouldUpdateAlarm(now, ttl)) {
+      this.lastAlarmSetMs = now;
+      await this.ctx.storage.setAlarm(now + ttl);
+      await this.saveMeta();
+      return true;
+    }
+    return false;
   }
 
   async alarm(): Promise<void> {
-    if (Date.now() - this.lastActivityMs < this.idleTtlMs()) {
+    const now = Date.now();
+    const ttl = this.idleTtlMs();
+    const sockets = this.ctx.getWebSockets();
+    if (sockets.length > 0 && now - this.lastActivityMs < ttl) {
+      this.lastAlarmSetMs = now;
+      await this.ctx.storage.setAlarm(this.lastActivityMs + ttl);
+      await this.saveMeta();
       return;
     }
-    for (const peer of Array.from(this.peers.values())) {
-      peer.ws.close(1001, "room idle timeout");
-      this.removePeer(peer);
+    for (const ws of sockets) {
+      safeClose(ws, 1001, "room idle timeout");
     }
+    this.peers.clear();
+    this.wsToPeer.clear();
+    this.ipCounts.clear();
+    await this.clearRoomStorage();
   }
 }

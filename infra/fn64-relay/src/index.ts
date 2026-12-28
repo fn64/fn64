@@ -1,4 +1,5 @@
 import { JoinLimiter } from "./limiter";
+import { parsePowBits, parsePowHeader, verifyPowHash } from "./pow";
 import { RelayRoom } from "./room";
 
 export { JoinLimiter, RelayRoom };
@@ -12,6 +13,8 @@ export interface Env {
   MAX_CONNS_PER_IP?: string;
   MAX_MSGS_PER_SEC?: string;
   MAX_FAILED_JOINS?: string;
+  MAX_CREATES_PER_WINDOW?: string;
+  CREATE_POW_BITS?: string;
 }
 
 const ROOM_CODE_RE = /^[2-9A-HJ-NP-Z]{6}$/;
@@ -63,6 +66,34 @@ export default {
       });
     }
 
+    const ipBucket = normalizeIpBucket(request.headers.get("cf-connecting-ip") ?? "127.0.0.1");
+    const limiter = env.JOIN_LIMITS.get(env.JOIN_LIMITS.idFromName(ipBucket));
+
+    if (url.pathname === "/challenge") {
+      if (request.method !== "GET") {
+        return new Response("Method Not Allowed", { status: 405 });
+      }
+      const powBits = parsePowBits(env.CREATE_POW_BITS);
+      const issued = await limiter.issueChallenge(powBits);
+      if (issued.status === "rate_limited") {
+        return new Response("Too many rooms created", { status: 429 });
+      }
+      return new Response(
+        JSON.stringify({
+          bits: issued.bits,
+          challenge: issued.challenge,
+          expires_in_ms: issued.expiresInMs,
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "cache-control": "no-store",
+          },
+        },
+      );
+    }
+
     const match = /^\/room(?:\/([^/]+))?$/.exec(url.pathname);
     if (!match) {
       return new Response("Not Found", { status: 404 });
@@ -74,7 +105,6 @@ export default {
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
-    const ipBucket = normalizeIpBucket(request.headers.get("cf-connecting-ip") ?? "127.0.0.1");
 
     const enter = (roomCode: string, headers: Record<string, string>): Promise<Response> => {
       const forwarded = new Headers({ upgrade: "websocket", "x-fn64-ip-bucket": ipBucket, ...headers });
@@ -86,6 +116,31 @@ export default {
       if (role !== "host") {
         return new Response("Only a host can create a room", { status: 400 });
       }
+      const powBits = parsePowBits(env.CREATE_POW_BITS);
+      const powHeader = request.headers.get("x-fn64-pow")?.trim() ?? "";
+      let powChallenge: string | null = null;
+      if (powBits > 0 && powHeader !== "") {
+        const parsed = parsePowHeader(powHeader);
+        if (!parsed || !(await verifyPowHash(parsed.challenge, parsed.nonce, powBits))) {
+          return new Response("Invalid proof of work", { status: 403 });
+        }
+        powChallenge = parsed.challenge;
+      }
+
+      const decision = await limiter.beginCreate(powChallenge, powBits);
+      if (decision === "rate_limited") {
+        return new Response("Too many rooms created", { status: 429 });
+      }
+      if (decision === "pow_required") {
+        return new Response("Proof of work required", {
+          status: 428,
+          headers: { "x-fn64-pow-bits": String(powBits) },
+        });
+      }
+      if (decision === "pow_invalid") {
+        return new Response("Invalid or expired proof of work", { status: 403 });
+      }
+
       const isPrivate = url.searchParams.get("private") === "1" ? "1" : "0";
       for (let attempt = 0; attempt < CREATE_ATTEMPTS; attempt++) {
         const roomCode = randomRoomCode();
@@ -97,6 +152,7 @@ export default {
         // 409 here means only that this code is in use.
         if (response.status !== 409) return response;
       }
+      await limiter.forgiveCreate();
       return new Response("No room code available", { status: 503 });
     }
 
@@ -115,7 +171,6 @@ export default {
 
     // Count the attempt before trying it, so parallel guesses cannot all pass
     // the check first; take the count back unless the attempt was a wrong guess.
-    const limiter = env.JOIN_LIMITS.get(env.JOIN_LIMITS.idFromName(ipBucket));
     if (!(await limiter.begin())) {
       return new Response("Too many failed joins", { status: 429 });
     }

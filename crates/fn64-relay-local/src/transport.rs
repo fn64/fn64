@@ -1,14 +1,15 @@
 //! Unified lockstep transport abstraction: WebSocket relay + Direct LAN behind
 //! one trait (`NetplayTransport`), with zero UDP hole punching.
 
+use crate::pow::{solve_pow, PowChallenge, MAX_POW_BITS};
 use crate::server::{
     is_valid_room_code, is_valid_token, BROADCAST_PEER, CTRL_ASSIGN_ID, CTRL_MAGIC,
     CTRL_PEER_JOINED, CTRL_PEER_LEFT, CTRL_ROOM_CREATED, DATA_MAGIC, DEFAULT_MAX_PAYLOAD_BYTES,
 };
 use crate::stream::{system_tls_config, ReadHalf, RelayStream, WriteHalf};
 use crate::ws::{
-    client_handshake, write_ws_frame, WsError, WsFrameReader, OPCODE_BINARY, OPCODE_CLOSE,
-    OPCODE_PING, OPCODE_PONG,
+    client_handshake, client_http_get, write_ws_frame, WsError, WsFrameReader, OPCODE_BINARY,
+    OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG,
 };
 use rustls::ClientConfig;
 use std::collections::{BTreeSet, VecDeque};
@@ -170,25 +171,33 @@ impl WsRelayTransport {
         tls: Option<Arc<ClientConfig>>,
     ) -> Result<Self, TransportError> {
         let (path, secret) = entry_request(entry)?;
-        let socket = connect_any(&url.host, url.port)?;
-        socket.set_nodelay(true)?;
-        socket.set_read_timeout(Some(CONNECT_TIMEOUT))?;
-        socket.set_write_timeout(Some(CONNECT_TIMEOUT))?;
-        let stream = match tls.filter(|_| url.secure) {
-            Some(config) => RelayStream::tls(socket, &url.host, config)?,
-            None => RelayStream::Plain(socket),
+        let full_path = format!("{}{path}", url.base_path);
+        let (reader, writer) = match open_ws_upgrade(url, &full_path, secret, None, tls.as_ref()) {
+            Ok(halves) => halves,
+            Err(TransportError::Ws(WsError::HttpRejected { status: 428, .. }))
+                if matches!(entry, RoomEntry::Create { .. }) =>
+            {
+                let challenge = fetch_pow_challenge(url, tls.as_ref())?;
+                if challenge.bits > MAX_POW_BITS {
+                    return Err(TransportError::Ws(WsError::Handshake(format!(
+                        "relay requested unsupported PoW difficulty {} bits",
+                        challenge.bits
+                    ))));
+                }
+                let pow_token = if challenge.bits > 0 {
+                    if challenge.challenge.is_empty() {
+                        return Err(TransportError::Ws(WsError::Handshake(
+                            "relay returned empty PoW challenge".to_owned(),
+                        )));
+                    }
+                    Some(solve_pow(&challenge.challenge, challenge.bits))
+                } else {
+                    None
+                };
+                open_ws_upgrade(url, &full_path, secret, pow_token.as_deref(), tls.as_ref())?
+            }
+            Err(error) => return Err(error),
         };
-        let (mut reader, mut writer) = stream.split()?;
-        let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).map_err(no_randomness)?;
-        client_handshake(
-            &mut reader,
-            &mut writer,
-            &url.authority,
-            &format!("{}{path}", url.base_path),
-            secret,
-            nonce,
-        )?;
         reader.socket().set_read_timeout(Some(READ_WAKE))?;
 
         let writer = Arc::new(Mutex::new(writer));
@@ -311,6 +320,60 @@ fn entry_request(entry: RoomEntry<'_>) -> Result<(String, Option<&str>), Transpo
         return Err(TransportError::InvalidSecret);
     }
     Ok((format!("/room/{code}?role={role}"), secret))
+}
+
+fn open_stream(
+    url: &RelayUrl,
+    tls: Option<&Arc<ClientConfig>>,
+) -> Result<(ReadHalf, WriteHalf), TransportError> {
+    let socket = connect_any(&url.host, url.port)?;
+    socket.set_nodelay(true)?;
+    socket.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    socket.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    let stream = match tls.filter(|_| url.secure) {
+        Some(config) => RelayStream::tls(socket, &url.host, Arc::clone(config))?,
+        None => RelayStream::Plain(socket),
+    };
+    Ok(stream.split()?)
+}
+
+fn open_ws_upgrade(
+    url: &RelayUrl,
+    full_path: &str,
+    secret: Option<&str>,
+    pow: Option<&str>,
+    tls: Option<&Arc<ClientConfig>>,
+) -> Result<(ReadHalf, WriteHalf), TransportError> {
+    let (mut reader, mut writer) = open_stream(url, tls)?;
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(no_randomness)?;
+    client_handshake(
+        &mut reader,
+        &mut writer,
+        &url.authority,
+        full_path,
+        secret,
+        pow,
+        nonce,
+    )?;
+    Ok((reader, writer))
+}
+
+fn fetch_pow_challenge(
+    url: &RelayUrl,
+    tls: Option<&Arc<ClientConfig>>,
+) -> Result<PowChallenge, TransportError> {
+    let (mut reader, mut writer) = open_stream(url, tls)?;
+    let path = format!("{}/challenge", url.base_path);
+    let (status, body) = client_http_get(&mut reader, &mut writer, &url.authority, &path)?;
+    if status != 200 {
+        return Err(TransportError::Ws(WsError::HttpRejected { status, body }));
+    }
+    serde_json::from_str::<PowChallenge>(&body).map_err(|error| {
+        TransportError::Ws(WsError::Handshake(format!(
+            "invalid /challenge JSON: {error}"
+        )))
+    })
 }
 
 fn no_randomness(error: getrandom::Error) -> io::Error {

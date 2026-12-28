@@ -1,9 +1,11 @@
 //! Who the relay lets into a room, over real sockets.
 
 use fn64_relay_local::stream::tls_config;
+use fn64_relay_local::ws::{client_handshake, client_http_get};
 use fn64_relay_local::{
-    DEFAULT_MAX_FAILED_JOINS, LocalRelayServer, ManualClock, RelayConfig, RelayEvent, RoomEntry,
-    TransportError, WsRelayTransport,
+    solve_pow, LocalRelayServer, ManualClock, PowChallenge, RelayConfig, RelayEvent, RoomEntry,
+    TransportError, WsRelayTransport, DEFAULT_MAX_CREATES_PER_WINDOW, DEFAULT_MAX_FAILED_JOINS,
+    POW_CHALLENGE_TTL,
 };
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{RootCertStore, ServerConfig, ServerConnection};
@@ -328,15 +330,195 @@ fn wss_carries_large_frames_both_ways_and_verifies_the_certificate() {
     assert!(matches!(refused, Err(TransportError::Io(_))));
 }
 
+#[test]
+fn thirty_room_creates_lock_an_address_out_until_the_window_passes() {
+    assert_eq!(DEFAULT_MAX_CREATES_PER_WINDOW, 30);
+    let clock = ManualClock::new();
+    let relay = relay_with(
+        RelayConfig {
+            idle_room_ttl: Duration::from_secs(3600),
+            ..RelayConfig::default()
+        },
+        &clock,
+    );
+    for _ in 0..DEFAULT_MAX_CREATES_PER_WINDOW {
+        let host = create(&relay, false);
+        drop(host);
+    }
+    assert_eq!(
+        status(WsRelayTransport::connect(
+            &relay.ws_base_url(),
+            RoomEntry::Create { private: false }
+        )),
+        429
+    );
+    // Failed-join bucket is separate: joining a non-existent code still gets 404, not 429.
+    assert_eq!(status(join(&relay, "ZZZZZZ")), 404);
+    // GET /challenge is also gated when room creation is rate-limited.
+    let mut socket = TcpStream::connect(relay.local_addr()).unwrap();
+    let (chal_status, _) =
+        client_http_get(&mut socket.try_clone().unwrap(), &mut socket, "127.0.0.1", "/challenge")
+            .unwrap();
+    assert_eq!(chal_status, 429);
+
+    clock.advance(Duration::from_secs(601));
+    let recovered = create(&relay, false);
+    assert_eq!(recovered.local_peer_id(), 0);
+}
+
+#[test]
+fn room_create_pow_enforces_428_403_replay_and_auto_solves_16_bits() {
+    let clock = ManualClock::new();
+    let relay = relay_with(
+        RelayConfig {
+            create_pow_bits: 16,
+            max_creates_per_window: 4,
+            ..RelayConfig::default()
+        },
+        &clock,
+    );
+    let addr = relay.local_addr();
+
+    let raw_create = |pow: Option<&str>| -> Result<(), u16> {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let mut r = s.try_clone().unwrap();
+        match client_handshake(
+            &mut r,
+            &mut s,
+            &addr.to_string(),
+            "/room?role=host&private=0",
+            None,
+            pow,
+            [1; 16],
+        ) {
+            Ok(()) => Ok(()),
+            Err(fn64_relay_local::ws::WsError::HttpRejected { status, .. }) => Err(status),
+            Err(other) => panic!("unexpected ws error: {other}"),
+        }
+    };
+
+    // Missing PoW header returns 428 and does NOT consume create quota.
+    assert_eq!(raw_create(None), Err(428));
+    // Malformed or unsolved PoW header returns 403.
+    assert_eq!(raw_create(Some("not-a-pow")), Err(403));
+    assert_eq!(
+        raw_create(Some("0123456789abcdef0123456789abcdef:0")),
+        Err(403)
+    );
+
+    // Fetch a real challenge from GET /challenge.
+    let fetch_challenge = || -> PowChallenge {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let mut r = s.try_clone().unwrap();
+        let (st, body) =
+            client_http_get(&mut r, &mut s, &addr.to_string(), "/challenge").unwrap();
+        assert_eq!(st, 200);
+        serde_json::from_str(&body).unwrap()
+    };
+
+    let chal = fetch_challenge();
+    assert_eq!(chal.bits, 16);
+    assert_eq!(chal.challenge.len(), 32);
+    let solved = solve_pow(&chal.challenge, chal.bits);
+
+    // Valid PoW succeeds (create #1).
+    assert_eq!(raw_create(Some(&solved)), Ok(()));
+    // Replaying the exact same valid PoW is rejected with 403.
+    assert_eq!(raw_create(Some(&solved)), Err(403));
+
+    // Expired challenge is rejected with 403 even if the SHA-256 hash is valid.
+    let expiring = fetch_challenge();
+    let solved_expiring = solve_pow(&expiring.challenge, expiring.bits);
+    clock.advance(POW_CHALLENGE_TTL + Duration::from_secs(1));
+    assert_eq!(raw_create(Some(&solved_expiring)), Err(403));
+
+    // WsRelayTransport automatically handles 428 -> GET /challenge -> solve -> retry (ws://, create #2).
+    let host = create(&relay, true);
+    let room = host.credentials().unwrap().clone();
+    assert_eq!(host.local_peer_id(), 0);
+    let guest = WsRelayTransport::connect(
+        &relay.ws_base_url(),
+        RoomEntry::Join {
+            code: &room.code,
+            join_key: room.join_key.as_deref(),
+        },
+    )
+    .unwrap();
+    assert_eq!(guest.local_peer_id(), 1);
+
+    // Works over wss:// TLS too (create #3).
+    let (tls_addr, roots) = tls_front(addr);
+    let tls_url = format!("wss://localhost:{}", tls_addr.port());
+    let tls = tls_config(roots).unwrap();
+    let tls_host =
+        WsRelayTransport::connect_with_tls(&tls_url, RoomEntry::Create { private: false }, tls)
+            .unwrap();
+    assert_eq!(tls_host.local_peer_id(), 0);
+
+    // Create #4 succeeds; create #5 hits max_creates_per_window = 4 -> 429.
+    let _host4 = create(&relay, false);
+    assert_eq!(
+        status(WsRelayTransport::connect(
+            &relay.ws_base_url(),
+            RoomEntry::Create { private: false }
+        )),
+        429
+    );
+}
+
 /// The Worker in `infra/fn64-relay` must follow the rules tested above:
 /// `FN64_RELAY_TEST_URL=ws://127.0.0.1:8787 cargo test -p fn64-relay-local
-/// --test relay_access -- --ignored`. It uses up this address's failed joins.
+/// --test relay_access -- --ignored`. It uses up this address's failed joins
+/// and room creates.
 #[test]
 #[ignore = "needs a running relay in FN64_RELAY_TEST_URL"]
 fn a_running_worker_follows_the_same_access_rules() {
     let url = std::env::var("FN64_RELAY_TEST_URL").expect("FN64_RELAY_TEST_URL names the relay");
+    let authority = url
+        .strip_prefix("ws://")
+        .expect("FN64_RELAY_TEST_URL uses ws://host:port for local worker parity")
+        .trim_end_matches('/');
+
+    // Verify GET /challenge and PoW enforcement (428 missing, 403 invalid, 403 replay).
+    let fetch_challenge = || -> (u16, String) {
+        let mut s = TcpStream::connect(authority).unwrap();
+        let mut r = s.try_clone().unwrap();
+        client_http_get(&mut r, &mut s, authority, "/challenge").unwrap()
+    };
+    let (chal_status, chal_body) = fetch_challenge();
+    assert_eq!(chal_status, 200, "body={chal_body:?}");
+    let chal: PowChallenge = serde_json::from_str(&chal_body).unwrap();
+    let mut created_rooms = 0u32;
+    if chal.bits > 0 {
+        let raw_create = |pow: Option<&str>| -> Result<(), u16> {
+            let mut s = TcpStream::connect(authority).unwrap();
+            let mut r = s.try_clone().unwrap();
+            match client_handshake(
+                &mut r,
+                &mut s,
+                authority,
+                "/room?role=host&private=0",
+                None,
+                pow,
+                [2; 16],
+            ) {
+                Ok(()) => Ok(()),
+                Err(fn64_relay_local::ws::WsError::HttpRejected { status, .. }) => Err(status),
+                Err(other) => panic!("unexpected ws error: {other}"),
+            }
+        };
+        assert_eq!(raw_create(None), Err(428));
+        assert_eq!(raw_create(Some("invalid-pow")), Err(403));
+        let solved = solve_pow(&chal.challenge, chal.bits);
+        assert_eq!(raw_create(Some(&solved)), Ok(()));
+        created_rooms += 1;
+        // Single-use replay must be rejected with 403.
+        assert_eq!(raw_create(Some(&solved)), Err(403));
+    }
+
     let connect = |entry| WsRelayTransport::connect(&url, entry);
     let mut host = connect(RoomEntry::Create { private: true }).unwrap();
+    created_rooms += 1;
     let room = host.credentials().unwrap().clone();
     let key = room.join_key.as_deref();
     let (code, secret) = (room.code.as_str(), room.host_secret.as_str());
@@ -387,4 +569,13 @@ fn a_running_worker_follows_the_same_access_rules() {
     }
     assert_eq!(guess(), 429);
     assert_eq!(status(connect(enter(key))), 429);
+
+    // Exhaust remaining room-create window quota and verify 429 parity.
+    for _ in created_rooms..DEFAULT_MAX_CREATES_PER_WINDOW {
+        let extra = connect(RoomEntry::Create { private: false }).unwrap();
+        drop(extra);
+    }
+    assert_eq!(status(connect(RoomEntry::Create { private: false })), 429);
+    let (capped_status, _) = fetch_challenge();
+    assert_eq!(capped_status, 429);
 }

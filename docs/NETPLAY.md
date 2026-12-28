@@ -673,7 +673,10 @@ presentation only; guest audio timing is unaffected.
 
 The relay issues a code of six characters and a host secret. A room can also require a join key, which
 only its link contains: `fn64://room/<CODE>?key=<KEY>&relay=<URL>`. The Join field accepts a code or a
-link. A second connection as host without the host secret gets `403`, and 20 failed joins from one
+link. Creating a room is capped at 30 per ten minutes per IP bucket (`429`), and relays with
+`CREATE_POW_BITS > 0` (16 bits on the public Worker) return `428` so `WsRelayTransport` silently
+fetches a single-use `GET /challenge` nonce and retries with `X-Fn64-Pow` (~20–50 ms, no CAPTCHA
+UI). A second connection as host without the host secret gets `403`, and 20 failed joins from one
 IP address within ten minutes get `429`. `infra/fn64-relay/README.md` lists the relay's requests and
 limits. `wss://` connections use rustls and the system's root certificates.
 

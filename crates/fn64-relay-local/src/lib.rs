@@ -2,6 +2,7 @@
 //! lockstep transport, Stage 5 lockstep coordinator, and fault-injecting proxy.
 
 pub mod fault_proxy;
+pub mod pow;
 pub mod server;
 pub mod session;
 pub mod stream;
@@ -9,11 +10,16 @@ pub mod transport;
 pub mod ws;
 
 pub use fault_proxy::{FaultProfile, FaultProxy};
+pub use pow::{
+    count_leading_zero_bits, parse_pow_header, solve_pow, verify_pow_hash, PowChallenge,
+    DEFAULT_CREATE_POW_BITS, MAX_PENDING_CHALLENGES_PER_IP, MAX_POW_BITS, POW_CHALLENGE_TTL,
+};
 pub use server::{
     is_valid_room_code, normalize_ip_bucket, LocalRelayServer, ManualClock, RelayClock,
-    RelayConfig, RelayMetrics, SystemClock, DEFAULT_IDLE_ROOM_TTL, DEFAULT_MAX_CONNS_PER_IP,
-    DEFAULT_MAX_FAILED_JOINS, DEFAULT_MAX_MSGS_PER_SEC, DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_MAX_PEERS_PER_ROOM,
-    DEFAULT_MAX_ROOMS,
+    RelayConfig, RelayMetrics, SystemClock, CREATE_WINDOW, DEFAULT_IDLE_ROOM_TTL,
+    DEFAULT_MAX_CONNS_PER_IP, DEFAULT_MAX_CREATES_PER_WINDOW, DEFAULT_MAX_FAILED_JOINS,
+    DEFAULT_MAX_MSGS_PER_SEC, DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_MAX_PEERS_PER_ROOM,
+    DEFAULT_MAX_ROOMS, FAILED_JOIN_WINDOW,
 };
 pub use session::{
     AudioWaitFade, DesyncReplayExport, LockstepNetplaySession, NetplayEnvelope,

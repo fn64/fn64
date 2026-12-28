@@ -2,7 +2,8 @@
 
 use clap::Parser;
 use fn64_relay_local::{
-    LocalRelayServer, RelayConfig, DEFAULT_MAX_CONNS_PER_IP, DEFAULT_MAX_FAILED_JOINS, DEFAULT_MAX_MSGS_PER_SEC,
+    LocalRelayServer, RelayConfig, DEFAULT_CREATE_POW_BITS, DEFAULT_MAX_CONNS_PER_IP,
+    DEFAULT_MAX_CREATES_PER_WINDOW, DEFAULT_MAX_FAILED_JOINS, DEFAULT_MAX_MSGS_PER_SEC,
     DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_MAX_PEERS_PER_ROOM, DEFAULT_MAX_ROOMS,
 };
 use std::net::SocketAddr;
@@ -32,6 +33,12 @@ struct Cli {
     /// Failed joins from one IP within ten minutes before it is refused.
     #[arg(long, default_value_t = DEFAULT_MAX_FAILED_JOINS)]
     max_failed_joins: u32,
+    /// Room creations from one IP within ten minutes before it is refused.
+    #[arg(long, default_value_t = DEFAULT_MAX_CREATES_PER_WINDOW)]
+    max_creates_per_window: u32,
+    /// Required SHA-256 leading zero bits for room creation (0 disables PoW).
+    #[arg(long, default_value_t = DEFAULT_CREATE_POW_BITS)]
+    create_pow_bits: u8,
     /// Read client addresses from X-Forwarded-For. Use only behind a proxy
     /// that sets it.
     #[arg(long)]
@@ -48,6 +55,8 @@ fn main() {
         max_msgs_per_sec: cli.max_msgs_per_sec,
         idle_room_ttl: Duration::from_secs(cli.idle_ttl_secs),
         max_failed_joins: cli.max_failed_joins,
+        max_creates_per_window: cli.max_creates_per_window,
+        create_pow_bits: cli.create_pow_bits,
         trust_forwarded_for: cli.trust_forwarded_for,
     };
     let server = match LocalRelayServer::bind(cli.bind, cfg) {

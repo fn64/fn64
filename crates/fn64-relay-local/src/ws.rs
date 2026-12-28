@@ -49,6 +49,7 @@ pub fn client_handshake(
     host_header: &str,
     path_and_query: &str,
     secret: Option<&str>,
+    pow: Option<&str>,
     nonce: [u8; 16],
 ) -> Result<(), WsError> {
     let key_b64 = base64_encode(&nonce);
@@ -57,6 +58,7 @@ pub fn client_handshake(
     let authorization = secret.map_or_else(String::new, |secret| {
         format!("Authorization: Bearer {secret}\r\n")
     });
+    let pow_header = pow.map_or_else(String::new, |token| format!("X-Fn64-Pow: {token}\r\n"));
     let req = format!(
         "GET {path_and_query} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
@@ -64,7 +66,7 @@ pub fn client_handshake(
          Connection: Upgrade\r\n\
          Sec-WebSocket-Key: {key_b64}\r\n\
          Sec-WebSocket-Version: 13\r\n\
-         {authorization}\r\n"
+         {authorization}{pow_header}\r\n"
     );
     writer.write_all(req.as_bytes())?;
     writer.flush()?;
@@ -106,6 +108,136 @@ pub fn client_handshake(
     Ok(())
 }
 
+/// Perform a bounded plain HTTP/1.1 `GET` request (e.g. `GET /challenge`),
+/// supporting both `Content-Length` and `Transfer-Encoding: chunked` replies.
+pub fn client_http_get(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    host_header: &str,
+    path_and_query: &str,
+) -> Result<(u16, String), WsError> {
+    const MAX_HTTP_BODY_BYTES: usize = 8192;
+    let req = format!(
+        "GET {path_and_query} HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         Accept: application/json\r\n\
+         Connection: close\r\n\r\n"
+    );
+    writer.write_all(req.as_bytes())?;
+    writer.flush()?;
+
+    let headers_raw = read_http_headers(reader)?;
+    let headers_str = String::from_utf8_lossy(&headers_raw);
+    let mut lines = headers_str.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| WsError::Handshake("empty HTTP response".to_owned()))?;
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| WsError::Handshake(format!("invalid status line `{status_line}`")))?;
+
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            let key = name.trim();
+            let val = val.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse().ok();
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+
+    let body_bytes = if chunked {
+        read_chunked_body(reader, MAX_HTTP_BODY_BYTES)?
+    } else if let Some(len) = content_length {
+        if len > MAX_HTTP_BODY_BYTES {
+            return Err(WsError::PayloadTooLarge {
+                len,
+                max: MAX_HTTP_BODY_BYTES,
+            });
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf)?;
+        buf
+    } else {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() + n > MAX_HTTP_BODY_BYTES {
+                        return Err(WsError::PayloadTooLarge {
+                            len: buf.len() + n,
+                            max: MAX_HTTP_BODY_BYTES,
+                        });
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(WsError::Io(e)),
+            }
+        }
+        buf
+    };
+    let body = String::from_utf8(body_bytes)
+        .map_err(|_| WsError::Handshake("HTTP body is not valid UTF-8".to_owned()))?;
+    Ok((status_code, body))
+}
+
+fn read_crlf_line(reader: &mut impl Read, max_len: usize) -> Result<String, WsError> {
+    let mut buf = Vec::with_capacity(32);
+    let mut byte = [0u8; 1];
+    while buf.len() < max_len {
+        let n = reader.read(&mut byte)?;
+        if n == 0 {
+            return Err(WsError::Handshake("EOF inside chunked HTTP body".to_owned()));
+        }
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n") {
+            buf.truncate(buf.len() - 2);
+            return String::from_utf8(buf)
+                .map_err(|_| WsError::Handshake("non-UTF8 chunk header".to_owned()));
+        }
+    }
+    Err(WsError::Handshake("chunk header line too long".to_owned()))
+}
+
+fn read_chunked_body(reader: &mut impl Read, max_bytes: usize) -> Result<Vec<u8>, WsError> {
+    let mut out = Vec::new();
+    loop {
+        let size_line = read_crlf_line(reader, 128)?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| WsError::Handshake(format!("invalid chunk size `{size_hex}`")))?;
+        if size == 0 {
+            break;
+        }
+        if out.len() + size > max_bytes {
+            return Err(WsError::PayloadTooLarge {
+                len: out.len() + size,
+                max: max_bytes,
+            });
+        }
+        let start = out.len();
+        out.resize(start + size, 0);
+        reader.read_exact(&mut out[start..])?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf)?;
+        if &crlf != b"\r\n" {
+            return Err(WsError::Handshake("missing CRLF after HTTP chunk".to_owned()));
+        }
+    }
+    Ok(out)
+}
+
 /// Parsed incoming HTTP Upgrade request on the server side.
 #[derive(Debug, Clone)]
 pub struct ServerUpgradeRequest {
@@ -115,17 +247,20 @@ pub struct ServerUpgradeRequest {
     pub forwarded_for: Option<String>,
     /// `Authorization: Bearer` value.
     pub secret: Option<String>,
+    /// `X-Fn64-Pow` value (`<challenge>:<nonce>`).
+    pub pow: Option<String>,
 }
 
-/// Incoming HTTP request on the relay server socket: either a plain
-/// `GET /health` probe or a WebSocket upgrade request.
+/// Incoming HTTP request on the relay server socket: a plain `GET /health`,
+/// `GET /challenge`, or a WebSocket upgrade request.
 #[derive(Debug, Clone)]
 pub enum IncomingServerRequest {
     Health,
+    Challenge { forwarded_for: Option<String> },
     Upgrade(ServerUpgradeRequest),
 }
 
-/// Read and parse an incoming HTTP request (`GET /health` or WebSocket Upgrade).
+/// Read and parse an incoming HTTP request (`GET /health`, `GET /challenge`, or WebSocket Upgrade).
 pub fn read_server_request(stream: &mut TcpStream) -> Result<IncomingServerRequest, WsError> {
     let raw = read_http_headers(stream)?;
     let text = String::from_utf8_lossy(&raw);
@@ -153,6 +288,7 @@ pub fn read_server_request(stream: &mut TcpStream) -> Result<IncomingServerReque
     let mut client_key = None;
     let mut forwarded_for = None;
     let mut secret = None;
+    let mut pow = None;
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
             let key = name.trim();
@@ -165,8 +301,13 @@ pub fn read_server_request(stream: &mut TcpStream) -> Result<IncomingServerReque
                 forwarded_for = Some(val.rsplit(',').next().unwrap_or(val).trim().to_owned());
             } else if key.eq_ignore_ascii_case("authorization") {
                 secret = val.strip_prefix("Bearer ").map(|value| value.trim().to_owned());
+            } else if key.eq_ignore_ascii_case("x-fn64-pow") {
+                pow = Some(val.to_owned());
             }
         }
+    }
+    if path == "/challenge" {
+        return Ok(IncomingServerRequest::Challenge { forwarded_for });
     }
     if !upgrade_ws {
         return Err(WsError::Handshake("missing Upgrade: websocket".to_owned()));
@@ -178,6 +319,7 @@ pub fn read_server_request(stream: &mut TcpStream) -> Result<IncomingServerReque
         client_key,
         forwarded_for,
         secret,
+        pow,
     }))
 }
 
@@ -185,7 +327,7 @@ pub fn read_server_request(stream: &mut TcpStream) -> Result<IncomingServerReque
 pub fn read_server_upgrade(stream: &mut TcpStream) -> Result<ServerUpgradeRequest, WsError> {
     match read_server_request(stream)? {
         IncomingServerRequest::Upgrade(req) => Ok(req),
-        IncomingServerRequest::Health => {
+        IncomingServerRequest::Health | IncomingServerRequest::Challenge { .. } => {
             Err(WsError::Handshake("expected WebSocket upgrade".to_owned()))
         }
     }
@@ -208,10 +350,22 @@ pub fn write_server_upgrade_accept(
 }
 
 pub fn write_http_error(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+    write_http_error_with_header(stream, status, reason, body, None);
+}
+
+pub fn write_http_error_with_header(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &str,
+    extra_header: Option<(&str, &str)>,
+) {
+    let extra = extra_header.map_or_else(String::new, |(k, v)| format!("{k}: {v}\r\n"));
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: text/plain\r\n\
          Content-Length: {}\r\n\
+         {extra}\
          Connection: close\r\n\r\n{body}",
         body.len()
     );
@@ -223,6 +377,7 @@ pub fn write_http_json(stream: &mut TcpStream, status: u16, reason: &str, body: 
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: application/json\r\n\
+         Cache-Control: no-store\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n{body}",
         body.len()
@@ -519,5 +674,22 @@ mod tests {
         ));
         let mut reader = WsFrameReader::new(&[0x02, 0x00][..], 1024);
         assert!(matches!(reader.next_frame(), Err(WsError::Fragmented)));
+    }
+
+    #[test]
+    fn client_http_get_parses_content_length_and_chunked_bodies() {
+        let fixed = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{\"bits\":0}";
+        let mut sink = Vec::new();
+        let (status, body) =
+            client_http_get(&mut &fixed[..], &mut sink, "127.0.0.1", "/challenge").unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, "{\"bits\":0}");
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"bit\r\n5\r\ns\":16\r\n1\r\n}\r\n0\r\n\r\n";
+        let mut sink = Vec::new();
+        let (status, body) =
+            client_http_get(&mut &chunked[..], &mut sink, "127.0.0.1", "/challenge").unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, "{\"bits\":16}");
     }
 }

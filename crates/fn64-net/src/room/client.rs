@@ -140,7 +140,7 @@ fn run(
         Ok(entered) => entered,
         Err(error) => {
             return publish(RoomView {
-                status: RoomStatus::Closed(refusal(&error)),
+                status: RoomStatus::Closed(refusal(&config.target, &error)),
                 ..RoomView::default()
             });
         }
@@ -205,12 +205,23 @@ fn enter(config: &RoomConfig) -> Result<(WsRelayTransport, Invite), TransportErr
     }
 }
 
-fn refusal(error: &TransportError) -> String {
+fn refusal(target: &RoomTarget, error: &TransportError) -> String {
     match error.refused_status() {
-        Some(403) => "This room opens only with its invite link.".to_owned(),
+        Some(403) => match target {
+            RoomTarget::Create { .. } => {
+                "The relay rejected the room creation proof of work. Try again.".to_owned()
+            }
+            RoomTarget::Join(_) => "This room opens only with its invite link.".to_owned(),
+        },
         Some(404) => "No room has that code. Check it with the host.".to_owned(),
         Some(409) => "The room is full.".to_owned(),
-        Some(429) => "Too many failed attempts. Try again in ten minutes.".to_owned(),
+        Some(428) => "The relay requires proof of work to create a room.".to_owned(),
+        Some(429) => match target {
+            RoomTarget::Create { .. } => {
+                "Too many rooms created recently. Try again in ten minutes.".to_owned()
+            }
+            RoomTarget::Join(_) => "Too many failed attempts. Try again in ten minutes.".to_owned(),
+        },
         Some(503) => "The relay has no free rooms. Try again later.".to_owned(),
         _ => format!("Cannot reach the relay: {error}"),
     }
@@ -466,5 +477,78 @@ impl Supervisor {
             stop_by: None,
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fn64_relay_local::{LocalRelayServer, RelayConfig};
+
+    struct NoopHost;
+
+    impl GameHost for NoopHost {
+        fn boot_saves(&mut self, _rom_sha256: [u8; 32]) -> io::Result<Vec<BootSave>> {
+            Ok(Vec::new())
+        }
+
+        fn launch(&mut self, _spec: &RunnerSpec) -> io::Result<Child> {
+            Err(io::Error::other("unused in lobby test"))
+        }
+    }
+
+    fn wait_status(client: &RoomClient, pred: impl Fn(&RoomStatus) -> bool) -> Arc<RoomView> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let view = client.view();
+            if pred(&view.status) {
+                return view;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for room status; last={:?}", view.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn room_client_auto_solves_create_pow_and_surfaces_create_rate_limit() {
+        let relay = LocalRelayServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            RelayConfig {
+                create_pow_bits: 16,
+                max_creates_per_window: 1,
+                ..RelayConfig::default()
+            },
+        )
+        .unwrap();
+
+        let host = RoomClient::open(
+            RoomConfig {
+                relay_url: relay.ws_base_url(),
+                target: RoomTarget::Create { private: true },
+                name: None,
+            },
+            Box::new(NoopHost),
+            || {},
+        )
+        .unwrap();
+        let lobby = wait_status(&host, |s| matches!(s, RoomStatus::Open));
+        assert_eq!(lobby.code.len(), 6);
+
+        let second = RoomClient::open(
+            RoomConfig {
+                relay_url: relay.ws_base_url(),
+                target: RoomTarget::Create { private: false },
+                name: None,
+            },
+            Box::new(NoopHost),
+            || {},
+        )
+        .unwrap();
+        let closed = wait_status(&second, |s| matches!(s, RoomStatus::Closed(_)));
+        assert!(
+            matches!(&closed.status, RoomStatus::Closed(msg) if msg.contains("Too many rooms created")),
+            "unexpected status: {:?}",
+            closed.status
+        );
     }
 }

@@ -6,10 +6,14 @@
 //! size, per-IP cap with IPv6 `/64` bucket normalization, idle TTL, per-peer
 //! message rate cap).
 
+use crate::pow::{
+    parse_pow_header, verify_pow_hash, PowChallenge, DEFAULT_CREATE_POW_BITS,
+    MAX_PENDING_CHALLENGES_PER_IP, MAX_POW_BITS, POW_CHALLENGE_TTL,
+};
 use crate::ws::{
-    read_server_request, write_http_error, write_http_json, write_server_upgrade_accept,
-    write_ws_frame, IncomingServerRequest, WsError, WsFrameReader, OPCODE_BINARY, OPCODE_CLOSE,
-    OPCODE_PING, OPCODE_PONG,
+    read_server_request, write_http_error, write_http_error_with_header, write_http_json,
+    write_server_upgrade_accept, write_ws_frame, IncomingServerRequest, WsError, WsFrameReader,
+    OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG,
 };
 use std::collections::HashMap;
 use std::io;
@@ -39,6 +43,9 @@ pub const DEFAULT_IDLE_ROOM_TTL: Duration = Duration::from_secs(600);
 pub const DEFAULT_MAX_FAILED_JOINS: u32 = 20;
 /// How long an IP's failed joins count against it, from the first one.
 pub const FAILED_JOIN_WINDOW: Duration = Duration::from_secs(600);
+pub const DEFAULT_MAX_CREATES_PER_WINDOW: u32 = 30;
+/// How long an IP's room creations count against it, from the first one.
+pub const CREATE_WINDOW: Duration = Duration::from_secs(600);
 
 const ROOM_CODE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 /// Frames queued for one slow peer before it is dropped.
@@ -54,6 +61,9 @@ pub struct RelayConfig {
     pub max_msgs_per_sec: u32,
     pub idle_room_ttl: Duration,
     pub max_failed_joins: u32,
+    pub max_creates_per_window: u32,
+    /// Leading zero bits required on `X-Fn64-Pow` for room creation (`0` disables PoW).
+    pub create_pow_bits: u8,
     /// Take client addresses from `X-Forwarded-For`. Only safe behind a proxy
     /// that sets it; otherwise clients choose their own address.
     pub trust_forwarded_for: bool,
@@ -69,6 +79,8 @@ impl Default for RelayConfig {
             max_msgs_per_sec: DEFAULT_MAX_MSGS_PER_SEC,
             idle_room_ttl: DEFAULT_IDLE_ROOM_TTL,
             max_failed_joins: DEFAULT_MAX_FAILED_JOINS,
+            max_creates_per_window: DEFAULT_MAX_CREATES_PER_WINDOW,
+            create_pow_bits: DEFAULT_CREATE_POW_BITS,
             trust_forwarded_for: false,
         }
     }
@@ -227,9 +239,15 @@ impl RoomState {
     }
 }
 
-struct FailedJoins {
+struct WindowCount {
     count: u32,
     since: Instant,
+}
+
+struct PendingChallenge {
+    challenge: String,
+    bits: u8,
+    expires_at: Instant,
 }
 
 struct RelayState {
@@ -237,7 +255,9 @@ struct RelayState {
     clock: Arc<dyn RelayClock>,
     rooms: HashMap<String, RoomState>,
     ip_counts: HashMap<String, usize>,
-    failed_joins: HashMap<String, FailedJoins>,
+    failed_joins: HashMap<String, WindowCount>,
+    room_creates: HashMap<String, WindowCount>,
+    pow_challenges: HashMap<String, Vec<PendingChallenge>>,
 }
 
 impl RelayState {
@@ -246,6 +266,12 @@ impl RelayState {
         let ttl = self.config.idle_room_ttl;
         self.failed_joins
             .retain(|_, failed| now.saturating_duration_since(failed.since) < FAILED_JOIN_WINDOW);
+        self.room_creates
+            .retain(|_, creates| now.saturating_duration_since(creates.since) < CREATE_WINDOW);
+        self.pow_challenges.retain(|_, pending| {
+            pending.retain(|entry| now < entry.expires_at);
+            !pending.is_empty()
+        });
         let expired: Vec<String> = self
             .rooms
             .iter()
@@ -266,11 +292,55 @@ impl RelayState {
         let now = self.clock.now();
         self.failed_joins
             .entry(ip_bucket.to_owned())
-            .or_insert(FailedJoins {
+            .or_insert(WindowCount {
                 count: 0,
                 since: now,
             })
             .count += 1;
+    }
+
+    fn count_room_create(&mut self, ip_bucket: &str) {
+        let now = self.clock.now();
+        self.room_creates
+            .entry(ip_bucket.to_owned())
+            .or_insert(WindowCount {
+                count: 0,
+                since: now,
+            })
+            .count += 1;
+    }
+
+    fn issue_challenge(&mut self, ip_bucket: &str) -> Result<PowChallenge, Refusal> {
+        let creates = self.room_creates.get(ip_bucket).map_or(0, |w| w.count);
+        if creates >= self.config.max_creates_per_window.max(1) {
+            return Err(Refusal::new(429, "Too many rooms created"));
+        }
+        let bits = self.config.create_pow_bits.min(MAX_POW_BITS);
+        if bits == 0 {
+            return Ok(PowChallenge {
+                bits: 0,
+                challenge: String::new(),
+                expires_in_ms: 0,
+            });
+        }
+        let now = self.clock.now();
+        let challenge = random_secret();
+        let expires_at = now + POW_CHALLENGE_TTL;
+        let list = self.pow_challenges.entry(ip_bucket.to_owned()).or_default();
+        list.retain(|entry| now < entry.expires_at);
+        list.push(PendingChallenge {
+            challenge: challenge.clone(),
+            bits,
+            expires_at,
+        });
+        while list.len() > MAX_PENDING_CHALLENGES_PER_IP {
+            list.remove(0);
+        }
+        Ok(PowChallenge {
+            bits,
+            challenge,
+            expires_in_ms: POW_CHALLENGE_TTL.as_millis() as u64,
+        })
     }
 
     /// Decide whether a connection may enter, and as which peer.
@@ -280,7 +350,9 @@ impl RelayState {
             return Err(Refusal::new(429, "Per-IP cap exceeded"));
         }
         let (code, host, secret) = match entry {
-            RoomEntryRequest::Create { private } => return self.create_room(*private),
+            RoomEntryRequest::Create { private, pow } => {
+                return self.create_room(*private, pow.as_deref(), ip_bucket);
+            }
             RoomEntryRequest::Enter { code, host, secret } => (code, *host, secret.as_deref()),
         };
         let failed = self.failed_joins.get(ip_bucket).map_or(0, |failed| failed.count);
@@ -313,7 +385,58 @@ impl RelayState {
         Err(refused)
     }
 
-    fn create_room(&mut self, private: bool) -> Result<(String, u8), Refusal> {
+    fn create_room(
+        &mut self,
+        private: bool,
+        pow: Option<&str>,
+        ip_bucket: &str,
+    ) -> Result<(String, u8), Refusal> {
+        let pow_bits = self.config.create_pow_bits.min(MAX_POW_BITS);
+        let offered_challenge = if pow_bits > 0 {
+            if let Some(raw) = pow.map(str::trim).filter(|s| !s.is_empty()) {
+                let Some((challenge, nonce)) = parse_pow_header(raw) else {
+                    return Err(Refusal::new(403, "Invalid proof of work"));
+                };
+                if !verify_pow_hash(challenge, nonce, pow_bits) {
+                    return Err(Refusal::new(403, "Invalid proof of work"));
+                }
+                Some(challenge)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let creates = self.room_creates.get(ip_bucket).map_or(0, |w| w.count);
+        if creates >= self.config.max_creates_per_window.max(1) {
+            return Err(Refusal::new(429, "Too many rooms created"));
+        }
+
+        if pow_bits > 0 {
+            let Some(challenge) = offered_challenge else {
+                return Err(Refusal::pow_required(pow_bits));
+            };
+            let now = self.clock.now();
+            let consumed = if let Some(pending) = self.pow_challenges.get_mut(ip_bucket) {
+                pending.retain(|entry| now < entry.expires_at);
+                if let Some(pos) = pending
+                    .iter()
+                    .position(|entry| entry.challenge == challenge && entry.bits >= pow_bits)
+                {
+                    pending.remove(pos);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !consumed {
+                return Err(Refusal::new(403, "Invalid or expired proof of work"));
+            }
+        }
+
         if self.rooms.len() >= self.config.max_rooms {
             return Err(Refusal::new(503, "Room capacity reached"));
         }
@@ -328,6 +451,7 @@ impl RelayState {
             last_activity: self.clock.now(),
         };
         self.rooms.insert(code.clone(), room);
+        self.count_room_create(ip_bucket);
         Ok((code, 0))
     }
 
@@ -360,11 +484,24 @@ impl RelayState {
 struct Refusal {
     status: u16,
     message: &'static str,
+    extra_header: Option<(&'static str, String)>,
 }
 
 impl Refusal {
     const fn new(status: u16, message: &'static str) -> Self {
-        Self { status, message }
+        Self {
+            status,
+            message,
+            extra_header: None,
+        }
+    }
+
+    fn pow_required(bits: u8) -> Self {
+        Self {
+            status: 428,
+            message: "Proof of work required",
+            extra_header: Some(("X-Fn64-Pow-Bits", bits.to_string())),
+        }
     }
 
     const fn reason(&self) -> &'static str {
@@ -373,6 +510,7 @@ impl Refusal {
             403 => "Forbidden",
             404 => "Not Found",
             409 => "Conflict",
+            428 => "Precondition Required",
             429 => "Too Many Requests",
             _ => "Service Unavailable",
         }
@@ -423,6 +561,8 @@ impl LocalRelayServer {
             rooms: HashMap::new(),
             ip_counts: HashMap::new(),
             failed_joins: HashMap::new(),
+            room_creates: HashMap::new(),
+            pow_challenges: HashMap::new(),
         }));
 
         let stop_bg = Arc::clone(&stop);
@@ -507,6 +647,7 @@ impl Drop for LocalRelayServer {
 enum RoomEntryRequest {
     Create {
         private: bool,
+        pow: Option<String>,
     },
     Enter {
         code: String,
@@ -518,6 +659,7 @@ enum RoomEntryRequest {
 fn parse_entry(
     path_and_query: &str,
     secret: Option<String>,
+    pow: Option<String>,
 ) -> Result<RoomEntryRequest, Refusal> {
     let (path, query) = path_and_query
         .split_once('?')
@@ -535,7 +677,7 @@ fn parse_entry(
     }
     if path == "/room" {
         return if host {
-            Ok(RoomEntryRequest::Create { private })
+            Ok(RoomEntryRequest::Create { private, pow })
         } else {
             Err(Refusal::new(400, "Only a host can create a room"))
         };
@@ -552,6 +694,14 @@ fn parse_entry(
         return Err(Refusal::new(400, "Invalid secret"));
     }
     Ok(RoomEntryRequest::Enter { code, host, secret })
+}
+
+fn resolve_ip_bucket(forwarded_for: Option<&str>, trust_forwarded_for: bool, peer_addr: SocketAddr) -> String {
+    let client_ip = forwarded_for
+        .filter(|_| trust_forwarded_for)
+        .and_then(|address| address.parse::<IpAddr>().ok())
+        .unwrap_or_else(|| peer_addr.ip());
+    normalize_ip_bucket(client_ip)
 }
 
 fn handle_connection(
@@ -574,16 +724,57 @@ fn handle_connection(
             );
             return;
         }
+        Ok(IncomingServerRequest::Challenge { forwarded_for }) => {
+            let result = {
+                let mut guard = state.lock().unwrap();
+                guard.evict_idle_rooms();
+                let ip_bucket = resolve_ip_bucket(
+                    forwarded_for.as_deref(),
+                    guard.config.trust_forwarded_for,
+                    peer_addr,
+                );
+                guard.issue_challenge(&ip_bucket)
+            };
+            match result {
+                Ok(challenge) => {
+                    let body = serde_json::to_string(&challenge)
+                        .expect("PowChallenge serializes to JSON");
+                    write_http_json(&mut stream, 200, "OK", &body);
+                }
+                Err(refusal) => {
+                    write_http_error_with_header(
+                        &mut stream,
+                        refusal.status,
+                        refusal.reason(),
+                        refusal.message,
+                        refusal
+                            .extra_header
+                            .as_ref()
+                            .map(|(k, v)| (*k, v.as_str())),
+                    );
+                }
+            }
+            return;
+        }
         Ok(IncomingServerRequest::Upgrade(upgrade)) => upgrade,
         Err(_) => {
             write_http_error(&mut stream, 426, "Upgrade Required", "Expected WebSocket upgrade");
             return;
         }
     };
-    let entry = match parse_entry(&upgrade.path_and_query, upgrade.secret) {
+    let entry = match parse_entry(&upgrade.path_and_query, upgrade.secret, upgrade.pow) {
         Ok(entry) => entry,
         Err(refusal) => {
-            write_http_error(&mut stream, refusal.status, refusal.reason(), refusal.message);
+            write_http_error_with_header(
+                &mut stream,
+                refusal.status,
+                refusal.reason(),
+                refusal.message,
+                refusal
+                    .extra_header
+                    .as_ref()
+                    .map(|(k, v)| (*k, v.as_str())),
+            );
             return;
         }
     };
@@ -594,18 +785,26 @@ fn handle_connection(
     let (room_code, peer_id, outbox, max_payload, max_msgs_per_sec) = {
         let mut guard = state.lock().unwrap();
         guard.evict_idle_rooms();
-        let client_ip = upgrade
-            .forwarded_for
-            .filter(|_| guard.config.trust_forwarded_for)
-            .and_then(|address| address.parse::<IpAddr>().ok())
-            .unwrap_or_else(|| peer_addr.ip());
-        let ip_bucket = normalize_ip_bucket(client_ip);
+        let ip_bucket = resolve_ip_bucket(
+            upgrade.forwarded_for.as_deref(),
+            guard.config.trust_forwarded_for,
+            peer_addr,
+        );
         let admitted = guard.admit(&entry, &ip_bucket);
         let (room_code, peer_id) = match admitted {
             Ok(admitted) => admitted,
             Err(refusal) => {
                 drop(guard);
-                write_http_error(&mut stream, refusal.status, refusal.reason(), refusal.message);
+                write_http_error_with_header(
+                    &mut stream,
+                    refusal.status,
+                    refusal.reason(),
+                    refusal.message,
+                    refusal
+                        .extra_header
+                        .as_ref()
+                        .map(|(k, v)| (*k, v.as_str())),
+                );
                 return;
             }
         };
