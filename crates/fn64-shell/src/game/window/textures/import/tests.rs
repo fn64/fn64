@@ -1,5 +1,5 @@
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
 use fn64_render_wgpu::texture_pack::{
@@ -95,12 +95,12 @@ fn deflate_for_test(data: &[u8]) -> Vec<u8> {
 }
 
 use super::proof::{
-    compute_pack_tree_sha256, confirm_import_preview, preview_directory_import,
-    preview_manual_pair_import, preview_nrm_bytes_import, preview_nrm_file_import,
-    ImportRowStatus, ProofKind, TextureImportError,
+    compute_pack_tree_sha256, confirm_import_preview, evaluate_rt64_database,
+    preview_directory_import, preview_manual_pair_import, preview_nrm_bytes_import,
+    preview_nrm_file_import, ImportRowStatus, ProofKind, TextureImportError,
 };
 use super::rice::{parse_rice_database_id, parse_rice_png_filename, RiceParseError};
-use super::rt64::{parse_rt64_json, Rt64ParseError};
+use super::rt64::{parse_rt64_json, PackFileIndex, Rt64ParseError};
 use super::{decode_png_strict, preflight_png_strict};
 
 fn rom_sha(ch: char) -> RomSha256 {
@@ -290,7 +290,7 @@ fn independent_k_derivation_2x1_vs_1x2_vs_4x2_and_exports_under_first_only() {
     fs::write(&repl_path, rgba_png(4, 2, &repl_bytes)).unwrap();
 
     let start_gen = control.texture_pack().overrides_generation();
-    let preview = preview_manual_pair_import(&dump_path, &repl_path, &d, &control).unwrap();
+    let preview = preview_manual_pair_import(&dump_path, &repl_path, &d, &control, None).unwrap();
     assert_eq!(preview.counts.manual, 1);
     assert_eq!(preview.rows[0].status.target_key(), Some(k_2x1));
     // Preview must not create any imports directory.
@@ -460,7 +460,7 @@ fn rt64_v5_proof_join_rice_ambiguity_conflict_and_version_rejections() {
     );
     fs::write(pack_dir.join("rt64.json"), rt64_json).unwrap();
 
-    let preview = preview_directory_import(&pack_dir, &d, &control).unwrap();
+    let preview = preview_directory_import(&pack_dir, &d, &control, None).unwrap();
     assert_eq!(preview.counts.proven, 1);
     assert_eq!(preview.counts.ambiguous, 2);
     assert_eq!(preview.counts.unsupported, 1);
@@ -507,7 +507,7 @@ fn replacement_only_forged_dump_palette_missing_and_coalesce_vs_conflict() {
     let repl_png = solid_png(4, 4, [1, 2, 3, 255]);
     fs::write(dir_only_repl.join("pretty_hd_wall.png"), &repl_png).unwrap();
     fs::write(dir_only_repl.join("LABEL#11223344#2#0_all.png"), &repl_png).unwrap(); // CI missing palette!
-    let prev = preview_directory_import(&dir_only_repl, &d, &control).unwrap();
+    let prev = preview_directory_import(&dir_only_repl, &d, &control, None).unwrap();
     assert_eq!(prev.counts.unmatched, 1);
     assert_eq!(prev.counts.unsupported, 1);
     assert_eq!(prev.counts.proven, 0);
@@ -517,7 +517,8 @@ fn replacement_only_forged_dump_palette_missing_and_coalesce_vs_conflict() {
     let repl_file = tmp.path().join("repl.png");
     fs::write(&forged_dump, solid_png(2, 2, [99, 88, 77, 255])).unwrap();
     fs::write(&repl_file, &repl_png).unwrap();
-    let manual_forged = preview_manual_pair_import(&forged_dump, &repl_file, &d, &control).unwrap();
+    let manual_forged =
+        preview_manual_pair_import(&forged_dump, &repl_file, &d, &control, None).unwrap();
     assert_eq!(manual_forged.counts.manual, 0);
     assert_eq!(manual_forged.counts.unmatched, 1);
 
@@ -538,13 +539,13 @@ fn replacement_only_forged_dump_palette_missing_and_coalesce_vs_conflict() {
         v5.to_hex()
     );
     fs::write(dir_dup.join("rt64.json"), json_dup).unwrap();
-    let prev_dup = preview_directory_import(&dir_dup, &d, &control).unwrap();
+    let prev_dup = preview_directory_import(&dir_dup, &d, &control, None).unwrap();
     assert_eq!(prev_dup.counts.proven, 1);
     assert_eq!(prev_dup.counts.coalesced_duplicates, 1);
 
     // Now make b.png byte-different -> BOTH become Ambiguous (never last-wins!).
     fs::write(dir_dup.join("b.png"), solid_png(4, 4, [9, 8, 7, 255])).unwrap();
-    let prev_conflict = preview_directory_import(&dir_dup, &d, &control).unwrap();
+    let prev_conflict = preview_directory_import(&dir_dup, &d, &control, None).unwrap();
     assert_eq!(prev_conflict.counts.proven, 0);
     assert_eq!(prev_conflict.counts.ambiguous, 2);
 }
@@ -571,7 +572,8 @@ fn nrm_inspection_covers_manifest_only_mapped_png_mixed_code_and_hostile_archive
         br#"{"id":"synth.pack","game_id":"SYNTH","version":"1.0.0","authors":["Author"],"extra_flag":true}"#,
         8,
     )]);
-    let prev_mo = preview_nrm_bytes_import("manifest_only.nrm", manifest_only, &d, &control).unwrap();
+    let prev_mo =
+        preview_nrm_bytes_import("manifest_only.nrm", manifest_only, &d, &control, None).unwrap();
     assert!(prev_mo.inspection_only);
     assert_eq!(prev_mo.counts.proven, 0);
     assert_eq!(
@@ -594,7 +596,7 @@ fn nrm_inspection_covers_manifest_only_mapped_png_mixed_code_and_hostile_archive
     ]);
     let nrm_path = tmp.path().join("clean.nrm");
     fs::write(&nrm_path, &clean_nrm).unwrap();
-    let prev_clean = preview_nrm_file_import(&nrm_path, &d, &control).unwrap();
+    let prev_clean = preview_nrm_file_import(&nrm_path, &d, &control, None).unwrap();
     assert!(!prev_clean.inspection_only);
     assert_eq!(prev_clean.counts.proven, 1);
     assert!(prev_clean.nrm_thumbnail.is_some());
@@ -611,7 +613,8 @@ fn nrm_inspection_covers_manifest_only_mapped_png_mixed_code_and_hostile_archive
         ("mod.elf", b"\x7fELFsynthetic", 0),
         ("mod_syms.toml", b"sym = 0x80000000", 0),
     ]);
-    let prev_mixed = preview_nrm_bytes_import("mixed.nrm", mixed_nrm, &d, &control).unwrap();
+    let prev_mixed =
+        preview_nrm_bytes_import("mixed.nrm", mixed_nrm, &d, &control, None).unwrap();
     assert!(prev_mixed.inspection_only);
     assert_eq!(prev_mixed.selected_importable_count(), 0);
     assert_eq!(prev_mixed.counts.unsupported, 2);
@@ -621,7 +624,7 @@ fn nrm_inspection_covers_manifest_only_mapped_png_mixed_code_and_hostile_archive
         ("mod.json", br#"{"id":"synth.fake","game_id":"SYNTH","version":"1.0.0"}"#, 0),
         ("disguised.png", b"\x7fELFnotapng", 0),
     ]);
-    let prev_fake = preview_nrm_bytes_import("fake.nrm", fake_ext, &d, &control).unwrap();
+    let prev_fake = preview_nrm_bytes_import("fake.nrm", fake_ext, &d, &control, None).unwrap();
     assert!(prev_fake.inspection_only);
     assert_eq!(prev_fake.counts.unsupported, 1);
 
@@ -631,11 +634,11 @@ fn nrm_inspection_covers_manifest_only_mapped_png_mixed_code_and_hostile_archive
         br#"{"id":"a","id":"b","game_id":"SYNTH","version":"1.0.0"}"#,
         0,
     )]);
-    assert!(preview_nrm_bytes_import("dup.nrm", dup_key, &d, &control).is_err());
+    assert!(preview_nrm_bytes_import("dup.nrm", dup_key, &d, &control, None).is_err());
 
     // 6. Traversal, symlink, local-name mismatch, CRC mismatch, nested ZIP, bomb -> all blocked!
     let traversal = build_zip(&[("../mod.json", b"{}", 0)]);
-    assert!(preview_nrm_bytes_import("trav.nrm", traversal, &d, &control).is_err());
+    assert!(preview_nrm_bytes_import("trav.nrm", traversal, &d, &control, None).is_err());
 
     let symlink = build_zip_custom(
         &[("mod.json", b"{}", 0), ("link.png", b"target", 0)],
@@ -643,7 +646,7 @@ fn nrm_inspection_covers_manifest_only_mapped_png_mixed_code_and_hostile_archive
         None,
         None,
     );
-    assert!(preview_nrm_bytes_import("sym.nrm", symlink, &d, &control).is_err());
+    assert!(preview_nrm_bytes_import("sym.nrm", symlink, &d, &control, None).is_err());
 
     let mismatch = build_zip_custom(
         &[("mod.json", b"{}", 0)],
@@ -651,7 +654,7 @@ fn nrm_inspection_covers_manifest_only_mapped_png_mixed_code_and_hostile_archive
         Some(("mod.json", "evil.json")),
         None,
     );
-    assert!(preview_nrm_bytes_import("mismatch.nrm", mismatch, &d, &control).is_err());
+    assert!(preview_nrm_bytes_import("mismatch.nrm", mismatch, &d, &control, None).is_err());
 
     let bad_crc = build_zip_custom(
         &[("mod.json", b"{}", 0)],
@@ -659,15 +662,15 @@ fn nrm_inspection_covers_manifest_only_mapped_png_mixed_code_and_hostile_archive
         None,
         Some(("mod.json", 0x1234_5678)),
     );
-    assert!(preview_nrm_bytes_import("crc.nrm", bad_crc, &d, &control).is_err());
+    assert!(preview_nrm_bytes_import("crc.nrm", bad_crc, &d, &control, None).is_err());
 
     let inner = build_zip(&[("x.txt", b"hi", 0)]);
     let nested = build_zip(&[("mod.json", b"{}", 0), ("inner.zip", &inner, 0)]);
-    assert!(preview_nrm_bytes_import("nested.nrm", nested, &d, &control).is_err());
+    assert!(preview_nrm_bytes_import("nested.nrm", nested, &d, &control, None).is_err());
 
     let bomb_data = vec![0u8; 256 * 1024];
     let bomb = build_zip(&[("mod.json", b"{}", 0), ("bomb.png", &bomb_data, 8)]);
-    assert!(preview_nrm_bytes_import("bomb.nrm", bomb, &d, &control).is_err());
+    assert!(preview_nrm_bytes_import("bomb.nrm", bomb, &d, &control, None).is_err());
 
     // 7. Trailing bytes after PNG IEND rejected!
     let mut trailing_png = repl_png.clone();
@@ -705,7 +708,7 @@ fn cancel_barrier_between_stage_and_swap_and_file_replacement_preserve_prior_gen
     .unwrap();
 
     let start_gen = control.texture_pack().overrides_generation();
-    let preview = preview_directory_import(&src_dir, &d, &control).unwrap();
+    let preview = preview_directory_import(&src_dir, &d, &control, None).unwrap();
 
     // 1. Force cancellation between stage and swap using a barrier.
     let cancel = Arc::new(AtomicBool::new(false));
@@ -781,5 +784,210 @@ fn rice_grammar_and_canonical_tree_hash_vectors() {
     assert_eq!(
         compute_pack_tree_sha256(&[a.clone(), b.clone()]),
         compute_pack_tree_sha256(&[b, a])
+    );
+}
+
+#[test]
+fn large_rt64_json_parses_linearly_near_cap() {
+    // Build a 6,000-row synthetic rt64.json (~460 KiB, including multi-byte
+    // UTF-8 characters inside strings) and verify linear O(N) parsing.
+    const ROW_COUNT: usize = 6_000;
+    let mut json = String::with_capacity(ROW_COUNT * 80 + 128);
+    json.push_str(
+        r#"{"configuration":{"configurationVersion":3,"hashVersion":5,"autoPath":"rt64"},"textures":["#,
+    );
+    for i in 0..ROW_COUNT {
+        if i > 0 {
+            json.push(',');
+        }
+        // Include a valid non-ASCII UTF-8 character in every 500th path to
+        // exercise the multi-byte char path without O(N^2) re-validation.
+        let suffix = if i % 500 == 0 { "é" } else { "" };
+        json.push_str(&format!(
+            r#"{{"hashes":{{"rt64":"{i:016x}"}},"path":"t/row_{i}{suffix}.png"}}"#
+        ));
+    }
+    json.push_str("]}");
+
+    let start = std::time::Instant::now();
+    let db = parse_rt64_json(json.as_bytes()).expect("6,000-row synthetic rt64.json parses");
+    let elapsed = start.elapsed();
+    assert_eq!(db.textures.len(), ROW_COUNT);
+    assert_eq!(
+        db.textures[0].raw_path.as_deref(),
+        Some("t/row_0é.png")
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "strict JSON parser took {elapsed:?} for {ROW_COUNT} rows; expected linear time"
+    );
+}
+
+#[test]
+fn memoized_shared_asset_reads_and_counts_pixels_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let textures_root = tmp.path().join("textures");
+    let d = rom_sha('6');
+    let control = PresentationGeometryControl::default();
+    control
+        .configure_texture_pack(TexturePackConfig::for_rom(&textures_root, &d))
+        .unwrap();
+
+    let raw_rgba16: [u8; 8] = [0xF8, 0x01, 0x07, 0xC1, 0x00, 0x3F, 0xFF, 0xFF];
+    let proj = make_rgba16_tmem(0, &raw_rgba16);
+    let tile = rgba16_tile(0, 1, 4, 1);
+    let v5 = compute_admitted_rt64_v5_hash(&proj, tile).unwrap();
+    control.texture_pack().record_observed_tmem_tile(&proj, tile);
+    let obs = control.tile_observations_snapshot();
+
+    // A 1024x1024 RGBA8 PNG has ~5.59 MiB expanded pixel footprint with mipmaps;
+    // 200 unmemoized rows would claim ~1.12 GiB >> 512 MiB cap and trip Unsafe.
+    const DUP_ROWS: usize = 200;
+    let shared_png = solid_png(1024, 1024, [12, 34, 56, 255]);
+    let mut json = String::from(
+        r#"{"configuration":{"configurationVersion":3,"hashVersion":5,"autoPath":"rt64"},"textures":["#,
+    );
+    for i in 0..DUP_ROWS {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str(&format!(
+            r#"{{"hashes":{{"rt64":"{}"}},"path":"shared.png"}}"#,
+            v5.to_hex()
+        ));
+    }
+    json.push_str("]}");
+
+    let db = parse_rt64_json(json.as_bytes()).unwrap();
+    let file_index = PackFileIndex::build(&["shared.png".to_owned()]);
+    let read_count = AtomicUsize::new(0);
+    let mut total_expanded = 0u64;
+    let mut rows = Vec::new();
+    evaluate_rt64_database(
+        &db,
+        &file_index,
+        &d,
+        &obs,
+        None,
+        &mut total_expanded,
+        &mut rows,
+        |_path| {
+            read_count.fetch_add(1, Ordering::Relaxed);
+            Ok((None, shared_png.clone()))
+        },
+    )
+    .expect("memoized evaluation succeeds without tripping 512 MiB cap");
+
+    assert_eq!(
+        read_count.load(Ordering::Relaxed),
+        1,
+        "shared asset must be read/decoded/hashed exactly once"
+    );
+    assert!(
+        total_expanded > 0 && total_expanded < 6 * 1024 * 1024,
+        "shared 1024x1024 asset must count expanded pixels once, got {total_expanded}"
+    );
+    assert_eq!(rows.len(), DUP_ROWS);
+    assert!(
+        rows.iter()
+            .all(|r| matches!(r.status, ImportRowStatus::Proven { .. })),
+        "no row should spuriously trip Unsafe expanded-pixel cap"
+    );
+
+    // End-to-end directory preview coalesces all 200 identical rows cleanly.
+    let pack_dir = tmp.path().join("shared_pack");
+    fs::create_dir_all(&pack_dir).unwrap();
+    fs::write(pack_dir.join("rt64.json"), &json).unwrap();
+    fs::write(pack_dir.join("shared.png"), &shared_png).unwrap();
+    let preview = preview_directory_import(&pack_dir, &d, &control, None).unwrap();
+    assert_eq!(preview.counts.unsafe_count, 0);
+    assert_eq!(preview.counts.proven, 1);
+    assert_eq!(preview.counts.coalesced_duplicates, DUP_ROWS - 1);
+}
+
+#[test]
+fn canceled_preview_aborts_promptly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let textures_root = tmp.path().join("textures");
+    let d = rom_sha('7');
+    let control = PresentationGeometryControl::default();
+    control
+        .configure_texture_pack(TexturePackConfig::for_rom(&textures_root, &d))
+        .unwrap();
+
+    let raw_rgba16: [u8; 8] = [0xF8, 0x01, 0x07, 0xC1, 0x00, 0x3F, 0xFF, 0xFF];
+    let proj = make_rgba16_tmem(0, &raw_rgba16);
+    let tile = rgba16_tile(0, 1, 4, 1);
+    let v5 = compute_admitted_rt64_v5_hash(&proj, tile).unwrap();
+    control.texture_pack().record_observed_tmem_tile(&proj, tile);
+    let obs = control.tile_observations_snapshot();
+
+    // 1. Pre-canceled flag cancels directory and .nrm previews immediately.
+    let pre_cancel = AtomicBool::new(true);
+    let pack_dir = tmp.path().join("pack");
+    fs::create_dir_all(&pack_dir).unwrap();
+    assert!(matches!(
+        preview_directory_import(&pack_dir, &d, &control, Some(&pre_cancel)),
+        Err(TextureImportError::Pack(TexturePackError::StagingCanceled))
+    ));
+    let nrm_bytes = build_zip(&[(
+        "mod.json",
+        br#"{"id":"synth.cancel","game_id":"SYNTH","version":"1.0.0"}"#,
+        0,
+    )]);
+    assert!(matches!(
+        preview_nrm_bytes_import("cancel.nrm", nrm_bytes, &d, &control, Some(&pre_cancel)),
+        Err(TextureImportError::Pack(TexturePackError::StagingCanceled))
+    ));
+
+    // 2. Mid-loop cancellation during evaluate_rt64_database stops immediately
+    // after the first asset without reading remaining rows.
+    const ROW_COUNT: usize = 20;
+    let mut json = String::from(
+        r#"{"configuration":{"configurationVersion":3,"hashVersion":5,"autoPath":"rt64"},"textures":["#,
+    );
+    let mut files = Vec::with_capacity(ROW_COUNT);
+    for i in 0..ROW_COUNT {
+        if i > 0 {
+            json.push(',');
+        }
+        let name = format!("tex_{i}.png");
+        json.push_str(&format!(
+            r#"{{"hashes":{{"rt64":"{}"}},"path":"{name}"}}"#,
+            v5.to_hex()
+        ));
+        files.push(name);
+    }
+    json.push_str("]}");
+
+    let db = parse_rt64_json(json.as_bytes()).unwrap();
+    let file_index = PackFileIndex::build(&files);
+    let small_png = solid_png(4, 4, [1, 2, 3, 255]);
+    let mid_cancel = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    let mut total_expanded = 0u64;
+    let mut rows = Vec::new();
+    let res = evaluate_rt64_database(
+        &db,
+        &file_index,
+        &d,
+        &obs,
+        Some(&mid_cancel),
+        &mut total_expanded,
+        &mut rows,
+        |_path| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            mid_cancel.store(true, Ordering::Release);
+            Ok((None, small_png.clone()))
+        },
+    );
+    assert!(matches!(
+        res,
+        Err(TextureImportError::Pack(TexturePackError::StagingCanceled))
+    ));
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        1,
+        "canceled preview loop must stop before reading remaining assets"
     );
 }

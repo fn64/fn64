@@ -48,10 +48,10 @@ Implemented in
   and `(D, K) -> set of ObservedOriginalTile` from the exact original TMEM
   binding before any HD override substitution, including cache hits when
   observation is enabled mid-session.
-- Bounded to **16,384 observations** and **8 MiB metadata**, deduplicated by
-  complete input. Overflow or a dropped observation (such as dumper channel
-  overflow) invalidates automatic foreign-hash matching for that scan until
-  reset or reconfigured.
+- Bounded to **16,384 unique observed tiles** and **8 MiB metadata**,
+  deduplicated by complete input. Overflow (count or metadata budget) or an
+  explicitly dropped observation invalidates automatic foreign-hash matching
+  for that scan until reset or reconfigured.
 - **Admitted MIT RT64 v5 subset:** unwrapped `RGBA16` (`G_IM_FMT_RGBA`,
   `G_IM_SIZ_16b`), no TLUT (`lut_mode == Disabled`), contiguous full rows with
   exact original stride (`line_words * 8 == width * 2`), exact original
@@ -152,12 +152,14 @@ Implemented in `crates/fn64-shell/src/game/window/textures/import/proof.rs`,
      `<textures-root>/<D>/imports/<tree-hash>/` (verifying existing trees
      before reuse; keeping reports outside the pack directory).
   4. Restages from final paths via `PresentationGeometryControl::stage_texture_pack_dir`
-     (`allow_missing = false`) with per-file SHA-256 pinning verified on lazy
-     override reads (`TexturePackError::OverrideDigestMismatch`).
-  5. Commits via `PresentationGeometryControl::commit_staged_texture_pack_if_generation`
+     (`allow_missing = false`), verifying that every staged file's SHA-256
+     matches the expected exported tree entry digest, and pinning that digest
+     for lazy override reads (`TexturePackError::OverrideDigestMismatch`).
+  5. Commits on the UI owner thread inside `TextureFolder::poll` via
+     `PresentationGeometryControl::commit_staged_texture_pack_if_generation`
      under `TexturePackControl`'s commit lock, bumping generation and
      invalidating presentation rasters only on success while leaving prior
-     generation, folder, and active diagnostics intact on failure or
+     generation, folder, and active diagnostics intact on failure or late
      cancellation.
 
 ## Nonclaims

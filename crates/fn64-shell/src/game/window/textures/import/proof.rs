@@ -2,7 +2,7 @@
 //! `fn64.pack.tree.v1` hashing, atomic non-clobbering staging, and
 //! generation-checked F1 commit for M3 texture imports.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fn64_render_wgpu::texture_pack::{
     encode_rgba8_png, rom_textures_dir, ForeignHashAlgorithm, ObservedOriginalTile, RomSha256,
-    TextureHash, TexturePackError, TexturePackScanReport, TileObservationSnapshot,
-    MAX_OVERRIDE_FILE_BYTES, RT64_V5_HASH_VERSION,
+    StagedTexturePack, TextureHash, TexturePackError, TexturePackScanReport,
+    TileObservationSnapshot, MAX_OVERRIDE_FILE_BYTES, RT64_V5_HASH_VERSION,
 };
 use fn64_render_wgpu::PresentationGeometryControl;
 use fn64_rom_intake::{validate_m3_relative_path, BoundedZipArchive, ZipInspectionLimits};
@@ -20,7 +20,9 @@ use sha2::{Digest, Sha256};
 
 #[cfg(test)]
 use super::nrm::inspect_nrm_archive;
-use super::nrm::{inspect_nrm_file, NrmManifestMetadata, NrmThumbnailInfo};
+use super::nrm::{
+    inspect_nrm_file, NrmInspectionError, NrmManifestMetadata, NrmThumbnailInfo,
+};
 use super::rice::{looks_like_rice_png, parse_rice_png_filename};
 use super::rt64::{
     parse_rt64_json, resolve_rt64_row_path, PackFileIndex, ResolvedAssetPath, Rt64RowParseError,
@@ -291,6 +293,14 @@ impl PinnedImportPreview {
 }
 
 #[derive(Clone, Debug)]
+pub struct StagedImportCommit {
+    pub staged: StagedTexturePack,
+    pub pack_dir: PathBuf,
+    pub tree_sha256: String,
+    pub expected_generation: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct CommittedImport {
     pub pack_dir: PathBuf,
     pub tree_sha256: String,
@@ -379,13 +389,24 @@ fn read_regular_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String>
     Ok(out)
 }
 
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), TextureImportError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        Err(TextureImportError::Pack(TexturePackError::StagingCanceled))
+    } else {
+        Ok(())
+    }
+}
+
 /// Preview an unpacked local directory (native F1 PNGs, RT64 `rt64.json`, or
-/// Rice-named PNGs). Strictly read-only (zero writes).
+/// Rice-named PNGs). Strictly read-only (zero writes) and cooperatively
+/// cancelable.
 pub fn preview_directory_import(
     dir: &Path,
     rom_sha: &RomSha256,
     control: &PresentationGeometryControl,
+    cancel: Option<&AtomicBool>,
 ) -> Result<PinnedImportPreview, TextureImportError> {
+    check_cancel(cancel)?;
     let job_id = NEXT_IMPORT_JOB_ID.fetch_add(1, Ordering::Relaxed);
     let starting_generation = control.texture_pack().overrides_generation();
     let observations = control.tile_observations_snapshot();
@@ -418,17 +439,19 @@ pub fn preview_directory_import(
         dir,
         "",
         0,
+        cancel,
         &mut rel_files,
         &mut rows,
         &mut total_input_bytes,
         &mut seen_lower,
-    );
+    )?;
     rel_files.sort();
 
     let mut ignored_hints = Vec::new();
     let mut rt64_json_sha = None;
 
     if rel_files.iter().any(|p| p == "rt64.json") {
+        check_cancel(cancel)?;
         let json_bytes = read_confined_file_bounded(
             dir,
             &canonical_root,
@@ -483,17 +506,19 @@ pub fn preview_directory_import(
             &file_index,
             rom_sha,
             &observations,
+            cancel,
             &mut total_expanded_bytes,
             &mut rows,
             |rel| {
                 read_confined_file_bounded(dir, &canonical_root, rel, MAX_OVERRIDE_FILE_BYTES)
                     .map(|bytes| (None, bytes))
             },
-        );
+        )?;
     } else {
         // No rt64.json: evaluate native F1 `<K>.png`, unsupported formats, and
         // Rice-named PNGs (joined only if local Rice observation exists).
         for rel in &rel_files {
+            check_cancel(cancel)?;
             let file_name = rel.rsplit('/').next().unwrap_or(rel.as_str());
             let ext_lower = file_name
                 .rsplit_once('.')
@@ -591,11 +616,13 @@ fn walk_directory_bounded(
     dir: &Path,
     rel_prefix: &str,
     depth: usize,
+    cancel: Option<&AtomicBool>,
     rel_files: &mut Vec<String>,
     rows: &mut Vec<ImportPreviewRow>,
     total_input_bytes: &mut u64,
     seen_lower: &mut HashSet<String>,
-) {
+) -> Result<(), TextureImportError> {
+    check_cancel(cancel)?;
     if depth > MAX_IMPORT_DEPTH {
         rows.push(ImportPreviewRow {
             row_id: rows.len(),
@@ -607,7 +634,7 @@ fn walk_directory_bounded(
             coalesced_duplicates: 0,
             selected: false,
         });
-        return;
+        return Ok(());
     }
     let read_dir = match fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -622,11 +649,12 @@ fn walk_directory_bounded(
                 coalesced_duplicates: 0,
                 selected: false,
             });
-            return;
+            return Ok(());
         }
     };
     let mut entries = Vec::new();
     for entry in read_dir {
+        check_cancel(cancel)?;
         match entry {
             Ok(e) => entries.push((e.file_name(), e.path())),
             Err(err) => {
@@ -646,6 +674,7 @@ fn walk_directory_bounded(
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (name_os, path) in entries {
+        check_cancel(cancel)?;
         let name = name_os.to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
@@ -717,11 +746,12 @@ fn walk_directory_bounded(
                 &path,
                 &rel,
                 depth + 1,
+                cancel,
                 rel_files,
                 rows,
                 total_input_bytes,
                 seen_lower,
-            );
+            )?;
             continue;
         }
         if !sym_meta.is_file() {
@@ -748,7 +778,7 @@ fn walk_directory_bounded(
                 coalesced_duplicates: 0,
                 selected: false,
             });
-            return;
+            return Ok(());
         }
         *total_input_bytes = total_input_bytes.saturating_add(sym_meta.len());
         if *total_input_bytes > MAX_IMPORT_INPUT_BYTES {
@@ -764,22 +794,37 @@ fn walk_directory_bounded(
                 coalesced_duplicates: 0,
                 selected: false,
             });
-            return;
+            return Ok(());
         }
         rel_files.push(rel);
+    }
+    Ok(())
+}
+
+fn map_nrm_error(err: NrmInspectionError) -> TextureImportError {
+    match err {
+        NrmInspectionError::Canceled => TextureImportError::Pack(TexturePackError::StagingCanceled),
+        other => TextureImportError::Blocked(other.to_string()),
     }
 }
 
 /// Inspect a user-selected `.nrm` archive from disk (strictly read-only, zero
-/// extraction, zero code execution).
+/// extraction, zero code execution, cooperatively cancelable).
 pub fn preview_nrm_file_import(
     path: &Path,
     rom_sha: &RomSha256,
     control: &PresentationGeometryControl,
+    cancel: Option<&AtomicBool>,
 ) -> Result<PinnedImportPreview, TextureImportError> {
-    let inspected = inspect_nrm_file(path)
-        .map_err(|err| TextureImportError::Blocked(err.to_string()))?;
-    build_nrm_preview(Some(path.to_path_buf()), path.display().to_string(), inspected, rom_sha, control)
+    let inspected = inspect_nrm_file(path, cancel).map_err(map_nrm_error)?;
+    build_nrm_preview(
+        Some(path.to_path_buf()),
+        path.display().to_string(),
+        inspected,
+        rom_sha,
+        control,
+        cancel,
+    )
 }
 
 /// Inspect an in-memory `.nrm` archive (for synthetic tests and re-verification).
@@ -789,12 +834,13 @@ pub fn preview_nrm_bytes_import(
     raw: Vec<u8>,
     rom_sha: &RomSha256,
     control: &PresentationGeometryControl,
+    cancel: Option<&AtomicBool>,
 ) -> Result<PinnedImportPreview, TextureImportError> {
+    check_cancel(cancel)?;
     let archive = BoundedZipArchive::from_bytes(raw, ZipInspectionLimits::default())
         .map_err(|err| TextureImportError::Blocked(err.to_string()))?;
-    let inspected = inspect_nrm_archive(archive)
-        .map_err(|err| TextureImportError::Blocked(err.to_string()))?;
-    build_nrm_preview(None, label.into(), inspected, rom_sha, control)
+    let inspected = inspect_nrm_archive(archive, cancel).map_err(map_nrm_error)?;
+    build_nrm_preview(None, label.into(), inspected, rom_sha, control, cancel)
 }
 
 fn build_nrm_preview(
@@ -803,7 +849,9 @@ fn build_nrm_preview(
     inspected: super::nrm::InspectedNrm,
     rom_sha: &RomSha256,
     control: &PresentationGeometryControl,
+    cancel: Option<&AtomicBool>,
 ) -> Result<PinnedImportPreview, TextureImportError> {
+    check_cancel(cancel)?;
     let job_id = NEXT_IMPORT_JOB_ID.fetch_add(1, Ordering::Relaxed);
     let starting_generation = control.texture_pack().overrides_generation();
     let observations = control.tile_observations_snapshot();
@@ -815,6 +863,7 @@ fn build_nrm_preview(
     let mut total_expanded_bytes = 0u64;
 
     for unsup in &inspected.unsupported_entries {
+        check_cancel(cancel)?;
         rows.push(ImportPreviewRow {
             row_id: rows.len(),
             source_path: unsup.path.clone(),
@@ -837,6 +886,7 @@ fn build_nrm_preview(
         sorted_rel_paths.sort();
 
         if let Some((rt64_idx, _)) = inspected.rt64_json_member {
+            check_cancel(cancel)?;
             let json_bytes = inspected
                 .archive
                 .read_member_bytes(rt64_idx, MAX_MAPPING_JSON_BYTES)
@@ -850,6 +900,7 @@ fn build_nrm_preview(
                         &file_index,
                         rom_sha,
                         &observations,
+                        cancel,
                         &mut total_expanded_bytes,
                         &mut rows,
                         |rel| {
@@ -862,7 +913,7 @@ fn build_nrm_preview(
                                 .map_err(|e| e.to_string())?;
                             Ok((Some(idx), bytes))
                         },
-                    );
+                    )?;
                 }
                 Err(err) => {
                     let status = match &err {
@@ -887,6 +938,7 @@ fn build_nrm_preview(
             }
         } else {
             for asset in &inspected.png_assets {
+                check_cancel(cancel)?;
                 let bytes = inspected
                     .archive
                     .read_member_bytes(asset.member_index, MAX_OVERRIDE_FILE_BYTES as usize)
@@ -941,7 +993,9 @@ pub fn preview_manual_pair_import(
     replacement_path: &Path,
     rom_sha: &RomSha256,
     control: &PresentationGeometryControl,
+    cancel: Option<&AtomicBool>,
 ) -> Result<PinnedImportPreview, TextureImportError> {
+    check_cancel(cancel)?;
     let job_id = NEXT_IMPORT_JOB_ID.fetch_add(1, Ordering::Relaxed);
     let starting_generation = control.texture_pack().overrides_generation();
     let observations = control.tile_observations_snapshot();
@@ -1043,19 +1097,39 @@ pub fn preview_manual_pair_import(
     ))
 }
 
-fn evaluate_rt64_database(
+#[derive(Clone)]
+enum MemoizedAsset {
+    Valid {
+        member_index: Option<usize>,
+        sha256: [u8; 32],
+        width: u32,
+        height: u32,
+    },
+    Failed {
+        member_index: Option<usize>,
+        status: ImportRowStatus,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_rt64_database(
     db: &super::rt64::Rt64Database,
     file_index: &PackFileIndex,
     rom_sha: &RomSha256,
     observations: &TileObservationSnapshot,
+    cancel: Option<&AtomicBool>,
     total_expanded_bytes: &mut u64,
     rows: &mut Vec<ImportPreviewRow>,
     mut read_asset: impl FnMut(&str) -> Result<(Option<usize>, Vec<u8>), String>,
-) {
+) -> Result<(), TextureImportError> {
     let auto_valid = observations.is_valid_for_automatic_matching(rom_sha);
     let invalidation_msg = observations.invalidated.as_ref().map(|inv| inv.description());
+    // Memoize per resolved asset path so repeated rows referencing the same
+    // file inflate, decode, hash, and charge the 512 MiB expanded-pixel cap ONCE.
+    let mut asset_cache: HashMap<String, MemoizedAsset> = HashMap::new();
 
     for row in &db.textures {
+        check_cancel(cancel)?;
         let label_fallback = row
             .raw_path
             .as_deref()
@@ -1323,33 +1397,54 @@ fn evaluate_rt64_database(
             }
         }
 
-        let (member_index, bytes) = match read_asset(&resolved_path) {
-            Ok(v) => v,
-            Err(reason) => {
-                rows.push(ImportPreviewRow {
-                    row_id: rows.len(),
-                    source_path: resolved_path,
+        let cached = if let Some(entry) = asset_cache.get(&resolved_path) {
+            entry.clone()
+        } else {
+            let entry = match read_asset(&resolved_path) {
+                Ok((member_index, bytes)) => match validate_replacement_png(&bytes, total_expanded_bytes) {
+                    Ok((sha256, width, height)) => MemoizedAsset::Valid {
+                        member_index,
+                        sha256,
+                        width,
+                        height,
+                    },
+                    Err(status) => MemoizedAsset::Failed {
+                        member_index,
+                        status,
+                    },
+                },
+                Err(reason) => MemoizedAsset::Failed {
                     member_index: None,
                     status: ImportRowStatus::Unsafe { reason },
-                    coalesced_duplicates: 0,
-                    selected: false,
-                });
-                continue;
-            }
+                },
+            };
+            asset_cache.insert(resolved_path.clone(), entry.clone());
+            entry
         };
 
-        let status = match validate_replacement_png(&bytes, total_expanded_bytes) {
-            Ok((repl_sha, w, h)) => ImportRowStatus::Proven {
-                target_key: observed.key,
-                full_source_digest: Some(observed.full_source_digest),
-                source_width: Some(observed.width),
-                source_height: Some(observed.height),
-                replacement_sha256: repl_sha,
-                replacement_width: w,
-                replacement_height: h,
-                proof_kind,
-            },
-            Err(status) => status,
+        let (member_index, status) = match cached {
+            MemoizedAsset::Valid {
+                member_index,
+                sha256,
+                width,
+                height,
+            } => (
+                member_index,
+                ImportRowStatus::Proven {
+                    target_key: observed.key,
+                    full_source_digest: Some(observed.full_source_digest),
+                    source_width: Some(observed.width),
+                    source_height: Some(observed.height),
+                    replacement_sha256: sha256,
+                    replacement_width: width,
+                    replacement_height: height,
+                    proof_kind,
+                },
+            ),
+            MemoizedAsset::Failed {
+                member_index,
+                status,
+            } => (member_index, status),
         };
         let selected = status.is_importable();
         rows.push(ImportPreviewRow {
@@ -1361,6 +1456,7 @@ fn evaluate_rt64_database(
             selected,
         });
     }
+    Ok(())
 }
 
 fn classify_standalone_png(
@@ -1630,21 +1726,20 @@ fn finalize_preview(
     }
 }
 
-/// Confirm an approved preview, re-reading & verifying all pinned source
-/// digests, re-encoding fresh RGBA8 PNGs as `<K>.png` into
-/// `<textures-root>/<D>/imports/<tree-hash>/`, restaging with `allow_missing = false`,
-/// and atomically committing with a generation-checked swap.
-pub fn confirm_import_preview(
+/// Stage and verify an approved preview off the UI thread without mutating
+/// renderer state: re-reads & verifies all pinned digests, re-encodes fresh
+/// RGBA8 PNGs as `<K>.png` into `<textures-root>/<D>/imports/<tree-hash>/`,
+/// restages with `allow_missing = false`, and verifies every staged entry's
+/// SHA-256 against the exported tree before handing [`StagedImportCommit`]
+/// back to the UI owner for atomic commit in `poll()`.
+pub fn stage_import_preview(
     pinned: &PinnedImportPreview,
     subset_approved: bool,
     textures_root: &Path,
     control: &PresentationGeometryControl,
     cancel: Option<&AtomicBool>,
-    before_swap_hook: Option<&dyn Fn()>,
-) -> Result<CommittedImport, TextureImportError> {
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-        return Err(TextureImportError::Pack(TexturePackError::StagingCanceled));
-    }
+) -> Result<StagedImportCommit, TextureImportError> {
+    check_cancel(cancel)?;
     if let Some(reason) =
         pinned.confirm_blocked_reason(subset_approved, control.texture_hot_replacement_pinned())
     {
@@ -1884,28 +1979,70 @@ pub fn confirm_import_preview(
             "staged import tree unexpectedly contained invalid files or format conflicts".into(),
         ));
     }
+    let expected_sha_by_key: HashMap<TextureHash, [u8; 32]> = fresh_outputs
+        .iter()
+        .map(|(k, _, _, sha)| (*k, *sha))
+        .collect();
     let staged_keys: HashSet<TextureHash> = staged_report.matched.iter().map(|m| m.hash).collect();
     if staged_keys != expected_keys || staged_keys.is_empty() {
         return Err(TextureImportError::Blocked(
             "staged import tree keys did not match approved selection".into(),
         ));
     }
+    // Verify-to-stage digest check: every staged file's SHA-256 must match the
+    // exact exported tree entry digest before committing.
+    for matched in &staged_report.matched {
+        let expected_sha = expected_sha_by_key.get(&matched.hash).copied();
+        if matched.file_sha256 != expected_sha {
+            return Err(TextureImportError::SourceChanged(format!(
+                "staged file {:?} SHA-256 did not match exported tree digest",
+                matched.file_name
+            )));
+        }
+    }
 
+    Ok(StagedImportCommit {
+        staged,
+        pack_dir: final_dir,
+        tree_sha256,
+        expected_generation: pinned.starting_generation,
+    })
+}
+
+/// Commit a [`StagedImportCommit`] on the UI owner thread with a
+/// generation-checked atomic swap.
+pub fn commit_staged_import(
+    prepared: StagedImportCommit,
+    control: &PresentationGeometryControl,
+    cancel: Option<&AtomicBool>,
+) -> Result<CommittedImport, TextureImportError> {
+    let report = control.commit_staged_texture_pack_if_generation(
+        prepared.staged,
+        prepared.expected_generation,
+        cancel,
+    )?;
+    Ok(CommittedImport {
+        pack_dir: prepared.pack_dir,
+        tree_sha256: prepared.tree_sha256,
+        report,
+    })
+}
+
+/// Combined stage-and-commit helper used by direct unit tests.
+#[cfg(test)]
+pub fn confirm_import_preview(
+    pinned: &PinnedImportPreview,
+    subset_approved: bool,
+    textures_root: &Path,
+    control: &PresentationGeometryControl,
+    cancel: Option<&AtomicBool>,
+    before_swap_hook: Option<&dyn Fn()>,
+) -> Result<CommittedImport, TextureImportError> {
+    let prepared = stage_import_preview(pinned, subset_approved, textures_root, control, cancel)?;
     if let Some(hook) = before_swap_hook {
         hook();
     }
-
-    let report = control.commit_staged_texture_pack_if_generation(
-        staged,
-        pinned.starting_generation,
-        cancel,
-    )?;
-
-    Ok(CommittedImport {
-        pack_dir: final_dir,
-        tree_sha256,
-        report,
-    })
+    commit_staged_import(prepared, control, cancel)
 }
 
 fn reencode_fresh_rgba8_png(

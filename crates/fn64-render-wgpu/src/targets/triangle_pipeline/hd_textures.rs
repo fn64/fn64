@@ -274,10 +274,7 @@ impl HdTextureGpuCache {
                                 DumpEnqueueStatus::Queued | DumpEnqueueStatus::AlreadySeen => {
                                     self.dumped_in_gen.insert(hash);
                                 }
-                                DumpEnqueueStatus::QueueFull => {
-                                    pack.mark_observation_lost();
-                                }
-                                DumpEnqueueStatus::Closed => {}
+                                DumpEnqueueStatus::QueueFull | DumpEnqueueStatus::Closed => {}
                             }
                         }
                     }
@@ -305,10 +302,7 @@ impl HdTextureGpuCache {
                                 DumpEnqueueStatus::Queued | DumpEnqueueStatus::AlreadySeen => {
                                     self.dumped_in_gen.insert(hash);
                                 }
-                                DumpEnqueueStatus::QueueFull => {
-                                    pack.mark_observation_lost();
-                                }
-                                DumpEnqueueStatus::Closed => {}
+                                DumpEnqueueStatus::QueueFull | DumpEnqueueStatus::Closed => {}
                             }
                         }
                     }

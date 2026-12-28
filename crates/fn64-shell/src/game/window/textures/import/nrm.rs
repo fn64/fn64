@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use fn64_render_wgpu::texture_pack::MAX_OVERRIDE_FILE_BYTES;
 use fn64_rom_intake::{BoundedZipArchive, ZipInspectionError, ZipInspectionLimits};
@@ -131,14 +132,32 @@ pub enum NrmInspectionError {
     DuplicateManifest,
     #[error("root mod.json is malformed: {0}")]
     MalformedManifest(String),
+    #[error(".nrm inspection canceled")]
+    Canceled,
 }
 
-pub fn inspect_nrm_file(path: &Path) -> Result<InspectedNrm, NrmInspectionError> {
+fn check_canceled(cancel: Option<&AtomicBool>) -> Result<(), NrmInspectionError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        Err(NrmInspectionError::Canceled)
+    } else {
+        Ok(())
+    }
+}
+
+pub fn inspect_nrm_file(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<InspectedNrm, NrmInspectionError> {
+    check_canceled(cancel)?;
     let archive = BoundedZipArchive::open_file(path, ZipInspectionLimits::default())?;
-    inspect_nrm_archive(archive)
+    inspect_nrm_archive(archive, cancel)
 }
 
-pub fn inspect_nrm_archive(archive: BoundedZipArchive) -> Result<InspectedNrm, NrmInspectionError> {
+pub fn inspect_nrm_archive(
+    archive: BoundedZipArchive,
+    cancel: Option<&AtomicBool>,
+) -> Result<InspectedNrm, NrmInspectionError> {
+    check_canceled(cancel)?;
     let mut mod_json_indices = Vec::new();
     for (idx, m) in archive.members().iter().enumerate() {
         if !m.is_dir && m.name == "mod.json" {
@@ -165,6 +184,7 @@ pub fn inspect_nrm_archive(archive: BoundedZipArchive) -> Result<InspectedNrm, N
     ordered_indices.sort_by(|&a, &b| archive.members()[a].name.cmp(&archive.members()[b].name));
 
     for idx in ordered_indices {
+        check_canceled(cancel)?;
         let member = &archive.members()[idx];
         if member.is_dir || member.name == "mod.json" {
             continue;

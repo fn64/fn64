@@ -260,14 +260,6 @@ impl ObservationInner {
                 } else {
                     fkey.estimated_bytes() + size_of::<ObservedOriginalTile>()
                 };
-                if self.observation_count >= self.max_observations {
-                    self.invalidated.get_or_insert(
-                        ObservationInvalidation::ObservationCountOverflow {
-                            limit: self.max_observations,
-                        },
-                    );
-                    return true;
-                }
                 if self.metadata_bytes.saturating_add(added_bytes) > self.max_metadata_bytes {
                     self.invalidated.get_or_insert(
                         ObservationInvalidation::MetadataBudgetOverflow {
@@ -280,7 +272,6 @@ impl ObservationInner {
                     .entry(fkey)
                     .or_default()
                     .insert(original);
-                self.observation_count += 1;
                 self.metadata_bytes += added_bytes;
                 changed = true;
             }
@@ -507,13 +498,13 @@ mod tests {
         assert_eq!(store.revision(), rev1);
         let snap = store.snapshot();
         assert!(snap.is_valid_for_automatic_matching(&rom));
-        assert_eq!(snap.observation_count, 2); // 1 by_key + 1 foreign
+        assert_eq!(snap.observation_count, 1);
     }
 
     #[test]
     fn overflow_and_lost_observation_invalidate_automatic_matching() {
         let rom = test_rom('b');
-        let store = TileObservationStore::with_limits(2, MAX_OBSERVATION_METADATA_BYTES);
+        let store = TileObservationStore::with_limits(1, MAX_OBSERVATION_METADATA_BYTES);
         store.set_rom_sha(Some(rom.clone()));
 
         let orig1 = test_original([255, 0, 0, 255], 2, 1);
@@ -527,7 +518,7 @@ mod tests {
         );
         assert!(store.snapshot().is_valid_for_automatic_matching(&rom));
 
-        // Second distinct tile exceeds cap of 2 entries.
+        // Second distinct tile exceeds cap of 1 unique observation.
         store.record_local_foreign_observation(
             &rom,
             ForeignHashAlgorithm::Rt64,
@@ -539,7 +530,7 @@ mod tests {
         assert!(!snap.is_valid_for_automatic_matching(&rom));
         assert_eq!(
             snap.invalidated,
-            Some(ObservationInvalidation::ObservationCountOverflow { limit: 2 })
+            Some(ObservationInvalidation::ObservationCountOverflow { limit: 1 })
         );
 
         let store2 = TileObservationStore::default();

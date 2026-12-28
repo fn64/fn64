@@ -118,6 +118,7 @@ pub fn parse_strict_json(
     }
     let text = std::str::from_utf8(bytes).map_err(|_| StrictJsonError::InvalidUtf8)?;
     let mut parser = JsonParser {
+        text,
         src: text.as_bytes(),
         pos: 0,
         limits,
@@ -136,6 +137,7 @@ pub fn parse_strict_json(
 }
 
 struct JsonParser<'a> {
+    text: &'a str,
     src: &'a [u8],
     pos: usize,
     limits: StrictJsonLimits,
@@ -376,13 +378,29 @@ impl<'a> JsonParser<'a> {
                     }
                 }
             } else {
-                // Advance one valid UTF-8 scalar from already-validated UTF-8 slice.
-                let rest = std::str::from_utf8(&self.src[self.pos..]).map_err(|_| {
-                    StrictJsonError::InvalidUtf8
-                })?;
-                let ch = rest.chars().next().unwrap();
-                self.pos += ch.len_utf8();
-                out.push(ch);
+                // O(1) per byte: scan a contiguous unescaped span from the
+                // already UTF-8-validated `self.text` without re-validating.
+                let span_start = self.pos;
+                while self.pos < self.src.len() {
+                    let ch_byte = self.src[self.pos];
+                    if ch_byte == b'"' || ch_byte == b'\\' || ch_byte < 0x20 {
+                        break;
+                    }
+                    if ch_byte < 0x80 {
+                        self.pos += 1;
+                    } else {
+                        let ch = self.text[self.pos..].chars().next().unwrap();
+                        self.pos += ch.len_utf8();
+                    }
+                    if out.len().saturating_add(self.pos - span_start)
+                        > self.limits.max_string_bytes
+                    {
+                        return Err(StrictJsonError::StringTooLong {
+                            limit: self.limits.max_string_bytes,
+                        });
+                    }
+                }
+                out.push_str(&self.text[span_start..self.pos]);
             }
             if out.len() > self.limits.max_string_bytes {
                 return Err(StrictJsonError::StringTooLong {
@@ -471,7 +489,7 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
         }
-        let slice = std::str::from_utf8(&self.src[start..self.pos]).unwrap();
+        let slice = &self.text[start..self.pos];
         if is_float {
             let f: f64 = slice.parse().map_err(|_| StrictJsonError::Syntax {
                 offset: start,

@@ -2076,9 +2076,11 @@ impl TexturePackControl {
     /// Non-blocking enqueue of a raw `(TmemGpuProjection, TileBindingParams)`
     /// pair so decoding, hashing, PNG encoding, and writing all run off-thread.
     ///
-    /// Also records the original unclamped tile in the bounded session-local
-    /// observation multimap (before any override substitution). If the dumper
-    /// channel is full, marks the observation store invalidated for automatic
+    /// Also records the original unclamped tile synchronously in the bounded
+    /// session-local observation multimap before any override substitution.
+    /// Because the observation is already recorded here, a transient dumper
+    /// `QueueFull` does not invalidate observations; only observation-store
+    /// cap overflow or an explicit observation drop invalidates automatic
     /// matching.
     pub fn enqueue_raw_tile_for_dump(
         &self,
@@ -2094,13 +2096,9 @@ impl TexturePackControl {
             .dumper
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let status = dumper_slot.as_ref().map_or(DumpEnqueueStatus::Closed, |d| {
+        dumper_slot.as_ref().map_or(DumpEnqueueStatus::Closed, |d| {
             d.enqueue_raw_tile(tmem, tile)
-        });
-        if status == DumpEnqueueStatus::QueueFull {
-            self.0.observations.mark_observation_lost();
-        }
-        status
+        })
     }
 
     /// Record an original tile observation directly from a decoded original

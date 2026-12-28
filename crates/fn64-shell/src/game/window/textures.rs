@@ -17,8 +17,9 @@ use fn64_ui::couch::{
 };
 
 use self::import::proof::{
-    confirm_import_preview, preview_directory_import, preview_manual_pair_import,
-    preview_nrm_file_import, CommittedImport, PinnedImportPreview, PinnedImportSource,
+    commit_staged_import, preview_directory_import, preview_manual_pair_import,
+    preview_nrm_file_import, stage_import_preview, PinnedImportPreview, PinnedImportSource,
+    StagedImportCommit, TextureImportError,
 };
 use self::import::MAX_DISPLAYED_PREVIEW_ROWS;
 use crate::profile_paths::ProfilePaths;
@@ -60,8 +61,8 @@ enum WorkerOutcome {
     ImportPreview {
         preview: Box<PinnedImportPreview>,
     },
-    ImportCommitted {
-        committed: CommittedImport,
+    ImportStaged {
+        staged: Box<StagedImportCommit>,
     },
     Error(String),
 }
@@ -693,15 +694,23 @@ impl TextureFolder {
                 let textures_root = self.textures_root.clone();
                 self.spawn_worker(
                     move |cancel| {
-                        let outcome = match confirm_import_preview(
+                        let outcome = match stage_import_preview(
                             &pinned,
                             subset_approved,
                             &textures_root,
                             &control,
                             Some(&cancel),
-                            None,
                         ) {
-                            Ok(committed) => WorkerOutcome::ImportCommitted { committed },
+                            Ok(staged) => WorkerOutcome::ImportStaged {
+                                staged: Box::new(staged),
+                            },
+                            Err(TextureImportError::Pack(TexturePackError::StagingCanceled)) => {
+                                WorkerOutcome::Message {
+                                    message: "Texture import canceled; active pack unchanged."
+                                        .into(),
+                                    invalidate: false,
+                                }
+                            }
                             Err(err) => WorkerOutcome::Error(format!(
                                 "Import rejected; active pack unchanged. {err}"
                             )),
@@ -725,13 +734,25 @@ impl TextureFolder {
                 let rom_sha = self.rom_sha.clone();
                 let dumps_dir = self.dumps.clone();
                 self.spawn_worker(
-                    move |_cancel| {
+                    move |cancel| {
                         let outcome = match action {
                             TextureImportAction::ChooseSourceFolder => match pick_folder() {
-                                Ok(Some(dir)) => match preview_directory_import(&dir, &rom_sha, &control)
-                                {
+                                Ok(Some(dir)) => match preview_directory_import(
+                                    &dir,
+                                    &rom_sha,
+                                    &control,
+                                    Some(&cancel),
+                                ) {
                                     Ok(preview) => WorkerOutcome::ImportPreview {
                                         preview: Box::new(preview),
+                                    },
+                                    Err(TextureImportError::Pack(
+                                        TexturePackError::StagingCanceled,
+                                    )) => WorkerOutcome::Message {
+                                        message:
+                                            "Texture preview canceled; active pack unchanged."
+                                                .into(),
+                                        invalidate: false,
                                     },
                                     Err(err) => WorkerOutcome::Error(err.to_string()),
                                 },
@@ -741,11 +762,25 @@ impl TextureFolder {
                                 },
                                 Err(err) => WorkerOutcome::Error(err),
                             },
-                            TextureImportAction::ChooseNrmArchive => match pick_file("nrm", "Choose a .nrm mod archive to inspect") {
-                                Ok(Some(path)) => match preview_nrm_file_import(&path, &rom_sha, &control)
-                                {
+                            TextureImportAction::ChooseNrmArchive => match pick_file(
+                                "nrm",
+                                "Choose a .nrm mod archive to inspect",
+                            ) {
+                                Ok(Some(path)) => match preview_nrm_file_import(
+                                    &path,
+                                    &rom_sha,
+                                    &control,
+                                    Some(&cancel),
+                                ) {
                                     Ok(preview) => WorkerOutcome::ImportPreview {
                                         preview: Box::new(preview),
+                                    },
+                                    Err(TextureImportError::Pack(
+                                        TexturePackError::StagingCanceled,
+                                    )) => WorkerOutcome::Message {
+                                        message: ".nrm inspection canceled; active pack unchanged."
+                                            .into(),
+                                        invalidate: false,
                                     },
                                     Err(err) => WorkerOutcome::Error(err.to_string()),
                                 },
@@ -770,9 +805,18 @@ impl TextureFolder {
                                             &repl_path,
                                             &rom_sha,
                                             &control,
+                                            Some(&cancel),
                                         ) {
                                             Ok(preview) => WorkerOutcome::ImportPreview {
                                                 preview: Box::new(preview),
+                                            },
+                                            Err(TextureImportError::Pack(
+                                                TexturePackError::StagingCanceled,
+                                            )) => WorkerOutcome::Message {
+                                                message:
+                                                    "Manual pair preview canceled; active pack unchanged."
+                                                        .into(),
+                                                invalidate: false,
                                             },
                                             Err(err) => WorkerOutcome::Error(err.to_string()),
                                         },
@@ -820,13 +864,21 @@ impl TextureFolder {
             }
             let rom_sha = self.rom_sha.clone();
             self.spawn_worker(
-                move |_cancel| {
-                    let outcome = match preview_nrm_file_import(&path, &rom_sha, &control) {
-                        Ok(preview) => WorkerOutcome::ImportPreview {
-                            preview: Box::new(preview),
-                        },
-                        Err(err) => WorkerOutcome::Error(err.to_string()),
-                    };
+                move |cancel| {
+                    let outcome =
+                        match preview_nrm_file_import(&path, &rom_sha, &control, Some(&cancel)) {
+                            Ok(preview) => WorkerOutcome::ImportPreview {
+                                preview: Box::new(preview),
+                            },
+                            Err(TextureImportError::Pack(TexturePackError::StagingCanceled)) => {
+                                WorkerOutcome::Message {
+                                    message: ".nrm inspection canceled; active pack unchanged."
+                                        .into(),
+                                    invalidate: false,
+                                }
+                            }
+                            Err(err) => WorkerOutcome::Error(err.to_string()),
+                        };
                     (outcome, None)
                 },
                 wake,
@@ -889,15 +941,18 @@ impl TextureFolder {
     /// ONLY on valid, non-canceled staged results. Returns `true` only when the
     /// renderer needs another presentation.
     pub fn poll(&mut self, control: Option<&PresentationGeometryControl>) -> bool {
-        let Some(pending) = &self.pending else {
-            return false;
-        };
-        let outcome = match pending.rx.try_recv() {
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => {
-                WorkerOutcome::Error("Texture worker stopped.".into())
+        let (pending_cancel, outcome) = {
+            let Some(pending) = &self.pending else {
+                return false;
+            };
+            match pending.rx.try_recv() {
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => (
+                    Arc::clone(&pending.cancel),
+                    WorkerOutcome::Error("Texture worker stopped.".into()),
+                ),
+                Ok(outcome) => (Arc::clone(&pending.cancel), outcome),
             }
-            Ok(outcome) => outcome,
         };
         self.pending = None;
         let invalidate = match outcome {
@@ -965,17 +1020,36 @@ impl TextureFolder {
                 self.set_info_message(summary);
                 false
             }
-            WorkerOutcome::ImportCommitted { committed } => {
-                self.active_folder = std::path::absolute(&committed.pack_dir)
-                    .unwrap_or_else(|_| committed.pack_dir.clone());
-                self.last_import_tree_hash = Some(committed.tree_sha256.clone());
-                self.import_preview = None;
-                let short_tree = &committed.tree_sha256[..committed.tree_sha256.len().min(12)];
-                self.set_info_message(format!(
-                    "Imported {} verified overrides (tree {short_tree}…).",
-                    committed.report.matched.len()
-                ));
-                true
+            WorkerOutcome::ImportStaged { staged } => {
+                let Some(control) = control else {
+                    self.set_error_message("Texture import requires wgpu.");
+                    return false;
+                };
+                match commit_staged_import(*staged, control, Some(&pending_cancel)) {
+                    Ok(committed) => {
+                        self.active_folder = std::path::absolute(&committed.pack_dir)
+                            .unwrap_or_else(|_| committed.pack_dir.clone());
+                        self.last_import_tree_hash = Some(committed.tree_sha256.clone());
+                        self.import_preview = None;
+                        let short_tree =
+                            &committed.tree_sha256[..committed.tree_sha256.len().min(12)];
+                        self.set_info_message(format!(
+                            "Imported {} verified overrides (tree {short_tree}…).",
+                            committed.report.matched.len()
+                        ));
+                        true
+                    }
+                    Err(TextureImportError::Pack(TexturePackError::StagingCanceled)) => {
+                        self.set_info_message("Texture import canceled; active pack unchanged.");
+                        false
+                    }
+                    Err(err) => {
+                        self.set_error_message(format!(
+                            "Import rejected; active pack unchanged. {err}"
+                        ));
+                        false
+                    }
+                }
             }
             WorkerOutcome::Error(error) => {
                 self.set_error_message(error);
@@ -1726,5 +1800,158 @@ mod tests {
         );
         assert_eq!(folder.snapshot(&video).as_ui().indexed, Some(0));
         video.staged_render_scale = 2;
+    }
+
+    #[test]
+    fn late_cancel_after_import_worker_staging_preserves_renderer_generation() {
+        use fn64_render_wgpu::texture_pack::{
+            compute_admitted_rt64_v5_hash, TileBindingParams, TmemGpuProjection,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+        let id = "b".repeat(64);
+        let sha = RomSha256::try_new(&id).unwrap();
+        let control = PresentationGeometryControl::default();
+        let config = TexturePackConfig::for_rom(&paths.textures_dir(), &sha);
+        assert_eq!(control.configure_texture_pack(config).unwrap(), 0);
+        let video = VideoConfig {
+            rom_sha: Some(id),
+            resolution_override: Some(RenderResolution::Double),
+            staged_render_scale: 2,
+            geometry_control: Some(control.clone()),
+            ..Default::default()
+        };
+        let mut folder = TextureFolder::new(
+            &video,
+            &ProfilePaths::from_config_override(paths.config_dir()),
+        )
+        .unwrap();
+
+        // Record an admitted 4x1 RGBA16 tile observation for active ROM D.
+        let raw_rgba16: [u8; 8] = [0xF8, 0x01, 0x07, 0xC1, 0x00, 0x3F, 0xFF, 0xFF];
+        let mut proj = TmemGpuProjection {
+            bytes: [0u8; 4096],
+            validity_words: [0u32; 128],
+        };
+        for (i, &b) in raw_rgba16.iter().enumerate() {
+            proj.bytes[i] = b;
+            proj.validity_words[i >> 5] |= 1 << (i & 31);
+        }
+        let tile = TileBindingParams {
+            tmem_word_address: 0,
+            line_words: 1,
+            mask_s: 0,
+            shift_s: 0,
+            mode_s_mirror: 0,
+            mode_s_clamp: 1,
+            mask_t: 0,
+            shift_t: 0,
+            mode_t_mirror: 0,
+            mode_t_clamp: 1,
+            low_s: 0,
+            low_t: 0,
+            high_s: 3 << 2,
+            high_t: 0,
+            bound: 1,
+            format: 0,
+            pixel_size: 2,
+            palette: 0,
+            lut_mode: 0,
+            reserved_zero: 0,
+        };
+        let v5 = compute_admitted_rt64_v5_hash(&proj, tile).unwrap();
+        control.texture_pack().record_observed_tmem_tile(&proj, tile);
+
+        let pack_dir = dir.path().join("rt64_late_cancel");
+        fs::create_dir_all(&pack_dir).unwrap();
+        fs::write(
+            pack_dir.join("tex.png"),
+            valid_png_bytes([10, 220, 40, 255]),
+        )
+        .unwrap();
+        fs::write(
+            pack_dir.join("rt64.json"),
+            format!(
+                r#"{{"configuration":{{"configurationVersion":3,"hashVersion":5,"autoPath":"rt64"}},"textures":[{{"hashes":{{"rt64":"{}"}},"path":"tex.png"}}]}}"#,
+                v5.to_hex()
+            ),
+        )
+        .unwrap();
+
+        let preview = preview_directory_import(&pack_dir, &sha, &control, None).unwrap();
+        assert_eq!(preview.counts.proven, 1);
+
+        let initial_folder = folder.active_folder.clone();
+        let start_gen = control.texture_pack().overrides_generation();
+        folder.import_preview = Some(ImportPreviewView::from_pinned(preview.clone(), false));
+
+        // 1. Start Confirm, wait for the worker thread to finish staging and
+        // enqueue WorkerOutcome::ImportStaged, then issue a late Cancel BEFORE
+        // poll() runs on the UI owner thread.
+        let (done_tx, done_rx) = mpsc::channel();
+        assert!(!folder.start(
+            TextureAction::Import(TextureImportAction::Confirm),
+            Some(control.clone()),
+            move || {
+                let _ = done_tx.send(());
+            },
+        ));
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("import staging worker finishes");
+
+        // Staging finished on worker, but renderer MUST NOT have swapped yet!
+        assert_eq!(
+            control.texture_pack().overrides_generation(),
+            start_gen,
+            "worker thread must stage only and never commit renderer generation"
+        );
+
+        // Late Cancel arrives on UI thread before poll() drains ImportStaged.
+        assert!(!folder.start(TextureAction::Cancel, Some(control.clone()), || {}));
+        assert!(
+            !folder.poll(Some(&control)),
+            "poll() must not commit a canceled staged import"
+        );
+        assert_eq!(
+            control.texture_pack().overrides_generation(),
+            start_gen,
+            "late cancel must keep renderer on previous generation"
+        );
+        assert_eq!(
+            folder.active_folder, initial_folder,
+            "late cancel must keep UI active_folder unchanged"
+        );
+        assert!(folder
+            .message
+            .as_ref()
+            .unwrap()
+            .contains("canceled; previous pack kept active"));
+
+        // 2. Confirm again without canceling: poll() commits atomically on UI thread!
+        folder.import_preview = Some(ImportPreviewView::from_pinned(preview, false));
+        let (done_tx2, done_rx2) = mpsc::channel();
+        assert!(!folder.start(
+            TextureAction::Import(TextureImportAction::Confirm),
+            Some(control.clone()),
+            move || {
+                let _ = done_tx2.send(());
+            },
+        ));
+        done_rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second import staging worker finishes");
+        assert_eq!(control.texture_pack().overrides_generation(), start_gen);
+        assert!(
+            folder.poll(Some(&control)),
+            "uncanceled poll() commits staged import on UI thread"
+        );
+        assert_eq!(
+            control.texture_pack().overrides_generation(),
+            start_gen + 1
+        );
+        assert_ne!(folder.active_folder, initial_folder);
+        assert_eq!(folder.snapshot(&video).as_ui().indexed, Some(1));
     }
 }
