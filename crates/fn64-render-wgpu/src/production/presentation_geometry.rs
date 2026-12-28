@@ -551,11 +551,39 @@ impl PresentationGeometryControl {
     }
 
     /// Re-scan the configured override directory and invalidate cached GPU
-    /// textures and presentation rasters.
+    /// textures and presentation rasters on success.
     pub fn reload_texture_pack(&self) -> Result<usize, crate::texture_pack::TexturePackError> {
         let count = self.0.texture_pack.reload_overrides()?;
         self.bump_generation();
         Ok(count)
+    }
+
+    /// Stage and validate `dir` off-lock for a later atomic generation swap.
+    pub fn stage_texture_pack_dir(
+        &self,
+        dir: &std::path::Path,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        allow_missing: bool,
+    ) -> Result<crate::texture_pack::StagedTexturePack, crate::texture_pack::TexturePackError> {
+        self.0
+            .texture_pack
+            .stage_override_dir(dir, cancel, allow_missing)
+    }
+
+    /// Atomically commit a staged texture pack and invalidate cached GPU
+    /// textures and presentation rasters ONLY on success.
+    pub fn commit_staged_texture_pack(
+        &self,
+        staged: crate::texture_pack::StagedTexturePack,
+    ) -> Result<crate::texture_pack::TexturePackScanReport, crate::texture_pack::TexturePackError>
+    {
+        let report = self.0.texture_pack.commit_staged(staged)?;
+        self.bump_generation();
+        Ok(report)
+    }
+
+    pub fn texture_pack_diagnostics(&self) -> crate::texture_pack::TexturePackDiagnostics {
+        self.0.texture_pack.diagnostics()
     }
 
     pub fn texture_pack_stats(&self) -> crate::texture_pack::TexturePackStats {

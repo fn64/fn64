@@ -1048,7 +1048,7 @@ impl WindowApp {
         if self
             .textures
             .as_mut()
-            .is_some_and(textures::TextureFolder::poll)
+            .is_some_and(|folder| folder.poll(self.video.geometry_control.as_ref()))
         {
             self.invalidate_present_cache();
         }
@@ -1061,11 +1061,12 @@ impl WindowApp {
             return;
         };
         dock.set_suspended(self.overlay.open);
-        let textures = self
+        let textures_snap = self
             .textures
-            .as_ref()
+            .as_mut()
             .filter(|_| dock.showing_visuals())
             .map(|folder| folder.snapshot(&self.video));
+        let textures = textures_snap.as_ref().map(textures::TextureSnapshot::as_ui);
         #[cfg(not(fn64_game_linked))]
         let (engine, phase) = match &self.native {
             Some(native) if native.running => (EngineMode::LocalNativeAot, None),
@@ -1242,11 +1243,16 @@ impl WindowApp {
             CouchCommand::Texture(action) => {
                 if let (Some(folder), Some(window)) = (&mut self.textures, &self.window) {
                     let window = Arc::downgrade(window);
-                    folder.start(action, self.video.geometry_control.clone(), move || {
-                        if let Some(window) = window.upgrade() {
-                            window.request_redraw();
-                        }
-                    });
+                    let invalidate =
+                        folder.start(action, self.video.geometry_control.clone(), move || {
+                            if let Some(window) = window.upgrade() {
+                                window.request_redraw();
+                            }
+                        });
+                    if invalidate {
+                        self.invalidate_present_cache();
+                    }
+                    self.request_redraw_if_visible();
                 }
             }
             CouchCommand::ApplyPreset(preset) => {
@@ -1488,6 +1494,41 @@ impl WindowApp {
             &self.window,
             self.presenter.as_mut().and_then(Presenter::dock_mut),
         ) {
+            if let Some(folder) = self.textures.as_mut() {
+                match &event {
+                    WindowEvent::HoveredFile(path)
+                        if dock.showing_visuals() && !textures::is_rom_file(path) =>
+                    {
+                        folder.set_drop_hovered(true);
+                        window.request_redraw();
+                    }
+                    WindowEvent::HoveredFileCancelled => {
+                        folder.set_drop_hovered(false);
+                    }
+                    WindowEvent::DroppedFile(path)
+                        if !textures::is_rom_file(path)
+                            && (dock.showing_visuals() || path.is_dir()) =>
+                    {
+                        dock.open_visuals_tab();
+                        let wake_window = Arc::downgrade(window);
+                        folder.drop_path(
+                            path.clone(),
+                            self.video.geometry_control.clone(),
+                            move || {
+                                if let Some(window) = wake_window.upgrade() {
+                                    window.request_redraw();
+                                }
+                            },
+                        );
+                        window.request_redraw();
+                        return;
+                    }
+                    WindowEvent::DroppedFile(_) => {
+                        folder.set_drop_hovered(false);
+                    }
+                    _ => {}
+                }
+            }
             let consumed = dock.on_window_event(&event, window.scale_factor() as f32);
             if (dock.visible() || consumed)
                 && matches!(

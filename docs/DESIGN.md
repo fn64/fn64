@@ -247,12 +247,24 @@ Measurements live in the
   2×/4×/8× presentation geometry is active, skipping superseded pending frames
   and reused cached rasters). Toggle dumping in the Couch Drawer's Visuals
   & Mods tab, the opt-in Debug tab (`UiCommand::ToggleTextureDump`) or with
-  `--dump-textures`. The drawer opens the active profile's texture directory
-  and offers Copy Path on systems without a folder opener. Reload is available
-  as soon as the opener starts, even if the file manager stays open. Reload
-  rescans on a worker through `PresentationGeometryControl::reload_texture_pack`. The
-  count represents indexed keys. Decoding and drawing happen later, and
-  replacement needs an enhanced wgpu field.
+  `--dump-textures`. The Couch Drawer's Local Textures section manages one
+  active local directory of fn64-keyed `.png`/`.ktx2` overrides (archive
+  extraction for `.zip`/`.htc`/`.hts`/`.nrm` is out of scope and reported
+  explicitly): players can drag-and-drop or choose a local folder, reset to the
+  default per-ROM profile folder, open or copy the active path, toggle
+  overrides cleanly without altering guest RDRAM/TMEM bytes, and monitor live
+  dump progress (dumped tile count, skipped existing count, error count, and
+  active `dumps/` path). Re-indexing and folder selection run off the window
+  and emulation threads via `PresentationGeometryControl::stage_texture_pack_dir`
+  and `commit_staged_texture_pack` (`crates/fn64-render-wgpu/src/texture_pack/staging.rs`):
+  staging validates keys, file sizes, PNG/KTX2 headers/payloads/dimensions,
+  symlink containment, and `.ktx2`-over-`.png` conflicts before an atomic
+  generation swap, preserving the previous working generation intact if staging
+  fails, hits a blocking integrity/safety error, or is canceled. Reload is
+  available as soon as the opener starts, even if the file manager stays open.
+  The preview displays matched keys, format conflicts, and per-file invalid
+  reasons; GPU decoding and drawing happen later, and replacement needs an
+  enhanced wgpu field.
 - **Drawer visual presets.** `crates/fn64-shell/src/video_config/presets.rs`
   composes existing presentation settings. Original selects 1×, 4:3 with
   Fill off, raw overscan and sharp sampling without smoothing, FXAA, MSAA,

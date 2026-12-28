@@ -315,9 +315,29 @@ fn drawer_visuals_label_fill_without_a_camera_profile() {
 
 #[test]
 fn drawer_visuals_actions_and_disabled_reasons() {
-    use crate::couch::{LocalTextures, TextureAction, VisualPreset, VisualsState};
+    use crate::couch::{
+        LocalTextures, TextureAction, TextureConflictItem, TextureInvalidItem, TextureMatchedItem,
+        VisualPreset, VisualsState,
+    };
     let mut ui = CouchUi::new();
     ui.select_drawer_tab(DrawerTab::VisualsAndMods);
+    let matched = [TextureMatchedItem {
+        hash: "0123456789abcdef0123456789abcdef",
+        file_name: "0123456789abcdef0123456789abcdef.ktx2",
+        format: "KTX2",
+        width: 64,
+        height: 64,
+    }];
+    let conflicts = [TextureConflictItem {
+        hash: "0123456789abcdef0123456789abcdef",
+        winner_file: "0123456789abcdef0123456789abcdef.ktx2",
+        shadowed_file: "0123456789abcdef0123456789abcdef.png",
+    }];
+    let invalid = [TextureInvalidItem {
+        file_name: "bad_key.png",
+        category: "bad key",
+        detail: "expected 32 lowercase hex digits",
+    }];
     let mut snapshot = GameSnapshot {
         visuals: VisualsState {
             vsync: true,
@@ -329,12 +349,27 @@ fn drawer_visuals_actions_and_disabled_reasons() {
         fps: Some(119.5),
         textures: Some(LocalTextures {
             folder: "/folder",
+            default_folder: false,
             dumps: "/folder/dumps",
+            overrides_enabled: true,
             indexed: Some(2),
+            loaded_on_gpu: 1,
+            generation: 3,
             dumping: false,
+            dumped_count: 5,
+            skipped_existing_dumps: 1,
+            dump_errors: 0,
+            matched: &matched,
+            matched_total: 2,
+            invalid: &invalid,
+            invalid_total: 1,
+            conflicts: &conflicts,
+            conflicts_total: 1,
+            rejected_preview: true,
+            drop_hovered: true,
             inactive_reason: Some("Replay inactive"),
             busy: false,
-            message: None,
+            message: Some("Reload rejected"),
         }),
         can_restore: true,
         preset_message: Some("Changed overscan"),
@@ -348,8 +383,10 @@ fn drawer_visuals_actions_and_disabled_reasons() {
         "120 Hz target · native motion",
         "FIFO requires V-Sync.",
         "21:9 camera active",
-        "2 indexed overrides",
+        "2 indexed overrides (1 loaded) · gen 3",
         "Replay inactive",
+        "Drop folder to load local PNG/KTX2 texture pack",
+        "Dumped: 5 tiles · 1 existing",
         "Dumps in /folder/dumps",
         "Changed overscan",
     ] {
@@ -367,11 +404,23 @@ fn drawer_visuals_actions_and_disabled_reasons() {
         ("CRT", CouchCommand::ApplyPreset(VisualPreset::Crt)),
         ("Restore", CouchCommand::RestorePreset),
         (
+            "Enable overrides",
+            CouchCommand::Texture(TextureAction::SetOverridesEnabled(false)),
+        ),
+        (
+            "Choose Folder…",
+            CouchCommand::Texture(TextureAction::ChooseFolder),
+        ),
+        (
             "Open Texture Folder",
             CouchCommand::Texture(TextureAction::OpenFolder),
         ),
         ("Copy Path", CouchCommand::Texture(TextureAction::CopyPath)),
         ("Reload", CouchCommand::Texture(TextureAction::Reload)),
+        (
+            "Use Default",
+            CouchCommand::Texture(TextureAction::ResetFolder),
+        ),
         (
             "Dump textures",
             CouchCommand::Texture(TextureAction::SetDump(true)),
@@ -384,6 +433,29 @@ fn drawer_visuals_actions_and_disabled_reasons() {
     let frame = game_frame(&mut ui, &snapshot);
     click(&mut ui, &frame, "Reload");
     assert!(game_frame(&mut ui, &snapshot).commands.is_empty());
+    click(&mut ui, &frame, "Cancel");
+    assert_eq!(
+        game_frame(&mut ui, &snapshot).commands,
+        [CouchCommand::Texture(TextureAction::Cancel)]
+    );
+
+    // Tall drawer viewport exposes the full scrolled diagnostic previews.
+    snapshot.textures.as_mut().unwrap().busy = false;
+    let _ = ui.run_game((1600, 1400), 1.0, &snapshot);
+    let tall_frame = ui.run_game((1600, 1400), 1.0, &snapshot);
+    for name in [
+        "Last scan rejected — previous pack kept active.",
+        "Invalid files (1)",
+        "bad_key.png: bad key — expected 32 lowercase hex digits",
+        "Format conflicts (1)",
+        "0123456789abcdef0123456789abcdef.ktx2 shadows 0123456789abcdef0123456789abcdef.png",
+        "Matched keys (2)",
+        "0123456789ab… · KTX2 · 64×64",
+        "+1 more matched",
+    ] {
+        assert!(label(&tall_frame, name).is_some(), "{name}");
+    }
+
     ui.select_drawer_tab(DrawerTab::Export);
     assert!(label(&game_frame(&mut ui, &snapshot), "No app packager").is_some());
 }

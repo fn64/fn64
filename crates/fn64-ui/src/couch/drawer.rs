@@ -481,19 +481,82 @@ fn draw_visuals_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec
         ui.small("Texture folders need a game profile.");
         return;
     };
+    let drop_stroke = if pack.drop_hovered {
+        Stroke::new(1.5, EMERALD)
+    } else {
+        Stroke::new(1.0, HAIRLINE)
+    };
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(drop_stroke)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let prompt = if pack.drop_hovered {
+                "Drop folder to load local PNG/KTX2 texture pack"
+            } else {
+                "Drop a local pack folder here, or choose one (PNG/KTX2; no archives)."
+            };
+            let color = if pack.drop_hovered {
+                EMERALD
+            } else {
+                TEXT_MUTED
+            };
+            ui.label(RichText::new(prompt).small().color(color));
+        });
+
+    let mut overrides_enabled = pack.overrides_enabled;
+    let mut dump_enabled = pack.dumping;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                pack.indexed.is_some() && !pack.busy,
+                egui::Checkbox::new(&mut overrides_enabled, "Enable overrides"),
+            )
+            .changed()
+        {
+            commands.push(CouchCommand::Texture(TextureAction::SetOverridesEnabled(
+                overrides_enabled,
+            )));
+        }
+        if ui
+            .add_enabled(
+                pack.indexed.is_some() && !pack.busy,
+                egui::Checkbox::new(&mut dump_enabled, "Dump textures"),
+            )
+            .changed()
+        {
+            commands.push(CouchCommand::Texture(TextureAction::SetDump(dump_enabled)));
+        }
+    });
+
     if let Some(count) = pack.indexed {
-        ui.label(format!("{count} indexed overrides"));
+        let mut summary = format!("{count} indexed overrides");
+        if pack.loaded_on_gpu > 0 {
+            summary.push_str(&format!(" ({} loaded)", pack.loaded_on_gpu));
+        }
+        if pack.generation > 0 {
+            summary.push_str(&format!(" · gen {}", pack.generation));
+        }
+        ui.label(summary);
     }
     if let Some(reason) = pack.inactive_reason {
-        ui.small(reason);
+        ui.label(RichText::new(reason).small().color(AMBER));
     }
+
     ui.horizontal_wrapped(|ui| {
         for (name, action) in [
+            ("Choose Folder…", TextureAction::ChooseFolder),
             ("Open Texture Folder", TextureAction::OpenFolder),
             ("Copy Path", TextureAction::CopyPath),
             ("Reload", TextureAction::Reload),
         ] {
-            let available = action != TextureAction::Reload || pack.indexed.is_some();
+            let needs_renderer = matches!(
+                action,
+                TextureAction::ChooseFolder | TextureAction::Reload
+            );
+            let available = !needs_renderer || pack.indexed.is_some();
             if ui
                 .add_enabled(available && !pack.busy, egui::Button::new(name))
                 .clicked()
@@ -501,23 +564,141 @@ fn draw_visuals_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec
                 commands.push(CouchCommand::Texture(action));
             }
         }
+        if !pack.default_folder
+            && ui
+                .add_enabled(
+                    pack.indexed.is_some() && !pack.busy,
+                    egui::Button::new("Use Default"),
+                )
+                .clicked()
+        {
+            commands.push(CouchCommand::Texture(TextureAction::ResetFolder));
+        }
+        if pack.busy && ui.button("Cancel").clicked() {
+            commands.push(CouchCommand::Texture(TextureAction::Cancel));
+        }
     });
     ui.add(egui::Label::new(pack.folder).selectable(true).wrap());
-    let mut enabled = pack.dumping;
-    if ui
-        .add_enabled(
-            pack.indexed.is_some() && !pack.busy,
-            egui::Checkbox::new(&mut enabled, "Dump textures"),
-        )
-        .changed()
+    if pack.dumping
+        || pack.dumped_count > 0
+        || pack.skipped_existing_dumps > 0
+        || pack.dump_errors > 0
     {
-        commands.push(CouchCommand::Texture(TextureAction::SetDump(enabled)));
+        let mut progress = format!("Dumped: {} tiles", pack.dumped_count);
+        if pack.skipped_existing_dumps > 0 {
+            progress.push_str(&format!(" · {} existing", pack.skipped_existing_dumps));
+        }
+        if pack.dump_errors > 0 {
+            progress.push_str(&format!(" · {} errors", pack.dump_errors));
+        }
+        ui.label(RichText::new(progress).monospace().small().color(TEXT_MUTED));
     }
     ui.small(format!("Dumps in {}", pack.dumps));
     if pack.busy {
         ui.label("Working…");
     } else if let Some(message) = pack.message {
-        ui.label(message);
+        let color = if pack.rejected_preview { ALERT } else { TEXT };
+        ui.label(RichText::new(message).color(color));
+    }
+
+    if pack.rejected_preview {
+        ui.label(
+            RichText::new("Last scan rejected — previous pack kept active.")
+                .small()
+                .color(ALERT),
+        );
+    }
+
+    if pack.invalid_total > 0 {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("Invalid files ({})", pack.invalid_total))
+                .small()
+                .strong()
+                .color(ALERT),
+        );
+        for bad in pack.invalid {
+            ui.label(
+                RichText::new(format!(
+                    "{}: {} — {}",
+                    bad.file_name, bad.category, bad.detail
+                ))
+                .small()
+                .color(ALERT),
+            );
+        }
+        if pack.invalid_total > pack.invalid.len() {
+            ui.label(
+                RichText::new(format!(
+                    "+{} more invalid",
+                    pack.invalid_total - pack.invalid.len()
+                ))
+                .small()
+                .color(TEXT_MUTED),
+            );
+        }
+    }
+
+    if pack.conflicts_total > 0 {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("Format conflicts ({})", pack.conflicts_total))
+                .small()
+                .strong()
+                .color(AMBER),
+        );
+        for conflict in pack.conflicts {
+            ui.label(
+                RichText::new(format!(
+                    "{} shadows {}",
+                    conflict.winner_file, conflict.shadowed_file
+                ))
+                .small()
+                .color(AMBER),
+            );
+        }
+        if pack.conflicts_total > pack.conflicts.len() {
+            ui.label(
+                RichText::new(format!(
+                    "+{} more conflicts",
+                    pack.conflicts_total - pack.conflicts.len()
+                ))
+                .small()
+                .color(TEXT_MUTED),
+            );
+        }
+    }
+
+    if pack.matched_total > 0 {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("Matched keys ({})", pack.matched_total))
+                .small()
+                .strong()
+                .color(TEXT_MUTED),
+        );
+        for item in pack.matched {
+            let short_hash = &item.hash[..item.hash.len().min(12)];
+            ui.label(
+                RichText::new(format!(
+                    "{short_hash}… · {} · {}×{}",
+                    item.format, item.width, item.height
+                ))
+                .monospace()
+                .small()
+                .color(TEXT),
+            );
+        }
+        if pack.matched_total > pack.matched.len() {
+            ui.label(
+                RichText::new(format!(
+                    "+{} more matched",
+                    pack.matched_total - pack.matched.len()
+                ))
+                .small()
+                .color(TEXT_MUTED),
+            );
+        }
     }
 }
 

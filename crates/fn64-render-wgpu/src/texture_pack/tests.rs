@@ -1140,3 +1140,627 @@ fn reserved_tile_formats_require_a_tlut_and_match_rdram() {
         ));
     }
 }
+
+#[test]
+fn staged_index_validates_keys_dimensions_bounds_malformed_symlinks_archives_and_conflicts() {
+    let dir = TempDir::new("staged-validation");
+    let outside = TempDir::new("staged-outside");
+    let rom_sha = RomSha256::try_new("f".repeat(64)).unwrap();
+    let cfg = TexturePackConfig::for_rom(dir.path(), &rom_sha);
+    fs::create_dir_all(&cfg.override_dir).unwrap();
+
+    let hash_a = TextureHash::from_rgba8(2, 2, &[10u8; 16]).unwrap();
+    let hash_b = TextureHash::from_rgba8(2, 2, &[20u8; 16]).unwrap();
+    let hash_c = TextureHash::from_rgba8(2, 2, &[30u8; 16]).unwrap();
+    let hash_d = TextureHash::from_rgba8(2, 2, &[40u8; 16]).unwrap();
+
+    let png_a = encode_rgba8_png(4, 4, &[100u8; 64]).unwrap();
+    let ktx_a = encode_ktx2_rgba8(4, 4, &[&[200u8; 64]], true).unwrap();
+    let png_b = encode_rgba8_png(2, 2, &[50u8; 16]).unwrap();
+
+    // Step 1: Valid pack with KTX2-vs-PNG conflict + non-blocking InvalidKey + UnsupportedArchive.
+    fs::write(cfg.override_dir.join(format!("{hash_a}.png")), &png_a).unwrap();
+    fs::write(cfg.override_dir.join(format!("{hash_a}.ktx2")), &ktx_a).unwrap();
+    fs::write(cfg.override_dir.join(format!("{hash_b}.png")), &png_b).unwrap();
+    fs::write(cfg.override_dir.join("not_a_hash.png"), &png_b).unwrap();
+    fs::write(cfg.override_dir.join("UPPERCASE.ktx2"), &ktx_a).unwrap();
+    fs::write(cfg.override_dir.join("bundle.zip"), b"PK\x03\x04").unwrap();
+    fs::write(cfg.override_dir.join("cache.htc"), b"HTC").unwrap();
+    fs::write(cfg.override_dir.join("README.txt"), b"docs").unwrap();
+
+    let control = TexturePackControl::new();
+    assert_eq!(control.configure(cfg.clone()).unwrap(), 2);
+    let active_gen = control.overrides_generation();
+    let diag = control.diagnostics();
+    let report = diag.active_report.expect("active report");
+    assert_eq!(report.matched.len(), 2);
+    assert_eq!(report.conflicts.len(), 1);
+    assert_eq!(report.conflicts[0].hash, hash_a);
+    assert_eq!(report.conflicts[0].winner_file, format!("{hash_a}.ktx2"));
+    assert_eq!(report.conflicts[0].shadowed_file, format!("{hash_a}.png"));
+    assert_eq!(report.invalid.len(), 4);
+    assert!(report.invalid.iter().any(|i| i.file_name == "not_a_hash.png"
+        && matches!(i.reason, InvalidTextureFileReason::InvalidKey { .. })));
+    assert!(report.invalid.iter().any(|i| i.file_name == "UPPERCASE.ktx2"
+        && matches!(i.reason, InvalidTextureFileReason::InvalidKey { .. })));
+    assert!(report.invalid.iter().any(|i| i.file_name == "bundle.zip"
+        && matches!(i.reason, InvalidTextureFileReason::UnsupportedArchive { .. })));
+    assert!(report.invalid.iter().any(|i| i.file_name == "cache.htc"
+        && matches!(i.reason, InvalidTextureFileReason::UnsupportedArchive { .. })));
+    assert!(!report.has_blocking_errors());
+
+    // Step 2: Corrupt PNG -> blocking MalformedImage -> commit rejects & preserves previous gen!
+    let corrupt_path = cfg.override_dir.join(format!("{hash_c}.png"));
+    let mut bad_crc = png_b.clone();
+    let last = bad_crc.len() - 1;
+    bad_crc[last] ^= 0xFF;
+    fs::write(&corrupt_path, &bad_crc).unwrap();
+    let staged = control
+        .stage_override_dir(&cfg.override_dir, None, false)
+        .unwrap();
+    assert!(staged.has_blocking_errors());
+    assert!(matches!(
+        control.commit_staged(staged),
+        Err(TexturePackError::ValidationRejected { count: 1, .. })
+    ));
+    assert_eq!(control.overrides_generation(), active_gen);
+    assert_eq!(control.indexed_override_count(), 2);
+    let rejected = control
+        .diagnostics()
+        .last_rejected_report
+        .expect("rejected report");
+    assert!(rejected.invalid.iter().any(|i| {
+        i.file_name == format!("{hash_c}.png")
+            && matches!(i.reason, InvalidTextureFileReason::MalformedImage { .. })
+    }));
+    fs::remove_file(&corrupt_path).unwrap();
+
+    // Step 3: Oversized dimensions in PNG IHDR (> 4096) -> blocking InvalidDimensions!
+    let oversized_path = cfg.override_dir.join(format!("{hash_d}.png"));
+    let oversized_png = make_raw_png(MAX_OVERRIDE_TEXTURE_DIM + 1, 1, 8, 6, 0, None, None, &[0]);
+    fs::write(&oversized_path, &oversized_png).unwrap();
+    let staged = control
+        .stage_override_dir(&cfg.override_dir, None, false)
+        .unwrap();
+    assert!(matches!(
+        control.commit_staged(staged),
+        Err(TexturePackError::ValidationRejected { count: 1, .. })
+    ));
+    assert_eq!(control.overrides_generation(), active_gen);
+    let rejected = control
+        .diagnostics()
+        .last_rejected_report
+        .expect("rejected report");
+    assert!(rejected.invalid.iter().any(|i| {
+        i.file_name == format!("{hash_d}.png")
+            && matches!(
+                i.reason,
+                InvalidTextureFileReason::InvalidDimensions {
+                    width,
+                    height: 1,
+                    ..
+                } if width == MAX_OVERRIDE_TEXTURE_DIM + 1
+            )
+    }));
+    fs::remove_file(&oversized_path).unwrap();
+
+    // Step 4: Symlink escaping pack root -> blocking UnsafePath; intra-pack symlink allowed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside_file = outside.path().join("secret.png");
+        fs::write(&outside_file, &png_b).unwrap();
+        let escape_link = cfg.override_dir.join(format!("{hash_c}.png"));
+        symlink(&outside_file, &escape_link).unwrap();
+        let staged = control
+            .stage_override_dir(&cfg.override_dir, None, false)
+            .unwrap();
+        assert!(matches!(
+            control.commit_staged(staged),
+            Err(TexturePackError::ValidationRejected { count: 1, .. })
+        ));
+        assert_eq!(control.overrides_generation(), active_gen);
+        let rejected = control
+            .diagnostics()
+            .last_rejected_report
+            .expect("rejected report");
+        assert!(rejected.invalid.iter().any(|i| {
+            i.file_name == format!("{hash_c}.png")
+                && matches!(i.reason, InvalidTextureFileReason::UnsafePath { .. })
+        }));
+        fs::remove_file(&escape_link).unwrap();
+
+        // Intra-pack symlink pointing to a regular file inside the pack succeeds cleanly.
+        let intra_link = cfg.override_dir.join(format!("{hash_c}.png"));
+        symlink(cfg.override_dir.join(format!("{hash_b}.png")), &intra_link).unwrap();
+        let staged = control
+            .stage_override_dir(&cfg.override_dir, None, false)
+            .unwrap();
+        let committed = control.commit_staged(staged).unwrap();
+        assert_eq!(committed.matched.len(), 3);
+        assert_ne!(control.overrides_generation(), active_gen);
+        assert!(control.diagnostics().last_rejected_report.is_none());
+    }
+    let _ = outside;
+
+    // Step 5: Directly staging an archive file fails loudly with UnsupportedArchive.
+    let archive = dir.path().join("pack.nrm");
+    fs::write(&archive, b"NRM").unwrap();
+    assert!(matches!(
+        control.stage_override_dir(&archive, None, false),
+        Err(TexturePackError::UnsupportedArchive { ref extension, .. }) if extension == "nrm"
+    ));
+}
+
+#[test]
+fn staged_reindex_cancellation_barrier_preserves_previous_generation() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = TempDir::new("staged-cancel");
+    let rom_sha = RomSha256::try_new("9".repeat(64)).unwrap();
+    let cfg = TexturePackConfig::for_rom(dir.path(), &rom_sha);
+    fs::create_dir_all(&cfg.override_dir).unwrap();
+
+    let hash_a = TextureHash::from_rgba8(2, 2, &[1u8; 16]).unwrap();
+    let hash_b = TextureHash::from_rgba8(2, 2, &[2u8; 16]).unwrap();
+    let png = encode_rgba8_png(2, 2, &[99u8; 16]).unwrap();
+    fs::write(cfg.override_dir.join(format!("{hash_a}.png")), &png).unwrap();
+
+    let control = TexturePackControl::new();
+    assert_eq!(control.configure(cfg.clone()).unwrap(), 1);
+    let initial_gen = control.overrides_generation();
+
+    // Add a second file, then pause mid-staging on a barrier and cancel from the caller.
+    fs::write(cfg.override_dir.join(format!("{hash_b}.png")), &png).unwrap();
+    let entered = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let entered_w = Arc::clone(&entered);
+    let resume_w = Arc::clone(&resume);
+    let cancel_w = Arc::clone(&cancel);
+    let override_dir = cfg.override_dir.clone();
+    let worker = thread::spawn(move || {
+        let mut paused = false;
+        TexturePackIndex::stage_dir_with_hook(
+            &override_dir,
+            None,
+            Some(&cancel_w),
+            false,
+            &mut |_| {
+                if !paused {
+                    paused = true;
+                    entered_w.wait();
+                    resume_w.wait();
+                }
+            },
+        )
+    });
+
+    entered.wait();
+    cancel.store(true, Ordering::Release);
+    resume.wait();
+
+    assert!(matches!(
+        worker.join().unwrap(),
+        Err(TexturePackError::StagingCanceled)
+    ));
+    assert_eq!(control.overrides_generation(), initial_gen);
+    assert_eq!(control.indexed_override_count(), 1);
+
+    // Even if staging finished before cancel was observed, `commit_staged_if_not_canceled`
+    // refuses the commit under `commit_lock` and keeps `initial_gen` intact.
+    let staged = control
+        .stage_override_dir(&cfg.override_dir, None, false)
+        .unwrap();
+    assert_eq!(staged.matched_count(), 2);
+    assert!(matches!(
+        control.commit_staged_if_not_canceled(staged, &cancel),
+        Err(TexturePackError::StagingCanceled)
+    ));
+    assert_eq!(control.overrides_generation(), initial_gen);
+    assert_eq!(control.indexed_override_count(), 1);
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn end_to_end_synthetic_tile_dump_override_hot_reload_malformed_conflict_palette_disable() {
+    use crate::state::{AlphaCompare, Color4, CoverageDestination, PrimColor};
+    use crate::targets::{
+        ColorTargetExtent, ColorTargetFormat, ColorTargetKey, GeometrySpanSeed, RasterVertex,
+        ResolvedFragmentBlendParams, TriangleFixture, TrianglePipelineDeviceOutcome,
+        TrianglePipelineRenderer, TriangleRasterParams, TriangleTargetExtent,
+        UninitializedTrianglePipeline,
+    };
+    use crate::{CombineParams, HeadlessBackend, PresentationMsaa, PresentationSpriteFilter};
+
+    let outcome = pollster::block_on(
+        UninitializedTrianglePipeline::new(HeadlessBackend::default()).request(),
+    )
+    .expect("request GPU pipeline");
+    let TrianglePipelineDeviceOutcome::Ready(mut pipeline) = outcome else {
+        panic!("host-gpu-tests requires an available GPU adapter");
+    };
+    let extent = TriangleTargetExtent {
+        width: 8,
+        height: 8,
+    };
+    let combine_decal_rgba = CombineParams::from_wire(0x00FF_FFFF, 0xFFFC_F279);
+    assert!(combine_decal_rgba.references_texels_in_first_cycle());
+
+    // Build a synthetic 4x4 CI4 tile with two distinct TLUT palette variants:
+    // Palette A (solid RED) and Palette B (solid BLUE), sharing identical TMEM
+    // texel index bytes in low-half TMEM.
+    let build_ci4_tmem = |tlut_rgba16: u16| -> TmemGpuProjection {
+        let mut tmem = empty_tmem();
+        let row_bytes = [0x00u8; 2]; // 4 texels * 4-bit index 0
+        for row in 0..4u32 {
+            write_tmem_row_bytes(&mut tmem, 0, 1, row, &row_bytes, true);
+        }
+        write_tmem_tlut_entry(&mut tmem, 0, tlut_rgba16);
+        tmem
+    };
+    let tmem_pal_a = build_ci4_tmem(0xF801); // RGBA16 solid RED
+    let tmem_pal_b = build_ci4_tmem(0x003F); // RGBA16 solid BLUE
+    let tile_binding = make_tile_binding(0, 1, 4, 4, 2, 0, 0, TLUT_MODE_RGBA16);
+
+    let (decoded_a, _) = decode_tmem_tile(&tmem_pal_a, tile_binding).unwrap();
+    let (decoded_b, _) = decode_tmem_tile(&tmem_pal_b, tile_binding).unwrap();
+    let hash_a = decoded_a.hash();
+    let hash_b = decoded_b.hash();
+    assert_ne!(
+        hash_a, hash_b,
+        "CI4 palette variants must produce distinct fn64 texture hashes"
+    );
+
+    let make_fixtures = |tmem: TmemGpuProjection| -> [TriangleFixture; 2] {
+        let make_tri = |verts: [([f32; 4], [f32; 2]); 3]| TriangleFixture {
+            vertices: verts.map(|(position, uv)| RasterVertex {
+                position,
+                uv,
+                color: [1.0, 1.0, 1.0, 1.0],
+            }),
+            raster_params: TriangleRasterParams {
+                resolution: [8.0, 8.0],
+                screen_scale: [1.0, 1.0],
+                screen_offset: [0.0, 0.0],
+            },
+            combine_params: combine_decal_rgba,
+            extent,
+            tmem,
+            tile_binding,
+            point_sampling: true,
+            is_rect: false,
+            sprite_filter: PresentationSpriteFilter::Off,
+            depth_compare_enabled: false,
+            depth_update_enabled: false,
+            alpha_compare_mode: AlphaCompare::None,
+            blend_color: Color4::from_wire(0),
+            env_color: Color4::from_wire(0xFFFF_FFFF),
+            prim_color: PrimColor::from_wire(0, 0xFFFF_FFFF),
+            coverage_destination: CoverageDestination::Full,
+            image_read_enabled: false,
+            force_blend: false,
+            antialias_enabled: false,
+            coverage_times_alpha: false,
+            alpha_coverage_select: false,
+            blend_params: ResolvedFragmentBlendParams::NO_OP,
+        };
+        [
+            make_tri([
+                ([0.0, 0.0, 0.5, 1.0], [0.0, 0.0]),
+                ([8.0, 0.0, 0.5, 1.0], [128.0, 0.0]),
+                ([0.0, 8.0, 0.5, 1.0], [0.0, 128.0]),
+            ]),
+            make_tri([
+                ([8.0, 0.0, 0.5, 1.0], [128.0, 0.0]),
+                ([8.0, 8.0, 0.5, 1.0], [128.0, 128.0]),
+                ([0.0, 8.0, 0.5, 1.0], [0.0, 128.0]),
+            ]),
+        ]
+    };
+
+    let fixtures_a = make_fixtures(tmem_pal_a);
+    let fixtures_b = make_fixtures(tmem_pal_b);
+
+    let read_exact_guest =
+        |pipe: &mut TrianglePipelineRenderer, draws: &[TriangleFixture]| -> Vec<u8> {
+            pipe.submit_triangles(draws)
+                .expect("exact submit")
+                .complete()
+                .expect("exact readback")
+                .color_rgba8
+        };
+
+    let read_presentation = |pipe: &mut TrianglePipelineRenderer,
+                             draws: &[TriangleFixture],
+                             pack: Option<&TexturePackControl>|
+     -> Vec<u8> {
+        let key = ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalMemoryLayout::try_new(0x10_0000)
+                .unwrap()
+                .address(0x1000)
+                .unwrap(),
+            ColorTargetExtent::try_new(8, 8).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        pipe.begin_geometry_span(key, extent, GeometrySpanSeed::Uniform([0, 0, 0, 255]));
+        let padded_bpr = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = pipe.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("f1-e2e-readback"),
+            size: u64::from(padded_bpr) * u64::from(extent.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let raster = pipe
+            .draw_presentation_resident_with_policy(
+                draws,
+                PresentationMsaa::Off,
+                pack,
+                crate::vi_scanout::pass::ReadbackPolicy::SyncDiagnostic,
+                |encoder, color| {
+                    encoder.copy_texture_to_buffer(
+                        color.as_image_copy(),
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &readback,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(padded_bpr),
+                                rows_per_image: Some(extent.height),
+                            },
+                        },
+                        color.size(),
+                    );
+                },
+            )
+            .expect("presentation draw");
+        pipe.reset_geometry_span();
+        assert_eq!(
+            raster.status,
+            crate::targets::PresentationStatusCheck::Checked(None)
+        );
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let poll_timeout = pipe.poll_timeout();
+        pipe.device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(poll_timeout),
+            })
+            .unwrap();
+        rx.recv_timeout(poll_timeout).unwrap().unwrap();
+        let mapped = slice.get_mapped_range().unwrap();
+        let mut rgba = Vec::with_capacity(8 * 8 * 4);
+        for row in 0..8usize {
+            let start = row * padded_bpr as usize;
+            rgba.extend_from_slice(&mapped[start..start + 8 * 4]);
+        }
+        drop(mapped);
+        readback.unmap();
+        rgba
+    };
+
+    let assert_all_pixels = |rgba: &[u8], expected: [u8; 4], context: &str| {
+        for px in rgba.chunks_exact(4) {
+            assert_eq!(px, &expected, "{context}");
+        }
+    };
+
+    // Baseline native guest bytes (must remain bit-identical across every phase).
+    let baseline_guest_a = read_exact_guest(&mut pipeline, &fixtures_a);
+    let baseline_guest_b = read_exact_guest(&mut pipeline, &fixtures_b);
+    assert_all_pixels(&baseline_guest_a, [255, 0, 0, 255], "baseline guest pal A");
+    assert_all_pixels(&baseline_guest_b, [0, 0, 255, 255], "baseline guest pal B");
+
+    let dir = TempDir::new("f1-e2e-lifecycle");
+    let rom_sha = RomSha256::try_new("e".repeat(64)).unwrap();
+    let mut cfg = TexturePackConfig::for_rom(dir.path(), &rom_sha);
+    cfg.dump_enabled = true;
+    let pack = TexturePackControl::new();
+    assert_eq!(pack.configure(cfg.clone()).unwrap(), 0);
+
+    // 1. DUMP: Render both palette variants -> live dump progress writes 2 distinct PNGs.
+    let dump_pres_a = read_presentation(&mut pipeline, &fixtures_a, Some(&pack));
+    let dump_pres_b = read_presentation(&mut pipeline, &fixtures_b, Some(&pack));
+    assert_all_pixels(&dump_pres_a, [255, 0, 0, 255], "dump phase pal A native");
+    assert_all_pixels(&dump_pres_b, [0, 0, 255, 255], "dump phase pal B native");
+    assert!(pack.flush_dumps(Duration::from_secs(5)));
+    let stats = pack.stats();
+    assert_eq!(stats.dumped_count, 2);
+    assert_eq!(stats.error_count, 0);
+    assert_eq!(
+        decode_png(&fs::read(cfg.dump_dir.join(format!("{hash_a}.png"))).unwrap())
+            .unwrap()
+            .hash(),
+        hash_a
+    );
+    assert_eq!(
+        decode_png(&fs::read(cfg.dump_dir.join(format!("{hash_b}.png"))).unwrap())
+            .unwrap()
+            .hash(),
+        hash_b
+    );
+    assert_eq!(read_exact_guest(&mut pipeline, &fixtures_a), baseline_guest_a);
+    assert_eq!(read_exact_guest(&mut pipeline, &fixtures_b), baseline_guest_b);
+
+    // 2. OVERRIDE: Install distinct 2x HD PNGs for both palette variants.
+    fs::create_dir_all(&cfg.override_dir).unwrap();
+    let green = [0u8, 255, 0, 255];
+    let cyan = [0u8, 255, 255, 255];
+    let magenta = [255u8, 0, 255, 255];
+    let yellow = [255u8, 255, 0, 255];
+    fs::write(
+        cfg.override_dir.join(format!("{hash_a}.png")),
+        encode_rgba8_png(8, 8, &green.repeat(64)).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        cfg.override_dir.join(format!("{hash_b}.png")),
+        encode_rgba8_png(8, 8, &cyan.repeat(64)).unwrap(),
+    )
+    .unwrap();
+    let staged = pack
+        .stage_override_dir(&cfg.override_dir, None, false)
+        .unwrap();
+    let report = pack.commit_staged(staged).unwrap();
+    assert_eq!(report.matched.len(), 2);
+    let _ = read_presentation(&mut pipeline, &fixtures_a, Some(&pack));
+    let _ = read_presentation(&mut pipeline, &fixtures_b, Some(&pack));
+    assert!(pack.wait_for_pending_overrides(Duration::from_secs(5)));
+    assert_all_pixels(
+        &read_presentation(&mut pipeline, &fixtures_a, Some(&pack)),
+        green,
+        "override v1 pal A -> green",
+    );
+    assert_all_pixels(
+        &read_presentation(&mut pipeline, &fixtures_b, Some(&pack)),
+        cyan,
+        "override v1 pal B -> cyan",
+    );
+    assert_eq!(read_exact_guest(&mut pipeline, &fixtures_a), baseline_guest_a);
+    assert_eq!(read_exact_guest(&mut pipeline, &fixtures_b), baseline_guest_b);
+
+    // 3. HOT-RELOAD: Update Palette A PNG to v2 MAGENTA and atomically swap.
+    fs::write(
+        cfg.override_dir.join(format!("{hash_a}.png")),
+        encode_rgba8_png(8, 8, &magenta.repeat(64)).unwrap(),
+    )
+    .unwrap();
+    let gen_before_reload = pack.overrides_generation();
+    let staged = pack
+        .stage_override_dir(&cfg.override_dir, None, false)
+        .unwrap();
+    pack.commit_staged(staged).unwrap();
+    let gen_v2 = pack.overrides_generation();
+    assert_ne!(gen_v2, gen_before_reload);
+    let _ = read_presentation(&mut pipeline, &fixtures_a, Some(&pack));
+    let _ = read_presentation(&mut pipeline, &fixtures_b, Some(&pack));
+    assert!(pack.wait_for_pending_overrides(Duration::from_secs(5)));
+    assert_all_pixels(
+        &read_presentation(&mut pipeline, &fixtures_a, Some(&pack)),
+        magenta,
+        "hot-reload v2 pal A -> magenta",
+    );
+    assert_all_pixels(
+        &read_presentation(&mut pipeline, &fixtures_b, Some(&pack)),
+        cyan,
+        "hot-reload v2 pal B -> cyan",
+    );
+
+    // 4. MALFORMED FILE REJECTION (previous working generation v2 preserved!).
+    fs::write(
+        cfg.override_dir.join(format!("{hash_a}.png")),
+        b"not a valid png file",
+    )
+    .unwrap();
+    let bad_staged = pack
+        .stage_override_dir(&cfg.override_dir, None, false)
+        .unwrap();
+    assert!(bad_staged.has_blocking_errors());
+    assert!(matches!(
+        pack.commit_staged(bad_staged),
+        Err(TexturePackError::ValidationRejected { count: 1, .. })
+    ));
+    assert_eq!(
+        pack.overrides_generation(),
+        gen_v2,
+        "rejected malformed reload must preserve previous generation"
+    );
+    let diag = pack.diagnostics();
+    let rejected = diag.last_rejected_report.expect("rejected diagnostics");
+    assert!(rejected.invalid.iter().any(|item| {
+        item.file_name == format!("{hash_a}.png")
+            && matches!(item.reason, InvalidTextureFileReason::MalformedImage { .. })
+    }));
+    // GPU keeps rendering the preserved v2 generation without interruption!
+    assert_all_pixels(
+        &read_presentation(&mut pipeline, &fixtures_a, Some(&pack)),
+        magenta,
+        "preserved v2 pal A stays magenta after malformed reload",
+    );
+    assert_all_pixels(
+        &read_presentation(&mut pipeline, &fixtures_b, Some(&pack)),
+        cyan,
+        "preserved v2 pal B stays cyan after malformed reload",
+    );
+    assert_eq!(read_exact_guest(&mut pipeline, &fixtures_a), baseline_guest_a);
+    assert_eq!(read_exact_guest(&mut pipeline, &fixtures_b), baseline_guest_b);
+
+    // 5. DUPLICATE / KTX2-VS-PNG CONFLICT REPORTING: Restore valid PNG and add KTX2 (YELLOW).
+    fs::write(
+        cfg.override_dir.join(format!("{hash_a}.png")),
+        encode_rgba8_png(8, 8, &magenta.repeat(64)).unwrap(),
+    )
+    .unwrap();
+    let yellow_mip0 = yellow.repeat(8 * 8);
+    let yellow_mip1 = yellow.repeat(4 * 4);
+    fs::write(
+        cfg.override_dir.join(format!("{hash_a}.ktx2")),
+        encode_ktx2_rgba8(8, 8, &[&yellow_mip0, &yellow_mip1], true).unwrap(),
+    )
+    .unwrap();
+    fs::write(cfg.override_dir.join("invalid_name.png"), b"ignored").unwrap();
+    let staged_conflict = pack
+        .stage_override_dir(&cfg.override_dir, None, false)
+        .unwrap();
+    let conflict_report = pack.commit_staged(staged_conflict).unwrap();
+    assert_eq!(conflict_report.matched.len(), 2);
+    assert_eq!(conflict_report.conflicts.len(), 1);
+    assert_eq!(conflict_report.conflicts[0].hash, hash_a);
+    assert_eq!(
+        conflict_report.conflicts[0].winner_file,
+        format!("{hash_a}.ktx2")
+    );
+    assert_eq!(
+        conflict_report.conflicts[0].shadowed_file,
+        format!("{hash_a}.png")
+    );
+    assert_eq!(conflict_report.invalid.len(), 1);
+    assert_eq!(conflict_report.invalid[0].file_name, "invalid_name.png");
+    let _ = read_presentation(&mut pipeline, &fixtures_a, Some(&pack));
+    let _ = read_presentation(&mut pipeline, &fixtures_b, Some(&pack));
+    assert!(pack.wait_for_pending_overrides(Duration::from_secs(5)));
+    assert_all_pixels(
+        &read_presentation(&mut pipeline, &fixtures_a, Some(&pack)),
+        yellow,
+        "KTX2 conflict winner pal A -> yellow",
+    );
+    assert_all_pixels(
+        &read_presentation(&mut pipeline, &fixtures_b, Some(&pack)),
+        cyan,
+        "pal B remains cyan alongside pal A KTX2 override",
+    );
+    assert_eq!(pack.diagnostics().loaded_override_count, 2);
+    assert_eq!(read_exact_guest(&mut pipeline, &fixtures_a), baseline_guest_a);
+    assert_eq!(read_exact_guest(&mut pipeline, &fixtures_b), baseline_guest_b);
+
+    // 6. DISABLE: Reverts presentation to native colors while keeping index and exact guest bytes intact.
+    pack.set_overrides_enabled(false);
+    assert_eq!(pack.indexed_override_count(), 2);
+    assert_all_pixels(
+        &read_presentation(&mut pipeline, &fixtures_a, Some(&pack)),
+        [255, 0, 0, 255],
+        "disabled pal A reverts to native red",
+    );
+    assert_all_pixels(
+        &read_presentation(&mut pipeline, &fixtures_b, Some(&pack)),
+        [0, 0, 255, 255],
+        "disabled pal B reverts to native blue",
+    );
+    assert_eq!(read_exact_guest(&mut pipeline, &fixtures_a), baseline_guest_a);
+    assert_eq!(read_exact_guest(&mut pipeline, &fixtures_b), baseline_guest_b);
+    assert_eq!(
+        tmem_pal_a.bytes,
+        build_ci4_tmem(0xF801).bytes,
+        "native TMEM bytes remain immutable"
+    );
+    assert_eq!(
+        tmem_pal_b.bytes,
+        build_ci4_tmem(0x003F).bytes,
+        "native TMEM bytes remain immutable"
+    );
+}

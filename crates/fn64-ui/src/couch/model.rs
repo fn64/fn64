@@ -413,16 +413,58 @@ pub enum VisualPreset {
 pub enum TextureAction {
     OpenFolder,
     CopyPath,
+    ChooseFolder,
+    ResetFolder,
     Reload,
+    Cancel,
+    SetOverridesEnabled(bool),
     SetDump(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureMatchedItem<'a> {
+    pub hash: &'a str,
+    pub file_name: &'a str,
+    pub format: &'a str,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureInvalidItem<'a> {
+    pub file_name: &'a str,
+    pub category: &'a str,
+    pub detail: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureConflictItem<'a> {
+    pub hash: &'a str,
+    pub winner_file: &'a str,
+    pub shadowed_file: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LocalTextures<'a> {
     pub folder: &'a str,
+    pub default_folder: bool,
     pub dumps: &'a str,
+    pub overrides_enabled: bool,
     pub indexed: Option<usize>,
+    pub loaded_on_gpu: usize,
+    pub generation: u64,
     pub dumping: bool,
+    pub dumped_count: u64,
+    pub skipped_existing_dumps: u64,
+    pub dump_errors: u64,
+    pub matched: &'a [TextureMatchedItem<'a>],
+    pub matched_total: usize,
+    pub invalid: &'a [TextureInvalidItem<'a>],
+    pub invalid_total: usize,
+    pub conflicts: &'a [TextureConflictItem<'a>],
+    pub conflicts_total: usize,
+    pub rejected_preview: bool,
+    pub drop_hovered: bool,
     pub inactive_reason: Option<&'a str>,
     pub busy: bool,
     pub message: Option<&'a str>,

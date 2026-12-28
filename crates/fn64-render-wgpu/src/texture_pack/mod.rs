@@ -15,10 +15,11 @@ mod decode_tile;
 mod dumper;
 mod ktx2_codec;
 mod png_codec;
+mod staging;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,6 +43,11 @@ pub use ktx2_codec::{
     VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM,
 };
 pub use png_codec::{decode_png, encode_rgba8_png};
+pub use staging::{
+    unsupported_archive_extension, InvalidTextureFile, InvalidTextureFileReason,
+    MatchedTextureEntry, StagedTexturePack, TextureFormatConflict, TexturePackDiagnostics,
+    TexturePackScanReport, UNSUPPORTED_ARCHIVE_EXTENSIONS,
+};
 
 use dumper::DumperMetrics;
 
@@ -97,6 +103,14 @@ pub enum TexturePackError {
     PngCodec(String),
     #[error("KTX2 codec error: {0}")]
     Ktx2Codec(String),
+    #[error("invalid texture pack directory {path}: {reason}")]
+    InvalidPackDirectory { path: PathBuf, reason: String },
+    #[error("unsupported archive .{extension} at {path} (unpack PNG/KTX2 files into a directory)")]
+    UnsupportedArchive { path: PathBuf, extension: String },
+    #[error("texture pack staging canceled")]
+    StagingCanceled,
+    #[error("texture pack validation rejected ({count} invalid file(s); e.g. {summary})")]
+    ValidationRejected { count: usize, summary: String },
     #[error("texture pack I/O error at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -518,64 +532,36 @@ pub struct TexturePackIndex {
 }
 
 impl TexturePackIndex {
-    /// Scan `override_dir` for `<32-hex-hash>.{ktx2,png}` files.
+    /// Scan `override_dir` for `<32-hex-hash>.{ktx2,png}` files, validating
+    /// headers, dimensions, paths, and format precedence.
     ///
     /// A missing directory yields an empty index (`Ok`), so games without an HD
     /// texture pack start cleanly without creating empty folders. When both
     /// `<hash>.ktx2` and `<hash>.png` exist, `.ktx2` wins deterministically.
     pub fn scan_dir(override_dir: &Path) -> Result<Self, TexturePackError> {
-        let mut entries: HashMap<TextureHash, TextureOverrideEntry> = HashMap::new();
-        let read_dir = match fs::read_dir(override_dir) {
-            Ok(rd) => rd,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self { entries });
-            }
-            Err(source) => {
-                return Err(TexturePackError::Io {
-                    path: override_dir.to_path_buf(),
-                    source,
-                });
-            }
-        };
+        Ok(Self::stage_dir(override_dir, None, None, true)?.index)
+    }
 
-        for dir_entry in read_dir {
-            let dir_entry = dir_entry.map_err(|source| TexturePackError::Io {
-                path: override_dir.to_path_buf(),
-                source,
-            })?;
-            let path = dir_entry.path();
-            let Ok(meta) = fs::metadata(&path) else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-                continue;
-            };
-            let format = match ext.to_ascii_lowercase().as_str() {
-                "png" => TextureOverrideFormat::Png,
-                "ktx2" => TextureOverrideFormat::Ktx2,
-                _ => continue,
-            };
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Ok(hash) = TextureHash::from_str(stem) else {
-                continue;
-            };
-            let replace = match entries.get(&hash) {
-                None => true,
-                Some(existing) => {
-                    existing.format == TextureOverrideFormat::Png
-                        && format == TextureOverrideFormat::Ktx2
-                }
-            };
-            if replace {
-                entries.insert(hash, TextureOverrideEntry { path, format });
-            }
-        }
-        Ok(Self { entries })
+    /// Stage and validate `override_dir` completely off-lock, returning both
+    /// the ready-to-swap index and a deterministic per-file diagnostic report.
+    pub fn stage_dir(
+        override_dir: &Path,
+        dump_dir: Option<&Path>,
+        cancel: Option<&AtomicBool>,
+        allow_missing: bool,
+    ) -> Result<StagedTexturePack, TexturePackError> {
+        staging::stage_dir_inner(override_dir, dump_dir, cancel, allow_missing, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_dir_with_hook(
+        override_dir: &Path,
+        dump_dir: Option<&Path>,
+        cancel: Option<&AtomicBool>,
+        allow_missing: bool,
+        on_entry: &mut dyn FnMut(&str),
+    ) -> Result<StagedTexturePack, TexturePackError> {
+        staging::stage_dir_inner(override_dir, dump_dir, cancel, allow_missing, Some(on_entry))
     }
 
     pub fn len(&self) -> usize {
@@ -647,6 +633,7 @@ enum CachedLoadEntry {
 struct LoaderState {
     generation: u64,
     entries: HashMap<TextureHash, CachedLoadEntry>,
+    loaded_hashes: HashSet<TextureHash>,
     in_flight: usize,
 }
 
@@ -656,6 +643,7 @@ struct LoaderShared {
     state: Mutex<LoaderState>,
     idle_cv: Condvar,
     shutdown: AtomicBool,
+    loaded_count: AtomicUsize,
     on_ready: RwLock<Option<OnOverrideReadyCallback>>,
 }
 
@@ -673,10 +661,12 @@ impl AsyncOverrideLoader {
             state: Mutex::new(LoaderState {
                 generation: 0,
                 entries: HashMap::new(),
+                loaded_hashes: HashSet::new(),
                 in_flight: 0,
             }),
             idle_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
+            loaded_count: AtomicUsize::new(0),
             on_ready: RwLock::new(on_ready),
         });
         let worker_shared = Arc::clone(&shared);
@@ -707,7 +697,13 @@ impl AsyncOverrideLoader {
         if generation > state.generation {
             state.generation = generation;
             state.entries.clear();
+            state.loaded_hashes.clear();
+            self.shared.loaded_count.store(0, Ordering::Release);
         }
+    }
+
+    fn loaded_count(&self) -> usize {
+        self.shared.loaded_count.load(Ordering::Acquire)
     }
 
     fn poll_or_request(
@@ -727,6 +723,8 @@ impl AsyncOverrideLoader {
         if generation > state.generation {
             state.generation = generation;
             state.entries.clear();
+            state.loaded_hashes.clear();
+            self.shared.loaded_count.store(0, Ordering::Release);
         }
         match state.entries.remove(&hash) {
             Some(CachedLoadEntry::Ready(image)) => return OverrideLoadStatus::Ready(image),
@@ -830,6 +828,11 @@ fn override_loader_loop(receiver: mpsc::Receiver<OverrideLoadJob>, shared: Arc<L
                         state
                             .entries
                             .insert(job.hash, CachedLoadEntry::Ready(image));
+                        if state.loaded_hashes.insert(job.hash) {
+                            shared
+                                .loaded_count
+                                .store(state.loaded_hashes.len(), Ordering::Release);
+                        }
                     }
                     Err(err) => {
                         state
@@ -882,9 +885,15 @@ struct TexturePackInner {
     indexed_count: AtomicUsize,
     overrides_generation: AtomicU64,
     dump_generation: AtomicU64,
+    /// Serializes generation commits so an atomic swap (override_dir + index +
+    /// report + generation bump) never interleaves with a concurrent commit or
+    /// cancellation check.
+    commit_lock: Mutex<()>,
     override_dir: RwLock<Option<PathBuf>>,
     dump_dir: RwLock<Option<PathBuf>>,
     index: RwLock<TexturePackIndex>,
+    active_report: RwLock<Option<TexturePackScanReport>>,
+    last_rejected_report: RwLock<Option<TexturePackScanReport>>,
     dumper: Mutex<Option<AsyncTextureDumper>>,
     dumper_metrics: RwLock<Option<Arc<DumperMetrics>>>,
     loader: Mutex<Option<AsyncOverrideLoader>>,
@@ -899,9 +908,12 @@ impl Default for TexturePackInner {
             indexed_count: AtomicUsize::new(0),
             overrides_generation: AtomicU64::new(1),
             dump_generation: AtomicU64::new(1),
+            commit_lock: Mutex::new(()),
             override_dir: RwLock::new(None),
             dump_dir: RwLock::new(None),
             index: RwLock::new(TexturePackIndex::default()),
+            active_report: RwLock::new(None),
+            last_rejected_report: RwLock::new(None),
             dumper: Mutex::new(None),
             dumper_metrics: RwLock::new(None),
             loader: Mutex::new(None),
@@ -955,8 +967,18 @@ impl TexturePackControl {
     /// Configure override and dump directories, scan available `.ktx2`/`.png`
     /// overrides, and spawn the async dumper if `config.dump_enabled` is true.
     pub fn configure(&self, config: TexturePackConfig) -> Result<usize, TexturePackError> {
-        let scanned = TexturePackIndex::scan_dir(&config.override_dir)?;
-        let count = scanned.len();
+        let staged = TexturePackIndex::stage_dir(
+            &config.override_dir,
+            Some(&config.dump_dir),
+            None,
+            true,
+        )?;
+        let count = staged.index.len();
+        let _commit_guard = self
+            .0
+            .commit_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *self
             .0
             .override_dir
@@ -971,7 +993,17 @@ impl TexturePackControl {
             .0
             .index
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = scanned;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = staged.index;
+        *self
+            .0
+            .active_report
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(staged.report);
+        *self
+            .0
+            .last_rejected_report
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.0.indexed_count.store(count, Ordering::Release);
         self.0
             .overrides_enabled
@@ -1032,26 +1064,103 @@ impl TexturePackControl {
         Ok(count)
     }
 
-    /// Re-scan the configured override directory and bump `overrides_generation`
-    /// so cached GPU overrides refresh on the next frame.
-    pub fn reload_overrides(&self) -> Result<usize, TexturePackError> {
-        let dir = self
+    /// Stage and validate `dir` completely off-lock (no active state is
+    /// modified until [`Self::commit_staged`] succeeds).
+    pub fn stage_override_dir(
+        &self,
+        dir: &Path,
+        cancel: Option<&AtomicBool>,
+        allow_missing: bool,
+    ) -> Result<StagedTexturePack, TexturePackError> {
+        let dump_dir = self
             .0
-            .override_dir
+            .dump_dir
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let Some(dir) = dir else {
-            return Ok(0);
-        };
-        let scanned = TexturePackIndex::scan_dir(&dir)?;
-        let count = scanned.len();
+        TexturePackIndex::stage_dir(dir, dump_dir.as_deref(), cancel, allow_missing)
+    }
+
+    /// Atomically swap in a validated [`StagedTexturePack`], bumping
+    /// `overrides_generation` ONLY on success.
+    ///
+    /// If `staged` contains any blocking integrity or safety failure (malformed
+    /// PNG/KTX2, invalid dimensions, oversized file, unreadable file, or unsafe
+    /// symlink escape), the previous working generation remains intact and the
+    /// rejected scan report is recorded in [`Self::diagnostics`].
+    pub fn commit_staged(
+        &self,
+        staged: StagedTexturePack,
+    ) -> Result<TexturePackScanReport, TexturePackError> {
+        self.commit_staged_inner(staged, None)
+    }
+
+    /// Atomically commit `staged` unless `cancel` is already set.
+    ///
+    /// Holding `commit_lock` closes the interleaving where a worker checks
+    /// `cancel == false`, a caller cancels and supersedes it, and the stale
+    /// worker then overwrites the active generation.
+    pub fn commit_staged_if_not_canceled(
+        &self,
+        staged: StagedTexturePack,
+        cancel: &AtomicBool,
+    ) -> Result<TexturePackScanReport, TexturePackError> {
+        self.commit_staged_inner(staged, Some(cancel))
+    }
+
+    fn commit_staged_inner(
+        &self,
+        staged: StagedTexturePack,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<TexturePackScanReport, TexturePackError> {
+        let _commit_guard = self
+            .0
+            .commit_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(TexturePackError::StagingCanceled);
+        }
+        if staged.has_blocking_errors() {
+            let count = staged.report.blocking_error_count();
+            let summary = staged
+                .report
+                .invalid
+                .iter()
+                .find(|item| item.reason.is_blocking())
+                .map(|item| format!("{}: {}", item.file_name, item.reason.detail_message()))
+                .unwrap_or_else(|| "invalid override file".into());
+            *self
+                .0
+                .last_rejected_report
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(staged.report);
+            return Err(TexturePackError::ValidationRejected { count, summary });
+        }
+
+        let count = staged.index.len();
+        let report = staged.report;
+        *self
+            .0
+            .override_dir
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report.pack_dir.clone());
         *self
             .0
             .index
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = scanned;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = staged.index;
         self.0.indexed_count.store(count, Ordering::Release);
+        *self
+            .0
+            .active_report
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report.clone());
+        *self
+            .0
+            .last_rejected_report
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let next_ov_gen = self
             .0
             .overrides_generation
@@ -1066,7 +1175,52 @@ impl TexturePackControl {
         {
             loader.sync_generation(next_ov_gen);
         }
-        Ok(count)
+        Ok(report)
+    }
+
+    /// Re-scan the configured override directory off-lock and atomically bump
+    /// `overrides_generation` ONLY on success, keeping the previous generation
+    /// intact if validation or I/O fails.
+    pub fn reload_overrides(&self) -> Result<usize, TexturePackError> {
+        let dir = self
+            .0
+            .override_dir
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(dir) = dir else {
+            return Ok(0);
+        };
+        let staged = self.stage_override_dir(&dir, None, true)?;
+        let report = self.commit_staged(staged)?;
+        Ok(report.matched.len())
+    }
+
+    /// Snapshot active pack scan diagnostics plus any last rejected scan.
+    pub fn diagnostics(&self) -> TexturePackDiagnostics {
+        let loaded_override_count = self
+            .0
+            .loader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, AsyncOverrideLoader::loaded_count);
+        TexturePackDiagnostics {
+            active_generation: self.overrides_generation(),
+            loaded_override_count,
+            active_report: self
+                .0
+                .active_report
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            last_rejected_report: self
+                .0
+                .last_rejected_report
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        }
     }
 
     pub fn set_overrides_enabled(&self, enabled: bool) {

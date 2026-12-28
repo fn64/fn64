@@ -36,7 +36,8 @@ pub use model::{
     LaunchStage, LinkQuality, LiveStats, LocalTextures, MemberGame, NativeStatus, PortOccupant,
     RoomInfo, RoomMember, RoomNotice, RoomPhase, SaveStateBindings, SaveStates,
     SaveStatesAvailability, ScaleRecovery, SlotCardState, StateSlot, TextureAction,
-    ThumbnailImage, Toast, UndoBanner, ViewFilter, VisualPreset, VisualsState,
+    TextureConflictItem, TextureInvalidItem, TextureMatchedItem, ThumbnailImage, Toast, UndoBanner,
+    ViewFilter, VisualPreset, VisualsState,
 };
 pub use save_model::{THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH};
 pub use theme::{AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};

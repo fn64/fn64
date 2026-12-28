@@ -256,6 +256,11 @@ impl CouchDock {
         self.visible() && self.ui.drawer_tab() == DrawerTab::VisualsAndMods
     }
 
+    pub fn open_visuals_tab(&mut self) {
+        self.ui.set_drawer_open(true);
+        self.ui.select_drawer_tab(DrawerTab::VisualsAndMods);
+    }
+
     pub fn visible(&self) -> bool {
         !self.suspended && self.ui.drawer_open()
     }
