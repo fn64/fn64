@@ -4,6 +4,7 @@ use super::*;
 #[cfg(test)]
 thread_local! {
     static DISABLE_STRIP_PARALLEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STRIP_PARALLEL_BAND_DRAINS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -12,6 +13,11 @@ pub(super) fn with_strip_parallel_disabled<R>(body: impl FnOnce() -> R) -> R {
     let result = body();
     DISABLE_STRIP_PARALLEL.with(|cell| cell.set(previous));
     result
+}
+
+#[cfg(test)]
+pub(super) fn strip_parallel_band_drains() -> u64 {
+    STRIP_PARALLEL_BAND_DRAINS.with(std::cell::Cell::get)
 }
 
 #[inline]
@@ -1646,11 +1652,18 @@ fn can_join_strip_segment(
             (mode, z_addr, required_rows)
         }
     };
-    let wants_depth = matches!(mode.cycle_type(), CycleType::OneCycle | CycleType::TwoCycle)
-        && (mode.depth_compare_enabled() || mode.depth_update_enabled())
-        && required_rows != Some(0);
-    if !wants_depth {
+    let mode_wants_depth =
+        matches!(mode.cycle_type(), CycleType::OneCycle | CycleType::TwoCycle)
+            && (mode.depth_compare_enabled() || mode.depth_update_enabled());
+    if !mode_wants_depth {
         return true;
+    }
+    // On thin 1-/2-cycle texrects (e.g. ulx=1, lrx=4), the stored viewport is
+    // empty (`Some(0)`) while the planned viewport `(x+1)>>2` is 1px wide, and
+    // sequential `bind_for_mode` skips depth binding. Refuse joining so the
+    // sequential path handles it identically without an unbound or mismatched Z.
+    if required_rows == Some(0) {
+        return false;
     }
     let Some(z_addr) = z_addr else {
         return false;
@@ -1901,6 +1914,8 @@ fn stage_strip_parallel_segment(
         };
         run_strip(active_bytes, active_cov, active_depth, seg_y0, seg_y1)?;
     } else {
+        #[cfg(test)]
+        STRIP_PARALLEL_BAND_DRAINS.with(|count| count.set(count.get() + 1));
         let strip_rows = if active_rows >= 80 {
             16
         } else {

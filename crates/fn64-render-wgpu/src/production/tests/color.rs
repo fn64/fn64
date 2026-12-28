@@ -5961,8 +5961,22 @@ fn strip_parallel_multi_draw_z_buffered_segment_is_bit_identical_to_sequential()
         }
     };
 
+    let drains_before_par = crate::production::color::strip_parallel_band_drains();
     let (par_color, par_cov, par_depth, par_writes) = run(false);
+    let drains_after_par = crate::production::color::strip_parallel_band_drains();
+    assert!(
+        drains_after_par > drains_before_par,
+        "strip-parallel run must execute through band_pool::drain (before={drains_before_par}, after={drains_after_par})",
+    );
+
+    let drains_before_seq = crate::production::color::strip_parallel_band_drains();
     let (seq_color, seq_cov, seq_depth, seq_writes) = run(true);
+    let drains_after_seq = crate::production::color::strip_parallel_band_drains();
+    assert_eq!(
+        drains_after_seq, drains_before_seq,
+        "sequential control must not enter strip-parallel band_pool::drain",
+    );
+
     assert_eq!(par_color, seq_color, "color bytes must be bit-identical");
     assert_eq!(par_cov, seq_cov, "coverage sidecar must be bit-identical");
     assert_eq!(par_depth, seq_depth, "depth cells must be bit-identical");
@@ -5985,4 +5999,183 @@ fn strip_parallel_multi_draw_z_buffered_segment_is_bit_identical_to_sequential()
         "scene must record clear Z + multiple Z_UPD draws, got {} distinct depths",
         distinct_depths.len(),
     );
+}
+
+#[test]
+fn thin_z_enabled_texrect_with_peers_matches_sequential_without_panic() {
+    // A thin 1-cycle texrect at ulx=1, lrx=4, uly=1, lry=4 has an empty stored
+    // viewport (`(1+3)>>2 == 1 == (4+3)>>2`, so `texrect_visible_bottom == Some(0)`)
+    // while its planned 1-cycle viewport (`(1+1)>>2 = 0 .. (4+1)>>2 = 1`) covers
+    // pixel (0, 0). Paired with either a depth-free peer or a depth-using peer at
+    // a different Z address, strip-parallel scheduling must never panic or bind
+    // the wrong Z buffer and must match sequential execution bit-for-bit.
+    const W: u32 = 32;
+    const H: u32 = 32;
+    const COLOR_ADDR: u32 = 0x2000;
+    const Z_ADDR_A: u32 = 0x2800;
+    const Z_ADDR_B: u32 = 0x3000;
+    const TEX_ADDR: u32 = 0x0200;
+    const SET_Z_IMAGE_OP: u8 = 0x3e;
+    const SET_PRIM_DEPTH_OP: u8 = 0x2e;
+    const SET_OTHER_MODE_OP: u8 = 0x2f;
+
+    let (prim_low, prim_high) =
+        crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_PRIMITIVE);
+    let prim_combine = crate::wire_words::set_combine(prim_low, prim_high);
+    let make_tri = |x0: i32, x1: i32, y0: i16, y1: i16| -> [u32; 8] {
+        crate::wire_words::EdgeWords {
+            lft: true,
+            tile: 0,
+            level: 0,
+            yl: crate::wire_words::line(y1),
+            ym: crate::wire_words::line(y1),
+            yh: crate::wire_words::line(y0),
+            xl: crate::wire_words::px(x1),
+            dxldy: 0,
+            xh: crate::wire_words::px(x0),
+            dxhdy: 0,
+            xm: crate::wire_words::px(x1),
+            dxmdy: 0,
+        }
+        .words(0, RAW_TRIANGLE_BASE_EDGE)
+    };
+    let thin_texrect = [
+        word(crate::wire_words::TEXTURE_RECTANGLE, (4 << 12) | 4),
+        (1 << 12) | 1,
+        0,
+        (0x0400 << 16) | 0x0400,
+    ];
+    let z_texrect_other = [word(SET_OTHER_MODE_OP, 0x0008_ac00), 0x0050_4234];
+    let depth_free_other = [word(SET_OTHER_MODE_OP, 0x0008_ac00), 0x0050_4200];
+
+    let build_scene = |with_z_peer: bool| -> Vec<u32> {
+        let mut words: Vec<u32> = Vec::new();
+        words.extend([word(0x2d, 0), ((W * 4) << 12) | (H * 4)]);
+        words.extend(fill_cycle_other_mode(0));
+        if with_z_peer {
+            // Clear Z_ADDR_A to near depth (0x0000) and Z_ADDR_B to far depth (0xFFFC).
+            words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (W - 1)), Z_ADDR_A]);
+            words.extend(set_fill_color(0x0000_0000));
+            words.extend(fill_rectangle(0, 0, W - 1, H - 1));
+            words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (W - 1)), Z_ADDR_B]);
+            words.extend(set_fill_color(0xfffc_fffc));
+            words.extend(fill_rectangle(0, 0, W - 1, H - 1));
+        }
+        // Clear color buffer to 0x0001.
+        words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (W - 1)), COLOR_ADDR]);
+        words.extend(set_fill_color(0x0001_0001));
+        words.extend(fill_rectangle(0, 0, W - 1, H - 1));
+        // Load texture tile 0.
+        words.extend(set_texture_image(0, 2, 8, TEX_ADDR));
+        words.extend(set_tile(0, 2, 0));
+        words.extend(set_tile_size_words(0, 7 * 4, 7 * 4));
+        words.extend(load_sync());
+        words.extend([word(LOAD_BLOCK, 0), (0 << 24) | (63 << 12) | 0x0800]);
+        // Peer draw 1: either depth-free or Z-buffered on Z_ADDR_A.
+        if with_z_peer {
+            words.extend([word(SET_Z_IMAGE_OP, 0), Z_ADDR_A]);
+            words.extend(z_texrect_other);
+            words.extend([word(SET_PRIM_DEPTH_OP, 0), (0x4000 << 16) | 0x0000]);
+        } else {
+            words.extend(depth_free_other);
+        }
+        words.extend(prim_combine);
+        words.extend(crate::wire_words::set_prim_color(0, 0, 0x00f8_00ff));
+        words.extend(make_tri(4, 28, 4, 28));
+        // Thin Z-enabled 1-cycle texrect at ulx=1, lrx=4, uly=1, lry=4 -> pixel (0, 0).
+        if with_z_peer {
+            words.extend([word(SET_Z_IMAGE_OP, 0), Z_ADDR_B]);
+        }
+        words.extend(z_texrect_other);
+        words.extend(prim_combine);
+        words.extend([word(SET_PRIM_DEPTH_OP, 0), (0x2000 << 16) | 0x0000]);
+        words.extend(crate::wire_words::set_prim_color(0, 0, 0xf800_00ff));
+        words.extend(thin_texrect);
+        // Trailing peer draw so thin texrect sits between peers too.
+        if with_z_peer {
+            words.extend([word(SET_Z_IMAGE_OP, 0), Z_ADDR_A]);
+            words.extend(z_texrect_other);
+        } else {
+            words.extend(depth_free_other);
+        }
+        words.extend(crate::wire_words::set_prim_color(0, 0, 0x0000_f8ff));
+        words.extend(make_tri(10, 24, 10, 24));
+        words
+    };
+
+    for with_z_peer in [false, true] {
+        let words = build_scene(with_z_peer);
+        let run = |disable_strip_parallel: bool| {
+            let exec = || {
+                let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+                match backend.create_inner(&fn64_render::RenderConfig {
+                    width: W,
+                    height: H,
+                    tv_type: fn64_runtime::TvType::default(),
+                }) {
+                    Ok(()) => {}
+                    Err(WgpuCreateError::NoAdapter(_)) => {
+                        backend.disable_adapterless_gpu_diagnostic();
+                    }
+                    Err(error) => panic!("unexpected create_inner error: {error}"),
+                }
+                backend.rdp_raster_session = None;
+                let (planned, source_bytes) =
+                    plan_with_deterministic_reads(&mut backend, &mut session, words.clone());
+                let read_capture = guest_read_capture(&planned, &source_bytes);
+                let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+                let submission = bound.submission();
+                let prepared = backend.execute_raw_dpc(bound).unwrap();
+                let writes = backend.staged_guest_render_target_writes(submission);
+                let committed = session
+                    .commit_guest_render_target_writes(prepared, writes.clone())
+                    .unwrap();
+                let mut fabric = admitted_fabric();
+                let token = fabric.pending_dpc_submission().unwrap().token;
+                let ready = fabric.prepare_dpc_commit(token).unwrap();
+                backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+                let registry = backend.color_targets.as_ref().unwrap();
+                let color_key = crate::targets::ColorTargetKey::try_new(
+                    fn64_render_ir::PhysicalMemoryLayout::try_new(LAYOUT_BYTES)
+                        .unwrap()
+                        .address(COLOR_ADDR)
+                        .unwrap(),
+                    crate::targets::ColorTargetExtent::try_new(W, H).unwrap(),
+                    ColorTargetFormat::Rgba16,
+                )
+                .unwrap();
+                let resident = registry
+                    .residents()
+                    .iter()
+                    .find(|r| r.key() == color_key)
+                    .expect("color target published");
+                let color_bytes = resident.device_bytes().device_bytes().to_vec();
+                let coverage_cells = resident.coverage().cells().to_vec();
+                let depth_a = registry.depth_at(Z_ADDR_A).map(|(_, d)| d.to_vec());
+                let depth_b = registry.depth_at(Z_ADDR_B).map(|(_, d)| d.to_vec());
+                (color_bytes, coverage_cells, depth_a, depth_b, writes)
+            };
+            if disable_strip_parallel {
+                crate::production::color::with_strip_parallel_disabled(exec)
+            } else {
+                exec()
+            }
+        };
+
+        let (par_color, par_cov, par_da, par_db, par_writes) = run(false);
+        let (seq_color, seq_cov, seq_da, seq_db, seq_writes) = run(true);
+        assert_eq!(par_color, seq_color, "with_z_peer={with_z_peer}: color mismatch");
+        assert_eq!(par_cov, seq_cov, "with_z_peer={with_z_peer}: coverage mismatch");
+        assert_eq!(par_da, seq_da, "with_z_peer={with_z_peer}: Z_ADDR_A mismatch");
+        assert_eq!(par_db, seq_db, "with_z_peer={with_z_peer}: Z_ADDR_B mismatch");
+        assert_eq!(par_writes, seq_writes, "with_z_peer={with_z_peer}: writes mismatch");
+        // Positive control: the thin 1x1 texrect painted pixel (0, 0) red (0xf801),
+        // proving it really executed against the planned viewport while
+        // `texrect_visible_bottom` saw an empty stored viewport.
+        assert_eq!(
+            &par_color[0..2],
+            &[0xf8, 0x01],
+            "with_z_peer={with_z_peer}: thin texrect must paint pixel (0, 0)",
+        );
+    }
 }

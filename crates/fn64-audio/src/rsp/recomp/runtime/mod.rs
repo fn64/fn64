@@ -2126,7 +2126,7 @@ impl<'a> RspMachine<'a> {
             // stay inside RDRAM without wrapping past IMEM end.
             if (mem & 3) == 0 && (dram & 3) == 0 && mem + line_len <= DMEM_SIZE && dram + line_len <= self.rdram.len() {
                 while i + 4 <= line_len {
-                    let word = u32::from_ne_bytes([
+                    let word = u32::from_le_bytes([
                         self.rdram[dram + i],
                         self.rdram[dram + i + 1],
                         self.rdram[dram + i + 2],

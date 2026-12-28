@@ -2495,6 +2495,33 @@ fn validate_gpu(
     Ok(())
 }
 
+#[derive(Default)]
+struct Fnv1a(u64);
+
+impl std::hash::Hasher for Fnv1a {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+type FastAccessMap<V> =
+    std::collections::HashMap<fn64_render_ir::ResourceAccess, V, std::hash::BuildHasherDefault<Fnv1a>>;
+
 /// Every proposed write must appear in `reported` **in the same relative
 /// order** with identical content -- no reorder, no substitution, no missing
 /// or duplicated proposed write. `BackendEffectReport` exposes no
@@ -2524,33 +2551,6 @@ fn validate_gpu(
 /// rejected becomes accepted -- a superset in journal order is admitted, an
 /// omission, a reorder, a substitution and a duplicate are each still a
 /// named error.
-#[derive(Default)]
-struct Fnv1a(u64);
-
-impl std::hash::Hasher for Fnv1a {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = if self.0 == 0 {
-            0xcbf2_9ce4_8422_2325
-        } else {
-            self.0
-        };
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        self.0 = h;
-    }
-}
-
-type FastAccessMap<V> =
-    std::collections::HashMap<fn64_render_ir::ResourceAccess, V, std::hash::BuildHasherDefault<Fnv1a>>;
-
 fn validate_backend_effects(
     reported: &[CompletedWrite],
     proposed: &[CompletedWrite],
