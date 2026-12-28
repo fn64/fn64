@@ -89,18 +89,22 @@ fn compose_direct(@builtin(global_invocation_id) id: vec3<u32>) {
     let y0 = ty & 0xffffu;
     let y1 = ty >> 16u;
     if (params.output & COLOR_32BIT) != 0u {
+        let g00 = geometry_at_f32(x0, y0);
+        let g10 = geometry_at_f32(x1, y0);
+        let g01 = geometry_at_f32(x0, y1);
+        let g11 = geometry_at_f32(x1, y1);
         let fx = f32(wx) / f32(ONE);
         let fy = f32(wy) / f32(ONE);
-        let top = mix(geometry_at_f32(x0, y0), geometry_at_f32(x1, y0), fx);
-        let bot = mix(geometry_at_f32(x0, y1), geometry_at_f32(x1, y1), fx);
+        let top = mix(g00, g10, fx);
+        let bot = mix(g01, g11, fx);
         var rgb_f = mix(top, bot, fy);
         if (params.output & 1u) != 0u {
             rgb_f = sqrt(clamp(rgb_f, vec3<f32>(0.0), vec3<f32>(1.0)));
         }
-        // Only apply sub-LSB TPDF dither when the taps actually span a gradient
-        // (avoids touching solid flat backgrounds).
-        let is_gradient = wx != 0u || wy != 0u || (params.output & 1u) != 0u;
-        if is_gradient {
+        // Apply sub-LSB TPDF dither only when bilinear taps differ or VI gamma
+        // remaps the sample, keeping uniform flat regions bit-exact.
+        let has_variation = any(g00 != g10) || any(g00 != g01) || any(g00 != g11);
+        if (has_variation && (wx != 0u || wy != 0u)) || (params.output & 1u) != 0u {
             rgb_f = clamp(rgb_f + vec3<f32>(compose_tpdf_lsb(vec2<u32>(x, y))), vec3<f32>(0.0), vec3<f32>(1.0));
         }
         textureStore(composed, vec2<u32>(x, y), vec4<f32>(rgb_f, f32(alpha) / 255.0));

@@ -2142,10 +2142,11 @@ impl WindowApp {
         match Presenter::new(Arc::clone(&window), FB_WIDTH as u32, FB_HEIGHT as u32) {
             Ok(mut px) => {
                 px.set_occluded(self.surface_occluded);
-                if let (Some(control), Some((device, queue, info))) =
+                if let (Some(control), Some((device, queue, info, downlevel))) =
                     (self.video.geometry_control.as_ref(), px.geometry_device())
                 {
-                    if !control.attach_shared_device(device, queue, info) {
+                    if !control.attach_shared_device_with_downlevel(device, queue, info, downlevel)
+                    {
                         println!(
                             "[fn64-shell] presentation geometry opened its own device first; \
                              enhanced fields will be read back"

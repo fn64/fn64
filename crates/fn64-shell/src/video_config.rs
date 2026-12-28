@@ -353,15 +353,16 @@ impl TextureFilterMode {
     }
 }
 
-/// Presentation-only 32-bit color output & sky debanding mode (`auto`, `off`, `on`).
-/// `Auto` enables 32-bit precision + debanding at 2×/4× HD while preserving
-/// authentic 16-bit VI dither at 1× native.
+/// Presentation-only 32-bit color output & sky debanding mode (`off`, `auto`, `on`).
+/// Defaults to `Off` so default HD output stays unchanged unless explicitly
+/// enabled; `Auto` enables 32-bit precision + debanding at 2×/4× HD while
+/// preserving authentic 16-bit VI dither at 1× native.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum Color32BitMode {
     #[default]
-    Auto,
     Off,
+    Auto,
     On,
 }
 
@@ -661,7 +662,7 @@ impl Default for VideoConfig {
             sprite_filter: SpriteFilter::EdgeSmooth,
             anisotropic_filtering: AnisotropicFiltering::Off,
             texture_filter: TextureFilterMode::Authentic,
-            color_32bit: Color32BitMode::Auto,
+            color_32bit: Color32BitMode::Off,
             geometry_precision: GeometryPrecision::Standard,
             msaa: MsaaMode::X4,
             anti_aliasing: AntiAliasing::Fxaa,
@@ -1835,13 +1836,29 @@ mod tests {
             AnisotropicFiltering::Off
         );
         assert_eq!(video.effective_texture_filter(), TextureFilterMode::Authentic);
-        assert_eq!(video.effective_color_32bit_mode(), Color32BitMode::Auto);
+        assert_eq!(video.effective_color_32bit_mode(), Color32BitMode::Off);
         assert_eq!(
             video.effective_geometry_precision(),
             GeometryPrecision::Standard
         );
 
-        // At 1x native, Auto 32-bit color stays Off (preserving 16-bit VI dither).
+        // Default Off keeps 32-bit color & debanding disabled even at 4x HD.
+        video.resolution_override = Some(RenderResolution::Quadruple);
+        video.staged_render_scale = 4;
+        video.apply_resolution();
+        assert!(!video.effective_color_32bit_for_geometry());
+        assert!(!video.effective_color_32bit_for_post());
+        assert!(!control.color_32bit());
+        assert!(!video.post_process_config().deband);
+
+        // Auto turns 32-bit color & debanding On at 2x/4x HD and Off at 1x native.
+        video.set_color_32bit(Color32BitMode::Auto);
+        assert!(video.effective_color_32bit_for_geometry());
+        assert!(video.effective_color_32bit_for_post());
+        assert!(control.color_32bit());
+        assert!(video.post_process_config().deband);
+
+        video.resolution_override = Some(RenderResolution::Native);
         video.staged_render_scale = 1;
         video.apply_resolution();
         assert!(!video.effective_color_32bit_for_geometry());
@@ -1849,16 +1866,9 @@ mod tests {
         assert!(!control.color_32bit());
         assert!(!video.post_process_config().deband);
 
-        // At 2x/4x HD, Auto 32-bit color turns On automatically.
+        // Explicit Off disables 32-bit color even at 4x HD; explicit On forces it at 1x.
         video.resolution_override = Some(RenderResolution::Quadruple);
         video.staged_render_scale = 4;
-        video.apply_resolution();
-        assert!(video.effective_color_32bit_for_geometry());
-        assert!(video.effective_color_32bit_for_post());
-        assert!(control.color_32bit());
-        assert!(video.post_process_config().deband);
-
-        // Explicit Off disables 32-bit color even at 4x HD; explicit On forces it at 1x.
         video.set_color_32bit(Color32BitMode::Off);
         assert!(!control.color_32bit());
         assert!(!video.post_process_config().deband);

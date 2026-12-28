@@ -377,7 +377,7 @@ pub struct Cli {
     #[arg(long, value_enum, value_name = "MODE")]
     pub texture_filter: Option<TextureFilterMode>,
 
-    /// 32-bit color output & sky debanding: `auto` (on at 2x/4x HD), `off`, or `on`.
+    /// 32-bit color output & sky debanding: `off` (default), `auto` (on at 2x/4x HD), or `on`.
     #[arg(long, value_enum, value_name = "MODE")]
     pub color_32bit: Option<Color32BitMode>,
 

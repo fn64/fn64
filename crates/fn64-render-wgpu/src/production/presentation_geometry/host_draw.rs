@@ -143,6 +143,8 @@ pub(super) fn append_triangle_draw(
     guest: TriangleTargetExtent,
     scale: u32,
     sprite_filter: PresentationSpriteFilter,
+    fidelity: PresentationFidelity,
+    max_anisotropy: u16,
     draw: &RetrievedTriangleDraw,
     tmem: TmemGpuProjection,
     tiles: Option<&DrawTiles>,
@@ -153,8 +155,8 @@ pub(super) fn append_triangle_draw(
         guest,
         scale,
         sprite_filter,
-        fidelity: PresentationFidelity::default(),
-        max_anisotropy: 1,
+        fidelity,
+        max_anisotropy,
     };
     raster.draw_single(
         out,
@@ -612,7 +614,7 @@ impl Raster {
         let max_aniso = self
             .fidelity
             .anisotropy
-            .effective_shader_taps(self.max_anisotropy);
+            .effective_shader_taps(self.max_anisotropy, self.fidelity.texture_filter);
         let tex_filter_code = self.fidelity.texture_filter as u32;
         words[14] = if tex_filter_code == 0 && max_aniso <= 1 {
             0

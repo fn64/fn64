@@ -405,6 +405,7 @@ impl GpuComposer {
         scale: u32,
         visible: std::ops::Range<u32>,
         cpu_overlay_mask: Option<&[u32]>,
+        color_32bit: bool,
         external_aux_bytes: u64,
         aux_budget_cap: u64,
     ) -> Result<PreparedCompose, ComposePoolError> {
@@ -437,7 +438,8 @@ impl GpuComposer {
         let output_flags = u32::from(tables.gamma)
             | visible.start << 1
             | visible.end << 12
-            | u32::from(has_overlay) << 23;
+            | u32::from(has_overlay) << 23
+            | u32::from(color_32bit) << 24;
         let mut params = [0u8; 16];
         params[0..4].copy_from_slice(&tables.native_width.to_le_bytes());
         params[4..8].copy_from_slice(&tables.native_height.to_le_bytes());

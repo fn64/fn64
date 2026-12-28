@@ -1284,6 +1284,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
             )
@@ -1300,6 +1301,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
             )
@@ -1329,6 +1331,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
                 false,
@@ -1354,6 +1357,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
                 false,
@@ -1417,6 +1421,7 @@ mod host_gpu_motion_tests {
                     PresentationMsaa::Off,
                     0..320,
                     None,
+                    crate::PresentationFidelity::default(),
                     0,
                     true, // force full scratch rebuild at every phase including 0 and 1!
                     false,
@@ -1490,6 +1495,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
             )
@@ -1505,6 +1511,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
             )
@@ -1530,6 +1537,7 @@ mod host_gpu_motion_tests {
                     PresentationMsaa::Off,
                     0..320,
                     None,
+                    crate::PresentationFidelity::default(),
                     0,
                     true,
                     false,
@@ -1602,6 +1610,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
             )
@@ -1617,6 +1626,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
             )
@@ -1647,6 +1657,7 @@ mod host_gpu_motion_tests {
                     PresentationMsaa::Off,
                     0..320,
                     None,
+                    crate::PresentationFidelity::default(),
                     0,
                     force_full,
                     false,
@@ -1736,6 +1747,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
             )
@@ -1777,6 +1789,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
             )
@@ -1792,6 +1805,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
             )
@@ -1816,6 +1830,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 nearly_full_retained,
                 false,
                 false,
@@ -1854,6 +1869,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
                 false,
@@ -1891,6 +1907,7 @@ mod host_gpu_motion_tests {
                     PresentationMsaa::Off,
                     0..320,
                     None,
+                    crate::PresentationFidelity::default(),
                     0,
                     false,
                     false,
@@ -1916,6 +1933,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
                 false,
@@ -1951,6 +1969,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
                 true, // force_status_reduce to exercise nonblocking ring acquisition!
@@ -1994,6 +2013,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
             )
@@ -2009,6 +2029,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
             )
@@ -2032,6 +2053,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::X4,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
                 false,
@@ -2080,6 +2102,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 0,
                 false,
                 true,
@@ -2131,6 +2154,8 @@ mod host_gpu_motion_tests {
                 guest,
                 2,
                 crate::PresentationSpriteFilter::Off,
+                crate::PresentationFidelity::default(),
+                1,
             );
         assert!(full_replay.fixtures.len() >= 2);
         let prefix_replay = crate::targets::HostReplay {
@@ -2206,6 +2231,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 retained_bytes,
                 false,
             )
@@ -2221,6 +2247,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 retained_bytes,
                 false,
             )
@@ -2242,6 +2269,7 @@ mod host_gpu_motion_tests {
                 PresentationMsaa::Off,
                 0..320,
                 None,
+                crate::PresentationFidelity::default(),
                 retained_bytes,
                 false,
                 false,
@@ -2279,5 +2307,231 @@ mod host_gpu_motion_tests {
             forced_full_bytes,
             "unmodified HLE reference endpoint MUST be bit-identical to forced-full"
         );
+    }
+
+    #[test]
+    fn motion_scratch_replay_threads_live_fidelity_matching_endpoints_without_shimmer() {
+        use crate::production::presentation_geometry::motion::{
+            build_interpolated_3d_host_replay, build_unmodified_hle_host_replay,
+        };
+        use crate::{
+            PresentationAnisotropy, PresentationFidelity, PresentationGeometryPrecision,
+            PresentationTextureFilter,
+        };
+
+        let Some((mut pipeline, mut composer)) = open_gpu_renderer() else {
+            return;
+        };
+        let script = scene_discriminating_translation_midpoint(0);
+        let (prev_sample, curr_sample, native_prev, native_curr) =
+            capture_two_hle_samples(&script, false, false);
+        let pair = plan_frame_pair(
+            Arc::clone(&prev_sample.snapshot),
+            Arc::clone(&curr_sample.snapshot),
+            &MotionGuardPolicy::v1(),
+            &mut PlannerScratch::new(),
+            &mut InterpTelemetryCounters::new(),
+        )
+        .unwrap();
+
+        let guest = TriangleTargetExtent {
+            width: 320,
+            height: 240,
+        };
+        let max_aniso = pipeline.max_anisotropy();
+        let active_fidelity = PresentationFidelity {
+            anisotropy: PresentationAnisotropy::X16,
+            texture_filter: PresentationTextureFilter::Bilinear,
+            color_32bit: true,
+            geometry_precision: PresentationGeometryPrecision::FloatVertex32BitZ,
+        };
+        let nearest_fidelity = PresentationFidelity {
+            anisotropy: PresentationAnisotropy::X16,
+            texture_filter: PresentationTextureFilter::Nearest,
+            color_32bit: false,
+            geometry_precision: PresentationGeometryPrecision::Standard,
+        };
+
+        // 1. Verify motion 3D replay encodes identical fidelity state words as
+        //    the endpoint replay (`words[0]` FULL_COLOR_PRECISION + `words[14]`
+        //    filter & anisotropy), and clamps Nearest anisotropy taps to 1.
+        let planned_mid = pair
+            .evaluate_reconstructed(
+                RationalAlpha::try_new(1, 2).unwrap(),
+                curr_sample.snapshot.overlay_rev,
+            )
+            .unwrap();
+        let ep_active = build_unmodified_hle_host_replay(
+            &curr_sample.replay_pass,
+            guest,
+            2,
+            crate::PresentationSpriteFilter::Off,
+            active_fidelity,
+            max_aniso,
+        );
+        let slot_active = build_interpolated_3d_host_replay(
+            &curr_sample.replay_pass,
+            &curr_sample.snapshot,
+            &planned_mid,
+            guest,
+            2,
+            active_fidelity,
+            max_aniso,
+        )
+        .unwrap();
+        let slot_default = build_interpolated_3d_host_replay(
+            &curr_sample.replay_pass,
+            &curr_sample.snapshot,
+            &planned_mid,
+            guest,
+            2,
+            PresentationFidelity::default(),
+            max_aniso,
+        )
+        .unwrap();
+        let slot_nearest = build_interpolated_3d_host_replay(
+            &curr_sample.replay_pass,
+            &curr_sample.snapshot,
+            &planned_mid,
+            guest,
+            2,
+            nearest_fidelity,
+            max_aniso,
+        )
+        .unwrap();
+
+        let expected_aniso = active_fidelity
+            .anisotropy
+            .effective_shader_taps(max_aniso, active_fidelity.texture_filter);
+        let expected_word14 =
+            (active_fidelity.texture_filter as u32 & 3) | ((u32::from(expected_aniso) & 63) << 2);
+        const FULL_COLOR_PRECISION_BIT: u32 = 1 << 15;
+
+        let active_draw_states = |replay: &crate::targets::HostReplay| -> Vec<(u32, u32)> {
+            replay
+                .states
+                .iter()
+                .filter(|s| (s.words[0] & 256) == 0) // non-solid 3D draws
+                .map(|s| (s.words[0] & FULL_COLOR_PRECISION_BIT, s.words[14]))
+                .collect()
+        };
+        let ep_words = active_draw_states(&ep_active);
+        let slot_words = active_draw_states(&slot_active);
+        assert!(!slot_words.is_empty());
+        assert_eq!(
+            slot_words, ep_words,
+            "interpolated 3D motion slot must carry the exact same fidelity words as the endpoint"
+        );
+        for &(c32_bit, w14) in &slot_words {
+            assert_eq!(c32_bit, FULL_COLOR_PRECISION_BIT);
+            assert_eq!(w14, expected_word14);
+        }
+        for &(c32_bit, w14) in &active_draw_states(&slot_default) {
+            assert_eq!(c32_bit, 0);
+            assert_eq!(w14, 0);
+        }
+        for &(c32_bit, w14) in &active_draw_states(&slot_nearest) {
+            assert_eq!(c32_bit, 0);
+            assert_eq!(
+                w14,
+                (PresentationTextureFilter::Nearest as u32) | (1u32 << 2),
+                "Crisp Nearest must clamp shader anisotropy taps to 1"
+            );
+        }
+
+        // 2. Render endpoints and interpolated slot on Metal with live fidelity
+        //    active (including 32-bit pooled compose & HD sampler plumbing) and
+        //    verify zero GPU validation errors and zero PollType::Wait stalls.
+        let mut motion = MotionScratchRenderer::default();
+        let waits_before = pipeline.sync_wait_count();
+        let (prev_ep, sub_p) = motion
+            .render_unmodified_hle_endpoint(
+                &mut pipeline,
+                &mut composer,
+                &prev_sample,
+                &native_prev,
+                PresentationGeometryScale::X2,
+                PresentationMsaa::Off,
+                0..320,
+                None,
+                active_fidelity,
+                0,
+                false,
+            )
+            .unwrap();
+        sub_p.retire().unwrap();
+        let (curr_ep, sub_c) = motion
+            .render_unmodified_hle_endpoint(
+                &mut pipeline,
+                &mut composer,
+                &curr_sample,
+                &native_curr,
+                PresentationGeometryScale::X2,
+                PresentationMsaa::Off,
+                0..320,
+                None,
+                active_fidelity,
+                0,
+                false,
+            )
+            .unwrap();
+        sub_c.retire().unwrap();
+
+        let mid_out = motion
+            .render_motion_slot(
+                &mut pipeline,
+                &mut composer,
+                &pair,
+                &prev_sample,
+                &curr_sample,
+                &prev_ep,
+                &curr_ep,
+                &native_curr,
+                RationalAlpha::try_new(1, 2).unwrap(),
+                curr_sample.snapshot.overlay_rev,
+                PresentationGeometryScale::X2,
+                PresentationMsaa::Off,
+                0..320,
+                None,
+                active_fidelity,
+                0,
+                true,
+                false,
+            )
+            .unwrap();
+        mid_out.submission.unwrap().retire().unwrap();
+        assert_eq!(pipeline.sync_wait_count(), waits_before);
+        assert!(pipeline.poisoned().is_none());
+
+        // Endpoint reconstruction at alpha=1 with active fidelity matches the
+        // 2x f64 oracle cleanly without alternating shimmer or corruption.
+        let end_out = motion
+            .render_motion_slot(
+                &mut pipeline,
+                &mut composer,
+                &pair,
+                &prev_sample,
+                &curr_sample,
+                &prev_ep,
+                &curr_ep,
+                &native_curr,
+                RationalAlpha::ONE,
+                curr_sample.snapshot.overlay_rev,
+                PresentationGeometryScale::X2,
+                PresentationMsaa::Off,
+                0..320,
+                None,
+                active_fidelity,
+                0,
+                true,
+                false,
+            )
+            .unwrap();
+        end_out.submission.unwrap().retire().unwrap();
+        let oracle_end = oracle_render_scaled(&script, 1.0, 2, false);
+        let end_pixels = decode_rgba8_pixels(&end_out.image.read_rgba8().unwrap());
+        oracle_end
+            .verify_candidate_against_truth(&end_pixels, script.clear_rgba)
+            .expect("fidelity-enabled motion slot at alpha=1 matches 2x f64 oracle");
     }
 }

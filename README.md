@@ -208,7 +208,10 @@ window, falling back to the normal aspect fit when 1× does not fit.
 standard brightness) and falls back to SDR otherwise. All of these are
 presentation-only and never alter guest memory or simulation state.
 A single launch accepts `--sprite-filter off|smooth|edge-smooth`,
-`--msaa off|4x`, `--anti-aliasing off|fxaa`, `--vi-deblur true|false`,
+`--anisotropic-filtering off|4x|8x|16x`,
+`--texture-filter authentic|nearest|bilinear`, `--color-32bit off|auto|on`,
+`--geometry-precision standard|high-precision`, `--msaa off|4x`,
+`--anti-aliasing off|fxaa`, `--vi-deblur true|false`,
 `--crt off|scanlines|aperture-grille`, `--integer-scale true|false`, and
 `--hdr off|auto`, or the matching keys under `[video]` in `fn64.toml`.
 `--frame-rate native|60hz|120hz` (or `[video] frame-rate`) configures the
@@ -439,7 +442,8 @@ demo-zoom-fill = false
 ```
 
 Commented-out settings are unset. The dump includes `input-overlay`,
-`render-scale`, `upscale-style`, `sprite-filter`, `msaa`, `anti-aliasing`,
+`render-scale`, `upscale-style`, `sprite-filter`, `anisotropic-filtering`,
+`texture-filter`, `color-32bit`, `geometry-precision`, `msaa`, `anti-aliasing`,
 `vi-deblur`, `crt`, `integer-scale`, `hdr`, and `frame-rate` only when set on
 the command line or in `fn64.toml`.
 Otherwise the saved video settings apply.

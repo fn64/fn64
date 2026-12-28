@@ -198,7 +198,7 @@ impl PresentPolicy {
             },
             anisotropic_filtering: crate::video_config::AnisotropicFiltering::Off,
             texture_filter: crate::video_config::TextureFilterMode::Authentic,
-            color_32bit: crate::video_config::Color32BitMode::Auto,
+            color_32bit: crate::video_config::Color32BitMode::Off,
             geometry_precision: crate::video_config::GeometryPrecision::Standard,
             msaa: crate::video_config::MsaaMode::X4,
             anti_aliasing: crate::video_config::AntiAliasing::Fxaa,

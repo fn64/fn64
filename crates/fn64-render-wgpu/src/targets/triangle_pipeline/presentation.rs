@@ -1093,6 +1093,7 @@ impl TrianglePipelineRenderer {
         replay: &HostReplay,
         clear_color: wgpu::Color,
         texture_pack: Option<&TexturePackControl>,
+        fidelity: crate::PresentationFidelity,
         force_status_reduce: bool,
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
@@ -1209,7 +1210,7 @@ impl TrianglePipelineRenderer {
                                 texture_pack,
                                 pool_key,
                                 fixture,
-                                crate::PresentationFidelity::default(),
+                                fidelity,
                                 max_aniso,
                             )
                         })

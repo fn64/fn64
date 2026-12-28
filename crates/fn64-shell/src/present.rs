@@ -266,6 +266,7 @@ pub struct Presenter {
     staged: Staged,
     weave_buffer: Option<wgpu::Buffer>,
     adapter_info: wgpu::AdapterInfo,
+    adapter_downlevel: wgpu::DownlevelCapabilities,
     /// Whether the device meets presentation geometry's requirements.
     geometry_device: bool,
     dock: Option<crate::couch_dock::CouchDock>,
@@ -592,6 +593,7 @@ impl Presenter {
             },
             backend: adapter.get_info().backend,
             adapter_info: adapter.get_info(),
+            adapter_downlevel: adapter.get_downlevel_capabilities(),
             geometry_device,
             dock: None,
             staged: Staged::Host,
@@ -911,12 +913,20 @@ impl Presenter {
 
     /// The device presentation geometry should compose on, or `None` when
     /// this adapter cannot carry it.
-    pub(crate) fn geometry_device(&self) -> Option<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo)> {
+    pub(crate) fn geometry_device(
+        &self,
+    ) -> Option<(
+        wgpu::Device,
+        wgpu::Queue,
+        wgpu::AdapterInfo,
+        wgpu::DownlevelCapabilities,
+    )> {
         self.geometry_device.then(|| {
             (
                 self.device.clone(),
                 self.queue.clone(),
                 self.adapter_info.clone(),
+                self.adapter_downlevel.clone(),
             )
         })
     }

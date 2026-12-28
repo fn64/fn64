@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use fn64_render::PresentedPostViField;
+use fn64_render::{PresentedPostViField, TriangleSource};
 
 use crate::hle::provenance::{HleReplayOp, HleReplayPass, HleViewSample};
 use crate::interpolation::cadence::RationalAlpha;
@@ -30,8 +30,9 @@ use crate::interpolation::scene::{
 use crate::targets::{HostReplay, MotionScratchSpan, TrianglePipelineError};
 use crate::texture_pack::TexturePackControl;
 use crate::{
-    PresentationComposeMode, PresentationGeometryScale, PresentationMsaa,
-    PresentationSpriteFilter, TrianglePipelineRenderer, TriangleTargetExtent,
+    PresentationComposeMode, PresentationFidelity, PresentationGeometryPrecision,
+    PresentationGeometryScale, PresentationMsaa, PresentationSpriteFilter,
+    TrianglePipelineRenderer, TriangleTargetExtent,
 };
 
 use super::detail;
@@ -349,6 +350,8 @@ pub(crate) fn build_unmodified_hle_host_replay(
     guest: TriangleTargetExtent,
     scale: u32,
     sprite_filter: PresentationSpriteFilter,
+    fidelity: PresentationFidelity,
+    max_anisotropy: u16,
 ) -> HostReplay {
     let mut out = HostReplay::default();
     for op in &pass.ops {
@@ -397,12 +400,14 @@ pub(crate) fn build_unmodified_hle_host_replay(
                 retrieved,
                 tmem,
                 tiles,
+                high_precision_vertices,
                 ..
             }
             | HleReplayOp::DrawNon3d {
                 retrieved,
                 tmem,
                 tiles,
+                high_precision_vertices,
                 ..
             } => {
                 let draw_tiles = tiles.map(|t| DrawTiles {
@@ -410,15 +415,25 @@ pub(crate) fn build_unmodified_hle_host_replay(
                     base: t.base,
                     max_level: t.max_level,
                 });
+                let vertices_override = if fidelity.geometry_precision
+                    == PresentationGeometryPrecision::FloatVertex32BitZ
+                    && retrieved.source != TriangleSource::TextureRectangle
+                {
+                    *high_precision_vertices
+                } else {
+                    None
+                };
                 append_triangle_draw(
                     &mut out,
                     guest,
                     scale,
                     sprite_filter,
+                    fidelity,
+                    max_anisotropy,
                     retrieved,
                     **tmem,
                     draw_tiles.as_ref(),
-                    None,
+                    vertices_override,
                     None,
                 );
             }
@@ -436,6 +451,8 @@ pub(crate) fn build_interpolated_3d_host_replay(
     sample: &PlannedFrameSample,
     guest: TriangleTargetExtent,
     scale: u32,
+    fidelity: PresentationFidelity,
+    max_anisotropy: u16,
 ) -> Result<HostReplay, MotionRenderRefusal> {
     if !curr_snapshot.flags.has_clear_seed
         || pass.clear_rgba.is_none()
@@ -598,6 +615,8 @@ pub(crate) fn build_interpolated_3d_host_replay(
                     guest,
                     scale,
                     PresentationSpriteFilter::Off,
+                    fidelity,
+                    max_anisotropy,
                     retrieved,
                     **tmem,
                     draw_tiles.as_ref(),
@@ -671,6 +690,8 @@ pub(crate) fn build_hud_mask_host_replay(
                     guest,
                     scale,
                     PresentationSpriteFilter::Off,
+                    PresentationFidelity::default(),
+                    1,
                     retrieved,
                     **tmem,
                     draw_tiles.as_ref(),
@@ -810,6 +831,7 @@ impl MotionScratchRenderer {
         msaa: PresentationMsaa,
         visible: std::ops::Range<u32>,
         texture_pack: Option<&TexturePackControl>,
+        fidelity: PresentationFidelity,
         retained_bank_bytes: u64,
         force_status_reduce: bool,
     ) -> Result<(Arc<GpuComposedImage>, Submission), MotionRenderError> {
@@ -844,6 +866,8 @@ impl MotionScratchRenderer {
             guest,
             scale_factor,
             PresentationSpriteFilter::Off,
+            fidelity,
+            pipeline.max_anisotropy(),
         );
         let clear_rgba = sample.replay_pass.clear_rgba.unwrap_or([0, 0, 0, 255]);
         let clear_color = wgpu::Color {
@@ -861,6 +885,7 @@ impl MotionScratchRenderer {
             scale_factor,
             visible,
             None,
+            fidelity.color_32bit,
             extra_aux,
             self.budget.aux_cap_bytes(),
         )?;
@@ -874,6 +899,7 @@ impl MotionScratchRenderer {
             &replay,
             clear_color,
             texture_pack,
+            fidelity,
             force_status_reduce,
             |encoder, color| {
                 submission = Some(composer.encode(encoder, color, &prepared));
@@ -931,6 +957,7 @@ impl MotionScratchRenderer {
         msaa: PresentationMsaa,
         visible: std::ops::Range<u32>,
         texture_pack: Option<&TexturePackControl>,
+        fidelity: PresentationFidelity,
         retained_bank_bytes: u64,
         force_full_reconstruct: bool,
         force_status_reduce: bool,
@@ -1002,6 +1029,8 @@ impl MotionScratchRenderer {
             &planned,
             guest,
             scale_factor,
+            fidelity,
+            pipeline.max_anisotropy(),
         )?;
         let hud_mask_replay = if has_hud {
             Some(build_hud_mask_host_replay(
@@ -1044,6 +1073,7 @@ impl MotionScratchRenderer {
             scale_factor,
             visible,
             None,
+            fidelity.color_32bit,
             extra_aux,
             self.budget.aux_cap_bytes(),
         )?;
@@ -1080,6 +1110,7 @@ impl MotionScratchRenderer {
             &replay_3d,
             clear_color,
             texture_pack,
+            fidelity,
             force_status_reduce,
             |encoder, color| {
                 sub_3d = Some(composer.encode(encoder, color, &prepared_3d));
@@ -1117,6 +1148,7 @@ impl MotionScratchRenderer {
                 &mask_replay,
                 wgpu::Color::TRANSPARENT,
                 None,
+                PresentationFidelity::default(),
                 force_status_reduce,
                 |encoder, mask_color| {
                     sub_hud = Some(composer.encode_protected_hud_copy(

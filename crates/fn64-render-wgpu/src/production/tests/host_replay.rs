@@ -1329,11 +1329,10 @@ fn vrcp_drifted_adjacent_skybox_triangles_have_zero_seam_at_2x_and_4x() {
     }
 }
 
-/// Core HD Visual Fidelity Trio (Pillar 1a): Texture Filter Mode
-/// (`Authentic N64 3-Point / Crisp Nearest / Smooth Bilinear`) toggles cleanly
-/// at runtime on one live backend, produces exact expected texel interpolation
-/// at the texel cell midpoint `(sf=16, tf=16)`, preserves 100% bit-identical
-/// baseline when reverted to `Authentic`, and never alters guest RDRAM.
+/// Texture filter mode (`Authentic N64 3-Point / Crisp Nearest / Smooth Bilinear`)
+/// toggles cleanly at runtime on one live backend, produces exact expected texel
+/// interpolation at the texel cell midpoint `(sf=16, tf=16)`, preserves 100%
+/// bit-identical baseline when reverted to `Authentic`, and never alters guest RDRAM.
 #[test]
 fn texture_filter_modes_toggle_at_runtime_and_preserve_authentic_3point_baseline() {
     use crate::{PresentationAnisotropy, PresentationTextureFilter};
@@ -1454,10 +1453,10 @@ fn texture_filter_modes_toggle_at_runtime_and_preserve_authentic_3point_baseline
     );
 }
 
-/// Core HD Visual Fidelity Trio (Pillar 1b): Anisotropic Filtering (`Off / 4x / 8x / 16x`)
-/// measurably sharpens a steeply angled mipmapped floor (selecting the sharper
-/// mip level via minor-axis LOD footprint instead of blurring to the coarse
-/// isotropic mip), switches live across all levels, and matches baseline when Off.
+/// Anisotropic filtering (`Off / 4x / 8x / 16x`) measurably sharpens a steeply
+/// angled mipmapped floor (selecting the sharper mip level via minor-axis LOD
+/// footprint instead of blurring to the coarse isotropic mip), switches live
+/// across all levels, and matches baseline when Off.
 #[test]
 fn anisotropic_filtering_sharpens_angled_mipmapped_floor_and_toggles_cleanly() {
     use crate::{PresentationAnisotropy, PresentationTextureFilter};
@@ -1591,9 +1590,9 @@ fn anisotropic_filtering_sharpens_angled_mipmapped_floor_and_toggles_cleanly() {
     );
 }
 
-/// Core HD Visual Fidelity Trio (Pillar 2): 32-bit color output mode eliminates
-/// 5-bit RDP blender alpha-weight stair-stepping on smooth gradients (skies,
-/// fog, translucent lighting layers) and restores exact baseline when Off.
+/// 32-bit color output mode eliminates 5-bit RDP blender alpha-weight
+/// stair-stepping on smooth gradients (skies, fog, translucent lighting layers)
+/// and restores exact baseline when Off.
 #[test]
 fn color_32bit_mode_eliminates_5bit_blend_banding_and_restores_baseline() {
     // 64x16 target at 2x HD (128x32 host pixels). Clear to black, then draw a
@@ -1676,10 +1675,10 @@ fn color_32bit_mode_eliminates_5bit_blend_banding_and_restores_baseline() {
     assert_eq!(off_2.rgba, off_1.rgba);
 }
 
-/// Core HD Visual Fidelity Trio (Pillar 1c): HD texture override sampler cache
-/// safely handles every `(Anisotropy, TextureFilter)` combination on a real
-/// `wgpu::Device` — including `Nearest + X16` (clamped safely to `1` per WebGPU
-/// validation) — with zero GPU validation errors and clean runtime switching.
+/// HD texture override sampler cache safely handles every
+/// `(Anisotropy, TextureFilter)` combination on a real `wgpu::Device` —
+/// including `Nearest + X16` (clamped safely to `1` per WebGPU validation) —
+/// with zero GPU validation errors and clean runtime switching.
 #[test]
 fn hd_texture_override_sampler_cache_handles_all_aniso_and_filter_combos_without_errors() {
     use crate::texture_pack::{TextureHash, TexturePackConfig, TexturePackControl};
@@ -1885,10 +1884,10 @@ fn hd_texture_override_sampler_cache_handles_all_aniso_and_filter_combos_without
     let _ = std::fs::remove_dir_all(&temp_root);
 }
 
-/// Core HD Visual Fidelity Trio (Pillar 3): High-Precision HLE Geometry
-/// (`Standard / Float Vertex + 32-bit Z`) preserves sub-quarter-pixel float
-/// coordinates and 32-bit Z depth ordering on the 4x HD host path while
-/// keeping guest RDRAM 100% bit-identical (zero simulation/determinism drift).
+/// High-precision HLE geometry (`Standard / Float Vertex + 32-bit Z`) preserves
+/// sub-quarter-pixel float coordinates and 32-bit Z depth ordering on the 4x HD
+/// host path while keeping guest RDRAM 100% bit-identical (zero simulation or
+/// determinism drift).
 #[test]
 fn high_precision_hle_geometry_preserves_subpixel_xy_and_32bit_z_with_zero_sim_drift() {
     use crate::hle::KnownGraphicsUcode;

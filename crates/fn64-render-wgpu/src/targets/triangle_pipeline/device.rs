@@ -50,11 +50,18 @@ fn max_anisotropy_for_downlevel(caps: wgpu::DownlevelCapabilities) -> u16 {
     }
 }
 
-fn max_anisotropy_for_shared_backend(backend: wgpu::Backend) -> u16 {
-    match backend {
-        wgpu::Backend::Metal | wgpu::Backend::Vulkan | wgpu::Backend::Dx12 => 16,
-        _ => 1,
+fn fallback_downlevel_for_shared_adapter(
+    adapter_info: &wgpu::AdapterInfo,
+) -> wgpu::DownlevelCapabilities {
+    let mut caps = wgpu::DownlevelCapabilities::default();
+    let supports_aniso = matches!(
+        adapter_info.backend,
+        wgpu::Backend::Metal | wgpu::Backend::Vulkan | wgpu::Backend::Dx12
+    ) && adapter_info.device_type != wgpu::DeviceType::Cpu;
+    if !supports_aniso {
+        caps.flags.remove(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING);
     }
+    caps
 }
 
 impl GpuDevice {
@@ -207,6 +214,19 @@ impl TrianglePipelineRenderer {
         queue: wgpu::Queue,
         adapter_info: wgpu::AdapterInfo,
     ) -> Result<Box<Self>, TrianglePipelineError> {
+        let downlevel = fallback_downlevel_for_shared_adapter(&adapter_info);
+        Self::from_shared_device_with_downlevel(device, queue, adapter_info, downlevel)
+    }
+
+    /// Like [`Self::from_shared_device`], passing the owning adapter's exact
+    /// [`wgpu::DownlevelCapabilities`] so `DownlevelFlags::ANISOTROPIC_FILTERING`
+    /// gates sampler and shader anisotropy directly.
+    pub fn from_shared_device_with_downlevel(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_info: wgpu::AdapterInfo,
+        downlevel: wgpu::DownlevelCapabilities,
+    ) -> Result<Box<Self>, TrianglePipelineError> {
         let (features, limits) = Self::shared_device_requirements();
         if !limits.check_limits(&device.limits()) {
             return Err(TrianglePipelineError::SharedDeviceLimits {
@@ -224,7 +244,7 @@ impl TrianglePipelineRenderer {
             uncaptured.record(error.to_string());
             eprintln!("wgpu uncaptured error on the shared presentation device: {error}");
         }));
-        let max_anisotropy = max_anisotropy_for_shared_backend(adapter_info.backend);
+        let max_anisotropy = max_anisotropy_for_downlevel(downlevel);
         let gpu = GpuDevice {
             device,
             queue,

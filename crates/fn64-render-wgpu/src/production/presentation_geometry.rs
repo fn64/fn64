@@ -341,7 +341,15 @@ impl PresentationAnisotropy {
     }
 
     /// Safe maximum tap count for shader-side anisotropic TMEM sampling.
-    pub const fn effective_shader_taps(self, max_supported: u16) -> u16 {
+    /// Forces single-tap sampling under `Nearest` so Crisp Nearest stays crisp.
+    pub const fn effective_shader_taps(
+        self,
+        max_supported: u16,
+        filter: PresentationTextureFilter,
+    ) -> u16 {
+        if matches!(filter, PresentationTextureFilter::Nearest) {
+            return 1;
+        }
         let max_supported = if max_supported == 0 { 1 } else { max_supported };
         let wanted = self.clamp_value();
         if wanted < max_supported {
@@ -555,6 +563,30 @@ impl PresentationGeometryControl {
         queue: wgpu::Queue,
         adapter_info: wgpu::AdapterInfo,
     ) -> bool {
+        self.attach_shared_device_inner(device, queue, adapter_info, None)
+    }
+
+    /// Like [`Self::attach_shared_device`], supplying the owning adapter's
+    /// [`wgpu::DownlevelCapabilities`] so `DownlevelFlags::ANISOTROPIC_FILTERING`
+    /// is checked directly when opening the shared pipeline.
+    #[must_use]
+    pub fn attach_shared_device_with_downlevel(
+        &self,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_info: wgpu::AdapterInfo,
+        downlevel: wgpu::DownlevelCapabilities,
+    ) -> bool {
+        self.attach_shared_device_inner(device, queue, adapter_info, Some(downlevel))
+    }
+
+    fn attach_shared_device_inner(
+        &self,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_info: wgpu::AdapterInfo,
+        downlevel: Option<wgpu::DownlevelCapabilities>,
+    ) -> bool {
         let mut slot = self
             .0
             .shared_device
@@ -567,6 +599,7 @@ impl PresentationGeometryControl {
             device,
             queue,
             adapter_info,
+            downlevel,
         });
         true
     }
@@ -1110,6 +1143,7 @@ pub(super) struct SharedDevice {
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_info: wgpu::AdapterInfo,
+    downlevel: Option<wgpu::DownlevelCapabilities>,
 }
 
 /// A presenter's device, adopted when the worker opens its pipeline. Once the
@@ -1409,12 +1443,13 @@ impl CommittedGeometry {
         let request = requested_scale(&self.control);
         let stamp = request.map(|(stamp, _)| stamp);
         if self.stamp != stamp {
-            // Preserve committed guest draw histories across live HD setting
-            // toggles (AF, texture filter, 32-bit color, MSAA, sprite filter,
-            // 2x<->4x) so the worker re-rasters the active scene immediately
-            // under the new stamp without flashing 1x native. Only clear when
-            // HD presentation turns off or starts fresh from off.
-            if self.stamp.is_none() || stamp.is_none() {
+            // Changing density (or toggling HD off/on) invalidates every seed
+            // and draw accumulated at the old density (matching `set_scale`).
+            // Preserve committed guest histories across same-scale fidelity and
+            // mode toggles so live changes re-raster without flashing 1x native.
+            let scale_changed = self.stamp.map(|s| s & STAMP_SCALE_MASK)
+                != stamp.map(|s| s & STAMP_SCALE_MASK);
+            if scale_changed {
                 self.histories.clear();
             }
             let epoch = self.control.0.invalidate_scene();
@@ -2243,15 +2278,28 @@ fn open_worker_pipeline(
         device,
         queue,
         adapter_info,
+        downlevel,
     }) = device
     {
-        return crate::TrianglePipelineRenderer::from_shared_device(device, queue, adapter_info)
-            .map_err(|error| {
-                eprintln!(
-                    "[fn64-render-wgpu] presentation geometry on the shared device failed: {error}"
-                );
-                Refusal::GpuRenderFailed
-            });
+        let opened = match downlevel {
+            Some(caps) => crate::TrianglePipelineRenderer::from_shared_device_with_downlevel(
+                device,
+                queue,
+                adapter_info,
+                caps,
+            ),
+            None => crate::TrianglePipelineRenderer::from_shared_device(
+                device,
+                queue,
+                adapter_info,
+            ),
+        };
+        return opened.map_err(|error| {
+            eprintln!(
+                "[fn64-render-wgpu] presentation geometry on the shared device failed: {error}"
+            );
+            Refusal::GpuRenderFailed
+        });
     }
     let request = crate::UninitializedTrianglePipeline::new(crate::HeadlessBackend::default());
     match pollster::block_on(request.request()) {
@@ -2419,6 +2467,7 @@ fn worker_renderer(
                     }
                 };
                 let retained_bytes = cache.allocated_bytes();
+                let fidelity = stamp_fidelity(mjob.epoch.scale);
                 let raster_started = trace::armed().then(std::time::Instant::now);
                 match motion_renderer.render_motion_slot(
                     pipeline,
@@ -2435,6 +2484,7 @@ fn worker_renderer(
                     mjob.msaa,
                     visible,
                     Some(&shared.texture_pack),
+                    fidelity,
                     retained_bytes,
                     mjob.force_full_reconstruct,
                     false,
@@ -2883,7 +2933,9 @@ mod tests {
             let expected_cap = max_supported.max(1);
             for af in [AfOff, X4, X8, X16] {
                 let want = af.clamp_value().min(expected_cap);
-                assert_eq!(af.effective_shader_taps(max_supported), want);
+                assert_eq!(af.effective_shader_taps(max_supported, Authentic), want);
+                assert_eq!(af.effective_shader_taps(max_supported, Bilinear), want);
+                assert_eq!(af.effective_shader_taps(max_supported, Nearest), 1);
                 assert_eq!(af.effective_sampler_clamp(max_supported, Authentic), want);
                 assert_eq!(af.effective_sampler_clamp(max_supported, Bilinear), want);
                 // WebGPU forbids anisotropy_clamp > 1 with Nearest filtering.

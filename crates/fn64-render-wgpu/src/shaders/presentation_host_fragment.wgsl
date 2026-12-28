@@ -230,6 +230,22 @@ fn host_sample_tmem_bilinear(raw_s: i32, raw_t: i32) -> TmemSampleResult {
         result.status = TMEM_SAMPLE_STATUS_NO_TILE_BINDING;
         return result;
     }
+    // Fail closed on unsupported formats matching `tmem_sample.wgsl` +
+    // `host_direct_texel` coverage (YUV / unknown direct formats, non-RGBA
+    // 32-bit direct tiles, and 32-bit indexed TLUT tiles).
+    if tmem_tile_binding.lut_mode == TMEM_TLUT_MODE_DISABLED {
+        if tmem_tile_binding.format == 1u
+            || tmem_tile_binding.format > 4u
+            || (tmem_tile_binding.pixel_size == TMEM_PIXEL_SIZE_BITS32
+                && tmem_tile_binding.format != TMEM_IMAGE_FORMAT_RGBA)
+        {
+            result.status = TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT;
+            return result;
+        }
+    } else if tmem_tile_binding.pixel_size == TMEM_PIXEL_SIZE_BITS32 {
+        result.status = TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT;
+        return result;
+    }
     let cell = address_texture_cell_wgsl(tmem_tile_binding, raw_s, raw_t);
     var ok00 = false;
     var ok10 = false;
@@ -239,6 +255,20 @@ fn host_sample_tmem_bilinear(raw_s: i32, raw_t: i32) -> TmemSampleResult {
     let c10 = tmem_sample_texel(tmem_tile_binding, cell.s1, cell.t0, &ok10);
     let c01 = tmem_sample_texel(tmem_tile_binding, cell.s0, cell.t1, &ok01);
     let c11 = tmem_sample_texel(tmem_tile_binding, cell.s1, cell.t1, &ok11);
+    let sf = i32(cell.sf);
+    let tf = i32(cell.tf);
+    let w00 = (TEXEL_FRACTION_SCALE - sf) * (TEXEL_FRACTION_SCALE - tf);
+    let w10 = sf * (TEXEL_FRACTION_SCALE - tf);
+    let w01 = (TEXEL_FRACTION_SCALE - sf) * tf;
+    let w11 = sf * tf;
+    if (!ok00 && w00 != 0)
+        || (!ok10 && w10 != 0)
+        || (!ok01 && w01 != 0)
+        || (!ok11 && w11 != 0)
+    {
+        result.status = TMEM_SAMPLE_STATUS_INVALID_BYTE;
+        return result;
+    }
     let fx = f32(cell.sf) / f32(TEXEL_FRACTION_SCALE);
     let fy = f32(cell.tf) / f32(TEXEL_FRACTION_SCALE);
     let top = mix(c00, c10, fx);
@@ -373,7 +403,7 @@ fn fs_host(
     let tex_fidelity = framebuffer_color_snapshot[14];
     let tex_filter = tex_fidelity & 3u;
     let raw_aniso = (tex_fidelity >> 2u) & 63u;
-    let max_aniso = select(1u, raw_aniso, raw_aniso > 1u);
+    let max_aniso = select(1u, raw_aniso, raw_aniso > 1u && tex_filter != HOST_TEX_FILTER_NEAREST);
     let is_point = (fragment_combine_params.sampling_flags & 1u) != 0u;
     let is_rect = (fragment_combine_params.sampling_flags & 2u) != 0u;
     let sprite_filter = (fragment_combine_params.sampling_flags >> 2u) & 3u;
@@ -404,7 +434,7 @@ fn fs_host(
         }
         let use_baseline = hd_texture_params.enabled != 0u
             || (tex_filter == HOST_TEX_FILTER_AUTHENTIC && max_aniso <= 1u)
-            || (is_rect && is_point && sprite_filter != 0u);
+            || (is_rect && ((flags & HOST_COPY) != 0u || (is_point && sprite_filter != 0u)));
         var sampled: TmemSampleResult;
         if use_baseline {
             sampled = host_sample(uv, color);
