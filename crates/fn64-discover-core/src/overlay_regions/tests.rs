@@ -1978,3 +1978,67 @@
         rom[0x170] ^= 1;
         assert_eq!(recover(&rom).mapped_regions, 2);
     }
+
+    #[test]
+    fn nine_word_section_recipe_record_under_size_floor_is_enumerated_and_validated() {
+        let config = SearchConfig::aki_family();
+        let mut rom = vec![0u8; 0x10_000];
+        let write_u32 = |buf: &mut [u8], off: u32, val: u32| {
+            buf[off as usize..off as usize + 4].copy_from_slice(&val.to_be_bytes());
+        };
+        let table_off = 0x2000u32;
+        // Record 0: standard >= 0x1000 nine-word section recipe.
+        let rec0: [u32; 9] = [
+            0x4000,
+            0x5000,
+            0x8010_0000,
+            0x8010_0000,
+            0x8010_0800,
+            0x8010_0800,
+            0x8010_1000,
+            0x8010_1000,
+            0x8010_1200,
+        ];
+        // Record 1: small 0x160-byte (< 0x1000) nine-word section recipe with exact
+        // section arithmetic (`data_end - load_start == rom_end - rom_start`).
+        let rec1: [u32; 9] = [
+            0x5000,
+            0x5160,
+            0x8030_0000,
+            0x8030_0000,
+            0x8030_00e0,
+            0x8030_00e0,
+            0x8030_0160,
+            0x8030_0160,
+            0x8030_0230,
+        ];
+        for (i, &w) in rec0.iter().enumerate() {
+            write_u32(&mut rom, table_off + (i as u32) * 4, w);
+        }
+        for (i, &w) in rec1.iter().enumerate() {
+            write_u32(&mut rom, table_off + 0x24 + (i as u32) * 4, w);
+        }
+
+        let tables = enumerate_family_tables(&rom, &config);
+        let found = tables
+            .iter()
+            .find(|t| t.record_stride == 0x24 && t.records.len() == 2)
+            .expect("small nine-word section recipe record must survive the 0x1000 floor");
+        assert_eq!(found.records[1].rom_start, 0x5000);
+        assert_eq!(found.records[1].rom_end, 0x5160);
+        assert_eq!(found.records[1].vram_dest, 0x8030_0000);
+
+        // Negative control: corrupting `data_end` breaks the section equation
+        // (`data_end - load_start != rom_end - rom_start`), so the 0x1000 floor
+        // must reject the small record again.
+        let mut bad = rom.clone();
+        write_u32(&mut bad, table_off + 0x24 + 6 * 4, 0x8030_0164);
+        write_u32(&mut bad, table_off + 0x24 + 7 * 4, 0x8030_0164);
+        let bad_tables = enumerate_family_tables(&bad, &config);
+        assert!(
+            !bad_tables
+                .iter()
+                .any(|t| t.records.iter().any(|r| r.vram_dest == 0x8030_0000)),
+            "mismatched section layout must not waive min_region_len"
+        );
+    }

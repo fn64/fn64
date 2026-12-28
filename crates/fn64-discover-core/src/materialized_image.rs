@@ -103,6 +103,10 @@ pub enum MaterializedImageErrorV1 {
     BootCapture {
         reason: String,
     },
+    #[error("overlay BSS self-materialization evaluator failed: {reason}")]
+    OverlayBssSelfMaterialize {
+        reason: String,
+    },
     #[error("{field} value {value} exceeds u32")]
     FieldExceedsU32 {
         field: &'static str,
@@ -432,6 +436,96 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
             return Ok(MaterializedImageEvaluationV1 {
                 receipt,
                 bytes: materialized.bytes,
+                source_backing_evidence: materialized.backing_evidence,
+            });
+        }
+        MaterializationEvaluatorV1::OverlayBssSelfMaterializeV1 {
+            load_start,
+            data_end,
+            bss_start,
+            bss_end,
+            entry_pc,
+            transfer_pc,
+            output_va_start,
+            output_va_end,
+            cache_leaf_vas,
+        } => {
+            if source.rom_space != RomAddressSpace::Physical
+                || source_cursor != 0
+                || materialized.bytes.is_empty()
+            {
+                return Err(MaterializedImageErrorV1::OverlayBssSelfMaterialize {
+                    reason: format!(
+                        "overlay BSS self-materialization requires physical rom_space, cursor=0, and non-empty bytes (got {:?} cursor={:#x} len={})",
+                        source.rom_space,
+                        source.cursor,
+                        materialized.bytes.len()
+                    ),
+                });
+            }
+            let output_bytes =
+                crate::evaluated_overlay::self_materialize_bss::evaluate_overlay_bss_self_materialize_v1(
+                    rom,
+                    &materialized.bytes,
+                    crate::evaluated_overlay::self_materialize_bss::OverlayBssSelfMaterializeParams {
+                        load_start: *load_start,
+                        data_end: *data_end,
+                        bss_start: *bss_start,
+                        bss_end: *bss_end,
+                        entry_pc: *entry_pc,
+                        transfer_pc: *transfer_pc,
+                        output_va_start: *output_va_start,
+                        output_va_end: *output_va_end,
+                        cache_leaf_vas,
+                    },
+                )
+                .map_err(|reason| MaterializedImageErrorV1::OverlayBssSelfMaterialize { reason })?;
+            let max_output = limits
+                .max_stream_output_bytes
+                .min(limits.max_aggregate_output_bytes);
+            if output_bytes.len() > max_output {
+                return Err(MaterializedImageErrorV1::SourceExtentLimitExceeded {
+                    bytes: output_bytes.len(),
+                    limit: max_output,
+                });
+            }
+            let source_len = narrow("overlay BSS source length", materialized.bytes.len())?;
+            let output_len = narrow("overlay BSS output length", output_bytes.len())?;
+            let source_sha256 = sha256(&materialized.bytes);
+            let output_sha256 = sha256(&output_bytes);
+            let source_range = MaterializedByteRangeV1 {
+                start: 0,
+                end: source_len,
+            };
+            let output_range = MaterializedByteRangeV1 {
+                start: 0,
+                end: output_len,
+            };
+            let stream = MaterializedImageStreamV1 {
+                source_range,
+                encoded_range: source_range,
+                output_range,
+                declared_output_len: output_len,
+                source_sha256: source_sha256.clone(),
+                output_sha256: output_sha256.clone(),
+            };
+            let trailing_suffix = MaterializedImageSuffixV1 {
+                offset: source_len,
+                len: 0,
+                sha256: sha256(&[]),
+            };
+            let receipt = EvaluatedImageReceiptV1 {
+                evaluator: evaluator.clone(),
+                source: source.clone(),
+                source_sha256,
+                output_len,
+                output_sha256,
+                streams: vec![stream],
+                trailing_suffix,
+            };
+            return Ok(MaterializedImageEvaluationV1 {
+                receipt,
+                bytes: output_bytes,
                 source_backing_evidence: materialized.backing_evidence,
             });
         }

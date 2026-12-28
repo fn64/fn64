@@ -96,7 +96,7 @@ pub enum RecognizedIpl3 {
 }
 
 impl RecognizedIpl3 {
-    fn from_build(build: Ipl3Build) -> Option<Self> {
+    pub fn from_build(build: Ipl3Build) -> Option<Self> {
         match build {
             Ipl3Build::Cic6102Or7101 => Some(Self::Cic6102Or7101),
             Ipl3Build::Cic6103Or7103 => Some(Self::Cic6103Or7103),
@@ -108,7 +108,7 @@ impl RecognizedIpl3 {
         }
     }
 
-    fn load_delta(self) -> u32 {
+    pub fn load_delta(self) -> u32 {
         match self {
             Self::Cic6102Or7101 | Self::Cic6105Or7105 | Self::Cic7102 | Self::Cic6101 => 0,
             Self::Cic6103Or7103 => 0x10_0000,

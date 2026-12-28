@@ -4288,11 +4288,20 @@ fn execute_boot_capture_run_isolated(
         boot_executed_max_pa,
     };
 
-    // Seed `derive_boot_authority_roots` from the ROM header entry point when it
-    // falls inside the proven boot span, or `boot_va_start` for synthetic/non-standard
-    // boot headers whose entry point lies outside the truncated copy.
-    let boot_entry_for_roots = if boot_va_span.contains(rom.header.entry_point) {
-        rom.header.entry_point
+    // Seed `derive_boot_authority_roots` from the IPL3-adjusted hardware entry
+    // point (handling CIC-6103/6106 load deltas) when it falls inside the
+    // proven boot span, or `boot_va_start` for synthetic/non-standard boot
+    // headers whose entry point lies outside the truncated copy.
+    let load_delta =
+        crate::banks::RecognizedIpl3::from_build(fn64_runtime::Ipl3Build::identify(&rom.bytes))
+            .map_or(0, crate::banks::RecognizedIpl3::load_delta);
+    let adjusted_entry = rom
+        .header
+        .entry_point
+        .checked_sub(load_delta)
+        .unwrap_or(rom.header.entry_point);
+    let boot_entry_for_roots = if boot_va_span.contains(adjusted_entry) {
+        adjusted_entry
     } else {
         boot_va_start
     };

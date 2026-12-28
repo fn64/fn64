@@ -669,6 +669,34 @@ pub(super) fn capture_preparation_score(
     })
 }
 
+fn resolve_resident_bank_name_for_build(
+    header_entry_point: u32,
+    build: fn64_runtime::Ipl3Build,
+    physical: &[PhysicalBank],
+) -> String {
+    let load_delta = fn64_discover::banks::RecognizedIpl3::from_build(build)
+        .map_or(0, fn64_discover::banks::RecognizedIpl3::load_delta);
+    let entry_point = header_entry_point
+        .checked_sub(load_delta)
+        .unwrap_or(header_entry_point);
+    physical
+        .iter()
+        .find(|bank| entry_point >= bank.va_start && entry_point < bank.va_end)
+        .map(|bank| bank.bank.clone())
+        .unwrap_or_else(|| physical[0].bank.clone())
+}
+
+fn resolve_resident_bank_name(
+    rom: &fn64_discover::NormalizedRom,
+    physical: &[PhysicalBank],
+) -> String {
+    resolve_resident_bank_name_for_build(
+        rom.header.entry_point,
+        fn64_runtime::Ipl3Build::identify(&rom.bytes),
+        physical,
+    )
+}
+
 fn prepare_rom_recompile(
     rom: &fn64_discover::NormalizedRom,
     outcome: fn64_discover::DiscoveryOutcome,
@@ -837,15 +865,10 @@ fn prepare_rom_recompile(
             }
         }
     }
-    // The resident bank is the one containing the ROM entry point; generation
-    // topology needs it named, and a generic ROM cannot assume "boot".
-    let resident = physical
-        .iter()
-        .find(|bank| {
-            rom.header.entry_point >= bank.va_start && rom.header.entry_point < bank.va_end
-        })
-        .map(|bank| bank.bank.clone())
-        .unwrap_or_else(|| physical[0].bank.clone());
+    // The resident bank is the one containing the IPL3-adjusted hardware entry
+    // point (handling CIC-6103/6106 load deltas); generation topology needs it
+    // named, and a generic ROM cannot assume "boot".
+    let resident = resolve_resident_bank_name(rom, &physical);
 
     let captured_count = admitted_capture_banks.len();
     let total_bank_count = physical.len() + captured_count;
@@ -978,17 +1001,21 @@ fn prepare_rom_recompile(
     let has_catalog_capture_banks =
         requires_catalog_capture && !admitted_capture_banks.is_empty();
     let compose_start = std::time::Instant::now();
+    let mut overlay_evaluated = Vec::new();
     let (composed, overlay_text, overlay_recovery_secs, overlay_recovery_reused) =
         if let (Some(recovery), true) = (overlay_recovery.as_deref(), has_overlay_banks) {
-            compose_catalog_bound_overlay_snapshots(
-                rom,
-                &facts,
-                &physical,
-                &inputs,
-                recovery,
-                &admitted_capture_banks,
-                has_catalog_capture_banks,
-            )?
+            let (composed, text, secs, reused, admitted_bss) =
+                compose_catalog_bound_overlay_snapshots(
+                    rom,
+                    &mut facts,
+                    &physical,
+                    &inputs,
+                    recovery,
+                    &admitted_capture_banks,
+                    has_catalog_capture_banks,
+                )?;
+            overlay_evaluated = admitted_bss;
+            (composed, text, secs, reused)
         } else if !pi_recipes.is_empty() && has_overlay_banks {
             compose_catalog_bound_boot_pi_dma_snapshots(
                 rom,
@@ -1019,6 +1046,7 @@ fn prepare_rom_recompile(
             .map_err(|error| format!("composing snapshot banks: {error}"))?;
             (composed, TextExtents::new(), 0.0, false)
         };
+    inputs.extend(overlay_evaluated.iter().map(|stage| stage.input()));
     let composition_closure_secs =
         (compose_start.elapsed().as_secs_f64() - overlay_recovery_secs).max(0.0);
     let board = scoreboard(composed.snapshots());
@@ -1321,13 +1349,22 @@ fn compose_catalog_bound_boot_pi_dma_snapshots(
 
 fn compose_catalog_bound_overlay_snapshots(
     rom: &fn64_discover::NormalizedRom,
-    facts: &FactDb,
+    facts: &mut FactDb,
     physical: &[PhysicalBank],
     inputs: &[MaterializedBankInput<'_>],
     recovery: &OverlayRecovery,
     captured_banks: &[BootCaptureBankV1],
     mut use_guarded_catalog_for_captures: bool,
-) -> Result<(ValidatedComposedSnapshotsV2, TextExtents, f64, bool), String> {
+) -> Result<
+    (
+        ValidatedComposedSnapshotsV2,
+        TextExtents,
+        f64,
+        bool,
+        Vec<fn64_discover::evaluated_overlay::EvaluatedOverlayV1>,
+    ),
+    String,
+> {
     let overlay_recovery_secs = 0.0;
     let overlay_recovery_reused = true;
     let overlay_banks: Vec<&PhysicalBank> = physical
@@ -1456,6 +1493,31 @@ fn compose_catalog_bound_overlay_snapshots(
         matched_recipes.push(recipe.clone());
     }
 
+    let evaluated_bss = if source == GateOverlayRecipeSource::AdmittedSectionRecipes {
+        let overlay_recipe_pairs: Vec<(&str, &OverlayLoadRecipeV1)> = overlay_banks
+            .iter()
+            .zip(matched_recipes.iter())
+            .map(|(bank, recipe)| (bank.bank.as_str(), recipe))
+            .collect();
+        fn64_discover::evaluated_overlay::admit_overlay_bss_self_materialized_overlays_v1(
+            rom,
+            facts,
+            &overlay_recipe_pairs,
+        )?
+    } else {
+        Vec::new()
+    };
+    let mut all_inputs: Vec<MaterializedBankInput<'_>> = inputs
+        .iter()
+        .map(|input| MaterializedBankInput {
+            bank: input.bank,
+            va_start: input.va_start,
+            bytes: input.bytes,
+            seed_roots: input.seed_roots,
+        })
+        .collect();
+    all_inputs.extend(evaluated_bss.iter().map(|stage| stage.input()));
+
     let dense_pack = build_dense_aot_pack_v1(rom, &dense_inputs)
         .map_err(|error| format!("building dense AOT pack: {error:?}"))?;
     // The identity domain is a content-hashing salt, not game-specific logic
@@ -1464,15 +1526,17 @@ fn compose_catalog_bound_overlay_snapshots(
     // generation identity, the same role `gate_wm2000_recompile`'s WM-specific
     // constant plays for its one hardcoded game.
     let catalog_fixed_point = if use_guarded_catalog_for_captures {
-        let topology = build_generation_topology_with_boot_captures_v1(
-            rom,
-            &dense_pack,
-            BOOT_BANK,
-            ROM_RECOMPILE_RESIDENT_TAIL_IDENTITY_DOMAIN_V1,
-            &matched_recipes,
-            captured_banks,
-        )
-        .map_err(|error| format!("building generation topology: {error}"))?;
+        let topology =
+            fn64_discover::generation_topology::build_generation_topology_with_evaluated_overlays_v1(
+                rom,
+                &dense_pack,
+                BOOT_BANK,
+                ROM_RECOMPILE_RESIDENT_TAIL_IDENTITY_DOMAIN_V1,
+                &matched_recipes,
+                captured_banks,
+                &evaluated_bss,
+            )
+            .map_err(|error| format!("building generation topology: {error}"))?;
         let generation_catalog = build_backed_dense_generation_catalog_with_boot_captures_v1(
             rom,
             &dense_pack,
@@ -1483,7 +1547,7 @@ fn compose_catalog_bound_overlay_snapshots(
         compose_catalog_bound_direct_transfer_fixed_point_with_boot_captures_v1(
             rom,
             facts,
-            inputs,
+            &all_inputs,
             &dense_pack,
             &topology,
             &generation_catalog,
@@ -1492,14 +1556,17 @@ fn compose_catalog_bound_overlay_snapshots(
         )
         .map_err(|error| format!("composing catalog-bound overlay transfer closure: {error:?}"))?
     } else {
-        let topology = build_generation_topology_v1(
-            rom,
-            &dense_pack,
-            BOOT_BANK,
-            ROM_RECOMPILE_RESIDENT_TAIL_IDENTITY_DOMAIN_V1,
-            &matched_recipes,
-        )
-        .map_err(|error| format!("building generation topology: {error}"))?;
+        let topology =
+            fn64_discover::generation_topology::build_generation_topology_with_evaluated_overlays_v1(
+                rom,
+                &dense_pack,
+                BOOT_BANK,
+                ROM_RECOMPILE_RESIDENT_TAIL_IDENTITY_DOMAIN_V1,
+                &matched_recipes,
+                &[],
+                &evaluated_bss,
+            )
+            .map_err(|error| format!("building generation topology: {error}"))?;
         for captured in captured_banks {
             if let Some(conflict) =
                 topology.resident_span_conflict_v1(captured.va_start, captured.va_end)
@@ -1513,7 +1580,7 @@ fn compose_catalog_bound_overlay_snapshots(
         compose_catalog_bound_direct_transfer_fixed_point_v1(
             rom,
             facts,
-            inputs,
+            &all_inputs,
             &dense_pack,
             &topology,
             &generation_catalog,
@@ -1526,6 +1593,7 @@ fn compose_catalog_bound_overlay_snapshots(
         text,
         overlay_recovery_secs,
         overlay_recovery_reused,
+        evaluated_bss,
     ))
 }
 
@@ -6365,6 +6433,53 @@ mod tests {
         assert!(
             alias_err.contains("ResidentAliasConflict"),
             "expected ResidentAliasConflict for promoted KUSEG resident boot alias, got: {alias_err}"
+        );
+    }
+
+    #[test]
+    fn resident_bank_resolution_applies_cic6103_and_cic6106_load_delta() {
+        let physical = vec![
+            PhysicalBank {
+                bank: BOOT_BANK.to_owned(),
+                rom_start: 0x1000,
+                rom_end: 0x1000 + 0x9_b140,
+                va_start: 0x8000_0400,
+                va_end: 0x8009_b540,
+            },
+            PhysicalBank {
+                bank: "recovered_overlay_1".to_owned(),
+                rom_start: 0x7_ec10,
+                rom_end: 0xb_1b40,
+                va_start: 0x800f_61a0,
+                va_end: 0x8012_90d0,
+            },
+        ];
+        // Without CIC-6103 load_delta, raw header 0x8010_0400 falls in recovered_overlay_1.
+        assert_eq!(
+            resolve_resident_bank_name_for_build(
+                0x8010_0400,
+                fn64_runtime::Ipl3Build::Cic6102Or7101,
+                &physical,
+            ),
+            "recovered_overlay_1"
+        );
+        // CIC-6103 shifts entry by -0x10_0000 -> 0x8000_0400 inside trimmed `boot`.
+        assert_eq!(
+            resolve_resident_bank_name_for_build(
+                0x8010_0400,
+                fn64_runtime::Ipl3Build::Cic6103Or7103,
+                &physical,
+            ),
+            BOOT_BANK
+        );
+        // CIC-6106 shifts entry by -0x20_0000 -> 0x8000_0400 inside trimmed `boot`.
+        assert_eq!(
+            resolve_resident_bank_name_for_build(
+                0x8020_0400,
+                fn64_runtime::Ipl3Build::Cic6106Or7106,
+                &physical,
+            ),
+            BOOT_BANK
         );
     }
 }

@@ -2582,6 +2582,38 @@ shadowed entries rederive their CFG in the decoded generation rather than
 falling off the cold bank boundary. Guarded cross-generation calls skip any
 alternative in which the target address is a branch or jump delay slot.
 
+#### Self-materializing overlay `.bss` code in Stage A
+
+A physical nine-word section-recipe overlay (including compact overlays below
+`SearchConfig::min_region_len` whose nine aligned fields satisfy the exact
+section equations `load_start == text_start < text_end == data_start <= data_end
+== bss_start <= bss_end` with `data_end - load_start == rom_end - rom_start`)
+may also admit self-materialized `.bss` routines via
+`MaterializationEvaluatorV1::OverlayBssSelfMaterializeV1`
+(`crates/fn64-discover-core/src/evaluated_overlay/self_materialize_bss.rs`).
+When the overlay's `.text` contains an exhaustive constant `jalr` or direct
+`jal` targeting `[bss_start, bss_end)`, the evaluator runs two isolated guest
+executions from `text_start` to `transfer_pc` with contrasting uninitialized
+register and outside-overlay RDRAM fills (`0x00` vs `0x5a`), enforcing via
+read/write observers that every guest read stays inside `[load_start, bss_end)`
+or a disjoint scratch stack, every guest write stays inside `[bss_start,
+bss_end)` or the scratch stack, every intermediate `jal` targets a resident
+`boot` function re-verified against `rom` by `is_cache_maintenance_leaf`
+(clobbering caller-saved registers with the contrast fill on return), and any
+store in `transfer_pc`'s delay slot is strictly disjoint from `[load_start,
+bss_end)`. Both runs must produce identical target VA, written-byte coverage,
+and `.bss` bytes, and the extracted `[output_va_start, output_va_end)` slice
+must decode cleanly via `cfg_blocks_decode_cleanly`. The materialized image is
+admitted through `GenerationTopologyV1` and
+`BackedPrecompiledGenerationCatalogV1` as a live-SHA-256-verified
+`CatalogGenerationRoleV1::EvaluatedOverlay` strictly inside its caller
+overlay's `.bss` span (disjoint from resident `boot`, captures, and all overlay
+`.text` extents), with guarded call admission bound to `(caller, caller_digest,
+transfer_pc, output_va_start)`. Resident bank resolution in
+`gate_rom_recompile` and `boot_capture` applies `RecognizedIpl3::load_delta` to
+`rom.header.entry_point` so CIC-6103/6106 ROMs resolve `"boot"` rather than an
+overlay covering the unshifted header address.
+
 #### Transfers into memory that holds no code
 
 The cold and boot-capture Stage A gates can compile a direct jump, call or

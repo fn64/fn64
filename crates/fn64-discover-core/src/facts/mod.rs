@@ -205,6 +205,23 @@ pub enum MaterializationEvaluatorV1 {
     /// Exact byte copy of a physical ROM interval `[rom_start, rom_end)` (`cursor == 0`).
     #[serde(rename = "raw_physical_rom_copy_v1")]
     RawPhysicalRomCopyV1,
+    /// Pure, two-run register-fill-independent deterministic execution of a
+    /// physical ROM overlay `[load_start, data_end)` with zeroed
+    /// `[bss_start, bss_end)` from `entry_pc` to `transfer_pc`, extracting
+    /// self-materialized executable code `[output_va_start, output_va_end)`
+    /// strictly inside `[bss_start, bss_end)`.
+    #[serde(rename = "overlay_bss_self_materialize_v1")]
+    OverlayBssSelfMaterializeV1 {
+        load_start: u32,
+        data_end: u32,
+        bss_start: u32,
+        bss_end: u32,
+        entry_pc: u32,
+        transfer_pc: u32,
+        output_va_start: u32,
+        output_va_end: u32,
+        cache_leaf_vas: Vec<u32>,
+    },
     /// Deterministic two-run guest-CPU boot capture under `instruction_budget`,
     /// extracting `[physical_start, physical_start + byte_len)` for
     /// `generation` from RDRAM.
@@ -323,20 +340,49 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
 
     let mut hasher = Sha256::new();
     hasher.update(b"fn64.evaluated-image-receipt.v1\0");
-    match receipt.evaluator {
+    match &receipt.evaluator {
         MaterializationEvaluatorV1::HeaderedRawDeflateSequenceV1 { stream_count } => {
             hasher.update([1]);
-            hash_u32(&mut hasher, stream_count);
+            hash_u32(&mut hasher, *stream_count);
         }
         MaterializationEvaluatorV1::HeaderedRawDeflate1173SequenceV1 { stream_count } => {
             hasher.update([2]);
-            hash_u32(&mut hasher, stream_count);
+            hash_u32(&mut hasher, *stream_count);
         }
         MaterializationEvaluatorV1::RncMethod1V1 => {
             hasher.update([9]);
         }
         MaterializationEvaluatorV1::RawPhysicalRomCopyV1 => {
             hasher.update([12]);
+        }
+        MaterializationEvaluatorV1::OverlayBssSelfMaterializeV1 {
+            load_start,
+            data_end,
+            bss_start,
+            bss_end,
+            entry_pc,
+            transfer_pc,
+            output_va_start,
+            output_va_end,
+            cache_leaf_vas,
+        } => {
+            hasher.update([13]);
+            for &word in &[
+                *load_start,
+                *data_end,
+                *bss_start,
+                *bss_end,
+                *entry_pc,
+                *transfer_pc,
+                *output_va_start,
+                *output_va_end,
+                u32::try_from(cache_leaf_vas.len()).unwrap_or(u32::MAX),
+            ] {
+                hash_u32(&mut hasher, word);
+            }
+            for &va in cache_leaf_vas {
+                hash_u32(&mut hasher, va);
+            }
         }
         MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
             instruction_budget,
@@ -356,11 +402,11 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
                 (crate::boot_capture::RspLaunchPolicyV1::AsyncGraphicsV1, 0) => 10,
                 (crate::boot_capture::RspLaunchPolicyV1::AsyncGraphicsV1, _) => 11,
             }]);
-            hash_u32(&mut hasher, instruction_budget);
-            hash_u32(&mut hasher, physical_start);
-            hash_u32(&mut hasher, byte_len);
-            if generation != 0 {
-                hash_u32(&mut hasher, generation);
+            hash_u32(&mut hasher, *instruction_budget);
+            hash_u32(&mut hasher, *physical_start);
+            hash_u32(&mut hasher, *byte_len);
+            if *generation != 0 {
+                hash_u32(&mut hasher, *generation);
             }
         }
         MaterializationEvaluatorV1::DeterministicBootCaptureV2 {
@@ -383,10 +429,10 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
             }
             hasher.update([rsp_launch_policy.identity_tag()]);
             hasher.update([input_schedule.identity_tag()]);
-            hash_u32(&mut hasher, instruction_budget);
-            hash_u32(&mut hasher, physical_start);
-            hash_u32(&mut hasher, byte_len);
-            hash_u32(&mut hasher, generation);
+            hash_u32(&mut hasher, *instruction_budget);
+            hash_u32(&mut hasher, *physical_start);
+            hash_u32(&mut hasher, *byte_len);
+            hash_u32(&mut hasher, *generation);
         }
     }
     hasher.update([match receipt.source.rom_space {

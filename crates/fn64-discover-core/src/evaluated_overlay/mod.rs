@@ -1,6 +1,6 @@
 //! Bounded evaluated-overlay admission for Stage A.
 //!
-//! Three clean-room mechanisms share the same [`EvaluatedOverlayV1`] output and
+//! Four clean-room mechanisms share the same [`EvaluatedOverlayV1`] output and
 //! guarded generation-catalog path:
 //! - [`paired_section`]: IPL3 interval initializer joined to a captured o32
 //!   two-stream raw-DEFLATE descriptor loader.
@@ -10,16 +10,21 @@
 //! - [`rnc1_loader`]: selector-driven `boot` PI-DMA + blocking `osRecvMesg` +
 //!   `RNC\x01` format-checked compressed overlay loader verified against a
 //!   bounded guest-decoder execution probe and clean-room RNC method 1 decoder.
+//! - [`self_materialize_bss`]: pure two-run fill-independent deterministic
+//!   evaluation of a physical section-recipe overlay that materializes
+//!   executable code into its own `.bss` and invokes it after cache maintenance.
 
 mod captured_pi_dma;
 mod paired_section;
 mod rnc1_loader;
+pub(crate) mod self_materialize_bss;
 
 use crate::boot_capture::BootCaptureBankV1;
 use crate::materialized_image::MaterializedImageEvaluationV1;
 use crate::{FactDb, NormalizedRom};
 
 pub use rnc1_loader::{admit_boot_rnc1_evaluated_overlays_v1, BootRnc1AdmissionV1};
+pub use self_materialize_bss::admit_overlay_bss_self_materialized_overlays_v1;
 
 pub fn admit_evaluated_overlays_v1(
     rom: &NormalizedRom,

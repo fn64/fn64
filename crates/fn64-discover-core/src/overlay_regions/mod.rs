@@ -279,13 +279,8 @@ impl CandidateTable {
 /// 0x1000 floor -- so the search dropped it, and the destination
 /// `0x80281b0c` inside its declared allocation had nowhere to land. That was
 /// the ROM's last `unsupported` destination.
-fn record_valid(
-    rec: &CandidateRecord,
-    rom_len: u32,
-    config: &SearchConfig,
-    rom_bytes: &[u8],
-) -> bool {
-    let structurally_valid = rec.rom_start >= config.min_rom_offset
+fn record_structurally_valid(rec: &CandidateRecord, rom_len: u32, config: &SearchConfig) -> bool {
+    rec.rom_start >= config.min_rom_offset
         && rec.rom_end > rec.rom_start
         && rec.rom_end <= rom_len
         && rec.rom_start.is_multiple_of(4)
@@ -297,14 +292,69 @@ fn record_valid(
             .vram_dest
             .checked_add(rec.byte_len())
             .is_some_and(|vram_end| vram_end <= config.vram_hi)
-        && rec.vram_dest.is_multiple_of(4);
-    structurally_valid
+        && rec.vram_dest.is_multiple_of(4)
+}
+
+fn record_valid(
+    rec: &CandidateRecord,
+    rom_len: u32,
+    config: &SearchConfig,
+    rom_bytes: &[u8],
+) -> bool {
+    record_structurally_valid(rec, rom_len, config)
         && (rec.byte_len() >= config.min_region_len
             || image_declares_its_own_length(
                 rom_bytes,
                 RomOffset::new(rec.rom_start),
                 rec.byte_len(),
             ))
+}
+
+/// Whether the descriptor at `tuple_offset` carries a complete nine-word
+/// libultra section layout (`[rom_start, rom_end, load_start, text_start,
+/// text_end, data_start, data_end, bss_start, bss_end]`) whose independent
+/// section equations match `record.byte_len()` exactly (`data_end - load_start
+/// == rom_end - rom_start`, `load_start == text_start < text_end == data_start
+/// <= data_end == bss_start <= bss_end <= vram_hi`, all 4-byte aligned).
+///
+/// Mirrors `overlay_recipe::parse_overlay_load_recipes_v1`: like
+/// [`image_declares_its_own_length`], this can only exempt a self-consistent
+/// small section-recipe overlay from the heuristic `min_region_len` floor
+/// while downstream `delta_vote` / CFG corroboration still decides admission.
+fn descriptor_declares_section_layout(
+    rom_bytes: &[u8],
+    tuple_offset: u32,
+    record: &CandidateRecord,
+    config: &SearchConfig,
+) -> bool {
+    const MIN_SECTION_OVERLAY_BYTES: u32 = 0x40;
+    if record.byte_len() < MIN_SECTION_OVERLAY_BYTES {
+        return false;
+    }
+    let mut fields = [0u32; 9];
+    for (idx, field) in fields.iter_mut().enumerate() {
+        let Some(off) = tuple_offset.checked_add((idx as u32) * 4) else {
+            return false;
+        };
+        let Some(word) = read_u32_be(rom_bytes, off as usize) else {
+            return false;
+        };
+        if !word.is_multiple_of(4) {
+            return false;
+        }
+        *field = word;
+    }
+    let [rom_start, rom_end, load_start, text_start, text_end, data_start, data_end, bss_start, bss_end] =
+        fields;
+    (rom_start, rom_end, load_start) == (record.rom_start, record.rom_end, record.vram_dest)
+        && load_start == text_start
+        && text_start < text_end
+        && text_end == data_start
+        && data_start <= data_end
+        && data_end == bss_start
+        && bss_start <= bss_end
+        && bss_end <= config.vram_hi
+        && data_end.checked_sub(load_start) == Some(record.byte_len())
 }
 
 /// Whether the image at `rom_start` opens with a header declaring exactly
@@ -478,7 +528,17 @@ fn parse_valid_layout_record(
         vram_dest,
     };
     let record = normalize_record_destination(raw, destination_field)?;
-    if !record_valid(&record, rom_len, config, rom_bytes) {
+    let is_section_tuple = layout.rel_rom_start == 0
+        && layout.rel_rom_end == 4
+        && layout.rel_vram_dest == 8
+        && layout.rel_vram_end_bound.is_none()
+        && layout.source_end_field == SourceEndSemantics::ExclusiveEnd
+        && destination_field == DestinationFieldSemantics::Start;
+    if !record_valid(&record, rom_len, config, rom_bytes)
+        && !(is_section_tuple
+            && record_structurally_valid(&record, rom_len, config)
+            && descriptor_declares_section_layout(rom_bytes, tuple_offset, &record, config))
+    {
         return None;
     }
     if let Some(rel_vram_end) = layout.rel_vram_end_bound {

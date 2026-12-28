@@ -660,16 +660,29 @@ pub fn build_generation_topology_with_evaluated_overlays_v1(
                 .and_then(|len| bank.physical_start.checked_add(len))
                 .is_some_and(|cap_end| span.end <= bank.physical_start || cap_end <= span.start)
         });
+        let caller_overlay_ok = overlays.iter().zip(recipes).any(|(caller, caller_recipe)| {
+            caller.name == stage.caller
+                && caller.loaded_sha256 == stage.caller_digest
+                && stage.start >= caller_recipe.bss_start
+                && stage.bss_end <= caller_recipe.bss_end
+                && (stage.bss_end <= caller_recipe.text_start
+                    || stage.start >= caller_recipe.text_end)
+        }) && overlays.iter().all(|other| {
+            direct_mapped_physical_span(other.load_start, other.load_end)
+                .is_some_and(|other_text| span.end <= other_text.start || other_text.end <= span.start)
+        });
         let caller_ok = if stage.caller == resident_bank {
-            resident.loaded_sha256 == stage.caller_digest && captures_disjoint
-        } else {
+            overlays.is_empty() && resident.loaded_sha256 == stage.caller_digest && captures_disjoint
+        } else if caller_overlay_ok {
             captures_disjoint
+        } else {
+            overlays.is_empty()
+                && captures_disjoint
                 && captured_banks.iter().any(|caller| {
                     caller.bank == stage.caller && caller.bytes_sha256 == stage.caller_digest
                 })
         };
         if !caller_ok
-            || !overlays.is_empty()
             || crate::materialized_image::rederive_materialized_image_v1(
                 rom,
                 &crate::FactDb::new(),
@@ -1114,6 +1127,9 @@ fn topology_matches_dense_and_catalog(
         if !topology.evaluated.is_empty() {
             let physical = match generation.role {
                 CatalogGenerationRoleV1::EvaluatedOverlay => generation.image_start & 0x1fff_ffff,
+                CatalogGenerationRoleV1::Overlay | CatalogGenerationRoleV1::ResidentTail => {
+                    generation.invalidation_start & 0x1fff_ffff
+                }
                 CatalogGenerationRoleV1::BootCapture => {
                     let Some(bank) = captured_banks
                         .iter()
@@ -1127,7 +1143,6 @@ fn topology_matches_dense_and_catalog(
                     }
                     bank.physical_start
                 }
-                _ => return false,
             };
             let Some(backing) = catalog
                 .backings
@@ -1527,12 +1542,48 @@ fn verify_catalog_bound_exact_transfer_prevalidated_v1(
         .ok_or(CatalogBoundExactTransferErrorV1::MissingDelayWord)?;
     let control = u32::from_be_bytes(control.try_into().unwrap());
     let delay = u32::from_be_bytes(delay.try_into().unwrap());
-    if !direct_transfer_matches(control, request.source_pc, &request) {
-        return Err(CatalogBoundExactTransferErrorV1::TransferEncodingMismatch);
-    }
-    for (pc, word) in [(request.source_pc, control), (request.source_pc + 4, delay)] {
-        if instruction_may_write_memory(decode(word)) {
-            return Err(CatalogBoundExactTransferErrorV1::ControlOrDelayMayWriteMemory { pc });
+    let is_overlay_self_materialize_call = targets_evaluated
+        && source.role == CatalogGenerationRoleV1::Overlay
+        && request.kind == ExactTransferKindV1::Call
+        && topology.evaluated.iter().any(|stage| {
+            stage.caller == source.materialized_bank
+                && stage.caller_digest == source.image_sha256
+                && matches!(
+                    stage.image.receipt().evaluator,
+                    crate::facts::MaterializationEvaluatorV1::OverlayBssSelfMaterializeV1 {
+                        transfer_pc,
+                        output_va_start,
+                        ..
+                    } if transfer_pc == request.source_pc && output_va_start == request.target_pc
+                )
+        });
+    if is_overlay_self_materialize_call {
+        let control_ok = direct_transfer_matches(control, request.source_pc, &request)
+            || matches!(decode(control), Instruction::Jalr { rd: 31, .. });
+        if !control_ok {
+            return Err(CatalogBoundExactTransferErrorV1::TransferEncodingMismatch);
+        }
+        let decoded_delay = decode(delay);
+        if decoded_delay.is_prohibited_in_delay_slot()
+            || matches!(
+                decoded_delay,
+                Instruction::Unknown { .. }
+                    | Instruction::ReservedCop0 { .. }
+                    | Instruction::ReservedCop1 { .. }
+            )
+        {
+            return Err(CatalogBoundExactTransferErrorV1::ControlOrDelayMayWriteMemory {
+                pc: request.source_pc + 4,
+            });
+        }
+    } else {
+        if !direct_transfer_matches(control, request.source_pc, &request) {
+            return Err(CatalogBoundExactTransferErrorV1::TransferEncodingMismatch);
+        }
+        for (pc, word) in [(request.source_pc, control), (request.source_pc + 4, delay)] {
+            if instruction_may_write_memory(decode(word)) {
+                return Err(CatalogBoundExactTransferErrorV1::ControlOrDelayMayWriteMemory { pc });
+            }
         }
     }
 
@@ -1559,7 +1610,20 @@ fn verify_catalog_bound_exact_transfer_prevalidated_v1(
             {
                 continue;
             }
-            if source.role != CatalogGenerationRoleV1::BootCapture
+            let role_ok = match source.role {
+                CatalogGenerationRoleV1::BootCapture => true,
+                CatalogGenerationRoleV1::Overlay => matches!(
+                    stage.image.receipt().evaluator,
+                    crate::facts::MaterializationEvaluatorV1::OverlayBssSelfMaterializeV1 {
+                        transfer_pc,
+                        output_va_start,
+                        ..
+                    } if transfer_pc == request.source_pc && output_va_start == request.target_pc
+                ),
+                CatalogGenerationRoleV1::ResidentTail
+                | CatalogGenerationRoleV1::EvaluatedOverlay => false,
+            };
+            if !role_ok
                 || stage.caller != source.materialized_bank
                 || stage.caller_digest != source.image_sha256
                 || request.kind != ExactTransferKindV1::Call

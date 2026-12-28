@@ -19,7 +19,7 @@ use crate::generation_topology::{
 #[cfg(test)]
 use crate::generation_topology::validate_catalog_bound_exact_transfer_context_v1;
 use crate::materialized_image::MaterializedBackingSpanCacheV1;
-use crate::owner_proof::exact_authority_direct_call;
+use crate::owner_proof::{exact_authority_direct_call, exhaustive_authority_call_site};
 use crate::snapshot::{
     compose_materialized_banks_catalog_bound_cached_v1, MaterializedBankInput, ProgramSnapshotV1,
     SnapshotError, ValidatedComposedSnapshotsV2,
@@ -398,6 +398,36 @@ fn multiply_owned_authority_direct_transfers(
                     kind,
                     target_pc,
                 });
+            }
+        }
+        if !topology.evaluated.is_empty() {
+            for block in &bank.authority_closure.cfg.blocks {
+                let BlockTerminator::ResolvedIndirect {
+                    targets,
+                    via_call: true,
+                } = &block.terminator
+                else {
+                    continue;
+                };
+                let Some(source_pc) = exhaustive_authority_call_site(&bank.authority_closure, block)
+                else {
+                    continue;
+                };
+                for &target_pc in targets {
+                    if !(bank.input.va_start <= target_pc && target_pc < bank.input.va_end)
+                        && topology
+                            .evaluated
+                            .iter()
+                            .any(|e| e.start <= target_pc && target_pc < e.bss_end)
+                    {
+                        requests.insert(ExactTransferRequestV1 {
+                            source_bank: bank.input.bank.clone(),
+                            source_pc,
+                            kind: ExactTransferKindV1::Call,
+                            target_pc,
+                        });
+                    }
+                }
             }
         }
     }
