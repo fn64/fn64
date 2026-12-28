@@ -218,13 +218,8 @@ fn dropped_roms_emit_commands_and_other_files_are_refused() {
     assert!(game_frame(&mut ui, &game()).commands.is_empty());
     ui.select_drawer_tab(DrawerTab::VisualsAndMods);
     game_frame(&mut ui, &game());
-    assert!(ui.file_dropped(PathBuf::from("/x/pack.zip")));
-    assert_eq!(
-        game_frame(&mut ui, &game()).commands,
-        [CouchCommand::TexturePackDropped(PathBuf::from(
-            "/x/pack.zip"
-        ))]
-    );
+    assert!(!ui.file_dropped(PathBuf::from("/x/pack.zip")));
+    assert!(game_frame(&mut ui, &game()).commands.is_empty());
 }
 
 #[test]
@@ -310,6 +305,90 @@ fn chat_sends_on_enter_and_only_inside_a_room() {
 }
 
 #[test]
+fn drawer_visuals_label_fill_without_a_camera_profile() {
+    let mut ui = CouchUi::new();
+    ui.select_drawer_tab(DrawerTab::VisualsAndMods);
+    let frame = game_frame(&mut ui, &game());
+    assert!(label(&frame, "Fill").is_some());
+    assert!(label(&frame, "16:9").is_none());
+}
+
+#[test]
+fn drawer_visuals_actions_and_disabled_reasons() {
+    use crate::couch::{LocalTextures, TextureAction, VisualPreset, VisualsState};
+    let mut ui = CouchUi::new();
+    ui.select_drawer_tab(DrawerTab::VisualsAndMods);
+    let mut snapshot = GameSnapshot {
+        visuals: VisualsState {
+            vsync: true,
+            vsync_locked: Some("FIFO requires V-Sync."),
+            camera: Some("21:9 camera active"),
+            ..Default::default()
+        },
+        motion: Some("120 Hz target · native motion"),
+        fps: Some(119.5),
+        textures: Some(LocalTextures {
+            folder: "/folder",
+            dumps: "/folder/dumps",
+            indexed: Some(2),
+            dumping: false,
+            inactive_reason: Some("Replay inactive"),
+            busy: false,
+            message: None,
+        }),
+        can_restore: true,
+        preset_message: Some("Changed overscan"),
+        export: ExportStatus::Unavailable {
+            reason: "No app packager",
+        },
+        ..game()
+    };
+    let frame = game_frame(&mut ui, &snapshot);
+    for name in [
+        "120 Hz target · native motion",
+        "FIFO requires V-Sync.",
+        "21:9 camera active",
+        "2 indexed overrides",
+        "Replay inactive",
+        "Dumps in /folder/dumps",
+        "Changed overscan",
+    ] {
+        assert!(label(&frame, name).is_some(), "{name}");
+    }
+    assert!(label(&frame, "Fill").is_none());
+    click(&mut ui, &frame, "V-Sync");
+    assert!(game_frame(&mut ui, &snapshot).commands.is_empty());
+    for (text, command) in [
+        (
+            "Original",
+            CouchCommand::ApplyPreset(VisualPreset::Original),
+        ),
+        ("Crisp HD", CouchCommand::ApplyPreset(VisualPreset::CrispHd)),
+        ("CRT", CouchCommand::ApplyPreset(VisualPreset::Crt)),
+        ("Restore", CouchCommand::RestorePreset),
+        (
+            "Open Texture Folder",
+            CouchCommand::Texture(TextureAction::OpenFolder),
+        ),
+        ("Copy Path", CouchCommand::Texture(TextureAction::CopyPath)),
+        ("Reload", CouchCommand::Texture(TextureAction::Reload)),
+        (
+            "Dump textures",
+            CouchCommand::Texture(TextureAction::SetDump(true)),
+        ),
+    ] {
+        click(&mut ui, &frame, text);
+        assert_eq!(game_frame(&mut ui, &snapshot).commands, [command], "{text}");
+    }
+    snapshot.textures.as_mut().unwrap().busy = true;
+    let frame = game_frame(&mut ui, &snapshot);
+    click(&mut ui, &frame, "Reload");
+    assert!(game_frame(&mut ui, &snapshot).commands.is_empty());
+    ui.select_drawer_tab(DrawerTab::Export);
+    assert!(label(&game_frame(&mut ui, &snapshot), "No app packager").is_some());
+}
+
+#[test]
 fn visuals_and_export_controls_emit_commands() {
     let mut ui = CouchUi::new();
     ui.select_drawer_tab(DrawerTab::VisualsAndMods);
@@ -320,15 +399,14 @@ fn visuals_and_export_controls_emit_commands() {
             CouchCommand::SetResolution(crate::couch::InternalResolution::Double),
         ),
         (
-            "16:9",
-            CouchCommand::SetAspect(crate::couch::GameAspect::SixteenNine),
+            "Fill",
+            CouchCommand::SetAspect(crate::couch::GameAspect::Fill),
         ),
         (
-            "CRT Scanlines",
+            "Scanlines",
             CouchCommand::SetFilter(crate::couch::ViewFilter::CrtScanlines),
         ),
         ("V-Sync", CouchCommand::SetVsync(true)),
-        ("Add Pack...", CouchCommand::AddTexturePackDialog),
     ] {
         click(&mut ui, &frame, text);
         assert_eq!(game_frame(&mut ui, &game()).commands, [expected]);

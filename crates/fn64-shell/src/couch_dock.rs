@@ -34,6 +34,8 @@ const STATS_REFRESH: Duration = Duration::from_millis(250);
 /// Host facts the drawer shows that the dock does not own.
 pub struct DockHost<'a> {
     pub video: &'a VideoConfig,
+    pub presets: &'a crate::video_config::PresetHistory,
+    pub textures: Option<fn64_ui::couch::LocalTextures<'a>>,
     pub port_mask: u8,
     pub save_chip: Option<&'a str>,
     pub engine: EngineMode,
@@ -250,6 +252,10 @@ impl CouchDock {
         }
     }
 
+    pub fn showing_visuals(&self) -> bool {
+        self.visible() && self.ui.drawer_tab() == DrawerTab::VisualsAndMods
+    }
+
     pub fn visible(&self) -> bool {
         !self.suspended && self.ui.drawer_open()
     }
@@ -419,6 +425,11 @@ impl CouchDock {
             host.actual_scale.max(1),
             host.scale_fallback,
         );
+        let motion = self.showing_visuals().then(|| {
+            host.video
+                .frame_rate_compatibility()
+                .motion_readout(host.video.effective_frame_rate().presentation())
+        });
         let snapshot = GameSnapshot {
             save_states: Some(SaveStates {
                 availability,
@@ -446,9 +457,13 @@ impl CouchDock {
             automatic_native: host.automatic_native,
             in_match: host.in_match,
             visuals: visuals(host.video),
-            frame_rate: Some(crate::overlay::frame_rate_to_ui(
-                host.video.effective_frame_rate(),
-            )),
+            motion: motion.as_deref(),
+            preset_message: host.presets.message.as_deref(),
+            can_restore: host.presets.can_restore(),
+            textures: host.textures,
+            export: fn64_ui::couch::ExportStatus::Unavailable {
+                reason: "This build has no standalone app packager.",
+            },
             live_stats: Some(live_stats),
             ..GameSnapshot::default()
         };
@@ -500,20 +515,27 @@ fn visuals(video: &VideoConfig) -> VisualsState {
             RenderResolution::Double => InternalResolution::Double,
             RenderResolution::Quadruple => InternalResolution::Quadruple,
         },
-        aspect: if video.frame_shape() == FrameShape::Original {
+        aspect: if video.frame_shape() == FrameShape::Stretch {
+            GameAspect::Fill
+        } else {
             GameAspect::FourThree
-        } else {
-            GameAspect::SixteenNine
         },
-        filter: if video.effective_crt() != CrtMode::Off {
-            ViewFilter::CrtScanlines
-        } else if video.display_filter == DisplayFilter::Smooth {
-            ViewFilter::N64Blur
-        } else {
-            ViewFilter::Clean
+        camera: match video.frame_shape() {
+            FrameShape::Widescreen => Some("16:9 camera active"),
+            FrameShape::Ultrawide => Some("21:9 camera active"),
+            FrameShape::Original if crate::widescreen::profile_id().is_some() => {
+                Some("4:3 camera active")
+            }
+            _ => None,
         },
-        // The presenter only configures FIFO surfaces.
+        filter: match video.effective_crt() {
+            CrtMode::ApertureGrille => ViewFilter::ApertureGrille,
+            CrtMode::Scanlines => ViewFilter::CrtScanlines,
+            CrtMode::Off if video.display_filter == DisplayFilter::Smooth => ViewFilter::N64Blur,
+            CrtMode::Off => ViewFilter::Clean,
+        },
         vsync: true,
+        vsync_locked: Some("The window uses FIFO, so V-Sync stays on."),
     }
 }
 
@@ -521,6 +543,7 @@ fn visuals(video: &VideoConfig) -> VisualsState {
 pub fn apply_filter(video: &mut VideoConfig, filter: ViewFilter) {
     let (display, crt) = match filter {
         ViewFilter::Clean => (DisplayFilter::Sharp, CrtMode::Off),
+        ViewFilter::ApertureGrille => (DisplayFilter::Sharp, CrtMode::ApertureGrille),
         ViewFilter::CrtScanlines => (DisplayFilter::Sharp, CrtMode::Scanlines),
         ViewFilter::N64Blur => (DisplayFilter::Smooth, CrtMode::Off),
     };
@@ -668,10 +691,34 @@ mod tests {
     }
 
     #[test]
+    fn drawer_visuals_use_field_aspect_and_fixed_fifo() {
+        let mut video = VideoConfig {
+            zoom_fill: true,
+            frame_rate_override: Some(crate::video_config::FrameRateTarget::Hz120),
+            ..Default::default()
+        };
+        let state = visuals(&video);
+        assert_eq!(state.aspect, GameAspect::Fill);
+        assert_eq!(state.camera, None);
+        assert!(state.vsync && state.vsync_locked.unwrap().contains("FIFO"));
+        assert_eq!(
+            video
+                .frame_rate_compatibility()
+                .motion_readout(video.effective_frame_rate().presentation()),
+            "120 Hz target · native motion"
+        );
+        video.field_camera = crate::video_config::CameraAspect::Ultrawide;
+        assert_eq!(visuals(&video).camera, Some("21:9 camera active"));
+        video.field_camera = crate::video_config::CameraAspect::Widescreen;
+        assert_eq!(visuals(&video).camera, Some("16:9 camera active"));
+    }
+
+    #[test]
     fn every_drawer_filter_reads_back_as_chosen() {
         let mut video = VideoConfig::default();
         for filter in [
             ViewFilter::CrtScanlines,
+            ViewFilter::ApertureGrille,
             ViewFilter::N64Blur,
             ViewFilter::Clean,
         ] {
@@ -887,6 +934,8 @@ mod tests {
         let video = VideoConfig::default();
         let host = DockHost {
             video: &video,
+            presets: &Default::default(),
+            textures: None,
             port_mask: 0x01,
             save_chip: Some("EEPROM 4K"),
             engine: EngineMode::InstantPlay,

@@ -1580,3 +1580,41 @@ fn live_runtime_frame_rate_switch_resets_interpolation_history_cleanly() {
     }
     assert_eq!(control.stats().history_resets, resets_before + 3);
 }
+
+#[test]
+fn drawer_visuals_motion_requires_active_pose_interpolation() {
+    let target = FrameRateTarget::Hz120;
+    let observed = ObservedLogicCadence::try_new(30);
+    let scene = SceneTransformPipeline::Hle3d {
+        active_3d_matrices: NonZeroU32::new(2).unwrap(),
+        cpu_skinned_churn: VertexChurnPercent::ZERO,
+        framebuffer_feedback: false,
+        correspondence_unstable: false,
+    };
+    for pipeline in [
+        scene,
+        SceneTransformPipeline::NoneObserved,
+        SceneTransformPipeline::HlePure2d,
+    ] {
+        let inactive = FrameRateCompatibility::classify(
+            target,
+            observed,
+            pipeline,
+            SubframeInterpolationState::Inactive,
+        );
+        assert_eq!(
+            inactive.motion_readout(target),
+            "120 Hz target · native motion"
+        );
+    }
+    let active = FrameRateCompatibility::classify(
+        target,
+        observed,
+        scene,
+        SubframeInterpolationState::Active,
+    );
+    assert_eq!(
+        active.motion_readout(target),
+        "120 Hz target · interpolated from 30 Hz"
+    );
+}

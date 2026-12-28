@@ -33,10 +33,10 @@ pub use logo::paint_controller_port;
 pub use model::{
     ChatLine, CouchCommand, CouchGame, CouchHomeSnapshot, CouchPort, DrawerTab, EngineMode,
     ExportStatus, GameAspect, GameSnapshot, HomeTab, InternalResolution, LaunchCard, LaunchRoute,
-    LaunchStage, LinkQuality, LiveStats, MemberGame, NativeStatus, PortOccupant, RoomInfo,
-    RoomMember, RoomNotice, RoomPhase, SaveStateBindings, SaveStates, SaveStatesAvailability,
-    ScaleRecovery, SlotCardState, StateSlot, TexturePack, ThumbnailImage, Toast, UndoBanner,
-    ViewFilter, VisualsState,
+    LaunchStage, LinkQuality, LiveStats, LocalTextures, MemberGame, NativeStatus, PortOccupant,
+    RoomInfo, RoomMember, RoomNotice, RoomPhase, SaveStateBindings, SaveStates,
+    SaveStatesAvailability, ScaleRecovery, SlotCardState, StateSlot, TextureAction,
+    ThumbnailImage, Toast, UndoBanner, ViewFilter, VisualPreset, VisualsState,
 };
 pub use save_model::{THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH};
 pub use theme::{AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};

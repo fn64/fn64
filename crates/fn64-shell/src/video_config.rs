@@ -13,6 +13,9 @@
 //! scanned) -- so it's a player setting with a default that hides the artifact,
 //! not a geometry-derived crop. `overscan=0` presents the raw full scanout.
 
+mod presets;
+pub use presets::PresetHistory;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -863,16 +866,7 @@ impl VideoConfig {
     }
 
     fn save_into_fn64_toml(&self, path: &Path) -> io::Result<()> {
-        let mut root = match fs::read_to_string(path) {
-            Ok(text) => toml::from_str::<toml::Table>(&text).map_err(|err| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("refusing to overwrite malformed {}: {err}", path.display()),
-                )
-            })?,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => toml::Table::new(),
-            Err(err) => return Err(err),
-        };
+        let mut root = read_preferences(path)?;
 
         let saved_overscan = self.saved_overscan.unwrap_or(self.overscan);
         let video_table = match root.get_mut("video") {
@@ -1000,6 +994,19 @@ impl VideoConfig {
     }
 }
 
+fn read_preferences(path: &Path) -> io::Result<toml::Table> {
+    Ok(match fs::read_to_string(path) {
+        Ok(text) => toml::from_str::<toml::Table>(&text).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("refusing to overwrite malformed {}: {err}", path.display()),
+            )
+        })?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => toml::Table::new(),
+        Err(err) => return Err(err),
+    })
+}
+
 /// Persist one validated declarative title setting under
 /// `[game.<rom_sha256>.settings]` in `<config_dir>/fn64.toml`.
 pub fn save_title_setting(
@@ -1019,16 +1026,7 @@ pub fn save_title_setting(
         return Ok(());
     };
     let path = dir.join("fn64.toml");
-    let mut root = match fs::read_to_string(&path) {
-        Ok(text) => toml::from_str::<toml::Table>(&text).map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("refusing to overwrite malformed {}: {err}", path.display()),
-            )
-        })?,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => toml::Table::new(),
-        Err(err) => return Err(err),
-    };
+    let mut root = read_preferences(&path)?;
     let game_table = match root.get_mut("game") {
         Some(toml::Value::Table(t)) => t,
         _ => {

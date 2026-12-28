@@ -479,6 +479,17 @@ impl FrameRateCompatibility {
         }
     }
 
+    /// A presentation target alone says nothing about intermediate poses.
+    pub fn motion_readout(self, target: FrameRateTarget) -> String {
+        let motion = match self {
+            Self::Supported { observed_logic, .. } => {
+                format!("interpolated from {} Hz", observed_logic.hz())
+            }
+            Self::LimitedToNativeMotion(_) | Self::Warning(_) => "native motion".to_owned(),
+        };
+        format!("{} target · {motion}", target.label())
+    }
+
     pub const fn short_badge(self) -> &'static str {
         match self {
             Self::Supported { .. } => "Supported",

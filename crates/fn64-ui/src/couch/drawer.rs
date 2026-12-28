@@ -4,14 +4,15 @@ use egui::{CornerRadius, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::model::{
     CouchCommand, DrawerTab, EngineMode, ExportStatus, GameAspect, GameSnapshot,
-    InternalResolution, LiveStats, PortOccupant, RoomPhase, ViewFilter,
+    InternalResolution, LiveStats, PortOccupant, RoomPhase, TextureAction, ViewFilter,
+    VisualPreset,
 };
 use super::room::{chat_composer, chat_lines, link_indicator, notice_card};
 use super::save_cards::{draw_active_save_summary, draw_saves_tab, SaveCardsState};
 use super::theme::{ALERT, AMBER, CANVAS, EMERALD, HAIRLINE, SURFACE, TEXT, TEXT_MUTED};
 use super::widgets::{
-    automatic_native_switch, card_frame, child_at, drop_zone, hline, native_status, port_badge, port_status, primary_button,
-    segmented, tab, COMPILE_NATIVE,
+    automatic_native_switch, card_frame, child_at, hline, native_status, port_badge, port_status,
+    primary_button, segmented, tab, COMPILE_NATIVE,
 };
 
 const CHAT_MIN_HEIGHT: f32 = 96.0;
@@ -32,7 +33,6 @@ pub(super) fn draw_drawer(
     rect: Rect,
     snapshot: &GameSnapshot<'_>,
     state: &mut DrawerState,
-    hovering_file: bool,
     commands: &mut Vec<CouchCommand>,
 ) -> bool {
     ui.painter().rect_filled(rect, CornerRadius::ZERO, CANVAS);
@@ -93,7 +93,7 @@ pub(super) fn draw_drawer(
         }
         DrawerTab::VisualsAndMods => {
             scroll(&mut body_ui, "fn64-drawer-visuals", |ui| {
-                draw_visuals_tab(ui, snapshot, hovering_file, commands);
+                draw_visuals_tab(ui, snapshot, commands);
             });
             false
         }
@@ -393,19 +393,34 @@ fn section(ui: &mut Ui, label: &str) {
     ui.label(RichText::new(label).small().strong().color(TEXT_MUTED));
 }
 
-fn draw_visuals_tab(
-    ui: &mut Ui,
-    snapshot: &GameSnapshot<'_>,
-    hovering_file: bool,
-    commands: &mut Vec<CouchCommand>,
-) {
+fn draw_visuals_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<CouchCommand>) {
     let visuals = snapshot.visuals;
+    section(ui, "VISUAL PRESETS");
+    ui.horizontal_wrapped(|ui| {
+        for (preset, name) in [
+            (VisualPreset::Original, "Original"),
+            (VisualPreset::CrispHd, "Crisp HD"),
+            (VisualPreset::Crt, "CRT"),
+        ] {
+            if ui.button(name).clicked() {
+                commands.push(CouchCommand::ApplyPreset(preset));
+            }
+        }
+        if snapshot.can_restore && ui.button("Restore").clicked() {
+            commands.push(CouchCommand::RestorePreset);
+        }
+    });
+    ui.small("Resolution is per game. Other preset settings are shared across games.");
+    if let Some(message) = snapshot.preset_message {
+        ui.label(message);
+    }
+
     section(ui, "RESOLUTION");
     if let Some(value) = segmented(
         ui,
         visuals.resolution,
         &[
-            (InternalResolution::Original, "Original"),
+            (InternalResolution::Original, "1×"),
             (InternalResolution::Double, "2×"),
             (InternalResolution::Quadruple, "4×"),
         ],
@@ -413,15 +428,22 @@ fn draw_visuals_tab(
         commands.push(CouchCommand::SetResolution(value));
     }
     section(ui, "ASPECT");
-    if let Some(value) = segmented(
-        ui,
-        visuals.aspect,
-        &[
-            (GameAspect::FourThree, "4:3"),
-            (GameAspect::SixteenNine, "16:9"),
-        ],
-    ) {
-        commands.push(CouchCommand::SetAspect(value));
+    if let Some(camera) = visuals.camera {
+        ui.label(camera);
+        ui.small(if snapshot.in_match {
+            "Camera changes are locked during online matches."
+        } else {
+            "Change the camera in Settings (F1). Presets leave it unchanged."
+        });
+    } else {
+        if let Some(value) = segmented(
+            ui,
+            visuals.aspect,
+            &[(GameAspect::FourThree, "4:3"), (GameAspect::Fill, "Fill")],
+        ) {
+            commands.push(CouchCommand::SetAspect(value));
+        }
+        ui.small("No camera profile. Fill stretches the image without changing the view.");
     }
     section(ui, "FILTER");
     if let Some(value) = segmented(
@@ -429,7 +451,8 @@ fn draw_visuals_tab(
         visuals.filter,
         &[
             (ViewFilter::Clean, "Clean"),
-            (ViewFilter::CrtScanlines, "CRT Scanlines"),
+            (ViewFilter::CrtScanlines, "Scanlines"),
+            (ViewFilter::ApertureGrille, "Grille"),
             (ViewFilter::N64Blur, "N64 Blur"),
         ],
     ) {
@@ -437,36 +460,65 @@ fn draw_visuals_tab(
     }
     section(ui, "SYNC");
     let mut vsync = visuals.vsync;
-    if ui.checkbox(&mut vsync, "V-Sync").changed() {
+    if ui
+        .add_enabled(
+            visuals.vsync_locked.is_none(),
+            egui::Checkbox::new(&mut vsync, "V-Sync"),
+        )
+        .changed()
+    {
         commands.push(CouchCommand::SetVsync(vsync));
     }
-    if let Some(target) = snapshot.frame_rate {
-        ui.label(
-            RichText::new(format!("Target: {target:?}"))
-                .small()
-                .color(TEXT_MUTED),
-        );
+    if let Some(reason) = visuals.vsync_locked {
+        ui.small(reason);
+    }
+    if let Some(motion) = snapshot.motion {
+        ui.label(motion);
     }
 
-    section(ui, "HD TEXTURE PACKS");
-    for pack in snapshot.texture_packs {
-        let mut enabled = pack.enabled;
-        if ui.checkbox(&mut enabled, pack.name).changed() {
-            commands.push(CouchCommand::SetTexturePack {
-                id: pack.id.to_owned(),
-                enabled,
-            });
-        }
+    section(ui, "LOCAL TEXTURES");
+    let Some(pack) = snapshot.textures else {
+        ui.small("Texture folders need a game profile.");
+        return;
+    };
+    if let Some(count) = pack.indexed {
+        ui.label(format!("{count} indexed overrides"));
     }
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 76.0), Sense::hover());
-    drop_zone(ui, rect, hovering_file);
-    let mut content = child_at(ui, rect.shrink(10.0));
-    content.vertical_centered(|ui| {
-        ui.label(RichText::new("Drop a texture pack").color(TEXT_MUTED));
-        if ui.button("Add Pack...").clicked() {
-            commands.push(CouchCommand::AddTexturePackDialog);
+    if let Some(reason) = pack.inactive_reason {
+        ui.small(reason);
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (name, action) in [
+            ("Open Texture Folder", TextureAction::OpenFolder),
+            ("Copy Path", TextureAction::CopyPath),
+            ("Reload", TextureAction::Reload),
+        ] {
+            let available = action != TextureAction::Reload || pack.indexed.is_some();
+            if ui
+                .add_enabled(available && !pack.busy, egui::Button::new(name))
+                .clicked()
+            {
+                commands.push(CouchCommand::Texture(action));
+            }
         }
     });
+    ui.add(egui::Label::new(pack.folder).selectable(true).wrap());
+    let mut enabled = pack.dumping;
+    if ui
+        .add_enabled(
+            pack.indexed.is_some() && !pack.busy,
+            egui::Checkbox::new(&mut enabled, "Dump textures"),
+        )
+        .changed()
+    {
+        commands.push(CouchCommand::Texture(TextureAction::SetDump(enabled)));
+    }
+    ui.small(format!("Dumps in {}", pack.dumps));
+    if pack.busy {
+        ui.label("Working…");
+    } else if let Some(message) = pack.message {
+        ui.label(message);
+    }
 }
 
 fn draw_export_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<CouchCommand>) {

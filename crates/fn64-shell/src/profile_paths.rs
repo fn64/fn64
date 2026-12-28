@@ -28,6 +28,11 @@ impl ProfilePaths {
         Self::resolve_with_platform_dirs(profile_dir, dirs::config_dir(), data)
     }
 
+    /// The window receives the isolated profile's config subdirectory only.
+    pub fn from_config_override(config: Option<&Path>) -> Self {
+        Self::resolve(config.map(|dir| dir.parent().expect("isolated config has a profile root")))
+    }
+
     /// Pure constructor taking platform dirs explicitly so tests never touch
     /// the developer's home directory.
     pub fn resolve_with_platform_dirs(

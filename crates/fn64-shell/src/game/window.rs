@@ -35,6 +35,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::KeyCode;
 use winit::window::{Window, WindowId};
 
+mod textures;
+
 pub(super) type EmuSession = EmulationSession<ReadyInfo, FramePayload, EmuCommand, ExitReport>;
 
 /// Gamepad state only advances when gilrs is drained, and gilrs is not a
@@ -123,6 +125,8 @@ pub(super) struct WindowApp {
     pad: PadState,
     config: InputConfig,
     video: crate::video_config::VideoConfig,
+    presets: crate::video_config::PresetHistory,
+    textures: Option<textures::TextureFolder>,
     audio: crate::audio_config::AudioConfig,
     audio_controls: Option<fn64_audio::AudioPresentationControls>,
     window_focused: bool,
@@ -320,6 +324,13 @@ impl WindowApp {
             needs_every_presentation: ready.needs_every_presentation,
             pad: PadState::new(),
             config,
+            presets: Default::default(),
+            textures: textures::TextureFolder::new(
+                &ready.video,
+                &crate::profile_paths::ProfilePaths::from_config_override(
+                    ready.config_dir_override.as_deref(),
+                ),
+            ),
             video: ready.video,
             audio,
             audio_controls: ready.audio_controls,
@@ -1034,6 +1045,13 @@ impl WindowApp {
 
     /// Run the Couch Drawer for this presentation and act on what it reports.
     fn run_dock(&mut self) {
+        if self
+            .textures
+            .as_mut()
+            .is_some_and(textures::TextureFolder::poll)
+        {
+            self.invalidate_present_cache();
+        }
         let (Some(window), Some(presenter)) = (&self.window, &mut self.presenter) else {
             return;
         };
@@ -1043,6 +1061,11 @@ impl WindowApp {
             return;
         };
         dock.set_suspended(self.overlay.open);
+        let textures = self
+            .textures
+            .as_ref()
+            .filter(|_| dock.showing_visuals())
+            .map(|folder| folder.snapshot(&self.video));
         #[cfg(not(fn64_game_linked))]
         let (engine, phase) = match &self.native {
             Some(native) if native.running => (EngineMode::LocalNativeAot, None),
@@ -1081,6 +1104,8 @@ impl WindowApp {
                 automatic_native,
                 in_match,
                 video: &self.video,
+                presets: &self.presets,
+                textures,
                 port_mask: self.gamepads.connected_port_mask(),
                 save_chip: Some(&self.save_chip),
                 save_states: &self.save_states,
@@ -1190,7 +1215,7 @@ impl WindowApp {
                 if crate::widescreen::profile_id().is_some() {
                     self.couch_note("This title's camera is set in settings (F1).");
                 } else {
-                    self.video.zoom_fill = aspect == GameAspect::SixteenNine;
+                    self.video.zoom_fill = aspect == GameAspect::Fill;
                     self.video.save();
                     self.invalidate_present_cache();
                 }
@@ -1214,10 +1239,23 @@ impl WindowApp {
                 };
                 self.couch_note(&text);
             }
-            CouchCommand::AddTexturePackDialog
-            | CouchCommand::TexturePackDropped(_)
-            | CouchCommand::SetTexturePack { .. } => {
-                self.couch_note("Texture packs are not available from the drawer yet.");
+            CouchCommand::Texture(action) => {
+                if let (Some(folder), Some(window)) = (&mut self.textures, &self.window) {
+                    let window = Arc::downgrade(window);
+                    folder.start(action, self.video.geometry_control.clone(), move || {
+                        if let Some(window) = window.upgrade() {
+                            window.request_redraw();
+                        }
+                    });
+                }
+            }
+            CouchCommand::ApplyPreset(preset) => {
+                self.presets.select(&mut self.video, Some(preset));
+                self.invalidate_present_cache();
+            }
+            CouchCommand::RestorePreset => {
+                self.presets.select(&mut self.video, None);
+                self.invalidate_present_cache();
             }
             #[cfg(not(fn64_game_linked))]
             CouchCommand::SetEngineMode(mode) => self.choose_engine(mode),

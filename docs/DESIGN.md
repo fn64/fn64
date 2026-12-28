@@ -245,8 +245,23 @@ Measurements live in the
   `<data_dir>/fn64/textures/<rom_sha>/dumps/<hash>.png` (complete per-draw
   coverage in 1× native mode; best-effort during `resolve_for_draw` when
   2×/4×/8× presentation geometry is active, skipping superseded pending frames
-  and reused cached rasters). Toggled from the opt-in Debug tab
-  (`UiCommand::ToggleTextureDump`) or `--dump-textures`.
+  and reused cached rasters). Toggle dumping in the Couch Drawer's Visuals
+  & Mods tab, the opt-in Debug tab (`UiCommand::ToggleTextureDump`) or with
+  `--dump-textures`. The drawer opens the active profile's texture directory
+  and offers Copy Path on systems without a folder opener. Reload rescans on
+  a worker through `PresentationGeometryControl::reload_texture_pack`. The
+  count represents indexed keys. Decoding and drawing happen later, and
+  replacement needs an enhanced wgpu field.
+- **Drawer visual presets.** `crates/fn64-shell/src/video_config/presets.rs`
+  composes existing presentation settings. Original selects 1×, 4:3 with
+  Fill off, raw overscan and sharp sampling without smoothing, FXAA, MSAA,
+  VI deblur, integer scaling, HDR or CRT. CRT adds the aperture grille and
+  scanlines to that baseline. Crisp HD requests 2× Direct with Edge Smooth,
+  FXAA and 4× MSAA. Resolution belongs to the current game. Other preset
+  preferences are shared. Restore returns to the previous preferences
+  during this session. Session overrides retain precedence and profiled
+  cameras keep their simulation settings. Fill stretches the current image.
+  The motion label uses `FrameRateCompatibility` independently of present FPS.
 - **Per-title scene hooks and custom audio packs.** `crates/fn64-ui/src/scene_hooks.rs`
   and `crates/fn64-shell/src/title.rs` define optional typed hooks on
   `TitlePlugin` for draw distance (`DrawDistanceHook`), LOD switch thresholds

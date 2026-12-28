@@ -227,17 +227,12 @@ impl CouchUi {
     /// A file was dropped. Returns whether it was turned into a command.
     pub fn file_dropped(&mut self, path: PathBuf) -> bool {
         self.hovering_file = false;
-        let texture_tab = self.view == View::Game
-            && self.drawer_open
-            && self.drawer.tab == DrawerTab::VisualsAndMods;
         if is_rom_path(&path) {
             self.notice = None;
             self.pending.push(CouchCommand::RomDropped(path));
         } else if self.view == View::Home {
             self.notice = None;
             self.pending.push(CouchCommand::PathDropped(path));
-        } else if texture_tab {
-            self.pending.push(CouchCommand::TexturePackDropped(path));
         } else {
             self.notice = Some("Not a ROM: use a .z64, .n64, or .v64 file.".to_owned());
             return false;
@@ -526,11 +521,11 @@ impl CouchUi {
         let mut commands = std::mem::take(&mut self.pending);
         let ctx = self.context().clone();
         let open = self.drawer_open;
-        let (drawer, hovering) = (&mut self.drawer, self.hovering_file);
+        let drawer = &mut self.drawer;
         let mut ptt = false;
         let full_output = ctx.run_ui(raw, |ui| {
             if open {
-                ptt = draw_drawer(ui, drawer_rect, snapshot, drawer, hovering, &mut commands);
+                ptt = draw_drawer(ui, drawer_rect, snapshot, drawer, &mut commands);
             }
             let screen = ui.max_rect();
             let right = if open { drawer_rect.left() } else { screen.right() };

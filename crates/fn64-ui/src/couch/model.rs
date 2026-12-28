@@ -3,8 +3,6 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::model::FrameRateTarget;
-
 /// Expected launch route shown on the selected shelf card before clicking Play.
 ///
 /// Surfaces what clicking Play will do (cached native binary, wait for a cold
@@ -341,7 +339,7 @@ pub enum InternalResolution {
 pub enum GameAspect {
     #[default]
     FourThree,
-    SixteenNine,
+    Fill,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -349,6 +347,7 @@ pub enum ViewFilter {
     #[default]
     Clean,
     CrtScanlines,
+    ApertureGrille,
     N64Blur,
 }
 
@@ -404,18 +403,40 @@ pub struct LiveStats<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TexturePack<'a> {
-    pub id: &'a str,
-    pub name: &'a str,
-    pub enabled: bool,
+pub enum VisualPreset {
+    Original,
+    CrispHd,
+    Crt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextureAction {
+    OpenFolder,
+    CopyPath,
+    Reload,
+    SetDump(bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalTextures<'a> {
+    pub folder: &'a str,
+    pub dumps: &'a str,
+    pub indexed: Option<usize>,
+    pub dumping: bool,
+    pub inactive_reason: Option<&'a str>,
+    pub busy: bool,
+    pub message: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VisualsState {
     pub resolution: InternalResolution,
     pub aspect: GameAspect,
+    /// A camera profile owns framing when present.
+    pub camera: Option<&'static str>,
     pub filter: ViewFilter,
     pub vsync: bool,
+    pub vsync_locked: Option<&'static str>,
 }
 
 /// Progress of "Export Standalone App". Defaults to unavailable so the UI
@@ -491,9 +512,10 @@ pub struct GameSnapshot<'a> {
     pub fps: Option<f32>,
     pub engine: EngineMode,
     pub visuals: VisualsState,
-    /// Shown under the V-Sync control when the host paces frames itself.
-    pub frame_rate: Option<FrameRateTarget>,
-    pub texture_packs: &'a [TexturePack<'a>],
+    pub motion: Option<&'a str>,
+    pub preset_message: Option<&'a str>,
+    pub can_restore: bool,
+    pub textures: Option<LocalTextures<'a>>,
     pub export: ExportStatus<'a>,
     /// The running game's native build. `engine` says what is running now.
     pub native: NativeStatus<'a>,
@@ -590,13 +612,9 @@ pub enum CouchCommand {
     SetAspect(GameAspect),
     SetFilter(ViewFilter),
     SetVsync(bool),
-    AddTexturePackDialog,
-    /// A non-ROM path dropped while the Visuals & Mods tab was showing.
-    TexturePackDropped(PathBuf),
-    SetTexturePack {
-        id: String,
-        enabled: bool,
-    },
+    ApplyPreset(VisualPreset),
+    RestorePreset,
+    Texture(TextureAction),
     SetEngineMode(EngineMode),
     SelectStateSlot(StateSlot),
     SaveState(StateSlot),
