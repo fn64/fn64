@@ -660,7 +660,10 @@ pub fn build_generation_topology_with_evaluated_overlays_v1(
                 .and_then(|len| bank.physical_start.checked_add(len))
                 .is_some_and(|cap_end| span.end <= bank.physical_start || cap_end <= span.start)
         });
-        let caller_overlay_ok = overlays.iter().zip(recipes).any(|(caller, caller_recipe)| {
+        let caller_overlay_ok = matches!(
+            stage.image.receipt().evaluator,
+            crate::facts::MaterializationEvaluatorV1::OverlayBssSelfMaterializeV1 { .. }
+        ) && overlays.iter().zip(recipes).any(|(caller, caller_recipe)| {
             caller.name == stage.caller
                 && caller.loaded_sha256 == stage.caller_digest
                 && stage.start >= caller_recipe.bss_start

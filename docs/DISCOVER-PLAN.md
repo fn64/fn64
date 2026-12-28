@@ -2594,7 +2594,9 @@ may also admit self-materialized `.bss` routines via
 When the overlay's `.text` contains an exhaustive constant `jalr` or direct
 `jal` targeting `[bss_start, bss_end)`, the evaluator runs two isolated guest
 executions from `text_start` to `transfer_pc` with contrasting uninitialized
-register and outside-overlay RDRAM fills (`0x00` vs `0x5a`), enforcing via
+GPR (`r1..r30` excluding `$sp`), scratch-stack, and outside-overlay RDRAM fills
+(`0x00` vs `0x5a`), while runtime live-SHA-256 verification remains the
+fail-closed soundness guard, enforcing via
 read/write observers that every guest read stays inside `[load_start, bss_end)`
 or a disjoint scratch stack, every guest write stays inside `[bss_start,
 bss_end)` or the scratch stack, every intermediate `jal` targets a resident

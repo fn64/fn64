@@ -415,10 +415,17 @@ fn multiply_owned_authority_direct_transfers(
                 };
                 for &target_pc in targets {
                     if !(bank.input.va_start <= target_pc && target_pc < bank.input.va_end)
-                        && topology
-                            .evaluated
-                            .iter()
-                            .any(|e| e.start <= target_pc && target_pc < e.bss_end)
+                        && topology.evaluated.iter().any(|e| {
+                            e.caller == bank.input.bank
+                                && matches!(
+                                    e.image.receipt().evaluator,
+                                    crate::facts::MaterializationEvaluatorV1::OverlayBssSelfMaterializeV1 {
+                                        transfer_pc,
+                                        output_va_start,
+                                        ..
+                                    } if transfer_pc == source_pc && output_va_start == target_pc
+                                )
+                        })
                     {
                         requests.insert(ExactTransferRequestV1 {
                             source_bank: bank.input.bank.clone(),
@@ -1162,5 +1169,163 @@ mod tests {
             Sha256::digest(b"caller-authored evidence").as_slice(),
             &context.catalog_definition_sha256()
         );
+    }
+
+    #[test]
+    fn boot_jalr_into_non_bss_evaluated_stage_does_not_fail_unproved_evaluated_transfer() {
+        use crate::evaluated_overlay::EvaluatedOverlayV1;
+        use crate::facts::{
+            BankAddr, CandidateDetector, Fact, FactDb, FunctionEntryEvidence,
+            MaterializationEvaluatorV1, MaterializedImageSourceV1, ProofState, RomAddressSpace,
+        };
+        use crate::generation_topology::build_generation_topology_with_evaluated_overlays_v1;
+        use crate::materialized_image::{evaluate_materialized_image_v1, MaterializedImageLimitsV1};
+        use crate::runtime_generation_catalog::build_backed_dense_generation_catalog_v1;
+
+        const BOOT_VA: u32 = 0x8000_0400;
+        const BOOT_LEN: u32 = 0x1000;
+        const STAGE_ROM: u32 = 0x4000;
+        const STAGE_VA: u32 = 0x8010_0000;
+        const STAGE_LEN: u32 = 0x20;
+
+        let mut raw = vec![0u8; 0x8000];
+        raw[0..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        raw[8..12].copy_from_slice(&BOOT_VA.to_be_bytes());
+
+        // Resident boot entry: exhaustive constant `jalr $t9` targeting STAGE_VA.
+        let boot_code = [
+            0x3c19_8010u32, // lui  $t9, 0x8010
+            0x0320_f809,    // jalr $t9
+            0x0000_0000,    // nop
+            0x03e0_0008,    // jr   $ra
+            0x0000_0000,    // nop
+        ];
+        for (i, &w) in boot_code.iter().enumerate() {
+            raw[0x1000 + i * 4..0x1000 + (i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+        }
+        // Non-BSS evaluated stage image (RawPhysicalRomCopyV1): clean returning function.
+        let stage_code = [0x2402_0001u32, 0x03e0_0008, 0x0000_0000, 0x0000_0000];
+        for (i, &w) in stage_code.iter().enumerate() {
+            raw[STAGE_ROM as usize + i * 4..STAGE_ROM as usize + (i + 1) * 4]
+                .copy_from_slice(&w.to_be_bytes());
+        }
+
+        let rom = crate::rom::normalize(&raw).unwrap();
+        let mut facts = FactDb::new();
+        let boot_map = facts.insert(Fact::RomMapping {
+            bank: "boot".to_owned(),
+            rom_space: RomAddressSpace::Physical,
+            rom_start: 0x1000,
+            rom_end: 0x1000 + BOOT_LEN,
+            va_start: BOOT_VA,
+            va_end: BOOT_VA + BOOT_LEN,
+        });
+        facts
+            .conclude("bank:boot", ProofState::Proven, vec![boot_map], "test")
+            .unwrap();
+        let entry_addr = BankAddr::new("boot", BOOT_VA);
+        let entry_claim = facts.insert(Fact::FunctionEntryClaim {
+            target: entry_addr.clone(),
+            detector: CandidateDetector::HardwareEntrypoint,
+            evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+            proposed_state: ProofState::Proven,
+        });
+        facts
+            .conclude(
+                crate::facts::function_entry_subject(&entry_addr),
+                ProofState::Proven,
+                vec![boot_map, entry_claim],
+                "test",
+            )
+            .unwrap();
+
+        let source = MaterializedImageSourceV1 {
+            rom_space: RomAddressSpace::Physical,
+            rom_start: STAGE_ROM,
+            rom_end: STAGE_ROM + STAGE_LEN,
+            cursor: 0,
+        };
+        let image = evaluate_materialized_image_v1(
+            &rom,
+            &facts,
+            &source,
+            &MaterializationEvaluatorV1::RawPhysicalRomCopyV1,
+            MaterializedImageLimitsV1::default(),
+        )
+        .unwrap();
+        let stage_fact = facts.insert(Fact::EvaluatedImage {
+            bank: "eval_raw_stage".to_owned(),
+            va_start: STAGE_VA,
+            va_end: STAGE_VA + STAGE_LEN,
+            receipt: image.receipt().clone(),
+        });
+        facts
+            .conclude(
+                "bank:eval_raw_stage",
+                ProofState::Proven,
+                vec![stage_fact],
+                "test",
+            )
+            .unwrap();
+
+        let dense_inputs = [DenseAotGenerationInput {
+            name: "boot",
+            source_rom_start: 0x1000,
+            source_rom_end: 0x1000 + BOOT_LEN,
+            load_start: BOOT_VA,
+            text_start: BOOT_VA,
+            text_end: BOOT_VA + BOOT_LEN,
+            data_start: BOOT_VA + BOOT_LEN,
+            data_end: BOOT_VA + BOOT_LEN,
+            bss_start: BOOT_VA + BOOT_LEN,
+            bss_end: BOOT_VA + BOOT_LEN,
+        }];
+        let dense_pack = build_dense_aot_pack_v1(&rom, &dense_inputs).unwrap();
+        let boot_digest = dense_pack.generations[0].loaded_sha256.clone();
+        let stage = EvaluatedOverlayV1 {
+            bank: "eval_raw_stage".to_owned(),
+            caller: "boot".to_owned(),
+            caller_digest: boot_digest,
+            start: STAGE_VA,
+            text_end: STAGE_VA + STAGE_LEN,
+            bss_end: STAGE_VA + STAGE_LEN,
+            image,
+        };
+        let topology = build_generation_topology_with_evaluated_overlays_v1(
+            &rom,
+            &dense_pack,
+            "boot",
+            b"test:non-bss-jalr:v1:",
+            &[],
+            &[],
+            std::slice::from_ref(&stage),
+        )
+        .unwrap();
+        let catalog =
+            build_backed_dense_generation_catalog_v1(&rom, &dense_pack, &topology).unwrap();
+        let boot_bytes = &rom.bytes[0x1000..(0x1000 + BOOT_LEN) as usize];
+        let inputs = [
+            MaterializedBankInput {
+                bank: "boot",
+                va_start: BOOT_VA,
+                bytes: boot_bytes,
+                seed_roots: &[BOOT_VA],
+            },
+            stage.input(),
+        ];
+
+        // A `boot` `jalr` into a non-BSS evaluated stage must not emit an
+        // OverlayBssSelfMaterializeV1 call request or fail with UnprovedEvaluatedTransfer.
+        let result = compose_catalog_bound_direct_transfer_fixed_point_v1(
+            &rom,
+            &facts,
+            &inputs,
+            &dense_pack,
+            &topology,
+            &catalog,
+            CatalogTransferFixedPointLimitsV1::default(),
+        )
+        .expect("non-BSS evaluated stage must not fail UnprovedEvaluatedTransfer on boot jalr");
+        assert!(result.findings().is_empty());
     }
 }

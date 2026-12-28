@@ -1252,7 +1252,7 @@ mod tests {
             .is_empty()
         );
 
-        // 3. Dependence on uninitialized register (`sw $s0, 0($t9)`? Use `sw $s0, -4($a0)` into BSS)
+        // 3. Dependence on uninitialized register (`sw $s0, -4($a0)` into BSS)
         //    is caught by the two-run contrast fill (0x00 vs 0x5a).
         let (rom_uninit, recipe_uninit) =
             build_synthetic_rom(0, CACHE_LEAF_VA, sw(4, 16, -4));
@@ -1280,8 +1280,8 @@ mod tests {
             .is_empty()
         );
 
-        // 5. Read outside overlay `[load_start, bss_end)` (`lw $t0, 0($zero)` -> 0x0000_0000?
-        //    Use `lw $t0, -0x1000($v1)` reading 0x802f_f0a0) is refused by the read observer.
+        // 5. Read outside overlay `[load_start, bss_end)` (`lw $t0, -0x1000($v1)`
+        //    reading 0x802f_f0a0) is refused by the read observer.
         let (rom_ext_read, recipe_ext_read) =
             build_synthetic_rom(0, CACHE_LEAF_VA, lw(3, 8, -0x1000));
         assert!(

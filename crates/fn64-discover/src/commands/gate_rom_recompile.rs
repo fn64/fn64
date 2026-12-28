@@ -6442,16 +6442,16 @@ mod tests {
             PhysicalBank {
                 bank: BOOT_BANK.to_owned(),
                 rom_start: 0x1000,
-                rom_end: 0x1000 + 0x9_b140,
+                rom_end: 0x1000 + 0x0008_0000,
                 va_start: 0x8000_0400,
-                va_end: 0x8009_b540,
+                va_end: 0x8008_0400,
             },
             PhysicalBank {
                 bank: "recovered_overlay_1".to_owned(),
-                rom_start: 0x7_ec10,
-                rom_end: 0xb_1b40,
-                va_start: 0x800f_61a0,
-                va_end: 0x8012_90d0,
+                rom_start: 0x0008_0000,
+                rom_end: 0x000b_0000,
+                va_start: 0x800f_0000,
+                va_end: 0x8012_0000,
             },
         ];
         // Without CIC-6103 load_delta, raw header 0x8010_0400 falls in recovered_overlay_1.
