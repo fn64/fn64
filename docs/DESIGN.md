@@ -248,8 +248,9 @@ Measurements live in the
   and reused cached rasters). Toggle dumping in the Couch Drawer's Visuals
   & Mods tab, the opt-in Debug tab (`UiCommand::ToggleTextureDump`) or with
   `--dump-textures`. The drawer opens the active profile's texture directory
-  and offers Copy Path on systems without a folder opener. Reload rescans on
-  a worker through `PresentationGeometryControl::reload_texture_pack`. The
+  and offers Copy Path on systems without a folder opener. Reload is available
+  as soon as the opener starts, even if the file manager stays open. Reload
+  rescans on a worker through `PresentationGeometryControl::reload_texture_pack`. The
   count represents indexed keys. Decoding and drawing happen later, and
   replacement needs an enhanced wgpu field.
 - **Drawer visual presets.** `crates/fn64-shell/src/video_config/presets.rs`
@@ -257,8 +258,9 @@ Measurements live in the
   Fill off, raw overscan and sharp sampling without smoothing, FXAA, MSAA,
   VI deblur, integer scaling, HDR or CRT. CRT adds the aperture grille and
   scanlines to that baseline. Crisp HD requests 2× Direct with Edge Smooth,
-  FXAA and 4× MSAA. Resolution belongs to the current game. Other preset
-  preferences are shared. Restore returns to the previous preferences
+  FXAA and 4× MSAA. The drawer explains when 2× requires switching to wgpu.
+  Resolution belongs to the current game. Other preset preferences are shared.
+  Restore returns to the settings from before the first preset in a sequence
   during this session. Session overrides retain precedence and profiled
   cameras keep their simulation settings. Fill stretches the current image.
   The motion label uses `FrameRateCompatibility` independently of present FPS.

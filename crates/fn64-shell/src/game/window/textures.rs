@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use fn64_render_wgpu::{PresentationGeometryControl, RomSha256, TexturePackConfig};
@@ -75,8 +75,17 @@ impl TextureFolder {
         match std::thread::Builder::new()
             .name("fn64-texture-folder".into())
             .spawn(move || {
-                let _ = tx.send(run(action, path, control).map(|message| (action, message)));
+                let (result, opener) = match run(action, path, control) {
+                    Ok((message, opener)) => (Ok((action, message)), opener),
+                    Err(error) => (Err(error), None),
+                };
+                let _ = tx.send(result);
                 wake();
+                // Explorer can exit 1 after a successful launch. A foreground
+                // file manager can outlive the drawer, so release Reload first.
+                if let Some(mut child) = opener {
+                    let _ = child.wait();
+                }
             }) {
             Ok(_) => self.pending = Some(rx),
             Err(err) => self.message = Some(format!("Could not start texture action. {err}")),
@@ -107,20 +116,20 @@ impl TextureFolder {
     }
 }
 
-fn open_folder(path: &Path, opener: &mut Command) -> Result<String, String> {
+fn open_folder(path: &Path, opener: &mut Command) -> Result<Child, String> {
     std::fs::create_dir_all(path).map_err(|err| format!("Cannot create folder. {err}"))?;
-    match opener.arg(path).status() {
-        Ok(status) if status.success() => Ok("Texture folder opened.".into()),
-        _ => Err("Cannot open this folder. Use Copy Path to open it manually.".into()),
-    }
+    opener
+        .arg(path)
+        .spawn()
+        .map_err(|_| "Cannot open this folder. Use Copy Path to open it manually.".into())
 }
 
 fn run(
     action: TextureAction,
     path: PathBuf,
     control: Option<PresentationGeometryControl>,
-) -> Result<String, String> {
-    match action {
+) -> Result<(String, Option<Child>), String> {
+    let message = match action {
         TextureAction::OpenFolder => {
             let opener = if cfg!(target_os = "macos") {
                 "/usr/bin/open"
@@ -129,33 +138,35 @@ fn run(
             } else {
                 "xdg-open"
             };
-            open_folder(&path, &mut Command::new(opener))
+            let child = open_folder(&path, &mut Command::new(opener))?;
+            return Ok(("Folder opener started.".into(), Some(child)));
         }
         TextureAction::CopyPath => {
             let text = path.to_str().ok_or("Path is not valid Unicode.")?;
             crate::clipboard::copy(text).map_err(|err| format!("Cannot copy path. {err}"))?;
-            Ok("Texture path copied.".into())
+            "Texture path copied.".into()
         }
         TextureAction::Reload => {
             let count = control
                 .ok_or("Reload requires wgpu.")?
                 .reload_texture_pack()
                 .map_err(|err| format!("Reload failed. {err}"))?;
-            Ok(format!("Reloaded {count} indexed overrides."))
+            format!("Reloaded {count} indexed overrides.")
         }
         TextureAction::SetDump(enabled) => {
             control
                 .ok_or("Dumping requires wgpu.")?
                 .set_texture_dump_enabled(enabled)
                 .map_err(|err| format!("Cannot change dumping. {err}"))?;
-            Ok(if enabled {
+            if enabled {
                 "Texture dumping on."
             } else {
                 "Texture dumping off."
             }
-            .into())
+            .into()
         }
-    }
+    };
+    Ok((message, None))
 }
 
 #[cfg(test)]
@@ -178,6 +189,31 @@ mod tests {
             std::thread::current().id()
         );
         folder.poll()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drawer_visuals_opener_reports_launch_before_foreground_exit_one() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new folder");
+        let (release, gate) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut opener = Command::new("/bin/sh");
+            opener
+                .args(["-c", "read -r line; exit 1"])
+                .stdin(OwnedFd::from(gate));
+            let result = open_folder(&path, &mut opener);
+            tx.send(result.is_ok()).unwrap();
+            result.unwrap().wait().unwrap().code()
+        });
+        let started = rx.recv_timeout(Duration::from_secs(5));
+        drop(release);
+        assert_eq!(worker.join().unwrap(), Some(1));
+        assert_eq!(started, Ok(true));
     }
 
     #[test]

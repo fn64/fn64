@@ -195,11 +195,13 @@ impl PresetHistory {
                 return;
             }
             next.apply(video, id);
-            self.previous = preset.map(|_| before);
+            self.previous.get_or_insert(before);
             format!("Changed preferences for {}.", changed.join(", "))
         };
         if preset.is_none() {
             self.previous = None;
+        } else if preset == Some(VisualPreset::CrispHd) && video.geometry_control.is_none() {
+            message.push_str(" 2× requires wgpu. This renderer stays at 1×.");
         }
         let overrides: Vec<_> = [
             ("resolution", video.resolution_override.is_some()),
@@ -372,6 +374,53 @@ controller-pak = true
             assert_eq!(
                 Look::current(&VideoConfig::load_in(Some(dir.path()), None), &id),
                 original
+            );
+        }
+    }
+
+    #[test]
+    fn drawer_visuals_restore_keeps_the_first_snapshot_across_presets() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "d".repeat(64);
+        let mut video = VideoConfig {
+            rom_sha: Some(id.clone()),
+            config_dir_override: Some(dir.path().to_owned()),
+            zoom_fill: true,
+            overscan: 6,
+            ..Default::default()
+        };
+        let before = Look::current(&video, &id);
+        let mut history = PresetHistory::default();
+        history.select(&mut video, Some(VisualPreset::Original));
+        assert_eq!(video.overscan, 0);
+        history.select(&mut video, Some(VisualPreset::Crt));
+        assert_eq!(video.crt, CrtMode::ApertureGrille);
+        history.select(&mut video, None);
+        assert!(!history.can_restore());
+        assert_eq!(Look::current(&video, &id), before);
+        let saved = VideoConfig::load_in(Some(dir.path()), None);
+        assert_eq!(Look::current(&saved, &id), before);
+    }
+
+    #[test]
+    fn drawer_visuals_crisp_hd_explains_missing_geometry_replay() {
+        let mut video = VideoConfig {
+            rom_sha: Some("d".repeat(64)),
+            persist: false,
+            ..Default::default()
+        };
+        let mut history = PresetHistory::default();
+        for supported in [false, false, true] {
+            video.geometry_control = supported.then(PresentationGeometryControl::default);
+            history.select(&mut video, Some(VisualPreset::CrispHd));
+            assert_eq!(video.game_resolution(), RenderResolution::Double);
+            assert_eq!(
+                history
+                    .message
+                    .as_deref()
+                    .unwrap()
+                    .contains("2× requires wgpu"),
+                !supported
             );
         }
     }
