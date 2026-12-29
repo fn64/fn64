@@ -22,12 +22,14 @@ fn both_elf_classes_give_the_same_boot() {
             BootBank {
                 rom_start: 0x1d00,
                 rom_end: 0x1d2c,
-                va_start: 0x8000_0400
+                va_start: 0x8000_0400,
+                decoded: None,
             },
             BootBank {
                 rom_start: 0x1e00,
                 rom_end: 0x1e08,
-                va_start: 0x8000_1000
+                va_start: 0x8000_1000,
+                decoded: None,
             },
         ]
     );
@@ -102,4 +104,140 @@ fn a_rom_without_an_elf_keeps_the_ipl3_refusal() {
         ),
         Err(SessionError::Elf(ElfBootError::Compressed(0)))
     ));
+}
+
+#[path = "../../tests/support/compressed.rs"]
+mod compressed;
+use compressed::{compressed_segments, COMPRESSED_ENTRY};
+
+#[test]
+fn compressed_elf_uses_the_expanded_entry_and_preserves_the_original_rom() {
+    for wide in [false, true] {
+        let mut loads = compressed_segments();
+        loads[2] = segments().remove(1);
+        let rom = elf_rom(wide, COMPRESSED_ENTRY, &loads);
+        let prepared = PreparedRom::discover(&rom, DiscoverOptions::default()).unwrap();
+        assert_eq!(prepared.rom, rom);
+        assert_eq!(prepared.entry_pc(), COMPRESSED_ENTRY);
+        assert_eq!(prepared.entry_word(), 0x3c08_8000);
+        let boot = prepared.elf.unwrap();
+        assert_eq!(boot.segments.len(), 2);
+        let text = &boot.segments[0];
+        assert_eq!(text.va_start, loads[1].paddr);
+        assert_eq!(&text.bytes(&rom)[..64], &[0xaa; 64]);
+        assert_eq!(&text.bytes(&rom)[64..], segments()[0].bytes);
+        assert_eq!(boot.segments[1].bytes(&rom), loads[2].bytes);
+    }
+}
+
+#[test]
+fn compressed_elf_rejects_truncation_bad_distances_and_invalid_endings() {
+    let reject = |data: &[u8]| {
+        let mut loads = compressed_segments();
+        loads[2].bytes = data.to_vec();
+        assert_eq!(
+            parse(&elf_rom(false, COMPRESSED_ENTRY, &loads)),
+            Err(ElfBootError::InvalidLz4(2)),
+            "{data:?}"
+        );
+    };
+    let valid = &compressed_segments()[2].bytes;
+    for cut in 0..valid.len() {
+        reject(&valid[..cut]);
+    }
+    for distance in [0, 5] {
+        let mut invalid = valid.clone();
+        invalid[5] = distance;
+        reject(&invalid);
+    }
+    reject(&[0xf0, 255]);
+    reject(&[0x1f, 1, 1, 0, 255]);
+    reject(&[0x18, 1, 1, 0, 0x40, 1, 2, 3, 4]);
+    reject(&[0x10, 1, 1, 0, 0x50, 1, 2, 3, 4, 5]);
+    reject(&[valid.as_slice(), &[0]].concat());
+}
+
+#[test]
+fn compressed_elf_bounds_expansion_and_excludes_bss_from_the_entry() {
+    let mut loads = compressed_segments();
+    loads[1].mem_len -= 1;
+    assert_eq!(
+        parse(&elf_rom(false, COMPRESSED_ENTRY, &loads)),
+        Err(ElfBootError::InvalidLz4(1))
+    );
+    loads[1].mem_len += 128;
+    let bss_entry = loads[1].paddr + 108;
+    assert_eq!(
+        parse(&elf_rom(false, bss_entry, &loads)),
+        Err(ElfBootError::EntryNotLoaded(bss_entry))
+    );
+    loads[1].bytes = vec![0x1f, 1, 1, 0, 255, 255, 0, 0x50, 1, 2, 3, 4, 5];
+    assert_eq!(
+        parse(&elf_rom(false, COMPRESSED_ENTRY, &loads)),
+        Err(ElfBootError::InvalidLz4(1))
+    );
+}
+
+#[test]
+fn compressed_elf_checks_both_addresses_and_the_total_memory_budget() {
+    let with = |change: fn(&mut [Segment])| {
+        let mut loads = compressed_segments();
+        change(&mut loads);
+        parse(&elf_rom(true, COMPRESSED_ENTRY, &loads)).unwrap_err()
+    };
+    assert_eq!(with(|s| s[0].bytes.clear()), ElfBootError::Compressed(1));
+    assert_eq!(
+        with(|s| s[1].vaddr = 0x807f_fff8),
+        ElfBootError::SegmentOutsideRdram(1)
+    );
+    assert_eq!(
+        with(|s| s[1].paddr = 0x807f_fff8),
+        ElfBootError::SegmentOutsideRdram(1)
+    );
+    assert_eq!(
+        with(|s| s[1].paddr = 0x400),
+        ElfBootError::SegmentOutsideRdram(1)
+    );
+    assert_eq!(with(|s| s[1].paddr += 4), ElfBootError::Misaligned(1));
+    assert_eq!(
+        with(|s| s[1].mem_len = u32::MAX),
+        ElfBootError::SegmentOutsideRdram(1)
+    );
+    assert_eq!(
+        with(|s| {
+            s[2].paddr = 0xa000_0000;
+            s[2].mem_len = RDRAM_LEN;
+        }),
+        ElfBootError::SegmentOutsideRdram(2)
+    );
+}
+
+#[test]
+fn compressed_elf_rejects_overflowing_wide_file_ranges() {
+    let mut rom = elf_rom(true, COMPRESSED_ENTRY, &compressed_segments());
+    let header = ELF_AT + 0x40 + 0x38;
+    for field in [0x08, 0x20] {
+        let range = header + field..header + field + 8;
+        let old = rom[range.clone()].to_vec();
+        rom[range.clone()].fill(0xff);
+        assert!(matches!(
+            parse(&rom),
+            Err(ElfBootError::SegmentOutsideRom(1) | ElfBootError::Truncated)
+        ));
+        rom[range].copy_from_slice(&old);
+    }
+}
+
+#[test]
+fn compressed_elf_caps_input_before_normalization_and_expansion() {
+    let limit = fn64_rom_intake::MAX_ROM_BYTES;
+    assert!(matches!(
+        PreparedRom::discover(&vec![0; limit + 4], DiscoverOptions::default()),
+        Err(SessionError::RomTooLarge(bytes)) if bytes == limit
+    ));
+    let mut rom = elf_rom(false, COMPRESSED_ENTRY, &compressed_segments());
+    let file_size = ELF_AT + 0x34 + 0x20 + 0x10;
+    rom[file_size..file_size + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(parse(&rom), Err(ElfBootError::SegmentOutsideRom(1)));
+    assert!(Lz4RomBlock::decode(&[0x10, 1], crate::GUEST_RDRAM_LEN + 1).is_none());
 }

@@ -7,12 +7,14 @@
 //! entry point is recorded in `docs/HARDWARE-AMBIGUITY.md`, entry 26.
 
 use crate::discover::BootBank;
+use fn64_abi::recompiled::Lz4RomBlock;
 use fn64_runtime::TvType;
 
 const SCAN_START: usize = 0x1000;
 const SCAN_STEP: usize = 0x100;
-const SCAN_END: usize = 0x400_0000;
+const SCAN_END: usize = fn64_rom_intake::MAX_ROM_BYTES;
 const PT_LOAD: u32 = 1;
+const PT_N64_DECOMP: u32 = 0x64e3_6341;
 const PF_X: u32 = 1;
 const PF_N64_COMPRESSED: u32 = 0x1000;
 const ET_EXEC: u16 = 2;
@@ -30,8 +32,10 @@ pub enum ElfBootError {
     NotMipsExecutable,
     #[error("header or program header table runs past the end of the ROM")]
     Truncated,
-    #[error("segment {0} is compressed; fn64 does not run the ROM's own decompressor")]
+    #[error("compressed segment {0} has no preceding decompressor header")]
     Compressed(u16),
+    #[error("segment {0} is not a valid level-1 LZ4 block within its memory limit")]
+    InvalidLz4(u16),
     #[error("segment {0} is misaligned")]
     Misaligned(u16),
     #[error("segment {0} runs past the end of the ROM")]
@@ -42,7 +46,7 @@ pub enum ElfBootError {
     EntryNotLoaded(u32),
 }
 
-/// An uncompressed ELF executable, checked against the ROM and RDRAM bounds.
+/// An ELF executable, checked against the ROM and RDRAM bounds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ElfBoot {
     pub entry: u32,
@@ -80,21 +84,30 @@ impl ElfBoot {
             (half(elf, 0x2a)?, half(elf, 0x2c)?)
         };
 
+        let header_size = if wide { 0x38 } else { 0x20 };
+        if stride < header_size {
+            return Err(ElfBootError::Truncated);
+        }
         let mut segments = Vec::new();
+        let mut has_decompressor = false;
+        let mut remaining = RDRAM_LEN as usize;
         let mut entry_segment = None;
         for index in 0..count {
             let header = table
                 .checked_add(usize::from(index) * usize::from(stride))
                 .and_then(|start| elf.get(start..))
+                .and_then(|tail| tail.get(..usize::from(stride)))
                 .ok_or(ElfBootError::Truncated)?;
-            if word(header, 0)? != PT_LOAD {
+            let kind = word(header, 0)?;
+            if !matches!(kind, PT_LOAD | PT_N64_DECOMP) {
                 continue;
             }
-            let (flags, file_at, vaddr, file_len, mem_len) = if wide {
+            let (flags, file_at, vaddr, paddr, file_len, mem_len) = if wide {
                 (
                     word(header, 4)?,
                     offset(header, 0x08, true)?,
                     word(header, 0x14)?,
+                    word(header, 0x1c)?,
                     offset(header, 0x20, true)?,
                     offset(header, 0x28, true)?,
                 )
@@ -103,44 +116,69 @@ impl ElfBoot {
                     word(header, 0x18)?,
                     offset(header, 0x04, false)?,
                     word(header, 0x08)?,
+                    word(header, 0x0c)?,
                     offset(header, 0x10, false)?,
                     offset(header, 0x14, false)?,
                 )
             };
-            if flags & PF_N64_COMPRESSED != 0 {
-                return Err(ElfBootError::Compressed(index));
-            }
-            let physical = vaddr & 0x1fff_ffff;
-            if !(0x8000_0000..0xc000_0000).contains(&vaddr)
-                || mem_len < file_len
-                || mem_len > (RDRAM_LEN.saturating_sub(physical)) as usize
-            {
-                return Err(ElfBootError::SegmentOutsideRdram(index));
-            }
-            if file_len == 0 {
+            if kind == PT_LOAD && file_len == 0 && flags & PF_N64_COMPRESSED == 0 {
+                if !fits_rdram(vaddr, mem_len) {
+                    return Err(ElfBootError::SegmentOutsideRdram(index));
+                }
                 continue;
-            }
-            if vaddr % 8 != 0 || file_at % 2 != 0 {
-                return Err(ElfBootError::Misaligned(index));
             }
             let rom_start = at
                 .checked_add(file_at)
                 .ok_or(ElfBootError::SegmentOutsideRom(index))?;
             let rom_end = rom_start
                 .checked_add(file_len)
-                .filter(|&end| end <= rom.len())
+                .filter(|&end| end <= rom.len().min(SCAN_END))
                 .ok_or(ElfBootError::SegmentOutsideRom(index))?;
+            if kind == PT_N64_DECOMP {
+                // IPL3 calls this code. We only admit the standard level-1
+                // block format and never execute a cartridge decoder.
+                has_decompressor = file_len != 0;
+                continue;
+            }
+            let compressed = flags & PF_N64_COMPRESSED != 0;
+            if compressed && !has_decompressor {
+                return Err(ElfBootError::Compressed(index));
+            }
+            // n64elfcompress stages input at p_vaddr and expands at p_paddr.
+            // The staging area can extend beyond the destination's BSS.
+            let target = if compressed { paddr } else { vaddr };
+            if !fits_rdram(target, mem_len)
+                || !fits_rdram(vaddr, file_len)
+                || (!compressed && mem_len < file_len)
+            {
+                return Err(ElfBootError::SegmentOutsideRdram(index));
+            }
+            if vaddr % 8 != 0 || target % 8 != 0 || file_at % 2 != 0 {
+                return Err(ElfBootError::Misaligned(index));
+            }
+            // Even aliased or repeated headers share a single memory budget.
+            remaining = remaining
+                .checked_sub(mem_len)
+                .ok_or(ElfBootError::SegmentOutsideRdram(index))?;
+            let decoded = if compressed {
+                let block = Lz4RomBlock::decode(&rom[rom_start..rom_end], mem_len)
+                    .ok_or(ElfBootError::InvalidLz4(index))?;
+                Some(block.into())
+            } else {
+                None
+            };
             let segment = BootBank {
-                rom_start: u32::try_from(rom_start).expect("inside a scanned ROM"),
-                rom_end: u32::try_from(rom_end).expect("inside a scanned ROM"),
-                va_start: vaddr,
+                rom_start: rom_start as u32,
+                rom_end: rom_end as u32,
+                va_start: target,
+                decoded,
             };
             if flags & PF_X != 0
                 && entry.is_multiple_of(4)
-                && entry >= vaddr
-                && u64::from(entry - vaddr) + 4 <= file_len as u64
+                && entry >= target
+                && u64::from(entry - target) + 4 <= segment.bytes(rom).len() as u64
             {
-                entry_segment = Some(segment);
+                entry_segment = Some(segment.clone());
             }
             segments.push(segment);
         }
@@ -165,6 +203,14 @@ impl ElfBoot {
         dmem[12..16].copy_from_slice(&(self.rom_offset << 8).to_be_bytes());
         dmem
     }
+}
+
+fn fits_rdram(address: u32, len: usize) -> bool {
+    let physical = address & 0x1fff_ffff;
+    (0x8000_0000..0xc000_0000).contains(&address)
+        && RDRAM_LEN
+            .checked_sub(physical)
+            .is_some_and(|left| len <= left as usize)
 }
 
 fn half(bytes: &[u8], at: usize) -> Result<u16, ElfBootError> {

@@ -1248,7 +1248,7 @@ that path.
 - **Decision.** When a ROM's IPL3 is unknown and the ROM holds an ELF
   executable, fn64 loads the ELF itself (`crates/fn64-session/src/elf_boot.rs`)
   and never runs the IPL3. The program finds:
-  1. Every loadable segment copied to RDRAM, and zeros in the rest of RDRAM.
+  1. Every loadable segment expanded or copied to RDRAM, and zeros in the rest of RDRAM.
      The words a retail IPL3 leaves at `0x8000_0300` are zero too.
   2. SP DMEM zero except the 16 boot-flag bytes: 8 MiB, a fixed entropy word,
      cartridge, television type, cold reset, retail console and the ELF's place
@@ -1260,9 +1260,22 @@ that path.
   sets the segments, the clearing, the flags and `$sp`. It leaves the other registers to chance and fills the
   entropy word from hardware noise. fn64 uses one fixed word so that two runs
   match.
+- **Compression.** The Unlicense [IPL3 ELF format](https://github.com/DragonMinded/libdragon/blob/e356bf3f56f7afbf7e5246329562f145965cfdfc/boot/README.md#elf-compression),
+  [ELF compressor](https://github.com/DragonMinded/libdragon/blob/e356bf3f56f7afbf7e5246329562f145965cfdfc/tools/n64elfcompress/n64elfcompress.c)
+  and [level selection](https://github.com/DragonMinded/libdragon/blob/e356bf3f56f7afbf7e5246329562f145965cfdfc/tools/common/assetcomp.c)
+  define level 1. After a nonempty `PT_N64_DECOMP`, fn64 reads each
+  `PT_LOAD` flagged `0x1000` as a raw [LZ4 block](https://github.com/lz4/lz4/blob/v1.10.0/doc/lz4_Block_format.md)
+  of exactly `p_filesz` bytes. The compressed input would stage at `p_vaddr`.
+  Decoded bytes start at `p_paddr` and must fit `p_memsz`, which includes
+  optional BSS. Only initialized bytes can hold the entry. The bootstrap
+  receipt binds the original cartridge range to the decoded RDRAM range
+  and its digest. PI still reads the original cartridge. The session caps
+  the ROM at 64 MiB and budgets 8 MiB across loadable images.
 - **Alternatives.** Run the real IPL3. That needs RDRAM calibration, the PIF
-  handshake and the ROM's own decompressor, so a compressed segment is refused.
-- **Affected ROMs.** Only homebrew. fn64 refused all of these before.
+  handshake and execution of the supplied decompressor. The format carries
+  no codec identifier. fn64 only accepts level-1 block syntax and never
+  calls the supplied code. Other codecs and custom loaders are unsupported.
+- **Affected ROMs.** Homebrew with an unknown IPL3 and an embedded ELF.
 - **Limits.** A test that checks boot state (nemu64-test's start-up tests)
   checks this loader, not the hardware model.
 - **Capture.** Dump SP memory, the registers and low RDRAM at an ELF entry

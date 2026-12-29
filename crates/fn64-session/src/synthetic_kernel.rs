@@ -291,6 +291,7 @@ pub(crate) fn synthetic_kernel() -> PreparedRom {
         rom_start: ROM_START,
         rom_end: ROM_START + BANK_LEN,
         va_start: ENTRY,
+        decoded: None,
     };
     PreparedRom::from_boot_bank(rom, bank, DiscoverOptions::default())
 }

@@ -6,9 +6,11 @@ pub const ELF_AT: usize = 0x1900;
 pub const ENTRY: u32 = 0x8000_0408;
 
 pub struct Segment {
+    pub kind: u32,
     pub flags: u32,
     pub file_at: u32,
     pub vaddr: u32,
+    pub paddr: u32,
     pub bytes: Vec<u8>,
     pub mem_len: u32,
 }
@@ -18,9 +20,11 @@ impl Segment {
         let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
         let mem_len = bytes.len() as u32;
         Self {
+            kind: PT_LOAD,
             flags,
             file_at,
             vaddr,
+            paddr: 0,
             bytes,
             mem_len,
         }
@@ -53,16 +57,18 @@ pub fn elf_rom(wide: bool, entry: u32, segments: &[Segment]) -> Vec<u8> {
     for (index, segment) in segments.iter().enumerate() {
         let at = table + index * stride;
         let file_len = segment.bytes.len() as u32;
-        put(at, &PT_LOAD.to_be_bytes());
+        put(at, &segment.kind.to_be_bytes());
         if wide {
             put(at + 0x04, &segment.flags.to_be_bytes());
             put(at + 0x08, &u64::from(segment.file_at).to_be_bytes());
             put(at + 0x10, &sign_extended(segment.vaddr));
+            put(at + 0x18, &sign_extended(segment.paddr));
             put(at + 0x20, &u64::from(file_len).to_be_bytes());
             put(at + 0x28, &u64::from(segment.mem_len).to_be_bytes());
         } else {
             put(at + 0x04, &segment.file_at.to_be_bytes());
             put(at + 0x08, &segment.vaddr.to_be_bytes());
+            put(at + 0x0c, &segment.paddr.to_be_bytes());
             put(at + 0x10, &file_len.to_be_bytes());
             put(at + 0x14, &segment.mem_len.to_be_bytes());
             put(at + 0x18, &segment.flags.to_be_bytes());

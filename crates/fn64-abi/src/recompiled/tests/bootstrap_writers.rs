@@ -75,6 +75,46 @@ fn install_ipl3_stage2_rejects_calls_after_rom_publication() {
 }
 
 #[test]
+fn compressed_elf_publication_binds_the_source_and_the_expanded_range() {
+    let install = bootstrap_test_install(0x2424_2424);
+    let rom = [0x17, 0x24, 1, 0, 0x50, 1, 2, 3, 4, 5];
+    let mut other = rom;
+    other[1] = 0x23;
+    let mut transaction = install
+        .begin_bootstrap_import_v1(&rom, bootstrap_test_rdram_len(), fn64_runtime::TvType::Ntsc)
+        .unwrap();
+    let wrong = Lz4RomBlock::decode(&other, 17).unwrap();
+    assert_eq!(
+        transaction.publish_lz4_rom_image(0, INSTALL_PC.get(), &wrong),
+        Err(BootstrapImportErrorV1::CompressedSourceMismatch)
+    );
+    let block = Lz4RomBlock::decode(&rom, 17).unwrap();
+    assert!(matches!(
+        transaction.publish_lz4_rom_image(0, 0x807f_fff0, &block),
+        Err(BootstrapImportErrorV1::RdramRange { .. })
+    ));
+    transaction
+        .publish_lz4_rom_image(0, INSTALL_PC.get(), &block)
+        .unwrap();
+    assert!(matches!(
+        transaction.publish_resident_rom_image(0, INSTALL_PC.get() + 16, 1),
+        Err(BootstrapImportErrorV1::ConflictingPublication { .. })
+    ));
+    let validated = transaction.commit().unwrap();
+    let evidence = validated.receipt().evidence();
+    assert_eq!(evidence.rom_byte_len, 10);
+    assert_eq!(evidence.publications.len(), 1);
+    let image = &evidence.publications[0];
+    assert_eq!(image.kind, BootstrapPublicationKindV1::Lz4RomImage);
+    assert_eq!((image.rom_start, image.rom_end), (0, 10));
+    assert_eq!((image.physical_start, image.physical_end), (0x7000, 0x7011));
+    assert_eq!(
+        image.bytes_sha256,
+        <[u8; 32]>::from(sha2::Sha256::digest(block.bytes()))
+    );
+}
+
+#[test]
 fn bootstrap_import_commit_binds_rom_catalog_entry_and_static_watched_bytes() {
     let expected_word = 0x2402_0001;
     let install = bootstrap_test_install(expected_word);

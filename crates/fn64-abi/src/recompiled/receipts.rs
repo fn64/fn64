@@ -1,5 +1,8 @@
 use super::*;
 
+mod lz4;
+pub use lz4::Lz4RomBlock;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogGenerationInstallEvidenceV1 {
     pub resolver: CatalogResolverInstallEvidenceV1,
@@ -81,6 +84,7 @@ pub const CANONICAL_WRITER_PROGRAM_MODEL_SCHEMA_V2: &str = "fn64.canonical-write
 pub enum BootstrapPublicationKindV1 {
     Ipl3CartridgeDma,
     ResidentRomImage,
+    Lz4RomImage,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -620,6 +624,7 @@ pub enum BootstrapImportErrorV1 {
         field: &'static str,
     },
     InstalledRomMismatch,
+    CompressedSourceMismatch,
     /// The install adopted compiled overlays, which leave some code to the
     /// dynamic runtime. Boot it with a `_with_dynamic_mapped_v1` entry.
     OverlaysNeedDynamicRuntime,
@@ -808,7 +813,7 @@ pub enum RdpRendererWriterRuntimeStateErrorV1 {
 }
 
 /// Pre-boot owner of the process allocation. Publication is restricted to
-/// exact ROM slices; completion consumes the transaction and seals storage.
+/// ROM slices and verified expansions of them. Completion seals storage.
 pub struct BootstrapImportTransactionV1<'a> {
     install: &'a CatalogGenerationInstallV1,
     rom: &'a [u8],
@@ -908,6 +913,28 @@ impl<'a> BootstrapImportTransactionV1<'a> {
         )
     }
 
+    /// Bind the compressed cartridge range and the decoded physical range
+    /// independently. The cartridge itself remains available to PI unchanged.
+    pub fn publish_lz4_rom_image(
+        &mut self,
+        rom_start: u32,
+        ram_address: u32,
+        block: &Lz4RomBlock,
+    ) -> Result<(), BootstrapImportErrorV1> {
+        let rom_end = self.checked_rom_end(rom_start, block.source_len)?;
+        let source = &self.rom[rom_start as usize..rom_end as usize];
+        if <[u8; 32]>::from(sha2::Sha256::digest(source)) != block.source_sha256 {
+            return Err(BootstrapImportErrorV1::CompressedSourceMismatch);
+        }
+        self.publish_image(
+            BootstrapPublicationKindV1::Lz4RomImage,
+            rom_start,
+            rom_end,
+            ram_address,
+            block.bytes(),
+        )
+    }
+
     fn publish_rom_slice(
         &mut self,
         kind: BootstrapPublicationKindV1,
@@ -915,6 +942,21 @@ impl<'a> BootstrapImportTransactionV1<'a> {
         ram_address: u32,
         byte_len: u32,
     ) -> Result<(), BootstrapImportErrorV1> {
+        let rom_end = self.checked_rom_end(rom_start, byte_len)?;
+        self.publish_image(
+            kind,
+            rom_start,
+            rom_end,
+            ram_address,
+            &self.rom[rom_start as usize..rom_end as usize],
+        )
+    }
+
+    fn checked_rom_end(
+        &self,
+        rom_start: u32,
+        byte_len: u32,
+    ) -> Result<u32, BootstrapImportErrorV1> {
         let rom_end = rom_start
             .checked_add(byte_len)
             .ok_or(BootstrapImportErrorV1::RomRange {
@@ -929,6 +971,18 @@ impl<'a> BootstrapImportTransactionV1<'a> {
                 rom_len: self.rom.len(),
             });
         }
+        Ok(rom_end)
+    }
+
+    fn publish_image(
+        &mut self,
+        kind: BootstrapPublicationKindV1,
+        rom_start: u32,
+        rom_end: u32,
+        ram_address: u32,
+        bytes: &[u8],
+    ) -> Result<(), BootstrapImportErrorV1> {
+        let byte_len = bytes.len() as u32;
         let physical_start = direct_rdram_physical_address(ram_address).ok_or(
             BootstrapImportErrorV1::RdramRange {
                 start: ram_address,
@@ -948,7 +1002,6 @@ impl<'a> BootstrapImportTransactionV1<'a> {
                 end: physical_end,
             });
         }
-        let bytes = &self.rom[rom_start as usize..rom_end as usize];
         let bytes_sha256 = sha2::Sha256::digest(bytes).into();
         if let Some(existing) = self.publications.iter().find(|existing| {
             physical_start < existing.physical_end && physical_end > existing.physical_start
@@ -1548,6 +1601,7 @@ pub(super) fn bootstrap_receipt_sha256(
         hasher.update([match publication.kind {
             BootstrapPublicationKindV1::Ipl3CartridgeDma => 0,
             BootstrapPublicationKindV1::ResidentRomImage => 1,
+            BootstrapPublicationKindV1::Lz4RomImage => 2,
         }]);
         hasher.update(publication.rom_start.to_be_bytes());
         hasher.update(publication.rom_end.to_be_bytes());

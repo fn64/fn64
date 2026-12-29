@@ -247,13 +247,17 @@ impl InstalledRom {
         if let Some(elf) = elf {
             bootstrap.clear_ipl_globals();
             for segment in elf.segments {
-                bootstrap
-                    .publish_resident_rom_image(
+                match &segment.decoded {
+                    Some(block) => {
+                        bootstrap.publish_lz4_rom_image(segment.rom_start, segment.va_start, block)
+                    }
+                    None => bootstrap.publish_resident_rom_image(
                         segment.rom_start,
                         segment.va_start,
                         segment.rom_end - segment.rom_start,
-                    )
-                    .map_err(at("publish ELF segment"))?;
+                    ),
+                }
+                .map_err(at("publish ELF segment"))?;
             }
         } else if (bank.va_start, bank.rom_start, bank_len)
             == (IPL3_COPY_VA_START, IPL3_COPY_ROM_START, IPL3_COPY_LEN)

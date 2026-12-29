@@ -1,11 +1,12 @@
 //! Pure ROM discovery: everything a boot needs that the image alone decides.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use crate::bindings::{discover_bindings, DiscoveredBindings, KernelPlan};
 use crate::context::tv_type_of;
 use crate::elf_boot::{ElfBoot, ElfBootError};
-use fn64_abi::recompiled::BootstrapImportErrorV1;
+use fn64_abi::recompiled::{BootstrapImportErrorV1, Lz4RomBlock};
 use fn64_discover_core::banks::{BootBankDiscovery, BootBankOpenReason, BOOT_BANK};
 use fn64_discover_core::facts::{Fact, FactDb};
 use fn64_discover_core::host_bindings::{
@@ -19,6 +20,8 @@ use sha2::{Digest, Sha256};
 /// Why an image cannot become a session.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
+    #[error("cartridge image exceeds the {0}-byte limit")]
+    RomTooLarge(usize),
     #[error("normalize rom: {0}")]
     Rom(#[from] RomRejectReason),
     #[error("soft-patch rom: {0}")]
@@ -66,12 +69,22 @@ pub struct DiscoverOptions {
     pub host_kernel: bool,
 }
 
-/// The ROM span IPL3 copies to RDRAM before jumping to the entry point.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A cartridge span and the initialized bytes IPL3 places at `va_start`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BootBank {
     pub rom_start: u32,
     pub rom_end: u32,
     pub va_start: u32,
+    pub decoded: Option<Arc<Lz4RomBlock>>,
+}
+
+impl BootBank {
+    pub(crate) fn bytes<'a>(&'a self, rom: &'a [u8]) -> &'a [u8] {
+        match &self.decoded {
+            Some(block) => block.bytes(),
+            None => &rom[self.rom_start as usize..self.rom_end as usize],
+        }
+    }
 }
 
 /// Validated provenance for a mod-profiled session (`B`, `D`, `R`, `S`, and
@@ -205,6 +218,9 @@ impl PreparedRom {
     /// Discover a boot from `raw` cartridge bytes in any of the three
     /// standard byte orders.
     pub fn discover(raw: &[u8], options: DiscoverOptions) -> Result<Self, SessionError> {
+        if raw.len() > fn64_rom_intake::MAX_ROM_BYTES {
+            return Err(SessionError::RomTooLarge(fn64_rom_intake::MAX_ROM_BYTES));
+        }
         let rom = fn64_discover_core::rom::normalize(raw)?;
         let mut db = FactDb::new();
         if let BootBankDiscovery::Open { reason } =
@@ -213,7 +229,7 @@ impl PreparedRom {
             if let BootBankOpenReason::UnrecognizedIpl3 { .. } = reason {
                 if let Some(elf) = ElfBoot::find(&rom.bytes) {
                     let elf = elf?;
-                    let bank = elf.entry_segment;
+                    let bank = elf.entry_segment.clone();
                     let mut prepared = Self::from_boot_bank(rom.bytes, bank, options);
                     prepared.elf = Some(elf);
                     return Ok(prepared);
@@ -235,6 +251,7 @@ impl PreparedRom {
                     rom_start: *rom_start,
                     rom_end: *rom_end,
                     va_start: *va_start,
+                    decoded: None,
                 }),
                 _ => None,
             })
@@ -337,7 +354,16 @@ impl PreparedRom {
             "invalid synthetic boot bank {rom_start:#x}..{rom_end:#x} in {} bytes",
             rom.len()
         );
-        Self::from_boot_bank(rom, BootBank { rom_start, rom_end, va_start }, options)
+        Self::from_boot_bank(
+            rom,
+            BootBank {
+                rom_start,
+                rom_end,
+                va_start,
+                decoded: None,
+            },
+            options,
+        )
     }
 
     /// `rom` is normalized and covers `bank`.
@@ -346,7 +372,8 @@ impl PreparedRom {
             log_tag,
             host_kernel,
         } = options;
-        let boot_words: Vec<u32> = rom[bank.rom_start as usize..bank.rom_end as usize]
+        let boot_words: Vec<u32> = bank
+            .bytes(&rom)
             .as_chunks::<4>()
             .0
             .iter()
@@ -409,8 +436,12 @@ impl PreparedRom {
     }
 
     pub(crate) fn entry_word(&self) -> u32 {
-        let at = (self.bank.rom_start + (self.entry_pc() - self.bank.va_start)) as usize;
-        u32::from_be_bytes(self.rom[at..at + 4].try_into().expect("four bytes"))
+        let at = (self.entry_pc() - self.bank.va_start) as usize;
+        u32::from_be_bytes(
+            self.bank.bytes(&self.rom)[at..at + 4]
+                .try_into()
+                .expect("four bytes"),
+        )
     }
 
     pub fn tv_type(&self) -> TvType {
