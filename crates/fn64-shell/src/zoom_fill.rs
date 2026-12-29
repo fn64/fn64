@@ -236,6 +236,42 @@ pub fn docked_viewport(
     viewport
 }
 
+pub(crate) trait MotionSurface {
+    fn submit_motion(
+        &mut self,
+        chain: &mut fn64_render_wgpu::PostProcessChain,
+        surface_size: (u32, u32),
+        source_size: (u32, u32),
+        video: &VideoConfig,
+    ) -> Result<PresentOutcome, PresentError>;
+
+    fn staged_source(&self) -> (&wgpu::Device, &wgpu::Queue, &wgpu::Texture);
+}
+
+impl MotionSurface for Presenter {
+    fn submit_motion(
+        &mut self,
+        chain: &mut fn64_render_wgpu::PostProcessChain,
+        surface_size: (u32, u32),
+        source_size: (u32, u32),
+        video: &VideoConfig,
+    ) -> Result<PresentOutcome, PresentError> {
+        self.set_hdr_mode(video.effective_hdr().presentation());
+        chain.set_surface_format(self.surface_texture_format());
+        let area = self.game_area(surface_size, video.frame_shape());
+        let viewport = docked_viewport(surface_size, area, source_size, video);
+        let config = video.post_process_config();
+        let output_encoding = self.output_encoding();
+        self.render_motion_subframe_with(|encoder, target, _, _| {
+            chain.encode(encoder, target, viewport, config, output_encoding);
+        })
+    }
+
+    fn staged_source(&self) -> (&wgpu::Device, &wgpu::Queue, &wgpu::Texture) {
+        (self.device(), self.queue(), self.texture())
+    }
+}
+
 pub struct FramePresenter {
     chain: fn64_render_wgpu::PostProcessChain,
     source_size: (u32, u32),
@@ -382,49 +418,27 @@ impl FramePresenter {
     /// Present one resident 120 Hz motion subframe texture through the exact
     /// same post-processing and swapchain path while leaving the presenter's
     /// ordinary staged fallback texture (`Stage::Keep`) completely untouched.
-    pub fn render_resident_motion(
+    pub(crate) fn render_resident_motion(
         &mut self,
-        presenter: &mut Presenter,
-        resident: &fn64_render_wgpu::GpuComposedImage,
+        presenter: &mut impl MotionSurface,
+        resident: &wgpu::Texture,
         surface_size: (u32, u32),
         video: &VideoConfig,
         replay: Option<&mut crate::instant_replay::Replay>,
     ) -> Result<PresentOutcome, PresentError> {
-        presenter.set_hdr_mode(video.effective_hdr().presentation());
-        let tex = resident.texture();
-        let size = tex.size();
-        let motion_source_size = (size.width.max(1), size.height.max(1));
-        self.chain.set_source_texture(tex);
-        self.chain
-            .set_surface_format(presenter.surface_texture_format());
-        let area = presenter.game_area(surface_size, video.frame_shape());
-        let viewport = docked_viewport(surface_size, area, motion_source_size, video);
-        let config = video.post_process_config();
-        let output_encoding = presenter.output_encoding();
-        let outcome = presenter.render_motion_subframe_with(|encoder, target, _device, _queue| {
-            self.chain
-                .encode(encoder, target, viewport, config, output_encoding);
-        });
+        let motion_size = (resident.width(), resident.height());
+        self.chain.set_source_texture(resident);
+        let outcome = presenter.submit_motion(&mut self.chain, surface_size, motion_size, video);
+        let (device, queue, ordinary) = presenter.staged_source();
         if let (Ok(result), Some(replay)) = (&outcome, replay) {
-            self.capture_motion(*result, replay, presenter.device(), presenter.queue(), video);
+            if result.submitted() {
+                replay.capture(device, queue, self, video, Instant::now());
+            }
         }
-        // Restore ordinary staged texture binding immediately so the next
-        // ordinary present or Stage::Keep redraw samples the ordinary image.
-        self.refresh_texture(presenter);
+        // Replay must sample the resident subframe before restoring Stage::Keep.
+        self.source_size = (ordinary.width(), ordinary.height());
+        self.chain.set_source_texture(ordinary);
         outcome
-    }
-
-    pub(crate) fn capture_motion(
-        &mut self,
-        outcome: PresentOutcome,
-        replay: &mut crate::instant_replay::Replay,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        video: &VideoConfig,
-    ) {
-        if outcome.submitted() {
-            replay.capture(device, queue, self, video, Instant::now());
-        }
     }
 
     pub fn prepare(&mut self, presenter: &Presenter) {

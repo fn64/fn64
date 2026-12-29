@@ -333,6 +333,19 @@ fn child() {
             leave(knobs, Disk::Works);
         }
         "leave, no window" => leave_unseen(knobs),
+        "leave with replay" => {
+            let (session, _events, _) = saved_game(knobs, Disk::Works);
+            let ready = session.wait_ready().unwrap();
+            let mut window = WindowApp::new(
+                session,
+                ready,
+                false,
+                None,
+                #[cfg(feature = "play-recording")]
+                None,
+            );
+            window.assert_replay_shutdown();
+        }
         "leave, covered window" => leave_a_covered_window(knobs),
         #[cfg(feature = "play-recording")]
         "record flight aot" => record_flight_scene(&dir, false),
@@ -718,6 +731,12 @@ fn early_play(knobs: &Knobs) {
     });
     session.unwrap().wait_ready();
     panic!("the game ended early");
+}
+
+#[test]
+fn instant_replay_stops_before_window_finish_returns() {
+    let output = GAME.play("leave with replay");
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[test]

@@ -686,51 +686,98 @@ mod tests {
         let adapter = pollster_block_on(instance.request_adapter(&Default::default())).unwrap();
         let (device, queue) =
             pollster_block_on(adapter.request_device(&Default::default())).unwrap();
-        let source = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: 2,
-                height: 2,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            source.as_image_copy(),
-            &[255, 0, 0, 255].repeat(4),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(8),
-                rows_per_image: Some(2),
-            },
-            source.size(),
-        );
+        let solid = |color: [u8; 4]| {
+            let source = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 2,
+                    height: 2,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                source.as_image_copy(),
+                &color.repeat(4),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(8),
+                    rows_per_image: Some(2),
+                },
+                source.size(),
+            );
+            source
+        };
+        let source = solid([255, 0, 0, 255]);
         let mut renderer = FramePresenter::from_texture(&device, &queue, &source, source.format());
         let temp = tempfile::tempdir().unwrap();
         let mut replay = Replay::start(true, temp.path(), None).unwrap().unwrap();
         let video = VideoConfig::default();
         if motion {
-            use crate::present::PresentOutcome;
-            renderer.capture_motion(
-                PresentOutcome::Skipped,
-                &mut replay,
-                &device,
-                &queue,
-                &video,
-            );
+            use crate::present::{PresentError, PresentOutcome};
+            struct Offscreen<'a> {
+                device: &'a wgpu::Device,
+                queue: &'a wgpu::Queue,
+                ordinary: &'a wgpu::Texture,
+                skip: bool,
+            }
+            impl crate::zoom_fill::MotionSurface for Offscreen<'_> {
+                fn staged_source(&self) -> (&wgpu::Device, &wgpu::Queue, &wgpu::Texture) {
+                    (self.device, self.queue, self.ordinary)
+                }
+
+                fn submit_motion(
+                    &mut self,
+                    chain: &mut fn64_render_wgpu::PostProcessChain,
+                    surface_size: (u32, u32),
+                    _: (u32, u32),
+                    video: &VideoConfig,
+                ) -> Result<PresentOutcome, PresentError> {
+                    if self.skip {
+                        return Ok(PresentOutcome::Skipped);
+                    }
+                    let target = self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: None,
+                        size: self.ordinary.size(),
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: self.ordinary.format(),
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[],
+                    });
+                    let mut encoder = self.device.create_command_encoder(&Default::default());
+                    chain.encode(
+                        &mut encoder,
+                        &target.create_view(&Default::default()),
+                        crate::zoom_fill::presentation_viewport(surface_size, video.frame_shape()),
+                        video.post_process_config(),
+                        fn64_render_wgpu::PostOutputEncoding::SdrSrgb,
+                    );
+                    self.queue.submit([encoder.finish()]);
+                    Ok(PresentOutcome::Presented)
+                }
+            }
+            let resident = solid([0, 255, 0, 255]);
+            let mut surface = Offscreen {
+                device: &device,
+                queue: &queue,
+                ordinary: &source,
+                skip: true,
+            };
+            renderer
+                .render_resident_motion(&mut surface, &resident, (2, 2), &video, Some(&mut replay))
+                .unwrap();
             assert_eq!(replay.next, 0);
-            renderer.capture_motion(
-                PresentOutcome::Presented,
-                &mut replay,
-                &device,
-                &queue,
-                &video,
-            );
+            surface.skip = false;
+            renderer
+                .render_resident_motion(&mut surface, &resident, (2, 2), &video, Some(&mut replay))
+                .unwrap();
             assert!(replay.next > 0);
         } else {
             replay.capture(&device, &queue, &mut renderer, &video, Instant::now());
@@ -761,12 +808,13 @@ mod tests {
             .unwrap();
         assert!(decoded.status.success());
         assert_eq!(decoded.stdout.len(), RGB);
+        let bright = usize::from(motion);
         assert!(decoded
             .stdout
             .as_chunks::<3>()
             .0
             .iter()
-            .all(|p| p[0] > 245 && p[1] < 10 && p[2] < 10));
+            .all(|p| p[bright] > 245 && p[1 - bright] < 10 && p[2] < 10));
     }
 
     #[test]

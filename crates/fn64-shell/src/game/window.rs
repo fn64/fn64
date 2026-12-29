@@ -881,11 +881,23 @@ impl WindowApp {
         self.shutdown(event_loop, path, Some(1));
     }
 
+    #[cfg(all(test, not(fn64_game_linked)))]
+    pub(super) fn assert_replay_shutdown(&mut self) {
+        self.video.instant_replay_override = Some(true);
+        self.run_dock();
+        assert!(self.replay.is_some());
+        assert!(self.finish().is_some());
+        assert!(self.replay.is_none(), "replay outlived the session");
+        assert!(self.finish().is_none());
+    }
+
     /// Shut `fn64-emu` down (if still running) and join it, keeping its
     /// outcome -- a panic included -- for [`Self::finish`]. Safe inside a
     /// native callback: it never unwinds. The emulation thread runs its ABI
     /// teardown before its TLS drops, even when it panicked; this only waits.
     fn join_session(&mut self) {
+        // Both process exit and restart can bypass WindowApp's destructor.
+        self.replay = None;
         if let Some(session) = self.session.take() {
             if !self.shutdown_sent {
                 self.shutdown_sent = true;
@@ -1324,7 +1336,7 @@ impl WindowApp {
         let size = window.inner_size();
         match frame_presenter.render_resident_motion(
             presenter,
-            resident,
+            resident.texture(),
             (size.width.max(1), size.height.max(1)),
             &self.video,
             self.replay.as_mut(),
