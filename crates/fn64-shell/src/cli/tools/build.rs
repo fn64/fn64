@@ -1,4 +1,5 @@
 use super::*;
+mod bundle;
 use crate::aot_manager::cli_build::Compiler;
 use fn64_rom_intake::{ingest_rom_file, NormalizedRomImage};
 use std::collections::HashSet;
@@ -17,7 +18,7 @@ fn is_rom(path: &Path) -> bool {
 }
 
 fn scan(dir: &Path, recursive: bool, files: &mut Vec<PathBuf>, errors: &mut Vec<Value>) {
-    let failed = |path: &Path, e: std::io::Error| json!({"source":path,"status":"failed","error":e.to_string()});
+    let failed = |path: &Path, e: std::io::Error| json!({"source":path.to_string_lossy(),"status":"failed","error":e.to_string()});
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
@@ -74,7 +75,7 @@ fn batch(
                 row
             }
         };
-        row["source"] = json!(source);
+        row["source"] = json!(source.to_string_lossy());
         rows.push(row);
     }
     let count = |status: &str| rows.iter().filter(|r| r["status"] == status).count();
@@ -130,6 +131,12 @@ pub(super) fn recompile(args: Recompile, paths: &ProfilePaths, json: bool) -> Re
     if args.run && args.input.is_dir() {
         return Err("--run requires a single ROM.".into());
     }
+    if args.into_app_cache
+        && !args.pack_standalone
+        && (args.defaults.config.is_some() || args.defaults.preset.is_some())
+    {
+        return Err("--into-app-cache uses the profile fn64.toml. Use --out or --pack-standalone with --config or --preset.".into());
+    }
     let defaults = args.defaults.text()?;
     let root = args.out.unwrap_or_else(|| PathBuf::from("fn64-builds"));
     let compiler = Compiler::open(
@@ -151,16 +158,9 @@ pub(super) fn recompile(args: Recompile, paths: &ProfilePaths, json: bool) -> Re
             .map_err(|e| e.to_string())?;
         let folder = built.executable.parent().unwrap();
         let config = folder.join("fn64.toml");
-        if let Some(text) = &defaults {
-            write_file(&config, text.as_bytes())?;
-        }
-        if !args.into_app_cache {
-            let metadata = json!({"source":fs::canonicalize(source).map_err(|e|e.to_string())?, "sha256":image.sha256});
-            write_file(&folder.join("game.json"), metadata.to_string().as_bytes())?;
-        }
         let mut row = json!({
             "status": if built.resumed { "resumed" } else { "built" },
-            "output": built.executable,
+            "output": built.executable.to_string_lossy(),
             "functions": built.summary.functions,
             "native_percent": built.summary.native_percent
         });
@@ -170,21 +170,37 @@ pub(super) fn recompile(args: Recompile, paths: &ProfilePaths, json: bool) -> Re
             } else {
                 folder.to_owned()
             };
-            row["bundle"] = json!(package(
+            let bundled = if defaults.is_none() && !args.into_app_cache && config.is_file() {
+                Some(fs::read_to_string(&config).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            let bundle = package(
                 &built.executable,
                 image,
                 &dest,
                 args.target.unwrap_or(host()?),
                 args.romless,
-                false,
-                config.is_file().then_some(config.as_path()),
-                paths
-            )?);
+                Publish::Standalone {
+                    resume: args.resume && built.resumed,
+                },
+                defaults.as_deref().or(bundled.as_deref()),
+                paths,
+            )?;
+            row["bundle"] = json!(bundle.to_string_lossy());
+        }
+        if !args.into_app_cache {
+            if let Some(text) = &defaults {
+                write_file(&config, text.as_bytes())?;
+            }
+            let source = fs::canonicalize(source).map_err(|e| e.to_string())?;
+            let metadata = json!({"source":source.to_string_lossy(), "sha256":image.sha256});
+            write_file(&folder.join("game.json"), metadata.to_string().as_bytes())?;
         }
         if args.run {
             let mut cmd = Process::new(&built.executable);
             cmd.arg("play").arg(source);
-            if config.is_file() {
+            if !args.into_app_cache && config.is_file() {
                 cmd.arg("--config").arg(config);
             }
             if paths.is_isolated() {
@@ -238,12 +254,10 @@ pub(super) fn pack(args: Pack, paths: &ProfilePaths, json: bool) -> Result<Value
         }
         (args.input, image)
     };
-    let config = if let Some(text) = defaults {
-        let file = temp.path().join("fn64.toml");
-        write_file(&file, text.as_bytes())?;
-        file
-    } else {
-        binary.parent().unwrap().join("fn64.toml")
+    let config = binary.with_file_name("fn64.toml");
+    let defaults = match defaults {
+        None if config.is_file() => Some(fs::read_to_string(config).map_err(|e| e.to_string())?),
+        text => text,
     };
     let bundle = package(
         &binary,
@@ -251,11 +265,18 @@ pub(super) fn pack(args: Pack, paths: &ProfilePaths, json: bool) -> Result<Value
         &out,
         args.target,
         args.romless,
-        args.audit_rom,
-        config.is_file().then_some(config.as_path()),
+        Publish::Pack {
+            audit: args.audit_rom,
+        },
+        defaults.as_deref(),
         paths,
     )?;
-    Ok(json!({"output":bundle,"sha256":image.sha256,"romless":args.romless}))
+    Ok(json!({"output":bundle.to_string_lossy(),"sha256":image.sha256,"romless":args.romless}))
+}
+
+enum Publish {
+    Pack { audit: bool },
+    Standalone { resume: bool },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -265,8 +286,8 @@ fn package(
     out: &Path,
     target: Target,
     romless: bool,
-    audit: bool,
-    config: Option<&Path>,
+    publish: Publish,
+    config: Option<&str>,
     paths: &ProfilePaths,
 ) -> Result<PathBuf> {
     let receipt = binary.with_extension("json");
@@ -282,13 +303,34 @@ fn package(
             return Err("This native executable belongs to another ROM.".into());
         }
     }
+    let digest = receipt
+        .as_ref()
+        .and_then(|r| r["executable_sha256"].as_str());
+    let record = if let Publish::Standalone { resume } = publish {
+        let record = bundle::Record::new(
+            out,
+            target,
+            image,
+            digest.ok_or("Missing executable digest.")?,
+            romless,
+            config,
+        )?;
+        if resume && record.matches()? {
+            return record.path.canonicalize().map_err(|e| e.to_string());
+        }
+        Some(record)
+    } else {
+        None
+    };
     let scripts = paths
         .aot_engine_dir()
         .join(crate::aot_manager::cli_build::expected_revision().unwrap_or_default())
         .join("scripts");
     let script = [
         scripts,
+        #[cfg(debug_assertions)]
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts"),
+        #[cfg(debug_assertions)]
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts"),
     ]
     .into_iter()
@@ -311,10 +353,7 @@ fn package(
         .arg(identity)
         .arg("--output-dir")
         .arg(out);
-    if let Some(digest) = receipt
-        .as_ref()
-        .and_then(|r| r["executable_sha256"].as_str())
-    {
+    if let Some(digest) = digest {
         cmd.arg("--expect-shell-sha256").arg(digest);
     }
     if romless {
@@ -322,10 +361,12 @@ fn package(
     } else {
         cmd.arg("--rom").arg(&rom);
     }
-    if audit {
+    if matches!(publish, Publish::Pack { audit: true }) {
         cmd.arg("--audit-rom").arg(&rom);
     }
-    if let Some(path) = config {
+    if let Some(text) = config {
+        let path = temp.path().join("fn64.toml");
+        fs::write(&path, text).map_err(|e| e.to_string())?;
         cmd.arg("--config").arg(path);
     }
     let result = cmd
@@ -338,9 +379,23 @@ fn package(
             .unwrap_or("Packaging failed")
             .to_owned());
     }
+    if let Some(record) = record {
+        record.save()?;
+        return record.path.canonicalize().map_err(|e| e.to_string());
+    }
     String::from_utf8_lossy(&result.stdout)
         .lines()
         .last()
         .map(PathBuf::from)
         .ok_or("Packager did not report an output path.".into())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn unified_cli_batch_reports_invalid_filename_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+    let path = Path::new(std::ffi::OsStr::from_bytes(b"missing\xff.z64"));
+    let report = batch(path, false, |_, _| unreachable!()).unwrap();
+    assert_eq!(report["failed"], 1);
+    assert_eq!(report["results"][0]["source"], "missing\u{fffd}.z64");
 }

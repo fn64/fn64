@@ -66,6 +66,11 @@ result. A changed ROM gets its own directory. A damaged executable is rebuilt.
 builds automatically. The app still checks a newly cached game before using
 it for automatic native play.
 
+Cached games use your profile's `fn64.toml`. To give a build its own
+`--config` or `--preset`, choose `--out`. You can combine `--into-app-cache`
+with `--pack-standalone` to put those defaults in the bundle alone. The
+desktop app and `--run` will keep using your profile.
+
 The summary counts proven function entries and reports the percentage of
 staged instruction words covered by native code. This measures the build.
 It cannot predict the fraction of a play session spent running native code
@@ -127,7 +132,7 @@ and recording restrictions. Select a split-screen seat with
 ```sh
 fn64 pack "$HOME/Games/cart.z64" --target linux --config "$HOME/playing.toml" --out "$HOME/Bundles"
 fn64 pack "$HOME/Games/cart.z64" --target macos --romless --audit-rom --preset crt-purist
-fn64 recompile "$HOME/Games" --pack-standalone --target windows --romless --out "$HOME/Native"
+fn64 recompile "$HOME/Games" --pack-standalone --target windows --romless --out "$HOME/Native" --resume
 ```
 
 Run the example for your host. The packager uses Python 3.11 or newer.
@@ -139,7 +144,14 @@ Building a macOS app also needs the platform command-line development tools.
 the executable away from its source record, add `--rom /path/to/cart.z64`.
 Bundles go to `./fn64-packages` unless you specify `--out`. An existing bundle
 is never overwritten. The combined `--pack-standalone` form defaults to the
-host system and puts each bundle in its game's output folder.
+host system and puts each bundle in its game's output folder. With
+`--into-app-cache`, the bundle goes under `./fn64-builds` and only the
+native build goes into the cache.
+
+Keep the hidden JSON receipt beside each bundle. On a second run,
+`--resume` reuses a bundle when the executable, ROM, settings, packaging
+options and bundle contents still match. If the receipt is missing or
+the bundle has changed, move the existing bundle aside before trying again.
 
 Private bundles include the normalized ROM by default. `--romless` leaves it
 out. At first launch, supply the matching image to the linker or use

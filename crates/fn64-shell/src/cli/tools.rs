@@ -179,7 +179,7 @@ fn inspect(rom: &Path, paths: &ProfilePaths) -> Result<Value> {
         "cic": format!("{cic:?}"), "save_chip": save.as_deref().unwrap_or("unknown"),
         "boot_ready": ready, "cached_aot": cached, "engine_available": engine_available,
         "recompile_ready": ready && engine_available,
-        "hd_texture_key_prefix": image.sha256, "texture_directory": paths.textures_dir().join(&image.sha256)
+        "hd_texture_key_prefix": image.sha256, "texture_directory": paths.textures_dir().join(&image.sha256).to_string_lossy()
     }))
 }
 
@@ -340,6 +340,29 @@ mod tests {
     use super::*;
     use crate::cli::{play_args, preferences, FileConfig, Knobs};
     use clap::Parser;
+
+    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+    #[test]
+    fn unified_cli_rejects_cache_defaults_before_opening_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+        for (flag, value) in [("--config", "missing.toml"), ("--preset", "crt-purist")] {
+            let cli = Cli::parse_from([
+                "fn64",
+                "recompile",
+                "game.z64",
+                "--into-app-cache",
+                flag,
+                value,
+            ]);
+            let error = execute(cli.command.unwrap(), &paths, true).unwrap_err();
+            assert!(
+                error.contains("--pack-standalone") && error.contains("--out"),
+                "{error}"
+            );
+            assert!(!paths.aot_cache_dir().exists());
+        }
+    }
 
     #[test]
     fn unified_cli_commands_and_conflicts() {

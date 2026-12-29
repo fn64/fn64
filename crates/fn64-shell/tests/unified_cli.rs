@@ -165,11 +165,8 @@ fn play_exports_portable_defaults_and_shell_scripts() {
 }
 
 #[cfg(all(unix, feature = "runtime-rom"))]
-#[test]
-fn batch_deduplicates_recovers_and_only_resumes_verified_outputs() {
+fn install_engine(root: &Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
     let rev = env!("FN64_BUILD_SHA");
     let engine = root.join("aot-engine").join(rev);
     fs::create_dir_all(&engine).unwrap();
@@ -201,6 +198,21 @@ printf '{"schema":"fn64.aot-probe.build.v1","status":"built","rom_sha256":"%s","
     )
     .unwrap();
     fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir(engine.join("scripts")).unwrap();
+    fs::write(
+        engine.join("scripts/fn64-pack.py"),
+        include_bytes!("../../../scripts/fn64-pack.py"),
+    )
+    .unwrap();
+    engine
+}
+
+#[cfg(all(unix, feature = "runtime-rom"))]
+#[test]
+fn batch_deduplicates_recovers_and_only_resumes_verified_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let engine = install_engine(root);
     fs::create_dir_all(root.join("games/nested")).unwrap();
     fs::write(root.join("games/bad.n64"), "invalid").unwrap();
     let mut bytes = image(1);
@@ -265,4 +277,115 @@ printf '{"schema":"fn64.aot-probe.build.v1","status":"built","rom_sha256":"%s","
     let out = Path::new(package["output"].as_str().unwrap());
     assert!(out.join("share/fn64.toml").is_file());
     assert!(!out.join("share/rom").exists());
+}
+
+#[cfg(all(unix, feature = "runtime-rom"))]
+#[test]
+fn standalone_resume_reuses_only_the_matching_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    install_engine(root);
+    fs::write(root.join("game.z64"), image(1)).unwrap();
+    let args = [
+        "recompile",
+        "game.z64",
+        "--pack-standalone",
+        "--target",
+        "linux",
+        "--resume",
+        "--json",
+    ];
+    let first = report(root, &args, true);
+    let next = report(root, &args, true);
+    assert_eq!(first["built"], 1);
+    assert_eq!(next["resumed"], 1);
+    assert_eq!(next["results"][0]["status"], "resumed");
+    for key in ["output", "bundle"] {
+        let path = first["results"][0][key].as_str().unwrap();
+        assert!(Path::new(path).exists());
+        assert_eq!(next["results"][0][key], path);
+    }
+    let bundle = Path::new(first["results"][0]["bundle"].as_str().unwrap());
+    let romless = [&args[..], &["--romless"]].concat();
+    assert_eq!(report(root, &romless, false)["failed"], 1);
+    assert!(bundle.join("share/rom/game.z64").is_file());
+    fs::write(bundle.join("bin/GameRuntime"), "changed").unwrap();
+    assert_eq!(report(root, &args, false)["failed"], 1);
+    assert_eq!(
+        fs::read(bundle.join("bin/GameRuntime")).unwrap(),
+        b"changed"
+    );
+}
+
+#[cfg(all(unix, feature = "runtime-rom"))]
+#[test]
+fn standalone_defaults_stay_out_of_the_desktop_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    install_engine(root);
+    fs::write(root.join("game.z64"), image(1)).unwrap();
+    fs::create_dir(root.join("config")).unwrap();
+    fs::write(root.join("config/fn64.toml"), "quick-launch = true").unwrap();
+    fs::write(root.join("defaults.toml"), "quick-launch = false").unwrap();
+    let args = [
+        "recompile",
+        "game.z64",
+        "--into-app-cache",
+        "--preset",
+        "crt-purist",
+        "--json",
+    ];
+    let rejected = report(root, &args, false);
+    assert!(rejected["error"]
+        .as_str()
+        .unwrap()
+        .contains("--pack-standalone"));
+    assert!(!root.join("aot-cache").exists());
+    let pack = [
+        &args[..],
+        &[
+            "--pack-standalone",
+            "--target",
+            "linux",
+            "--config",
+            "defaults.toml",
+            "--resume",
+        ],
+    ]
+    .concat();
+    let first = report(root, &pack, true);
+    let row = &first["results"][0];
+    let config = Path::new(row["output"].as_str().unwrap()).with_file_name("fn64.toml");
+    assert!(!config.exists());
+    assert_eq!(
+        fs::read_to_string(root.join("config/fn64.toml")).unwrap(),
+        "quick-launch = true"
+    );
+    let bundle = Path::new(row["bundle"].as_str().unwrap());
+    let text = fs::read_to_string(bundle.join("share/fn64.toml")).unwrap();
+    assert!(text.contains("crt-purist") && text.contains("quick-launch = false"));
+    assert_eq!(report(root, &pack, true)["resumed"], 1);
+    fs::write(root.join("defaults.toml"), "quick-launch = true").unwrap();
+    assert_eq!(report(root, &pack, false)["failed"], 1);
+    assert!(!config.exists());
+}
+
+#[cfg(all(target_os = "linux", feature = "runtime-rom"))]
+#[test]
+fn batch_handles_non_utf8_filenames() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    install_engine(root);
+    fs::create_dir(root.join("games")).unwrap();
+    fs::write(
+        root.join("games")
+            .join(std::ffi::OsStr::from_bytes(b"a\xff.z64")),
+        image(1),
+    )
+    .unwrap();
+    fs::write(root.join("games/b.z64"), image(2)).unwrap();
+    let result = report(root, &["recompile", "games", "--json"], true);
+    assert_eq!(result["built"], 2);
+    assert_eq!(result["results"][0]["source"], "games/a\u{fffd}.z64");
 }

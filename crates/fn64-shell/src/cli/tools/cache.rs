@@ -254,7 +254,7 @@ fn report_for(paths: &ProfilePaths, action: Action, revision: Option<&str>) -> R
                 "pruned"
             }
         };
-        rows.push(json!({"path":entry.path,"bytes":entry.bytes,"action":decision,
+        rows.push(json!({"path":entry.path.to_string_lossy(),"bytes":entry.bytes,"action":decision,
             "kind":match entry.kind {Kind::Engine=>"engine",Kind::Game=>"game",Kind::Snapshot=>"quick-launch"}}));
     }
     Ok(json!({"entries":rows,"bytes":total}))

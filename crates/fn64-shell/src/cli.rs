@@ -2828,6 +2828,7 @@ impl Knobs {
         {
             cli.config = std::env::current_exe()
                 .ok()
+                .filter(|exe| exe.with_file_name("game.json").is_file())
                 .map(|exe| exe.with_file_name("fn64.toml"))
                 .filter(|path| path.is_file());
         }
