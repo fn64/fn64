@@ -177,7 +177,7 @@ fn input_check(
         } else if gamepad {
             "Press a button"
         } else {
-            "Press a key or Space"
+            "Press WASD, Z, or X"
         })
         .font(ui_medium(13.))
         .color(if active { READY } else { TEXT_SECONDARY }),
@@ -452,7 +452,7 @@ mod tests {
         for label in ["Calibrate Stick…", "Use Keyboard", "Input detected"] {
             assert!(find_label(&idle, label).is_none(), "{label}");
         }
-        for label in ["WASD", "Z", "X", "Shift", "Enter"] {
+        for label in ["Press WASD, Z, or X", "WASD", "Z", "X", "Shift", "Enter"] {
             assert!(find_label(&idle, label).is_some(), "{label}");
         }
         state.pad_preview.as_mut().unwrap().buttons_mask = 0x4000;

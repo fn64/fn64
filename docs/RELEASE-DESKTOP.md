@@ -6,8 +6,9 @@ The profile chip opens **Your Profile**. Choose a player or add one, edit the
 name, avatar and accent, then save to switch. The household shares games, added
 folders, covers, native engines and compiled games. Each player has separate
 saves, states, favorites, recent games and settings. Rooms start with the
-saved name. The original player keeps the existing directories. An explicit
-`--profile-dir` confines the installation.
+saved name. A host plays from the same player's saves shared at match start.
+Guests use temporary copies of those saves. The original player keeps the
+existing directories. An explicit `--profile-dir` confines the installation.
 
 **Fetch Box Art Automatically** in Home settings defaults on per player.
 The shell downloads the index from `https://fn64.app/art/index.json` and

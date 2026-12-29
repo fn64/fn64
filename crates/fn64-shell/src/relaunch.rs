@@ -269,11 +269,16 @@ pub fn build_unpatched_home_argv(
 /// Relaunch into a ROM from the home window (stripping any stale `--patch`
 /// and passing `--no-patch` so `fn64.toml` `patch` cannot leak onto it).
 fn home_args(player: Option<&str>) -> Vec<OsString> {
-    let mut args: Vec<_> = std::env::args_os().collect();
-    if let Some(id) = player {
-        args = without_option(&args, "--player-id");
-        args.extend(["--player-id".into(), id.into()]);
+    let args: Vec<_> = std::env::args_os().collect();
+    match player {
+        Some(id) => with_player_id(&args, id),
+        None => args,
     }
+}
+
+pub fn with_player_id(args: &[OsString], id: &str) -> Vec<OsString> {
+    let mut args = without_option(args, "--player-id");
+    args.extend(["--player-id".into(), id.into()]);
     args
 }
 

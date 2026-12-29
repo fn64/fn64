@@ -19,6 +19,7 @@ use crate::profile_paths::ProfilePaths;
 use crate::room_ui::RelayLatencyPreflight;
 use crate::save_file::{legacy_save_path_for_rom, save_path_for_sha};
 use crate::save_lock::{in_use, IN_USE};
+use crate::user_profiles::UserProfileStore;
 
 /// Parse a `ws://` or `wss://` relay URL into `(host, port)` without
 /// transmitting any game data.
@@ -193,6 +194,7 @@ pub fn find(game: &GameRef, roms: &[PathBuf], known: &KnownGames) -> RomStatus {
 
 /// Launches runners from this app's own executable.
 pub struct ShellGames {
+    player_id: String,
     paths: ProfilePaths,
     config: ConfigLocation,
     known: KnownGames,
@@ -201,12 +203,36 @@ pub struct ShellGames {
 }
 
 impl ShellGames {
-    pub fn new(paths: ProfilePaths, config: ConfigLocation, known: KnownGames) -> Self {
-        Self {
-            paths,
+    pub fn new(
+        players: &UserProfileStore,
+        config: ConfigLocation,
+        known: KnownGames,
+    ) -> io::Result<Self> {
+        // Another window can change the active player between sharing saves
+        // and launching. Pin both the runner and boot saves to this room.
+        Ok(Self {
+            player_id: players.active_profile().id.clone(),
+            paths: players.active_paths()?,
             config,
             known,
             match_dir: None,
+        })
+    }
+
+    fn prepare_runner(&mut self, own: &[OsString], spec: &RunnerSpec) -> io::Result<Vec<OsString>> {
+        let rom = self.known.get(&spec.plan.rom_sha256.0)?;
+        // The host plays from its own profile, so its progress is kept.
+        if spec.me == MemberId::HOST {
+            let save = save_file(&self.paths, &spec.plan.rom_sha256.0, SaveKind::Cartridge);
+            if in_use(&save) {
+                return Err(io::Error::other(IN_USE));
+            }
+            let args = crate::relaunch::with_player_id(own, &self.player_id);
+            Ok(runner_args(&args, &rom, None, spec))
+        } else {
+            let dir = self.prepare_match_dir(spec)?;
+            let args = crate::relaunch::without_option(own, "--player-id");
+            Ok(runner_args(&args, &rom, Some(&dir), spec))
         }
     }
 
@@ -330,19 +356,8 @@ impl GameHost for ShellGames {
     }
 
     fn launch(&mut self, spec: &RunnerSpec) -> io::Result<Child> {
-        let rom = self.known.get(&spec.plan.rom_sha256.0)?;
-        // The host plays from its own profile, so its progress is kept.
-        let match_dir = if spec.me == MemberId::HOST {
-            let save = save_file(&self.paths, &spec.plan.rom_sha256.0, SaveKind::Cartridge);
-            if in_use(&save) {
-                return Err(io::Error::other(IN_USE));
-            }
-            None
-        } else {
-            Some(self.prepare_match_dir(spec)?)
-        };
         let own: Vec<OsString> = std::env::args_os().collect();
-        let args = runner_args(&own, &rom, match_dir.as_deref(), spec);
+        let args = self.prepare_runner(&own, spec)?;
         let executable = if let Some(expected_key) = spec.plan.cold_aot {
             let rom_sha = fn64_net::hex(&spec.plan.rom_sha256.0);
             let build = crate::aot_manager::cold_aot_build(&self.paths, &rom_sha).ok_or_else(
@@ -392,7 +407,8 @@ mod tests {
             profile_dir: Some(profile),
             ..crate::cli::Knobs::default()
         };
-        ShellGames::new(paths, knobs.config_location(), known)
+        let players = UserProfileStore::load(&paths.household()).unwrap();
+        ShellGames::new(&players, knobs.config_location(), known).unwrap()
     }
 
     fn write_rom(dir: &Path, name: &str, code: &[u8; 4], fill: u8) -> PathBuf {
@@ -539,6 +555,57 @@ mod tests {
         let _lock = crate::save_lock::SaveLock::acquire(&save).unwrap();
         let refused = shell_games(paths, known).launch(&spec(0, vec![], [7; 32]));
         assert_eq!(refused.unwrap_err().to_string(), IN_USE);
+    }
+
+    #[test]
+    fn non_primary_host_uses_the_shared_boot_save_and_guest_drops_the_player_id() {
+        use clap::Parser as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let primary = ProfilePaths::resolve(Some(home.path()));
+        let mut players = UserProfileStore::load(&primary).unwrap();
+        let id = players.create_profile("Alex", Default::default()).unwrap();
+        players.switch_profile(&id).unwrap();
+        let paths = players.active_paths().unwrap();
+        let sha = [7; 32];
+        let known = KnownGames::default();
+        known.insert(sha, home.path().join("game.z64"));
+        for (profile, byte) in [(&primary, 1), (&paths, 2)] {
+            profile.create_saves_dir().unwrap();
+            std::fs::write(save_file(profile, &sha, SaveKind::Cartridge), [byte; 512]).unwrap();
+        }
+        let mut games = shell_games(paths.clone(), known);
+        let saves = games.boot_saves(sha).unwrap();
+        assert_eq!(saves[0].bytes(), &[2; 512]);
+        players
+            .switch_profile(crate::user_profiles::DEFAULT_PROFILE_ID)
+            .unwrap();
+        let mut own = vec![
+            "fn64".into(),
+            "--profile-dir".into(),
+            home.path().as_os_str().to_owned(),
+        ];
+        let parse = |args: Vec<OsString>| {
+            crate::cli::Cli::parse_from(std::iter::once("fn64".into()).chain(args))
+        };
+        let host = parse(games.prepare_runner(&own, &spec(0, vec![], sha)).unwrap());
+        assert_eq!(host.player_id.as_deref(), Some(id.as_str()));
+        let household = ProfilePaths::resolve(host.profile_dir.as_deref());
+        let resolved = UserProfileStore::load(&household)
+            .unwrap()
+            .profile_paths(host.player_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(resolved.saves_dir(), paths.saves_dir());
+        assert_ne!(resolved.saves_dir(), primary.saves_dir());
+
+        own.push(format!("--player-id={id}").into());
+        let guest = parse(games.prepare_runner(&own, &spec(1, saves, sha)).unwrap());
+        assert!(guest.player_id.is_none());
+        assert_eq!(guest.profile_dir, games.match_dir);
+        let temporary = ProfilePaths::resolve(guest.profile_dir.as_deref());
+        assert_ne!(temporary.saves_dir(), paths.saves_dir());
+        let boot = save_file(&temporary, &sha, SaveKind::Cartridge);
+        assert_eq!(std::fs::read(boot).unwrap(), [2; 512]);
     }
 
     #[test]

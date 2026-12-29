@@ -137,9 +137,8 @@ impl HomeState {
         let raw = (started.elapsed().as_secs_f32() / FOCUS_GLIDE_SECS).clamp(0.0, 1.0);
         // ease_out_cubic
         let t = 1.0 - (1.0 - raw).powi(3);
-        let lerp_pos = |a: egui::Pos2, b: egui::Pos2| {
-            egui::pos2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
-        };
+        let lerp_pos =
+            |a: egui::Pos2, b: egui::Pos2| egui::pos2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
         Rect::from_min_max(
             lerp_pos(from.min, fallback.min),
             lerp_pos(from.max, fallback.max),
@@ -197,11 +196,7 @@ pub(super) fn filtered_indices(
 /// while a filter temporarily hides `preferred_id`, pin the visible fallback
 /// by `state.active_id` so host reorders never drift and Multiplayer Host
 /// always targets the displayed game.
-pub(super) fn resolve_selection(
-    games: &[CouchGame<'_>],
-    visible: &[usize],
-    state: &mut HomeState,
-) {
+pub(super) fn resolve_selection(games: &[CouchGame<'_>], visible: &[usize], state: &mut HomeState) {
     if let Some(id) = state.preferred_id.as_deref() {
         if let Some(pos) = visible.iter().position(|&idx| games[idx].id == id) {
             state.selected = pos;
@@ -856,10 +851,7 @@ fn draw_library(
     }
     if snapshot.games.is_empty() {
         state.focus.register_zone(library_zone);
-        ui.label(
-            RichText::new("No ROMs yet. Drop one above to begin.")
-                .color(TEXT_MUTED),
-        );
+        ui.label(RichText::new("No ROMs yet. Drop one above to begin.").color(TEXT_MUTED));
         return;
     }
     if visible.is_empty() {
@@ -936,7 +928,8 @@ fn draw_library(
                             bar.min,
                             Vec2::new(bar.width() * 0.62, bar.height()),
                         );
-                        ui.painter().rect_filled(prog, CornerRadius::same(2), BUILDING);
+                        ui.painter()
+                            .rect_filled(prog, CornerRadius::same(2), BUILDING);
                     }
 
                     let is_selected = vis_index == state.selected;
@@ -1113,7 +1106,11 @@ fn filter_pill_response(ui: &mut Ui, label: &str, active: bool) -> egui::Respons
     let response = ui.add(
         egui::Button::new(
             RichText::new(label)
-                .font(if active { ui_semibold(12.5) } else { ui_medium(12.5) })
+                .font(if active {
+                    ui_semibold(12.5)
+                } else {
+                    ui_medium(12.5)
+                })
                 .color(color),
         )
         .fill(fill)
@@ -1166,11 +1163,7 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn draw_build_center(
-    ui: &mut Ui,
-    center: &BuildCenterUi<'_>,
-    commands: &mut Vec<CouchCommand>,
-) {
+fn draw_build_center(ui: &mut Ui, center: &BuildCenterUi<'_>, commands: &mut Vec<CouchCommand>) {
     card_frame()
         .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
         .show(ui, |ui| {
@@ -1212,9 +1205,11 @@ fn draw_build_center(
                     if ui
                         .checkbox(
                             &mut play_now,
-                            RichText::new("Play while building (Dynamic now, native after restart)")
-                                .font(ui_regular(12.0))
-                                .color(TEXT_MUTED),
+                            RichText::new(
+                                "Play while building (Dynamic now, native after restart)",
+                            )
+                            .font(ui_regular(12.0))
+                            .color(TEXT_MUTED),
                         )
                         .changed()
                     {
@@ -1244,9 +1239,10 @@ fn draw_build_center(
                     }
                     let (trial_text, trial_color) = match row.trial {
                         BuildTrialUi::NotTested => ("Trial: pending".to_owned(), TEXT_MUTED),
-                        BuildTrialUi::Passed { fields, flat: false } => {
-                            (format!("Trial: passed ({fields} fields)"), READY)
-                        }
+                        BuildTrialUi::Passed {
+                            fields,
+                            flat: false,
+                        } => (format!("Trial: passed ({fields} fields)"), READY),
                         BuildTrialUi::Passed { fields, flat: true } => {
                             (format!("Trial: passed flat ({fields} fields)"), READY)
                         }
@@ -1308,7 +1304,10 @@ fn draw_drop_prompt(
     drop_zone(ui, rect, hovering_file);
     let inner = Rect::from_center_size(
         rect.center(),
-        Vec2::new((rect.width() - 24.0).max(80.0), 116.0_f32.min(rect.height())),
+        Vec2::new(
+            (rect.width() - 24.0).max(80.0),
+            116.0_f32.min(rect.height()),
+        ),
     );
     let mut content = child_at(ui, inner);
     content.vertical_centered(|ui| {
@@ -1411,13 +1410,35 @@ fn draw_hero(
         ui.spacing_mut().item_spacing.x = 10.;
         ui.spacing_mut().button_padding.x = 22.;
         let launch = primary_button(ui, "Quick Launch");
-        paint_icon(ui.painter(), Rect::from_center_size(launch.rect.left_center()+Vec2::new(12.,0.),Vec2::splat(16.)),Icon::Play,CANVAS);
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(
+                launch.rect.left_center() + Vec2::new(12., 0.),
+                Vec2::splat(16.),
+            ),
+            Icon::Play,
+            CANVAS,
+        );
         hero_zone.register(launch.id);
-        if launch.clicked() { commands.push(CouchCommand::Play { id: id() }); }
+        if launch.clicked() {
+            commands.push(CouchCommand::Play { id: id() });
+        }
         ui.spacing_mut().button_padding.x = 15.;
-        let online = secondary_button(ui, if snapshot.room.is_some_and(|room| room.is_host) { "Use in Room" } else { "Play Online" });
+        let online = secondary_button(
+            ui,
+            if snapshot.room.is_some_and(|room| room.is_host) {
+                "Use in Room"
+            } else {
+                "Play Online"
+            },
+        );
         hero_zone.register(online.id);
-        if online.clicked() { commands.push(CouchCommand::HostOnline { id: id(), private: state.private }); }
+        if online.clicked() {
+            commands.push(CouchCommand::HostOnline {
+                id: id(),
+                private: state.private,
+            });
+        }
         ui.spacing_mut().button_padding.x = 10.;
         let more = secondary_button(ui, "…").on_hover_text("Game actions");
         hero_zone.register(more.id);
@@ -1433,20 +1454,47 @@ fn draw_hero(
                 response
             };
             action(ui, "Cold Boot", CouchCommand::ColdBoot { id: id() });
-            action(ui, "Change Cover Art…", CouchCommand::ChooseCustomCover { id: id() });
+            action(
+                ui,
+                "Change Cover Art…",
+                CouchCommand::ChooseCustomCover { id: id() },
+            );
             ui.add_enabled_ui(game.has_custom_cover, |ui| {
-                action(ui, "Reset Cover", CouchCommand::ClearCustomCover { id: id() });
+                action(
+                    ui,
+                    "Reset Cover",
+                    CouchCommand::ClearCustomCover { id: id() },
+                );
             });
             action(ui, "Manage Saves", CouchCommand::ManageSaves { id: id() });
-            action(ui, if game.favorite { "★ Favorite" } else { "☆ Favorite" }, CouchCommand::ToggleFavorite { id: id() });
+            action(
+                ui,
+                if game.favorite {
+                    "★ Favorite"
+                } else {
+                    "☆ Favorite"
+                },
+                CouchCommand::ToggleFavorite { id: id() },
+            );
             ui.separator();
             if game.launch_route.can_play_dynamic_now() {
-                let dynamic = action(ui, "Play on Dynamic", CouchCommand::PlayDynamic { id: id() });
+                let dynamic = action(
+                    ui,
+                    "Play on Dynamic",
+                    CouchCommand::PlayDynamic { id: id() },
+                );
                 if dynamic.hovered() || dynamic.has_focus() {
-                    dynamic.show_tooltip_text("Play now without waiting for the build. Restart the game to use it once it’s ready.");
+                    dynamic.show_tooltip_text(
+                        "Play now without waiting for the build. \
+                         Restart the game to use it once it’s ready.",
+                    );
                 }
             }
-            let mods = action(ui, "Mod Profile...", CouchCommand::ChooseModProfile { id: id() });
+            let mods = action(
+                ui,
+                "Mod Profile...",
+                CouchCommand::ChooseModProfile { id: id() },
+            );
             if mods.hovered() || mods.has_focus() {
                 mods.show_tooltip_text("Preview your mods and play offline with separate saves.");
             }
@@ -1457,7 +1505,9 @@ fn draw_hero(
                 action(ui, STOP_NATIVE, CouchCommand::StopNative { id: id() });
             }
             let other = match game.native {
-                NativeStatus::Ready => Some((EngineMode::InstantPlay.label(), EngineMode::InstantPlay)),
+                NativeStatus::Ready => {
+                    Some((EngineMode::InstantPlay.label(), EngineMode::InstantPlay))
+                }
                 NativeStatus::Declined => Some(("Use Native", EngineMode::LocalNativeAot)),
                 _ => None,
             };
@@ -1549,10 +1599,7 @@ fn draw_multiplayer(
             commands.push(CouchCommand::SetRelayUrl(LOCAL_RELAY_URL.to_owned()));
         }
         let current = state.relay_url.trim();
-        if !current.is_empty()
-            && !current.starts_with("wss://")
-            && !current.starts_with("ws://")
-        {
+        if !current.is_empty() && !current.starts_with("wss://") && !current.starts_with("ws://") {
             ui.label(
                 RichText::new("Use ws:// or wss://")
                     .font(ui_regular(12.0))
@@ -1936,9 +1983,7 @@ fn draw_couch_bar(
                     ui.add_space(5.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(port.name)
-                                .font(ui_medium(12.5))
-                                .color(TEXT),
+                            RichText::new(port.name).font(ui_medium(12.5)).color(TEXT),
                         )
                         .truncate(),
                     );

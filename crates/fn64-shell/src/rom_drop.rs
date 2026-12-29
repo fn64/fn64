@@ -1448,7 +1448,13 @@ impl RomDropApp {
         self.status = None;
         let config =
             crate::room_ui::player_room_config(self.relay_url.clone(), target, &self.players);
-        let games = ShellGames::new(self.paths.clone(), self.config.clone(), self.known.clone());
+        let games = match ShellGames::new(&self.players, self.config.clone(), self.known.clone()) {
+            Ok(games) => games,
+            Err(error) => {
+                self.error = Some(format!("Cannot open player saves: {error}"));
+                return;
+            }
+        };
         let voice = crate::room_voice::ShellVoiceHost::new();
         let proxy = std::sync::Mutex::new(self.proxy.clone());
         let changed = move || {
