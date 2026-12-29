@@ -379,8 +379,8 @@ unsafe fn run_segment(
         } else if let Some(points) = &checkpoints {
             let ran = total_steps - prior_steps;
             let slice = chunk.min(POLL_RETRY_STEPS.saturating_sub(ran).max(1));
-            let result = points.run(&cached_program, pc, &mut machine, slice, ran);
-            (result, Some(RspWait::Paced))
+            let (result, poll) = points.run(&cached_program, pc, &mut machine, slice, ran);
+            (result, Some(poll.map_or(RspWait::Paced, RspWait::Poll)))
         } else if raw_kick {
             let ran = total_steps - prior_steps;
             let slice = chunk.min(POLL_RETRY_STEPS);

@@ -4,7 +4,7 @@
 
 use fn64_audio::rsp::{
     decode::{decode, Instr},
-    interpreter::{InterpreterResult, IMEM_BYTES, IMEM_WORDS},
+    interpreter::{InterpreterResult, RspPoll, IMEM_BYTES, IMEM_WORDS},
     run_cached_imem,
     runtime::RspMachine,
     CachedImemProgram, RspExitReason,
@@ -28,11 +28,39 @@ thread_local! {
 
 pub(super) struct Checkpoints {
     blocks: Box<[u16; IMEM_WORDS]>,
-    sample: Box<[bool; IMEM_WORDS]>,
+    sample: Box<[Sample; IMEM_WORDS]>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sample {
+    None,
+    Poll,
+    Exit,
+}
+
+// run_pollable_slice in fn64-audio's interpreter/poll.rs checks the final
+// 64 steps for a full repeat. Each branch includes its delay slot.
+const POLL_TAIL_STEPS: usize = 64;
 
 fn index(pc: u32) -> usize {
     (pc as usize & 0xfff) >> 2
+}
+
+// A poll may repeat its read DMA setup. A signal acknowledgement,
+// write DMA or transfer to other code can instead start new work.
+fn poll_setup(op: Instr) -> bool {
+    matches!(
+        op,
+        Instr::Nop
+            | Instr::AluImm { .. }
+            | Instr::AluReg { .. }
+            | Instr::Shift { .. }
+            | Instr::ShiftVar { .. }
+            | Instr::Lui { .. }
+            | Instr::Load { .. }
+            | Instr::Mtc0 { cop0: 0..=2, .. }
+            | Instr::Mfc0 { cop0: 0..=6, .. }
+    )
 }
 
 impl Checkpoints {
@@ -63,10 +91,9 @@ impl Checkpoints {
             let pos = i % IMEM_WORDS;
             decode(u32::from_be_bytes(words[pos]), 0x1000 + 4 * pos as u32)
         };
-        let mut sample = [false; IMEM_WORDS];
-        let mut found = false;
+        let mut sample = [Sample::None; IMEM_WORDS];
+        let mut has_exit = false;
         // Follow SP_STATUS through the scalar test to a conditional exit.
-        // A branch back to the read is a poll, handled by the interpreter.
         for (i, point) in sample.iter_mut().enumerate() {
             let Instr::Mfc0 { rt, cop0: 4 } = instruction(i) else {
                 continue;
@@ -98,23 +125,30 @@ impl Checkpoints {
                     _ => break,
                 };
                 let dest = index(target.into());
-                if dest != i
-                    && (instruction(j + 2) == Instr::Break || instruction(dest) == Instr::Break)
+                let fallthrough_break = instruction(j + 2) == Instr::Break;
+                let prefix = (i + IMEM_WORDS - dest) % IMEM_WORDS;
+                let loop_steps = prefix + (j - i) + 1;
+                if fallthrough_break
+                    && loop_steps <= POLL_TAIL_STEPS
+                    && poll_setup(instruction(j + 1))
+                    && (dest..dest + prefix).all(|k| poll_setup(instruction(k)))
                 {
-                    *point = true;
-                    found = true;
+                    *point = Sample::Poll;
+                } else if fallthrough_break || instruction(dest) == Instr::Break {
+                    *point = Sample::Exit;
+                    has_exit = true;
                 }
                 break;
             }
         }
-        if !found {
+        if !has_exit {
             return None;
         }
         // An interpreter step includes a branch's delay slot. Stop each
         // straight-line run at a transfer or just before a status sample.
         let mut blocks = Box::new([1; IMEM_WORDS]);
         for i in (0..IMEM_WORDS - 1).rev() {
-            if !sample[i + 1]
+            if sample[i + 1] == Sample::None
                 && !matches!(
                     instruction(i),
                     Instr::Branch { .. }
@@ -141,7 +175,7 @@ impl Checkpoints {
         machine: &mut RspMachine<'_>,
         budget: u64,
         ran: u64,
-    ) -> InterpreterResult {
+    ) -> (InterpreterResult, Option<RspPoll>) {
         if machine.ctx.resume_address != 0 {
             pc = machine.ctx.resume_address;
         }
@@ -149,15 +183,29 @@ impl Checkpoints {
         let mut cycles = 0;
         loop {
             let pos = index(pc);
-            if (ran + steps != 0 && self.sample[pos] && !machine.ctx.resume_delay)
-                || steps == budget
-            {
-                return InterpreterResult {
-                    reason: RspExitReason::StepLimit,
-                    pc,
-                    steps,
-                    rsp_cycles: cycles,
-                };
+            let sample = if machine.ctx.resume_delay {
+                Sample::None
+            } else {
+                self.sample[pos]
+            };
+            if steps == budget || (ran + steps != 0 && sample == Sample::Exit) {
+                return (
+                    InterpreterResult {
+                        reason: RspExitReason::StepLimit,
+                        pc,
+                        steps,
+                        rsp_cycles: cycles,
+                    },
+                    None,
+                );
+            }
+            // Both paths stay in this loop or reach BREAK. Let the interpreter
+            // prove stability even when another exit in IMEM needs pacing.
+            if sample == Sample::Poll {
+                let (mut result, poll) = program.run_pollable_slice(pc, machine, budget - steps);
+                result.steps += steps;
+                result.rsp_cycles += cycles;
+                return (result, poll);
             }
             let n = (budget - steps).min(u64::from(self.blocks[pos]));
             let mut result = run_cached_imem(program, pc, machine, n);
@@ -166,7 +214,7 @@ impl Checkpoints {
             if result.reason != RspExitReason::StepLimit {
                 result.steps = steps;
                 result.rsp_cycles = cycles;
-                return result;
+                return (result, None);
             }
             pc = result.pc;
         }

@@ -303,32 +303,65 @@ fn s3_a_yield_call_wakes_the_rsp_in_its_own_cycle() {
     assert!((5_000..5_100).contains(&at), "halted at {at}");
 }
 
+const READ_DMA_WAIT_FOR_SIG0: [u32; 9] = [
+    0x2403_0100,
+    0x4080_0000,
+    0x4083_0800,
+    0x4080_1000,
+    0x4002_2000,
+    0x3042_0080,
+    0x1040_fffa, // branch back to the DMA setup
+    0,
+    0x0000_000d,
+];
+
 /// A loop that starts an RDRAM read and also tests SIG0 counts as an RDRAM
 /// poll. The signal still ends its wait.
 #[test]
 fn s3_a_signal_wakes_a_loop_that_also_reads_rdram() {
     select_issue_clock();
     let mut rdram = vec![0u8; 0x1000];
-    kick(
-        &mut rdram,
-        &[
-            0x2403_0100,
-            0x4080_0000,
-            0x4083_0800,
-            0x4080_1000,
-            0x4002_2000,
-            0x3042_0080,
-            0x1040_fffa,
-            0,
-            0x0000_000d,
-        ],
-    );
+    kick(&mut rdram, &READ_DMA_WAIT_FOR_SIG0);
     assert!(rsp_wait_deadline().unwrap() > 50_000);
     crate::advance_virtual_time(5_000);
     assert!(crate::pi::write_live_device_mmio(
         SP_STATUS,
         fn64_runtime::SP_SET_YIELD
     ));
+    let at = run_host(1_000, 0);
+    assert!((5_000..5_100).contains(&at), "halted at {at}");
+}
+
+/// A separate conditional BREAK in the same IMEM must not turn this poll
+/// into a paced slice that misses SIG0 between two consecutive CPU stores.
+#[test]
+fn s3_a_dma_poll_sees_a_signal_pulse_with_another_exit_in_imem() {
+    use fn64_audio::rsp::interpreter::RspPoll;
+
+    select_issue_clock();
+    let mut rdram = vec![0u8; 0x1000];
+    let mut program = READ_DMA_WAIT_FOR_SIG0.to_vec();
+    program.extend([
+        0x4002_2000,
+        0x3042_0100,
+        0x1440_0002, // branch to BREAK if SIG1 is set
+        0,
+        0x2463_0001,
+        0x0000_000d,
+    ]);
+    kick(&mut rdram, &program);
+    assert_eq!(
+        with_suspended_rsp(|_, wait, _, _| wait),
+        Some(SuspendedRspWait::Poll(RspPoll::ReadDma))
+    );
+    crate::advance_virtual_time(5_000);
+    for command in [fn64_runtime::SP_SET_YIELD, fn64_runtime::SP_CLR_YIELD] {
+        assert!(crate::pi::write_live_device_mmio(SP_STATUS, command));
+    }
+    assert!(
+        !lle_poll_pending(),
+        "SIG0 must wake the RSP inside the store"
+    );
     let at = run_host(1_000, 0);
     assert!((5_000..5_100).contains(&at), "halted at {at}");
 }
