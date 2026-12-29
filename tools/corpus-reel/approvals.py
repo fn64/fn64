@@ -10,7 +10,7 @@ The status of each approval is derived from the log:
     superseded  a later approval of the same ROM and frame replaced it
     revoked     a `revoke` event withdrew it
 
-`verify` and `unverify` events are a different thing: a person's whole-ROM verdict for the cohort checklist ("Jer
+`verify` and `unverify` events are a different thing: a person's whole-ROM verdict for the cohort checklist ("Manually
 verified"), tied to the ROM id and not to a frame. They never change an approval's status; `verified()` reads them.
 
 The approved image is copied to `<root>/approvals/<id>.jpg`, so the grid can show it beside the
@@ -109,7 +109,7 @@ class ApprovalStore:
         return list(records.values())
 
     def verified(self) -> dict[str, str]:
-        """ROM id -> when a person marked it verified (the cohort checklist's "Jer verified"); the latest verify or unverify wins."""
+        """ROM id -> when a person marked it verified (the cohort checklist's "Manually verified"); the latest verify or unverify wins."""
         out: dict[str, str] = {}
         for event in self.log.read():
             if event.get("schema") != APPROVAL_SCHEMA:

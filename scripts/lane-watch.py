@@ -62,8 +62,16 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-REPO = Path("/Volumes/External/Code/fn64")
-STATE_DIR = Path.home() / ".local/state/pm/fn64-corpus-audit"
+
+def default_repo(checkout: Path) -> Path:
+    if (checkout / ".git").exists():
+        return checkout
+    # The installed launcher copies the scripts to a cache outside Git.
+    return Path(os.environ.get("FN64_CODE_ROOT") or "/Volumes/External/Code") / "fn64"
+
+
+REPO = default_repo(Path(__file__).resolve().parent.parent)
+STATE_DIR = Path(os.environ.get("FN64_WATCH_STATE") or "~/.local/state/pm/fn64-corpus-audit").expanduser()
 OUT_FILE = STATE_DIR / "lane-watch.json"
 COOLDOWN_FILE = STATE_DIR / "lane-watch-state.json"
 SAMPLES_FILE = STATE_DIR / "lane-watch-cpu.json"
@@ -461,7 +469,8 @@ def collect_worktrees(repo: Path, config: dict, now: float, cwds: dict[int, str]
             continue
         k, _, v = line.partition(" ")
         blocks[-1][k] = v
-    for block in blocks:
+    # Git lists the primary checkout first. Extra repositories keep their own filters.
+    for block in (blocks[1:] if lane_override is None else blocks):
         path = block.get("worktree", "")
         if path and os.path.isdir(path) and "prunable" not in block and not any(fnmatch.fnmatch(path, g) for g in config["skip_paths"]):
             branch = block.get("branch", "").removeprefix("refs/heads/")
@@ -562,15 +571,12 @@ def collect(repo: Path, config: dict) -> tuple[Snapshot, dict]:
     for name, hb in config["heartbeats"].items():
         hp = Path(os.path.expanduser(hb["path"].replace("{common}", str(common))))
         snap.heartbeat_at[name] = hp.stat().st_mtime if hp.exists() else None
-    for job, log in config["launchd_logs"].items():
-        p = Path(log)
-        if p.exists():
-            snap.launchd_tails[job] = (p.stat().st_mtime, p.read_text(errors="replace").splitlines()[-60:])
+    snap.launchd_tails = log_tails(config["launchd_logs"])
     for job, ack in (json.loads(ACKS_FILE.read_text()) if ACKS_FILE.exists() else {}).items():
         log = config["launchd_logs"].get(job)
-        if not log or not Path(log).exists():
+        if not log or not log.exists():
             continue
-        lines = Path(log).read_text(errors="replace").splitlines()
+        lines = log.read_text(errors="replace").splitlines()
         night = config["night_checks"].get(job)
         dates = frozenset(m.group(1) for line in lines for m in [re.search(night["line_regex"], line)] if m) if night else frozenset()
         snap.acks[job] = Ack(str(ack["reason"]), lines[int(ack["offset"]):], dates)
@@ -610,6 +616,16 @@ def apply_status_update(rows: list[dict], now: float, previous: dict | None = No
     return {"written_at": now, "threads": threads}
 
 
+def log_tails(logs: dict[str, Path]) -> dict[str, tuple[float, list[str]]]:
+    tails = {}
+    for job, path in logs.items():
+        try:
+            tails[job] = (path.stat().st_mtime, path.read_text(errors="replace").splitlines()[-60:])
+        except FileNotFoundError:
+            continue
+    return tails
+
+
 def load_config(repo: Path) -> dict:
     config = json.loads(run(["git", "-C", str(repo), "show", "origin/main:.github/ci/lane-watch.json"]) or
                         (Path(__file__).resolve().parent.parent / ".github/ci/lane-watch.json").read_text())
@@ -618,6 +634,8 @@ def load_config(repo: Path) -> dict:
         local = json.loads(LOCAL_CONFIG.read_text())
         config["parked"] = {**config.get("parked", {}), **local.pop("parked", {})}
         config.update(local)
+    config["launchd_logs"] = {job: STATE_DIR / Path(path).expanduser()
+                              for job, path in config["launchd_logs"].items()}
     return config
 
 
@@ -827,7 +845,17 @@ def self_test() -> None:
     with tempfile.TemporaryDirectory() as d:
         LOCAL_CONFIG = Path(d) / "local.json"
         LOCAL_CONFIG.write_text(json.dumps({"parked": {"other/x": {"why": "w", "parked_at": "2026-12-16T00:00:00Z"}}, "extra_repos": []}))
-        merged = load_config(REPO)
+        root = Path(d).resolve()
+        (root / ".git").touch()
+        assert default_repo(root) == root
+        merged = load_config(root)
+        assert merged["launchd_logs"]["main-watch"] == STATE_DIR / "gate-speed/main-watch-loop.log"
+        log = root / "watch.log"
+        log.write_text("tick\n")
+        LOCAL_CONFIG.write_text(json.dumps({"launchd_logs": {"missing": "~/absent.log", "test": str(log)}}))
+        logs = load_config(root)["launchd_logs"]
+        assert logs["missing"] == Path.home() / "absent.log"
+        assert log_tails({"test": logs["test"], "missing": root / "absent.log"}) == {"test": (log.stat().st_mtime, ["tick"])}
         LOCAL_CONFIG = saved
     assert "other/x" in merged["parked"] and set(config["parked"]) <= set(merged["parked"]), "local parked entries add to the tracked ones"
     print("lane-watch self-test: ok")
@@ -860,7 +888,7 @@ def main() -> int:
         if args.cmd == "unack":
             acks.pop(args.job, None)
         else:
-            log = Path(load_config(args.repo)["launchd_logs"][args.job])
+            log = load_config(args.repo)["launchd_logs"][args.job]
             acks[args.job] = {"reason": args.reason, "offset": len(log.read_text(errors="replace").splitlines()), "since": time.time()}
         write_private(ACKS_FILE, acks)
         return 0

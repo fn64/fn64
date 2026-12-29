@@ -1,7 +1,6 @@
 # Design spec: ares/mupen differential timing harness (0a)
 
-Part of the "fn64 Rust runtime to N64-complete" program
-(`~/.claude/plans/breezy-painting-melody.md`). This is the shared acceptance
+See the [runtime plan](../../UNIVERSAL-RUNTIME-PLAN.md). This is the shared acceptance
 gate for EVERY timing-refinement item (U2 PI latency, U5 AI drain / EEPROM /
 Flash busy, U6 RSP). **Review before implementation.**
 
@@ -28,7 +27,7 @@ Hence 0a is first.
   mupen64plus-core in single-step. **But it emits `executed_pc` records** (a PC
   trace in fn64-discover's trace-schema JSONL), NOT cycle-stamped device events.
   It's a PC tracer, not a timing tracer.
-- **Jer's native arm64 mupen dynarec** (PR #1184, `~/Code/mupen64plus-core`) —
+- **Native arm64 mupen dynarec** (`mupen64plus-core` PR #1184) —
   removes the Rosetta blocker the docs cited; a fast native reference core exists.
 - **fn64-cpu-runtime oracle test scaffolding** — the differential-comparison
   pattern (`cop0.rs`, `interp_differential.rs`, `fpu_oracle.rs`) to mirror.
@@ -36,8 +35,8 @@ Hence 0a is first.
 
 ## The build
 
-### Reference choice: mupen (Jer's native core), not ares — with rationale
-- **mupen** is already wired (`mupen_trace.c`), Jer owns a native-dynarec build
+### Why the timing harness uses the native mupen core
+- **mupen** is already wired (`mupen_trace.c`), a native-dynarec build is available
   (fast), and its DEBUGGER API exposes single-step + register/memory + a callback
   seam we can extend to emit device-register/DMA events. RECOMMENDED as the
   primary oracle.
@@ -110,7 +109,7 @@ event-schema (fn64-discover/trace.rs) → fn64 fabric tap → mupen producer
 extension → comparator → self-test with an injected divergence.
 
 ## Open decisions for the user
-1. **Primary reference = Jer's native mupen core** (recommended), with ares as a
+1. **Primary reference = native mupen core** (recommended), with ares as a
    manual tie-breaker — OK? (vs investing in an ares headless mode, which the
    docs already assessed as not worth it.)
 2. **Per-device tolerance bands** — these are a judgment call (how close is

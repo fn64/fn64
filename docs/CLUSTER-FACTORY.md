@@ -125,7 +125,7 @@ retail game titles, cart IDs, or ROM bytes:
   nightly artifacts live strictly under the private PM state tree (`0700`
   directories, `0600` files). Never commit packets, briefs, ROM paths, or
   recompiled output to git.
-- **Sanitized public summaries:** `ranking-public.md` and FactoryOS ticket
+- **Sanitized public summaries:** `ranking-public.md` and ticket
   descriptions may contain only aggregate counts, allowlisted normalized
   signatures, repo-relative `crates/...` or `tools/...` locations, and relative
   packet filenames. `tools/cluster-packet.py` enforces a fail-closed check

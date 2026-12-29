@@ -64,8 +64,7 @@ while IFS=$'\t' read -r label exact wrong; do
             [ "$exact" -lt "$was" ] && printf ' REGRESSION' && status=1
         fi
     fi
-    # wrong>0 is disqualifying in every configuration -- see the
-    # fn64-firewall skill.
+    # wrong>0 is disqualifying in every configuration.
     [ "$wrong" != 0 ] && printf '  *** WRONG>0 ***' && status=1
     printf '\n'
 done < /tmp/fn64-grades.tsv

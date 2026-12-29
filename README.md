@@ -65,7 +65,7 @@ to give the new app its matching engine.
 
 Start with [CONTRIBUTING.md](CONTRIBUTING.md) and the [clean-room rules](docs/CLEAN-ROOM.md).
 Use the [security policy](SECURITY.md) to report vulnerabilities privately.
-The [design](docs/DESIGN.md), [roadmap](docs/ROADMAP.md) and [launch checks](keel/README.md)
+The [design](docs/DESIGN.md), [roadmap](docs/ROADMAP.md) and [release gate](docs/RELEASE-GATE.md)
 explain how the project fits together and what remains open.
 
 <details>

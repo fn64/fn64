@@ -136,7 +136,7 @@ and scope limits that make an open item meaningful.
   `fix/render-texfmt`) have been retired. At `fe3f320c`,
   `git cherry main <branch>` reports one unlanded patch each on
   `fix/render-scissor` (`5f3758bf`) and `fix/render-artifact`
-  (`3e045b7b`). Keel task K01 tracks branch and stash disposition.
+  (`3e045b7b`).
 - [ ] **R5 audio out — implementation and deterministic bar complete; by-ear
   validation still open.** Status 2026-07-17. Three coupled runtime defects
   were measured:

@@ -6,7 +6,7 @@
 > advisory to blocking. Task 8.1 tracks `cite-symbol`. Task 6.2 Steps 2–3
 > became moot after `d757227e` found no actionable joins and `fc9763d9`
 > replaced those joins with retirement deadlines. Tasks 3.3 and 3.4
-> retain their withdrawn proposals. Launch order now lives in `keel/`.
+> retain their withdrawn proposals. See `docs/ROADMAP.md` for open work.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development
 > (recommended) or superpowers:executing-plans to implement this plan task-by-task.
@@ -184,8 +184,8 @@ WM2000 behavior.
   conflicts toward the branch's behavior; where main's `refactor(render):
   expose prepared triangle row bins` (`339a55d0`) touched the same lines,
   keep main's structure and re-apply the branch's logic.
-- [x] **Step 2:** Run the fn64-verify skill (clean-target pinned worktree,
-  full workspace). Expected: all tests pass, three lint scripts exit 0.
+- [x] **Step 2:** Run the [workspace checks](../CI.md) in a pinned worktree
+  with a clean target directory. Expected: all tests pass, three lint scripts exit 0.
 - [x] **Step 3:** Run the WM2000 3,000-pump scripted lane twice each for
   `origin/main` and the merge, interleaved (main, merge, main, merge).
   Record `underrun_sample_slots`, `over_budget`, `max_pump` per run.
@@ -207,8 +207,8 @@ WM2000 behavior.
 
 - [x] Rebase onto post-0.1 main (`git rebase origin/main`; 6 commits, low
   conflict risk since 0.1 does not touch `fn64-discover`).
-- [x] `cargo nextest run -p fn64-discover -p fn64-cpu-runtime`, then the
-  fn64-firewall skill (boundary grading + determinism gates).
+- [x] `cargo nextest run -p fn64-discover -p fn64-cpu-runtime`, then
+  `scripts/grade-all.sh` and `scripts/gate-determinism.sh`.
 - [x] PR. Gate: firewall report attached.
 
 ### Task 0.3: Triage the other 23 unmerged branches
@@ -242,15 +242,14 @@ WM2000 behavior.
   the remaining diff is under 5k lines, salvage by cherry-pick. If not, list
   the top 20 files by churn, salvage the ones with no main equivalent, and
   delete the branch. 764 commits do not rebase; do not try.
-- [x] **Step 4:** `git worktree prune`; remove worktrees whose branch was
-  deleted; run `scripts/reap-idle-worktree-targets.zsh`.
+- [x] **Step 4:** The cleanup covered stale worktree metadata and idle build targets.
 
 **Gate:** table with a verdict per branch; `git branch --no-merged origin/main`
 lists only branches with an open PR.
 
 ### Task 0.4: Working-tree and repo dirt
 
-**Files:** `.gitignore`, `.superpowers/` (50 tracked files), `keel/`,
+**Files:** `.gitignore`, `.superpowers/` (50 tracked files),
 `raw_coverage.rs` under the reference renderer's `raster/` module (untracked in the
 main checkout), `vitrine-full.png`, `.playwright-mcp/`.
 
@@ -260,15 +259,10 @@ main checkout), `vitrine-full.png`, `.playwright-mcp/`.
   leave it untracked.
 - [x] `git rm -r --cached .superpowers` and add `/.superpowers/` to
   `.gitignore` under the existing "Agent scratch" comment. These are
-  session handoff notes, the same class as `.claude-handoffs/`, which is
-  already ignored.
+  session handoff notes, like the other ignored scratch files.
 - [x] Add `/.playwright-mcp/` and `/*.png` to `.gitignore`; delete
   `vitrine-full.png`.
-- [x] `keel/`: five empty untracked directories that trigger the keel skill.
-  Either delete the directory, or commit a `keel/README.md` naming what the
-  "selective Keel launch control plane" commit (`7628f240`) expects to live
-  there. Empty directories are not a control plane.
-- [x] Commit: `chore: untrack agent scratch, ignore captures, settle keel/`.
+- [x] Documented the launch tracker introduced in `7628f240` and ignored local captures.
 
 **Gate:** `git status --short` empty in a fresh clone after a build.
 
@@ -515,8 +509,7 @@ a full link.
 
 **Files:** `crates/fn64-discover/Cargo.toml`, `crates/fn64-discover/src/bin/*.rs`
 (51 files), a new `main.rs` in `crates/fn64-discover/src/`, `scripts/grade-all.sh`,
-`scripts/gate-determinism.sh`, `scripts/play-wm2000.sh`, the fn64-firewall
-and fn64-frontier skills.
+`scripts/gate-determinism.sh`, and the playback wrapper.
 
 - [x] **Step 1:** Add `clap` to `fn64-discover`. Create `src/main.rs` with an
   `enum Command` whose variants are the 51 current binary names in
@@ -705,7 +698,7 @@ ROM offsets mix physical and virtual spaces in bare `u32` at 81 signatures
   `PhantomData` tag on the existing `RomOffset(u32)`
   (`loaders.rs:43`); the 81 signatures pick one. Conversion is one named
   method that takes the `RomAddressSpace`.
-- [x] Run the fn64-firewall skill after each stage; expected: identical
+- [x] Repeat boundary grading and determinism checks after each stage. Expect identical
   grades (this is a type change, not a mechanism change).
 - [x] Commit series: `discover: BankId`, `discover: RomOffset spaces`.
 
@@ -752,9 +745,6 @@ planning (`:1554-1729`, `:3081-3720`), backend state (`:1730-1862`,
 `:2366-2987`), guest-read capture (`:3721-3885`), execution and staging
 (`:3886-7580`), color and compute scheduling (`:7581-8865`), command
 execution (`:8866-9346`), IR conversion (`:9628-9742`).
-
-**Skill:** rust-module-split, which holds the trap checklist from the 47
-files already split.
 
 - [x] **Step 1:** Move the tests first: `production.rs:9742-22397` to
   `production/tests/{plan,execute,color,census}.rs`, matching the existing
@@ -804,7 +794,7 @@ is intentional (entry-point-free callables, asserted by tests at
   (5,846), `fn64-abi/src/task_dispatch/rsp_commit.rs` (3,540),
   `fn64-abi/src/frame_census.rs` (3,614), `fn64-discover/src/host_bindings/mod.rs`
   (4,046).
-- [x] One PR each, rust-module-split skill, tests-out-first as in 4.2.
+- [x] One PR each, tests out first as in 4.2.
 - [x] Do not split test files; a 4,659-line `tests.rs` is fine.
 
 ### Task 4.6: Move the inert RT64 characterization modules
@@ -1096,8 +1086,8 @@ from the port program.
   *authority and method* (PORT-AUTHORITY, PARITY, ENGINEERING-LOOP),
   *status* (PORT-DASHBOARD, PORT-INVENTORY, GAP-REGISTER), and *evidence*
   (everything else). Mark evidence docs as frozen with their date.
-- [x] Retire `HANDOFF.md` and `R5-HANDOFF.md` into
-  a dated `docs/plans/HANDOFF-2026-08-15.md` next to the existing dated handoff.
+- [x] Retired the root handoffs. [Frame evidence](../PARITY-METHOD.md#historical-frame-evidence)
+  preserves the capture results and their limits.
 - [x] Commit: `docs: rt64/ directory with index; retire root handoff`.
 
 ### Task 7.4: Knob docs

@@ -161,13 +161,13 @@ A cohort is a small set of ROMs the ledger is taking to a full checklist. The le
 beside the reel root). They are re-read on every request and when the tab regains focus, so a nightly's new file shows
 without a restart. A file that does not parse is named in a red line in the header and left out; it is never half read.
 
-- Filters: Cohort (any, in a cohort, not in a cohort, or one cohort) and Checklist (Jer verified, not verified yet,
+- Filters: Cohort (any, in a cohort, not in a cohort, or one cohort) and Checklist (Manually verified, not verified yet,
   something failing, something unknown).
 - Checklist chips on a cohort ROM's tile and in its frame view: boots, in-game, 10-minute play without a hang, full speed
   (VI rate of 100% or more), audio correct, saves persist. Each is pass, fail or unknown (dashed); a check the file leaves
   out or sets to null is unknown. `full_speed` is derived from `vi_rate_pct` only when the ledger left it null, and the
   frame view says so. The frame view also shows the ledger's short evidence text per check.
-- Jer verified is a person's whole-ROM verdict, not a ledger fact. The toggle appends `verify` / `unverify` events to
+- Manually verified is a person's whole-ROM verdict, not a ledger fact. The toggle appends `verify` / `unverify` events to
   `approvals.jsonl` (ROM id and time only, local). `ApprovalStore.current()` skips them, so approvals and the nightly's
   reading of them are unchanged; `verified()` is the latest verdict per ROM.
 - Blocking signatures: each one a cohort ROM lists (a string, or an object the ledger fills with its own rank) is shown with
@@ -215,8 +215,9 @@ and none of it is for git (a pin can hold on-screen text and titles).
   show a pin count; the header filters on has-pins and on kind.
 - `python3 tools/corpus-reel/reel.py pins export --kind visual_bug --status open` writes
   `<root>/triage/pins-visual_bug-open.json` (`fn64.corpus-reel.triage-queue.v1`): the matching pins with
-  frame and crop paths, the fn64 commit, the ledger stages, tier and blocker, and ROMs by id only. The
-  fn64-rom-triage skill reads it. Press and expect pins are test-harness hints for a later "hinted"
+  frame and crop paths, the fn64 commit, the ledger stages, tier and blocker, and ROMs by id only. Use the
+  [ledger](../../docs/CORPUS-LEDGER.md) to locate the failure and
+  [Stage D](../../docs/STAGE-D.md) to replay it. Press and expect pins are test-harness hints for a later "hinted"
   arm; nothing feeds them to Stage D yet.
 - Approvals (`<root>/approvals.jsonl`, `fn64.corpus-reel.approval.v1`, append-only approve/revoke
   events). Approve in the frame view, or tick tiles and "Approve selected". An approval records the

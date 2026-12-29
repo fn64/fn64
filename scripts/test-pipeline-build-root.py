@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent / "pipeline-build-root.sh"
-EXTERNAL = next((path for path in (Path("/Volumes/External"), Path("/dev/shm"))
+EXTERNAL = next((path for path in (Path(os.environ.get("FN64_EXTERNAL_VOLUME") or "/Volumes/External"), Path("/dev/shm"))
                  if path.is_dir() and os.access(path, os.W_OK)
                  and path.stat().st_dev != os.stat(tempfile.gettempdir()).st_dev), None)
 

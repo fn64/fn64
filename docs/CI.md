@@ -19,6 +19,11 @@ and the only Linux coverage. Read it with `scripts/ci-main-status.sh`.
 | `portable-nightly.yml` | Linux | `#[ignore]`d slow and GPU tests, depth-2 feature powerset |
 | `rt64-oracle.yml` | Linux | the RT64 C++ oracle and the `rt64` feature family. The nightly gate has never passed (#310) and runs as `known-failing (tracked)`: it stays red and is reported as TRACKED by `scripts/ci-main-status.sh`, not as main's health |
 
+When diagnosing a generated-code differential failure, pin the revision and
+rerun `scripts/cargo-slot.sh nextest run --workspace` with a fresh, dedicated
+`CARGO_TARGET_DIR`. The differential tests link emitted code against libraries
+in the target directory. Mixing feature sets there can select a stale library.
+
 ## Scheduled main CI
 
 Every push cancels the in-progress `ci.yml` run, so during a landing burst no run on main reaches its
@@ -109,7 +114,7 @@ build-script crates).
 
 ## Windows CI
 
-Automatic Windows lanes remain paused (Jeremy 2026-12-14). The only hosted
+Automatic Windows checks remain paused as of 2026-12-14. The only hosted
 Windows build is [the manual desktop workflow](../.github/workflows/release-windows.yml).
 It never runs on push, PR, tag or schedule. See [Windows packaging](RELEASE-DESKTOP.md#windows-x64-preview)
 for the audit boundary and physical PC checks. It does not change the portable matrix.
@@ -540,7 +545,8 @@ clean branch. Run each block as a bash script.
 set -eu
 test "$(git branch --show-current)" = way-back-1079
 scripts/local-gate.sh --full
-node /Volumes/External/Code/pm/scripts/ship-lock.mjs exec --repo /Volumes/External/Code/fn64 \
+common=$(git rev-parse --path-format=absolute --git-common-dir)
+node "${FN64_SHIP_LOCK:-$HOME/.config/pm/bin/ship-lock.mjs}" exec --repo "$(dirname "$common")" \
   --holder way-back-1079 --wait-sec 3600 --ttl-sec 1800 -- \
   git push origin HEAD:refs/heads/main
 ```

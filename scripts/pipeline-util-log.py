@@ -43,9 +43,9 @@ STATE = Path.home() / ".local" / "state" / "pm"
 DEFAULT_OUT = STATE / "fn64-util.jsonl"
 SLOT_CLI = Path.home() / ".config" / "pm" / "bin" / "build-slot.mjs"
 SHIP_LOCK = Path.home() / ".config" / "pm" / "bin" / "ship-lock.mjs"
-DEFAULT_REPO = "/Volumes/External/Code/fn64"
+DEFAULT_REPO = str(Path(os.environ.get("FN64_CODE_ROOT") or "/Volumes/External/Code") / "fn64")
 DATA_VOLUME = "/System/Volumes/Data"
-EXTERNAL_VOLUME = "/Volumes/External"
+EXTERNAL_VOLUME = os.environ.get("FN64_EXTERNAL_VOLUME") or "/Volumes/External"
 DISK_WARN_GIB = 50
 
 
@@ -135,7 +135,7 @@ SAMPLE_DEADLINE_S = 25
 
 @contextlib.contextmanager
 def deadline(seconds: int, what: str):
-    """Abort a blocked call: under launchd an open() on /Volumes/External can wait for removable-
+    """Abort a blocked call: under launchd an open() on an external disk can wait for removable-
     volume consent indefinitely. A raising SIGALRM handler ends it (PEP 475 retries only when the
     handler returns), as SIGTERM ended the git that hung there on 16 Dec."""
     def fire(*_):
@@ -150,7 +150,7 @@ def deadline(seconds: int, what: str):
 
 
 def external_readable(repo: str) -> bool:
-    """Whether this process can read the repo's git dir on /Volumes/External (launchd agents can
+    """Whether this process can read the repo's git directory (launchd agents can
     lose that consent; gates_running then reads 0 without complaint)."""
     try:
         os.listdir(Path(repo, ".git"))

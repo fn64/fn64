@@ -137,3 +137,24 @@ mechanism this repo has — `fn64-diff` implements a comparator but the
 savestate-transplant path it needed cannot work (see `docs/DESIGN.md`:
 functions are the smallest resumable unit on the lanes it compares). Do not cite a differential you did
 not run.
+
+## Historical frame evidence
+
+On 2026-08-09 a second boot capture reproduced the PNG for graphics task
+#654 byte for byte. Its SHA-256 is
+`9794211091c53fb7dd73e52501f959843cf943566e13eac8cc637893f1731ec1`.
+With `FN64_SHARD_ROOT` pointing to the private checkout’s `packages/` directory,
+run `python3 scripts/check-reference-frame-digests.py` to verify the extracted
+file. The check hashes the stored PNG. It does not rerun the renderer or
+certify the route, which reached task #658 and stopped at color-image validation.
+
+A separate live-window investigation on 2026-07-17 traced horizontal color
+bands to a framebuffer writer storing flat big-endian RGBA5551 halfwords
+while the display read native-word RDRAM. Pumping and redraw ran serially.
+The correction used the runtime’s logical-address views. Inspection of the
+live window confirmed the correction. A non-blank heartbeat alone had missed
+the corruption. The two implementations agreed on all 58 non-uniform buffers
+through swap 60, subject to the [authority limits](#authority-comes-before-output).
+The later timing capture held 60.0 retraces/s through swap 900 with zero
+callback underrun samples. That observation does not establish audio quality
+under renderer stalls or close the listening check in [the roadmap](ROADMAP.md).

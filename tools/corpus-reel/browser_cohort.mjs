@@ -32,12 +32,12 @@ await ev(`openModal(S.tiles.find(t => t.key === ${JSON.stringify(a)}))`); await 
 await ev(`document.querySelectorAll('#cohortbox .sig')[1].click()`); await sleep(200);
 out.sigOnlyA = await gridKeys();
 await ev(`closeModal()`); await ev(`document.getElementById("sigclear").click()`); await sleep(200);
-// Jer verified: the toggle takes effect at once, in the filter, and survives a reload
+// Manually verified: the toggle takes effect at once, in the filter, and survives a reload
 await setSel("cohortchk", "unverified");
 out.unverifiedBefore = await gridKeys();
 await ev(`openModal(S.tiles.find(t => t.key === ${JSON.stringify(a)}))`); await sleep(200);
-await ev(`document.getElementById("jerverify").click()`); await sleep(500);
-out.buttonAfter = await ev(`document.getElementById("jerverify").textContent`);
+await ev(`document.getElementById("toggleVerification").click()`); await sleep(500);
+out.buttonAfter = await ev(`document.getElementById("toggleVerification").textContent`);
 await ev(`closeModal()`);
 out.unverifiedAfter = await gridKeys();
 await load(); await setSel("cohort", "cohort-1"); await setSel("cohortchk", "verified");
@@ -47,7 +47,7 @@ await setSel("cohortchk", "failing");
 out.failing = await gridKeys();
 await setSel("cohortchk", "");
 await ev(`openModal(S.tiles.find(t => t.key === ${JSON.stringify(a)}))`); await sleep(200);
-await ev(`document.getElementById("jerverify").click()`); await sleep(500);
+await ev(`document.getElementById("toggleVerification").click()`); await sleep(500);
 await ev(`closeModal()`);
 await setSel("cohortchk", "verified");
 out.verifiedAfterUndo = await gridKeys();

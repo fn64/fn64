@@ -1640,7 +1640,7 @@ use the [isolated benchmark origin](CI.md#first-adoption-only).
 Run `python3 scripts/runtime_scope.py --base origin/main --head HEAD` to
 count commits that can change execution. This check is independent of the
 Cargo scope in `scripts/pipeline-affected.py`. The three existing root
-Markdown files, Markdown under docs and keel, and the named presentation
+Markdown files, Markdown under `docs/`, and the named presentation
 files in `runtime_scope.py` skip replay. So do the Stage D and corpus
 ledger READMEs and standalone test modules, and the static dashboard.
 Each view exemption records its purpose. The overlay emits restart and audio commands, and the shell HUD

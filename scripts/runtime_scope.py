@@ -26,7 +26,7 @@ def affects_execution(path: str) -> bool:
     # Repository prose and planning notes. Config and generated inputs stay in scope.
     if path in {"AGENTS.md", "CONTRIBUTING.md", "README.md"}:
         return False
-    if p.suffix == ".md" and p.parts[0] in {"docs", "keel"}:
+    if p.suffix == ".md" and p.parts[0] == "docs":
         return False
     # Tool documentation, static report and standalone test modules are never loaded.
     if path in {"tools/stage-d/README.md", "tools/corpus-ledger/README.md",

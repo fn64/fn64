@@ -59,7 +59,8 @@ QUEUE = HOME / "queue.json"
 ALERTS = HOME / "alerts.jsonl"
 LABEL = "dev.fn64.corpus-nightly"
 PLIST = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
-DEFAULT_REPO = Path("/Volumes/External/Code/fn64")
+CODE_ROOT = Path(os.environ.get("FN64_CODE_ROOT") or "/Volumes/External/Code")
+DEFAULT_REPO = CODE_ROOT / "fn64"
 RUN_SLOT_CLI = Path.home() / ".config/pm/bin/build-slot.mjs"
 RUN_SLOT_WAIT_S = 7200
 PROBE_ENV = {"FN64_MPROTECT_BARRIER": "1", "FN64_ABSENT_N64DD": "1", "FN64_NO_AUDIO": "1"}
@@ -1058,7 +1059,7 @@ class Night:
         return True
 
 
-SLOT_CLIS = ("$FN64_BUILD_SLOT_CLI", "~/.config/pm/bin/build-slot.mjs", "/Volumes/External/Code/pm/scripts/build-slot.mjs")
+SLOT_CLIS = ("$FN64_BUILD_SLOT_CLI", "~/.config/pm/bin/build-slot.mjs", str(CODE_ROOT / "pm/scripts/build-slot.mjs"))
 
 
 def tool_env(tool: str) -> str:

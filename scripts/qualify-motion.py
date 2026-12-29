@@ -137,7 +137,7 @@ def has_build_slot_cli() -> bool:
     candidates = [
         os.environ.get("FN64_BUILD_SLOT_CLI", ""),
         str(Path.home() / ".config" / "pm" / "bin" / "build-slot.mjs"),
-        "/Volumes/External/Code/pm/scripts/build-slot.mjs",
+        str(Path(os.environ.get("FN64_CODE_ROOT") or "/Volumes/External/Code") / "pm/scripts/build-slot.mjs"),
     ]
     return any(bool(c) and Path(c).is_file() for c in candidates)
 

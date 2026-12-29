@@ -46,7 +46,7 @@ notarized and `accepted`.
 Attempted workarounds and why each failed, in order:
 1. `xattr -d com.apple.quarantine /Applications/ares.app` (top-level bundle
    only) -- `Operation not permitted`, despite the invoking user owning the
-   bundle (`jer:admin`). Reattempted recursively, and with the Bash tool's
+   bundle. Reattempted recursively, and with the Bash tool's
    sandbox explicitly disabled for the one command -- same "Operation not
    permitted" on every file inside the codesigned bundle. This looks like a
    macOS code-signing protection on sealed bundle contents, not a Claude

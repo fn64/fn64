@@ -62,7 +62,7 @@
   .cks { display:inline-flex; flex-wrap:wrap; gap:2px; } .cklist .chk { justify-self:start; font-size:11px; padding:0 6px; }
   .chk { white-space:nowrap; font-size:10px; padding:0 4px; border-radius:3px; border:1px solid var(--line); color:var(--dim); }
   .chk.pass { color:var(--ok); border-color:var(--ok); background:#3fb27f22; } .chk.fail { color:var(--bad); border-color:var(--bad); background:#d9645a22; } .chk.unknown { border-style:dashed; }
-  .chk.jer { color:#fff; background:#2e7dd1; border-color:#2e7dd1; }
+  .chk.manual { color:#fff; background:#2e7dd1; border-color:#2e7dd1; }
   .cklist { display:grid; grid-template-columns:auto 1fr; gap:3px 10px; align-items:center; font-size:12px; } .cklist .why { color:var(--dim); }
   .sig { font:11px ui-monospace, monospace; cursor:pointer; border:1px solid var(--line); border-radius:4px; padding:1px 5px; background:none; color:var(--text); text-align:left; word-break:break-all; } .sig.on { border-color:var(--blue); color:var(--blue); }
   .sig .rk { color:var(--warn); font-weight:600; } .box:empty { display:none; }
@@ -155,7 +155,7 @@
   <label title="From the ROM header's country byte; the file name's tag only when the header has none">Country <select id="country"></select></label>
   <label title="From the file name's dump flags: [!] good, [b] bad, [o] overdump, [h] hack">Dump <select id="dump"></select></label>
   <label title="ROMs in a ledger cohort (cohort-N.json): the small set being taken to a full checklist">Cohort <select id="cohort"></select></label>
-  <label title="The cohort checklist: the ledger's automated checks, and your own verification">Checklist <select id="cohortchk"><option value="">any</option><option value="verified">Jer verified</option><option value="unverified">not verified yet</option><option value="failing">something failing</option><option value="unknown">something unknown</option></select></label>
+  <label title="The cohort checklist: the ledger's automated checks, and your own verification">Checklist <select id="cohortchk"><option value="">any</option><option value="verified">Manually verified</option><option value="unverified">not verified yet</option><option value="failing">something failing</option><option value="unknown">something unknown</option></select></label>
   <label>Auto flags <select id="auto"><option value="">any</option><option value="any">has an auto flag</option><option value="flag:bottom_half_blank">bottom half blank</option><option value="flag:static">static</option><option value="flag:lopsided">content on one side</option><option value="none">none</option></select></label>
   <label>Sort <select id="sort">
     <option value="sha">sha</option><option value="depth">stage depth (deepest)</option><option value="d">D tier (highest)</option>
@@ -437,8 +437,8 @@ const CHECK_SHORT = { boots: "boots", in_game: "game", play_10min: "10 min", ful
 function cohortChips(t) {
   const r = cohortRom(t); if (!r) return "";
   const chips = S.cohort.checks.map(c => `<span class="chk ${checkState(r.checks[c.id])}" title="${esc(c.label)}: ${checkState(r.checks[c.id])}">${CHECK_SHORT[c.id] || esc(c.id)}</span>`);
-  const jer = verifiedAt(t) ? `<span class="chk jer" title="you verified this ROM ${esc(verifiedAt(t))}">Jer ✓</span>` : `<span class="chk unknown" title="not verified by you yet">Jer</span>`;
-  return `<span class="cks" title="cohort checklist">${chips.join("")}${jer}</span>`;
+  const manual = verifiedAt(t) ? `<span class="chk manual" title="you verified this ROM ${esc(verifiedAt(t))}">Manual ✓</span>` : `<span class="chk unknown" title="not verified by you yet">Manual</span>`;
+  return `<span class="cks" title="cohort checklist">${chips.join("")}${manual}</span>`;
 }
 const cohortGenerated = t => (S.cohort.cohorts.find(c => t.id in c.roms) || {}).generated_at || "";
 const sigRank = sig => (S.cohort.queue && S.cohort.queue.ranks[sig]) || null;
@@ -459,9 +459,9 @@ function drawCohortBox(t) {
       const why = r.evidence[c.id] || (r.derived.includes(c.id) ? `derived from a VI rate of ${r.vi_rate_pct}%` : st === "unknown" ? "not measured" : "");
       return `<span class="chk ${st}">${st === "pass" ? "✓" : st === "fail" ? "✗" : "?"} ${esc(c.label)}</span><span class="why">${esc(why)}${c.id === "full_speed" && r.vi_rate_pct != null && !r.derived.includes(c.id) ? ` (VI rate ${r.vi_rate_pct}%)` : ""}</span>`;
     }).join("")}</div>
-    <div class="row"><button id="jerverify" class="${verifiedAt(t) ? "primary" : ""}" title="your own verdict that this ROM really works; kept only in approvals.jsonl on this machine">${verifiedAt(t) ? "✓ Jer verified (click to undo)" : "Mark Jer verified"}</button></div>
+    <div class="row"><button id="toggleVerification" class="${verifiedAt(t) ? "primary" : ""}" title="your own verdict that this ROM really works; kept only in approvals.jsonl on this machine">${verifiedAt(t) ? "✓ Manually verified (click to undo)" : "Mark as manually verified"}</button></div>
     ${r.signatures.length ? `<h3>Blocking signatures</h3><div class="row" style="flex-wrap:wrap">${r.signatures.map(s => sigButton(s, cohortGenerated(t))).join("")}</div>` : `<div class="hint">no blocking signatures listed</div>`}`;
-  $("jerverify").addEventListener("click", () => setVerified(t, !verifiedAt(t)));
+  $("toggleVerification").addEventListener("click", () => setVerified(t, !verifiedAt(t)));
   el.querySelectorAll(".sig").forEach(b => b.addEventListener("click", () => setSig(b.dataset.sig)));
 }
 async function setVerified(t, on) {

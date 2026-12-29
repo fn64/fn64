@@ -39,8 +39,8 @@ The results below come from the measurements recorded in each commit.
   The renderer keeps `PresentationGeometryScale::X8` for offline replay.
 
 The release `.app` still needs the idle and contended verification described
-in `2512fc5d`, plus visible-window presentation timing. Keel B5 tracks the
-matched performance baseline and B1 tracks hosted CI evidence.
+in `2512fc5d`, plus visible-window presentation timing. See [the baseline](../PERF-BASELINE.md)
+for the outstanding matched comparison and [CI](../CI.md) for hosted checks.
 
 ## December 6 shell emulation thread and audio device recovery
 

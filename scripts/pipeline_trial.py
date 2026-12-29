@@ -63,7 +63,7 @@ SAMPLES = Path.home() / ".local/state/pm/fn64-util.jsonl"
 SLOT_CLI = Path.home() / ".config/pm/bin/build-slot.mjs"
 PM_ACTIVE = Path.home() / ".config/pm/capacity-trial-active"  # pm's daemon sync warns while it exists
 PM_INSTALLED = Path.home() / ".config/pm/installed.json"
-PM_REPO = Path("/Volumes/External/Code/pm")
+PM_REPO = Path(os.environ.get("FN64_CODE_ROOT") or "/Volumes/External/Code") / "pm"
 POLICY_SRC, POLICY_DEST = "src/lib/capacity-policy.json", "bin/capacity-policy.json"
 FLAG_NAME = "trial-nextest-match"
 MARKER = "fn64Trial"
@@ -132,7 +132,7 @@ def sampler_ready(now: float, samples=SAMPLES, loaded=sampler_loaded) -> str | N
     if any(not isinstance(r, dict) or "trial" not in r for r in tail):
         return "the sampler does not run the trial check yet (its checkout predates it)"
     if any(r.get("external_readable") is not True for r in tail):
-        return "the sampler cannot read /Volumes/External, where the trial flag lives (external_readable)"
+        return "the sampler cannot read the repository holding the trial flag (external_readable)"
     if any(r["trial"] != "idle" for r in tail):
         return f"the sampler's last trial checks did not all report idle: {[r['trial'] for r in tail]!r}"
     if len(tail) < SAMPLER_RUNS or any(not 30 <= b - a <= 90 for a, b in zip(ts, ts[1:])):
@@ -435,7 +435,7 @@ class Trial:
                 if err:
                     self.notify(f"the trial state is unreadable: {err}")
                     return "state unreadable"
-                # Idle touches only ~/.config and ~/.local: the flag lives on /Volumes/External, where a
+                # Idle touches only ~/.config and ~/.local: the flag lives on an external disk, where a
                 # launchd read can block, so it is visited only when a rollback left it behind.
                 if doc and doc.get("flag_left"):
                     try:
@@ -597,7 +597,7 @@ def self_test() -> int:
         policy.write_text(json.dumps(base, indent=2) + "\n")
         pm_bytes[0] = policy.read_bytes()
 
-        # Idle never visits the flag (on /Volumes/External, where a launchd read can block).
+        # Idle never visits the flag (on an external disk, where a launchd read can block).
         class NoExternal(Trial):
             @property
             def flag(self):
@@ -805,7 +805,7 @@ def self_test() -> int:
         recs({"t": -86400, "trial": "idle", "external_readable": True}, {"t": -86340, "trial": "idle", "external_readable": True}, idle[2])  # day-old, then a hand run
         assert "not a minute apart" in sampler_ready(150, samples, ok)
         recs(*idle[:2], dict(idle[2], external_readable=False))
-        assert "cannot read /Volumes/External" in sampler_ready(150, samples, ok)
+        assert "cannot read the repository" in sampler_ready(150, samples, ok)
         recs({"t": 0}, *idle)  # an older record before the last three does not count
         assert sampler_ready(150, samples, ok) is None
     print("pipeline_trial self-test ok")

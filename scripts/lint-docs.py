@@ -12,10 +12,6 @@ crates. Each was found by a human asking the right question. That doesn't scale;
 this does.
 
 Usage: scripts/lint-docs.py [--verbose]   (exit 0 clean, 1 on any error)
-
-ponytail: five greps and a file-exists check, no schema, no deps. If this ever
-needs a real graph model, the answer is `keel` (github.com/jer/keel), not a
-bigger script.
 """
 import os
 import re
@@ -125,13 +121,9 @@ def superseded(text: str) -> bool:
     `> **SUPERSEDED` banner in the first few lines -- the doc's OWN status,
     not a doc that merely mentions the word elsewhere.
 
-    A STAGED RUNBOOK is the same case pointing forward instead of back. The
-    VPW2 bring-up runbook names `examples/vpw2-block-boot` and
-    `FN64_DISCOVER_NA2J_ROM` because step 4 is where you create them; it says
-    "**Nothing here has been executed.**" in its header. Those names are the
-    instruction, not drift, and the drift rule would push toward deleting the
-    very steps the runbook exists to record. Widened to the first 10 lines so
-    a title plus a paragraph of framing still reaches the banner."""
+    A staged runbook can name files and variables that its steps will create.
+    Look for its explicit execution disclaimer within the first ten lines so
+    the title and introductory paragraph can precede it."""
     head = text.splitlines()[:10]
     return any("**SUPERSEDED" in line or "**Nothing here has been executed" in line
                for line in head)

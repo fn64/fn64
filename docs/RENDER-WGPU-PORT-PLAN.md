@@ -1495,13 +1495,6 @@ Worktree:
 
 ## Implementation-slice capsule: `computeLOD` (`texture_lod.rs`)
 
-Self-contained addendum, landed from an isolated worktree disjoint from the
-live status capsule's active Color/blend lanes (see
-`.claude-handoffs/next-disjoint-after-color-blend-card.md` and its review
-chain). Root folds this into the live status capsule's rotation at merge
-time; this entry does not itself edit that table, to stay merge-safe against
-a concurrent isolated slice touching the same rows.
-
 - **Slice.** `computeLOD` (`src/shaders/TextureSampler.hlsli:27-72`, pinned
   commit `5473732a822a4423b5696e7cb18fecc425a59875`), a pure RDP LOD-fraction
   / tile-index-selection formula: `OtherMode` + tile count + `primLOD` +

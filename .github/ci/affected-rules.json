@@ -31,10 +31,8 @@
   ],
   "inert": [
     "docs/**",
-    "keel/**",
     "tools/**",
     "scripts/**",
-    ".claude/**",
     "*.md",
     ".gitignore"
   ]

@@ -2198,8 +2198,8 @@ that path.
   A branch on any third value takes the same arm in both runs, so a loader
   keyed to a particular save signature is captured as an empty save sends it.
 - **Affected ROMs.** `59875835b9a5` and `f9ad43f64c3a` faulted on an SP read
-  before the measured banks were seeded (reported in FactoryOS 1023; not
-  rerun here). `ddb39ce144e3` stores post-task `SP_DRAM_ADDR` into a `.bss`
+  before the measured banks were seeded (previously reported, no rerun
+  here). `ddb39ce144e3` stores post-task `SP_DRAM_ADDR` into a `.bss`
   telemetry ring buffer inside `boot_capture_00100400`, which contrast-trims
   cleanly to `[0x00100400, 0x0015bc88)` and passes Stage A (`u=0`).
 - **Capture.** Dump both SP banks at the entry point for each unmeasured IPL3

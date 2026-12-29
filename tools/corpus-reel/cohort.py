@@ -13,7 +13,7 @@ The ledger lane writes two kinds of file into `<ledger dir>/cohort/` and the gri
 
 A check the file omits or sets to null is "unknown", never a pass. `full_speed` is the one derived value: when it is
 null and `vi_rate_pct` is a number, it passes at 100 or more. A file that does not parse is reported in `problems`
-and left out, so the grid says so instead of showing a half-read cohort. "Jer verified" is not here: it is a person's
+and left out, so the grid says so instead of showing a half-read cohort. "Manually verified" is not here: it is a person's
 verdict and lives in the reel's approvals.jsonl (approvals.ApprovalStore.verified).
 """
 from __future__ import annotations

@@ -2,8 +2,8 @@
 
 > **SUPERSEDED (2026-12-06): historical snapshot.** This records one
 > uncommitted wave as of 2026-07-31; its "uncommitted" and "not green" states
-> describe that tree, not `main`. Launch status lives in `keel/`; discovery
-> status in `docs/DISCOVER-PLAN.md`. Kept unedited below as evidence.
+> describe that tree, not `main`. See `docs/ROADMAP.md` for open work and
+> `docs/DISCOVER-PLAN.md` for discovery status. Kept unedited below as evidence.
 
 This inventory describes the uncommitted working tree captured on 2026-07-31.
 It covers only this wave. Private ROMs, capture receipts, and the disposable

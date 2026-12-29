@@ -36,14 +36,14 @@ desktop builds and hosted CI stay independent of the Android NDK).
 
 ## Prerequisites (External Volume Layout)
 
-Keep Android SDK, NDK, and AVD images on `/Volumes/External` to avoid filling
-the system volume:
+Set `ANDROID_STORAGE` to a writable directory on a volume with room for the
+SDK, NDK and virtual devices. Keep the exported paths for the following steps.
 
 ```bash
 rustup target add aarch64-linux-android
 
-export ANDROID_SDK_ROOT=/Volumes/External/android-sdk
-export ANDROID_AVD_HOME=/Volumes/External/android-avd
+export ANDROID_SDK_ROOT="${ANDROID_STORAGE:?Set ANDROID_STORAGE}/android-sdk"
+export ANDROID_AVD_HOME="$ANDROID_STORAGE/android-avd"
 mkdir -p "$ANDROID_SDK_ROOT" "$ANDROID_AVD_HOME"
 
 yes | sdkmanager --sdk_root="$ANDROID_SDK_ROOT" --licenses
@@ -59,9 +59,8 @@ sdkmanager --sdk_root="$ANDROID_SDK_ROOT" \
 ## Cross-Checking Core Crates
 
 ```bash
-NDK=/Volumes/External/android-sdk/ndk/27.3.13750724
+NDK="$ANDROID_SDK_ROOT/ndk/27.3.13750724"
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin"
-export ANDROID_SDK_ROOT=/Volumes/External/android-sdk
 export ANDROID_NDK_HOME="$NDK"
 export ANDROID_NDK_ROOT="$NDK"
 export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android29-clang"
@@ -97,12 +96,10 @@ Use `--debug` for faster unoptimized iteration.
 
 ## Running on an ARM64 Android Emulator or Device
 
-Create the `arm64-v8a` AVD on `/Volumes/External/android-avd`:
+Create the `arm64-v8a` AVD under `$ANDROID_AVD_HOME`:
 
 ```bash
-export ANDROID_HOME=/Volumes/External/android-sdk
-export ANDROID_SDK_ROOT=/Volumes/External/android-sdk
-export ANDROID_AVD_HOME=/Volumes/External/android-avd
+export ANDROID_HOME="$ANDROID_SDK_ROOT"
 export AVDMANAGER_OPTS="-Dcom.android.sdkmanager.toolsdir=$ANDROID_SDK_ROOT/cmdline-tools/latest"
 echo "no" | avdmanager create avd \
   -n fn64-arm64-api34 \

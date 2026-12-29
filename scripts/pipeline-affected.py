@@ -12,7 +12,7 @@ dependencies (normal, dev and build edges). The result is JSON: `mode` (`affecte
 `full`), the reason for `full`, and `crates`. It is `full` when asked (`--full`), when
 there is no origin/main to compare with, or when a changed path is one of the workspace-
 wide files or is unclassified (.github/ci/affected-rules.json: Cargo.lock, the toolchain
-pin, ci.yml, the gate scripts, ...). A change that touches only inert paths (docs, keel,
+pin, ci.yml, the gate scripts, ...). A change that touches only inert paths (selected docs,
 tools, scripts) is `affected` with no crates: the python lints and the tool-workspace check
 still run, the cargo steps do not.
 
@@ -213,10 +213,11 @@ def self_test() -> int:
     assert plan_for("crates/a/src/lib.rs")["crates"] == ["a", "b", "c"]
     assert plan_for("crates/c/src/x.rs")["crates"] == ["c"]
     assert plan_for("crates/d/Cargo.toml", "crates/c/x")["crates"] == ["c", "d"]
-    assert plan_for("tools/corpus-reel/x.py", "docs/DESIGN.md", "keel/tasks/1.md", "README.md", "scripts/lint-docs.py")["crates"] == []
+    assert plan_for("tools/corpus-reel/x.py", "docs/DESIGN.md", "README.md", "scripts/lint-docs.py")["crates"] == []
     for trigger in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".github/workflows/ci.yml", ".cargo/config.toml",
                     "scripts/local-gate.sh", "scripts/land.sh", "scripts/pipeline-slot.sh", "docs/rt64/x.json",
-                    "docs/compat.toml", "scripts/hardware-suite.py", "tools/k10-probe/src/lib.rs", "examples/oot-boot/a.rs", "mystery/file", "crates/unknown/src/a.rs"):
+                    "docs/compat.toml", "scripts/hardware-suite.py", "tools/k10-probe/src/lib.rs", "examples/oot-boot/a.rs", "mystery/file",
+                    "mystery/tasks/x.md", "crates/unknown/src/a.rs"):
         assert plan_for("crates/d/a", trigger)["mode"] == "full", trigger
     assert plan_for("scripts/runs-b.zsh")["crates"] == ["b", "c"], "a script a crate names must affect it and its dependents"
     assert plan_for("scripts/runs-b.md")["crates"] == [], "markdown is never a test input"

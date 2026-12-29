@@ -71,8 +71,7 @@
     "*/mbp-intake-*",
     "*/fn64-main-watch/*",
     "*/fn64-land-train/*",
-    "*/main-watch-*",
-    "/Volumes/External/Code/fn64"
+    "*/main-watch-*"
   ],
   "parked": {
     "feat/lane7-gate-input": {
@@ -104,8 +103,8 @@
   "load_min": 10,
   "cooldown_min": 60,
   "launchd_logs": {
-    "main-watch": "/Users/jer/.local/state/pm/fn64-corpus-audit/gate-speed/main-watch-loop.log",
-    "corpus-nightly": "/Users/jer/.local/state/pm/fn64-corpus-audit/nightly/launchd.log"
+    "main-watch": "gate-speed/main-watch-loop.log",
+    "corpus-nightly": "nightly/launchd.log"
   },
   "refused_max_hours": 8,
   "parked_hours": 72,

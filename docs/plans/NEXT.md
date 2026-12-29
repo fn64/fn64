@@ -4,7 +4,7 @@
 > RT64 `wm2000-shell` block lane. WM2000 now runs on the all-Rust
 > `fn64-shell` + `fn64-render-wgpu` stack (README "Play WM2000"); the current
 > performance resume point is `docs/plans/WM2000-TIMING-PERFORMANCE-CLOSURE.md`
-> and launch order is `keel/`. Numbers below are as measured then; re-measure
+> and `docs/ROADMAP.md` tracks open work. Re-measure the numbers below
 > rather than quote them.
 
 **Goal: all five AKI titles 100% playable through fn64, discovery → runtime →

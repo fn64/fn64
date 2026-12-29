@@ -228,7 +228,9 @@ def run_slot_cli() -> str | None:
     if _RUN_SLOT_CLI:
         return _RUN_SLOT_CLI[0]
     found = None
-    for cand in (os.environ.get("FN64_BUILD_SLOT_CLI"), str(Path.home() / ".config/pm/bin/build-slot.mjs"), "/Volumes/External/Code/pm/scripts/build-slot.mjs"):
+    code_root = Path(os.environ.get("FN64_CODE_ROOT") or "/Volumes/External/Code")
+    for cand in (os.environ.get("FN64_BUILD_SLOT_CLI"), str(Path.home() / ".config/pm/bin/build-slot.mjs"),
+                 str(code_root / "pm/scripts/build-slot.mjs")):
         if not cand or not Path(cand).is_file():
             continue
         probe = subprocess.run(["node", cand, "status", "--pool", "run"], capture_output=True, text=True)

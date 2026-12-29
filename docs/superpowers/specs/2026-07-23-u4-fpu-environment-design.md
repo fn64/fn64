@@ -1,7 +1,6 @@
 # Design spec: U4 FPU environment (0b)
 
-Part of the "fn64 Rust runtime to N64-complete" program
-(`~/.claude/plans/breezy-painting-melody.md`). This is the single largest
+See the [runtime plan](../../UNIVERSAL-RUNTIME-PLAN.md). This is the single largest
 behavior item and the U4 critical path. **Review the recommended approach below
 before implementation begins.**
 

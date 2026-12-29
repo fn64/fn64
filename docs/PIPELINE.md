@@ -357,11 +357,26 @@ receipt does not, since this gate is what backs it.
   utilization sampler) run their scripts from this checkout, so they stay current within
   one pass.
 
+## Checkout and log paths
+
+For installations with sibling checkouts, set `FN64_CODE_ROOT` to the absolute
+parent of `fn64/` and `pm/`. The installed tools retain their existing external
+disk layout by default. The utilization sampler accepts `--repo` and reads
+`FN64_EXTERNAL_VOLUME` for its free-space measurement. The build-root tests
+also use that volume for cross-device fixtures.
+
+The watcher uses its own checkout when run from source. A cached copy uses
+`$FN64_CODE_ROOT/fn64`. Pass `--repo` to select another checkout. The watcher
+skips the primary worktree. Set `FN64_WATCH_STATE` to override the private
+state directory shown above. Relative log paths use that directory, including
+overrides from the local settings file. Absolute paths and `~/` work too.
+Missing logs supply no observations.
+
 ## Build slots (the Studio CPU cap)
 
 `CARGO_BUILD_JOBS` is per invocation, so independent cargo/nextest runs add up:
 a load of 110 on 18 cores was seen with 7+ concurrent builds. The Studio-wide
-cap is the FactoryOS `build` slot pool (`~/.config/pm/locks/slots/build`,
+cap is the shared `build` slot pool (`~/.config/pm/locks/slots/build`,
 capacity 3, shared by every project; policy in `pm/src/lib/capacity-policy.json`).
 
 - `scripts/cargo-slot.sh <cargo args>` waits for a slot, then runs cargo. Use it
@@ -421,7 +436,7 @@ The pm repo installs a per-user LaunchAgent (`dev.fn64.pipeline-util-log`, via i
 `~/.local/state/pm/fn64-util.jsonl` (0600): 1/5/15-minute load, build and run pool
 `{active, capacity, waiting}`, the ship-lock holder, its age and waiters, running gates, the
 merge-train queue, cores used by rustc, and free GiB on the Data and External volumes.
-`external_readable` says whether the agent could read the repo's git dir on /Volumes/External; when
+`external_readable` says whether the sampler could read the repository’s Git directory. When
 it is false, running gates and the merge-train queue are recorded as null (unknown), not 0.
 Use `sccache.cores` for compile load, not `rustc.cores`. sccache is the global rustc-wrapper,
 so rustc runs as a child of the sccache server, and most rustc processes start and end between
@@ -482,9 +497,9 @@ the order it lands, each landing separately with its measured saving:
    the minute utilization sampler's launchd job is loaded and its last three records, a minute
    apart, ran the trial's check. The sampler runs that check before it samples. The check and its reports run no git
    binary: under launchd, git's open() of the runner worktree's gitfile, which points into
-   /Volumes/External, blocks (it stalled the sampler for two hours on 16 Dec), while the sampler's
+   the external disk, blocks (it stalled the sampler for two hours on 16 Dec), while the sampler's
    own Python reads there worked until consent was lost; `gate_measure.git_common_dir` reads the
-   gitfile instead. Launchd agents can lose /Volumes/External access altogether (from about 05:26Z
+   gitfile instead. Launchd agents can lose access to that disk altogether (from about 05:26Z
    on 16 Dec, every External read failed or blocked), so: the idle check touches only ~/.config
    and ~/.local (the flag only when a rollback left it); each sampler run bounds the trial check
    (20 s) and the sample (25 s) with a SIGALRM deadline; each record carries `external_readable`; and

@@ -27,16 +27,16 @@ This matters and was initially unclear, so state it plainly.
   [WCWSyms](https://github.com/jessetbh/WCWSyms) for symbol metadata. These
   build on the Wiseguy N64Recomp stack (N64Recomp → C, N64ModernRuntime, RT64,
   RecompFrontend).
-- **`~/Code/aki-recomp` is Jer's own repository, not jessetbh's.** All 70
-  commits are authored by `Jer <jeremy.weiskotten@gmail.com>`, and it has **no
-  git remote**. Its README describes it as a "profile-driven
+- **The local `aki-recomp` checkout is a separate downstream repository.**
+  It had 70 commits and no configured remote at the time of comparison.
+  Its README describes it as a "profile-driven
   static-recompilation toolchain for the AKI Corporation N64 wrestling games …
   **derived from jessetbh's WCW recomps (GPL-3.0)**," and `PINS.md` pins the
   exact upstream commits it was derived from (`WCWnWoRevengeRecomp e74f0c1`,
   `WCWvsNWOWorldTourRecomp 2048b15`, `WCWSyms 2211e04`). Its `AGENTS.md` names
   fn64 as "the runtime it will stand on."
 
-So the local checkout is **a third thing**: Jer's GPL-3.0 downstream fork
+The local checkout is a GPL-3.0 downstream fork
 exploring mechanical profile generation, sitting between jessetbh's hand-ground
 ports and fn64. When this document says "they," it means **jessetbh's shipped
 ports**, the actual comparison target.
@@ -251,8 +251,8 @@ divide-by-zero asserts — are false positives, silently no-oping
 **fn64 recovers automatically:** `compiler_div_guards_only()` at
 `crates/fn64-cpu-runtime-codegen/src/bin/recompile_rom.rs:538` disassembles each
 stub candidate and auto-un-stubs when its only traps are guarded div/overflow
-asserts (`auto_div_guards`, `:284-303`; tests `:974-997`). Jer's own
-`~/Code/aki-recomp` git log shows the same fight by hand — commits `9f06f81`
+asserts (`auto_div_guards`, `:284-303`; tests `:974-997`). The local
+`aki-recomp` history records the manual equivalent — commits `9f06f81`
 "un-stub the four div-guard siblings of the music interpreter" and `a4068d1`
 "un-stub 16 audio driver funcs (div-guard break false positive)".
 
@@ -382,7 +382,7 @@ fail-loud discipline and is cheap.
 ### Lesson 2 — Opcode-scan stub heuristics are wrong often enough to need mechanical recovery
 
 Three independent projects hit this: jessetbh's "NEVER stub osGetCount," fn64's
-ROADMAP V1a letterbox finding, and Jer's aki-recomp un-stub commits. The
+ROADMAP V1a letterbox finding, and the local `aki-recomp` un-stub commits. The
 general rule: **presence of a privileged opcode is not evidence a function is
 unrecompilable**, because compilers emit guarded traps on ordinary paths.
 
@@ -490,5 +490,5 @@ able to identify them where a runtime heuristic cannot.
 - Per-title configs: [`wm2k.toml`](https://github.com/jessetbh/WWFWrestleMania2000Recomp/blob/main/wm2k.toml), [`nomercy.toml`](https://github.com/jessetbh/WWFNoMercyRecomp/blob/main/nomercy.toml)
 - Issue trackers: [No Mercy #3](https://github.com/jessetbh/WWFNoMercyRecomp/issues/3), [#4](https://github.com/jessetbh/WWFNoMercyRecomp/issues/4), [World Tour #1](https://github.com/jessetbh/WCWvsNWOWorldTourRecomp/issues/1)
 - Upstream stack: [N64Recomp](https://github.com/N64Recomp/N64Recomp), [N64ModernRuntime](https://github.com/N64Recomp/N64ModernRuntime), [RT64](https://github.com/rt64/rt64), [splat](https://github.com/ethteck/splat)
-- Local (Jer's own, GPL-3.0, no remote): `~/Code/aki-recomp` — `README.md`, `AGENTS.md`, `PINS.md`, `docs/BOOT-LADDER-PLAYBOOK.md`
+- Local fork (GPL-3.0, no remote): `aki-recomp` — `README.md`, `AGENTS.md`, `PINS.md`, `docs/BOOT-LADDER-PLAYBOOK.md`
 - Repo/tree byte counts measured via the GitHub contents and trees APIs, 2026-08-06.

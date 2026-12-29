@@ -133,6 +133,11 @@ class AnchorTests(unittest.TestCase):
         )
         self.assertEqual(check_section_anchors(self.repo.root), [])
 
+    def test_staged_runbook_requires_an_early_disclaimer(self):
+        disclaimer = "**Nothing here has been executed.**"
+        self.assertTrue(lint_docs.superseded("\n" * 9 + disclaimer))
+        self.assertFalse(lint_docs.superseded("\n" * 10 + disclaimer))
+
     def test_superseded_doc_is_skipped(self):
         self.repo.write("docs/OLD.md", "# Old\n\n> **SUPERSEDED** by X\n\nSee §9.\n")
         self.assertEqual(check_section_anchors(self.repo.root), [])

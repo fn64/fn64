@@ -5,8 +5,8 @@ A frame digest in a doc claims a reproducible fact -- "task #654 renders
 byte-identically" -- and lint-docs.py refuses a hash no test owns, because a
 hash verified once by hand and never again cannot fail and so cannot warn.
 
-The frames are in the repository, so the claim is checkable here and now: hash
-the file, compare against what the docs assert. If a frame is ever recompressed
+When the private checkout is available, compare the file’s digest against
+the documented value. If a frame is ever recompressed
 or re-rendered, this fails and names the file rather than letting the docs go
 quietly stale.
 
@@ -41,8 +41,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 # path -> the digest the docs cite for it.
-# reference/revenge-frames/README.md:38 and docs/plans/HANDOFF-2026-08-09.md:148
-# both cite this one for Revenge task #654.
+# See docs/PARITY-METHOD.md#historical-frame-evidence for the task #654 capture.
 FRAMES = {
     "reference/revenge-frames/first-boot-arena-1800collect.png":
         "9794211091c53fb7dd73e52501f959843cf943566e13eac8cc637893f1731ec1",

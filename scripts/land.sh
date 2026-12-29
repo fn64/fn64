@@ -58,7 +58,7 @@ if [[ -z "${FN64_GATE_RUN:-}" ]]; then
   exec python3 "$root/scripts/pipeline-gate-run.py" --holder "$holder" -- "$root/scripts/land.sh" "${relaunch[@]}"
 fi
 
-ship_lock="${FN64_SHIP_LOCK:-/Volumes/External/Code/pm/scripts/ship-lock.mjs}"
+ship_lock="${FN64_SHIP_LOCK:-${FN64_CODE_ROOT:-/Volumes/External/Code}/pm/scripts/ship-lock.mjs}"
 
 # The post-land full gate (scripts/main-watch.py) may have reverted an earlier landing of
 # this holder since its last run; say so before anything else.

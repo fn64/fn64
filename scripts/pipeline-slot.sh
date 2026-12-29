@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run a command while holding one Studio `build` slot (FactoryOS build-slot pool,
+# Run a command while holding one shared `build` slot (host-wide pool,
 # capacity 3 across every project). CARGO_BUILD_JOBS is per invocation, so without
 # a shared cap 7+ concurrent builds oversubscribe the 18 cores; a slot is the cap.
 # Once it holds the slot the build gets CARGO_BUILD_JOBS=6, fewer as more slots are held or the
@@ -66,7 +66,7 @@ if [[ -n "${!held_var:-}" || "${FN64_BUILD_SLOT:-}" == "off" ]]; then
 fi
 
 slot_cli=""
-for c in "${FN64_BUILD_SLOT_CLI:-}" "$HOME/.config/pm/bin/build-slot.mjs" /Volumes/External/Code/pm/scripts/build-slot.mjs; do
+for c in "${FN64_BUILD_SLOT_CLI:-}" "$HOME/.config/pm/bin/build-slot.mjs" "${FN64_CODE_ROOT:-/Volumes/External/Code}/pm/scripts/build-slot.mjs"; do
   [[ -n "$c" && -f "$c" ]] && { slot_cli="$c"; break; }
 done
 [[ -n "$slot_cli" ]] || { echo "pipeline-slot: build-slot.mjs not found; set FN64_BUILD_SLOT_CLI or FN64_BUILD_SLOT=off" >&2; exit 1; }

@@ -1,8 +1,6 @@
 # Multi-ROM & Live-Audio Performance Baseline (K10)
 
-Post-fix performance baseline receipt for Keel task
-[`keel/tasks/K10-measure-performance.md`](../keel/tasks/K10-measure-performance.md)
-after the `#97`/`#86`/`#98`/`#99` performance wave.
+Historical performance baseline measured after the `#97`/`#86`/`#98`/`#99` performance wave.
 
 For current app measurements see the [desktop performance recorder](PERF-RECORDER.md).
 
@@ -234,7 +232,8 @@ FN64_ABSENT_N64DD=1 FN64_MPROTECT_BARRIER=1 python3 scripts/check-rom-perf.py \
   native shards. WM2000's AOT `rs` lane closure and `.app` idle/contended
   re-verification remain tracked in
   [`docs/plans/WM2000-TIMING-PERFORMANCE-CLOSURE.md`](plans/WM2000-TIMING-PERFORMANCE-CLOSURE.md)
-  and [`keel/bugs/B5-performance-baseline-open.md`](../keel/bugs/B5-performance-baseline-open.md).
+  under B5. Closing it requires a matched baseline and candidate capture,
+  including visible-window presentation timing.
 - **Phase split**: `scripts/check-rom-perf.py` measures per-field `pump_ms`,
   audio underrun, and `sample` CPU leaves; fine-grained guest/join/raster/TMEM/
   upload/copyback/presentation attribution (`FN64_PUMP_CENSUS`) was not collected

@@ -494,7 +494,7 @@ class ClusterPacketTests(unittest.TestCase):
             "Leaked SecretGameTitle01 here",
             "Leaked cart NX01 here",
             "Leaked hash deadbeef1234 here",
-            "Leaked path /Users/jer/state/packet.json",
+            "Leaked path /Users/example/state/packet.json",
             "Leaked path /Volumes/External/roms/foo",
             "Leaked home ~/private/packet.json",
             "Leaked rom extension testrom.z64",

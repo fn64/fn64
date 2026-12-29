@@ -109,7 +109,7 @@ class CohortInBrowserTests(BrowserCase):
         (d / "cohort-broken.json").write_text("{not json")
         (d / "impact-queue.json").write_text(json.dumps({"schema": "fn64.corpus-impact-queue.v1", "queue": [{"rank": 1, "signature": "stall:vi-wait", "roms": 14}]}))
 
-    def test_the_cohort_filter_checklist_signatures_and_jer_verified(self):
+    def test_the_cohort_filter_checklist_signatures_and_manual_verification(self):
         out = self.drive("browser_cohort.mjs", K[0], K[2], K[1])
         self.assertEqual(out["errors"], [])
         self.assertIn("cohort-broken.json", out["problems"])
@@ -117,8 +117,8 @@ class CohortInBrowserTests(BrowserCase):
         self.assertCountEqual(out["inCohort"], [K[0], K[2]])
         self.assertCountEqual(out["outOfCohort"], [K[1]])
         self.assertEqual(out["noFilterChips"], out["chipsA"])
-        self.assertEqual(out["chipsA"], ["boots:pass", "game:pass", "10 min:fail", "speed:pass", "audio:unknown", "saves:unknown", "Jer:unknown"])
-        self.assertEqual(out["chipsB"], ["boots:fail", "game:unknown", "10 min:unknown", "speed:unknown", "audio:unknown", "saves:unknown", "Jer:unknown"])
+        self.assertEqual(out["chipsA"], ["boots:pass", "game:pass", "10 min:fail", "speed:pass", "audio:unknown", "saves:unknown", "Manual:unknown"])
+        self.assertEqual(out["chipsB"], ["boots:fail", "game:unknown", "10 min:unknown", "speed:unknown", "audio:unknown", "saves:unknown", "Manual:unknown"])
         self.assertIn("derived from a VI rate of 104.2%", " ".join(out["listA"]))
         self.assertIn("hung at minute 4", " ".join(out["listA"]))
         self.assertEqual(out["sigsA"], ["#1 stall:vi-wait", "#7 panic | crates/x.rs:1", "unranked stall:unlisted"])
@@ -127,10 +127,10 @@ class CohortInBrowserTests(BrowserCase):
         self.assertCountEqual(out["sigShared"]["keys"], [K[0], K[2]])
         self.assertCountEqual(out["sigOnlyA"], [K[0]])
         self.assertIn(K[0], out["unverifiedBefore"])
-        self.assertIn("Jer verified", out["buttonAfter"])
+        self.assertIn("Manually verified", out["buttonAfter"])
         self.assertNotIn(K[0], out["unverifiedAfter"], "verified, but still listed as not verified until a reload")
         self.assertCountEqual(out["verifiedReloaded"], [K[0]])
-        self.assertEqual(out["chipReloaded"][-1], "Jer ✓:jer")
+        self.assertEqual(out["chipReloaded"][-1], "Manual ✓:manual")
         self.assertCountEqual(out["failing"], [K[0], K[2]])
         self.assertEqual(out["verifiedAfterUndo"], [])
 

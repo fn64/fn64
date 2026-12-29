@@ -8,10 +8,8 @@ including you. This file is short on purpose. Read it all.
 ## Read order
 
 1. `README.md` — what this is and why.
-2. `keel/README.md`, `keel/context.md`, and `keel/tasks/` — current authority
-   for outcomes, launch blockers, and dependency order (`keel tasks ./keel`
-   when the CLI is available). Keel links to detailed evidence; it does not
-   replace the docs that carry it.
+2. `docs/ROADMAP.md` and `docs/RELEASE-GATE.md` — open work, release
+   criteria, and the evidence behind current compatibility claims.
 3. `docs/DESIGN.md` — architecture, threading model, A/B migration plan.
 4. `crates/fn64-abi` and `crates/fn64-abi/tests/c_smoke.rs` — the extern
    surface recompiled code links against, proven by a live C caller. Read the
@@ -75,7 +73,9 @@ source it came from.
   `docs/PARITY-METHOD.md#differential-mechanisms`.
 - **Ambiguous hardware.** Before you pick a value that no allowed source
   settles, read `docs/HARDWARE-AMBIGUITY.md`, and record your choice there in
-  the same commit. To triage a stuck ROM, use the `fn64-rom-triage` skill.
+  the same commit. To triage a stuck ROM, locate its first failing stage
+  in `docs/CORPUS-LEDGER.md` and follow the replay procedure in `docs/STAGE-D.md`
+  for execution failures.
 - **Types before audits.** If an invariant can live in the type system —
   ownership of a queue, the single-runnable-thread token, an rdram address
   newtype — put it there. An invariant enforced by review is a bug with a
