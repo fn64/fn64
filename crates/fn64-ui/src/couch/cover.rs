@@ -1,14 +1,10 @@
-//! Two-tier cover art pipeline and `64×36` Bayer-dithered ambient backdrop.
-//!
-//! Tier 1: Opt-in user-selected local PNG covers (`CoverTextureCache`).
-//! Tier 2: Deterministic Obsidian Cinema procedural geometry (4-vertex `Mesh`
-//! gradients + native `egui::Painter` architectural/celestial motifs). Original
-//! geometry only — zero cartridge art, logos, or ROM-derived pixels.
+//! Custom, downloaded and title-frame covers arrive as decoded RGBA pixels.
+//! Original procedural geometry supplies the cover and palette when absent.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
-use egui::epaint::{Mesh, Vertex};
+use egui::epaint::{Mesh, RectShape, Vertex};
 use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
 use sha2::{Digest, Sha256};
 
@@ -28,8 +24,12 @@ const BAYER_4X4: [[f32; 4]; 4] = [
     [15.0 / 16.0 - 0.5, 7.0 / 16.0 - 0.5, 13.0 / 16.0 - 0.5, 5.0 / 16.0 - 0.5],
 ];
 
-/// Per-view GPU texture cache for opt-in local custom cover PNGs so textures
-/// upload only when a game's decoded cover content ID changes.
+fn cover_size(image: ThumbnailImage<'_>) -> Option<[usize; 2]> {
+    let (w, h) = (image.width as usize, image.height as usize);
+    (w > 0 && h > 0 && w.checked_mul(h)?.checked_mul(4)? == image.rgba.len()).then_some([w, h])
+}
+
+/// Upload decoded cover pixels only when the game's content ID changes.
 #[derive(Default)]
 pub(super) struct CoverTextureCache {
     textures: HashMap<String, (u64, egui::TextureHandle)>,
@@ -50,21 +50,15 @@ impl CoverTextureCache {
         key: &str,
         image: ThumbnailImage<'_>,
     ) -> Option<egui::TextureId> {
-        let expected = image.width as usize * image.height as usize * 4;
-        if image.width == 0 || image.height == 0 || image.rgba.len() != expected {
-            return None;
-        }
+        let size = cover_size(image)?;
         if let Some((cached_id, handle)) = self.textures.get(key) {
             if *cached_id == image.id {
                 return Some(handle.id());
             }
         }
-        let color = egui::ColorImage::from_rgba_unmultiplied(
-            [image.width as usize, image.height as usize],
-            image.rgba,
-        );
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, image.rgba);
         let handle = ctx.load_texture(
-            format!("fn64-local-cover-{key}"),
+            format!("fn64-cover-{key}"),
             color,
             egui::TextureOptions::LINEAR,
         );
@@ -148,44 +142,49 @@ impl AmbientBackdropCache {
     }
 }
 
+fn cover_palette(image: ThumbnailImage<'_>) -> Option<([f32; 3], [f32; 3])> {
+    let [width, height] = cover_size(image)?;
+    let mut base = [0.0; 3];
+    let mut weight = 0.0;
+    // Keep opposing hues from averaging into gray. The strongest color family
+    // lights the hero, while the overall average colors the softer second glow.
+    let mut families = [([0.0; 3], 0.0f32); 3];
+    let (cols, rows) = (width.min(17), height.min(17));
+    for row in 0..rows {
+        let y = (2 * row + 1) * height / (2 * rows);
+        for col in 0..cols {
+            let x = (2 * col + 1) * width / (2 * cols);
+            let i = 4 * (y * width + x);
+            let rgb = [image.rgba[i], image.rgba[i + 1], image.rgba[i + 2]];
+            let alpha = f32::from(image.rgba[i + 3]) / 255.0;
+            let strongest = (0..3).max_by_key(|&c| rgb[c]).unwrap();
+            let spread = rgb[strongest] - *rgb.iter().min().unwrap();
+            let chroma = alpha * f32::from(spread);
+            let (sum, amount) = &mut families[strongest];
+            for c in 0..3 {
+                base[c] += f32::from(rgb[c]) * alpha;
+                sum[c] += f32::from(rgb[c]) * chroma;
+            }
+            weight += alpha;
+            *amount += chroma;
+        }
+    }
+    if weight == 0.0 {
+        return None;
+    }
+    let base = base.map(|c| c / weight);
+    let (sum, amount) = families.into_iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let accent = if amount > 0.0 { sum.map(|c| c / amount) } else { base };
+    Some((accent, base))
+}
+
 fn extract_ambient_colors(
     content_hash: &str,
     title: &str,
     custom_cover: Option<ThumbnailImage<'_>>,
 ) -> ([f32; 3], [f32; 3]) {
-    if let Some(img) = custom_cover {
-        let expected = img.width as usize * img.height as usize * 4;
-        if img.width > 0 && img.height > 0 && img.rgba.len() == expected {
-            let step = (img.rgba.len() / 4 / 256).max(1);
-            let (mut r_sum, mut g_sum, mut b_sum, mut count) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            let (mut wr, mut wg, mut wb, mut wcount) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            for idx in (0..(img.rgba.len() / 4)).step_by(step) {
-                let o = idx * 4;
-                let r = img.rgba[o] as f32;
-                let g = img.rgba[o + 1] as f32;
-                let b = img.rgba[o + 2] as f32;
-                r_sum += r;
-                g_sum += g;
-                b_sum += b;
-                count += 1.0;
-                let spread = r.max(g).max(b) - r.min(g).min(b);
-                if spread > 36.0 {
-                    wr += r;
-                    wg += g;
-                    wb += b;
-                    wcount += 1.0;
-                }
-            }
-            if count > 0.0 {
-                let base = [r_sum / count, g_sum / count, b_sum / count];
-                let accent = if wcount > 0.0 {
-                    [wr / wcount, wg / wcount, wb / wcount]
-                } else {
-                    base
-                };
-                return (accent, base);
-            }
-        }
+    if let Some(colors) = custom_cover.and_then(cover_palette) {
+        return colors;
     }
     let art = cover_art(content_hash, title);
     (
@@ -232,19 +231,13 @@ pub(crate) fn build_ambient_wash_image(primary: [f32; 3], secondary: [f32; 3]) -
     egui::ColorImage::from_rgba_unmultiplied([AMBIENT_W, AMBIENT_H], &pixels)
 }
 
-/// Compute an aspect-preserving (`contain`) destination rect inside `bounds`
-/// so square, landscape, or portrait local covers never stretch.
-pub(crate) fn aspect_fit_rect(bounds: Rect, img_w: u32, img_h: u32) -> Rect {
-    if img_w == 0 || img_h == 0 || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
-        return bounds;
-    }
-    let scale = (bounds.width() / img_w as f32).min(bounds.height() / img_h as f32);
-    let fitted = egui::vec2(img_w as f32 * scale, img_h as f32 * scale);
-    Rect::from_center_size(bounds.center(), fitted)
+/// Trim the longer source axis around its center, keeping the full card filled.
+fn cover_uv(card: Rect, image: ThumbnailImage<'_>) -> Rect {
+    let ratio = card.aspect_ratio() / (image.width as f32 / image.height as f32);
+    let size = egui::vec2(ratio.min(1.0), ratio.recip().min(1.0));
+    Rect::from_center_size(Pos2::new(0.5, 0.5), size)
 }
 
-/// Paint either an opt-in local custom cover raster (aspect-fit inside the card)
-/// or fall back cleanly to deterministic procedural Obsidian Cinema cover art.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_game_cover(
     ctx: &egui::Context,
@@ -256,20 +249,20 @@ pub(super) fn paint_game_cover(
     content_hash: &str,
     title: &str,
 ) {
+    if !rect.intersect(painter.clip_rect()).is_positive() {
+        return;
+    }
     if let Some(image) = custom_cover {
         if let Some(tex_id) = cache.resolve(ctx, key, image) {
-            let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
-            painter.rect_filled(rect, CornerRadius::same(10), SURFACE);
-            let dest = aspect_fit_rect(rect, image.width, image.height);
-            painter.image(
-                tex_id,
-                dest,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
+            let radius = CornerRadius::same(10);
+            painter.rect_filled(rect, radius, SURFACE);
+            painter.add(
+                RectShape::filled(rect, radius, Color32::WHITE)
+                    .with_texture(tex_id, cover_uv(rect, image)),
             );
             painter.rect_stroke(
                 rect,
-                CornerRadius::same(10),
+                radius,
                 Stroke::new(1.0, HAIRLINE_STRONG),
                 StrokeKind::Inside,
             );
@@ -682,18 +675,54 @@ mod tests {
     }
 
     #[test]
-    fn f8_aspect_fit_rect_preserves_image_aspect_without_stretching() {
-        let card = Rect::from_min_size(Pos2::ZERO, egui::vec2(132.0, 176.0));
-        let wide = aspect_fit_rect(card, 200, 100);
-        assert!((wide.width() - 132.0).abs() < 0.01);
-        assert!((wide.height() - 66.0).abs() < 0.01);
-        assert!((wide.center().x - card.center().x).abs() < 0.01);
-        assert!((wide.center().y - card.center().y).abs() < 0.01);
+    fn real_cover_fills_the_rounded_card_with_a_centered_undistorted_crop() {
+        let ctx = egui::Context::default();
+        let mut cache = CoverTextureCache::default();
+        let card = Rect::from_min_size(Pos2::new(12.0, 12.0), egui::vec2(132.0, 176.0));
+        for (id, width, height) in [(1, 200, 100), (2, 100, 200), (3, 3, 4)] {
+            let image = ThumbnailImage {
+                id,
+                width,
+                height,
+                rgba: &vec![255; (width * height * 4) as usize],
+            };
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint_game_cover(&ctx, ui.painter(), card, &mut cache, "a", Some(image), "a", "");
+            });
+            frame.textures_delta.clear();
+            let (bounds, uv) = frame.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Rect(r) => r.brush.as_ref().map(|b| (r.rect, b.uv)),
+                _ => None,
+            }).expect("rounded textured card");
+            assert_eq!(bounds, card);
+            assert_eq!(uv.center(), Pos2::new(0.5, 0.5));
+            assert_eq!(uv.width().max(uv.height()), 1.0);
+            let aspect = uv.width() * width as f32 / (uv.height() * height as f32);
+            assert!((aspect - card.aspect_ratio()).abs() < 1e-5);
+        }
+    }
 
-        let tall = aspect_fit_rect(card, 100, 200);
-        assert!((tall.height() - 176.0).abs() < 0.01);
-        assert!((tall.width() - 88.0).abs() < 0.01);
-        assert!((tall.center().x - card.center().x).abs() < 0.01);
-        assert!((tall.center().y - card.center().y).abs() < 0.01);
+    #[test]
+    fn invalid_pixels_keep_the_procedural_palette() {
+        for width in [0, 1, u32::MAX] {
+            let image = ThumbnailImage { id: 1, width, height: u32::MAX, rgba: &[] };
+            assert!(cover_size(image).is_none());
+            assert_eq!(
+                extract_ambient_colors("a", "", Some(image)),
+                extract_ambient_colors("a", "", None)
+            );
+        }
+    }
+
+    #[test]
+    fn tint_samples_the_visible_image_and_ignores_transparent_rgb() {
+        let mut rgba = [12, 90, 220, 255].repeat(32 * 32);
+        for pixel in rgba.chunks_exact_mut(4).step_by(4) {
+            pixel.copy_from_slice(&[245, 20, 10, 0]);
+        }
+        let cover = ThumbnailImage { id: 1, width: 32, height: 32, rgba: &rgba };
+        let (accent, base) = extract_ambient_colors("", "", Some(cover));
+        assert_eq!(accent, [12.0, 90.0, 220.0]);
+        assert_eq!(base, accent);
     }
 }

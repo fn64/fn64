@@ -9,6 +9,7 @@
 pub mod admission;
 pub mod bridge;
 pub mod fingerprint;
+mod http_get;
 pub mod loopback;
 pub mod room;
 
@@ -19,6 +20,7 @@ pub use bridge::{BridgeStats, DigestTally, Outbound, TwoPartyBridge};
 pub use fingerprint::{
     SaveTypeMode, SemanticFingerprint, SemanticIdentity, SIMULATION_PROTOCOL_VERSION,
 };
+pub use http_get::{https_get_bytes, validate_https_url, HttpGetError};
 pub use loopback::{BridgeOutcome, BridgeReport, LoopbackBridge, SeatAddresses};
 
 pub fn parse_hex<const N: usize>(value: &str) -> Option<[u8; N]> {

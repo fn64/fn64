@@ -112,6 +112,7 @@ mod audio_underrun_seq;
 /// timeline, and the signed millisecond phase between two wall instants.
 #[allow(dead_code)]
 mod av_sync;
+mod box_art;
 /// fn64's ONE configuration surface: the clap CLI, `fn64.toml`, and the typed
 /// `Knobs` struct `main` resolves once and hands downstream. The only place in
 /// this crate that reads the process environment.
