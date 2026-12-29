@@ -5,6 +5,7 @@ RDRAM storage is native-endian by 32-bit word while guest byte and halfword
 addresses use the generated ABI's ^3/^2 lane mapping. That rule belongs only
 in fn64-runtime::rdram. Host/device adapters use RdramView, RdramViewMut, or
 RdramPtr so a new boundary cannot silently choose a different layout.
+For unrelated XOR arithmetic, explain it inline with // rdram-layout-ok: reason.
 """
 
 from __future__ import annotations
@@ -36,15 +37,10 @@ MODULE = re.compile(
 )
 INCLUDE = re.compile(r'\binclude!\s*\(\s*"([^"]+)"\s*\)')
 PATH = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
+XOR = re.compile(r"\^\s*[23](?![0-9])")
+XOR_OK = re.compile(r"\s*//\s*rdram-layout-ok:\s*\S")
 CHECKS = (
-    (
-        "manual ^2/^3 address mapping",
-        re.compile(
-            r"(?:\b(?:\w*_)?(?:rdram|storage|bytes|mem)\s*(?:\[|\.add\()[^\];]*"
-            r"|\b(?:\w*_)?(?:address|addr|offset|off|physical)\b(?:\s+as\s+usize)?\)?)"
-            r"\s*\^\s*[23](?:usize|u32)?\b"
-        ),
-    ),
+    ("manual ^2/^3 address mapping", XOR),
     (
         "raw RDRAM indexed write",
         re.compile(r"\brdram\s*\[[^\]]+\]\s*(?:=(?!=)|\.copy_from_slice\s*\()"),
@@ -112,7 +108,11 @@ def find_failures(relative: Path, source: str, code: str | None = None) -> list[
     for number, line in enumerate(code.splitlines(), 1):
         for label, pattern in CHECKS:
             if pattern.search(line):
-                failures.append(f"{relative}:{number}: {label}: {lines[number - 1].strip()}")
+                original = lines[number - 1]
+                # The lexer preserves offsets, so only inspect text after the last code token.
+                if pattern is XOR and XOR_OK.match(original, len(line.rstrip())):
+                    continue
+                failures.append(f"{relative}:{number}: {label}: {original.strip()}")
     return failures
 
 
@@ -148,7 +148,18 @@ def selftest() -> int:
         ("rdram[off ^ 3]", 1),
         ("let storage_address = address ^ 3;", 1),
         ("storage[(i + k) ^ 2]", 1),
-        ("let other = flags ^ 3;", 0),
+        ("let physical = (base + index * 2) ^ 2;", 1),
+        ("buf[(base + o) ^ 3]", 1),
+        ("mem.as_slice()[(phys as usize + index) ^ 3]", 1),
+        ("let a = base ^ 2;", 1),
+        ("let i = index ^ 3;", 1),
+        ("rdram.get(i ^ 3)", 1),
+        ("let other = flags ^ 3;", 1),
+        ("let other = flags ^ 3; // rdram-layout-ok: toggle both flags", 0),
+        ("let other = flags ^ 3; // rdram-layout-ok:", 1),
+        ('let pair = (i ^ 3, "// rdram-layout-ok: text");', 1),
+        ("rdram[i ^ 3] = hi; // rdram-layout-ok: unrelated", 1),
+        ("let wide = flags ^ 32;", 0),
         ("rdram[dst] == hi", 0),
         ("view.write_u16(addr, 1);", 0),
         ('// ' + bad + '\nlet s = r#"' + bad + '"#;', 0),
