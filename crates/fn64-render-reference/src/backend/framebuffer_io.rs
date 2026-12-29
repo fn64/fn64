@@ -7,7 +7,7 @@ use fn64_render::RenderError;
 use super::hidden_bits::*;
 
 /// How many of an image's `total` pixels lie inside installed RDRAM. Only
-/// the first row is validated at bind (#374); the rest of a buffer flush
+/// the first pixel is validated at bind (#374); the rest of a buffer flush
 /// against the end of RDRAM is not loaded, and commits stop here too, which
 /// is the hardware's dropped write (N64brew, RDRAM Interface, "Accesses
 /// outside of mapped RDRAM chips").
@@ -336,7 +336,6 @@ pub(super) fn write_rgba8888_framebuffer(rdram: &mut [u8], start: usize, fb: &Fr
 pub(super) fn validate_rdp_depth_image(
     rdram: &[u8],
     target: gbi::DepthImage,
-    fb: &Framebuffer,
 ) -> Result<(), RenderError> {
     if !target.address.is_multiple_of(2) {
         return Err(RenderError::Backend {
@@ -347,22 +346,10 @@ pub(super) fn validate_rdp_depth_image(
             ),
         });
     }
-    // Like the colour image, only the first row must be resident (#374).
-    let row_end = (fb.width as usize)
-        .checked_mul(2)
-        .and_then(|row_bytes| (target.address as usize).checked_add(row_bytes))
-        .ok_or_else(|| RenderError::Backend {
-            backend: "reference",
-            reason: "G_SETZIMG address range overflows host address space".to_string(),
-        })?;
-    if row_end > rdram.len() {
+    if rdram.len().saturating_sub(target.address as usize) < 2 {
         return Err(RenderError::Backend {
             backend: "reference",
-            reason: format!(
-                "G_SETZIMG target [{:#010x}, {row_end:#010x}) has no complete row inside RDRAM length {}",
-                target.address,
-                rdram.len()
-            ),
+            reason: format!("G_SETZIMG base {:#010x} has no resident halfword", target.address),
         });
     }
     Ok(())
@@ -378,11 +365,12 @@ pub(super) fn load_rdp_depth_image(
     fb: &mut Framebuffer,
     hidden_bits: &mut RdramHiddenBits,
 ) -> Result<(), RenderError> {
-    validate_rdp_depth_image(rdram, target, fb)?;
+    validate_rdp_depth_image(rdram, target)?;
     let view = fn64_runtime::RdramView::from_storage(rdram);
     let start = fn64_runtime::RdramAddr::from_offset(target.address);
     let resident = resident_pixels(rdram, target.address, 2, fb.depth.len());
-    fb.depth[resident..].fill(f32::INFINITY);
+    // N64brew, RDRAM Interface: unpopulated memory reads as zero.
+    fb.depth[resident..].fill(0.0);
     fb.encoded_depth[resident..].fill(None);
     for index in 0..resident {
         let offset = u32::try_from(index.checked_mul(2).expect("depth image size overflow"))
@@ -410,7 +398,7 @@ pub(super) fn commit_rdp_depth_image(
     fb: &Framebuffer,
     hidden_bits: &mut RdramHiddenBits,
 ) -> Result<(), RenderError> {
-    validate_rdp_depth_image(rdram, target, fb)?;
+    validate_rdp_depth_image(rdram, target)?;
     let start = fn64_runtime::RdramAddr::from_offset(target.address);
     let resident = resident_pixels(rdram, target.address, 2, fb.encoded_depth.len());
     let mut view = fn64_runtime::RdramViewMut::from_storage(rdram);

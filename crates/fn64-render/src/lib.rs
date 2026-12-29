@@ -85,7 +85,7 @@ pub use raw_dpc_batch::{
 };
 pub use rdp_completion::{
     count_raw_rdp_full_sync_sites, inspect_raw_rdp_full_sync, inspect_raw_rdp_structural_workload,
-    raw_rdp_command_width, RawRdpRectangleCommandCounts, RawRdpScan, RawRdpStructuralWorkload,
+    raw_rdp_command_width, raw_rdp_image_width, RawRdpRectangleCommandCounts, RawRdpScan, RawRdpStructuralWorkload,
     RawRdpSyncSiteCounts, RawRdpTriangleCommandCounts,
 };
 pub use rdp_retirement_estimate::{

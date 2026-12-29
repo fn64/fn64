@@ -347,8 +347,7 @@ fn decode_texture_image(
 ) -> Result<TextureImage, TmemWireError> {
     let format = ImageFormat::from_wire(w0 >> 21);
     let size = pixel_size((w0 >> 19) & 3);
-    let width = u16::try_from((w0 & 0x0fff) + 1)
-        .map_err(|_| TmemWireError::new("SetTextureImage width overflows u16"))?;
+    let width = fn64_render::raw_rdp_image_width(w0);
     // Keep SGI Table 3's 26-bit payload in the raw command. Model the
     // low 24 bits as in stock RT64 (docs/HARDWARE-AMBIGUITY.md).
     // This is a register write. LoadBlock, LoadTile and LoadTLUT validate

@@ -255,6 +255,22 @@ pub(crate) fn covered_rows(triangle: &RawTriangle, width: u32, height: u32) -> V
     scissored_rows(triangle, width, height, None)
 }
 
+pub(crate) fn resident_rows(
+    triangle: &RawTriangle,
+    key: crate::targets::ColorTargetKey,
+    scissor: Option<RdpScissorRect>,
+) -> Vec<CoveredRow> {
+    let extent = key.extent();
+    let mut rows = scissored_rows(triangle, extent.width(), extent.height(), scissor);
+    if let Some(last) = rows.last_mut() {
+        last.x1 = last.x1.min(key.resident_pixels() - last.y * extent.width());
+        if last.x1 <= last.x0 {
+            rows.pop();
+        }
+    }
+    rows
+}
+
 /// Match the reference's `raw_pixel_coverage_with_row_edges`. A partial
 /// pixel survives if any one sample passes both the edges and the scissor.
 pub(crate) fn scissored_rows(

@@ -519,27 +519,27 @@ fn raw_rdp_accepts_every_prefix_spelling_of_a_command() {
 }
 
 #[test]
-fn raw_rdp_unknown_opcode_records_returned_error() {
-    fn64_runtime::arm_unsupported_events(None).unwrap();
-    let mut rdram = vec![0u8; 8];
-    wr_cmd(&mut rdram, 0, 0x1000_0000, 0);
-
-    let error = validate_raw_rdp_command_range(&rdram, 0, 8).unwrap_err();
-    assert!(error.to_string().contains("G_<unrecognized>"));
-    let events = fn64_runtime::copy_unsupported_events();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].operation, "render.gbi.raw-rdp.command");
-    assert_eq!(
-        events[0].disposition,
-        fn64_runtime::UnsupportedDisposition::ReturnedError
-    );
-    // 0x10 is in the No Operation region this decoder deliberately does not
-    // accept. The diagnostic must carry the wire byte as submitted, not only
-    // the canonical spelling (0xd0), or a reader cannot find it in the stream.
-    assert!(events[0].context.contains("0x10"));
-    assert!(events[0].context.contains("wire byte 0x10"));
+fn raw_noop_block_cannot_dispatch_geometry_or_mode_commands() {
+    for id in (0x10..=0x23).chain([0x31]) {
+        for prefix in [0, 0x40, 0x80, 0xc0] {
+            let wire = prefix | id;
+            assert_eq!(canonical_raw_rdp_opcode(wire), G_NOOP);
+            // Neither a FullSync payload nor a GBI end marker ends the bounded walk.
+            let mut rdram = [0; 16];
+            wr_cmd(&mut rdram, 0, (u32::from(wire) << 24) | 0xffffff, 0xe900_0000);
+            wr_cmd(&mut rdram, 8, 0xe900_0000, 0);
+            validate_raw_rdp_command_range(&rdram, 0, 16).unwrap();
+            assert_eq!(
+                raw_rdp_full_sync_status(&rdram, 0, 8).unwrap(),
+                fn64_render::RawRdpScan::Complete(fn64_render::DpFullSyncStatus::NotReached)
+            );
+            assert_eq!(
+                raw_rdp_full_sync_status(&rdram, 0, 16).unwrap(),
+                fn64_render::RawRdpScan::Complete(fn64_render::DpFullSyncStatus::Reached)
+            );
+        }
+    }
 }
-
 
 #[test]
 fn raw_rdp_sync_commands_ignore_their_unassigned_second_word() {

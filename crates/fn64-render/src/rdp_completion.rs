@@ -5,54 +5,9 @@
 //! which documents them as *No Operation*. Triangle coefficient payloads are
 //! skipped structurally so an arbitrary coefficient byte cannot impersonate a
 //! command opcode.
-//!
-//! Widening the map does not make it permissive: an opcode with no documented
-//! width is still rejected loudly rather than advanced by a guessed stride,
-//! because a wrong stride resynchronizes the scan onto payload bytes and lets
-//! a coefficient impersonate `G_RDPFULLSYNC`.
 
 use crate::{DpFullSyncStatus, RenderError};
 
-const G_NOOP: u8 = 0x00;
-/// Highest RDP command id in the low no-operation block. The N64brew RDP
-/// command table assigns *No Operation* to every id in `0x00..=0x07` (and
-/// again at `0x10..=0x23` and `0x31`); each stalls the pipeline for one cycle
-/// and occupies exactly one 64-bit command word. `G_NOOP` is the `0x00` member
-/// of that same block, spelled with its public GBI name because `gDPNoOp` /
-/// `gDPNoOpTag` emit it.
-///
-/// The eight-byte range also includes the 0x31 debug marker. Most of
-/// `0x10..=0x23` stays excluded to detect lost command boundaries. The
-/// reference decoder already pins `0x10` as an unrecognized-command rejection
-/// (`gbi/tests/group5.rs`, `raw_rdp_unknown_opcode_records_returned_error`),
-/// and `0x10..=0x23` overlaps the wire bytes a mis-synchronized scan is most
-/// likely to land on. Accepting an id costs the scanner its ability to
-/// notice it has lost the command boundary, so ids are widened when a real
-/// microcode emits them, not because a table lists them.
-const RDP_LOW_NOOP_END: u8 = 0x07;
-/// The one id carved out of that excluded block, on exactly the evidence the
-/// rule above demands: a real microcode emits it.
-///
-/// WM2000 writes `0x1f` to terminate every graphics submission -- 219
-/// occurrences across 383 VI fields, present in 218/218 frames with recorded
-/// deltas, measured over two byte-identical runs of the real ROM
-/// (`docs/rt64/RT64-WM2000-CENSUS.md` §3, §4). It is the GBI's `G_ENDDL` (`0xdf`)
-/// masked to its command bits; `ReferenceBackend` reads it as the stream
-/// terminator (`gbi/stream.rs`'s `G_ENDDL => break`).
-///
-/// Widened as **one id, not the block**. `0x10..=0x23` stays rejected around
-/// it precisely so the mis-synchronization detector this comment describes
-/// survives: a scan that has lost the command boundary still lands on a
-/// rejected id with overwhelming probability, and
-/// `undocumented_opcodes_are_still_rejected` pins the remaining region.
-///
-/// Width 8 is the wire fact, not a convenience: this is a one-command-word
-/// id in the same No Operation block as `0x00..=0x07`. Nonclaim: assigning a
-/// width says only how far to advance. It grants `0x1f` no terminator
-/// semantic -- `WgpuBackend`'s decoder is length-delimited
-/// (`raw_dpc/mod.rs`'s `while offset < stream.bytes.len()`), so it must not
-/// choke on a terminator, and must not invent one either.
-const RDP_STREAM_TERMINATOR_NOOP: u8 = 0x1f;
 /// RDP-native command ids (bits 61:56), NOT the `0xc0`-based GBI spellings.
 /// The GBI names differ by exactly that prefix: `G_TEXRECT` is `0xe4` and is
 /// this `0x24` with bits 63:62 set. Widths are matched against the masked
@@ -243,7 +198,7 @@ impl RawRdpStructuralWorkload {
 ///
 /// **`Err(RenderError)` remains the third outcome and keeps its meaning.**
 /// Only a KNOWN-width command overrunning the range end becomes
-/// `Incomplete`; an unknown opcode, a misaligned or empty range, and an
+/// `Incomplete`; a misaligned or empty range, and an
 /// address-space overflow all still reject loudly. Turning real garbage into
 /// a silent stall is the one failure this type must not enable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -435,54 +390,18 @@ fn inspect_raw_rdp_structural_workload_for(
     Ok(RawRdpScan::Complete(workload))
 }
 
-/// Byte width of one public raw RDP command, or `None` when no public
-/// documentation assigns a command -- and therefore a stride -- at that
-/// opcode. `None` is a rejection, never a hint to advance by eight.
-///
-/// `opcode` is the whole top wire byte. The RDP's command field is only
-/// **bits 61:56** -- the low six bits of that byte -- and the command tables
-/// mark bits 63:62 as don't-care (`Set Color Image` is spelled
-/// `command = 0x3f[5:0]`). The hardware masks to six bits, so all four
-/// spellings of a command are the same command, and this function masks
-/// first for exactly that reason.
+/// N64brew, RDP Commands 0x3D and 0x3F: width[9:0] encodes pixels minus
+/// one. Bits 18:10 are ignored by the RDP. Libdragon's rdpq_set_color_image_raw
+/// and rdpq_set_texture_image_raw store validator height metadata there.
+pub const fn raw_rdp_image_width(w0: u32) -> u16 {
+    (w0 & 0x03ff) as u16 + 1
+}
+
+/// The IR scanner owns framing. All six-bit RDP commands have a width,
+/// including the No Operation blocks (N64brew, RDP Commands).
+/// Keep the optional result for existing callers.
 pub fn raw_rdp_command_width(opcode: u8) -> Option<u32> {
-    // Bits 63:62 carry no command information. Reading the full byte made the
-    // accepted spelling depend on which prefix a microcode happened to emit:
-    // the `0xc0` form of every state command was accepted while the `0x00`,
-    // `0x40` and `0x80` forms of the same command were rejected as unknown.
-    // WCW/nWo Revenge emits `Set Color Image` as `0x7f` (`0x40 | 0x3f`) rather
-    // than the `0xff` the GBI macros produce, and was rejected mid-frame for
-    // it after twenty-three tasks had already scanned clean.
-    let command = opcode & 0x3f;
-    Some(match command {
-        // The low no-operation block: 0x00..=0x07 are all *No Operation*, one
-        // 64-bit command word each. `G_NOOP` is its 0x00 member under the
-        // public GBI name, which is why 0x00 was accepted long before its
-        // seven siblings were.
-        G_NOOP..=RDP_LOW_NOOP_END => 8,
-        // Carved out of the otherwise-rejected `0x10..=0x23` block on
-        // measured evidence; see `RDP_STREAM_TERMINATOR_NOOP`.
-        RDP_STREAM_TERMINATOR_NOOP => 8,
-        // The eight triangle layouts. The low three bits select shade (4),
-        // texture (2) and Z (1), and each enabled group appends coefficient
-        // words to the 32-byte edge base.
-        0x08 => 32,
-        0x09 => 48,
-        0x0a => 96,
-        0x0b => 112,
-        0x0c => 96,
-        0x0d => 112,
-        0x0e => 160,
-        0x0f => 176,
-        // Texture Rectangle / Texture Rectangle Flip are two command words.
-        RDP_TEXRECT | RDP_TEXRECTFLIP => 16,
-        // Every remaining assigned command -- the syncs, the tile and image
-        // setup, the colour and combine state -- is a single command word.
-        RDP_SYNC_LOAD..=0x3f => 8,
-        // 0x10..=0x23 are documented *No Operation* but are deliberately not
-        // accepted; see `RDP_LOW_NOOP_END`.
-        _ => return None,
-    })
+    Some(fn64_render_ir::DramCommandStream::command_width(opcode))
 }
 
 #[cfg(test)]
@@ -542,77 +461,18 @@ mod tests {
         }
     }
 
-    /// The widened map must still be able to say no. `0x10..=0x23` less the
-    /// single measured carve-out is the only unaccepted region left, and it
-    /// must reject under every prefix -- masking must not become a way to
-    /// launder an unknown command.
-    ///
-    /// The `0x1f` exception is skipped here rather than deleted from the
-    /// loop's range: keeping the range whole and naming the one hole makes it
-    /// obvious that exactly one id was widened, and a second carve-out would
-    /// have to be added here explicitly rather than slipping in under a
-    /// shortened bound.
     #[test]
-    fn undocumented_opcodes_are_still_rejected() {
-        for command in 0x10u8..=0x23 {
-            if command == RDP_STREAM_TERMINATOR_NOOP {
-                continue;
-            }
-            for prefix in [0x00u8, 0x40, 0x80, 0xc0] {
-                let opcode = prefix | command;
-                assert_eq!(
-                    raw_rdp_command_width(opcode),
-                    None,
-                    "opcode {opcode:#04x} has no public command width and must not be accepted"
-                );
+    fn raw_noop_block_advances_one_word_without_a_payload_sync() {
+        for prefix in [0u8, 0x40, 0x80, 0xc0] {
+            for id in (0x10..=0x23).chain([0x31]) {
+                let opcode = prefix | id;
+                assert_eq!(raw_rdp_command_width(opcode), Some(8));
+                let words = [u32::from(opcode) << 24 | 0x00ff_ffff, 0xe900_0000, 0xe900_0000, 0];
+                let counts = inspect_raw_rdp_structural_workload(&words).unwrap().complete().unwrap();
+                assert_eq!(counts.command_count(), 2);
+                assert_eq!(counts.sync_sites().full(), 1);
             }
         }
-    }
-
-    /// The carve-out is exactly one id wide, and it is the measured one.
-    ///
-    /// Two assertions, because "0x1f is accepted" alone would also pass if
-    /// the whole block had been widened -- which is the change this test
-    /// exists to prevent. Its immediate neighbours must still reject.
-    #[test]
-    fn the_stream_terminator_is_widened_without_widening_its_block() {
-        for prefix in [0x00u8, 0x40, 0x80, 0xc0] {
-            assert_eq!(
-                raw_rdp_command_width(prefix | RDP_STREAM_TERMINATOR_NOOP),
-                Some(8),
-                "WM2000's measured stream terminator must be accepted under every prefix"
-            );
-        }
-        for neighbour in [0x1eu8, 0x20] {
-            assert_eq!(
-                raw_rdp_command_width(neighbour),
-                None,
-                "widening {neighbour:#04x} alongside it would destroy the mis-synchronization \
-                 detector the carve-out was kept narrow to preserve"
-            );
-        }
-    }
-
-    /// A rejected opcode must surface as an error from the scanner itself, not
-    /// merely as a `None` width -- this is the path that stops a route. The
-    /// message reports both the masked command and the raw wire byte, because
-    /// the two differing is exactly the confusion that cost a Revenge run.
-    #[test]
-    fn scanner_rejects_an_undocumented_opcode_loudly() {
-        let mut rdram = vec![0; 16];
-        write_word(&mut rdram, 0, 0x9000_0000);
-        write_word(&mut rdram, 8, 0xe900_0000);
-        let error = inspect_raw_rdp_full_sync(&rdram, 0, 16).unwrap_err();
-        let RenderError::Backend { backend, reason } = error else {
-            panic!("undocumented raw RDP opcode must reject as a backend error");
-        };
-        assert_eq!(backend, "rdp-full-sync-inspection");
-        assert!(
-            reason.contains("0x10")
-                && reason.contains("0x90")
-                && reason.contains("no public command width"),
-            "rejection must name both the command and the wire byte: {reason}"
-        );
     }
 
     /// Bits 63:62 are don't-care, so all four spellings of a command must
@@ -775,13 +635,5 @@ mod tests {
         );
     }
 
-    #[test]
-    fn structural_workload_rejects_unknown_width_without_partial_counts() {
-        let error = inspect_raw_rdp_structural_workload(&[0x1000_0000, 0]).unwrap_err();
-        let RenderError::Backend { backend, reason } = error else {
-            panic!("unknown raw RDP opcode must reject as a backend error");
-        };
-        assert_eq!(backend, "rdp-structural-workload-inspection");
-        assert!(reason.contains("0x10") && reason.contains("no public command width"));
-    }
+
 }

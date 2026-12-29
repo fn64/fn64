@@ -1005,7 +1005,7 @@ fn wgpu_backend_hle_uses_installed_layout_carries_into_raw_dpc_and_updates_hidde
 }
 
 #[test]
-fn wgpu_backend_hle_rejects_misaligned_cimg_12bit_width_and_staging_budget() {
+fn wgpu_backend_hle_rejects_misaligned_cimg_overhang_and_staging_budget() {
     let (mut backend, _session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
     backend
         .create(&RenderConfig {
@@ -1046,16 +1046,13 @@ fn wgpu_backend_hle_rejects_misaligned_cimg_12bit_width_and_staging_budget() {
     );
     assert_eq!(rdram, snap1);
 
-    // 2. 12-bit SetColorImage width = 1025 (w0 & 0xfff == 1024) must NOT silently
-    //    truncate to width=1; at 1025x2 = 2050-byte rows starting at 0x1e000
-    //    only 3 of the 8 configured rows fit in 0x20000 RDRAM, so it declines
-    //    with the named #374 reason instead of clipping draws to 3 rows.
-    let w0_1025 = (0xffu32 << 24) | (2 << 19) | 1024;
+    // 2. Only four 1024-pixel rows fit in the final 8 KiB.
+    let w0_1024 = (0xffu32 << 24) | (2 << 19) | 1023;
     write_dl_words(
         &mut rdram,
         0x3000,
         &[
-            (w0_1025, 0x1e000),
+            (w0_1024, 0x1e000),
             cmd_setscissor(0, 0, 16, 8),
             fill_mode_setothermode_h(true),
             cmd_setfillcolor(0xf801_f801),
@@ -1067,7 +1064,7 @@ fn wgpu_backend_hle_rejects_misaligned_cimg_12bit_width_and_staging_budget() {
     let snap2 = rdram.clone();
     let s2 = backend
         .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, 0x3000), 0)
-        .expect("12-bit width ok");
+        .expect("maximum width ok");
     assert_eq!(
         s2,
         FrameStatus::NeedsLle {

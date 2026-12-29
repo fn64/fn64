@@ -555,38 +555,17 @@ fn drawn_zero_depth_reaches_guest_memory_without_its_neighbours() {
 }
 
 #[test]
-fn draw_covering_a_cut_or_missing_z_row_is_refused_without_side_effects() {
-    use DepthUse::{Compare, Replace, Update};
-    for lane in LANES {
-        for depth in [Compare, Update, Replace] {
-            // Row 6 is absent at `Z`; half of it fits at the lower address.
-            for z in [Z, Z - ROW_BYTES / 2] {
-                let context = format!("{lane:?} {depth:?} {z:#x}");
-                let mut guest = Guest::new(lane, sentinel_memory());
-                let resident = draw(z, Replace, RED, (0, RESIDENT_ROWS), MID).words();
-                guest.run(resident.clone()).unwrap();
-                guest.sync(COLOR, LAYOUT_BYTES);
-                let memory = guest.rdram.clone();
-                assert_ne!(
-                    memory,
-                    sentinel_memory(),
-                    "{context}: the resident rows were drawn"
-                );
-                let durable = guest.durable_depth(z);
-
-                let cut = draw(z, depth, GREEN, (0, RESIDENT_ROWS + 1), 0).words();
-                for _ in 0..2 {
-                    let error = guest.run(cut.clone()).unwrap_err();
-                    assert!(
-                        error.contains("covers a Z image row past the last row resident in RDRAM"),
-                        "{context}: {error}"
-                    );
-                }
-                guest.sync(COLOR, LAYOUT_BYTES);
-                assert_eq!(guest.rdram, memory, "{context}");
-                assert_eq!(guest.durable_depth(z), durable, "{context}");
-                guest.run(resident).expect("the backend still draws");
-            }
+fn rdram_edge_missing_z_reads_zero_and_never_persists_writes() {
+    for z in [Z, Z - ROW_BYTES / 2, LAYOUT_BYTES - ROW_BYTES / 2] {
+        for depth in [DepthUse::Compare, DepthUse::Update, DepthUse::Replace] {
+            assert_guest_matches_reference(
+                "short Z",
+                &[
+                    Step::Dpc(clear_z(z, 0..H)),
+                    Step::Dpc(draw(z, depth, RED, (0, H), MID).words()),
+                    Step::Dpc(draw(z, DepthUse::Compare, GREEN, (0, H), FAR).words()),
+                ],
+            );
         }
     }
 }
@@ -712,4 +691,62 @@ fn z_images_at_overlapping_bases_share_memory() {
         assert_guest_matches_reference("rebinding batch", &[Step::Batch(through_either.to_vec())]);
         assert_guest_matches_reference("rebinding packet", &[Step::Dpc(through_either.concat())]);
     }
+}
+
+#[test]
+fn rdram_edge_color_preserves_the_resident_prefix() {
+    for color in [Z, Z - ROW_BYTES / 2, LAYOUT_BYTES - ROW_BYTES / 2] {
+        assert_guest_matches_reference("edge fill", &[Step::Dpc(fill(color, 0xf801, 0..H))]);
+        assert_guest_matches_reference("edge partial fill", &[Step::Dpc(fill(color, 0xf801, 1..H))]);
+        let mut tri = draw(BACKED_Z, DepthUse::Replace, RED, (0, H), MID).words();
+        tri[5] = color;
+        if color == Z - ROW_BYTES / 2 {
+            let mut backed = draw(BACKED_Z, DepthUse::Replace, RED, (0, RESIDENT_ROWS + 1), MID);
+            backed.color = color;
+            assert_guest_matches_reference(
+                "edge triangle with independently backed depth",
+                &[Step::Dpc(backed.words())],
+            );
+        }
+        tri[9] &= !(1 << 5);
+        assert_guest_matches_reference("edge triangle", &[Step::Dpc(tri)]);
+    }
+}
+
+#[test]
+fn rdram_edge_depth_keeps_color_and_only_resident_z_writes() {
+    for z in [Z, Z - ROW_BYTES / 2] {
+        assert_guest_matches_reference(
+            "edge depth",
+            &[Step::Dpc(draw(z, DepthUse::Replace, RED, (1, H), MID).words())],
+        );
+    }
+}
+
+#[test]
+fn raw_noop_block_does_not_change_state_or_hide_next_fill() {
+    let mut words = fill(COLOR, 0xf801, 0..H);
+    let at = words.len() - 2;
+    words.splice(at..at, (0x10..=0x23).chain([0x31]).flat_map(|id| {
+        [0, 0x40, 0x80, 0xc0].into_iter().flat_map(move |prefix| {
+            [((prefix | id) << 24) | 0x00ff_ffff, 0xe900_0000]
+        })
+    }));
+    assert_guest_matches_reference("raw no-ops", &[Step::Dpc(words)]);
+}
+
+#[test]
+fn rdram_edge_stride_ignores_image_metadata_on_color_and_z() {
+    for height_tag in [1, 2, 239, 319, 511] {
+        let mut clear = clear_z(Z, 0..RESIDENT_ROWS);
+        let mut triangle = draw(Z, DepthUse::Update, RED, (1, RESIDENT_ROWS), MID).words();
+        for words in [&mut clear, &mut triangle] {
+            words[4] |= height_tag << 10;
+        }
+        assert_guest_matches_reference("tagged stride", &[Step::Dpc(clear), Step::Dpc(triangle)]);
+    }
+}
+
+pub(super) fn compare_edge_rectangles(words: Vec<u32>) {
+    assert_guest_matches_reference("rectangle with short Z", &[Step::Dpc(words)]);
 }

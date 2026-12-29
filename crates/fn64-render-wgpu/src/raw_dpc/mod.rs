@@ -75,16 +75,7 @@ const SYNC_PIPE: u8 = 0xe7 & 0x3f;
 /// `G_RDPTILESYNC` (`0xe8`); public SGI *RDP Command Summary* "Sync Tile".
 /// 1,808 occurrences in the same census.
 const SYNC_TILE: u8 = 0xe8 & 0x3f;
-/// The observed id used to end a submission (`0xdf`, the GBI's `G_ENDDL`,
-/// masked to its command bits). Not an assigned RDP command: it is carved
-/// out of the otherwise-rejected `0x10..=0x23` block by
-/// `fn64_render::raw_rdp_command_width`'s `RDP_STREAM_TERMINATOR_NOOP`,
-/// whose doc carries the measurement and the narrow-widening argument.
-///
-/// This decoder is length-delimited, so it needs to tolerate a terminator,
-/// never to act on one -- hence `NoOp` rather than an early `break`. A
-/// `break` here would silently discard every command after the first
-/// terminator in a coalesced stream.
+#[cfg(test)]
 const STREAM_TERMINATOR: u8 = 0xdf & 0x3f;
 /// `G_TEXRECT` (`texrectLLE`, opcode `0x24`); public SGI *RDP Command
 /// Summary* "Texture Rectangle".
@@ -1252,7 +1243,7 @@ fn raised_target_rows(
         let resident = layout
             .bytes()
             .checked_sub(address)
-            .map(|bytes| bytes / (width * bytes_per_pixel));
+            .map(|bytes| (bytes / bytes_per_pixel).div_ceil(width));
         (address, width, resident)
     };
     let mut image = state
@@ -1274,7 +1265,8 @@ fn raised_target_rows(
                     2 => PixelSize::Bits16,
                     _ => PixelSize::Bits32,
                 };
-                image = Some(bound(w1 & 0x00ff_ffff, (w0 & 0x0fff) + 1, size));
+                let width = u32::from(fn64_render::raw_rdp_image_width(w0));
+                image = Some(bound(w1 & 0x00ff_ffff, width, size));
                 continue;
             }
             SET_SCISSOR => {
@@ -1457,21 +1449,10 @@ fn decode_stream(
         let w1 = u32::from_be_bytes(command[4..8].try_into().expect("width is at least 8"));
         let opcode = wire_opcode & 0x3f;
         let kind = match opcode {
-            0x00..=0x07 | 0x31 => RawDpcCommandKind::NoOp { variant: opcode },
-            // A 218-frame capture contained 20,800 pipe syncs, 1,808 tile
-            // syncs and 219 terminators. A refusal aborted the entire stream.
-            // `SyncPipe`/`SyncTile` are real RDP commands whose effect is
-            // pipeline sequencing, not rasterization; `ReferenceBackend`
-            // already groups them with `SyncLoad` as a no-op arm
-            // (`fn64-render-reference`'s `gbi/stream.rs`), and this follows
-            // that precedent rather than inventing a second reading.
-            //
-            // Nonclaim, and the reason these are `NoOp` rather than named
-            // kinds: discarding a sync is correct only because this backend
-            // has no pipeline to sequence. It is not a claim that RDP
-            // synchronization is semantically empty. A backend that later
-            // models pipeline hazards must revisit this arm, not inherit it.
-            SYNC_PIPE | SYNC_TILE | STREAM_TERMINATOR => {
+            // N64brew, RDP Commands. This stream is length-delimited, so
+            // even 0x1f has no GBI terminator semantics. Pipe and tile
+            // syncs require no work in this sequential executor.
+            0x00..=0x07 | 0x10..=0x23 | 0x31 | SYNC_PIPE | SYNC_TILE => {
                 RawDpcCommandKind::NoOp { variant: opcode }
             }
             SET_OTHER_MODE => {
@@ -1514,7 +1495,8 @@ fn decode_stream(
                     });
                 }
                 let address = image_address(layout, address);
-                let value = ColorImage::from_wire(format, size, (w0 & 0x0fff) + 1, address);
+                let width = u32::from(fn64_render::raw_rdp_image_width(w0));
+                let value = ColorImage::from_wire(format, size, width, address);
                 delta.set_color_image(value);
                 state.apply(delta);
                 RawDpcCommandKind::SetColorImage(value)
@@ -1968,16 +1950,12 @@ fn plan_fill(
         Some(height) => Some(derive_color_target_key(location, image, height, layout)?),
         None => None,
     };
-    if let Some(key) = key {
-        refuse_rows_past_key(location, rectangle, key)?;
-        refuse_depth_rows_past_rdram(location, rectangle, other_mode, state, key.extent(), layout)?;
-    } else if matches!(other_mode.cycle_type(), CycleType::OneCycle | CycleType::TwoCycle)
-        && (other_mode.depth_compare_enabled() || other_mode.depth_update_enabled())
-    {
-        if let Ok(extent) = crate::targets::ColorTargetExtent::try_new(image.width(), rectangle.bottom()) {
-            refuse_depth_rows_past_rdram(location, rectangle, other_mode, state, extent, layout)?;
-        }
-    }
+    let crate::targets::PrimitiveClip::Visible(rectangle) =
+        resident_rectangle(location, rectangle, image, layout)?
+    else {
+        return Ok(());
+    };
+    validate_depth_binding(location, other_mode, state, layout)?;
     // Against the key's rows, not the configured height: a buffer flush
     // against the end of RDRAM keys fewer rows (#374), and a fill of all of
     // them leaves nothing to seed.
@@ -2043,50 +2021,36 @@ fn plan_fill(
     )
 }
 
-/// The key stops at the last whole row resident in RDRAM (#374), so a
-/// scissor-clipped rectangle reaching past it -- a missing row, or the
-/// partial one the end of RDRAM cuts -- is refused by name before any access
-/// is planned. Hardware discards those writes (N64brew, RDRAM Interface) and
-/// `fn64-render-reference` commits only resident pixels, so this is a lane
-/// gap, not a shared rejection.
-fn refuse_rows_past_key(
+fn resident_rectangle(
     location: RawDpcCommandLocation,
     rectangle: crate::targets::ClippedPixelBounds,
-    key: crate::targets::ColorTargetKey,
-) -> Result<(), RawDpcDecodeError> {
-    if rectangle.bottom() > key.extent().height() {
-        return Err(RawDpcDecodeError::InvalidCommand {
+    image: ColorImage,
+    layout: fn64_render_ir::PhysicalMemoryLayout,
+) -> Result<crate::targets::PrimitiveClip<crate::targets::ClippedPixelBounds>, RawDpcDecodeError> {
+    let bytes = layout.bytes().checked_sub(image.address().get())
+        .filter(|&bytes| bytes > 0)
+        .ok_or(RawDpcDecodeError::InvalidCommand {
             location,
-            reason: "destination rectangle covers a row past the last row resident in RDRAM",
-        });
-    }
-    Ok(())
+            reason: "color image lies outside installed RDRAM",
+        })?;
+    let bpp = image.size().bytes_per_pixel().expect("admitted color format");
+    Ok(rectangle.resident(image.width(), bytes / bpp))
 }
 
-/// Same visible-row Z-image validation as `plan_raw_triangle`: a combined-cycle
-/// rectangle with depth compare/update must not reach past the last Z row
-/// resident in installed RDRAM.
-fn refuse_depth_rows_past_rdram(
+fn validate_depth_binding(
     location: RawDpcCommandLocation,
-    rectangle: crate::targets::ClippedPixelBounds,
     other_mode: OtherMode,
     state: &RdpState,
-    extent: crate::targets::ColorTargetExtent,
     layout: fn64_render_ir::PhysicalMemoryLayout,
 ) -> Result<(), RawDpcDecodeError> {
     if matches!(other_mode.cycle_type(), CycleType::OneCycle | CycleType::TwoCycle)
         && (other_mode.depth_compare_enabled() || other_mode.depth_update_enabled())
+        && state.z_image().is_some_and(|z| layout.bytes().saturating_sub(z.address().get()) < 2)
     {
-        if let Some(z) = state.z_image() {
-            let z_rows = crate::targets::resident_depth_extent(z.address().get(), extent, layout)
-                .map_or(0, |depth_extent| depth_extent.height());
-            if rectangle.bottom() > z_rows {
-                return Err(RawDpcDecodeError::InvalidCommand {
-                    location,
-                    reason: "depth-tested rectangle covers a Z image row past the last row resident in RDRAM",
-                });
-            }
-        }
+        return Err(RawDpcDecodeError::InvalidCommand {
+            location,
+            reason: "no Z image row starts inside installed RDRAM",
+        });
     }
     Ok(())
 }
@@ -2107,7 +2071,7 @@ fn derive_color_target_key(
             TargetError::TargetByteLengthOverflow { .. }
             | TargetError::TargetAddressOverflow { .. } => "color image byte range overflows",
             TargetError::NoRowInInstalledRdram { .. } => {
-                "color image has no whole row inside installed RDRAM"
+                "color image has no resident pixel inside installed RDRAM"
             }
             _ => "color image lies outside installed RDRAM",
         };
@@ -2318,17 +2282,19 @@ fn plan_texture_rectangle(
         });
         return Ok(());
     };
+    let crate::targets::PrimitiveClip::Visible(rectangle) =
+        resident_rectangle(location, rectangle, image, layout)?
+    else {
+        fill_spans.push(FillAccessSpan {
+            command_index,
+            first_access_index: planned.len() as u32,
+            count: 0,
+        });
+        return Ok(());
+    };
+    validate_depth_binding(location, state.other_mode(), state, layout)?;
     let seed = if let Some(target_height) = state.color_target_height().filter(|&h| h > 0) {
         let key = derive_color_target_key(location, image, target_height, layout)?;
-        refuse_rows_past_key(location, rectangle, key)?;
-        refuse_depth_rows_past_rdram(
-            location,
-            rectangle,
-            state.other_mode(),
-            state,
-            key.extent(),
-            layout,
-        )?;
         let already_resident = seeded_targets.holds_current_bytes(state, key);
         let planned_rows = rectangle.write_count(image.width());
         if planned
@@ -2393,7 +2359,7 @@ pub mod raw_triangle_drop_stats {
     /// now that all eight opcodes `0x08..=0x0f` are executable; index 1
     /// (`no_other_mode`) likewise, now that the other-modes register always
     /// holds a value (its power-on value before any `SetOtherMode`); index 7
-    /// (`row_outside_rdram`) likewise, now that such a row is refused (#374).
+    /// (`row_outside_rdram`) likewise, now that spans stop at resident pixels.
     pub const REASONS: [&str; 9] = [
         "depth_bit_set",
         "no_other_mode",
@@ -2540,11 +2506,8 @@ pub mod raw_triangle_drop_stats {
 /// admitted subset or when no compatible `SetColorImage` is staged -- the
 /// same "decode succeeds, journal stays silent" shape
 /// `plan_texture_rectangle` uses, because a triangle that declares no write
-/// is exactly today's behaviour and must stay decodable. A scissor-visible
-/// covered row past the colour key's last resident row (#374) is refused by
-/// name, because this executor cannot place it. Hardware discards those
-/// writes (N64brew, RDRAM Interface); modelling that is a lane gap, and
-/// `fn64-render-reference` does not refuse here (its commit drops them).
+/// is exactly today's behaviour and must stay decodable. The CPU walk and
+/// journal share the same scissor and installed-memory clipping.
 #[allow(clippy::too_many_arguments)]
 fn plan_raw_triangle(
     location: RawDpcCommandLocation,
@@ -2584,64 +2547,23 @@ fn plan_raw_triangle(
         .size()
         .bytes_per_pixel()
         .expect("admitted color targets are byte-addressed");
-    // **Height is bounded by installed RDRAM, not by a target extent.**
-    // `SetColorImage` carries a width and no height, and the executor's own
-    // extent (`configured_target_extent`) does not exist at decode time. So
-    // the honest decode-time bound is "every row whose bytes are inside
-    // installed RDRAM", derived below by `layout.range` refusing the first
-    // row that is not. `MAX_RAW_TRIANGLE_ROWS` caps the walk itself so a
-    // wildly out-of-range YL cannot make this loop unbounded.
-    // **The row walk is bounded by the HOST-CONFIGURED target height**, the
-    // same value `configured_target_extent` gives the executor. Without it
-    // the only bound is installed RDRAM -- 4MB, hundreds of times the real
-    // target -- and a triangle whose YL reaches past the last row declares
-    // byte ranges outside the target, which `verify_accesses_inside` refuses
-    // for the WHOLE PACKET rather than for the one triangle.
-    //
-    // A measured run aborted after 280 VI swaps naming
-    // "FillRectangle access #59". The defect predates the texture rung; it
-    // was unreachable only because the decoder refused every triangle the
-    // ROM emits.
-    //
-    // `None` (no `create` yet) declares nothing rather than guessing, the
-    // same shape every other missing precondition above takes.
     let Some(height) = state.color_target_height() else {
         raw_triangle_drop_stats::bump(5);
         return Ok(());
     };
-    let rows = triangle_span::scissored_rows(triangle, image.width(), height, state.scissor());
+    // An empty scissor needs no backing, including for detached registers.
+    if (height == 0 || image.address().get() >= layout.bytes())
+        && triangle_span::scissored_rows(triangle, image.width(), height, state.scissor()).is_empty()
+    {
+        return Ok(());
+    }
+    let key = derive_color_target_key(location, image, height, layout)?;
+    let rows = triangle_span::resident_rows(triangle, key, state.scissor());
     if rows.is_empty() {
         raw_triangle_drop_stats::bump(6);
         return Ok(());
     }
-    let key = derive_color_target_key(location, image, height, layout)?;
-    // Only scissor-visible spans must fit the resident rows (#374, #391).
-    let key_rows = key.extent().height();
-    // SetZImage is linear. A shorter colour target indexes the prefix
-    // of the same depth surface, preserving any remaining rows (#403).
-    if rows.iter().any(|row| row.y >= key_rows) {
-        return Err(RawDpcDecodeError::InvalidCommand {
-            location,
-            reason: "raw triangle covers a row past the last row resident in RDRAM",
-        });
-    }
-    // Only the rows this draw covers must be backed (#380); the configured
-    // height says nothing about the depth memory it touches. Hardware drops
-    // writes past the end of RDRAM (N64brew, RDRAM Interface) and
-    // `fn64-render-reference` commits only resident cells, so refusing the cut
-    // row and every row past it is a temporary lane gap.
-    if other_mode.depth_compare_enabled() || other_mode.depth_update_enabled() {
-        if let Some(z) = state.z_image() {
-            let z_rows = crate::targets::resident_depth_extent(z.address().get(), key.extent(), layout)
-                .map_or(0, |extent| extent.height());
-            if rows.iter().any(|row| row.y >= z_rows) {
-                return Err(RawDpcDecodeError::InvalidCommand {
-                    location,
-                    reason: "raw depth-tested triangle covers a Z image row past the last row resident in RDRAM",
-                });
-            }
-        }
-    }
+    validate_depth_binding(location, other_mode, state, layout)?;
     let mut ranges = Vec::with_capacity(rows.len());
     for row in &rows {
         let range = row
@@ -2824,7 +2746,7 @@ fn plan_render_target_rows(
                 reason: "destination rectangle range end overflows",
             })?;
         let range = layout
-            .range(start, end)
+            .range(start, end.min(layout.bytes() / bytes_per_pixel * bytes_per_pixel))
             .map_err(|_| RawDpcDecodeError::InvalidCommand {
                 location,
                 reason: "destination rectangle writes outside installed RDRAM",

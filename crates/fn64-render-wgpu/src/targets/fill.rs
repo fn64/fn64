@@ -407,14 +407,7 @@ impl RectangleDepth<'_> {
         if !self.compare {
             return true;
         }
-        let Some(&super::DepthCell {
-            z: mem_z,
-            dz: mem_delta,
-            ..
-        }) = self.cells.get(pixel_index)
-        else {
-            return false;
-        };
+        let super::DepthCell { z: mem_z, dz: mem_delta, .. } = self.cells.read(pixel_index);
         let (frag_z, frag_dz) = self.fragment_z_dz();
         let relations = crate::depth_mode::relations(frag_z.min(0x3ffff), frag_dz, mem_z, mem_delta);
         let mem_count = if image_read_enabled {
@@ -436,11 +429,7 @@ impl RectangleDepth<'_> {
     #[inline(always)]
     pub(crate) fn commit(&mut self, pixel_index: usize) {
         let (frag_z, frag_dz) = self.fragment_z_dz();
-        if let super::DepthCells::ReadWrite(cells) = &mut self.cells {
-            if let Some(cell) = cells.get_mut(pixel_index) {
-                *cell = super::DepthCell::drawn(frag_z, frag_dz);
-            }
-        }
+        self.cells.store(pixel_index, super::DepthCell::drawn(frag_z, frag_dz));
     }
 }
 
@@ -544,7 +533,7 @@ pub(crate) fn execute_combined_fill_rectangle_with_depth(
         clipped.width(),
         clipped.height(),
     )?;
-    let plan = candidate.plan_rows(claimed)?;
+    candidate.plan_rows(claimed)?;
     let format = key.format();
     let extent = key.extent();
     let bytes_per_pixel = format.bytes_per_pixel() as usize;
@@ -584,11 +573,10 @@ pub(crate) fn execute_combined_fill_rectangle_with_depth(
     let prepared_terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
     let aa_en = other_mode.antialias_enabled();
     let im_rd = other_mode.image_read_enabled();
-    for row in plan.rows().step_by(clipped.row_step() as usize) {
-        let y = row.first_pixel() / extent.width();
-        let x0 = row.first_pixel() % extent.width();
-        for column in 0..row.pixel_count() {
-            let x = x0 + column;
+    // Color publication stops at the resident prefix. A separately backed
+    // Z image can still receive fragments in the padded end of the row.
+    for y in (clipped.y0()..=clipped.y1()).step_by(clipped.row_step() as usize) {
+        for x in clipped.x0()..=clipped.x1() {
             let rgba = match noise {
                 Some(noise) => combine_one_texel(
                     shading.combine(),
@@ -601,7 +589,7 @@ pub(crate) fn execute_combined_fill_rectangle_with_depth(
                 ),
                 None => constant_rgba,
             };
-            let pixel_index = row.first_pixel() as usize + column as usize;
+            let pixel_index = (y * extent.width() + x) as usize;
             let offset = pixel_index * bytes_per_pixel;
             let cells = coverage_state.cells_mut();
             let mem_cov = crate::Coverage::new(cells[pixel_index]);

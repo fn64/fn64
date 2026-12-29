@@ -36,7 +36,7 @@ impl ColorImageKey {
         Self {
             format: ((w0 >> 21) & 0x7) as u8,
             size: ((w0 >> 19) & 0x3) as u8,
-            width: (w0 & 0x0fff) + 1,
+            width: crate::raw_rdp_image_width(w0) as u32,
             address: w1 & 0x00ff_ffff,
         }
     }

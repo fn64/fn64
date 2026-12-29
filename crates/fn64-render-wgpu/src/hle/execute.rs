@@ -821,9 +821,9 @@ fn build_hle_rdp_batches(
                 delta.set_z_image(ZImage::from_wire(addr));
                 working_state.apply(&delta);
             }
-            // SetColorImage (0x3f) — matches raw_dpc/mod.rs: 12-bit width + 8-byte alignment + installed layout.
+            // SetColorImage (0x3f) -- matches raw_dpc/mod.rs: 10-bit width + 8-byte alignment + installed layout.
             0x3f => {
-                let width = (w0 & 0x0fff) + 1;
+                let width = u32::from(fn64_render::raw_rdp_image_width(w0));
                 let Some((fmt, size, target_fmt)) = decode_rdp_image_format_and_size(w0) else {
                     return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                 };

@@ -605,7 +605,7 @@ pub(super) fn canonical_raw_rdp_opcode(wire_opcode: u8) -> u8 {
     // 0x00..=0x07 (the No Operation block, whose 0x00 is G_NOOP) and
     // 0x08..=0x0f (the triangles) are matched bare; everything else is
     // matched under its 0xc0-based GBI constant.
-    if command == 0x31 {
+    if matches!(command, 0x10..=0x23 | 0x31) {
         G_NOOP
     } else if matches!(command, 0x00..=0x0f) {
         command

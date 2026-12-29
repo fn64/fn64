@@ -171,6 +171,16 @@ impl ColorTargetExtent {
         self.height
     }
 
+    // Linear depth storage has no independent row stride. Keep the original
+    // shape when possible so only complete attachments can enter GPU draws.
+    fn linear_prefix(self, pixels: u32) -> Self {
+        if pixels.is_multiple_of(self.width) {
+            Self { width: self.width, height: pixels / self.width }
+        } else {
+            Self { width: pixels, height: 1 }
+        }
+    }
+
     pub const fn pixels(self) -> u32 {
         self.width * self.height
     }
@@ -380,22 +390,47 @@ impl ColorTargetKey {
         layout: PhysicalMemoryLayout,
     ) -> Result<Self, TargetError> {
         let address = layout.address(image.address().get())?;
-        let image = ColorImage::from_wire(image.format(), image.size(), image.width(), address);
-        Self::bind_color_image(image, rows)
+        let format = ColorTargetFormat::try_from_rdp(image.format(), image.size())?;
+        let extent = ColorTargetExtent::try_new(image.width(), rows)?;
+        let stride = image.width().checked_mul(format.bytes_per_pixel())
+            .ok_or(TargetError::TargetByteLengthOverflow { extent, format })?;
+        let bpp = format.bytes_per_pixel();
+        let available = (layout.bytes() - address.get()) / bpp * bpp;
+        if available == 0 {
+            return Err(TargetError::NoRowInInstalledRdram {
+                start: address.get(),
+                row_bytes: stride,
+            });
+        }
+        if rows <= available / stride {
+            return Self::try_new(address, extent, format);
+        }
+        // N64brew, RDRAM Interface, "Accesses outside of mapped RDRAM chips".
+        // The CPU raster needs a rectangular workspace. Its last row can be
+        // padded, but the journal, hidden bits and depth aliases stop at range.
+        let extent = ColorTargetExtent::try_new(image.width(), available.div_ceil(stride))?;
+        let range = layout.range(address.get(), address.get() + available)?;
+        Ok(Self { address, extent, format, range })
     }
 
-    /// The key for a bound `SetColorImage`, given the host's configured target
-    /// height. Every key derived from a colour image goes through here, so
-    /// the decoder, executor and HLE agree on it.
-    ///
-    /// A colour image has a width and no height on hardware; the RDP writes
-    /// whatever the scissor admits. Rows past installed RDRAM do not exist
-    /// (writes there are discarded by the bus: N64brew, RDRAM Interface,
-    /// "Accesses outside of mapped RDRAM chips"), so the key keeps only the
-    /// rows that fit. Retail games park a 220- or 224-row buffer flush
-    /// against the top of 8 MiB with a 240-row host target (#374). A draw
-    /// that reaches a row past the key is refused by the planner, not cut
-    /// here. A configured height of zero stays [`TargetError::ZeroExtent`].
+    pub(crate) fn raster_bytes(self) -> usize {
+        self.extent.pixels() as usize * self.format.bytes_per_pixel() as usize
+    }
+
+    pub(crate) fn has_partial_row(self) -> bool {
+        self.raster_bytes() != self.range.len() as usize
+    }
+
+    pub(crate) fn resident_pixels(self) -> u32 {
+        self.range.len() / self.format.bytes_per_pixel()
+    }
+
+    pub(crate) fn resident_extent(self) -> ColorTargetExtent {
+        self.extent.linear_prefix(self.resident_pixels())
+    }
+
+    /// Geometry replay and HLE require complete rows. Raw DPC packets
+    /// use `bind_packet_image` to retain the final partial row as well.
     pub(crate) fn bind_color_image(
         image: ColorImage,
         configured_height: u32,
@@ -591,7 +626,10 @@ impl Iterator for TargetRows {
         let bpp = self.key.format.bytes_per_pixel();
         let first_pixel = row * self.key.extent.width + self.rectangle.x;
         let start = self.key.address.get() + first_pixel * bpp;
-        let end = start + self.rectangle.width * bpp;
+        if start >= self.key.range.end() {
+            return None;
+        }
+        let end = (start + self.rectangle.width * bpp).min(self.key.range.end());
         let bytes = self
             .key
             .address
@@ -601,13 +639,17 @@ impl Iterator for TargetRows {
         Some(TargetRowRange {
             row,
             first_pixel,
-            pixel_count: self.rectangle.width,
+            pixel_count: (end - start) / bpp,
             bytes,
         })
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = (self.rectangle.height - self.next_row) as usize;
+        let end = self.rectangle.y + self.rectangle.height;
+        let cut = end == self.key.extent.height
+            && ((end - 1) * self.key.extent.width + self.rectangle.x)
+                >= self.key.resident_pixels();
+        let remaining = (self.rectangle.height - u32::from(cut)).saturating_sub(self.next_row) as usize;
         (remaining, Some(remaining))
     }
 }
@@ -683,7 +725,7 @@ impl CandidateColorTarget {
                 actual_format: completed.device_bytes.format,
             });
         }
-        let expected_byte_len = self.key.range.len() as usize;
+        let expected_byte_len = self.key.raster_bytes();
         if completed.device_bytes.bytes.len() != expected_byte_len {
             return Err(TargetError::CompletedByteLengthMismatch {
                 key: self.key,
@@ -1613,21 +1655,15 @@ pub(crate) fn copy_shared_depth(
     true
 }
 
-/// The rows of a `SetZImage` at `z_address` that a `color`-shaped view can
-/// reach inside installed RDRAM, or `None` when not one whole row fits.
-///
-/// `SetZImage` carries only an address, so the depth image takes the colour
-/// image's width and has no extent of its own. The planner, the CPU workspace
-/// and the GPU lowering all bound it here (#380). The row the end of RDRAM
-/// cuts is not resident.
+/// The contiguous halfwords reachable in installed RDRAM. Rasterization
+/// indexes these with the color stride, even when the last row is short.
 pub(crate) fn resident_depth_extent(
     z_address: u32,
     color: ColorTargetExtent,
     layout: PhysicalMemoryLayout,
 ) -> Option<ColorTargetExtent> {
-    let row_bytes = color.width().checked_mul(2)?;
-    let rows = layout.bytes().checked_sub(z_address)? / row_bytes;
-    ColorTargetExtent::try_new(color.width(), color.height().min(rows)).ok()
+    let pixels = color.pixels().min(layout.bytes().checked_sub(z_address)? / 2);
+    (pixels != 0).then(|| color.linear_prefix(pixels))
 }
 
 #[derive(Clone, Debug)]
@@ -1654,7 +1690,7 @@ impl DepthSurface {
     fn extends_at(&self, addr: u32, key: ColorTargetKey) -> bool {
         key.address.get() == addr
             && key.format == ColorTargetFormat::Rgba16
-            && key.extent.pixels() > self.extent.pixels()
+            && key.resident_pixels() > self.extent.pixels()
     }
 
     fn cells_for_write(&mut self, extent: ColorTargetExtent, bytes: &[u8]) -> &mut [DepthCell] {
@@ -1683,10 +1719,11 @@ impl RdramDepthBuffers {
         rect: TargetRectangle,
     ) {
         let bpp = key.format.bytes_per_pixel();
-        let rows = (rect.y()..rect.y() + rect.height()).map(|row| {
+        let rows = (rect.y()..rect.y() + rect.height()).filter_map(|row| {
             let start = key.address.get() + (row * key.extent.width() + rect.x()) * bpp;
-            PhysicalRange::try_new(start, start + rect.width() * bpp)
-                .expect("a claimed rectangle lies inside its target")
+            let end = (start + rect.width() * bpp).min(key.range.end());
+            (start < end).then(|| key.address.layout().range(start, end)
+                .expect("a claimed rectangle lies inside its target"))
         });
         self.sync_on_color_ranges(key, bytes, rows);
     }
@@ -1718,7 +1755,7 @@ impl RdramDepthBuffers {
         let base = key.address.get();
         for (&addr, surface) in &mut self.surfaces {
             if surface.extends_at(addr, key) {
-                surface.cells_for_write(key.extent, bytes);
+                surface.cells_for_write(key.resident_extent(), &bytes[..key.range.len() as usize]);
             }
             if !Self::surface_overlaps(addr, surface.extent, key.range) {
                 continue;
@@ -1757,7 +1794,7 @@ impl RdramDepthBuffers {
                 continue;
             }
             let cells = if extends {
-                surface.cells_for_write(key.extent, bytes)
+                surface.cells_for_write(key.resident_extent(), &bytes[..key.range.len() as usize])
             } else {
                 Arc::make_mut(&mut surface.cells)
             };
@@ -2567,18 +2604,18 @@ impl ColorTargetRegistry {
             return;
         };
         let address = key.address.get();
-        let mut cells = unpack_fill_depth_bytes(device_bytes.device_bytes());
+        let mut cells = unpack_fill_depth_bytes(&device_bytes.device_bytes()[..key.range.len() as usize]);
         for (&addr, surface) in &self.depth_buffers.surfaces {
             copy_shared_depth((address, &mut cells), (addr, &surface.cells));
         }
         // A longer image at the same address already holds these cells.
-        if self.depth_at(address).is_some_and(|(held, _)| held.pixels() >= key.extent.pixels()) {
+        if self.depth_at(address).is_some_and(|(held, _)| held.pixels() >= key.resident_pixels()) {
             return;
         }
         Arc::make_mut(&mut self.depth_buffers).publish(
             address,
             DepthSurface {
-                extent: key.extent,
+                extent: key.resident_extent(),
                 cells: Arc::new(cells),
             },
         );

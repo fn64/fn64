@@ -500,8 +500,7 @@ pub enum WgpuRawDpcExecutionError {
     DepthDrawWithoutZImage {
         triangle_index: usize,
     },
-    /// A depth draw's `SetZImage` has no whole row inside installed RDRAM. The
-    /// planner refuses every row such a draw could touch.
+    /// The bound depth image has no resident halfword.
     DepthDrawOutsideRdram {
         triangle_index: usize,
     },
@@ -830,7 +829,7 @@ impl core::fmt::Display for WgpuRawDpcExecutionError {
             ),
             Self::DepthDrawOutsideRdram { triangle_index } => write!(
                 formatter,
-                "raw triangle #{triangle_index} enables Z compare/update on a SetZImage with no whole row inside installed RDRAM"
+                "raw triangle #{triangle_index} enables Z compare/update on a SetZImage with no resident halfword inside installed RDRAM"
             ),
             Self::NoColorTargetHeight => formatter.write_str(
                 "an admitted FillRectangle reached execution before any RenderBackend::create \

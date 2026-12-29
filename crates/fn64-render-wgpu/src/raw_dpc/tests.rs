@@ -662,41 +662,6 @@ fn truncation_table_reports_exact_context_for_every_width_class() {
 }
 
 #[test]
-fn unknown_width_is_loud_with_complete_location() {
-    let submitted = submit(packet(7, vec![0, 0], &[]));
-    let source_identity = TmemLoadSourceIdentity::new(
-        submitted.packet().identity(),
-        submitted.packet().journal().identity(),
-        submitted.identity(),
-        submitted.packet().memory_layout(),
-    );
-    let packet = submitted.packet();
-    let mut stream = FlattenedStream::new(packet.identity(), 0, &packet.streams()[0]);
-    stream.bytes[0] = 0x50;
-    let error = decode_stream(
-        &stream,
-        packet.memory_layout(),
-        &mut RdpState::default(),
-        source_identity,
-        &mut RdpStateDelta::default(),
-        &mut Vec::new(),
-        &mut Vec::new(),
-        &mut Vec::new(),
-        &mut Vec::new(),
-        &mut PacketTargetLedger::default(),
-    )
-    .unwrap_err();
-    let RawDpcDecodeError::UnknownCommandWidth { location } = error else {
-        panic!("expected unknown command width");
-    };
-    assert_eq!(location.workload(), packet.identity());
-    assert_eq!(location.stream(), packet.streams()[0].identity());
-    assert_eq!(location.chunk_index(), 0);
-    assert_eq!(location.source_byte_offset(), COMMAND_START);
-    assert_eq!(location.wire_opcode(), 0x50);
-}
-
-#[test]
 fn invalid_command_offset_table_is_byte_exact() {
     for noops in [0usize, 1, 3, 7] {
         let mut words = vec![0; noops * 2];
@@ -985,46 +950,18 @@ fn a_mid_stream_terminator_does_not_truncate_what_follows() {
     );
 }
 
-/// Admitting three ids must not have widened the door for a fourth.
-///
-/// The two neighbour classes are refused at *different layers*, and the
-/// test asserts each where it actually happens rather than forcing both
-/// through one path:
-///
-/// - `0x1e`/`0x20` bracket the terminator inside the still-rejected
-///   `0x10..=0x23` block. They never reach this decoder at all --
-///   `WorkloadPacket` construction validates command widths through
-///   `fn64-render-ir`'s own copy of the table and refuses first, with
-///   `ValidationError::UnknownRdpOpcode`. Discovered by writing this
-///   test against `decode_raw_dpc` and watching the packet builder panic
-///   instead; asserting at the decoder would have been asserting against
-///   a layer that never sees the input.
 #[test]
-fn the_neighbouring_ids_are_still_refused() {
-    let layout = PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
-    let one_command_stream = |id: u8| {
-        DramCommandStream::try_new(vec![DramCommandChunk::try_new(
-            layout.range(COMMAND_START, COMMAND_START + 8).unwrap(),
-            vec![word(0, id, 0), 0],
-            TemporalBoundary::new(1, DpInterruptState::Clear),
-            Vec::new(),
-        )
-        .expect("chunk construction validates length, not opcodes")])
-    };
-    for id in [0x1eu8, 0x20] {
-        let error = one_command_stream(id)
-            .expect_err("an id with no admitted width must be refused before decode");
-        assert!(
-            matches!(error, ValidationError::UnknownRdpOpcode { .. }),
-            "id {id:#04x} must still have no admitted width; the carve-out was one id \
-             wide. Got {error:?}"
-        );
+fn raw_noop_block_preserves_following_invalid_command_class_and_offset() {
+    for id in (0x10..=0x23).chain([0x31]) {
+        let mut words = vec![word(0, id, 0x00ff_ffff), 0xe900_0000];
+        words.extend([word(0, SET_COLOR_IMAGE, RESERVED_COLOR), 0]);
+        let error = decode_raw_dpc(submit(packet(7, words, &[])), &RdpState::default()).unwrap_err();
+        let RawDpcDecodeError::InvalidCommand { location, .. } = error else {
+            panic!("expected invalid color format after {id:#x}, got {error:?}");
+        };
+        assert_eq!(location.stream_byte_offset(), 8);
+        assert_eq!(location.wire_opcode(), SET_COLOR_IMAGE);
     }
-    // The same construction with the carved-out id succeeds, so the two
-    // assertions above are discriminating rather than rejecting
-    // everything put in front of them.
-    one_command_stream(STREAM_TERMINATOR)
-        .expect("the measured terminator must be accepted where its neighbours are not");
 }
 
 #[test]
@@ -1901,7 +1838,7 @@ fn tmem_state_commands_decode_every_public_field_width_for_all_prefixes() {
         let image = decoded.staged_state().tmem().texture_image().unwrap();
         assert_eq!(image.format(), ImageFormat::IntensityAlpha);
         assert_eq!(image.size(), PixelSize::Bits32);
-        assert_eq!(image.width(), 0x0abd);
+        assert_eq!(image.width(), 0x02bd);
         assert_eq!(image.address().get(), 0x200);
         let tile = decoded
             .staged_state()
@@ -5283,7 +5220,7 @@ fn fill_covering_every_resident_key_row_plans_no_seed() {
 }
 
 #[test]
-fn depth_tested_triangle_requires_only_its_covered_rows_backed() {
+fn rdram_edge_depth_binding_accepts_a_resident_prefix() {
     let mut state = RdpState::default();
     state.set_color_target_height(8);
     let triangle = crate::wire_words::EdgeWords {
@@ -5307,19 +5244,9 @@ fn depth_tested_triangle_requires_only_its_covered_rows_backed() {
         decode_raw_dpc_for_planning(submit(packet(7, words, &[])), &state)
     };
     let plan = |fb: u32| plan_with_z(fb, 0x2000, 1 << 4);
-    // The triangle covers rows 0 and 1 of an eight-row view, 16 bytes of Z a
-    // row. Only those two rows must be whole inside RDRAM (#380).
-    let cut_row = "raw depth-tested triangle covers a Z image row past the last row resident in RDRAM";
     for mode in [1 << 4, 1 << 5, (1 << 4) | (1 << 5)] {
-        for (z, fits) in [(0x40, true), (0x20, true), (0x1e, false), (0x10, false), (0x8, false)] {
-            let result = plan_with_z(0x1000, LAYOUT_BYTES - z, mode);
-            match &result {
-                Ok(_) => assert!(fits, "Z {z:#x} below the end planned"),
-                Err(RawDpcDecodeError::InvalidCommand { reason, .. }) => {
-                    assert!(!fits && *reason == cut_row, "Z {z:#x}: {reason}")
-                }
-                Err(error) => panic!("Z {z:#x}: {error}"),
-            }
+        for bytes in [0x40, 0x20, 0x1e, 0x10, 0x8] {
+            plan_with_z(0x1000, LAYOUT_BYTES - bytes, mode).unwrap();
         }
     }
     plan(LAYOUT_BYTES - 0x40).expect("the first two rows fit the four-row colour key");
@@ -5495,19 +5422,14 @@ fn a_draw_raises_its_image_only_to_the_rows_it_writes() {
         decoded.color_target_rows(image)
     };
     assert_eq!(rows_after(LAYOUT_BYTES - 0x40, 4092, 999), Some(4));
+    assert_eq!(rows_after(LAYOUT_BYTES - 0x48, 4092, 999), Some(5));
     assert_eq!(rows_after(0x1000, 12 << 2, 11), Some(12));
     assert_eq!(rows_after(0x1000, 4092, 1), Some(2));
     assert_eq!(rows_after(0x1000, 2 << 2, 11), Some(2));
 }
 
-/// #374: an 8-pixel RGBA16 image 0x40 bytes below the end of RDRAM has four
-/// resident rows against a configured height of eight. The key stops at the
-/// last resident row, so a draw inside those rows writes exactly its own rows
-/// and seeds exactly the key, a scissor-visible draw reaching row 4 or later
-/// is refused by name for each primitive kind, and triangle rows the scissor
-/// removes are not refused.
 #[test]
-fn overhanging_color_target_admits_resident_rows_and_refuses_rows_past_rdram() {
+fn rdram_edge_color_journal_clips_each_primitive_to_resident_pixels() {
     const ROW_BYTES: u32 = 16;
     const COPY: u32 = 2 << 20;
     const FILL: u32 = 3 << 20;
@@ -5585,24 +5507,17 @@ fn overhanging_color_target_admits_resident_rows_and_refuses_rows_past_rdram() {
         assert_eq!(seeds, vec![fb..LAYOUT_BYTES], "{name} seeds the four-row key");
     }
 
-    let triangle_reason = "raw triangle covers a row past the last row resident in RDRAM";
-    let rectangle_reason = "destination rectangle covers a row past the last row resident in RDRAM";
-    // 0x48 below the end leaves four whole rows and four pixels of row 4:
-    // touching only those resident pixels is still a row past the key.
-    for (name, mode, image, draw, expected) in [
-        ("triangle", 0, fb, triangle(0, 6), triangle_reason),
-        ("texrect", COPY, fb, texrect(0, 5), rectangle_reason),
-        ("fill", FILL, fb, fill(0, 5), rectangle_reason),
-        ("partial-row triangle", 0, LAYOUT_BYTES - 0x48, triangle(4, 5), triangle_reason),
-        ("partial-row texrect", COPY, LAYOUT_BYTES - 0x48, texrect(4, 4), rectangle_reason),
-        ("partial-row fill", FILL, LAYOUT_BYTES - 0x48, fill(4, 4), rectangle_reason),
+    for (name, mode, draw, partial) in [
+        ("triangle", 0, triangle(0, 6), triangle(4, 5)),
+        ("texrect", COPY, texrect(0, 5), texrect(4, 4)),
+        ("fill", FILL, fill(0, 5), fill(4, 4)),
     ] {
-        let result = plan(8, mode, image, Vec::new(), draw);
-        assert!(
-            matches!(result, Err(RawDpcDecodeError::InvalidCommand { reason, .. }) if reason == expected),
-            "{name} past the resident rows must refuse with {expected:?}, got {:?}",
-            result.as_ref().err()
-        );
+        let result = plan(8, mode, fb, Vec::new(), draw).unwrap();
+        let writes = accesses(&result, AccessMode::Write);
+        assert_eq!(writes.len(), 4, "{name}");
+        assert_eq!(writes.last().unwrap().end, LAYOUT_BYTES - 8);
+        let cut = plan(8, mode, fb - 8, Vec::new(), partial).unwrap();
+        assert_eq!(accesses(&cut, AccessMode::Write), [LAYOUT_BYTES - 8..LAYOUT_BYTES], "{name}");
     }
 
     // Scissor rows 0..4: the rows past the key are scissored away, so the
@@ -5666,11 +5581,7 @@ fn overhanging_color_target_admits_resident_rows_and_refuses_rows_past_rdram() {
     let partial = LAYOUT_BYTES - 0x48;
     // Scissor top at 4.25 still admits row 4's samples at 4.375 and later.
     let result = plan(11, 0, partial, set_scissor_words(0, 0, 0, 17, 8 << 2, 8 << 2), triangle(4, 5));
-    assert!(
-        matches!(result, Err(RawDpcDecodeError::InvalidCommand { reason, .. }) if reason == triangle_reason),
-        "fractional scissor top must still refuse row 4, got {:?}",
-        result.as_ref().err()
-    );
+    assert_eq!(accesses(&result.unwrap(), AccessMode::Write), [LAYOUT_BYTES - 8..LAYOUT_BYTES]);
     // Odd-field scissor (mode 0b11) drops even row 4; an empty X range
     // [2, 2) or a reversed one admits no pixel. None of these refuse.
     for (name, scissor) in [

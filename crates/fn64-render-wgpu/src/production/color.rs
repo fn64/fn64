@@ -274,6 +274,11 @@ pub(super) fn plan_compute_raster_replacement(
     schedule: &[(u32, ColorCommandKind)],
     tmem: &TexrectTmemSource<'_>,
 ) -> Result<ComputeRasterReplacementAdmission, WgpuRawDpcExecutionError> {
+    if candidate.key().has_partial_row() {
+        return Ok(ComputeRasterReplacementAdmission::Refused(
+            TaskComputeAdmissionRefusal::AccessOutsideTarget,
+        ));
+    }
     if schedule
         .iter()
         .any(|(_, kind)| !matches!(kind, ColorCommandKind::RawTriangle(_)))
@@ -1636,6 +1641,9 @@ fn can_join_strip_segment(
     kind: ColorCommandKind,
     seg_z_addr: &mut Option<u32>,
 ) -> bool {
+    if key.has_partial_row() {
+        return false;
+    }
     let (mode, z_addr, required_rows) = match kind {
         ColorCommandKind::Fill(_) => return false,
         ColorCommandKind::RawTriangle(index) => {
@@ -2390,6 +2398,9 @@ pub(super) fn resolve_transaction_seed_bytes(
     let Some(mut bytes) = resolve_captured_target_seed_bytes(plan, reads, schedule)? else {
         return Ok(None);
     };
+    if key.has_partial_row() && bytes.len() == key.range().len() as usize {
+        bytes.resize(key.raster_bytes(), 0);
+    }
         let mut overlay = |range: fn64_render_ir::PhysicalRange, payload: &[u8]| {
             overlay_rdram_bytes(key, &mut bytes, range, payload);
         };
@@ -2630,7 +2641,7 @@ impl PacketDepthWorkspace {
                     .filter(|key| {
                         key.address().get() == z_addr && key.format() == ColorTargetFormat::Rgba16
                     })
-                    .map(|key| key.extent()),
+                    .map(ColorTargetKey::resident_extent),
             )
             .reduce(larger_extent);
         let loaded = backing.map_or(extent, |backing| larger_extent(extent, backing));
@@ -2678,9 +2689,8 @@ impl PacketDepthWorkspace {
 
     /// The depth memory for any combined-cycle draw (`Fill`, `Texrect`, or
     /// `RawTriangle`), or `None` when it neither compares nor updates depth.
-    /// When `required_rows` is `Some(0)`, the draw is clipped empty and needs
-    /// no depth binding; when `Some(rows)` exceeds the resident Z rows, refuse
-    /// cleanly instead of binding a truncated slice.
+    /// A clipped-empty rectangle needs no binding. Short surfaces expose
+    /// only the resident prefix to the CPU raster.
     fn bind_for_mode(
         &mut self,
         mode: OtherMode,
@@ -2700,9 +2710,6 @@ impl PacketDepthWorkspace {
             .ok_or(WgpuRawDpcExecutionError::DepthDrawWithoutZImage { triangle_index })?;
         let extent = crate::targets::resident_depth_extent(z_addr, key.extent(), key.address().layout())
             .ok_or(WgpuRawDpcExecutionError::DepthDrawOutsideRdram { triangle_index })?;
-        if required_rows.is_some_and(|rows| rows > extent.height()) {
-            return Err(WgpuRawDpcExecutionError::DepthDrawOutsideRdram { triangle_index });
-        }
         Ok(Some(if mode.depth_update_enabled() {
             crate::targets::DepthCells::ReadWrite(self.update(z_addr, extent, sources))
         } else {
@@ -2754,13 +2761,13 @@ impl PacketDepthWorkspace {
         for entry in &mut self.entries {
             if entry.address == base
                 && key.format() == ColorTargetFormat::Rgba16
-                && key.extent().pixels() > entry.durable_pixels()
+                && key.resident_extent().pixels() > entry.durable_pixels()
             {
                 // Cells past the durable image were stand-ins for a compare.
                 entry.cells.truncate(entry.durable_pixels() as usize);
-                crate::targets::extend_depth_from_color(&mut entry.cells, bytes);
-                entry.backing = Some(key.extent());
-                entry.updated = entry.updated.map(|_| key.extent());
+                crate::targets::extend_depth_from_color(&mut entry.cells, &bytes[..key.range().len() as usize]);
+                entry.backing = Some(key.resident_extent());
+                entry.updated = entry.updated.map(|_| key.resident_extent());
             }
             for &(start, len) in &write_ranges {
                 let offset = (start - base) as usize;
@@ -3223,6 +3230,7 @@ enum GpuScheduleIneligibleReason {
     /// The tile shader indexes depth with the colour extent, so a Z image that
     /// holds fewer resident rows runs on the CPU.
     ZImageOverhangsRdram,
+    PartialColorRow,
 }
 
 struct LoweredGpuSchedule {
@@ -3251,6 +3259,9 @@ fn lower_schedule_for_gpu_rdp_raster(
     };
 
     let extent = key.extent();
+    if key.has_partial_row() {
+        return GpuScheduleLowering::Ineligible(GpuScheduleIneligibleReason::PartialColorRow);
+    }
     let mut committed_tmem_snap: Option<TmemSnapshot> = None;
     let mut pending_tmem_snaps: Vec<(PrefixSlotIndex, TmemSnapshot)> = Vec::new();
 

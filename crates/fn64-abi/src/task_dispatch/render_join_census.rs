@@ -236,7 +236,7 @@ pub(crate) fn next_task_input_ranges(header: &fn64_runtime::OsTaskHeader) -> Vec
 /// Other fields mirror the private wgpu wire decoders:
 ///
 /// - `SetColorImage` (`raw_dpc/mod.rs:1236-1273`): size `(w0 >> 19) & 3`,
-///   width `(w0 & 0x0fff) + 1`, address `w1 & 0x00ff_ffff`.
+///   width `raw_rdp_image_width(w0)`, address `w1 & 0x00ff_ffff`.
 /// - `SetTextureImage` (`tmem/wire.rs`): same size, width and address mask.
 /// - `LoadBlock` uses raw integer S/T and `LoadTile` uses 10.2 S/T.
 ///   Both wrap the inclusive S count to 12 bits. No-ops contribute no
@@ -310,7 +310,7 @@ fn batch_ranges_from_words(words: &[u32], rdram_bytes: u32) -> Vec<PhysRange> {
             }
             RDP_SET_TEXTURE_IMAGE => {
                 let address = w1 & RDP_IMAGE_ADDRESS_MASK;
-                let width = (w0 & 0x0fff) + 1;
+                let width = u32::from(fn64_render::raw_rdp_image_width(w0));
                 let bytes_per_texel = match (w0 >> 19) & 3 {
                     0 => 0, // four-bit: sub-byte, and the production decoder
                     // rejects direct 4-bit TMEM loads outright.

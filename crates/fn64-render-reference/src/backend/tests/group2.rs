@@ -385,7 +385,7 @@ fn reference_backend_auto_dump_can_skip_to_a_late_task_window() {
 /// #374: a colour or depth image flush against the end of RDRAM with fewer
 /// rows than the host framebuffer binds; only resident pixels are loaded and
 /// committed (writes past the end are dropped, as on hardware), and a base
-/// with no complete row inside RDRAM is still refused.
+/// with a partial final row retains only the resident pixels.
 #[test]
 fn images_overhanging_rdram_bind_and_touch_only_resident_pixels() {
     const RDRAM: usize = 64;
@@ -447,10 +447,9 @@ fn images_overhanging_rdram_bind_and_touch_only_resident_pixels() {
             "{offset:#x}"
         );
     }
-    // Aligned, but a 16-byte row from 0x38 leaves RDRAM.
-    let error = validate_reference_color_image(&storage, color(0, 2, 8, 0x38))
-        .expect_err("no whole colour row is resident");
-    assert!(format!("{error:?}").contains("no complete row"), "{error:?}");
+    validate_reference_color_image(&storage, color(0, 2, 8, 0x38))
+        .expect("four resident color pixels");
+    assert!(validate_reference_color_image(&storage, color(0, 2, 8, 0x40)).is_err());
 
     // 4-wide depth from 0x30: two 8-byte rows, eight samples, resident.
     let depth = gbi::DepthImage { address: 0x30 };
@@ -465,7 +464,7 @@ fn images_overhanging_rdram_bind_and_touch_only_resident_pixels() {
         .expect("first depth row is resident");
     assert!(framebuffer.encoded_depth[..8].iter().all(Option::is_some));
     assert!(framebuffer.encoded_depth[8..].iter().all(Option::is_none));
-    assert!(framebuffer.depth[8..].iter().all(|&depth| depth == f32::INFINITY));
+    assert!(framebuffer.depth[8..].iter().all(|&depth| depth == 0.0));
     // Samples past RDRAM that a draw would have written are dropped.
     framebuffer.encoded_depth[8..].fill(sample);
     let before = storage;
@@ -477,14 +476,15 @@ fn images_overhanging_rdram_bind_and_touch_only_resident_pixels() {
     let trace = trace.unwrap();
     assert_eq!(trace.len(), 8);
     assert!(trace.iter().all(|&(_, end)| end <= RDRAM));
-    let error = load_rdp_depth_image(
+    let mut partial = Framebuffer::new(8, 8);
+    load_rdp_depth_image(
         &storage,
         gbi::DepthImage { address: 0x38 },
-        &mut Framebuffer::new(8, 8),
+        &mut partial,
         &mut hidden_bits,
     )
-    .expect_err("no whole depth row is resident");
-    assert!(format!("{error:?}").contains("no complete row"), "{error:?}");
+    .expect("four resident depth cells");
+    assert_eq!(partial.encoded_depth.iter().flatten().count(), 4);
 }
 
 #[test]

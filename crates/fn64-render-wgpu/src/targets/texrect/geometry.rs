@@ -543,6 +543,19 @@ pub(crate) struct ClippedPixelBounds {
 }
 
 impl ClippedPixelBounds {
+    /// Keep only enabled rows with a resident first pixel. The last run
+    /// can still be shorter than its raster width.
+    pub(crate) fn resident(self, width: u32, pixels: u32) -> crate::targets::PrimitiveClip<Self> {
+        let rows = pixels.saturating_sub(self.left).div_ceil(width);
+        let bottom = self.bottom.min(rows);
+        if bottom <= self.top {
+            return crate::targets::PrimitiveClip::Empty;
+        }
+        let last = bottom - 1;
+        let bottom = last - (last - self.top) % self.row_step + 1;
+        crate::targets::PrimitiveClip::Visible(Self { bottom, ..self })
+    }
+
     pub(crate) const fn row_step(self) -> u32 {
         self.row_step
     }

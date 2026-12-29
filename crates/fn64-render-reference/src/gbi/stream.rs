@@ -292,7 +292,11 @@ pub(super) fn decode_stream_impl(
             normalize_geometry_command(*family, wire_w0, wire_w1, command_pc)
         };
         let wire_opcode = (w0 >> 24) as u8;
-        let opcode = if raw_rdp {
+        // Only the unbounded task API uses a synthetic G_ENDDL sentinel.
+        // In a DPC range command 0x1f is another single-word No Operation.
+        let opcode = if raw_rdp && raw_rdp_end.is_none() && wire_opcode & 0x3f == 0x1f {
+            G_ENDDL
+        } else if raw_rdp {
             canonical_raw_rdp_opcode(wire_opcode)
         } else {
             wire_opcode
@@ -1100,13 +1104,13 @@ pub(super) fn decode_stream_impl(
             }
             G_SETCIMG => {
                 // Public gDPSetColorImage packing: format[23:21], size[20:19],
-                // width-1[11:0], and image address in w1. The F3DEX2 command
+                // width-1[9:0], and image address in w1. The F3DEX2 command
                 // processor resolves segmented addresses before the RDP sees
                 // them; this decoder performs the same mapping explicitly.
                 state.ops.push(RenderOp::SetColorImage(ColorImage {
                     format: ((w0 >> 21) & 0x07) as u8,
                     size: ((w0 >> 19) & 0x03) as u8,
-                    width: ((w0 & 0x0fff) + 1) as u16,
+                    width: fn64_render::raw_rdp_image_width(w0),
                     address: u32::try_from(resolve_addr(&state.segments, w1))
                         .expect("resolved color-image address exceeds u32"),
                 }));
@@ -1185,11 +1189,11 @@ pub(super) fn decode_stream_impl(
             }
             G_SETTIMG => {
                 // G_SETTIMG (§5.1): format field(w0,21,3), size field(w0,19,2),
-                // width-1 field(w0,0,12), image addr w1 (segmented). Pointer +
+                // width-1 field(w0,0,10), image addr w1 (segmented). Pointer +
                 // format latch only; no texel data moves until a G_LOAD*.
                 state.tex.timg_fmt = ((w0 >> 21) & 0x07) as u8;
                 state.tex.timg_siz = ((w0 >> 19) & 0x03) as u8;
-                state.tex.timg_width = ((w0 & 0x0fff) + 1) as u16;
+                state.tex.timg_width = fn64_render::raw_rdp_image_width(w0);
                 state.tex.timg_addr = w1;
             }
             G_SETTILE => {

@@ -922,7 +922,7 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
         ("EmptyViewport", "texrect-only: a raw triangle carries no viewport"),
         ("NonIntegralTexcoord", "texture-only: an untextured triangle has no texcoords"),
         ("TexcoordOutOfRange", "texture-only"),
-        ("OutsideTarget", "requires a triangle wider or taller than the extent; the decoder's own RDRAM bound refuses first"),
+        ("OutsideTarget", "the decoder and raster share scissored spans clipped to resident pixels"),
         ("MissingResidentBytes", "the harness always publishes a clear first, so the target is always resident"),
         ("MissingSeedBytes", "the harness always publishes a clear first, so the target is always resident and never brand-new"),
         ("Sample", "texture-only"),
@@ -6980,7 +6980,7 @@ fn hw3b_raw_dpc_texrect_rgb_dither_is_screen_space_registered() {
 }
 
 #[test]
-fn hw3b_r2_short_z_image_refuses_fill_and_texrect_past_resident_rows() {
+fn rdram_edge_short_z_image_compares_fill_and_texrect_against_zero() {
     const W: u32 = 8;
     const H: u32 = 4;
     const CBUF: u32 = TARGET_ADDRESS;
@@ -7019,6 +7019,17 @@ fn hw3b_r2_short_z_image_refuses_fill_and_texrect_past_resident_rows() {
         words.extend([(0x2fu32 << 24) | (3 << 6) | (3 << 4), z_low]);
         words.extend([0x2eu32 << 24, 0x1000_0000]);
         if use_texrect {
+            let lower_right = (((W - 1) * 4) << 12) | ((H - 1) * 4);
+            words.extend([
+                0x3d10_0000 | ((H - 1) << 10) | (W - 1),
+                0x800,
+                0x3510_0400,
+                0,
+                0x3400_0000,
+                lower_right,
+                0x3200_0000,
+                lower_right,
+            ]);
             words.extend([
                 (0x24u32 << 24) | ((W * 4) << 12) | (draw_bottom_row * 4),
                 0,
@@ -7041,16 +7052,19 @@ fn hw3b_r2_short_z_image_refuses_fill_and_texrect_past_resident_rows() {
             "use_texrect={use_texrect}: row 0 must succeed against 1-row Z image"
         );
 
-        // Row 1 exceeds the 1-row Z image and must be refused cleanly (never panic).
-        let (mut wb, sess) = WgpuBackend::try_new().unwrap();
-        wb.disable_gpu_triangle_draw_for_test();
-        configure_extent(&mut wb, W, H);
-        let oob_words = build(use_texrect, 2);
-        let plan_res = wb.plan_raw_dpc(sess.plan_request(capture(oob_words)));
-        assert!(
-            plan_res.is_err(),
-            "use_texrect={use_texrect}: depth-tested rectangle past resident Z rows must return Err"
-        );
+        let words = build(use_texrect, 2);
+        let overhang = run_raw_dpc_wgpu(W, H, CBUF, (W * H * 2) as usize, &words, &[]);
+        assert_eq!(overhang, out, "positive Z fails against unpopulated memory");
+        super::depth_boundary_tests::compare_edge_rectangles(words);
+
+        // Reverse the overhang. Clear both Z rows before comparing the
+        // second row, where only half the color pixels are backed.
+        let mut short_color = build(use_texrect, 2);
+        short_color[5] = 0x3800;
+        short_color[8] |= 4;
+        short_color[11] = LAYOUT_BYTES - (W * 3);
+        short_color[13] = 0x3800;
+        super::depth_boundary_tests::compare_edge_rectangles(short_color);
     }
 
     // Direct bounds-safety guard on RectangleDepth::passes/commit for out-of-range pixel_index.

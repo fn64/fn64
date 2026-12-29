@@ -337,7 +337,7 @@ impl HiddenCoveragePublication {
         bytes: &[u8],
         coverage: &ColorCoverageState,
     ) -> Result<Self, TargetError> {
-        let expected_bytes = key.range().len() as usize;
+        let expected_bytes = key.raster_bytes();
         if bytes.len() != expected_bytes {
             return Err(TargetError::HiddenCoverageByteLengthMismatch {
                 key,
@@ -354,7 +354,9 @@ impl HiddenCoveragePublication {
             });
         }
 
-        Self::try_from_fragments(key, [(0, bytes, coverage.cells.as_ref())])
+        let resident = key.range().len() as usize;
+        let cells = resident / key.format().bytes_per_pixel() as usize;
+        Self::try_from_fragments(key, [(0, &bytes[..resident], &coverage.cells[..cells])])
     }
 
     /// Seals hidden-memory effects for only the journal-declared byte runs of
@@ -713,7 +715,7 @@ impl RdramHiddenCoverage {
     }
 
     pub(crate) fn project(&self, key: ColorTargetKey, bytes: &[u8]) -> ColorCoverageState {
-        assert_eq!(bytes.len(), key.range().len() as usize);
+        assert_eq!(bytes.len(), key.raster_bytes());
         let cells: Vec<u8> = match key.format() {
             ColorTargetFormat::Index8 => vec![Coverage::FULL.count(); bytes.len()],
             ColorTargetFormat::Rgba16 => bytes
@@ -867,7 +869,7 @@ impl ColorCoverageState {
     ) where
         H: core::ops::Deref<Target = RdramHiddenCoverage>,
     {
-        assert_eq!(bytes.len(), key.range().len() as usize);
+        assert_eq!(bytes.len(), key.raster_bytes());
         // At a packet or target switch reference load_color_image imports
         // Index8 as fully covered, even when the bytes stayed resident.
         if key.format() == ColorTargetFormat::Index8 {
@@ -925,7 +927,7 @@ impl ColorCoverageState {
     }
 
     pub(crate) fn reconcile_unknown_visible(&mut self, key: ColorTargetKey, bytes: &[u8]) {
-        assert_eq!(bytes.len(), key.range().len() as usize);
+        assert_eq!(bytes.len(), key.raster_bytes());
         if self.unknown_cells == 0 {
             return;
         }

@@ -224,6 +224,21 @@ pub enum DepthCells<'a> {
     ReadWrite(&'a mut [DepthCell]),
 }
 
+impl DepthCells<'_> {
+    // N64brew, RDRAM Interface: unmapped reads return zero, writes disappear.
+    pub(super) fn read(&self, pixel: usize) -> DepthCell {
+        self.get(pixel).copied().unwrap_or(DepthCell::ZERO)
+    }
+
+    pub(super) fn store(&mut self, pixel: usize, value: DepthCell) {
+        if let Self::ReadWrite(cells) = self {
+            if let Some(cell) = cells.get_mut(pixel) {
+                *cell = value;
+            }
+        }
+    }
+}
+
 impl core::ops::Deref for DepthCells<'_> {
     type Target = [DepthCell];
 
@@ -693,7 +708,7 @@ pub(crate) fn prepare_raw_triangle_strip<S: TmemByteSource + Sync>(
     let key = candidate.key();
     let format = key.format();
     let extent = key.extent();
-    let rows = triangle_span::scissored_rows(&triangle, extent.width(), extent.height(), scissor);
+    let rows = triangle_span::resident_rows(&triangle, key, scissor);
     if rows.len() != declared.len() {
         return Err(
             TexrectExecutionError::TriangleRowCountDisagreesWithJournal {
@@ -1137,7 +1152,7 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
     // the walk, and the decoder has no extent to bound it with. Instead the
     // extent is checked against the rows below, and a row outside it is a
     // named refusal rather than a silent clip.
-    let rows = triangle_span::scissored_rows(triangle, extent.width(), extent.height(), scissor);
+    let rows = triangle_span::resident_rows(triangle, key, scissor);
     if rows.len() != declared.len() {
         return Err(
             TexrectExecutionError::TriangleRowCountDisagreesWithJournal {
@@ -1195,11 +1210,13 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
             height: 0,
         }));
     }
-    // The declared rows and the drawn rows must be the SAME rows. The
-    // decoder bounded its walk by installed RDRAM and a fixed row cap, not
-    // by this extent, so a triangle taller or wider than the target would
-    // make the two lists differ -- which is the stale-digest hazard. Refused
-    // by name here rather than clipped.
+    // The journal describes resident color bytes. An independently backed
+    // Z image can still receive fragments in the padded tail of the row.
+    let rows = if key.has_partial_row() && other_mode.depth_update_enabled() {
+        triangle_span::scissored_rows(triangle, extent.width(), extent.height(), scissor)
+    } else {
+        rows
+    };
     let last = rows.last().expect("rows is non-empty");
     let rectangle = TargetRectangle::try_new(
         rows.iter().map(|row| row.x0).min().expect("non-empty"),
@@ -2869,7 +2886,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
             };
             let passes_depth = match (depth.as_ref(), fragment_depth) {
                 (Some(d), Some((frag_z, frag_dz))) if d.compare => {
-                    let DepthCell { z: mem_z, dz: mem_delta, .. } = d.cells[pixel];
+                    let DepthCell { z: mem_z, dz: mem_delta, .. } = d.cells.read(pixel);
                     let relations = crate::depth_mode::relations(
                         frag_z.min(0x3ffff),
                         frag_dz,
@@ -3147,9 +3164,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
             // this draw carries a fragment Z.
             if wrote_color {
                 if let (Some(d), Some((frag_z, frag_dz))) = (depth.as_mut(), fragment_depth) {
-                    if let DepthCells::ReadWrite(cells) = &mut d.cells {
-                        cells[pixel] = DepthCell::drawn(frag_z, frag_dz);
-                    }
+                    d.cells.store(pixel, DepthCell::drawn(frag_z, frag_dz));
                 }
             }
         }

@@ -582,13 +582,11 @@ fn a_draw_or_load_without_its_state_is_reported_and_not_guessed() {
 }
 
 #[test]
-fn an_unknown_opcode_is_an_error() {
-    let words = [op(0x27), op(0x11)].concat();
-    let error = RdpWorkWalker::default()
-        .walk(&words)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("0x11") && error.contains("0x8"), "{error}");
+fn raw_noop_block_counts_words_without_draws() {
+    let work = walk(&[&op(0x18), &op(0xe3), &op(0x31)]);
+    assert_eq!(work.command_words, 3);
+    assert_eq!(work.triangles, 0);
+    assert_eq!(work.unsized_commands, 0);
 }
 
 #[test]

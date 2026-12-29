@@ -36,27 +36,10 @@ pub(super) fn validate_reference_color_image(
             ),
         });
     }
-    // A colour image has no height on hardware. Only its first row must be
-    // resident: rows past installed RDRAM are not loaded, and writes there
-    // are dropped at commit (N64brew, RDRAM Interface, "Accesses outside of
-    // mapped RDRAM chips"). Retail games park 220- and 224-row buffers flush
-    // against the top of 8 MiB under a 240-row host target (#374).
-    let row_end = usize::from(target.width)
-        .checked_mul(bytes_per_pixel)
-        .and_then(|row_bytes| (target.address as usize).checked_add(row_bytes))
-        .ok_or_else(|| RenderError::Backend {
-            backend: "reference",
-            reason: "G_SETCIMG address range overflows host address space".to_string(),
-        })?;
-    if row_end > rdram.len() {
+    if rdram.len().saturating_sub(target.address as usize) < bytes_per_pixel {
         return Err(RenderError::Backend {
             backend: "reference",
-            reason: format!(
-                "G_SETCIMG {} target [{:#010x}, {row_end:#010x}) has no complete row inside RDRAM length {}",
-                layout.name(),
-                target.address,
-                rdram.len()
-            ),
+            reason: format!("G_SETCIMG {} base {:#010x} has no resident pixel", layout.name(), target.address),
         });
     }
     Ok(())
