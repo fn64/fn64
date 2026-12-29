@@ -1830,6 +1830,11 @@ impl<'a> Rdram<'a> {
         let Some(start) = Self::physical_rdram_offset(vaddr) else {
             return false;
         };
+        self.repeat_physical(start, pattern)
+    }
+
+    #[inline]
+    fn repeat_physical(&mut self, start: u32, pattern: u64) -> bool {
         let Some(length) = MI_REPEAT.get().and_then(|take| take()) else {
             return false;
         };
@@ -2265,12 +2270,26 @@ impl<'a> Rdram<'a> {
         Some(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
+    pub(crate) fn line_backed<const WORDS: usize>(&self, physical: u32) -> bool {
+        Self::line_range::<WORDS>(physical).is_some_and(|range| range.end <= self.mem.len())
+    }
+
     /// The aligned words around `physical` that a cache line of `WORDS` holds.
     /// `None` outside RDRAM.
     pub(crate) fn read_line<const WORDS: usize>(&self, physical: u32) -> Option<[u32; WORDS]> {
         let bytes = self.mem.get(Self::line_range::<WORDS>(physical)?)?;
         let mut words = bytes.chunks_exact(4).map(|word| u32::from_ne_bytes(word.try_into().unwrap()));
         Some(std::array::from_fn(|_| words.next().expect("a line of words")))
+    }
+
+    /// MI Repeat replaces the entire dirty write with the last doubleword
+    /// on the bus, starting at the victim's physical line address (ambiguity 53).
+    pub(crate) fn write_back_data_line(&mut self, physical: u32, words: &[u32; 4]) {
+        let pattern = (u64::from(words[2]) << 32) | u64::from(words[3]);
+        // An invalid victim must reach the usual writeback fault with MI intact.
+        if !self.line_backed::<4>(physical) || !self.repeat_physical(physical, pattern) {
+            self.write_line(physical, words);
+        }
     }
 
     /// Write a cache line back. One store on the bus, whatever instruction

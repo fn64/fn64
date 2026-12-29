@@ -2451,6 +2451,7 @@ mod simulation_digest {
             state.field(&data_tags);
             state.field(&data_words);
             state.field(&code_words);
+            state.field(&crate::ai::MMIO.with_borrow(|mmio| mmio.mi.mode));
         }
 
         let mut sha = Sha256::new();

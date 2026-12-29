@@ -350,7 +350,8 @@ impl MiRegs {
         apply_clear_set_pair(&mut self.mode, command, 12, 13, 9); // RDRAM
     }
 
-    /// INIT arms one uncached bus write. Even an empty byte range consumes it.
+    /// INIT arms one uncached bus write or dirty data-cache writeback.
+    /// Even an empty byte range consumes it.
     pub fn take_repeat_length(&mut self) -> Option<u8> {
         if self.mode & (1 << 7) == 0 {
             return None;

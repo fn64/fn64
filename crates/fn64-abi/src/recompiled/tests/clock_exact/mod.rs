@@ -414,6 +414,18 @@ impl Guest {
         unsafe { self.word(pc).read() }
     }
 
+    fn step_to_pc(&self, pc: u32) -> [u64; 32] {
+        for _ in 0..64 {
+            assert!(crate::run_one_step());
+            if let Some((cpu, BlockExit::Checkpoint(next))) = crate::save_state::parked_cpu() {
+                if next.pc.get() == pc {
+                    return cpu.gprs;
+                }
+            }
+        }
+        panic!("no checkpoint at {pc:#x}");
+    }
+
     /// A raw PI DMA that completes `pi_latency` cycles after its start.
     fn arm_pi(&self) {
         self.aim_pi();

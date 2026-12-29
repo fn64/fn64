@@ -3883,6 +3883,10 @@ fn mi_repeat_uses_bus_lanes_once_and_wraps_in_the_same_page() {
     assert_eq!(ram.load_d(base + 32), 0xffff_ffff_dead_beef);
     assert_eq!(ram.load_d(base + 40), 0xdead_beef_ffff_ffff);
     ram.store_w(mode, 0x10f);
+    ram.store_wl_reg(base + 49, 0x0123_4567_89ab_cdef);
+    assert_eq!(ram.load_d(base + 48), 0xff89_abcd_6789_abcd);
+    assert_eq!(read_raw_mmio_word(mode), Some(0x0f));
+    ram.store_w(mode, 0x10f);
     let value = 0x0102_0304_0506_0708;
     ram.try_store_d(base + 2040, value).unwrap();
     assert_eq!(ram.load_d(base + 2040), value);

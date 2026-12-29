@@ -1963,7 +1963,7 @@ that path.
   Only an exclusive `SetRepeat` write (bit 8 set, bit 7 clear) arms bit 7 and
   latches bits 0–6; `ClearRepeat` (bit 7 set, bit 8 clear) disarms bit 7 while
   preserving bits 0–6; writes with neither or both set leave bit 7 and bits
-  0–6 unchanged. Bit 7 arms one uncached RDRAM write. For SB, SH, SW, SD, SWL,
+  0–6 unchanged. Bit 7 arms the next eligible bus write. For SB, SH, SW, SD, SWL,
   SWR, SDL and SDR the byte limit starts at the containing doubleword, while
   the first changed byte is the addressed byte (word-aligned for SWR, and
   split into two SysAD word transactions for SDL offsets 1–3 and SDR offsets
@@ -1983,8 +1983,18 @@ that path.
   [MI bus](https://github.com/ares-emulator/ares/blob/620acad1fa87ad7e04abc1994621e21932693064/ares/n64/mi/bus.hpp)
   and [MI registers](https://github.com/ares-emulator/ares/blob/620acad1fa87ad7e04abc1994621e21932693064/ares/n64/mi/io.cpp)
   give the uncached restriction and latch readback.
-- **Alternatives.** Clip at the end of installed RAM as ares does. Cached
-  writeback interaction under MI Repeat remains owned by the exact-cache lane.
+- **Dirty data writeback (#1296).** A dirty victim in the exact cache (58)
+  consumes the same latch on eviction or explicit writeback. Its last
+  doubleword repeats in guest byte order from the victim's aligned physical
+  address for 1–128 bytes, wrapping inside the 2 KiB row. This replaces the
+  ordinary 16-byte transfer. A clean replacement, failed conditional store,
+  tag edit or discarded line leaves the latch armed. MIT nemu64-test
+  [writebacks](https://github.com/thelemmy/nemu64-test/blob/6bc158b7430cedd447aae4410504ff34dc541a4e/src/tests/mi/repeat.rs#L589-L855),
+  [eviction and wrap](https://github.com/thelemmy/nemu64-test/blob/6bc158b7430cedd447aae4410504ff34dc541a4e/src/tests/mi/repeat.rs#L1389-L1720)
+  and [failed SC](https://github.com/thelemmy/nemu64-test/blob/6bc158b7430cedd447aae4410504ff34dc541a4e/src/tests/mi/repeat.rs#L2207-L2318)
+  establish these bytes and MI_MODE readback. Instruction writeback still
+  transfers its full line. The tests leave its interaction with Repeat open.
+- **Alternatives.** Clip at the end of installed RAM as ares does.
 - **Affected ROMs.** None known. The corpus was not searched.
 - **Capture.** Arm a 16-byte burst at the last doubleword of RAM. Dump the
   first doubleword of that row and read MI_MODE after cached, uncached,
@@ -2091,7 +2101,9 @@ that path.
   lines of 16 bytes, found by VA[12:4] and tagged with PA[31:12]. A miss first
   writes the old line back if it is valid and dirty, to the page in its tag, then
   reads the new one from RDRAM. A store makes the line dirty. DMA, the RSP, the
-  RDP and uncached accesses see RDRAM only.
+  RDP and uncached accesses see RDRAM only. With MI Repeat armed (53),
+  complete the burst before sampling the refill. The writeback still costs
+  one transfer. The tests do not establish a length-dependent cost.
 - **Instructions.** The instruction cache has 512 lines of 32 bytes with the tags
   of entry 57. A miss, also that of an annulled slot, reads the whole line from
   RDRAM, whatever a dirty data line holds, in the cycle the fetch starts. Fill does

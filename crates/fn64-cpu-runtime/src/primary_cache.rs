@@ -234,11 +234,13 @@ impl CachedBus<'_, '_, '_> {
         let index = data_index(vaddr);
         let line = &mut self.caches.data[index];
         if !line.tag.holds(pa) {
-            let Some(words) = self.rdram.read_line(pa) else {
+            if !self.rdram.line_backed::<DATA_LINE_WORDS>(pa) {
                 return Ok(None);
-            };
-            line.tag.refill(pa, |page| self.rdram.write_line(line_address(index, page), &line.words));
-            line.words = words;
+            }
+            line.tag.refill(pa, |page| {
+                self.rdram.write_back_data_line(line_address(index, page), &line.words);
+            });
+            line.words = self.rdram.read_line(pa).expect("validated data refill");
         }
         Ok(Some(line))
     }
@@ -379,7 +381,7 @@ impl DataBus for CachedBus<'_, '_, '_> {
                 let index = data_index(vaddr);
                 let line = &mut self.caches.data[index];
                 line.tag.data_operation(ctx, op, pa, |page| {
-                    self.rdram.write_line(line_address(index, page), &line.words);
+                    self.rdram.write_back_data_line(line_address(index, page), &line.words);
                 });
             }
             // The secondary caches, which the VR4300 lacks.

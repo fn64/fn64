@@ -216,11 +216,16 @@ fn boot_exact() {
 /// caches would lose them.
 #[test]
 fn a_loaded_session_with_exact_caches_replays_bit_for_bit() {
-    let replay = || run_and_digest(EXACT_FIELDS_COMPARED);
+    const MI_MODE: u64 = 0xffff_ffff_a430_0000;
+    let replay = || {
+        assert_eq!(fn64_abi::fn64_c_mmio_read_w(MI_MODE), 0x9f);
+        run_and_digest(EXACT_FIELDS_COMPARED)
+    };
     let (state, saved, loaded) = on_session_thread(move || {
         boot_exact();
         (0..3).for_each(|_| run_field());
         assert_eq!(read_u32((COUNTERS & 0xff_ffff) + 4 * 3), 0, "the VI count is in its line");
+        fn64_abi::fn64_c_mmio_write_w(MI_MODE, 0x11f);
         let state = capture_session().expect("capture");
         let saved = replay();
         LoadableState::decode(&state).and_then(restore).expect("restore");

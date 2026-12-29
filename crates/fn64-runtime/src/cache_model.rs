@@ -29,7 +29,7 @@ impl CacheModel {
     pub const fn stamp(self) -> Option<&'static str> {
         match self {
             Self::Coherent => None,
-            Self::Exact => Some("exact-v2"),
+            Self::Exact => Some("exact-v3"),
         }
     }
 }

@@ -262,15 +262,21 @@ fn with_peer<R>(
     entry: u32,
     check: impl FnOnce(&dyn Fn() -> fn64_runtime::SimulationStateDigest) -> R,
 ) -> R {
-    use fn64_runtime::{
-        bounded_input_loopback, ControllerPollOrdinal, ControllerPort, ControllerPortSet,
-        NetplaySessionId,
-    };
     let setup = Setup {
         entry,
         ..Setup::default()
     };
     let _guest = Guest::boot(lane, program, &setup).unwrap();
+    with_digest_input(check)
+}
+
+fn with_digest_input<R>(
+    check: impl FnOnce(&dyn Fn() -> fn64_runtime::SimulationStateDigest) -> R,
+) -> R {
+    use fn64_runtime::{
+        bounded_input_loopback, ControllerPollOrdinal, ControllerPort, ControllerPortSet,
+        NetplaySessionId,
+    };
     let session = NetplaySessionId::from_bytes([0x87; 16]);
     let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
     let first = ControllerPollOrdinal::new(0);
@@ -411,4 +417,61 @@ fn s6_peers_compare_an_open_step() {
         seen.dedup();
         assert_eq!(seen.len(), 8);
     });
+}
+
+#[test]
+fn mi_repeat_arm_and_count_each_change_the_exact_digest() {
+    with_peer_digest(|digest| {
+        fn64_cpu_runtime::primary_cache::select_exact(true);
+        let mode = |value| {
+            crate::ai::MMIO.with_borrow_mut(|mmio| mmio.mi.mode = value);
+            digest()
+        };
+        let armed = mode(0x9f);
+        assert_ne!(armed, mode(0x1f));
+        assert_ne!(armed, mode(0x9e));
+        assert_eq!(armed, mode(0x9f));
+        fn64_cpu_runtime::primary_cache::select_exact(false);
+    });
+}
+
+#[test]
+fn exact_repeat_resumes_with_stale_code_and_a_dirty_victim() {
+    const DATA: u32 = 0x8000_4000;
+    let program = stepped_words(&[
+        0xafa5_0008, 0, 0, 0, // sw a1,8(sp)
+        0x2409_0007, 0x4008_6800, 0x8faa_2000, // addiu t1,zero,7 / mfc0 t0,Cause / lw t2,8192(sp)
+    ]);
+    let setup = Setup { warm: 0, ..Setup::default() };
+    let guest = Guest::boot(Lane::Stepped, &program, &setup).unwrap();
+    fn64_cpu_runtime::primary_cache::select_exact(true);
+    guest.step_to_pc(PC + 8);
+    if with_executor(|e| e.cp0_count_phase()) == 0 {
+        guest.step_to_pc(PC + 12);
+    }
+    assert_eq!(with_executor(|e| e.cp0_count_phase()), 1);
+    guest.put(PC + 16, 0x2409_002a);
+    assert!(crate::pi::write_raw_mmio_word(MI, 0x11f));
+    let digest = || with_digest_input(|read| read());
+    let before = digest();
+    let saved = capture().unwrap();
+    let finish = || {
+        assert_eq!(digest(), before);
+        assert_eq!(guest.get(DATA), LOADED);
+        assert_eq!(crate::pi::read_raw_mmio_word(MI), Some(0x9f));
+        let regs = guest.step_to_pc(PC + 28);
+        assert_eq!(regs[T1], 7);
+        assert_eq!(crate::pi::read_raw_mmio_word(MI), Some(0x1f));
+        assert_eq!(std::array::from_fn(|i| guest.get(DATA + 4 * i as u32)), [7, 0, 7, 0, 7, 0, 7, 0]);
+        (regs[T0], digest(), capture().unwrap())
+    };
+    let (cause, evicted, after) = finish();
+    LoadableState::decode(&saved).unwrap().restore().unwrap();
+    assert_eq!(with_executor(|e| e.cp0_count_phase()), 1);
+    assert!(capture().unwrap() == saved);
+    let (resumed, restored, replay) = finish();
+    assert_eq!(restored, evicted);
+    assert_eq!(resumed, cause);
+    assert!(after == replay);
+    fn64_cpu_runtime::primary_cache::select_exact(false);
 }

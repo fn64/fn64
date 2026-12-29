@@ -147,6 +147,21 @@ mod tests {
     }
 
     #[test]
+    fn exact_repeat_rejects_recordings_from_before_dirty_repeat_writeback() {
+        use fn64_runtime::CacheModel;
+        let stamp = |caches| {
+            let mut policy = HeadlessPolicy::dynamic("None");
+            policy.caches = caches;
+            let clock = ReplayClock::Rust(CacheModel::Exact.timing_revision());
+            TimingStamp::current(&"ab".repeat(32), policy.digest(), clock).unwrap()
+        };
+        let current = stamp(CacheModel::Exact.stamp());
+        current.verify(&stamp(Some("exact-v3"))).unwrap();
+        assert!(current.verify(&stamp(Some("exact-v2"))).is_err());
+        assert!(current.verify(&stamp(CacheModel::Coherent.stamp())).is_err());
+    }
+
+    #[test]
     fn recordings_of_the_first_issue_and_block_clocks_are_refused() {
         use fn64_runtime::TimingRevision::{Block, Issue};
         let stored = |name: &str| -> TimingStamp {

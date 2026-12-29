@@ -990,3 +990,61 @@ fn flattened_cache_faults_match_stepper_on_block_and_issue_clocks() {
     }
     report.finish();
 }
+
+#[test]
+fn mi_repeat_waits_for_a_dirty_write_after_a_failed_conditional_store() {
+    for store in [0xe3a5_2000, 0xf3a5_2000] { // sc, scd a1,8192(sp)
+        let program = stepped_words(&[
+            0xafa5_0008, 0xafa5_000c, // sw a1,8(sp) / sw a1,12(sp)
+            0xc3a8_0000, 0x4200_0018, // ll t0,0(sp) / eret
+            store,
+            0xbfb9_0000, // cache Hit Write Back D,0(sp)
+        ]);
+        let setup = Setup {
+            warm: 0,
+            status: 2,
+            epc: u64::from(PC + 16),
+            stored: 0x1111_1111,
+            ..Setup::default()
+        };
+        let guest = Guest::boot(Lane::Stepped, &program, &setup).unwrap();
+        fn64_cpu_runtime::primary_cache::select_exact(true);
+        for i in 0..8 {
+            guest.put(DATA + 4 * i, 0x5a5a_5a5a);
+            guest.put(DATA + 8192 + 4 * i, 0xaaaa_aaaa);
+        }
+        assert!(crate::pi::write_raw_mmio_word(MI, 0x11f));
+        assert_eq!(guest.step_to_pc(PC + 20)[5], 0);
+        assert_eq!(crate::pi::read_raw_mmio_word(MI), Some(0x9f));
+        for i in 0..8 {
+            assert_eq!(guest.get(DATA + 4 * i), 0x5a5a_5a5a);
+            assert_eq!(guest.get(DATA + 8192 + 4 * i), 0xaaaa_aaaa);
+        }
+        guest.step_to_pc(PC + 24);
+        assert_eq!(crate::pi::read_raw_mmio_word(MI), Some(0x1f));
+        for i in 0..8 {
+            assert_eq!(guest.get(DATA + 4 * i), 0x1111_1111);
+        }
+        fn64_cpu_runtime::primary_cache::select_exact(false);
+    }
+}
+
+#[test]
+fn mi_repeat_skips_clean_eviction_and_hit_miss_then_writes_a_successful_sc() {
+    let program = stepped_words(&[
+        0x8fa8_2000, 0xc3a8_0000, // lw t0,8192(sp) / ll t0,0(sp)
+        0xe3a5_0008, // sc a1,8(sp)
+        0xbfb9_2000, 0xbfb9_0000, // Hit Write Back D with mismatching then matching tag
+    ]);
+    let setup = Setup { warm: 0, ..Setup::default() };
+    let guest = Guest::boot(Lane::Stepped, &program, &setup).unwrap();
+    fn64_cpu_runtime::primary_cache::select_exact(true);
+    assert!(crate::pi::write_raw_mmio_word(MI, 0x10f));
+    assert_eq!(guest.step_to_pc(PC + 16)[5], 1);
+    assert_eq!(crate::pi::read_raw_mmio_word(MI), Some(0x8f));
+    assert_eq!(guest.get(DATA), LOADED);
+    guest.step_to_pc(PC + 20);
+    assert_eq!(crate::pi::read_raw_mmio_word(MI), Some(0x0f));
+    assert_eq!([0, 4, 8, 12].map(|i| guest.get(DATA + i)), [7, 0, 7, 0]);
+    fn64_cpu_runtime::primary_cache::select_exact(false);
+}

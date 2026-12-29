@@ -256,3 +256,14 @@ fn a_snapshot_keeps_the_old_instructions() {
 fn a_fill_from_outside_rdram_stops_the_run() {
     Cpu::new().cache(FILL, CACHED + 0x0400_0000);
 }
+
+#[test]
+fn mi_repeat_is_not_consumed_by_an_instruction_writeback() {
+    let mut cpu = Cpu::new();
+    crate::runtime::set_mi_repeat_hook(|| panic!("instruction writeback consumed Repeat"));
+    cpu.patch(AT, ori_v0(1));
+    assert_eq!(cpu.run(CACHED + AT), 1);
+    cpu.patch(AT, ori_v0(2));
+    cpu.cache(HIT_WRITE_BACK, CACHED + AT);
+    assert_eq!(cpu.ram(AT), ori_v0(1));
+}

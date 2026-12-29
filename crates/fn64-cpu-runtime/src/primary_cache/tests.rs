@@ -219,6 +219,7 @@ fn k0_and_the_page_decide_whether_an_access_is_cached() {
 #[test]
 #[should_panic(expected = "outside RDRAM")]
 fn a_dirty_line_with_a_page_outside_rdram_stops_the_run() {
+    crate::runtime::set_mi_repeat_hook(|| panic!("invalid victim consumed Repeat"));
     let mut cpu = Machine::new();
     cpu.sw(CACHED + AT, 5);
     cpu.set_tag(CACHED + AT, 0x0480_0000 >> 4 | 0xC0);
@@ -541,4 +542,101 @@ fn dcache_timing_uses_virtual_index_physical_page_and_guest_cacheability() {
     mem.try_load_w_translated(&ctx, CACHED + AT + SAME_LINE).unwrap();
     assert_eq!(drain(), 0);
     assert_eq!(cpi::dcache_tags(), before, "faults and K0=2 leave tags untouched");
+}
+
+#[test]
+fn mi_repeat_replaces_each_dirty_bus_write_for_all_lengths() {
+    thread_local! {
+        static LENGTH: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+        static TAKES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    crate::runtime::set_mi_repeat_hook(|| {
+        TAKES.set(TAKES.get() + 1);
+        LENGTH.take()
+    });
+    #[derive(Clone, Copy, Debug)]
+    enum Transfer {
+        Cache(u8),
+        Load,
+        Store,
+    }
+    use Transfer::*;
+    let pattern = 0x0123_4567_89ab_cdefu64.to_be_bytes();
+    const ROW: u64 = 0x4000;
+    for at in [AT, ROW + 2032] {
+        for length in 1..=128u8 {
+            for op in [
+                Cache(HIT_WRITE_BACK),
+                Cache(HIT_WRITE_BACK_INVALIDATE),
+                Cache(INDEX_WRITE_BACK_INVALIDATE),
+                Cache(CREATE_DIRTY_EXCLUSIVE),
+                Load,
+                Store,
+            ] {
+                let mut cpu = Machine::new();
+                cpu.storage.fill(0x5a);
+                TAKES.set(0);
+                LENGTH.set(Some(length));
+                let a = CACHED + at;
+                let alias = a + SAME_LINE;
+                for (i, word) in [0xdead_beef, 0x8765_4321, 0x0123_4567, 0x89ab_cdef].into_iter().enumerate() {
+                    cpu.sw(a + i as u64 * 4, word);
+                }
+                cpu.cache(HIT_WRITE_BACK, alias);
+                cpu.cache(CREATE_DIRTY_EXCLUSIVE, a);
+                let tag = cpu.tag(a);
+                cpu.cache(HIT_INVALIDATE, a);
+                cpu.cache(INDEX_WRITE_BACK_INVALIDATE, a);
+                cpu.set_tag(a, tag);
+                assert_eq!(TAKES.get(), 0);
+                crate::take_mmio_stall_cycles();
+                match op {
+                    Cache(INDEX_WRITE_BACK_INVALIDATE) => {
+                        cpu.cache(INDEX_WRITE_BACK_INVALIDATE, UNCACHED + at + SAME_LINE);
+                    }
+                    Cache(CREATE_DIRTY_EXCLUSIVE) => cpu.cache(CREATE_DIRTY_EXCLUSIVE, alias),
+                    Cache(hit) => cpu.cache(hit, a + 12),
+                    Store => cpu.sw(alias, 7),
+                    Load => assert_eq!(cpu.lw(alias), 0x5a5a_5a5a),
+                }
+                let refill = match op {
+                    Load | Store => cpi::DCACHE_MISS_CYCLES,
+                    Cache(_) => 0,
+                };
+                assert_eq!(crate::take_mmio_stall_cycles(), cpi::DCACHE_WRITE_BACK_CYCLES + refill);
+                assert_eq!((TAKES.get(), LENGTH.get()), (1, None));
+                let mut expected = [0x5a; 2048 + 32];
+                for i in 0..usize::from(length) {
+                    expected[16 + ((at as usize + i) & 2047)] = pattern[i & 7];
+                }
+                for (i, word) in expected.chunks_exact(4).enumerate() {
+                    let pa = ROW - 16 + 4 * i as u64;
+                    assert_eq!(cpu.ram(pa), u32::from_be_bytes(word.try_into().unwrap()),
+                        "{op:?} at {at:#x}, length {length}, PA {pa:#x}");
+                }
+                cpu.sw(a, 0xfedc_ba98);
+                cpu.cache(HIT_WRITE_BACK, a);
+                assert_eq!(cpu.ram(at), 0xfedc_ba98);
+            }
+        }
+    }
+    crate::take_mmio_stall_cycles();
+}
+
+#[test]
+fn mi_repeat_observes_only_the_written_bytes_across_a_row_boundary() {
+    thread_local! {
+        static SEEN: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    }
+    let mut cpu = Machine::new();
+    crate::runtime::set_mi_repeat_hook(|| Some(19));
+    crate::runtime::set_write_observer(Some(|event| {
+        if let crate::runtime::GuestWriteEvent::Range { physical_offset, len, .. } = event {
+            SEEN.with_borrow_mut(|seen| seen.extend(physical_offset..physical_offset + len));
+        }
+    }));
+    cpu.sw(CACHED + 0x47fc, 7);
+    cpu.cache(HIT_WRITE_BACK, CACHED + 0x47f0);
+    crate::runtime::set_write_observer(None);
+    assert_eq!(SEEN.take(), (0x47f0..0x4800).chain(0x4000..0x4003).collect::<Vec<_>>());
 }
