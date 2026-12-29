@@ -89,8 +89,8 @@ misaligned stores produce AdES (ExcCode 5), and exception entry records the
 effective address in BadVAddr and its page number in Context, XContext and
 EntryHi. A delay-slot fault records the branch PC in EPC and sets Cause.BD. Byte
 and left/right merge instructions retain their architecturally unaligned
-behavior. The whole-function lane still uses the RDRAM accessors' loud alignment
-assertions because it has no exception return ABI.
+behavior. Whole functions retain the raw accessors' alignment assertions for
+integer transfers. COP1 transfers use the same guard as the bank runners.
 
 Instruction fetch uses the same architectural boundary. A misaligned initial
 PC or computed branch target produces AdEL with EPC and BadVAddr equal to the
@@ -352,9 +352,16 @@ conversion, and branch instruction in the decoder and check Status.CU1 before
 any visible effect. A disabled COP1 produces Coprocessor Unusable (ExcCode 11)
 with Cause.CE=1. COP1 branches fault before their delay instruction; a COP1
 instruction in another branch's delay slot records the branch EPC and sets BD.
-The CU1 check precedes COP1 memory alignment checks, while CU1-enabled code
-continues into the normal FPU or AdEL/AdES path. The historical whole-function
-lane still assumes its caller has established the libultra FPU context.
+For LWC1/SWC1 (four bytes) and LDC1/SDC1 (eight bytes), CU1 takes priority
+over alignment, and alignment takes priority over translation and backing on
+both clocks. Neither fault writes an FPR or memory. Exception entry sets EXL
+and preserves the previous EPC and BD when EXL was already set (manual §6.3).
+
+Whole functions apply these transfer faults to CP0 and return through generated
+callers. The host takes the vector with `RecompContext::take_function_exception`
+before resuming execution. Other whole-function COP1 operations still assume
+the caller established an FPU context. Only the bank dispatcher automatically
+resolves and runs the exception handler.
 
 ## COP2 and reserved space
 
@@ -383,6 +390,9 @@ therefore become compile-time errors, never silent no-ops.
   returned writable FCSR fields are state-checked.
 - Existing `dword.rs`, `fpu_oracle.rs`, `cop0.rs`, and `oracle.rs` retain the
   synthetic boundary sweeps and real-function oracle checks.
+- `tests/cop0_registers.rs` checks every misalignment of all four transfers,
+  with and without CU1 and EXL, straight and in delay slots, across interpreted
+  and dynamic blocks, generated banks, fixed turns and whole functions.
 - `tests/bank_runner.rs`: compile-and-run proof for normal AdEL and delay-slot
   AdES, including no destination/store side effect, precise EPC/BD/BadVAddr,
   installed-vector dispatch, handler execution, and ERET resumption. The same

@@ -385,10 +385,12 @@ pub fn emit_function_resolved(func: &FuncInput, resolver: &dyn CallResolver) -> 
     let _ = writeln!(out, "    let mut pc: u32 = {:#010X};", base);
     let _ = writeln!(out, "    'run: loop {{ match pc {{");
 
+    let mut arm = FunctionArm::default();
     let mut i = 0;
     while i < instrs.len() {
         let vram = base + (i as u32) * 4;
         if leaders.contains(&vram) {
+            arm = FunctionArm::default();
             let _ = writeln!(out, "        {:#010X} => {{", vram);
         }
 
@@ -415,7 +417,7 @@ pub fn emit_function_resolved(func: &FuncInput, resolver: &dyn CallResolver) -> 
                 let _ = writeln!(out, "        {delay_vram:#010X} => {{");
                 if let Some(delay_instr) = delay {
                     let _ = writeln!(out, "            // {delay_vram:#010X}: {delay_instr:?}");
-                    emit_straight(&mut out, delay_instr, delay_vram, &MemFault::Panic);
+                    FunctionArm::default().emit_word(&mut out, delay_instr, delay_vram, false);
                 }
                 let _ = writeln!(out, "            pc = {:#010X};", delay_vram + 4);
                 let _ = writeln!(out, "        }}");
@@ -426,7 +428,7 @@ pub fn emit_function_resolved(func: &FuncInput, resolver: &dyn CallResolver) -> 
             i += 2;
             continue;
         } else {
-            emit_straight(&mut out, instr, vram, &MemFault::Panic);
+            arm.emit_word(&mut out, instr, vram, false);
         }
 
         // Fall-through: if the NEXT instruction starts a new block, close this
@@ -1109,7 +1111,7 @@ fn emit_dense_bank_runner_inner(
                             out, instr, vram, vram, false, bank, false,
                         ))
                 {
-                    emit_straight(out, instr, vram, &fault);
+                    emit_straight(out, instr, &fault);
                 }
                 if is_unconditional_straight_exit(instr) {
                     return Ok(());
@@ -1499,7 +1501,7 @@ fn emit_sparse_bank_runner_inner(
                             out, instr, vram, vram, false, bank.bank, false,
                         ))
                 {
-                    emit_straight(out, instr, vram, &fault);
+                    emit_straight(out, instr, &fault);
                 }
                 if is_unconditional_straight_exit(instr) {
                     return Ok(());
@@ -2135,7 +2137,7 @@ fn emit_bank_control_transfer(
                 && (domain.is_issue()
                     || !emit_bank_address_exception(out, delay, delay_vram, vram, true, bank, true))
             {
-                emit_straight(out, delay, delay_vram, &fault);
+                emit_straight(out, delay, &fault);
             }
             if !domain.is_issue() {
                 let _ = writeln!(out, "            ctx.advance_cop0_random(1);");
@@ -2496,7 +2498,7 @@ fn emit_control_transfer(
     let emit_delay = |out: &mut String| {
         if let Some(d) = delay {
             let _ = writeln!(out, "            // delay: {:#010X}: {:?}", delay_vram, d);
-            emit_straight(out, d, delay_vram, &MemFault::Panic);
+            FunctionArm::default().emit_word(out, d, vram, true);
         }
     };
 
@@ -2583,6 +2585,10 @@ fn emit_control_transfer(
                     let _ = writeln!(out, "            lookup({:#010X})(ctx, mem);", t);
                 }
             }
+            let _ = writeln!(
+                out,
+                "            if ctx.function_exception_pending() {{ return; }}"
+            );
             emit_fallthrough(out);
         }
         Jalr { rd, rs } => {
@@ -2596,6 +2602,10 @@ fn emit_control_transfer(
             );
             emit_delay(out);
             let _ = writeln!(out, "            lookup(_target)(ctx, mem);");
+            let _ = writeln!(
+                out,
+                "            if ctx.function_exception_pending() {{ return; }}"
+            );
             emit_fallthrough(out);
         }
         Bltzal { .. } | Bgezal { .. } => {
@@ -2688,6 +2698,30 @@ fn emit_control_transfer(
             }
         }
     }
+}
+
+#[test]
+fn cop1_guards_only_cover_congruent_transfers_in_one_arm() {
+    const WORD: u32 = 0xc482_0000;
+    const DOUBLE: u32 = 0xf482_0000;
+    const JR: u32 = 0x03e0_0008;
+    let guards = |words: &[u32]| {
+        emit_function(&FuncInput {
+            name: "transfer",
+            vram: 0x8000_1000,
+            words,
+        })
+        .matches("enter_cop1_transfer_fault")
+        .count()
+    };
+    assert_eq!(guards(&[DOUBLE, WORD | 4, DOUBLE | 8, JR, 0]), 1);
+    assert_eq!(guards(&[WORD, DOUBLE, JR, 0]), 2);
+    assert_eq!(guards(&[WORD, WORD | 1, JR, 0]), 2);
+    assert_eq!(guards(&[WORD, WORD | 1 << 21, JR, 0]), 2);
+    assert_eq!(guards(&[WORD, 0x2484_0001, WORD, JR, 0]), 2);
+    assert_eq!(guards(&[WORD, 0x4080_6000, WORD, JR, 0]), 2);
+    // The branch can bypass the first load and enter at the second one.
+    assert_eq!(guards(&[0x1000_0002, 0, WORD, WORD, JR, WORD]), 3);
 }
 
 #[cfg(test)]

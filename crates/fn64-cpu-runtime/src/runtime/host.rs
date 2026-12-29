@@ -2772,36 +2772,6 @@ impl<'a> Rdram<'a> {
         }
     }
 
-    /// Whether a misaligned COP1 transfer of `width` bytes gets past its
-    /// translation and backing checks, to a device or to an accessor that
-    /// asserts alignment.
-    pub(crate) fn reaches_storage(
-        &self,
-        ctx: &RecompContext,
-        vaddr: u64,
-        access: DataAccessKind,
-        width: u64,
-    ) -> bool {
-        Self::translated_backing_address(ctx, vaddr, access)
-            .is_ok_and(|address| {
-                width == 4 || self.dword_backed(address) || Self::may_be_mmio(address)
-            })
-    }
-
-    /// Whether a misaligned COP1 transfer of `width` bytes reports its
-    /// alignment fault ahead of translation and backing checks. Shared between
-    /// the semantic step and generated block-clock runners so both lanes take
-    /// the same exception handler.
-    pub fn cop1_alignment_fault_first(
-        &self,
-        ctx: &RecompContext,
-        vaddr: u64,
-        access: DataAccessKind,
-        width: u64,
-    ) -> bool {
-        crate::cpi::issue_timing() || self.reaches_storage(ctx, vaddr, access, width)
-    }
-
     /// Misses and clean-to-dirty transitions run in the stepper, which can
     /// visit an event during a transfer. A span may be abandoned after a peek.
     #[inline]

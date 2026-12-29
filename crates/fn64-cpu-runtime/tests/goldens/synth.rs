@@ -11,7 +11,11 @@ pub fn synth_recomp(ctx: &mut RecompContext, mem: &mut Rdram) {
             // 0x80100004: CvtSW { fd: 4, fs: 4 }
             { let r = ctx.cvt_s_w_bits(4); ctx.set_fd_bits(4, r); }
             // 0x80100008: Lwc1 { ft: 6, base: 5, off: 0 }
-            ctx.set_f_bits(6, mem.load_w(Rdram::eff_addr(ctx.r(5), 0)) as u32);
+            let at = Rdram::eff_addr(ctx.r(5), 0);
+            if ctx.cop0_status & (1 << 29) == 0 || at & 3 != 0 {
+                return ctx.enter_cop1_transfer_fault(0x80100008, false, at, fn64_cpu_runtime::DataAccessKind::Load);
+            }
+            ctx.set_f_bits(6, mem.load_w(at) as u32);
             // 0x8010000C: MulS { fd: 8, fs: 4, ft: 6 }
             if ctx.fpu_mul_s(8, 4, 6) { fn64_cpu_runtime::trap_unsupported("enabled COP1 exception"); }
             // 0x80100010: AddS { fd: 0, fs: 8, ft: 4 }
@@ -31,7 +35,11 @@ pub fn synth_recomp(ctx: &mut RecompContext, mem: &mut Rdram) {
         }
         0x80100024 => {
             // 0x80100024: Swc1 { ft: 0, base: 6, off: 0 }
-            mem.store_w(Rdram::eff_addr(ctx.r(6), 0), ctx.f_bits(0));
+            let at = Rdram::eff_addr(ctx.r(6), 0);
+            if ctx.cop0_status & (1 << 29) == 0 || at & 3 != 0 {
+                return ctx.enter_cop1_transfer_fault(0x80100024, false, at, fn64_cpu_runtime::DataAccessKind::Store);
+            }
+            mem.store_w(at, ctx.f_bits(0));
             // 0x80100028: Jr { rs: 31 }
             // delay: 0x8010002C: Nop
             // nop

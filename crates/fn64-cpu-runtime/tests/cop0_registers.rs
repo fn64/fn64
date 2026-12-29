@@ -23,7 +23,9 @@ use fn64_cpu_runtime::{
     CpuFaultKind, DynamicMappedUnitCatalogV1, ExecutionKey, GuestPc, InstructionBudget, Rdram,
     RecompContext, TlbEntryRaw,
 };
-use fn64_cpu_runtime_codegen::{emit_bank_runner, BankInput, LinkCallLowering, TurnBank, TurnBlock};
+use fn64_cpu_runtime_codegen::{
+    emit_bank_runner, emit_function, BankInput, FuncInput, LinkCallLowering, TurnBank, TurnBlock,
+};
 
 include!("support/cop0_registers_harness.rs");
 
@@ -1924,7 +1926,6 @@ fn cases() -> Vec<Case> {
     cases.extend(mode_cases());
     cases.extend(cause_cases());
     cases.extend(compare_cases());
-    cases.extend(cop1_alignment_cases());
     cases.extend(odd_double_cases());
     cases.extend(cop2_cases());
     cases.extend(device_cases());
@@ -1943,6 +1944,7 @@ fn cases_for_every_lane() -> Vec<Case> {
 /// counts it word by word.
 fn cases_for_the_stepper() -> Vec<Case> {
     let mut cases = mult_cases();
+    cases.extend(cop1_alignment_cases());
     cases.extend(upper_address_bit_cases());
     cases.extend(kseg_address_cases());
     cases.extend(misaligned_address_cases());
@@ -2202,82 +2204,51 @@ fn native_code_moves_cop0_registers_like_the_hardware_and_the_interpreter() {
     }
 }
 
-/// Block-clock misaligned COP1 transfers must agree across the dynamic block
-/// lane, an ordinary generated bank, and a fixed native turn: a wide KUSEG
-/// miss raises TLBL/TLBS refill (`0x8000_0000`), a low-word mapped hit raises
-/// AdEL/AdES (`0x8000_0180`), and CU1=0 always takes CoprocessorUnusable first.
+include!("support/cop1_faults.rs");
+
+fn cop1_programs() -> impl Iterator<Item = Vec<u32>> {
+    [0x31, 0x35, 0x39, 0x3d].into_iter().flat_map(|opcode| {
+        let word = opcode << 26 | A0 << 21 | 2 << 16 | 0xfff8;
+        [vec![word, JR_RA, NOP], vec![JR_RA, word]]
+    })
+}
+
 #[test]
-fn cop1_misaligned_wide_address_matches_across_dynamic_bank_and_fixed_turn() {
-    const WIDE_MISS: u64 = 0x0000_0001_0040_0001;
-    const LOW_HIT: u64 = MAPPED | 1;
-    const REFILL: u32 = 0x8000_0000;
-    const GENERAL: u32 = 0x8000_0180;
-
-    struct Row {
-        name: String,
-        words: Vec<u32>,
-        status: u32,
-        a0: u64,
-        want_vector: u32,
-        want_exc_code: u32,
-        want_bd: bool,
-    }
-
-    let mut rows = Vec::new();
-    for (op_name, opcode, store) in [
-        ("lwc1", 0x31u32, false),
-        ("ldc1", 0x35, false),
-        ("swc1", 0x39, true),
-        ("sdc1", 0x3d, true),
-    ] {
-        let word = opcode << 26 | A0 << 21 | 2 << 16;
-        let tlb_code = if store { 3 } else { 2 };
-        let addr_code = if store { 5 } else { 4 };
-        for slot in [false, true] {
-            let words = if slot {
-                vec![JR_RA, word]
-            } else {
-                vec![word, JR_RA, NOP]
-            };
-            rows.push(Row {
-                name: format!("{op_name} wide miss, slot {slot}"),
-                words: words.clone(),
-                status: CU1,
-                a0: WIDE_MISS,
-                want_vector: REFILL,
-                want_exc_code: tlb_code,
-                want_bd: slot,
+fn cop1_faults_in_interpreted_and_dynamic_blocks() {
+    let bank = BankId::new(BANK);
+    for words in cop1_programs() {
+        let mut catalog = CodeCatalog::new();
+        catalog
+            .register(CodeBank::new(bank, GuestPc::new(VRAM), words.clone()).unwrap())
+            .unwrap();
+        check_cop1_faults(&words, |key, budget, ctx, mem| {
+            let run = run_bank(&catalog, bank, key, budget, ctx, mem).unwrap();
+            enter_cop1_fault(run, ctx);
+        });
+        for clock in [None, Some(TransferPolicy::Carry)] {
+            set_issue_timing(clock);
+            let mut dynamic = DynamicMappedUnitCatalogV1::new([0x5a; 32]).unwrap();
+            check_cop1_faults(&words, |key, budget, ctx, mem| {
+                let block = dynamic
+                    .activate_and_run_basic_block_fast(key, budget, ctx, mem, |_| false, |_| false)
+                    .unwrap();
+                enter_cop1_fault(block.run, ctx);
             });
-            rows.push(Row {
-                name: format!("{op_name} low-word hit, slot {slot}"),
-                words: words.clone(),
-                status: CU1,
-                a0: LOW_HIT,
-                want_vector: GENERAL,
-                want_exc_code: addr_code,
-                want_bd: slot,
-            });
-            rows.push(Row {
-                name: format!("{op_name} wide miss CU1=0, slot {slot}"),
-                words,
-                status: 0,
-                a0: WIDE_MISS,
-                want_vector: GENERAL,
-                want_exc_code: 11,
-                want_bd: slot,
-            });
+            set_issue_timing(None);
         }
     }
+}
 
-    let mut programs: Vec<&[u32]> = rows.iter().map(|row| &row.words[..]).collect();
-    programs.sort_unstable();
-    programs.dedup();
-
+#[test]
+fn cop1_faults_in_generated_banks_fixed_turns_and_functions() {
     let mut source = format!(
-        "#![allow(unused_imports)]\nuse fn64_cpu_runtime::*;\nconst BANK: u64 = {BANK:#x};\n{}",
-        include_str!("support/cop0_registers_harness.rs")
+        "#![allow(unused_imports)]\nuse fn64_cpu_runtime::*;\nconst BANK: u64 = {BANK:#x};\n{}\n{}",
+        include_str!("support/cop0_registers_harness.rs"),
+        include_str!("support/cop1_faults.rs"),
     );
-    for (index, words) in programs.iter().enumerate() {
+    let mut main = String::from("fn main() {\n");
+    for (index, program) in cop1_programs().enumerate() {
+        let words = program.as_slice();
         source.push_str(&emit_bank_runner(
             &BankInput {
                 name: &format!("bank_{index}"),
@@ -2309,63 +2280,59 @@ fn cop1_misaligned_wide_address_matches_across_dynamic_bank_and_fixed_turn() {
             .expect("emit fixed native turn");
         assert_eq!(shards.len(), 1);
         source.push_str(&shards[0].source);
-    }
 
-    source.push_str(
-        "type Runner = fn(ExecutionKey, InstructionBudget, &mut RecompContext, &mut Rdram) -> BlockRun;\n\
-         fn run_fault(status: u32, a0: u64, words: &[u32], runner: Runner) -> String {\n\
-             let mut ctx = context(status, [a0, 0, 0, 0]);\n\
-             let mut storage = vec![0u8; 0x4000];\n\
-             for (vaddr, &word) in (0xffff_ffff_0000_0000 | u64::from(VRAM)..).step_by(4).zip(words) {\n\
-                 Rdram::new(&mut storage).store_w(vaddr, word);\n\
-             }\n\
-             fn64_cpu_runtime::cpi::reset_icache();\n\
-             fn64_cpu_runtime::cpi::block_fetch_cost(VRAM, VRAM & 0x1fff_ffff, 16);\n\
-             let run = runner(\n\
-                 ExecutionKey::new(BankId::new(BANK), GuestPc::new(VRAM)),\n\
-                 InstructionBudget::new(128).unwrap(),\n\
-                 &mut ctx,\n\
-                 &mut Rdram::new(&mut storage),\n\
-             );\n\
-             let BlockExit::Fault(fault) = run.exit else {\n\
-                 panic!(\"expected fault, got {:?}\", run.exit);\n\
-             };\n\
-             let vector = fault.enter_exception(&mut ctx).expect(\"enter exception\").get();\n\
-             format!(\n\
-                 \"vec={vector:#x} cause={:#x} bd={} epc={:#x} bad={:#x} ctx={:#x} xctx={:#x} ehi={:#x}\",\n\
-                 ctx.cop0_cause,\n\
-                 ctx.cop0_cause >> 31,\n\
-                 ctx.cop0_epc,\n\
-                 ctx.cop0_badvaddr,\n\
-                 ctx.cop0_context,\n\
-                 ctx.cop0_xcontext,\n\
-                 ctx.cop0_entry_hi,\n\
-             )\n\
-         }\n\
-         const CASES: &[(Runner, Runner, u32, u64, &[u32])] = &[\n",
-    );
-    for row in &rows {
-        let program = programs.binary_search(&&row.words[..]).unwrap();
+        source.push_str(&emit_function(&FuncInput {
+            name: &format!("function_{index}"),
+            vram: VRAM,
+            words,
+        }));
         writeln!(
-            source,
-            "(bank_{program}, fixed_{program}_0, {}, {}, &{:?}),",
-            row.status, row.a0, row.words
+            main,
+            "
+            check_cop1_faults(&{words:?}, |_, _, ctx, mem| {{
+                function_{index}(ctx, mem);
+                assert_eq!(ctx.take_function_exception(), Some(GuestPc::new(0x8000_0180)));
+                assert!(!ctx.function_exception_pending());
+            }});
+            for runner in [bank_{index}, fixed_{index}_0] {{
+                check_cop1_faults(&{words:?}, |key, budget, ctx, mem| {{
+                    let run = runner(key, budget, ctx, mem);
+                    enter_cop1_fault(run, ctx);
+                }});
+            }}"
         )
         .unwrap();
     }
-    source.push_str(
-        "];\nfn main() {\n\
-             for &(bank_fn, fixed_fn, status, a0, words) in CASES {\n\
-                 println!(\"{}\", run_fault(status, a0, words, bank_fn));\n\
-                 println!(\"{}\", run_fault(status, a0, words, fixed_fn));\n\
-             }\n\
-         }\n",
-    );
-
+    // A faulting callee must suppress the caller's addiu, even under EXL.
+    source.push_str("fn lookup(pc: u32) -> RecompFunc { assert_eq!(pc, VRAM); function_0 }\n");
+    for (name, call) in [("direct", 0x0c00_0400), ("indirect", 0x00a0_f809)] {
+        source.push_str(&emit_function(&FuncInput {
+            name,
+            vram: VRAM + 0x2000,
+            words: &[call, NOP, 0x2402_0001, JR_RA, NOP],
+        }));
+    }
+    let callee = cop1_programs().next().unwrap();
+    writeln!(
+        main,
+        "
+        for caller in [direct, indirect] {{
+            check_cop1_faults(&{callee:?}, |_, _, ctx, mem| {{
+                ctx.set_r(5, GuestPc::new(VRAM).sign_extended());
+                let before = ctx.r(2);
+                caller(ctx, mem);
+                assert_eq!(ctx.r(2), before);
+                assert_eq!(ctx.take_function_exception(), Some(GuestPc::new(0x8000_0180)));
+            }});
+        }}"
+    )
+    .unwrap();
+    source.push_str(&main);
+    source.push_str("}\n");
     let out_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let source_path = out_dir.join("fn64_cop1_misaligned_wide.rs");
-    let binary_path = out_dir.join("fn64_cop1_misaligned_wide");
-    std::fs::write(&source_path, source).expect("write cop1 misaligned wide source");
+    let source_path = out_dir.join("fn64_cop1_faults.rs");
+    let binary_path = out_dir.join("fn64_cop1_faults");
+    std::fs::write(&source_path, source).expect("write COP1 fault source");
     let mut compile = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()));
     compile.arg("--edition=2021").arg(&source_path);
     current_dev_interpreter_link_spec().apply_to_rustc(&mut compile);
@@ -2381,70 +2348,12 @@ fn cop1_misaligned_wide_address_matches_across_dynamic_bank_and_fixed_turn() {
     );
     let run = Command::new(&binary_path)
         .output()
-        .expect("run cop1 misaligned wide probe");
+        .expect("run COP1 fault probe");
     assert!(
         run.status.success(),
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
-    let stdout = String::from_utf8(run.stdout).unwrap();
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 2 * rows.len());
-
-    set_issue_timing(None);
-    let mut wrong = String::new();
-    for (row, pair) in rows.iter().zip(lines.chunks_exact(2)) {
-        let mut ctx = context(row.status, [row.a0, 0, 0, 0]);
-        let mut storage = vec![0u8; 0x4000];
-        for (vaddr, &word) in (0xffff_ffff_0000_0000 | u64::from(VRAM)..)
-            .step_by(4)
-            .zip(&row.words)
-        {
-            Rdram::new(&mut storage).store_w(vaddr, word);
-        }
-        fn64_cpu_runtime::cpi::reset_icache();
-        fn64_cpu_runtime::cpi::block_fetch_cost(VRAM, VRAM & 0x1fff_ffff, 16);
-        let run = DynamicMappedUnitCatalogV1::new([0x5a; 32])
-            .unwrap()
-            .activate_and_run_basic_block_fast(
-                ExecutionKey::new(BankId::new(BANK), GuestPc::new(VRAM)),
-                InstructionBudget::new(128).unwrap(),
-                &mut ctx,
-                &mut Rdram::new(&mut storage),
-                |_| false,
-                |_| false,
-            )
-            .expect("dynamic block execution")
-            .run;
-        let BlockExit::Fault(fault) = run.exit else {
-            panic!("{}: expected fault, got {:?}", row.name, run.exit);
-        };
-        let vector = fault.enter_exception(&mut ctx).expect("enter exception").get();
-        let dyn_line = format!(
-            "vec={vector:#x} cause={:#x} bd={} epc={:#x} bad={:#x} ctx={:#x} xctx={:#x} ehi={:#x}",
-            ctx.cop0_cause,
-            ctx.cop0_cause >> 31,
-            ctx.cop0_epc,
-            ctx.cop0_badvaddr,
-            ctx.cop0_context,
-            ctx.cop0_xcontext,
-            ctx.cop0_entry_hi,
-        );
-        if vector != row.want_vector
-            || (ctx.cop0_cause >> 2 & 31) != row.want_exc_code
-            || (ctx.cop0_cause >> 31 != 0) != row.want_bd
-            || ctx.cop0_epc != GuestPc::new(VRAM).sign_extended()
-        {
-            writeln!(wrong, "{}: dynamic unexpected {dyn_line}", row.name).unwrap();
-        }
-        if pair[0] != dyn_line {
-            writeln!(wrong, "{}: bank={} vs dyn={dyn_line}", row.name, pair[0]).unwrap();
-        }
-        if pair[1] != dyn_line {
-            writeln!(wrong, "{}: fixed={} vs dyn={dyn_line}", row.name, pair[1]).unwrap();
-        }
-    }
-    assert!(wrong.is_empty(), "\n{wrong}");
 }
 
 /// Status.RE (bit 25) reverses endianness in User mode only (EXL=ERL=0,

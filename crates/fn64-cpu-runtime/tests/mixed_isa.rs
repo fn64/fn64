@@ -133,7 +133,16 @@ fn bg_breakwall_lava_cover_move(ctx: &mut RecompContext, mem: &mut Rdram, spy: &
                 ctx.set_r(7, ctx.r(4) | 0i64 as u64);
                 ctx.set_r32(14, 0x80120000u32 as i32);
                 ctx.set_r32(14, mem.load_w(Rdram::eff_addr(ctx.r(14), -17920)));
-                ctx.set_f_bits(8, mem.load_w(Rdram::eff_addr(ctx.r(7), 12)) as u32);
+                let at = Rdram::eff_addr(ctx.r(7), 12);
+                if ctx.cop0_status & (1 << 29) == 0 || at & 3 != 0 {
+                    return ctx.enter_cop1_transfer_fault(
+                        0x809016AC,
+                        false,
+                        at,
+                        fn64_cpu_runtime::DataAccessKind::Load,
+                    );
+                }
+                ctx.set_f_bits(8, mem.load_w(at) as u32);
                 ctx.set_r32(4, (ctx.r_s32(7)).wrapping_add(40));
                 ctx.set_r32(15, mem.load_h(Rdram::eff_addr(ctx.r(14), 2676)) as i32);
                 ctx.set_r32(6, 0x3F800000u32 as i32);
@@ -147,6 +156,9 @@ fn bg_breakwall_lava_cover_move(ctx: &mut RecompContext, mem: &mut Rdram, spy: &
                 ctx.set_r32(31, 0x809016D8u32 as i32);
                 // nop (delay)
                 math_step_to_f_stub(ctx, mem, spy);
+                if ctx.function_exception_pending() {
+                    return;
+                }
                 pc = 0x809016D8;
                 continue 'run;
             }
@@ -263,6 +275,7 @@ fn mixed_isa_execution_matches_oracle() {
 
             let mut mem = Rdram::new(&mut buf);
             let mut ctx = RecompContext::new();
+            ctx.cop0_status = 1 << 29;
             ctx.set_r(4, ACTOR_PTR as i32 as i64 as u64); // $a0 = actor pointer
             ctx.set_r(29, 0x8000_4000u64); // $sp somewhere valid
             let mut spy = CallSpy::default();

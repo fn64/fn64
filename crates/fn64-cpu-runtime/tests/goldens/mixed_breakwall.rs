@@ -19,7 +19,11 @@ pub fn bg_breakwall_lava_cover_move(ctx: &mut RecompContext, mem: &mut Rdram) {
             // 0x809016A8: Lw { rt: 14, base: 14, off: -17920 }
             ctx.set_r32(14, mem.load_w(Rdram::eff_addr(ctx.r(14), -17920)));
             // 0x809016AC: Lwc1 { ft: 8, base: 7, off: 12 }
-            ctx.set_f_bits(8, mem.load_w(Rdram::eff_addr(ctx.r(7), 12)) as u32);
+            let at = Rdram::eff_addr(ctx.r(7), 12);
+            if ctx.cop0_status & (1 << 29) == 0 || at & 3 != 0 {
+                return ctx.enter_cop1_transfer_fault(0x809016AC, false, at, fn64_cpu_runtime::DataAccessKind::Load);
+            }
+            ctx.set_f_bits(8, mem.load_w(at) as u32);
             // 0x809016B0: Addiu { rt: 4, rs: 7, imm: 40 }
             ctx.set_r32(4, (ctx.r_s32(7)).wrapping_add(40));
             // 0x809016B4: Lh { rt: 15, base: 14, off: 2676 }
@@ -41,6 +45,7 @@ pub fn bg_breakwall_lava_cover_move(ctx: &mut RecompContext, mem: &mut Rdram) {
             // delay: 0x809016D4: Nop
             // nop
             call_host_or_recompiled(0x8006385C, Math_StepToF, ctx, mem);
+            if ctx.function_exception_pending() { return; }
             pc = 0x809016D8; continue 'run;
         }
         0x809016D8 => {

@@ -6,7 +6,7 @@
 //! exact caches steps through [`crate::primary_cache`].
 
 use crate::cpi::{self, TurnFetch};
-use crate::runtime::{DataAccessError, DataAccessKind, Rdram, RecompContext};
+use crate::runtime::{DataAccessError, Rdram, RecompContext};
 
 macro_rules! data_bus {
     (
@@ -28,14 +28,6 @@ macro_rules! data_bus {
                 vaddr: u64,
                 value: $value,
             ) -> Result<(), DataAccessError>;)*
-
-            fn cop1_alignment_fault_first(
-                &self,
-                ctx: &RecompContext,
-                vaddr: u64,
-                access: DataAccessKind,
-                width: u64,
-            ) -> bool;
 
             /// Run `CACHE op, vaddr`. See [`cpi::cache_instruction`] for `turn`.
             fn cache_instruction(
@@ -66,17 +58,6 @@ macro_rules! data_bus {
             ) -> Result<(), DataAccessError> {
                 Rdram::$store(self, ctx, vaddr, value)
             })*
-
-            #[inline(always)]
-            fn cop1_alignment_fault_first(
-                &self,
-                ctx: &RecompContext,
-                vaddr: u64,
-                access: DataAccessKind,
-                width: u64,
-            ) -> bool {
-                Rdram::cop1_alignment_fault_first(self, ctx, vaddr, access, width)
-            }
 
             #[inline(always)]
             fn cache_instruction(

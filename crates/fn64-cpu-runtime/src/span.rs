@@ -128,6 +128,31 @@ pub fn data_access(instr: Instruction) -> Option<(DataAccessKind, u64)> {
     })
 }
 
+/// Base, displacement, required alignment and direction for the interpreter
+/// and generated address guards. Byte and merge operations need no guard.
+#[inline(always)]
+pub fn aligned_memory_access(instr: Instruction) -> Option<(u8, i16, u64, DataAccessKind)> {
+    use Instruction::*;
+    Some(match instr {
+        Lh { base, off, .. } | Lhu { base, off, .. } => (base, off, 2, DataAccessKind::Load),
+        Lw { base, off, .. }
+        | Lwu { base, off, .. }
+        | Ll { base, off, .. }
+        | Lwc1 { base, off, .. } => (base, off, 4, DataAccessKind::Load),
+        Ld { base, off, .. } | Lld { base, off, .. } | Ldc1 { base, off, .. } => {
+            (base, off, 8, DataAccessKind::Load)
+        }
+        Sh { base, off, .. } => (base, off, 2, DataAccessKind::Store),
+        Sw { base, off, .. } | Sc { base, off, .. } | Swc1 { base, off, .. } => {
+            (base, off, 4, DataAccessKind::Store)
+        }
+        Sd { base, off, .. } | Scd { base, off, .. } | Sdc1 { base, off, .. } => {
+            (base, off, 8, DataAccessKind::Store)
+        }
+        _ => return None,
+    })
+}
+
 /// Whether a load or store takes any address, aligned or not.
 pub fn takes_any_alignment(instr: Instruction) -> bool {
     use Instruction::*;

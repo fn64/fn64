@@ -944,8 +944,8 @@
     }
 
     /// The handler state a COP1 transfer at `addr` leaves: ExcCode, vector and
-    /// EntryHi, or `None` for a fault that enters no handler.
-    fn cop1_transfer_fault(word: u32, addr: u64, slot: bool) -> Option<(u32, u32, u64)> {
+    /// EntryHi.
+    fn cop1_transfer_fault(word: u32, addr: u64, slot: bool) -> (u32, u32, u64) {
         let mut storage = vec![0x5a_u8; 64];
         let mut ctx = RecompContext::new();
         // $2000 is readable, $3000 invalid, $4000 writable, $5000 past the bus.
@@ -976,55 +976,34 @@
             panic!("{word:#010x} at {addr:#x} did not fault");
         };
         assert_eq!(ctx.d_bits(2), 7);
-        if !matches!(fault.kind, CpuFaultKind::Exception { .. }) {
-            return None;
-        }
         let vector = fault.enter_exception(&mut ctx).unwrap().get();
         assert_eq!(ctx.cop0_badvaddr, addr);
         let epc = GuestPc::new(VA).sign_extended();
         assert_eq!((ctx.cop0_epc, ctx.cop0_cause >> 31), (epc, u32::from(slot)));
         assert!(storage.iter().all(|byte| *byte == 0x5a));
-        Some((ctx.cop0_cause >> 2 & 31, vector, ctx.cop0_entry_hi))
+        (ctx.cop0_cause >> 2 & 31, vector, ctx.cop0_entry_hi)
     }
 
     #[test]
-    fn the_block_clock_reports_a_misaligned_cop1_translation_fault_first() {
-        const GENERAL: u32 = 0x8000_0180;
-        let transfers = [
-            (0xc502_0000_u32, false, false), // lwc1 $f2,0($t0)
-            (0xe502_0000, true, false),      // swc1 $f2,0($t0)
-            (0xd502_0000, false, true),      // ldc1 $f2,0($t0)
-            (0xf502_0000, true, true),       // sdc1 $f2,0($t0)
-        ];
-        for (word, store, double) in transfers {
-            let code = if store { 3 } else { 2 };
-            // An address error writes the page to EntryHi too.
-            let address_error = |addr: u64| Some((code + 2, GENERAL, addr & 0xc000_00ff_ffff_e000));
-            let read_only = if store {
-                Some((1, GENERAL, 0x2000))
-            } else {
-                address_error(0x2011)
-            };
-            let direct_unbacked = 0xffff_ffff_8000_0041;
-            let mi_intr_mask = 0xffff_ffff_a430_000d;
-            let cases = [
-                (0x0040_0001, Some((code, 0x8000_0000, 0x0040_0000))),
-                (0x3011, Some((code, GENERAL, 0x2000))),
-                (0x2011, read_only),
-                (0x4011, address_error(0x4011)),
-                (0x5011, None),
-                (0x6011, address_error(0x6011)),
-                (mi_intr_mask, address_error(mi_intr_mask)),
-                (direct_unbacked, address_error(direct_unbacked).filter(|_| !double)),
-            ];
-            for (addr, on_block) in cases {
+    fn cop1_alignment_precedes_translation_and_backing_on_both_clocks() {
+        for (word, code) in [
+            (0xc502_0000_u32, 4), // lwc1 $f2,0($t0)
+            (0xe502_0000, 5),     // swc1 $f2,0($t0)
+            (0xd502_0000, 4),     // ldc1 $f2,0($t0)
+            (0xf502_0000, 5),     // sdc1 $f2,0($t0)
+        ] {
+            for addr in [
+                0x0040_0001, 0x3011, 0x2011, 0x4011, 0x5011, 0x6011,
+                0xffff_ffff_a430_000d, 0xffff_ffff_8000_0041,
+            ] {
+                let expected = (code, 0x8000_0180, addr & 0xc000_00ff_ffff_e000);
                 for slot in [false, true] {
                     let fault = cop1_transfer_fault(word, addr, slot);
-                    assert_eq!(fault, on_block, "block: {word:#010x} at {addr:#x}");
+                    assert_eq!(fault, expected, "block: {word:#010x} at {addr:#x}");
                     crate::cpi::set_issue_timing(Some(crate::cpi::TransferPolicy::Carry));
                     let fault = cop1_transfer_fault(word, addr, slot);
                     crate::cpi::set_issue_timing(None);
-                    assert_eq!(fault, address_error(addr), "issue: {word:#010x} at {addr:#x}");
+                    assert_eq!(fault, expected, "issue: {word:#010x} at {addr:#x}");
                 }
             }
         }

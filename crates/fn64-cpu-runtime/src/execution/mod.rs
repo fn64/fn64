@@ -819,6 +819,12 @@ impl CpuFault {
     /// Returns `None` for mapping/dispatcher faults, which are host execution
     /// defects rather than guest architectural exceptions.
     pub fn enter_exception(self, ctx: &mut RecompContext) -> Option<GuestPc> {
+        self.kind.enter_exception(ctx)
+    }
+}
+
+impl CpuFaultKind {
+    pub(crate) fn enter_exception(self, ctx: &mut RecompContext) -> Option<GuestPc> {
         let CpuFaultKind::Exception {
             exception,
             epc,
@@ -826,7 +832,7 @@ impl CpuFault {
             bad_vaddr,
             coprocessor,
             ..
-        } = self.kind
+        } = self
         else {
             return None;
         };

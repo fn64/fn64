@@ -736,6 +736,9 @@ pub struct RecompContext {
     indirect_transfers: std::collections::VecDeque<IndirectTransferObservation>,
     /// Run identity prevents an earlier measurement leaking into a later one.
     pub(crate) provenance: crate::run_evidence::Provenance,
+    /// Transient return value of the whole-function ABI, propagated through
+    /// generated callers until the host takes the exception vector.
+    function_exception: Option<crate::GuestPc>,
 }
 
 /// How many values Random takes. It counts down from 31 to Wired, and passes
@@ -780,6 +783,43 @@ impl RecompContext {
             rn_finite_fast_active: selected,
             ..RecompContext::default()
         }
+    }
+
+    /// A generated whole-function call must return through its callers before
+    /// the host can dispatch the vector. EXL alone cannot identify a new fault.
+    #[inline]
+    pub fn function_exception_pending(&self) -> bool {
+        self.function_exception.is_some()
+    }
+
+    /// Consume the vector on return from the outermost generated function.
+    pub fn take_function_exception(&mut self) -> Option<crate::GuestPc> {
+        self.function_exception.take()
+    }
+
+    /// Enter a disabled or misaligned COP1 transfer's exception (manual §6.3).
+    #[cold]
+    pub fn enter_cop1_transfer_fault(
+        &mut self,
+        epc: u32,
+        branch_delay: bool,
+        vaddr: u64,
+        access: DataAccessKind,
+    ) {
+        let epc = crate::GuestPc::new(epc);
+        let kind = if self.cop0_status & (1 << 29) == 0 {
+            crate::CpuFaultKind::Exception {
+                exception: crate::CpuException::CoprocessorUnusable,
+                epc,
+                branch_delay,
+                instruction_code: 0,
+                bad_vaddr: None,
+                coprocessor: Some(1),
+            }
+        } else {
+            DataAccessError::AddressError { vaddr, access }.into_cpu_fault_kind(epc, branch_delay)
+        };
+        self.function_exception = kind.enter_exception(self);
     }
 
     /// Capture every future-affecting CPU field owned by this context.
@@ -844,6 +884,7 @@ impl RecompContext {
     /// host experiment selection and diagnostic history.
     pub fn restore_evidence_snapshot_v1(&mut self, snapshot: &RecompContextEvidenceSnapshotV1) {
         assert!(Self::accepts_evidence_snapshot_v1(snapshot));
+        self.function_exception = None;
         let RecompContextEvidenceSnapshotV1 {
             gprs,
             hi,
@@ -942,6 +983,7 @@ impl RecompContext {
     ) -> Result<(), crate::boot::BootContextError> {
         boot.validate()?;
 
+        self.function_exception = None;
         self.set_gprs(boot.gprs);
         self.hi = boot.hi;
         self.lo = boot.lo;

@@ -500,6 +500,7 @@ fn run_synth(a0: i32, in_val: f32) -> SynthOut {
     mem_buf[0x20..0x24].copy_from_slice(&in_val.to_bits().to_ne_bytes());
     let mut mem = Rdram::new(&mut mem_buf);
     let mut ctx = RecompContext::new();
+    ctx.cop0_status = 1 << 29;
     ctx.set_r32(4, a0); // $a0
     ctx.set_r(5, SYNTH_IN_VADDR); // $a1 -> input
     ctx.set_r(6, SYNTH_OUT_VADDR); // $a2 -> output
@@ -531,7 +532,16 @@ pub fn synth_recomp(ctx: &mut RecompContext, mem: &mut Rdram) {
                     ctx.set_f_bits(4, r);
                 }
                 // 0x80100008: Lwc1 { ft: 6, base: 5, off: 0 }
-                ctx.set_f_bits(6, mem.load_w(Rdram::eff_addr(ctx.r(5), 0)) as u32);
+                let at = Rdram::eff_addr(ctx.r(5), 0);
+                if ctx.cop0_status & (1 << 29) == 0 || at & 3 != 0 {
+                    return ctx.enter_cop1_transfer_fault(
+                        0x80100008,
+                        false,
+                        at,
+                        fn64_cpu_runtime::DataAccessKind::Load,
+                    );
+                }
+                ctx.set_f_bits(6, mem.load_w(at) as u32);
                 // 0x8010000C: MulS { fd: 8, fs: 4, ft: 6 }
                 if ctx.fpu_mul_s(8, 4, 6) {
                     fn64_cpu_runtime::trap_unsupported("enabled COP1 exception");
@@ -556,7 +566,16 @@ pub fn synth_recomp(ctx: &mut RecompContext, mem: &mut Rdram) {
             }
             0x80100024 => {
                 // 0x80100024: Swc1 { ft: 0, base: 6, off: 0 }
-                mem.store_w(Rdram::eff_addr(ctx.r(6), 0), ctx.f_bits(0));
+                let at = Rdram::eff_addr(ctx.r(6), 0);
+                if ctx.cop0_status & (1 << 29) == 0 || at & 3 != 0 {
+                    return ctx.enter_cop1_transfer_fault(
+                        0x80100024,
+                        false,
+                        at,
+                        fn64_cpu_runtime::DataAccessKind::Store,
+                    );
+                }
+                mem.store_w(at, ctx.f_bits(0));
                 // 0x80100028: Jr { rs: 31 }
                 // delay: 0x8010002C: Nop
                 // nop
@@ -628,11 +647,23 @@ fn xcaller(ctx: &mut RecompContext, mem: &mut Rdram) {
                 ctx.set_r32(31, 0x80200010u32 as i32);
                 // nop (delay slot)
                 lookup(0x80200040)(ctx, mem);
+                if ctx.function_exception_pending() {
+                    return;
+                }
                 pc = 0x80200010;
                 continue 'run;
             }
             0x80200010 => {
-                mem.store_w(Rdram::eff_addr(ctx.r(5), 0), ctx.f_bits(0));
+                let at = Rdram::eff_addr(ctx.r(5), 0);
+                if ctx.cop0_status & (1 << 29) == 0 || at & 3 != 0 {
+                    return ctx.enter_cop1_transfer_fault(
+                        0x80200010,
+                        false,
+                        at,
+                        fn64_cpu_runtime::DataAccessKind::Store,
+                    );
+                }
+                mem.store_w(at, ctx.f_bits(0));
                 return;
             }
             _ => unreachable!("jumped to unmapped vram {:#X}", pc),
@@ -691,6 +722,7 @@ fn cross_call_executes_to_expected_fpu_state() {
         let mut mem_buf = vec![0u8; 256];
         let mut mem = Rdram::new(&mut mem_buf);
         let mut ctx = RecompContext::new();
+        ctx.cop0_status = 1 << 29;
         ctx.set_r32(4, a0); // $a0
         ctx.set_r(5, 0xFFFF_FFFF_8000_0040); // $a1 -> output slot at rdram 0x40
 

@@ -377,6 +377,45 @@ pub(super) fn emit_bank_overflow(
     true
 }
 
+/// Consecutive COP1 transfers cannot change CU1 or any base register.
+/// A successful wider transfer also proves narrower congruent addresses.
+#[derive(Default)]
+pub(super) struct FunctionArm {
+    checked: Option<(Reg, i16, u64)>,
+}
+
+impl FunctionArm {
+    pub(super) fn emit_word(&mut self, out: &mut String, instr: Instruction, epc: u32, slot: bool) {
+        let transfer =
+            fn64_cpu_runtime::span::aligned_memory_access(instr).filter(|_| instr.requires_cop1());
+        if let Some((base, off, alignment, access)) = transfer {
+            let _ = writeln!(
+                out,
+                "            let at = Rdram::eff_addr({}, {off});",
+                r(base)
+            );
+            let covered = self.checked.is_some_and(|(reg, displacement, width)| {
+                reg == base
+                    && width >= alignment
+                    && (off ^ displacement) as u64 & (alignment - 1) == 0
+            });
+            if !covered {
+                let _ = writeln!(
+                    out,
+                    "            if ctx.cop0_status & (1 << 29) == 0 || at & {} != 0 {{",
+                    alignment - 1
+                );
+                let _ = writeln!(out, "                return ctx.enter_cop1_transfer_fault({epc:#010X}, {slot}, at, fn64_cpu_runtime::DataAccessKind::{access:?});");
+                let _ = writeln!(out, "            }}");
+                self.checked = Some((base, off, alignment));
+            }
+        } else {
+            self.checked = None;
+        }
+        emit_straight(out, instr, &MemFault::Panic);
+    }
+}
+
 /// Emit the alignment checks that architecturally precede aligned memory
 /// operations in the arbitrary-PC lane. The effective address is sampled
 /// before any destination, memory, or LLbit state can change.
@@ -389,26 +428,9 @@ pub(super) fn emit_bank_address_exception(
     _bank: BankId,
     already_counted: bool,
 ) -> bool {
-    use Instruction::*;
-    let (base, off, alignment, exception, cop1) = match instr {
-        Lh { base, off, .. } | Lhu { base, off, .. } => (base, off, 2u32, "AddressErrorLoad", false),
-        Lw { base, off, .. } | Lwu { base, off, .. } | Ll { base, off, .. } => {
-            (base, off, 4, "AddressErrorLoad", false)
-        }
-        Lwc1 { base, off, .. } => (base, off, 4, "AddressErrorLoad", true),
-        Ld { base, off, .. } | Lld { base, off, .. } => (base, off, 8, "AddressErrorLoad", false),
-        Ldc1 { base, off, .. } => (base, off, 8, "AddressErrorLoad", true),
-        Sh { base, off, .. } => (base, off, 2, "AddressErrorStore", false),
-        Sw { base, off, .. } | Sc { base, off, .. } => (base, off, 4, "AddressErrorStore", false),
-        Swc1 { base, off, .. } => (base, off, 4, "AddressErrorStore", true),
-        Sd { base, off, .. } | Scd { base, off, .. } => (base, off, 8, "AddressErrorStore", false),
-        Sdc1 { base, off, .. } => (base, off, 8, "AddressErrorStore", true),
-        _ => return false,
-    };
-    let kind = match exception {
-        "AddressErrorLoad" => "DataAccessKind::Load",
-        "AddressErrorStore" => "DataAccessKind::Store",
-        _ => unreachable!("aligned memory operations only raise load/store address errors"),
+    let Some((base, off, alignment, access)) = fn64_cpu_runtime::span::aligned_memory_access(instr)
+    else {
+        return false;
     };
     let _ = writeln!(
         out,
@@ -416,20 +438,11 @@ pub(super) fn emit_bank_address_exception(
         r(base),
         off
     );
-    if cop1 {
-        let _ = writeln!(out, "            let access = {kind};");
-        let _ = writeln!(
-            out,
-            "            if effective_address & {:#010X} != 0 && mem.cop1_alignment_fault_first(ctx, effective_address, access, {alignment}) {{",
-            alignment - 1
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "            if effective_address & {:#010X} != 0 {{",
-            alignment - 1
-        );
-    }
+    let _ = writeln!(
+        out,
+        "            if effective_address & {:#010X} != 0 {{",
+        alignment - 1
+    );
     if !already_counted {
         let _ = writeln!(out, "                executed += 1;");
     }
@@ -438,16 +451,14 @@ pub(super) fn emit_bank_address_exception(
     } else {
         format!("FaultSite::straight(expected_bank, {fault_vram:#010X})")
     };
-    let access_arg = if cop1 { "access" } else { kind };
     let _ = writeln!(
         out,
-        "                break 'turn address_error({site}, {access_arg}, effective_address);"
+        "                break 'turn address_error({site}, DataAccessKind::{access:?}, effective_address);"
     );
     let _ = writeln!(out, "            }}");
     emit_straight(
         out,
         instr,
-        fault_vram,
         &MemFault::Fault {
             pc: fault_vram,
             epc,
@@ -819,7 +830,6 @@ pub(super) fn emit_bank_fpu_trap(
 pub(super) fn emit_straight(
     out: &mut String,
     instr: Instruction,
-    _vram: u32,
     mem_fault: &MemFault,
 ) {
     use Instruction::*;
@@ -1258,24 +1268,24 @@ pub(super) fn emit_straight(
         // --- COP1 loads/stores ---
         Lwc1 { ft, base, off } => mem_fault.load(
             out,
-            &format!("mem.load_w({})", mem_fault.address(base, off)),
+            "mem.load_w(at)",
             &format!("mem.try_load_w_translated(ctx, {})", mem_fault.address(base, off)),
             |value| format!("ctx.set_f_bits({ft}, {value} as u32);"),
         ),
         Swc1 { ft, base, off } => mem_fault.store(
             out,
-            &format!("mem.store_w({}, ctx.f_bits({ft}));", mem_fault.address(base, off)),
+            &format!("mem.store_w(at, ctx.f_bits({ft}));"),
             &format!("mem.try_store_w_translated(ctx, {}, ctx.f_bits({ft}))", mem_fault.address(base, off)),
         ),
         Ldc1 { ft, base, off } => mem_fault.load(
             out,
-            &format!("mem.load_d({})", mem_fault.address(base, off)),
+            "mem.load_d(at)",
             &format!("mem.try_load_d_translated(ctx, {})", mem_fault.address(base, off)),
             |value| format!("ctx.set_d_transfer_bits({ft}, {value});"),
         ),
         Sdc1 { ft, base, off } => mem_fault.store(
             out,
-            &format!("mem.store_d({}, ctx.d_transfer_bits({ft}));", mem_fault.address(base, off)),
+            &format!("mem.store_d(at, ctx.d_transfer_bits({ft}));"),
             &format!("mem.try_store_d_translated(ctx, {}, ctx.d_transfer_bits({ft}))", mem_fault.address(base, off)),
         ),
 

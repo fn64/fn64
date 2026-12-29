@@ -91,7 +91,7 @@ use crate::runtime::{
 };
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 use crate::span::link_register;
-use crate::span::{data_access, encoded_base, takes_any_alignment};
+use crate::span::{aligned_memory_access, data_access, encoded_base, takes_any_alignment};
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 use crate::step::{CodeAddress, PendingSlot};
 
@@ -2119,20 +2119,6 @@ impl Interp<'_> {
                 attempted,
             }
         };
-        let address_fault = |exception, addr: u64| StepFault::Cpu {
-            fault: CpuFault {
-                at: self.key(site.pc),
-                kind: CpuFaultKind::Exception {
-                    exception,
-                    epc: GuestPc::new(site.epc),
-                    branch_delay: site.branch_delay,
-                    instruction_code: 0,
-                    bad_vaddr: Some(addr),
-                    coprocessor: None,
-                },
-            },
-            attempted: if site.branch_delay { 2 } else { 1 },
-        };
         let unsupported = || self.unsupported(site.pc, instr, word);
         // SYSCALL/BREAK and a taken conditional trap. `instruction_code` carries
         // the architectural code field so a handler can read it back, matching
@@ -2231,6 +2217,38 @@ impl Interp<'_> {
         }
 
         crate::runtime::set_mmio_turn_retired(retired_before);
+        'aligned: {
+            let Some((base, off, alignment, access)) = aligned_memory_access(instr) else {
+                break 'aligned;
+            };
+            let vaddr = Rdram::eff_addr(ctx.r(base), off);
+            if vaddr & (alignment - 1) != 0 {
+                return Err(mem_fault(DataAccessError::AddressError { vaddr, access }));
+            }
+            // Use the checked address directly, before the general instruction dispatch.
+            match instr {
+                Instruction::Lwc1 { ft, .. } => {
+                    let value = mem.try_load_w_translated(ctx, vaddr).map_err(mem_fault)?;
+                    ctx.set_f_bits(ft, value as u32);
+                }
+                Instruction::Swc1 { ft, .. } => {
+                    mem.try_store_w_translated(ctx, vaddr, ctx.f_bits(ft))
+                        .map_err(mem_fault)?;
+                }
+                Instruction::Ldc1 { ft, .. } => {
+                    let value = mem.try_load_d_translated(ctx, vaddr).map_err(mem_fault)?;
+                    ctx.set_d_transfer_bits(ft, value);
+                }
+                Instruction::Sdc1 { ft, .. } => {
+                    mem.try_store_d_translated(ctx, vaddr, ctx.d_transfer_bits(ft))
+                        .map_err(mem_fault)?;
+                }
+                _ => break 'aligned,
+            }
+            ctx.advance_cop0_random(1);
+            return ok;
+        }
+
         // After architectural alignment/TLB checks, precedence is structural:
         // modeled MMIO, then ordinary checked backing (including the legacy raw
         // hook), then immutable cartridge storage for a still-unbacked canonical
@@ -2238,22 +2256,6 @@ impl Interp<'_> {
         // shadow either RDRAM or a register. Cartridge stores expose only a
         // read-only classification outcome, so a claimed external store faults
         // without mutation. Only `Lw`/`Sw` use this deliberately narrow seam.
-        if let Some((base, off, alignment, exception)) = aligned_memory_access(instr) {
-            let addr = Rdram::eff_addr(ctx.r(base), off);
-            // The block clock's recordings depend on a COP1 transfer reporting
-            // a failed translation or unbacked storage first.
-            let alignment_first = || {
-                let Some((access, width)) = data_access(instr) else {
-                    return true;
-                };
-                !instr.requires_cop1()
-                    || mem.cop1_alignment_fault_first(ctx, addr, access, width)
-            };
-            if addr & (alignment - 1) != 0 && alignment_first() {
-                return Err(address_fault(exception, addr));
-            }
-        }
-
         match instr {
             Instruction::Unknown { .. } | Instruction::Cop2Op { .. } => {
                 return Err(trap_exception(CpuException::ReservedInstruction, 0));
@@ -2517,31 +2519,6 @@ pub(crate) fn classify_trap(
         _ => return None,
     };
     Some((taken, exception, code))
-}
-
-#[inline(always)]
-fn aligned_memory_access(instr: Instruction) -> Option<(u8, i16, u64, CpuException)> {
-    use Instruction::*;
-    Some(match instr {
-        Lh { base, off, .. } | Lhu { base, off, .. } => {
-            (base, off, 2, CpuException::AddressErrorLoad)
-        }
-        Lw { base, off, .. }
-        | Lwu { base, off, .. }
-        | Ll { base, off, .. }
-        | Lwc1 { base, off, .. } => (base, off, 4, CpuException::AddressErrorLoad),
-        Ld { base, off, .. } | Lld { base, off, .. } | Ldc1 { base, off, .. } => {
-            (base, off, 8, CpuException::AddressErrorLoad)
-        }
-        Sh { base, off, .. } => (base, off, 2, CpuException::AddressErrorStore),
-        Sw { base, off, .. } | Sc { base, off, .. } | Swc1 { base, off, .. } => {
-            (base, off, 4, CpuException::AddressErrorStore)
-        }
-        Sd { base, off, .. } | Scd { base, off, .. } | Sdc1 { base, off, .. } => {
-            (base, off, 8, CpuException::AddressErrorStore)
-        }
-        _ => return None,
-    })
 }
 
 fn convert_fpu_i32(
@@ -3111,26 +3088,8 @@ fn exec_straight_on<M: DataBus>(
             convert_fpu_i64(ctx, fd, fs, false, Some(3)).map_err(|_| fpu_trap())?
         }
 
-        // COP1 loads/stores.
-        Lwc1 { ft, base, off } => {
-            let v = mem
-                .try_load_w_translated(ctx, eff(ctx, base, off))
-                .map_err(mem_fault)?;
-            ctx.set_f_bits(ft, v as u32);
-        }
-        Swc1 { ft, base, off } => {
-            mem.try_store_w_translated(ctx, eff(ctx, base, off), ctx.f_bits(ft))
-                .map_err(mem_fault)?;
-        }
-        Ldc1 { ft, base, off } => {
-            let v = mem
-                .try_load_d_translated(ctx, eff(ctx, base, off))
-                .map_err(mem_fault)?;
-            ctx.set_d_transfer_bits(ft, v);
-        }
-        Sdc1 { ft, base, off } => {
-            mem.try_store_d_translated(ctx, eff(ctx, base, off), ctx.d_transfer_bits(ft))
-                .map_err(mem_fault)?;
+        Lwc1 { .. } | Swc1 { .. } | Ldc1 { .. } | Sdc1 { .. } => {
+            unreachable!("COP1 transfers execute at the alignment guard")
         }
 
         // Single-precision arithmetic (shim; may trap ExcCode 15).

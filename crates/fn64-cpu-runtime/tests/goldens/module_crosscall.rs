@@ -37,6 +37,7 @@ pub fn caller(ctx: &mut RecompContext, mem: &mut Rdram) {
             // delay: 0x80002004: Addiu { rt: 4, rs: 0, imm: 7 }
             ctx.set_r32(4, (0i32).wrapping_add(7));
             call_host_or_recompiled(0x80001000, callee, ctx, mem);
+            if ctx.function_exception_pending() { return; }
             pc = 0x80002008; continue 'run;
         }
         0x80002008 => {

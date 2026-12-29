@@ -95,8 +95,7 @@ fn context_from_evidence_for_test(
         rn_finite_fallback_seen: 0,
         ll_bit: snapshot.ll_bit,
         cop0_count: snapshot.cop0_count,
-        // Boundary-owned clock phase is synchronized by the executor and
-        // deliberately absent from RecompContext-owned evidence.
+        // The executor supplies clock phase at the boundary, outside CPU evidence.
         cop0_count_phase: 0,
         cop0_compare: snapshot.cop0_compare,
         cop0_count_write: snapshot.cop0_count_write,
@@ -133,6 +132,7 @@ fn context_from_evidence_for_test(
         thread_return_pc: snapshot.thread_return_pc.and_then(core::num::NonZeroU32::new),
         indirect_transfers: std::collections::VecDeque::new(),
         provenance: Default::default(),
+        function_exception: None,
     }
 }
 

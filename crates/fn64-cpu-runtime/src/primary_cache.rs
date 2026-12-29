@@ -357,16 +357,6 @@ impl DataBus for CachedBus<'_, '_, '_> {
             (value << (56 - 8 * (at & 7)), u64::MAX << (56 - 8 * (at & 7)));
     }
 
-    fn cop1_alignment_fault_first(
-        &self,
-        ctx: &RecompContext,
-        vaddr: u64,
-        access: DataAccessKind,
-        width: u64,
-    ) -> bool {
-        self.rdram.cop1_alignment_fault_first(ctx, vaddr, access, width)
-    }
-
     fn cache_instruction(
         &mut self,
         ctx: &mut RecompContext,
