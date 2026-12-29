@@ -260,6 +260,15 @@ pub fn discover_boot_bank(rom: &NormalizedRom, db: &mut FactDb) -> BootBankDisco
     publish_boot_bank(rom, db, ipl3, ipl3_sha256)
 }
 
+#[cfg(test)]
+pub(crate) fn publish_test_boot_bank(
+    rom: &NormalizedRom,
+    db: &mut FactDb,
+    ipl3: RecognizedIpl3,
+) -> BootBankDiscovery {
+    publish_boot_bank(rom, db, ipl3, ipl3_digest_hex(ipl3.to_build()))
+}
+
 fn publish_boot_bank(
     rom: &NormalizedRom,
     db: &mut FactDb,

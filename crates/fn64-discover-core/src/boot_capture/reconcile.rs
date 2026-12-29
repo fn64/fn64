@@ -30,12 +30,9 @@
 
 use super::{
     captured_bank_name, sha256_hex, BootCaptureBankV1, BootCaptureError, BootCaptureObservationV1,
-    WordBitmap, MAX_BOOT_CAPTURE_RDRAM_BYTES,
+    BootCopyGeometry, IsolatedRun, WordBitmap, MAX_BOOT_CAPTURE_RDRAM_BYTES,
 };
-use crate::banks::{
-    discover_boot_bank, materialize_rom_range_bounded, BootBankDiscovery, BOOT_BANK,
-    BOOT_COPY_ROM_START, BOOT_COPY_SIZE,
-};
+use crate::banks::{materialize_rom_range_bounded, BOOT_BANK, BOOT_COPY_ROM_START};
 use crate::cfg::{classify_control, BlockTerminator, Cfg, ControlOp, WordClass};
 use crate::facts::{
     evaluated_image_receipt_sha256_v1, function_entry_subject, BankBackingV1,
@@ -44,7 +41,7 @@ use crate::facts::{
 use crate::materialized_image::{evaluate_materialized_image_v1, MaterializedImageLimitsV1};
 use crate::resolve::{build_cfg_value_set_closed, IndirectResolution};
 use crate::NormalizedRom;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// One captured bank newly published into [`FactDb`] after reconciling any
 /// overlap with pre-existing proven banks.
@@ -96,47 +93,14 @@ pub(super) struct ReconciliationPlan {
     pub(super) requires_guarded_catalog: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct BootCopyGeometry {
-    va_start: u32,
-    copy_len: u32,
-}
-
-fn boot_copy_geometry(rom: &NormalizedRom) -> Option<BootCopyGeometry> {
-    if rom.len() <= BOOT_COPY_ROM_START as usize {
-        return None;
-    }
-    let mut probe_facts = FactDb::new();
-    match discover_boot_bank(rom, &mut probe_facts) {
-        BootBankDiscovery::Proven { ipl3, .. } => {
-            let va_start = ipl3.checked_effective_boot_entry(rom.header.entry_point)?;
-            Some(BootCopyGeometry {
-                va_start,
-                copy_len: BOOT_COPY_SIZE,
-            })
-        }
-        BootBankDiscovery::Open { .. } => {
-            let available = (rom.len() - BOOT_COPY_ROM_START as usize).min(BOOT_COPY_SIZE as usize);
-            let copy_len = (available as u32) & !3;
-            let va_start = fn64_runtime::Ipl3Build::identify(&rom.bytes)
-                .checked_effective_boot_entry(rom.header.entry_point)
-                .unwrap_or(rom.header.entry_point);
-            (copy_len > 0).then_some(BootCopyGeometry {
-                va_start,
-                copy_len,
-            })
-        }
-    }
-}
-
 pub(super) fn plan_captured_bank_reconciliation(
     rom: &NormalizedRom,
     facts: &FactDb,
     receipt_banks: &[BootCaptureBankV1],
+    boot_bank: BootCopyGeometry,
     initially_guarded_catalog: bool,
     boot_trim_va_end: Option<u32>,
-    executed_vas_by_bank: &BTreeMap<String, BTreeSet<u32>>,
-    guest_written: &WordBitmap,
+    replay: &IsolatedRun,
 ) -> Result<ReconciliationPlan, BootCaptureError> {
     let mut existing_images = facts.proven_bank_images();
     if let Some(trim_end) = boot_trim_va_end {
@@ -159,7 +123,6 @@ pub(super) fn plan_captured_bank_reconciliation(
             }
         }
     }
-    let boot_bank = boot_copy_geometry(rom);
     let mut planned_names: BTreeSet<String> = existing_images
         .iter()
         .map(|img| img.bank.clone())
@@ -193,7 +156,8 @@ pub(super) fn plan_captured_bank_reconciliation(
         }
 
         let empty_executed = BTreeSet::new();
-        let bank_executed_vas = executed_vas_by_bank
+        let bank_executed_vas = replay
+            .executed_vas_by_bank
             .get(&bank.bank)
             .unwrap_or(&empty_executed);
         let captured_analysis = analyze_captured_bank(bank, bank_executed_vas);
@@ -214,7 +178,7 @@ pub(super) fn plan_captured_bank_reconciliation(
                 &captured_analysis,
                 proven,
                 &proven_bytes,
-                guest_written,
+                &replay.guest_written,
             );
             reconciled_flags[idx] = outcome.reconciles;
             exact_match_flags[idx] = outcome.exact_bytes_equal;
@@ -471,7 +435,7 @@ struct OverlapCheckOutcome {
 }
 
 fn check_proven_bank_reconciliation(
-    boot_bank: Option<BootCopyGeometry>,
+    boot_bank: BootCopyGeometry,
     facts: &FactDb,
     captured: &BootCaptureBankV1,
     captured_analysis: &CapturedBankCodeAnalysis,
@@ -589,7 +553,7 @@ fn check_proven_bank_reconciliation(
 }
 
 fn compatible_physical_backing(
-    boot_bank: Option<BootCopyGeometry>,
+    boot_bank: BootCopyGeometry,
     captured: &BootCaptureBankV1,
     proven: &ProvenBankImageV1,
     ov_start: u32,
@@ -625,19 +589,16 @@ fn compatible_physical_backing(
 
     // TLB-mapped (KUSEG / KSEG2): if `proven` is backed by the IPL3 boot copy,
     // verify exact physical identity with the cold-boot RDRAM copy.
-    if let (
-        BankBackingV1::RomAffine {
-            rom_space: RomAddressSpace::Physical,
-            rom_start,
-            rom_end,
-        },
-        Some(boot),
-    ) = (&proven.backing, boot_bank)
+    if let BankBackingV1::RomAffine {
+        rom_space: RomAddressSpace::Physical,
+        rom_start,
+        rom_end,
+    } = &proven.backing
     {
-        let boot_rom_end = BOOT_COPY_ROM_START.saturating_add(boot.copy_len);
+        let boot_rom_end = BOOT_COPY_ROM_START.saturating_add(boot_bank.copy_len);
         if *rom_start >= BOOT_COPY_ROM_START && *rom_end <= boot_rom_end {
-            let boot_phys = boot.va_start & 0x1fff_ffff;
-            let expected_phys = boot_phys
+            let expected_phys = boot_bank
+                .phys_start
                 .checked_add(*rom_start - BOOT_COPY_ROM_START)
                 .and_then(|p| p.checked_add(ov_start - proven.va_start));
             return expected_phys == Some(c_phys);
@@ -1521,11 +1482,77 @@ mod tests {
         assert!(matches!(err, BootCaptureError::OverlapsProvenBank { .. }));
     }
 
+    fn check_short_boot(ipl3: crate::banks::RecognizedIpl3, count: u32, expected_len: u32) {
+        use crate::boot_capture::{
+            boot_geometry_from_probe, execute_boot_capture_run_isolated, RunFills,
+        };
+
+        let mut raw = vec![0; BOOT_COPY_ROM_START as usize + 64];
+        put_u32(&mut raw, 0, 0x8037_1240);
+        put_u32(&mut raw, 8, ENTRY_VA);
+        put_u32(&mut raw, 0x10, count);
+        put_u32(&mut raw, BOOT_COPY_ROM_START as usize, 0x03e0_0008); // jr $ra
+        let rom = normalize(&raw).unwrap();
+        let mut facts = FactDb::new();
+        let discovery = crate::banks::publish_test_boot_bank(&rom, &mut facts, ipl3);
+        assert!(matches!(
+            discovery,
+            crate::banks::BootBankDiscovery::Proven { .. }
+        ));
+        let geometry = boot_geometry_from_probe(&rom, discovery, &facts).unwrap();
+        assert_eq!(geometry.copy_len, expected_len);
+        let run = execute_boot_capture_run_isolated(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(32),
+            ipl3.to_build(),
+            RunFills::CANONICAL,
+            geometry,
+        )
+        .unwrap();
+        assert_eq!(run.snapshot.retired_instructions, 2);
+
+        // A TLB alias of the second half must match the initial physical copy
+        // only when the loader actually transferred it.
+        let offset = BOOT_COPY_ROM_START + 32;
+        let va = 0x0020_0000;
+        insert_proven_rom_bank(&mut facts, "alias", offset, offset + 8, va, va + 8, false);
+        let alias = BootCaptureBankV1 {
+            bank: "captured".to_owned(),
+            va_start: va,
+            va_end: va + 8,
+            physical_start: 0x0030_0000,
+            bytes_sha256: sha256_hex(&[0; 8]),
+            bytes: vec![0; 8],
+            seed_roots: vec![va],
+            generation: 0,
+        };
+        let result =
+            plan_captured_bank_reconciliation(&rom, &facts, &[alias], geometry, false, None, &run);
+        if expected_len == 32 {
+            assert_eq!(result.unwrap().reconciled_proven_banks, ["alias"]);
+        } else {
+            assert!(matches!(
+                result,
+                Err(BootCaptureError::OverlapsProvenBank { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn short_boot_capture_and_reconciliation_use_alternate_6102_prefix() {
+        check_short_boot(crate::banks::RecognizedIpl3::Alternate6102, 0, 64);
+    }
+
+    #[test]
+    fn short_boot_capture_and_reconciliation_use_flat_header_count() {
+        check_short_boot(crate::banks::RecognizedIpl3::FlatHeader, 32, 32);
+    }
+
     #[test]
     fn incompatible_physical_backing_rejects_overlap() {
         let payload = vec![0x2402_002a, 0x03e0_0008, 0x0000_0000, 0x0000_0000];
         let rom = synthetic_pi_dma_rom(&payload, PAYLOAD_VA, &[]);
-        let boot_bank = boot_copy_geometry(&rom);
+        let boot_bank = super::super::resolve_initial_boot_geometry(&rom).unwrap();
 
         // Direct-mapped KSEG0 VA [0x8020_0000, 0x8020_0010) claiming wrong physical_start.
         let bad_kseg0 = BootCaptureBankV1 {

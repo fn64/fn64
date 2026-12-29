@@ -1489,7 +1489,12 @@ fn admit_with_pi(
     validate_boot_capture_receipt(receipt, rom)?;
 
     let requires_catalog_admission = receipt.requires_guarded_catalog_admission();
-    let (boot_va_start, boot_phys_start, boot_copy_len) = resolve_initial_boot_geometry(rom)?;
+    let geometry = resolve_initial_boot_geometry(rom)?;
+    let BootCopyGeometry {
+        va_start: boot_va_start,
+        phys_start: boot_phys_start,
+        copy_len: boot_copy_len,
+    } = geometry;
     let boot_va_end = boot_va_start.checked_add(boot_copy_len).ok_or_else(|| {
         BootCaptureError::InvalidBootGeometry {
             reason: "boot virtual span overflow".to_owned(),
@@ -1681,10 +1686,10 @@ fn admit_with_pi(
         rom,
         facts,
         images,
+        geometry,
         use_guarded_catalog_admission,
         boot_trim_va_end,
-        &replay_run.executed_vas_by_bank,
-        &replay_run.guest_written,
+        &replay_run,
     )?;
 
     // Swappable-overlay promotion (`plan.requires_guarded_catalog`) must still
@@ -3505,7 +3510,8 @@ fn capture_workers<const N: usize>(
             });
         }
         let ipl3 = Ipl3Build::identify(&rom.bytes);
-        execute_boot_capture_run_isolated(rom, config, ipl3, fill)
+        let geometry = resolve_initial_boot_geometry(rom)?;
+        execute_boot_capture_run_isolated(rom, config, ipl3, fill, geometry)
     })
 }
 
@@ -3527,7 +3533,26 @@ fn worker_result<T>(result: std::thread::Result<T>) -> T {
     result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-fn resolve_initial_boot_geometry(rom: &NormalizedRom) -> Result<(u32, u32, u32), BootCaptureError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BootCopyGeometry {
+    va_start: u32,
+    phys_start: u32,
+    copy_len: u32,
+}
+
+fn resolve_initial_boot_geometry(
+    rom: &NormalizedRom,
+) -> Result<BootCopyGeometry, BootCaptureError> {
+    let mut probe_facts = FactDb::new();
+    let discovery = discover_boot_bank(rom, &mut probe_facts);
+    boot_geometry_from_probe(rom, discovery, &probe_facts)
+}
+
+fn boot_geometry_from_probe(
+    rom: &NormalizedRom,
+    discovery: BootBankDiscovery,
+    probe_facts: &FactDb,
+) -> Result<BootCopyGeometry, BootCaptureError> {
     if rom.len() <= BOOT_COPY_ROM_START as usize {
         return Err(BootCaptureError::InvalidBootGeometry {
             reason: format!(
@@ -3537,16 +3562,29 @@ fn resolve_initial_boot_geometry(rom: &NormalizedRom) -> Result<(u32, u32, u32),
             ),
         });
     }
-    let mut probe_facts = FactDb::new();
-    let (boot_va_start, boot_copy_len) = match discover_boot_bank(rom, &mut probe_facts) {
-        BootBankDiscovery::Proven { ipl3, .. } => {
-            let va_start = ipl3
-                .checked_effective_boot_entry(rom.header.entry_point)
-                .ok_or_else(|| BootCaptureError::InvalidBootGeometry {
-                    reason: "IPL3 load delta underflowed header entry point".to_owned(),
-                })?;
-            (va_start, BOOT_COPY_SIZE)
-        }
+    let (boot_va_start, boot_copy_len) = match discovery {
+        BootBankDiscovery::Proven { .. } => probe_facts
+            .proven_rom_mappings()
+            .into_iter()
+            .find_map(|fact| match fact {
+                Fact::RomMapping {
+                    bank,
+                    rom_space: RomAddressSpace::Physical,
+                    rom_start,
+                    rom_end,
+                    va_start,
+                    ..
+                } if bank == BOOT_BANK
+                    && *rom_start == BOOT_COPY_ROM_START
+                    && *rom_end as usize <= rom.len() =>
+                {
+                    Some((*va_start, rom_end.checked_sub(*rom_start)?))
+                }
+                _ => None,
+            })
+            .ok_or_else(|| BootCaptureError::InvalidBootGeometry {
+                reason: "proven boot bank lacks a bounded physical ROM mapping".to_owned(),
+            })?,
         BootBankDiscovery::Open { .. } => {
             let available = (rom.len() - BOOT_COPY_ROM_START as usize).min(BOOT_COPY_SIZE as usize);
             let copy_len = (available as u32) & !3;
@@ -3588,7 +3626,11 @@ fn resolve_initial_boot_geometry(rom: &NormalizedRom) -> Result<(u32, u32, u32),
             reason: "boot virtual range overflow".to_owned(),
         });
     }
-    Ok((boot_va_start, boot_phys_start, boot_copy_len))
+    Ok(BootCopyGeometry {
+        va_start: boot_va_start,
+        phys_start: boot_phys_start,
+        copy_len: boot_copy_len,
+    })
 }
 
 /// Install the words the boot harness installs, from the runtime's own table,
@@ -3604,11 +3646,16 @@ fn execute_boot_capture_run_isolated(
     config: BootCaptureConfigV1,
     ipl3: Ipl3Build,
     fills: RunFills,
+    geometry: BootCopyGeometry,
 ) -> Result<IsolatedRun, BootCaptureError> {
     let instruction_budget = config.instruction_budget;
     let vi_cadence = config.vi_cadence;
     let instructions_per_vi_field = vi_cadence.instructions_per_vi_field();
-    let (boot_va_start, boot_phys_start, boot_copy_len) = resolve_initial_boot_geometry(rom)?;
+    let BootCopyGeometry {
+        va_start: boot_va_start,
+        phys_start: boot_phys_start,
+        copy_len: boot_copy_len,
+    } = geometry;
     let boot_va_end = boot_va_start + boot_copy_len;
     let boot_phys_end = boot_phys_start + boot_copy_len;
 
@@ -6792,6 +6839,7 @@ mod tests {
             BootCaptureConfigV1::stop_at_first_launch(4_096),
             Ipl3Build::Cic6103Or7103,
             RunFills::CANONICAL,
+            resolve_initial_boot_geometry(&rom).unwrap(),
         )
         .unwrap();
         assert!(!run.read.cold_sp);
@@ -11717,8 +11765,8 @@ mod tests {
             }
 
             let rom = normalize(&raw).unwrap();
-            let (actual_boot_va, _, actual_boot_len) = resolve_initial_boot_geometry(&rom).unwrap();
-            let actual_boot_end = actual_boot_va + actual_boot_len;
+            let geometry = resolve_initial_boot_geometry(&rom).unwrap();
+            let actual_boot_end = geometry.va_start + geometry.copy_len;
             assert_eq!(actual_boot_end, BOOT_END);
 
             let receipt = run_deterministic_boot_capture(
@@ -11764,10 +11812,7 @@ mod tests {
                 put_u32(&mut raw_sup, 0x1000 + idx * 4, w);
             }
             let rom_sup = normalize(&raw_sup).unwrap();
-            assert_eq!(
-                resolve_initial_boot_geometry(&rom_sup).unwrap(),
-                (BOOT_START, BOOT_START & 0x1fff_ffff, BOOT_LEN)
-            );
+            assert_eq!(resolve_initial_boot_geometry(&rom_sup).unwrap(), geometry);
             let sup_receipt = run_deterministic_boot_capture(
                 &rom_sup,
                 BootCaptureConfigV1::stop_at_first_launch(4_096),
