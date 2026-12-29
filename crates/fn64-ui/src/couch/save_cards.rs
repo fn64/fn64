@@ -1718,10 +1718,19 @@ mod tests {
         assert!(texts
             .iter()
             .any(|(t, _)| t == "Auto-save is disabled during online matches."));
-        // Single-device-pure ClassicSixButton footer hints (no keyboard caps).
-        assert!(texts.iter().any(|(t, _)| t == "D-Pad"));
+        // Single-device-pure ClassicSixButton footer hints (vector glyphs + action labels, zero keyboard caps).
+        assert_eq!(
+            InputGlyphSet::ClassicSixButton.cap_label(UiAction::Navigate),
+            "D-Pad"
+        );
+        assert_eq!(
+            InputGlyphSet::ClassicSixButton.cap_label(UiAction::Screenshot),
+            "Capture"
+        );
+        assert!(texts.iter().any(|(t, _)| t == "Slot"));
         assert!(texts.iter().any(|(t, _)| t == "Capture"));
         assert!(!texts.iter().any(|(t, _)| t == "F12"));
+        assert!(!texts.iter().any(|(t, _)| t == "Arrows"));
 
         // Neither Load Auto-Save nor the toggle may emit commands during a match.
         let load_auto_pos = texts.iter().find(|(t, _)| t == "Load Auto-Save").unwrap().1;

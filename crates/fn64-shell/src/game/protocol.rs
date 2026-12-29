@@ -154,6 +154,12 @@ pub(super) enum EmuCommand {
         slot: fn64_ui::couch::StateSlot,
         thumbnail: Option<crate::save_preview::Thumbnail>,
     },
+    SaveAuto {
+        thumbnail: Option<crate::save_preview::Thumbnail>,
+    },
+    LoadAuto {
+        thumbnail: Option<crate::save_preview::Thumbnail>,
+    },
     UndoLoad {
         thumbnail: Option<crate::save_preview::Thumbnail>,
     },

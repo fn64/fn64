@@ -594,10 +594,11 @@ impl CouchUi {
 
         // Smooth pointer -> directional handoff: land on hovered control, or
         // restore the remembered anchor so stepping never jumps back to top.
-        if was_pointer && is_directional {
-            if self.restore_pointer_anchor_for_directional(hovered_before) {
-                return true;
-            }
+        if was_pointer
+            && is_directional
+            && self.restore_pointer_anchor_for_directional(hovered_before)
+        {
+            return true;
         }
 
         // Mirror directional step into the live FocusGraph when zones are populated.
@@ -1144,6 +1145,13 @@ impl CouchUi {
         let screen_rect = raw.screen_rect.unwrap_or(Rect::ZERO);
         let mut commands = std::mem::take(&mut self.pending);
         let ctx = self.context().clone();
+        let active_glyph_set = self.active_glyph_set;
+        let mut effective_snapshot = snapshot.clone();
+        effective_snapshot.glyph_set = active_glyph_set;
+        if let Some(ftue) = effective_snapshot.ftue.as_mut() {
+            ftue.glyph_set = active_glyph_set;
+        }
+        let snapshot = &effective_snapshot;
         let (home, ftue_view, join_modal, focus, scale_mode, hovering, notice) = (
             &mut self.home,
             &mut self.ftue_view,
@@ -1178,15 +1186,11 @@ impl CouchUi {
                 // Disable underlying Home/FTUE layer so focus and pointer clicks
                 // cannot escape beneath the Join Room modal.
                 ui.add_enabled_ui(false, |ui| draw_base(ui, &mut commands));
-                let area = egui::Area::new(egui::Id::new("fn64-join-modal-layer"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(screen_rect.min)
-                    .show(ui.ctx(), |ui| {
-                        ui.set_min_size(screen_rect.size());
-                        let _ = super::join_modal::draw(ui, snapshot, join_modal, &mut commands);
-                        let _ = focus.apply_scroll_into_view(ui, SCROLL_INTO_VIEW_MARGIN_PT);
-                    });
-                let layer_id = area.response.layer_id;
+                let _ = super::join_modal::draw(ui, snapshot, join_modal, &mut commands);
+                let layer_id = egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("fn64-join-modal-layer"),
+                );
                 ui.ctx().memory_mut(|m| m.set_modal_layer(layer_id));
                 join_modal_layer = Some(layer_id);
             } else {
@@ -1300,6 +1304,13 @@ impl CouchUi {
         let ctx = self.context().clone();
         let docked_open = self.drawer_open;
         let quick_open = self.quick_drawer_open;
+        let active_glyph_set = self.active_glyph_set;
+        let mut effective_snapshot = snapshot.clone();
+        effective_snapshot.glyph_set = active_glyph_set;
+        if let Some(studio) = effective_snapshot.controller_studio.as_mut() {
+            studio.glyph_set = active_glyph_set;
+        }
+        let snapshot = &effective_snapshot;
         let (drawer, focus) = (&mut self.drawer, &mut self.focus);
         let mut ptt = false;
         let mut close_quick = false;
@@ -1326,6 +1337,7 @@ impl CouchUi {
                     snapshot,
                     drawer,
                     docked_open,
+                    focus,
                     &mut commands,
                 );
                 let _ = focus.apply_scroll_into_view(ui, SCROLL_INTO_VIEW_MARGIN_PT);
@@ -1859,6 +1871,35 @@ mod dual_input_nav_tests {
         snap.join_modal_open = true;
         step_home(&mut ui, &snap);
 
+        let modal_layer = ui
+            .last_join_modal_layer
+            .expect("Join Modal foreground layer must be recorded");
+        assert!(
+            !ui.focus_graph().zones().is_empty(),
+            "live FocusGraph must harvest real Join Modal controls"
+        );
+        let modal_zone_ids: Vec<egui::Id> = ui
+            .focus_graph()
+            .zones()
+            .iter()
+            .flat_map(|z| z.enabled_controls().map(|c| c.id))
+            .collect();
+        assert!(
+            !modal_zone_ids.is_empty(),
+            "Join Modal must expose enabled focusable controls"
+        );
+
+        // Compute centered modal card bounds matching join_modal::draw.
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(VP.0 as f32, VP.1 as f32));
+        let modal_rect = Rect::from_center_size(
+            screen.center(),
+            Vec2::new(
+                (screen.width() - 48.0).clamp(360.0, 620.0),
+                (screen.height() - 48.0).clamp(340.0, 680.0),
+            ),
+        );
+
+        let mut observed_focused_steps = 0usize;
         for step in 0..16 {
             let dir = if step < 8 {
                 GamepadNavEvent::Down
@@ -1867,12 +1908,32 @@ mod dual_input_nav_tests {
             };
             assert!(ui.handle_gamepad_nav(dir));
             step_home(&mut ui, &snap);
-            assert_eq!(
-                ui.context().memory(|m| m.focused()),
-                None,
-                "step {step}: Join Modal must disable Home underneath so zero Home widgets take focus"
-            );
+            if let Some(focused_id) = ui.context().memory(|m| m.focused()) {
+                observed_focused_steps += 1;
+                let resp = ui
+                    .context()
+                    .read_response(focused_id)
+                    .expect("focused Join Modal control must have a response");
+                assert_eq!(
+                    resp.layer_id, modal_layer,
+                    "step {step}: focus escaped Join Modal foreground layer into {:?}",
+                    resp.layer_id
+                );
+                assert!(
+                    modal_rect.contains(resp.rect.center()),
+                    "step {step}: focus landed outside Join Modal card ({modal_rect:?}) at {:?}",
+                    resp.rect
+                );
+                assert!(
+                    modal_zone_ids.contains(&focused_id),
+                    "step {step}: focus landed on non-modal widget {focused_id:?}"
+                );
+            }
         }
+        assert!(
+            observed_focused_steps > 0,
+            "Join Modal navigation must actively focus modal controls"
+        );
     }
 
     #[test]
@@ -1896,6 +1957,7 @@ mod dual_input_nav_tests {
 
         // Step forward 24 times and backward 24 times: every focused widget must
         // remain strictly inside `quick_rect` and never jump into docked chat/tabs.
+        let mut observed_focused_steps = 0usize;
         for step in 0..48 {
             let dir = if step < 24 {
                 GamepadNavEvent::Down
@@ -1905,12 +1967,113 @@ mod dual_input_nav_tests {
             assert!(ui.handle_gamepad_nav(dir));
             step_game(&mut ui, &snap);
             if let Some(rect) = focused_rect(&ui) {
+                observed_focused_steps += 1;
                 assert!(
                     quick_rect.contains(rect.center()),
                     "step {step}: focus escaped Quick Drawer ({quick_rect:?}) into docked widget at {rect:?}"
                 );
             }
         }
+        assert!(
+            observed_focused_steps > 0,
+            "Quick Drawer focus trap test must observe active focus inside Quick Drawer"
+        );
+    }
+
+    #[test]
+    fn quick_drawer_cycles_enhancements_controllers_and_saves_with_focus_and_pure_glyphs() {
+        use crate::couch::model::{
+            ControllerPreset, ControllerStudioState, EnhancementsState, FeatureAvailability,
+            LivePadPreview, SaveStates, SaveStatesAvailability, SlotCardState, StateSlot,
+        };
+
+        let mut ui = CouchUi::new();
+        let bindings = [(crate::model::N64Button::A, "South")];
+        let snap = GameSnapshot {
+            game_title: Some("Alpenglow GP"),
+            glyph_set: InputGlyphSet::ShapeButtons,
+            auto_save_enabled: true,
+            auto_save_card: Some(SlotCardState::Empty),
+            save_states: Some(SaveStates {
+                availability: SaveStatesAvailability::Available,
+                active: StateSlot::One,
+                cards: [SlotCardState::Empty; 4],
+                ..SaveStates::default()
+            }),
+            enhancements: Some(EnhancementsState {
+                studio_monitor_crt_availability: FeatureAvailability::Available,
+                ..EnhancementsState::default()
+            }),
+            controller_studio: Some(ControllerStudioState {
+                pad_preview: LivePadPreview {
+                    device_name: "Test Pad",
+                    connected: true,
+                    preset: ControllerPreset::ModernDualStick,
+                    ..LivePadPreview::default()
+                },
+                active_preset: ControllerPreset::ModernDualStick,
+                deadzone_percent: 15,
+                bindings: &bindings,
+                rumble_enabled: true,
+                glyph_set: InputGlyphSet::ShapeButtons,
+                ..ControllerStudioState::default()
+            }),
+            ..GameSnapshot::default()
+        };
+
+        ui.set_drawer_open(false);
+        step_game(&mut ui, &snap);
+        ui.set_quick_drawer_open(true);
+        step_game(&mut ui, &snap);
+        assert!(ui.quick_drawer_open());
+        assert!(ui.ui_owns_input());
+        assert_eq!(ui.active_glyph_set(), InputGlyphSet::ShapeButtons);
+
+        // Cycle Root -> SaveManager -> Display (Enhancements) -> ControllersAndPaks
+        // verifying live focusable controls in each subview stay trapped inside Quick Drawer.
+        let expected_zones = [
+            FocusZoneId::SAVES,
+            FocusZoneId::ENHANCEMENTS,
+            FocusZoneId::CONTROLLERS,
+        ];
+        for expected_zone in expected_zones {
+            assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+            step_game(&mut ui, &snap);
+            assert!(ui.in_quick_subview());
+            assert!(ui.ui_owns_input());
+            let quick_rect = ui.last_quick_rect.expect("Quick Drawer rect cached");
+            assert_eq!(
+                ui.focus_graph().zones().first().map(|z| z.id()),
+                Some(expected_zone),
+                "expected active focus zone {expected_zone:?}"
+            );
+            let mut focused_in_subview = 0usize;
+            for _ in 0..6 {
+                assert!(ui.handle_gamepad_nav(GamepadNavEvent::Down));
+                step_game(&mut ui, &snap);
+                if let Some(rect) = focused_rect(&ui) {
+                    focused_in_subview += 1;
+                    assert!(
+                        quick_rect.contains(rect.center()),
+                        "focus escaped Quick Drawer subview {expected_zone:?} to {rect:?}"
+                    );
+                }
+            }
+            assert!(
+                focused_in_subview > 0,
+                "subview {expected_zone:?} must hold live focus across directional steps"
+            );
+        }
+
+        // Back unwinds subview -> Root, second Back closes Quick Drawer cleanly.
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        step_game(&mut ui, &snap);
+        assert!(ui.quick_drawer_open());
+        assert!(!ui.in_quick_subview());
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        step_game(&mut ui, &snap);
+        assert!(!ui.quick_drawer_open());
+        assert!(!ui.ui_owns_input());
     }
 
     #[test]

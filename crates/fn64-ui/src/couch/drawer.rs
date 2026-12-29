@@ -9,16 +9,23 @@ use egui::{
     Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
+use super::focus::{FocusGraph, FocusZone, FocusZoneId};
+use super::glyphs::{
+    draw_footer_hint_bar, paint_glyph_cap, UiAction, QUICK_DRAWER_FOOTER_HINTS,
+    QUICK_SUBVIEW_FOOTER_HINTS,
+};
 use super::icons::{paint_icon, Icon};
 use super::model::{
     AccessoriesState, ControlsState, CouchCommand, DrawerTab, EngineMode, ExportStatus,
-    FastForwardHotkey, GameAspect, GameSnapshot, InternalResolution, LatencyPresetChoice,
-    LiveStats, MouseRouteMode, P1AccessoryChoice, PortOccupant, PresentModeOption, RoomPhase,
-    TextureAction, TextureImportAction, ViewFilter, VisualPreset, VoiceModeChoice,
+    FastForwardHotkey, GameAspect, GameSnapshot, InputGlyphSet, InternalResolution,
+    LatencyPresetChoice, LiveStats, MouseRouteMode, P1AccessoryChoice, PortOccupant,
+    PresentModeOption, RoomPhase, TextureAction, TextureImportAction, ViewFilter, VisualPreset,
+    VoiceModeChoice,
 };
 use super::room::{chat_composer, chat_lines, link_indicator, notice_card};
 use super::save_cards::{
-    draw_active_save_summary, draw_quick_save_strip, draw_saves_tab, SaveCardsState,
+    draw_active_save_summary, draw_quick_save_strip, draw_saves_manager_from_snapshot,
+    draw_saves_tab, SaveCardsState,
 };
 use super::theme::{
     display_font, mono_medium, ui_medium, ui_regular, ui_semibold, ALERT, AMBER, BUILDING, CANVAS,
@@ -26,8 +33,8 @@ use super::theme::{
     TEXT_MUTED, TEXT_SECONDARY,
 };
 use super::widgets::{
-    automatic_native_switch, card_frame, child_at, hline, keycap, native_status, port_badge,
-    port_status, primary_button, secondary_button, segmented, status_dot, tab, COMPILE_NATIVE,
+    automatic_native_switch, card_frame, child_at, hline, native_status, port_badge, port_status,
+    primary_button, secondary_button, segmented, status_dot, tab, COMPILE_NATIVE,
 };
 
 const CHAT_MIN_HEIGHT: f32 = 96.0;
@@ -96,12 +103,15 @@ pub(super) fn draw_quick_drawer(
     snapshot: &GameSnapshot<'_>,
     state: &mut DrawerState,
     docked_open: bool,
+    focus: &mut FocusGraph,
     commands: &mut Vec<CouchCommand>,
 ) -> QuickDrawerOutcome {
     let mut outcome = QuickDrawerOutcome::default();
     if !target_rect.is_positive() {
         return outcome;
     }
+
+    let glyph_set = snapshot.glyph_set;
 
     // 180 ms slide-in (Δx 24px -> 0, α 0 -> 0.92) when opened.
     let progress = match state.quick_opened_at {
@@ -137,28 +147,33 @@ pub(super) fn draw_quick_drawer(
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
 
     if state.quick_subview != QuickSubview::Root {
-        draw_quick_subview_header(ui, state);
+        draw_quick_subview_header(ui, state, glyph_set);
         ui.add_space(6.0);
         hline(ui, inner, ui.cursor().top());
         ui.add_space(8.0);
         scroll(ui, "fn64-quick-subview", |ui| match state.quick_subview {
             QuickSubview::Root => {}
             QuickSubview::SaveManager => {
-                draw_saves_tab(
+                let mut zone = FocusZone::new(FocusZoneId::SAVES);
+                draw_saves_manager_from_snapshot(
                     ui,
-                    snapshot.save_states.as_ref(),
+                    snapshot,
                     &mut state.save_cards,
+                    &mut zone,
                     commands,
                 );
+                focus.register_zone(zone);
             }
             QuickSubview::Display => {
                 draw_solo_screen(ui, snapshot, commands);
-                if !super::enhancements_panel::draw(ui, snapshot, commands) {
+                let mut zone = FocusZone::new(FocusZoneId::ENHANCEMENTS);
+                if !super::enhancements_panel::draw_with_focus(ui, snapshot, &mut zone, commands) {
                     draw_visuals_display_controls(ui, snapshot, commands);
                 }
+                focus.register_zone(zone);
             }
             QuickSubview::ControllersAndPaks => {
-                if !super::controller_panel::draw(ui, snapshot, commands) {
+                if !super::controller_panel::draw_with_focus(ui, snapshot, commands, focus) {
                     if let Some(controls) = snapshot.controls {
                         draw_controls_body(ui, controls, commands);
                     } else {
@@ -179,13 +194,25 @@ pub(super) fn draw_quick_drawer(
                     ui.add_space(8.0);
                 }
                 draw_textures_section(ui, snapshot, commands);
+                ui.add_space(10.0);
+                draw_footer_hint_bar(ui, glyph_set, &QUICK_SUBVIEW_FOOTER_HINTS);
             }
             QuickSubview::OnlineRoom => {
-                outcome.ptt_held =
-                    draw_quick_online_room(ui, snapshot, state, docked_open, &mut outcome.toggle_docked, commands);
+                outcome.ptt_held = draw_quick_online_room(
+                    ui,
+                    snapshot,
+                    state,
+                    docked_open,
+                    &mut outcome.toggle_docked,
+                    commands,
+                );
+                ui.add_space(10.0);
+                draw_footer_hint_bar(ui, glyph_set, &QUICK_SUBVIEW_FOOTER_HINTS);
             }
             QuickSubview::ExportAndEngine => {
                 draw_export_tab(ui, snapshot, commands);
+                ui.add_space(10.0);
+                draw_footer_hint_bar(ui, glyph_set, &QUICK_SUBVIEW_FOOTER_HINTS);
             }
         });
         return outcome;
@@ -200,7 +227,7 @@ pub(super) fn draw_quick_drawer(
 
     let mut body = child_at(ui, body_rect);
     scroll(&mut body, "fn64-quick-root", |ui| {
-        // 1. Header: Game Title + F1 keycap + Engine/Scale/FPS status line.
+        // 1. Header: Game Title + dynamic QuickMenu glyph + Engine/Scale/FPS status line.
         ui.horizontal(|ui| {
             let title = snapshot.game_title.unwrap_or("fn64");
             ui.add(
@@ -212,7 +239,7 @@ pub(super) fn draw_quick_drawer(
                 .truncate(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                keycap(ui, "F1");
+                paint_glyph_cap(ui, glyph_set, UiAction::QuickMenu);
             });
         });
 
@@ -253,7 +280,7 @@ pub(super) fn draw_quick_drawer(
 
         // 2. Primary CTA: Full-width titanium-ivory Resume button (focused by default on open).
         let focus_resume = std::mem::take(&mut state.focus_resume_next_frame);
-        if draw_resume_button(ui, focus_resume) {
+        if draw_resume_button(ui, focus_resume, glyph_set) {
             outcome.close_quick = true;
         }
 
@@ -493,35 +520,12 @@ pub(super) fn draw_quick_drawer(
         }
     });
     footer.add_space(6.0);
-    footer.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
-        keycap(ui, "↑↓");
-        ui.label(
-            RichText::new("Navigate")
-                .font(ui_regular(11.0))
-                .color(TEXT_MUTED),
-        );
-        ui.add_space(4.0);
-        keycap(ui, "A");
-        ui.label(
-            RichText::new("Select")
-                .font(ui_regular(11.0))
-                .color(TEXT_MUTED),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new("Resume")
-                    .font(ui_regular(11.0))
-                    .color(TEXT_MUTED),
-            );
-            keycap(ui, "B");
-        });
-    });
+    draw_footer_hint_bar(&mut footer, glyph_set, &QUICK_DRAWER_FOOTER_HINTS);
 
     outcome
 }
 
-fn draw_quick_subview_header(ui: &mut Ui, state: &mut DrawerState) {
+fn draw_quick_subview_header(ui: &mut Ui, state: &mut DrawerState, glyph_set: InputGlyphSet) {
     let title = match state.quick_subview {
         QuickSubview::Root => "",
         QuickSubview::SaveManager => "Save States",
@@ -537,6 +541,9 @@ fn draw_quick_subview_header(ui: &mut Ui, state: &mut DrawerState) {
         }
         ui.add_space(6.0);
         ui.label(RichText::new(title).font(display_font(17.0)).color(TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            paint_glyph_cap(ui, glyph_set, UiAction::Back);
+        });
     });
 }
 
@@ -546,7 +553,7 @@ fn activated_by_click_or_gamepad(ui: &Ui, response: &egui::Response) -> bool {
             && ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)))
 }
 
-fn draw_resume_button(ui: &mut Ui, request_focus: bool) -> bool {
+fn draw_resume_button(ui: &mut Ui, request_focus: bool, glyph_set: InputGlyphSet) -> bool {
     let size = Vec2::new(ui.available_width(), 42.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::CLICK | Sense::FOCUSABLE);
     if request_focus {
@@ -579,20 +586,23 @@ fn draw_resume_button(ui: &mut Ui, request_focus: bool) -> bool {
         ui_semibold(14.5),
         CANVAS,
     );
-    // Subtle 'A' badge on right edge.
+    // Single-device-pure Select cap on right edge.
+    let select_label = glyph_set.cap_label(UiAction::Select);
+    let badge_w = (select_label.len() as f32 * 7.0 + 12.0).max(22.0);
     let badge = Rect::from_center_size(
-        Pos2::new(rect.right() - 20.0, rect.center().y),
-        Vec2::new(20.0, 20.0),
+        Pos2::new(rect.right() - 10.0 - badge_w * 0.5, rect.center().y),
+        Vec2::new(badge_w, 20.0),
     );
+    let badge_radius = if glyph_set.is_gamepad() { 10 } else { 5 };
     ui.painter().rect_filled(
         badge,
-        CornerRadius::same(5),
+        CornerRadius::same(badge_radius),
         Color32::from_rgba_unmultiplied(6, 7, 10, 26),
     );
     ui.painter().text(
         badge.center(),
         egui::Align2::CENTER_CENTER,
-        "A",
+        select_label,
         mono_medium(11.0),
         CANVAS,
     );

@@ -962,6 +962,7 @@ mod session {
         #[allow(dead_code)]
         pub fn load_auto(&mut self, safety_thumbnail: Option<Thumbnail>, in_match: bool) -> bool {
             if in_match {
+                self.board.finish_transition();
                 self.board.post(
                     "Auto-save cannot be loaded during online matches.".to_owned(),
                     true,
@@ -969,6 +970,7 @@ mod session {
                 return false;
             }
             if self.auto_save.is_none() {
+                self.board.finish_transition();
                 self.board
                     .post(CONFINED_AUTO_SAVE_UNAVAILABLE.to_owned(), true);
                 return false;
@@ -2576,9 +2578,16 @@ mod session {
                 assert_eq!(rig.save_on_disk(), (*b"autosav1", 20));
                 assert_eq!(reopened.board().snapshot().undo_depth, 1);
 
-                // Online matches must refuse both save_auto and load_auto honestly.
+                // Online matches must refuse both save_auto and load_auto honestly,
+                // and refused load_auto must release any claimed transition slot.
                 assert!(!reopened.save_auto(None, true));
+                assert!(reopened.board().try_begin_transition(None));
                 assert!(!reopened.load_auto(None, true));
+                assert!(
+                    reopened.board().try_begin_transition(None),
+                    "refused online load_auto must release pending transition lock"
+                );
+                reopened.board().finish_transition();
             });
         }
 
@@ -2614,7 +2623,13 @@ mod session {
                 assert!(confined.board().auto_save_unavailable_reason().is_some());
                 assert!(confined.board().auto_save().is_none());
                 assert!(!confined.save_auto(None, false));
+                assert!(confined.board().try_begin_transition(None));
                 assert!(!confined.load_auto(None, false));
+                assert!(
+                    confined.board().try_begin_transition(None),
+                    "refused confined load_auto must release pending transition lock"
+                );
+                confined.board().finish_transition();
                 assert!(
                     !Path::new(AUTO_SAVE_FILE_NAME).exists(),
                     "confined refusal must never fall back to writing in cwd"

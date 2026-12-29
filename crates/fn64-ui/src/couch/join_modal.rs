@@ -143,7 +143,9 @@ pub fn draw(
             ];
             for (salt, strip) in strips {
                 if strip.is_positive() {
-                    let _ = ui.interact(strip, Id::new(salt), Sense::click());
+                    // Absorb outside pointer clicks without registering the
+                    // invisible scrim strips as keyboard/gamepad focus targets.
+                    let _ = ui.interact(strip, Id::new(salt), Sense::CLICK);
                 }
             }
 

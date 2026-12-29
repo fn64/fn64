@@ -959,6 +959,7 @@ mod game {
     #[cfg(all(test, not(fn64_game_linked)))]
     mod test_game;
     mod window;
+    pub(crate) use window::ActiveInputDeviceTracker;
     #[cfg(fn64_game_linked)]
     mod wm2000_capture;
     use crate::emulation_session::{
@@ -5456,6 +5457,32 @@ mod game {
             self.invalidate_present_cache();
         }
 
+        fn save_auto_state(&mut self, thumbnail: Option<crate::save_preview::Thumbnail>) {
+            #[cfg(not(fn64_game_linked))]
+            if let Some(states) = &mut self.save_states {
+                let _ = states.save_auto(thumbnail, self.netplay.is_some());
+                self.invalidate_present_cache();
+            }
+            #[cfg(fn64_game_linked)]
+            let _ = thumbnail;
+        }
+
+        fn load_auto_state(&mut self, thumbnail: Option<crate::save_preview::Thumbnail>) {
+            #[cfg(not(fn64_game_linked))]
+            if let Some(states) = &mut self.save_states {
+                if states.load_auto(thumbnail, self.netplay.is_some()) {
+                    self.perf.loaded();
+                    self.follow_loaded_timeline();
+                }
+                self.invalidate_present_cache();
+                return;
+            }
+            #[cfg(fn64_game_linked)]
+            let _ = thumbnail;
+            self.save_state_board.refuse("load Auto-Save");
+            self.invalidate_present_cache();
+        }
+
         fn refuse_save_state(&mut self, verb: &str, slot: fn64_ui::couch::StateSlot) {
             self.save_state_board
                 .refuse(&format!("{verb} {}", crate::save_states::slot_name(slot)));
@@ -5793,6 +5820,8 @@ mod game {
                 EmuCommand::InvalidatePresentCache => self.invalidate_present_cache(),
                 EmuCommand::SaveState { slot, thumbnail } => self.save_state(slot, thumbnail),
                 EmuCommand::LoadState { slot, thumbnail } => self.load_state(slot, thumbnail),
+                EmuCommand::SaveAuto { thumbnail } => self.save_auto_state(thumbnail),
+                EmuCommand::LoadAuto { thumbnail } => self.load_auto_state(thumbnail),
                 EmuCommand::UndoLoad { thumbnail } => self.undo_load(thumbnail),
                 EmuCommand::RedoLoad { thumbnail } => self.redo_load(thumbnail),
                 EmuCommand::Leave { path, read } => {
@@ -6018,6 +6047,8 @@ mod game {
                     | EmuCommand::Video(_)
                     | EmuCommand::SaveState { .. }
                     | EmuCommand::LoadState { .. }
+                    | EmuCommand::SaveAuto { .. }
+                    | EmuCommand::LoadAuto { .. }
                     | EmuCommand::UndoLoad { .. }
                     | EmuCommand::RedoLoad { .. }
                     | EmuCommand::Leave { .. }

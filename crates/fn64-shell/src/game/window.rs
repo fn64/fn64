@@ -11,8 +11,8 @@ use super::protocol::{
 use crate::couch_dock::{CouchDock, DockHost};
 use crate::emulation_session::{EmulationSession, SessionEvent};
 use crate::framebuffer::{self, FB_HEIGHT, FB_WIDTH};
-use crate::gamepad::Gamepads;
-use crate::input_map::{InputConfig, PadState};
+use crate::gamepad::{Gamepads, InteractiveRemapCapture, RemapCaptureOutcome, RemapInputMode};
+use crate::input_map::{InputConfig, N64Button, PadState};
 use crate::overlay::{
     Capture, ControllerVisualizerState, InputVisualizerPosition, InputVisualizerSnapshot, Overlay,
 };
@@ -22,11 +22,13 @@ use crate::save_file::save_path_for_sha;
 #[cfg(not(fn64_game_linked))]
 use crate::save_lock::{in_use, IN_USE};
 use crate::save_states::SaveStateBoard;
+use crate::screenshot::AutoSaveScreenshotController;
 use crate::video_config::RenderResolution;
 use fn64_ui::couch::{
-    AccessoriesState, ControlsState, CouchCommand, EngineMode, FastForwardHotkey, GameAspect,
-    InternalResolution, MouseRouteMode, NativeStatus, P1AccessoryChoice, PakBackupItem,
-    PortAccessoryStatus, PortHapticCapability, StateSlot,
+    AccessoriesState, ControllerPreset, ControllerStudioState, ControlsState, CouchCommand,
+    EngineMode, FastForwardHotkey, GameAspect, InternalResolution, MouseRouteMode, NativeStatus,
+    P1AccessoryChoice, PakBackupItem, PortAccessoryStatus, PortHapticCapability, SlotCardState,
+    StateSlot,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -287,9 +289,8 @@ fn gate_game_pad_input(
     isolation.gate_gamepad(resolved)
 }
 
-/// Minimal delegation seam allowing the controller studio to
-/// intercept keyboard or gamepad presses during interactive button remapping
-/// without modifying `window.rs`.
+/// Minimal delegation seam allowing the controller studio to intercept
+/// keyboard or gamepad presses during interactive button remapping.
 #[allow(dead_code)]
 pub(crate) trait RemapCaptureHook {
     fn is_listening(&self) -> bool {
@@ -309,12 +310,30 @@ pub(crate) trait RemapCaptureHook {
     }
 }
 
-/// Default no-op [`RemapCaptureHook`] preserving existing gameplay and drawer
-/// behavior until the interactive remapper is installed.
+/// Default no-op [`RemapCaptureHook`] retained for unit tests.
 #[derive(Debug, Default)]
+#[allow(dead_code)]
 pub(crate) struct NoopRemapCaptureHook;
 
 impl RemapCaptureHook for NoopRemapCaptureHook {}
+
+impl RemapCaptureHook for InteractiveRemapCapture {
+    fn is_listening(&self) -> bool {
+        InteractiveRemapCapture::is_listening(self)
+    }
+
+    fn on_key_press(&mut self, config: &mut InputConfig, code: KeyCode) -> bool {
+        InteractiveRemapCapture::on_key_press(self, config, code)
+    }
+
+    fn on_pad_press(&mut self, config: &mut InputConfig, button: gilrs::Button) -> bool {
+        InteractiveRemapCapture::on_pad_press(self, config, button)
+    }
+
+    fn poll(&mut self, now: Instant) -> bool {
+        InteractiveRemapCapture::poll(self, now)
+    }
+}
 
 /// Action returned by [`AutoSaveScreenshotHook`] to the window loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,8 +345,7 @@ pub(crate) enum AutoSaveScreenshotAction {
 }
 
 /// Minimal delegation seam allowing periodic/on-exit auto-save and rebindable
-/// screenshot hotkeys to hook into the window lifecycle without
-/// modifying `window.rs`.
+/// screenshot hotkeys to hook into the window lifecycle.
 #[allow(dead_code)]
 pub(crate) trait AutoSaveScreenshotHook {
     fn on_periodic_tick(&mut self, _now: Instant, _in_match: bool) -> AutoSaveScreenshotAction {
@@ -347,12 +365,50 @@ pub(crate) trait AutoSaveScreenshotHook {
     }
 }
 
-/// Default no-op [`AutoSaveScreenshotHook`] preserving existing gameplay and
-/// hotkey behavior until the auto-save and screenshot controller is installed.
+/// Default no-op [`AutoSaveScreenshotHook`] retained for unit tests.
 #[derive(Debug, Default)]
+#[allow(dead_code)]
 pub(crate) struct NoopAutoSaveScreenshotHook;
 
 impl AutoSaveScreenshotHook for NoopAutoSaveScreenshotHook {}
+
+fn map_screenshot_action(
+    action: crate::screenshot::AutoSaveScreenshotAction,
+) -> AutoSaveScreenshotAction {
+    match action {
+        crate::screenshot::AutoSaveScreenshotAction::None => AutoSaveScreenshotAction::None,
+        crate::screenshot::AutoSaveScreenshotAction::CaptureScreenshot => {
+            AutoSaveScreenshotAction::CaptureScreenshot
+        }
+        crate::screenshot::AutoSaveScreenshotAction::TriggerAutoSave => {
+            AutoSaveScreenshotAction::TriggerAutoSave
+        }
+    }
+}
+
+impl AutoSaveScreenshotHook for AutoSaveScreenshotController {
+    fn on_periodic_tick(&mut self, now: Instant, in_match: bool) -> AutoSaveScreenshotAction {
+        map_screenshot_action(crate::screenshot::AutoSaveScreenshotHook::on_periodic_tick(
+            self, now, in_match,
+        ))
+    }
+
+    fn on_exit(&mut self, in_match: bool) -> AutoSaveScreenshotAction {
+        map_screenshot_action(crate::screenshot::AutoSaveScreenshotHook::on_exit(
+            self, in_match,
+        ))
+    }
+
+    fn on_screenshot_hotkey(
+        &mut self,
+        config: &InputConfig,
+        code: KeyCode,
+    ) -> AutoSaveScreenshotAction {
+        map_screenshot_action(
+            crate::screenshot::AutoSaveScreenshotHook::on_screenshot_hotkey(self, config, code),
+        )
+    }
+}
 
 pub(super) struct WindowApp {
     session: Option<EmuSession>,
@@ -392,10 +448,10 @@ pub(super) struct WindowApp {
     occlusion_epoch: u64,
     presenter: Option<Presenter>,
     frame_presenter: Option<crate::zoom_fill::FramePresenter>,
-    screenshotter: crate::screenshot::Screenshotter,
     screenshot_dir: std::path::PathBuf,
-    remap_capture_hook: Box<dyn RemapCaptureHook>,
-    auto_save_screenshot_hook: Box<dyn AutoSaveScreenshotHook>,
+    remap_capture: InteractiveRemapCapture,
+    last_remap_secs: Option<u8>,
+    auto_save_screenshot: AutoSaveScreenshotController,
     input_device: ActiveInputDeviceTracker,
     last_quick_drawer_open: bool,
     dock_chat_keyboard_active: bool,
@@ -591,6 +647,12 @@ impl WindowApp {
         gamepads
             .sticks
             .start(&config, !ready.netplay_active && !recording);
+        gamepads.apply_rumble_config(&config);
+        let auto_save_enabled = crate::profile_state::ProfileState::new(&profile_paths, None)
+            .onboarding_state()
+            .map(|state| state.auto_save_on_exit)
+            .unwrap_or(true);
+        ready.save_states.set_auto_save_enabled(auto_save_enabled);
         Self {
             session: Some(session),
             joined: None,
@@ -633,10 +695,10 @@ impl WindowApp {
             occlusion_epoch: 0,
             presenter: None,
             frame_presenter: None,
-            screenshotter: crate::screenshot::Screenshotter::new(),
             screenshot_dir: ready.screenshot_dir,
-            remap_capture_hook: Box::new(NoopRemapCaptureHook),
-            auto_save_screenshot_hook: Box::new(NoopAutoSaveScreenshotHook),
+            remap_capture: InteractiveRemapCapture::new(),
+            last_remap_secs: None,
+            auto_save_screenshot: AutoSaveScreenshotController::new(auto_save_enabled),
             input_device: ActiveInputDeviceTracker::default(),
             last_quick_drawer_open: false,
             dock_chat_keyboard_active: false,
@@ -794,7 +856,12 @@ impl WindowApp {
     /// The player closes the game. `fn64-emu` decides whether that loses
     /// anything they have not read about: see `Shell::may_leave`.
     pub(super) fn close(&mut self, path: &'static str) {
-        let _ = self.auto_save_screenshot_hook.on_exit(self.netplay_active);
+        let auto_save_blocked = self.netplay_active || self.recording_active();
+        if AutoSaveScreenshotHook::on_exit(&mut self.auto_save_screenshot, auto_save_blocked)
+            == AutoSaveScreenshotAction::TriggerAutoSave
+        {
+            self.dispatch_save_auto();
+        }
         if self.restart.close(path) {
             self.leave(path);
         }
@@ -965,12 +1032,19 @@ impl WindowApp {
         }
     }
 
-    fn live_mouse_input_allowed(&self) -> bool {
+    fn recording_active(&self) -> bool {
         #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
-        let recording_active = self.recording.strong_count() != 0;
+        {
+            self.recording.strong_count() != 0
+        }
         #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
-        let recording_active = false;
-        !recording_active
+        {
+            false
+        }
+    }
+
+    fn live_mouse_input_allowed(&self) -> bool {
+        !self.recording_active()
             && self
                 .session
                 .as_ref()
@@ -1060,7 +1134,7 @@ impl WindowApp {
             quick_drawer_open: self.quick_drawer_visible(),
             modal_or_ftue_open: self.overlay.before_game,
             chat_text_focused: docked_open && self.dock_chat_keyboard_active,
-            remap_listening: self.remap_capture_hook.is_listening(),
+            remap_listening: self.remap_capture.is_listening(),
         }
     }
 
@@ -1078,6 +1152,10 @@ impl WindowApp {
                 self.release_mouse_capture();
             }
         } else {
+            // Cancel any in-progress quick-drawer remap or stick sweep cleanly.
+            let _ = self.remap_capture.cancel();
+            self.last_remap_secs = None;
+            self.gamepads.sticks.cancel_studio_sweep();
             // Suppress P1 until UI nav buttons release so closing via B/Guide/F1
             // never leaks an accidental button edge into gameplay.
             self.gamepads.suppress_p1_until_nav_release();
@@ -1791,6 +1869,60 @@ impl WindowApp {
             pak_status: self.pak_backup_status.as_deref(),
             pak_restore_busy: self.pak_restore_busy,
         };
+        let active_glyph_set = self.input_device.active_glyph_set();
+        let enhancements = self
+            .video
+            .enhancements_state_with_widescreen(crate::widescreen::profile_id().is_some(), in_match);
+        let pad_preview_owned = self.gamepads.live_pad_preview(&self.config);
+        let active_preset = self.config.effective_controller_preset();
+        let prefer_gamepad =
+            pad_preview_owned.connected && active_preset != ControllerPreset::Keyboard;
+        let binding_labels_owned =
+            crate::input_presets::build_binding_labels(&self.config, prefer_gamepad);
+        let binding_refs: [(fn64_ui::N64Button, &str); 14] = std::array::from_fn(|i| {
+            (binding_labels_owned[i].0, binding_labels_owned[i].1.as_str())
+        });
+        let remap_listening = self.remap_capture.listening_state(Instant::now());
+        let controller_studio = ControllerStudioState {
+            pad_preview: pad_preview_owned.as_ui(),
+            active_preset,
+            deadzone_percent: self.config.effective_deadzone_percent(),
+            calibration: self.gamepads.sticks.studio_state(),
+            has_custom_calibration: self.gamepads.sticks.has_custom_calibration(),
+            remap_listening,
+            bindings: &binding_refs,
+            rumble_enabled: self.config.effective_rumble_enabled(),
+            glyph_set: active_glyph_set,
+        };
+        let auto_save_unavail = self.save_states.auto_save_unavailable_reason();
+        let auto_save_slot = self.save_states.auto_save();
+        let now_wall = std::time::SystemTime::now();
+        let auto_save_text = auto_save_slot.as_ref().map(|info| {
+            (
+                crate::save_states::age(info.saved_at, now_wall),
+                crate::save_preview::format_absolute_utc(info.saved_at),
+                info.play_time_secs
+                    .map(crate::save_preview::format_play_time),
+            )
+        });
+        let auto_save_card = if let Some(reason) = auto_save_unavail.as_deref() {
+            SlotCardState::Unavailable { reason }
+        } else if let (Some(info), Some((rel, abs, play_time))) =
+            (auto_save_slot.as_ref(), auto_save_text.as_ref())
+        {
+            SlotCardState::Filled {
+                thumbnail: info
+                    .thumbnail
+                    .as_ref()
+                    .map(crate::save_preview::Thumbnail::as_ui),
+                relative_time: rel.as_str(),
+                absolute_time: abs.as_str(),
+                play_time: play_time.as_deref(),
+                loadable: info.loadable,
+            }
+        } else {
+            SlotCardState::Empty
+        };
         let (commands, repaint) = presenter.run_dock(
             (size.width.max(1), size.height.max(1)),
             scale,
@@ -1825,11 +1957,11 @@ impl WindowApp {
                 controls: Some(controls),
                 accessories: Some(accessories),
                 smooth_motion: Some(self.motion.drawer_state(&self.video)),
-                enhancements: None,
-                controller_studio: None,
-                auto_save_enabled: false,
-                auto_save_card: None,
-                glyph_set: self.input_device.active_glyph_set(),
+                enhancements: Some(enhancements),
+                controller_studio: Some(controller_studio),
+                auto_save_enabled: self.auto_save_screenshot.auto_save_enabled(),
+                auto_save_card: Some(auto_save_card),
+                glyph_set: active_glyph_set,
             },
         );
         if repaint {
@@ -1885,6 +2017,51 @@ impl WindowApp {
         }
         let thumbnail = self.capture_save_thumbnail();
         self.send(EmuCommand::RedoLoad { thumbnail });
+    }
+
+    fn dispatch_save_auto(&mut self) {
+        if auto_save_block_reason(self.netplay_active, self.recording_active()).is_some() {
+            return;
+        }
+        self.auto_save_screenshot.record_auto_saved(Instant::now());
+        let thumbnail = self.capture_save_thumbnail();
+        self.send(EmuCommand::SaveAuto { thumbnail });
+    }
+
+    fn dispatch_load_auto(&mut self) {
+        if let Some(reason) = auto_save_block_reason(self.netplay_active, self.recording_active()) {
+            self.save_states.post(reason.to_owned(), true);
+            return;
+        }
+        if !self.save_states.try_begin_transition(None) {
+            return;
+        }
+        let thumbnail = self.capture_save_thumbnail();
+        self.send(EmuCommand::LoadAuto { thumbnail });
+    }
+
+    fn surface_remap_outcome(&mut self) {
+        let Some(outcome) = self.remap_capture.take_outcome() else {
+            return;
+        };
+        self.last_remap_secs = None;
+        let msg = match outcome {
+            RemapCaptureOutcome::BoundKey { button, code, .. } => {
+                format!("Bound {} to {code:?}", button.to_ui().label())
+            }
+            RemapCaptureOutcome::BoundPad {
+                button, pad_button, ..
+            } => {
+                format!("Bound {} to {pad_button:?}", button.to_ui().label())
+            }
+            RemapCaptureOutcome::Cancelled { button } => {
+                format!("Cancelled remap for {}", button.to_ui().label())
+            }
+            RemapCaptureOutcome::TimedOut { button } => {
+                format!("Remap timed out for {}", button.to_ui().label())
+            }
+        };
+        self.couch_note(&msg);
     }
 
     fn apply_couch_command(&mut self, command: CouchCommand) {
@@ -2301,6 +2478,72 @@ impl WindowApp {
                     }
                 }
             }
+            CouchCommand::CaptureScreenshot => {
+                self.save_screenshot();
+            }
+            CouchCommand::SetAutoSaveEnabled(enabled) => {
+                self.auto_save_screenshot.set_auto_save_enabled(enabled);
+                self.save_states.set_auto_save_enabled(enabled);
+                if self.config.persist {
+                    let paths = crate::profile_paths::ProfilePaths::from_config_override(
+                        self.config_dir_override.as_deref(),
+                    );
+                    if let Err(err) = crate::profile_state::ProfileState::new(&paths, None)
+                        .set_auto_save_on_exit(enabled)
+                    {
+                        self.couch_note(&format!("Cannot save auto-save setting: {err}"));
+                    }
+                }
+                self.invalidate_present_cache();
+            }
+            CouchCommand::LoadAutoSave => {
+                self.dispatch_load_auto();
+            }
+            cmd @ (CouchCommand::SelectControllerPreset(_)
+            | CouchCommand::BeginButtonRemap(_)
+            | CouchCommand::CancelButtonRemap
+            | CouchCommand::BeginStickCalibration
+            | CouchCommand::ResetStickCalibration
+            | CouchCommand::SetStickDeadzonePercent(_)
+            | CouchCommand::SetRumbleEnabled(_)) => {
+                let prefer_gamepad = self.gamepads.p1_family()
+                    != fn64_ui::couch::ControllerFamily::Unknown
+                    && self.config.effective_controller_preset() != ControllerPreset::Keyboard;
+                let note = apply_controller_studio_command(
+                    &cmd,
+                    &mut self.config,
+                    &mut self.gamepads,
+                    &mut self.remap_capture,
+                    prefer_gamepad,
+                    Instant::now(),
+                );
+                if matches!(cmd, CouchCommand::SelectControllerPreset(_)) {
+                    self.reconcile_mouse_capture();
+                }
+                if matches!(cmd, CouchCommand::CancelButtonRemap) {
+                    self.surface_remap_outcome();
+                } else if let Some(msg) = note {
+                    self.couch_note(msg);
+                }
+                self.invalidate_present_cache();
+            }
+            CouchCommand::SetHudSpriteUpscale(mode) => {
+                if self.video.geometry_control.is_some() {
+                    self.video.set_hud_upscale(mode);
+                    self.video.save();
+                    self.invalidate_present_cache();
+                } else {
+                    self.couch_note("2D HUD & sprite upscaling requires the wgpu renderer.");
+                }
+            }
+            CouchCommand::SetAnisotropic16x(_)
+            | CouchCommand::SetDeband32Bit(_)
+            | CouchCommand::SetFloatPrecision(_)
+            | CouchCommand::SetRemasterLighting(_) => {
+                // Honest availability: unshipped enhancement backends remain
+                // unavailable until their renderer pipelines land.
+                self.couch_note("This enhancement is not available in this build yet.");
+            }
             // In-room voice commands route via `dock.send_to_room` to the home
             // window's `RoomClient` voice host before reaching this match; the
             // remaining arms below apply only outside an online room or in the
@@ -2352,34 +2595,16 @@ impl WindowApp {
             | CouchCommand::SkipFtue
             | CouchCommand::OpenJoinModal
             | CouchCommand::CloseJoinModal
-            | CouchCommand::CaptureScreenshot
-            | CouchCommand::SetAutoSaveEnabled(_)
-            | CouchCommand::LoadAutoSave
-            | CouchCommand::SelectControllerPreset(_)
-            | CouchCommand::BeginButtonRemap(_)
-            | CouchCommand::CancelButtonRemap
-            | CouchCommand::BeginStickCalibration
-            | CouchCommand::ResetStickCalibration
-            | CouchCommand::SetStickDeadzonePercent(_)
-            | CouchCommand::SetRumbleEnabled(_)
-            | CouchCommand::SetAnisotropic16x(_)
-            | CouchCommand::SetDeband32Bit(_)
-            | CouchCommand::SetFloatPrecision(_)
-            | CouchCommand::SetRemasterLighting(_)
-            | CouchCommand::SetHudSpriteUpscale(_)
             | CouchCommand::ConfirmCustomRelay(_) => return,
         }
         self.request_redraw_if_visible();
     }
 
-    /// Save the game viewport with the physical size and filter used in this window.
+    /// Save the game viewport with the physical size and filter used in this window,
+    /// encoding the lossless PNG off-thread without stalling frame pacing.
     fn save_screenshot(&mut self) {
         use crate::screenshot::CaptureError;
-        let dir = &self.screenshot_dir;
-        let file = crate::screenshot::file_name(
-            crate::screenshot::now_unix_millis(),
-            self.screenshotter.next_seq(),
-        );
+        let dir = self.screenshot_dir.clone();
         let result = (|| {
             if self.staged_seq.is_none() {
                 return Err(CaptureError::NoFrameYet);
@@ -2399,24 +2624,25 @@ impl WindowApp {
             let shown = presenter
                 .game_area(surface, self.video.frame_shape())
                 .map_or(surface, |area| (area.width, area.height));
-            let shot = renderer.screenshot(presenter, shown, &self.video, host)?;
-            let path = crate::screenshot::capture(
-                dir,
-                &file,
-                shot.width as usize,
-                shot.height as usize,
-                &shot.rgba,
-                true,
-            )?;
-            Ok((path, shot.width, shot.height))
+            renderer.screenshot(presenter, shown, &self.video, host)
         })();
         match result {
-            Ok((path, width, height)) => {
-                let shown = std::fs::canonicalize(&path).unwrap_or(path);
-                println!(
-                    "[fn64-shell] screenshot saved: {} ({width}x{height}, game viewport, {}x geometry, {:?} camera)",
-                    shown.display(), self.staged_render_scale, self.video.field_camera
+            Ok(shot) => {
+                let file_name = self.auto_save_screenshot.enqueue_capture(
+                    dir,
+                    shot.width as usize,
+                    shot.height as usize,
+                    shot.rgba,
+                    true,
                 );
+                println!(
+                    "[fn64-shell] screenshot queued: {file_name} ({}x{}, game viewport, {}x geometry, {:?} camera)",
+                    shot.width, shot.height, self.staged_render_scale, self.video.field_camera
+                );
+                while let Some(toast) = self.auto_save_screenshot.poll_toast() {
+                    self.save_states.post(toast.text, toast.failed);
+                }
+                self.request_redraw_if_visible();
             }
             Err(e) => {
                 eprintln!(
@@ -2424,6 +2650,9 @@ impl WindowApp {
                      with --screenshot-dir <dir>)",
                     dir.display()
                 );
+                self.save_states
+                    .post(format!("Screenshot failed · {e}"), true);
+                self.request_redraw_if_visible();
             }
         }
     }
@@ -2572,6 +2801,25 @@ impl WindowApp {
                 && !matches!(event, WindowEvent::RedrawRequested)
             {
                 window.request_redraw();
+            }
+        }
+        // Interactive button remapping captures keyboard presses ahead of the
+        // Quick Drawer so the drawer's key-isolation never swallows the bound key.
+        if self.remap_capture.is_listening() {
+            if let WindowEvent::KeyboardInput { event: key_ev, .. } = &event {
+                if key_ev.state == ElementState::Pressed && !key_ev.repeat {
+                    if let Some(code) = crate::overlay::resolve_shell_key(
+                        key_ev.physical_key,
+                        &key_ev.logical_key,
+                    ) {
+                        if self.remap_capture.on_key_press(&mut self.config, code) {
+                            self.surface_remap_outcome();
+                            self.invalidate_present_cache();
+                            self.request_redraw_if_visible();
+                            return;
+                        }
+                    }
+                }
             }
         }
         // The drawer sees input first: Tab toggles it, and keys typed into
@@ -2841,9 +3089,10 @@ impl WindowApp {
         }
         // Shell chords, never game input, checked ahead of `pad.apply`.
         if pressed
-            && self.remap_capture_hook.is_listening()
-            && self.remap_capture_hook.on_key_press(&mut self.config, code)
+            && self.remap_capture.is_listening()
+            && self.remap_capture.on_key_press(&mut self.config, code)
         {
+            self.surface_remap_outcome();
             self.invalidate_present_cache();
             self.request_redraw_if_visible();
             return;
@@ -2854,10 +3103,11 @@ impl WindowApp {
         }
         if pressed
             && !self.overlay.open
-            && self
-                .auto_save_screenshot_hook
-                .on_screenshot_hotkey(&self.config, code)
-                == AutoSaveScreenshotAction::CaptureScreenshot
+            && AutoSaveScreenshotHook::on_screenshot_hotkey(
+                &mut self.auto_save_screenshot,
+                &self.config,
+                code,
+            ) == AutoSaveScreenshotAction::CaptureScreenshot
         {
             self.save_screenshot();
             return;
@@ -3068,7 +3318,25 @@ impl WindowApp {
             self.video.auto_crop = crop;
             self.request_redraw_if_visible();
         }
-        self.overlay.poll_gamepads(&mut self.gamepads);
+        // When the Quick Drawer is open and the legacy Settings overlay is
+        // closed, poll gamepads directly so `sync_overlay` does not clear an
+        // in-progress studio stick calibration sweep.
+        if self.quick_drawer_visible() && !self.overlay.open {
+            self.gamepads.poll();
+            if matches!(
+                self.gamepads.sticks.status(),
+                fn64_ui::StickCalibration::Measuring { ready: true }
+            ) {
+                self.gamepads
+                    .sticks
+                    .command(&fn64_ui::UiCommand::SaveStick, &mut self.config);
+                self.couch_note("Stick calibration saved.");
+                self.invalidate_present_cache();
+                self.request_redraw_if_visible();
+            }
+        } else {
+            self.overlay.poll_gamepads(&mut self.gamepads);
+        }
         let p1_family = crate::gamepad::database::detect_p1_family(&self.gamepads);
         self.input_device.sync_p1_family(p1_family);
         let pad_capture_active = matches!(self.overlay.capture, Some(Capture::Pad(_)));
@@ -3080,7 +3348,23 @@ impl WindowApp {
         {
             self.input_device.on_gamepad_activity(p1_family);
         }
-        if self.remap_capture_hook.poll(Instant::now()) {
+        let poll_now = Instant::now();
+        if self.remap_capture.poll(poll_now) {
+            self.surface_remap_outcome();
+            self.invalidate_present_cache();
+            self.request_redraw_if_visible();
+        } else {
+            let secs = self
+                .remap_capture
+                .listening_state(poll_now)
+                .map(|s| s.remaining_secs);
+            if secs != self.last_remap_secs {
+                self.last_remap_secs = secs;
+                self.request_redraw_if_visible();
+            }
+        }
+        while let Some(toast) = self.auto_save_screenshot.poll_toast() {
+            self.save_states.post(toast.text, toast.failed);
             self.request_redraw_if_visible();
         }
         if pad_capture_active {
@@ -3088,9 +3372,10 @@ impl WindowApp {
                 self.overlay.apply_pad_capture(&mut self.config, button);
             }
             let _ = self.gamepads.poll_ui_nav(Instant::now(), false);
-        } else if self.remap_capture_hook.is_listening() {
+        } else if self.remap_capture.is_listening() {
             if let Some(button) = pad_press {
-                if self.remap_capture_hook.on_pad_press(&mut self.config, button) {
+                if self.remap_capture.on_pad_press(&mut self.config, button) {
+                    self.surface_remap_outcome();
                     self.invalidate_present_cache();
                     self.request_redraw_if_visible();
                 }
@@ -3192,12 +3477,19 @@ impl WindowApp {
             self.request_redraw_if_visible();
         }
         let now = Instant::now();
-        if self
-            .auto_save_screenshot_hook
-            .on_periodic_tick(now, self.netplay_active)
-            == AutoSaveScreenshotAction::CaptureScreenshot
-        {
-            self.save_screenshot();
+        let auto_save_blocked = self.netplay_active || self.recording_active();
+        match AutoSaveScreenshotHook::on_periodic_tick(
+            &mut self.auto_save_screenshot,
+            now,
+            auto_save_blocked,
+        ) {
+            AutoSaveScreenshotAction::TriggerAutoSave => {
+                self.dispatch_save_auto();
+            }
+            AutoSaveScreenshotAction::CaptureScreenshot => {
+                self.save_screenshot();
+            }
+            AutoSaveScreenshotAction::None => {}
         }
         let mut next_wake = now + GAMEPAD_POLL;
         if self.video.is_auto_resolution() {
@@ -3386,6 +3678,71 @@ fn initially_occluded(window: &Window) -> bool {
         }
     }
     window.is_visible() == Some(false) || window.is_minimized() == Some(true)
+}
+
+/// Honest block reason for offline auto-save/auto-load operations so neither
+/// online matches nor active lab recordings are interrupted by auto-save.
+fn auto_save_block_reason(netplay_active: bool, recording_active: bool) -> Option<&'static str> {
+    if netplay_active {
+        Some("Auto-save is disabled during online matches.")
+    } else if recording_active {
+        Some("Auto-save is disabled while recording.")
+    } else {
+        None
+    }
+}
+
+fn apply_controller_studio_command(
+    command: &CouchCommand,
+    config: &mut InputConfig,
+    gamepads: &mut Gamepads,
+    remap_capture: &mut InteractiveRemapCapture,
+    prefer_gamepad: bool,
+    now: Instant,
+) -> Option<&'static str> {
+    match command {
+        CouchCommand::SelectControllerPreset(preset) => {
+            crate::input_presets::apply_controller_preset(config, *preset);
+            config.save();
+            None
+        }
+        CouchCommand::BeginButtonRemap(ui_button) => {
+            let mode = if prefer_gamepad {
+                RemapInputMode::Gamepad
+            } else {
+                RemapInputMode::KeyboardMouse
+            };
+            remap_capture.begin(N64Button::from_ui(*ui_button), mode, now);
+            None
+        }
+        CouchCommand::CancelButtonRemap => {
+            let _ = remap_capture.cancel();
+            None
+        }
+        CouchCommand::BeginStickCalibration => {
+            if !gamepads.sticks.begin_studio_sweep() {
+                Some("Connect a controller and center the stick to calibrate.")
+            } else {
+                None
+            }
+        }
+        CouchCommand::ResetStickCalibration => {
+            gamepads.sticks.reset_active_device(config);
+            None
+        }
+        CouchCommand::SetStickDeadzonePercent(pct) => {
+            config.set_deadzone_percent(*pct);
+            config.save();
+            None
+        }
+        CouchCommand::SetRumbleEnabled(enabled) => {
+            config.set_rumble_enabled(*enabled);
+            gamepads.apply_rumble_config(config);
+            config.save();
+            None
+        }
+        _ => None,
+    }
 }
 
 fn key_to_fast_forward_hotkey(key: crate::input_map::FastForwardKey) -> FastForwardHotkey {
@@ -3984,14 +4341,15 @@ mod tests {
 #[cfg(test)]
 mod dual_input_isolation_tests {
     use super::{
+        apply_controller_studio_command, auto_save_block_reason,
         should_toggle_quick_drawer_for_pad_press, ActiveInputDeviceTracker,
-        AutoSaveScreenshotAction, AutoSaveScreenshotHook, GameInputIsolationState, LastInputDevice,
-        NoopAutoSaveScreenshotHook, NoopRemapCaptureHook, RemapCaptureHook,
+        AutoSaveScreenshotAction, AutoSaveScreenshotHook, GameInputIsolationState, Gamepads,
+        LastInputDevice, NoopAutoSaveScreenshotHook, NoopRemapCaptureHook, RemapCaptureHook,
     };
     use crate::gamepad::database::ControllerFamily;
     use crate::input_map::{InputConfig, BTN_A, BTN_B, BTN_Z};
     use fn64_ui::couch::InputGlyphSet;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use winit::keyboard::KeyCode;
 
     #[test]
@@ -4123,6 +4481,257 @@ mod dual_input_isolation_tests {
         assert_eq!(
             autosave.on_screenshot_hotkey(&cfg, KeyCode::F12),
             AutoSaveScreenshotAction::None
+        );
+    }
+
+    #[test]
+    fn f12_screenshot_respects_effective_screenshot_key_and_writes_background_png_toast() {
+        use crate::input_map::{BindTarget, N64Button};
+        use crate::screenshot::AutoSaveScreenshotController;
+
+        let mut cfg = InputConfig {
+            persist: false,
+            ..InputConfig::default()
+        };
+        let mut controller = AutoSaveScreenshotController::new(true);
+
+        // 1. Default unbound F12 triggers screenshot through WindowApp's hook adapter.
+        assert_eq!(
+            AutoSaveScreenshotHook::on_screenshot_hotkey(&mut controller, &cfg, KeyCode::F12),
+            AutoSaveScreenshotAction::CaptureScreenshot
+        );
+
+        // 2. Binding F12 to an N64 control suppresses the screenshot hotkey even
+        //    though raw `cfg.screenshot_key` stays `Some(KeyCode::F12)`.
+        cfg.bind_key(BindTarget::Button(N64Button::A), KeyCode::F12);
+        assert_eq!(cfg.screenshot_key, Some(KeyCode::F12));
+        assert_eq!(cfg.effective_screenshot_key(), None);
+        assert_eq!(
+            AutoSaveScreenshotHook::on_screenshot_hotkey(&mut controller, &cfg, KeyCode::F12),
+            AutoSaveScreenshotAction::None
+        );
+
+        // 3. Rebinding to an unbound key (F10) fires cleanly; reserved F1 never fires.
+        cfg.screenshot_key = Some(KeyCode::F10);
+        assert_eq!(
+            AutoSaveScreenshotHook::on_screenshot_hotkey(&mut controller, &cfg, KeyCode::F10),
+            AutoSaveScreenshotAction::CaptureScreenshot
+        );
+        cfg.screenshot_key = Some(KeyCode::F1);
+        assert_eq!(
+            AutoSaveScreenshotHook::on_screenshot_hotkey(&mut controller, &cfg, KeyCode::F1),
+            AutoSaveScreenshotAction::None
+        );
+
+        // 4. Background PNG capture writes a real lossless PNG and emits a toast.
+        let dir = tempfile::tempdir().unwrap();
+        let rgba = vec![0xAAu8; 4 * 4 * 4];
+        let file = controller.enqueue_capture(dir.path().to_path_buf(), 4, 4, rgba, true);
+        let toast = controller
+            .wait_toast(Duration::from_secs(5))
+            .expect("background screenshot worker must emit completion toast");
+        assert!(!toast.failed, "unexpected failure toast: {toast:?}");
+        assert_eq!(toast.text, format!("Screenshot saved · {file}"));
+        assert!(dir.path().join(&file).is_file());
+
+        // 5. Periodic + clean-exit auto-save hooks fire offline and stay blocked online.
+        let t0 = Instant::now();
+        assert_eq!(
+            AutoSaveScreenshotHook::on_periodic_tick(&mut controller, t0, false),
+            AutoSaveScreenshotAction::None
+        );
+        assert_eq!(
+            AutoSaveScreenshotHook::on_periodic_tick(
+                &mut controller,
+                t0 + crate::save_states::AUTO_SAVE_INTERVAL,
+                false,
+            ),
+            AutoSaveScreenshotAction::TriggerAutoSave
+        );
+        assert_eq!(
+            AutoSaveScreenshotHook::on_periodic_tick(
+                &mut controller,
+                t0 + crate::save_states::AUTO_SAVE_INTERVAL * 2,
+                true,
+            ),
+            AutoSaveScreenshotAction::None
+        );
+        assert_eq!(
+            AutoSaveScreenshotHook::on_exit(&mut controller, false),
+            AutoSaveScreenshotAction::TriggerAutoSave
+        );
+        assert_eq!(
+            AutoSaveScreenshotHook::on_exit(&mut controller, true),
+            AutoSaveScreenshotAction::None
+        );
+    }
+
+    #[test]
+    fn controller_studio_commands_roundtrip_and_persist_to_input_toml() {
+        use crate::gamepad::InteractiveRemapCapture;
+        use crate::input_map::N64Button;
+        use fn64_ui::couch::{ControllerPreset, CouchCommand};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = InputConfig::load_in(Some(dir.path()));
+        let mut gamepads = Gamepads::new();
+        let mut remap = InteractiveRemapCapture::new();
+        let now = Instant::now();
+
+        // 1. Apply ClassicSixButton preset via window.rs handler -> persists.
+        assert_eq!(
+            apply_controller_studio_command(
+                &CouchCommand::SelectControllerPreset(ControllerPreset::ClassicSixButton),
+                &mut cfg,
+                &mut gamepads,
+                &mut remap,
+                true,
+                now,
+            ),
+            None
+        );
+        assert_eq!(
+            cfg.effective_controller_preset(),
+            ControllerPreset::ClassicSixButton
+        );
+
+        // 2. Interactive keyboard remap via BeginButtonRemap + RemapCaptureHook::on_key_press.
+        assert_eq!(
+            apply_controller_studio_command(
+                &CouchCommand::BeginButtonRemap(fn64_ui::N64Button::A),
+                &mut cfg,
+                &mut gamepads,
+                &mut remap,
+                false,
+                now,
+            ),
+            None
+        );
+        assert!(RemapCaptureHook::is_listening(&remap));
+        assert!(RemapCaptureHook::on_key_press(
+            &mut remap,
+            &mut cfg,
+            KeyCode::KeyV
+        ));
+        assert!(!RemapCaptureHook::is_listening(&remap));
+        assert_eq!(cfg.keyboard.get(&N64Button::A), Some(&KeyCode::KeyV));
+
+        // 3. Interactive gamepad remap binds Button::East (B) without cancelling.
+        assert_eq!(
+            apply_controller_studio_command(
+                &CouchCommand::BeginButtonRemap(fn64_ui::N64Button::Z),
+                &mut cfg,
+                &mut gamepads,
+                &mut remap,
+                true,
+                now,
+            ),
+            None
+        );
+        assert!(RemapCaptureHook::on_pad_press(
+            &mut remap,
+            &mut cfg,
+            gilrs::Button::East
+        ));
+        assert_eq!(cfg.gamepad.get(&N64Button::Z), Some(&gilrs::Button::East));
+
+        // 4. Deadzone and rumble toggle round-trip and apply live to Gamepads.
+        apply_controller_studio_command(
+            &CouchCommand::SetStickDeadzonePercent(21),
+            &mut cfg,
+            &mut gamepads,
+            &mut remap,
+            true,
+            now,
+        );
+        apply_controller_studio_command(
+            &CouchCommand::SetRumbleEnabled(false),
+            &mut cfg,
+            &mut gamepads,
+            &mut remap,
+            true,
+            now,
+        );
+        assert_eq!(cfg.effective_deadzone_percent(), 21);
+        assert!(!cfg.effective_rumble_enabled());
+        assert!(!gamepads.rumble_policy().enabled);
+
+        // 5. Reload from disk and verify every setting persisted cleanly.
+        let reloaded = InputConfig::load_in(Some(dir.path()));
+        assert_eq!(
+            reloaded.effective_controller_preset(),
+            ControllerPreset::ClassicSixButton
+        );
+        assert_eq!(reloaded.keyboard.get(&N64Button::A), Some(&KeyCode::KeyV));
+        assert_eq!(
+            reloaded.gamepad.get(&N64Button::Z),
+            Some(&gilrs::Button::East)
+        );
+        assert_eq!(reloaded.effective_deadzone_percent(), 21);
+        assert!(!reloaded.effective_rumble_enabled());
+    }
+
+    #[test]
+    fn auto_save_and_auto_load_are_suppressed_while_recording_handle_is_active() {
+        use crate::screenshot::AutoSaveScreenshotController;
+        use std::sync::Arc;
+
+        let live_recording = Arc::new(());
+        let weak_recording = Arc::downgrade(&live_recording);
+        let mut controller = AutoSaveScreenshotController::new(true);
+        let t0 = Instant::now();
+
+        // Anchor periodic scheduler offline with no recording active.
+        assert_eq!(auto_save_block_reason(false, false), None);
+        assert_eq!(
+            AutoSaveScreenshotHook::on_periodic_tick(&mut controller, t0, false),
+            AutoSaveScreenshotAction::None
+        );
+
+        // While the recording handle is alive, both periodic/exit auto-save and
+        // load-auto are blocked so active recordings are never ended early.
+        let recording_active = weak_recording.strong_count() != 0;
+        assert!(recording_active);
+        assert_eq!(
+            auto_save_block_reason(false, recording_active),
+            Some("Auto-save is disabled while recording.")
+        );
+        assert_eq!(
+            AutoSaveScreenshotHook::on_periodic_tick(
+                &mut controller,
+                t0 + crate::save_states::AUTO_SAVE_INTERVAL,
+                recording_active,
+            ),
+            AutoSaveScreenshotAction::None
+        );
+        assert_eq!(
+            AutoSaveScreenshotHook::on_exit(&mut controller, recording_active),
+            AutoSaveScreenshotAction::None
+        );
+
+        // Online matches continue to block even when recording is inactive.
+        assert_eq!(
+            auto_save_block_reason(true, false),
+            Some("Auto-save is disabled during online matches.")
+        );
+
+        // Once the recording finishes and drops its live handle, offline
+        // periodic and clean-exit auto-save resume cleanly.
+        drop(live_recording);
+        let recording_active = weak_recording.strong_count() != 0;
+        assert!(!recording_active);
+        assert_eq!(auto_save_block_reason(false, recording_active), None);
+        assert_eq!(
+            AutoSaveScreenshotHook::on_periodic_tick(
+                &mut controller,
+                t0 + crate::save_states::AUTO_SAVE_INTERVAL,
+                recording_active,
+            ),
+            AutoSaveScreenshotAction::TriggerAutoSave
+        );
+        assert_eq!(
+            AutoSaveScreenshotHook::on_exit(&mut controller, recording_active),
+            AutoSaveScreenshotAction::TriggerAutoSave
         );
     }
 }

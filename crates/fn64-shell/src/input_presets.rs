@@ -2,10 +2,9 @@
 //! `Modern Dual-Stick`, `Keyboard`) and ROM-hash-keyed per-game controller
 //! profile persistence.
 //!
-//! Applies layout presets cleanly to
-//! either the active per-game profile or global `InputConfig` without ever
-//! clobbering unrelated games' profiles, `screenshot_key`, `fast_forward_key`,
-//! or persistence authority.
+//! Applies controller layout presets cleanly to either the active per-game
+//! profile or global `InputConfig` without ever clobbering unrelated games'
+//! profiles, `screenshot_key`, `fast_forward_key`, or persistence authority.
 
 use std::collections::BTreeMap;
 

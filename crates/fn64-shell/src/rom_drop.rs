@@ -27,10 +27,10 @@ use fn64_net::room::{
     RoomStatus, RoomTarget,
 };
 use fn64_ui::couch::{
-    BuildCenterUi, BuildQueueRow, BuildTrialUi, ControllerFamily, ControllerPreset, CouchCommand,
-    CouchGame, CouchHomeSnapshot, CouchPort, CouchUi, FtueState, HomeTab, InputGlyphSet,
-    InvitePreflightUi, LivePadPreview, ModProfilePackageUi, ModProfilePreviewUi, PortOccupant,
-    PreflightCheckRow, PreflightCheckStatus, ThumbnailImage,
+    BuildCenterUi, BuildQueueRow, BuildTrialUi, ControllerFamily, CouchCommand, CouchGame,
+    CouchHomeSnapshot, CouchPort, CouchUi, FtueState, HomeTab, InvitePreflightUi, LivePadPreview,
+    ModProfilePackageUi, ModProfilePreviewUi, PortOccupant, PreflightCheckRow,
+    PreflightCheckStatus, ThumbnailImage,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -514,6 +514,7 @@ struct RomDropApp {
     confirmed_custom_relays: HashSet<String>,
     pending_custom_relay_confirmation: Option<String>,
     pad_preview_config: InputConfig,
+    input_device: crate::game::ActiveInputDeviceTracker,
     covers: HashMap<String, LocalCoverImage>,
     library_indexing: bool,
     /// Shallow folder/file signature from the last started index pass so
@@ -1066,6 +1067,22 @@ impl RomDropApp {
                     self.error = Some(format!("Cannot save auto-save preference: {error}"));
                 }
             }
+            CouchCommand::SelectControllerPreset(preset) => {
+                crate::input_presets::apply_controller_preset(&mut self.pad_preview_config, preset);
+                self.pad_preview_config.save();
+            }
+            CouchCommand::BeginStickCalibration => {
+                if !self.gamepads.sticks.begin_studio_sweep() {
+                    self.status = Some(
+                        "Connect a controller and center the stick to calibrate.".to_owned(),
+                    );
+                }
+            }
+            CouchCommand::ResetStickCalibration => {
+                self.gamepads
+                    .sticks
+                    .reset_active_device(&mut self.pad_preview_config);
+            }
             CouchCommand::OpenJoinModal => {
                 self.join_modal_open = true;
                 self.error = None;
@@ -1528,25 +1545,18 @@ impl RomDropApp {
         let (raw_stick_x, raw_stick_y) = self.gamepads.raw_stick();
         let (buttons_mask, n64_stick_x, n64_stick_y) =
             self.gamepads.resolve(&self.pad_preview_config);
-        let pad_connected = controller.is_some();
-        let pad_family = if pad_connected {
-            ControllerFamily::Generic
-        } else {
-            ControllerFamily::Unknown
-        };
-        let glyph_set = if pad_connected {
-            pad_family.glyph_set()
-        } else {
-            InputGlyphSet::KeyboardMouse
-        };
+        let detected_family = crate::gamepad::database::detect_p1_family(&self.gamepads);
+        self.input_device.sync_p1_family(detected_family);
+        let (pad_connected, pad_family) = resolve_home_pad_family(detected_family, controller.is_some());
+        let glyph_set = self.input_device.active_glyph_set();
         let pad_preview = LivePadPreview {
             device_name: controller.as_deref().unwrap_or("Keyboard"),
             family: pad_family,
             connected: pad_connected,
             preset: if pad_connected {
-                ControllerPreset::ModernDualStick
+                self.pad_preview_config.effective_controller_preset()
             } else {
-                ControllerPreset::Keyboard
+                crate::input_presets::preset_for_family(pad_family)
             },
             raw_stick_x,
             raw_stick_y,
@@ -1857,6 +1867,24 @@ impl ApplicationHandler<Wake> for RomDropApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match &event {
+            WindowEvent::KeyboardInput { event: key_ev, .. }
+                if key_ev.state == ElementState::Pressed =>
+            {
+                self.input_device.on_keyboard_or_pointer();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            }
+            | WindowEvent::MouseWheel { .. } => {
+                self.input_device.on_keyboard_or_pointer();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let _ = self.input_device.on_cursor_moved(position.x, position.y);
+            }
+            _ => {}
+        }
         match event {
             WindowEvent::CloseRequested => self.finish(event_loop, Outcome::Quit),
             WindowEvent::Resized(size) => {
@@ -1934,15 +1962,48 @@ impl ApplicationHandler<Wake> for RomDropApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.gamepads.poll();
+        let p1_family = crate::gamepad::database::detect_p1_family(&self.gamepads);
+        let prev_glyph = self.input_device.active_glyph_set();
+        self.input_device.sync_p1_family(p1_family);
+        let pad_press = self.gamepads.take_pressed();
+        let (raw_sx, raw_sy) = self.gamepads.raw_stick();
+        let stick_active = raw_sx.abs() > 0.20 || raw_sy.abs() > 0.20;
+        if pad_press.is_some() || stick_active {
+            self.input_device.on_gamepad_activity(p1_family);
+        }
+        if matches!(
+            self.gamepads.sticks.status(),
+            fn64_ui::StickCalibration::Measuring { ready: true }
+        ) {
+            self.gamepads
+                .sticks
+                .command(&fn64_ui::UiCommand::SaveStick, &mut self.pad_preview_config);
+        }
         let mut consumed = false;
         for event in self.gamepads.poll_ui_nav(Instant::now(), true) {
+            self.input_device.on_gamepad_activity(p1_family);
             consumed |= self.couch.handle_gamepad_nav(event);
         }
+        let glyph_changed = self.input_device.active_glyph_set() != prev_glyph;
+        let ftue_live = self.ftue_visible && (pad_press.is_some() || stick_active);
         let ticked = (self.waiting.as_mut()).is_some_and(|game| game.take_tick(Instant::now()));
-        if consumed || ticked {
+        if consumed || ticked || glyph_changed || ftue_live {
             self.request_redraw();
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + GAMEPAD_POLL));
+    }
+}
+
+/// Convert live `detect_p1_family(...)` into `(connected, ui_family)` for Home,
+/// FTUE, and Join Modal snapshots.
+fn resolve_home_pad_family(
+    detected: Option<crate::gamepad::database::ControllerFamily>,
+    has_active_controller_name: bool,
+) -> (bool, ControllerFamily) {
+    match detected {
+        Some(family) => (true, family.to_ui()),
+        None if has_active_controller_name => (true, ControllerFamily::Generic),
+        None => (false, ControllerFamily::Unknown),
     }
 }
 
@@ -2435,6 +2496,11 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
     let mut couch = CouchUi::new();
     couch.set_player_name(player_name.as_ref().map_or("", MemberName::as_str));
     couch.set_relay_url(&knobs.netplay_relay_url);
+    let mut gamepads = Gamepads::new();
+    let pad_preview_config = InputConfig::load_in(paths.config_dir());
+    gamepads.sticks.start(&pad_preview_config, true);
+    let mut input_device = crate::game::ActiveInputDeviceTracker::default();
+    input_device.sync_p1_family(crate::gamepad::database::detect_p1_family(&gamepads));
     let mut app = RomDropApp {
         native: native_builds(&paths, knobs, &proxy),
         indexer: LibraryIndexer::new(paths.clone()),
@@ -2451,13 +2517,14 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
         join_modal_open: false,
         confirmed_custom_relays: HashSet::new(),
         pending_custom_relay_confirmation: None,
-        pad_preview_config: InputConfig::default(),
+        pad_preview_config,
+        input_device,
         covers: HashMap::new(),
         library_indexing: false,
         last_index_signature: Vec::new(),
         status: None,
         picking: false,
-        gamepads: Gamepads::new(),
+        gamepads,
         window: None,
         presenter: None,
         vetting: None,
@@ -2912,5 +2979,43 @@ mod tests {
             !accept_preflight_completion(3, 3, false),
             "completion arriving after Dismiss must not reopen the preflight panel"
         );
+    }
+
+    #[test]
+    fn home_pad_family_and_input_tracker_drive_dynamic_glyph_sets() {
+        use crate::gamepad::database::ControllerFamily as DbFamily;
+        use fn64_ui::couch::InputGlyphSet;
+
+        assert_eq!(
+            resolve_home_pad_family(Some(DbFamily::ClassicSixButton), true),
+            (true, ControllerFamily::ClassicSixButton)
+        );
+        assert_eq!(
+            resolve_home_pad_family(Some(DbFamily::ShapeButtons), true),
+            (true, ControllerFamily::ShapeButtons)
+        );
+        assert_eq!(
+            resolve_home_pad_family(Some(DbFamily::StandardAbxy), true),
+            (true, ControllerFamily::StandardAbxy)
+        );
+        assert_eq!(
+            resolve_home_pad_family(Some(DbFamily::DualStickInvertedAbxy), true),
+            (true, ControllerFamily::InvertedAbxy)
+        );
+        assert_eq!(
+            resolve_home_pad_family(None, false),
+            (false, ControllerFamily::Unknown)
+        );
+
+        let mut tracker = crate::game::ActiveInputDeviceTracker::default();
+        assert_eq!(tracker.active_glyph_set(), InputGlyphSet::KeyboardMouse);
+        tracker.on_gamepad_activity(Some(DbFamily::ShapeButtons));
+        assert_eq!(tracker.active_glyph_set(), InputGlyphSet::ShapeButtons);
+        tracker.on_keyboard_or_pointer();
+        assert_eq!(tracker.active_glyph_set(), InputGlyphSet::KeyboardMouse);
+        tracker.on_gamepad_activity(Some(DbFamily::ClassicSixButton));
+        assert_eq!(tracker.active_glyph_set(), InputGlyphSet::ClassicSixButton);
+        tracker.sync_p1_family(None);
+        assert_eq!(tracker.active_glyph_set(), InputGlyphSet::KeyboardMouse);
     }
 }

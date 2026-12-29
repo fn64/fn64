@@ -160,7 +160,7 @@ struct ActiveRemap {
     deadline: Instant,
 }
 
-/// Interactive button remapper matching `window::RemapCaptureHook`
+/// Interactive button remapper matching `window::RemapCaptureHook`'s
 /// surface (`is_listening`, `on_key_press`, `on_pad_press`, `poll`).
 ///
 /// Cancel contract:

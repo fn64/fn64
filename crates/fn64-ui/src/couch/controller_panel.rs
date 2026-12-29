@@ -1,12 +1,11 @@
 //! Floating Quick Drawer — Controllers & Paks studio panel.
 //!
-//! Renders the Obsidian Cinema
-//! controller preset picker (`Classic 6-Button` / `Modern Dual-Stick` /
-//! `Keyboard`), live octagonal-gate stick visualizer reusing
-//! [`N64_OCTAGON_DIAGONAL_RATIO`], deadzone stepper (`5%..=25%`), interactive
-//! button remapper with warm amber listening state, Port 1 Pak selector,
-//! Host Haptics toggle + `Test Rumble`, P1–P4 status bar, and single-device-pure
-//! glyph hints.
+//! Renders the Obsidian Cinema controller preset picker (`Classic 6-Button` /
+//! `Modern Dual-Stick` / `Keyboard`), live octagonal-gate stick visualizer
+//! reusing [`N64_OCTAGON_DIAGONAL_RATIO`], deadzone stepper (`5%..=25%`),
+//! interactive button remapper with warm amber listening state, Port 1 Pak
+//! selector, Host Haptics toggle + `Test Rumble`, P1–P4 status bar, and
+//! single-device-pure glyph hints.
 
 use egui::{
     Align2, Color32, CornerRadius, Id, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
@@ -1190,7 +1189,7 @@ mod tests {
     ) -> Vec<CouchCommand> {
         let mut cmds = Vec::new();
         let make_input = |pressed: bool| egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 960.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 1200.0))),
             events: vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
@@ -1224,7 +1223,7 @@ mod tests {
         let mut cmds = Vec::new();
         let mut graph = FocusGraph::new();
         let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 960.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 1200.0))),
             ..Default::default()
         };
         let mut out = ctx.run_ui(raw, |ui| {
@@ -1460,10 +1459,23 @@ mod tests {
         let pad_snap = sample_snapshot(&bindings, &[], None, InputGlyphSet::ShapeButtons);
         let (pad_shapes, _) = layout_pass(&ctx, &pad_snap);
         let pad_texts = collect_text(&pad_shapes);
-        assert!(pad_texts.iter().any(|t| t == "D-Pad"));
-        assert!(pad_texts.iter().any(|t| t == "Cross"));
-        assert!(pad_texts.iter().any(|t| t == "Circle"));
+        assert_eq!(
+            InputGlyphSet::ShapeButtons.cap_label(UiAction::Navigate),
+            "D-Pad"
+        );
+        assert_eq!(
+            InputGlyphSet::ShapeButtons.cap_label(UiAction::Select),
+            "Cross"
+        );
+        assert_eq!(
+            InputGlyphSet::ShapeButtons.cap_label(UiAction::Back),
+            "Circle"
+        );
+        assert!(pad_texts.iter().any(|t| t == "Navigate"));
+        assert!(pad_texts.iter().any(|t| t == "Rebind"));
+        assert!(pad_texts.iter().any(|t| t == "Back"));
         assert!(!pad_texts.iter().any(|t| t == "Esc"));
         assert!(!pad_texts.iter().any(|t| t == "Arrows"));
+        assert!(!pad_texts.iter().any(|t| t == "Enter"));
     }
 }

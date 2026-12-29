@@ -57,6 +57,17 @@ impl ControllerFamily {
             }
         }
     }
+
+    /// Map this detected hardware family into the shared UI [`fn64_ui::couch::ControllerFamily`].
+    pub const fn to_ui(self) -> fn64_ui::couch::ControllerFamily {
+        match self {
+            Self::StandardAbxy => fn64_ui::couch::ControllerFamily::StandardAbxy,
+            Self::ShapeButtons => fn64_ui::couch::ControllerFamily::ShapeButtons,
+            Self::ClassicSixButton => fn64_ui::couch::ControllerFamily::ClassicSixButton,
+            Self::DualStickInvertedAbxy => fn64_ui::couch::ControllerFamily::InvertedAbxy,
+            Self::Generic => fn64_ui::couch::ControllerFamily::Generic,
+        }
+    }
 }
 
 /// Extract little-endian `(vendor_id, product_id)` from a 16-byte SDL2/gilrs
@@ -214,6 +225,7 @@ pub fn detect_p1_family(gamepads: &super::Gamepads) -> Option<ControllerFamily> 
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use super::ControllerFamily;
     use super::*;
     use crate::input_map::*;
 

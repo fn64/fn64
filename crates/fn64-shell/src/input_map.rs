@@ -2494,7 +2494,7 @@ mod tests {
         assert!(reloaded.load_game_profile_for_rom(&rom_sha).is_some());
         assert!(reloaded.effective_rumble_enabled());
         assert!((reloaded.effective_rumble_intensity() - 0.4).abs() < 1e-6);
-        // The screenshot_key remains untouched.
+        // Rebindable screenshot_key remains untouched.
         assert_eq!(reloaded.effective_screenshot_key(), Some(KeyCode::F12));
     }
 }

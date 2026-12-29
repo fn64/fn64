@@ -424,8 +424,8 @@ impl Recording {
 
 fn stop_reason(command: &EmuCommand) -> Option<End> {
     Some(match command {
-        EmuCommand::SaveState { .. } => End::Save,
-        EmuCommand::LoadState { .. } => End::Load,
+        EmuCommand::SaveState { .. } | EmuCommand::SaveAuto { .. } => End::Save,
+        EmuCommand::LoadState { .. } | EmuCommand::LoadAuto { .. } => End::Load,
         EmuCommand::UndoLoad { .. } | EmuCommand::RedoLoad { .. } => End::Rewind,
         // The drawer changes presentation after the recorded native post-VI image.
         EmuCommand::Video(_) => return None,
