@@ -5901,10 +5901,15 @@ registered length. It is deliberately read-only: 13 of the sites want a
 property rather than on anything the type can check, so a `storage_mut` would
 have had to stay `unsafe` while looking safe (task 4.7).
 
-`scripts/lint-rdram-layout.py` sweeps production Rust for a hand-written
-`^2`/`^3`, raw indexed RDRAM write, or raw-pointer RDRAM write outside
-`rdram.rs`. Its self-test includes the former flat-big-endian framebuffer
-writer, so the regression shape is mechanically rejected before a live boot.
+Historical guest reads copy the aligned storage span for the requested
+epoch. The view over that copy starts at the aligned base, so the logical
+read uses the offset within its first word and the original byte count.
+
+`scripts/lint-rdram-layout.py` follows production modules from the configured
+crate roots across feature choices, excluding test-only items. It checks
+for manual address mapping and raw indexed or pointer writes outside
+`rdram.rs`. Its fixtures include the flat framebuffer write and a production
+write following an inline test module.
 
 ### `RdramAddr` newtype
 

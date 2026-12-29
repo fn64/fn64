@@ -160,6 +160,40 @@ fn two_command_end_moments_capture_a_then_b_from_one_physical_range() {
 }
 
 #[test]
+fn historical_subranges_preserve_word_offsets_and_share_only_within_an_epoch() {
+    const DATA: u32 = 0x280;
+    const BEFORE: [u8; 8] = *b"abcdefgh";
+    const AFTER: [u8; 8] = *b"12345678";
+    let mut storage = vec![0u8; 0x1000];
+    write_logical_bytes(&mut storage, DATA, &BEFORE);
+    let mut history = {
+        let mut machine = fn64_audio::rsp::runtime::RspMachine::new(&mut storage);
+        machine.write_cp0(8, 0x100);
+        machine.write_cp0(9, 0x108);
+        dma_write_eight(&mut machine, DATA, AFTER);
+        machine.write_cp0(9, 0x110);
+        machine.take_deferred_dpc_history()
+    };
+    let runs = coalesce_dp_submissions(history.take_submissions());
+    let boundaries = &runs[0].read_epoch_boundaries;
+    let layout = fn64_render::ir::PhysicalMemoryLayout::try_new(storage.len() as u32).unwrap();
+    let mut arena = TaskGuestReadCaptureArena::new(&storage, &history);
+    for start in 0..8 {
+        for end in start + 1..=8 {
+            let range = layout.range(DATA + start, DATA + end).unwrap();
+            let plan = command_moment_plan(layout, range, &[8, 16]);
+            let first = arena.capture(&plan, boundaries);
+            let second = arena.capture(&plan, boundaries);
+            for (index, expected) in [BEFORE, AFTER].iter().enumerate() {
+                let bytes = first.reads()[index].bytes();
+                assert_eq!(bytes, &expected[start as usize..end as usize]);
+                assert!(std::ptr::eq(bytes, second.reads()[index].bytes()));
+            }
+        }
+    }
+}
+
+#[test]
 fn sixteen_byte_command_straddling_two_ends_uses_the_later_epoch() {
     const COMMAND_START: u32 = 0x100;
     const DATA: u32 = 0x280;

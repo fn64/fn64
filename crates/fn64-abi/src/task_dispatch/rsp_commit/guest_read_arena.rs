@@ -206,18 +206,11 @@ fn read_historical_logical_bytes(
     history
         .copy_storage_at(epoch, final_storage, storage_start, &mut storage)
         .unwrap_or_else(|error| panic!("historical RSP guest read rejected: {error:?}"));
-    if storage_start == logical_start && storage_end == logical_end {
-        for word in storage.chunks_exact_mut(4) {
-            word.reverse();
-        }
-        return storage;
-    }
-    (logical_start..logical_end)
-        .map(|address| {
-            let storage_address = address ^ 3;
-            storage[storage_address - storage_start]
-        })
-        .collect()
+    // host-invariant: aligning down to a word leaves a relative offset of 0..=3.
+    let offset = u32::try_from(logical_start - storage_start)
+        .expect("historical read starts within the first storage word");
+    fn64_runtime::RdramView::from_storage(&storage)
+        .read_logical_bytes(fn64_runtime::RdramAddr::from_offset(offset), range.len())
 }
 
 /// Task-scoped immutable payload sharing for exact physical guest-read ranges.
