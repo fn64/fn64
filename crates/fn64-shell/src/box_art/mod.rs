@@ -11,6 +11,8 @@ use crate::profile_paths::ProfilePaths;
 
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 mod shelf;
+#[cfg(all(test, fn64_runtime_rom, not(fn64_game_linked)))]
+pub(crate) use shelf::RomArtKey;
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 pub use shelf::{
     clear_custom_cover, import_custom_cover, library_worker, load_cover_image, BoxArtSettings,

@@ -177,7 +177,26 @@ pub fn harvest_discovered_candidates_bounded(
 
     let mut prologue_claims = detect_prologues(&images);
     prologue_claims.extend(detect_argument_home_spill_leaves(&images));
-    let boot_entries = db.proven_hardware_function_entries(crate::banks::BOOT_BANK);
+    // Only ELF loaders replace the mapping base with an interior entry point.
+    let boot_entries: Vec<_> = db
+        .facts()
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::FunctionEntryClaim {
+                target,
+                detector: CandidateDetector::HardwareEntrypoint,
+                evidence: FunctionEntryEvidence::ElfEntrypoint { .. },
+                proposed_state: ProofState::Proven,
+            } if target.bank == crate::banks::BOOT_BANK
+                && db
+                    .conclusion(&function_entry_subject(target))
+                    .is_some_and(|entry| entry.state == ProofState::Proven) =>
+            {
+                Some(target.pc)
+            }
+            _ => None,
+        })
+        .collect();
     let ((jal_claims, indirect_facts), table_claims) = std::thread::scope(|scope| {
         let jal = scope.spawn(|| {
             detect_reachable_call_targets(
@@ -1238,6 +1257,48 @@ mod tests {
             | (29 << 21)
             | (u32::from(argument_index + 4) << 16)
             | (u32::from(argument_index) * 4)
+    }
+
+    #[test]
+    fn only_elf_entry_replaces_the_boot_mapping_harvest_root() {
+        let jalr_t9 = 0x0320_f809;
+        let rom = rom_with_words(&[jalr_t9, NOP, JR_RA, NOP]);
+        for evidence in [
+            FunctionEntryEvidence::RomHeaderEntrypoint,
+            FunctionEntryEvidence::DeterministicBootCaptureEntry {
+                physical_address: 0x408,
+            },
+            FunctionEntryEvidence::ElfEntrypoint { elf_offset: 0x1000 },
+        ] {
+            let mut db = mapped_db(&rom);
+            let target = BankAddr::new(crate::banks::BOOT_BANK, 0x8000_0408);
+            let claim = db.insert(Fact::FunctionEntryClaim {
+                target: target.clone(),
+                detector: CandidateDetector::HardwareEntrypoint,
+                evidence: evidence.clone(),
+                proposed_state: ProofState::Proven,
+            });
+            db.conclude(
+                function_entry_subject(&target),
+                ProofState::Proven,
+                vec![claim],
+                "test",
+            )
+            .unwrap();
+            harvest_discovered_candidates(&rom, &mut db).unwrap();
+            let found = db.facts().iter().any(|fact| {
+                matches!(
+                    fact,
+                    Fact::IndirectTransferAnalysis { site, via_call: true, .. }
+                        if site.pc == 0x8000_0400
+                )
+            });
+            assert_eq!(
+                found,
+                !matches!(evidence, FunctionEntryEvidence::ElfEntrypoint { .. }),
+                "{evidence:?}"
+            );
+        }
     }
 
     #[test]

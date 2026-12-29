@@ -2676,7 +2676,13 @@ fn quick_drawer_saves_a_clip_only_when_instant_replay_is_enabled() {
 #[test]
 fn quick_diagnostic_export_at_720p_preserves_footer_and_drawer() {
     use crate::model::DiagnosticStatus;
-    for input in ["mouse", "gamepad", "keyboard"] {
+    for (input, replay) in [
+        ("mouse", false),
+        ("gamepad", false),
+        ("keyboard", false),
+        ("gamepad", true),
+        ("keyboard", true),
+    ] {
         let mut ui = CouchUi::new();
         ui.set_drawer_open(false);
         ui.set_quick_drawer_open(true);
@@ -2685,6 +2691,7 @@ fn quick_diagnostic_export_at_720p_preserves_footer_and_drawer() {
             diagnostics: DiagnosticStatus::Ready,
             ..game()
         };
+        snapshot.visuals.instant_replay = replay;
         let frame = |ui: &mut CouchUi, snapshot: &GameSnapshot<'_>| {
             let mut result = ui.run_game((1280, 720), 1.0, snapshot);
             result.full_output.textures_delta.clear();
@@ -2699,8 +2706,11 @@ fn quick_diagnostic_export_at_720p_preserves_footer_and_drawer() {
             click(&mut ui, &layout, "Export Diagnostic Zip");
         } else {
             let pad = input == "gamepad";
-            assert!(ui.handle_nav_internal(GamepadNavEvent::Down, pad));
-            frame(&mut ui, &snapshot);
+            // From Resume, traverse Quit and the optional clip button.
+            for _ in 0..(2 + usize::from(replay)) {
+                assert!(ui.handle_nav_internal(GamepadNavEvent::Down, pad));
+                frame(&mut ui, &snapshot);
+            }
             assert!(ui.handle_nav_internal(GamepadNavEvent::Activate, pad));
         }
         assert_eq!(frame(&mut ui, &snapshot).commands, [CouchCommand::ExportDiagnosticZip], "{input}");

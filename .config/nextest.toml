@@ -25,22 +25,26 @@ final-status-level = "fail"
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 # Lavapipe gives each test process its own shader compiler and worker pool.
-# Share one slot for the heavy replay and motion paths on portable Linux.
-[test-groups.lavapipe]
+# Concurrent Metal motion fixtures can also miss the 250 ms worker wait.
+[test-groups.gpu]
 max-threads = 1
 
 [[profile.ci.overrides]]
 platform = 'cfg(target_os = "linux")'
 filter = '''
-  (package(=fn64-render-wgpu) & (
+  package(=fn64-render-wgpu) & (
       test(/^production::tests::(host_replay|motion::host_gpu_motion_tests)::/)
     | test(/^production::tests::widescreen::(true_widescreen_gpu|widescreen_with_motion_capture)/)
     | test(required_host_alternating_replay_matches_full_at_every_publication)
     | test(generated_depth_sequences_match_the_reference)
-  ))
-  | (package(=fn64-shell) & test(/::motion_qualification::tests::(ordinary_snap_on_enqueue_failure|real_hle_guest_run|motion_qualification_isolation_gate)/))
+  )
 '''
-test-group = "lavapipe"
+test-group = "gpu"
+
+[[profile.ci.overrides]]
+platform = 'cfg(any(target_os = "linux", target_os = "macos"))'
+filter = 'package(=fn64-shell) & test(/::motion_qualification::tests::(ordinary_snap_on_enqueue_failure|real_hle_guest_run|motion_qualification_isolation_gate)/)'
+test-group = "gpu"
 
 # These comparisons create multiple independent devices in one test.
 [[profile.ci.overrides]]

@@ -203,6 +203,8 @@ Lanes: `render-wgpu` (4 shards, `host-gpu-tests` under Lavapipe on Linux and WAR
 The nextest `ci` profile has no retries. On Linux the heavy host replay, widescreen,
 motion and depth tests share one nextest slot per shard. Each Lavapipe process
 compiles shaders and runs its own worker pool even with `LP_NUM_THREADS=2`.
+On macOS the three GPU-backed motion qualification tests also share a slot
+to avoid competing for the 250 ms worker wait during Metal startup.
 Headless field and motion tests on CPU adapters use the renderer's bounded
 60-second poll budget. Live presentation deadlines stay unchanged.
 
