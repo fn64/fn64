@@ -118,6 +118,10 @@ pub fn build(cold: Option<ColdLookup>) {
     emit_app_title();
     // Declared so a clean `#[cfg(fn64_game_linked)]` doesn't warn as an
     // unexpected cfg under `-Wunexpected_cfgs` (Rust 1.80+ lint).
+    // The standalone manifests compile shared sources with a subset of these features.
+    println!(
+        r#"cargo:rustc-check-cfg=cfg(feature, values("play-recording", "runtime-rom", "rt64", "wasm-extensions"))"#
+    );
     println!("cargo:rustc-check-cfg=cfg(fn64_game_linked)");
     println!("cargo:rustc-check-cfg=cfg(fn64_runtime_rom)");
     println!("cargo:rustc-check-cfg=cfg(fn64_cpu_runtime)");

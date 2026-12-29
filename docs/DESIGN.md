@@ -3556,23 +3556,17 @@ manifest is the seam that keeps game-derived code out of the workspace; if
 you find yourself adding the emitted crate as a normal path dependency, that
 is the rule you are about to break.
 
-Because those standalone manifests compile the **same** `src/*.rs` sources as
-`crates/fn64-shell/Cargo.toml`, their dependencies must **mirror** it: the
-workspace manifest's dependency set is a SUBSET of the rs manifest's, entry by
-entry, and a shared pin (a plain version, or one the root inherits via
-`[workspace.dependencies]`) must be equal on both sides. That covers
-`[dependencies]` **and** every `[target.'cfg(...)'.dependencies]` table, each
-compared against the rs manifest's table for the same cfg key — a crate added
-only to a target-specific table breaks the rs lane identically. The rs manifest is a
-strict superset -- it adds the rs-lane-only `fn64-cpu-runtime`, `libc` and the
-`game-recompiled` bridge, and it may add `recomp-rs` features to shared
-entries. A dependency added to the workspace manifest alone does not fail
-`cargo test`; it fails only when someone next builds the rs lane, which is why
-`scripts/lint-rs-lane-manifest.py` (run in CI's docs job) asserts the mirror
-mechanically. That is not hypothetical: the `thiserror` conversion added
-`thiserror` and `serde_json` to the workspace manifest only, and
-`scripts/play-wm2000.sh` could not build the WM2000 play binary at all until
-they were mirrored across.
+Both standalone shell manifests compile the **same** `src/*.rs` sources as
+`crates/fn64-shell/Cargo.toml`. Required dependencies and shared version pins
+must match, including each target-specific table. A standalone manifest can
+add dependencies such as the `game-recompiled` bridge or enable additional
+dependency features. Optional workspace dependencies may be absent when
+the corresponding capability is unavailable. A selectable shared feature
+must still supply its dependency edges. For example, only the workspace
+exposes `wasm-extensions` and activates `fn64-extension-host`. The shared
+build script registers feature names for cfg checking without enabling them.
+The CI docs job runs `scripts/lint-rs-lane-manifest.py` because workspace
+tests alone cannot catch a missing standalone dependency.
 
 **Render backend — `FN64_RENDER=reference|rt64`** (feature `rt64`):
 `ReferenceBackend` is the pure-Rust, headless CI/seam-test backend and A/B

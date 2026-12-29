@@ -2,23 +2,19 @@
 //! network I/O, then load pixels on its image worker with `load_cover_image`.
 //! Only the configured index and its image URLs are requested. ROM identifiers
 //! are matched locally and never appended to requests.
-#![allow(dead_code)] // Entry points for the library and boot window.
 
+use super::*;
 use std::collections::HashSet;
-use std::fs;
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::Read;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use fn64_net::{https_get_bytes, validate_https_url, HttpGetError};
-use fn64_render_wgpu::texture_pack::{decode_png_strict, encode_rgba8_png, TexturePackError};
+use fn64_render_wgpu::texture_pack::decode_png_strict;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tempfile::NamedTempFile;
 
 use crate::game_identity::LocalCoverImage;
-use crate::profile_paths::ProfilePaths;
 use crate::save_preview::downscale_rgba_box;
 
 pub const DEFAULT_ART_MANIFEST_URL: &str = "https://fn64.app/art/index.json";
@@ -28,30 +24,6 @@ const REMOTE_EDGE: u32 = 640;
 const CUSTOM_EDGE: u32 = 1024;
 const INDEX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const TIMEOUT: Duration = Duration::from_secs(10);
-
-#[derive(Debug, thiserror::Error)]
-pub enum BoxArtError {
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error(transparent)]
-    Intake(#[from] fn64_rom_intake::RomIntakeError),
-    #[error(transparent)]
-    Http(#[from] HttpGetError),
-    #[error(transparent)]
-    Png(#[from] TexturePackError),
-    #[error("invalid art manifest: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("expected an art manifest v1 with valid ROM identifiers")]
-    InvalidManifest,
-    #[error("expected a lowercase SHA-256 digest")]
-    InvalidDigest,
-    #[error("file exceeds {0} bytes")]
-    TooLarge(usize),
-    #[error("cannot convert the selected cover to PNG")]
-    Conversion,
-    #[error("cover worker stopped")]
-    WorkerStopped,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -259,48 +231,6 @@ impl ArtManifest {
     }
 }
 
-fn cache_dir(paths: &ProfilePaths) -> PathBuf {
-    paths.roms_dir().with_file_name("cache")
-}
-
-struct CoverPaths {
-    custom: PathBuf,
-    cached: PathBuf,
-}
-
-impl CoverPaths {
-    fn new(paths: &ProfilePaths, sha256: &str) -> Result<Self, BoxArtError> {
-        if fn64_net::parse_hex::<32>(sha256).is_none()
-            || sha256.bytes().any(|b| b.is_ascii_uppercase())
-        {
-            return Err(BoxArtError::InvalidDigest);
-        }
-        let file = format!("{sha256}.png");
-        Ok(Self {
-            custom: paths.roms_dir().with_file_name("covers").join(&file),
-            cached: cache_dir(paths).join("covers").join(file),
-        })
-    }
-
-    fn local(&self, rom: &Path) -> Option<PathBuf> {
-        if self.custom.is_file() {
-            return Some(self.custom.clone());
-        }
-        sidecar(rom).or_else(|| self.cached.is_file().then(|| self.cached.clone()))
-    }
-}
-
-fn sidecar(rom: &Path) -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    let extensions = ["png", "jpg", "jpeg", "webp", "heic"];
-    #[cfg(not(target_os = "macos"))]
-    let extensions = ["png"];
-    extensions
-        .into_iter()
-        .map(|ext| rom.with_extension(ext))
-        .find(|path| path.is_file())
-}
-
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, BoxArtError> {
     let mut options = fs::File::options();
     options.read(true);
@@ -323,15 +253,6 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, BoxArtError> {
         return Err(BoxArtError::TooLarge(limit));
     }
     Ok(bytes)
-}
-
-fn staged_file(path: &Path, bytes: &[u8]) -> Result<NamedTempFile, BoxArtError> {
-    let dir = path.parent().expect("profile file has a parent");
-    fs::create_dir_all(dir)?;
-    let mut temp = NamedTempFile::new_in(dir)?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    Ok(temp)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), BoxArtError> {
@@ -445,61 +366,6 @@ pub fn clear_custom_cover(paths: &ProfilePaths, sha256: &str) -> Result<bool, Bo
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
-    }
-}
-
-/// The hash-only boot route can identify sidecars through the canonical ROM and
-/// the shelf index. For an unindexed external ROM, pass its path explicitly.
-pub fn save_boot_title_fallback(
-    paths: &ProfilePaths,
-    sha256: &str,
-    rgba_pixels: &[u8],
-    width: u32,
-    height: u32,
-) -> Result<bool, BoxArtError> {
-    let rom = paths.roms_dir().join(format!("{sha256}.z64"));
-    save_boot_title_fallback_for_rom(paths, sha256, &rom, rgba_pixels, width, height)
-}
-
-pub fn save_boot_title_fallback_for_rom(
-    paths: &ProfilePaths,
-    sha256: &str,
-    rom: &Path,
-    rgba_pixels: &[u8],
-    width: u32,
-    height: u32,
-) -> Result<bool, BoxArtError> {
-    let files = CoverPaths::new(paths, sha256)?;
-    if files.local(rom).is_some() {
-        return Ok(false);
-    }
-    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
-    {
-        let index = crate::rom_shelf::load_index(paths);
-        if index.custom_covers.get(sha256).is_some_and(|p| p.is_file())
-            || index
-                .entries
-                .iter()
-                .any(|(path, item)| item.sha256 == sha256 && sidecar(path).is_some())
-        {
-            return Ok(false);
-        }
-    }
-    let png = encode_rgba8_png(width, height, rgba_pixels)?;
-    let temp = staged_file(&files.cached, &png)?;
-    if files.custom.try_exists()? || sidecar(rom).is_some() {
-        return Ok(false);
-    }
-    publish_title(temp, &files.cached)
-}
-
-fn publish_title(temp: NamedTempFile, cached: &Path) -> Result<bool, BoxArtError> {
-    // A fetch can finish between the initial cache check and the completed
-    // PNG encode. Only the fetch may replace an existing file.
-    match temp.persist_noclobber(cached) {
-        Ok(_) => Ok(true),
-        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(e.error.into()),
     }
 }
 

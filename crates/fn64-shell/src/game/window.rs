@@ -275,7 +275,7 @@ pub(crate) fn should_toggle_quick_drawer_for_pad_press(
 
 /// Zero local pad input whenever either the legacy Settings overlay or the
 /// floating `F1` Quick Drawer is open so drawer navigation never leaks into gameplay.
-#[cfg(test)]
+#[cfg(all(test, unix, not(fn64_game_linked)))]
 fn gate_game_pad_input(
     overlay_open: bool,
     quick_drawer_open: bool,

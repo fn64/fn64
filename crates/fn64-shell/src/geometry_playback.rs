@@ -40,6 +40,7 @@ impl HdCoverageSnapshot {
         }
     }
 
+    #[cfg(any(fn64_game_linked, fn64_runtime_rom))]
     pub const fn as_ui(self) -> fn64_ui::couch::HdCoverageStats {
         fn64_ui::couch::HdCoverageStats {
             total_fields: self.total_fields,

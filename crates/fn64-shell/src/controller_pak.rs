@@ -361,15 +361,18 @@ impl ControllerPakFile {
     }
 
     /// See [`fn64_boot_harness::controller_pak_file::ControllerPakFile::folder`].
+    #[cfg(fn64_runtime_rom)]
     pub fn folder(&self) -> &PinnedDir {
         self.file.folder()
     }
 
     /// See [`fn64_boot_harness::controller_pak_file::ControllerPakFile::read_image`].
+    #[cfg(any(test, fn64_runtime_rom))]
     pub fn read_image(&self) -> io::Result<Option<Vec<u8>>> {
         self.file.read_image()
     }
 
+    #[cfg(any(test, fn64_runtime_rom))]
     pub fn write_image(&self, image: &[u8]) -> io::Result<()> {
         self.write_image_at(image, fn64_abi::emulated_now())
     }

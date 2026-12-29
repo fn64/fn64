@@ -3,8 +3,6 @@
 //! Pass the original launch paths to `load`, then use `active_paths` for the
 //! selected player's files. The registry never moves into a child profile.
 
-#![allow(dead_code)]
-
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
@@ -12,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fn64_net::room::MemberName;
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 use fn64_render_wgpu::texture_pack::{decode_png_strict, encode_rgba8_png, DecodedTexture};
-pub use fn64_ui::couch::profile_picker::{
-    Accent, BuiltInAvatar, ProfileAvatar, UserProfile, DEFAULT_PROFILE_ID,
-};
+#[cfg(test)]
+use fn64_ui::couch::profile_picker::BuiltInAvatar;
+pub use fn64_ui::couch::profile_picker::{Accent, ProfileAvatar, UserProfile, DEFAULT_PROFILE_ID};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -23,9 +22,12 @@ use crate::profile_paths::ProfilePaths;
 
 const REGISTRY: &str = "profiles.json";
 const ROOM_NAME: &str = "player-name.txt";
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 const AVATAR: &str = "avatar.png";
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_REGISTRY_BYTES: u64 = 1024 * 1024;
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 const EDGE: u32 = 256;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -213,21 +215,6 @@ impl UserProfileStore {
         Ok(store)
     }
 
-    pub fn profiles(&self) -> &[UserProfile] {
-        &self.registry.profiles
-    }
-
-    pub fn active_profile(&self) -> &UserProfile {
-        self.profiles()
-            .iter()
-            .find(|p| p.id == self.registry.active_id)
-            .expect("registry always contains the active profile")
-    }
-
-    pub fn room_name(&self) -> MemberName {
-        MemberName::new(&self.active_profile().name).expect("validated profile name")
-    }
-
     fn profile_root(&self, id: &str) -> io::Result<PathBuf> {
         self.registry.index(id)?;
         if id == DEFAULT_PROFILE_ID {
@@ -255,6 +242,24 @@ impl UserProfileStore {
     pub fn active_paths(&self) -> io::Result<ProfilePaths> {
         self.profile_paths(&self.registry.active_id)
     }
+}
+
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+impl UserProfileStore {
+    pub fn profiles(&self) -> &[UserProfile] {
+        &self.registry.profiles
+    }
+
+    pub fn active_profile(&self) -> &UserProfile {
+        self.profiles()
+            .iter()
+            .find(|p| p.id == self.registry.active_id)
+            .expect("registry always contains the active profile")
+    }
+
+    pub fn room_name(&self) -> MemberName {
+        MemberName::new(&self.active_profile().name).expect("validated profile name")
+    }
 
     // A second window can switch profiles between this window loading the
     // registry and deleting a player. Check the snapshot under the writer lock.
@@ -268,6 +273,7 @@ impl UserProfileStore {
         Ok(lock)
     }
 
+    #[cfg(test)]
     pub fn save(&self) -> io::Result<()> {
         let _lock = self.lock_current()?;
         self.registry
@@ -313,6 +319,7 @@ impl UserProfileStore {
         self.commit(next, None)
     }
 
+    #[cfg(test)]
     pub fn create_profile(&mut self, name: &str, avatar: ProfileAvatar) -> io::Result<String> {
         self.create_player(name, avatar, Accent::Gold, None)
     }
@@ -445,6 +452,7 @@ impl UserProfileStore {
         ))
     }
 
+    #[cfg(test)]
     pub fn import_custom_avatar(&mut self, id: &str, source: &Path) -> io::Result<()> {
         let index = self.registry.index(id)?;
         let image = decode_source(source, &self.root)?;
@@ -471,6 +479,7 @@ impl UserProfileStore {
         )))
     }
 
+    #[cfg(test)]
     pub fn clear_custom_avatar(
         &mut self,
         id: &str,
@@ -482,6 +491,7 @@ impl UserProfileStore {
     }
 }
 
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 fn decode_source(source: &Path, root: &Path) -> io::Result<DecodedTexture> {
     let bytes = read_bounded(source, MAX_IMAGE_BYTES)?;
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -527,6 +537,7 @@ fn decode_source(source: &Path, root: &Path) -> io::Result<DecodedTexture> {
     }
 }
 
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 fn square_avatar(image: &DecodedTexture) -> Vec<u8> {
     let (width, height) = (image.width(), image.height());
     let side = width.min(height);
@@ -874,6 +885,9 @@ mod tests {
         store.import_custom_avatar(&id, &source).unwrap();
         assert!(!dir.path().join(AVATAR).exists());
         let first = fs::read(&target).unwrap();
+        let (prepared, preview) = UserProfileStore::prepare_photo(&paths, &source).unwrap();
+        assert_eq!(prepared, first);
+        assert_eq!(preview.size, [256, 256]);
         let image = decode_png_strict(&first).unwrap();
         assert_eq!((image.width(), image.height()), (256, 256));
         assert!(image.rgba8().chunks_exact(4).all(|p| p == [150, 0, 0, 255]));

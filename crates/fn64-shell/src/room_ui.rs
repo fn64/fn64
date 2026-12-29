@@ -1629,6 +1629,20 @@ pub mod tests {
             .host_save_disclosure
             .contains("Controller Pak"));
 
+        let mut custom = clean_2p.clone();
+        custom.relay = RelayLatencyPreflight::UnconfirmedCustomRelay {
+            endpoint: "example.invalid".into(),
+        };
+        let report = evaluate_invite_preflight(&custom);
+        let relay = report.check(PreflightCheckKind::RelayLatency).unwrap();
+        assert_eq!(relay.kind.label(), "Relay & latency");
+        assert_eq!(relay.status, PreflightStatus::Warning);
+        custom.relay = RelayLatencyPreflight::InvalidUrl {
+            raw: "invalid".into(),
+            error: "missing scheme".into(),
+        };
+        assert!(!evaluate_invite_preflight(&custom).ready_to_join());
+
         // 2. 4-seat simultaneous mismatch matrix: build mismatch, wrong ROM revision,
         //    mismatched simulation settings, full 4 seats, host-save lock blocker,
         //    and relay outage -> EVERY failed check has ONE non-empty concrete remedy.

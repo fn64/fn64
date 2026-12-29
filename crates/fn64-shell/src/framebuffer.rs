@@ -846,7 +846,6 @@ pub fn is_uniform(region: &[u8]) -> bool {
 
 /// Whether every pixel of a decoded picture is the same. [`is_uniform`] is for
 /// the guest's own bytes: decoded black is `00 00 00 ff`.
-#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 pub fn is_flat(rgba: &[u8]) -> bool {
     let (pixels, _) = rgba.as_chunks::<4>();
     pixels.iter().all(|pixel| *pixel == pixels[0])
@@ -1790,7 +1789,6 @@ mod tests {
         assert!(!is_uniform(&[0, 0, 1, 0]));
     }
 
-    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
     #[test]
     fn a_flat_picture_has_one_colour_and_black_is_one() {
         let mut picture = vec![0x55; 320 * 240 * 4];

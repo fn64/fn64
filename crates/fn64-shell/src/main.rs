@@ -112,6 +112,7 @@ mod audio_underrun_seq;
 /// timeline, and the signed millisecond phase between two wall instants.
 #[allow(dead_code)]
 mod av_sync;
+#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
 mod box_art;
 /// fn64's ONE configuration surface: the clap CLI, `fn64.toml`, and the typed
 /// `Knobs` struct `main` resolves once and hands downstream. The only place in
@@ -219,6 +220,7 @@ mod profile_paths;
 /// heartbeat's distribution cannot supply.
 #[allow(dead_code)]
 mod pump_census;
+#[cfg(any(fn64_runtime_rom, test))]
 mod quick_launch;
 #[allow(dead_code)]
 mod relaunch;
@@ -956,6 +958,7 @@ mod game {
     #[cfg(all(test, not(fn64_game_linked)))]
     mod test_game;
     mod window;
+    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
     pub(crate) use window::ActiveInputDeviceTracker;
     #[cfg(fn64_game_linked)]
     mod wm2000_capture;
@@ -4275,12 +4278,11 @@ mod game {
                 self.last_resident_post_vi = None;
                 self.rgba_holds_a_frame = true;
             }
-            if !blank
-                && self.rgba_holds_a_frame
-                && self.boot_art.is_some()
-                && !framebuffer::is_flat(&self.rgba)
-            {
-                let rom = self.boot_art.take().unwrap();
+            if let Some(rom) = crate::box_art::take_boot_request(
+                &mut self.boot_art,
+                !blank && self.rgba_holds_a_frame,
+                &self.rgba,
+            ) {
                 let paths = self.effective_profile_paths.clone();
                 let sha = self.identity.id().to_owned();
                 let pixels = self.rgba.clone();
@@ -7301,6 +7303,57 @@ mod game {
         fn64_abi::recompiled::set_block_host_boundary_history_enabled(false);
         fn64_abi::recompiled::set_executable_mutation_journal_evidence_enabled(false);
     }
+
+    #[cfg(test)]
+    #[test]
+    fn mod_profile_excludes_early_app_identity_export_and_debug_flight_recorder() {
+        use clap::Parser as _;
+        let knobs = crate::cli::Knobs::resolve(
+            crate::cli::Cli::parse_from([
+                "fn64",
+                "--rom",
+                "/tmp/base.z64",
+                "--mod-profile",
+                "/tmp/profile.toml",
+                "--export-app-identity",
+                "/tmp/out.json",
+            ]),
+            None,
+            |_| None,
+        );
+        // Must trigger early launch-mode check BEFORE app_identity::export runs.
+        assert!(crate::should_check_launch_mode_early(&knobs));
+        assert_eq!(
+            knobs.check_launch_mode(),
+            Err(crate::cli::LaunchConflict::ModProfileWith(
+                "--export-app-identity"
+            ))
+        );
+
+        let mut debug_knobs = crate::cli::Knobs::default();
+        debug_knobs.debug.ui = true;
+        assert!(should_init_flight_recorder(&debug_knobs, false));
+        assert!(
+            !should_init_flight_recorder(&debug_knobs, true),
+            "profiled --debug-ui session must not initialize legacy flight recorder"
+        );
+        assert!(allows_debug_flight_command(
+            false,
+            &crate::overlay::DebugCommand::ExportBugReportBundle
+        ));
+        assert!(!allows_debug_flight_command(
+            true,
+            &crate::overlay::DebugCommand::ExportBugReportBundle
+        ));
+        assert!(!allows_debug_flight_command(
+            true,
+            &crate::overlay::DebugCommand::ToggleFlightRecording
+        ));
+        assert!(allows_debug_flight_command(
+            true,
+            &crate::overlay::DebugCommand::ToggleTextureDump
+        ));
+    }
 }
 
 #[cfg(all(test, fn64_cpu_runtime))]
@@ -7508,56 +7561,6 @@ mod cold_running_thread_tests {
             .expect("cold build expected verified running-thread global");
         assert_eq!(global.vram() & 0x1fff_ffff, RUNNING_THREAD_OFFSET);
         exercise_synthetic_boot_rs_session(Some(RUNNING_THREAD_OFFSET), CHILD_HANDLE_VRAM);
-    }
-
-    #[test]
-    fn mod_profile_excludes_early_app_identity_export_and_debug_flight_recorder() {
-        use clap::Parser as _;
-        let knobs = crate::cli::Knobs::resolve(
-            crate::cli::Cli::parse_from([
-                "fn64",
-                "--rom",
-                "/tmp/base.z64",
-                "--mod-profile",
-                "/tmp/profile.toml",
-                "--export-app-identity",
-                "/tmp/out.json",
-            ]),
-            None,
-            |_| None,
-        );
-        // Must trigger early launch-mode check BEFORE app_identity::export runs.
-        assert!(crate::should_check_launch_mode_early(&knobs));
-        assert_eq!(
-            knobs.check_launch_mode(),
-            Err(crate::cli::LaunchConflict::ModProfileWith(
-                "--export-app-identity"
-            ))
-        );
-
-        let mut debug_knobs = crate::cli::Knobs::default();
-        debug_knobs.debug.ui = true;
-        assert!(should_init_flight_recorder(&debug_knobs, false));
-        assert!(
-            !should_init_flight_recorder(&debug_knobs, true),
-            "profiled --debug-ui session must not initialize legacy flight recorder"
-        );
-        assert!(allows_debug_flight_command(
-            false,
-            &crate::overlay::DebugCommand::ExportBugReportBundle
-        ));
-        assert!(!allows_debug_flight_command(
-            true,
-            &crate::overlay::DebugCommand::ExportBugReportBundle
-        ));
-        assert!(!allows_debug_flight_command(
-            true,
-            &crate::overlay::DebugCommand::ToggleFlightRecording
-        ));
-        assert!(allows_debug_flight_command(
-            true,
-            &crate::overlay::DebugCommand::ToggleTextureDump
-        ));
     }
 
     #[test]

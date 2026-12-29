@@ -1,8 +1,7 @@
 //! Offline title boot on the emulation thread. Call `start` after installing the
-//! guest, then `on_vi_field` for each completed field. Check the warp and mute
+//! guest, then `LiveLaunch::field` for each completed field. Check the warp and mute
 //! flags at each pump, including pumps without video. The title is a heuristic.
 //! As for manual saves, the caller owns the game's save-state lock.
-#![allow(dead_code)]
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -142,6 +141,7 @@ impl QuickLaunchSession {
         matches!(self.phase(), QuickLaunchPhase::WarpingToTitle { .. })
     }
 
+    #[cfg(test)]
     pub fn should_mute_audio(&self) -> bool {
         self.should_turbo_warp()
     }
@@ -332,6 +332,7 @@ impl QuickLaunchStore {
     }
 }
 
+#[cfg(test)]
 pub fn clear_title_snapshot(paths: &ProfilePaths, rom_digest: [u8; 32]) -> io::Result<()> {
     QuickLaunchStore::new(paths, rom_digest).clear()
 }
@@ -493,6 +494,7 @@ mod live {
 
         /// A missing VI image still consumes a field of the warp budget. Read
         /// GPU pixels only when the field can contribute to the polling window.
+        #[cfg(test)]
         pub fn on_vi_field(
             &mut self,
             store: &QuickLaunchStore,

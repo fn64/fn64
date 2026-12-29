@@ -106,6 +106,10 @@ pub struct Notice {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BoardAvailability {
+    #[cfg_attr(
+        all(fn64_game_linked, not(test)),
+        expect(dead_code, reason = "only runtime sessions populate the shared board")
+    )]
     Available,
     Unavailable(String),
 }
@@ -126,6 +130,7 @@ pub struct BoardSlot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PendingSlotOp {
+    #[cfg(fn64_runtime_rom)]
     Saving,
     Loading,
 }
@@ -133,6 +138,7 @@ pub enum PendingSlotOp {
 impl PendingSlotOp {
     pub const fn status_label(self) -> &'static str {
         match self {
+            #[cfg(fn64_runtime_rom)]
             Self::Saving => "Saving…",
             Self::Loading => "Loading…",
         }
@@ -310,10 +316,12 @@ impl SaveStateBoard {
         board.snapshot.history_note = None;
     }
 
+    #[cfg(fn64_runtime_rom)]
     pub fn set_pending_slot(&self, pending: Option<(StateSlot, PendingSlotOp)>) {
         self.lock().snapshot.pending_slot = pending;
     }
 
+    #[cfg(fn64_runtime_rom)]
     pub fn set_undo_busy(&self, busy: bool) {
         if let Some(banner) = &mut self.lock().snapshot.undo_banner {
             banner.busy = busy;
@@ -368,6 +376,7 @@ impl SaveStateBoard {
         self.lock().snapshot.warnings.remove(&cause).is_some()
     }
 
+    #[cfg(any(test, fn64_runtime_rom))]
     pub fn has_warning(&self, cause: Warning) -> bool {
         self.lock().snapshot.warnings.contains_key(&cause)
     }

@@ -5515,10 +5515,11 @@ frame-rate = \"120hz\"
             serde_json::from_str(&build_info_json()).expect("valid JSON");
         assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
         assert!(parsed["engine_revision"].is_null() || parsed["engine_revision"].is_string());
-        assert!(
-            parsed["linked_title"].is_null(),
-            "content-free test build must report linked_title: null, got {parsed}"
-        );
+        if let Some(manifest) = &crate::title::LINKED_TITLE_MANIFEST {
+            assert_eq!(parsed["linked_title"], manifest.title);
+        } else {
+            assert!(parsed["linked_title"].is_null());
+        }
         let features = parsed["features"]
             .as_array()
             .expect("features must be a JSON array");

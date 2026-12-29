@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Link the standalone Rust shell with synthetic inputs, exercise child-7 running-thread publication, and verify refusals."""
 
-from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -12,6 +11,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+CARGO = ROOT / "scripts/cargo-slot.sh"
 SHELL = ROOT / "crates/fn64-shell"
 BASE = 0x80004000
 
@@ -194,9 +194,9 @@ functions = {funcs}
 """ for i, (offset, size, funcs) in enumerate(sections)))
 
 
-# Start the type-2 beam as in fn64-runtime device_b, with no active window.
+# As in fn64-runtime device_b, arm VI_INTR at half-line 2 before starting the beam.
 VI_FIELDS = [lui(8, 0xA440), addiu(9, 0, 525), sw(9, 0x18, 8),
-             addiu(9, 0, 3093), sw(9, 0x1C, 8), addiu(9, 0, 2), sw(9, 0, 8)]
+             addiu(9, 0, 3093), sw(9, 0x1C, 8), addiu(9, 0, 2), sw(9, 0x0C, 8), sw(9, 0, 8)]
 
 
 def fixture(root: Path, variant: str = "control") -> None:
@@ -374,104 +374,6 @@ def run(cmd, env, counts: Counts, failure: str | None = None, expect_test: bool 
         counts.tests += 1
 
 
-def write_dev_tempfile_stub(root: Path) -> None:
-    stub = root / "dev-tempfile"
-    (stub / "src").mkdir(parents=True, exist_ok=True)
-    (stub / "Cargo.toml").write_text(
-        '[package]\nname = "tempfile"\nversion = "3.0.0"\nedition = "2021"\n'
-    )
-    (stub / "src/lib.rs").write_text("""use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-pub struct TempDir(PathBuf);
-
-impl TempDir {
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl AsRef<Path> for TempDir {
-    fn as_ref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-pub fn tempdir() -> std::io::Result<TempDir> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let base = std::env::temp_dir();
-    let pid = std::process::id();
-    for _ in 0..256 {
-        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!("fn64-cold-test-{pid}-{seq}"));
-        match std::fs::create_dir(&dir) {
-            Ok(()) => return Ok(TempDir(dir)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "exhausted synthetic tempdir attempts",
-    ))
-}
-""")
-
-
-_BIN_TEST_LOCK_CACHE: str | None = None
-
-
-@contextmanager
-def bin_test_manifest(root: Path, env: dict[str, str]):
-    """Supply std-only dev-dependency `tempfile` when rs/Cargo.toml omits [dev-dependencies].
-
-    All `cargo build --locked`, `--test lookup`, and refusal checks run against
-    the verbatim `crates/fn64-shell/rs/Cargo.toml` and `Cargo.lock`. Compiling
-    `--bin fn64` under `cfg(test)` also compiles sibling `../src/*.rs` unit-test
-    modules that call `tempfile::tempdir()`; if `rs/Cargo.toml` does not declare
-    `[dev-dependencies]`, stage the local path stub for `--bin fn64` only, resolve
-    only the workspace path member offline once, run `cargo test --locked`, and
-    restore the verbatim manifest and lockfile immediately afterward.
-    """
-    global _BIN_TEST_LOCK_CACHE
-    orig_toml = (SHELL / "rs/Cargo.toml").read_text()
-    orig_lock = (SHELL / "rs/Cargo.lock").read_text()
-    if "[dev-dependencies]" in orig_toml:
-        yield
-        return
-    write_dev_tempfile_stub(root)
-    patched_toml = orig_toml + '\n[dev-dependencies]\ntempfile = { path = "dev-tempfile" }\n'
-    (root / "Cargo.toml").write_text(patched_toml)
-    if _BIN_TEST_LOCK_CACHE is None:
-        (root / "Cargo.lock").write_text(orig_lock)
-        res = subprocess.run(
-            ["cargo", "update", "--workspace", "--offline", "--manifest-path", str(root / "Cargo.toml")],
-            cwd=ROOT,
-            env=env,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        if res.returncode != 0:
-            (root / "Cargo.toml").write_text(orig_toml)
-            (root / "Cargo.lock").write_text(orig_lock)
-            raise RuntimeError(f"offline workspace lock update failed:\n{res.stdout}")
-        _BIN_TEST_LOCK_CACHE = (root / "Cargo.lock").read_text()
-    else:
-        (root / "Cargo.lock").write_text(_BIN_TEST_LOCK_CACHE)
-    try:
-        yield
-    finally:
-        (root / "Cargo.toml").write_text(orig_toml)
-        (root / "Cargo.lock").write_text(orig_lock)
-
-
 def write_lookup_test(root: Path, expected_global: str, full_child7: bool) -> None:
     extra = ""
     if full_child7:
@@ -517,38 +419,39 @@ def check(root: Path) -> None:
         for k, v in os.environ.items()
         if not k.startswith(("FN64_", "RECOMP_", "OOT_")) and k != "RECOMPILED_DIR"
     }
+    env.update({k: v for k, v in os.environ.items() if k.startswith(("FN64_BUILD_", "FN64_RUN_"))})
     env["CARGO_TARGET_DIR"] = str(ROOT / "target/cold-shell-test")
     emit = root / "recompiled"
     rom = root / "image.z64"
     driver = [
-        "cargo", "run", "-q", "--locked", "-p", "fn64-cpu-runtime-codegen",
+        CARGO, "run", "-q", "--locked", "-p", "fn64-cpu-runtime-codegen",
         "--bin", "recompile_rom", "--", "--config", root / "config.toml",
         "--rom", rom, "--out", emit,
     ]
     args = ["--locked", "--manifest-path", root / "Cargo.toml"]
-    assisted = ["cargo", "build", *args]
+    assisted = [CARGO, "build", *args]
     cold = [*assisted, "--features", "cold-host-lookup"]
     cold_clippy = [
-        "cargo", "clippy", *args, "--features", "cold-host-lookup", "--all-targets",
+        CARGO, "clippy", *args, "--features", "cold-host-lookup", "--all-targets",
         "--", "-D", "warnings", "-A", "clippy::all",
     ]
     assisted_clippy = [
-        "cargo", "clippy", *args, "--all-targets",
+        CARGO, "clippy", *args, "--all-targets",
         "--", "-D", "warnings", "-A", "clippy::all",
     ]
-    cold_lookup_test = ["cargo", "test", *args, "--features", "cold-host-lookup", "--test", "lookup"]
+    cold_lookup_test = [CARGO, "test", *args, "--features", "cold-host-lookup", "--test", "lookup"]
     cold_published_test = [
-        "cargo", "test", *args, "--features", "cold-host-lookup", "--bin", "fn64",
+        CARGO, "test", *args, "--features", "cold-host-lookup", "--bin", "fn64",
         "--", "--ignored", "--exact",
         "cold_running_thread_tests::cold_boot_rs_session_publishes_running_thread_before_first_child_resume",
     ]
     cold_sentinel_test = [
-        "cargo", "test", *args, "--features", "cold-host-lookup", "--bin", "fn64",
+        CARGO, "test", *args, "--features", "cold-host-lookup", "--bin", "fn64",
         "--", "--ignored", "--exact",
         "cold_running_thread_tests::boot_rs_session_without_verified_running_thread_global_preserves_sentinel",
     ]
     assisted_sentinel_test = [
-        "cargo", "test", *args, "--bin", "fn64",
+        CARGO, "test", *args, "--bin", "fn64",
         "--", "--ignored", "--exact",
         "cold_running_thread_tests::boot_rs_session_without_verified_running_thread_global_preserves_sentinel",
     ]
@@ -608,9 +511,11 @@ pub use exact_host_lookup as recompiled_or_host_lookup;
     run(cold, link, counts)
     write_lookup_test(root, "Some(0x8000_0180)", full_child7=True)
     run(cold_lookup_test, link, counts, expect_test=True)
-    with bin_test_manifest(root, env):
-        run(cold_clippy, link, counts)
-        run(cold_published_test, link, counts, expect_test=True)
+    run(cold_clippy, link, counts)
+    run([CARGO, "test", *args, "--features", "cold-host-lookup", "--bin", "fn64",
+         "--", "--exact", "box_art::tests::first_non_flat_picture_consumes_boot_request_once"],
+        link, counts, expect_test=True)
+    run(cold_published_test, link, counts, expect_test=True)
     counts.links += 1
     print("verified cold KSEG0 running-thread global (0x8000_0180) published before child 7 first resume", flush=True)
 
@@ -631,9 +536,11 @@ pub use exact_host_lookup as recompiled_or_host_lookup;
 """)
     assisted_child7_env = dict(link, RECOMP_RS_HOST_LOOKUP=str(assisted_child7))
     run(assisted, assisted_child7_env, counts)
-    with bin_test_manifest(root, env):
-        run(assisted_clippy, assisted_child7_env, counts)
-        run(assisted_sentinel_test, assisted_child7_env, counts, expect_test=True)
+    run(assisted_clippy, assisted_child7_env, counts)
+    run([CARGO, "test", *args, "--bin", "fn64", "--", "--exact",
+         "game::mod_profile_excludes_early_app_identity_export_and_debug_flight_recorder"],
+        assisted_child7_env, counts, expect_test=True)
+    run(assisted_sentinel_test, assisted_child7_env, counts, expect_test=True)
     counts.links += 1
     print("verified assisted child-7 control leaves running-thread global uninstalled (sentinel 0x1bad_cafe)", flush=True)
 
@@ -647,9 +554,8 @@ pub use exact_host_lookup as recompiled_or_host_lookup;
     run(cold, link, counts)
     write_lookup_test(root, "Some(0xa000_0180)", full_child7=True)
     run(cold_lookup_test, link, counts, expect_test=True)
-    with bin_test_manifest(root, env):
-        run(cold_clippy, link, counts)
-        run(cold_published_test, link, counts, expect_test=True)
+    run(cold_clippy, link, counts)
+    run(cold_published_test, link, counts, expect_test=True)
     counts.links += 1
     print("verified cold KSEG1 running-thread global (0xa000_0180) published before child 7 first resume", flush=True)
 
@@ -659,9 +565,8 @@ pub use exact_host_lookup as recompiled_or_host_lookup;
     run(cold, link, counts)
     write_lookup_test(root, "None", full_child7=True)
     run(cold_lookup_test, link, counts, expect_test=True)
-    with bin_test_manifest(root, env):
-        run(cold_clippy, link, counts)
-        run(cold_sentinel_test, link, counts, expect_test=True)
+    run(cold_clippy, link, counts)
+    run(cold_sentinel_test, link, counts, expect_test=True)
     counts.links += 1
     print("verified one-sided osGetThreadPri-only cold build emits None and preserves sentinel 0x1bad_cafe", flush=True)
 

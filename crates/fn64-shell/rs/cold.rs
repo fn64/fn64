@@ -102,20 +102,8 @@ pub fn generate(rom: &[u8], sha: &str, boot: &[u8], tv: &str) -> String {
         }
         other => panic!("cold shell: thread recognition failed: {other:?}"),
     });
-    let scan = recognize_dynamic_code_generation_host_bindings(&DynamicCodeGenerationImage {
-        va_start: base,
-        words: &words,
-        already_bound: &[],
-    })
-    .expect("cold shell: host recognition failed");
-    let has_get_thread_pri = scan
-        .bindings
-        .iter()
-        .any(|b| b.symbol == HostBindingSymbol::OsGetThreadPri);
-    let has_set_thread_pri = scan
-        .bindings
-        .iter()
-        .any(|b| b.symbol == HostBindingSymbol::OsSetThreadPri);
+    // The general scan can reject this same conflict. Report the two
+    // priority routines' addresses through the specific diagnostic first.
     let running_thread_global = match discover_guest_thread_globals(&words, base) {
         Ok(GuestThreadGlobals {
             running_thread_vram: vram,
@@ -135,10 +123,6 @@ pub fn generate(rom: &[u8], sha: &str, boot: &[u8], tv: &str) -> String {
         Err(HostBindingDiscoveryError::NonUniqueSemanticMatch { candidates, .. })
             if candidates.is_empty() =>
         {
-            assert!(
-                !(has_get_thread_pri && has_set_thread_pri),
-                "cold shell: thread-priority recognizers disagree"
-            );
             None
         }
         Err(HostBindingDiscoveryError::NonUniqueSemanticMatch { symbol, candidates }) => {
@@ -161,18 +145,31 @@ pub fn generate(rom: &[u8], sha: &str, boot: &[u8], tv: &str) -> String {
             panic!("cold shell: running-thread global discovery failed: {other:?}");
         }
     };
+    let scan = recognize_dynamic_code_generation_host_bindings(&DynamicCodeGenerationImage {
+        va_start: base,
+        words: &words,
+        already_bound: &[],
+    })
+    .expect("cold shell: host recognition failed");
+    let has_get_thread_pri = scan
+        .bindings
+        .iter()
+        .any(|b| b.symbol == HostBindingSymbol::OsGetThreadPri);
+    let has_set_thread_pri = scan
+        .bindings
+        .iter()
+        .any(|b| b.symbol == HostBindingSymbol::OsSetThreadPri);
+    assert_eq!(
+        running_thread_global.is_some(),
+        has_get_thread_pri && has_set_thread_pri,
+        "cold shell: thread-priority recognizers disagree"
+    );
     assert!(
         scan.ambiguities.is_empty() && scan.conflicts.is_empty(),
         "cold shell: ambiguous host evidence: {:?} {:?}",
         scan.ambiguities,
         scan.conflicts
     );
-    if running_thread_global.is_some() {
-        assert!(
-            has_get_thread_pri && has_set_thread_pri,
-            "cold shell: thread-priority recognizers disagree"
-        );
-    }
     assert!(
         scan.bindings
             .iter()

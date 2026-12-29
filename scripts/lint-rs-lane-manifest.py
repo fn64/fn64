@@ -16,7 +16,7 @@ build at all -- 63 errors -- until they were mirrored across.
 THE MIRROR RULE (docs/DESIGN.md, "standalone manifests carrying their own
 `[workspace]`"):
 
-  1. Every `[dependencies]` key of the workspace manifest MUST appear in the
+  1. Every required `[dependencies]` key of the workspace manifest must appear in the
      rs manifest. The workspace set is a SUBSET; the rs manifest is a strict
      superset, adding rs-lane-only entries (`fn64-cpu-runtime`, `libc`,
      `game-recompiled`). Extra rs entries are ALLOWED and not reported.
@@ -25,16 +25,14 @@ THE MIRROR RULE (docs/DESIGN.md, "standalone manifests carrying their own
      manifest's table for the SAME cfg key. A crate added only to a
      target-specific table breaks the rs lane identically, and pooling the
      cfgs would let a macOS-only entry be "satisfied" by a Windows-only one.
-     (`[build-dependencies]` and `[dev-dependencies]` are deliberately out of
-     scope: the rs manifest builds no tests, and both `cc = "1"` build tables
-     already match.)
+     Build and development dependencies are outside this comparison.
   2. For a shared entry, the VERSION REQUIREMENT must be equal. A workspace
      manifest entry written `foo.workspace = true` is resolved through the
      root `[workspace.dependencies]` first, because the rs manifest has no
      `[workspace.dependencies]` to inherit from and must spell the pin out.
-     An `optional = true` workspace entry is exempt: sources can only name it
-     behind a `cfg`, and the rs lane never enables the feature that turns it
-     on (`fn64-session`, which boots ROMs only when no game is linked).
+     A mirror may omit an optional dependency only when it does not
+     expose the corresponding feature. Shared features must activate the
+     same direct dependency edges, including forwarded dependency features.
   3. `path` dependencies are compared by their basename only: the two
      manifests sit at different depths, so `../fn64-abi` and `../../fn64-abi`
      are the SAME crate. Differing `features`/`default-features` on a shared
@@ -104,6 +102,46 @@ def show(p: Path) -> str:
         return str(p)
 
 
+def feature_edges(features: dict, name: str, *, omit: str | None = None) -> set[str]:
+    """Resolve local feature aliases without looping on cycles."""
+    pending = [name]
+    seen = set()
+    edges = set()
+    while pending:
+        feature = pending.pop()
+        if feature == omit or feature in seen:
+            continue
+        seen.add(feature)
+        for edge in features[feature]:
+            if edge in features:
+                pending.append(edge)
+            else:
+                edges.add(edge)
+    return edges
+
+
+def missing_edges(ws: dict, mirror: dict, dependencies: dict):
+    for name in sorted(ws.keys() & mirror.keys()):
+        enabled = feature_edges(mirror, name)
+        # Motion qualification only runs in unlinked builds. Its runtime
+        # boot prerequisite does not apply to the linked manifest.
+        linked_motion = name == "motion-qualification" and "runtime-rom" not in mirror
+        required = feature_edges(ws, name, omit="runtime-rom" if linked_motion else None)
+        for edge in sorted(required):
+            dep = edge.removeprefix("dep:").split("/")[0].rstrip("?")
+            spec = dependencies.get(dep)
+            if spec is None:
+                yield name, edge
+            elif "/" in edge:
+                if edge not in enabled:
+                    yield name, edge
+            elif isinstance(spec, dict) and spec.get("optional"):
+                if not {dep, f"dep:{dep}"} & enabled and not any(
+                    item.startswith(f"{dep}/") for item in enabled
+                ):
+                    yield name, edge
+
+
 def check(workspace_manifest: Path, rs_manifest: Path, root_manifest: Path):
     """Return a list of human-readable mirror violations."""
     for p in (workspace_manifest, rs_manifest, root_manifest):
@@ -115,7 +153,12 @@ def check(workspace_manifest: Path, rs_manifest: Path, root_manifest: Path):
     root = tomllib.loads(root_manifest.read_text())
     workspace_deps = root.get("workspace", {}).get("dependencies", {})
 
-    problems = []
+    problems = [
+        f"{show(rs_manifest)}: feature `{feature}` does not provide `{edge}`"
+        for feature, edge in missing_edges(
+            ws.get("features", {}), rs.get("features", {}), rs.get("dependencies", {})
+        )
+    ]
 
     # Every dependency table, not just [dependencies]. A crate added only to a
     # `[target.'cfg(...)'.dependencies]` table breaks the rs lane in exactly the
@@ -170,7 +213,23 @@ def self_test() -> int:
     import tempfile
 
     root_toml = '[workspace.dependencies]\nthiserror = "2"\n'
+    optional = '[dependencies]\nhost = { version = "1", optional = true }\n'
+    adapter = optional + '[features]\nadapter = ["dep:host"]\n'
     cases = [
+        ("unsupported feature omitted", adapter, "", 0),
+        ("empty feature without host", adapter, '[features]\nadapter = []\n', 1),
+        ("optional host not activated", adapter, optional + '[features]\nadapter = []\n', 1),
+        ("shared adapter", adapter, adapter, 0),
+        (
+            "linked motion still needs its own adapter",
+            adapter + 'runtime-rom = []\nmotion-qualification = ["runtime-rom", "adapter"]\n',
+            '[features]\nmotion-qualification = []\n',
+            1,
+        ),
+        ("lost indirect activation", adapter + 'bundle = ["adapter"]\n', '[features]\nbundle = []\n', 1),
+        ("unconditional host", adapter, '[dependencies]\nhost = "1"\n[features]\nadapter = []\n', 0),
+        ("alias activates host", adapter, optional + '[features]\nadapter = ["local"]\nlocal = ["dep:host"]\n', 0),
+        ("lost forwarded feature", optional + '[features]\nadapter = ["host/extra"]\n', adapter, 1),
         (
             "mirrored (superset rs) -> clean",
             '[dependencies]\nserde = "1"\nthiserror.workspace = true\n',
