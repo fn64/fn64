@@ -47,18 +47,24 @@ pub fn draw_with_focus(
     ui.add_space(10.0);
 
     // 1. Look Preset (3-up segmented; reuses CouchCommand::ApplyPreset).
+    // Gate Studio Monitor CRT on its live FeatureAvailability so an
+    // unavailable/locked CRT backend cannot emit ApplyPreset(Crt).
     section_header(ui, "LOOK PRESET");
     let active_preset = inferred_visual_preset(snapshot, &enh);
-    if let Some(preset) = fullwidth_segmented(
+    if let Some(preset) = fullwidth_segmented_gated(
         ui,
         "look-preset",
         active_preset,
         &[
-            (VisualPreset::Original, "Original"),
-            (VisualPreset::CrispHd, "Crisp HD"),
-            (VisualPreset::Crt, "Studio Monitor CRT"),
+            (VisualPreset::Original, "Original", true, None),
+            (VisualPreset::CrispHd, "Crisp HD", true, None),
+            (
+                VisualPreset::Crt,
+                "Studio Monitor CRT",
+                enh.studio_monitor_crt_availability.is_available(),
+                enh.studio_monitor_crt_availability.reason(),
+            ),
         ],
-        true,
         zone,
     ) {
         commands.push(CouchCommand::ApplyPreset(preset));
@@ -430,8 +436,23 @@ fn fullwidth_segmented<T: Copy + PartialEq>(
     enabled: bool,
     zone: &mut FocusZone,
 ) -> Option<T> {
+    let gated: Vec<(T, &str, bool, Option<&str>)> = choices
+        .iter()
+        .map(|&(value, label)| (value, label, enabled, None))
+        .collect();
+    fullwidth_segmented_gated(ui, id_salt, current, &gated, zone)
+}
+
+fn fullwidth_segmented_gated<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id_salt: &str,
+    current: T,
+    choices: &[(T, &str, bool, Option<&str>)],
+    zone: &mut FocusZone,
+) -> Option<T> {
     let mut picked = None;
-    let fill = if enabled { SURFACE_ELEVATED } else { SURFACE };
+    let any_enabled = choices.iter().any(|(_, _, en, _)| *en);
+    let fill = if any_enabled { SURFACE_ELEVATED } else { SURFACE };
     ui.push_id(("fn64-enh-seg", id_salt), |ui| {
         egui::Frame::new()
             .fill(fill)
@@ -445,16 +466,21 @@ fn fullwidth_segmented<T: Copy + PartialEq>(
                 let w = ((ui.available_width() - spacing * (count - 1.0)) / count).max(48.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing;
-                    for &(value, label) in choices {
+                    for &(value, label, opt_enabled, disabled_reason) in choices {
                         let active = value == current;
-                        let sense = if enabled {
+                        let sense = if opt_enabled {
                             Sense::CLICK | Sense::FOCUSABLE
                         } else {
                             Sense::hover()
                         };
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), sense);
-                        zone.register_enabled(resp.id, enabled);
-                        let seg_fill = if !enabled {
+                        let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), sense);
+                        if !opt_enabled {
+                            if let Some(reason) = disabled_reason {
+                                resp = resp.on_hover_text(reason);
+                            }
+                        }
+                        zone.register_enabled(resp.id, opt_enabled);
+                        let seg_fill = if !opt_enabled {
                             if active {
                                 SURFACE_ELEVATED
                             } else {
@@ -467,10 +493,10 @@ fn fullwidth_segmented<T: Copy + PartialEq>(
                         } else {
                             Color32::TRANSPARENT
                         };
-                        let seg_stroke = if enabled && resp.has_focus() {
+                        let seg_stroke = if opt_enabled && resp.has_focus() {
                             Stroke::new(1.5, FOCUS_RING)
                         } else if active {
-                            Stroke::new(1.0, if enabled { HAIRLINE_STRONG } else { HAIRLINE })
+                            Stroke::new(1.0, if opt_enabled { HAIRLINE_STRONG } else { HAIRLINE })
                         } else {
                             Stroke::NONE
                         };
@@ -481,7 +507,7 @@ fn fullwidth_segmented<T: Copy + PartialEq>(
                             seg_stroke,
                             StrokeKind::Inside,
                         );
-                        let text_color = if !enabled {
+                        let text_color = if !opt_enabled {
                             TEXT_MUTED
                         } else if active {
                             TEXT
@@ -499,7 +525,7 @@ fn fullwidth_segmented<T: Copy + PartialEq>(
                             },
                             text_color,
                         );
-                        let activated = enabled
+                        let activated = opt_enabled
                             && (resp.clicked()
                                 || (resp.has_focus()
                                     && ui.input(|i| {
@@ -576,8 +602,14 @@ fn enhancement_toggle_row(
     zone: &mut FocusZone,
 ) -> Option<bool> {
     let enabled = availability.is_available();
+    let locked = availability.is_locked_in_match();
     let mut toggled = None;
-    let effective_checked = enabled && checked;
+    // Only Unavailable forces the switch visual to OFF; LockedInMatch
+    // preserves the real checked state while staying non-interactive.
+    let effective_checked = match availability {
+        FeatureAvailability::Available | FeatureAvailability::LockedInMatch { .. } => checked,
+        FeatureAvailability::Unavailable { .. } => false,
+    };
 
     ui.push_id(("fn64-enh-toggle", id_salt), |ui| {
         ui.horizontal(|ui| {
@@ -591,7 +623,13 @@ fn enhancement_toggle_row(
                     ui.label(
                         RichText::new(title)
                             .font(ui_medium(13.0))
-                            .color(if enabled { TEXT } else { TEXT_MUTED }),
+                            .color(if enabled {
+                                TEXT
+                            } else if locked {
+                                TEXT_SECONDARY
+                            } else {
+                                TEXT_MUTED
+                            }),
                     );
                     if let Some(pill) = badge {
                         paint_pill_badge(ui, pill);
@@ -611,10 +649,24 @@ fn enhancement_toggle_row(
                 } else {
                     Sense::hover()
                 };
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), sense);
+                let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), sense);
+                if let Some(reason) = availability.reason() {
+                    resp = resp.on_hover_text(reason);
+                }
                 zone.register_enabled(resp.id, enabled);
 
-                let track_fill = if !enabled {
+                let track_fill = if locked {
+                    if effective_checked {
+                        Color32::from_rgba_unmultiplied(
+                            BUILDING.r(),
+                            BUILDING.g(),
+                            BUILDING.b(),
+                            95,
+                        )
+                    } else {
+                        SURFACE
+                    }
+                } else if !enabled {
                     SURFACE
                 } else if effective_checked {
                     if warm_accent {
@@ -627,6 +679,16 @@ fn enhancement_toggle_row(
                 };
                 let track_stroke = if enabled && resp.has_focus() {
                     Stroke::new(1.5, FOCUS_RING)
+                } else if locked {
+                    Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(
+                            BUILDING.r(),
+                            BUILDING.g(),
+                            BUILDING.b(),
+                            130,
+                        ),
+                    )
                 } else if enabled && resp.hovered() {
                     Stroke::new(1.0, HAIRLINE_STRONG)
                 } else {
@@ -644,7 +706,13 @@ fn enhancement_toggle_row(
                 } else {
                     rect.left() + 10.0
                 };
-                let knob_color = if !enabled {
+                let knob_color = if locked {
+                    if effective_checked {
+                        TEXT
+                    } else {
+                        TEXT_MUTED
+                    }
+                } else if !enabled {
                     TEXT_MUTED
                 } else if effective_checked {
                     CANVAS
@@ -860,17 +928,19 @@ mod tests {
         out
     }
 
+    struct PanelRun {
+        rendered: bool,
+        commands: Vec<CouchCommand>,
+        zone: FocusZone,
+        texts: Vec<(String, Pos2)>,
+        switches: Vec<Rect>,
+    }
+
     fn run_panel(
         ctx: &egui::Context,
         input: egui::RawInput,
         snapshot: &GameSnapshot<'_>,
-    ) -> (
-        bool,
-        Vec<CouchCommand>,
-        FocusZone,
-        Vec<(String, Pos2)>,
-        Vec<Rect>,
-    ) {
+    ) -> PanelRun {
         let mut rendered = false;
         let mut commands = Vec::new();
         let mut zone = FocusZone::new(FocusZoneId::ENHANCEMENTS);
@@ -883,7 +953,13 @@ mod tests {
         output.textures_delta.clear();
         let texts = collect_texts(&output.shapes);
         let switches = collect_switch_rects(&output.shapes);
-        (rendered, commands, zone, texts, switches)
+        PanelRun {
+            rendered,
+            commands,
+            zone,
+            texts,
+            switches,
+        }
     }
 
     fn collect_switch_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
@@ -947,8 +1023,7 @@ mod tests {
         snapshot: &GameSnapshot<'_>,
     ) -> Vec<CouchCommand> {
         let _ = run_panel(ctx, click_input(pos, true), snapshot);
-        let (_, cmds, _, _, _) = run_panel(ctx, click_input(pos, false), snapshot);
-        cmds
+        run_panel(ctx, click_input(pos, false), snapshot).commands
     }
 
     fn full_available_snapshot<'a>(modes: &'a [PresentModeOption]) -> GameSnapshot<'a> {
@@ -1030,7 +1105,13 @@ mod tests {
         out.textures_delta.clear();
         assert!(direct_rendered, "enhancements_panel::draw must return true");
 
-        let (rendered, _, zone, texts, switches) = run_panel(&ctx, base_input(), &snap);
+        let PanelRun {
+            rendered,
+            zone,
+            texts,
+            switches,
+            ..
+        } = run_panel(&ctx, base_input(), &snap);
         assert!(rendered);
         assert!(zone.has_enabled_controls());
 
@@ -1144,7 +1225,12 @@ mod tests {
             ..GameSnapshot::default()
         };
 
-        let (_, _, zone, texts, switches) = run_panel(&ctx, base_input(), &snap);
+        let PanelRun {
+            zone,
+            texts,
+            switches,
+            ..
+        } = run_panel(&ctx, base_input(), &snap);
         let has = |needle: &str| texts.iter().any(|(t, _)| t == needle);
         assert!(has(MATCH_LOCK_REASON));
         assert!(has("Anisotropic backend not wired"));
@@ -1153,6 +1239,19 @@ mod tests {
         assert!(has("Lighting backend not wired"));
         assert!(has("HUD upscale requires wgpu"));
         assert!(has("CRT filter unavailable"));
+
+        // Clicking the Look Preset Studio Monitor CRT segment when CRT is
+        // Unavailable MUST NOT emit ApplyPreset(VisualPreset::Crt).
+        let crt_preset_pos = texts
+            .iter()
+            .filter(|(t, _)| t == "Studio Monitor CRT")
+            .min_by(|a, b| a.1.y.total_cmp(&b.1.y))
+            .expect("Look Preset CRT segment")
+            .1;
+        assert!(
+            click_at(&ctx, crt_preset_pos, &snap).is_empty(),
+            "disabled Look Preset CRT segment must not emit ApplyPreset(Crt)"
+        );
 
         // Clicking locked widescreen or unavailable HUD upscale emits ZERO commands.
         let wide_pos = texts.iter().find(|(t, _)| t == "16:9 Wide").unwrap().1;
@@ -1186,6 +1285,89 @@ mod tests {
     }
 
     #[test]
+    fn locked_in_match_enabled_toggle_renders_checked_while_ignoring_clicks() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply_couch_theme(&ctx);
+
+        let snap = GameSnapshot {
+            game_title: Some("Cobalt Drift"),
+            in_match: true,
+            smooth_motion: Some(SmoothMotionState {
+                enabled: true,
+                active: true,
+                inactive_reason: None,
+                guest_frames: 60,
+                interpolated_subframes: 60,
+                distinct_scene_hz: Some(60),
+            }),
+            enhancements: Some(EnhancementsState {
+                smooth_motion_availability: FeatureAvailability::Available, // locked by in_match
+                ..EnhancementsState::default()
+            }),
+            ..GameSnapshot::default()
+        };
+
+        let mut zone = FocusZone::new(FocusZoneId::ENHANCEMENTS);
+        let mut cmds = Vec::new();
+        let mut output = ctx.run_ui(base_input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_max_width(400.0);
+                let _ = draw_with_focus(ui, &snap, &mut zone, &mut cmds);
+            });
+        });
+        output.textures_delta.clear();
+        let texts = collect_texts(&output.shapes);
+        let switches = collect_switch_rects(&output.shapes);
+
+        fn collect_knobs(shapes: &[egui::epaint::ClippedShape]) -> Vec<Pos2> {
+            fn visit(shape: &egui::Shape, out: &mut Vec<Pos2>) {
+                match shape {
+                    egui::Shape::Circle(c) if (c.radius - 6.5).abs() < 0.2 => out.push(c.center),
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            visit(s, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in shapes {
+                visit(&clipped.shape, &mut out);
+            }
+            out
+        }
+        let knobs = collect_knobs(&output.shapes);
+
+        let sm_row_y = texts
+            .iter()
+            .find(|(t, _)| t == "120 Hz Smooth 3D Motion")
+            .expect("Smooth 3D Motion row")
+            .1
+            .y;
+        let sm_switch = switches
+            .iter()
+            .min_by(|a, b| {
+                (a.center().y - sm_row_y)
+                    .abs()
+                    .total_cmp(&(b.center().y - sm_row_y).abs())
+            })
+            .expect("Smooth 3D Motion switch rect");
+        let sm_knob = knobs
+            .iter()
+            .copied()
+            .find(|k| sm_switch.contains(*k))
+            .expect("knob inside Smooth 3D Motion switch");
+        assert!(
+            sm_knob.x > sm_switch.center().x,
+            "LockedInMatch toggle with checked=true must render knob on the ON (right) side: knob={sm_knob:?}, switch={sm_switch:?}"
+        );
+
+        // Clicking the locked switch must emit zero commands.
+        assert!(click_at(&ctx, sm_switch.center(), &snap).is_empty());
+    }
+
+    #[test]
     fn none_enhancements_snapshot_fails_closed_for_all_gated_controls() {
         let ctx = egui::Context::default();
         super::super::theme::apply_couch_theme(&ctx);
@@ -1194,7 +1376,9 @@ mod tests {
             ..GameSnapshot::default()
         };
 
-        let (rendered, _, _, texts, _) = run_panel(&ctx, base_input(), &snap);
+        let PanelRun {
+            rendered, texts, ..
+        } = run_panel(&ctx, base_input(), &snap);
         assert!(rendered);
         assert!(texts.iter().any(|(t, _)| t == "Not available in this build"));
 

@@ -22,6 +22,7 @@
 //! `Result` the caller has to handle -- so a future edit cannot reintroduce a
 //! silent path without deleting a visible `eprintln!`.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -30,6 +31,18 @@ use winit::keyboard::KeyCode;
 
 use crate::input_map::InputConfig;
 use crate::save_states::AutoSaveScheduler;
+
+/// Maximum queued raw RGBA screenshot frames waiting for background PNG
+/// encoding so rapid presses never accumulate unbounded frame buffers.
+const SCREENSHOT_QUEUE_CAPACITY: usize = 2;
+
+/// Bounded wait during [`AutoSaveScreenshotController`] drop so clean exit
+/// never hangs indefinitely on slow disk I/O.
+const SCREENSHOT_DROP_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Loud toast shown when the bounded screenshot queue is saturated.
+#[allow(dead_code)]
+pub const SCREENSHOT_BUSY_TOAST: &str = "Screenshot busy — wait a moment";
 
 /// Action returned by [`AutoSaveScreenshotHook`] to the window loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,14 +107,17 @@ struct CaptureJob {
 ///   never stolen).
 /// - Offline periodic (5 min) and clean-exit auto-save scheduling via
 ///   [`AutoSaveScheduler`].
-/// - Non-blocking background lossless PNG encoding that never stalls frame
-///   pacing and emits [`ScreenshotToast`] payloads (`"Screenshot saved · <name>.png"`).
+/// - Bounded, non-blocking background lossless PNG encoding that never stalls
+///   frame pacing and emits [`ScreenshotToast`] payloads
+///   (`"Screenshot saved · <name>.png"`).
 #[allow(dead_code)]
 pub struct AutoSaveScreenshotController {
     auto_save: AutoSaveScheduler,
     screenshotter: Screenshotter,
-    job_tx: Option<mpsc::Sender<CaptureJob>>,
+    job_tx: Option<mpsc::SyncSender<CaptureJob>>,
     toast_rx: Option<mpsc::Receiver<ScreenshotToast>>,
+    done_rx: Option<mpsc::Receiver<()>>,
+    pending_toasts: VecDeque<ScreenshotToast>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -119,6 +135,8 @@ impl AutoSaveScreenshotController {
             screenshotter: Screenshotter::new(),
             job_tx: None,
             toast_rx: None,
+            done_rx: None,
+            pending_toasts: VecDeque::new(),
             worker: None,
         }
     }
@@ -140,14 +158,15 @@ impl AutoSaveScreenshotController {
         self.auto_save.record_saved(now);
     }
 
-    fn ensure_worker(&mut self) {
+    fn ensure_worker(&mut self) -> bool {
         if self.job_tx.is_some() {
-            return;
+            return true;
         }
-        let (job_tx, job_rx) = mpsc::channel::<CaptureJob>();
+        let (job_tx, job_rx) = mpsc::sync_channel::<CaptureJob>(SCREENSHOT_QUEUE_CAPACITY);
         let (toast_tx, toast_rx) = mpsc::channel::<ScreenshotToast>();
-        let handle = std::thread::Builder::new()
-            .name("fn64-screenshot-png".into())
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        match std::thread::Builder::new()
+            .name("fn64-screenshot".into())
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
                     let toast = match capture(
@@ -184,11 +203,26 @@ impl AutoSaveScreenshotController {
                         break;
                     }
                 }
-            })
-            .expect("spawn screenshot encoder worker");
-        self.job_tx = Some(job_tx);
-        self.toast_rx = Some(toast_rx);
-        self.worker = Some(handle);
+                let _ = done_tx.try_send(());
+            }) {
+            Ok(handle) => {
+                self.job_tx = Some(job_tx);
+                self.toast_rx = Some(toast_rx);
+                self.done_rx = Some(done_rx);
+                self.worker = Some(handle);
+                true
+            }
+            Err(err) => {
+                eprintln!("[fn64-shell] failed to spawn screenshot encoder worker: {err}");
+                self.pending_toasts.push_back(ScreenshotToast {
+                    text: format!("Screenshot failed · could not start encoder ({err})"),
+                    failed: true,
+                    path: None,
+                    file_name: None,
+                });
+                false
+            }
+        }
     }
 
     /// Hand off `rgba` to the background lossless PNG encoder without stalling
@@ -206,7 +240,8 @@ impl AutoSaveScreenshotController {
         name
     }
 
-    /// Hand off `rgba` under an explicit filename to the background PNG worker.
+    /// Hand off `rgba` under an explicit filename to the bounded background PNG
+    /// worker. Emits a loud toast on backpressure (`Full`) or worker disconnect.
     pub fn enqueue_capture_named(
         &mut self,
         dir: PathBuf,
@@ -216,35 +251,85 @@ impl AutoSaveScreenshotController {
         rgba: Vec<u8>,
         has_frame: bool,
     ) {
-        self.ensure_worker();
-        if let Some(tx) = &self.job_tx {
-            let _ = tx.send(CaptureJob {
-                dir,
-                file_name,
-                width,
-                height,
-                rgba,
-                has_frame,
-            });
+        if !self.ensure_worker() {
+            return;
+        }
+        let Some(tx) = &self.job_tx else {
+            return;
+        };
+        match tx.try_send(CaptureJob {
+            dir,
+            file_name,
+            width,
+            height,
+            rgba,
+            has_frame,
+        }) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                eprintln!("[fn64-shell] screenshot queue full; dropping capture request");
+                self.pending_toasts.push_back(ScreenshotToast {
+                    text: SCREENSHOT_BUSY_TOAST.to_owned(),
+                    failed: true,
+                    path: None,
+                    file_name: None,
+                });
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                eprintln!("[fn64-shell] screenshot encoder worker stopped unexpectedly");
+                self.job_tx = None;
+                self.pending_toasts.push_back(ScreenshotToast {
+                    text: "Screenshot failed · encoder worker stopped".to_owned(),
+                    failed: true,
+                    path: None,
+                    file_name: None,
+                });
+            }
         }
     }
 
     /// Drain one completed screenshot toast without blocking.
     pub fn poll_toast(&mut self) -> Option<ScreenshotToast> {
+        if let Some(local) = self.pending_toasts.pop_front() {
+            return Some(local);
+        }
         self.toast_rx.as_ref()?.try_recv().ok()
     }
 
     /// Wait up to `timeout` for the next completed screenshot toast.
     #[cfg(test)]
     pub fn wait_toast(&mut self, timeout: Duration) -> Option<ScreenshotToast> {
+        if let Some(local) = self.pending_toasts.pop_front() {
+            return Some(local);
+        }
         self.toast_rx.as_ref()?.recv_timeout(timeout).ok()
+    }
+
+    #[cfg(test)]
+    fn with_test_sender(job_tx: mpsc::SyncSender<CaptureJob>) -> Self {
+        Self {
+            auto_save: AutoSaveScheduler::new(true),
+            screenshotter: Screenshotter::new(),
+            job_tx: Some(job_tx),
+            toast_rx: None,
+            done_rx: None,
+            pending_toasts: VecDeque::new(),
+            worker: None,
+        }
     }
 }
 
 impl Drop for AutoSaveScreenshotController {
     fn drop(&mut self) {
         self.job_tx.take();
-        if let Some(worker) = self.worker.take() {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        let finished = self
+            .done_rx
+            .take()
+            .is_some_and(|rx| rx.recv_timeout(SCREENSHOT_DROP_TIMEOUT).is_ok());
+        if finished {
             let _ = worker.join();
         }
     }
@@ -850,5 +935,57 @@ mod tests {
             hook.on_periodic_tick(start + Duration::from_secs(900), false),
             AutoSaveScreenshotAction::None
         );
+    }
+
+    #[test]
+    fn bounded_queue_emits_busy_toast_when_full_and_failure_toast_when_disconnected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Saturate the capacity-2 bounded channel: 3rd enqueue must emit
+        //    the loud busy toast instead of blocking or queueing unboundedly.
+        let (tx, _rx) = mpsc::sync_channel::<CaptureJob>(SCREENSHOT_QUEUE_CAPACITY);
+        let mut controller = AutoSaveScreenshotController::with_test_sender(tx);
+        for idx in 0..SCREENSHOT_QUEUE_CAPACITY {
+            controller.enqueue_capture_named(
+                dir.path().to_path_buf(),
+                format!("shot-{idx}.png"),
+                2,
+                2,
+                vec![0; 16],
+                true,
+            );
+            assert!(controller.poll_toast().is_none());
+        }
+        controller.enqueue_capture_named(
+            dir.path().to_path_buf(),
+            "overflow.png".to_owned(),
+            2,
+            2,
+            vec![0; 16],
+            true,
+        );
+        let busy = controller.poll_toast().expect("backpressure busy toast");
+        assert!(busy.failed);
+        assert_eq!(busy.text, SCREENSHOT_BUSY_TOAST);
+        assert!(busy.path.is_none());
+
+        // 2. Disconnected worker receiver emits a loud failure toast.
+        let (dead_tx, dead_rx) = mpsc::sync_channel::<CaptureJob>(SCREENSHOT_QUEUE_CAPACITY);
+        drop(dead_rx);
+        let mut disconnected = AutoSaveScreenshotController::with_test_sender(dead_tx);
+        disconnected.enqueue_capture_named(
+            dir.path().to_path_buf(),
+            "after-disconnect.png".to_owned(),
+            2,
+            2,
+            vec![0; 16],
+            true,
+        );
+        let err = disconnected
+            .poll_toast()
+            .expect("disconnected worker failure toast");
+        assert!(err.failed);
+        assert!(err.text.contains("encoder worker stopped"), "got: {}", err.text);
+        assert!(err.path.is_none());
     }
 }

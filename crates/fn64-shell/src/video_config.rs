@@ -1049,26 +1049,19 @@ impl VideoConfig {
         const REQUIRES_WGPU: &str = "Requires the wgpu geometry renderer";
 
         let has_wgpu_geometry = self.geometry_control.is_some();
-        let active_camera = self
-            .rom_sha
-            .as_deref()
-            .and_then(|id| self.game_cameras.get(id).copied())
-            .unwrap_or(self.field_camera);
-        let widescreen_mode = match active_camera {
+        // Reflect the active session camera rather than saved per-game map so
+        // live session overrides are never hidden.
+        let widescreen_mode = match self.field_camera {
             CameraAspect::Original => WidescreenMode::Classic4x3,
             CameraAspect::Widescreen => WidescreenMode::Wide16x9,
             CameraAspect::Ultrawide => WidescreenMode::Ultra21x9,
         };
-        let widescreen = if !widescreen_profiled {
-            FeatureAvailability::Unavailable {
-                reason: "Requires a widescreen-profiled title",
-            }
-        } else if in_match {
-            FeatureAvailability::LockedInMatch {
-                reason: LOCKED_IN_MATCH,
-            }
-        } else {
-            FeatureAvailability::Available
+        // SetAspect on profiled titles currently only posts a notice rather
+        // than switching the live 3D camera; fail closed honestly until #1258
+        // wires the live runtime camera command in integration.
+        let _ = widescreen_profiled;
+        let widescreen = FeatureAvailability::Unavailable {
+            reason: "Widescreen 3D toggle pending backend wiring",
         };
 
         let hud_upscale_availability = if has_wgpu_geometry {
@@ -2444,7 +2437,13 @@ mod tests {
         );
 
         let wgpu_enh = video.enhancements_state_with_widescreen(true, false);
-        assert_eq!(wgpu_enh.widescreen, FeatureAvailability::Available);
+        // True Widescreen fails closed honestly until live camera command wiring lands.
+        assert_eq!(
+            wgpu_enh.widescreen,
+            FeatureAvailability::Unavailable {
+                reason: "Widescreen 3D toggle pending backend wiring",
+            }
+        );
         assert_eq!(wgpu_enh.widescreen_mode, WidescreenMode::Wide16x9);
         assert_eq!(
             wgpu_enh.hud_upscale_availability,
@@ -2466,10 +2465,10 @@ mod tests {
         assert!(wgpu_enh.float_precision_availability.is_unavailable());
         assert!(wgpu_enh.remaster_lighting_availability.is_unavailable());
 
-        // 3. During an online match, widescreen and smooth motion lock honestly
-        //    while CRT and HUD sprite filter remain Available.
+        // 3. During an online match, smooth motion locks honestly while CRT
+        //    and HUD sprite filter remain Available and widescreen stays Unavailable.
         let match_enh = video.enhancements_state_with_widescreen(true, true);
-        assert!(match_enh.widescreen.is_locked_in_match());
+        assert!(match_enh.widescreen.is_unavailable());
         assert!(match_enh.smooth_motion_availability.is_locked_in_match());
         assert!(match_enh.hud_upscale_availability.is_available());
         assert!(match_enh.studio_monitor_crt_availability.is_available());

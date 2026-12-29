@@ -1100,7 +1100,7 @@ fn draw_undo_banner(
                                 .stroke(Stroke::new(1.0, HAIRLINE)),
                             )
                             .on_hover_text(hover);
-                        if let Some(z) = zone.as_deref_mut() {
+                        if let Some(z) = zone {
                             z.register_enabled(button.id, !banner.busy);
                         }
                         if button.clicked() {
@@ -1279,7 +1279,7 @@ fn draw_slot_card(
                                     false,
                                     false,
                                     bindings,
-                                    zone.as_deref_mut(),
+                                    zone,
                                     commands,
                                 );
                             }
@@ -1355,7 +1355,7 @@ fn slot_actions_with_focus(
                 }
             })
             .inner;
-        if let Some(z) = zone.as_deref_mut() {
+        if let Some(z) = zone {
             z.register_enabled(load.id, can_load);
         }
         if load.on_hover_text(load_hotkey_tooltip(bindings)).clicked() {
@@ -1525,12 +1525,19 @@ mod tests {
         out
     }
 
+    struct ManagerRun {
+        commands: Vec<CouchCommand>,
+        zone: FocusZone,
+        texts: Vec<(String, Pos2)>,
+        switches: Vec<Rect>,
+    }
+
     fn run_manager(
         ctx: &egui::Context,
         input: egui::RawInput,
         snapshot: &GameSnapshot<'_>,
         state: &mut SaveCardsState,
-    ) -> (Vec<CouchCommand>, FocusZone, Vec<(String, Pos2)>, Vec<Rect>) {
+    ) -> ManagerRun {
         let mut commands = Vec::new();
         let mut zone = FocusZone::new(FocusZoneId::SAVES);
         let mut output = ctx.run_ui(input, |ui| {
@@ -1542,7 +1549,12 @@ mod tests {
         output.textures_delta.clear();
         let texts = collect_texts(&output.shapes);
         let switches = collect_switch_rects(&output.shapes);
-        (commands, zone, texts, switches)
+        ManagerRun {
+            commands,
+            zone,
+            texts,
+            switches,
+        }
     }
 
     #[test]
@@ -1601,11 +1613,15 @@ mod tests {
             ..GameSnapshot::default()
         };
 
-        let (_, zone, texts, switches) =
-            run_manager(&ctx, base_input(), &snapshot, &mut cards_state);
+        let ManagerRun {
+            zone,
+            texts,
+            switches,
+            ..
+        } = run_manager(&ctx, base_input(), &snapshot, &mut cards_state);
         assert_eq!(cards_state.texture_uploads(), 2, "auto-save + slot 1 uploaded once");
         // Second frame caches both textures with zero extra uploads.
-        let (_, _, _, _) = run_manager(&ctx, base_input(), &snapshot, &mut cards_state);
+        let _ = run_manager(&ctx, base_input(), &snapshot, &mut cards_state);
         assert_eq!(cards_state.texture_uploads(), 2);
 
         let has = |needle: &str| texts.iter().any(|(t, _)| t == needle);
@@ -1636,8 +1652,9 @@ mod tests {
         // Clicking "Load Auto-Save" emits CouchCommand::LoadAutoSave.
         let load_auto_pos = texts.iter().find(|(t, _)| t == "Load Auto-Save").unwrap().1;
         let _ = run_manager(&ctx, click_input(load_auto_pos, true), &snapshot, &mut cards_state);
-        let (cmds, _, _, _) =
-            run_manager(&ctx, click_input(load_auto_pos, false), &snapshot, &mut cards_state);
+        let cmds =
+            run_manager(&ctx, click_input(load_auto_pos, false), &snapshot, &mut cards_state)
+                .commands;
         assert_eq!(cmds, vec![CouchCommand::LoadAutoSave]);
 
         // Clicking the Auto-Save toggle emits CouchCommand::SetAutoSaveEnabled(false).
@@ -1657,15 +1674,15 @@ mod tests {
             .expect("painted auto-save toggle pill")
             .center();
         let _ = run_manager(&ctx, click_input(toggle_pos, true), &snapshot, &mut cards_state);
-        let (cmds, _, _, _) =
-            run_manager(&ctx, click_input(toggle_pos, false), &snapshot, &mut cards_state);
+        let cmds =
+            run_manager(&ctx, click_input(toggle_pos, false), &snapshot, &mut cards_state).commands;
         assert_eq!(cmds, vec![CouchCommand::SetAutoSaveEnabled(false)]);
 
         // Clicking Undo emits CouchCommand::UndoLoad.
         let undo_pos = texts.iter().find(|(t, _)| t == "Undo").unwrap().1;
         let _ = run_manager(&ctx, click_input(undo_pos, true), &snapshot, &mut cards_state);
-        let (cmds, _, _, _) =
-            run_manager(&ctx, click_input(undo_pos, false), &snapshot, &mut cards_state);
+        let cmds =
+            run_manager(&ctx, click_input(undo_pos, false), &snapshot, &mut cards_state).commands;
         assert_eq!(cmds, vec![CouchCommand::UndoLoad]);
     }
 
@@ -1695,8 +1712,9 @@ mod tests {
             ..GameSnapshot::default()
         };
 
-        let (_, _, texts, switches) =
-            run_manager(&ctx, base_input(), &snapshot, &mut cards_state);
+        let ManagerRun {
+            texts, switches, ..
+        } = run_manager(&ctx, base_input(), &snapshot, &mut cards_state);
         assert!(texts
             .iter()
             .any(|(t, _)| t == "Auto-save is disabled during online matches."));
@@ -1708,8 +1726,9 @@ mod tests {
         // Neither Load Auto-Save nor the toggle may emit commands during a match.
         let load_auto_pos = texts.iter().find(|(t, _)| t == "Load Auto-Save").unwrap().1;
         let _ = run_manager(&ctx, click_input(load_auto_pos, true), &snapshot, &mut cards_state);
-        let (cmds, _, _, _) =
-            run_manager(&ctx, click_input(load_auto_pos, false), &snapshot, &mut cards_state);
+        let cmds =
+            run_manager(&ctx, click_input(load_auto_pos, false), &snapshot, &mut cards_state)
+                .commands;
         assert!(cmds.is_empty());
 
         let toggle_row_y = texts
@@ -1728,8 +1747,8 @@ mod tests {
             .expect("painted disabled auto-save toggle pill")
             .center();
         let _ = run_manager(&ctx, click_input(toggle_pos, true), &snapshot, &mut cards_state);
-        let (cmds, _, _, _) =
-            run_manager(&ctx, click_input(toggle_pos, false), &snapshot, &mut cards_state);
+        let cmds =
+            run_manager(&ctx, click_input(toggle_pos, false), &snapshot, &mut cards_state).commands;
         assert!(cmds.is_empty());
     }
 }

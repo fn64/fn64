@@ -184,6 +184,7 @@ pub struct BoardSnapshot {
 struct BoardState {
     snapshot: BoardSnapshot,
     auto_save: Option<BoardSlot>,
+    auto_save_unavailable: Option<String>,
     auto_save_enabled: bool,
     pending_transition: bool,
     notices: VecDeque<Notice>,
@@ -194,6 +195,7 @@ impl Default for BoardState {
         Self {
             snapshot: BoardSnapshot::default(),
             auto_save: None,
+            auto_save_unavailable: None,
             auto_save_enabled: true,
             pending_transition: false,
             notices: VecDeque::new(),
@@ -239,6 +241,22 @@ impl SaveStateBoard {
     #[allow(dead_code)]
     pub fn set_auto_save(&self, slot: Option<BoardSlot>) {
         self.lock().auto_save = slot;
+    }
+
+    /// Honest unavailability reason when Auto-Save is refused (for example in
+    /// confined mod-profile directories or when no backing directory exists).
+    #[allow(dead_code)]
+    pub fn auto_save_unavailable_reason(&self) -> Option<String> {
+        self.lock().auto_save_unavailable.clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_auto_save_unavailable(&self, reason: Option<String>) {
+        let mut board = self.lock();
+        if reason.is_some() {
+            board.auto_save = None;
+        }
+        board.auto_save_unavailable = reason;
     }
 
     #[allow(dead_code)]
@@ -470,35 +488,51 @@ mod session {
     use std::io;
     use std::path::{Path, PathBuf};
     use std::rc::{Rc, Weak};
+    use std::sync::mpsc;
     use std::thread::JoinHandle;
+
+    /// Bounded wait for draining an in-flight background auto-save write on
+    /// clean exit or before a load so shutdown never hangs indefinitely.
+    const AUTO_SAVE_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+    const CONFINED_AUTO_SAVE_UNAVAILABLE: &str =
+        "Auto-save is unavailable in confined or unbacked save-state directories.";
 
     /// Dedicated atomic storage for `<states>/<rom-digest>/auto.fn64state`,
     /// completely isolated from manual `slot-{1..4}.fn64state`.
     #[derive(Clone, Debug)]
-    #[allow(dead_code)]
     pub struct AutoSaveSlot {
         rom_dir: PathBuf,
         rom_sha256: [u8; 32],
         policy: SaveStatePolicy,
     }
 
-    #[allow(dead_code)]
     impl AutoSaveSlot {
-        pub fn new(rom_dir: PathBuf, rom_sha256: [u8; 32], policy: SaveStatePolicy) -> Self {
-            Self {
+        /// Construct an unconfined auto-save slot if `rom_dir` is a non-empty
+        /// directory path (never falls back to `"."`).
+        pub fn try_new(
+            rom_dir: PathBuf,
+            rom_sha256: [u8; 32],
+            policy: SaveStatePolicy,
+        ) -> Option<Self> {
+            if rom_dir.as_os_str().is_empty() || rom_dir == Path::new(".") {
+                return None;
+            }
+            Some(Self {
                 rom_dir,
                 rom_sha256,
                 policy,
-            }
+            })
         }
 
-        pub fn from_slots(slots: &StateSlots) -> Self {
-            let rom_dir = slots
-                .undo_dir()
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."));
-            Self::new(rom_dir, slots.rom_sha256(), slots.policy().clone())
+        /// Derive an unconfined auto-save slot from `slots`. Returns `None`
+        /// (refusing plain path I/O) when `confined == true` or when no valid
+        /// parent directory exists.
+        pub fn from_slots(slots: &StateSlots, confined: bool) -> Option<Self> {
+            if confined {
+                return None;
+            }
+            let rom_dir = slots.undo_dir().parent()?.to_path_buf();
+            Self::try_new(rom_dir, slots.rom_sha256(), slots.policy().clone())
         }
 
         pub fn set_policy(&mut self, policy: SaveStatePolicy) {
@@ -528,8 +562,8 @@ mod session {
             decode_file_with_meta(self.rom_sha256, &bytes)
         }
 
-        /// Read card metadata + thumbnail for `auto.fn64state` without
-        /// decompressing RDRAM.
+        /// Read only the header and metadata (including embedded thumbnail) of
+        /// `auto.fn64state` without inflating the saved RDRAM payload.
         pub fn summary(&self) -> Option<BoardSlot> {
             let path = self.path();
             if !path.is_file() {
@@ -538,9 +572,8 @@ mod session {
             let live_rules = fn64_abi::memory_rules::active_simulation_rules_digest();
             match read_file_meta(self.rom_sha256, &path) {
                 Ok(meta) => {
-                    let bytes = std::fs::read(&path).ok()?;
-                    let loadable = decode_file_with_meta(self.rom_sha256, &bytes).is_ok()
-                        && validate_slot_meta_policy(&meta, live_rules, &self.policy).is_ok()
+                    let loadable = validate_slot_meta_policy(&meta, live_rules, &self.policy)
+                        .is_ok()
                         && validate_extension_checkpoint_policy(
                             meta.extension_checkpoint.as_ref(),
                             self.policy.extension_digest,
@@ -582,19 +615,33 @@ mod session {
     /// Fields between two looks at whether a loaded save reached its files.
     const STORED_CHECK_FIELDS: u32 = 60;
 
+    struct PendingAutoWrite {
+        board_slot: BoardSlot,
+        result_rx: mpsc::Receiver<Result<(), StateFileError>>,
+        handle: JoinHandle<()>,
+    }
+
     /// The emulation thread's half: it must own the running session.
     pub struct SaveStates {
         slots: StateSlots,
-        auto_save: AutoSaveSlot,
+        auto_save: Option<AutoSaveSlot>,
         undo: UndoRing,
         cartridge_save: PathBuf,
         controller_pak: Weak<ControllerPakFile>,
         board: SaveStateBoard,
-        /// Compression and the disk write of the last save.
+        /// Compression and the disk write of the last manual slot save.
         writer: Option<(StateSlot, BoardSlot, JoinHandle<Result<(), StateFileError>>)>,
+        /// Background compression and atomic disk write of the last auto-save.
+        auto_writer: Option<PendingAutoWrite>,
         fields_since_stored_check: u32,
         /// `None` only in tests, which open one folder several times.
         _lock: Option<StatesLock>,
+    }
+
+    impl Drop for SaveStates {
+        fn drop(&mut self) {
+            let _ = self.finish_auto_within(AUTO_SAVE_EXIT_TIMEOUT);
+        }
     }
 
     /// What the player reads when this copy may not write save states.
@@ -638,10 +685,7 @@ mod session {
             policy: SaveStatePolicy,
         ) -> Self {
             let slots = lock.slots().with_policy(policy);
-            Self {
-                _lock: Some(lock),
-                ..Self::new(slots, cartridge_save, controller_pak)
-            }
+            Self::new_inner(slots, cartridge_save, controller_pak, false, Some(lock))
         }
 
         /// Open confined mod-profile save states strictly through pinned
@@ -653,18 +697,32 @@ mod session {
             policy: SaveStatePolicy,
         ) -> Result<Self, StatesLockError> {
             let slots = lock.slots_confined()?.with_policy(policy);
-            Ok(Self {
-                _lock: Some(lock),
-                ..Self::new(slots, cartridge_save, controller_pak)
-            })
+            Ok(Self::new_inner(
+                slots,
+                cartridge_save,
+                controller_pak,
+                true,
+                Some(lock),
+            ))
         }
 
+        #[cfg(test)]
         fn new(
             slots: StateSlots,
             cartridge_save: PathBuf,
             controller_pak: Weak<ControllerPakFile>,
         ) -> Self {
-            let auto_save = AutoSaveSlot::from_slots(&slots);
+            Self::new_inner(slots, cartridge_save, controller_pak, false, None)
+        }
+
+        fn new_inner(
+            slots: StateSlots,
+            cartridge_save: PathBuf,
+            controller_pak: Weak<ControllerPakFile>,
+            confined: bool,
+            lock: Option<StatesLock>,
+        ) -> Self {
+            let auto_save = AutoSaveSlot::from_slots(&slots, confined);
             let undo = slots.open_undo_ring();
             let board = SaveStateBoard::default();
             let initial_slots = summaries_to_board_slots(slots.slot_summaries());
@@ -682,7 +740,12 @@ mod session {
                 }
             });
             board.set_available_slots(initial_slots, initial_banner, undo.len(), undo.redo_len());
-            board.set_auto_save(auto_save.summary());
+            if let Some(auto) = &auto_save {
+                board.set_auto_save_unavailable(None);
+                board.set_auto_save(auto.summary());
+            } else {
+                board.set_auto_save_unavailable(Some(CONFINED_AUTO_SAVE_UNAVAILABLE.to_owned()));
+            }
             board.set_history_note(other_versions_note(undo.other_versions()));
             Self {
                 slots,
@@ -692,8 +755,9 @@ mod session {
                 controller_pak,
                 board,
                 writer: None,
+                auto_writer: None,
                 fields_since_stored_check: 0,
-                _lock: None,
+                _lock: lock,
             }
         }
 
@@ -706,7 +770,9 @@ mod session {
         #[allow(dead_code)]
         pub fn set_policy(&mut self, policy: SaveStatePolicy) {
             self.slots.set_policy(policy.clone());
-            self.auto_save.set_policy(policy.clone());
+            if let Some(auto) = &mut self.auto_save {
+                auto.set_policy(policy.clone());
+            }
             self.undo.set_policy(policy);
             self.refresh_slots();
         }
@@ -733,20 +799,29 @@ mod session {
             });
             self.board
                 .set_available_slots(slots, banner, self.undo.len(), self.undo.redo_len());
-            self.board.set_auto_save(self.auto_save.summary());
+            if let Some(auto) = &self.auto_save {
+                self.board.set_auto_save_unavailable(None);
+                self.board.set_auto_save(auto.summary());
+            } else {
+                self.board
+                    .set_auto_save_unavailable(Some(CONFINED_AUTO_SAVE_UNAVAILABLE.to_owned()));
+            }
             self.board
                 .set_history_note(other_versions_note(self.undo.other_versions()));
         }
 
-        /// Path of the dedicated offline Auto-Save file (`auto.fn64state`).
+        /// Path of the dedicated offline Auto-Save file (`auto.fn64state`), or
+        /// `None` when auto-save is disabled (confined or unbacked directory).
         #[allow(dead_code)]
-        pub fn auto_save_path(&self) -> PathBuf {
-            self.auto_save.path()
+        pub fn auto_save_path(&self) -> Option<PathBuf> {
+            self.auto_save.as_ref().map(AutoSaveSlot::path)
         }
 
-        /// Atomically persist the live session and optional 160x120 thumbnail
-        /// to the dedicated offline Auto-Save file (`auto.fn64state`), leaving
-        /// manual Slots 1–4 completely untouched. Refuses during online matches.
+        /// Capture the live session on the session thread and offload zlib
+        /// compression + atomic `.tmp` + fsync + rename of `auto.fn64state` to
+        /// a background worker thread so periodic auto-save never stalls frame
+        /// pacing. Leaves manual Slots 1–4 untouched and refuses during online
+        /// matches or confined/unbacked directories.
         #[allow(dead_code)]
         pub fn save_auto(&mut self, thumbnail: Option<Thumbnail>, in_match: bool) -> bool {
             if in_match {
@@ -754,6 +829,11 @@ mod session {
                     .post("Auto-save is disabled during online matches.".to_owned(), true);
                 return false;
             }
+            let Some(auto_slot) = self.auto_save.clone() else {
+                self.board
+                    .post(CONFINED_AUTO_SAVE_UNAVAILABLE.to_owned(), true);
+                return false;
+            };
             self.finish();
             let (payload, extension_checkpoint) = match capture_session_with_extension() {
                 Ok(captured) => captured,
@@ -777,28 +857,108 @@ mod session {
             .with_live_memory_rules()
             .with_mod_profile(self.slots.policy().mod_profile)
             .with_extension_checkpoint(extension_checkpoint);
-            match self.auto_save.write_with_meta(&meta, &payload) {
-                Ok(()) => {
-                    self.board.set_auto_save(Some(BoardSlot {
-                        saved_at,
-                        play_time_secs,
-                        thumbnail,
-                        loadable: true,
-                    }));
-                    self.board.post("Auto-saved".to_owned(), false);
+            let board_slot = BoardSlot {
+                saved_at,
+                play_time_secs,
+                thumbnail,
+                loadable: true,
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            match std::thread::Builder::new()
+                .name("fn64-auto-save".into())
+                .spawn(move || {
+                    let res = auto_slot.write_with_meta(&meta, &payload);
+                    let _ = tx.send(res);
+                }) {
+                Ok(handle) => {
+                    self.auto_writer = Some(PendingAutoWrite {
+                        board_slot,
+                        result_rx: rx,
+                        handle,
+                    });
                     true
                 }
                 Err(error) => {
                     self.board
-                        .post(format!("Couldn't auto-save: {error}"), true);
+                        .post(format!("Couldn't start auto-save writer: {error}"), true);
                     false
+                }
+            }
+        }
+
+        /// Poll a completed background auto-save without blocking the session
+        /// thread. Returns `true` if a finished write was retired.
+        fn poll_auto(&mut self) -> bool {
+            let ready = self
+                .auto_writer
+                .as_ref()
+                .is_some_and(|pending| pending.handle.is_finished());
+            if !ready {
+                return false;
+            }
+            let Some(pending) = self.auto_writer.take() else {
+                return false;
+            };
+            let outcome = pending.result_rx.try_recv().ok();
+            let _ = pending.handle.join();
+            self.apply_auto_write_outcome(pending.board_slot, outcome);
+            true
+        }
+
+        /// Wait up to `timeout` for an in-flight background auto-save to finish
+        /// (used on clean exit and before restores). Returns `true` when no
+        /// background auto-save remains pending.
+        #[allow(dead_code)]
+        pub fn finish_auto_within(&mut self, timeout: Duration) -> bool {
+            let Some(pending) = self.auto_writer.take() else {
+                return true;
+            };
+            match pending.result_rx.recv_timeout(timeout) {
+                Ok(result) => {
+                    let _ = pending.handle.join();
+                    self.apply_auto_write_outcome(pending.board_slot, Some(result));
+                    true
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = pending.handle.join();
+                    self.apply_auto_write_outcome(pending.board_slot, None);
+                    true
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Detach cleanly after bounded timeout so clean exit never hangs.
+                    self.board.post(
+                        "Auto-save flush timed out while shutting down.".to_owned(),
+                        true,
+                    );
+                    false
+                }
+            }
+        }
+
+        fn apply_auto_write_outcome(
+            &self,
+            board_slot: BoardSlot,
+            outcome: Option<Result<(), StateFileError>>,
+        ) {
+            match outcome {
+                Some(Ok(())) => {
+                    self.board.set_auto_save(Some(board_slot));
+                    self.board.post("Auto-saved".to_owned(), false);
+                }
+                Some(Err(error)) => {
+                    self.board
+                        .post(format!("Couldn't auto-save: {error}"), true);
+                }
+                None => {
+                    self.board
+                        .post("Couldn't auto-save: the writer stopped".to_owned(), true);
                 }
             }
         }
 
         /// Restore the dedicated offline Auto-Save slot through the full
         /// UndoRing + save-file backup/persist safety pipeline. Refuses during
-        /// online matches.
+        /// online matches or confined/unbacked directories.
         #[allow(dead_code)]
         pub fn load_auto(&mut self, safety_thumbnail: Option<Thumbnail>, in_match: bool) -> bool {
             if in_match {
@@ -806,6 +966,11 @@ mod session {
                     "Auto-save cannot be loaded during online matches.".to_owned(),
                     true,
                 );
+                return false;
+            }
+            if self.auto_save.is_none() {
+                self.board
+                    .post(CONFINED_AUTO_SAVE_UNAVAILABLE.to_owned(), true);
                 return false;
             }
             self.finish();
@@ -846,7 +1011,11 @@ mod session {
             &mut self,
             safety_thumbnail: Option<Thumbnail>,
         ) -> Result<Option<String>, Box<dyn Error>> {
-            let (meta, raw) = self.auto_save.read_with_meta()?;
+            let auto_slot = self
+                .auto_save
+                .as_ref()
+                .ok_or_else(|| io::Error::other(CONFINED_AUTO_SAVE_UNAVAILABLE))?;
+            let (meta, raw) = auto_slot.read_with_meta()?;
             check_save_state_policy(&meta, self.slots.policy())?;
             let prepared_extension =
                 prepare_extension_restore_from_meta(&meta, self.slots.policy())?;
@@ -1103,19 +1272,25 @@ mod session {
         /// once per field.
         pub fn poll(&mut self) -> bool {
             self.recheck_stored();
-            let done = self
+            let auto_done = self.poll_auto();
+            let manual_done = self
                 .writer
                 .as_ref()
                 .is_some_and(|(_, _, writer)| writer.is_finished());
-            if done {
-                self.finish();
+            if manual_done {
+                self.finish_manual();
             }
-            done
+            auto_done || manual_done
         }
 
-        /// Wait for the background write, so no slot is read or replaced, and
-        /// the process does not exit, before it is on disk.
+        /// Wait for background writes, so no slot is read or replaced, and the
+        /// process does not exit, before they are on disk.
         pub fn finish(&mut self) {
+            self.finish_manual();
+            let _ = self.finish_auto_within(AUTO_SAVE_EXIT_TIMEOUT);
+        }
+
+        fn finish_manual(&mut self) {
             let Some((slot, board_slot, writer)) = self.writer.take() else {
                 return;
             };
@@ -2354,12 +2529,14 @@ mod session {
                     std::fs::read(rig.slots.path(fn64_session::save_states::StateSlot::One))
                         .expect("slot 1 on disk");
 
-                // Advance and write Auto-Save with its own distinct thumbnail.
+                // Advance and write Auto-Save off the session thread with its own thumbnail.
                 rig.save_in_game((*b"autosav1", 20));
                 let auto_state_payload = capture_session().expect("capture before auto-save");
                 assert!(states.save_auto(Some(auto_thumb), false));
-                assert!(states.auto_save_path().ends_with(AUTO_SAVE_FILE_NAME));
-                assert!(states.auto_save_path().is_file());
+                assert!(states.finish_auto_within(Duration::from_secs(5)));
+                let auto_path = states.auto_save_path().expect("unconfined auto-save path");
+                assert!(auto_path.ends_with(AUTO_SAVE_FILE_NAME));
+                assert!(auto_path.is_file());
 
                 // Manual Slot 1 bytes are untouched; no leftover staged .tmp files exist.
                 assert_eq!(
@@ -2367,7 +2544,7 @@ mod session {
                         .expect("slot 1 after auto-save"),
                     manual_bytes_before
                 );
-                let rom_dir = states.auto_save_path().parent().unwrap().to_path_buf();
+                let rom_dir = auto_path.parent().unwrap().to_path_buf();
                 let leftover_tmp = std::fs::read_dir(&rom_dir)
                     .expect("rom dir")
                     .filter_map(Result::ok)
@@ -2402,6 +2579,55 @@ mod session {
                 // Online matches must refuse both save_auto and load_auto honestly.
                 assert!(!reopened.save_auto(None, true));
                 assert!(!reopened.load_auto(None, true));
+            });
+        }
+
+        #[test]
+        fn confined_and_missing_dir_refuse_auto_save_without_touching_cwd() {
+            // Missing or "." directory is rejected cleanly by AutoSaveSlot::try_new.
+            assert!(AutoSaveSlot::try_new(
+                PathBuf::new(),
+                [0x92; 32],
+                SaveStatePolicy::default()
+            )
+            .is_none());
+            assert!(AutoSaveSlot::try_new(
+                PathBuf::from("."),
+                [0x92; 32],
+                SaveStatePolicy::default()
+            )
+            .is_none());
+
+            // Confined StateSlots refuse auto-save with honest board reason and zero writes.
+            on_shell_session_thread(|| {
+                let rig = Rig::new(0x92);
+                assert!(AutoSaveSlot::from_slots(&rig.slots, true).is_none());
+
+                let mut confined = SaveStates::new_inner(
+                    rig.slots.clone(),
+                    rig.save.clone(),
+                    Rc::downgrade(&rig.pak),
+                    true,
+                    None,
+                );
+                assert!(confined.auto_save_path().is_none());
+                assert!(confined.board().auto_save_unavailable_reason().is_some());
+                assert!(confined.board().auto_save().is_none());
+                assert!(!confined.save_auto(None, false));
+                assert!(!confined.load_auto(None, false));
+                assert!(
+                    !Path::new(AUTO_SAVE_FILE_NAME).exists(),
+                    "confined refusal must never fall back to writing in cwd"
+                );
+                assert!(
+                    !rig.slots
+                        .undo_dir()
+                        .parent()
+                        .unwrap()
+                        .join(AUTO_SAVE_FILE_NAME)
+                        .exists(),
+                    "confined refusal must not write unconfined auto.fn64state"
+                );
             });
         }
     }
