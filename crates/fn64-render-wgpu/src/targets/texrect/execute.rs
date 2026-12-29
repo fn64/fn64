@@ -278,19 +278,13 @@ pub(crate) fn prepare_texrect_strip<S: crate::TmemByteSource + Sync>(
         }
         None => (None, CombinerTileUsage::Tile0Only, None),
     };
-    let active_tile0 = if tile_usage.needs_tile0() {
-        Some(TexrectTileBinding::or_power_on(tiles.tile0, "rdp.tile_unset"))
-    } else {
-        None
-    };
-    let active_tile1 = if tile_usage.needs_tile1() {
-        if other_mode.texture_lod() {
-            return Err(TexrectExecutionError::UnsupportedLodTexel1);
-        }
-        Some(TexrectTileBinding::or_power_on(tiles.tile1, "rdp.tile_unset"))
-    } else {
-        None
-    };
+    let TexrectTileBindings {
+        tile0: active_tile0,
+        tile1: active_tile1,
+    } = draw.active_tiles(tiles, tile_usage, other_mode, shading)?;
+    for tile in [active_tile0, active_tile1].into_iter().flatten() {
+        tile.count_power_on("rdp.tile_unset");
+    }
     let blend_state = blend_registers.mode_state(other_mode);
     require_blendable_mode_for(
         blend_state,
@@ -501,19 +495,13 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
         }
         None => (None, CombinerTileUsage::Tile0Only, None),
     };
-    let active_tile0 = if tile_usage.needs_tile0() {
-        Some(TexrectTileBinding::or_power_on(tiles.tile0, "rdp.tile_unset"))
-    } else {
-        None
-    };
-    let active_tile1 = if tile_usage.needs_tile1() {
-        if other_mode.texture_lod() {
-            return Err(TexrectExecutionError::UnsupportedLodTexel1);
-        }
-        Some(TexrectTileBinding::or_power_on(tiles.tile1, "rdp.tile_unset"))
-    } else {
-        None
-    };
+    let TexrectTileBindings {
+        tile0: active_tile0,
+        tile1: active_tile1,
+    } = draw.active_tiles(tiles, tile_usage, other_mode, shading)?;
+    for tile in [active_tile0, active_tile1].into_iter().flatten() {
+        tile.count_power_on("rdp.tile_unset");
+    }
     // The blender's own admission, run at the same point and for the same
     // reason as the combiner's: before any pixel is produced, so a mode
     // this executor cannot evaluate exactly refuses with an untouched

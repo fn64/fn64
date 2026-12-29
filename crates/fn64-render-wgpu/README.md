@@ -353,12 +353,20 @@ sampling `tile1 = (tile_index + 1) & 7` with its own tile descriptor,
 TLUT/palette configuration, filter mode, clamp/mirror/mask state, and
 `low_t`-derived `TmemFirstRowParity` whenever an evaluated combiner slice
 references `tile1` (including two-cycle pass-1 wire `Texel0`/`Texel0Alpha`
-under RT64's cycle-1 `TEXEL0`/`TEXEL1` swap). If `other_mode.texture_lod()`
-(`G_TL_LOD`) is enabled on a `tile1`-referencing draw, execution fails loudly
-with `TexrectExecutionError::UnsupportedLodTexel1`; if `tile1` is referenced
-without a `SetTile`/`SetTileSize`, it binds the power-on all-zero tile and
-counts a `NeverWritten` diag (`rdp.tile_unset`); when unreferenced, `tile1` is not
-consulted. `TexrectDraw` retains exact `i32` S10.5 endpoints (covering
+under RT64's cycle-1 `TEXEL0`/`TEXEL1` swap).
+
+With `G_TL_LOD`, the command supplies a base tile and no maximum mip field
+(reference decoder `gbi/stream.rs`, `G_TEXRECT`). The integer LOD stage
+(MIT paraLLEl-RDP `388d70f5`, `texture.h` `compute_lod_2cycle`) therefore
+uses maximum level zero. Clamp and sharpen select the base for both inputs.
+Detail selects the base and its wrapped successor during magnification,
+and the successor twice otherwise. The affine S10.5 steps determine that
+pair once per draw, before filtering by combiner usage. Copy always uses
+the base. An undefined selected tile reads power-on state and counts
+`rdp.tile_unset`. GPU compute can use one sampler for coincident LOD tiles
+or a single referenced tile. Distinct pairs use the CPU executor.
+
+`TexrectDraw` retains exact `i32` S10.5 endpoints (covering
 half-open `1024.0` = `32768` endpoints and multi-wrap positive/negative spans),
 threads un-quantized wire S5.10 `(dsdx, dtdy)` gradients through production
 stepping via Euclidean floor division (`div_euclid`), and wraps modularly per
@@ -367,8 +375,8 @@ pixel into signed 16-bit S10.5 (`as i16`), matching `fn64-render-reference`'s
 D30, D31).
 
 **Explicit nonclaims:**
-- Multi-tile `Texel1`/`Texel1Alpha` parity is bounded to non-LOD (`G_TL_TILE`)
-  draws; `G_TL_LOD` with `Texel1` fails loudly with `UnsupportedLodTexel1`.
+- Tile selection leaves the independent `PRIM_LOD_FRAC` register intact.
+  Rectangle combiners selecting computed `LOD_FRACTION` remain unsupported.
 - Neither `fn64-render-wgpu` (MIT RT64 `rt64_color_combiner.h`) nor
   `fn64-render-reference` models the silicon horizontal next-pixel `TEXEL1`
   pipeline prefetch; both sample `tile1` at the current pixel's `(s, t)`.

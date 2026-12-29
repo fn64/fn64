@@ -383,10 +383,9 @@ impl ConstantRegisterReads {
 ///
 /// `docs/rt64/RT64-LANE-DIVERGENCES.md` D4/D30: `Texel1` and `Texel1Alpha`
 /// (plus `AlphaInput::Texel1`) are admitted on `TextureRectangle` and textured
-/// `RawTriangle` (`texel1_available = true`; a texture rectangle is gated on
-/// `!other_mode.texture_lod()`, while a raw triangle under the per-pixel LOD
-/// stage samples the pair that stage selects), where a non-LOD executor binds
-/// and samples `tile1 = (tile_index + 1) & 7` when
+/// `RawTriangle`. Under `G_TL_LOD`, rectangles select a pair once from
+/// the affine steps and triangles select per pixel. Non-LOD draws sample
+/// `tile1 = (tile_index + 1) & 7` when
 /// referenced (binding the power-on all-zero tile, with a `NeverWritten`
 /// diag, if `tile1` has no `SetTile`/`SetTileSize`). An untextured
 /// `RawTriangle` passes `texel1_available = false` and refuses
@@ -741,10 +740,7 @@ impl TexrectShading {
         cycles: CombinerProgramCycles,
     ) -> Result<Self, TexrectExecutionError> {
         // Rectangle shade reads zero from `base_inputs` (HARDWARE-AMBIGUITY
-        // entry 1). Texrects bind `tile0 = tile_index` and, whenever the
-        // combiner references `Texel1` / `Texel1Alpha` (or cycle-1 swapped
-        // `Texel0`), `tile1 = (tile_index + 1) & 7`, binding the power-on
-        // tile if `tile1` is undefined.
+        // entry 1). TexrectDraw::active_tiles resolves both texel inputs.
         self.validate_combiner_program_for_tiles(
             CombinerPrimitive::TextureRectangle,
             cycles,

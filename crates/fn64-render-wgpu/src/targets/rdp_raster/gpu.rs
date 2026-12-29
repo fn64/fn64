@@ -618,15 +618,25 @@ impl GpuRdpRasterBackend {
                 "TextureRectangle requires field scissoring".into(),
             ));
         }
-        if op.tile1().is_some() {
-            return Err(RdpRasterError::GpuUnsupported(
-                "dual-tile Texel1 TextureRectangle is not yet admitted on GPU compute".into(),
-            ));
-        }
-        let Some(tile0) = op.tile() else {
-            return Err(RdpRasterError::GpuUnsupported(
-                "TextureRectangle without tile0 binding is not yet admitted on GPU compute".into(),
-            ));
+        // The compute shader can feed both combiner inputs from one
+        // sampler when LOD selects the same tile, or only TEXEL1 is read.
+        let tile0 = match (op.tile(), op.tile1()) {
+            (Some(tile), None) => tile,
+            (first, Some(tile))
+                if op.other_mode().texture_lod() && first.is_none_or(|t| t == tile) =>
+            {
+                tile
+            }
+            (_, Some(_)) => {
+                return Err(RdpRasterError::GpuUnsupported(
+                    "dual-tile Texel1 TextureRectangle is not yet admitted on GPU compute".into(),
+                ));
+            }
+            (None, None) => {
+                return Err(RdpRasterError::GpuUnsupported(
+                    "TextureRectangle without tile0 binding is not yet admitted on GPU compute".into(),
+                ));
+            }
         };
         Self::validate_tile_for_gpu(tile0.descriptor(), op.lut_mode(), op.filter())?;
         Self::validate_combiner_constants(op.combiner())?;

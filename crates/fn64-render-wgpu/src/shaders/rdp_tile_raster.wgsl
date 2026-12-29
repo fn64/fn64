@@ -483,7 +483,7 @@ fn rdp_texrect_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
         let params = CombineParams(op.combine_word0, op.combine_word1);
         var inputs: CombinerInputs;
         inputs.tex_val0 = sample.color;
-        inputs.tex_val1 = vec4<f32>(0.0);
+        inputs.tex_val1 = sample.color;
         inputs.prim_color = op.prim_color;
         inputs.shade_color = vec4<f32>(0.0);
         inputs.env_color = op.env_color;

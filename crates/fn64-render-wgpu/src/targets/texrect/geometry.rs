@@ -232,6 +232,37 @@ impl TexrectDraw {
         }
     }
 
+    pub(in crate::targets) fn active_tiles(
+        self,
+        tiles: TexrectTileBindings,
+        usage: CombinerTileUsage,
+        mode: OtherMode,
+        shading: TexrectShading,
+    ) -> Result<TexrectTileBindings, TexrectExecutionError> {
+        let [first, second] = if mode.texture_lod()
+            && mode.cycle_type() != CycleType::Copy
+            && usage.needs_any()
+        {
+            // Use the unwrapped S10.5 steps. Flipping permutes the axes,
+            // leaving the maximum of the two derivatives unchanged.
+            let (_, _, ds, dt, s_div, t_div, _) = self.gpu_step_params();
+            crate::targets::raw_triangle::lod::texrect_tile_offsets(
+                mode,
+                ds.div_euclid(s_div),
+                dt.div_euclid(t_div),
+                shading.prim_lod(),
+            )?
+        } else {
+            [0, 1]
+        };
+        let candidates = [tiles.tile0, tiles.tile1];
+        let bind = |slot: usize| candidates[slot].unwrap_or_else(TexrectTileBinding::power_on);
+        Ok(TexrectTileBindings::new(
+            usage.needs_tile0().then(|| bind(first)),
+            usage.needs_tile1().then(|| bind(second)),
+        ))
+    }
+
     /// Integer stepping parameters `(s_start, t_start, s_delta, t_delta, s_div, t_div, flipped_axes)`
     /// for GPU compute `TextureRectangle` rasterization matching `coordinates_at` bit-for-bit.
     pub(crate) fn gpu_step_params(self) -> (i32, i32, i32, i32, i32, i32, bool) {

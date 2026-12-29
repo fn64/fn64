@@ -1366,6 +1366,35 @@ impl Texture {
         }
     }
 
+    /// G_TEXRECT has no maximum mip field. At level zero the pair is
+    /// always distant (paraLLEl-RDP texture.h, compute_lod_2cycle).
+    /// The signed near-absolute test includes -1 and excludes +1.
+    pub(crate) fn texrect_lod_selection(
+        &self,
+        derivatives: TextureDerivatives,
+        other_mode: OtherMode,
+        min_level: u8,
+    ) -> TextureLodSelection {
+        let snapshot = self.lod.as_deref().expect("G_TL_LOD rectangle needs a tile snapshot");
+        let mut selection = Self::lod_selection(snapshot, derivatives, other_mode, min_level);
+        // An explicitly constructed high-level snapshot can carry a mip chain.
+        if snapshot.max_level != 0 {
+            return selection;
+        }
+        let base = snapshot.primitive_tile;
+        let next = base.wrapping_add(1) & 7;
+        let magnify = [derivatives.dsdx, derivatives.dtdx, derivatives.dsdy, derivatives.dtdy]
+            .into_iter()
+            .all(|step| (-1.0..1.0).contains(&step));
+        (selection.tile0, selection.tile1) = match other_mode.texture_detail() {
+            0 | 1 => (base, base),
+            2 if magnify => (base, next),
+            2 => (next, next),
+            _ => unreachable!("reserved texture detail"),
+        };
+        selection
+    }
+
     pub(crate) fn sample_rdp_pair(
         &self,
         fallback_texel1: Option<&Texture>,
@@ -1396,6 +1425,16 @@ impl Texture {
             return (texel0, texel1, 0.0);
         };
         let selection = Self::lod_selection(snapshot, derivatives, other_mode, min_level);
+        self.sample_selected_pair(request, selection)
+    }
+
+    pub(crate) fn sample_selected_pair(
+        &self,
+        request: TextureSampleRequest,
+        selection: TextureLodSelection,
+    ) -> ([u8; 4], [u8; 4], f32) {
+        let TextureSampleRequest { s, t, other_mode, convert, require_texel1, .. } = request;
+        let snapshot = self.lod.as_deref().expect("selected tiles require a snapshot");
         let tile0 = snapshot.tiles[usize::from(selection.tile0)]
             .as_ref()
             .unwrap_or_else(|| {

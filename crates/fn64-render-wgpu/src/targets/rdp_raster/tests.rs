@@ -882,6 +882,40 @@ fn gpu_rdp_raster_backend_matches_cpu_oracle_bit_exact_fill_and_texrect() {
         )
         .unwrap();
 
+        let lod_draw = TexrectDraw::try_from_viewport_and_texcoords(
+            RectViewportPixels {
+                left: 2,
+                top: 14,
+                right: 10,
+                bottom: 22,
+            },
+            [0.0, 0.0],
+            [8.0, 8.0],
+        )
+        .unwrap();
+        // Clamp LOD makes both inputs read the one physical binding.
+        // RGB = (TEXEL1 - ZERO) * TEXEL1_ALPHA + TEXEL0.
+        let lod_texrect = RdpTexRectOp::try_new(
+            OtherMode::from_wire((1 << 16) | 0xf0, 2 << 8),
+            lod_draw,
+            crate::targets::TexrectTileBindings::single(tile0),
+            tmem0.clone(),
+            TextureLutMode::Disabled,
+            TexrectShading::new(
+                CombineParams::from_wire(
+                    (2 << 5) | 9,
+                    (15 << 24) | (2 << 21) | (6 << 18) | (1 << 6) | (7 << 3) | 7,
+                ),
+                Color4::from_wire(0),
+                PrimColor::from_wire(0x80, 0),
+            ),
+            TexrectBlendRegisters::default(),
+            Some(full_scissor(32, 24)),
+        )
+        .unwrap();
+        assert_eq!(lod_texrect.tile(), Some(tile0));
+        assert_eq!(lod_texrect.tile1(), Some(tile0));
+
         let batch = RdpDrawBatch::try_new(
             key,
             vec![
@@ -890,6 +924,7 @@ fn gpu_rdp_raster_backend_matches_cpu_oracle_bit_exact_fill_and_texrect() {
                 RdpDrawCommand::TexRect(copy_texrect),
                 RdpDrawCommand::TexRect(one_texrect),
                 RdpDrawCommand::TexRect(two_cycle_texrect),
+                RdpDrawCommand::TexRect(lod_texrect),
             ],
         )
         .unwrap();

@@ -899,9 +899,8 @@ fn a_texrects_key_center_and_scale_assemble_set_key_r_and_set_key_gb() {
 /// **Every `TexrectExecutionError` variant is accounted for.**
 ///
 /// This is the test the design doc asks for: iterate the variants and state,
-/// for each, whether this seam can reach it. The list is written down by hand
-/// from the enum declaration, so ADDING a variant without classifying it
-/// leaves the count wrong and fails here -- which is the point. A variant that
+/// for each, whether this seam can reach it. Compare names directly with
+/// the enum declaration so additions and removals both surface. A variant that
 /// is neither reachable nor explained is exactly the "dead code or untested
 /// guard" ambiguity this test removes.
 #[test]
@@ -936,10 +935,11 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
         ("UnsupportedBlendShadeAlpha", "requires a blend program reading shade alpha"),
         ("UnsupportedBlendFramebufferAlpha", "requires a blend program reading framebuffer alpha"),
         ("BlendEnabledNotDerivable", "requires an other-mode whose blend enable is ambiguous"),
+        ("UnsupportedIntensityCopy", "raw triangles do not use the rectangle copy path"),
+        ("ReservedTextureConvert", "requires a rectangle sampling a YUV tile"),
         ("ReservedTextureDetail", "texture-only"),
         ("UnboundLodTile", "texture-only: requires a LOD tile"),
         ("ScissoredAway", "this fixture stages no scissor, so the target bounds apply"),
-        ("UnsupportedLodTexel1", "texture-only: requires LOD with a second texel"),
         ("UnsupportedTextureConvertForTexel1", "texture-only: requires a second texel"),
         ("TriangleTextureBindingDisagreesWithOpcode", "no fixture here stages a texture without texture planes, or the reverse"),
         ("TriangleRowCountDisagreesWithJournal", "a decoder/executor disagreement; unreachable while both call the SAME covered_rows with the same inputs"),
@@ -948,18 +948,22 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
         ("Target", "wraps TargetError; the harness's extents never overflow a pixel buffer"),
     ];
 
-    // The enum's own variant count, written down from its declaration in
-    // `targets/texrect.rs`. Adding a variant without classifying it above
-    // fails here rather than silently going untested.
-    const DECLARED_VARIANTS: usize = 29;
-
-    assert_eq!(
-        REACHED_BY_THIS_HARNESS.len() + UNREACHABLE_FROM_THE_RAW_TRIANGLE_SEAM.len(),
-        DECLARED_VARIANTS,
-        "every TexrectExecutionError variant must be either reached by this harness or \
-         carry a written reason it cannot be; if this fails, a variant was added to the \
-         enum without being classified"
-    );
+    let declared = include_str!("../targets/fragment/errors.rs")
+        .split_once("pub enum TexrectExecutionError {")
+        .unwrap()
+        .1
+        .lines()
+        .take_while(|line| *line != "}")
+        .filter_map(|line| line.strip_prefix("    "))
+        .filter(|line| line.starts_with(char::is_uppercase))
+        .map(|line| line.split([' ', '(', ',']).next().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    let classified = REACHED_BY_THIS_HARNESS
+        .iter()
+        .copied()
+        .chain(UNREACHABLE_FROM_THE_RAW_TRIANGLE_SEAM.iter().map(|(name, _)| *name))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(classified, declared);
 
     // No variant may be claimed BOTH reachable and unreachable.
     for (unreachable, _) in UNREACHABLE_FROM_THE_RAW_TRIANGLE_SEAM {
@@ -4350,19 +4354,32 @@ fn cross_backend_differential_texrect_texel1_and_texel1_alpha() {
                 512,
             ));
 
-            let out = run_both(
-                &format!("two-cycle-tile7-to-tile0-ci4-tlut-flip-{flip}"),
-                &words,
-                &[
-                    (TLUT_ADDR, &tlut_bytes),
-                    (TEX0_ADDR, &ci4_tile7),
-                    (TEX1_ADDR, &ci4_tile0),
-                ],
-            );
-            assert!(
-                out.chunks_exact(2).any(|px| px != 0x0001u16.to_be_bytes()),
-                "[flip={flip}] tile 7 -> tile 0 two-cycle texrect must produce non-background pixels"
-            );
+            let blobs = [
+                (TLUT_ADDR, tlut_bytes.as_slice()),
+                (TEX0_ADDR, ci4_tile7.as_slice()),
+                (TEX1_ADDR, ci4_tile0.as_slice()),
+            ];
+            let out = run_both("two-cycle-tile7-to-tile0", &words, &blobs);
+            assert!(out.chunks_exact(2).any(|px| px != 0x0001u16.to_be_bytes()));
+
+            let mode = words.len() - 6;
+            let high = words[mode] | (1 << 16);
+            words[mode] = high;
+            let clamp = run_both("lod-clamp", &words, &blobs);
+            assert_ne!(clamp, out);
+            words[mode] = high | (1 << 17);
+            assert_eq!(run_both("lod-sharpen", &words, &blobs), clamp);
+            words[mode] = high | (2 << 17);
+            assert_eq!(run_both("lod-detail-magnify", &words, &blobs), out);
+
+            // At unit step, detail moves both inputs to tile 0. Compare
+            // directly with a clamped draw whose primitive tile is 0.
+            *words.last_mut().unwrap() = (768 << 16) | 1024;
+            let detail = run_both("lod-detail-unit", &words, &blobs);
+            words[mode] = high;
+            let tile_word = words.len() - 3;
+            words[tile_word] &= !(7 << 24);
+            assert_eq!(run_both("lod-wrapped-base", &words, &blobs), detail);
         }
     }
 
@@ -4400,7 +4417,7 @@ fn cross_backend_differential_texrect_texel1_and_texel1_alpha() {
 
         // Positive control: Texel0-only draw with tile 5 never touched succeeds and matches byte-for-byte.
         let ok_words = build_packet(false);
-        let _ = run_both(
+        let base = run_both(
             "single-tile-texel0-ignores-unbound-tile1",
             &ok_words,
             &[(TEX0_ADDR, &tex0_bytes)],
@@ -4500,50 +4517,26 @@ fn cross_backend_differential_texrect_texel1_and_texel1_alpha() {
             .execute_raw_dpc(bound2)
             .expect("TEXEL1 uses the ten-bit clamp endpoint of tile+1");
 
-        // Negative control C: G_TL_LOD (TEX_LOD_EN = 1 << 16) + TEXEL1 must trap loudly with
-        // UnsupportedLodTexel1 rather than silently sampling tile1 = (tile + 1) & 7.
-        {
-            let mut lod_words = Vec::new();
-            lod_words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
-            lod_words.extend([0x2f30_0000, 0]);
-            lod_words.extend(set_color_image_words(CBUF_ADDR, W));
-            lod_words.extend(set_fill_color_words(0x0001_0001));
-            lod_words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
-            lod_words.extend(set_texture_image_words(0, 2, 4, TEX0_ADDR));
-            lod_words.extend(set_tile_words(0, 2, 1, 0, 0, 0, 2, 0, 0, 2, 0, 0));
-            lod_words.extend(load_sync_words());
-            lod_words.extend(load_tile_words(0, 0, 0, 3 * 4, 0));
-            lod_words.extend(set_tile_words(0, 2, 1, 0, 1, 0, 2, 0, 0, 2, 0, 0));
-            lod_words.extend(set_tile_size_words(1, 0, 0, 3 * 4, 0));
-            lod_words.extend(pack_combine([15, 15, 16, 2], [7, 7, 7, 2], [15, 15, 16, 2], [7, 7, 7, 2]));
-            // OneCycle + G_TL_LOD (1 << 16 in other_mode_high).
-            let [om_hi, om_lo] = set_other_modes_combined(0, 0, 0, 0x0f0a_4000);
-            lod_words.extend([om_hi | (1 << 16), om_lo]);
-            lod_words.extend(texrect_cmd(false, 0, 0, 0, 4 * 4, 1 * 4, 0, 0, 512, 512));
+        // Clamp LOD has no mip levels on a rectangle, so even a TEXEL1-only
+        // program reads the primitive tile. Tile 5 has no descriptor here.
+        let mut lod_words = build_packet(true);
+        let mode = lod_words.len() - 6;
+        lod_words[mode] |= 1 << 16;
+        let lod = run_both("lod-texel1-only", &lod_words, &[(TEX0_ADDR, &tex0_bytes)]);
+        assert_eq!(lod, base);
 
-            let (mut wb, mut sess) = WgpuBackend::try_new().unwrap();
-            configure_extent(&mut wb, W, H);
-            let pl = wb.plan_raw_dpc(sess.plan_request(capture(lod_words))).unwrap();
-            let cap = DeferredGuestReadCapture::new(
-                pl.guest_read_plan()
-                    .reads()
-                    .iter()
-                    .map(|read| {
-                        let s = read.range().start().get() as usize;
-                        let l = read.range().len() as usize;
-                        CapturedGuestRead::try_new(*read, wgpu_rdram[s..s + l].to_vec()).unwrap()
-                    })
-                    .collect(),
-            );
-            let bd = sess.finalize_and_submit(pl, cap).unwrap();
-            let lod_err = wb
-                .execute_raw_dpc(bd)
-                .expect_err("G_TL_LOD + TEXEL1 must trap loudly instead of silently sampling tile1");
-            assert!(
-                lod_err.to_string().contains("G_TL_LOD"),
-                "expected UnsupportedLodTexel1 error, got: {lod_err}"
-            );
-        }
+        // PRIM_LOD_FRAC is an independent multiplier even when both
+        // samplers select the base. Exercise it in RGB so coverage cannot
+        // hide a change to the result.
+        let rgb = [2, 15, 14, 7];
+        let alpha = [7, 7, 7, 2];
+        lod_words[mode - 2..mode].copy_from_slice(&pack_combine(rgb, alpha, rgb, alpha));
+        let modulated = |frac| {
+            let mut words = set_prim_color_words(frac, 0).to_vec();
+            words.extend_from_slice(&lod_words);
+            run_both("lod-prim-fraction", &words, &[(TEX0_ADDR, &tex0_bytes)])
+        };
+        assert_ne!(modulated(0), modulated(128));
 
         // Control D: TwoCycle cycle-1 swapped TEXEL0 (even when A == B) over an undefined
         // tile1 reads the power-on tile rather than refusing.

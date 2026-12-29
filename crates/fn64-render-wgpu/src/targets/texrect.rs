@@ -62,17 +62,11 @@
 //! exactly two combiner programs between them, reading only `Texel0`,
 //! `Primitive`, `Environment`, `Zero` and `One`
 //! (`docs/rt64/RT64-WM2000-CYCLE-MODES.md` §§1-2). `Texel1` and `Texel1Alpha`
-//! are also admitted on non-LOD (`G_TL_TILE`) texture rectangles by sampling
-//! `tile1 = (tile_index + 1) & 7`, and `Noise` reads the per-fragment
-//! `FragmentNoise` policy. Every other
-//! unimplemented selector -- `LodFraction`, chroma key -- and `G_TL_LOD` `Texel1` draws are
-//! refused **by name** at [`TexrectShading::validate_combiner_program`] or
-//! before rasterization, so a title that needs one gets a loud error rather
-//! than pixels combined against a zero or wrong tile. Raw triangles admit
-//! `LodFraction` and `G_TL_LOD` `Texel1` through their per-pixel LOD stage
-//! (`raw_triangle::lod`); texture rectangles have no such stage yet, and the
-//! refusal names the primitive (`CombinerPrimitive`) so a triangle's
-//! refusal never reads as a texture rectangle's.
+//! use the adjacent tile on `G_TL_TILE` draws. With `G_TL_LOD` the
+//! rectangle's constant derivatives select the tile pair through the
+//! integer LOD stage in `raw_triangle::lod`, with maximum level zero.
+//! `PRIM_LOD_FRAC` remains a separate register input. Rectangle programs
+//! reading the computed `LOD_FRACTION` are still refused by name.
 //! `Combined` is admitted in exactly one place, a two-cycle program's
 //! second slice, where a first-cycle result exists for it to read.
 //!
@@ -84,7 +78,7 @@
 //!   carry wrap between them. Its second slice is the one place `Combined`
 //!   is an admitted selector, matching the reference lane's rule that
 //!   `COMBINED` before a first-cycle result exists is a refusal. `Texel1`
-//!   and `Texel1Alpha` sample `tile1 = (tile_index + 1) & 7` when referenced
+//!   and `Texel1Alpha` sample the selected second tile when referenced
 //!   (binding the power-on all-zero tile, with a `NeverWritten` diag, if
 //!   `tile1` is undefined). Fill cycle
 //!   remains refused
@@ -143,7 +137,7 @@
 //!   fill executor produces, composing at the identical
 //!   `CompletedColorTargetWrite` seam. No pixel-shader parity is claimed
 //!   against `tmem_sample.wgsl`.
-//! - **No scissor, no perspective, no LOD, no mip.**
+//! - **No perspective or interpolated mip chain.**
 //!
 //! ## Reuse, not new type
 //!

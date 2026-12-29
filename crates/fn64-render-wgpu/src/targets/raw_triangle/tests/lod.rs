@@ -33,6 +33,31 @@ fn selection(tile0: u8, tile1: u8, fraction: i16) -> LodSelection {
 }
 
 #[test]
+fn texrect_lod_pair_uses_zero_max_level_and_signed_s10_5_steps() {
+    let select = |detail: u32, ds, dt, prim| {
+        texrect_tile_offsets(
+            OtherMode::from_wire((1 << 16) | (detail << 17), 0),
+            ds,
+            dt,
+            PrimLod::from_wire(prim),
+        )
+    };
+    for prim in [0, 0x1f80, 0x1fff] {
+        for (ds, dt) in [(0, 0), (31, -32), (32, 0), (0, -33), (512, 128)] {
+            assert_eq!(select(0, ds, dt, prim).unwrap(), [0, 0]);
+            assert_eq!(select(1, ds, dt, prim).unwrap(), [0, 0]);
+        }
+        assert_eq!(select(2, 31, -32, prim).unwrap(), [0, 1]);
+        assert_eq!(select(2, 32, 0, prim).unwrap(), [1, 1]);
+        assert_eq!(select(2, 0, -33, prim).unwrap(), [1, 1]);
+    }
+    assert!(matches!(
+        select(3, 0, 0, 0),
+        Err(TexrectExecutionError::ReservedTextureDetail)
+    ));
+}
+
+#[test]
 fn magnification_under_clamp_keeps_the_base_tile_and_a_zero_fraction() {
     // max_d = 16 < 32: magnify, distant = (max_level == 0) = false, so
     // lod_frac = 0 and `!sharpen && magnify` pins tile1 to tile0.

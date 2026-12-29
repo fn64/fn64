@@ -488,6 +488,34 @@ pub(crate) fn compute_lod(
     }
 }
 
+/// Rectangles carry the primitive tile but no max-level field (see the
+/// reference decoder's G_TEXRECT in gbi/stream.rs). At level zero the
+/// only possible offsets are 0 and 1, even with detail enabled.
+pub(crate) fn texrect_tile_offsets(
+    other_mode: OtherMode,
+    ds: i32,
+    dt: i32,
+    prim_lod: PrimLod,
+) -> Result<[usize; 2], TexrectExecutionError> {
+    let mode = TextureLodMode::from_other_mode(other_mode);
+    if mode.detail == TextureDetail::SharpenAndDetail {
+        return Err(TexrectExecutionError::ReservedTextureDetail);
+    }
+    let selection = compute_lod(
+        TileIndex::try_new(0).unwrap(),
+        MaxLevel(0),
+        MinLod::from_prim_lod(prim_lod),
+        LodTexelCoordinates {
+            st: [0, 0],
+            st_dx: [ds, 0],
+            st_dy: [0, dt],
+            overflow: PerspectiveOverflow::InRange,
+        },
+        mode,
+    );
+    Ok([selection.tile0.array_index(), selection.tile1.array_index()])
+}
+
 /// The LOD stage for one admitted raw triangle: every per-triangle input
 /// [`compute_lod`] needs, resolved once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

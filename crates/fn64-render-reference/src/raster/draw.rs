@@ -498,6 +498,9 @@ impl Framebuffer {
                 ..TextureDerivatives::default()
             }
         };
+        let selection = rect.other_mode.texture_lod().then(|| {
+            texture0.texrect_lod_selection(derivatives, rect.other_mode, rect.combiner.min_lod_level)
+        });
         let require_texel1 = rect.combiner.mode.uses_texel1(cycle_type);
         for y in min_y..=max_y {
             if !scissor.line_enabled(y) {
@@ -511,18 +514,19 @@ impl Framebuffer {
                 } else {
                     (rect.s + dx * ds, rect.t + dy * dt)
                 };
-                let (texel0, texel1, lod_fraction) = texture0.sample_rdp_pair(
-                    rect.texture1.as_ref(),
-                    TextureSampleRequest {
-                        s,
-                        t,
-                        derivatives,
-                        other_mode: rect.other_mode,
-                        convert: rect.combiner.convert,
-                        min_level: rect.combiner.min_lod_level,
-                        require_texel1,
-                    },
-                );
+                let request = TextureSampleRequest {
+                    s,
+                    t,
+                    derivatives,
+                    other_mode: rect.other_mode,
+                    convert: rect.combiner.convert,
+                    min_level: rect.combiner.min_lod_level,
+                    require_texel1,
+                };
+                let (texel0, texel1, lod_fraction) = match selection {
+                    Some(pair) => texture0.sample_selected_pair(request, pair),
+                    None => texture0.sample_rdp_pair(rect.texture1.as_ref(), request),
+                };
                 // Rectangle commands carry no shade attributes. Validation
                 // rejects programs selecting SHADE, so zero is an inert and
                 // observable placeholder rather than an invented constant.

@@ -785,21 +785,7 @@ impl RdpTexRectOp {
             Some(cycles) => shading.tile_usage(cycles),
             None => CombinerTileUsage::Tile0Only,
         };
-        let active_tile0 = if tile_usage.needs_tile0() {
-            Some(tiles.tile0.unwrap_or_else(TexrectTileBinding::power_on))
-        } else {
-            None
-        };
-        let active_tile1 = if tile_usage.needs_tile1() {
-            if other_mode.texture_lod() {
-                return Err(RdpRasterError::TexrectValidation(
-                    TexrectExecutionError::UnsupportedLodTexel1,
-                ));
-            }
-            Some(tiles.tile1.unwrap_or_else(TexrectTileBinding::power_on))
-        } else {
-            None
-        };
+        let active = draw.active_tiles(tiles, tile_usage, other_mode, shading)?;
         let blend_state = blend_registers.mode_state(other_mode);
         require_blendable_mode_for(
             blend_state,
@@ -816,8 +802,8 @@ impl RdpTexRectOp {
         };
         Ok(Self {
             draw,
-            tile: active_tile0,
-            tile1: active_tile1,
+            tile: active.tile0,
+            tile1: active.tile1,
             tmem,
             lut_mode,
             filter,

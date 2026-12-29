@@ -23,7 +23,7 @@ pub enum TexrectExecutionError {
     /// and a second texel, neither of which this executor supplies." That
     /// was wrong about its own crate: `combiner.rs`'s
     /// `CyclePass::SecondOfTwoCycles` models the carry, and
-    /// `execute_texture_rectangle` now binds `tile1 = (tile_index + 1) & 7`
+    /// `execute_texture_rectangle` binds the selected second tile
     /// whenever the combiner references `Texel1`/`Texel1Alpha` (or cycle-1
     /// swapped `Texel0`), binding the power-on tile if `tile1` is
     /// undefined.
@@ -106,7 +106,7 @@ pub enum TexrectExecutionError {
         slot: AlphaInputSlot,
         input: AlphaInput,
     },
-    /// A raw triangle that runs the per-pixel LOD stage selects
+    /// A primitive running the LOD stage selects
     /// texture-detail encoding 3, sharpen and detail together, which the
     /// Programming Manual reserves.
     ReservedTextureDetail,
@@ -169,13 +169,6 @@ pub enum TexrectExecutionError {
         rectangle: TargetRectangle,
         scissor: RdpScissorRect,
     },
-    /// Texture-LOD tile selection (`G_TL_LOD` / `other_mode.texture_lod()`)
-    /// selects the active tile pair from magnification/minification LOD level
-    /// (for example repeating the base tile under clamp magnification in
-    /// `fn64-render-reference/src/gbi/types.rs`) rather than unconditionally
-    /// binding `(tile_index + 1) & 7`. Refused by name instead of silently
-    /// sampling the wrong tile.
-    UnsupportedLodTexel1,
     /// Dual-tile (`TEXEL1`) `RawTriangle` sampling currently supports only
     /// `G_TC_FILT` (`texture_convert == 6`). `G_TC_CONV` (`0`), `G_TC_FILTCONV`
     /// (`5`), and reserved modes are refused by name rather than silently
@@ -366,7 +359,7 @@ impl core::fmt::Display for TexrectExecutionError {
                  where a per-pixel LOD stage runs); slot {slot:?} selects {input:?}"
             ),
             Self::ReservedTextureDetail => formatter.write_str(
-                "raw triangle LOD stage refuses the reserved texture-detail encoding 3 (sharpen \
+                "LOD stage refuses the reserved texture-detail encoding 3 (sharpen \
                  and detail both set)",
             ),
             Self::UnboundLodTile { tile, column, row } => write!(
@@ -409,10 +402,6 @@ impl core::fmt::Display for TexrectExecutionError {
                 formatter,
                 "texture rectangle {rectangle:?} has no pixel surviving the scissor {scissor:?} \
                  and color target {key:?}"
-            ),
-            Self::UnsupportedLodTexel1 => formatter.write_str(
-                "execute_texture_rectangle does not yet model texture-LOD tile selection \
-                 (G_TL_LOD) for TEXEL1/TEXEL1_ALPHA combiner inputs",
             ),
             Self::ReservedTextureConvert { mode } => write!(
                 formatter,
