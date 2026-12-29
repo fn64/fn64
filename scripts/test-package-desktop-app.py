@@ -240,6 +240,27 @@ class PackageDesktopAppTests(unittest.TestCase):
             self.assertEqual(url_types[0]["CFBundleURLName"], "app.fn64.desktop.url")
             self.assertEqual(url_types[0]["CFBundleURLSchemes"], ["fn64"])
 
+    def test_adhoc_signs_with_only_audio_input_and_verifies_strictly(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            bundle = work / "fn64.app"
+            bundle.mkdir()
+            with patch.object(MOD.subprocess, "run") as run:
+                MOD.sign_bundle_adhoc(bundle, work=work)
+            sign, verify = run.call_args_list
+            plist = work / "entitlements.plist"
+            self.assertEqual(
+                plistlib.loads(plist.read_bytes()),
+                {"com.apple.security.device.audio-input": True},
+            )
+            self.assertEqual(
+                sign.args[0],
+                ["codesign", "--force", "--sign", "-", "--entitlements", str(plist), str(bundle)],
+            )
+            self.assertEqual(verify.args[0], ["codesign", "--verify", "--deep", "--strict", str(bundle)])
+            self.assertTrue(sign.kwargs["check"])
+            self.assertTrue(verify.kwargs["check"])
+
     def test_developer_id_signing_writes_and_passes_audio_input_entitlements(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -2382,21 +2382,8 @@ fn accept_room_deep_link(raw: &str) -> Option<String> {
         return None;
     }
     let normalized = if trimmed.contains("://") {
-        let prefixes = [
-            ("fn64://join/", "fn64://join/"),
-            ("https://fn64.app/join/", "https://fn64.app/join/"),
-            ("fn64://room/", "fn64://room/"),
-        ];
-        let mut matched = None;
-        for (prefix, canonical) in prefixes {
-            if let Some(head) = trimmed.get(..prefix.len()) {
-                if head.eq_ignore_ascii_case(prefix) {
-                    matched = Some(format!("{canonical}{}", &trimmed[prefix.len()..]));
-                    break;
-                }
-            }
-        }
-        matched?
+        let prefix = crate::cli::room_link_prefix(trimmed)?;
+        format!("{prefix}{}", &trimmed[prefix.len()..])
     } else {
         trimmed.to_owned()
     };
@@ -2712,6 +2699,21 @@ mod tests {
         assert_eq!(accept_room_deep_link("http://fn64.app/join/K7M4P2"), None);
         assert_eq!(accept_room_deep_link("fn64://room/BAD01O"), None);
         assert_eq!(accept_room_deep_link(""), None);
+    }
+
+    #[test]
+    fn bare_cli_invite_cannot_join_an_unconfirmed_relay() {
+        use clap::Parser as _;
+        let url = "fn64://join/K7M9P2#relay=wss%3A%2F%2Fcustom.example";
+        let argv = crate::cli::normalize_deep_link_argv(["fn64", url].map(std::ffi::OsString::from));
+        let cli = crate::cli::Cli::try_parse_from(argv).unwrap();
+        let target = accept_room_deep_link(cli.room_invite.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            should_allow_confirmed_join(&target, crate::cli::DEFAULT_RELAY_URL, &HashSet::new()),
+            Err(CustomRelayJoinError::UnconfirmedCustomRelay {
+                host: "custom.example".into(),
+            })
+        );
     }
 
     #[test]

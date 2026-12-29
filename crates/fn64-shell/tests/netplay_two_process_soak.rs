@@ -787,6 +787,16 @@ fn netplay_cli_rejects_partial_configuration() {
     assert_cli_rejected(&["--netplay-role", "host"], "--netplay-bind is required");
 }
 
+#[cfg(not(fn64_game_linked))]
+#[test]
+fn unlinked_cli_omits_linked_capture_settings() {
+    for arg in ["--help", "--print-config"] {
+        let output = shell(&[arg]);
+        assert!(output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("-capture-dir"));
+    }
+}
+
 #[test]
 fn netplay_cli_rejects_alternate_launch_modes() {
     for other in [
@@ -797,6 +807,7 @@ fn netplay_cli_rejects_alternate_launch_modes() {
         &["--demo"],
         &["--settings"],
         &["--input-probe", "Enter"],
+        #[cfg(fn64_game_linked)]
         &["--wm2000-capture-dir", "foo"],
         &["--export-app-identity", "foo"],
     ] {
@@ -844,6 +855,9 @@ fn netplay_cli_rejects_non_loopback_peer() {
 
 #[cfg(not(fn64_game_linked))]
 #[test]
-fn netplay_cli_needs_a_rom_but_not_a_linked_game() {
+fn netplay_cli_reports_the_missing_game_source() {
+    #[cfg(fn64_runtime_rom)]
     assert_cli_rejected(&CLI, "--netplay-* requires --rom");
+    #[cfg(not(fn64_runtime_rom))]
+    assert_cli_rejected(&CLI, "--netplay-* requires a linked game");
 }

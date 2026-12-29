@@ -113,7 +113,7 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
             i += 1;
             continue;
         }
-        // `--room-invite` or a bare `fn64://room/...` URL opens the Home window's
+        // `--room-invite` or a bare invite URL opens the Home window's
         // Invite Preflight card and never belongs on a launched game or room runner
         // child process.
         if arg == "--room-invite" {
@@ -900,6 +900,8 @@ mod tests {
                 "/tmp/p",
                 "FN64://ROOM/ABC234?key=secret",
             ],
+            &["/app/fn64", "--profile-dir", "/tmp/p", "fn64://join/ABC234#key=join"],
+            &["/app/fn64", "--profile-dir", "/tmp/p", "https://fn64.app/join/ABC234#key=join"],
         ];
         for raw in cases {
             let argv = build_relaunch_argv(&os(raw), Some(Path::new("/game.z64")));

@@ -1707,7 +1707,7 @@ impl BlockProgram {
                 // start one it cannot finish.
                 //
                 // This is a SLICE boundary, not a program fault. Erroring here
-                // aborted WM2000 at pc=0x800040B8 with one instruction of a
+                // aborted a route at pc=0x800040B8 with one instruction of a
                 // 4096 budget left. Checkpoint instead: the caller resumes at
                 // the same PC with a full budget and the pair retires whole.
                 //

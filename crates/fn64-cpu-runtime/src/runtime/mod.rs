@@ -1909,11 +1909,10 @@ impl RecompContext {
     /// function's body (TLB linear scan, up to 32 entries, plus every TLB
     /// fault's error construction) was too large for automatic inlining to
     /// consider profitable regardless of `#[inline]` on the callers; a
-    /// live `sample` on WM2000 (windowed RT64) found this address-
+    /// live `sample` on a windowed RT64 run found this address-
     /// translation cost the single largest per-instruction cost after
-    /// verify_precompiled_instruction_word (see `wm2000-block-shards/
-    /// build.rs`'s SMC-verify default) was already turned off for this
-    /// title. Splitting does not change any observable result: every
+    /// `verify_precompiled_instruction_word` was disabled by the shard
+    /// build script. Splitting does not change any observable result: every
     /// TranslatedDataAddress/error variant this used to return, it still
     /// returns, from whichever function now owns that branch.
     #[inline]

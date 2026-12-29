@@ -162,6 +162,9 @@ impl std::fmt::Display for LaunchConflict {
                 );
             }
         };
+        #[cfg(not(any(fn64_game_linked, test)))]
+        return write!(f, "Linked field capture cannot be combined with {other}");
+        #[cfg(any(fn64_game_linked, test))]
         write!(
             f,
             "--wm2000-capture-dir (FN64_WM2000_CAPTURE_DIR / wm2000-capture-dir) cannot be \
@@ -551,7 +554,8 @@ pub struct Cli {
     #[arg(long, value_name = "KEY")]
     pub input_probe: Option<String>,
 
-    /// Capture the linked NWXE ROM's scripted match fields offscreen into this
+    #[cfg(any(fn64_game_linked, test))]
+    /// Capture the linked ROM's scripted match fields offscreen into this
     /// directory with in-memory saves, then exit (no window).
     /// (`FN64_WM2000_CAPTURE_DIR`)
     #[arg(long, value_name = "DIR", conflicts_with_all = ["demo", "input_probe"])]
@@ -630,7 +634,7 @@ pub struct Cli {
     pub relay_url: Option<String>,
 
     /// Open the Home window directly to Multiplayer Invite Preflight for an
-    /// `fn64://room/...` invite link or room code (never auto-joins without confirmation).
+    /// invite URL or room code. Bare invite URLs also open preflight without joining.
     #[arg(
         long,
         value_name = "INVITE",
@@ -941,6 +945,7 @@ pub struct FileDiagnostics {
     pub demo_zoom_fill: Option<bool>,
     #[serde(default)]
     pub input_probe: Option<String>,
+    #[cfg(any(fn64_game_linked, test))]
     #[serde(default)]
     pub wm2000_capture_dir: Option<PathBuf>,
 }
@@ -1106,44 +1111,37 @@ pub fn save_play_while_building(file: &Path, on: bool) -> std::io::Result<()> {
 
 pub(crate) const DEFAULT_RELAY_URL: &str = "wss://relay.fn64.app";
 
-/// Whether `arg` is a bare `fn64://room/...` deep-link argument (matching the
-/// scheme and host prefix case-insensitively).
-pub(crate) fn is_room_deep_link_arg(arg: &std::ffi::OsStr) -> bool {
-    arg.to_str().is_some_and(|text| {
-        let trimmed = text.trim();
-        trimmed
-            .get(..12)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("fn64://room/"))
-    })
+/// Match only the supported invite origins. Leave validation and confirmation to preflight.
+pub(crate) fn room_link_prefix(text: &str) -> Option<&'static str> {
+    ["fn64://join/", "fn64://room/", "https://fn64.app/join/"]
+        .into_iter()
+        .find(|prefix| {
+            text.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
 }
 
-/// Translate a bare `fn64://room/...` positional argument (such as from an OS
-/// URL handler) into `--room-invite <URL>` before clap parses.
-fn normalize_deep_link_argv(
+pub(crate) fn is_room_deep_link_arg(arg: &std::ffi::OsStr) -> bool {
+    arg.to_str()
+        .is_some_and(|text| room_link_prefix(text.trim()).is_some())
+}
+
+/// Route a bare URL from an OS handler through the existing invite flag.
+pub(crate) fn normalize_deep_link_argv(
     args: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Vec<std::ffi::OsString> {
-    let mut out = Vec::new();
-    let mut iter = args.into_iter();
-    if let Some(exe) = iter.next() {
-        out.push(exe);
-    }
-    let mut after_double_dash = false;
-    let mut converted = false;
-    for arg in iter {
-        if !after_double_dash && arg == "--" {
-            after_double_dash = true;
-            out.push(arg);
-            continue;
+    let mut args: Vec<_> = args.into_iter().collect();
+    for index in 1..args.len() {
+        let arg = &args[index];
+        if arg == "--" || arg == "--room-invite" {
+            break;
         }
-        if !after_double_dash && !converted && is_room_deep_link_arg(&arg) {
-            out.push(std::ffi::OsString::from("--room-invite"));
-            out.push(arg);
-            converted = true;
-            continue;
+        if is_room_deep_link_arg(arg) {
+            args.insert(index, "--room-invite".into());
+            break;
         }
-        out.push(arg);
     }
-    out
+    args
 }
 
 /// Opt-in Debug tab and Input Flight Recorder configuration (resolved strictly
@@ -1210,7 +1208,7 @@ pub struct Knobs {
     pub diagnostics: DiagnosticKnobs,
     pub debug: DebugKnobs,
     pub netplay_relay_url: String,
-    /// Optional `fn64://room/...` link or room code supplied at startup (`--room-invite`
+    /// Optional invite URL or room code supplied at startup (`--room-invite`
     /// or OS URL deep-link argument) to open directly in Invite Preflight.
     pub room_invite: Option<String>,
     pub native: NativeKnobs,
@@ -1513,9 +1511,8 @@ pub struct DiagnosticKnobs {
     pub demo_zoom_fill: bool,
     /// The key the headless input-seam self-test presses, if any.
     pub input_probe: Option<String>,
-    /// Offscreen WM2000 field-capture directory; selects the headless capture
-    /// entrypoint instead of the window.
-    pub wm2000_capture_dir: Option<PathBuf>,
+    /// Offscreen field capture is only available with a linked game.
+    pub linked_capture_dir: Option<PathBuf>,
     /// Raw values for the five trace/census sinks, which own their own
     /// validation (an absolute-path rule, a "this requires that" rule, a
     /// bounded parse). They are carried as strings rather than parsed here
@@ -1653,7 +1650,7 @@ impl Default for Knobs {
                 demo_frames: None,
                 demo_zoom_fill: false,
                 input_probe: None,
-                wm2000_capture_dir: None,
+                linked_capture_dir: None,
                 sinks: SinkKnobs::default(),
             },
             debug: DebugKnobs::default(),
@@ -1754,6 +1751,10 @@ impl Knobs {
         cli: Cli,
         file: Option<FileConfig>,
         env: impl Fn(&str) -> Option<String>,
+        #[cfg_attr(
+            not(any(fn64_game_linked, test, feature = "motion-qualification")),
+            allow(unused_variables)
+        )]
         env_os: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self, NetplayConfigError> {
         let mut file = file.unwrap_or_default();
@@ -2030,7 +2031,8 @@ impl Knobs {
                 .or(default.diagnostics.input_probe)
         };
 
-        let wm2000_capture_dir = cli
+        #[cfg(any(fn64_game_linked, test))]
+        let linked_capture_dir = cli
             .wm2000_capture_dir
             .or(file.diagnostics.wm2000_capture_dir)
             .or_else(|| {
@@ -2038,7 +2040,9 @@ impl Knobs {
                     .filter(|value| !value.is_empty())
                     .map(PathBuf::from)
             })
-            .or(default.diagnostics.wm2000_capture_dir);
+            .or(default.diagnostics.linked_capture_dir);
+        #[cfg(not(any(fn64_game_linked, test)))]
+        let linked_capture_dir = None;
 
         // The trace/census sinks. No flags and no `fn64.toml` keys: these are
         // set by gate harnesses and capture scripts that already spell them as
@@ -2299,7 +2303,7 @@ impl Knobs {
                 demo_frames,
                 demo_zoom_fill,
                 input_probe,
-                wm2000_capture_dir,
+                linked_capture_dir,
                 sinks,
             },
             debug: DebugKnobs {
@@ -2609,7 +2613,7 @@ impl Knobs {
             || self.debug.record_flight.is_some()
             || self.debug.replay_flight.is_some()
             || self.diagnostics.input_probe.is_some()
-            || self.diagnostics.wm2000_capture_dir.is_some()
+            || self.diagnostics.linked_capture_dir.is_some()
             || self.diagnostics.frame_dump.is_some()
             || self.diagnostics.sinks.av_sync_frame_dump.is_some()
     }
@@ -2739,8 +2743,11 @@ impl Knobs {
     /// flag, `fn64.toml` and environment.
     pub fn check_launch_mode(&self) -> Result<(), LaunchConflict> {
         let capture = (
-            self.diagnostics.wm2000_capture_dir.is_some(),
+            self.diagnostics.linked_capture_dir.is_some(),
+            #[cfg(any(fn64_game_linked, test))]
             "--wm2000-capture-dir",
+            #[cfg(not(any(fn64_game_linked, test)))]
+            "linked field capture",
         );
         if self.approved_mod_receipt.is_some() {
             if self.mod_profile.is_none() {
@@ -2885,7 +2892,7 @@ impl Knobs {
                 }
             }
         }
-        if self.diagnostics.wm2000_capture_dir.is_none() {
+        if self.diagnostics.linked_capture_dir.is_none() {
             return Ok(());
         }
         if self.demo {
@@ -3138,9 +3145,10 @@ impl Knobs {
             Some(key) => out.push_str(&format!("input-probe = {key:?}\n")),
             None => out.push_str("# input-probe = \"Enter\"   (unset)\n"),
         }
+        #[cfg(any(fn64_game_linked, test))]
         out.push_str(&path_line(
             "wm2000-capture-dir",
-            &self.diagnostics.wm2000_capture_dir,
+            &self.diagnostics.linked_capture_dir,
         ));
         for (sha, game) in &self.games {
             out.push_str(&format!("\n[game.{sha:?}]\n"));
@@ -3673,7 +3681,7 @@ mod tests {
         };
         let flag = || Cli::parse_from(["fn64", "--wm2000-capture-dir", "/flag/dir"]);
         let bare = || Cli::parse_from(["fn64"]);
-        let dir = |knobs: Knobs| knobs.diagnostics.wm2000_capture_dir;
+        let dir = |knobs: Knobs| knobs.diagnostics.linked_capture_dir;
         assert_eq!(dir(Knobs::resolve(flag(), file(), env)), Some("/flag/dir".into()));
         assert_eq!(dir(Knobs::resolve(bare(), file(), env)), Some("/file/dir".into()));
         assert_eq!(dir(Knobs::resolve(bare(), None, env)), Some("/env/dir".into()));
@@ -3763,14 +3771,14 @@ mod tests {
             |_| None,
             |key| (key == "FN64_WM2000_CAPTURE_DIR").then(|| raw.clone()),
         );
-        assert_eq!(knobs.diagnostics.wm2000_capture_dir, Some(expected));
+        assert_eq!(knobs.diagnostics.linked_capture_dir, Some(expected));
         let empty = Knobs::resolve_with_os_env(
             Cli::parse_from(["fn64"]),
             None,
             |_| None,
             |key| (key == "FN64_WM2000_CAPTURE_DIR").then(std::ffi::OsString::new),
         );
-        assert_eq!(empty.diagnostics.wm2000_capture_dir, None);
+        assert_eq!(empty.diagnostics.linked_capture_dir, None);
     }
 
     /// The precedence contract in one test: a flag beats an environment
@@ -5168,6 +5176,64 @@ relay-url = \"wss://relay.fn64.example\"
         assert_eq!(roundtrip.netplay_relay_url, knobs.netplay_relay_url);
 
         assert!(toml::from_str::<FileConfig>("[netplay]\nrelay-urll = \"ws://local\"").is_err());
+    }
+
+    #[test]
+    fn bare_invites_follow_the_explicit_flag_and_keep_private_fragments() {
+        let link = format!("fn64://join/K7M9P2#key=join&psk={}", "ab".repeat(32));
+        for url in [
+            link.as_str(),
+            "fn64://join/K7M9P2",
+            "https://fn64.app/join/K7M9P2#key=join",
+            "fn64://room/K7M9P2?key=join",
+        ] {
+            for args in [vec!["fn64", url], vec!["fn64", "--room-invite", url]] {
+                let argv = normalize_deep_link_argv(args.into_iter().map(std::ffi::OsString::from));
+                let cli = Cli::try_parse_from(argv).unwrap();
+                let knobs = Knobs::resolve(cli, None, |_| None);
+                assert_eq!(knobs.room_invite.as_deref(), Some(url));
+                let parsed = crate::room_ui::parse_cli_or_deep_link_invite(
+                    knobs.room_invite.as_deref().unwrap(),
+                    DEFAULT_RELAY_URL,
+                )
+                .unwrap();
+                assert_eq!(parsed.invite.code, "K7M9P2");
+                if url == link {
+                    assert_eq!(parsed.invite.join_key.as_deref(), Some("join"));
+                    assert_eq!(parsed.invite.e2ee_secret, Some([0xab; 32]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bare_invites_preserve_relay_confirmation_and_reject_malformed_links() {
+        let parse = |url: &str| {
+            let argv = normalize_deep_link_argv(["fn64", url].map(std::ffi::OsString::from));
+            let cli = Cli::try_parse_from(argv).unwrap();
+            crate::room_ui::parse_cli_or_deep_link_invite(
+                cli.room_invite.as_deref().unwrap(),
+                DEFAULT_RELAY_URL,
+            )
+        };
+        let custom = parse("fn64://join/K7M9P2#relay=wss%3A%2F%2Fcustom.example").unwrap();
+        assert!(custom.requires_custom_relay_confirmation);
+        for url in [
+            "fn64://join/BAD01O",
+            "fn64://join/K7M9P2?key=join",
+            "https://fn64.app/join/K7M9P2#psk=short",
+            "fn64://join/K7M9P2#relay=ws%3A%2F%2Fcustom.example",
+        ] {
+            assert!(parse(url).is_err());
+        }
+        for args in [
+            vec!["fn64", "https://fn64.app.invalid/join/K7M9P2"],
+            vec!["fn64", "--", "fn64://join/K7M9P2"],
+            vec!["fn64", "--demo", "fn64://join/K7M9P2"],
+        ] {
+            let argv = normalize_deep_link_argv(args.into_iter().map(std::ffi::OsString::from));
+            assert!(Cli::try_parse_from(argv).is_err());
+        }
     }
 
     #[test]

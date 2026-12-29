@@ -118,10 +118,6 @@ mod av_sync;
 #[allow(dead_code)]
 mod cli;
 
-fn linked_capture_dir(knobs: &cli::Knobs) -> Option<&std::path::Path> {
-    knobs.diagnostics.wm2000_capture_dir.as_deref()
-}
-
 #[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
 mod controller_replay;
 /// Room links are copied and pasted from the home window and the drawer.
@@ -610,10 +606,6 @@ fn run_unlinked() {
             "[fn64-shell] --export-video requires a linked game; {}",
             intake::contract_notice()
         );
-        std::process::exit(2);
-    }
-    if linked_capture_dir(&knobs).is_some() {
-        eprintln!("[fn64-shell] field capture requires a linked game");
         std::process::exit(2);
     }
     if knobs.demo || (knobs.settings && knobs.rom.is_none()) {
@@ -6247,7 +6239,7 @@ mod game {
             }
         }
         #[cfg(fn64_game_linked)]
-        if let Some(directory) = crate::linked_capture_dir(knobs) {
+        if let Some(directory) = knobs.diagnostics.linked_capture_dir.as_deref() {
             let (mut shell, mut abi) = Shell::boot(
                 knobs,
                 true,

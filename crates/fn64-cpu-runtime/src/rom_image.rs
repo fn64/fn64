@@ -7,7 +7,7 @@
 //! A shipped fn64 build must contain no verbatim ROM content. Before this
 //! module each generated shard crate embedded a `pub static WORDS: &[u32]`
 //! literal holding its slice of the ROM (~1.82 MiB across 32 shards for
-//! WM2000). Those words are never executed — execution is the emitted
+//! one measured build). Those words are never executed — execution is the emitted
 //! `match pc` arms — and the admission decision that front-runs them
 //! ([`CodeSpan::resolve`](crate::execution::CodeSpan)) reads only a *length*,
 //! not the word values. Every other non-test reader hashes them. So the words

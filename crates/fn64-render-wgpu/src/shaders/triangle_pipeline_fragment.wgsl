@@ -228,7 +228,7 @@ const SPRITE_FILTER_EDGE: u32 = 2u;
 
 // The filters work in tile texel space: S/T after the tile's `G_SETTILE`
 // shift and origin, as `relative_axis_coordinate` addresses them. A shifted
-// tile (WM2000's ATTITUDE text draws two texel rows per guest line) would
+// tile (e.g. text with two texel rows per guest line) would
 // otherwise put neighbouring taps a fraction of a texel apart.
 fn sprite_axis_scale(shift: u32) -> f32 {
     if shift == 0u {

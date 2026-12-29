@@ -117,8 +117,8 @@ const TMEM_LOW_HALF_MASK: u32 = 0x07ffu;
 // carried the identical term, but the LoadBlock writer derived its own
 // parity from `source_t.raw()` -- a different field in a different unit --
 // so the two disagreed and every texel on a disagreeing row was fetched from
-// the wrong 4-byte half of its 64-bit word. See
-// `docs/RT64-WM2000-TEXEL-LOCALISATION.md`.
+// the wrong 4-byte half of its 64-bit word.
+// See the texel localisation report in docs for the measured row mismatch.
 //
 // The `low_t` the tile binding uploads is still used for the tile-relative
 // coordinate itself (the origin subtraction in `relative_axis_coordinate`);
@@ -696,7 +696,7 @@ fn sample_committed_rgba16_three_nearest(
     // **`lut_mode` first, `format` only as the disabled arm's tiebreak.**
     // Under `tlut_en` the RDP sources the final texel from a palette and
     // the tile format is ignored (module header: n64brew + RT64
-    // `sampleTMEM`), so consulting `format` here would refuse WM2000's
+    // `sampleTMEM`), so consulting `format` here would refuse a
     // measured IA4-under-`G_TT_RGBA16` tile for a property the hardware
     // does not read. 32-bit stays refused on BOTH arms, mirroring the CPU
     // fix at `4c412a96`, which deliberately did not widen there.

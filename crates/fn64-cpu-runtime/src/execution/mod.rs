@@ -169,8 +169,8 @@ pub struct AotMiss {
     /// about WHY, and the two explanations need opposite fixes: a low offset
     /// inside a data field means the game wrote to mutable state the digest
     /// covers, while a divergence spread from offset zero means this is a
-    /// different overlay entirely. On WM2000 that distinction is what blocks
-    /// the route past its overlay entry, and no diagnostic recorded it.
+    /// different overlay entirely. This distinction blocked a measured
+    /// route at its overlay entry, and no diagnostic recorded it.
     ///
     /// `None` when the comparison is digest-only (the caller never held both
     /// byte images), which keeps this additive for existing callers.
@@ -1606,7 +1606,7 @@ where
             // refuses to start a pair it cannot finish.
             //
             // That is a SLICE boundary, not a program fault. Erroring aborted
-            // WM2000's certified route at pc=0x800040B8 with one instruction
+            // a certified route at pc=0x800040B8 with one instruction
             // of a 4096 budget left. Checkpointing lets the caller resume at
             // the same PC with a fresh budget, where the pair retires whole.
             //

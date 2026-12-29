@@ -113,7 +113,7 @@ impl PrecompiledGeneration {
         //
         // Requiring an exact end forced every generation onto a shard
         // boundary, and that is unsatisfiable together with the two other
-        // rules. WM2000's overlay 1 is the witness: its text is 0x5df0 bytes,
+        // rules. In one measured case, overlay 1 has 0x5df0 bytes of text,
         // so it needs one 64 KiB shard, but its whole invalidation extent is
         // only 0xddc0 -- a whole shard cannot fit inside it. Rounding the
         // image up broke `InvalidationDoesNotContainImage`; clamping it down
@@ -299,7 +299,7 @@ pub enum GenerationLookupError {
     ///
     /// Distinct from [`Self::AotMiss`], which names one generation and reads
     /// as "this image changed". With several candidates that framing is
-    /// misleading: WM2000's activation at `0x800F61B4` had three, and the log
+    /// misleading: one activation at `0x800F61B4` had three, and the log
     /// named only the resident tail, which sent three separate investigations
     /// after the wrong generation. The count says "the loaded overlay is not
     /// among the ones we can verify here", which is a different problem.
@@ -434,7 +434,7 @@ impl PrecompiledGenerationBackingV1 {
     /// question, which is what makes retiring on it correct.
     ///
     /// Testing the unclipped span instead retires an overlay's CODE whenever
-    /// the guest writes its DATA. On WM2000 that was 419,861 activations
+    /// the guest writes its DATA. One run recorded 419,861 activations
     /// re-hashing 66.8 GB, with a measured 100% of them attributed to bytes
     /// outside the digested image and zero to executable bytes.
     pub fn digested_image_intersects(
@@ -858,7 +858,7 @@ impl PrecompiledGenerationCatalog {
         let mut matches = Vec::new();
         let mut first_miss = None;
         // Every candidate that failed, so a total miss can name them all.
-        // Reporting only the FIRST hid the fact that WM2000's activation at
+        // Reporting only the FIRST hid the fact that an activation at
         // 0x800F61B4 had three candidates and all three diverged; the log
         // named the resident tail alone, which sent three separate
         // investigations after the wrong generation.

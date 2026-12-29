@@ -451,14 +451,13 @@ pub fn perturbation_report(armed_ms: f64, control_ms: Option<f64>) -> String {
 /// log.**
 pub fn scope_legend() -> String {
     // Assembled, never literal -- see the note above.
-    let progress = format!("[wm2000-block{}progress]", "-");
     let heartbeat = format!("[fn64{}heartbeat]", "-");
     let census = format!("[frame{}census]", "-");
     let sequence = format!("[frame{}sequence]", "-");
     format!(
         "{TAG} NAME SCOPES -- `gfx_submits` appears under six tags with FOUR meanings. This \
          report uses suffixed names so no key here is ambiguous:\n\
-         {TAG}   *_run    whole-run cumulative  ({progress}, {heartbeat})\n\
+         {TAG}   *_run    whole-run cumulative  (block progress, {heartbeat})\n\
          {TAG}   *_span   steady-state span delta, warmup excluded ({census})\n\
          {TAG}   *_field  per-field delta ({sequence})\n\
          {TAG}   A heartbeat reading 4820 beside a census reading 0 is NOT a contradiction: \

@@ -576,7 +576,7 @@ fn execute_hot_color_pixel(
         // blender reads it (`combine_one_texel` -> `blend_fragment`). Keep
         // that representation boundary here: carrying the combiner's f32
         // result directly into the blender changes values at RGBA16's 5-bit
-        // packing thresholds for real WM2000 operands.
+        // packing thresholds for measured operands.
         var combined: vec4<f32>;
         if triangle.program_id == 1u {
             combined = combine_full_coverage_program(inputs);

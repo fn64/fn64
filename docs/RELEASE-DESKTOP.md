@@ -55,7 +55,7 @@ The following sections cover the portable, content-free `fn64.app` and `.dmg` fo
 
 ## Boundary: Desktop App vs. Per-Game Bundles
 
-`fn64.app` is the content-free desktop shell (`CFBundleIdentifier`: `app.fn64.desktop`, default `runtime-rom` feature, Instant Play only, no linked title, no embedded ROM). The planned distribution site is `https://fn64.app` (not registered or live yet).
+`fn64.app` is the content-free desktop shell (`CFBundleIdentifier`: `app.fn64.desktop`, default `runtime-rom` feature, Instant Play only, no linked title, no embedded ROM). Only linked builds support the scripted field-capture flag, environment variable and configuration key. The planned distribution site is `https://fn64.app` (not registered or live yet).
 
 Per-game bundles are built separately by [`scripts/package-macos-game.py`](../scripts/package-macos-game.py) (`CFBundleIdentifier`: `org.fn64.game.<sha256>`). The two pipelines **never** share an output directory:
 
@@ -65,8 +65,8 @@ Per-game bundles are built separately by [`scripts/package-macos-game.py`](../sc
 ## Bundle Metadata Notes
 
 - **Minimum OS (`LSMinimumSystemVersion`: `13.0`)**: macOS 13 Ventura is the Apple silicon baseline for the current `wgpu` 30 (Metal 3), `winit` 0.30, and `objc2` stack without maintaining legacy macOS 11/12 fallbacks.
-- **URL scheme (`fn64://`)**: `CFBundleURLTypes` registers the `fn64` scheme in `Info.plist`. Opening an `fn64://room/...` link (via macOS `GURL` AppleEvent, bare URL launch argument, or `--room-invite`) opens the Home window's Multiplayer tab directly to the Invite Preflight confirmation card without auto-joining.
-- **Microphone / voice chat**: `Info.plist` declares `NSMicrophoneUsageDescription` and hardened-runtime signing includes `com.apple.security.device.audio-input` (`<true/>`) for optional online room voice chat. Capture defaults to muted until the user unmutes or holds Push-to-Talk.
+- **Room invites** — `CFBundleURLTypes` registers the `fn64` scheme for macOS URL events. The shell also accepts `fn64://join/...`, legacy `fn64://room/...`, and `https://fn64.app/join/...` as bare launch arguments or with `--room-invite`. All open Invite Preflight. Modern links carry secrets in the fragment, and a custom relay requires explicit confirmation before joining.
+- **Microphone / voice chat** — `Info.plist` declares `NSMicrophoneUsageDescription`. Both ad-hoc and Developer ID signatures request only `com.apple.security.device.audio-input` for optional online room voice chat. Capture defaults to muted until the user unmutes or holds Push-to-Talk.
 
 ## How to Build
 
@@ -83,7 +83,7 @@ What this does:
 1. Verifies the git working tree is clean and the output directory is safe.
 2. Builds `fn64` for `aarch64-apple-darwin` through [`scripts/cargo-slot.sh`](../scripts/cargo-slot.sh) with linked-game / AOT-revision / native-CPU environment variables stripped, and with `CARGO_ENCODED_RUSTFLAGS` (`--remap-path-prefix`) and `CFLAGS`/`CXXFLAGS` (`-ffile-prefix-map`) remapping Cargo home, rustup home, repo root, target dir, and builder home paths.
 3. Asserts from `build.log` that the exact `--crate-name fn64` binary was compiled with zero `-Ctarget-cpu=native` flags.
-4. Stages `fn64.app` and `fn64-<version>-macos-arm64.dmg` via [`scripts/package-desktop-app.py`](../scripts/package-desktop-app.py) in a temporary directory, ad-hoc signed with `codesign --force --sign -` so Apple silicon can execute it locally.
+4. Stages `fn64.app` and `fn64-<version>-macos-arm64.dmg` via [`scripts/package-desktop-app.py`](../scripts/package-desktop-app.py) in a temporary directory, ad-hoc signed with `codesign --force --sign - --entitlements entitlements.plist` so Apple silicon can execute it locally.
 5. Verifies `fn64.app/Contents/MacOS/fn64 --print-build-info` reports `linked_title: null`, `engine_revision: null`, and `"runtime-rom"` in `features`.
 6. Scans every file in `fn64.app` and fails if any builder home directory, username-in-path, or repo root path leaked into the bundle.
 7. Runs [`scripts/clean-ip-bundle-audit.py`](../scripts/clean-ip-bundle-audit.py) (`--content-free`, enforcing an exact allowlist of bundle files plus `Contents/MacOS/fn64`, and optionally `--rom <PATH>` if `--audit-rom <PATH>` is passed) and requires exit code 0.

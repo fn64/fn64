@@ -1575,7 +1575,7 @@ use crate::{measure_cpu_run, CpuRunCounts};
         // branch/delay-slot pair retires whole.
         //
         // This previously returned IndivisibleUnitExceedsBudget, which aborted
-        // WM2000's certified route at pc=0x800040B8 with one instruction of a
+        // a certified route at pc=0x800040B8 with one instruction of a
         // 4096 budget left -- a slice boundary reported as a program fault.
         assert_eq!(
             dispatch_until_boundary(

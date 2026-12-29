@@ -117,7 +117,7 @@ def build_info_plist(
 
 
 def build_entitlements() -> dict[str, object]:
-    """Return hardened-runtime entitlements required for optional room voice chat."""
+    """Return app entitlements required for optional room voice chat."""
     return {
         "com.apple.security.device.audio-input": True,
     }
@@ -397,9 +397,19 @@ def verify_arm64_binary(binary: Path) -> None:
         raise ValueError(f"expected arm64-only macOS binary, got architectures: {archs}")
 
 
-def sign_bundle_adhoc(bundle: Path) -> None:
-    subprocess.run(["codesign", "--force", "--sign", "-", str(bundle)], check=True)
+def sign_bundle(bundle: Path, *, sign_identity: str, work: Path) -> None:
+    entitlements_path = work / "entitlements.plist"
+    entitlements_path.write_bytes(plistlib.dumps(build_entitlements()))
+    cmd = ["codesign", "--force"]
+    if sign_identity != "-":
+        cmd.extend(["--options", "runtime", "--timestamp"])
+    cmd.extend(["--sign", sign_identity, "--entitlements", str(entitlements_path), str(bundle)])
+    subprocess.run(cmd, check=True)
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(bundle)], check=True)
+
+
+def sign_bundle_adhoc(bundle: Path, *, work: Path) -> None:
+    sign_bundle(bundle, sign_identity="-", work=work)
 
 
 def sign_and_notarize_bundle(
@@ -409,22 +419,7 @@ def sign_and_notarize_bundle(
     notary_profile: str,
     work: Path,
 ) -> None:
-    entitlements = build_entitlements()
-    codesign_cmd = [
-        "codesign",
-        "--force",
-        "--options",
-        "runtime",
-        "--timestamp",
-    ]
-    if entitlements:
-        entitlements_path = work / "entitlements.plist"
-        with entitlements_path.open("wb") as fh:
-            plistlib.dump(entitlements, fh)
-        codesign_cmd.extend(["--entitlements", str(entitlements_path)])
-    codesign_cmd.extend(["--sign", sign_identity, str(bundle)])
-    subprocess.run(codesign_cmd, check=True)
-    subprocess.run(["codesign", "--verify", "--deep", "--strict", str(bundle)], check=True)
+    sign_bundle(bundle, sign_identity=sign_identity, work=work)
     notary_zip = work / "fn64-notarize.zip"
     subprocess.run(
         ["ditto", "-c", "-k", "--keepParent", str(bundle), str(notary_zip)],
@@ -564,7 +559,7 @@ def package_desktop_app(args: argparse.Namespace) -> tuple[Path, Path]:
             plistlib.dump(plist_data, fh)
 
         if args.signing == "adhoc":
-            sign_bundle_adhoc(bundle)
+            sign_bundle_adhoc(bundle, work=work)
         else:
             sign_and_notarize_bundle(
                 bundle,

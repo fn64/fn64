@@ -431,7 +431,7 @@ pub type HostLookup = fn(u32) -> Option<RecompFunc>;
 pub type HostPause = fn();
 /// Residency query for one registered overlay section index.
 ///
-/// Bank-switched ROM overlays share a VRAM window: WM2000's `bank1_text` and
+/// Bank-switched ROM overlays share a VRAM window. In one trace, `bank1_text` and
 /// `bank4_text` both link at `0x800E1B90`, and `bank2_text`/`bank3_text` both
 /// at `0x8011C900`. A flat `vram -> fn` table cannot express which bank is
 /// currently PI-swapped in, so the emitted dispatcher asks the host, whose
@@ -1775,7 +1775,7 @@ impl<'a> Rdram<'a> {
     /// the whole window chain -- PIF, cartridge, device, RCP interrupt -- and
     /// took the host lock, only to be rejected.
     ///
-    /// Sampling the WM2000 block runner put **98.5% of total runtime** in
+    /// Sampling the block runner put **98.5% of total runtime** in
     /// `read_raw_mmio_word` (5877 of 5965 samples) for exactly this reason. An
     /// address histogram then showed the callers were KSEG0 RDRAM addresses
     /// like `0x800771fc`, each seen a handful of times -- not a hot register,

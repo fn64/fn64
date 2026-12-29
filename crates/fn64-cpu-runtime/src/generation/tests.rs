@@ -142,7 +142,7 @@
         // Two generations contain VA and the corrupted bytes match neither, so
         // this is the "none of the candidates matched" case rather than "this
         // one image changed". Reporting only the first miss is what made
-        // WM2000's three-candidate activation read as a single-generation
+        // a three-candidate activation read as a single-generation
         // failure.
         assert!(matches!(
             backed.activate_for_fetch(VA, &Rdram::new(&mut storage)),
@@ -761,7 +761,7 @@
     }
 
     /// THE OVERLAY DATA-WRITE PROPERTY. A generation whose invalidation extent
-    /// is wider than its digested image -- every WM2000 overlay, where the
+    /// is wider than its digested image -- as in overlays where the
     /// surplus is mutable data -- must survive writes to the surplus and must
     /// still be retired by a write to its text.
     ///
@@ -989,7 +989,7 @@
     #[test]
     fn a_generation_may_end_mid_shard() {
         // Shards tile in fixed blocks, but an image need not be a whole number
-        // of them. WM2000's overlay 1 is the witness: 0x5df0 of text inside a
+        // of them. One observed overlay had 0x5df0 bytes of text inside a
         // 0xddc0 invalidation extent, so one 64 KiB shard cannot fit inside
         // the extent and the image cannot be rounded up to a shard boundary.
         // The final shard is allowed to overhang; the digest covers only
