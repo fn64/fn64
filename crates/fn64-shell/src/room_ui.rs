@@ -925,7 +925,7 @@ pub struct PublicLobbyEntry {
 
 /// Extract indexed `(rom_sha256, title)` entries from the local ROM shelf for
 /// hash-only public lobby matching.
-#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 #[allow(dead_code)]
 pub fn local_library_games_from_shelf(
     shelf: &[crate::rom_shelf::ShelfRom],
