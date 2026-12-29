@@ -1176,6 +1176,7 @@ pub struct VisualsState {
     /// A camera profile owns framing when present.
     pub camera: Option<&'static str>,
     pub filter: ViewFilter,
+    pub instant_replay: bool,
     pub vsync: bool,
     pub vsync_locked: Option<&'static str>,
 }
@@ -1586,6 +1587,8 @@ pub enum CouchCommand {
     SetFilter(ViewFilter),
     SetSoloScreenCrop(crate::settings::SoloScreenCrop),
     ToggleSoloScreenCrop,
+    SetInstantReplay(bool),
+    SaveInstantReplay,
     SetVsync(bool),
     SetSmoothMotion(bool),
     SetLatencyPreset(LatencyPresetChoice),

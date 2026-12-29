@@ -632,6 +632,9 @@ pub struct VideoConfig {
     #[serde(skip)]
     pub widescreen_mode_override: Option<WidescreenMode>,
     pub display_filter: DisplayFilter,
+    pub instant_replay: bool,
+    #[serde(skip)]
+    pub instant_replay_override: Option<bool>,
     pub hud: bool,
     #[serde(skip)]
     pub hud_override: Option<bool>,
@@ -757,6 +760,8 @@ impl Default for VideoConfig {
             widescreen_mode: WidescreenMode::Classic,
             widescreen_mode_override: None,
             display_filter: DisplayFilter::Sharp,
+            instant_replay: false,
+            instant_replay_override: None,
             hud: false,
             hud_override: None,
             input_overlay: false,
@@ -809,6 +814,10 @@ impl Default for VideoConfig {
 }
 
 impl VideoConfig {
+    pub fn replay_enabled(&self) -> bool {
+        self.instant_replay_override.unwrap_or(self.instant_replay)
+    }
+
     pub fn hud_visible(&self) -> bool {
         self.hud_override.unwrap_or(self.hud)
     }
@@ -1380,7 +1389,10 @@ impl VideoConfig {
             match fs::read_to_string(&unified) {
                 Ok(text) => match toml::from_str::<crate::cli::FileConfig>(&text) {
                     Ok(file) => {
-                        let mut config = Self::default();
+                        let mut config = Self {
+                            instant_replay: file.video.instant_replay.unwrap_or(false),
+                            ..Self::default()
+                        };
                         if let Some(hud) = file.video.hud {
                             config.hud = hud;
                         }
@@ -1535,6 +1547,10 @@ impl VideoConfig {
                 }
             }
         };
+        video_table.insert(
+            crate::instant_replay::SETTING.key.into(),
+            toml::Value::Boolean(self.instant_replay),
+        );
         video_table.insert("hud".into(), toml::Value::Boolean(self.hud));
         video_table.insert(
             "input-overlay".into(),
@@ -1841,6 +1857,8 @@ mod tests {
             display_filter: DisplayFilter::Smooth,
             hud: true,
             hud_override: Some(false),
+            instant_replay: true,
+            instant_replay_override: None,
             input_overlay: true,
             input_overlay_override: Some(false),
             field_camera: CameraAspect::Original,
@@ -2068,6 +2086,23 @@ mod tests {
             control.compose_mode(),
             fn64_render_wgpu::PresentationComposeMode::Direct
         );
+    }
+
+    #[test]
+    fn instant_replay_persists_only_the_saved_preference() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("fn64.toml");
+        for enabled in [true, false] {
+            let video = VideoConfig {
+                instant_replay: enabled,
+                instant_replay_override: Some(!enabled),
+                ..VideoConfig::default()
+            };
+            assert_eq!(video.replay_enabled(), !enabled);
+            video.save_into_fn64_toml(&path).unwrap();
+            let loaded = VideoConfig::load_from_dir(temp.path());
+            assert_eq!(loaded.replay_enabled(), enabled);
+        }
     }
 
     #[test]

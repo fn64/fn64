@@ -506,6 +506,12 @@ impl CouchDock {
             .then(|| compute_game_viewport_rect(surface, true, shape == FrameShape::Original))
     }
 
+    pub fn replay_toast(&mut self, result: Result<String, String>) {
+        let failed = result.is_err();
+        let text = result.unwrap_or_else(|message| message);
+        self.toasts.notice = Some((Notice { text, failed }, Instant::now()));
+    }
+
     /// Report something the drawer cannot do, where the player will see it.
     pub fn note(&mut self, text: &str) {
         println!("[fn64-shell] couch: {text}");
@@ -848,6 +854,7 @@ fn visuals(
             CrtMode::Off if video.display_filter == DisplayFilter::Smooth => ViewFilter::N64Blur,
             CrtMode::Off => ViewFilter::Clean,
         },
+        instant_replay: video.replay_enabled(),
         vsync: negotiated_present_mode.is_vsync(),
         vsync_locked,
     }

@@ -452,6 +452,7 @@ priority = true
 
 [video]
 hud = true
+# instant-replay = false   (unset: use the saved preference)
 # overscan = 0   (unset: the persisted video config wins)
 # camera = "original"   (unset: use the saved camera)
 # screenshot-dir = "..."   (unset)
@@ -493,6 +494,19 @@ soft peak compression), and `audio-pack` (custom soundtrack packs indexed from
 `AudioPackHook` to select active tracks (no linked title opts in yet). Both
 custom audio packs and Music/Game-audio balance run on the host side only and
 never alter guest AI timing or simulation digests.
+
+**Instant replay** is off by default. Enable it for one launch with
+`--instant-replay`, or persist it with `instant-replay = true` under `[video]`
+or the **Instant Replay** toggle in **Display & Latency** or **Visuals & Mods**.
+Press **F10** when unbound or choose
+**Save Last 30s Clip** to export the available history to `screenshots/`
+(or `--screenshot-dir`). Turning replay off discards the buffer.
+
+Capture samples the game viewport without menus at up to 320×240 and 15 fps.
+The bounded host buffer includes stereo output, with silence when unavailable.
+Saving requires `ffmpeg` on PATH with libx264 and AAC support. It writes a
+fast-start H.264 (yuv420p) MP4 in the background. Allow about 110 MB of
+temporary disk space plus the clip and wait for the save notice before exiting.
 
 Gamepads use the right stick for C directions and South and West for A and B.
 On an SDL mapping named with an `N64` token and no West button, East

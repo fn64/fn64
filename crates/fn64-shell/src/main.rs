@@ -169,6 +169,8 @@ mod gamepad;
 mod input_map;
 #[allow(dead_code)]
 mod input_presets;
+#[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
+mod instant_replay;
 /// Operator-facing message text: the content-free build's intake contract and
 /// the hotkey hint. Pure string construction, pinned by unit tests.
 #[allow(dead_code)]
@@ -1901,6 +1903,7 @@ mod game {
             );
             video.rom_sha = Some(identity.id().to_owned());
             video.hud_override = session_video.hud;
+            video.instant_replay_override = session_video.instant_replay;
             // With the Couch Drawer carrying telemetry, a saved HUD choice
             // does not cover the game at launch.
             #[cfg(not(fn64_game_linked))]

@@ -448,6 +448,8 @@ pub(super) struct WindowApp {
     occlusion_epoch: u64,
     presenter: Option<Presenter>,
     frame_presenter: Option<crate::zoom_fill::FramePresenter>,
+    replay: Option<crate::instant_replay::Replay>,
+    replay_title_until: Option<Instant>,
     screenshot_dir: std::path::PathBuf,
     remap_capture: InteractiveRemapCapture,
     last_remap_secs: Option<u8>,
@@ -695,6 +697,8 @@ impl WindowApp {
             occlusion_epoch: 0,
             presenter: None,
             frame_presenter: None,
+            replay: None,
+            replay_title_until: None,
             screenshot_dir: ready.screenshot_dir,
             remap_capture: InteractiveRemapCapture::new(),
             last_remap_secs: None,
@@ -1617,6 +1621,17 @@ impl WindowApp {
             Err(_) => PresentResult::Failed,
         };
         if matches!(result, PresentResult::Submitted { .. }) {
+            if let (Some(replay), Some(presenter), Some(renderer)) =
+                (&mut self.replay, &self.presenter, &mut self.frame_presenter)
+            {
+                replay.capture(
+                    presenter.device(),
+                    presenter.queue(),
+                    renderer,
+                    &self.video,
+                    ended,
+                );
+            }
             self.note_warnings_on_screen(ended);
         }
         let overlay_active_after = self.overlay.active(&self.video);
@@ -1718,8 +1733,45 @@ impl WindowApp {
         self.request_redraw_if_visible();
     }
 
+    fn replay_toast(&mut self, result: Result<String, String>) {
+        if let Some(dock) = self.presenter.as_mut().and_then(Presenter::dock_mut) {
+            dock.replay_toast(result);
+        } else if let Some(window) = &self.window {
+            let text = result.unwrap_or_else(|error| error);
+            eprintln!("[fn64-shell] {text}");
+            window.set_title(&format!("{} — {text}", self.title));
+            self.replay_title_until = Some(Instant::now() + Duration::from_secs(4));
+        }
+    }
+
     /// Run the Couch Drawer for this presentation and act on what it reports.
     fn run_dock(&mut self) {
+        if self
+            .replay_title_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            if let Some(window) = &self.window {
+                window.set_title(&self.title);
+            }
+            self.replay_title_until = None;
+        }
+        if self.video.replay_enabled() && self.replay.is_none() {
+            match crate::instant_replay::Replay::start(
+                true,
+                &self.screenshot_dir,
+                self.audio_controls.as_ref(),
+            ) {
+                Ok(replay) => self.replay = replay,
+                Err(error) => {
+                    self.video.instant_replay_override = Some(false);
+                    self.replay_toast(Err(error));
+                }
+            }
+        }
+        if let Some(result) = self.replay.as_ref().and_then(|replay| replay.notice()) {
+            self.replay_toast(result);
+        }
+
         if self
             .textures
             .as_mut()
@@ -2198,6 +2250,24 @@ impl WindowApp {
                 crate::couch_dock::apply_filter(&mut self.video, filter);
                 self.video.save();
                 self.invalidate_present_cache();
+            }
+            CouchCommand::SetInstantReplay(enabled) => {
+                self.video.instant_replay_override = None;
+                self.video.instant_replay = enabled;
+                if !enabled {
+                    self.replay = None;
+                }
+                self.video.save();
+            }
+            CouchCommand::SaveInstantReplay => {
+                let result = self
+                    .replay
+                    .as_ref()
+                    .ok_or_else(|| "Replay is not ready".to_owned())
+                    .and_then(|replay| replay.request());
+                if let Err(error) = result {
+                    self.replay_toast(Err(error));
+                }
             }
             CouchCommand::SetVsync(enabled) => {
                 let supports_immediate = self.presenter.as_ref().is_some_and(|px| {
@@ -3178,6 +3248,14 @@ impl WindowApp {
                 "[fn64-shell] stack/fps HUD {} (F3)",
                 if self.video.hud_visible() { "on" } else { "off" }
             );
+            return;
+        }
+        if code == KeyCode::F10
+            && pressed
+            && self.replay.is_some()
+            && crate::overlay::shortcut_unbound(&self.config, code)
+        {
+            self.apply_couch_command(CouchCommand::SaveInstantReplay);
             return;
         }
         if code == KeyCode::F4

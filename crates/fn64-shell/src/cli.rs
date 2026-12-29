@@ -340,6 +340,10 @@ pub struct Cli {
     #[arg(long)]
     pub hud: bool,
 
+    /// Buffer up to 30 seconds of host video and audio for clip saving.
+    #[arg(long)]
+    pub instant_replay: bool,
+
     /// Presentation-only live N64 controller input visualizer overlay for this
     /// session (`true` or `false`).
     #[arg(long, value_name = "BOOL")]
@@ -862,6 +866,7 @@ pub struct FileAudio {
 pub struct FileVideo {
     pub solo_screen_crop: Option<fn64_ui::settings::SoloScreenCrop>,
     pub crop_inset_px: Option<u32>,
+    pub instant_replay: Option<bool>,
     #[serde(default)]
     pub hud: Option<bool>,
     #[serde(default)]
@@ -1376,6 +1381,7 @@ impl AudioKnobs {
 pub struct VideoKnobs {
     pub solo_screen_crop: Option<fn64_ui::settings::SoloScreenCrop>,
     pub crop_inset_px: Option<u32>,
+    pub instant_replay: Option<bool>,
     /// Session override for the HUD visibility saved in video.toml.
     pub hud: Option<bool>,
     /// Session override for the Presentation-only live N64 controller input overlay.
@@ -1589,6 +1595,7 @@ impl Default for Knobs {
             },
             video: VideoKnobs {
                 hud: None,
+                instant_replay: None,
                 input_overlay: None,
                 solo_screen_crop: None,
                 crop_inset_px: None,
@@ -1656,6 +1663,7 @@ impl Default for Knobs {
             games: BTreeMap::new(),
             video_cli_overrides: VideoKnobs {
                 hud: None,
+                instant_replay: None,
                 input_overlay: None,
                 solo_screen_crop: None,
                 crop_inset_px: None,
@@ -2226,6 +2234,10 @@ impl Knobs {
             },
             video: VideoKnobs {
                 hud,
+                instant_replay: cli
+                    .instant_replay
+                    .then_some(true)
+                    .or(file.video.instant_replay),
                 input_overlay: cli.input_overlay.or(file.video.input_overlay),
                 solo_screen_crop: cli.solo_screen_crop.or(file.video.solo_screen_crop),
                 crop_inset_px: cli.crop_inset_px.or(file.video.crop_inset_px),
@@ -2327,6 +2339,7 @@ impl Knobs {
             games,
             video_cli_overrides: VideoKnobs {
                 hud: cli_hud,
+                instant_replay: cli.instant_replay.then_some(true),
                 input_overlay: cli.input_overlay,
                 solo_screen_crop: cli.solo_screen_crop,
                 crop_inset_px: cli.crop_inset_px,
@@ -2392,6 +2405,7 @@ impl Knobs {
         };
         VideoKnobs {
             hud: self.video.hud,
+            instant_replay: self.video.instant_replay,
             input_overlay: self.video.input_overlay,
             solo_screen_crop: self.video.solo_screen_crop,
             crop_inset_px: self.video.crop_inset_px,
@@ -2940,6 +2954,10 @@ impl Knobs {
         match self.video.hud {
             Some(hud) => out.push_str(&format!("hud = {hud}\n")),
             None => out.push_str("# hud = false   (unset: use the saved HUD preference)\n"),
+        }
+        match self.video.instant_replay {
+            Some(enabled) => out.push_str(&format!("instant-replay = {enabled}\n")),
+            None => out.push_str("# instant-replay = false   (unset: use the saved preference)\n"),
         }
         if let Some(input_overlay) = self.video.input_overlay {
             out.push_str(&format!("input-overlay = {input_overlay}\n"));
@@ -5244,6 +5262,20 @@ frame-rate = \"120hz\"
             assert_eq!(printed.video.crop_inset_px, Some(2));
         }
         assert!(Cli::try_parse_from(["fn64", "--solo-screen-crop", "p5"]).is_err());
+    }
+
+    #[test]
+    fn instant_replay_is_opt_in_and_cli_wins() {
+        let defaults = Knobs::resolve(Cli::parse_from(["fn64"]), None, |_| None);
+        assert!(defaults.to_toml().contains("instant-replay = false"));
+        let file = toml::from_str("[video]\ninstant-replay = false").unwrap();
+        let enabled = Knobs::resolve(
+            Cli::parse_from(["fn64", "--instant-replay"]),
+            Some(file),
+            |_| None,
+        );
+        let printed: FileConfig = toml::from_str(&enabled.to_toml()).unwrap();
+        assert_eq!(printed.video.instant_replay, Some(true));
     }
 
     #[test]

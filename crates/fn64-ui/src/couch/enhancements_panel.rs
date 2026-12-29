@@ -283,6 +283,31 @@ pub fn draw_with_focus(
 
     ui.add_space(10.0);
 
+    draw_grouped_toggle_card(ui, "instant-replay-card", |ui| {
+        let enabled = snapshot.visuals.instant_replay;
+        if let Some(next) = enhancement_toggle_row(
+            ui,
+            "instant-replay",
+            "Instant Replay",
+            "Keep the last 30 seconds of video and audio.",
+            None,
+            enabled,
+            FeatureAvailability::Available,
+            false,
+            zone,
+        ) {
+            commands.push(CouchCommand::SetInstantReplay(next));
+        }
+        if enabled {
+            let save = secondary_button(ui, "Save Last 30s Clip");
+            zone.register(save.id);
+            if save.clicked() {
+                commands.push(CouchCommand::SaveInstantReplay);
+            }
+        }
+    });
+    ui.add_space(10.0);
+
     // 9. Collapsed Sync & Latency disclosure row.
     draw_sync_and_latency_disclosure(ui, snapshot, zone, commands);
 
@@ -1076,6 +1101,35 @@ mod tests {
             }),
             glyph_set: InputGlyphSet::StandardAbxy,
             ..GameSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn instant_replay_toggle_and_save_follow_capture_state() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply_couch_theme(&ctx);
+        let mut snap = full_available_snapshot(&[]);
+        for enabled in [false, true] {
+            snap.visuals.instant_replay = enabled;
+            let panel = run_panel(&ctx, base_input(), &snap);
+            let row = panel
+                .texts
+                .iter()
+                .find(|(t, _)| t == "Instant Replay")
+                .unwrap()
+                .1;
+            assert_eq!(
+                click_at(&ctx, switch_near(&panel.switches, row.y), &snap),
+                [CouchCommand::SetInstantReplay(!enabled)]
+            );
+            let save = panel.texts.iter().find(|(t, _)| t == "Save Last 30s Clip");
+            assert_eq!(save.is_some(), enabled);
+            if let Some((_, pos)) = save {
+                assert_eq!(
+                    click_at(&ctx, *pos, &snap),
+                    [CouchCommand::SaveInstantReplay]
+                );
+            }
         }
     }
 

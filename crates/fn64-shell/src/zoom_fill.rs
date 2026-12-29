@@ -257,7 +257,7 @@ impl FramePresenter {
         )
     }
 
-    fn from_texture(
+    pub(crate) fn from_texture(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         texture: &wgpu::Texture,
@@ -412,6 +412,22 @@ impl FramePresenter {
 
     pub fn prepare(&mut self, presenter: &Presenter) {
         self.refresh_texture(presenter);
+    }
+
+    pub fn encode_replay(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+        video: &VideoConfig,
+    ) {
+        self.chain.encode_for_format(
+            encoder,
+            &target.create_view(&Default::default()),
+            target.format(),
+            presentation_viewport((target.width(), target.height()), video.frame_shape()),
+            video.post_process_config(),
+            fn64_render_wgpu::PostOutputEncoding::SdrSrgb,
+        );
     }
 
     pub fn screenshot(

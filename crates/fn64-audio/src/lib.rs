@@ -2035,8 +2035,15 @@ impl Default for MusicMixerState {
     }
 }
 
+/// Optional observer of the final host mix. Implementations must never wait or allocate.
+pub trait OutputTap: Send + std::fmt::Debug {
+    fn submit(&mut self, at: std::time::Instant, rate: HostSampleRateHz, stereo: &[f32]);
+}
+
 #[derive(Debug)]
 struct AudioPresentationControlsInner {
+    tapping: AtomicBool,
+    tap: Mutex<Option<Box<dyn OutputTap>>>,
     volume_bits: std::sync::atomic::AtomicU32,
     stall_gain_bits: std::sync::atomic::AtomicU32,
     music_volume_bits: std::sync::atomic::AtomicU32,
@@ -2115,9 +2122,28 @@ pub fn apply_presentation_sample(
 }
 
 impl AudioPresentationControls {
+    pub fn set_output_tap(&self, tap: Option<Box<dyn OutputTap>>) {
+        let enabled = tap.is_some();
+        *self.inner.tap.lock().unwrap_or_else(|e| e.into_inner()) = tap;
+        self.inner.tapping.store(enabled, Ordering::Release);
+    }
+
+    fn observe_output(&self, at: std::time::Instant, rate: HostSampleRateHz, stereo: &[f32]) {
+        if !self.inner.tapping.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut slot) = self.inner.tap.try_lock() {
+            if let Some(tap) = slot.as_mut() {
+                tap.submit(at, rate, stereo);
+            }
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             inner: Arc::new(AudioPresentationControlsInner {
+                tapping: AtomicBool::new(false),
+                tap: Mutex::new(None),
                 volume_bits: std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()),
                 stall_gain_bits: std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()),
                 music_volume_bits: std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()),
@@ -3560,6 +3586,9 @@ impl CpalBackend {
                             );
                             now + callback_to_playback + intra_callback
                         };
+                        if stream_config.channels == 2 {
+                            output_controls.observe_output(now, rate_hz, data);
+                        }
                         if let Some((dma_id, sample_slot)) = outcome.landmarks.presentation {
                             let predicted = predicted_for(sample_slot);
                             let encoded_ns = u64::try_from(
@@ -5146,6 +5175,38 @@ mod tests {
         assert_eq!(probe.drain(&mut observations), 3);
         assert_eq!(observations.len(), BUFFER_OBSERVATION_CAPACITY);
         assert_eq!(probe.drain(&mut observations), 0);
+    }
+
+    #[test]
+    fn output_tap_is_opt_in_and_skips_a_contended_callback() {
+        #[derive(Debug)]
+        struct Counter(Arc<AtomicU64>);
+        impl OutputTap for Counter {
+            fn submit(&mut self, _: std::time::Instant, _: HostSampleRateHz, stereo: &[f32]) {
+                self.0.fetch_add(stereo.len() as u64, Ordering::Relaxed);
+            }
+        }
+        let controls = AudioPresentationControls::new();
+        let count = Arc::new(AtomicU64::new(0));
+        let observe = || {
+            controls.observe_output(
+                std::time::Instant::now(),
+                HostSampleRateHz::new(48_000),
+                &[0.5, -0.5],
+            );
+        };
+        assert!(!controls.inner.tapping.load(Ordering::Acquire));
+        assert!(controls.inner.tap.lock().unwrap().is_none());
+        observe();
+        controls.set_output_tap(Some(Box::new(Counter(count.clone()))));
+        let guard = controls.inner.tap.lock().unwrap();
+        observe();
+        drop(guard);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        observe();
+        controls.set_output_tap(None);
+        observe();
+        assert_eq!(count.load(Ordering::Relaxed), 2);
     }
 
     #[test]

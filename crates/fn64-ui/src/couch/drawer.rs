@@ -1519,7 +1519,19 @@ pub(super) fn draw_visuals_display_controls(
     ) {
         commands.push(CouchCommand::SetFilter(value));
     }
-    section(ui, "SYNC");
+    section(ui, "SYNC & CAPTURE");
+    ui.horizontal_wrapped(|ui| {
+        let mut replay = visuals.instant_replay;
+        if ui.checkbox(&mut replay, "Instant replay").changed() {
+            commands.push(CouchCommand::SetInstantReplay(replay));
+        }
+        if ui
+            .add_enabled(replay, egui::Button::new("Save Last 30s Clip"))
+            .clicked()
+        {
+            commands.push(CouchCommand::SaveInstantReplay);
+        }
+    });
     let mut vsync = visuals.vsync;
     if ui
         .add_enabled(
