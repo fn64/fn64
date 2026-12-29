@@ -534,8 +534,8 @@ fn cpu_raw_triangle_inter_wrap_fragment_failing_the_alpha_compare_is_discarded()
 fn cpu_raw_triangle_two_cycle_memory_read_only_in_cycle_1_blends_like_the_reference() {
     // With `IM_RD` clear, a memory read only in cycle 1 is admitted and
     // stores the value `fn64-render-reference` stores
-    // (`two_cycle_memory_read_only_in_cycle_1_blends_like_one_cycle`); the
-    // same program reading memory in cycle 0 refuses by name with its state.
+    // (`two_cycle_memory_read_only_in_cycle_1_blends_like_one_cycle`); cycle 0
+    // produces the same composite when cycle 1 passes it through.
     let key = test_key(16, 16, ColorTargetFormat::Rgba16);
     let tri_words: [u32; 8] = [
         (1u32 << 23) | (10 * 4),
@@ -596,22 +596,8 @@ fn cpu_raw_triangle_two_cycle_memory_read_only_in_cycle_1_blends_like_the_refere
     };
     assert_eq!(at(4, 3), 0x8061);
     assert_eq!(at(12, 12), 0x1085);
-    // Cycle 0 M = memory (bit 22).
-    let err = run(1 << 22).expect_err("a cycle-0 memory read refuses by name");
-    let message = err.to_string();
-    assert!(
-        matches!(
-            err,
-            RdpRasterError::TexrectValidation(
-                crate::targets::fragment::TexrectExecutionError::UnsupportedTwoCycleMemoryBlendHandoff(_)
-            )
-        ),
-        "expected UnsupportedTwoCycleMemoryBlendHandoff, got: {err:?}"
-    );
-    assert!(
-        message.contains("reads memory in cycle 0;") && message.contains("FORCE_BL=1 AA_EN=0"),
-        "the refusal names its state: {message}"
-    );
+    // Both placements composite once against the same destination.
+    assert_eq!(run(1 << 22).unwrap().bytes, blended.bytes);
 }
 
 #[cfg(feature = "host-gpu-tests")]
@@ -791,10 +777,10 @@ fn gpu_rdp_raster_backend_matches_cpu_oracle_bit_exact_fill_and_texrect() {
         // 3. Copy-cycle TextureRectangle with AlphaCompare::Threshold (exercises RGBA32 Copy alpha)
         let copy_draw = TexrectDraw::try_from_viewport_and_texcoords(
             RectViewportPixels {
-                left: 2,
-                top: 2,
-                right: 10,
-                bottom: 10,
+                left: -2,
+                top: -1,
+                right: 6,
+                bottom: 7,
             },
             [0.0, 0.0],
             [8.0, 8.0],

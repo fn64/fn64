@@ -21,9 +21,8 @@ pub struct TexrectDraw {
     pub(super) t_end: i32,
     pub(super) wire_gradients: Option<(i16, i16, bool)>,
     pub(super) flipped_axes: bool,
-    /// Whole-pixel offset from `(ulx.floor(), uly.floor())` to `(left, top)`
-    /// (`0` or `1` in `OneCycle`/`TwoCycle` when fractional `ulx`/`uly` rounds
-    /// up past the pixel center; always `0` in `Copy` and whole-pixel draws).
+    /// Pixels skipped from the original texture origin, including any
+    /// fractional wire rounding and the intersection with x,y >= 0.
     pub(super) origin_offset_x: u32,
     pub(super) origin_offset_y: u32,
 }
@@ -39,6 +38,15 @@ pub(in crate::targets) enum TexrectSampling {
 }
 
 impl TexrectDraw {
+    /// The journal and the rasterizer intersect the same signed interval
+    /// with the screen before applying the scissor and target dimensions.
+    pub(crate) fn screen_bounds(viewport: RectViewportPixels) -> [core::ops::Range<u32>; 2] {
+        [
+            viewport.left.max(0) as u32..viewport.right.max(0) as u32,
+            viewport.top.max(0) as u32..viewport.bottom.max(0) as u32,
+        ]
+    }
+
     /// Largest absolute S10.5 coordinate (`1/32` texel units) inside IEEE-754
     /// `f32`'s contiguous exact-integer range (`[-2^24, 2^24]`, i.e.
     /// `±524_288.0` texels). Every 16-byte wire `TextureRectangle` endpoint
@@ -64,9 +72,6 @@ impl TexrectDraw {
         upper_left: [f32; 2],
         lower_right: [f32; 2],
     ) -> Result<Self, TexrectExecutionError> {
-        if viewport.left < 0 || viewport.top < 0 {
-            return Err(TexrectExecutionError::NegativeViewportOrigin { viewport });
-        }
         if viewport.right <= viewport.left || viewport.bottom <= viewport.top {
             return Err(TexrectExecutionError::EmptyViewport { viewport });
         }
@@ -81,19 +86,20 @@ impl TexrectDraw {
             }
             Ok(scaled as i32)
         };
+        let [columns, rows] = Self::screen_bounds(viewport);
         Ok(Self {
-            left: viewport.left as u32,
-            top: viewport.top as u32,
-            right: viewport.right as u32,
-            bottom: viewport.bottom as u32,
+            left: columns.start,
+            top: rows.start,
+            right: columns.end,
+            bottom: rows.end,
             s_start: recover(upper_left[0], TexrectAxis::S)?,
             t_start: recover(upper_left[1], TexrectAxis::T)?,
             s_end: recover(lower_right[0], TexrectAxis::S)?,
             t_end: recover(lower_right[1], TexrectAxis::T)?,
             wire_gradients: None,
             flipped_axes: false,
-            origin_offset_x: 0,
-            origin_offset_y: 0,
+            origin_offset_x: viewport.left.min(0).unsigned_abs(),
+            origin_offset_y: viewport.top.min(0).unsigned_abs(),
         })
     }
 
@@ -112,27 +118,25 @@ impl TexrectDraw {
         origin_offset_x: u32,
         origin_offset_y: u32,
     ) -> Result<Self, TexrectExecutionError> {
-        if viewport.left < 0 || viewport.top < 0 {
-            return Err(TexrectExecutionError::NegativeViewportOrigin { viewport });
-        }
         if viewport.right <= viewport.left || viewport.bottom <= viewport.top {
             return Err(TexrectExecutionError::EmptyViewport { viewport });
         }
         let s_start = i32::from(uls);
         let t_start = i32::from(ult);
+        let [columns, rows] = Self::screen_bounds(viewport);
         Ok(Self {
-            left: viewport.left as u32,
-            top: viewport.top as u32,
-            right: viewport.right as u32,
-            bottom: viewport.bottom as u32,
+            left: columns.start,
+            top: rows.start,
+            right: columns.end,
+            bottom: rows.end,
             s_start,
             t_start,
             s_end: s_start,
             t_end: t_start,
             wire_gradients: Some((dsdx, dtdy, copy_mode)),
             flipped_axes,
-            origin_offset_x,
-            origin_offset_y,
+            origin_offset_x: origin_offset_x + viewport.left.min(0).unsigned_abs(),
+            origin_offset_y: origin_offset_y + viewport.top.min(0).unsigned_abs(),
         })
     }
 
@@ -187,6 +191,16 @@ impl TexrectDraw {
         self.bottom - self.top
     }
 
+    // Endpoint interpolation divides by the original span, even when the
+    // first visible pixel lies partway along the ramp. Wire gradients use
+    // their own fixed divisors.
+    fn endpoint_spans(self) -> (u32, u32) {
+        (
+            self.width() + self.origin_offset_x,
+            self.height() + self.origin_offset_y,
+        )
+    }
+
     /// The S10.5 coordinate sampled at pixel column `column` of this
     /// rectangle (0-based within the rectangle, not the image).
     ///
@@ -208,7 +222,7 @@ impl TexrectDraw {
             Some((dsdx, _, copy_mode)) => {
                 step_wire_gradient(self.s_start, dsdx, step_col, if copy_mode { 128 } else { 32 })
             }
-            None => step_axis(self.s_start, self.s_end, step_col, self.width()),
+            None => step_axis(self.s_start, self.s_end, step_col, self.endpoint_spans().0),
         }
     }
 
@@ -217,7 +231,7 @@ impl TexrectDraw {
         let step_row = row + self.origin_offset_y;
         match self.wire_gradients {
             Some((_, dtdy, _)) => step_wire_gradient(self.t_start, dtdy, step_row, 32),
-            None => step_axis(self.t_start, self.t_end, step_row, self.height()),
+            None => step_axis(self.t_start, self.t_end, step_row, self.endpoint_spans().1),
         }
     }
 
@@ -234,8 +248,8 @@ impl TexrectDraw {
                     step_wire_gradient(self.t_start, dtdy, step_col, 32),
                 ),
                 None => (
-                    step_axis(self.s_start, self.s_end, step_row, self.height()),
-                    step_axis(self.t_start, self.t_end, step_col, self.width()),
+                    step_axis(self.s_start, self.s_end, step_row, self.endpoint_spans().1),
+                    step_axis(self.t_start, self.t_end, step_col, self.endpoint_spans().0),
                 ),
             }
         } else {
@@ -295,7 +309,7 @@ impl TexrectDraw {
 
     /// Integer stepping parameters `(s_start, t_start, s_delta, t_delta, s_div, t_div, flipped_axes)`
     /// for GPU compute `TextureRectangle` rasterization matching `coordinates_at` bit-for-bit.
-    pub(crate) fn gpu_step_params(self) -> (i32, i32, i32, i32, i32, i32, bool) {
+    pub(crate) fn gpu_step_params(self) -> (i32, i32, i32, i32, u32, u32, bool) {
         match self.wire_gradients {
             Some((dsdx, dtdy, copy_mode)) => (
                 self.s_start,
@@ -307,18 +321,19 @@ impl TexrectDraw {
                 self.flipped_axes,
             ),
             None => {
+                let (width, height) = self.endpoint_spans();
                 let (s_span, t_span) = if self.flipped_axes {
-                    (self.height(), self.width())
+                    (height, width)
                 } else {
-                    (self.width(), self.height())
+                    (width, height)
                 };
                 (
                     self.s_start,
                     self.t_start,
                     self.s_end - self.s_start,
                     self.t_end - self.t_start,
-                    s_span as i32,
-                    t_span as i32,
+                    s_span,
+                    t_span,
                     self.flipped_axes,
                 )
             }

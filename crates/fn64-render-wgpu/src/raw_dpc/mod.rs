@@ -2296,17 +2296,11 @@ fn plan_texture_rectangle(
         return Ok(());
     };
     // The viewport is half-open at right and bottom, in signed pixels.
-    if viewport.left < 0
-        || viewport.top < 0
-        || viewport.right <= viewport.left
-        || viewport.bottom <= viewport.top
-    {
-        return Ok(());
-    }
+    let [columns, rows] = crate::targets::TexrectDraw::screen_bounds(viewport);
     let crate::targets::PrimitiveClip::Visible(rectangle) =
         crate::targets::clip_texrect_pixel_bounds_for_cycle(
-            (viewport.left as u32)..(viewport.right as u32),
-            (viewport.top as u32)..(viewport.bottom as u32),
+            columns,
+            rows,
             state.scissor(),
             image.width(),
             height,

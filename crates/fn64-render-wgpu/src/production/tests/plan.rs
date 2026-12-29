@@ -1556,7 +1556,7 @@ fn a_failed_triangle_draw_leaves_the_prior_successful_output_untouched() {
     let failing_triangles = vec![
         good_triangle,
         RetrievedTriangleDraw {
-            other_mode: OtherMode::from_wire(0, 1 << 18),
+            other_mode: OtherMode::from_wire(0, (1 << 18) | 0x40),
             ..good_triangle
         },
     ];
@@ -1686,7 +1686,7 @@ fn an_invalid_draw_after_two_valid_triangles_preserves_the_prior_output() {
         half_covering_triangle(0.0, 4.0, 1.0),
         half_covering_triangle(4.0, 8.0, 1.0),
         RetrievedTriangleDraw {
-            other_mode: OtherMode::from_wire(0, 1 << 18),
+            other_mode: OtherMode::from_wire(0, (1 << 18) | 0x40),
             ..good_triangle
         },
     ];
@@ -2885,7 +2885,7 @@ fn draw_admitted_triangles_rejects_a_blend_cycle_that_reads_the_framebuffer() {
     // OneCycle (high bits 20:21 == 0, the default) with cycle 1's `B`
     // selector (`blender_cycle_1().alpha_b`, low bits 18:19) = 1
     // (FramebufferAlpha, `BlendBInput::from_wire`).
-    let framebuffer_alpha_blend_other_mode = OtherMode::from_wire(0, 1 << 18);
+    let framebuffer_alpha_blend_other_mode = OtherMode::from_wire(0, (1 << 18) | 0x40);
     let triangle = RetrievedTriangleDraw {
         combiner_constants: Default::default(),
         vertices: [

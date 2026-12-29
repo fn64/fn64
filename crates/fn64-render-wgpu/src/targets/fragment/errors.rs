@@ -122,9 +122,6 @@ pub enum TexrectExecutionError {
     /// provable at decode time; reaching the executor with no declared row
     /// means the plan and the decoder disagree.
     NoDeclaredRows,
-    NegativeViewportOrigin {
-        viewport: RectViewportPixels,
-    },
     EmptyViewport {
         viewport: RectViewportPixels,
     },
@@ -169,14 +166,7 @@ pub enum TexrectExecutionError {
         rectangle: TargetRectangle,
         scissor: RdpScissorRect,
     },
-    /// Dual-tile (`TEXEL1`) `RawTriangle` sampling currently supports only
-    /// `G_TC_FILT` (`texture_convert == 6`). `G_TC_CONV` (`0`), `G_TC_FILTCONV`
-    /// (`5`), and reserved modes are refused by name rather than silently
-    /// sampling unconverted RGBA texels.
-    UnsupportedTextureConvertForTexel1 {
-        mode: u8,
-    },
-    /// A YUV texture rectangle's `texture_convert` is none of `G_TC_CONV` (`0`),
+    /// A sampled texture's `texture_convert` is none of `G_TC_CONV` (`0`),
     /// `G_TC_FILTCONV` (`5`) or `G_TC_FILT` (`6`).
     ReservedTextureConvert {
         mode: u8,
@@ -247,30 +237,8 @@ pub enum TexrectExecutionError {
         stage: TexrectNoiseStage,
         pattern: RgbDither,
     },
-    /// A coverage-consuming mode needs the **destination** coverage count,
-    /// which is 3 bits the RDP splits between the RGBA16 halfword's visible
-    /// LSB and a 2-bit hidden sidecar. `fn64-render-wgpu` maintains no such
-    /// sidecar (the oracle does, as `RdramHiddenBits`), so only 1 of the 3
-    /// bits is recoverable. Refused rather than reconstructed from a third
-    /// of its bits.
-    DestinationCoverageUnavailable {
-        consumer: &'static str,
-    },
     /// An unshaded raw triangle selects `A = Shade` in the blender.
     UnsupportedBlendShadeAlpha,
-    /// A blender cycle selects `B = FramebufferAlpha` with `IM_RD` set and
-    /// without an exact destination coverage sidecar.
-    UnsupportedBlendFramebufferAlpha,
-    /// `FORCE_BL` is clear, `AA_EN` and `IM_RD` are set, and computing
-    /// `blend_enabled` requires the unavailable destination coverage count.
-    BlendEnabledNotDerivable,
-    /// Temporary lane gap, fn64/fn64#354
-    /// (`BlendModeState::unresolved_two_cycle_memory_handoff`): a visible
-    /// two-cycle draw with `IM_RD` clear whose cycle 0 names memory color
-    /// (`P`/`M`) or memory alpha (`B`), with the state that names it.
-    /// `fn64-render-reference` refuses the same state as
-    /// `render.reference.raster.two-cycle-memory-blend-handoff`.
-    UnsupportedTwoCycleMemoryBlendHandoff(crate::blend::TwoCycleMemoryHandoff),
     /// **The raw-triangle rasterizer's own row list disagrees with the row
     /// count the decoder declared into the journal.**
     ///
@@ -372,11 +340,6 @@ impl core::fmt::Display for TexrectExecutionError {
                 "execute_texture_rectangle was given no declared destination rows; a texrect \
                  that declared none must not reach the executor",
             ),
-            Self::NegativeViewportOrigin { viewport } => write!(
-                formatter,
-                "texture rectangle viewport origin is negative (scissoring is not implemented): \
-                 {viewport:?}"
-            ),
             Self::EmptyViewport { viewport } => write!(
                 formatter,
                 "texture rectangle viewport is empty or reversed: {viewport:?}"
@@ -405,12 +368,7 @@ impl core::fmt::Display for TexrectExecutionError {
             ),
             Self::ReservedTextureConvert { mode } => write!(
                 formatter,
-                "texture rectangle selects reserved texture_convert mode {mode}"
-            ),
-            Self::UnsupportedTextureConvertForTexel1 { mode } => write!(
-                formatter,
-                "dual-tile RawTriangle TEXEL1 sampling supports only G_TC_FILT \
-                 (texture_convert == 6), got texture_convert mode {mode}"
+                "draw selects reserved texture_convert mode {mode}"
             ),
             Self::MissingResidentBytes { key } => write!(
                 formatter,
@@ -442,12 +400,6 @@ impl core::fmt::Display for TexrectExecutionError {
                 "{stage} selects the ordered {pattern:?} dither tile, whose threshold and \
                  arithmetic this crate's RT64 and reference ports disagree about; no evidence \
                  in this repo settles which is the RDP's"
-            ),
-            Self::DestinationCoverageUnavailable { consumer } => write!(
-                formatter,
-                "{consumer} needs the destination coverage count, which is 3 bits split between \
-                 RGBA16's visible LSB and a 2-bit hidden sidecar fn64-render-wgpu does not \
-                 maintain; only 1 of the 3 bits is recoverable"
             ),
             Self::TriangleRowCountDisagreesWithJournal {
                 declared,
@@ -484,19 +436,6 @@ impl core::fmt::Display for TexrectExecutionError {
             Self::UnsupportedBlendShadeAlpha => formatter.write_str(
                 "the blender cycle selects A = Shade, and the raw triangle has no \
                  vertex-interpolated shade alpha to resolve it with",
-            ),
-            Self::UnsupportedBlendFramebufferAlpha => formatter.write_str(
-                "the blender cycle selects B = FramebufferAlpha and requires exact destination coverage",
-            ),
-            Self::BlendEnabledNotDerivable => formatter.write_str(
-                "FORCE_BL is clear and AA_EN and IM_RD are set, so blend_enabled requires exact \
-                 destination coverage to determine wrapping",
-            ),
-            Self::UnsupportedTwoCycleMemoryBlendHandoff(state) => write!(
-                formatter,
-                "temporary lane gap (fn64/fn64#354): a two-cycle blender with IM_RD clear \
-                 {state}; the cycle-0 to cycle-1 handoff is not yet modeled the same way in \
-                 every lane; fn64-render-reference refuses it too",
             ),
             Self::Target(error) => write!(formatter, "{error}"),
         }

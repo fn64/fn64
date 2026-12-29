@@ -408,6 +408,7 @@ fn read_pixel_inverts_write_pixel_over_every_rgba16_halfword() {
         } else {
             Coverage::FULL
         };
+        assert_eq!(sample.coverage_count, coverage.count());
         write_pixel(
             ColorTargetFormat::Rgba16,
             &mut round_tripped,
@@ -448,34 +449,17 @@ fn copy_cycle_passes_the_fragment_through_unblended() {
     assert_eq!(blended, TEXEL, "Copy cycle blits the texel unchanged");
 }
 
-/// Each of the three admission refusals fires by name, and none of
-/// them fires on the captured mode.
 #[test]
-fn every_unevaluatable_blender_mode_is_refused_by_name() {
+fn coverage_consumers_are_admitted_but_missing_shade_is_refused() {
     assert_eq!(require_blendable_mode(captured_blend_state()), Ok(()));
-
-    // FORCE_BL clear (bit 14) with AA_EN set (bit 3) AND IM_RD set
-    // (bit 6): the one case where `blend_enabled` rests on the coverage
-    // count. All three conjuncts are required; see
-    // `a_clear_image_read_settles_blend_enabled_without_any_coverage_count`
-    // for the IM_RD-clear case this refusal must NOT claim.
     let no_force = OtherMode::from_wire(CAPTURED_HIGH, CAPTURED_LOW & !0x4000);
     assert!(!no_force.force_blend());
     assert!(no_force.antialias_enabled(), "captured mode sets AA_EN");
     assert!(no_force.image_read_enabled(), "captured mode sets IM_RD");
     let state =
         TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0)).mode_state(no_force);
-    assert_eq!(
-        require_blendable_mode(state),
-        Err(TexrectExecutionError::BlendEnabledNotDerivable)
-    );
+    assert_eq!(require_blendable_mode(state), Ok(()));
 
-    // **The narrowing, pinned.** FORCE_BL clear AND AA_EN clear is
-    // admitted, because `force_blend() || (antialias_enabled() &&
-    // !wraps)` is then `false` outright with no `wraps` consulted.
-    // Refusing this case too was measured wrong: three composed
-    // one-cycle fixtures in `production.rs` latch other-mode low `0`
-    // and had executed correctly for the life of the texrect path.
     let no_force_no_aa = OtherMode::from_wire(CAPTURED_HIGH, CAPTURED_LOW & !0x4000 & !0x0008);
     assert!(!no_force_no_aa.force_blend());
     assert!(!no_force_no_aa.antialias_enabled());
@@ -519,11 +503,6 @@ fn every_unevaluatable_blender_mode_is_refused_by_name() {
         require_blendable_mode(state),
         Err(TexrectExecutionError::UnsupportedBlendShadeAlpha)
     );
-    assert_eq!(
-        require_blendable_mode_with_coverage(state, true),
-        Err(TexrectExecutionError::UnsupportedBlendShadeAlpha)
-    );
-
     // B = FramebufferAlpha: cycle 1's alpha_b is bits 18:19, encoding 1.
     let fba_low = (CAPTURED_LOW & !(0x3 << 18)) | (0x1 << 18);
     let fba = OtherMode::from_wire(CAPTURED_HIGH, fba_low);
@@ -533,15 +512,10 @@ fn every_unevaluatable_blender_mode_is_refused_by_name() {
     );
     let state =
         TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0)).mode_state(fba);
-    assert_eq!(
-        require_blendable_mode(state),
-        Err(TexrectExecutionError::UnsupportedBlendFramebufferAlpha)
-    );
+    assert_eq!(require_blendable_mode(state), Ok(()));
 }
 
-/// **D5, the second narrowing.** `BlendEnabledNotDerivable` claimed that
-/// `FORCE_BL` clear with `AA_EN` set always rests on a coverage count.
-/// With `IM_RD` clear it does not: paraLLEl-RDP (`memory_interfacing.h`
+/// With `IM_RD` clear, paraLLEl-RDP (`memory_interfacing.h`
 /// `decode_memory_color`) reads memory coverage as 7 (count 8), so every
 /// covered pixel overflows (`depth_test.h`) and
 ///
@@ -563,19 +537,6 @@ fn a_clear_image_read_bypasses_antialias_without_force_blend() {
     let state = TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0))
         .mode_state(no_force_no_read);
     assert_eq!(require_blendable_mode(state), Ok(()));
-
-    // **The KEPT arm, pinned in the same test.** Setting IM_RD back --
-    // and changing nothing else -- must still refuse, because then and
-    // only then does `wraps` depend on `pixel + memory > 8`.
-    let read_enabled = OtherMode::from_wire(CAPTURED_HIGH, (CAPTURED_LOW & !0x4000) | 0x0040);
-    assert!(read_enabled.image_read_enabled());
-    let refused = TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0))
-        .mode_state(read_enabled);
-    assert_eq!(
-        require_blendable_mode(refused),
-        Err(TexrectExecutionError::BlendEnabledNotDerivable),
-        "with IM_RD set, `wraps` rests on a sum this executor cannot form"
-    );
 
     // The captured mode's cycle 1 is `P = Combined, M = Framebuffer`: the bypass
     // returns the combined color, not a mix with the destination.
@@ -732,7 +693,6 @@ fn blend_shade_alpha_source_gates_and_prepared_terminal_evaluates_fog_shade_a() 
     assert_eq!(
         require_blendable_mode_for(
             state,
-            BlendCoverageAvailability::ExactSidecar,
             BlendShadeAlphaSource::Unavailable,
         ),
         Err(TexrectExecutionError::UnsupportedBlendShadeAlpha)
@@ -740,7 +700,6 @@ fn blend_shade_alpha_source_gates_and_prepared_terminal_evaluates_fog_shade_a() 
     assert_eq!(
         require_blendable_mode_for(
             state,
-            BlendCoverageAvailability::ExactSidecar,
             BlendShadeAlphaSource::InterpolatedVertexShade,
         ),
         Ok(())

@@ -386,64 +386,6 @@ impl BlendModeState {
         }
     }
 
-    /// Temporary lane gap (fn64/fn64#354): a two-cycle program with `IM_RD`
-    /// clear whose cycle 0 names memory color (`P` or `M`) or memory alpha
-    /// (`B`), returned with the state every lane names in its refusal.
-    /// Cycle 1's output with `IM_RD` clear follows the one-cycle rules
-    /// (paraLLEl-RDP `memory_interfacing.h:513-544` decodes one memory color
-    /// and one `blend_en` per pixel and runs cycle 1 as the final cycle), so
-    /// a memory read only in cycle 1 is admitted. A memory read in cycle 0
-    /// changes the value cycle 1's `Combined` inputs receive, and the lanes
-    /// do not yet agree on that handoff.
-    pub(crate) const fn unresolved_two_cycle_memory_handoff(self) -> Option<TwoCycleMemoryHandoff> {
-        if self.cycle_count() == 2
-            && !self.other_mode.image_read_enabled()
-            && self.cycle(0).requires_framebuffer_sample()
-        {
-            Some(TwoCycleMemoryHandoff {
-                cycles: [self.cycle(0), self.cycle(1)],
-                force_blend: self.other_mode.force_blend(),
-                antialias: self.other_mode.antialias_enabled(),
-            })
-        } else {
-            None
-        }
-    }
-}
-
-/// The blender state a fn64/fn64#354 refusal names: both cycles' selectors
-/// plus `FORCE_BL` and `AA_EN`. Cycle 0 always reads memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TwoCycleMemoryHandoff {
-    pub cycles: [ResolvedBlendCycle; 2],
-    pub force_blend: bool,
-    pub antialias: bool,
-}
-
-impl core::fmt::Display for TwoCycleMemoryHandoff {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let [cycle0, cycle1] = self.cycles;
-        write!(
-            formatter,
-            "reads memory in cycle 0{}; cycle 0 P={:?} A={:?} M={:?} B={:?}; cycle 1 P={:?} \
-             A={:?} M={:?} B={:?}; FORCE_BL={} AA_EN={}",
-            if cycle1.requires_framebuffer_sample() {
-                " and cycle 1"
-            } else {
-                ""
-            },
-            cycle0.p,
-            cycle0.a,
-            cycle0.m,
-            cycle0.b,
-            cycle1.p,
-            cycle1.a,
-            cycle1.m,
-            cycle1.b,
-            u8::from(self.force_blend),
-            u8::from(self.antialias),
-        )
-    }
 }
 
 /// The blender's final per-fragment output: an `[R, G, B, A]` byte quad
@@ -632,8 +574,6 @@ impl PreparedBlendPlan {
 
     const fn compile_single_effective(
         cycle: ResolvedBlendCycle,
-        passthrough_enabled: bool,
-        passthrough_input: BlendColorInput,
         blend_enabled: bool,
         force_blend: bool,
         blend_rgb_u8: [u8; 3],
@@ -658,19 +598,10 @@ impl PreparedBlendPlan {
 
         let passthrough = Self::is_passthrough(cycle);
         let numerator_overflow = !passthrough && !matches!(cycle.b, BlendBInput::OneMinusA);
-        let mut p_input = cycle.p;
-        let mut m_input = cycle.m;
-        let mut framebuffer_color = matches!(p_input, BlendColorInput::Framebuffer)
+        let p_input = cycle.p;
+        let m_input = cycle.m;
+        let framebuffer_color = matches!(p_input, BlendColorInput::Framebuffer)
             || matches!(m_input, BlendColorInput::Framebuffer);
-        if passthrough_enabled {
-            if matches!(p_input, BlendColorInput::Combined) {
-                p_input = passthrough_input;
-                framebuffer_color |= matches!(passthrough_input, BlendColorInput::Framebuffer);
-            } else if matches!(m_input, BlendColorInput::Combined) {
-                m_input = passthrough_input;
-                framebuffer_color |= matches!(passthrough_input, BlendColorInput::Framebuffer);
-            }
-        }
 
         if passthrough {
             let selected = if matches!(cycle.a, BlendAlphaInput::Zero) {
@@ -769,7 +700,7 @@ impl PreparedBlendPlan {
         }
     }
 
-    const fn compile_non_passthrough_step(
+    const fn compile_cycle_step(
         cycle: ResolvedBlendCycle,
         is_last: bool,
         blend_enabled: bool,
@@ -843,11 +774,25 @@ impl PreparedBlendPlan {
         let fog_alpha = state.fog_color[3];
         let cycle0 = state.cycle(0);
 
-        if cycle_count == 1 {
+        // Only an identity first cycle can be dropped. Substituting a
+        // forwarded selector into cycle 1 can reclassify its memory terms
+        // and loses the handoff entirely when the final cycle bypasses.
+        let identity = Self::is_passthrough(cycle0)
+            && matches!(
+                if matches!(cycle0.a, BlendAlphaInput::Zero) {
+                    cycle0.m
+                } else {
+                    cycle0.p
+                },
+                BlendColorInput::Combined
+            );
+        if cycle_count == 1 || identity {
             return Self::compile_single_effective(
-                cycle0,
-                false,
-                BlendColorInput::Combined,
+                if cycle_count == 1 {
+                    cycle0
+                } else {
+                    state.cycle(1)
+                },
                 blend_enabled,
                 force_blend,
                 blend_rgb_u8,
@@ -858,29 +803,8 @@ impl PreparedBlendPlan {
             );
         }
 
-        let cycle1 = state.cycle(1);
-        if Self::is_passthrough(cycle0) {
-            let selected = if matches!(cycle0.a, BlendAlphaInput::Zero) {
-                cycle0.m
-            } else {
-                cycle0.p
-            };
-            return Self::compile_single_effective(
-                cycle1,
-                true,
-                selected,
-                blend_enabled,
-                force_blend,
-                blend_rgb_u8,
-                blend_rgb_f32,
-                fog_rgb_u8,
-                fog_rgb_f32,
-                fog_alpha,
-            );
-        }
-
-        let step0 = Self::compile_non_passthrough_step(cycle0, false, true, force_blend);
-        let step1 = Self::compile_non_passthrough_step(cycle1, true, blend_enabled, force_blend);
+        let step0 = Self::compile_cycle_step(cycle0, false, true, force_blend);
+        let step1 = Self::compile_cycle_step(state.cycle(1), true, blend_enabled, force_blend);
         Self::TwoCycle {
             step0,
             step1,
@@ -1362,9 +1286,8 @@ impl PreparedBlender {
 ///   `blend_enabled` is true) evaluate the full selector set.
 /// - RT64 classifies passthrough from selectors, before resolving values:
 ///   `A == Zero`, `B == Zero`, or `P == M && B == OneMinusA`. An earlier
-///   passthrough cycle forwards its selected P/M selector into the next
-///   cycle's `Combined` slot (`rt64_blender.h:385-413`). A passthrough's
-///   output is the selected operand only.
+///   passthrough supplies its selected color to both `Combined` operands
+///   in the next cycle (`rt64_blender.h:385-413`).
 /// - A non-passthrough cycle selecting framebuffer color uses the dual-source
 ///   path. Otherwise RT64 classifies numerator overflow only when
 ///   `B != OneMinusA`, wraps the normalized RGB numerator modulo
@@ -1401,14 +1324,11 @@ where
     let src_rgb = [src[0] as f32, src[1] as f32, src[2] as f32];
     let mut blender_rgb = src_rgb;
     let mut final_alpha = 1.0_f32;
-    let mut passthrough_enabled = false;
-    let mut passthrough_input = BlendColorInput::Combined;
 
     for cycle_index in 0..cycle_count {
         let cycle = state.cycle(cycle_index);
         let is_last = cycle_index + 1 == cycle_count;
         let is_first = cycle_index == 0;
-        let replace_combined_with_blender = !is_first && !passthrough_enabled;
 
         if is_last && !blend_enabled {
             if cycle.p == BlendColorInput::Framebuffer {
@@ -1420,7 +1340,7 @@ where
                     &mut memory,
                     state.blend_color_register,
                     state.fog_color,
-                    !replace_combined_with_blender,
+                    is_first,
                     blender_rgb,
                 )?;
                 final_alpha = 1.0;
@@ -1432,19 +1352,10 @@ where
             || cycle.b == BlendBInput::Zero
             || (cycle.p == cycle.m && cycle.b == BlendBInput::OneMinusA);
         let numerator_overflow = !passthrough && cycle.b != BlendBInput::OneMinusA;
-        let mut p_input = cycle.p;
-        let mut m_input = cycle.m;
-        let mut framebuffer_color = p_input == BlendColorInput::Framebuffer
-            || m_input == BlendColorInput::Framebuffer;
-        if passthrough_enabled {
-            if p_input == BlendColorInput::Combined {
-                p_input = passthrough_input;
-                framebuffer_color |= passthrough_input == BlendColorInput::Framebuffer;
-            } else if m_input == BlendColorInput::Combined {
-                m_input = passthrough_input;
-                framebuffer_color |= passthrough_input == BlendColorInput::Framebuffer;
-            }
-        }
+        let p_input = cycle.p;
+        let m_input = cycle.m;
+        let framebuffer_color = matches!(p_input, BlendColorInput::Framebuffer)
+            || matches!(m_input, BlendColorInput::Framebuffer);
 
         if passthrough {
             let selected = if cycle.a == BlendAlphaInput::Zero {
@@ -1452,10 +1363,7 @@ where
             } else {
                 p_input
             };
-            if !is_last {
-                passthrough_input = selected;
-                passthrough_enabled = true;
-            } else if selected == BlendColorInput::Framebuffer {
+            if is_last && selected == BlendColorInput::Framebuffer {
                 final_alpha = 0.0;
             } else {
                 blender_rgb = blend_color(
@@ -1464,7 +1372,7 @@ where
                     &mut memory,
                     state.blend_color_register,
                     state.fog_color,
-                    !replace_combined_with_blender,
+                    is_first,
                     blender_rgb,
                 )?;
                 final_alpha = 1.0;
@@ -1478,7 +1386,7 @@ where
                 &mut memory,
                 state.blend_color_register,
                 state.fog_color,
-                !replace_combined_with_blender,
+                is_first,
                 blender_rgb,
             )?;
             let m = blend_color(
@@ -1487,7 +1395,7 @@ where
                 &mut memory,
                 state.blend_color_register,
                 state.fog_color,
-                !replace_combined_with_blender,
+                is_first,
                 blender_rgb,
             )?;
             blender_rgb = blend_memory_alpha_channels(
@@ -1511,7 +1419,7 @@ where
                 &mut memory,
                 state.blend_color_register,
                 state.fog_color,
-                !replace_combined_with_blender,
+                is_first,
                 blender_rgb,
             )?;
             if !is_last {
@@ -1540,7 +1448,7 @@ where
                 &mut memory,
                 state.blend_color_register,
                 state.fog_color,
-                !replace_combined_with_blender,
+                is_first,
                 blender_rgb,
             )?;
             let m = blend_color(
@@ -1549,7 +1457,7 @@ where
                 &mut memory,
                 state.blend_color_register,
                 state.fog_color,
-                !replace_combined_with_blender,
+                is_first,
                 blender_rgb,
             )?;
             const COLOR_SCALE: f32 = 255.0;

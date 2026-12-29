@@ -670,6 +670,11 @@ shapes at once.
 
 ### D35 — rectangle scissoring (#399)
 
+- **Signed origins (#1318).** The wgpu planner and rasterizer retain the
+  original S/T ramp across the screen intersection. The negative-origin
+  refusal is retired. The signed copy comparison exercises both axes and
+  odd rows at the raster boundary. Wire commands still use unsigned bounds.
+
 - **Reference and wgpu.** Fill and texture rectangles select absolute
   even rows in mode 2, odd rows in mode 3 and all rows in modes 0 and 1.
   The scissor tests pixel centres in Fill, OneCycle and TwoCycle. Copy
@@ -1059,9 +1064,10 @@ unreachable today or blocked behind another row.
   (`memory_interfacing.h` `decode_memory_color`), so every covered pixel
   overflows (`depth_test.h`) and `blend_enabled` is `FORCE_BL`; the final
   blender cycle returns its 1A input unblended (`blender.h` `blender`). Both
-  lanes now evaluate `coverage_result` with that memory coverage, and the
-  sidecar-free path uses `FORCE_BL || (AA_EN && IM_RD)`. The `IM_RD`-set arm
-  above is unchanged.
+  lanes evaluate `coverage_result` with that memory coverage. With
+  `IM_RD` set, both use the actual destination count (#1318). The
+  `cross_backend_differential_hidden_coverage_blend` test straddles the
+  wrap boundary with four incoming samples and every stored count.
 
 #### D6 — RGBA4 / RGBA8 aliasing to I4 / I8 · **REACHES WM2000: unmeasured; cite-then-decline**
 
@@ -1173,6 +1179,14 @@ unreachable today or blocked behind another row.
   one case that *is* determined (a texrect's `pixel == 8` forces
   `sum >= 9 > 8`, so `wraps` is `true` regardless of the missing bits) and
   refuses only where the missing part is observable. No change.
+
+- **Superseded (#1318).** `RdramHiddenCoverage` preserves the low two
+  coverage bits alongside RGBA16 halfwords. The fragment terminal uses
+  the full destination count for memory alpha, wrap and Save. The
+  reference now zero-extends RGB5 when the blender reads memory, as
+  paraLLEl-RDP's `decode_memory_color` does. The diagnostic triangle
+  snapshot still lacks hidden bits for `IM_RD`-enabled memory alpha.
+
 #### D9 — VI divot filter · **REACHES WM2000: unmeasured**
 
 - **wgpu** `crates/fn64-render-wgpu/src/vi_scanout.rs:82`
@@ -1280,10 +1294,11 @@ unreachable today or blocked behind another row.
   - **Open: `G_TC_CONV` on a non-YUV tile.** The reference converts every
     texel under `G_TC_CONV`/`G_TC_FILTCONV`; RT64 ignores the field, and
     every textured RT64 parity fixture leaves it at `G_TC_CONV`. wgpu
-    converts only YUV tiles and leaves other formats as before. Which lane
-    matches hardware is UNKNOWN until a differential settles it.
-  - *Not covered.* Raw triangles do not convert YUV; the HLE path still
-    refuses YUV loads; the GPU tile shader admits no YUV tile, so YUV
+    converts only YUV tiles on rectangles. Dual-tile raw triangles follow
+    the reference selection for both inputs (#1318, hardware ambiguity 7).
+    Hardware behavior for non-YUV tiles remains unverified.
+  - *Not covered.* Single-tile raw triangles retain their former sampling
+    behavior. HLE still refuses YUV loads. The GPU tile shader admits no YUV tile, so YUV
     texrects draw on the CPU lane; YUV images other than 16-bit refuse as a
     temporary lane gap.
 

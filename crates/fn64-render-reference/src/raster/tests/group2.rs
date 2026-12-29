@@ -725,7 +725,7 @@ fn raw_and_high_level_partial_attributes_use_the_shared_covered_sample() {
 }
 
 #[test]
-fn raw_and_high_level_partial_texture_coordinates_use_the_shared_covered_sample() {
+fn raw_texture_uses_the_span_latch_while_high_level_uses_the_covered_sample() {
     let raw_edge = crate::gbi::RdpEdgeCoefficients {
         left_major: false,
         level: 0,
@@ -773,8 +773,8 @@ fn raw_and_high_level_partial_texture_coordinates_use_the_shared_covered_sample(
         edge: raw_edge,
         shade: None,
         texture_coefficients: Some(crate::gbi::RdpTextureCoefficients {
-            // S=8*x: selected x=3/8 samples texel 3, while the old
-            // pixel-center path sampled texel 4.
+            // S=8*x. The half-pixel edge correction subtracts four from
+            // the base at x=0. The high-level path below samples x=3/8.
             stw: [4 << 16, 0, 1024 << 16],
             dstdx: [8 << 16, 0, 0],
             dstde: [0; 3],
@@ -789,7 +789,7 @@ fn raw_and_high_level_partial_texture_coordinates_use_the_shared_covered_sample(
     };
     let mut raw_framebuffer = Framebuffer::new(1, 1);
     raw_framebuffer.draw_raw_rdp_triangle(&raw);
-    assert_eq!(&raw_framebuffer.pixels[..4], &[40, 0, 0, 255]);
+    assert_eq!(&raw_framebuffer.pixels[..4], &[10, 0, 0, 255]);
 
     let mut high_vertices = [
         v(-10.0, -10.0, 255, 255, 255, 255),
@@ -1219,219 +1219,53 @@ fn image_read_disabled_antialias_without_force_blend_bypasses_to_the_first_input
     );
 }
 
-/// Temporary lane gap (fn64/fn64#354): a two-cycle program with `IM_RD`
-/// clear refuses by name, with its state, whenever cycle 0 names memory
-/// color (`P` or `M`) or memory alpha (`B`), whatever `FORCE_BL`, `AA_EN` or
-/// pass-through classification say; fn64-render-wgpu refuses the same
-/// predicate. A memory read only in cycle 1, `IM_RD` set, one-cycle programs
-/// and memory-free two-cycle programs stay admitted.
 #[test]
-fn two_cycle_memory_blend_without_image_read_refuses_by_name() {
-    const AA_EN: u32 = 0x0008;
-    const FORCE_BL: u32 = 0x4000;
-    let refuses = |cycle_type: u32, low: u32, blender: BlenderState| {
-        fn64_runtime::arm_unsupported_events(None).unwrap();
-        let refused = std::panic::catch_unwind(|| {
-            require_resolved_two_cycle_memory_handoff(
-                OtherMode::from_raw(0xf0 | (cycle_type << 20), low, 0),
-                blender,
-                "test primitive",
-            )
-        })
-        .is_err();
-        if refused {
-            let events = fn64_runtime::copy_unsupported_events();
+fn two_cycle_memory_handoff_preserves_destination_and_source_alpha() {
+    let memory = ReadFramebufferMemory::for_image_read(
+        ImageRead::Disabled,
+        [16, 16, 16, 255],
+        Coverage::new(3),
+    );
+    let source = [248, 8, 240, 128];
+    let mut state = standard_alpha_blender(2);
+    assert_eq!(
+        blend_fragment(source, memory, 0, state, false),
+        [132, 12, 128, 255]
+    );
+    assert_eq!(
+        blend_fragment(source, memory, 0, state, true),
+        [74, 14, 72, 255]
+    );
+    state.cycles[0].b = BlendBInput::FramebufferAlpha;
+    assert_eq!(
+        blend_fragment(source, memory, 0, state, false),
+        [140, 20, 136, 255]
+    );
+    state.cycles[0].a = BlendAlphaInput::Zero;
+    assert_eq!(blend_fragment(source, memory, 0, state, false), memory.rgba);
+}
+
+#[test]
+fn memory_alpha_uses_stored_count_and_force_blend_wrap() {
+    let mut state = standard_alpha_blender(1);
+    state.cycles[0].b = BlendBInput::FramebufferAlpha;
+    for count in 1..=8 {
+        let memory = ReadFramebufferMemory::for_image_read(
+            ImageRead::Enabled,
+            [40; 4],
+            Coverage::new(count),
+        );
+        for force in [false, true] {
+            state.force_blend = force;
+            let sum = 255 * 7 + 40 * u32::from(count);
+            let divisor = if force { 8 } else { 7 + u32::from(count) };
+            let expected = (sum / divisor) as u8;
             assert_eq!(
-                events.last().map(|event| event.operation.as_str()),
-                Some("render.reference.raster.two-cycle-memory-blend-handoff")
+                blend_fragment([255; 4], memory, 0, state, true)[..3],
+                [expected; 3]
             );
         }
-        refused
-    };
-    let message = |low: u32, blender: BlenderState| {
-        fn64_runtime::arm_unsupported_events(None).unwrap();
-        let _ = std::panic::catch_unwind(|| {
-            require_resolved_two_cycle_memory_handoff(
-                OtherMode::from_raw(0xf0 | (1 << 20), low, 0),
-                blender,
-                "test primitive",
-            )
-        });
-        fn64_runtime::copy_unsupported_events()
-            .last()
-            .map(|event| event.context.clone())
-            .unwrap_or_default()
-    };
-    let fog_over = BlendCycle {
-        p: BlendColorInput::Combined,
-        a: BlendAlphaInput::Combined,
-        m: BlendColorInput::Fog,
-        b: BlendBInput::OneMinusA,
-    };
-    let two = |cycle0: BlendCycle, cycle1: BlendCycle| BlenderState {
-        cycle_count: 2,
-        cycles: [cycle0, cycle1],
-        ..Default::default()
-    };
-    let source_over = standard_alpha_blender(2).cycles[0];
-    let pass_memory = BlendCycle {
-        a: BlendAlphaInput::Zero,
-        m: BlendColorInput::Framebuffer,
-        ..fog_over
-    };
-    let memory_alpha = BlendCycle {
-        b: BlendBInput::FramebufferAlpha,
-        ..fog_over
-    };
-    let memory_p = BlendCycle {
-        p: BlendColorInput::Framebuffer,
-        ..fog_over
-    };
-    for (blender, low, case) in [
-        (two(source_over, fog_over), AA_EN, "cycle 0 M = memory"),
-        (two(source_over, fog_over), FORCE_BL, "FORCE_BL"),
-        (two(memory_p, fog_over), 0, "cycle 0 P = memory"),
-        (two(pass_memory, fog_over), AA_EN, "pass-through of memory"),
-        (
-            two(memory_alpha, fog_over),
-            FORCE_BL,
-            "cycle 0 B = memory alpha",
-        ),
-        (
-            two(source_over, source_over),
-            AA_EN,
-            "both cycles M = memory",
-        ),
-    ] {
-        assert!(refuses(1, low, blender), "{case}");
     }
-    let context = message(FORCE_BL, two(memory_p, source_over));
-    for needle in [
-        "fn64/fn64#354",
-        "reads memory in cycle 0 and cycle 1;",
-        "cycle 0 P=Framebuffer",
-        "cycle 1 P=Combined",
-        "FORCE_BL=1 AA_EN=0",
-    ] {
-        assert!(
-            context.contains(needle),
-            "{needle:?} missing from {context}"
-        );
-    }
-    // Cycle 1 alone reads memory as a one-cycle program does.
-    for (blender, low, case) in [
-        (two(fog_over, source_over), AA_EN, "cycle 1 M = memory"),
-        (
-            two(fog_over, memory_alpha),
-            FORCE_BL,
-            "cycle 1 B = memory alpha",
-        ),
-    ] {
-        assert!(!refuses(1, low, blender), "{case}");
-    }
-    assert!(!refuses(1, 0x0040, standard_alpha_blender(2)), "IM_RD set");
-    assert!(!refuses(0, AA_EN, standard_alpha_blender(1)), "one cycle");
-    assert!(
-        !refuses(1, FORCE_BL, two(fog_over, fog_over)),
-        "no memory in either cycle"
-    );
-}
-
-/// The fn64/fn64#354 refusal applies only once a primitive covers a pixel: a
-/// fully scissored fill is a valid empty draw (AGENTS.md).
-#[test]
-fn two_cycle_memory_handoff_refuses_only_a_visible_fill() {
-    let draw = |scissor: ScissorRect| {
-        fn64_runtime::arm_unsupported_events(None).unwrap();
-        let rectangle = FillRectangle {
-            ulx: 0.0,
-            uly: 0.0,
-            lrx: 2.0,
-            lry: 2.0,
-            fill_color: 0,
-            cycle_type: CycleType::TwoCycle,
-            scissor: Some(scissor),
-            other_mode: OtherMode::from_raw(0xf0 | (1 << 20), 0, 0),
-            combiner: CombinerState::default(),
-            blender: standard_alpha_blender(2),
-        };
-        let target = ColorImage {
-            format: ColorImage::RGBA_FORMAT,
-            size: ColorImage::BITS_16,
-            width: 4,
-            address: 0,
-        };
-        let mut framebuffer = Framebuffer::new(4, 4);
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            framebuffer.draw_fill_rectangle(&rectangle, target)
-        }))
-        .is_err()
-    };
-    let scissor = |ulx: f32| ScissorRect {
-        ulx,
-        uly: 0.0,
-        lrx: 4.0,
-        lry: 4.0,
-        field: false,
-        keep_odd: false,
-    };
-    // Only row 0 survives the bounds, and an odd-field scissor drops it.
-    let odd_field_row_0 = ScissorRect {
-        lry: 1.0,
-        field: true,
-        keep_odd: true,
-        ..scissor(0.0)
-    };
-    assert!(!draw(scissor(3.0)), "scissored away");
-    assert!(!draw(odd_field_row_0), "field-scissored away");
-    assert!(draw(scissor(0.0)), "visible");
-    assert_eq!(
-        fn64_runtime::copy_unsupported_events()
-            .last()
-            .map(|event| event.operation.as_str()),
-        Some("render.reference.raster.two-cycle-memory-blend-handoff")
-    );
-}
-
-/// The texture-rectangle twin of the fill test above: a rectangle whose only
-/// row an odd-field scissor drops is a valid empty draw, and the same
-/// rectangle on an even row refuses by name (fn64/fn64#354).
-#[test]
-fn two_cycle_memory_handoff_refuses_only_a_visible_texture_rectangle() {
-    let draw = |keep_odd: bool| {
-        fn64_runtime::arm_unsupported_events(None).unwrap();
-        let mut rectangle = texture_rectangle(
-            solid_texture([255, 0, 0, 255]),
-            OtherMode::from_raw(0xf0 | (1 << 20), 0, 0),
-            repeated_state(
-                texel_passthrough_cycle(ColorSource::Texel0, AlphaSource::Texel0),
-                [0; 4],
-                [0; 4],
-            ),
-        );
-        rectangle.blender = standard_alpha_blender(2);
-        rectangle.scissor = Some(ScissorRect {
-            ulx: 0.0,
-            uly: 0.0,
-            lrx: 1.0,
-            lry: 1.0,
-            field: true,
-            keep_odd,
-        });
-        let mut framebuffer = Framebuffer::new(1, 1);
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            framebuffer.draw_texture_rectangle(&rectangle)
-        }))
-        .is_err()
-    };
-    assert!(!draw(true), "field-scissored away");
-    assert!(draw(false), "visible");
-    assert_eq!(
-        fn64_runtime::copy_unsupported_events()
-            .last()
-            .map(|event| event.operation.as_str()),
-        Some("render.reference.raster.two-cycle-memory-blend-handoff")
-    );
 }
 
 /// A two-cycle program with `IM_RD` clear that reads memory only in cycle 1

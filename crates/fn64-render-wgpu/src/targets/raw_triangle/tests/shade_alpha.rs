@@ -114,7 +114,6 @@ fn shade_alpha_terminal_matches_generic_in(mode: OtherMode) {
                     11,
                     primitive,
                     resident,
-                    true,
                 )
                 .unwrap();
                 let specialized = write_alpha_weighted_rgba16_with_coverage(

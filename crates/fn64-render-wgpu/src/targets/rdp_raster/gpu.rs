@@ -545,21 +545,6 @@ impl GpuRdpRasterBackend {
         cycle_type: CycleType,
     ) -> Result<(), RdpRasterError> {
         let blend_state = blend_registers.mode_state(other_mode);
-        // The CPU fallback applies the fn64/fn64#354 refusal once the draw
-        // reaches a pixel; compute has no visibility test to order it after.
-        // A cycle-1-only memory read with IM_RD clear, which the CPU lanes
-        // admit, also declines here: its tile WGSL path is not yet exercised.
-        if blend_state.cycle_count() == 2
-            && !blend_state.other_mode.image_read_enabled()
-            && (blend_state.cycle(0).requires_framebuffer_sample()
-                || blend_state.cycle(1).requires_framebuffer_sample())
-        {
-            return Err(RdpRasterError::GpuUnsupported(
-                "two-cycle memory blend with IM_RD clear (fn64/fn64#354) is not admitted on GPU \
-                 compute"
-                    .into(),
-            ));
-        }
         let is_passthrough = |plan: PreparedBlendPlan| {
             matches!(
                 plan,
@@ -658,7 +643,14 @@ impl GpuRdpRasterBackend {
             key.extent().height(),
             op.combiner().cycle_type(),
         ) {
-            let (_, _, s_delta, t_delta, _, _, flipped) = op.draw().gpu_step_params();
+            let (_, _, s_delta, t_delta, s_div, t_div, flipped) = op.draw().gpu_step_params();
+            // Signed viewports can span more than i32::MAX pixels. The
+            // CPU lane uses i64 for the endpoint division.
+            if i32::try_from(s_div.max(t_div)).is_err() {
+                return Err(RdpRasterError::GpuUnsupported(
+                    "TextureRectangle span exceeds WGSL signed division range".into(),
+                ));
+            }
             let max_col = clipped.column_limit().saturating_sub(1) + op.draw().origin_offset_x();
             let max_row = clipped.row_limit().saturating_sub(1) + op.draw().origin_offset_y();
             let max_s_idx = if flipped { max_row } else { max_col } as i64;
@@ -827,8 +819,8 @@ impl GpuRdpRasterBackend {
             t_start as u32,
             s_delta as u32,
             t_delta as u32,
-            s_div as u32,
-            t_div as u32,
+            s_div,
+            t_div,
             flags,
             tmem_state_idx,
             blend_alpha_threshold,

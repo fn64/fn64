@@ -240,6 +240,10 @@ fn shared_pixel_bounds_helper_handles_absent_scissor_and_matches_texrect_extent(
     // synthetic u16 quarter-pixel scissor would saturate) proving planner and
     // executor agree identically by construction.
     let viewports = [
+        (-5, -3, 8, 4),
+        (-5, 0, -1, 4),
+        (2, -8, 4, 0),
+        (i32::MIN, -1, 4, 4),
         (0, 0, 16, 8),
         (1, 0, 9, 7),
         (14, 5, 20, 11),
@@ -261,13 +265,14 @@ fn shared_pixel_bounds_helper_handles_absent_scissor_and_matches_texrect_extent(
         let rect = draw(left, top, right, bottom, 8, 8);
         for scissor in scissors {
             for (extent_width, extent_height) in extents {
-                let planned = clip_texrect_pixel_bounds(
-                    rect.left()..rect.right(),
-                    rect.top()..rect.bottom(),
-                    scissor,
-                    extent_width,
-                    extent_height,
-                );
+                let [columns, rows] = TexrectDraw::screen_bounds(RectViewportPixels {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                });
+                let planned =
+                    clip_texrect_pixel_bounds(columns, rows, scissor, extent_width, extent_height);
                 let executed = clip_texrect_extent(rect, scissor, extent_width, extent_height);
                 match (planned, executed) {
                     (
@@ -291,5 +296,47 @@ fn shared_pixel_bounds_helper_handles_absent_scissor_and_matches_texrect_extent(
                 }
             }
         }
+    }
+}
+
+#[test]
+fn negative_origin_preserves_unclipped_steps_and_field_parity() {
+    let rect = draw(-3, -2, 5, 4, 256, -192);
+    let scissor = RdpScissorRect::from_wire_quarter_pixels(3, 4, 0, 64, 64);
+    let visible = clip(rect, scissor).expect_visible("odd rows survive");
+    assert_eq!(
+        visible
+            .rows()
+            .step_by(visible.row_step as usize)
+            .collect::<Vec<_>>(),
+        [1, 3]
+    );
+    assert_eq!(visible.columns(), 1..5);
+    assert_eq!(rect.coordinates_at(1, 1), (128, -96));
+    assert_eq!(rect.coordinates_at(0, 1), (96, -96));
+    assert_eq!(rect.with_flipped_axes().coordinates_at(0, 1), (128, -72));
+    let wire = TexrectDraw::try_from_planned_wire(
+        RectViewportPixels {
+            left: -3,
+            top: -2,
+            right: 5,
+            bottom: 4,
+        },
+        10,
+        20,
+        -99,
+        65,
+        false,
+        true,
+        1,
+        0,
+    )
+    .unwrap();
+    assert_eq!(wire.coordinates_at(1, 1), (0, 30));
+    for outside in [draw(-4, -2, 0, 5, 32, 32), draw(2, -3, 9, -1, 32, 32)] {
+        assert!(matches!(
+            clip(outside, scissor),
+            crate::targets::PrimitiveClip::Empty
+        ));
     }
 }

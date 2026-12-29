@@ -95,7 +95,7 @@
 //!   the **blender** (`crate::blend::blend_fragment`), **alpha compare**
 //!   and **alpha dither** (`crate::alpha_compare`), and **coverage**
 //!   (`crate::coverage`). [`TexrectFragmentStages::try_new`] and
-//!   [`require_blendable_mode_with_coverage`] gate their admitted subsets, refusing
+//!   [`require_blendable_mode_for`] gate their admitted subsets, refusing
 //!   every other mode **by name** before any pixel is produced.
 //! - **RGB dither is the one stage this executor does NOT run.** It is
 //!   the identity in every mode, exactly as before. Not an oversight: the
@@ -157,34 +157,16 @@
 //! it exactly -- see its own doc for why a second, different packing would
 //! make the composed image's two halves disagree about their shared format.
 //!
-//! ## Admitted domain
+//! ## Clipping and memory
 //!
-//! Copy cycle and one-cycle; one rectangle per packet; a non-negative,
-//! non-empty, in-target pixel extent; point, three-nearest, or average
-//! sampling (copy cycle is always point); texcoords that
-//! recover integer S10.5 endpoints; in one-cycle, a combiner program
-//! reading only `Texel0`/`Primitive`/`Environment`/`One`/`Zero` with every
-//! register it reads actually set; and a blender mode with `FORCE_BL` set
-//! whose cycles may select `A = Shade` (zero, HARDWARE-AMBIGUITY entry 1),
-//! with every color register those cycles read actually set. Everything
-//! outside that is a named [`TexrectExecutionError`], never an
-//! approximation.
+//! A signed viewport intersects the target before scissoring. Its skipped
+//! columns and rows advance the original S/T ramp, including flipped axes.
+//! An empty intersection yields `PrimitiveClip::Empty`. See the reference
+//! rasterizer's `draw_texture_rectangle` and `draw_copy_texture_rectangle`.
 //!
-//! ## Scope status
-//!
-//! DONE for the composed `fill + LoadBlock + texrect` shape in **both**
-//! Copy and one-cycle, proven end to end into guest RDRAM for both measured
-//! WM2000 programs, and DONE for three of the four post-combiner stages
-//! (blender, alpha compare, alpha dither + coverage). Two-cycle texrects
-//! are **deliberately not ported** (a scope boundary this slice chose, not
-//! work this module waits on): zero occurrences in the measured window,
-//! and they need the cross-cycle `Combined` carry and a second texel.
-//!
-//! **RGB dither is deliberately not ported**, and unlike two-cycle it is
-//! blocked on evidence rather than on scope: the workspace's two ports
-//! disagree about both its table and its arithmetic, and nothing in this
-//! repo settles which is the RDP's. Landing it needs that authority call,
-//! not more code -- both implementations already exist.
+//! Combined draws read and update the target's coverage plane. With
+//! `IM_RD` clear the blender still sees destination RGB and reads full
+//! memory coverage (paraLLEl-RDP `decode_memory_color`).
 //!
 //! ## Open questions
 //!
@@ -223,10 +205,10 @@ use crate::tmem::{
 use crate::{ImageFormat, OtherMode, PixelSize, TextureFilter, TextureLutMode};
 
 use super::fragment::{
-    admitted_cycle_evaluation, require_blendable_mode_for,
-    validate_visible_rectangle_blend, BlendCoverageAvailability, BlendShadeAlphaSource,
-    CombinerTileUsage, TexrectBlendRegisters, TexrectCombinerEvaluation, TexrectExecutionError,
-    TexrectFragmentStages, TexrectShading, TexrectTileBinding, TexrectTileBindings,
+    admitted_cycle_evaluation, note_visible_rectangle_blend, require_blendable_mode_for,
+    BlendShadeAlphaSource, CombinerTileUsage, TexrectBlendRegisters, TexrectCombinerEvaluation,
+    TexrectExecutionError, TexrectFragmentStages, TexrectShading, TexrectTileBinding,
+    TexrectTileBindings,
 };
 use fn64_render::RectViewportPixels;
 #[cfg(test)]

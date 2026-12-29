@@ -260,7 +260,6 @@ pub(crate) fn prepare_texrect_strip<S: crate::TmemByteSource + Sync>(
     shading: TexrectShading,
     blend_registers: TexrectBlendRegisters,
     scissor: Option<RdpScissorRect>,
-    coverage_present: bool,
     depth_config: Option<PreparedRectDepthConfig>,
 ) -> Result<crate::targets::PrimitiveClip<PreparedTexrectStrip<S>>, TexrectExecutionError> {
     let evaluation = admitted_cycle_evaluation(other_mode.cycle_type())?;
@@ -288,7 +287,6 @@ pub(crate) fn prepare_texrect_strip<S: crate::TmemByteSource + Sync>(
     let blend_state = blend_registers.mode_state(other_mode);
     require_blendable_mode_for(
         blend_state,
-        BlendCoverageAvailability::from_sidecar_present(coverage_present),
         BlendShadeAlphaSource::RectangleZero,
     )?;
     let stages = TexrectFragmentStages::try_new_with_dither(
@@ -390,7 +388,7 @@ pub(crate) fn prepare_texrect_strip<S: crate::TmemByteSource + Sync>(
     };
     let copy_index8 =
         key.format() == ColorTargetFormat::Index8 && evaluation.validated_cycles().is_none();
-    validate_visible_rectangle_blend(blend_state)?;
+    note_visible_rectangle_blend(blend_state);
     let drawn = TargetRectangle::try_new(
         draw.left() + clipped.first_column,
         draw.top() + clipped.first_row,
@@ -509,7 +507,6 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
     let blend_state = blend_registers.mode_state(other_mode);
     require_blendable_mode_for(
         blend_state,
-        BlendCoverageAvailability::from_sidecar_present(coverage.is_some()),
         BlendShadeAlphaSource::RectangleZero,
     )?;
     // The other three post-combiner stages, admitted at the same point and
@@ -628,7 +625,7 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
     };
     let copy_index8 =
         key.format() == ColorTargetFormat::Index8 && evaluation.validated_cycles().is_none();
-    validate_visible_rectangle_blend(blend_state)?;
+    note_visible_rectangle_blend(blend_state);
     let mut bytes = resident_bytes.take().ok_or_else(|| {
         if candidate.predecessor().is_some() {
             TexrectExecutionError::MissingResidentBytes { key }
@@ -636,11 +633,6 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
             TexrectExecutionError::MissingSeedBytes { key }
         }
     })?;
-    let mut coverage_state = coverage.take();
-    if let Some(cov) = coverage_state.as_mut() {
-        assert_eq!(cov.len(), extent.pixels() as usize);
-        cov.reconcile_unknown_visible(key, &bytes);
-    }
     // The claim bounds the seeded result. The journal and the raster walk
     // use the field stride within it, leaving intervening rows untouched.
     let drawn = TargetRectangle::try_new(
@@ -667,6 +659,8 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
         }
         .into());
     }
+    let mut coverage_state =
+        crate::targets::ColorCoverageState::for_draw(coverage.take(), key, &bytes);
     // Keep the offsets relative to the original rectangle so scissoring
     // preserves the sampled texel at each surviving pixel (ClippedTexrectExtent).
     let row_pixels = extent.width() as usize;
@@ -676,10 +670,8 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
     let drawn_pixels = u64::from(drawn.width()) * u64::from(drawn.height().div_ceil(clipped.row_step));
     let screen_slice =
         &mut bytes[first_screen_row * row_bytes..(first_screen_row + row_count) * row_bytes];
-    let mut screen_coverage = coverage_state.as_mut().map(|cov| {
-        &mut cov.cells_mut()
-            [first_screen_row * row_pixels..(first_screen_row + row_count) * row_pixels]
-    });
+    let screen_coverage = &mut coverage_state.cells_mut()
+        [first_screen_row * row_pixels..(first_screen_row + row_count) * row_pixels];
 
     let prepared_combiner = base_inputs.map(|base| {
         PreparedCombiner::new_with_texel1(
@@ -704,97 +696,55 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
     if use_parallel {
         let workers = crate::targets::raw_triangle::band_pool::BAND_THREADS + 1;
         let band_rows = row_count.div_ceil(workers).max(1);
-        if let Some(cov_slice) = screen_coverage.as_deref_mut() {
-            let bands = screen_slice
-                .chunks_mut(band_rows * row_bytes)
-                .zip(cov_slice.chunks_mut(band_rows * row_pixels))
-                .enumerate()
-                .map(|(band_index, (band_bytes, band_cov))| {
-                    let row_offset = (band_index * band_rows) as u32;
-                    let band_first_row = clipped.first_row + row_offset;
-                    let band_row_count = (band_bytes.len() / row_bytes) as u32;
-                    (
-                        band_first_row,
-                        band_first_row + band_row_count,
-                        band_bytes,
-                        band_cov,
-                    )
-                });
-            crate::targets::raw_triangle::band_pool::drain(
-                bands,
-                |(band_first_row, band_row_limit, band_bytes, band_cov)| {
-                    raster_texrect_rows(
-                        band_bytes,
-                        Some(band_cov),
-                        None,
-                        0,
-                        row_pixels,
-                        row_bytes,
-                        band_first_row,
-                        band_row_limit,
-                        clipped,
-                        draw,
-                        bytes_per_pixel,
-                        sampling,
-                        rank_one,
-                        prepared_sampler,
-                        prepared_sampler1,
-                        tmem,
-                        prepared_combiner,
-                        copy_index8,
-                        noise,
-                        prepared_terminal,
-                        texel_convert,
-                        aa_en,
-                        im_rd,
-                    )
-                },
-            )?;
-        } else {
-            let bands = screen_slice
-                .chunks_mut(band_rows * row_bytes)
-                .enumerate()
-                .map(|(band_index, band_bytes)| {
-                    let row_offset = (band_index * band_rows) as u32;
-                    let band_first_row = clipped.first_row + row_offset;
-                    let band_row_count = (band_bytes.len() / row_bytes) as u32;
-                    (band_first_row, band_first_row + band_row_count, band_bytes)
-                });
-            crate::targets::raw_triangle::band_pool::drain(
-                bands,
-                |(band_first_row, band_row_limit, band_bytes)| {
-                    raster_texrect_rows(
-                        band_bytes,
-                        None,
-                        None,
-                        0,
-                        row_pixels,
-                        row_bytes,
-                        band_first_row,
-                        band_row_limit,
-                        clipped,
-                        draw,
-                        bytes_per_pixel,
-                        sampling,
-                        rank_one,
-                        prepared_sampler,
-                        prepared_sampler1,
-                        tmem,
-                        prepared_combiner,
-                        copy_index8,
-                        noise,
-                        prepared_terminal,
-                        texel_convert,
-                        aa_en,
-                        im_rd,
-                    )
-                },
-            )?;
-        }
+        let bands = screen_slice
+            .chunks_mut(band_rows * row_bytes)
+            .zip(screen_coverage.chunks_mut(band_rows * row_pixels))
+            .enumerate()
+            .map(|(band_index, (band_bytes, band_cov))| {
+                let row_offset = (band_index * band_rows) as u32;
+                let band_first_row = clipped.first_row + row_offset;
+                let band_row_count = (band_bytes.len() / row_bytes) as u32;
+                (
+                    band_first_row,
+                    band_first_row + band_row_count,
+                    band_bytes,
+                    band_cov,
+                )
+            });
+        crate::targets::raw_triangle::band_pool::drain(
+            bands,
+            |(band_first_row, band_row_limit, band_bytes, band_cov)| {
+                raster_texrect_rows(
+                    band_bytes,
+                    Some(band_cov),
+                    None,
+                    0,
+                    row_pixels,
+                    row_bytes,
+                    band_first_row,
+                    band_row_limit,
+                    clipped,
+                    draw,
+                    bytes_per_pixel,
+                    sampling,
+                    rank_one,
+                    prepared_sampler,
+                    prepared_sampler1,
+                    tmem,
+                    prepared_combiner,
+                    copy_index8,
+                    noise,
+                    prepared_terminal,
+                    texel_convert,
+                    aa_en,
+                    im_rd,
+                )
+            },
+        )?;
     } else {
         raster_texrect_rows(
             screen_slice,
-            screen_coverage.as_deref_mut(),
+            Some(screen_coverage),
             depth.as_mut(),
             0,
             row_pixels,
@@ -847,7 +797,7 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
         key.range(),
         claimed,
         device_bytes,
-        coverage_state,
+        Some(coverage_state),
     );
     if let Some(timing) = timing {
         timing.finish(drawn_pixels);

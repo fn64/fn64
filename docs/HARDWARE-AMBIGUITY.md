@@ -634,10 +634,15 @@ that path.
   `K4` is its signed nine-bit field over 255 and `K5` over 256; centers and
   scales are over 255 (`CombinerConstantRegisters` in `state.rs`). The GPU
   tile raster uploads none of these, so such draws run on the CPU lane.
-- **Alternatives:** refuse the draw (fn64's behavior before this entry); the
-  public `gbi.h` `G_CV_K0`..`G_CV_K5` YUV defaults, which fn64-render-reference
-  uses as its starting value (a microcode convention, not a power-on value);
-  `K5` over 255 like the colour inputs.
+  The reference also initializes all six conversion coefficients to zero.
+  Dual-tile raw triangles follow its `Texture::sample_rdp` rule on each
+  sampled input. Mode 0 converts a point sample, mode 5 converts after
+  filtering, and mode 6 bypasses conversion. This includes non-YUV samples
+  on this path. The non-YUV behavior is a renderer parity choice pending
+  hardware evidence (see D11 in `docs/rt64/RT64-LANE-DIVERGENCES.md`).
+- **Alternatives:** refuse an unset register, start from the public
+  `gbi.h` `G_CV_K0`..`G_CV_K5` YUV preset, normalize `K5` over 255,
+  or restrict conversion to YUV tiles as the wgpu rectangle path does.
 - **Sources:** SGI's public *RDP Command Summary* ("Set Convert", "Set Key
   R/GB") gives the field layouts and names `K4` an offset and `K5` a scale;
   neither it nor n64brew gives the registers' reset contents. The scales

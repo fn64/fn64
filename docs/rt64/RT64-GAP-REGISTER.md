@@ -274,8 +274,14 @@ policy and commanded fixed-point boundary without changing the public
 checkerboard output or claiming an internal accumulator width. Allowed public sources still do not
 establish whether silicon uses a representative lookup or any arithmetic
 centroid. Full-coverage triangles and lines retain pixel-center attributes.
+The reference now latches raw triangle S/T/W at the integer span origin
+for both full and partial coverage (#1318). This follows paraLLEl-RDP
+`span_setup.comp` and `interpolation.h`, including the masked horizontal
+step. It brings the two renderers' filtered TEXEL1 samples into agreement
+on the conversion fixtures. The separate trilinear LOD comparison (#321)
+still differs at eight of 128 pixels on row 3, down from 60 on rows 2-6.
 Partial raw and high-level triangles plus normalized lines share one typed
-covered attribute sample for shade, texture, and Z, matching Programming
+covered attribute sample for shade and Z, matching Programming
 Manual 15.4's requirement that corrected Z intersect the primitive.
 Nearest-covered selection and stable tie order are a declared bounded host
 policy. The raw executor no longer converts

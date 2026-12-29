@@ -4849,6 +4849,53 @@ mod host_gpu_tests {
         // 0, so row 0 alone would not catch it.
         const CHECK_XY: (u32, u32) = (2, 4);
 
+        // Cycle 1 reads the completed cycle-0 color, including when its own
+        // blend is bypassed. Memory alpha is full with IM_RD clear.
+        for (extra, force_blend) in [(0, false), (1 << 20, true), (1 << 18, true)] {
+            let dst_rgba8 = [90, 150, 30, 210];
+            let shade = [0.4, 0.2, 0.6, 128.0 / 255.0];
+            let low = (1 << 22) | extra | (u32::from(force_blend) << 14);
+            let state = crate::blend::BlendModeState {
+                other_mode: crate::state::OtherMode::from_wire(1 << 20, low),
+                blend_color_register: [0; 4],
+                fog_color: [0; 4],
+            };
+            let mut reader = uniform_framebuffer_color_blend_fixture(
+                state.cycle(0),
+                Color4::default(),
+                Color4::default(),
+                shade,
+                force_blend,
+            );
+            reader.blend_params.cycle_count = 2;
+            reader.blend_params.cycle1 = state.cycle(1);
+            reader.image_read_enabled = false;
+            let output = renderer
+                .submit_triangles(&[uniform_dst_fixture(dst_rgba8), reader])
+                .unwrap()
+                .complete()
+                .unwrap();
+            let src = cpu_combiner_reference(shade).map(|c| (c * 255.0).round() as u8);
+            let expected = crate::blend::blend_fragment(
+                src,
+                crate::blend::supplied(crate::blend::BlendFramebufferSample {
+                    rgba: dst_rgba8,
+                    coverage_count: 8,
+                }),
+                128,
+                state,
+                force_blend,
+            )
+            .unwrap();
+            assert_blended_over_destination(
+                rgba8_at(&output, CHECK_XY.0, CHECK_XY.1),
+                dst_rgba8,
+                expected.rgba,
+                2,
+                true,
+            );
+        }
+
         // --- Case 1: general divide, P == Framebuffer, force_blend == true.
         {
             let dst_rgba8: [u8; 4] = [90, 150, 30, 210];

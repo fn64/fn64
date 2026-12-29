@@ -504,11 +504,7 @@ fn build_hle_rdp_batches(
                     continue;
                 };
                 let viewport = vertices.viewport;
-                if viewport.left < 0
-                    || viewport.top < 0
-                    || viewport.right <= viewport.left
-                    || viewport.bottom <= viewport.top
-                {
+                if viewport.right <= viewport.left || viewport.bottom <= viewport.top {
                     continue;
                 }
                 let Ok(mut draw) = TexrectDraw::try_from_viewport_and_texcoords(

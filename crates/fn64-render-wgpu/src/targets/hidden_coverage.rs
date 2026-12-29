@@ -905,32 +905,35 @@ impl ColorCoverageState {
         self.unknown_cells = 0;
     }
 
-    /// Preserves the standalone executor's pre-sidecar behavior while making
-    /// the uncertainty explicit. Production supplies a physical projection;
-    /// only cells still unknown here are reconstructed from visible storage.
+    /// An incoming CPU halfword write replicates its low bit into both
+    /// hidden bits (Programming Manual 15.5.6, RDP-SILICON-VECTORS).
+    pub(super) fn seed_pixel(format: ColorTargetFormat, bytes: &[u8]) -> Coverage {
+        match format {
+            ColorTargetFormat::Index8 => Coverage::FULL,
+            ColorTargetFormat::Rgba16 => Coverage::from_stored((bytes[1] & 1) * 7),
+            ColorTargetFormat::Rgba32 => Coverage::from_stored(bytes[3] >> 5),
+        }
+    }
+
+    /// Production projects physical hidden memory before rasterization.
+    /// Standalone callers can also begin a target from a CPU byte seed.
+    pub(super) fn for_draw(prior: Option<Self>, key: ColorTargetKey, bytes: &[u8]) -> Self {
+        let mut plane = prior.unwrap_or_else(|| Self::unknown(key.extent()));
+        assert_eq!(plane.len(), key.extent().pixels() as usize);
+        plane.reconcile_unknown_visible(key, bytes);
+        plane
+    }
+
     pub(crate) fn reconcile_unknown_visible(&mut self, key: ColorTargetKey, bytes: &[u8]) {
         assert_eq!(bytes.len(), key.range().len() as usize);
         if self.unknown_cells == 0 {
             return;
         }
-        for (index, cell) in self.cells.iter_mut().enumerate() {
-            if *cell != 0 {
-                continue;
+        let stride = key.format().bytes_per_pixel() as usize;
+        for (cell, pixel) in self.cells.iter_mut().zip(bytes.chunks_exact(stride)) {
+            if *cell == 0 {
+                *cell = Self::seed_pixel(key.format(), pixel).count();
             }
-            *cell = match key.format() {
-                ColorTargetFormat::Index8 => Coverage::FULL.count(),
-                ColorTargetFormat::Rgba16 => {
-                    let visible = bytes[index * 2 + 1] & 1;
-                    if visible == 0 {
-                        1
-                    } else {
-                        8
-                    }
-                }
-                ColorTargetFormat::Rgba32 => {
-                    Coverage::from_stored(bytes[index * 4 + 3] >> 5).count()
-                }
-            };
         }
         self.unknown_cells = 0;
     }

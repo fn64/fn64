@@ -6,16 +6,9 @@
 // gate is invented here. See `crate::blend`'s module doc and this crate's
 // README for the exact admitted-subset boundary this file shares.
 //
-// Admitted subset only (card §1/§2): Copy/Fill bypass, and OneCycle/TwoCycle
-// whose ACTIVE cycles never select a framebuffer-dependent input
-// (`BlendColorInput::Framebuffer` on `P`/`M`, `BlendBInput::FramebufferAlpha`
-// on `B`). A triangle whose real `OtherMode` needs a framebuffer sample is
-// rejected host-side, before this shader ever runs, by
-// `crate::blend::ResolvedBlendCycle::requires_framebuffer_sample` --
-// `blend_fragment_cycle_fn` below has no `memory` parameter at all and never
-// reads a destination color; the "requires a memory sample" branches
-// `crate::blend::blend_fragment` (the Rust oracle) implements are
-// structurally absent here, not silently defaulted.
+// Framebuffer selectors use blend_fragment_memory_composite_fn with a
+// pre-draw snapshot. IM_RD clear supplies full coverage for memory alpha.
+// IM_RD-enabled alpha requires the physical coverage plane in the rasterizer.
 //
 // Ordinary WGSL function re-expression of `crate::blend::blend_fragment`'s
 // admitted-subset control flow (`blend.rs:382-482`): sequential 1-or-2-cycle
@@ -28,23 +21,8 @@
 //   color (P/M): 0=Combined, 1=Framebuffer, 2=Blend, 3=Fog
 //   alpha (A):   0=Combined, 1=Fog, 2=Shade, 3=Zero
 //   b:           0=OneMinusA, 1=FramebufferAlpha, 2=One, 3=Zero
-// `P`/`M` == 1 (Framebuffer) and `B` == 1 (FramebufferAlpha) are host-
-// rejected before this function is ever called with such a cycle active
-// (see module doc above); this function still treats them as architecturally
-// unreachable inputs (falls back to `0.0`) rather than indexing out of
-// bounds, matching this crate's "no undefined behavior even on an input a
-// caller contract already rules out" convention elsewhere (e.g.
-// `alpha_compare_fragment_fn`'s defensive `false` return for Reserved).
-//
-// Unlike `crate::blend::blend_fragment`, this function takes plain scalar
-// arguments already available in fragment-shader scope (no `Option`/
-// `Result`, no destination-color parameter) and returns a plain `vec4<f32>`
-// in `[0,1]` (not `[u8; 4]` in `[0,255]`) -- WGSL has no `Option`/`Result`,
-// and this fragment shader's own combiner/coverage pipeline already works in
-// normalized float, so this function stays in that same space rather than
-// round-tripping through byte scale. `src` is the combiner's own output
-// color (`result.combiner_color` in `fs_main`), matching `blend_fragment`'s
-// own `src` parameter.
+// The memory-independent helpers below only receive cycles without those
+// selectors. The memory-aware path resolves them against the same snapshot.
 
 const BLEND_COLOR_COMBINED: u32 = 0u;
 const BLEND_COLOR_FRAMEBUFFER: u32 = 1u;
@@ -350,6 +328,13 @@ fn blend_one_memory_cycle_fn(
         );
     }
 
+    // Only IM_RD-clear memory alpha reaches this diagnostic shader.
+    // Its count is eight. A final enabled cycle therefore has FORCE_BL.
+    if (b_selector == BLEND_B_FRAMEBUFFER_ALPHA) {
+        let weight = u32(round(a * 255.0)) >> 5u;
+        let sum = vec3<u32>(round(p)) * weight + vec3<u32>(round(m)) * 8u;
+        return vec4<f32>(vec3<f32>((sum / 8u) & vec3<u32>(255u)), 1.0);
+    }
     if (p_selector == BLEND_COLOR_FRAMEBUFFER) {
         return vec4<f32>(m, 1.0 - a);
     }
@@ -432,6 +417,8 @@ fn blend_fragment_memory_composite_fn(
     final_alpha = cycle0_result.a;
 
     if (cycle_count == 2u) {
+        // Combined sees the completed first blend. Framebuffer keeps dst.
+        running_rgb = running_rgb * final_alpha + dst_rgb * (1.0 - final_alpha);
         let cycle1_result = blend_one_memory_cycle_fn(
             cycle1_p, cycle1_a, cycle1_m, cycle1_b,
             src_rgb, src.a, shade_alpha,

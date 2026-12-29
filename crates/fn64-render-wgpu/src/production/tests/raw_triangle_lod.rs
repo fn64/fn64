@@ -281,14 +281,9 @@ fn a_two_cycle_trilinear_raw_triangle_blends_the_parallel_rdp_selected_levels() 
     }
 }
 
-/// `ReferenceBackend` selects LOD from float texel-space derivatives, not
-/// paraLLEl's integer `max_d` (fn64/fn64#321). Measured: the two lanes agree
-/// on the magnify row (1), the distant row (7) and every uncovered pixel, and
-/// differ on every covered pixel of rows 2-6 (60 of 128). This pins the
-/// agreeing rows and the size of the filed divergence, so a reference fix
-/// fails here and must update this test together with #321.
-const REFERENCE_DIVERGENT_ROWS: std::ops::RangeInclusive<u32> = 2..=6;
-
+/// Both renderers latch S/T/W at the span origin. The reference still
+/// selects LOD with float derivatives while wgpu uses paraLLEl's integer
+/// max_d (#321). Pin every remaining difference in this 128-pixel stream.
 #[test]
 fn the_trilinear_raw_triangle_differential_against_reference_is_bounded_to_issue_321() {
     let words = trilinear_words();
@@ -302,16 +297,19 @@ fn the_trilinear_raw_triangle_differential_against_reference_is_bounded_to_issue
             }
         }
     }
-    assert!(
-        differing
-            .iter()
-            .all(|(_, y)| REFERENCE_DIVERGENT_ROWS.contains(y)),
-        "the lanes must agree outside the rows #321 names: {differing:?}"
-    );
     assert_eq!(
-        differing.len(),
-        60,
-        "measured divergence changed; re-measure and update #321: {differing:?}"
+        differing,
+        [
+            (2, 3),
+            (3, 3),
+            (5, 3),
+            (6, 3),
+            (8, 3),
+            (10, 3),
+            (11, 3),
+            (13, 3)
+        ],
+        "measured divergence changed, re-measure #321"
     );
 }
 

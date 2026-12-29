@@ -533,6 +533,7 @@ impl<'a, S: TmemByteSource + ?Sized> PreparedRawTriangleRaster<'a, S> {
             self.prepared_sampler,
             None,
             None,
+            None,
             Some(coverage),
             depth,
             base_y,

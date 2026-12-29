@@ -518,11 +518,12 @@ impl TexrectLod {
         self,
         ds: i32,
         dt: i32,
-        s_div: i32,
-        t_div: i32,
+        s_div: u32,
+        t_div: u32,
     ) -> Option<[usize; 2]> {
-        let steps = |delta: i32, div: i32| {
-            let low = delta.div_euclid(div);
+        let steps = |delta: i32, div: u32| {
+            let (delta, div) = (i64::from(delta), i64::from(div));
+            let low = delta.div_euclid(div) as i32;
             [low, low + i32::from(delta.rem_euclid(div) != 0)]
         };
         let [s0, s1] = steps(ds, s_div);

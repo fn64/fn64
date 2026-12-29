@@ -1736,7 +1736,6 @@ fn stage_strip_parallel_segment(
         .into());
     }
 
-    let coverage_present = ordered_coverage.is_some();
     let mut prepared: Vec<PreparedSegmentDraw<'_>> = Vec::with_capacity(segment.len());
     let mut segment_accesses: Vec<ResourceAccess> = Vec::new();
     let mut seg_y0 = u32::MAX;
@@ -1775,7 +1774,6 @@ fn stage_strip_parallel_segment(
                     image,
                     expect_proposed,
                     uses_depth,
-                    coverage_present,
                 )?;
                 let (y0, y1) = strip_tri.y_bounds();
                 seg_y0 = seg_y0.min(y0);
@@ -1811,7 +1809,6 @@ fn stage_strip_parallel_segment(
                     expect_proposed,
                     index,
                     uses_depth,
-                    coverage_present,
                 )?;
                 if let crate::PrimitiveClip::Visible((strip_rect, accesses)) = outcome {
                     let (y0, y1) = strip_rect.y_bounds();
@@ -2501,16 +2498,10 @@ fn texrect_visible_bottom(
     let Some(viewport) = draw_state.viewport else {
         return Some(0);
     };
-    if viewport.left < 0
-        || viewport.top < 0
-        || viewport.right <= viewport.left
-        || viewport.bottom <= viewport.top
-    {
-        return Some(0);
-    }
+    let [columns, rows] = crate::targets::TexrectDraw::screen_bounds(viewport);
     let clipped = crate::targets::clip_texrect_pixel_bounds_for_cycle(
-        (viewport.left as u32)..(viewport.right as u32),
-        (viewport.top as u32)..(viewport.bottom as u32),
+        columns,
+        rows,
         draw_state.scissor,
         extent.width(),
         extent.height(),

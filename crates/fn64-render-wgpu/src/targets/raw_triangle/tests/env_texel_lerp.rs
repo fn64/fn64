@@ -310,7 +310,6 @@ fn env_texel_lerp_terminals_match_generic_for_exact_and_non_exact_coverage() {
                         9,
                         primitive,
                         memory,
-                        true,
                     )
                     .unwrap();
                     assert_eq!(
@@ -358,8 +357,8 @@ fn env_texel_lerp_raster_matches_generic_oracle_with_partial_edge_coverage() {
     let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
     let candidate = registry.begin_candidate(key).unwrap();
     let mut tmem = BenchTmem::new();
-    // Ensure RGBA5551 texels include opaque alpha (bit 0 of odd bytes) so even
-    // narrow single-pixel strips mutate resident color rather than blending 0.
+    // Give source texels opaque alpha. CLR_ON_CVG can still preserve RGB
+    // on a narrow strip when only the hidden coverage bits change.
     for odd in tmem.bytes.iter_mut().skip(1).step_by(2) {
         *odd |= 1;
     }
@@ -418,7 +417,8 @@ fn env_texel_lerp_raster_matches_generic_oracle_with_partial_edge_coverage() {
             let generic = run_exact(FragmentProgramSelection::GenericOracle);
             assert_eq!(specialized, generic, "exact coverage raster mode={mode:?}");
 
-            // 2. Non-exact coverage path.
+            // 2. A fresh CPU seed has only counts 1 and 8.
+            let seeded = ColorCoverageState::for_draw(None, key, &resident);
             let specialized_plain = execute_raw_triangle(
                 &candidate,
                 mode,
@@ -434,10 +434,7 @@ fn env_texel_lerp_raster_matches_generic_oracle_with_partial_edge_coverage() {
                 }),
                 None,
             )
-            .unwrap()
-            .device_bytes()
-            .bytes
-            .clone();
+            .unwrap();
             let generic_plain = execute_raw_triangle_generic_oracle(
                 &candidate,
                 mode,
@@ -453,18 +450,19 @@ fn env_texel_lerp_raster_matches_generic_oracle_with_partial_edge_coverage() {
                 }),
                 None,
             )
-            .unwrap()
-            .device_bytes()
-            .bytes
-            .clone();
+            .unwrap();
             assert_eq!(
-                specialized_plain, generic_plain,
-                "non-exact raster mode={mode:?}"
+                specialized_plain.device_bytes().bytes,
+                generic_plain.device_bytes().bytes
             );
-            assert_ne!(
-                specialized_plain.as_ref(),
-                resident.as_slice(),
-                "draw must mutate target"
+            assert_eq!(
+                specialized_plain.coverage().cells(),
+                generic_plain.coverage().cells()
+            );
+            assert!(
+                specialized_plain.device_bytes().bytes.as_ref() != resident.as_slice()
+                    || specialized_plain.coverage().cells() != seeded.cells(),
+                "draw must mutate color or coverage"
             );
         }
     }

@@ -191,49 +191,22 @@ fn wraps_is_determined_for_a_full_coverage_fragment() {
     let stages =
         TexrectFragmentStages::try_new(mode(CAPTURED_HIGH, CAPTURED_LOW), Color4::from_wire(0))
             .unwrap();
-    let result = stages.coverage_for(Coverage::FULL, Coverage::FULL).unwrap();
+    let result = coverage_result(Coverage::FULL, Coverage::FULL, stages.coverage_mode);
     assert!(result.wraps);
     assert!(result.blend_enabled);
 }
 
-/// Image-read Save still exposes the unavailable three-bit destination
-/// coverage. A partial fragment with image read is likewise refused
-/// because its wrap state is ambiguous.
 #[test]
-fn the_modes_that_expose_the_missing_coverage_bits_are_refused_by_name() {
-    // cvg_dst = Save is low bits 8:9 == 3.
-    let save = mode(CAPTURED_HIGH, (CAPTURED_LOW & !(0x3 << 8)) | (0x3 << 8));
-    assert_eq!(save.coverage_destination(), CoverageDestination::Save);
-    let stages = TexrectFragmentStages::try_new(save, Color4::from_wire(0)).unwrap();
-    assert_eq!(
-        stages.coverage_for(Coverage::FULL, Coverage::FULL),
-        Err(TexrectExecutionError::DestinationCoverageUnavailable {
-            consumer: "cvg_dst = Save"
-        })
-    );
-
-    let stages =
-        TexrectFragmentStages::try_new(mode(CAPTURED_HIGH, CAPTURED_LOW), Color4::from_wire(0))
-            .unwrap();
-    assert_eq!(
-        stages.coverage_for(Coverage::new(4), Coverage::FULL),
-        Err(TexrectExecutionError::DestinationCoverageUnavailable {
-            consumer: "a partial-coverage fragment's cvg_dst accumulation"
-        })
-    );
-
-    // With image read disabled the destination count is never read at
-    // all, so even `Save` is admitted -- the refusal is about
-    // observability, not about the mode's name.
-    let no_read = mode(
-        CAPTURED_HIGH,
-        (CAPTURED_LOW & !0x40 & !(0x3 << 8)) | (0x3 << 8),
-    );
-    assert!(!no_read.image_read_enabled());
-    let stages = TexrectFragmentStages::try_new(no_read, Color4::from_wire(0)).unwrap();
-    assert!(stages
-        .coverage_for(Coverage::new(4), Coverage::FULL)
-        .is_ok());
+fn image_read_save_and_partial_coverage_use_all_three_destination_bits() {
+    let mode = mode(0xf0, 0x348);
+    let stages = TexrectFragmentStages::try_new(mode, Color4::from_wire(0)).unwrap();
+    for count in 1..=8 {
+        let memory = Coverage::new(count);
+        let result = coverage_result(Coverage::new(4), memory, stages.coverage_mode);
+        assert_eq!(result.destination, memory);
+        assert_eq!(result.wraps, count > 4);
+        assert_eq!(result.blend_enabled, count <= 4);
+    }
 }
 
 /// The visible RGBA16 coverage bit follows the post-accumulation coverage

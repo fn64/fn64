@@ -29,10 +29,10 @@ use crate::state::{
 };
 use crate::targets::fill::{FillExecutionError, FillPixelRectangle};
 use crate::targets::fragment::{
-    admitted_cycle_evaluation, require_blendable_mode_for, BlendCoverageAvailability,
-    BlendShadeAlphaSource, CombinerPrimitive, CombinerTileUsage, LodFractionSource,
-    TexrectBlendRegisters, TexrectExecutionError, TexrectFragmentStages, TexrectShading,
-    TexrectTileBinding, TexrectTileBindings,
+    admitted_cycle_evaluation, require_blendable_mode_for, BlendShadeAlphaSource,
+    CombinerPrimitive, CombinerTileUsage, LodFractionSource, TexrectBlendRegisters,
+    TexrectExecutionError, TexrectFragmentStages, TexrectShading, TexrectTileBinding,
+    TexrectTileBindings,
 };
 use crate::targets::raw_triangle::DepthCell;
 use crate::targets::texrect::{TexrectDraw, TexrectSampling};
@@ -790,7 +790,6 @@ impl RdpTexRectOp {
         let blend_state = blend_registers.mode_state(other_mode);
         require_blendable_mode_for(
             blend_state,
-            BlendCoverageAvailability::ExactSidecar,
             BlendShadeAlphaSource::RectangleZero,
         )
         .map_err(RdpRasterError::TexrectValidation)?;
@@ -1024,7 +1023,6 @@ impl RdpRawTriangleOp {
         };
         require_blendable_mode_for(
             blend_state,
-            BlendCoverageAvailability::ExactSidecar,
             shade_alpha_source,
         )
         .map_err(RdpRasterError::TexrectValidation)?;

@@ -865,12 +865,8 @@ fn a_rectangle_entirely_outside_the_scissor_refuses_rather_than_drawing_nothing(
     assert!(registry.residents().is_empty(), "nothing may be published");
 }
 
-/// fn64/fn64#354's refusal applies only to a fill that covers a pixel: two
-/// cycles, `IM_RD` clear, cycle 0 blending against memory. A scissored-away
-/// twin is a valid empty draw. This holds for both combined alpha and the
-/// rectangle's zero shade alpha.
 #[test]
-fn two_cycle_memory_handoff_refuses_only_a_visible_combined_fill() {
+fn two_cycle_memory_handoff_respects_the_fill_scissor() {
     // G_CC_PRIMITIVE in both cycles.
     let combine = crate::CombineParams::from_wire(0x00FF_FFFF, 0xFFFD_F6FB);
     let run = |cycle0_a: u32, scissor: RdpScissorRect| {
@@ -913,29 +909,14 @@ fn two_cycle_memory_handoff_refuses_only_a_visible_combined_fill() {
                 cycle0_a,
                 RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 16, 16)
             ),
-            Err(FillExecutionError::CombinedPipeline(
-                TexrectExecutionError::UnsupportedTwoCycleMemoryBlendHandoff(
-                    crate::blend::TwoCycleMemoryHandoff {
-                        cycles: {
-                            let low =
-                                OtherMode::from_wire(0, (cycle0_a << 26) | (1 << 22) | (1 << 20));
-                            [
-                                crate::blend::ResolvedBlendCycle::from_wire(low.blender_cycle_1()),
-                                crate::blend::ResolvedBlendCycle::from_wire(low.blender_cycle_2()),
-                            ]
-                        },
-                        force_blend: false,
-                        antialias: false,
-                    }
-                )
-            )),
+            Ok(false),
             "visible, A wire {cycle0_a}"
         );
     }
 }
 
 /// A two-cycle combined fill with `IM_RD` clear that reads memory only in
-/// cycle 1 is admitted (fn64/fn64#354 covers cycle 0 only). The identity
+/// cycle 1 is admitted. The identity
 /// cycle 0 leaves the primitive color, and cycle 1 blends it half over the
 /// destination with `FORCE_BL`, the value `fn64-render-reference` stores in
 /// `two_cycle_memory_read_only_in_cycle_1_blends_like_one_cycle`.
@@ -969,4 +950,47 @@ fn two_cycle_memory_read_only_in_cycle_1_blends_like_the_reference() {
     .expect_visible("the fill covers pixel (0, 0)");
     let bytes = draw.device_bytes().device_bytes();
     assert_eq!(u16::from_be_bytes([bytes[0], bytes[1]]), 0x8061);
+}
+
+#[test]
+fn standalone_seed_carries_partial_coverage_into_memory_alpha_and_save() {
+    let registry = ColorTargetRegistry::try_new(layout(), 1).unwrap();
+    let key = key_at(FIXTURE_START, 4, 4, ColorTargetFormat::Rgba16);
+    let candidate = registry.begin_candidate(key).unwrap();
+    let draw = |low,
+                resident: &mut Option<Vec<u8>>,
+                coverage: &mut Option<super::super::ColorCoverageState>| {
+        execute_combined_fill_rectangle_owned(
+            &candidate,
+            OtherMode::from_wire(0xf0, low),
+            crate::CombineParams::from_wire(0x00FF_FFFF, 0xFFFD_F6FB),
+            crate::Color4::from_wire(0),
+            crate::PrimColor::from_wire(0, 0x2040_6060),
+            crate::Color4::from_wire(0),
+            crate::Color4::from_wire(0),
+            rect(0, 0, 4, 4),
+            RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 16, 16),
+            0,
+            resident,
+            coverage,
+        )
+        .unwrap()
+        .expect_visible("covered")
+    };
+    let mut bytes = Some([0x10, 0x85].repeat(16));
+    let first = draw(1 << 12, &mut bytes, &mut None);
+    assert_eq!(&first.coverage().cells()[..2], &[3, 8]);
+    let (bytes, cells) = first.into_task_accumulator();
+    let second = draw(
+        (1 << 22) | (1 << 18) | 0x4340,
+        &mut Some(bytes),
+        &mut Some(cells),
+    );
+    assert_eq!(&second.coverage().cells()[..2], &[3, 8]);
+    // A = 96, memory count 3. Both weights are 12/32 and the same RGB
+    // contributes twice, yielding RGB5 (3, 6, 9) with coverage bit zero.
+    assert_eq!(
+        &second.device_bytes().device_bytes()[..2],
+        &0x1992u16.to_be_bytes()
+    );
 }

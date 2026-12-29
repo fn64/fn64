@@ -476,7 +476,6 @@ pub(super) fn prepare_scheduled_raw_triangle_strip<S: crate::TmemByteSource + Sy
     tmem: S,
     expect_proposed: bool,
     uses_depth: bool,
-    coverage_present: bool,
 ) -> Result<(crate::targets::PreparedRawTriangleStrip<S>, Vec<ResourceAccess>), WgpuRawDpcExecutionError> {
     let scheduled = &collector.plan.raw_triangle_commands[index];
     let triangle_index = scheduled.triangle_index;
@@ -553,7 +552,6 @@ pub(super) fn prepare_scheduled_raw_triangle_strip<S: crate::TmemByteSource + Sy
         texels,
         tiles,
         depth_config,
-        coverage_present,
     )?;
     Ok((prepared, accesses))
 }
@@ -794,7 +792,6 @@ pub(super) fn prepare_scheduled_texrect_strip<S: crate::TmemByteSource + Sync>(
     expect_proposed: bool,
     index: usize,
     uses_depth: bool,
-    coverage_present: bool,
 ) -> Result<
     crate::PrimitiveClip<(crate::targets::PreparedTexrectStrip<S>, Vec<ResourceAccess>)>,
     WgpuRawDpcExecutionError,
@@ -872,7 +869,6 @@ pub(super) fn prepare_scheduled_texrect_strip<S: crate::TmemByteSource + Sync>(
         shading,
         blend_registers,
         draw_state.scissor,
-        coverage_present,
         depth_config,
     )
     .map_err(WgpuRawDpcExecutionError::from)?;

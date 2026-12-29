@@ -10,59 +10,6 @@ pub(super) fn require_supported_alpha_compare(other_mode: OtherMode, primitive: 
     }
 }
 
-/// Temporary lane gap (fn64/fn64#354): a two-cycle program with `IM_RD`
-/// clear whose cycle 0 names memory color (`P` or `M`) or memory alpha
-/// (`B`). Cycle 1's output with `IM_RD` clear follows the one-cycle rules
-/// (paraLLEl-RDP `memory_interfacing.h:513-544` decodes one memory color
-/// and one `blend_en` per pixel and runs cycle 1 as the final cycle), but
-/// a memory read in cycle 0 changes the value cycle 1's `Combined` inputs
-/// receive, and the renderers do not yet agree on that handoff. This lane
-/// and every fn64-render-wgpu lane refuse it by the same predicate, naming
-/// both cycles' selectors, `FORCE_BL` and `AA_EN`. Callers check it only
-/// once a draw covers a pixel; a fully clipped draw is a valid empty draw.
-pub(super) fn require_resolved_two_cycle_memory_handoff(
-    other_mode: OtherMode,
-    blender: BlenderState,
-    primitive: &str,
-) {
-    let reads_memory = |cycle: BlendCycle| {
-        cycle.p == BlendColorInput::Framebuffer
-            || cycle.m == BlendColorInput::Framebuffer
-            || cycle.b == BlendBInput::FramebufferAlpha
-    };
-    if blender.cycle_count != 2
-        || other_mode.image_read_enabled()
-        || !reads_memory(blender.cycles[0])
-    {
-        return;
-    }
-    let [cycle0, cycle1] = blender.cycles;
-    crate::render_unsupported_panic(
-        "render.reference.raster.two-cycle-memory-blend-handoff",
-        format!(
-            "{primitive}: temporary lane gap (fn64/fn64#354): a two-cycle blender with IM_RD \
-             clear reads memory in cycle 0{}; cycle 0 P={:?} A={:?} M={:?} B={:?}; cycle 1 \
-             P={:?} A={:?} M={:?} B={:?}; FORCE_BL={} AA_EN={}; the cycle-0 to cycle-1 \
-             handoff is not yet modeled the same way in every lane",
-            if reads_memory(cycle1) {
-                " and cycle 1"
-            } else {
-                ""
-            },
-            cycle0.p,
-            cycle0.a,
-            cycle0.m,
-            cycle0.b,
-            cycle1.p,
-            cycle1.a,
-            cycle1.m,
-            cycle1.b,
-            u8::from(other_mode.force_blend()),
-            u8::from(other_mode.antialias_enabled()),
-        ),
-    );
-}
-
 pub(super) fn require_safe_fill_cycle_bypass(other_mode: OtherMode, primitive: &str) {
     if let Err(hazards) = other_mode.validate_fill_cycle_bypass() {
         crate::render_unsupported_panic(
@@ -268,6 +215,26 @@ pub(super) fn blend_fragment(
 
         let a = blend_a(cycle.a, src[3], shade_alpha, state.fog_color[3]);
 
+        // paraLLEl-RDP (MIT) shaders/blender.h:112-138. With memory
+        // alpha the two weights are multiples of four. Non-final cycles
+        // and FORCE_BL shift the sum and keep the low byte.
+        if cycle.b == BlendBInput::FramebufferAlpha {
+            let p = blend_color(cycle.p, src_rgb, memory, state, blender_rgb, cycle_index);
+            let m = blend_color(cycle.m, src_rgb, memory, state, blender_rgb, cycle_index);
+            let weight = (a * 255.0).round() as u32 >> 5;
+            let count = u32::from(memory.coverage.count());
+            for channel in 0..3 {
+                let sum = p[channel].round() as u32 * weight + m[channel].round() as u32 * count;
+                blender_rgb[channel] = if !is_last || state.force_blend {
+                    ((sum >> 3) & 255) as f32
+                } else {
+                    (sum / (weight + count)) as f32
+                };
+            }
+            final_alpha = 1.0;
+            continue;
+        }
+
         // RT64 emits framebuffer terms through dual-source alpha blending
         // (`rt64_blender.h:414-424`; `rt64_raster_shader.cpp:332-339`). This
         // software target performs that final composite here instead: the
@@ -293,6 +260,16 @@ pub(super) fn blend_fragment(
                     blender_rgb[channel] =
                         ((p[channel] * a + m[channel] * b) / divisor).clamp(0.0, 255.0);
                 }
+            }
+            final_alpha = 1.0;
+        }
+
+        // paraLLEl-RDP memory_interfacing.h:528-544. Cycle 1 sees the
+        // composite through Combined, but the original destination through
+        // Framebuffer and the original fragment alpha through A.
+        if !is_last && final_alpha != 1.0 {
+            for (channel, dst) in blender_rgb.iter_mut().zip(memory.rgba) {
+                *channel = *channel * final_alpha + f32::from(dst) * (1.0 - final_alpha);
             }
             final_alpha = 1.0;
         }

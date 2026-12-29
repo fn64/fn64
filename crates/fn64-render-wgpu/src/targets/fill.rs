@@ -50,10 +50,10 @@
 use crate::state::{CycleType, FillColor, OtherMode};
 
 use super::fragment::{
-    admitted_cycle_evaluation, combine_one_texel, require_blendable_mode_for,
-    validate_visible_rectangle_blend, BlendCoverageAvailability, BlendShadeAlphaSource,
-    CombinerPrimitive, DitherSample, LodFractionSource, PreparedFragmentTerminal,
-    TexrectBlendRegisters, TexrectExecutionError, TexrectFragmentStages, TexrectShading,
+    admitted_cycle_evaluation, combine_one_texel, note_visible_rectangle_blend,
+    require_blendable_mode_for, BlendShadeAlphaSource, CombinerPrimitive, DitherSample,
+    LodFractionSource, PreparedFragmentTerminal, TexrectBlendRegisters, TexrectExecutionError,
+    TexrectFragmentStages, TexrectShading,
 };
 use super::{
     CandidateColorTarget, ColorTargetFormat, ColorTargetKey, CompletedColorTargetWrite,
@@ -523,7 +523,6 @@ pub(crate) fn execute_combined_fill_rectangle_with_depth(
     let blend_state = blend_registers.mode_state(other_mode);
     require_blendable_mode_for(
         blend_state,
-        BlendCoverageAvailability::from_sidecar_present(coverage.is_some()),
         BlendShadeAlphaSource::RectangleZero,
     )?;
     let stages = TexrectFragmentStages::try_new_with_dither(
@@ -538,7 +537,7 @@ pub(crate) fn execute_combined_fill_rectangle_with_depth(
     else {
         return Ok(super::PrimitiveClip::Empty);
     };
-    validate_visible_rectangle_blend(blend_state)?;
+    note_visible_rectangle_blend(blend_state);
     let claimed = TargetRectangle::try_new(
         clipped.x0(),
         clipped.y0(),
@@ -577,11 +576,7 @@ pub(crate) fn execute_combined_fill_rectangle_with_depth(
         }
     };
 
-    let mut coverage_state = coverage.take();
-    if let Some(cov) = coverage_state.as_mut() {
-        assert_eq!(cov.len(), extent.pixels() as usize);
-        cov.reconcile_unknown_visible(key, &bytes);
-    }
+    let mut coverage_state = super::ColorCoverageState::for_draw(coverage.take(), key, &bytes);
 
     // Combined fill registers and the zero texel are constant across the
     // entire rectangle; only `NOISE` varies per pixel.
@@ -608,54 +603,30 @@ pub(crate) fn execute_combined_fill_rectangle_with_depth(
             };
             let pixel_index = row.first_pixel() as usize + column as usize;
             let offset = pixel_index * bytes_per_pixel;
-            if let Some(cov) = coverage_state.as_mut() {
-                let cells = cov.cells_mut();
-                let mem_cov = crate::Coverage::new(cells[pixel_index]);
-                let eff_cov = prepared_terminal.pixel_coverage(crate::Coverage::FULL, rgba[3]);
-                if aa_en && eff_cov.count() == 0 {
+            let cells = coverage_state.cells_mut();
+            let mem_cov = crate::Coverage::new(cells[pixel_index]);
+            let eff_cov = prepared_terminal.pixel_coverage(crate::Coverage::FULL, rgba[3]);
+            if aa_en && eff_cov.count() == 0 {
+                continue;
+            }
+            if let Some(d) = depth.as_ref() {
+                if !d.passes(pixel_index, eff_cov, mem_cov, im_rd) {
                     continue;
                 }
-                if let Some(d) = depth.as_ref() {
-                    if !d.passes(pixel_index, eff_cov, mem_cov, im_rd) {
-                        continue;
-                    }
-                }
-                let outcome = prepared_terminal.execute_with_pixel_coverage(
-                    &mut bytes[offset..offset + bytes_per_pixel],
-                    rgba,
-                    x,
-                    y,
-                    eff_cov,
-                    mem_cov,
-                    0,
-                )?;
-                cells[pixel_index] = outcome.destination.count();
-                if outcome.commit_depth {
-                    if let Some(d) = depth.as_mut() {
-                        d.commit(pixel_index);
-                    }
-                }
-            } else {
-                let eff_cov = prepared_terminal.pixel_coverage(crate::Coverage::FULL, rgba[3]);
-                if aa_en && eff_cov.count() == 0 {
-                    continue;
-                }
-                if let Some(d) = depth.as_ref() {
-                    if !d.passes(pixel_index, eff_cov, crate::Coverage::FULL, im_rd) {
-                        continue;
-                    }
-                }
-                let committed = prepared_terminal.execute_without_coverage_with_shade_alpha(
-                    &mut bytes[offset..offset + bytes_per_pixel],
-                    rgba,
-                    x,
-                    y,
-                    0,
-                )?;
-                if committed {
-                    if let Some(d) = depth.as_mut() {
-                        d.commit(pixel_index);
-                    }
+            }
+            let outcome = prepared_terminal.execute_with_pixel_coverage(
+                &mut bytes[offset..offset + bytes_per_pixel],
+                rgba,
+                x,
+                y,
+                eff_cov,
+                mem_cov,
+                0,
+            )?;
+            cells[pixel_index] = outcome.destination.count();
+            if outcome.commit_depth {
+                if let Some(d) = depth.as_mut() {
+                    d.commit(pixel_index);
                 }
             }
         }
@@ -669,7 +640,7 @@ pub(crate) fn execute_combined_fill_rectangle_with_depth(
             key.range(),
             claimed,
             device_bytes,
-            coverage_state,
+            Some(coverage_state),
         ),
     ))
 }
@@ -800,10 +771,7 @@ pub(crate) fn execute_fill_rectangle_owned(
         }
     };
 
-    let mut coverage_state = coverage.take();
-    if let Some(cov) = coverage_state.as_ref() {
-        assert_eq!(cov.len(), extent.pixels() as usize);
-    }
+    let mut coverage_state = super::ColorCoverageState::for_draw(coverage.take(), key, &bytes);
 
     let fill_word = fill_color.value();
     let fill_be = fill_word.to_be_bytes();
@@ -835,9 +803,7 @@ pub(crate) fn execute_fill_rectangle_owned(
                 }
                 let rem = chunks.into_remainder();
                 rem.copy_from_slice(&pattern[..rem.len()]);
-                if let Some(cov) = coverage_state.as_mut() {
-                    cov.fill_exact_range(first_pixel, pixel_count, crate::Coverage::FULL);
-                }
+                coverage_state.fill_exact_range(first_pixel, pixel_count, crate::Coverage::FULL);
             }
             ColorTargetFormat::Rgba16 => {
                 let pattern = if target_x0.is_multiple_of(2) {
@@ -859,24 +825,22 @@ pub(crate) fn execute_fill_rectangle_owned(
                         rem[1] = pattern[1];
                     }
                 }
-                if let Some(cov) = coverage_state.as_mut() {
-                    if rgba16_even_cov == rgba16_odd_cov {
-                        cov.fill_exact_range(first_pixel, pixel_count, rgba16_even_cov);
-                    } else if target_x0.is_multiple_of(2) {
-                        cov.fill_exact_alternating(
-                            first_pixel,
-                            pixel_count,
-                            rgba16_even_cov,
-                            rgba16_odd_cov,
-                        );
-                    } else {
-                        cov.fill_exact_alternating(
-                            first_pixel,
-                            pixel_count,
-                            rgba16_odd_cov,
-                            rgba16_even_cov,
-                        );
-                    }
+                if rgba16_even_cov == rgba16_odd_cov {
+                    coverage_state.fill_exact_range(first_pixel, pixel_count, rgba16_even_cov);
+                } else if target_x0.is_multiple_of(2) {
+                    coverage_state.fill_exact_alternating(
+                        first_pixel,
+                        pixel_count,
+                        rgba16_even_cov,
+                        rgba16_odd_cov,
+                    );
+                } else {
+                    coverage_state.fill_exact_alternating(
+                        first_pixel,
+                        pixel_count,
+                        rgba16_odd_cov,
+                        rgba16_even_cov,
+                    );
                 }
             }
             ColorTargetFormat::Rgba32 => {
@@ -889,9 +853,7 @@ pub(crate) fn execute_fill_rectangle_owned(
                 for chunk in row_slice.chunks_exact_mut(4) {
                     chunk.copy_from_slice(&pattern);
                 }
-                if let Some(cov) = coverage_state.as_mut() {
-                    cov.fill_exact_range(first_pixel, pixel_count, rgba32_cov);
-                }
+                coverage_state.fill_exact_range(first_pixel, pixel_count, rgba32_cov);
             }
         }
     }
@@ -905,7 +867,7 @@ pub(crate) fn execute_fill_rectangle_owned(
             key.range(),
             rectangle,
             device_bytes,
-            coverage_state,
+            Some(coverage_state),
         ),
     ))
 }

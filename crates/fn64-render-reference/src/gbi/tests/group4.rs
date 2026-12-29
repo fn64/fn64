@@ -144,7 +144,10 @@ fn direct_texture_oracle_traps_instead_of_falling_back_to_flat_shading() {
 
 #[test]
 fn texture_conversion_modes_execute_point_filter_and_filter_convert() {
-    let convert = ConvertState::default();
+    // Public gbi.h G_CV_K0..G_CV_K5 values when explicitly programmed.
+    let convert = ConvertState {
+        coefficients: [175, -43, -89, 222, 114, 42],
+    };
     assert_eq!(
         convert.convert_texel([100, 128, 128, 255]),
         [100, 100, 100, 255]

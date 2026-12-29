@@ -88,11 +88,10 @@ use std::sync::OnceLock;
 
 use super::fragment::{
     admitted_cycle_evaluation, blend_state_reads_shade_alpha, combine_one_texel,
-    combine_one_texel_prepared_two_cycle, require_blendable_mode_for,
-    require_resolved_two_cycle_memory_handoff, BlendCoverageAvailability, BlendShadeAlphaSource,
-    CombinerPrimitive, CombinerTileUsage, DitherSample, LodFractionSource, PreparedFragmentTerminal,
-    TexrectBlendRegisters, TexrectCombinerEvaluation, TexrectExecutionError, TexrectFragmentStages,
-    TexrectShading, TexrectTileBinding,
+    combine_one_texel_prepared_two_cycle, require_blendable_mode_for, BlendShadeAlphaSource,
+    CombinerPrimitive, CombinerTileUsage, DitherSample, LodFractionSource,
+    PreparedFragmentTerminal, TexrectBlendRegisters, TexrectCombinerEvaluation,
+    TexrectExecutionError, TexrectFragmentStages, TexrectShading, TexrectTileBinding,
 };
 #[cfg(test)]
 use super::fragment::{
@@ -458,6 +457,7 @@ pub(crate) struct PreparedRawTriangleStrip<S: TmemByteSource + Sync> {
     use_span_programs: bool,
     prepared_sampler: Option<PreparedTextureSampler>,
     prepared_sampler1: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
+    convert: Option<crate::state::CombinerConstantRegisters>,
     depth_config: Option<PreparedTriangleDepthConfig>,
 }
 
@@ -563,6 +563,7 @@ impl<S: TmemByteSource + Sync> PreparedRawTriangleStrip<S> {
             self.use_span_programs,
             self.prepared_sampler,
             self.prepared_sampler1,
+            self.convert,
             lod,
             strip_coverage,
             depth,
@@ -587,7 +588,6 @@ pub(crate) fn prepare_raw_triangle_strip<S: TmemByteSource + Sync>(
     texels: Option<(S, TextureLutMode)>,
     tiles: TriangleTileTable,
     depth_config: Option<PreparedTriangleDepthConfig>,
-    coverage_present: bool,
 ) -> Result<PreparedRawTriangleStrip<S>, TexrectExecutionError> {
     let evaluation = admitted_cycle_evaluation(other_mode.cycle_type())?;
     if matches!(evaluation, TexrectCombinerEvaluation::BlitsTheTexel) {
@@ -640,11 +640,7 @@ pub(crate) fn prepare_raw_triangle_strip<S: TmemByteSource + Sync>(
     let mut base_inputs = validated.base_inputs();
     let validated = validated.with_noise_target_generation(candidate.generation().get());
     let tile_usage = validated.tile_usage(cycles);
-    if tile_usage.needs_tile1() && other_mode.texture_convert() != 6 {
-        return Err(TexrectExecutionError::UnsupportedTextureConvertForTexel1 {
-            mode: other_mode.texture_convert(),
-        });
-    }
+    let sampling = TriangleSampling::resolve(other_mode, tile_usage, validated)?;
     let (texture_binding, tmem, active_tile1, lod_raster) = match (lod_stage, texels) {
         (Some(stage), Some((tmem, lut_mode))) => (
             None,
@@ -655,7 +651,7 @@ pub(crate) fn prepare_raw_triangle_strip<S: TmemByteSource + Sync>(
                 tile_usage,
                 &tiles,
                 lut_mode,
-                other_mode.texture_filter(),
+                sampling.filter,
                 first_row_parity,
             )),
         ),
@@ -686,7 +682,6 @@ pub(crate) fn prepare_raw_triangle_strip<S: TmemByteSource + Sync>(
     };
     require_blendable_mode_for(
         blend_state,
-        BlendCoverageAvailability::from_sidecar_present(coverage_present),
         shade_alpha_source,
     )?;
     let stages = TexrectFragmentStages::try_new_with_dither(
@@ -740,18 +735,6 @@ pub(crate) fn prepare_raw_triangle_strip<S: TmemByteSource + Sync>(
             height: 0,
         }));
     }
-    if blend_state.unresolved_two_cycle_memory_handoff().is_some()
-        && rows.iter().any(|row| {
-            let samples = row.samples(&triangle);
-            (row.x0..row.x1).any(|x| {
-                samples
-                    .fragment_mask(x as i32, other_mode.antialias_enabled())
-                    .is_some()
-            })
-        })
-    {
-        require_resolved_two_cycle_memory_handoff(blend_state)?;
-    }
     let y_min = rows[0].y;
     let last = rows.last().expect("rows is non-empty");
     let y_max = last.y + 1;
@@ -786,7 +769,7 @@ pub(crate) fn prepare_raw_triangle_strip<S: TmemByteSource + Sync>(
                 FragmentProgramSelection::AdmitExact,
             )
         };
-    let texture_filter = blend_state.other_mode.texture_filter();
+    let texture_filter = sampling.filter;
     let prepared_sampler = if tile_usage.needs_tile0() && lod_raster.is_none() {
         texture_binding
             .map(|(tile, lut_mode)| {
@@ -855,6 +838,7 @@ pub(crate) fn prepare_raw_triangle_strip<S: TmemByteSource + Sync>(
         use_span_programs,
         prepared_sampler,
         prepared_sampler1,
+        convert: sampling.convert,
         depth_config,
     })
 }
@@ -983,7 +967,7 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
     texels: Option<RawTriangleTexels<'_, S>>,
     tiles: TriangleTileTable,
     depth: Option<RawTriangleDepth<'_>>,
-    mut coverage: Option<ColorCoverageState>,
+    coverage: Option<ColorCoverageState>,
     fragment_selection: FragmentProgramSelection,
 ) -> Result<CompletedColorTargetWrite, TexrectExecutionError> {
     let mut bytes = resident_bytes.into().into_owned();
@@ -1062,11 +1046,7 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
     let mut base_inputs = validated.base_inputs();
     let validated = validated.with_noise_target_generation(candidate.generation().get());
     let tile_usage = validated.tile_usage(cycles);
-    if tile_usage.needs_tile1() && other_mode.texture_convert() != 6 {
-        return Err(TexrectExecutionError::UnsupportedTextureConvertForTexel1 {
-            mode: other_mode.texture_convert(),
-        });
-    }
+    let sampling = TriangleSampling::resolve(other_mode, tile_usage, validated)?;
     // Under the LOD stage every tile, the base included, is resolved per
     // pixel from `tiles`, so only a selected unbound tile is refused. A
     // non-LOD draw samples the base tile (and `TEXEL1`'s fixed
@@ -1081,7 +1061,7 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
                     tile_usage,
                     &tiles,
                     texels.lut_mode,
-                    other_mode.texture_filter(),
+                    sampling.filter,
                     first_row_parity,
                 ),
                 tmem: texels.tmem,
@@ -1120,7 +1100,6 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
     };
     require_blendable_mode_for(
         blend_state,
-        BlendCoverageAvailability::from_sidecar_present(coverage.is_some()),
         shade_alpha_source,
     )?;
     let stages = TexrectFragmentStages::try_new_with_dither(
@@ -1148,10 +1127,7 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
         }
         .into());
     }
-    if let Some(coverage) = coverage.as_mut() {
-        assert_eq!(coverage.len(), extent.pixels() as usize);
-        coverage.reconcile_unknown_visible(key, &bytes);
-    }
+    let mut coverage = ColorCoverageState::for_draw(coverage, key, &bytes);
 
     // **The rows the DECODER declared, recomputed here from the same
     // function with the same inputs.** Not a second derivation: identical
@@ -1218,20 +1194,6 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
             width: 0,
             height: 0,
         }));
-    }
-    // Declared rows can hold no covered sample; such a draw is a valid
-    // empty draw and is not refused.
-    if blend_state.unresolved_two_cycle_memory_handoff().is_some()
-        && rows.iter().any(|row| {
-            let samples = row.samples(triangle);
-            (row.x0..row.x1).any(|x| {
-                samples
-                    .fragment_mask(x as i32, other_mode.antialias_enabled())
-                    .is_some()
-            })
-        })
-    {
-        require_resolved_two_cycle_memory_handoff(blend_state)?;
     }
     // The declared rows and the drawn rows must be the SAME rows. The
     // decoder bounded its walk by installed RDRAM and a fixed row cap, not
@@ -1302,6 +1264,7 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
         texture_planes,
         active_texture,
         tile_usage,
+        sampling,
         active_tile1,
         lod,
         other_mode.texture_perspective(),
@@ -1309,7 +1272,7 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
         stages,
         evaluation,
         depth,
-        coverage.as_mut().map(ColorCoverageState::cells_mut),
+        Some(coverage.cells_mut()),
         fragment_selection,
     );
     rasterized?;
@@ -1328,7 +1291,7 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
         key.range(),
         rectangle,
         device_bytes,
-        coverage,
+        Some(coverage),
     ))
 }
 
@@ -1579,6 +1542,43 @@ pub(crate) fn parallel_raster_enabled() -> bool {
     })
 }
 
+/// The reference's Texture::sample_rdp applies the selected conversion
+/// to both sampled inputs, before the second combiner cycle swaps them.
+#[derive(Clone, Copy)]
+struct TriangleSampling {
+    filter: crate::state::TextureFilter,
+    convert: Option<crate::state::CombinerConstantRegisters>,
+}
+
+impl TriangleSampling {
+    fn resolve(
+        mode: OtherMode,
+        usage: CombinerTileUsage,
+        shading: TexrectShading,
+    ) -> Result<Self, TexrectExecutionError> {
+        let filter = mode.texture_filter();
+        if !usage.needs_tile1() || mode.texture_convert() == 6 {
+            return Ok(Self {
+                filter,
+                convert: None,
+            });
+        }
+        let filter = match mode.texture_convert() {
+            0 => crate::state::TextureFilter::Point,
+            5 => filter,
+            mode => return Err(TexrectExecutionError::ReservedTextureConvert { mode }),
+        };
+        let registers = shading.constants().unwrap_or_default();
+        if !registers.convert_written() {
+            fn64_diag::hit(fn64_diag::Kind::NeverWritten, "rdp.convert_unset");
+        }
+        Ok(Self {
+            filter,
+            convert: Some(registers),
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn raster_triangle<S: TmemByteSource + ?Sized>(
     bytes: &mut [u8],
@@ -1592,6 +1592,7 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
     texture_planes: Option<[triangle_span::AttributePlane; 3]>,
     texture: Option<RawTriangleTexture<'_, S>>,
     tile_usage: CombinerTileUsage,
+    sampling: TriangleSampling,
     tile1: Option<TexrectTileBinding>,
     lod: Option<LodInput<'_, S>>,
     perspective: bool,
@@ -1620,7 +1621,7 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
                 fragment_selection,
             )
         };
-    let texture_filter = blend_state.other_mode.texture_filter();
+    let texture_filter = sampling.filter;
     let prepared_sampler = if tile_usage.needs_tile0() && lod.is_none() {
         texture
             .as_ref()
@@ -1723,6 +1724,7 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
                     use_span_programs,
                     prepared_sampler,
                     prepared_sampler1,
+                    sampling.convert,
                     lod,
                     coverage,
                     None,
@@ -1778,6 +1780,7 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
         use_span_programs,
         prepared_sampler,
         prepared_sampler1,
+        sampling.convert,
         lod,
         exact_coverage,
         depth,
@@ -2415,6 +2418,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
     use_span_programs: bool,
     prepared_sampler: Option<PreparedTextureSampler>,
     prepared_sampler1: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
+    convert: Option<crate::state::CombinerConstantRegisters>,
     lod: Option<LodInput<'_, S>>,
     mut exact_coverage: Option<&mut [u8]>,
     mut depth: Option<RawTriangleDepth<'_>>,
@@ -2748,6 +2752,13 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                     })
                 }
                 (false, _) => ([0; 4], [0; 4]),
+            };
+            let (texel, texel1) = match convert {
+                Some(registers) => (
+                    registers.convert_texel(texel),
+                    registers.convert_texel(texel1),
+                ),
+                None => (texel, texel1),
             };
             let inputs = match lod_fraction {
                 Some(lod_fraction) => crate::CombinerInputs {

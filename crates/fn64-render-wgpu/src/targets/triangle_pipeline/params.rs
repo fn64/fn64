@@ -331,17 +331,7 @@ const fn blend_b_input_wire(input: crate::blend::BlendBInput) -> u32 {
     }
 }
 
-/// Typed host-side resolved fragment-blend parameter object (production
-/// blend wiring slice 1, card §4): carries only the admitted subset's cycle
-/// count/selectors/register bytes -- no raw parallel `OtherMode` decode, no
-/// framebuffer-dependent field. Built once per admitted triangle by
-/// `production.rs` from `crate::blend::BlendModeState`/`ResolvedBlendCycle`
-/// (the same landed selector types `crate::blend`'s own CPU characterization
-/// uses, reused here rather than re-decoded), after that caller has already
-/// rejected any active cycle whose selectors need a framebuffer sample (see
-/// `ResolvedBlendCycle::requires_framebuffer_sample`) -- constructing this
-/// type at all is proof the admitted-subset gate already passed for this
-/// triangle.
+/// Resolved selectors and register values shared by the two fragment blend paths.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedFragmentBlendParams {
     /// `crate::blend::BlendModeState::cycle_count()`: `0` (Copy/Fill
@@ -361,14 +351,8 @@ pub struct ResolvedFragmentBlendParams {
     /// [`crate::blend::BlendAlphaInput::Fog`]. Same power-on-register
     /// reasoning as `blend_color`.
     pub fog_color: Color4,
-    /// Framebuffer-blend Slice B: `true` when this fixture's active cycle(s)
-    /// select [`crate::blend::BlendColorInput::Framebuffer`] on `P` or `M`
-    /// -- computed once in `production.rs`'s `draw_admitted_triangles` from
-    /// the same selectors `cycle0`/`cycle1` above already carry, not
-    /// re-derived here. Never `true` together with an active cycle whose `B`
-    /// selects `FramebufferAlpha` reaching this struct at all -- that
-    /// combination is rejected by `production.rs` before construction (see
-    /// `ResolvedBlendCycle::requires_framebuffer_alpha`).
+    /// Route framebuffer color and memory-alpha selectors through the
+    /// snapshot shader. Only IM_RD-clear memory alpha has a fixed count.
     pub reads_framebuffer_color: bool,
 }
 

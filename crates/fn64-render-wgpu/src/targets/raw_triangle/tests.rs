@@ -73,6 +73,31 @@ fn flat_shading() -> TexrectShading {
     )
 }
 
+#[test]
+fn triangle_texel1_conversion_decodes_all_modes_before_sampling() {
+    use crate::state::TextureFilter;
+    for usage in [CombinerTileUsage::Tile1Only, CombinerTileUsage::BothTiles] {
+        for encoding in 0..8 {
+            let mode = OtherMode::from_wire((1 << 20) | (2 << 12) | (encoding << 9), 0);
+            let sampling = TriangleSampling::resolve(mode, usage, flat_shading());
+            let (filter, converts) = match encoding {
+                0 => (TextureFilter::Point, true),
+                5 => (TextureFilter::Bilinear, true),
+                6 => (TextureFilter::Bilinear, false),
+                _ => {
+                    assert!(
+                        matches!(sampling, Err(TexrectExecutionError::ReservedTextureConvert { mode }) if u32::from(mode) == encoding)
+                    );
+                    continue;
+                }
+            };
+            let sampling = sampling.unwrap();
+            assert_eq!(sampling.filter, filter);
+            assert_eq!(sampling.convert.is_some(), converts);
+        }
+    }
+}
+
 /// One-cycle `OtherMode` with every post-combiner stage at its identity:
 /// no alpha compare, no dither, no coverage-times-alpha, blending disabled.
 fn one_cycle_other_mode() -> OtherMode {
@@ -2581,7 +2606,6 @@ fn generic_exact_coverage_terminal_at(
         y,
         primitive_coverage,
         memory_coverage,
-        true,
     )
     .unwrap();
     (output, destination)

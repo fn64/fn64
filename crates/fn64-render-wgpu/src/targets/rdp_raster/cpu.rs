@@ -12,8 +12,8 @@ use crate::coverage::Coverage;
 use crate::raw_dpc::triangle_span;
 use crate::targets::fill::{decode_fill_cycle_pixel, FillPixelRectangle};
 use crate::targets::fragment::{
-    admitted_cycle_evaluation, require_resolved_two_cycle_memory_handoff, CombinerPrimitive,
-    LodFractionSource, PreparedFragmentTerminal, TexrectCombinerEvaluation, TexrectExecutionError,
+    admitted_cycle_evaluation, CombinerPrimitive, LodFractionSource, PreparedFragmentTerminal,
+    TexrectCombinerEvaluation, TexrectExecutionError,
 };
 use crate::targets::raw_triangle::DepthCell;
 use crate::targets::texrect::clip_texrect_extent_for_cycle;
@@ -172,9 +172,9 @@ impl CpuRdpRasterBackend {
         };
         let copy_index8 =
             format == ColorTargetFormat::Index8 && evaluation.validated_cycles().is_none();
-        crate::targets::fragment::validate_visible_rectangle_blend(
+        crate::targets::fragment::note_visible_rectangle_blend(
             op.blend_registers().mode_state(op.other_mode()),
-        )?;
+        );
 
         let sampler0 = match op.tile() {
             Some(tile0) => {
@@ -392,7 +392,6 @@ impl CpuRdpRasterBackend {
         };
 
         let im_rd = op.other_mode().image_read_enabled();
-        let mut handoff_checked = false;
 
         for y in bounds.y0()..(bounds.y0() + bounds.height()) {
             if !op.scissor.line_enabled(y) {
@@ -407,10 +406,6 @@ impl CpuRdpRasterBackend {
                 else {
                     continue;
                 };
-                if !handoff_checked {
-                    require_resolved_two_cycle_memory_handoff(blend_state)?;
-                    handoff_checked = true;
-                }
                 let prim_cov = mask.coverage();
                 let first_bit = mask.0.trailing_zeros();
 

@@ -405,6 +405,12 @@ Not a hardware question at all — it is the declared-vs-drawn contract.
 declared range without checking the raster touched it, so a disagreement would
 publish stale bytes under a valid digest. **Keep.**
 
+**Update for B6 and C4-C6 (#1318).** The original findings below predate
+the physical hidden-coverage plane. The three refusals have been removed.
+The rasterizer now projects the destination count at seed time and carries
+all three bits through draws and publication. See the renderer README,
+"Physical hidden coverage", and the D5 and D8 corrections.
+
 ### C4. `DestinationCoverageUnavailable { consumer: "cvg_dst = Save" }`
 The RDP stores a 3-bit coverage count, part of it in the RGBA16 halfword's
 visible LSB and part in the hidden bits (see B6; layout unverified here). fn64
@@ -449,9 +455,10 @@ destination color whatever `IM_RD` says and sets memory coverage to 7 (full)
 when it is clear, and RT64 (`shared/rt64_blender.h`, `runCycle`) composites
 against the render target with no `IM_RD` gate. The blender now reads the
 destination, and every coverage and depth decision uses that full memory
-coverage, so no `IM_RD`-specific refusal remains. One related refusal does:
-the temporary `UnsupportedTwoCycleMemoryBlendHandoff`, for a two-cycle program
-with `IM_RD` clear that reads memory in cycle 0 (fn64/fn64#354). The former
+coverage. The cycle-0 refusal (#354) has also been removed. Cycle 1
+reads the completed composite through `Combined` while a framebuffer
+selector still reads the pre-draw pixel (`memory_interfacing.h:513-544`).
+The former
 `UnsupportedInterpenetratingCoverageAdjustment` is now a counted, unadjusted
 write (`docs/HARDWARE-AMBIGUITY.md` entry 9). The counts above are the
 original audit's.

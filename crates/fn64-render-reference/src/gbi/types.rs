@@ -688,18 +688,10 @@ impl KeyState {
 /// YUV conversion equations. Keeping the wire integers avoids losing their
 /// distinct fixed-point interpretations: K0..K3 are S1.7 texture-filter
 /// multipliers, K4 is an 8-bit combiner offset, and K5 is the combiner scale.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// Unwritten registers start at zero (HARDWARE-AMBIGUITY entry 7).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConvertState {
     pub coefficients: [i16; 6],
-}
-
-impl Default for ConvertState {
-    fn default() -> Self {
-        // Public gbi.h G_CV_K0..G_CV_K5 defaults for YUV-to-RGB.
-        Self {
-            coefficients: [175, -43, -89, 222, 114, 42],
-        }
-    }
 }
 
 impl ConvertState {

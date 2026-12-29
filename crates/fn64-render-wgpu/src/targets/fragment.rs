@@ -60,13 +60,11 @@ pub(in crate::targets) use combine::{
 #[cfg(test)]
 pub(in crate::targets) use stages::{
     blend_and_write_pixel, blend_and_write_pixel_with_coverage, require_blendable_mode,
-    require_blendable_mode_with_coverage,
 };
 pub(in crate::targets) use stages::{
-    blend_state_reads_shade_alpha, count_rectangle_shade_alpha_zero, require_blendable_mode_for,
-    validate_visible_rectangle_blend,
-    require_resolved_two_cycle_memory_handoff, BlendCoverageAvailability, BlendShadeAlphaSource,
-    PreparedFragmentTerminal, TexrectFragmentStages, NOISE_DITHER_THRESHOLD,
+    blend_state_reads_shade_alpha, count_rectangle_shade_alpha_zero, note_visible_rectangle_blend,
+    require_blendable_mode_for, BlendShadeAlphaSource, PreparedFragmentTerminal,
+    TexrectFragmentStages, NOISE_DITHER_THRESHOLD,
 };
 
 /// The blender stage this executor runs, checked against hand-derived

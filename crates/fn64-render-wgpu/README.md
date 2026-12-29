@@ -100,8 +100,21 @@ integration and differential evidence.
 
 The CPU fragment terminal uses the per-pixel coverage count to resolve
 `FORCE_BL=0`, `AA_EN=1`, `IM_RD=1`, `B=FramebufferAlpha`, and `CVG_DST_SAVE`
-on combined fills, texture rectangles, and raw triangles. The diagnostic
-GPU triangle pipeline still refuses `FramebufferAlpha`.
+on combined fills, texture rectangles, and raw triangles. Each RGBA16
+pixel stores `count - 1` across halfword bit 0 and two hidden bits. A fresh
+CPU seed replicates the visible bit into both hidden bits. A prior draw's
+exact count survives target switches, readback and restore through the
+existing physical hidden pages (`SavedRdpMemory`, renderer format 1).
+The CPU terminals update the plane even when only hidden bits change.
+With `IM_RD` enabled, `AA_EN` and no `FORCE_BL`, blending runs when incoming
+and destination counts sum to at most eight. See Programming Manual
+15.5.6, paraLLEl-RDP `coverage.h` and `cross_backend_differential_hidden_coverage_blend`.
+
+Signed texture-rectangle origins are clipped at the screen boundary.
+Skipped columns and rows advance the original texture coordinates before
+field selection. `negative_origin_copy_matches_reference_after_field_scissor`
+compares both orientations at the raster boundary, where a signed origin
+can be expressed. Raw command screen coordinates are unsigned.
 
 Fill and texture rectangles use the same clipped row bounds and field
 stride in the raw-DPC journal and CPU rasterizer. As in the reference
@@ -301,28 +314,11 @@ propagates across multi-run `execute_raw_dpc_task_batch` segments as well as
   coverage unadjusted and counts an `Unmodeled`
   `rdp.zmode_inter_cvg_unadjusted` diag (`docs/HARDWARE-AMBIGUITY.md` entry 9).
   `fn64-render-reference` does the same.
-- A two-cycle program with `IM_RD` clear whose cycle 0 names memory color
-  (`P`/`M`) or memory alpha (`B`) fails loudly with
-  `TexrectExecutionError::UnsupportedTwoCycleMemoryBlendHandoff` (the GPU
-  triangle pipeline: `WgpuRawDpcExecutionError::TwoCycleMemoryBlendHandoff`),
-  naming both cycles' selectors, `FORCE_BL` and `AA_EN`. This is a temporary
-  lane gap (fn64/fn64#354): the lanes do not yet agree on how a memory-reading
-  cycle 0's output reaches cycle 1, and `fn64-render-reference` refuses the
-  same predicate as `render.reference.raster.two-cycle-memory-blend-handoff`.
-  A memory read only in cycle 1 is admitted: paraLLEl-RDP decodes one memory
-  color and one `blend_en` per pixel and runs cycle 1 as the final cycle
-  (`memory_interfacing.h:513-544`), so it follows the one-cycle rules. GPU
-  tile compute declines either case to the CPU lane. The CPU lanes check it
-  only once a draw covers a pixel, so a fully clipped draw stays a valid
-  empty draw; the GPU triangle pipeline still refuses at admission, before
-  visibility. The test-only prepared raw-triangle path
-  (`targets/raw_triangle/prepared.rs`, `#[cfg(test)]`) has no #354 check:
-  its blend admission defers to that check, so it admits the state. `IM_RD`
-  set and one-cycle programs are not refused by it.
-- A one-cycle GPU triangle with `IM_RD` clear and `B = FramebufferAlpha` stays
-  refused as `WgpuRawDpcExecutionError::BlendRequiresFramebuffer`, a
-  temporary lane gap: the CPU lanes and `fn64-render-reference` read full
-  memory coverage there, but the triangle shader has no `IM_RD` input.
+- The diagnostic GPU triangle snapshot carries destination RGB. It can
+  evaluate `B = FramebufferAlpha` with `IM_RD` clear (full coverage).
+  With `IM_RD` enabled the diagnostic still reports
+  `WgpuRawDpcExecutionError::BlendRequiresFramebuffer` because the snapshot
+  has no physical hidden bits. The production rasterizer reads those bits.
 - `Z_CMP`/`Z_UPD` draws without a bound `SetZImage` (`0x3e`) fail loudly with
   `DepthDrawWithoutZImage`. Draws in one packet that reach the same
   `SetZImage` address under different color-image extents share its Z cells
@@ -387,9 +383,14 @@ D30, D31).
   RT64's and hardware's cycle-1 `TEXEL0`/`TEXEL1` swap (`Texel0` reads `tile1`,
   `Texel1` reads `tile0`), whereas `fn64-render-reference/src/raster/combiner.rs`
   does not swap `texel0`/`texel1` in cycle 1.
-- `RawTriangle` and combined `FillRectangle` remain single-tile and refuse
-  `Texel1`/`Texel1Alpha` by name; the diagnostic GPU `targets/triangle_pipeline`
-  fragment shader binds one texture sample to both `texel0` and `texel1`.
+- Raw triangles reading tile 1 sample both referenced tiles at the integer
+  span latch. Per the reference's `Texture::sample_rdp`, `G_TC_CONV` uses
+  point conversion, `G_TC_FILTCONV` converts after the selected filter and
+  `G_TC_FILT` keeps the sampled channels. Both inputs use the draw's signed
+  `SetConvert` coefficients, including after LOD tile selection. Reserved
+  modes still fail by name. See [hardware ambiguity 7](../../docs/HARDWARE-AMBIGUITY.md#7-power-on-setconvertsetkey-registers-and-the-k4k5-scale).
+  Dual-tile triangles use the CPU rasterizer. The diagnostic triangle shader
+  still binds one texture sample to both inputs.
 
 The rs + wgpu launcher uses transactional raw-DPC task batching by default.
 The task-scoped compute raster remains an explicit diagnostic selected with
@@ -859,17 +860,19 @@ implementation, texture hasher, game content, or excluded tool is used here.
 full RDP blender: `P`/`M`/`A`/`B` selector semantics for both cycles
 (`BlendColorInput`/`BlendAlphaInput`/`BlendBInput`, resolved from the
 already-landed `state::BlenderCycle` raw 2-bit wire fields rather than a
-duplicate decode), sequential cycle handoff (`Combined` reads the raw source
-on cycle 0 and the running composite on cycle 1; a cycle-0 framebuffer term
-is still deferred to the final composite, not fed into cycle 1 as hardware
-does, fn64/fn64#354), passthrough classified from the selectors before any
-memory lowering (a passthrough cycle 0 forwards its selection into cycle 1's
-first `Combined` slot, as RT64 does; the three lanes do not yet agree on this
-handoff, fn64/fn64#369),
-the zero-factor (`a==0`/`b==0`) divisor collapse, and the
-`Framebuffer`/`FramebufferAlpha` selectors' lazily read memory sample. Every
-cycle divides `(P*A + M*B) / (A + B)`; paraLLEl-RDP shifts `>> 5` instead in
-cycle 0 and under `FORCE_BL` (fn64/fn64#356).
+duplicate decode). Cycle 0 composites its selected color against the
+original destination. Cycle 1 reads that result through both `Combined`
+color slots, the original destination through `Framebuffer`, and the
+original fragment alpha through `A = Combined`. Bypassing the last cycle
+still selects its P input. See paraLLEl-RDP `memory_interfacing.h:513-544`
+and `cross_backend_differential_two_cycle_memory_handoff` (#354).
+
+`B = FramebufferAlpha` uses the three-bit coverage count, forced full
+when `IM_RD` is clear. With the common factor of four removed, the weights
+are `A >> 5` and `memory_count`. Cycle 0 of two and forced final blends
+shift the sum right three and keep the low byte. Other enabled final
+blends divide by the weight sum (paraLLEl-RDP `blender.h:112-138`).
+General non-memory division still follows the existing RT64 policy (#356).
 
 Like `depth_strict_less` and `alpha_compare`, `fn64-render-wgpu` has no crate
 dependency on `fn64-render-reference`, so this is a self-contained literal

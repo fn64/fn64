@@ -116,6 +116,15 @@ fn run_with_input_ownership(
     scissor: RdpScissorRect,
     owned: bool,
 ) -> Result<crate::targets::PrimitiveClip<(Vec<Rgba8>, TargetRectangle)>, TexrectExecutionError> {
+    run_with_tile(draw, scissor, owned, &FlatTmem::new())
+}
+
+fn run_with_tile(
+    draw: TexrectDraw,
+    scissor: RdpScissorRect,
+    owned: bool,
+    tmem: &FlatTmem,
+) -> Result<crate::targets::PrimitiveClip<(Vec<Rgba8>, TargetRectangle)>, TexrectExecutionError> {
     let key = key();
     let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
     let candidate = registry.begin_candidate(key).unwrap();
@@ -145,7 +154,7 @@ fn run_with_input_ownership(
         copy_cycle_other_mode(),
         draw,
         tile(),
-        &FlatTmem::new(),
+        tmem,
         TextureLutMode::Disabled,
         TexrectShading::new(
             CombineParams::from_wire(0, 0),
@@ -169,6 +178,114 @@ fn run_with_input_ownership(
         pixels.into_vec(),
         rectangle,
     )))
+}
+
+#[test]
+fn negative_origin_copy_matches_reference_after_field_scissor() {
+    use fn64_render_reference::{gbi, raster::Framebuffer};
+    use fn64_runtime::{RdramAddr, RdramViewMut};
+
+    // Decode a regular copy rectangle to obtain a reference TMEM snapshot.
+    // Screen coordinates are unsigned on the wire, so apply the signed
+    // viewport at the raster boundary in both backends.
+    let mut rdram = vec![0; 4096];
+    let mut tmem = FlatTmem::new();
+    let mut view = RdramViewMut::from_storage(&mut rdram);
+    for y in 0..16u16 {
+        for x in 0..16u16 {
+            let texel = (x << 11) | (y << 6) | 1;
+            let index = y * 32 + x * 2;
+            view.write_u16(RdramAddr::from_offset(0x400 + u32::from(index)), texel);
+            let address = index ^ ((y & 1) << 2);
+            let [hi, lo] = texel.to_be_bytes();
+            tmem.bytes.insert(address, hi);
+            tmem.bytes.insert(address + 1, lo);
+        }
+    }
+    let words: [u32; 16] = [
+        0xef20_00f0,
+        0, // Copy
+        0xfd10_000f,
+        0x400, // RGBA16, width 16
+        0xf510_0800,
+        0, // four words per row
+        0xf400_0000,
+        0x0003_c03c, // LoadTile
+        0xf200_0000,
+        0x0003_c03c, // SetTileSize
+        0xe401_c014,
+        0,
+        0,
+        0x1000_0400, // through (7,5), one texel per pixel
+        0xdf00_0000,
+        0, // end the decoder stream
+    ];
+    for (i, word) in words.into_iter().enumerate() {
+        view.write_u32(RdramAddr::from_offset(0x100 + 4 * i as u32), word);
+    }
+    let mut rect = gbi::decode_raw_rdp_ops(&rdram, 0x100)
+        .unwrap()
+        .into_iter()
+        .find_map(|op| {
+            if let gbi::RenderOp::TextureRectangle(rect) = op {
+                Some(rect)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    rect.ulx = -3.0;
+    rect.uly = -2.0;
+    rect.scissor = Some(gbi::ScissorRect {
+        ulx: 1.0,
+        uly: 0.0,
+        lrx: 8.0,
+        lry: 6.0,
+        field: true,
+        keep_odd: true,
+    });
+    for flip in [false, true] {
+        rect.flip = flip;
+        let mut reference = Framebuffer::new(16, 16);
+        for color in reference.pixels.chunks_exact_mut(4) {
+            color.copy_from_slice(&[0, 0, 255, 255]);
+        }
+        reference.draw_copy_texture_rectangle(&rect);
+        let draw = TexrectDraw::try_from_planned_wire(
+            RectViewportPixels {
+                left: -3,
+                top: -2,
+                right: 8,
+                bottom: 6,
+            },
+            0,
+            0,
+            4096,
+            1024,
+            true,
+            flip,
+            0,
+            0,
+        )
+        .unwrap();
+        let scissor = RdpScissorRect::from_wire_quarter_pixels(3, 4, 0, 32, 24);
+        let (actual, claimed) = run_with_tile(draw, scissor, true, &tmem)
+            .unwrap()
+            .expect_visible("odd rows 1, 3 and 5 survive");
+        assert_eq!(claimed, TargetRectangle::try_new(1, 1, 7, 5).unwrap());
+        assert_ne!(pixel(&actual, 1, 1), BACKGROUND);
+        for (i, (p, expected)) in actual
+            .iter()
+            .zip(reference.pixels.chunks_exact(4))
+            .enumerate()
+        {
+            assert_eq!(
+                [p.red, p.green, p.blue, p.alpha],
+                expected,
+                "flip={flip} pixel={i}"
+            );
+        }
+    }
 }
 
 fn full_rect_draw() -> TexrectDraw {
@@ -479,7 +596,7 @@ fn parallel_band_pool_texrect_matches_inline_byte_for_byte() {
 }
 
 /// A two-cycle texrect with `IM_RD` clear that reads memory only in cycle 1
-/// is admitted (fn64/fn64#354 covers cycle 0 only), and stores the value
+/// stores the value
 /// `fn64-render-reference` stores in
 /// `two_cycle_memory_read_only_in_cycle_1_blends_like_one_cycle`: the
 /// identity cycle 0 leaves the primitive color, and cycle 1 blends it half

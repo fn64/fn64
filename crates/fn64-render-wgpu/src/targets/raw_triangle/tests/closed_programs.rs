@@ -447,7 +447,6 @@ fn closed_terminals_equal_the_generic_fragment_stages() {
                             row,
                             primitive,
                             memory,
-                            true,
                         )
                         .unwrap();
                         assert_eq!(

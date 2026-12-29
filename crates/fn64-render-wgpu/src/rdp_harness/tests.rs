@@ -49,7 +49,7 @@ fn raw_triangle_scissor_matches_reference_pixels_and_declared_rows() {
             .state([word(0x2d, left << 12 | top), mode << 24 | right << 12 | bottom])
             .triangle(Tri::flat().left_major().edges(0.0, 8.0).rows(0..4));
         setup.other_mode_high = 0xf0; // disable dithering
-        let (_, frame, mismatches) = image_read_disabled_differential(setup);
+        let (_, frame, mismatches) = color_target_differential(setup);
         assert!(mismatches.is_empty(), "{case}: {mismatches:?}");
         let expected = rows.iter().map(|&y| {
             (TARGET_ADDRESS + 2 * (y * 8 + columns.start), 2 * (columns.end - columns.start))
@@ -910,8 +910,6 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
     const REACHED_BY_THIS_HARNESS: &[&str] = &[
         "UnsupportedCycleType",  // copy cycle; fill never reaches the executor
         "UnsupportedColorInput", // LOD_FRACTION without a per-pixel LOD stage
-        // two-cycle memory blend with IM_RD clear (fn64/fn64#354)
-        "UnsupportedTwoCycleMemoryBlendHandoff",
     ];
 
     /// Variants this seam structurally cannot reach, each with the reason.
@@ -921,7 +919,6 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
     const UNREACHABLE_FROM_THE_RAW_TRIANGLE_SEAM: &[(&str, &str)] = &[
         ("UnsupportedAlphaInput", "same guard as the colour input; the colour slot refuses first for every program this seam can state"),
         ("NoDeclaredRows", "the decoder only routes a triangle here once it has declared rows"),
-        ("NegativeViewportOrigin", "texrect-only: a raw triangle carries no viewport origin"),
         ("EmptyViewport", "texrect-only: a raw triangle carries no viewport"),
         ("NonIntegralTexcoord", "texture-only: an untextured triangle has no texcoords"),
         ("TexcoordOutOfRange", "texture-only"),
@@ -931,16 +928,12 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
         ("Sample", "texture-only"),
         ("NoiseThresholdUnavailable", "every executor the harness reaches supplies a G_AC_DITHER sample; only a stage set built with no noise feed refuses"),
         ("OrderedDitherAuthorityUnsettled", "requires an ordered-dither other-mode this harness does not stage"),
-        ("DestinationCoverageUnavailable", "requires a coverage-reading blend mode"),
         ("UnsupportedBlendShadeAlpha", "requires a blend program reading shade alpha"),
-        ("UnsupportedBlendFramebufferAlpha", "requires a blend program reading framebuffer alpha"),
-        ("BlendEnabledNotDerivable", "requires an other-mode whose blend enable is ambiguous"),
         ("UnsupportedIntensityCopy", "raw triangles do not use the rectangle copy path"),
         ("ReservedTextureConvert", "requires a rectangle with a reserved texture-convert mode"),
         ("ReservedTextureDetail", "texture-only"),
         ("UnboundLodTile", "texture-only: requires a LOD tile"),
         ("ScissoredAway", "this fixture stages no scissor, so the target bounds apply"),
-        ("UnsupportedTextureConvertForTexel1", "texture-only: requires a second texel"),
         ("TriangleTextureBindingDisagreesWithOpcode", "no fixture here stages a texture without texture planes, or the reverse"),
         ("TriangleRowCountDisagreesWithJournal", "a decoder/executor disagreement; unreachable while both call the SAME covered_rows with the same inputs"),
         ("TriangleRowRangeDisagreesWithJournal", "same: identical call, identical arguments"),
@@ -6011,34 +6004,6 @@ fn raw_dpc_force_blend_without_image_read_mixes_with_the_destination() {
     frame.assert_outside_untouched(2..6, 0..3);
 }
 
-/// **A two-cycle memory blend with `IM_RD` clear is refused by name**
-/// (fn64/fn64#354) through `execute_raw_dpc`.
-///
-/// Cycle 0 reads memory color (`M`, bit 22) and cycle 1 is the zero-bit
-/// pass-through. A sample-free twin is not asserted here: under `cfg(test)`
-/// this path runs the GPU triangle admission, which refuses before any
-/// visibility test (see `WgpuRawDpcExecutionError::TwoCycleMemoryBlendHandoff`).
-#[test]
-fn raw_dpc_two_cycle_memory_blend_without_image_read_refuses_by_name() {
-    let visible = image_read_disabled_blend_frame()
-        .cycle(CycleType::Two)
-        .try_run()
-        .expect_err("a covering two-cycle memory blend with IM_RD clear is refused");
-    for needle in [
-        "fn64/fn64#354",
-        "reads memory in cycle 0;",
-        "cycle 0 P=Combined A=Combined M=Framebuffer B=OneMinusA",
-        "cycle 1 P=Combined A=Combined M=Combined B=OneMinusA",
-        "FORCE_BL=1 AA_EN=0",
-    ] {
-        assert!(
-            visible.message().contains(needle),
-            "{needle:?} missing from the named refusal: {}",
-            visible.message()
-        );
-    }
-}
-
 /// A two-cycle memory blend with `IM_RD` clear that reads memory only in
 /// cycle 1 (`M`, bit 20) is admitted, and its output matches
 /// `fn64-render-reference` at every pixel: the identity cycle 0 leaves the
@@ -6049,7 +6014,7 @@ fn cross_backend_differential_two_cycle_memory_read_only_in_cycle_1() {
     let setup = image_read_disabled_blend_frame()
         .cycle(CycleType::Two)
         .other_mode_low((1 << 20) | 0x4000 | 0x0100);
-    let (reference, frame, mismatches) = image_read_disabled_differential(setup);
+    let (reference, frame, mismatches) = color_target_differential(setup);
     assert_eq!(
         mismatches,
         Vec::new(),
@@ -6062,7 +6027,7 @@ fn cross_backend_differential_two_cycle_memory_read_only_in_cycle_1() {
 /// Runs `setup` through `fn64-render-reference` and `WgpuBackend` and
 /// returns the reference target, the wgpu frame, and every differing pixel
 /// as `(x, y, reference, wgpu)`.
-fn image_read_disabled_differential(setup: Rdp) -> (Vec<u16>, Frame, Vec<(u32, u32, u16, u16)>) {
+fn color_target_differential(setup: Rdp) -> (Vec<u16>, Frame, Vec<(u32, u32, u16, u16)>) {
     use fn64_render::RenderConfig;
 
     let (width, height) = (setup.width, setup.height);
@@ -6159,7 +6124,7 @@ fn raw_dpc_antialias_without_force_blend_or_image_read_bypasses_the_blend() {
 #[test]
 fn cross_backend_differential_antialias_without_force_blend_or_image_read() {
     let (reference, _, mismatches) =
-        image_read_disabled_differential(image_read_disabled_antialias_frame());
+        color_target_differential(image_read_disabled_antialias_frame());
     assert_eq!(
         mismatches,
         Vec::new(),
@@ -6173,8 +6138,7 @@ fn cross_backend_differential_antialias_without_force_blend_or_image_read() {
 /// compared over the whole target.
 #[test]
 fn cross_backend_differential_force_blend_without_image_read() {
-    let (reference, _, mismatches) =
-        image_read_disabled_differential(image_read_disabled_blend_frame());
+    let (reference, _, mismatches) = color_target_differential(image_read_disabled_blend_frame());
     assert_eq!(
         mismatches,
         Vec::new(),
@@ -6200,7 +6164,7 @@ fn cross_backend_differential_color_on_coverage_without_image_read() {
     const CLR_ON_CVG: u32 = 0x0080;
     let scenario_a = image_read_disabled_blend_frame()
         .other_mode_low(IMAGE_READ_DISABLED_BLEND_LOW | CLR_ON_CVG);
-    let (reference, frame, mismatches) = image_read_disabled_differential(scenario_a);
+    let (reference, frame, mismatches) = color_target_differential(scenario_a);
     assert_eq!(mismatches, Vec::new(), "A: (x, y, reference, wgpu)");
     assert_eq!(reference[2], IMAGE_READ_DISABLED_BLENDED_RGBA16);
     for y in 0..3 {
@@ -6212,7 +6176,7 @@ fn cross_backend_differential_color_on_coverage_without_image_read() {
     let mut non_aa = image_read_disabled_blend_frame()
         .other_mode_low(IMAGE_READ_DISABLED_BLEND_LOW | CLR_ON_CVG);
     non_aa.triangles = vec![Tri::flat().left_major().edges(1.5, 5.5).rows(0..3)];
-    let (_, frame, mismatches) = image_read_disabled_differential(non_aa);
+    let (_, frame, mismatches) = color_target_differential(non_aa);
     assert_eq!(mismatches, Vec::new());
     frame.assert_pixel(1, 0, CLEAR_COLOR_RGBA16);
     assert_eq!(
@@ -6223,7 +6187,7 @@ fn cross_backend_differential_color_on_coverage_without_image_read() {
     let mut scenario_b = image_read_disabled_blend_frame()
         .other_mode_low(IMAGE_READ_DISABLED_BLEND_LOW | CLR_ON_CVG | (1 << 3));
     scenario_b.triangles = vec![Tri::flat().left_major().edges(1.5, 5.5).rows(0..3)];
-    let (reference, frame, mismatches) = image_read_disabled_differential(scenario_b);
+    let (reference, frame, mismatches) = color_target_differential(scenario_b);
     assert_eq!(mismatches, Vec::new(), "B: (x, y, reference, wgpu)");
     // RGBA16 keeps stored coverage bit 2, so a partial edge pixel stores the
     // blended colour with that bit clear.
@@ -7100,4 +7064,65 @@ fn hw3b_r2_short_z_image_refuses_fill_and_texrect_past_resident_rows() {
     };
     assert!(!depth.passes(99, crate::Coverage::FULL, crate::Coverage::FULL, true));
     depth.commit(99);
+}
+
+#[test]
+fn cross_backend_differential_two_cycle_memory_handoff() {
+    for (selectors, flags) in [
+        (1 << 22, 0x4000),
+        (1 << 30, 0x0008),
+        ((1 << 22) | (1 << 20), 0x4000),
+        ((3 << 26) | (1 << 22), 0x0008),
+        ((1 << 22) | (1 << 18), 0x4000),
+        ((1 << 22) | (1 << 16), 0x4000),
+        ((1 << 30) | (3 << 26) | (3 << 22), 0x0008),
+        ((1 << 30) | (3 << 26) | (3 << 22) | (1 << 16), 0x4000),
+    ] {
+        let setup = image_read_disabled_blend_frame()
+            .cycle(CycleType::Two)
+            .other_mode_low(selectors | flags | 0x0100);
+        let (_, frame, mismatches) = color_target_differential(setup);
+        assert_eq!(
+            mismatches,
+            Vec::new(),
+            "selectors {selectors:#x}, flags {flags:#x}"
+        );
+        if selectors == 1 << 22 {
+            frame.assert_pixel(2, 0, IMAGE_READ_DISABLED_BLENDED_RGBA16);
+        }
+    }
+}
+
+#[test]
+fn cross_backend_differential_hidden_coverage_blend() {
+    let draw = || Tri::flat().left_major().edges(2.0, 6.0).rows(0..3);
+    for low in [(1 << 22) | 0x1048, (1 << 22) | (1 << 18) | 0x4340] {
+        let results: Vec<_> = (1..=8u32)
+            .map(|count| {
+                let setup = Rdp::new(8, 4)
+                    .cpu_raster_only()
+                    .cycle(CycleType::One)
+                    .dither_disabled()
+                    // Both combiner cycles pass Primitive. Low RGB bits must
+                    // drop out when the second draw reads RGBA16 memory.
+                    .combine((0x00FF_FFFF, 0xFFFD_F6DB))
+                    .other_mode_low(1 << 12)
+                    .prim_color(0x2747_6700 | (count * 32).min(255))
+                    .triangle(draw())
+                    .state(crate::wire_words::set_other_mode_bits(0, 0xf0, low))
+                    .state(crate::wire_words::set_prim_color(0, 0, 0x80f0_4080))
+                    .triangle(draw());
+                let (_, frame, mismatches) = color_target_differential(setup);
+                assert_eq!(mismatches, Vec::new(), "count={count} low={low:#x}");
+                frame.pixel(2, 0) & !1
+            })
+            .collect();
+        if low & 8 != 0 {
+            // Four incoming samples wrap with five destination samples.
+            assert_ne!(results[3], results[4]);
+        } else {
+            // Counts two and three have the same visible coverage bit.
+            assert_ne!(results[1], results[2]);
+        }
+    }
 }

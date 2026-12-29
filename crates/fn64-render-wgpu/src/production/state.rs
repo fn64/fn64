@@ -2800,23 +2800,17 @@ impl WgpuBackend {
             if draw.other_mode.alpha_compare() == AlphaCompare::Dither {
                 return Err(WgpuRawDpcExecutionError::AlphaCompareDither { triangle_index });
             }
-            if let Some(handoff) = blend_mode.unresolved_two_cycle_memory_handoff() {
-                return Err(WgpuRawDpcExecutionError::TwoCycleMemoryBlendHandoff {
-                    triangle_index,
-                    handoff,
-                });
-            }
-            if active_cycles
+            let memory_alpha = active_cycles
                 .into_iter()
                 .flatten()
-                .any(ResolvedBlendCycle::requires_framebuffer_alpha)
-            {
+                .any(ResolvedBlendCycle::requires_framebuffer_alpha);
+            if memory_alpha && draw.other_mode.image_read_enabled() {
                 return Err(WgpuRawDpcExecutionError::BlendRequiresFramebuffer { triangle_index });
             }
-            let reads_framebuffer_color = active_cycles.into_iter().flatten().any(|cycle| {
-                matches!(cycle.p, BlendColorInput::Framebuffer)
-                    || matches!(cycle.m, BlendColorInput::Framebuffer)
-            });
+            let reads_framebuffer_color = active_cycles
+                .into_iter()
+                .flatten()
+                .any(ResolvedBlendCycle::requires_framebuffer_sample);
             let blend_params = ResolvedFragmentBlendParams {
                 cycle_count,
                 cycle0,

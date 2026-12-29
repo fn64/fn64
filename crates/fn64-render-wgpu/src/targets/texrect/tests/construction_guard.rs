@@ -108,41 +108,6 @@ fn texrect_lod_tracks_fractional_detail_steps_across_wrap_and_origin_offsets() {
     }
 }
 
-/// Kills the `viewport.left < 0` half of the `NegativeViewportOrigin`
-/// guard. `left` alone is negative; every other field stays admitted,
-/// so the `EmptyViewport` guard below it does **not** also fire and
-/// this test cannot pass by way of the wrong refusal.
-#[test]
-fn a_negative_viewport_left_is_refused_by_name() {
-    let viewport = RectViewportPixels {
-        left: -1,
-        ..admitted_viewport()
-    };
-    assert_eq!(
-        TexrectDraw::try_from_viewport_and_texcoords(viewport, [1.0, 2.0], [3.5, 4.25]),
-        Err(TexrectExecutionError::NegativeViewportOrigin { viewport })
-    );
-    // The successor guard would not have caught this one: the extent
-    // stays strictly positive, so deleting `NegativeViewportOrigin`
-    // admits the rectangle rather than rejecting it differently.
-    assert!(viewport.right > viewport.left && viewport.bottom > viewport.top);
-}
-
-/// Kills the `viewport.top < 0` half. Held separate from `left` because
-/// a mutant deleting only one disjunct survives a single-axis test.
-#[test]
-fn a_negative_viewport_top_is_refused_by_name() {
-    let viewport = RectViewportPixels {
-        top: -1,
-        ..admitted_viewport()
-    };
-    assert_eq!(
-        TexrectDraw::try_from_viewport_and_texcoords(viewport, [1.0, 2.0], [3.5, 4.25]),
-        Err(TexrectExecutionError::NegativeViewportOrigin { viewport })
-    );
-    assert!(viewport.right > viewport.left && viewport.bottom > viewport.top);
-}
-
 /// Kills the `right <= left` half of `EmptyViewport`, at both the
 /// zero-width (`==`) and reversed (`<`) boundaries -- `<=` mutated to
 /// `<` survives a reversed-only test.
@@ -355,10 +320,6 @@ fn an_out_of_range_texcoord_is_refused_by_name_at_both_ends() {
 fn each_construction_refusal_renders_an_actionable_message() {
     let viewport = admitted_viewport();
     for (error, needle) in [
-        (
-            TexrectExecutionError::NegativeViewportOrigin { viewport },
-            "negative",
-        ),
         (TexrectExecutionError::EmptyViewport { viewport }, "empty"),
         (
             TexrectExecutionError::NonIntegralTexcoord {

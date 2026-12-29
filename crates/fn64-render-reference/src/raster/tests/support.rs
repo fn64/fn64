@@ -283,8 +283,12 @@ pub(super) fn translucent_triangle_composites_over_existing_framebuffer() {
     };
     fb.draw_triangle(&tri);
     let idx = (6u32 * fb.width + 7u32) as usize * 4;
-    // Barycentric interpolation truncates the nominal 128 alpha to 127 at
-    // this sample, so the exact source-over result is 127 red / 128 blue.
+    // Interpolation truncates alpha to 127. The RGBA16 memory input
+    // contributes round(248 * 128/255) blue, while RGBA32 retains 255.
+    assert_eq!(&fb.pixels[idx..idx + 4], &[127, 0, 124, 255]);
+    fb.color_layout = ColorImageLayout::Rgba32;
+    fb.clear(0, 0, 255, 255);
+    fb.draw_triangle(&tri);
     assert_eq!(&fb.pixels[idx..idx + 4], &[127, 0, 128, 255]);
 }
 

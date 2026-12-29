@@ -99,8 +99,10 @@ fn raw_shade_texture_z_triangle_executes_maximum_width_layout() {
             TARGET + (y * 8 + x) * 2,
         ))
     };
-    assert_eq!(pixel(2, 4), 0x07c1);
-    assert_eq!(pixel(3, 4), 0x003f);
+    // At row 4 the span latch truncates S just below each integer
+    // boundary. The first two visible columns therefore sample 0 and 1.
+    assert_eq!(pixel(2, 4), source[0]);
+    assert_eq!(pixel(3, 4), source[1]);
 }
 
 

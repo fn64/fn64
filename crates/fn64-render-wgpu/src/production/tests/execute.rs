@@ -132,6 +132,18 @@ fn assert_coverage_backed_draw(primitive: CoveragePrimitive, mode_low: u32) {
         .unwrap();
     assert_eq!(&before.coverage()[offset..offset + COUNTS.len()], &COUNTS);
 
+    let key = backend.color_targets().unwrap().residents()[0].key();
+    let mut rdram = vec![0; 0x80_0000];
+    let saved = backend.save_renderer_state(&mut rdram).unwrap();
+    let (mut restored, _session) = WgpuBackend::try_new().unwrap();
+    restored.load_renderer_state(&saved).unwrap();
+    let projected = restored
+        .color_targets()
+        .unwrap()
+        .project_coverage(key, before.target_device_bytes());
+    assert_eq!(projected.cells(), before.coverage());
+    assert_eq!(restored.save_renderer_state(&mut rdram).unwrap(), saved);
+
     let mut words = Vec::new();
     if matches!(primitive, CoveragePrimitive::Texrect) {
         words.extend(composed_tmem_load_words());
@@ -215,7 +227,7 @@ fn assert_coverage_backed_draw(primitive: CoveragePrimitive, mode_low: u32) {
 fn coverage_backed_texrect_uses_wrap_for_antialias_blending() {
     // M = Framebuffer, CVG_X_ALPHA, AA_EN and IM_RD. A four-sample
     // fragment reaches sums 6, 8, 9 and 11 with FORCE_BL clear.
-    assert_coverage_backed_draw(CoveragePrimitive::Texrect, 0x0010_1048);
+    assert_coverage_backed_draw(CoveragePrimitive::Texrect, 0x0040_1048);
 }
 
 #[test]
@@ -226,7 +238,7 @@ fn coverage_backed_framebuffer_alpha_matches_the_blender_oracle() {
         CoveragePrimitive::Texrect,
         CoveragePrimitive::CombinedFill,
     ] {
-        assert_coverage_backed_draw(primitive, 0x0034_4040);
+        assert_coverage_backed_draw(primitive, 0x00c4_4040);
     }
 }
 
@@ -234,7 +246,7 @@ fn coverage_backed_framebuffer_alpha_matches_the_blender_oracle() {
 fn coverage_backed_save_preserves_hidden_counts() {
     // M = Framebuffer, CVG_DST_SAVE, FORCE_BL and IM_RD.
     for primitive in [CoveragePrimitive::Triangle, CoveragePrimitive::Texrect] {
-        assert_coverage_backed_draw(primitive, 0x0010_4340);
+        assert_coverage_backed_draw(primitive, 0x0040_4340);
     }
 }
 
@@ -1214,7 +1226,7 @@ fn task_compute_preserves_published_presentation_geometry_on_diagnostic_failure(
 
     // This zero-area draw has no guest pixels. Its framebuffer-alpha blend
     // reaches the deferred diagnostic validation after the task's other draws.
-    let mut invalid = set_other_mode(0, 1 << 18).to_vec();
+    let mut invalid = set_other_mode(0, (1 << 18) | 0x40).to_vec();
     invalid.extend(crate::wire_words::EdgeWords::zeroed().words(0, RAW_TRIANGLE_BASE_EDGE));
     let plans = backend
         .plan_raw_dpc_task_batch(vec![
@@ -2135,11 +2147,12 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_binds_power_on_ti
         let tile1 = u32::from((base_tile.wrapping_add(1)) & 7);
         let mut words = Vec::new();
         let lod_bit = if enable_lod { 1 << 16 } else { 0 };
+        let filter = if tex_convert == 6 { 0 } else { 2 << 12 };
         // TwoCycle (1 << 20) + texture_convert (bits 9..=11) + G_CD_DISABLE | G_AD_DISABLE (0xf0), G_RM_OPA_SURF.
         words.extend([
             word(
                 0x2f,
-                (1 << 20) | lod_bit | ((tex_convert & 7) << 9) | 0x0000_00f0,
+                (1 << 20) | lod_bit | filter | ((tex_convert & 7) << 9) | 0x0000_00f0,
             ),
             0x0f0a_0000,
         ]);
@@ -2148,6 +2161,9 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_binds_power_on_ti
         // SetEnvColor: alpha = 0x80 (~50% blend between TEXEL0 and TEXEL1)
         words.extend([word(SET_ENV_COLOR, 0), 0x0000_0080]);
         words.extend(set_combine(combine_hi, combine_lo));
+        if tex_convert == 5 {
+            words.extend(crate::wire_words::set_convert([93, -32, 65, 123, 0, 0]));
+        }
         // Load tile0 at TMEM word 0
         words.extend(set_texture_image(0, 2, 4, TEX0_ADDR));
         words.extend(set_tile(tile0, 0, 0));
@@ -2190,9 +2206,9 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_binds_power_on_ti
                 .tile(tile0)
                 .edges(2.0, 10.0)
                 .rows(1..6)
-                // Step 1.0 texel/pixel in S and T (1 << 21 = 32 * 2^16 in 16.16 S10.5 units).
+                // Fractional S distinguishes CONV's point lookup from FILTCONV.
                 .texture_planes(
-                    [0, 0, 1 << 20, 0],
+                    [if filter == 0 { 0 } else { 1 << 19 }, 0, 1 << 20, 0],
                     [1 << 21, 0, 0, 0],
                     [0, 1 << 21, 0, 0],
                     [0, 1 << 21, 0, 0],
@@ -2208,10 +2224,13 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_binds_power_on_ti
     //    - (c) G_TL_LOD with a max-level-0 triangle: paraLLEl `compute_lod_2cycle`
     //      marks every pixel distant (`mip_base >= max_level`), so TEXEL0 and TEXEL1
     //      both sample the base tile with LOD_FRACTION 0xff.
-    for (label, base_tile, tile1_ult_10_2, enable_lod) in [
-        ("tile0_to_1", 0u8, 0u32, false),
-        ("tile7_wrap_odd_ult", 7u8, 1 << 2, false),
-        ("lod_max_level0_base_tile", 0u8, 0u32, true),
+    for (label, base_tile, tile1_ult_10_2, enable_lod, convert) in [
+        ("tile0_to_1", 0u8, 0u32, false, 6),
+        ("convert", 0, 0, false, 0),
+        ("filter_convert", 7, 4, false, 5),
+        ("lod_filter_convert", 0, 0, true, 5),
+        ("tile7_wrap_odd_ult", 7u8, 1 << 2, false, 6),
+        ("lod_max_level0_base_tile", 0u8, 0u32, true, 6),
     ] {
         let mut ref_storage = vec![0u8; 0x0004_0000];
         RdramViewMut::from_storage(&mut ref_storage)
@@ -2222,7 +2241,7 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_binds_power_on_ti
             .write_logical_bytes(RdramAddr::from_offset(TEX1_ADDR), &tex1_logical);
         let mut wgpu_storage = ref_storage.clone();
 
-        let words = build_words(base_tile, tile1_ult_10_2, true, enable_lod, 6);
+        let words = build_words(base_tile, tile1_ult_10_2, true, enable_lod, convert);
         for (i, &w) in words.iter().enumerate() {
             let off = COMMAND_START as usize + i * 4;
             ref_storage[off..off + 4].copy_from_slice(&w.to_ne_bytes());
@@ -2249,6 +2268,11 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_binds_power_on_ti
             .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut ref_logical);
 
         let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        #[cfg(feature = "host-gpu-tests")]
+        wgpu_backend
+            .create_inner(&RenderConfig::ntsc(FILL_TARGET_WIDTH, FILL_TARGET_HEIGHT))
+            .unwrap();
+        #[cfg(not(feature = "host-gpu-tests"))]
         configure_fill_target_height(&mut wgpu_backend);
         let planned = wgpu_backend
             .plan_raw_dpc(session.plan_request(capture(words)))
@@ -2345,8 +2369,8 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_binds_power_on_ti
         .execute_raw_dpc(unbound_bound)
         .expect("TEXEL1 over an undefined tile1 reads power-on state");
 
-    // 3. Loud trap when texture_convert != G_TC_FILT (6) on a dual-tile draw.
-    for conv_mode in [0u32, 5u32, 7u32] {
+    // Reserved texture conversion encodings still fail before sampling.
+    for conv_mode in [1u32, 2, 3, 4, 7] {
         let (mut conv_backend, mut conv_session) = WgpuBackend::try_new().unwrap();
         configure_fill_target_height(&mut conv_backend);
         let conv_planned = conv_backend
@@ -2374,9 +2398,9 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_binds_power_on_ti
             .unwrap();
         let conv_err = conv_backend
             .execute_raw_dpc(conv_bound)
-            .expect_err("TEXEL1 with non-G_TC_FILT texture_convert must fail loudly")
+            .expect_err("TEXEL1 with reserved texture_convert must fail loudly")
             .to_string();
-        let expected = crate::targets::TexrectExecutionError::UnsupportedTextureConvertForTexel1 {
+        let expected = crate::targets::TexrectExecutionError::ReservedTextureConvert {
             mode: conv_mode as u8,
         }
         .to_string();

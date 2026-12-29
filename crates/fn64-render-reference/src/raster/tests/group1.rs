@@ -1105,6 +1105,9 @@ fn conversion_k4_and_k5_feed_the_color_combiner() {
         mode: crate::gbi::CombinerMode {
             cycles: [conversion; 2],
         },
+        convert: crate::gbi::ConvertState {
+            coefficients: [175, -43, -89, 222, 114, 42],
+        },
         ..CombinerState::default()
     };
     assert_eq!(

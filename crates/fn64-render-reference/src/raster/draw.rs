@@ -6,6 +6,52 @@ use super::coverage::*;
 use super::combiner::*;
 use super::blend::*;
 
+/// Texture coordinates use the span latch, independent of which coverage
+/// sample supplies shade and Z. See paraLLEl-RDP (MIT) span_setup.comp and
+/// interpolation.h, and raw_dpc::triangle_span::AttributeSpanRow in wgpu.
+struct TextureSpan {
+    x: i32,
+    origin: [i32; 3],
+    step: [i32; 3],
+}
+
+impl TextureSpan {
+    fn new(edge: RdpEdgeCoefficients, plane: RdpTextureCoefficients, y: i32) -> Self {
+        let rows = y.wrapping_sub(i32::from(edge.yh) >> 2);
+        let offset = edge.left_major == (edge.dxhdy < 0);
+        let quarters = rows
+            .wrapping_mul(4)
+            .wrapping_add(if offset { 3 } else { 0 });
+        let x = (edge.xh >> 1).wrapping_add(quarters.wrapping_mul(edge.dxhdy >> 3));
+        let fraction = (x >> 7) & 255;
+        let origin = std::array::from_fn(|i| {
+            let base = plane.stw[i].wrapping_add(rows.wrapping_mul(plane.dstde[i]));
+            let correction = if offset {
+                let three_quarters = |v: i32| (v & !511) - ((v & !511) >> 2);
+                three_quarters(plane.dstde[i]).wrapping_sub(three_quarters(plane.dstdy[i]))
+            } else {
+                0
+            };
+            (base & !511)
+                .wrapping_add(correction)
+                .wrapping_sub(fraction.wrapping_mul((plane.dstdx[i] >> 8) & !1))
+                & !1023
+        });
+        Self {
+            x: x >> 15,
+            origin,
+            step: plane.dstdx.map(|dx| dx & !31),
+        }
+    }
+
+    fn at(&self, x: i32) -> [i64; 3] {
+        let delta = x.wrapping_sub(self.x);
+        std::array::from_fn(|i| {
+            i64::from(self.origin[i].wrapping_add(delta.wrapping_mul(self.step[i])))
+        })
+    }
+}
+
 impl Framebuffer {
     pub const DEFAULT_NOISE_SEED: u64 = 0x4e36_3452_4450_4e53;
 
@@ -237,14 +283,6 @@ impl Framebuffer {
         if min_x > max_x || min_y > max_y {
             return;
         }
-        // A field scissor can disable every remaining row: a valid empty draw.
-        if (min_y..=max_y).any(|y| scissor.line_enabled(y)) {
-            require_resolved_two_cycle_memory_handoff(
-                rect.other_mode,
-                rect.blender,
-                "combined G_FILLRECT",
-            );
-        }
 
         let depth = DepthControl::from_other_mode(rect.other_mode);
 
@@ -467,14 +505,6 @@ impl Framebuffer {
         if min_x > max_x || min_y > max_y {
             return;
         }
-        // A field scissor can disable every remaining row: a valid empty draw.
-        if (min_y..=max_y).any(|y| scissor.line_enabled(y)) {
-            require_resolved_two_cycle_memory_handoff(
-                rect.other_mode,
-                rect.blender,
-                "combined G_TEXRECT",
-            );
-        }
 
         let origin_x = rect.ulx.floor();
         let origin_y = rect.uly.floor();
@@ -603,6 +633,18 @@ impl Framebuffer {
         }
     }
 
+    fn blender_memory(&self, pixel: usize, mode: OtherMode) -> ReadFramebufferMemory {
+        let mut rgba: [u8; 4] = self.pixels[pixel * 4..pixel * 4 + 4].try_into().unwrap();
+        // paraLLEl-RDP (MIT) decode_memory_color zero-extends RGB5. The
+        // working buffer can still hold low bits from the previous draw.
+        if self.color_layout == ColorImageLayout::Rgba16 {
+            for channel in &mut rgba[..3] {
+                *channel &= !7;
+            }
+        }
+        ReadFramebufferMemory::for_image_read(mode.image_read(), rgba, self.coverage[pixel])
+    }
+
     pub(super) fn set_blended(
         &mut self,
         x: i32,
@@ -615,11 +657,7 @@ impl Framebuffer {
             return false;
         }
         let pix = (y as u32 * self.width + x as u32) as usize;
-        let memory = ReadFramebufferMemory::for_image_read(
-            other_mode.image_read(),
-            self.pixels[pix * 4..pix * 4 + 4].try_into().unwrap(),
-            self.coverage[pix],
-        );
+        let memory = self.blender_memory(pix, other_mode);
         let result = coverage_result(fragment.coverage, self.coverage[pix], other_mode);
         if other_mode.clear_on_coverage() && !result.wraps {
             self.coverage[pix] = result.destination;
@@ -690,11 +728,7 @@ impl Framebuffer {
             return false;
         }
         let pix = (y as u32 * self.width + x as u32) as usize;
-        let memory = ReadFramebufferMemory::for_image_read(
-            other_mode.image_read(),
-            self.pixels[pix * 4..pix * 4 + 4].try_into().unwrap(),
-            self.coverage[pix],
-        );
+        let memory = self.blender_memory(pix, other_mode);
         let coverage = coverage_result(fragment.coverage, self.coverage[pix], other_mode);
         let passes_depth = if !depth.compare {
             true
@@ -817,7 +851,6 @@ impl Framebuffer {
 
     fn draw_raw_rdp_triangle_impl(&mut self, triangle: &RawRdpTriangle, depth: DepthControl) {
         require_supported_alpha_compare(triangle.other_mode, "raw RDP triangle");
-        let mut handoff_checked = false;
         let edge = triangle.edge;
         let yh_eighth = i32::from(edge.yh) * 2;
         let yl_eighth = i32::from(edge.yl) * 2;
@@ -878,6 +911,10 @@ impl Framebuffer {
                 .min(ceil_ratio(i64::from(scissor_lrx_eighth - 1), 8) as i32)
                 .clamp(0, self.width as i32);
 
+            let texture_span = triangle
+                .texture_coefficients
+                .zip(triangle.texture.as_ref())
+                .map(|(plane, texture)| (TextureSpan::new(edge, plane, y), plane, texture));
             for x in min_x..max_x {
                 let coverage_mask =
                     raw_pixel_coverage_with_row_edges(scissor, x, y, yh_eighth, yl_eighth, row_edges);
@@ -888,14 +925,6 @@ impl Framebuffer {
                     || (!triangle.other_mode.antialias_enabled() && coverage_mask.0 & 1 == 0)
                 {
                     continue;
-                }
-                if !handoff_checked {
-                    require_resolved_two_cycle_memory_handoff(
-                        triangle.other_mode,
-                        triangle.blender,
-                        "raw RDP triangle",
-                    );
-                    handoff_checked = true;
                 }
                 let attribute_sample = coverage_mask.attribute_sample();
                 let (sample_x_eighth, sample_y_eighth) = attribute_sample.offsets_eighth();
@@ -920,16 +949,9 @@ impl Framebuffer {
                         value as u8
                     })
                 });
-                let (texel0, texel1, lod_fraction) = if let (Some(coefficients), Some(texture)) =
-                    (triangle.texture_coefficients, triangle.texture.as_ref())
-                {
-                        let stw = std::array::from_fn::<_, 3, _>(|component| {
-                            plane(
-                                coefficients.stw[component],
-                                coefficients.dstdx[component],
-                                coefficients.dstde[component],
-                            )
-                        });
+                let (texel0, texel1, lod_fraction) =
+                    if let Some((span, coefficients, texture)) = texture_span.as_ref() {
+                        let stw = span.at(x);
                         // Non-positive W tolerance (2026-07-21 WM2000 demo-scene
                         // rung): a perspective triangle crossing the near plane
                         // legitimately presents w <= 0 at edge pixels of the
@@ -1133,7 +1155,6 @@ impl Framebuffer {
 
     fn draw_triangle_impl(&mut self, tri: &Triangle, cull: CullMode, depth: DepthControl) {
         require_supported_alpha_compare(tri.other_mode, "F3DEX2 triangle");
-        let mut handoff_checked = false;
         let [a, b, c] = tri.v;
         if tri.texture.is_some() {
             assert!(
@@ -1206,14 +1227,6 @@ impl Framebuffer {
                 let coverage = coverage_mask.coverage();
                 if coverage.count() == 0 {
                     continue;
-                }
-                if !handoff_checked {
-                    require_resolved_two_cycle_memory_handoff(
-                        tri.other_mode,
-                        tri.blender,
-                        "F3DEX2 triangle",
-                    );
-                    handoff_checked = true;
                 }
                 let attribute_sample = coverage_mask.attribute_sample();
                 let (sample_x_eighth, sample_y_eighth) = attribute_sample.offsets_eighth();
@@ -1327,7 +1340,6 @@ impl Framebuffer {
 
     fn draw_line_impl(&mut self, line: &Line, depth: DepthControl) {
         require_supported_alpha_compare(line.other_mode, "F3DEX2/L3DEX line");
-        let mut handoff_checked = false;
         let [a, b] = line.v;
         if line.texture.is_some() {
             assert!(
@@ -1395,14 +1407,6 @@ impl Framebuffer {
                 let coverage = coverage_mask.coverage();
                 if coverage.count() == 0 {
                     continue;
-                }
-                if !handoff_checked {
-                    require_resolved_two_cycle_memory_handoff(
-                        line.other_mode,
-                        line.blender,
-                        "F3DEX2/L3DEX line",
-                    );
-                    handoff_checked = true;
                 }
                 let attribute_sample = coverage_mask.attribute_sample();
                 let (sample_x_eighth, sample_y_eighth) = attribute_sample.offsets_eighth();
