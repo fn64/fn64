@@ -3324,22 +3324,22 @@ fn a_task_final_truncated_command_still_traps() {
     assert!(message.contains("task's final run"), "{message}");
 }
 
-/// A tail whose following run does not continue it as a decodable stream is
-/// reported as such, and traps: classification never turns garbage into a
-/// dispatchable run.
+/// The first word is a NoOp alone or the payload of a preceding TexRect.
+/// Both interpretations leave the following TexRect eight bytes short.
+const TRUNCATED_CONTINUATION: [u32; 4] = [0x1000_0000, 0, TEXRECT[0], TEXRECT[1]];
+
 #[test]
-fn an_undecodable_continuation_is_reported_malformed_and_traps() {
+fn a_truncated_continuation_is_incomplete_alone_and_bridged_and_traps() {
     let runs = coalesce_dp_submissions(vec![
         fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
             0x100,
             0x108,
             TEXRECT[..2].to_vec(),
         ),
-        // 0x10 has no accepted command width.
         fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
             0x400,
             0x410,
-            vec![0x1000_0000, 0, 0x1000_0000, 0],
+            TRUNCATED_CONTINUATION.to_vec(),
         ),
     ]);
     let incomplete = scan_coalesced_run(&runs, 0)
@@ -3350,8 +3350,8 @@ fn an_undecodable_continuation_is_reported_malformed_and_traps() {
         IncompleteRunContinuation::FreshStart {
             next_start: 0x400,
             next_xbus: false,
-            next_alone: RunDecode::Malformed,
-            bridged: RunDecode::Malformed,
+            next_alone: RunDecode::EndsInsideCommand,
+            bridged: RunDecode::EndsInsideCommand,
         }
     );
     incomplete_run_panic_message(&runs, 0);
@@ -3540,9 +3540,8 @@ fn assemble_closed_dp_streams_bridges_rdram_xbus_and_chained_ring_wraps() {
     );
     assert_eq!(chained[0].final_segment_range(), (0x1000, 0x1008));
 
-    // 3b. Failing 3-run chain (chain_last_rel > 0): run 0 + run 1 complete
-    // cmd 1 and open cmd 2 at 0x2008, then end at TaskFinal (and separately
-    // fail with malformed 3rd run). Verifies multi-segment physical_command_start.
+    // 3b. Each wrap completes a TexRect and starts another. The trap must
+    // identify the physical address of the last unfinished command.
     let failing_chain_final = coalesce_dp_submissions(vec![
         fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
             0x2ff8,
@@ -3566,7 +3565,7 @@ fn assemble_closed_dp_streams_bridges_rdram_xbus_and_chained_ring_wraps() {
         IncompleteRunContinuation::TaskFinal
     );
 
-    let failing_chain_malformed = coalesce_dp_submissions(vec![
+    let truncated_chain = coalesce_dp_submissions(vec![
         fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
             0x2ff8,
             0x3000,
@@ -3580,26 +3579,18 @@ fn assemble_closed_dp_streams_bridges_rdram_xbus_and_chained_ring_wraps() {
         fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
             0x1000,
             0x1010,
-            vec![0x1000_0000, 0, 0x1000_0000, 0],
+            TRUNCATED_CONTINUATION.to_vec(),
         ),
     ]);
-    let chain_malformed_err = assemble_closed_dp_streams(failing_chain_malformed)
+    let err = assemble_closed_dp_streams(truncated_chain)
         .err()
-        .expect("3-way chain with malformed 3rd run must fail");
-    assert_eq!(chain_malformed_err.run_index, 1);
-    assert_eq!(chain_malformed_err.run_count, 3);
-    assert_eq!(chain_malformed_err.command_start, 0x2008);
-    assert!(matches!(
-        chain_malformed_err.continuation,
-        IncompleteRunContinuation::FreshStart {
-            next_start: 0x1000,
-            bridged: RunDecode::Malformed,
-            ..
-        }
-    ));
+        .expect("the third run leaves a truncated TexRect");
+    assert_eq!(err.run_index, 2);
+    assert_eq!(err.run_count, 3);
+    assert_eq!(err.command_start, 0x1008);
+    assert_eq!(err.continuation, IncompleteRunContinuation::TaskFinal);
 
-    // 4. Negative controls: TaskFinal, cross-source switch, and malformed
-    // continuation MUST still fail loudly.
+    // 4. Negative controls for a final tail, source switch and truncated continuation.
     let task_final = coalesce_dp_submissions(vec![
         fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
             0x100,
@@ -3638,7 +3629,7 @@ fn assemble_closed_dp_streams_bridges_rdram_xbus_and_chained_ring_wraps() {
         }
     ));
 
-    let malformed = coalesce_dp_submissions(vec![
+    let truncated = coalesce_dp_submissions(vec![
         fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
             0x100,
             0x108,
@@ -3647,19 +3638,15 @@ fn assemble_closed_dp_streams_bridges_rdram_xbus_and_chained_ring_wraps() {
         fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
             0x400,
             0x410,
-            vec![0x1000_0000, 0, 0x1000_0000, 0],
+            TRUNCATED_CONTINUATION.to_vec(),
         ),
     ]);
-    let malformed_err = assemble_closed_dp_streams(malformed)
+    let err = assemble_closed_dp_streams(truncated)
         .err()
-        .expect("malformed continuation must fail loudly");
-    assert!(matches!(
-        malformed_err.continuation,
-        IncompleteRunContinuation::FreshStart {
-            bridged: RunDecode::Malformed,
-            ..
-        }
-    ));
+        .expect("a truncated continuation must fail loudly");
+    assert_eq!(err.command_start, 0x408);
+    assert_eq!((err.bytes_available, err.bytes_required), (8, 16));
+    assert_eq!(err.continuation, IncompleteRunContinuation::TaskFinal);
 }
 
 #[test]

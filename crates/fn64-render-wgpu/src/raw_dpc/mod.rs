@@ -2680,6 +2680,8 @@ fn plan_render_target_rows(
         .size()
         .bytes_per_pixel()
         .expect("admitted color targets are byte-addressed");
+    let base = image.address().get();
+    let resident_end = base + (layout.bytes() - base) / bytes_per_pixel * bytes_per_pixel;
     let row_bytes =
         (x1 - x0 + 1)
             .checked_mul(bytes_per_pixel)
@@ -2719,9 +2721,7 @@ fn plan_render_target_rows(
                 location,
                 reason: "destination rectangle pixel offset overflows",
             })?;
-        let start = image
-            .address()
-            .get()
+        let start = base
             .checked_add(pixel.checked_mul(bytes_per_pixel).ok_or(
                 RawDpcDecodeError::InvalidCommand {
                     location,
@@ -2746,7 +2746,7 @@ fn plan_render_target_rows(
                 reason: "destination rectangle range end overflows",
             })?;
         let range = layout
-            .range(start, end.min(layout.bytes() / bytes_per_pixel * bytes_per_pixel))
+            .range(start, end.min(resident_end))
             .map_err(|_| RawDpcDecodeError::InvalidCommand {
                 location,
                 reason: "destination rectangle writes outside installed RDRAM",

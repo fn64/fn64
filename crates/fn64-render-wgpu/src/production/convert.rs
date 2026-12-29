@@ -194,7 +194,7 @@ pub(super) fn execute_scheduled_fill(
                 access_index: *access_index,
             },
         )?;
-        Some(logical_bytes_from_captured_rdram(captured))
+        Some(logical_bytes_from_captured_rdram(candidate.key(), captured))
     } else {
         None
     };

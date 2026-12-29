@@ -2272,6 +2272,7 @@ fn command_seed_access_index(plan: &PlanCollector, kind: ColorCommandKind) -> Op
 }
 
 fn resolve_captured_target_seed_bytes(
+    key: ColorTargetKey,
     plan: &PlanCollector,
     reads: &CapturedGuestReadAuthority,
     schedule: &[(u32, ColorCommandKind)],
@@ -2292,7 +2293,7 @@ fn resolve_captured_target_seed_bytes(
     let captured = reads
         .bytes(access_index, expected)
         .ok_or(WgpuRawDpcExecutionError::MissingFillSeedBytes { access_index })?;
-    Ok(Some(logical_bytes_from_captured_rdram(captured)))
+    Ok(Some(logical_bytes_from_captured_rdram(key, captured)))
 }
 
 /// Earlier target runs of the packet being executed, with their guest writes
@@ -2395,12 +2396,9 @@ pub(super) fn resolve_transaction_seed_bytes(
     key: ColorTargetKey,
     schedule: &[(u32, ColorCommandKind)],
 ) -> Result<Option<Vec<u8>>, WgpuRawDpcExecutionError> {
-    let Some(mut bytes) = resolve_captured_target_seed_bytes(plan, reads, schedule)? else {
+    let Some(mut bytes) = resolve_captured_target_seed_bytes(key, plan, reads, schedule)? else {
         return Ok(None);
     };
-    if key.has_partial_row() && bytes.len() == key.range().len() as usize {
-        bytes.resize(key.raster_bytes(), 0);
-    }
         let mut overlay = |range: fn64_render_ir::PhysicalRange, payload: &[u8]| {
             overlay_rdram_bytes(key, &mut bytes, range, payload);
         };
@@ -3207,8 +3205,13 @@ pub(super) fn color_target_key_for_image(
 /// already-logical bytes back into raw storage order, swapping adjacent
 /// RGBA16 columns and byte-reversing every seeded halfword (a defect hidden
 /// when framebuffers are seeded with palindromic `0xffff`).
-pub(super) fn logical_bytes_from_captured_rdram(captured: &[u8]) -> Vec<u8> {
-    captured.to_vec()
+pub(super) fn logical_bytes_from_captured_rdram(key: ColorTargetKey, captured: &[u8]) -> Vec<u8> {
+    let mut bytes = captured.to_vec();
+    // A capture ends at the last resident pixel. Raster and coverage use full rows.
+    if key.has_partial_row() && captured.len() == key.range().len() as usize {
+        bytes.resize(key.raster_bytes(), 0);
+    }
+    bytes
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

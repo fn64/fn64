@@ -5487,6 +5487,22 @@ fn rdram_edge_color_journal_clips_each_primitive_to_resident_pixels() {
             first << 2,
         ]
     };
+    // Inject an inherited base directly. SetColorImage itself requires alignment.
+    let layout = PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
+    let base = LAYOUT_BYTES - 7;
+    for (size, bytes) in [(PixelSize::Bits16, 6), (PixelSize::Bits32, 4)] {
+        let mut inherited = RdpState::default();
+        inherited.set_color_target_height(1);
+        let mut delta = RdpStateDelta::default();
+        let address = layout.address(base).unwrap();
+        delta.set_color_image(ColorImage::from_wire(ImageFormat::Rgba, size, 8, address));
+        inherited.apply(&delta);
+        let mut words = vec![word(0, SET_OTHER_MODE, FILL), 0];
+        words.extend(fill(0, 0));
+        let decoded = decode_raw_dpc_for_planning(submit(packet(6, words, &[])), &inherited).unwrap();
+        assert_eq!(accesses(&decoded, AccessMode::Write), [base..base + bytes]);
+    }
+
     let rows_0_and_1 = vec![fb..fb + 8, fb + ROW_BYTES..fb + ROW_BYTES + 8];
     for (name, mode, draw) in [
         ("triangle", 0, triangle(0, 2)),
