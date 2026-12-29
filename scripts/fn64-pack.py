@@ -22,6 +22,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 RAW_RASTER_MODES = ("default", "inline", "parallel")
 RENDERERS = ("wgpu", "reference", "rt64")
@@ -203,6 +204,20 @@ def export_or_load_identity(
     return validate_identity(export)
 
 
+def defaults(args: argparse.Namespace) -> bytes | None:
+    if args.config is None and args.preset is None:
+        return None
+    text = args.config.read_text(encoding="utf-8") if args.config else ""
+    values = tomllib.loads(text)
+    if args.preset:
+        if "preset" in values:
+            raise ValueError("choose a preset in the config or on the command line")
+        text = f'preset = "{args.preset}"\n' + text
+    if "render" not in values:
+        text = f'render = "{args.render}"\n' + text
+    return text.encode("utf-8")
+
+
 def build_macos(args: argparse.Namespace) -> Path:
     script = Path(__file__).with_name("package-macos-game.py")
     cmd = [
@@ -210,8 +225,6 @@ def build_macos(args: argparse.Namespace) -> Path:
         str(script),
         "--shell",
         str(args.shell),
-        "--boot-context",
-        str(args.boot_context),
         "--render",
         args.render,
         "--raw-raster",
@@ -219,6 +232,10 @@ def build_macos(args: argparse.Namespace) -> Path:
         "--output-dir",
         str(args.output_dir),
     ]
+    if args.native:
+        cmd.extend(["--native", "--identity-dir", str(args.identity_dir)])
+    else:
+        cmd.extend(["--boot-context", str(args.boot_context)])
     if args.expect_shell_sha256:
         cmd.extend(["--expect-shell-sha256", args.expect_shell_sha256])
     if args.romless:
@@ -228,12 +245,17 @@ def build_macos(args: argparse.Namespace) -> Path:
     if args.audit_rom is not None:
         cmd.extend(["--audit-rom", str(args.audit_rom)])
     # Capture stdout only so inner packager stderr reaches the caller verbatim.
-    completed = subprocess.run(cmd, check=True, text=True, stdout=subprocess.PIPE)
+    with tempfile.TemporaryDirectory() as temp:
+        if args.settings is not None:
+            config = Path(temp) / "fn64.toml"
+            config.write_bytes(args.settings)
+            cmd.extend(["--config", str(config)])
+        completed = subprocess.run(cmd, check=True, text=True, stdout=subprocess.PIPE)
     return Path(completed.stdout.strip().splitlines()[-1])
 
 
 def build_linux(args: argparse.Namespace) -> Path:
-    boot_context = read_boot_context(args.boot_context)
+    boot_context = None if args.native else read_boot_context(args.boot_context)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output_dir, prefix=".fn64-pack-linux-") as temp:
         work = Path(temp).resolve()
@@ -247,7 +269,10 @@ def build_linux(args: argparse.Namespace) -> Path:
         shutil.copy2(args.shell, runtime)
         runtime.chmod(runtime.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         verify_shell_digest(runtime, args.expect_shell_sha256)
-        (share_dir / "boot-context.json").write_bytes(boot_context)
+        if boot_context is not None:
+            (share_dir / "boot-context.json").write_bytes(boot_context)
+        if args.settings is not None:
+            (share_dir / "fn64.toml").write_bytes(args.settings)
 
         staged_rom: Path | None = None
         rom_name: str | None = None
@@ -266,13 +291,15 @@ def build_linux(args: argparse.Namespace) -> Path:
 
         shutil.copyfile(icon_path, share_dir / "icon.png")
 
-        launch_args = [
-            '"$HERE/bin/GameRuntime"',
-            "--render",
-            shlex.quote(args.render),
-            "--boot-context",
-            '"$HERE/share/boot-context.json"',
-        ]
+        launch_args = ['"$HERE/bin/GameRuntime"']
+        if args.native:
+            launch_args.append("--standalone")
+        if args.settings is not None:
+            launch_args.extend(["--config", '"$HERE/share/fn64.toml"'])
+        else:
+            launch_args.extend(["--render", shlex.quote(args.render)])
+        if boot_context is not None:
+            launch_args.extend(["--boot-context", '"$HERE/share/boot-context.json"'])
         if rom_name is not None:
             launch_args.extend(["--rom", f'"$HERE/share/rom/"{shlex.quote(rom_name)}'])
 
@@ -312,7 +339,7 @@ def build_linux(args: argparse.Namespace) -> Path:
 
 
 def build_windows(args: argparse.Namespace) -> Path:
-    boot_context = read_boot_context(args.boot_context)
+    boot_context = None if args.native else read_boot_context(args.boot_context)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output_dir, prefix=".fn64-pack-win-") as temp:
         work = Path(temp).resolve()
@@ -322,7 +349,10 @@ def build_windows(args: argparse.Namespace) -> Path:
         runtime = bundle / "GameRuntime.exe"
         shutil.copy2(args.shell, runtime)
         verify_shell_digest(runtime, args.expect_shell_sha256)
-        (bundle / "boot-context.json").write_bytes(boot_context)
+        if boot_context is not None:
+            (bundle / "boot-context.json").write_bytes(boot_context)
+        if args.settings is not None:
+            (bundle / "fn64.toml").write_bytes(args.settings)
 
         staged_rom: Path | None = None
         rom_name: str | None = None
@@ -361,13 +391,15 @@ def build_windows(args: argparse.Namespace) -> Path:
         ]
         if args.raw_raster != "default":
             lines.append(f'set "FN64_WGPU_RAW_RASTER={args.raw_raster}"')
-        cmd_parts = [
-            '"%HERE%GameRuntime.exe"',
-            "--render",
-            args.render,
-            "--boot-context",
-            '"%HERE%boot-context.json"',
-        ]
+        cmd_parts = ['"%HERE%GameRuntime.exe"']
+        if args.native:
+            cmd_parts.append("--standalone")
+        if args.settings is not None:
+            cmd_parts.extend(["--config", '"%HERE%fn64.toml"'])
+        else:
+            cmd_parts.extend(["--render", args.render])
+        if boot_context is not None:
+            cmd_parts.extend(["--boot-context", '"%HERE%boot-context.json"'])
         if rom_name is not None:
             cmd_parts.extend(["--rom", f'"%HERE%rom\\{rom_name}"'])
         cmd_parts.append("%*")
@@ -382,6 +414,13 @@ def build_windows(args: argparse.Namespace) -> Path:
 
 
 def build_package(args: argparse.Namespace) -> Path:
+    args.settings = defaults(args)
+    if args.native:
+        if args.identity_dir is None or args.boot_context:
+            raise ValueError("--native requires --identity-dir and no --boot-context")
+        validate_identity(args.identity_dir)
+    elif args.boot_context is None:
+        raise ValueError("--boot-context is required for linked executables")
     if args.mode not in MODES:
         raise ValueError(f"unsupported packaging mode: {args.mode!r}")
     if args.raw_raster not in RAW_RASTER_MODES:
@@ -457,11 +496,16 @@ def run_self_test() -> None:
         )
         clean_shell.chmod(0o755)
 
+        config = root / "defaults.toml"
+        config.write_text("[audio]\nvolume = 0.35\n", encoding="utf-8")
         out_dir = root / "out"
         for target, raw_raster in (("linux", "inline"), ("windows", "inline")):
             ns = argparse.Namespace(
                 target=target,
                 mode="standalone",
+                native=False,
+                config=config,
+                preset="crt-purist",
                 shell=clean_shell,
                 expect_shell_sha256=hashlib.sha256(clean_shell.read_bytes()).hexdigest(),
                 boot_context=boot_ctx,
@@ -487,7 +531,9 @@ def run_self_test() -> None:
                     [str(launch), "--hud"], check=True, text=True, capture_output=True
                 )
                 assert "RASTER=inline" in ran.stdout, f"unexpected launch output: {ran.stdout!r}"
-                assert "--render wgpu" in ran.stdout
+                assert "--config" in ran.stdout
+                assert "--boot-context" in ran.stdout
+                assert str(bundle / "share/fn64.toml") in ran.stdout
                 assert "--hud" in ran.stdout
             else:
                 assert (bundle / "GameRuntime.exe").is_file()
@@ -495,6 +541,18 @@ def run_self_test() -> None:
                 assert 'set "FN64_WGPU_RAW_RASTER=inline"' in cmd_text
                 assert (bundle / "fn64-package.json").is_file()
                 assert not (bundle / "rom").exists()
+                assert '--config "%HERE%fn64.toml"' in cmd_text
+            folder = bundle / "share" if target == "linux" else bundle
+            settings = tomllib.loads((folder / "fn64.toml").read_text())
+            assert settings["preset"] == "crt-purist" and settings["audio"]["volume"] == 0.35
+
+        ns.native = True
+        ns.boot_context = None
+        ns.output_dir = root / "native"
+        ns.target = "linux"
+        native = build_package(ns)
+        assert not (native / "share/boot-context.json").exists()
+        assert "--boot-context" not in (native / "launch.sh").read_text()
 
         # Windows reserved-name validation check.
         for bad_name in ("CON", "nul.z64", "bad.", "bad "):
@@ -513,6 +571,9 @@ def run_self_test() -> None:
         dirty_ns = argparse.Namespace(
             target="linux",
             mode="standalone",
+            native=False,
+            config=None,
+            preset=None,
             shell=dirty_shell,
             expect_shell_sha256=None,
             boot_context=boot_ctx,
@@ -544,6 +605,9 @@ def main() -> None:
     parser.add_argument("--self-test", action="store_true", help="run self-test suite and exit")
     parser.add_argument("--target", choices=TARGETS, help="target desktop OS")
     parser.add_argument("--mode", default="standalone", choices=MODES, help="packaging mode")
+    parser.add_argument("--native", action="store_true", help="desktop native executable with exported identity")
+    parser.add_argument("--config", type=Path, help="playback defaults to include as fn64.toml")
+    parser.add_argument("--preset", choices=("crt-purist", "hd-widescreen", "120hz-modern", "online-lockstep"))
     parser.add_argument("--shell", type=Path, help="linked fn64 executable")
     parser.add_argument("--expect-shell-sha256", help="verify staged executable SHA-256")
     parser.add_argument("--boot-context", type=Path, help="fn64.boot-context.v1 JSON file")
@@ -570,7 +634,7 @@ def main() -> None:
         run_self_test()
         return
 
-    for required in ("target", "shell", "boot_context", "output_dir"):
+    for required in ("target", "shell", "output_dir"):
         if getattr(args, required) is None:
             parser.error(f"--{required.replace('_', '-')} is required")
 

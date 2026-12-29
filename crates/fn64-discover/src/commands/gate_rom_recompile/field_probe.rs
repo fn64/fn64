@@ -286,13 +286,28 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         limits: fn64_discover::AutoDiscoveryLimits::default(),
         candidate_concurrency: super::shard_compile_jobs()?,
     };
-    let detailed = fn64_discover::run_discovery_auto_with_options_detailed(&bytes, discovery_options)
-        .map_err(|e| {
-            BuildError::Refused(
-                Refusal::DiscoveryRejected,
-                format!("automatic discovery rejected the ROM: {e:?}"),
-            )
-        })?;
+    let detailed =
+        fn64_discover::run_discovery_auto_with_options_detailed(&bytes, discovery_options)
+            .map_err(|e| {
+                BuildError::Refused(
+                    Refusal::DiscoveryRejected,
+                    format!("automatic discovery rejected the ROM: {e:?}"),
+                )
+            })?;
+    let facts = detailed.facts();
+    let functions = facts
+        .facts()
+        .iter()
+        .filter_map(|fact| {
+            let fn64_discover::Fact::FunctionEntryClaim { target, .. } = fact else {
+                return None;
+            };
+            let subject = fn64_discover::facts::function_entry_subject(target);
+            (facts.conclusion(&subject)?.state == fn64_discover::ProofState::Proven)
+                .then_some(subject)
+        })
+        .collect::<BTreeSet<_>>()
+        .len();
     let selected_strategy = detailed.selected();
     let rom = detailed.rom;
     let discovery_timings = detailed.timings;
@@ -508,6 +523,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     }
     fs::hard_link(binary, &args.out).map_err(|e| format!("publishing field probe: {e}"))?;
     let built = Built {
+        functions,
         rom_digest,
         plan: &plan,
         cold_unsupported: prepared.board.unsupported,
@@ -535,6 +551,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
 
 /// What a finished build is and measured.
 struct Built<'a> {
+    functions: usize,
     rom_digest: [u8; 32],
     plan: &'a OverlayPlan,
     cold_unsupported: u64,
@@ -563,8 +580,18 @@ impl Built<'_> {
         let flags = args.profile.flags();
         let digest = self.rom_digest.iter().map(|byte| format!("{byte:02x}"));
         let (images, gaps) = (self.plan.image_words(), self.plan.gap_words());
+        let resident: usize = self
+            .plan
+            .resident
+            .blocks
+            .iter()
+            .map(|b| b.words.len())
+            .sum();
         let mut record = json!({
             "schema": BUILD_SCHEMA,
+            "functions": self.functions,
+            "staged_words": resident + images.staged + gaps.staged,
+            "native_words": resident + images.native + gaps.native,
             "status": "built",
             "refusal": null,
             "rom_sha256": digest.collect::<String>(),
@@ -1189,6 +1216,7 @@ mod tests {
 
     fn built(plan: &OverlayPlan, rom_digest: [u8; 32]) -> Built<'_> {
         Built {
+            functions: 2,
             rom_digest,
             plan,
             cold_unsupported: 0,
@@ -1228,6 +1256,9 @@ mod tests {
             .record(&args, "0123abcd", "false")
             .to_string();
         let read: Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(read["functions"], 2);
+        assert!(read["native_words"].as_u64().unwrap() > 0);
+        assert!(read["native_words"].as_u64().unwrap() <= read["staged_words"].as_u64().unwrap());
         assert_eq!(
             read["overlays"]["called"],
             json!({"functions": 2, "words": 6, "refused": 0, "over_limit": 1})

@@ -51,6 +51,8 @@ use crate::profile_paths::ProfilePaths;
 use crate::profile_state::{Lease, ProfileState};
 use crate::relaunch::PLAYERS_GAME_FLAG;
 
+pub(crate) mod cli_build;
+
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// How soon builds notice what another window of the profile does.
 const PLAY_POLL: Duration = Duration::from_millis(250);
@@ -1542,8 +1544,11 @@ struct Engine {
 
 impl Engine {
     fn open(root: &Path, revision: &str) -> Result<Self, String> {
+        Self::open_dir(root.join(revision), revision)
+    }
+
+    fn open_dir(dir: PathBuf, revision: &str) -> Result<Self, String> {
         const REMEDY: &str = "run scripts/install-desktop-app.sh";
-        let dir = root.join(revision);
         let manifest = std::fs::read(dir.join(ENGINE_MANIFEST))
             .map_err(|_| format!("the native engine is not installed: {REMEDY}"))?;
         let manifest: EngineManifest = serde_json::from_slice(&manifest)
@@ -1597,6 +1602,20 @@ impl Engine {
         };
         let mut command = Command::new(launcher);
         command.args(yielding).arg(self.dir.join(BUILDER));
+        self.configure(command, build, rom, out, scratch, observed_store, jobs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn configure(
+        &self,
+        mut command: Command,
+        build: &Identity,
+        rom: &Path,
+        out: &Path,
+        scratch: &Path,
+        observed_store: Option<&Path>,
+        jobs: usize,
+    ) -> Command {
         command
             .args(["build-aot-probe", "--host", "shell", "--progress"])
             .args(["--overlays", &build.overlays, "--profile", &build.profile])

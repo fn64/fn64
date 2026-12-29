@@ -1,0 +1,187 @@
+# Playing and recompiling from the command line
+
+Run `fn64` with no arguments to open the desktop app. Existing launches such as
+`fn64 --rom ~/Games/cart.z64` still work. To start directly from a frontend,
+put the path to the game immediately after `play` and quote paths with spaces.
+
+```sh
+fn64 play "$HOME/Games/cart.z64" --fullscreen --no-launcher
+fn64 play "$HOME/Games/cart.z64" --preset hd-widescreen --volume 60
+```
+
+`play` uses a ready native build when available. By default it starts the
+dynamic engine while a missing build is prepared. Use `--build-first` to wait
+or `--no-native` to disable native code for this launch. All the runtime options
+in `fn64 --help` work after the path.
+
+## Check the installation and the image
+
+```sh
+fn64 doctor
+fn64 inspect "$HOME/Games/cart.z64"
+```
+
+`doctor` reports the binary version and digest, engine revision match, compiler
+availability, compiled graphics backends and cache size. It works offline.
+`doctor --check-relay` also waits up to two seconds for a TCP connection to
+the default relay. This checks connectivity only.
+
+For native builds, install the matching engine from a clean checkout with
+`scripts/install-desktop-app.sh "$HOME/.local/bin/fn64"`. The engine includes
+`fn64-discover`, the desktop libraries and a record of the compiler used to
+build them. Keep that toolchain installed. The CLI also recognizes a matching
+engine installed beside the executable. Leave at least 5 GB free on the build
+volume and choose an output directory outside the source checkout.
+
+`inspect` normalizes the ROM, then shows the header, file byte order, size,
+SHA-256, boot chip, inferred save hardware, texture directory and cached build
+status. The full digest names the texture folder. Unknown save hardware is
+reported as unknown when the boot code cannot be analyzed. Readiness means
+the boot image was recognized and the compiler is installed. Only a completed
+build can tell you whether the full program compiled.
+
+## Build one game or a collection
+
+```sh
+fn64 recompile "$HOME/Games/cart.v64" --out "$HOME/Native" --jobs 4 --run
+fn64 recompile "$HOME/Games" --recursive --out "$HOME/Native" --jobs 4 --resume
+fn64 recompile "$HOME/Games" --recursive --into-app-cache --resume
+```
+
+The first command builds and starts one game. Omit `--run` to stay in the
+terminal. By default each game gets a directory under `./fn64-builds` named
+after its normalized SHA-256. The executable, receipt, summary and a local
+record of the source path stay together. Keep the original ROM available.
+
+Folder builds scan the immediate directory unless you pass `--recursive`.
+They accept `.z64`, `.v64`, `.n64` and single-image `.zip` files. Extract
+archives with multiple games first. Copies in different byte orders count
+once. A bad file gets its own error row and the next game still builds.
+`--jobs` limits compiler workers per game (default 1). Games build in path
+order so each gets the full worker budget.
+
+`--resume` checks the build identity and executable digest before reusing a
+result. A changed ROM gets its own directory. A damaged executable is rebuilt.
+`--into-app-cache` uses the desktop cache instead of `--out` and reuses current
+builds automatically. The app still checks a newly cached game before using
+it for automatic native play.
+
+The summary counts proven function entries and reports the percentage of
+staged instruction words covered by native code. This measures the build.
+It cannot predict the fraction of a play session spent running native code
+or whether a game will play through. Older builds may lack these counts.
+
+## Carry settings from the app into a build
+
+Tune the audio and picture in the app, save your changes, then export from
+the same profile. You can also try a preset or change one setting at export.
+
+```sh
+fn64 --export-config "$HOME/playing.toml"
+fn64 --preset 120hz-modern --frame-rate 60hz --export-config "$HOME/display.toml"
+fn64 recompile "$HOME/Games/cart.z64" --config "$HOME/playing.toml" --out "$HOME/Native"
+```
+
+The export keeps playback settings and per-game preferences. It omits the
+ROM path, debugging options and network session details. Review any local
+texture paths before moving the file to another machine.
+
+| Preset | What changes |
+|---|---|
+| `crt-purist` | Original camera, classic aspect, native resolution and cadence, integer scaling, scanlines |
+| `hd-widescreen` | Wide camera, 16:9 presentation, 4x internal resolution, CRT filter off |
+| `120hz-modern` | 120 Hz presentation, guarded 3D interpolation and low audio latency |
+| `online-lockstep` | Native cadence, safe audio buffering, interpolation and instant replay off |
+
+A preset changes presentation only. Joining an online game still requires
+a room. Explicit flags take priority over a preset, which takes priority
+over the settings it covers in the file. Other settings are left intact.
+
+A small `fn64.toml` can look like this.
+
+```toml
+quick-launch = true
+auto-fetch-box-art = false
+# box-art-index-url = "https://example.org/art/index.json"
+# hd-texture-pack = "/absolute/path/to/replacements"
+
+[audio]
+volume = 0.65
+muted = false
+
+[video]
+instant-replay = true
+solo-screen-crop = "off"
+```
+
+Use `--volume 65` for the same volume on the command line. `--muted` mutes
+output and `--muted off` restores it. `--quick-launch`, `--auto-fetch-box-art`
+and `--instant-replay` take `on` or `off`. Quick Launch still respects offline
+and recording restrictions. Select a split-screen seat with
+`--solo-screen-crop p1` through `p4` or use `off` for the whole picture.
+`--hd-texture-pack` points directly to the replacement files. See the
+[runtime options](RUNTIME-KNOBS.md) for the corresponding keys.
+
+## Assemble a standalone game
+
+```sh
+fn64 pack "$HOME/Games/cart.z64" --target linux --config "$HOME/playing.toml" --out "$HOME/Bundles"
+fn64 pack "$HOME/Games/cart.z64" --target macos --romless --audit-rom --preset crt-purist
+fn64 recompile "$HOME/Games" --pack-standalone --target windows --romless --out "$HOME/Native"
+```
+
+Run the example for your host. The packager uses Python 3.11 or newer.
+The target selects the bundle layout. It does not cross-compile the game.
+Use a native executable built for the target CPU and operating system.
+Building a macOS app also needs the platform command-line development tools.
+
+`pack` accepts a ROM or an executable produced by `recompile`. If you moved
+the executable away from its source record, add `--rom /path/to/cart.z64`.
+Bundles go to `./fn64-packages` unless you specify `--out`. An existing bundle
+is never overwritten. The combined `--pack-standalone` form defaults to the
+host system and puts each bundle in its game's output folder.
+
+Private bundles include the normalized ROM by default. `--romless` leaves it
+out. At first launch, supply the matching image to the linker or use
+`--rom /path/to/cart.z64`. `--audit-rom` checks a ROM-less bundle for copied
+ROM data before publishing it locally. Generated code can still contain
+game-derived material. Keep builds private.
+
+Both `pack` and `scripts/fn64-pack.py` accept `--config` and `--preset`.
+The launcher loads the bundled `fn64.toml`. A player can still override its
+values, for example with `--volume 40` or `--frame-rate native`.
+
+## Reclaim disk space
+
+```sh
+fn64 cache list
+fn64 cache clean --keep-current --dry-run
+fn64 cache clean --keep-current
+```
+
+Close other versions of the app first. With `--keep-current`, cleanup prunes
+superseded engines and older compiled games while retaining current builds
+and Quick Launch snapshots. Omit it to also clear current game builds and
+those snapshots. The running engine stays installed. Cleanup targets generated
+files only. It leaves ROMs, cartridge saves, ordinary save states, unrelated
+files and custom output folders alone. Use `--profile-dir DIR` to inspect or
+clean an isolated profile.
+
+## Script a batch
+
+`inspect`, `doctor`, `cache`, `recompile` and `pack` accept `--json`. Each writes
+one JSON value to standard output. A batch returns a nonzero exit status if
+any game failed, so read its report even on failure.
+
+```sh
+fn64 recompile "$HOME/Games" --into-app-cache --resume --json > build.json
+python3 -c 'import json; print([r["source"] for r in json.load(open("build.json"))["results"] if r["status"] == "failed"])'
+```
+
+The report includes `built`, `resumed`, `duplicates`, `failed` and a `results`
+array. Successful rows include `output`, `sha256`, `functions` and
+`native_percent`. Failed rows explain the problem in `error`.
+
+Print a completion script with `fn64 completions zsh`, `bash`, `fish` or
+`powershell`. For example, run `source <(fn64 completions bash)` in a
+compatible shell to enable completions for the current session.

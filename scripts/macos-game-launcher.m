@@ -23,11 +23,13 @@ int main(int argc, char **argv) {
         NSString *renderer = [bundle objectForInfoDictionaryKey:@"FN64Renderer"];
         id rawRaster = [bundle objectForInfoDictionaryKey:@"FN64RawRaster"];
         NSString *game = [bundle pathForAuxiliaryExecutable:@"GameRuntime"];
+        BOOL native = [[bundle objectForInfoDictionaryKey:@"FN64Native"] boolValue];
+        NSString *config = [bundle pathForResource:@"fn64" ofType:@"toml"];
         NSString *context = [bundle pathForResource:@"boot-context" ofType:@"json"];
         NSString *rom = (!isRomless && romName.length)
             ? [bundle pathForResource:romName ofType:nil inDirectory:@"rom"]
             : nil;
-        if (!game || !context || !renderer.length || (!isRomless && !rom)) {
+        if (!game || (!native && !context) || !renderer.length || (!isRomless && !rom)) {
             fputs("fn64: missing game, ROM, boot context or renderer in the app bundle\n", stderr);
             return 1;
         }
@@ -49,15 +51,20 @@ int main(int argc, char **argv) {
             perror("fn64: prepare game environment");
             return 1;
         }
-        const char *child[argc + 6];
+        const char *child[argc + 8];
         size_t index = 0;
         child[index++] = game.fileSystemRepresentation;
-        if (argc == 1) child[index++] = "--settings";
-        if (!hasOption(argc, argv, "--render")) {
+        if (native) child[index++] = "--standalone";
+        if (argc == 1 && !native) child[index++] = "--settings";
+        if (config && !hasOption(argc, argv, "--config")) {
+            child[index++] = "--config";
+            child[index++] = config.fileSystemRepresentation;
+        }
+        if (!config && !hasOption(argc, argv, "--render")) {
             child[index++] = "--render";
             child[index++] = getenv("FN64_RENDER") ?: renderer.UTF8String;
         }
-        if (!hasOption(argc, argv, "--boot-context")) {
+        if (context && !hasOption(argc, argv, "--boot-context")) {
             child[index++] = "--boot-context";
             child[index++] = getenv("FN64_BOOT_CONTEXT") ?: context.fileSystemRepresentation;
         }

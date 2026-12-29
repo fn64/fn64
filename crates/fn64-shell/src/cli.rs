@@ -53,6 +53,11 @@ use crate::video_config::{
 };
 use clap::Parser;
 
+mod preferences;
+mod tools;
+pub use preferences::play_args;
+use preferences::{art_url, switch, Preset};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum HomeAction {
     #[default]
@@ -255,6 +260,42 @@ impl RenderBackendKind {
 #[derive(Debug, Default, Parser)]
 #[command(name = "fn64", version, about, long_about = None)]
 pub struct Cli {
+    #[command(subcommand)]
+    command: Option<tools::Command>,
+    /// Print a machine-readable result for a tool command.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[arg(long, hide = true)]
+    pub standalone: bool,
+    /// Start the game in borderless fullscreen.
+    #[arg(long)]
+    pub fullscreen: bool,
+    /// Apply a playback preset before explicit flags.
+    #[arg(long)]
+    pub preset: Option<Preset>,
+    /// Write portable playback defaults and exit.
+    #[arg(long, value_name = "PATH")]
+    pub export_config: Option<PathBuf>,
+    /// Master volume as a percentage.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub volume: Option<u8>,
+    /// Mute audio while keeping audio processing enabled.
+    #[arg(long, num_args = 0..=1, default_missing_value = "on", value_parser = switch)]
+    pub muted: Option<bool>,
+    /// Skip startup on eligible offline launches.
+    #[arg(long, value_parser = switch, value_name = "on|off")]
+    pub quick_launch: Option<bool>,
+    /// Download missing covers on the shelf.
+    #[arg(long, value_parser = switch, value_name = "on|off")]
+    pub auto_fetch_box_art: Option<bool>,
+    /// HTTPS address of the cover index.
+    #[arg(long, value_parser = art_url)]
+    pub box_art_index_url: Option<String>,
+    /// Directory containing texture replacements for this game.
+    #[arg(long, value_name = "PATH")]
+    pub hd_texture_pack: Option<PathBuf>,
+
     #[arg(long, hide = true)]
     pub expected_rom_sha256: Option<String>,
     /// ROM image or single-game ZIP to boot. Overrides the `ROM` environment variable.
@@ -354,8 +395,8 @@ pub struct Cli {
     pub hud: bool,
 
     /// Buffer up to 30 seconds of host video and audio for clip saving.
-    #[arg(long)]
-    pub instant_replay: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "on", value_parser = switch)]
+    pub instant_replay: Option<bool>,
 
     /// Presentation-only live N64 controller input visualizer overlay for this
     /// session (`true` or `false`).
@@ -491,7 +532,7 @@ pub struct Cli {
     /// If the ROM has no native build yet, play it on the dynamic engine at
     /// once and build beside it, instead of building first. Overrides
     /// `[native] play-while-building = false`.
-    #[arg(long, conflicts_with = "build_first")]
+    #[arg(long, visible_alias = "no-launcher", conflicts_with = "build_first")]
     pub no_build_first: bool,
 
     /// Wait for a cold native build before starting this launch, overriding
@@ -578,12 +619,12 @@ pub struct Cli {
 
     /// Isolate all per-user config, save files, and cached ROMs under this
     /// directory instead of the platform config/data directories.
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, global = true, value_name = "DIR")]
     pub profile_dir: Option<PathBuf>,
     #[arg(long, hide = true, requires = "rom")]
     pub player_id: Option<String>,
-    #[arg(long, hide = true, requires = "rom", default_value = "cold-boot")]
-    pub home_action: HomeAction,
+    #[arg(long, hide = true, requires = "rom")]
+    pub home_action: Option<HomeAction>,
 
     /// Print the fully resolved configuration as TOML and exit. Save the
     /// output as `fn64.toml` to make this run's settings the default.
@@ -706,6 +747,12 @@ pub struct Cli {
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct FileConfig {
+    pub preset: Option<Preset>,
+    pub fullscreen: Option<bool>,
+    pub quick_launch: Option<bool>,
+    pub auto_fetch_box_art: Option<bool>,
+    pub box_art_index_url: Option<String>,
+    pub hd_texture_pack: Option<PathBuf>,
     #[serde(default)]
     pub rom: Option<PathBuf>,
     #[serde(default)]
@@ -1216,6 +1263,14 @@ impl Default for DebugKnobs {
 /// settings a function actually depends on.
 #[derive(Debug, Clone)]
 pub struct Knobs {
+    pub standalone: bool,
+    pub fullscreen: bool,
+    pub quick_launch: Option<bool>,
+    pub auto_fetch_box_art: Option<bool>,
+    pub box_art_index_url: Option<String>,
+    pub hd_texture_pack: Option<PathBuf>,
+    pub audio_cli_volume: Option<u8>,
+    pub audio_cli_muted: Option<bool>,
     pub player_paths: Option<crate::profile_paths::ProfilePaths>,
     /// ROM image to boot. `None` means "the `ROM` environment variable", which
     /// is what the build-time intake contract has always used.
@@ -1332,7 +1387,13 @@ impl PartialEq for Knobs {
         // Compare all resolved knob values; provenance metadata
         // (`video_cli_overrides`, `config_source_path`) records *where* a
         // value came from rather than *what* the run resolved to.
-        self.rom == other.rom
+        self.standalone == other.standalone
+            && self.fullscreen == other.fullscreen
+            && self.quick_launch == other.quick_launch
+            && self.auto_fetch_box_art == other.auto_fetch_box_art
+            && self.box_art_index_url == other.box_art_index_url
+            && self.hd_texture_pack == other.hd_texture_pack
+            && self.rom == other.rom
             && self.expected_rom_sha256 == other.expected_rom_sha256
             && self.patch == other.patch
             && self.shard_root == other.shard_root
@@ -1631,6 +1692,14 @@ pub const DEFAULT_RENDER_BACKEND: RenderBackendKind = if crate::stack::RUNTIME_R
 impl Default for Knobs {
     fn default() -> Self {
         Knobs {
+            standalone: false,
+            fullscreen: false,
+            quick_launch: None,
+            auto_fetch_box_art: None,
+            box_art_index_url: None,
+            hd_texture_pack: None,
+            audio_cli_volume: None,
+            audio_cli_muted: None,
             player_paths: None,
             rom: None,
             patch: None,
@@ -1813,6 +1882,14 @@ impl Knobs {
         env_os: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self, NetplayConfigError> {
         let mut file = file.unwrap_or_default();
+        let mut cli = cli;
+        if let Some(preset) = cli.preset.or(file.preset) {
+            preset.apply(&mut cli);
+        }
+        let quick_launch = match cli.home_action {
+            Some(HomeAction::ColdBoot | HomeAction::ManageSaves) => Some(false),
+            _ => cli.quick_launch.or(file.quick_launch),
+        };
         let relay_url = file
             .netplay
             .as_mut()
@@ -1971,7 +2048,10 @@ impl Knobs {
                 }
             })
         };
-        let audio_volume_milli = parse_unit_milli(file.audio.volume, "volume");
+        let audio_volume_milli = cli
+            .volume
+            .map(|v| u16::from(v) * 10)
+            .or_else(|| parse_unit_milli(file.audio.volume, "volume"));
         let audio_music_volume_milli = parse_unit_milli(file.audio.music_volume, "music-volume");
         let audio_sfx_volume_milli = parse_unit_milli(file.audio.sfx_volume, "sfx-volume");
 
@@ -2285,6 +2365,14 @@ impl Knobs {
         };
 
         Ok(Knobs {
+            standalone: cli.standalone,
+            fullscreen: cli.fullscreen || file.fullscreen.unwrap_or(false),
+            quick_launch,
+            auto_fetch_box_art: cli.auto_fetch_box_art.or(file.auto_fetch_box_art),
+            box_art_index_url: cli.box_art_index_url.or(file.box_art_index_url),
+            hd_texture_pack: cli.hd_texture_pack.or(file.hd_texture_pack),
+            audio_cli_volume: cli.volume,
+            audio_cli_muted: cli.muted,
             player_paths: None,
             rom,
             patch,
@@ -2303,7 +2391,7 @@ impl Knobs {
                 volume_milli: audio_volume_milli,
                 music_volume_milli: audio_music_volume_milli,
                 sfx_volume_milli: audio_sfx_volume_milli,
-                muted: file.audio.muted,
+                muted: cli.muted.or(file.audio.muted),
                 mute_on_unfocus: file.audio.mute_on_unfocus,
                 limiter: file.audio.limiter,
                 audio_pack: file.audio.audio_pack,
@@ -2311,10 +2399,7 @@ impl Knobs {
             },
             video: VideoKnobs {
                 hud,
-                instant_replay: cli
-                    .instant_replay
-                    .then_some(true)
-                    .or(file.video.instant_replay),
+                instant_replay: cli.instant_replay.or(file.video.instant_replay),
                 input_overlay: cli.input_overlay.or(file.video.input_overlay),
                 solo_screen_crop: cli.solo_screen_crop.or(file.video.solo_screen_crop),
                 crop_inset_px: cli.crop_inset_px.or(file.video.crop_inset_px),
@@ -2400,8 +2485,8 @@ impl Knobs {
             dynamic_note: None,
             finish_native_build: cli.finish_native_build,
             trial_start: cli.trial_start,
-            players_game: cli.players_game,
-            home_action: cli.home_action,
+            players_game: cli.players_game || quick_launch == Some(true),
+            home_action: cli.home_action.unwrap_or_default(),
             settings: cli.settings,
             demo: cli.demo,
             print_config: cli.print_config,
@@ -2418,7 +2503,7 @@ impl Knobs {
             games,
             video_cli_overrides: VideoKnobs {
                 hud: cli_hud,
-                instant_replay: cli.instant_replay.then_some(true),
+                instant_replay: cli.instant_replay,
                 input_overlay: cli.input_overlay,
                 solo_screen_crop: cli.solo_screen_crop,
                 crop_inset_px: cli.crop_inset_px,
@@ -2597,6 +2682,8 @@ impl Knobs {
         };
         if loaded_from_own_profile {
             crate::audio_config::AudioOverrides {
+                volume: self.audio_cli_volume.map(|v| f32::from(v) / 100.0),
+                muted: self.audio_cli_muted,
                 latency_preset: self.audio_cli_latency_preset,
                 ..crate::audio_config::AudioOverrides::default()
             }
@@ -2662,7 +2749,9 @@ impl Knobs {
     }
 
     pub fn quick_launch_allowed(&self) -> bool {
-        self.home_action == HomeAction::QuickLaunch
+        self.quick_launch
+            .unwrap_or(self.home_action == HomeAction::QuickLaunch)
+            && self.home_action != HomeAction::ManageSaves
             && self.is_players_own_game()
             && self.is_attended()
             && self.patch.is_none()
@@ -2721,12 +2810,31 @@ impl Knobs {
     /// This is `main`'s entry point and the ONLY path that touches global
     /// state. Everything downstream takes the `Knobs` it returns.
     pub fn from_process() -> Self {
-        let argv = normalize_rom_argv(normalize_deep_link_argv(std::env::args_os()));
-        let cli = Cli::parse_from(argv);
+        let argv = play_args(normalize_deep_link_argv(std::env::args_os()));
+        let json = argv.iter().any(|arg| arg == "--json");
+        let mut cli = Cli::try_parse_from(argv).unwrap_or_else(|error| {
+            if json && error.use_stderr() {
+                println!("{}", serde_json::json!({"error": error.to_string()}));
+                std::process::exit(2);
+            }
+            error.exit()
+        });
+        if let Some(command) = cli.command.take() {
+            tools::run(command, cli.profile_dir.as_deref(), cli.json);
+        }
+        let export = cli.export_config.take();
+        #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+        if crate::native_program::installed().is_some() && !cli.trial_start && cli.config.is_none()
+        {
+            cli.config = std::env::current_exe()
+                .ok()
+                .map(|exe| exe.with_file_name("fn64.toml"))
+                .filter(|path| path.is_file());
+        }
         #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
         if cli.record_flight.is_some() {
             // Never import, discover or even open a profile before isolation.
-            if cli.config.is_some() {
+            if cli.config.is_some() || export.is_some() {
                 eprintln!("Recording requires the built-in settings. Remove --config.");
                 std::process::exit(2);
             }
@@ -2773,7 +2881,8 @@ impl Knobs {
             .shard_root
             .clone()
             .or_else(|| process_env("FN64_SHARD_ROOT").map(PathBuf::from));
-        let is_read_only = cli.print_config
+        let is_read_only = export.is_some()
+            || cli.print_config
             || cli.print_build_info
             || cli.demo
             || cli.export_app_identity.is_some()
@@ -2811,6 +2920,21 @@ impl Knobs {
             });
         knobs.player_paths = player_paths;
         knobs.config_source_path = source_path;
+        if let Some(url) = &knobs.box_art_index_url {
+            if let Err(error) = art_url(url) {
+                eprintln!("fn64: invalid box-art-index-url: {error}");
+                std::process::exit(2);
+            }
+        }
+        if let Some(path) = export {
+            let result = preferences::export(&knobs)
+                .and_then(|text| std::fs::write(&path, text).map_err(|e| e.to_string()));
+            if let Err(error) = result {
+                eprintln!("fn64: cannot export {}: {error}", path.display());
+                std::process::exit(1);
+            }
+            std::process::exit(0);
+        }
         knobs
     }
 
@@ -3004,6 +3128,21 @@ impl Knobs {
         let mut out = String::new();
         out.push_str("# fn64 configuration. Save as `fn64.toml` next to the shard root, or at\n");
         out.push_str("# `$XDG_CONFIG_HOME/fn64/fn64.toml`. A command-line flag still wins.\n\n");
+        if self.fullscreen {
+            out.push_str("fullscreen = true\n");
+        }
+        if let Some(on) = self.quick_launch {
+            out.push_str(&format!("quick-launch = {on}\n"));
+        }
+        if let Some(on) = self.auto_fetch_box_art {
+            out.push_str(&format!("auto-fetch-box-art = {on}\n"));
+        }
+        if let Some(url) = &self.box_art_index_url {
+            out.push_str(&format!("box-art-index-url = {:?}\n", url));
+        }
+        if self.hd_texture_pack.is_some() {
+            out.push_str(&path_line("hd-texture-pack", &self.hd_texture_pack));
+        }
         out.push_str(&path_line("rom", &self.rom));
         out.push_str(&path_line("patch", &self.patch));
         out.push_str(&path_line("shard-root", &self.shard_root));
@@ -3673,7 +3812,7 @@ mod tests {
     #[test]
     fn zip_positional_argument_survives_relaunch_and_is_replaced_on_switch() {
         let args = ["fn64", "sample.ZIP", "--no-native"].map(std::ffi::OsString::from);
-        let cli = Cli::try_parse_from(normalize_rom_argv(args.to_vec())).unwrap();
+        let cli = Cli::try_parse_from(play_args(args.to_vec())).unwrap();
         assert_eq!(cli.rom, Some(PathBuf::from("sample.ZIP")));
         let next =
             crate::relaunch::build_relaunch_argv(&args, Some(std::path::Path::new("other.zip")));

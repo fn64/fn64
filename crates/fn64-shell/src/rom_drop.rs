@@ -2842,13 +2842,19 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>, launch_error: Option<String>
     }
     let knobs = &scoped;
     let paths = open_profile(knobs);
-    let art_settings = BoxArtSettings::load(&paths).unwrap_or_else(|e| {
+    let mut art_settings = BoxArtSettings::load(&paths).unwrap_or_else(|e| {
         eprintln!("[fn64-shell] invalid cover settings, fetching disabled: {e}");
         BoxArtSettings {
             auto_fetch: false,
             ..Default::default()
         }
     });
+    if let Some(on) = knobs.auto_fetch_box_art {
+        art_settings.auto_fetch = on;
+    }
+    if let Some(url) = &knobs.box_art_index_url {
+        art_settings.manifest_url.clone_from(url);
+    }
     let art = start_art(&paths, art_settings.clone(), &proxy).expect("start cover worker");
     let profile_state = ProfileState::new(&paths, knobs.config_file());
     let onboarding = profile_state.onboarding_state().unwrap_or_default();

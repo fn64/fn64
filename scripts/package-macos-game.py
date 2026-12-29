@@ -88,7 +88,9 @@ def make_icns(png: Path, output: Path, work: Path) -> None:
 def build_app(args: argparse.Namespace) -> Path:
     if args.raw_raster not in RAW_RASTER_MODES:
         raise ValueError(f"unsupported raw raster mode: {args.raw_raster!r}")
-    boot_context = read_boot_context(args.boot_context)
+    if not args.native and not args.boot_context:
+        raise ValueError("--boot-context is required for linked executables")
+    boot_context = None if args.native else read_boot_context(args.boot_context)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output_dir, prefix=".fn64-package-") as temp:
         work = Path(temp).resolve()
@@ -108,20 +110,29 @@ def build_app(args: argparse.Namespace) -> Path:
             if digest != args.expect_shell_sha256:
                 raise ValueError("copied game binary differs from selected shell digest")
         rom_name = None
-        (resources / "boot-context.json").write_bytes(boot_context)
+        if boot_context is not None:
+            (resources / "boot-context.json").write_bytes(boot_context)
+        if args.config:
+            shutil.copyfile(args.config, resources / "fn64.toml")
         export = work / "identity"
         export.mkdir()
         if args.romless:
             if args.rom is not None:
                 raise ValueError("--romless cannot be combined with --rom")
-            subprocess.run([runtime, "--export-app-identity", export], check=True)
+            if not args.native:
+                subprocess.run([runtime, "--export-app-identity", export], check=True)
         else:
             if args.rom is None:
                 raise ValueError("--rom is required unless --romless is specified")
             rom = resources / "rom" / args.rom.name
             shutil.copyfile(args.rom, rom)
             rom_name = rom.name
-            subprocess.run([runtime, "--rom", rom, "--export-app-identity", export], check=True)
+            if not args.native:
+                subprocess.run([runtime, "--rom", rom, "--export-app-identity", export], check=True)
+        if args.native:
+            if not args.identity_dir:
+                raise ValueError("--native needs --identity-dir")
+            export = args.identity_dir
         identity = json.loads((export / "identity.json").read_text(encoding="utf-8"))
         name = identity["bundle_name"]
         title = identity["display_title"]
@@ -161,6 +172,8 @@ def build_app(args: argparse.Namespace) -> Path:
             "LSApplicationCategoryType": "public.app-category.games",
             "NSHighResolutionCapable": True,
         }
+        if args.native:
+            info_plist["FN64Native"] = True
         if args.romless:
             info_plist["FN64Romless"] = True
         else:
@@ -200,7 +213,10 @@ def main() -> None:
         default=None,
         help="run scripts/clean-ip-bundle-audit.py against this reference .z64 before publishing the bundle",
     )
-    parser.add_argument("--boot-context", type=Path, required=True)
+    parser.add_argument("--boot-context", type=Path)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--native", action="store_true")
+    parser.add_argument("--identity-dir", type=Path)
     parser.add_argument("--render", default="wgpu", choices=("wgpu", "reference", "rt64"))
     parser.add_argument(
         "--raw-raster",

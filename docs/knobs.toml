@@ -1249,3 +1249,16 @@ note = "option_env! pinning the ROM path baked into a shell binary at compile ti
 [FN64_SHELL_GAME_SOURCE]
 class = "build-time"
 note = "option_env! pinning the game-source label baked into a shell binary at compile time; set by a packager building a fixed-game shell, never read at runtime."
+
+# CLI options without environment variables.
+[playback]
+preset = "`preset`"
+fullscreen = "`fullscreen`"
+volume = "`[audio] volume` (percent on the CLI, 0.0 to 1.0 in TOML)"
+muted = "`[audio] muted`"
+quick_launch = "`quick-launch`"
+auto_fetch_box_art = "`auto-fetch-box-art`"
+box_art_index_url = "`box-art-index-url`"
+instant_replay = "`[video] instant-replay`"
+solo_screen_crop = "`[video] solo-screen-crop`"
+hd_texture_pack = "`hd-texture-pack`"

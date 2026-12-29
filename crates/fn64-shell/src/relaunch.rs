@@ -283,7 +283,7 @@ pub fn build_unpatched_home_argv(
 /// Relaunch into a ROM from the home window (stripping any stale `--patch`
 /// and passing `--no-patch` so `fn64.toml` `patch` cannot leak onto it).
 fn home_args(player: Option<&str>) -> Vec<OsString> {
-    let args: Vec<_> = std::env::args_os().collect();
+    let args = crate::cli::play_args(std::env::args_os().collect());
     match player {
         Some(id) => with_player_id(&args, id),
         None => args,
@@ -504,7 +504,7 @@ pub fn exec(exe: &Path, rom_override: Option<&Path>) -> io::Error {
 }
 
 fn relaunch_args(exe: &Path, rom_override: Option<&Path>) -> Vec<OsString> {
-    let current_args: Vec<OsString> = std::env::args_os().collect();
+    let current_args = crate::cli::play_args(std::env::args_os().collect());
     let mut argv = build_relaunch_argv(&current_args, rom_override);
     if argv.is_empty() {
         argv.push(exe.as_os_str().to_os_string());

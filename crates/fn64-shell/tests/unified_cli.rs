@@ -1,0 +1,268 @@
+//! Synthetic inputs and a local compiler fixture exercise the installed protocol.
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+
+fn invoke(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_fn64"))
+        .current_dir(root)
+        .args(args)
+        .arg("--profile-dir")
+        .arg(root)
+        .env_remove("ROM")
+        .env_remove("FN64_ROM")
+        .output()
+        .unwrap()
+}
+
+fn report(root: &Path, args: &[&str], ok: bool) -> Value {
+    let out = invoke(root, args);
+    assert_eq!(out.status.success(), ok, "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+}
+
+fn image(tag: u8) -> Vec<u8> {
+    let mut bytes = vec![0; 0x1000];
+    bytes[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    bytes[63] = tag;
+    bytes[32..41].copy_from_slice(b"Synthetic");
+    bytes
+}
+
+#[test]
+fn inspect_normalizes_all_orders_and_reports_invalid_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut sha = None;
+    for (name, width) in [("z64", 1), ("v64", 2), ("n64", 4)] {
+        let mut bytes = image(1);
+        for word in bytes.chunks_exact_mut(width) {
+            word.reverse();
+        }
+        let file = format!("cart.{name}");
+        fs::write(root.join(&file), bytes).unwrap();
+        let row = report(root, &["inspect", &file, "--json"], true);
+        assert_eq!(row["byte_order"], name);
+        assert_eq!(row["size_bytes"], 4096);
+        assert_eq!(row["title"], "Synthetic");
+        assert_eq!(row["sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(&row["sha256"], sha.get_or_insert(row["sha256"].clone()));
+    }
+    assert!(report(root, &["inspect", "missing", "--json"], false)["error"].is_string());
+}
+
+#[test]
+fn doctor_is_offline_and_cache_pruning_preserves_player_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sha = "a".repeat(64);
+    let old = "b".repeat(40);
+    let engine = root.join("aot-engine").join(&old);
+    let game = root.join("aot-cache").join(&sha);
+    let states = root.join("states").join(&sha);
+    for path in [
+        &game,
+        &states,
+        &engine,
+        &root.join("saves"),
+        &root.join("roms"),
+    ] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let player = [
+        root.join("saves/save.sav"),
+        root.join("roms/cart.z64"),
+        states.join("slot-1.state"),
+        engine.join("cart.v64"),
+        game.join("save.eep"),
+    ];
+    for path in &player {
+        fs::write(path, b"keep").unwrap();
+    }
+    fs::write(
+        engine.join("engine.json"),
+        json!({"revision":old}).to_string(),
+    )
+    .unwrap();
+    let generated = [
+        game.join(format!("fn64-{sha}")),
+        states.join("quick-launch.state"),
+        engine.join("fn64-discover"),
+    ];
+    for path in &generated {
+        fs::write(path, b"cache").unwrap();
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("saves"), root.join("states").join("c".repeat(64)))
+            .unwrap();
+        fs::write(root.join("saves/quick-launch.state"), b"save").unwrap();
+    }
+    let health = report(root, &["doctor", "--json"], true);
+    assert_eq!(health["relay"], "skipped");
+    assert_eq!(health["binary_sha256"].as_str().unwrap().len(), 64);
+    let cache = report(root, &["cache", "list", "--json"], true);
+    assert_eq!(cache["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(cache["bytes"], health["cache_bytes"]);
+    report(root, &["cache", "clean", "--dry-run", "--json"], true);
+    for path in &generated {
+        assert!(path.exists());
+    }
+    #[cfg(feature = "runtime-rom")]
+    {
+        report(root, &["cache", "clean", "--keep-current", "--json"], true);
+        assert!(generated[0].exists() && generated[1].exists());
+        assert!(!generated[2].exists());
+        report(root, &["cache", "clean", "--json"], true);
+        assert!(!generated[0].exists() && !generated[1].exists());
+    }
+    #[cfg(unix)]
+    assert!(root.join("saves/quick-launch.state").exists());
+    for path in &player {
+        assert_eq!(fs::read(path).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn play_exports_portable_defaults_and_shell_scripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let out = invoke(
+        root,
+        &[
+            "play",
+            "sample.z64",
+            "--preset",
+            "hd-widescreen",
+            "--fullscreen",
+            "--render-scale",
+            "2x",
+            "--volume",
+            "70",
+            "--export-config",
+            "defaults.toml",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let out = invoke(root, &["--config", "defaults.toml", "--print-config"]);
+    assert!(out.status.success(), "{out:?}");
+    let config: toml::Table = toml::from_str(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+    assert_eq!(config["video"]["render-scale"].as_str(), Some("2x"));
+    assert_eq!(config["audio"]["volume"].as_float(), Some(0.7));
+    assert!(!config.contains_key("rom"));
+    for shell in ["bash", "fish", "powershell", "zsh"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_fn64"))
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let script = String::from_utf8(out.stdout).unwrap();
+        assert!(script.contains("recompile") && script.contains("--resume"));
+    }
+}
+
+#[cfg(all(unix, feature = "runtime-rom"))]
+#[test]
+fn batch_deduplicates_recovers_and_only_resumes_verified_outputs() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let rev = env!("FN64_BUILD_SHA");
+    let engine = root.join("aot-engine").join(rev);
+    fs::create_dir_all(&engine).unwrap();
+    fs::write(
+        engine.join("engine.json"),
+        json!({"revision":rev,"toolchain_bin":engine}).to_string(),
+    )
+    .unwrap();
+    fs::write(engine.join("rustc"), "").unwrap();
+    fs::write(engine.join("shell.jsonl"), "").unwrap();
+    let compiler = engine.join("fn64-discover");
+    let script = r#"#!/bin/sh
+set -eu
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --out) out=$2 ;;
+        --rom) rom=$2 ;;
+    esac
+    shift
+done
+sha=$(shasum -a 256 "$rom" | cut -d' ' -f1)
+echo "$FN64_RECOMPILE_JOBS" >> calls
+printf 'executable' > "$out"
+printf '{"schema":"fn64.aot-probe.build.v1","status":"built","rom_sha256":"%s","fn64_sha":"%s","profile":"play-native","overlay_policy":"native","timing_revision":"CLOCK","dirty":"false","build_secs":1.0,"functions":12,"native_words":3,"staged_words":4}\n' "$sha" "$(basename "$PWD")"
+"#;
+    fs::write(
+        &compiler,
+        script.replace("CLOCK", fn64_boot_harness::field_replay::TIMING_REVISION),
+    )
+    .unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(root.join("games/nested")).unwrap();
+    fs::write(root.join("games/bad.n64"), "invalid").unwrap();
+    let mut bytes = image(1);
+    fs::write(root.join("games/first.z64"), &bytes).unwrap();
+    for pair in bytes.chunks_exact_mut(2) {
+        pair.reverse();
+    }
+    fs::write(root.join("games/nested/second.V64"), bytes).unwrap();
+    fs::write(root.join("games/third.z64"), image(2)).unwrap();
+    let args = [
+        "recompile",
+        "games",
+        "--out",
+        "build",
+        "--resume",
+        "--recursive",
+        "--jobs",
+        "3",
+        "--json",
+    ];
+    let first = report(root, &args, false);
+    assert_eq!(first["failed"], 1, "{first}");
+    assert_eq!(first["duplicates"], 1);
+    assert_eq!(first["built"], 2);
+    assert_eq!(first["results"][1]["native_percent"], 75.0);
+    assert_eq!(first["results"][1]["functions"], 12);
+    fs::remove_file(root.join("games/bad.n64")).unwrap();
+    assert_eq!(report(root, &args, true)["resumed"], 2);
+    let binary = first["results"][1]["output"].as_str().unwrap();
+    fs::write(binary, "corrupt").unwrap();
+    let repaired = report(root, &args, true);
+    assert_eq!(repaired["built"], 1);
+    assert_eq!(repaired["resumed"], 1);
+    assert_eq!(
+        fs::read_to_string(engine.join("calls")).unwrap(),
+        "3\n3\n3\n"
+    );
+    let into = report(
+        root,
+        &["recompile", "games/first.z64", "--into-app-cache", "--json"],
+        true,
+    );
+    assert_eq!(into["built"], 1);
+    assert_eq!(
+        report(root, &["inspect", "games/first.z64", "--json"], true)["cached_aot"],
+        "awaiting trial"
+    );
+    let package = report(
+        root,
+        &[
+            "pack",
+            binary,
+            "--target",
+            "linux",
+            "--romless",
+            "--preset",
+            "crt-purist",
+            "--json",
+        ],
+        true,
+    );
+    let out = Path::new(package["output"].as_str().unwrap());
+    assert!(out.join("share/fn64.toml").is_file());
+    assert!(!out.join("share/rom").exists());
+}

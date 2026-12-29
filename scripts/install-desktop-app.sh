@@ -49,6 +49,10 @@ PY
   mv "$engine/engine.json.tmp" "$engine/engine.json"
 fi
 
+mkdir -p "$engine/scripts" "$engine/crates/fn64-ui/assets/fonts/LICENSES"
+install -m 644 scripts/{fn64-pack.py,package-macos-game.py,macos-game-launcher.m,clean-ip-bundle-audit.py,rom-content-audit-search.py} "$engine/scripts/"
+install -m 644 crates/fn64-ui/assets/fonts/LICENSES/OFL-*.txt "$engine/crates/fn64-ui/assets/fonts/LICENSES/"
+
 target=${CARGO_TARGET_DIR:-$PWD/target}
 RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Ctarget-cpu=native" FN64_BUILD_SHA=$revision \
   FN64_AOT_CACHE_REVISION=$revision CARGO_TARGET_DIR="$target/desktop-app" \

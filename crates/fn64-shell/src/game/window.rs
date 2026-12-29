@@ -476,6 +476,7 @@ pub(super) struct WindowApp {
     staged_visualizer_state: Option<ControllerVisualizerState>,
     save_chip: String,
     save_states: SaveStateBoard,
+    pub(super) fullscreen: bool,
     pub(super) manage_saves: bool,
     input_seen: bool,
     overwrite: OverwriteConfirmation,
@@ -726,6 +727,7 @@ impl WindowApp {
             staged_visualizer_state: None,
             save_chip: ready.save_chip,
             save_states: ready.save_states,
+            fullscreen: false,
             manage_saves: false,
             input_seen: false,
             overwrite: OverwriteConfirmation::default(),
@@ -2926,6 +2928,10 @@ impl WindowApp {
             (width, height)
         };
         let attrs = Window::default_attributes()
+            .with_fullscreen(
+                self.fullscreen
+                    .then_some(winit::window::Fullscreen::Borderless(None)),
+            )
             .with_title(self.title.clone())
             .with_window_icon(Some(crate::app_identity::window_icon_from_rgba(
                 &self.icon_rgba,

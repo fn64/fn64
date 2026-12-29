@@ -586,6 +586,23 @@ fn run_unlinked() {
         }
     }
     #[cfg(fn64_runtime_rom)]
+    if knobs.standalone {
+        let Some(sha) = native_program::installed() else {
+            eprintln!("fn64: standalone launch requires a native executable");
+            std::process::exit(2);
+        };
+        let paths = knobs.profile_paths();
+        let rom = knobs
+            .rom
+            .take()
+            .unwrap_or_else(|| fn64_rom_intake::cached_rom_path(paths.roms_dir(), &sha));
+        if aot_manager::rom_sha256(&rom).as_ref() != Ok(&sha) {
+            game::run_linker_or_exit(rom_linker::Target::Native(sha), paths.roms_dir());
+        }
+        knobs.rom = Some(rom);
+        knobs.players_game = true;
+    }
+    #[cfg(fn64_runtime_rom)]
     if let Some(rom) = enter_native_build(&mut knobs) {
         rom_drop::run(&knobs, Some(rom), None);
     }
@@ -2422,6 +2439,13 @@ mod game {
                                             } else {
                                                 knobs.debug.hd_textures
                                             };
+                                            if let Some(path) = knobs
+                                                .hd_texture_pack
+                                                .as_ref()
+                                                .filter(|_| !mod_profile_pinned)
+                                            {
+                                                tex_cfg.override_dir.clone_from(path);
+                                            }
                                             tex_cfg.dump_enabled = knobs.debug.dump_textures;
                                             match control.configure_texture_pack(tex_cfg) {
                                                 Ok(indexed) if indexed > 0 => {
@@ -6214,11 +6238,11 @@ mod game {
         }
     }
 
-    fn run_linker_or_exit(
-        manifest: &'static fn64_boot_harness::TitleManifest,
+    pub(super) fn run_linker_or_exit(
+        target: crate::rom_linker::Target,
         roms_dir: &std::path::Path,
     ) -> ! {
-        match crate::rom_linker::run_preboot_linker(manifest, roms_dir) {
+        match crate::rom_linker::run_preboot_linker(target, roms_dir) {
             crate::rom_linker::LinkerOutcome::Linked(cached_path) => {
                 let err = crate::relaunch::relaunch_process(Some(&cached_path));
                 eprintln!(
@@ -6420,12 +6444,18 @@ mod game {
                         );
                         effective_knobs.rom = Some(cached);
                     }
-                    Ok(None) => run_linker_or_exit(manifest, profile_paths.roms_dir()),
+                    Ok(None) => run_linker_or_exit(
+                        crate::rom_linker::Target::Linked(manifest),
+                        profile_paths.roms_dir(),
+                    ),
                     Err(err) => {
                         eprintln!(
                             "[fn64-shell] cached ROM integrity check failed ({err}); opening ROM linker"
                         );
-                        run_linker_or_exit(manifest, profile_paths.roms_dir());
+                        run_linker_or_exit(
+                            crate::rom_linker::Target::Linked(manifest),
+                            profile_paths.roms_dir(),
+                        );
                     }
                 }
             }
@@ -6498,6 +6528,7 @@ mod game {
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             checked_pads,
         );
+        app.fullscreen = effective_knobs.fullscreen;
         app.manage_saves = effective_knobs.home_action == crate::cli::HomeAction::ManageSaves;
         #[cfg(not(fn64_game_linked))]
         if let Some(rom) = effective_knobs.rom.as_ref().filter(|_| {
