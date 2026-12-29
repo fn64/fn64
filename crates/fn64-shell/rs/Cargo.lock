@@ -1009,6 +1009,7 @@ dependencies = [
 name = "fn64-net"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "clap",
  "fn64-relay-local",
  "fn64-runtime",
@@ -1192,6 +1193,7 @@ version = "0.0.0"
 dependencies = [
  "egui",
  "egui-wgpu",
+ "serde",
  "sha2",
  "wgpu",
  "winit",

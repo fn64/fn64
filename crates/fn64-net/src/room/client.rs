@@ -574,6 +574,10 @@ struct Supervisor {
     view_due: Option<Instant>,
 }
 
+fn accepts_voice(service: &RoomService, from: MemberId) -> bool {
+    service.roster().member(from).is_some_and(|member| !member.chat_muted)
+}
+
 impl Supervisor {
     fn voice_active(&self) -> bool {
         !matches!(self.voice_view.mode, VoiceMode::Muted)
@@ -790,7 +794,7 @@ impl Supervisor {
             }
             Ok(CryptoEvent::Plaintext(plain)) => match RoomMessage::decode(&plain) {
                 Ok(RoomMessage::Voice(frame)) => {
-                    if self.service.roster().member(from).is_some() {
+                    if accepts_voice(&self.service, from) {
                         self.voice.receive_frame(from, frame);
                     }
                     false
@@ -1156,6 +1160,34 @@ mod tests {
                 "timed out waiting for {label}; last={view:?}"
             );
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn host_mute_filters_voice_only_for_the_muted_member() {
+        use super::super::message::ControlMessage;
+
+        let now = Instant::now();
+        let mut room = RoomService::new(MemberId::HOST, None, String::new(), String::new(), now);
+        let guest = MemberId(1);
+        let other = MemberId(2);
+        assert!(!accepts_voice(&room, guest));
+        for id in [guest, other] {
+            room.peer_joined(id, now);
+            room.receive(
+                id,
+                RoomMessage::Control(ControlMessage::Hello {
+                    protocol: ROOM_PROTOCOL_VERSION,
+                    name: MemberName::new(&format!("Peer {}", id.0)).unwrap(),
+                }),
+                now,
+            );
+            assert!(accepts_voice(&room, id));
+        }
+        for muted in [true, false] {
+            room.command(RoomCommand::SetPeerChatMuted { member: guest, muted }, now);
+            assert_eq!(accepts_voice(&room, guest), !muted);
+            assert!(accepts_voice(&room, other));
         }
     }
 

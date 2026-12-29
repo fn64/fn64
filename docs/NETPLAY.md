@@ -622,9 +622,9 @@ Seats are fixed from the proposal of a match to its end.
 
 Room protocol version is `ROOM_PROTOCOL_VERSION = 3`. Hosts also enforce room moderation:
 
-- **Mute chat (`RoomCommand::SetPeerChatMuted`):** Host toggles `MemberView.chat_muted` (also
+- **Mute chat and voice (`RoomCommand::SetPeerChatMuted`):** Host toggles `MemberView.chat_muted` (also
   exported as `PeerView`) in the authoritative `Roster`. Muted guests are blocked from sending chat
-  locally, and every peer drops incoming chat frames from a muted sender fail-closed.
+  locally, and every peer drops incoming chat and voice frames from a muted sender.
 - **Kick (`RoomCommand::KickPeer`):** Host sends a host-authenticated `0xF6 0x05` control frame to
   the relay. The relay notifies the target (`0xF6 0x07 0x01`), closes its WebSocket with `4001`
   (`kicked_by_host`), immediately tombstones the socket so late frames are dropped, frees the seat,
@@ -798,7 +798,7 @@ The lobby and the in-game **Tab** drawer provide mute, deafen, push-to-talk, ope
 and per-peer audio controls. In the lobby or the quick drawer’s Online Room view, focus
 PTT and hold the controller’s confirm button to talk. Releasing the button or moving focus
 off PTT stops transmission in push-to-talk mode. The supervisor drops voice until the room key is established
-and passes only authenticated roster members’ voice frames to the mixer.
+and passes voice frames to the mixer only for authenticated roster members who are not host-muted.
 
 Rooms include optional voice chat routed through the existing room WebSocket (`KIND_VOICE_FRAME = 4`)
 with zero external voice servers, zero peer-IP exposure, and no relay wire-format change
