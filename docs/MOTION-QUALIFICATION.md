@@ -89,6 +89,29 @@ fn64's Presentation-only 120 Hz guarded 3D transform interpolation
     raw-evidence recomputation verifier (`verify`), and tamper/negative-control
     unit tests.
 
+### Diagnostic slot accounting
+
+The planner keeps the first timestamp of each distinct scene. The renderer
+refreshes endpoint and overlay data on repeated VI fields. The controller uses
+the planner timestamps for the pair duration so a repeated scanout cannot
+shorten a two- or three-field interval to one field.
+
+The offscreen driver processes deadlines in `(field_start, next_field_start]`
+before replacing the pair. A rounded host deadline within one nanosecond of
+the guest endpoint samples that endpoint exactly. Later slots still hold.
+The driver measures worker waits through retirement,
+including work submitted one slot ahead, and carries the wait only for the
+same slot key. Ordinary snaps have their own counter. The worker counts
+`unretired_reuses` when it starts another job with retirement still outstanding.
+The measured waits include host overhead and cached endpoint shortcuts.
+They cannot establish visible cadence or replace correlated GPU timestamps.
+
+The host probe requires an Aqua session and an online physical display with
+a qualifying refresh rate. A four-field `SSH_CONNECTION` with two loopback
+addresses and two zero ports is a local marker. Other values, including
+ordinary loopback SSH logins, fail closed. Without the trace the diagnostic
+still exits `3` even when the host and slot checks succeed.
+
 ## Authoritative Slice 1 Threshold Policy
 
 | Metric | Automated Acceptance Rule |

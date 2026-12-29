@@ -100,6 +100,9 @@ struct Slots {
     pending_motion: Option<MotionJob>,
     running: Option<(Epoch, PresentedPostViField)>,
     running_motion: Option<(Epoch, MotionSlotKey)>,
+    // Publication clears running before the GPU fence returns. An idle waiter
+    // waking on publication must still see the outstanding submission.
+    retiring: bool,
     ready: VecDeque<(Epoch, PresentedPostViField)>,
     ready_motion: Option<(Epoch, MotionSlotKey, Result<Arc<GpuComposedImage>, MotionRenderRefusal>)>,
     latest_motion_samples: Vec<Arc<HleViewSample>>,
@@ -117,6 +120,7 @@ pub(super) struct Shared {
     motion_epoch: AtomicU64,
     pub(super) finished_images: AtomicU64,
     pub(super) ready_overwrites: AtomicU64,
+    pub(super) unretired_reuses: AtomicU64,
     closed: AtomicBool,
     worker_started: AtomicBool,
     slots: Mutex<Slots>,
@@ -322,35 +326,20 @@ impl Shared {
     /// and motion jobs have finished (used by qualification harnesses so real
     /// GPU worker completions are observed without polling loops).
     pub(crate) fn wait_until_worker_idle(&self, timeout: Duration) -> bool {
-        let start = Instant::now();
-        let Ok(mut slots) = self.slots.lock() else {
+        let Ok(slots) = self.slots.lock() else {
             return false;
         };
-        loop {
-            if self.closed.load(Ordering::Acquire) {
-                return false;
-            }
-            if slots.pending.is_none()
-                && slots.running.is_none()
-                && slots.pending_motion.is_none()
-                && slots.running_motion.is_none()
-            {
-                return true;
-            }
-            let Some(left) = timeout.checked_sub(start.elapsed()) else {
-                return false;
-            };
-            let Ok((next, timed)) = self.changed.wait_timeout(slots, left) else {
-                return false;
-            };
-            slots = next;
-            if timed.timed_out() {
-                return slots.pending.is_none()
-                    && slots.running.is_none()
-                    && slots.pending_motion.is_none()
-                    && slots.running_motion.is_none();
-            }
-        }
+        let Ok((_slots, timed)) = self.changed.wait_timeout_while(slots, timeout, |slots| {
+            !self.closed.load(Ordering::Acquire)
+                && (slots.pending.is_some()
+                    || slots.running.is_some()
+                    || slots.pending_motion.is_some()
+                    || slots.running_motion.is_some()
+                    || slots.retiring)
+        }) else {
+            return false;
+        };
+        !timed.timed_out() && !self.closed.load(Ordering::Acquire)
     }
 
     /// Bounded diagnostic wait for one exact motion slot (tests & diagnostics).
@@ -684,6 +673,9 @@ impl Shared {
             // Ordinary delivery ALWAYS takes priority over optional motion slots.
             let next_task = {
                 let mut slots = self.slots.lock().unwrap();
+                if slots.retiring && (slots.pending.is_some() || slots.pending_motion.is_some()) {
+                    self.unretired_reuses.fetch_add(1, Ordering::Relaxed);
+                }
                 if let Some(job) = slots.pending.take() {
                     slots.running = Some((job.epoch, job.native.share_native_field()));
                     Some(WorkerTask::Ordinary(job))
@@ -717,6 +709,7 @@ impl Shared {
                         .is_some_and(|field| field.presentation_geometry().is_err());
                     let mut slots = self.slots.lock().unwrap();
                     slots.running.take();
+                    slots.retiring = submission.as_ref().is_some_and(Option::is_some);
                     let result = result.filter(|_| {
                         self.epoch() == epoch && !self.closed.load(Ordering::Acquire)
                     });
@@ -774,6 +767,7 @@ impl Shared {
                         .unzip();
                     let mut slots = self.slots.lock().unwrap();
                     slots.running_motion.take();
+                    slots.retiring = submission.as_ref().is_some_and(Option::is_some);
                     let fresh = self.epoch() == epoch
                         && self.scene_epoch() == slot_key.epoch
                         && !self.closed.load(Ordering::Acquire);
@@ -816,10 +810,13 @@ impl Shared {
                 if let Err(error) = retire(submission) {
                     // A timeout leaves GPU work outstanding. This control
                     // stays closed so a replacement cannot submit over it.
+                    self.close();
                     self.record_fallback(PresentationFallbackDiagnostic::GpuRenderFailed);
                     eprintln!("[fn64-render-wgpu] presentation submission failed: {error}");
                     break;
                 }
+                self.slots.lock().unwrap().retiring = false;
+                self.changed.notify_all();
                 if let Some(started) = waiting {
                     trace::record(
                         Kind::Retired,
@@ -933,6 +930,23 @@ mod tests {
     }
 
     #[test]
+    fn unretired_reuse_counter_detects_dispatch_with_an_outstanding_fence() {
+        let control = PresentationGeometryControl::default();
+        let state = &control.0;
+        state.submit(job(state, &native())).unwrap();
+        // Inject the invalid ordering without touching GPU resources.
+        state.slots.lock().unwrap().retiring = true;
+        Arc::clone(state).run(
+            |work| {
+                state.close();
+                (work.native, None::<()>)
+            },
+            |()| unreachable!(),
+        );
+        assert_eq!(control.unretired_reuses(), 1);
+    }
+
+    #[test]
     fn submitted_field_is_available_while_gpu_wait_coalesces_pending_work() {
         let control = PresentationGeometryControl::default();
         control.set_scale(Some(PresentationGeometryScale::X4));
@@ -962,6 +976,7 @@ mod tests {
             .take_within(Some(&first), timeout)
             .unwrap()
             .same_native_field(&first));
+        assert!(!control.wait_until_worker_idle(Duration::ZERO));
         let second = native_at(2);
         state.submit(job(state, &second)).unwrap();
         assert!(state
@@ -970,6 +985,8 @@ mod tests {
         state.submit(job(state, &native_at(3))).unwrap();
         release.send(()).unwrap();
         assert_eq!(observed.recv_timeout(timeout).unwrap(), 3);
+        assert!(control.wait_until_worker_idle(timeout));
+        assert_eq!(control.unretired_reuses(), 0);
         state.close();
     }
 

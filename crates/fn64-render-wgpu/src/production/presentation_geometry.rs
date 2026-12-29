@@ -892,7 +892,13 @@ impl PresentationGeometryControl {
         self.0.take_motion_slot(slot_key)
     }
 
-    /// Bounded non-consuming wait until queued and running worker jobs finish
+    /// Jobs started while a previous submission still awaited retirement.
+    #[doc(hidden)]
+    pub fn unretired_reuses(&self) -> u64 {
+        self.0.unretired_reuses.load(Ordering::Relaxed)
+    }
+
+    /// Bounded non-consuming wait until queued and running jobs finish GPU retirement
     /// (qualification and test synchronization only; never call on live window ticks).
     #[doc(hidden)]
     pub fn wait_until_worker_idle(&self, timeout: std::time::Duration) -> bool {

@@ -31,7 +31,7 @@ use fn64_render_wgpu::interpolation::{
     TransformFactorization, TriangleWinding, Vec4, ViStandard, ViSwapCount, ViewId, ViewportBounds,
 };
 use fn64_render_wgpu::{
-    ImageFormat, PixelSize, PresentationComposeMode, PresentationGeometryScale, PresentationMsaa,
+    ImageFormat, MotionSlotKey, PixelSize, PresentationComposeMode, PresentationGeometryScale, PresentationMsaa,
     WgpuBackend,
 };
 use fn64_runtime::multiplayer::wire::{
@@ -77,7 +77,7 @@ pub struct QualifyMotionArgs {
     pub samples: u32,
     pub hz: u32,
     pub runs: u32,
-    /// Passed from `cli.rs` (`SSH_CONNECTION` present) so this module never
+    /// Passed from `cli.rs` after parsing the connection marker so this module never
     /// touches process environment variables directly.
     pub ssh_session: bool,
 }
@@ -850,7 +850,8 @@ struct RealHleGuestRun {
     motion_deadlines_armed: u64,
     motion_samples_observed: u64,
     callback_timeouts: u64,
-    unretired_reuses: u64,
+    pending_slot_wait: Option<(MotionSlotKey, u64)>,
+    ordinary_snaps: u64,
     budget_overruns: u64,
     guest_drift_exceeded: bool,
     slot_gpu_intervals: BTreeMap<u64, (u64, u64, bool)>,
@@ -924,7 +925,8 @@ impl RealHleGuestRun {
             motion_deadlines_armed: 0,
             motion_samples_observed: 0,
             callback_timeouts: 0,
-            unretired_reuses: 0,
+            pending_slot_wait: None,
+            ordinary_snaps: 0,
             budget_overruns: 0,
             guest_drift_exceeded: false,
             slot_gpu_intervals: BTreeMap::new(),
@@ -1067,47 +1069,48 @@ impl RealHleGuestRun {
             GuestFramePresentAction::DeferCurrentForMonotonicInterpolation
         ) && !induce_backlog
         {
-            // Drive real 120 Hz deadline polls -> real `submit_motion_slot` ->
-            // real GPU worker completion -> real `MotionDeadlineAction` outcome
-            // (never injecting synthetic `note_subframe_present_outcome`!).
             let next_field_now = self.base_instant
                 + Duration::from_nanos(((field + 1) * 1_000_000_000) / vi_hz.max(1));
-            // Kick off or collect any slot due at `field_now` without dropping its outcome.
-            match self
-                .controller
-                .poll_deadline(field_now, &control, &self.video_cfg)
-            {
-                MotionDeadlineAction::PresentResident { image, alpha } => {
-                    let _ = image.texture().size();
-                    self.controller
-                        .note_subframe_present_outcome(alpha, true, Some(&control));
-                    if alpha.is_interior() {
-                        self.motion_interior_evaluations += 1;
-                    } else {
-                        self.motion_endpoint_evaluations += 1;
+            // Each VI owns (field_now, next_field_now]. Drain a coincident
+            // endpoint before on_guest_frame can replace the in-flight pair.
+            let mut last_poll = None;
+            loop {
+                let slot = self.controller.in_flight_slot();
+                let (now, slot_wait) = if last_poll.is_none() && slot.is_none() {
+                    // Prime a newly accepted pair before its first deadline.
+                    (field_now, None)
+                } else {
+                    let Some(dl) = self.controller.next_deadline() else {
+                        break;
+                    };
+                    assert!(last_poll.is_none_or(|last| dl > last), "stalled motion deadline");
+                    // Measure pre-submitted work before the next ordinary VI absorbs
+                    // its wait. A new pair can reuse a snap deadline, but not its key.
+                    let wait = slot.map(|key| {
+                        if let Some((previous, wait)) = self.pending_slot_wait.take() {
+                            if previous == key {
+                                return wait;
+                            }
+                        }
+                        let start = Instant::now();
+                        if !control.wait_until_worker_idle(Duration::from_millis(250)) {
+                            self.callback_timeouts += 1;
+                        }
+                        start.elapsed().as_nanos() as u64
+                    });
+                    if dl > next_field_now {
+                        self.pending_slot_wait = slot.zip(wait);
+                        break;
                     }
-                }
-                MotionDeadlineAction::HoldOneSlot | MotionDeadlineAction::None => {}
-                MotionDeadlineAction::SnapToOrdinary => {
-                    self.unretired_reuses += 1;
-                }
-            }
-            let mut probes = 0u32;
-            while let Some(dl) = self.controller.next_deadline() {
-                if dl >= next_field_now || probes >= 8 {
-                    break;
-                }
-                let t_slot = Instant::now();
-                let worker_done = control.wait_until_worker_idle(Duration::from_millis(250));
-                let elapsed_ns = t_slot.elapsed().as_nanos() as u64;
-                if !worker_done {
-                    self.callback_timeouts += 1;
-                }
-                self.motion_deadlines_armed += 1;
-                match self.controller.poll_deadline(dl, &control, &self.video_cfg) {
+                    self.motion_deadlines_armed += 1;
+                    (dl.max(field_now), wait)
+                };
+                last_poll = Some(now);
+                match self.controller.poll_deadline(now, &control, &self.video_cfg) {
                     MotionDeadlineAction::PresentResident { image, alpha } => {
                         let _ = image.texture().size();
-                        if elapsed_ns > 8_300_000 {
+                        let elapsed_ns = slot_wait.expect("resident slot without a measured wait");
+                        if elapsed_ns >= 8_300_000 {
                             self.budget_overruns += 1;
                         }
                         self.controller.note_subframe_present_outcome(
@@ -1127,16 +1130,15 @@ impl RealHleGuestRun {
                             (elapsed_ns, elapsed_ns, alpha.is_interior()),
                         );
                     }
-                    MotionDeadlineAction::HoldOneSlot => {}
                     MotionDeadlineAction::SnapToOrdinary => {
-                        self.unretired_reuses += 1;
+                        self.ordinary_snaps += 1;
                         break;
                     }
-                    MotionDeadlineAction::None => break,
+                    MotionDeadlineAction::HoldOneSlot | MotionDeadlineAction::None => {}
                 }
-                probes += 1;
             }
         } else if induce_backlog {
+            self.pending_slot_wait = None;
             // Simulate worker backlog by advancing past deadline without waiting for ready slot.
             if let Some(dl) = self.controller.next_deadline() {
                 let _ = self.controller.poll_deadline(
@@ -2002,10 +2004,8 @@ fn run_isolation(args: &QualifyMotionArgs) -> i32 {
     if all_passed { 0 } else { 1 }
 }
 
-/// Parse maximum display refresh rate (Hz) from `system_profiler SPDisplaysDataType -json`
-/// output, handling floating-point macOS ProMotion strings such as
-/// `"3456 x 2234 Retina @ 120.00Hz"` as well as `"120Hz"`, `"120 Hz"`, and `"ProMotion"`.
-pub(crate) fn parse_display_refresh_hz(profiler_json: &str) -> (Option<f64>, String) {
+#[cfg(any(test, target_os = "macos"))]
+fn parse_display_refresh_hz(profiler_json: &str) -> Option<f64> {
     let mut max_hz: Option<f64> = None;
     let bytes = profiler_json.as_bytes();
     let mut i = 0usize;
@@ -2035,12 +2035,42 @@ pub(crate) fn parse_display_refresh_hz(profiler_json: &str) -> (Option<f64>, Str
     if max_hz.is_none() && profiler_json.contains("ProMotion") {
         max_hz = Some(120.0);
     }
-    if let Some(hz) = max_hz {
-        (Some(hz), format!("Detected display refresh {hz:.2} Hz"))
-    } else if profiler_json.contains("spdisplays_ndrvs") {
-        (Some(60.0), "Non-120 Hz display detected".to_owned())
+    max_hz
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn active_display_refresh(profiler_json: &str) -> Option<f64> {
+    let report: serde_json::Value = serde_json::from_str(profiler_json).ok()?;
+    report["SPDisplaysDataType"]
+        .as_array()?
+        .iter()
+        .filter_map(|gpu| gpu["spdisplays_ndrvs"].as_array())
+        .flatten()
+        .filter(|display| {
+            display["spdisplays_online"] == "spdisplays_yes"
+                && matches!(
+                    display["spdisplays_connection_type"].as_str(),
+                    Some(
+                        "spdisplays_internal"
+                            | "spdisplays_displayport"
+                            | "spdisplays_hdmi"
+                            | "spdisplays_thunderbolt"
+                            | "spdisplays_dvi"
+                    )
+                )
+        })
+        .filter_map(|display| parse_display_refresh_hz(display["_spdisplays_resolution"].as_str()?))
+        .max_by(f64::total_cmp)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn session_rejection(ssh_session: bool, manager: Option<&str>) -> Option<&'static str> {
+    if ssh_session {
+        Some("headless_ssh_session_no_visible_display")
+    } else if manager != Some("Aqua") {
+        Some("no_verified_aqua_session")
     } else {
-        (None, "Headless / no active display".to_owned())
+        None
     }
 }
 
@@ -2055,7 +2085,10 @@ fn probe_live_metal_environment(
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
 
-    let mut observed_refresh_hz: Option<f64> = None;
+    #[cfg(not(target_os = "macos"))]
+    let observed_refresh_hz: Option<f64> = None;
+    #[cfg(target_os = "macos")]
+    let observed_refresh_hz;
     let mut display_summary = String::from("none");
     let mut chip = String::from(arch);
 
@@ -2074,19 +2107,23 @@ fn probe_live_metal_environment(
                 chip = s;
             }
         }
-        if let Ok(out) = std::process::Command::new("system_profiler")
+        observed_refresh_hz = std::process::Command::new("/usr/sbin/system_profiler")
             .args(["SPDisplaysDataType", "-json"])
             .output()
-        {
-            if let Ok(text) = String::from_utf8(out.stdout) {
-                let (hz, summary) = parse_display_refresh_hz(&text);
-                observed_refresh_hz = hz;
-                display_summary = summary;
-            }
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| active_display_refresh(std::str::from_utf8(&out.stdout).ok()?));
+        if let Some(hz) = observed_refresh_hz {
+            display_summary = format!("Detected display refresh {hz:.2} Hz");
         }
-        // Check whether a live Aqua GUI session is attached (SSH sessions are headless).
-        if ssh_session {
-            reasons.push("headless_ssh_session_no_visible_display".to_owned());
+        let manager = std::process::Command::new("/bin/launchctl")
+            .arg("managername")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok());
+        if let Some(reason) = session_rejection(ssh_session, manager.as_deref().map(str::trim)) {
+            reasons.push(reason.to_owned());
         }
     }
 
@@ -2192,7 +2229,8 @@ fn run_metal(args: &QualifyMotionArgs) -> i32 {
                 "source_rate_hz": rate_hz,
                 "scheduled_slots": runner.motion_deadlines_armed,
                 "callback_timeouts": runner.callback_timeouts,
-                "unretired_reuses": runner.unretired_reuses,
+                "unretired_reuses": runner.backend.presentation_geometry_control().unretired_reuses(),
+                "ordinary_snaps": runner.ordinary_snaps,
                 "budget_overruns": runner.budget_overruns,
                 "guest_drift_exceeded": runner.guest_drift_exceeded,
                 "elapsed_ms": elapsed_ms,
@@ -2265,18 +2303,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_display_refresh_hz_detects_mbp_promotion_and_rejects_60hz_and_headless() {
-        let mbp = r#"{"SPDisplaysDataType":[{"spdisplays_ndrvs":[{"_spdisplays_resolution":"3456 x 2234 Retina @ 120.00Hz"}]}]}"#;
-        let (hz, _) = parse_display_refresh_hz(mbp);
-        assert_eq!(hz, Some(120.0));
+    fn parse_display_refresh_hz_handles_fractional_and_spaced_modes() {
+        assert_eq!(
+            parse_display_refresh_hz("1920 x 1080 @ 120.00Hz"),
+            Some(120.0)
+        );
+        assert_eq!(parse_display_refresh_hz("1920 x 1080 @ 60 Hz"), Some(60.0));
+        assert_eq!(parse_display_refresh_hz("1920 x 1080"), None);
+    }
 
-        let hz60 = r#"{"SPDisplaysDataType":[{"spdisplays_ndrvs":[{"_spdisplays_resolution":"1920 x 1080 @ 60.00Hz"}]}]}"#;
-        let (hz, _) = parse_display_refresh_hz(hz60);
-        assert_eq!(hz, Some(60.0));
-
-        let headless = r#"{"SPDisplaysDataType":[]}"#;
-        let (hz, _) = parse_display_refresh_hz(headless);
-        assert_eq!(hz, None);
+    #[test]
+    fn motion_qualification_session_requires_local_gui_and_online_physical_refresh() {
+        assert_eq!(session_rejection(false, Some("Aqua")), None);
+        assert!(session_rejection(true, Some("Aqua")).is_some());
+        assert!(session_rejection(false, Some("Background")).is_some());
+        assert!(session_rejection(false, None).is_some());
+        let displays = |online, connection| {
+            serde_json::json!({"SPDisplaysDataType": [{"spdisplays_ndrvs": [{
+                "spdisplays_connection_type": connection,
+                "spdisplays_online": online,
+                "_spdisplays_resolution": "1920 x 1080 @ 120.00Hz"
+            }, {
+                "spdisplays_connection_type": "spdisplays_hdmi",
+                "spdisplays_online": "spdisplays_yes",
+                "_spdisplays_resolution": "1920 x 1080 @ 60 Hz"
+            }]}]})
+            .to_string()
+        };
+        assert_eq!(
+            active_display_refresh(&displays("spdisplays_yes", "spdisplays_internal")),
+            Some(120.0)
+        );
+        assert_eq!(
+            active_display_refresh(&displays("spdisplays_no", "spdisplays_internal")),
+            Some(60.0)
+        );
+        assert_eq!(
+            active_display_refresh(&displays("spdisplays_yes", "virtual")),
+            Some(60.0)
+        );
+        assert_eq!(active_display_refresh("{}"), None);
     }
 
     #[test]
@@ -2325,6 +2391,28 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_snap_on_enqueue_failure_does_not_report_gpu_reuse() {
+        if WgpuBackend::try_new().is_err() {
+            return;
+        }
+        let mode = MotionInterpolation::Guarded3d;
+        let mut run = RealHleGuestRun::try_new(FrameRateTarget::Hz120, mode).unwrap();
+        // Refuse the first slot before it reaches the worker.
+        run.video_cfg.resolution_override = Some(crate::video_config::RenderResolution::Native);
+        for field in 1..=4 {
+            run.step_field(field, 1, 60, mode, false, false);
+        }
+        assert_eq!(run.ordinary_snaps, 1);
+        assert_eq!(run.motion_deadlines_armed, 0);
+        assert_eq!(
+            run.backend
+                .presentation_geometry_control()
+                .unretired_reuses(),
+            0
+        );
+    }
+
+    #[test]
     fn real_hle_guest_run_submits_interior_gpu_subframes_across_all_5_rates() {
         if WgpuBackend::try_new().is_err() {
             return;
@@ -2334,6 +2422,7 @@ mod tests {
             let mut run =
                 RealHleGuestRun::try_new(FrameRateTarget::Hz120, MotionInterpolation::Guarded3d)
                     .expect("wgpu backend");
+            let control = run.backend.presentation_geometry_control();
             let mut trace = Vec::new();
             for f in 1..=35u64 {
                 let _ = run.step_field(f, stride, vi_hz, MotionInterpolation::Guarded3d, false, false);
@@ -2344,10 +2433,29 @@ mod tests {
                     run.motion_interior_evaluations,
                     run.motion_endpoint_evaluations,
                     run.callback_timeouts,
-                    run.unretired_reuses,
+                    control.unretired_reuses(),
                     run.controller.inactive_reason()
                 ));
             }
+            assert_eq!(control.unretired_reuses(), 0, "rate={rate}Hz");
+            // Three distinct scene intervals prime the planner. Include every
+            // deadline through the end of the final field, even on an exact VI.
+            let expected = (35 - 3 * stride) * 120 / vi_hz;
+            assert_eq!(
+                run.motion_deadlines_armed,
+                expected,
+                "{rate}Hz\n{}",
+                trace.join("\n")
+            );
+            assert_eq!(run.ordinary_snaps, 0, "{rate}Hz");
+            assert_eq!(run.callback_timeouts, 0, "{rate}Hz");
+            if vi_hz == 60 {
+                assert_eq!(run.motion_endpoint_evaluations, (35 - 3 * stride) / stride);
+            }
+            assert_eq!(
+                run.slot_gpu_intervals.len() as u64,
+                run.motion_deadlines_armed
+            );
             assert!(
                 run.motion_interior_evaluations > 0,
                 "rate={rate}Hz produced 0 real GPU interior subframes:\n{}",

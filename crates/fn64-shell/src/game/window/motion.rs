@@ -454,9 +454,11 @@ impl WindowMotionController {
                 };
                 let host_origin = *self.host_origin.get_or_insert(now);
                 let host_now_ns = now.saturating_duration_since(host_origin).as_nanos() as u64;
+                // Cached endpoints track the latest VI (including HUD-only repeats).
+                // Only the planner retains the first VI of each distinct scene.
                 let Some(timeline) = ActivePairTimeline::try_new(
-                    prev_sample.snapshot.emulated_timestamp_ns,
-                    curr_sample.snapshot.emulated_timestamp_ns,
+                    pair.prev_snapshot().emulated_timestamp_ns,
+                    pair.curr_snapshot().emulated_timestamp_ns,
                     host_now_ns,
                 ) else {
                     self.drop_active_pair("Non-monotonic guest timestamp", control, false);
@@ -489,6 +491,11 @@ impl WindowMotionController {
         }
     }
 
+    #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+    pub(crate) fn in_flight_slot(&self) -> Option<MotionSlotKey> {
+        self.in_flight.as_ref().map(|job| job.slot_key)
+    }
+
     /// Pending-free next 120 Hz deadline for `WindowApp::handle_about_to_wait`.
     /// Returns `None` when disabled, suspended, backed off on enqueue failure,
     /// or stationary-held so the window sleeps with zero wasted wakes.
@@ -505,7 +512,7 @@ impl WindowMotionController {
         let active = self.active_pair.as_ref()?;
         let origin = self.host_origin?;
         let deadline_ns = slot_deadline_ns(self.next_deadline_index);
-        if active.timeline.is_late_hold(deadline_ns) {
+        if pair_sample_ns(&active.timeline, deadline_ns).is_none() {
             return if self.deferred_current_pending {
                 Some(origin + Duration::from_nanos(deadline_ns))
             } else {
@@ -699,10 +706,10 @@ impl WindowMotionController {
         };
         let deadline_index = self.next_deadline_index;
         let deadline_ns = slot_deadline_ns(deadline_index);
-        if active.timeline.is_late_hold(deadline_ns) {
+        let Some(sample_ns) = pair_sample_ns(&active.timeline, deadline_ns) else {
             return EnqueueSlotOutcome::LateHold;
-        }
-        let Ok(alpha) = active.timeline.evaluate_deadline(deadline_ns) else {
+        };
+        let Ok(alpha) = active.timeline.evaluate_deadline(sample_ns) else {
             return EnqueueSlotOutcome::Failed("Non-monotonic motion deadline");
         };
         let Some(scale) = video.effective_scale().geometry_scale() else {
@@ -814,6 +821,18 @@ impl WindowMotionController {
                 self.telemetry.active_delay_us = None;
             }
         }
+    }
+}
+
+// Guest cycle conversion truncates fractions of a nanosecond. Rounded host
+// slots can therefore land 1 ns either side of the same scene boundary.
+// Sample the exact endpoint without moving the wake or extrapolating.
+fn pair_sample_ns(timeline: &ActivePairTimeline, deadline_ns: u64) -> Option<u64> {
+    let end = timeline.host_origin_ns.saturating_add(timeline.interval_ns);
+    if deadline_ns.abs_diff(end) <= 1 {
+        Some(end)
+    } else {
+        (!timeline.is_late_hold(deadline_ns)).then_some(deadline_ns)
     }
 }
 
@@ -1044,6 +1063,16 @@ mod tests {
         ctrl.record_slot_outcome(true);
         assert_eq!(ctrl.pressure_cooldown_fields, PRESSURE_COOLDOWN_FIELDS);
         assert_eq!(ctrl.telemetry().pressure_suspends, 2);
+    }
+
+    #[test]
+    fn quantized_scene_endpoint_only_absorbs_one_nanosecond() {
+        let timeline = ActivePairTimeline::try_new(0, 16_666_666, 50_000_000).unwrap();
+        let end = 66_666_666;
+        assert_eq!(pair_sample_ns(&timeline, end - 2), Some(end - 2));
+        assert_eq!(pair_sample_ns(&timeline, end - 1), Some(end));
+        assert_eq!(pair_sample_ns(&timeline, slot_deadline_ns(8)), Some(end));
+        assert_eq!(pair_sample_ns(&timeline, end + 2), None);
     }
 
     #[test]
@@ -1338,6 +1367,54 @@ mod tests {
             Some(&control),
         );
         assert!(ctrl.is_subframe_active());
+    }
+
+    #[test]
+    fn duplicate_vi_timing_uses_distinct_scene_origins_for_the_pair() {
+        for stride in [2, 3] {
+            let control = PresentationGeometryControl::default();
+            let mut ctrl = WindowMotionController::new();
+            ctrl.sync_context(eligible_ctx(), Some(&control));
+            let epoch = control.scene_epoch();
+            let start = Instant::now();
+            let mut samples = Vec::new();
+            let step = 16_666_667;
+            for field in 0..=3 * stride {
+                let scene = field / stride;
+                let sample = synthetic_sample(
+                    epoch,
+                    scene + 1,
+                    field + 1,
+                    field * step,
+                    scene as f32 * 0.05,
+                    false,
+                );
+                if field % stride != 0 {
+                    samples.pop();
+                }
+                samples.push(sample);
+                if samples.len() > 2 {
+                    samples.remove(0);
+                }
+                ctrl.on_guest_frame(
+                    start + Duration::from_nanos(field * step),
+                    None,
+                    Some(MotionPairToken {
+                        scene_epoch: epoch,
+                        native_field: dummy_native_field(field + 1),
+                        samples: samples.clone(),
+                    }),
+                    Some(&control),
+                    false,
+                );
+            }
+            let active = ctrl.active_pair.unwrap();
+            assert_eq!(active.timeline.interval_ns, stride * step);
+            assert_eq!(
+                active.prev_sample.snapshot.emulated_timestamp_ns,
+                (3 * stride - 1) * step
+            );
+        }
     }
 
     /// Verify monotonic presentation order (deferring frame B while locked so

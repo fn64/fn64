@@ -1263,6 +1263,24 @@ pub struct Knobs {
 }
 
 #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+fn is_local_connection_marker(value: &std::ffi::OsStr) -> bool {
+    let Some(value) = value.to_str() else {
+        return false;
+    };
+    let mut fields = value.split_ascii_whitespace();
+    let loopback = |ip: &str| {
+        ip.parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| addr.is_loopback())
+    };
+    // Both ports must be zero. A real SSH login can also use loopback.
+    matches!(
+        (fields.next(), fields.next(), fields.next(), fields.next(), fields.next()),
+        (Some(client), Some("0"), Some(server), Some("0"), None)
+            if loopback(client) && loopback(server)
+    )
+}
+
+#[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualifyMotionCli {
     pub mode: String,
@@ -2391,7 +2409,8 @@ impl Knobs {
                     samples: cli.qualify_motion_samples.unwrap_or(1),
                     hz: cli.qualify_motion_hz.unwrap_or(120),
                     runs: cli.qualify_motion_runs.unwrap_or(3),
-                    ssh_session: env_os("SSH_CONNECTION").is_some(),
+                    ssh_session: env_os("SSH_CONNECTION")
+                        .is_some_and(|value| !is_local_connection_marker(&value)),
                 }
             }),
         })
@@ -3560,6 +3579,27 @@ pub fn build_info_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
+    #[test]
+    fn motion_qualification_session_distinguishes_local_marker_from_ssh() {
+        let ssh = |value: &str| {
+            Knobs::resolve(
+                Cli::parse_from(["fn64", "--qualify-motion", "metal"]),
+                None,
+                |key| (key == "SSH_CONNECTION").then(|| value.to_owned()),
+            )
+            .qualify_motion
+            .unwrap()
+            .ssh_session
+        };
+        assert!(!ssh("127.0.0.1 0 127.0.0.1 0"));
+        assert!(!ssh("::1 0 ::1 0"));
+        assert!(ssh("127.0.0.1 4123 127.0.0.1 22"));
+        assert!(ssh("192.0.2.1 0 127.0.0.1 0"));
+        assert!(ssh("127.0.0.1 0 192.0.2.1 0"));
+        assert!(ssh("invalid"));
+    }
 
     #[test]
     fn field_replay_requires_a_record_and_exclusive_input() {
