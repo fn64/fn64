@@ -61,7 +61,8 @@ jobs:
     name: portable ${{ matrix.lane }} ${{ matrix.shard }} (${{ matrix.os }})
     needs: plan
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # shell-ui can spend 34 minutes on earlier feature sets before motion qualification.
+    timeout-minutes: ${{ matrix.lane == 'shell-ui' && 60 || 45 }}
     strategy:
       fail-fast: false
       matrix:

@@ -1183,7 +1183,10 @@ fn task_compute_preserves_published_presentation_geometry() {
             "compute={compute}"
         );
         let field = control
-            .wait_for_field(&native, std::time::Duration::from_secs(10))
+            .wait_for_field(
+                &native,
+                backend.diagnostic_wait_timeout(std::time::Duration::from_secs(10)),
+            )
             .unwrap();
         let enhanced = field.presentation_geometry().unwrap();
         assert_eq!(

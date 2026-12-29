@@ -200,8 +200,17 @@ Lanes: `render-wgpu` (4 shards, `host-gpu-tests` under Lavapipe on Linux and WAR
 `harness`, `discover`, `shell-ui`, `build` (`cargo build --workspace --all-targets`) and
 `feature-build` (`cargo hack check --each-feature --all-targets`).
 
-The nextest `ci` profile has no retries. A hung test is killed after five minutes
-(`slow-timeout`) and the runner kills a command after 25 minutes, so a hang fails with its log.
+The nextest `ci` profile has no retries. On Linux the heavy host replay, widescreen,
+motion and depth tests share one nextest slot per shard. Each Lavapipe process
+compiles shaders and runs its own worker pool even with `LP_NUM_THREADS=2`.
+Headless field and motion tests on CPU adapters use the renderer's bounded
+60-second poll budget. Live presentation deadlines stay unchanged.
+
+Nextest stops a hung test after five minutes. On Linux, four multi-device replay
+and depth comparisons and the 600-field motion isolation test have a 15-minute
+limit in `.config/nextest.toml`. The runner kills a command after 25 minutes.
+The required `shell-ui` job allows 60 minutes for all its feature sets combined,
+including motion qualification. Other portable jobs allow 45 minutes.
 
 ### Known failures are tracked, not hidden
 

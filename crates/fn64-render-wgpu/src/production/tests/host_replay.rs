@@ -4,6 +4,7 @@
 //! worked out from the packet's own coefficients.
 
 use super::*;
+use std::time::Duration;
 use crate::{PresentationGeometryScale, PresentationMsaa};
 use fn64_render::{
     PresentRequest, PresentedPostViFieldAvailability, ViPresentation, ViScanoutRegisters,
@@ -111,7 +112,10 @@ impl Guest {
         let field = self
             .backend
             .presentation_geometry_control()
-            .wait_for_field(&native, std::time::Duration::from_secs(10))
+            .wait_for_field(
+                &native,
+                self.backend.diagnostic_wait_timeout(Duration::from_secs(10)),
+            )
             .unwrap();
         let high = field.presentation_geometry().expect("a replayed field");
         Image {
@@ -486,7 +490,10 @@ fn lod_tiles_unbound_mip_refuses_frame_n_synchronously_without_publishing_black(
         guest
             .backend
             .presentation_geometry_control()
-            .wait_for_field(&native, std::time::Duration::from_secs(10))
+            .wait_for_field(
+                &native,
+                guest.backend.diagnostic_wait_timeout(Duration::from_secs(10)),
+            )
             .unwrap()
     };
 
@@ -703,7 +710,10 @@ impl CustomGuest {
         let field = self
             .backend
             .presentation_geometry_control()
-            .wait_for_field(&native, std::time::Duration::from_secs(10))
+            .wait_for_field(
+                &native,
+                self.backend.diagnostic_wait_timeout(Duration::from_secs(10)),
+            )
             .unwrap();
         let high = field.presentation_geometry().expect("a replayed field");
         let high_img = Image {
@@ -2074,7 +2084,10 @@ fn high_precision_hle_geometry_preserves_subpixel_xy_and_32bit_z_with_zero_sim_d
         };
         let field = backend
             .presentation_geometry_control()
-            .wait_for_field(&native, std::time::Duration::from_secs(10))
+            .wait_for_field(
+                &native,
+                backend.diagnostic_wait_timeout(Duration::from_secs(10)),
+            )
             .unwrap();
         let high = field.presentation_geometry().expect("4x HD HLE field");
         Image {

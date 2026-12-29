@@ -21,12 +21,12 @@ class InstallRunnerSlot(unittest.TestCase):
         (self.runner / ".env").write_text("CARGO_BUILD_JOBS=8\n")
 
     def install(self):
-        return subprocess.run(["bash", str(SCRIPT), str(self.runner)], env={**os.environ, "HOME": str(self.home)},
-                              capture_output=True, text=True)
+        r = subprocess.run(["bash", str(SCRIPT), str(self.runner)], env={**os.environ, "HOME": str(self.home)},
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_shim_takes_a_ci_class_slot_and_is_executable(self):
-        r = self.install()
-        self.assertEqual(r.returncode, 0, r.stderr)
+        self.install()
         shim = self.runner / "_slotshim/cargo"
         text = shim.read_text()
         self.assertIn("exec --pool build --class ci --holder", text)
@@ -44,6 +44,15 @@ class InstallRunnerSlot(unittest.TestCase):
         held.seek(0)
         self.assertEqual(held.read(), old_text)
         held.close()
+
+    def test_reinstall_only_updates_existing_build_jobs(self):
+        env = self.runner / ".env"
+        env.write_text("OTHER_CARGO_BUILD_JOBS=8\nCARGO_BUILD_JOBS=12\nKEEP=yes\n")
+        env.chmod(0o640)
+        for _ in range(2):
+            self.install()
+            self.assertEqual(env.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(env.read_text(), "OTHER_CARGO_BUILD_JOBS=8\nCARGO_BUILD_JOBS=6\nKEEP=yes\n")
 
 
 if __name__ == "__main__":

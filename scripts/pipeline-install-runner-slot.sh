@@ -47,7 +47,12 @@ if ! grep -q "^$shim_dir:" "$runner/.path"; then
   printf '%s:%s' "$shim_dir" "$(cat "$runner/.path")" > "$runner/.path.new"
   mv "$runner/.path.new" "$runner/.path"
 fi
-sed -i '' -E 's/^CARGO_BUILD_JOBS=.*/CARGO_BUILD_JOBS=6/' "$runner/.env"
+# BSD and GNU sed disagree on the empty backup suffix for -i.
+env_tmp=$(mktemp "$runner/.env.XXXXXX")
+trap 'rm -f "$env_tmp"' EXIT
+cp -p "$runner/.env" "$env_tmp"
+sed 's/^CARGO_BUILD_JOBS=.*/CARGO_BUILD_JOBS=6/' "$runner/.env" > "$env_tmp"
+mv "$env_tmp" "$runner/.env"
 echo "installed shim at $shim_dir/cargo; .path and .env updated"
 
 if [[ $restart -eq 1 ]]; then

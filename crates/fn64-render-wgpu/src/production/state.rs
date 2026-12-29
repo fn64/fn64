@@ -1427,6 +1427,15 @@ impl WgpuBackend {
         self.presented_field.as_ref()
     }
 
+    /// Headless diagnostics must allow the software adapter's first draw to
+    /// compile shaders. Live presentation uses its own deadlines.
+    pub fn diagnostic_wait_timeout(&self, hardware_timeout: Duration) -> Duration {
+        self.triangle_pipeline
+            .as_ref()
+            .filter(|pipeline| pipeline.device().adapter_info().device_type == wgpu::DeviceType::Cpu)
+            .map_or(hardware_timeout, |pipeline| pipeline.poll_timeout())
+    }
+
     /// A control handle can outlive the trait-object handoff at shell startup.
     pub fn presentation_geometry_control(&self) -> super::PresentationGeometryControl {
         self.geometry.control()

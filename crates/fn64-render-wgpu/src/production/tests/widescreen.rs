@@ -343,7 +343,10 @@ fn present_and_wait_geometry(
     };
     backend
         .presentation_geometry_control()
-        .wait_for_field(&field, std::time::Duration::from_secs(15))
+        .wait_for_field(
+            &field,
+            backend.diagnostic_wait_timeout(std::time::Duration::from_secs(15)),
+        )
         .expect("presentation geometry finished cleanly")
 }
 
@@ -715,10 +718,10 @@ fn true_widescreen_gpu_widens_3d_wings_preserves_2d_hud_and_switches_live() {
         panic!("expected Ready 2D post-VI field");
     };
     // No widened 3D pass was published, so either native 4:3 fallback or 4:3 640px geometry!
-    if let Ok(done_2d) = backend
-        .presentation_geometry_control()
-        .wait_for_field(&field_2d, std::time::Duration::from_secs(10))
-    {
+    if let Ok(done_2d) = backend.presentation_geometry_control().wait_for_field(
+        &field_2d,
+        backend.diagnostic_wait_timeout(std::time::Duration::from_secs(10)),
+    ) {
         if let Ok(geom_2d) = done_2d.presentation_geometry() {
             assert_eq!(
                 geom_2d.width(),

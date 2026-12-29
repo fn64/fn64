@@ -77,7 +77,11 @@ fn64's Presentation-only 120 Hz guarded 3D transform interpolation
     `BlockProgram` + `GeneratedBankRunner` execution wired through
     `VideoConfig` -> `WindowMotionController` -> `PresentationGeometryControl`,
     and fail-closed Metal ProMotion display probe (`@ 120.00Hz` floating-point
-    Hz parsing). Kept out of default builds.
+    Hz parsing). Isolation runs the six configurations one at a time, retaining
+    full field checkpoints for comparison in field order. This releases each
+    software Vulkan device and its shader memory before the next one starts.
+    The test build uses the CPU adapter's poll budget for worker completion.
+    The qualification command keeps its 250 ms wait. Kept out of default builds.
   - `tools/motion-metal/`: standalone Rust workspace (`fn64-motion-metal`)
     providing authoritative Slice 1 threshold policy (`policy-json`),
     nearest-rank cadence/GPU/contention grading (`grade-cadence`), xctrace

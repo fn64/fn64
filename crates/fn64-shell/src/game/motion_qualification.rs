@@ -944,6 +944,9 @@ impl RealHleGuestRun {
         induce_backlog: bool,
     ) -> RealHleGuestCheckpoint {
         let control = self.backend.presentation_geometry_control();
+        let worker_timeout = Duration::from_millis(250);
+        #[cfg(test)]
+        let worker_timeout = self.backend.diagnostic_wait_timeout(worker_timeout);
         let ctx = MotionContext {
             motion_setting: motion_mode,
             frame_rate: self.video_cfg.frame_rate,
@@ -1038,7 +1041,7 @@ impl RealHleGuestRun {
         if control.motion_capture_enabled() && !induce_backlog {
             // Wait for the ordinary 2x Direct worker job to publish the real
             // cached endpoint into `motion_endpoints` before polling motion slots.
-            if !control.wait_until_worker_idle(Duration::from_millis(250)) {
+            if !control.wait_until_worker_idle(worker_timeout) {
                 self.callback_timeouts += 1;
             }
         }
@@ -1093,7 +1096,7 @@ impl RealHleGuestRun {
                             }
                         }
                         let start = Instant::now();
-                        if !control.wait_until_worker_idle(Duration::from_millis(250)) {
+                        if !control.wait_until_worker_idle(worker_timeout) {
                             self.callback_timeouts += 1;
                         }
                         start.elapsed().as_nanos() as u64
@@ -1671,6 +1674,14 @@ fn generate_and_run_static_runner_in_root(
     })
 }
 
+struct IsolationTrace {
+    checkpoints: Vec<RealHleGuestCheckpoint>,
+    motion_capture_enabled_fields: u64,
+    motion_deadlines_armed: u64,
+    motion_samples_observed: u64,
+    motion_interior_evaluations: u64,
+}
+
 fn run_isolation(args: &QualifyMotionArgs) -> i32 {
     let fields = args.fields.max(600);
     let mut all_passed = true;
@@ -1687,67 +1698,58 @@ fn run_isolation(args: &QualifyMotionArgs) -> i32 {
         };
         let stride = (vi_hz / u64::from(rate.max(1))).max(1);
 
-        let Ok(mut base) = RealHleGuestRun::try_new(FrameRateTarget::Native, MotionInterpolation::Off) else {
+        // Keep checkpoints in field order, but release each device before
+        // starting the next lane. Six live Lavapipe backends exhaust 8 GiB.
+        let trace = |target, mode, settings: fn(u64) -> (MotionInterpolation, bool, bool)| {
+            let mut run = RealHleGuestRun::try_new(target, mode)?;
+            let checkpoints = (1..=fields)
+                .map(|field| {
+                    let (motion, fallback, backlog) = settings(field);
+                    run.step_field(field, stride, vi_hz, motion, fallback, backlog)
+                })
+                .collect();
+            Ok::<_, String>(IsolationTrace {
+                checkpoints,
+                motion_capture_enabled_fields: run.motion_capture_enabled_fields,
+                motion_deadlines_armed: run.motion_deadlines_armed,
+                motion_samples_observed: run.motion_samples_observed,
+                motion_interior_evaluations: run.motion_interior_evaluations,
+            })
+        };
+        use MotionInterpolation::{Guarded3d, Off};
+        let off = |_| (Off, false, false);
+        let Ok(base) = trace(FrameRateTarget::Native, Off, off) else {
             eprintln!("[fn64-qualify-motion] no wgpu adapter available for isolation gate");
             return 1;
         };
-        let mut target120 =
-            RealHleGuestRun::try_new(FrameRateTarget::Hz120, MotionInterpolation::Off)
-                .expect("wgpu backend");
-        let mut guarded =
-            RealHleGuestRun::try_new(FrameRateTarget::Hz120, MotionInterpolation::Guarded3d)
-                .expect("wgpu backend");
-        let mut mid_toggle =
-            RealHleGuestRun::try_new(FrameRateTarget::Hz120, MotionInterpolation::Off)
-                .expect("wgpu backend");
-        let mut fallback =
-            RealHleGuestRun::try_new(FrameRateTarget::Hz120, MotionInterpolation::Guarded3d)
-                .expect("wgpu backend");
-        let mut backlog =
-            RealHleGuestRun::try_new(FrameRateTarget::Hz120, MotionInterpolation::Guarded3d)
-                .expect("wgpu backend");
+        let target120 = trace(FrameRateTarget::Hz120, Off, off).expect("wgpu backend");
+        let guarded = trace(FrameRateTarget::Hz120, Guarded3d, |_| (Guarded3d, false, false))
+            .expect("wgpu backend");
+        let mid_toggle = trace(FrameRateTarget::Hz120, Off, |f| {
+            (if (f / 150) % 2 == 1 { Guarded3d } else { Off }, false, false)
+        })
+        .expect("wgpu backend");
+        let fallback = trace(FrameRateTarget::Hz120, Guarded3d, |f| {
+            (Guarded3d, f == 200 || f == 400, false)
+        })
+        .expect("wgpu backend");
+        let backlog = trace(FrameRateTarget::Hz120, Guarded3d, |f| {
+            (Guarded3d, false, (300..310).contains(&f))
+        })
+        .expect("wgpu backend");
 
         let mut rate_divergences = 0u64;
-        for f in 1..=fields {
-            let toggle_mode = if (f / 150) % 2 == 1 {
-                MotionInterpolation::Guarded3d
-            } else {
-                MotionInterpolation::Off
-            };
-            let force_fb = f == 200 || f == 400;
-            let induce_bl = (300..310).contains(&f);
-
-            let c_base = base.step_field(f, stride, vi_hz, MotionInterpolation::Off, false, false);
-            let c_120 =
-                target120.step_field(f, stride, vi_hz, MotionInterpolation::Off, false, false);
-            let c_guard =
-                guarded.step_field(f, stride, vi_hz, MotionInterpolation::Guarded3d, false, false);
-            let c_tog = mid_toggle.step_field(f, stride, vi_hz, toggle_mode, false, false);
-            let c_fb = fallback.step_field(
-                f,
-                stride,
-                vi_hz,
-                MotionInterpolation::Guarded3d,
-                force_fb,
-                false,
-            );
-            let c_bl = backlog.step_field(
-                f,
-                stride,
-                vi_hz,
-                MotionInterpolation::Guarded3d,
-                false,
-                induce_bl,
-            );
-
-            for (lane, other) in [
-                ("target_120_only", &c_120),
-                ("guarded_3d", &c_guard),
-                ("mid_flight_toggle", &c_tog),
-                ("forced_fallback", &c_fb),
-                ("induced_gpu_backlog", &c_bl),
+        for (index, c_base) in base.checkpoints.iter().enumerate() {
+            let f = c_base.field;
+            for (lane, comparison) in [
+                ("target_120_only", &target120),
+                ("guarded_3d", &guarded),
+                ("mid_flight_toggle", &mid_toggle),
+                ("forced_fallback", &fallback),
+                ("induced_gpu_backlog", &backlog),
             ] {
-                if other != &c_base {
+                let other = &comparison.checkpoints[index];
+                if other != c_base {
                     rate_divergences += 1;
                     if diffs.len() < 16 {
                         diffs.push(serde_json::json!({
