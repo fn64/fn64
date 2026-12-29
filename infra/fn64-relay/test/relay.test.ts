@@ -354,6 +354,71 @@ describe("pow helpers", () => {
   });
 });
 
+describe("RelayRoom per-socket bandwidth", () => {
+  async function fourPeers(env: Record<string, string> = {}) {
+    installMocks();
+    const ctx = new MockDurableObjectState();
+    const room = new RelayRoom(ctx as never, env as never);
+    await ctx.ready();
+    for (const action of ["create", "join", "join", "join"]) {
+      const response = await room.fetch(
+        makeRoomRequest({ "x-fn64-action": action, "x-fn64-room-code": "ABC234" }),
+      );
+      assert.equal(response.status, 101);
+    }
+    const peers = ctx.openWebSockets();
+    for (const ws of peers) ws.sent.length = 0;
+    return { room, peers };
+  }
+
+  function broadcast(bytes: number) {
+    const frame = new Uint8Array(bytes);
+    frame.set([0xf7, 0xff]);
+    return frame.buffer;
+  }
+
+  it("blocks the fourth maximum frame before fan-out and removes only its sender", async () => {
+    const { room, peers: [host, sender, second, third] } = await fourPeers();
+    const frame = broadcast(143360);
+    for (let i = 0; i < 4; i++) await room.webSocketMessage(sender as never, frame);
+    assert.deepEqual(sender.closed, { code: 1008, reason: "Bandwidth rate limit exceeded" });
+    await room.webSocketMessage(sender as never, broadcast(3));
+    for (const peer of [host, second, third]) {
+      assert.equal(peer.closed, null);
+      assert.deepEqual(peer.sent.map((f) => f.byteLength), [143360, 143360, 143360, 3]);
+      assert.deepEqual([...peer.sent[3]], [0xf6, 0x03, 1]);
+    }
+  });
+
+  it("forwards four simultaneous bursts and resets both counters after one second", async () => {
+    const { room, peers } = await fourPeers();
+    const frame = broadcast(2048);
+    for (let second = 0; second < 2; second++) {
+      for (let i = 0; i < 190; i++) {
+        for (const peer of peers) await room.webSocketMessage(peer as never, frame);
+      }
+      mockNowMs += 1000;
+    }
+    for (const peer of peers) {
+      assert.equal(peer.closed, null);
+      assert.equal(peer.sent.length, 2 * 190 * 3);
+      assert.ok(peer.sent.every((f) => f.byteLength === frame.byteLength));
+    }
+  });
+
+  it("allows the configured byte ceiling and counts UTF-8 before rejecting text", async () => {
+    const { room, peers: [host, sender] } = await fourPeers({ MAX_BYTES_PER_SEC: "10" });
+    await room.webSocketMessage(sender as never, broadcast(10));
+    assert.equal(sender.closed, null);
+    assert.equal(host.sent.length, 1);
+    mockNowMs += 1000;
+    await room.webSocketMessage(sender as never, broadcast(8));
+    mockNowMs += 999;
+    await room.webSocketMessage(sender as never, "€");
+    assert.deepEqual(sender.closed, { code: 1008, reason: "Bandwidth rate limit exceeded" });
+  });
+});
+
 describe("RelayRoom alarm throttling and WebSocket hibernation", () => {
   it("throttles ctx.storage.setAlarm to at most once per 60s during high-rate traffic", async () => {
     installMocks();

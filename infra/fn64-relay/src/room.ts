@@ -35,6 +35,7 @@ interface PeerState {
   ws: WebSocket;
   windowStartMs: number;
   windowCount: number;
+  windowBytes: number;
 }
 
 interface RoomMeta {
@@ -180,6 +181,11 @@ export class RelayRoom extends DurableObject<Env> {
     return Math.max(10, Number(this.env.MAX_MSGS_PER_SEC ?? "240"));
   }
 
+  private maxBytesPerSec(): number {
+    const limit = Number(this.env.MAX_BYTES_PER_SEC);
+    return Number.isSafeInteger(limit) && limit > 0 ? limit : 524288;
+  }
+
   private activeSockets(): WebSocket[] {
     return this.ctx.getWebSockets().filter((ws) => {
       const attachment = ws.deserializeAttachment();
@@ -239,6 +245,7 @@ export class RelayRoom extends DurableObject<Env> {
         ws,
         windowStartMs: now,
         windowCount: 0,
+        windowBytes: 0,
       };
       this.peers.set(peer.peerId, peer);
       this.wsToPeer.set(ws, peer);
@@ -391,6 +398,7 @@ export class RelayRoom extends DurableObject<Env> {
       ws: server,
       windowStartMs: now,
       windowCount: 0,
+      windowBytes: 0,
     };
 
     // Notify existing peers of the joiner and tell the joiner its assigned ID + existing peers.
@@ -443,6 +451,7 @@ export class RelayRoom extends DurableObject<Env> {
       ws,
       windowStartMs: Date.now(),
       windowCount: 0,
+      windowBytes: 0,
     };
     this.peers.set(peer.peerId, peer);
     this.wsToPeer.set(ws, peer);
@@ -464,10 +473,19 @@ export class RelayRoom extends DurableObject<Env> {
     if (now - sender.windowStartMs >= 1000) {
       sender.windowStartMs = now;
       sender.windowCount = 0;
+      sender.windowBytes = 0;
     }
     sender.windowCount += 1;
     if (sender.windowCount > this.maxMsgsPerSec()) {
       safeClose(ws, 1008, "message rate limit exceeded");
+      await this.removePeer(ws);
+      return;
+    }
+
+    sender.windowBytes +=
+      typeof raw === "string" ? new TextEncoder().encode(raw).byteLength : raw.byteLength;
+    if (sender.windowBytes > this.maxBytesPerSec()) {
+      safeClose(ws, 1008, "Bandwidth rate limit exceeded");
       await this.removePeer(ws);
       return;
     }

@@ -685,7 +685,10 @@ The supervisor admits at most 24 latency and version messages per second and sto
 them at 190 total sends in a sliding second. It coalesces roster updates above 12 per second
 and waits for room for every copy of a match frame before draining its inputs. The 200-message
 threshold for frames and rosters leaves space below the relay's 240-message limit for immediate
-key changes and match control. Packet decode errors produce at most one diagnostic per room per second.
+key changes and match control. The hosted relay limits each socket to 240 messages and 512 KiB
+(`MAX_BYTES_PER_SEC = 524288`) per fixed one-second window. It closes an over-limit sender with
+code 1008 before forwarding the excess message. Packet decode errors produce at most one diagnostic
+per room per second.
 
 **No message carries a ROM, a patch, generated code or an asset.** A room names its game by SHA-256,
 header game code and title. Each app looks for that game in its own library and reports one of: has

@@ -21,6 +21,7 @@ export interface Env {
   ROOM_IDLE_TTL_MS?: string;
   MAX_CONNS_PER_IP?: string;
   MAX_MSGS_PER_SEC?: string;
+  MAX_BYTES_PER_SEC?: string;
   MAX_FAILED_JOINS?: string;
   MAX_CREATES_PER_WINDOW?: string;
   MAX_CHALLENGES_PER_WINDOW?: string;
