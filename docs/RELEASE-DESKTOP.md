@@ -66,7 +66,7 @@ Per-game bundles are built separately by [`scripts/package-macos-game.py`](../sc
 
 - **Minimum OS (`LSMinimumSystemVersion`: `13.0`)**: macOS 13 Ventura is the Apple silicon baseline for the current `wgpu` 30 (Metal 3), `winit` 0.30, and `objc2` stack without maintaining legacy macOS 11/12 fallbacks.
 - **URL scheme (`fn64://`)**: `CFBundleURLTypes` registers the `fn64` scheme in `Info.plist`. Opening an `fn64://room/...` link (via macOS `GURL` AppleEvent, bare URL launch argument, or `--room-invite`) opens the Home window's Multiplayer tab directly to the Invite Preflight confirmation card without auto-joining.
-- **Microphone / voice chat**: `NSMicrophoneUsageDescription` and the `com.apple.security.device.audio-input` hardened-runtime entitlement are intentionally omitted today because there is no microphone capture yet. Voice chat will add both when implemented.
+- **Microphone / voice chat**: `Info.plist` declares `NSMicrophoneUsageDescription` and hardened-runtime signing includes `com.apple.security.device.audio-input` (`<true/>`) for optional online room voice chat. Capture defaults to muted until the user unmutes or holds Push-to-Talk.
 
 ## How to Build
 
@@ -133,7 +133,7 @@ Running `fn64.app` directly from the mounted read-only `.dmg` works for testing,
 
 When built with `--signing developer-id` (the default without `--dry-run`):
 
-1. `fn64.app` is signed with `--options runtime --timestamp` (with no entitlements until voice chat adds `com.apple.security.device.audio-input`; no JIT entitlement is requested).
+1. `fn64.app` is signed with `--options runtime --timestamp --entitlements entitlements.plist` carrying `com.apple.security.device.audio-input` (`<true/>`) for optional online room voice chat (no JIT entitlement is requested).
 2. `codesign --verify --deep --strict` validates the bundle signature.
 3. `fn64.app` is zipped with `ditto`, submitted to Apple via `xcrun notarytool submit --wait`, stapled with `xcrun stapler staple`, validated with `xcrun stapler validate`, and checked with `spctl --assess --type execute --verbose`.
 4. The `.dmg` is built from the stapled `fn64.app`, signed with the same Developer ID identity, submitted to `notarytool`, stapled, and validated.

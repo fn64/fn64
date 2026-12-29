@@ -33,15 +33,20 @@ class PackageDesktopAppTests(unittest.TestCase):
         self.assertEqual(plist["CFBundleVersion"], "0.1.0")
         self.assertEqual(plist["LSMinimumSystemVersion"], MOD.DEFAULT_MIN_MACOS)
         self.assertEqual(plist["LSApplicationCategoryType"], "public.app-category.games")
-        self.assertNotIn("NSMicrophoneUsageDescription", plist)
+        self.assertEqual(
+            plist["NSMicrophoneUsageDescription"],
+            MOD.MICROPHONE_USAGE_DESCRIPTION,
+        )
+        self.assertIn("voice chat", plist["NSMicrophoneUsageDescription"])
+        self.assertIn("muted by default", plist["NSMicrophoneUsageDescription"])
         url_types = plist["CFBundleURLTypes"]
         self.assertEqual(len(url_types), 1)
         self.assertEqual(url_types[0]["CFBundleURLSchemes"], ["fn64"])
 
-    def test_entitlements_empty_until_voice_chat_and_no_jit(self) -> None:
+    def test_entitlements_include_audio_input_and_no_jit(self) -> None:
         ent = MOD.build_entitlements()
-        self.assertEqual(ent, {})
-        self.assertNotIn("com.apple.security.device.audio-input", ent)
+        self.assertEqual(ent, {"com.apple.security.device.audio-input": True})
+        self.assertIs(ent["com.apple.security.device.audio-input"], True)
         self.assertNotIn("com.apple.security.cs.allow-jit", ent)
 
     def test_host_path_scanner_catches_planted_paths_without_echoing_username(self) -> None:
@@ -216,8 +221,46 @@ class PackageDesktopAppTests(unittest.TestCase):
                     encoding="utf-8"
                 )
                 self.assertIn("SIL OPEN FONT LICENSE Version 1.1", ofl_text)
+            bundled_plist = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+            self.assertEqual(
+                bundled_plist["NSMicrophoneUsageDescription"],
+                MOD.MICROPHONE_USAGE_DESCRIPTION,
+            )
             audit = [sys.executable, str(SCRIPT_PATH.with_name("clean-ip-bundle-audit.py"))]
             subprocess.run([*audit, "--content-free", "--bundle", str(app)], check=True, capture_output=True)
+
+    def test_developer_id_signing_writes_and_passes_audio_input_entitlements(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bundle = root / "fn64.app"
+            bundle.mkdir()
+            work = root / "work"
+            work.mkdir()
+            calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+                calls.append([str(part) for part in cmd])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(MOD.subprocess, "run", side_effect=fake_run):
+                MOD.sign_and_notarize_bundle(
+                    bundle,
+                    sign_identity="Developer ID Application: Example Co (ABCDE12345)",
+                    notary_profile="fn64-notary",
+                    work=work,
+                )
+
+            entitlements_path = work / "entitlements.plist"
+            self.assertTrue(entitlements_path.is_file())
+            parsed = plistlib.loads(entitlements_path.read_bytes())
+            self.assertEqual(parsed, {"com.apple.security.device.audio-input": True})
+            codesign_sign = calls[0]
+            self.assertEqual(codesign_sign[0], "codesign")
+            self.assertIn("--options", codesign_sign)
+            self.assertIn("runtime", codesign_sign)
+            self.assertIn("--entitlements", codesign_sign)
+            ent_idx = codesign_sign.index("--entitlements")
+            self.assertEqual(codesign_sign[ent_idx + 1], str(entitlements_path))
 
     def test_refuses_output_dir_with_per_game_bundle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

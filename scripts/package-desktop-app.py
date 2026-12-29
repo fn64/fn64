@@ -39,6 +39,10 @@ DEFAULT_ICON_RGBA = REPO_ROOT / "crates/fn64-shell/assets/fn64-app-icon.rgba"
 ARES_LICENSE = REPO_ROOT / "crates/fn64-shell/data/cartridge-accessories.LICENSE"
 UI_FONT_LICENSES_DIR = REPO_ROOT / "crates/fn64-ui/assets/fonts/LICENSES"
 DEFAULT_MIN_MACOS = "13.0"
+MICROPHONE_USAGE_DESCRIPTION = (
+    "fn64 uses your microphone for optional online room voice chat. "
+    "Your mic is muted by default until you unmute or hold Push-to-Talk."
+)
 BUNDLE_ID = "app.fn64.desktop"
 PER_GAME_BUNDLE_PREFIX = "org.fn64.game."
 TEAM_ID_RE = re.compile(r"^[A-Z0-9]{10}$")
@@ -107,12 +111,15 @@ def build_info_plist(
         "LSApplicationCategoryType": "public.app-category.games",
         "LSMinimumSystemVersion": min_macos_version,
         "NSHighResolutionCapable": True,
+        "NSMicrophoneUsageDescription": MICROPHONE_USAGE_DESCRIPTION,
     }
 
 
 def build_entitlements() -> dict[str, object]:
-    """Return hardened-runtime entitlements (none yet; voice chat will add audio-input)."""
-    return {}
+    """Return hardened-runtime entitlements required for optional room voice chat."""
+    return {
+        "com.apple.security.device.audio-input": True,
+    }
 
 
 def host_path_patterns(
