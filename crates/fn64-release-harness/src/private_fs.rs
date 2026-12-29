@@ -153,7 +153,7 @@ where
     let mut digest = Sha256::new();
     let mut contents = Vec::new();
     let mut observed_bytes = 0u64;
-    let mut buffer = [0u8; READ_BLOCK_BYTES];
+    let mut buffer = vec![0u8; READ_BLOCK_BYTES];
     loop {
         let read = opened.file_mut().read(&mut buffer).map_err(|source| {
             format!(

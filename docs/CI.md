@@ -652,7 +652,10 @@ and names the crate. Watch only paths that exist, or the nearest existing direct
 * `crates/fn64-shell/rs`: a separate workspace whose `recompiled` path dependency is generated game
   output. `doc-drift lint` checks its manifest only (`scripts/lint-rs-lane-manifest.py`).
 * `fn64-cpu-runtime --all-features` is rejected by design (`production-aot` and `dev-interpreter`
-  are mutually exclusive), so no lane uses it.
+  are mutually exclusive). The default lane runs the interpreter and generated-runner
+  comparisons. With the interpreter disabled, `tests/production_aot.rs` checks that a missing
+  compiled entry faults. Tests that link the interpreter through `tests/support` require
+  `dev-interpreter` even when a previous build left its library in the target directory.
 
 ## `#[ignore]` audit (65 attributes in `crates/`)
 

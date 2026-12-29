@@ -48,10 +48,14 @@
 //! a small generated-code harness — executes the caller so the emitted
 //! cross-call reaches the callee and produces the expected FPU state.
 
+#[cfg(feature = "dev-interpreter")]
 use std::path::PathBuf;
+#[cfg(feature = "dev-interpreter")]
 use std::process::Command;
 
+#[cfg(feature = "dev-interpreter")]
 mod support;
+#[cfg(feature = "dev-interpreter")]
 use support::{current_dev_interpreter_link_spec, dev_interpreter_link_spec_for_exe};
 
 use fn64_cpu_runtime::{
@@ -59,6 +63,7 @@ use fn64_cpu_runtime::{
 };
 use fn64_cpu_runtime_codegen::{emit_function, FuncInput};
 
+#[cfg(feature = "dev-interpreter")]
 fn compile_and_run_whole_function(emitted: &str, main_body: &str) -> String {
     let source = format!(
         r#"use fn64_cpu_runtime::{{Rdram, RecompContext}};
@@ -281,6 +286,7 @@ fn whole_function_ctc1_enabled_exception_matches_emitter_and_commits_fcsr_before
     assert_eq!(ctx.read_fcr(31), enabled as u32);
 }
 
+#[cfg(feature = "dev-interpreter")]
 #[test]
 fn emitted_whole_function_enabled_compare_is_loud_and_preserves_condition_and_flags() {
     let emitted = emit_function(&FuncInput {
@@ -324,6 +330,7 @@ fn emitted_whole_function_enabled_compare_is_loud_and_preserves_condition_and_fl
     assert_eq!(stdout.trim(), "whole-function-compare-loud");
 }
 
+#[cfg(feature = "dev-interpreter")]
 #[test]
 fn emitted_whole_function_enabled_conversion_is_loud_before_destination_commit() {
     let emitted = emit_function(&FuncInput {
@@ -361,6 +368,7 @@ fn emitted_whole_function_enabled_conversion_is_loud_before_destination_commit()
     assert_eq!(stdout.trim(), "whole-function-conversion-loud");
 }
 
+#[cfg(feature = "dev-interpreter")]
 #[test]
 fn emitted_whole_function_fixed_to_float_uses_typed_rounding_and_suppression() {
     let emitted = emit_function(&FuncInput {
@@ -1846,6 +1854,7 @@ fn denormal_predicates() {
     assert!(!fpu::is_denormal_d(f64::MIN_POSITIVE.to_bits()));
 }
 
+#[cfg(feature = "dev-interpreter")]
 #[test]
 fn dev_interpreter_artifact_discovery_handles_build_dir_and_flat_layouts_with_aot_present() {
     let live = current_dev_interpreter_link_spec();

@@ -143,15 +143,12 @@ pub(super) fn external_write(channel: WriterChannel, physical_offset: u32, len: 
 mod tests {
     use super::*;
     use crate::{
-        finalize_executable_write_exit, post_straight_instruction_exit, run_bank, BankId,
-        BlockExit, BlockRun, CodeBank, CodeCatalog, ExecutionKey, InstructionBudget, Rdram,
-        RecompContext, RDRAM_VBASE,
+        finalize_executable_write_exit, post_straight_instruction_exit, BankId, BlockExit,
+        ExecutionKey, InstructionBudget, Rdram, RDRAM_VBASE,
     };
     const VECTORS: &[(u32, u32)] = &[(0, EXCEPTION_VECTOR_REGION_BYTES)];
     const BANK: BankId = BankId::new(7);
     const PC: u32 = 0x8000_1000;
-    const SW_R5_4_R4: u32 = 0xac85_0004;
-    const BEQ_R0_R0_2: u32 = 0x1000_0002;
 
     thread_local! {
         static SEEN: RefCell<Vec<WatchedWrite>> = const { RefCell::new(Vec::new()) };
@@ -163,7 +160,10 @@ mod tests {
         observe: |write| SEEN.with(|seen| seen.borrow_mut().push(write)),
     };
 
-    fn run(words: &[u32], base: u64) -> BlockRun {
+    #[cfg(feature = "dev-interpreter")]
+    fn run(words: &[u32], base: u64) -> crate::BlockRun {
+        use crate::{run_bank, CodeBank, CodeCatalog, RecompContext};
+
         let mut catalog = CodeCatalog::new();
         catalog
             .register(CodeBank::new(BANK, GuestPc::new(PC), words.to_vec()).unwrap())
@@ -191,8 +191,12 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "dev-interpreter")]
     #[test]
     fn a_watched_store_names_its_pc_and_leaves_every_exit_alone() {
+        const SW_R5_4_R4: u32 = 0xac85_0004;
+        const BEQ_R0_R0_2: u32 = 0x1000_0002;
+
         let general_vector = RDRAM_VBASE | 0x180;
         for (words, store_pc) in [
             (&[0, SW_R5_4_R4, 0][..], PC + 4),

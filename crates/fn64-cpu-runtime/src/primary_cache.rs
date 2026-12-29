@@ -470,7 +470,7 @@ pub(crate) fn with_exact<R>(run: impl FnOnce(Option<&mut PrimaryCaches>) -> R) -
     EXACT.with_borrow_mut(|caches| run(caches.as_deref_mut()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime")))]
 mod code_tests;
 #[cfg(test)]
 mod tests;

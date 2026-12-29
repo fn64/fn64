@@ -33,9 +33,10 @@
 //! loud, as do Random/TLBWR in the legacy whole-function lane.
 //! Decoder and structural emitter tests keep that boundary explicit.
 
+use fn64_cpu_runtime::{decode, BankId, Instruction, Rdram, RecompContext};
+#[cfg(feature = "dev-interpreter")]
 use fn64_cpu_runtime::{
-    decode, run_bank, BankId, BlockExit, CodeBank, CodeCatalog, ExecutionKey, GuestPc, Instruction,
-    InstructionBudget, Rdram, RecompContext,
+    run_bank, BlockExit, CodeBank, CodeCatalog, ExecutionKey, GuestPc, InstructionBudget,
 };
 use fn64_cpu_runtime_codegen::{
     emit_bank_runner, emit_function, emit_sparse_bank_runner, BankBlockInput, BankInput, FuncInput,
@@ -865,6 +866,7 @@ fn bank_lane_emits_eret_as_exception_return_pc_and_resolve_transfer() {
 }
 
 /// Build a one-instruction ERET bank catalog for the interpreter lane.
+#[cfg(feature = "dev-interpreter")]
 fn eret_catalog() -> CodeCatalog {
     let bank = CodeBank::new(ERET_BANK, GuestPc::new(ERET_VRAM), vec![ERET_WORD]).unwrap();
     let mut catalog = CodeCatalog::new();
@@ -872,6 +874,7 @@ fn eret_catalog() -> CodeCatalog {
     catalog
 }
 
+#[cfg(feature = "dev-interpreter")]
 #[test]
 fn interpreted_eret_prefers_error_epc_over_epc_under_erl_and_clears_llbit() {
     const STATUS_EXL: u32 = 1 << 1;
@@ -917,6 +920,7 @@ fn interpreted_eret_prefers_error_epc_over_epc_under_erl_and_clears_llbit() {
     );
 }
 
+#[cfg(feature = "dev-interpreter")]
 #[test]
 fn interpreted_eret_falls_back_to_epc_and_clears_exl_when_erl_is_clear() {
     const STATUS_EXL: u32 = 1 << 1;
@@ -958,6 +962,7 @@ fn interpreted_eret_falls_back_to_epc_and_clears_exl_when_erl_is_clear() {
     );
 }
 
+#[cfg(feature = "dev-interpreter")]
 #[test]
 fn vr4300_prid_config_taglo_and_taghi_match_hardware_in_interpreter_and_codegen() {
     // Words:
