@@ -305,22 +305,31 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         }
         .into());
     }
-    let bank = resident_bank(
-        prepared.composed_bank_count,
-        &prepared.resident,
-        &prepared.materialized,
-        args.overlays,
-    )?;
     let overlay_plan_start = Instant::now();
-    let mut plan = match args.overlays {
-        OverlayPolicy::Native => overlay_banks::plan(&OverlayPlanInput {
-            rom: &rom,
-            physical: &prepared.physical,
-            resident: bank,
-            materialized: &prepared.materialized,
-            text: &prepared.overlay_text,
-        })?,
-        OverlayPolicy::Refuse | OverlayPolicy::Dynamic => OverlayPlan::resident_only(bank),
+    let mut plan = if selected_strategy == fn64_discover::DiscoveryStrategy::ElfBoot {
+        overlay_banks::plan_elf(
+            &rom,
+            &prepared.physical,
+            &prepared.materialized,
+            args.overlays == OverlayPolicy::Native,
+        )?
+    } else {
+        let bank = resident_bank(
+            prepared.composed_bank_count,
+            &prepared.resident,
+            &prepared.materialized,
+            args.overlays,
+        )?;
+        match args.overlays {
+            OverlayPolicy::Native => overlay_banks::plan(&OverlayPlanInput {
+                rom: &rom,
+                physical: &prepared.physical,
+                resident: bank,
+                materialized: &prepared.materialized,
+                text: &prepared.overlay_text,
+            })?,
+            OverlayPolicy::Refuse | OverlayPolicy::Dynamic => OverlayPlan::resident_only(bank),
+        }
     };
     let overlay_plan_secs = overlay_plan_start.elapsed().as_secs_f64();
     let mut observed_load_secs = 0.0;
@@ -378,11 +387,11 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         let boot_physical = prepared
             .physical
             .iter()
-            .find(|candidate| candidate.bank == bank.bank)
+            .find(|candidate| candidate.bank == prepared.resident)
             .ok_or_else(|| {
                 BuildError::Failed(format!(
                     "resident bank {} has no proven physical mapping",
-                    bank.bank
+                    prepared.resident
                 ))
             })?;
         let (candidates, initial_left_out) = capture_candidates(&receipt, boot_physical);

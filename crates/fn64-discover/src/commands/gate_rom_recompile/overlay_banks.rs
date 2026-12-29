@@ -355,6 +355,47 @@ pub(super) fn plan(input: &OverlayPlanInput<'_>) -> Result<OverlayPlan, String> 
     plan_within(input, MAX_CALLED_WORDS)
 }
 
+/// ELF loads are simultaneously resident. Keep their separate backing
+/// proofs through materialization, then link their spans into one sparse
+/// runner. Gap and call scans must never cross a segment boundary.
+pub(super) fn plan_elf(
+    rom: &NormalizedRom,
+    physical: &[PhysicalBank],
+    banks: &[MaterializedPackedBank],
+    compile_gaps: bool,
+) -> Result<OverlayPlan, String> {
+    let boot = banks
+        .iter()
+        .find(|bank| bank.bank == fn64_discover::banks::BOOT_BANK)
+        .ok_or("missing ELF entry bank")?;
+    let mut output = OverlayPlan::resident_only(boot);
+    for bank in banks {
+        if bank.bank != boot.bank {
+            output.resident.blocks.extend_from_slice(&bank.blocks);
+        }
+        if compile_gaps {
+            let segment = plan_within(
+                &OverlayPlanInput {
+                    rom,
+                    physical,
+                    resident: bank,
+                    materialized: std::slice::from_ref(bank),
+                    text: &TextExtents::new(),
+                },
+                MAX_CALLED_WORDS - output.called.words,
+            )?;
+            output.gaps.extend(segment.gaps);
+            output.called.functions += segment.called.functions;
+            output.called.words += segment.called.words;
+            output.called.refused += segment.called.refused;
+            output.called.over_limit += segment.called.over_limit;
+        }
+    }
+    output.resident.blocks.sort_by_key(|block| block.start_va);
+    output.gaps.sort_by_key(|gap| gap.block.start_va);
+    Ok(output)
+}
+
 fn plan_within(input: &OverlayPlanInput<'_>, called_words: usize) -> Result<OverlayPlan, String> {
     let mut plan = OverlayPlan::resident_only(input.resident);
     let resident_code = merged_extents(&input.resident.blocks);
@@ -407,11 +448,7 @@ fn plan_within(input: &OverlayPlanInput<'_>, called_words: usize) -> Result<Over
     let boot = mapping(input.physical, &input.resident.bank)?;
     let mut resident = ResidentBlocks::split(input.resident, &slots);
     resident.taken.extend(ipl3_written_pages(input.rom, boot));
-    if let Some(bytes) = input
-        .rom
-        .bytes
-        .get(boot.rom_start as usize..boot.rom_end as usize)
-    {
+    if let Some(bytes) = boot.bytes(input.rom) {
         resident
             .taken
             .extend(fn64_discover::boot_capture::vector_save_slots(
@@ -515,9 +552,8 @@ fn called_gaps(
     gaps: &[ResidentGap],
     word_limit: usize,
 ) -> (Vec<ResidentGap>, CallTally) {
-    // IPL3 copies a fixed length, which a short ROM does not fill.
-    let end = boot.rom_end.min(rom.bytes.len() as u32) as usize;
-    let words: Vec<u32> = (rom.bytes.get(boot.rom_start as usize..end))
+    let words: Vec<u32> = boot
+        .bytes(rom)
         .unwrap_or_default()
         .chunks_exact(4)
         .map(|word| u32::from_be_bytes(word.try_into().unwrap()))
@@ -674,11 +710,11 @@ fn rom_words(
     mapping: &PhysicalBank,
     extent: &Range<u32>,
 ) -> Result<Vec<u32>, String> {
-    let start = mapping.rom_start as usize + (extent.start - mapping.va_start) as usize;
-    let bytes = rom
-        .bytes
-        .get(start..start + (extent.end - extent.start) as usize)
-        .ok_or_else(|| format!("bank {} image is outside the ROM", mapping.bank))?;
+    let start = (extent.start - mapping.va_start) as usize;
+    let bytes = mapping
+        .bytes(rom)
+        .and_then(|image| image.get(start..start + (extent.end - extent.start) as usize))
+        .ok_or_else(|| format!("bank {} range is outside the loaded image", mapping.bank))?;
     Ok(bytes
         .chunks_exact(4)
         .map(|word| u32::from_be_bytes(word.try_into().unwrap()))
@@ -858,6 +894,7 @@ pub(super) mod tests {
 
     fn physical(bank: &str, rom_start: u32, va_start: u32) -> PhysicalBank {
         PhysicalBank {
+            decoded: None,
             bank: bank.to_owned(),
             rom_start,
             rom_end: rom_start + 0x1000,

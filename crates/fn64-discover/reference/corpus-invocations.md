@@ -245,9 +245,10 @@ and `bltzal`-family branches sourcing `$31`.
 The generic gate needs exactly one input and no per-game configuration:
 
 ```sh
-FN64_DISCOVER_ROM=<rom.z64> \
-FN64_RECOMPILE_REPORT=<scratch>/<label>.json \
-  cargo run --release -p fn64-discover --bin gate_rom_recompile
+./scripts/build-aot-gate.sh > "$scratch/discover.jsonl"
+FN64_DISCOVER_ROM="$rom" FN64_CARGO_ARTIFACTS="$scratch/discover.jsonl" \
+FN64_RECOMPILE_REPORT="$scratch/report.json" \
+  ./scripts/pipeline-slot.sh -- target/release/fn64-discover gate-rom-recompile
 ```
 
 It discovers banks, packs digest-bound block geometry, emits Rust, compiles
@@ -255,6 +256,23 @@ it with a real `rustc`, runs the result, and probes arbitrary guest PCs. The
 pass criterion is the composed `HEADLINE unsupported=0`; per-bank
 `unsupported` lines can be nonzero and still compose to zero, because a
 destination unmapped in one bank may be resident in another.
+
+For an unrecognized IPL3, discovery uses the session's ELF loader rules
+from `docs/HARDWARE-AMBIGUITY.md` entry 26. The `elf_boot` strategy starts
+at `e_entry` and admits complete instruction words in initialized executable
+`PT_LOAD` segments. Direct loads map to `p_vaddr`. Level-1 raw LZ4 loads
+expand at `p_paddr` and retain the compressed cartridge interval and decoded
+word digest in an evaluated-image receipt. Only direct loads count toward
+`proven_mappings`. Use `--summary --prove-owners` to see both kinds of bank.
+
+`build-aot-probe` links the resident segments into one sparse runner for
+both the probe and desktop hosts. With `--overlays native`, additional code
+searches stay within each segment. The session still installs initialized
+data and supplies the loader state. To exercise both ELF classes through
+the native linker, set `FN64_ELF_BUILDER`, `FN64_ELF_K10` and
+`FN64_ELF_K10_ARTIFACTS` to absolute paths for the stamped discovery binary,
+the probe binary and the JSONL from `scripts/build-aot-gate.sh --k10`.
+Run `./scripts/cargo-slot.sh nextest run -p fn64-session --run-ignored only -E 'test(elf_aot_matches)'`.
 
 ### WWF WrestleMania 2000 (NWXE) — 2026-08-03, exit 0
 

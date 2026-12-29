@@ -38,8 +38,10 @@ mod called_functions;
 mod cargo_artifacts;
 pub(crate) mod diagnose_boot_pi_dma;
 mod driver_cache;
-mod overlay_banks;
+#[cfg(test)]
+mod elf_tests;
 pub(super) mod field_probe;
+mod overlay_banks;
 mod unsupported_summary;
 
 use build_profile::{BuildProfile, CompilerFlags};
@@ -156,11 +158,25 @@ const ROM_RECOMPILE_RESIDENT_TAIL_IDENTITY_DOMAIN_V1: &[u8] =
 type TextExtents = BTreeMap<String, std::ops::Range<u32>>;
 
 struct PhysicalBank {
+    decoded: Option<std::sync::Arc<fn64_discover::elf_boot::Lz4RomBlock>>,
     bank: String,
     rom_start: u32,
     rom_end: u32,
     va_start: u32,
     va_end: u32,
+}
+
+impl PhysicalBank {
+    /// Only direct copies have an affine cartridge offset for every PC.
+    fn bytes<'a>(&'a self, rom: &'a fn64_discover::NormalizedRom) -> Option<&'a [u8]> {
+        let bytes = match &self.decoded {
+            Some(block) => block.bytes(),
+            None => rom
+                .bytes
+                .get(self.rom_start as usize..self.rom_end as usize)?,
+        };
+        bytes.get(..self.va_end.checked_sub(self.va_start)? as usize)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -699,7 +715,15 @@ fn prepare_rom_recompile(
     outcome: fn64_discover::DiscoveryOutcome,
     boot_capture_receipt: Option<&BootCaptureReceiptV1>,
 ) -> Result<PreparedRomRecompile, String> {
+    let mut elf = None;
     let (mut facts, overlay_recovery, boot_pi_dma_tail_overlays) = match outcome {
+        fn64_discover::DiscoveryOutcome::ElfBoot { facts, elf: image } => {
+            if boot_capture_receipt.is_some() {
+                return Err("an IPL3 boot capture cannot authorize ELF loads".to_owned());
+            }
+            elf = Some(image);
+            (facts, None, None)
+        }
         fn64_discover::DiscoveryOutcome::RecoveredOverlays { facts, recovery } => {
             (facts, Some(recovery), None)
         }
@@ -746,7 +770,21 @@ fn prepare_rom_recompile(
         (Vec::new(), None, None, false, None)
     };
 
-    let mut physical = physical_banks(&facts)?;
+    let mut physical = if let Some(image) = &elf {
+        image
+            .executable_segments()
+            .map(|(bank, load)| PhysicalBank {
+                bank,
+                decoded: load.decoded.clone(),
+                rom_start: load.rom_start,
+                rom_end: load.rom_end,
+                va_start: load.va_start,
+                va_end: load.va_start + (load.bytes(&rom.bytes).len() as u32 & !3),
+            })
+            .collect()
+    } else {
+        physical_banks(&facts)?
+    };
     if physical.is_empty() {
         return Err("discovery proved no physical bank to recompile".to_owned());
     }
@@ -865,47 +903,21 @@ fn prepare_rom_recompile(
     // The resident bank is the one containing the IPL3-adjusted hardware entry
     // point (handling CIC-6103/6106 load deltas); generation topology needs it
     // named, and a generic ROM cannot assume "boot".
-    let resident = resolve_resident_bank_name(rom, &physical);
+    let resident = if elf.is_some() {
+        BOOT_BANK.to_owned()
+    } else {
+        resolve_resident_bank_name(rom, &physical)
+    };
 
-    let captured_count = admitted_capture_banks.len();
-    let total_bank_count = physical.len() + captured_count;
-    let mut bank_bytes = Vec::with_capacity(total_bank_count);
-    let mut bank_roots = Vec::with_capacity(total_bank_count);
-    for bank in &physical {
-        let bytes = rom
-            .bytes
-            .get(bank.rom_start as usize..bank.rom_end as usize)
-            .ok_or_else(|| {
-                format!(
-                    "{} ROM interval [{:#x},{:#x}) is outside the normalized image",
-                    bank.bank, bank.rom_start, bank.rom_end
-                )
-            })?;
-        bank_bytes.push(bytes);
-        bank_roots.push(callable_roots(&facts, bank));
-    }
-
-    for captured_bank in &admitted_capture_banks {
-        let mut roots: BTreeSet<u32> = callable_roots_for_span(
-            &facts,
-            &captured_bank.bank,
-            captured_bank.va_start,
-            captured_bank.va_end,
-        )
-        .into_iter()
-        .collect();
-        roots.extend(captured_bank.seed_roots.iter().copied());
-        bank_bytes.push(captured_bank.bytes.as_slice());
-        bank_roots.push(roots.into_iter().collect());
-    }
-
-    let evaluated = if physical.len() == 1 && resident == BOOT_BANK {
+    let evaluated = if elf.is_none() && physical.len() == 1 && resident == BOOT_BANK {
         let mut admitted = if !admitted_capture_banks.is_empty() {
             fn64_discover::evaluated_overlay::admit_evaluated_overlays_v1(
                 rom,
                 &mut facts,
                 physical[0].va_start,
-                bank_bytes[0],
+                physical[0]
+                    .bytes(rom)
+                    .ok_or("boot bank outside the normalized image")?,
                 &admitted_capture_banks,
             )?
         } else {
@@ -930,16 +942,6 @@ fn prepare_rom_recompile(
                     let trimmed_len = trim_end - physical[0].va_start;
                     physical[0].va_end = trim_end;
                     physical[0].rom_end = physical[0].rom_start + trimmed_len;
-                    bank_bytes[0] = rom
-                        .bytes
-                        .get(physical[0].rom_start as usize..physical[0].rom_end as usize)
-                        .ok_or_else(|| {
-                            format!(
-                                "{} trimmed ROM interval [{:#x},{:#x}) is outside the normalized image",
-                                physical[0].bank, physical[0].rom_start, physical[0].rom_end
-                            )
-                        })?;
-                    bank_roots[0] = callable_roots(&facts, &physical[0]);
                 }
             }
             admitted = rnc1.stages;
@@ -948,6 +950,36 @@ fn prepare_rom_recompile(
     } else {
         vec![]
     };
+
+    let captured_count = admitted_capture_banks.len();
+    let total_bank_count = physical.len() + captured_count;
+    let mut bank_bytes = Vec::with_capacity(total_bank_count);
+    let mut bank_roots = Vec::with_capacity(total_bank_count);
+    for bank in &physical {
+        let bytes = bank.bytes(rom).ok_or_else(|| {
+            format!(
+                "{} ROM interval [{:#x},{:#x}) is outside the normalized image",
+                bank.bank, bank.rom_start, bank.rom_end
+            )
+        })?;
+        bank_bytes.push(bytes);
+        bank_roots.push(callable_roots(&facts, bank));
+    }
+
+    for captured_bank in &admitted_capture_banks {
+        let mut roots: BTreeSet<u32> = callable_roots_for_span(
+            &facts,
+            &captured_bank.bank,
+            captured_bank.va_start,
+            captured_bank.va_end,
+        )
+        .into_iter()
+        .collect();
+        roots.extend(captured_bank.seed_roots.iter().copied());
+        bank_bytes.push(captured_bank.bytes.as_slice());
+        bank_roots.push(roots.into_iter().collect());
+    }
+
     let mut inputs = Vec::with_capacity(total_bank_count + evaluated.len());
     for (index, bank) in physical.iter().enumerate() {
         inputs.push(MaterializedBankInput {
@@ -1897,6 +1929,7 @@ fn physical_banks(facts: &FactDb) -> Result<Vec<PhysicalBank>, String> {
             ));
         }
         banks.push(PhysicalBank {
+            decoded: None,
             bank: bank.clone(),
             rom_start: *rom_start,
             rom_end: *rom_end,
@@ -4043,6 +4076,7 @@ mod tests {
             admissions: tables.map(make_admission).to_vec(),
         };
         let bank_a = PhysicalBank {
+            decoded: None,
             bank: "recovered_overlay_0".to_string(),
             rom_start: 0x2000,
             rom_end: 0x3000,
@@ -4050,6 +4084,7 @@ mod tests {
             va_end: 0x8010_1000,
         };
         let bank_b = PhysicalBank {
+            decoded: None,
             bank: "recovered_overlay_1".to_string(),
             rom_start: 0x3000,
             rom_end: 0x4000,
@@ -4126,6 +4161,7 @@ mod tests {
         }
         let normalized_v64 = fn64_discover::normalize(&v64).unwrap();
         let bank_c = PhysicalBank {
+            decoded: None,
             bank: "recovered_overlay_1".to_string(),
             rom_start: 0x3000,
             rom_end: 0x4000,
@@ -6412,6 +6448,7 @@ mod tests {
     fn resident_bank_resolution_applies_cic6103_and_cic6106_load_delta() {
         let physical = vec![
             PhysicalBank {
+                decoded: None,
                 bank: BOOT_BANK.to_owned(),
                 rom_start: 0x1000,
                 rom_end: 0x1000 + 0x0008_0000,
@@ -6419,6 +6456,7 @@ mod tests {
                 va_end: 0x8008_0400,
             },
             PhysicalBank {
+                decoded: None,
                 bank: "recovered_overlay_1".to_owned(),
                 rom_start: 0x0008_0000,
                 rom_end: 0x000b_0000,
@@ -6456,6 +6494,7 @@ mod tests {
         // CIC-7102 ignores header 0x8000_0400 and hardcodes 0x8000_0480.
         let cic7102_physical = vec![
             PhysicalBank {
+                decoded: None,
                 bank: "low_overlay".to_owned(),
                 rom_start: 0x0008_0000,
                 rom_end: 0x0008_0080,
@@ -6463,6 +6502,7 @@ mod tests {
                 va_end: 0x8000_0480,
             },
             PhysicalBank {
+                decoded: None,
                 bank: BOOT_BANK.to_owned(),
                 rom_start: 0x1000,
                 rom_end: 0x1000 + 0x0008_0000,

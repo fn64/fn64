@@ -1,5 +1,8 @@
 use super::*;
+use crate::discover::BootBank;
 use crate::discover::{DiscoverOptions, PreparedRom, SessionError};
+use fn64_abi::recompiled::Lz4RomBlock;
+use fn64_runtime::TvType;
 
 #[path = "../../tests/support/elf_rom.rs"]
 mod elf_rom;
@@ -15,7 +18,7 @@ fn both_elf_classes_give_the_same_boot() {
     let boot = wide.unwrap();
     assert_eq!(narrow.unwrap(), boot);
     assert_eq!(boot.entry, ENTRY);
-    assert_eq!(boot.entry_segment, boot.segments[0]);
+    assert_eq!(boot.entry_segment(), &boot.segments[0]);
     assert_eq!(
         boot.segments,
         [
@@ -206,7 +209,7 @@ fn compressed_elf_checks_both_addresses_and_the_total_memory_budget() {
     assert_eq!(
         with(|s| {
             s[2].paddr = 0xa000_0000;
-            s[2].mem_len = RDRAM_LEN;
+            s[2].mem_len = crate::GUEST_RDRAM_LEN as u32;
         }),
         ElfBootError::SegmentOutsideRdram(2)
     );

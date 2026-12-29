@@ -40,6 +40,8 @@ impl fmt::Display for RomByteOrder {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RomRejectReason {
+    #[error("ELF boot: {0}")]
+    ElfBoot(crate::elf_boot::ElfBootError),
     /// Fewer bytes than a header needs; cannot even inspect the magic word.
     #[error("input is {len} bytes, smaller than a valid N64 ROM header")]
     TooSmall { len: usize },

@@ -205,6 +205,9 @@ pub enum MaterializationEvaluatorV1 {
     /// Exact byte copy of a physical ROM interval `[rom_start, rom_end)` (`cursor == 0`).
     #[serde(rename = "raw_physical_rom_copy_v1")]
     RawPhysicalRomCopyV1,
+    /// Complete instruction words of an independent level-1 block.
+    #[serde(rename = "raw_lz4_code_v1")]
+    RawLz4CodeV1 { initialized_len: u32 },
     /// Pure, two-run register-fill-independent deterministic execution of a
     /// physical ROM overlay `[load_start, data_end)` with zeroed
     /// `[bss_start, bss_end)` from `entry_pc` to `transfer_pc`, extracting
@@ -351,6 +354,10 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
         }
         MaterializationEvaluatorV1::RncMethod1V1 => {
             hasher.update([9]);
+        }
+        MaterializationEvaluatorV1::RawLz4CodeV1 { initialized_len } => {
+            hasher.update([14]);
+            hash_u32(&mut hasher, *initialized_len);
         }
         MaterializationEvaluatorV1::RawPhysicalRomCopyV1 => {
             hasher.update([12]);
@@ -653,6 +660,10 @@ pub enum FunctionEntryEvidence {
     /// IPL3 profile's admitted relocation delta. This is authoritative
     /// reachability, not a heuristic prologue or tool claim.
     RomHeaderEntrypoint,
+    /// The loader transfers to e_entry in an initialized executable PT_LOAD.
+    ElfEntrypoint {
+        elf_offset: u32,
+    },
     /// Authoritative entry observed entering a newly materialized RDRAM bank
     /// during a verified two-run deterministic boot capture.
     DeterministicBootCaptureEntry {
@@ -960,6 +971,7 @@ impl Fact {
                 insert_addr(&mut banks, target);
                 match evidence {
                     FunctionEntryEvidence::RomHeaderEntrypoint
+                    | FunctionEntryEvidence::ElfEntrypoint { .. }
                     | FunctionEntryEvidence::DeterministicBootCaptureEntry { .. } => {}
                     FunctionEntryEvidence::DirectJal { call_site } => {
                         insert_addr(&mut banks, call_site)
@@ -1737,7 +1749,7 @@ impl FactDb {
         addresses.into_iter().collect()
     }
 
-    fn proven_bank_conclusion_cites(&self, bank: &str, fact_index: usize) -> bool {
+    pub(crate) fn proven_bank_conclusion_cites(&self, bank: &str, fact_index: usize) -> bool {
         self.conclusion(&format!("bank:{bank}"))
             .is_some_and(|conclusion| {
                 conclusion.state == ProofState::Proven
@@ -1949,6 +1961,7 @@ impl FactDb {
                 detector: CandidateDetector::HardwareEntrypoint,
                 evidence:
                     FunctionEntryEvidence::RomHeaderEntrypoint
+                    | FunctionEntryEvidence::ElfEntrypoint { .. }
                     | FunctionEntryEvidence::DeterministicBootCaptureEntry { .. },
                 proposed_state: ProofState::Proven,
             } = fact

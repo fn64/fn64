@@ -247,6 +247,7 @@ pub mod coverage;
 pub mod delta_vote;
 pub mod dense_aot_pack;
 pub mod dump_toml;
+pub mod elf_boot;
 pub mod evaluated_overlay;
 pub mod evidence;
 pub mod external_aot;
@@ -407,9 +408,8 @@ pub fn required_env_path(variable: &str, what: &str) -> Result<String, RequiredE
 ///
 /// `descriptor_table` is optional because not every N64 title has one
 /// (OoT does not; NW4E and other AKI-family titles do) -- passing `None`
-/// still yields a valid, if smaller, fact DB. The boot bank is proven only for
-/// a complete, exactly recognized standard IPL3 and complete 1 MiB source;
-/// otherwise its conclusion remains explicitly `Open`.
+/// still yields a valid, if smaller, fact DB. A checked embedded ELF can
+/// supply the boot image when no standard IPL3 matches.
 pub fn run_discovery(
     rom_bytes: &[u8],
     descriptor_table: Option<DescriptorTableInput>,
@@ -426,7 +426,7 @@ pub fn run_discovery_with_load_image_tables(
     load_image_tables: &[banks::LoadImageTableInput],
 ) -> Result<(NormalizedRom, FactDb), RomRejectReason> {
     let rom = rom::normalize(rom_bytes)?;
-    let mut db = discover_with_load_image_tables(&rom, descriptor_table, load_image_tables);
+    let mut db = discover_with_load_image_tables(&rom, descriptor_table, load_image_tables)?;
     harvest::harvest_discovered_candidates(&rom, &mut db)
         .expect("Phase 2 produced a malformed load-image mapping");
     Ok((rom, db))
@@ -436,13 +436,22 @@ fn discover_with_load_image_tables(
     rom: &NormalizedRom,
     descriptor_table: Option<DescriptorTableInput>,
     load_image_tables: &[banks::LoadImageTableInput],
-) -> FactDb {
-    let mut db = FactDb::new();
-    let _boot = banks::discover_boot_bank(rom, &mut db);
+) -> Result<FactDb, RomRejectReason> {
+    let mut db = if let Some(elf) = elf_boot::ElfBoot::find(&rom.bytes) {
+        elf.map_err(RomRejectReason::ElfBoot)?.facts(rom)
+    } else {
+        standard_boot_facts(rom)
+    };
     if let Some((shape, bank_name)) = descriptor_table {
         banks::scan_descriptor_table(rom, shape, bank_name, &mut db);
     }
     banks::scan_load_image_tables(rom, load_image_tables, &mut db);
+    Ok(db)
+}
+
+fn standard_boot_facts(rom: &NormalizedRom) -> FactDb {
+    let mut db = FactDb::new();
+    let _boot = banks::discover_boot_bank(rom, &mut db);
     db
 }
 
@@ -458,7 +467,7 @@ pub fn run_discovery_with_tables_and_request_dma(
     request_dma: &[banks::StaticRequestDmaInput],
 ) -> Result<(NormalizedRom, FactDb, banks::StaticRequestDmaReport), RomRejectReason> {
     let rom = rom::normalize(rom_bytes)?;
-    let mut db = discover_with_load_image_tables(&rom, descriptor_table, load_image_tables);
+    let mut db = discover_with_load_image_tables(&rom, descriptor_table, load_image_tables)?;
     let report = banks::scan_static_request_dma(&rom, request_dma, &mut db);
     harvest::harvest_discovered_candidates(&rom, &mut db)
         .expect("Phase 2 produced a malformed load-image mapping");
@@ -915,6 +924,8 @@ pub enum DiscoveryStrategy {
     /// lacked an admitted identity/extent. Other strategies are still
     /// attempted and may supersede this baseline outcome.
     BootBankOpen,
+    /// The embedded ELF declares the initialized images and actual transfer PC.
+    ElfBoot,
     /// Nothing beyond the IPL3 boot copy corroborated. This is a real result,
     /// not a failure: it says the ROM carries no overlay geometry this build
     /// knows how to recover.
@@ -944,6 +955,7 @@ pub enum DiscoveryStrategy {
 impl DiscoveryStrategy {
     pub fn label(self) -> &'static str {
         match self {
+            Self::ElfBoot => "elf_boot",
             Self::BootBankOpen => "boot_bank_open",
             Self::BootBankOnly => "boot_bank_only",
             Self::RecoveredVrom => "recovered_vrom",
@@ -1007,6 +1019,26 @@ fn is_zero_usize(value: &usize) -> bool {
 }
 
 impl StrategyOutcome {
+    fn boot(strategy: DiscoveryStrategy, facts: &FactDb) -> Self {
+        Self {
+            strategy,
+            candidate_tables: 0,
+            admitted_tables: 0,
+            admitted_intervals: 0,
+            decoded_file_limit_hits: 0,
+            proven_mappings: facts.proven_rom_mappings().len(),
+            supported_mappings: 0,
+            request_dma_open_rows: 0,
+            request_dma_incomplete: false,
+            request_dma_input_limit_hit: false,
+            physical_wrapper_candidates_examined: 0,
+            wrapper_semantic_proof_unavailable: 0,
+            physical_wrapper_candidate_limit_hit: false,
+            wrapper_shape_rejections: WrapperRejectionCounts::default(),
+            thread_global_trust_wrappers: 0,
+        }
+    }
+
     /// Why this strategy's table search succeeded or failed.
     ///
     /// Derived from the counts already recorded rather than stored, so it
@@ -1147,6 +1179,10 @@ pub struct AutoDiscoveryTimings {
 /// or attach one to any other strategy.
 #[derive(Debug, Clone)]
 pub enum DiscoveryOutcome {
+    ElfBoot {
+        facts: FactDb,
+        elf: Box<elf_boot::ElfBoot>,
+    },
     BootBankOpen {
         facts: FactDb,
     },
@@ -1178,6 +1214,7 @@ pub enum DiscoveryOutcome {
 impl DiscoveryOutcome {
     pub fn strategy(&self) -> DiscoveryStrategy {
         match self {
+            Self::ElfBoot { .. } => DiscoveryStrategy::ElfBoot,
             Self::BootBankOpen { .. } => DiscoveryStrategy::BootBankOpen,
             Self::BootBankOnly { .. } => DiscoveryStrategy::BootBankOnly,
             Self::RecoveredVrom { .. } => DiscoveryStrategy::RecoveredVrom,
@@ -1190,7 +1227,8 @@ impl DiscoveryOutcome {
 
     pub fn facts(&self) -> &FactDb {
         match self {
-            Self::BootBankOpen { facts }
+            Self::ElfBoot { facts, .. }
+            | Self::BootBankOpen { facts }
             | Self::BootBankOnly { facts }
             | Self::RecoveredVrom { facts }
             | Self::RecoveredOverlays { facts, .. }
@@ -1202,7 +1240,8 @@ impl DiscoveryOutcome {
 
     pub fn facts_mut(&mut self) -> &mut FactDb {
         match self {
-            Self::BootBankOpen { facts }
+            Self::ElfBoot { facts, .. }
+            | Self::BootBankOpen { facts }
             | Self::BootBankOnly { facts }
             | Self::RecoveredVrom { facts }
             | Self::RecoveredOverlays { facts, .. }
@@ -1214,7 +1253,8 @@ impl DiscoveryOutcome {
 
     pub fn into_facts(self) -> FactDb {
         match self {
-            Self::BootBankOpen { facts }
+            Self::ElfBoot { facts, .. }
+            | Self::BootBankOpen { facts }
             | Self::BootBankOnly { facts }
             | Self::RecoveredVrom { facts }
             | Self::RecoveredOverlays { facts, .. }
@@ -1431,7 +1471,39 @@ pub fn run_discovery_auto_with_options_detailed(
 
     let candidates_start = std::time::Instant::now();
     let baseline_start = std::time::Instant::now();
-    let baseline_db = discover_with_load_image_tables(&rom, None, &[]);
+    if let Some(elf) = elf_boot::ElfBoot::find(&rom.bytes) {
+        let elf = elf.map_err(RomRejectReason::ElfBoot)?;
+        let mut facts = elf.facts(&rom);
+        let baseline_candidate_secs = baseline_start.elapsed().as_secs_f64();
+        let harvest_start = std::time::Instant::now();
+        harvest_for_auto(
+            &rom,
+            &mut facts,
+            "checked ELF loads have initialized backing",
+            limits.vrom_materialization.max_decoded_file_bytes,
+        );
+        let mut strategy = StrategyOutcome::boot(DiscoveryStrategy::ElfBoot, &facts);
+        strategy.candidate_tables = 1;
+        strategy.admitted_tables = 1;
+        strategy.admitted_intervals = elf.executable_segments().count();
+        return Ok(AutoDiscoveryDetailed {
+            rom,
+            outcome: DiscoveryOutcome::ElfBoot {
+                facts,
+                elf: Box::new(elf),
+            },
+            outcomes: vec![strategy],
+            timings: AutoDiscoveryTimings {
+                normalize_secs,
+                baseline_candidate_secs,
+                candidates_wall_secs: baseline_candidate_secs,
+                harvest_secs: harvest_start.elapsed().as_secs_f64(),
+                total_secs: total_start.elapsed().as_secs_f64(),
+                ..Default::default()
+            },
+        });
+    }
+    let baseline_db = standard_boot_facts(&rom);
     let baseline_candidate_secs = baseline_start.elapsed().as_secs_f64();
 
     let vrom_input = RecoveredVromOverlayInput {
@@ -1508,23 +1580,7 @@ pub fn run_discovery_auto_with_options_detailed(
     } else {
         DiscoveryStrategy::BootBankOpen
     };
-    let mut outcomes = vec![StrategyOutcome {
-        strategy: baseline_strategy,
-        candidate_tables: 0,
-        admitted_tables: 0,
-        admitted_intervals: 0,
-        decoded_file_limit_hits: 0,
-        proven_mappings: baseline_mappings,
-        supported_mappings: 0,
-        request_dma_open_rows: 0,
-        request_dma_incomplete: false,
-        request_dma_input_limit_hit: false,
-        physical_wrapper_candidates_examined: 0,
-        wrapper_semantic_proof_unavailable: 0,
-        physical_wrapper_candidate_limit_hit: false,
-        wrapper_shape_rejections: WrapperRejectionCounts::default(),
-        thread_global_trust_wrappers: 0,
-    }];
+    let mut outcomes = vec![StrategyOutcome::boot(baseline_strategy, &baseline_db)];
     // (outcome, proven mappings, admitted tables).
     // Proven mappings rank first; admitted tables break a tie. A strategy that
     // admitted a descriptor table carries strictly better evidence than one

@@ -177,9 +177,16 @@ pub fn harvest_discovered_candidates_bounded(
 
     let mut prologue_claims = detect_prologues(&images);
     prologue_claims.extend(detect_argument_home_spill_leaves(&images));
+    let boot_entries = db.proven_hardware_function_entries(crate::banks::BOOT_BANK);
     let ((jal_claims, indirect_facts), table_claims) = std::thread::scope(|scope| {
         let jal = scope.spawn(|| {
-            detect_reachable_call_targets(&images, &image_index, &prologue_claims, &table_entries)
+            detect_reachable_call_targets(
+                &images,
+                &image_index,
+                &prologue_claims,
+                &table_entries,
+                &boot_entries,
+            )
         });
         let table = scope.spawn(|| detect_table_entries(&images, &table_entries));
         (
@@ -292,6 +299,47 @@ fn load_images(
             });
         }
     }
+    for (index, fact) in db.facts().iter().enumerate() {
+        let Fact::EvaluatedImage {
+            bank,
+            va_start,
+            va_end,
+            receipt,
+        } = fact
+        else {
+            continue;
+        };
+        if !matches!(
+            receipt.evaluator,
+            crate::facts::MaterializationEvaluatorV1::RawLz4CodeV1 { .. }
+        ) || !db.proven_bank_conclusion_cites(bank, index)
+        {
+            continue;
+        }
+        let image = crate::materialized_image::rederive_materialized_image_v1(
+            rom,
+            db,
+            receipt,
+            Default::default(),
+        )
+        .map_err(|error| HarvestError::MappingBytesUnavailable {
+            bank: bank.clone(),
+            detail: error.to_string(),
+        })?;
+        handler_table_claims.extend(detect_handler_table_entries(
+            bank,
+            *va_start,
+            *va_end,
+            image.bytes(),
+        ));
+        images.push(LoadImage {
+            bank: bank.clone(),
+            rom_start: receipt.source.rom_start,
+            va_start: *va_start,
+            va_end: *va_end,
+            bytes: image.bytes().to_vec(),
+        });
+    }
     images.sort_by(|a, b| {
         (&a.bank, a.rom_start, a.va_start).cmp(&(&b.bank, b.rom_start, b.va_start))
     });
@@ -303,6 +351,7 @@ fn detect_reachable_call_targets(
     image_index: &LoadImageIndex,
     prologue_claims: &[ProviderClaim],
     table_entries: &[(BankAddr, u32, BankAddr, ProofState)],
+    boot_entries: &[u32],
 ) -> (Vec<ProviderClaim>, Vec<Fact>) {
     let mut claims = Vec::new();
     let mut indirect_facts = Vec::new();
@@ -324,7 +373,16 @@ fn detect_reachable_call_targets(
                 .map(|(_, _, target, _)| target.pc),
         );
         if image.bank == crate::banks::BOOT_BANK {
-            roots.insert(image.va_start);
+            if boot_entries.is_empty() {
+                roots.insert(image.va_start);
+            } else {
+                roots.extend(
+                    boot_entries
+                        .iter()
+                        .copied()
+                        .filter(|pc| (image.va_start..image.va_end).contains(pc)),
+                );
+            }
         }
         let mut corroborated_raw_roots: BTreeMap<BankAddr, BTreeSet<u32>> = BTreeMap::new();
         for (index, bytes) in image.bytes.chunks_exact(4).enumerate() {

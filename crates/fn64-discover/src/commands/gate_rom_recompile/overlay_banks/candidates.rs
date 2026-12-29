@@ -817,6 +817,7 @@ mod tests {
 
     fn make_boot() -> PhysicalBank {
         PhysicalBank {
+            decoded: None,
             bank: "boot".to_owned(),
             rom_start: 0x1000,
             rom_end: 0x2000,
@@ -948,6 +949,7 @@ mod tests {
     fn a_capture_is_clipped_above_the_memory_the_boot_stages_write() {
         let rom = make_rom();
         let boot = PhysicalBank {
+            decoded: None,
             bank: "boot".to_owned(),
             rom_start: 0x1000,
             rom_end: 0x2000,
@@ -1168,6 +1170,7 @@ mod tests {
         let rom = fn64_discover::normalize(&rom_bytes).unwrap();
 
         let boot = PhysicalBank {
+            decoded: None,
             bank: "boot".to_owned(),
             rom_start: 0x1000,
             rom_end: 0x4000,
@@ -1175,6 +1178,7 @@ mod tests {
             va_end: ENTRY + 0x3000,
         };
         let overlay_phys = PhysicalBank {
+            decoded: None,
             bank: "ov0".to_owned(),
             rom_start: 0x5000,
             rom_end: 0x6000,

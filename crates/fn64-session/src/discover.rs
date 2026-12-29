@@ -1,13 +1,13 @@
 //! Pure ROM discovery: everything a boot needs that the image alone decides.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use crate::bindings::{discover_bindings, DiscoveredBindings, KernelPlan};
 use crate::context::tv_type_of;
 use crate::elf_boot::{ElfBoot, ElfBootError};
-use fn64_abi::recompiled::{BootstrapImportErrorV1, Lz4RomBlock};
-use fn64_discover_core::banks::{BootBankDiscovery, BootBankOpenReason, BOOT_BANK};
+use fn64_abi::recompiled::BootstrapImportErrorV1;
+use fn64_discover_core::banks::{BootBankDiscovery, BOOT_BANK};
+pub(crate) use fn64_discover_core::elf_boot::BootBank;
 use fn64_discover_core::facts::{Fact, FactDb};
 use fn64_discover_core::host_bindings::{
     discover_guest_thread_globals, guest_only_kernel_routines, CartridgeSaveInference,
@@ -67,24 +67,6 @@ pub struct DiscoverOptions {
     /// Diagnostic: keep host shims when discovery binds a whole kernel core
     /// (docs/DESIGN.md, "Discovery-driven boots").
     pub host_kernel: bool,
-}
-
-/// A cartridge span and the initialized bytes IPL3 places at `va_start`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BootBank {
-    pub rom_start: u32,
-    pub rom_end: u32,
-    pub va_start: u32,
-    pub decoded: Option<Arc<Lz4RomBlock>>,
-}
-
-impl BootBank {
-    pub(crate) fn bytes<'a>(&'a self, rom: &'a [u8]) -> &'a [u8] {
-        match &self.decoded {
-            Some(block) => block.bytes(),
-            None => &rom[self.rom_start as usize..self.rom_end as usize],
-        }
-    }
 }
 
 /// Validated provenance for a mod-profiled session (`B`, `D`, `R`, `S`, and
@@ -223,19 +205,17 @@ impl PreparedRom {
             return Err(SessionError::RomTooLarge(fn64_rom_intake::MAX_ROM_BYTES));
         }
         let rom = fn64_discover_core::rom::normalize(raw)?;
+        if let Some(elf) = ElfBoot::find(&rom.bytes) {
+            let elf = elf?;
+            let mut prepared =
+                Self::from_boot_bank(rom.bytes, elf.entry_segment().clone(), options);
+            prepared.elf = Some(elf);
+            return Ok(prepared);
+        }
         let mut db = FactDb::new();
         if let BootBankDiscovery::Open { reason } =
             fn64_discover_core::banks::discover_boot_bank(&rom, &mut db)
         {
-            if let BootBankOpenReason::UnrecognizedIpl3 { .. } = reason {
-                if let Some(elf) = ElfBoot::find(&rom.bytes) {
-                    let elf = elf?;
-                    let bank = elf.entry_segment.clone();
-                    let mut prepared = Self::from_boot_bank(rom.bytes, bank, options);
-                    prepared.elf = Some(elf);
-                    return Ok(prepared);
-                }
-            }
             return Err(SessionError::BootBankOpen(format!("{reason:?}")));
         }
         let bank = db

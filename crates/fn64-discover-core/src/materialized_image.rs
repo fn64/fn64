@@ -384,58 +384,87 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
                 source_backing_evidence: materialized.backing_evidence,
             });
         }
-        MaterializationEvaluatorV1::RawPhysicalRomCopyV1 => {
+        MaterializationEvaluatorV1::RawPhysicalRomCopyV1
+        | MaterializationEvaluatorV1::RawLz4CodeV1 { .. } => {
             if source.rom_space != RomAddressSpace::Physical
                 || source_cursor != 0
                 || materialized.bytes.is_empty()
             {
                 return Err(MaterializedImageErrorV1::SourceMaterialization {
                     reason: format!(
-                        "raw physical ROM copy requires physical rom_space, cursor=0, and non-empty bytes (got {:?} cursor={:#x} len={})",
+                        "physical block requires physical rom_space, cursor=0, and non-empty bytes (got {:?} cursor={:#x} len={})",
                         source.rom_space,
                         source.cursor,
                         materialized.bytes.len()
                     ),
                 });
             }
+            let source_sha256 = sha256(&materialized.bytes);
+            let initialized_len = match evaluator {
+                MaterializationEvaluatorV1::RawLz4CodeV1 { initialized_len } => *initialized_len,
+                _ => source_len_u32,
+            };
             let max_output = limits
-                .max_source_bytes
-                .min(limits.max_stream_output_bytes)
+                .max_stream_output_bytes
                 .min(limits.max_aggregate_output_bytes);
-            if materialized.bytes.len() > max_output {
+            if initialized_len as usize > max_output {
                 return Err(MaterializedImageErrorV1::SourceExtentLimitExceeded {
-                    bytes: materialized.bytes.len(),
+                    bytes: initialized_len as usize,
                     limit: max_output,
                 });
             }
-            let len = narrow("raw physical ROM copy length", materialized.bytes.len())?;
-            let digest = sha256(&materialized.bytes);
-            let full_range = MaterializedByteRangeV1 { start: 0, end: len };
+            let (bytes, output_sha256) =
+                if matches!(evaluator, MaterializationEvaluatorV1::RawLz4CodeV1 { .. }) {
+                    let block = crate::elf_boot::Lz4RomBlock::decode(
+                        &materialized.bytes,
+                        initialized_len as usize,
+                    )
+                    .filter(|block| {
+                        block.bytes().len() == initialized_len as usize && initialized_len >= 4
+                    })
+                    .ok_or_else(|| {
+                        MaterializedImageErrorV1::SourceMaterialization {
+                            reason: "invalid raw LZ4 block or initialized length".to_owned(),
+                        }
+                    })?;
+                    let words = &block.bytes()[..initialized_len as usize & !3];
+                    (words.to_vec(), sha256(words))
+                } else {
+                    (materialized.bytes, source_sha256.clone())
+                };
+            let output_len = bytes.len() as u32;
+            let source_range = MaterializedByteRangeV1 {
+                start: 0,
+                end: source_len_u32,
+            };
             let stream = MaterializedImageStreamV1 {
-                source_range: full_range,
-                encoded_range: full_range,
-                output_range: full_range,
-                declared_output_len: len,
-                source_sha256: digest.clone(),
-                output_sha256: digest.clone(),
+                source_range,
+                encoded_range: source_range,
+                output_range: MaterializedByteRangeV1 {
+                    start: 0,
+                    end: output_len,
+                },
+                declared_output_len: output_len,
+                source_sha256: source_sha256.clone(),
+                output_sha256: output_sha256.clone(),
             };
             let trailing_suffix = MaterializedImageSuffixV1 {
-                offset: len,
+                offset: source_len_u32,
                 len: 0,
                 sha256: sha256(&[]),
             };
             let receipt = EvaluatedImageReceiptV1 {
                 evaluator: evaluator.clone(),
                 source: source.clone(),
-                source_sha256: digest.clone(),
-                output_len: len,
-                output_sha256: digest,
+                source_sha256,
+                output_len,
+                output_sha256,
                 streams: vec![stream],
                 trailing_suffix,
             };
             return Ok(MaterializedImageEvaluationV1 {
                 receipt,
-                bytes: materialized.bytes,
+                bytes,
                 source_backing_evidence: materialized.backing_evidence,
             });
         }
@@ -510,7 +539,7 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
                 output_sha256: output_sha256.clone(),
             };
             let trailing_suffix = MaterializedImageSuffixV1 {
-                offset: source_len,
+                offset: source_len_u32,
                 len: 0,
                 sha256: sha256(&[]),
             };
