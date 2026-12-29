@@ -219,6 +219,7 @@ mod profile_paths;
 /// heartbeat's distribution cannot supply.
 #[allow(dead_code)]
 mod pump_census;
+mod quick_launch;
 #[allow(dead_code)]
 mod relaunch;
 /// Presentation-only read-only RDRAM memory watchers for Discord Rich Presence
