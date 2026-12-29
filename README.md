@@ -50,6 +50,18 @@ path. Equivalent raw and archived copies share one library entry, cover key,
 save and state identity, online match digest and native cache key through
 SHA-256 of the normalized big-endian image.
 
+### Save a clip
+
+Instant replay is off by default. Turn it on with `--instant-replay` or in
+**Display & Latency**. With replay on, **F9** saves a clip. With replay off,
+**F9** loads a state. You can also use **F10** when unbound or choose
+**Save Last 15s Clip** in the Quick Drawer. The clip includes up to 15 seconds
+of gameplay at up to 320x240 and 15 fps with 48 kHz stereo audio.
+
+Saving requires `ffmpeg` on PATH with libx264 and AAC support. Wait for the
+save notice before quitting or turning off replay. Either action cancels an
+unfinished export. Find the MP4 in `screenshots/` or your `--screenshot-dir`.
+
 ## Status and capabilities
 
 The v0.1.0 preview has separate checks for boot, play and online synchronization.

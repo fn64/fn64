@@ -374,6 +374,46 @@ fn child() {
             leave(knobs, Disk::Works);
         }
         "leave, no window" => leave_unseen(knobs),
+        "clip on" | "clip off" => {
+            use fn64_runtime::{
+                bounded_input_loopback, ControllerPollOrdinal, ControllerPort, ControllerPortSet,
+                NetplaySessionId,
+            };
+            let (mut shell, _abi) = boot(&knobs);
+            let id = NetplaySessionId::from_bytes([42; 16]);
+            let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
+            let first = ControllerPollOrdinal::ZERO;
+            let (_ingress, source) =
+                bounded_input_loopback(id, ports, std::num::NonZeroUsize::MIN, first).unwrap();
+            let _gate = fn64_abi::AuthoritativeControllerInput::install(
+                Box::new(source),
+                id,
+                ports,
+                first,
+            )
+            .unwrap();
+            let replay =
+                crate::instant_replay::Replay::start(scene == "clip on", &dir, None).unwrap();
+            if let Some(replay) = &replay {
+                replay.request_synthetic_clip();
+            }
+            for _ in 0..4 {
+                shell.pump_one_frame();
+                let _ = shell.prepare_frame();
+                let digest = fn64_abi::simulation_state_digest().unwrap();
+                println!(
+                    "CLIP CHECK {} {} {:?}",
+                    fn64_abi::sim_time(),
+                    fn64_abi::device_trace_summary().vi_interrupts,
+                    digest.as_bytes()
+                );
+            }
+            if let Some(replay) = replay {
+                if let Err(error) = replay.wait_for_notice() {
+                    assert!(error.contains("ffmpeg not found"), "{error}");
+                }
+            }
+        }
         "leave with replay" => {
             let (session, _events, _) = saved_game(knobs, Disk::Works);
             let ready = session.wait_ready().unwrap();
@@ -772,6 +812,23 @@ fn early_play(knobs: &Knobs) {
     });
     session.unwrap().wait_ready();
     panic!("the game ended early");
+}
+
+#[test]
+fn instant_replay_export_preserves_each_committed_simulation_digest_and_vi_time() {
+    let trace = |scene| {
+        let output = GAME.play(scene);
+        assert!(output.status.success(), "{output:?}");
+        let rows: Vec<_> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("CLIP CHECK "))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(rows.len(), 4);
+        rows
+    };
+    assert_eq!(trace("clip off"), trace("clip on"));
 }
 
 #[test]

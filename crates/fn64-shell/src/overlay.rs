@@ -500,8 +500,11 @@ pub fn shortcut_unbound(config: &InputConfig, code: KeyCode) -> bool {
     config.button_for_key(code).is_none() && config.stick_axis(code).is_none()
 }
 
-pub fn replay_shortcut_available(config: &InputConfig, overlay_open: bool) -> bool {
-    !overlay_open && shortcut_unbound(config, KeyCode::F10)
+pub fn replay_shortcut_available(config: &InputConfig, overlay_open: bool, code: KeyCode) -> bool {
+    !overlay_open
+        && matches!(code, KeyCode::F9 | KeyCode::F10)
+        && shortcut_unbound(config, code)
+        && config.effective_screenshot_key() != Some(code)
 }
 
 pub fn frame_rate_readout(
@@ -1552,12 +1555,17 @@ mod tests {
     #[test]
     fn instant_replay_shortcut_respects_bindings_and_open_overlay() {
         let unid = PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified);
-        assert_eq!(resolve_shell_key(unid, &Key::Named(NamedKey::F10)), Some(KeyCode::F10));
-        let mut config = InputConfig::default();
-        assert!(replay_shortcut_available(&config, false));
-        assert!(!replay_shortcut_available(&config, true));
-        config.bind_key(BindTarget::Button(N64Button::A), KeyCode::F10);
-        assert!(!replay_shortcut_available(&config, false));
+        for (named, code) in [(NamedKey::F9, KeyCode::F9), (NamedKey::F10, KeyCode::F10)] {
+            assert_eq!(resolve_shell_key(unid, &Key::Named(named)), Some(code));
+            let mut config = InputConfig::default();
+            assert!(replay_shortcut_available(&config, false, code));
+            assert!(!replay_shortcut_available(&config, true, code));
+            config.screenshot_key = Some(code);
+            assert!(!replay_shortcut_available(&config, false, code));
+            config.screenshot_key = None;
+            config.bind_key(BindTarget::Button(N64Button::A), code);
+            assert!(!replay_shortcut_available(&config, false, code));
+        }
     }
 
     #[test]

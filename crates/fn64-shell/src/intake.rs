@@ -50,7 +50,7 @@ pub fn hotkey_hint(screenshot_dir: &std::path::Path) -> String {
     format!(
         "[fn64-shell] hotkeys: F1 settings / F2 screenshot (PNG into {}/, override with \
          --screenshot-dir <dir>) / F3 stack/fps HUD (--hud starts it open) / F5 save state / \
-         F6 frame rate / F9 load state / F11 fullscreen / \
+         F6 frame rate / F9 load state or save clip with replay on / F10 save clip / F11 fullscreen / \
          Esc exit",
         screenshot_dir.display(),
     )
@@ -127,7 +127,7 @@ mod tests {
             hotkey_hint(std::path::Path::new("/tmp/shots")),
             "[fn64-shell] hotkeys: F1 settings / F2 screenshot (PNG into /tmp/shots/, override \
              with --screenshot-dir <dir>) / F3 stack/fps HUD (--hud starts it open) / F5 \
-             save state / F6 frame rate / F9 load state / F11 fullscreen / Esc exit"
+             save state / F6 frame rate / F9 load state or save clip with replay on / F10 save clip / F11 fullscreen / Esc exit"
         );
     }
 
@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn hotkey_hint_lists_every_shell_chord() {
         let hint = hotkey_hint(std::path::Path::new("shots"));
-        for chord in ["F1", "F2", "F3", "F5", "F6", "F9", "F11", "Esc"] {
+        for chord in ["F1", "F2", "F3", "F5", "F6", "F9", "F10", "F11", "Esc"] {
             assert!(hint.contains(chord), "hotkey hint omits {chord}: {hint}");
         }
     }

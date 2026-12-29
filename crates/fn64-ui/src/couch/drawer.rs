@@ -248,6 +248,15 @@ pub(super) fn draw_quick_drawer(
             }
         });
         ui.add_space(14.0);
+
+        if snapshot.visuals.instant_replay {
+            let clip = secondary_button(ui, super::enhancements_panel::SAVE_CLIP);
+            if clip.clicked() {
+                commands.push(CouchCommand::SaveInstantReplay);
+            }
+            ui.add_space(8.0);
+        }
+
         if draw_quick_save_strip(
             ui,
             snapshot.save_states.as_ref(),
@@ -1385,7 +1394,7 @@ pub(super) fn draw_visuals_display_controls(
             commands.push(CouchCommand::SetInstantReplay(replay));
         }
         if ui
-            .add_enabled(replay, egui::Button::new("Save Last 30s Clip"))
+            .add_enabled(replay, egui::Button::new(super::enhancements_panel::SAVE_CLIP))
             .clicked()
         {
             commands.push(CouchCommand::SaveInstantReplay);

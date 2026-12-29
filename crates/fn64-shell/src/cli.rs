@@ -394,7 +394,7 @@ pub struct Cli {
     #[arg(long)]
     pub hud: bool,
 
-    /// Buffer up to 30 seconds of host video and audio for clip saving.
+    /// Buffer up to 15 seconds of host video and audio for clip saving (F9).
     #[arg(long, num_args = 0..=1, default_missing_value = "on", value_parser = switch)]
     pub instant_replay: Option<bool>,
 

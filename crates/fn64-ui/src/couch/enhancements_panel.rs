@@ -25,6 +25,7 @@ use super::theme::{
 };
 use super::widgets::{secondary_button, status_dot};
 
+pub(super) const SAVE_CLIP: &str = "Save Last 15s Clip";
 const MATCH_LOCK_REASON: &str = "Locked during online matches";
 
 /// Render the Video Enhancements sub-view while registering every control into
@@ -264,7 +265,7 @@ pub fn draw_with_focus(
             ui,
             "instant-replay",
             "Instant Replay",
-            "Keep the last 30 seconds of video and audio.",
+            "Keep up to 15 seconds of video and audio.",
             None,
             enabled,
             FeatureAvailability::Available,
@@ -274,7 +275,7 @@ pub fn draw_with_focus(
             commands.push(CouchCommand::SetInstantReplay(next));
         }
         if enabled {
-            let save = secondary_button(ui, "Save Last 30s Clip");
+            let save = secondary_button(ui, SAVE_CLIP);
             zone.register(save.id);
             if save.clicked() {
                 commands.push(CouchCommand::SaveInstantReplay);
@@ -1087,7 +1088,7 @@ mod tests {
                 click_at(&ctx, switch_near(&panel.switches, row.y), &snap),
                 [CouchCommand::SetInstantReplay(!enabled)]
             );
-            let save = panel.texts.iter().find(|(t, _)| t == "Save Last 30s Clip");
+            let save = panel.texts.iter().find(|(t, _)| t == "Save Last 15s Clip");
             assert_eq!(save.is_some(), enabled);
             if let Some((_, pos)) = save {
                 assert_eq!(

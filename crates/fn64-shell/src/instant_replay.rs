@@ -1,18 +1,20 @@
 //! Host-only capture from submitted presentation textures and the final stereo mix.
 //! Wall time drives both tracks. Missing pictures hold and missing PCM becomes silence.
+mod timeline;
+
 use std::{
-    collections::VecDeque,
     io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{sync_channel, Receiver, SyncSender},
         Arc,
     },
     thread,
     time::{Duration, Instant},
 };
+use timeline::{ticks, Clip, Ring, FPS, RATE};
 
 use crate::{video_config::VideoConfig, zoom_fill::FramePresenter};
 use fn64_audio::{AudioPresentationControls, HostSampleRateHz, OutputTap};
@@ -20,7 +22,7 @@ use fn64_audio::{AudioPresentationControls, HostSampleRateHz, OutputTap};
 pub const SETTING: fn64_ui::SettingDecl = fn64_ui::SettingDecl {
     key: "instant-replay",
     label: "Instant replay",
-    description: "Keep up to 30 seconds of presentation video and audio.",
+    description: "Keep up to 15 seconds of presentation video and audio.",
     scope: fn64_ui::SettingScope::Presentation,
     requires_restart: false,
     kind: fn64_ui::SettingKind::Bool,
@@ -29,19 +31,12 @@ pub const SETTING: fn64_ui::SettingDecl = fn64_ui::SettingDecl {
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 240;
-const FPS: usize = 15;
-const FRAMES: usize = FPS * 30;
 const RGB: usize = WIDTH as usize * HEIGHT as usize * 3;
-const RATE: usize = 48_000;
-const SAMPLES: usize = RATE * 30;
+
 const QUEUE: usize = 128;
 const CHUNK: usize = 512;
 type Stereo = [i16; 2];
 type Toast = Result<String, String>;
-
-fn ticks(duration: Duration, rate: usize) -> usize {
-    (duration.as_nanos() * rate as u128 / 1_000_000_000) as usize
-}
 
 // Keep PCM inline so the realtime callback never allocates or frees a packet.
 #[allow(clippy::large_enum_variant)]
@@ -52,11 +47,16 @@ enum Event {
         len: usize,
         pcm: [Stereo; CHUNK],
     },
+    #[cfg(all(test, fn64_runtime_rom))]
+    SyntheticFrame,
     Frame {
         at: Instant,
         buffer: wgpu::Buffer,
     },
-    Save(Instant),
+    Save {
+        at: Instant,
+        pending_tick: usize,
+    },
     Stop,
 }
 
@@ -86,98 +86,6 @@ impl OutputTap for Tap {
             }
         }
     }
-}
-
-struct Ring {
-    epoch: Instant,
-    frames: VecDeque<(usize, Arc<[u8]>)>,
-    audio: Vec<Stereo>,
-    cursor: usize,
-    phase: usize,
-}
-
-impl Ring {
-    fn new(epoch: Instant) -> Self {
-        Self {
-            epoch,
-            frames: VecDeque::with_capacity(FRAMES),
-            audio: vec![[0; 2]; SAMPLES],
-            cursor: 0,
-            phase: 0,
-        }
-    }
-
-    fn picture(&mut self, at: Instant, rgb: Arc<[u8]>) {
-        let tick = ticks(at.duration_since(self.epoch), FPS);
-        while self
-            .frames
-            .front()
-            .is_some_and(|(old, _)| old + FRAMES <= tick)
-        {
-            self.frames.pop_front();
-        }
-        if self.frames.back().is_none_or(|(last, _)| *last < tick) {
-            self.frames.push_back((tick, rgb));
-        }
-    }
-
-    fn samples(&mut self, at: Instant, rate: usize, pcm: &[Stereo]) {
-        let start = ticks(at.duration_since(self.epoch), RATE);
-        // Absorb small callback scheduling jitter without cutting the waveform.
-        if start.abs_diff(self.cursor) > RATE / 250 {
-            for i in self.cursor.max(start.saturating_sub(SAMPLES))..start {
-                self.audio[i % SAMPLES] = [0; 2];
-            }
-            self.cursor = start;
-            self.phase = 0;
-        }
-        // Source position in 1/RATE units, carried across packet boundaries.
-        let span = pcm.len() * RATE;
-        while self.phase < span {
-            self.audio[self.cursor % SAMPLES] = pcm[self.phase / RATE];
-            self.cursor += 1;
-            self.phase += rate;
-        }
-        self.phase -= span;
-    }
-
-    fn clip(&self, at: Instant) -> Result<Clip, String> {
-        let end = ticks(at.duration_since(self.epoch), FPS)
-            .max(self.frames.back().map_or(0, |(tick, _)| tick + 1));
-        let start = end.saturating_sub(FRAMES);
-        let mut pictures = self
-            .frames
-            .iter()
-            .filter(|(tick, _)| *tick >= start)
-            .peekable();
-        let Some((first, initial)) = pictures.next() else {
-            return Err("No recent replay frames yet".into());
-        };
-        let mut frame = initial;
-        let first = *first;
-        let mut video = Vec::with_capacity(end - first);
-        for tick in first..end {
-            while let Some((_, next)) = pictures.next_if(|(time, _)| *time <= tick) {
-                frame = next;
-            }
-            video.push(Arc::clone(frame));
-        }
-        let audio = (first * (RATE / FPS)..end * (RATE / FPS))
-            .map(|i| {
-                if i < self.cursor && self.cursor - i <= SAMPLES {
-                    self.audio[i % SAMPLES]
-                } else {
-                    [0; 2]
-                }
-            })
-            .collect();
-        Ok(Clip { video, audio })
-    }
-}
-
-struct Clip {
-    video: Vec<Arc<[u8]>>,
-    audio: Vec<Stereo>,
 }
 
 #[derive(Clone, Default)]
@@ -239,7 +147,13 @@ impl Clip {
         self.encode(dir, encoder, cancel)
             .map(|path| {
                 eprintln!("[fn64-shell] replay saved: {}", path.display());
-                format!("Saved {}s replay clip", self.video.len().div_ceil(FPS))
+                let seconds = self.video.len() as f64 / FPS as f64;
+                let audio = if self.has_audio {
+                    ""
+                } else {
+                    " (audio unavailable, saved with silence)"
+                };
+                format!("Saved {seconds:.1}s clip{audio} to {}", path.display())
             })
             .map_err(|e| format!("Replay export failed: {e}"))
     }
@@ -296,13 +210,21 @@ impl Clip {
                 "yuv420p",
                 "-c:a",
                 "aac",
+                "-b:a",
+                "192k",
                 "-movflags",
                 "+faststart",
             ])
             .arg(&mp4)
             .stdin(Stdio::null())
             .spawn()
-            .map_err(|e| io::Error::other(format!("cannot run ffmpeg: {e}")))?;
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => io::Error::new(
+                    e.kind(),
+                    "ffmpeg not found. Install ffmpeg with H.264 and AAC support on PATH.",
+                ),
+                _ => io::Error::other(format!("cannot run ffmpeg: {e}")),
+            })?;
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             let poll = check_cancel(cancel).and_then(|()| child.try_wait());
@@ -310,7 +232,7 @@ impl Clip {
                 Ok(Some(status)) if status.success() => break,
                 Ok(Some(_)) => {
                     return Err(io::Error::other(
-                        "ffmpeg failed; check H.264 and AAC encoders",
+                        "ffmpeg failed. Check H.264 and AAC encoders",
                     ))
                 }
                 Ok(None) if Instant::now() < deadline => {
@@ -335,6 +257,37 @@ impl Clip {
     }
 }
 
+struct Readback {
+    target: wgpu::Texture,
+    buffer: wgpu::Buffer,
+}
+
+impl Readback {
+    fn new(device: &wgpu::Device) -> Self {
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Replay"),
+            size: wgpu::Extent3d {
+                width: WIDTH,
+                height: HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Replay readback"),
+            size: u64::from(WIDTH * HEIGHT * 4),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Self { target, buffer }
+    }
+}
+
 pub struct Replay {
     events: SyncSender<Event>,
     notices: Receiver<Toast>,
@@ -342,7 +295,8 @@ pub struct Replay {
     stopped: Arc<AtomicBool>,
     capture_worker: Option<thread::JoinHandle<()>>,
     export: Export,
-    pending: Arc<AtomicBool>,
+    pending: Arc<AtomicUsize>,
+    readback: Option<Readback>,
     epoch: Instant,
     next: usize,
 }
@@ -376,7 +330,7 @@ impl Replay {
         let (tx, notices) = sync_channel(4);
         let epoch = Instant::now();
         let stopped = Arc::new(AtomicBool::new(false));
-        let pending = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(AtomicUsize::new(0));
         let stop = stopped.clone();
         let busy = pending.clone();
         let dir = dir.to_owned();
@@ -389,12 +343,39 @@ impl Replay {
                     return;
                 }
                 let mut ring = Ring::new(epoch);
-                while let Ok(event) = rx.recv() {
+                let save = |ring: &Ring, at| {
+                    if let Err(e) = saving.start(ring, at, &dir, &tx, &stop, Path::new("ffmpeg")) {
+                        let _ = tx.try_send(Err(e));
+                    }
+                };
+                let mut waiting: Option<(Instant, usize)> = None;
+                loop {
+                    // A click can overtake the one outstanding GPU callback.
+                    // Only the capture worker waits, and continues consuming PCM.
+                    let event = if let Some((at, tick)) = waiting {
+                        let remaining = Duration::from_millis(100).saturating_sub(at.elapsed());
+                        if remaining.is_zero() || busy.load(Ordering::Acquire) != tick {
+                            waiting = None;
+                            save(&ring, at);
+                            continue;
+                        }
+                        match rx.recv_timeout(remaining) {
+                            Ok(event) => event,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(_) => break,
+                        }
+                    } else if let Ok(event) = rx.recv() {
+                        event
+                    } else {
+                        break;
+                    };
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
                     match event {
                         Event::Stop => break,
+                        #[cfg(all(test, fn64_runtime_rom))]
+                        Event::SyntheticFrame => ring.picture(epoch, vec![127; RGB].into()),
                         Event::Audio { at, rate, len, pcm } => ring.samples(at, rate, &pcm[..len]),
                         Event::Frame { at, buffer } => {
                             match buffer.slice(..).get_mapped_range() {
@@ -410,15 +391,16 @@ impl Replay {
                                 }
                             }
                             buffer.unmap();
-                            busy.store(false, Ordering::Release);
+                            busy.store(0, Ordering::Release);
                         }
-                        Event::Save(at) => {
-                            if let Err(e) =
-                                saving.start(&ring, at, &dir, &tx, &stop, Path::new("ffmpeg"))
-                            {
-                                let _ = tx.try_send(Err(e));
-                            }
+                        Event::Save { .. } if waiting.is_some() => {
+                            let _ = tx.try_send(Err("A replay is already saving".into()));
                         }
+                        Event::Save {
+                            at,
+                            pending_tick: 0,
+                        } => save(&ring, at),
+                        Event::Save { at, pending_tick } => waiting = Some((at, pending_tick)),
                     }
                 }
             })
@@ -434,18 +416,46 @@ impl Replay {
             capture_worker: Some(capture_worker),
             export,
             pending,
+            readback: None,
             epoch,
             next: 0,
         }))
     }
 
+    #[cfg(all(test, fn64_runtime_rom))]
+    pub(crate) fn request_synthetic_clip(&self) {
+        self.events.try_send(Event::SyntheticFrame).unwrap();
+        Tap(self.events.clone()).submit(
+            self.epoch,
+            HostSampleRateHz::new(48_000),
+            &[0.25; CHUNK * 2],
+        );
+        self.request_at(self.epoch + Duration::from_secs(1))
+            .unwrap();
+    }
+
     pub fn notice(&self) -> Option<Toast> {
         self.notices.try_recv().ok()
     }
+
+    #[cfg(all(test, fn64_runtime_rom))]
+    pub(crate) fn wait_for_notice(&self) -> Toast {
+        self.notices.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
     pub fn request(&self) -> Result<(), String> {
+        self.request_at(Instant::now())
+    }
+
+    fn request_at(&self, at: Instant) -> Result<(), String> {
+        let pending_tick = if self.next <= ticks(at.duration_since(self.epoch), FPS) {
+            self.pending.load(Ordering::Acquire)
+        } else {
+            0
+        };
         self.events
-            .try_send(Event::Save(Instant::now()))
-            .map_err(|_| "Replay busy; try again".into())
+            .try_send(Event::Save { at, pending_tick })
+            .map_err(|_| "Replay busy. Try again.".into())
     }
 
     pub fn capture(
@@ -457,36 +467,25 @@ impl Replay {
         at: Instant,
     ) {
         let tick = ticks(at.duration_since(self.epoch), FPS);
-        if tick < self.next || self.pending.swap(true, Ordering::AcqRel) {
+        // One-based so zero means free. A new submission after a click must
+        // never extend that click's wait or overwrite its oldest picture.
+        if tick < self.next
+            || self
+                .pending
+                .compare_exchange(0, tick + 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+        {
             return;
         }
         self.next = tick + 1;
-        let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Replay"),
-            size: wgpu::Extent3d {
-                width: WIDTH,
-                height: HEIGHT,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Replay readback"),
-            size: u64::from(WIDTH * HEIGHT * 4),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let Readback { target, buffer } =
+            self.readback.get_or_insert_with(|| Readback::new(device));
         let mut encoder = device.create_command_encoder(&Default::default());
-        renderer.encode_replay(&mut encoder, &target, video);
+        renderer.encode_replay(&mut encoder, target, video);
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
+                buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(WIDTH * 4),
@@ -498,13 +497,23 @@ impl Replay {
         queue.submit([encoder.finish()]);
         let events = self.events.clone();
         let pending = self.pending.clone();
+        let mapped = buffer.clone();
         buffer
-            .clone()
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |result| {
-                if result.is_err() || events.try_send(Event::Frame { at, buffer }).is_err() {
-                    pending.store(false, Ordering::Release);
+                if result.is_ok() {
+                    if events
+                        .try_send(Event::Frame {
+                            at,
+                            buffer: mapped.clone(),
+                        })
+                        .is_ok()
+                    {
+                        return;
+                    }
+                    mapped.unmap();
                 }
+                pending.store(0, Ordering::Release);
             });
     }
 }
@@ -522,49 +531,6 @@ mod tests {
         let dir = temp.path().join("absent");
         assert!(Replay::start(false, &dir, None).unwrap().is_none());
         assert!(!dir.exists());
-    }
-
-    #[test]
-    fn evicts_by_wall_time_and_caps_both_tracks_even_during_export() {
-        let epoch = Instant::now();
-        let mut ring = Ring::new(epoch);
-        let rgb: Arc<[u8]> = vec![42; RGB].into();
-        for i in 0..2 * FRAMES {
-            let at = epoch + Duration::from_nanos((i as u64 * 1_000_000_000).div_ceil(FPS as u64));
-            ring.picture(at, rgb.clone());
-            ring.picture(at, rgb.clone());
-            assert!(ring.frames.len() <= FRAMES);
-        }
-        assert_eq!(ring.frames.len(), FRAMES);
-        assert_eq!(ring.frames[0].0, FRAMES);
-        ring.samples(epoch, RATE, &[[2, 3]]);
-        ring.samples(epoch + Duration::from_secs(30), RATE, &[[4, 5]]);
-        let clip = ring.clip(epoch + Duration::from_secs(60)).unwrap();
-        assert_eq!(clip.video.len(), FRAMES);
-        assert_eq!(clip.audio.len(), SAMPLES);
-        assert_eq!(clip.audio[0], [4, 5]);
-        assert_eq!(clip.audio[1], [0; 2]);
-        assert!(ring.clip(epoch + Duration::from_secs(91)).is_err());
-        let tracks = FRAMES * RGB + SAMPLES * size_of::<Stereo>();
-        let staging = QUEUE * size_of::<Event>() + 2 * RGB + (WIDTH * HEIGHT * 8) as usize;
-        assert!(2 * tracks + staging < 256 * 1024 * 1024);
-    }
-
-    #[test]
-    fn fractional_resampling_matches_continuous_44100_hz_input() {
-        let epoch = Instant::now();
-        let mut ring = Ring::new(epoch);
-        let input: Vec<_> = (0..441_000).map(|i| [i as i16, 0]).collect();
-        for (i, chunk) in input.chunks(CHUNK).enumerate() {
-            let at = epoch + Duration::from_secs_f64((i * CHUNK) as f64 / 44_100.0);
-            ring.samples(at, 44_100, chunk);
-            let consumed = ((i + 1) * CHUNK).min(input.len());
-            assert_eq!(ring.cursor, (consumed * RATE).div_ceil(44_100));
-        }
-        assert_eq!(ring.cursor, 480_000);
-        for (i, sample) in ring.audio[..ring.cursor].iter().enumerate() {
-            assert_eq!(*sample, input[i * 44_100 / RATE]);
-        }
     }
 
     #[test]
@@ -609,7 +575,14 @@ mod tests {
         let (tx, rx) = sync_channel(1);
         replay
             .export
-            .start(&ring, replay.epoch, &dir, &tx, &replay.stopped, &script)
+            .start(
+                &ring,
+                replay.epoch + Duration::from_secs(1),
+                &dir,
+                &tx,
+                &replay.stopped,
+                &script,
+            )
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let pid = loop {
@@ -623,6 +596,18 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let error = replay
+            .export
+            .start(
+                &ring,
+                replay.epoch + Duration::from_secs(1),
+                &dir,
+                &tx,
+                &replay.stopped,
+                &script,
+            )
+            .unwrap_err();
+        assert!(error.contains("already saving"));
         let start = Instant::now();
         drop(replay);
         assert!(start.elapsed() < Duration::from_secs(2));
@@ -641,13 +626,14 @@ mod tests {
         let epoch = Instant::now();
         let mut ring = Ring::new(epoch);
         ring.picture(epoch, vec![50; RGB].into());
-        ring.picture(epoch + Duration::from_secs(15), vec![200; RGB].into());
+        ring.picture(epoch + Duration::from_secs(8), vec![200; RGB].into());
         ring.samples(epoch, 32_000, &[[1024, -1024]; 320]);
-        let clip = ring.clip(epoch + Duration::from_secs(30)).unwrap();
+        ring.samples(epoch + Duration::from_secs(14), RATE, &[[4096, -4096]; 480]);
+        let clip = ring.clip(epoch + Duration::from_secs(15)).unwrap();
         assert_eq!(clip.audio[479], [1024, -1024]);
         assert_eq!(clip.audio[480], [0, 0]);
-        assert_eq!(clip.video[224][0], 50);
-        assert_eq!(clip.video[225][0], 200);
+        assert_eq!(clip.video[119][0], 50);
+        assert_eq!(clip.video[120][0], 200);
         clip
     }
 
@@ -664,7 +650,7 @@ mod tests {
                 &AtomicBool::new(false),
             )
             .unwrap_err();
-        assert!(error.contains("cannot run ffmpeg"));
+        assert!(error.contains("ffmpeg not found"));
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 
@@ -782,18 +768,22 @@ mod tests {
         } else {
             replay.capture(&device, &queue, &mut renderer, &video, Instant::now());
         }
+        // Force the save ahead of the readback notification.
+        replay
+            .request_at(replay.epoch + Duration::from_secs(2))
+            .unwrap();
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
                 timeout: Some(Duration::from_secs(5)),
             })
             .unwrap();
-        replay.request().unwrap();
-        replay
+        let notice = replay
             .notices
             .recv_timeout(Duration::from_secs(10))
             .unwrap()
             .unwrap();
+        assert!(notice.contains("audio unavailable"));
         let file = std::fs::read_dir(temp.path())
             .unwrap()
             .next()
@@ -826,27 +816,62 @@ mod tests {
         let message = fixture()
             .export(temp.path(), Path::new("ffmpeg"), &AtomicBool::new(false))
             .unwrap();
-        assert_eq!(message, "Saved 30s replay clip");
         let mut entries = std::fs::read_dir(temp.path()).unwrap();
         let path = entries.next().unwrap().unwrap().path();
         assert!(entries.next().is_none());
+        assert_eq!(message, format!("Saved 15.0s clip to {}", path.display()));
+        assert_eq!(path.extension().unwrap(), "mp4");
         let data = std::fs::read(&path).unwrap();
         let atom = |name: &[u8]| data.windows(4).position(|v| v == name).unwrap();
         assert!(atom(b"moov") < atom(b"mdat"));
-        let probe = Command::new("ffprobe").args(["-v","error","-show_entries","stream=codec_name,pix_fmt,channels,sample_rate,width,height,nb_frames:format=duration","-of","default=nw=1"]).arg(&path).output().unwrap();
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-count_frames", "-show_entries"])
+            .arg("stream=codec_name,pix_fmt,channels,sample_rate,width,height,nb_read_frames,avg_frame_rate,start_time,duration:format=duration")
+            .args(["-of", "default=nw=1"])
+            .arg(&path)
+            .output()
+            .unwrap();
         assert!(probe.status.success());
         let info = String::from_utf8(probe.stdout).unwrap();
         eprintln!("moov={} mdat={}\n{info}", atom(b"moov"), atom(b"mdat"));
+        assert_eq!(
+            info.lines()
+                .filter(|line| *line == "start_time=0.000000")
+                .count(),
+            2
+        );
+        assert_eq!(
+            info.lines()
+                .filter(|line| *line == "duration=15.000000")
+                .count(),
+            3
+        );
+        let decoded = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-vn", "-f", "s16le", "-"])
+            .output()
+            .unwrap();
+        assert!(decoded.status.success());
+        let audio = decoded.stdout.as_chunks::<4>().0;
+        assert!(audio.len().abs_diff(15 * RATE) < 1024);
+        for second in [0, 14] {
+            assert!(audio[second * RATE..second * RATE + 480]
+                .iter()
+                .any(|&[a, b, c, d]| {
+                    i16::from_le_bytes([a, b]) > 512 && i16::from_le_bytes([c, d]) < -512
+                }));
+        }
         for field in [
             "codec_name=h264",
             "pix_fmt=yuv420p",
             "width=320",
             "height=240",
-            "nb_frames=450",
+            "nb_read_frames=225",
+            "avg_frame_rate=15/1",
             "codec_name=aac",
             "sample_rate=48000",
             "channels=2",
-            "duration=30.000000",
         ] {
             assert!(info.lines().any(|s| s == field), "{info}");
         }

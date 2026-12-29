@@ -90,6 +90,7 @@ fn bound_control_label(config: &InputConfig, code: KeyCode) -> Option<&'static s
 pub(crate) fn resolve_save_state_bindings(
     config: &InputConfig,
     recording_active: bool,
+    replay_enabled: bool,
 ) -> ResolvedSaveBindings {
     if recording_active {
         return ResolvedSaveBindings {
@@ -101,7 +102,16 @@ pub(crate) fn resolve_save_state_bindings(
     let mut conflicts = Vec::new();
     let resolve_one = |code: KeyCode, conflicts: &mut Vec<String>| -> Option<String> {
         let label = crate::overlay::key_label(code);
-        if crate::overlay::shortcut_unbound(config, code) {
+        if config.effective_screenshot_key() == Some(code) {
+            conflicts.push(format!("{label} saves a screenshot"));
+            None
+        } else if replay_enabled
+            && code == LOAD_STATE_KEY
+            && crate::overlay::replay_shortcut_available(config, false, code)
+        {
+            conflicts.push(format!("{label} saves a clip. Load from Save States."));
+            None
+        } else if crate::overlay::shortcut_unbound(config, code) {
             Some(label)
         } else {
             let target = bound_control_label(config, code).unwrap_or("controller input");
@@ -902,6 +912,10 @@ impl WindowApp {
         self.video.instant_replay_override = Some(true);
         self.run_dock();
         assert!(self.replay.is_some());
+        self.handle_key(KeyCode::F9, true);
+        self.handle_key(KeyCode::F9, false);
+        let notice = self.replay.as_ref().unwrap().wait_for_notice();
+        assert_eq!(notice.unwrap_err(), "No recent replay frames yet");
         assert!(self.finish().is_some());
         assert!(self.replay.is_none(), "replay outlived the session");
         assert!(self.finish().is_none());
@@ -1899,7 +1913,8 @@ impl WindowApp {
         let recording_active = self.recording.strong_count() != 0;
         #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
         let recording_active = false;
-        let save_bindings = resolve_save_state_bindings(&self.config, recording_active);
+        let save_bindings =
+            resolve_save_state_bindings(&self.config, recording_active, self.video.replay_enabled());
         let predicted_raster = Some(crate::zoom_fill::predicted_raster_size(
             self.staged_source_size,
             self.video.effective_scale(),
@@ -3035,7 +3050,13 @@ impl WindowApp {
             WindowEvent::KeyboardInput { event: key_ev, .. }
                 if key_ev.state == ElementState::Pressed =>
             {
-                self.note_input();
+                // A clip shortcut must not cancel a guest's quick launch.
+                let clip = self.video.replay_enabled()
+                    && crate::overlay::resolve_shell_key(key_ev.physical_key, &key_ev.logical_key)
+                        .is_some_and(|code| self.clip_shortcut(code));
+                if !clip {
+                    self.note_input();
+                }
                 self.input_device.on_keyboard_or_pointer();
             }
             WindowEvent::MouseInput {
@@ -3330,6 +3351,12 @@ impl WindowApp {
         }
     }
 
+    fn clip_shortcut(&self, code: KeyCode) -> bool {
+        self.video.replay_enabled()
+            && !self.remap_capture.is_listening()
+            && crate::overlay::replay_shortcut_available(&self.config, self.overlay.open, code)
+    }
+
     fn handle_key(&mut self, code: KeyCode, pressed: bool) {
         #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
         if self.recording.strong_count() != 0 && super::recording::blocked_key(code) {
@@ -3384,12 +3411,10 @@ impl WindowApp {
             );
             return;
         }
-        if code == KeyCode::F10
-            && pressed
-            && self.replay.is_some()
-            && crate::overlay::replay_shortcut_available(&self.config, self.overlay.open)
-        {
-            self.apply_couch_command(CouchCommand::SaveInstantReplay);
+        if self.clip_shortcut(code) {
+            if pressed {
+                self.apply_couch_command(CouchCommand::SaveInstantReplay);
+            }
             return;
         }
         if code == KeyCode::F4
@@ -4511,15 +4536,20 @@ mod tests {
 
         // Default config: both save/load hotkeys are active with no conflict note.
         let default = InputConfig::default();
-        let resolved = super::resolve_save_state_bindings(&default, false);
+        let resolved = super::resolve_save_state_bindings(&default, false, false);
         assert_eq!(resolved.save_key.as_deref(), Some("F5"));
         assert_eq!(resolved.load_key.as_deref(), Some("F9"));
         assert_eq!(resolved.note, None);
 
+        let replay = super::resolve_save_state_bindings(&default, false, true);
+        assert_eq!(replay.save_key.as_deref(), Some("F5"));
+        assert_eq!(replay.load_key, None);
+        assert!(replay.note.unwrap().contains("F9 saves a clip"));
+
         // Rebinding F5 to an N64 button unbinds Save hotkey and names the owning control.
         let mut rebound_save = default.clone();
         rebound_save.keyboard.insert(N64Button::A, KeyCode::F5);
-        let resolved = super::resolve_save_state_bindings(&rebound_save, false);
+        let resolved = super::resolve_save_state_bindings(&rebound_save, false, false);
         assert_eq!(resolved.save_key, None);
         assert_eq!(resolved.load_key.as_deref(), Some("F9"));
         assert_eq!(resolved.note.as_deref(), Some("F5 is bound to A"));
@@ -4529,7 +4559,7 @@ mod tests {
         rebound_both
             .keyboard_stick
             .insert(StickDir::Up, KeyCode::F9);
-        let resolved = super::resolve_save_state_bindings(&rebound_both, false);
+        let resolved = super::resolve_save_state_bindings(&rebound_both, false, false);
         assert_eq!(resolved.save_key, None);
         assert_eq!(resolved.load_key, None);
         assert_eq!(
@@ -4538,7 +4568,7 @@ mod tests {
         );
 
         // Active flight recording disables both hotkeys honestly.
-        let recording = super::resolve_save_state_bindings(&default, true);
+        let recording = super::resolve_save_state_bindings(&default, true, false);
         assert_eq!(recording.save_key, None);
         assert_eq!(recording.load_key, None);
         assert_eq!(
@@ -4561,7 +4591,7 @@ mod tests {
         cfg.bind_key(BindTarget::Stick(StickDir::Left), KeyCode::F9);
 
         // Active ROM A sees exact per-game conflict labels (not generic "controller input").
-        let resolved_a = super::resolve_save_state_bindings(&cfg, false);
+        let resolved_a = super::resolve_save_state_bindings(&cfg, false, false);
         assert_eq!(resolved_a.save_key, None);
         assert_eq!(resolved_a.load_key, None);
         assert_eq!(
@@ -4571,7 +4601,7 @@ mod tests {
 
         // ROM B (no per-game profile) sees clean global F5/F9 with no conflict.
         cfg.set_active_game(Some(rom_b));
-        let resolved_b = super::resolve_save_state_bindings(&cfg, false);
+        let resolved_b = super::resolve_save_state_bindings(&cfg, false, false);
         assert_eq!(resolved_b.save_key.as_deref(), Some("F5"));
         assert_eq!(resolved_b.load_key.as_deref(), Some("F9"));
         assert_eq!(resolved_b.note, None);
