@@ -86,7 +86,7 @@ fn open(file: &Path) -> io::Result<File> {
 impl ProfileState {
     pub fn new(paths: &ProfilePaths, config_file: Option<PathBuf>) -> Self {
         Self {
-            folder: paths.roms_dir().with_file_name(""),
+            folder: paths.saves_dir().with_file_name(""),
             config_file,
         }
     }

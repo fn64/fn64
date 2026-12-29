@@ -2164,3 +2164,16 @@ pub mod tests {
         assert_eq!(missing.action_label, "Locate ROM…");
     }
 }
+
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+pub fn player_room_config(
+    relay_url: String,
+    target: RoomTarget,
+    players: &crate::user_profiles::UserProfileStore,
+) -> fn64_net::room::RoomConfig {
+    fn64_net::room::RoomConfig {
+        relay_url,
+        target,
+        name: Some(players.room_name()),
+    }
+}

@@ -1,5 +1,23 @@
 # Desktop Release Packaging
 
+## Players and cover art
+
+The profile chip opens **Your Profile**. Choose a player or add one, edit the
+name, avatar and accent, then save to switch. The household shares games, added
+folders, covers, native engines and compiled games. Each player has separate
+saves, states, favorites, recent games and settings. Rooms start with the
+saved name. The original player keeps the existing directories. An explicit
+`--profile-dir` confines the installation.
+
+**Fetch Box Art Automatically** in Home settings defaults on per player.
+The shell downloads the index from `https://fn64.app/art/index.json` and
+matches identifiers locally. After 24 hours, the shell tries to refresh
+the index and keeps the last working copy if the request fails. The shell
+requests only the index and matching image URLs. Custom covers, adjacent images and cached art take precedence.
+When no art exists, offline play can supply a nonblank frame as a thumbnail.
+Reset Cover removes the shared override. Local PNG works directly. The
+macOS picker also supports JPEG, WebP and HEIC through the system converter.
+
 ## Windows x64 preview
 
 Run [Windows x64 desktop preview](../.github/workflows/release-windows.yml) manually

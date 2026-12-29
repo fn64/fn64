@@ -23,9 +23,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fn64_net::room::{
-    GameRef, Invite, MatchPhase, MemberName, RomStatus, RoomClient, RoomCommand, RoomConfig,
-    RoomStatus, RoomTarget,
+    GameRef, Invite, MatchPhase, MemberName, RomStatus, RoomClient, RoomCommand, RoomStatus,
+    RoomTarget,
 };
+use fn64_ui::couch::profile_picker::ProfilePickerAction;
 use fn64_ui::couch::{
     BuildCenterUi, BuildQueueRow, BuildTrialUi, ControllerFamily, CouchCommand, CouchGame,
     CouchHomeSnapshot, CouchPort, CouchUi, FtueState, HomeTab, InvitePreflightUi, LivePadPreview,
@@ -42,6 +43,7 @@ use winit::window::{Window, WindowId};
 use crate::aot_manager::{AotManager, BuildCenterReport, Phase, TrialSummary};
 use crate::aot_policy::{Pace, Play, Work};
 use crate::before_play::{plan_launch_with_policy, LaunchPlan, VettedRom, Waiting};
+use crate::box_art::{BoxArtSettings, CoverScan};
 use crate::cli::{ConfigLocation, Knobs};
 use crate::display_title::title_from_path;
 use crate::game_identity::LocalCoverImage;
@@ -63,6 +65,7 @@ use crate::room_ui::{
 };
 use crate::save_file::save_path_for_sha;
 use crate::save_lock::{in_use, IN_USE};
+use crate::user_profiles::UserProfileStore;
 
 /// gilrs is not a winit event source, so an idle window wakes to poll it.
 const GAMEPAD_POLL: Duration = Duration::from_millis(32);
@@ -232,6 +235,7 @@ fn end(ended: &mut Option<Outcome>, how: Outcome) {
 
 enum Outcome {
     Quit,
+    SwitchPlayer,
     Boot(Boot),
     Failed(String),
 }
@@ -241,6 +245,7 @@ enum PickerPurpose {
     OpenRom,
     AddFolder,
     ChooseCover { id: String },
+    ChoosePhoto(u64),
     RepairMissing { id: String },
     ChooseModProfile { rom: PathBuf },
 }
@@ -344,6 +349,8 @@ enum Wake {
     },
     /// Background library folder index pass finished.
     LibraryIndexed,
+    Art(u64, String, LocalCoverImage),
+    Photo(u64, std::io::Result<(Vec<u8>, egui::ColorImage)>),
     OpenRooms {
         seq: u64,
         result: Result<Vec<PublicLobbyEntry>, String>,
@@ -448,9 +455,14 @@ fn pick_folder() -> Result<Option<PathBuf>, String> {
     Err("No folder dialog on this platform: drop a folder onto the window.".to_owned())
 }
 
-#[cfg(not(target_os = "macos"))]
-fn pick_png_cover() -> Result<Option<PathBuf>, String> {
-    Err("No image dialog on this platform: place <sha256>.png in the profile covers folder.".to_owned())
+#[cfg(windows)]
+use windows_picker::pick_image;
+#[cfg(not(any(windows, target_os = "macos")))]
+fn pick_image() -> Result<Option<PathBuf>, String> {
+    Err(
+        "No image dialog on this platform: place <sha256>.png in the profile covers folder."
+            .to_owned(),
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -470,9 +482,9 @@ fn pick_folder() -> Result<Option<PathBuf>, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn pick_png_cover() -> Result<Option<PathBuf>, String> {
+fn pick_image() -> Result<Option<PathBuf>, String> {
     run_osascript_picker(
-        "POSIX path of (choose file of type {\"public.png\"} with prompt \"Choose a local PNG cover\")",
+        "POSIX path of (choose file of type {\"public.png\", \"public.jpeg\", \"org.webmproject.webp\", \"public.heic\"} with prompt \"Choose an image\")",
     )
 }
 
@@ -554,7 +566,13 @@ struct RomDropApp {
     local_memory_rules_active: bool,
     room: Option<Room>,
     known: KnownGames,
-    player_name: Option<MemberName>,
+    players: UserProfileStore,
+    photos: HashMap<String, egui::TextureHandle>,
+    pending_photo: Option<Vec<u8>>,
+    photo_generation: u64,
+    art_settings: BoxArtSettings,
+    art: std::sync::mpsc::Sender<CoverScan>,
+    art_generation: u64,
     /// Command (macOS) or Control is down.
     shortcut_held: bool,
 }
@@ -706,7 +724,28 @@ impl RomDropApp {
         self.request_redraw();
     }
 
+    fn scan_art(&mut self) {
+        self.art_generation = self.art_generation.wrapping_add(1);
+        let games = self
+            .shelf
+            .iter()
+            .filter(|r| r.available && r.custom_cover_path.is_none())
+            .filter_map(|r| Some((r.canonical_sha256.clone()?, r.path.clone())))
+            .collect();
+        if self
+            .art
+            .send(CoverScan {
+                generation: self.art_generation,
+                games,
+            })
+            .is_err()
+        {
+            self.error = Some("Cover worker stopped".into());
+        }
+    }
+
     fn refresh_shelf(&mut self) {
+        self.art_generation = self.art_generation.wrapping_add(1);
         self.last_index_signature = crate::rom_shelf::shallow_folder_signature(&self.paths);
         self.shelf = crate::rom_shelf::discover(&self.paths);
         self.shelf_ids = shelf_ids(&self.shelf);
@@ -746,6 +785,9 @@ impl RomDropApp {
         }
         self.shelf_ids = shelf_ids(&self.shelf);
         self.covers = snapshot.covers;
+        if !self.library_indexing {
+            self.scan_art();
+        }
         self.refresh_continue_playing();
         if snapshot.auto_relinked > 0 {
             self.status = Some(format!(
@@ -900,7 +942,9 @@ impl RomDropApp {
                 let result = match &purpose {
                     PickerPurpose::OpenRom | PickerPurpose::RepairMissing { .. } => pick_rom(),
                     PickerPurpose::AddFolder => pick_folder(),
-                    PickerPurpose::ChooseCover { .. } => pick_png_cover(),
+                    PickerPurpose::ChooseCover { .. } | PickerPurpose::ChoosePhoto(_) => {
+                        pick_image()
+                    }
                     PickerPurpose::ChooseModProfile { .. } => pick_mod_profile(),
                 };
                 let _ = proxy.send_event(Wake::Picked { purpose, result });
@@ -911,8 +955,90 @@ impl RomDropApp {
         }
     }
 
+    fn edit_player(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        action: ProfilePickerAction,
+    ) -> std::io::Result<()> {
+        use ProfilePickerAction::*;
+        self.photo_generation = self.photo_generation.wrapping_add(1);
+        if action == PickCustomAvatar {
+            self.open_picker(PickerPurpose::ChoosePhoto(self.photo_generation));
+            return Ok(());
+        }
+        self.photos.remove("");
+        let photo = self.pending_photo.take();
+        let id = match action {
+            PickCustomAvatar => unreachable!(),
+            Close | DiscardPhoto => return Ok(()),
+            DeleteProfile(id) => {
+                self.players.delete_profile(&id)?;
+                self.photos.remove(&id);
+                return Ok(());
+            }
+            CreateProfile {
+                name,
+                avatar,
+                accent,
+            } => self
+                .players
+                .create_player(&name, avatar, accent, photo.as_deref())?,
+            UpdateProfile {
+                id,
+                name,
+                avatar,
+                accent,
+            } => {
+                self.players
+                    .update_player(&id, &name, avatar, accent, photo.as_deref())?;
+                id
+            }
+        };
+        if self.players.active_profile().id != id {
+            self.players.switch_profile(&id)?;
+            self.finish(event_loop, Outcome::SwitchPlayer);
+        } else {
+            self.couch
+                .set_player_name(self.players.room_name().as_str());
+            self.photos.remove(&id);
+            if let Some(image) = self.players.custom_avatar(&id)? {
+                self.photos.insert(
+                    id.clone(),
+                    self.couch
+                        .context()
+                        .load_texture(id, image, Default::default()),
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn apply(&mut self, event_loop: &ActiveEventLoop, command: CouchCommand) {
         match command {
+            CouchCommand::Profile(action) => {
+                if let Err(e) = self.edit_player(event_loop, action) {
+                    self.error = Some(format!("Cannot update player: {e}"));
+                }
+            }
+            CouchCommand::SetAutoFetchArt(auto_fetch) => {
+                let settings = BoxArtSettings {
+                    auto_fetch,
+                    ..self.art_settings.clone()
+                };
+                match settings
+                    .save(&self.paths)
+                    .and_then(|_| start_art(&self.paths, settings.clone(), &self.proxy))
+                {
+                    Ok(worker) => {
+                        self.art_settings = settings;
+                        self.art = worker;
+                        self.scan_art();
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("Cannot change cover settings: {error}"))
+                    }
+                }
+            }
             CouchCommand::CancelLaunch => self.cancel_launch(),
             CouchCommand::RetryLaunch => {
                 if let Some(waiting) = &mut self.waiting {
@@ -985,10 +1111,7 @@ impl RomDropApp {
                     match crate::rom_shelf::clear_custom_cover(&self.paths, &rom) {
                         Ok(()) => {
                             self.covers.remove(&rom.preference_key());
-                            self.status = Some(format!(
-                                "Restored procedural cover for {}.",
-                                rom.title
-                            ));
+                            self.status = Some(format!("Reset cover for {}.", rom.title));
                             self.refresh_shelf();
                         }
                         Err(error) => {
@@ -1189,9 +1312,14 @@ impl RomDropApp {
             }
             CouchCommand::CopyRoomLink | CouchCommand::InvitePort { .. } => self.copy_invite(),
             CouchCommand::SetPlayerName(name) => {
-                self.player_name = MemberName::new(&name);
-                if let Err(error) = save_player_name(&self.paths, self.player_name.as_ref()) {
-                    eprintln!("[fn64-shell] cannot remember your name: {error}");
+                if let Some(name) = MemberName::new(&name) {
+                    let player = self.players.active_profile().clone();
+                    if let Err(e) =
+                        self.players
+                            .update_profile(&player.id, name.as_str(), player.avatar)
+                    {
+                        self.error = Some(format!("Cannot save display name: {e}"));
+                    }
                 }
             }
             CouchCommand::SetRelayUrl(url) => {
@@ -1301,11 +1429,8 @@ impl RomDropApp {
     fn enter_room(&mut self, target: RoomTarget) {
         self.error = None;
         self.status = None;
-        let config = RoomConfig {
-            relay_url: self.relay_url.clone(),
-            target,
-            name: self.player_name.clone(),
-        };
+        let config =
+            crate::room_ui::player_room_config(self.relay_url.clone(), target, &self.players);
         let games = ShellGames::new(self.paths.clone(), self.config.clone(), self.known.clone());
         let voice = crate::room_voice::ShellVoiceHost::new();
         let proxy = std::sync::Mutex::new(self.proxy.clone());
@@ -1616,7 +1741,16 @@ impl RomDropApp {
             glyph_set,
         });
         let open_rooms: Vec<_> = self.open_rooms.iter().map(PublicLobbyEntry::item).collect();
+        let photos: Vec<_> = self
+            .photos
+            .iter()
+            .map(|(id, t)| (id.clone(), t.id()))
+            .collect();
         let snapshot = CouchHomeSnapshot {
+            profiles: self.players.profiles(),
+            active_player: Some(&self.players.active_profile().id),
+            photos: &photos,
+            auto_fetch_art: self.art_settings.auto_fetch,
             open_rooms: &open_rooms,
             open_rooms_status: self.open_rooms_status.as_deref(),
             launch: launching
@@ -1798,6 +1932,32 @@ impl ApplicationHandler<Wake> for RomDropApp {
                     self.request_redraw();
                 }
             }
+            Wake::Photo(generation, result) => {
+                if self.photo_generation == generation {
+                    match result {
+                        Ok((bytes, image)) => {
+                            self.pending_photo = Some(bytes);
+                            self.photos.insert(
+                                String::new(),
+                                self.couch.context().load_texture(
+                                    "photo-preview",
+                                    image,
+                                    Default::default(),
+                                ),
+                            );
+                            self.couch.preview_photo();
+                        }
+                        Err(e) => self.error = Some(format!("Cannot open photo: {e}")),
+                    }
+                    self.request_redraw();
+                }
+            }
+            Wake::Art(generation, sha, image) => {
+                if generation == self.art_generation {
+                    self.covers.insert(sha, image);
+                    self.request_redraw();
+                }
+            }
             Wake::LibraryIndexed => {
                 self.apply_indexed_library();
                 self.request_redraw();
@@ -1858,6 +2018,12 @@ impl ApplicationHandler<Wake> for RomDropApp {
             Wake::Picked { purpose, result } => {
                 self.picking = false;
                 match (purpose, result) {
+                    (PickerPurpose::ChoosePhoto(generation), Ok(Some(path))) => {
+                        let paths = self.paths.clone();
+                        self.spawn("fn64-player-photo", move || {
+                            Wake::Photo(generation, UserProfileStore::prepare_photo(&paths, &path))
+                        });
+                    }
                     (PickerPurpose::OpenRom, Ok(Some(path))) => self.take_drops(vec![path]),
                     (PickerPurpose::AddFolder, Ok(Some(folder))) => self.take_drops(vec![folder]),
                     (PickerPurpose::ChooseCover { id }, Ok(Some(png_path))) => {
@@ -2240,20 +2406,15 @@ fn native_builds(
     })
 }
 
-fn player_name_file(paths: &ProfilePaths) -> PathBuf {
-    paths.roms_dir().with_file_name("player-name.txt")
-}
-
-fn load_player_name(paths: &ProfilePaths) -> Option<MemberName> {
-    MemberName::new(&std::fs::read_to_string(player_name_file(paths)).ok()?)
-}
-
-fn save_player_name(paths: &ProfilePaths, name: Option<&MemberName>) -> std::io::Result<()> {
-    let file = player_name_file(paths);
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(file, name.map_or("", MemberName::as_str))
+fn start_art(
+    paths: &ProfilePaths,
+    settings: BoxArtSettings,
+    proxy: &EventLoopProxy<Wake>,
+) -> Result<std::sync::mpsc::Sender<CoverScan>, crate::box_art::BoxArtError> {
+    let proxy = proxy.clone();
+    crate::box_art::library_worker(paths, settings, move |generation, sha, image| {
+        let _ = proxy.send_event(Wake::Art(generation, sha, image));
+    })
 }
 
 /// The player's profile, set up before a game can be picked from it.
@@ -2539,12 +2700,46 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
     let proxy = event_loop.create_proxy();
     #[cfg(target_os = "macos")]
     let _deep_link_guard = macos_deep_link::install(proxy.clone());
+    let players = UserProfileStore::load(&knobs.profile_paths().household()).unwrap_or_else(|e| {
+        eprintln!("[fn64-shell] cannot load players: {e}");
+        std::process::exit(1);
+    });
+    let mut scoped = knobs.clone();
+    if given.is_none() && players.active_profile().id != crate::user_profiles::DEFAULT_PROFILE_ID {
+        let paths = players.active_paths().expect("validated active player");
+        scoped.profile_dir = paths.saves_dir().parent().map(Path::to_owned);
+        scoped.config_source_path = paths.fn64_toml_path();
+        scoped.player_paths = Some(paths);
+    }
+    let knobs = &scoped;
     let paths = open_profile(knobs);
+    let art_settings = BoxArtSettings::load(&paths).unwrap_or_else(|e| {
+        eprintln!("[fn64-shell] invalid cover settings, fetching disabled: {e}");
+        BoxArtSettings {
+            auto_fetch: false,
+            ..Default::default()
+        }
+    });
+    let art = start_art(&paths, art_settings.clone(), &proxy).expect("start cover worker");
     let profile_state = ProfileState::new(&paths, knobs.config_file());
     let onboarding = profile_state.onboarding_state().unwrap_or_default();
-    let player_name = load_player_name(&paths);
     let mut couch = CouchUi::new();
-    couch.set_player_name(player_name.as_ref().map_or("", MemberName::as_str));
+    couch.set_player_name(players.room_name().as_str());
+    let mut photos = HashMap::new();
+    for player in players.profiles() {
+        match players.custom_avatar(&player.id) {
+            Ok(Some(image)) => {
+                photos.insert(
+                    player.id.clone(),
+                    couch
+                        .context()
+                        .load_texture(&player.id, image, Default::default()),
+                );
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("[fn64-shell] cannot read avatar: {e}"),
+        }
+    }
     couch.set_relay_url(&knobs.netplay_relay_url);
     let mut gamepads = Gamepads::new();
     let pad_preview_config = InputConfig::load_in(paths.config_dir());
@@ -2594,7 +2789,13 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
         local_memory_rules_active: knobs.memory_rules.is_some(),
         room: None,
         known: KnownGames::default(),
-        player_name,
+        players,
+        photos,
+        pending_photo: None,
+        photo_generation: 0,
+        art_settings,
+        art,
+        art_generation: 0,
         shortcut_held: false,
     };
     let has_explicit_launch = given.is_some() || knobs.room_invite.is_some();
@@ -2621,7 +2822,13 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
     }
     match app.outcome.unwrap_or(Outcome::Quit) {
         Outcome::Quit => std::process::exit(0),
+        Outcome::SwitchPlayer => {
+            let e = crate::relaunch::relaunch_process(None);
+            eprintln!("[fn64-shell] cannot switch player: {e}");
+        }
         Outcome::Boot(boot) => {
+            let player = (boot.started_by == StartedBy::Player)
+                .then_some(app.players.active_profile().id.as_str());
             let path = &boot.rom;
             let error = match (&boot.mod_profile, &boot.patch) {
                 (Some((profile, receipt)), _) => crate::relaunch::start_mod_profile_from_home(
@@ -2629,13 +2836,17 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
                     profile,
                     receipt,
                     boot.started_by,
+                    player,
                 ),
                 (None, Some(patch)) => {
-                    crate::relaunch::start_patched_from_home(path, patch, boot.started_by)
+                    crate::relaunch::start_patched_from_home(path, patch, boot.started_by, player)
                 }
-                (None, None) => {
-                    crate::relaunch::start_from_home(path, boot.started_by, boot.build_first)
-                }
+                (None, None) => crate::relaunch::start_from_home(
+                    path,
+                    boot.started_by,
+                    boot.build_first,
+                    player,
+                ),
             };
             eprintln!(
                 "[fn64-shell] FATAL: cannot relaunch into {}: {error}",

@@ -26,6 +26,7 @@ const REMOTE_LIMIT: usize = 4 * 1024 * 1024;
 const IMPORT_LIMIT: usize = 16 * 1024 * 1024;
 const REMOTE_EDGE: u32 = 640;
 const CUSTOM_EDGE: u32 = 1024;
+const INDEX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
@@ -63,9 +64,25 @@ pub struct BoxArtSettings {
 impl Default for BoxArtSettings {
     fn default() -> Self {
         Self {
-            auto_fetch: false,
+            auto_fetch: true,
             manifest_url: DEFAULT_ART_MANIFEST_URL.to_owned(),
         }
+    }
+}
+
+impl BoxArtSettings {
+    fn file(paths: &ProfilePaths) -> PathBuf {
+        paths.saves_dir().with_file_name("box-art.json")
+    }
+    pub fn load(paths: &ProfilePaths) -> Result<Self, BoxArtError> {
+        match fs::read(Self::file(paths)) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn save(&self, paths: &ProfilePaths) -> Result<(), BoxArtError> {
+        atomic_write(&Self::file(paths), &serde_json::to_vec(self)?)
     }
 }
 
@@ -491,6 +508,111 @@ pub struct CoverUpdate {
     pub result: Result<Option<PathBuf>, BoxArtError>,
 }
 
+pub struct CoverScan {
+    pub generation: u64,
+    pub games: Vec<(String, PathBuf)>,
+}
+
+pub fn library_worker(
+    paths: &ProfilePaths,
+    settings: BoxArtSettings,
+    deliver: impl Fn(u64, String, LocalCoverImage) + Send + 'static,
+) -> Result<mpsc::Sender<CoverScan>, BoxArtError> {
+    let mut manager = BoxArtManager::new(paths, settings)?;
+    let (tx, rx) = mpsc::channel::<CoverScan>();
+    std::thread::Builder::new()
+        .name("fn64-cover-library".into())
+        .spawn(move || {
+            let mut pending = HashSet::new();
+            let mut scan = CoverScan {
+                generation: 0,
+                games: vec![],
+            };
+            let mut work = std::collections::VecDeque::new();
+            loop {
+                let timeout = if work.is_empty() {
+                    Duration::from_millis(60)
+                } else {
+                    Duration::ZERO
+                };
+                let next = if work.is_empty() && pending.is_empty() {
+                    rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                } else {
+                    rx.recv_timeout(timeout)
+                };
+                match next {
+                    Ok(new) => {
+                        scan = rx.try_iter().last().unwrap_or(new);
+                        work = scan.games.iter().cloned().collect();
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                loop {
+                    match manager.try_recv() {
+                        Ok(Some(update)) => {
+                            pending.remove(&update.sha256);
+                            match update.result {
+                                Ok(Some(_)) => {
+                                    if let Some(game) =
+                                        scan.games.iter().find(|(sha, _)| sha == &update.sha256)
+                                    {
+                                        work.push_front(game.clone());
+                                    }
+                                }
+                                Err(e) => eprintln!("[fn64-shell] cover download: {e}"),
+                                Ok(None) => {}
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            eprintln!("[fn64-shell] cover worker: {e}");
+                            return;
+                        }
+                    }
+                }
+                let Some((sha, path)) = work.pop_front() else {
+                    continue;
+                };
+                let result = (|| -> Result<(), BoxArtError> {
+                    let files = CoverPaths::new(&manager.paths, &sha)?;
+                    let local = match files.local(&path) {
+                        Some(file) => Some(file),
+                        None if manager
+                            .fetch
+                            .as_ref()
+                            .is_some_and(|q| !q.scheduled.contains(&sha)) =>
+                        {
+                            let key = RomArtKey::from_path(&path)?;
+                            if key.sha256 != sha {
+                                return Err(BoxArtError::InvalidDigest);
+                            }
+                            let local = manager.resolve_cover(&key, &path)?;
+                            if local.is_none()
+                                && manager
+                                    .fetch
+                                    .as_ref()
+                                    .is_some_and(|q| q.scheduled.contains(&sha))
+                            {
+                                pending.insert(sha.clone());
+                            }
+                            local
+                        }
+                        None => None,
+                    };
+                    if let Some(file) = local {
+                        deliver(scan.generation, sha, load_cover_image(&file)?);
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    eprintln!("[fn64-shell] cover lookup: {e}");
+                }
+            }
+        })?;
+    Ok(tx)
+}
+
 struct FetchQueue {
     requests: mpsc::SyncSender<RomArtKey>,
     updates: mpsc::Receiver<CoverUpdate>,
@@ -611,18 +733,34 @@ impl FetchWorker {
     ) -> Result<Option<ArtManifest>, BoxArtError> {
         let path = cache_dir(paths).join("art-manifest.json");
         let source = fn64_net::hex(&Sha256::digest(url.as_bytes()));
-        match read_bounded(&path, REMOTE_LIMIT + 256).and_then(|bytes| ArtManifest::parse(&bytes)) {
+        let stale = match read_bounded(&path, REMOTE_LIMIT + 256)
+            .and_then(|bytes| ArtManifest::parse(&bytes))
+        {
             Ok(index) if index.source_sha256.as_ref().is_none_or(|s| *s == source) => {
-                return Ok(Some(index))
+                if fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mtime| mtime.elapsed().ok())
+                    .is_some_and(|age| age < INDEX_TTL)
+                {
+                    return Ok(Some(index));
+                }
+                Some(index)
             }
-            Ok(_) => {}
-            Err(BoxArtError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => eprintln!("[fn64-shell] refreshing unusable cover index: {error}"),
-        }
-        let Some(bytes) = self.get(url)? else {
-            return Ok(None);
+            _ => None,
         };
-        let mut index = ArtManifest::parse(&bytes)?;
+        let mut index = match self
+            .get(url)
+            .and_then(|bytes| bytes.as_deref().map(ArtManifest::parse).transpose())
+        {
+            Ok(Some(index)) => index,
+            Ok(None) => return Ok(stale),
+            Err(error) if stale.is_some() => {
+                eprintln!("[fn64-shell] using cached cover index: {error}");
+                return Ok(stale);
+            }
+            Err(error) => return Err(error),
+        };
         index.source_sha256 = Some(source);
         atomic_write(&path, &serde_json::to_vec(&index)?)?;
         Ok(Some(index))
@@ -641,6 +779,7 @@ impl FetchWorker {
             return Ok(None);
         };
         let image_url = entry.boxart_url.clone();
+        fn64_net::validate_resource_url(url, &image_url)?;
         let Some(bytes) = self.get(&image_url)? else {
             return Ok(None);
         };
@@ -673,13 +812,42 @@ mod tests {
             sha256: "ab".repeat(32),
             sha1: "cd".repeat(20),
             crc_pair: "00001111:22223333".into(),
-            cart_code: Some("TEST".into()),
+            cart_code: Some("-".repeat(4)),
             header_title: "Starlight Harbor".into(),
         }
     }
 
     fn png(w: u32, h: u32) -> Vec<u8> {
         encode_rgba8_png(w, h, &PIXEL.repeat((w * h) as usize)).unwrap()
+    }
+
+    #[test]
+    fn library_worker_decodes_offline_title_art_on_refresh() {
+        let (dir, paths) = profile();
+        let key = key();
+        save_boot_title_fallback(&paths, &key.sha256, &PIXEL, 1, 1).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let sender = library_worker(
+            &paths,
+            BoxArtSettings {
+                auto_fetch: false,
+                ..Default::default()
+            },
+            move |generation, sha, image| {
+                tx.send((generation, sha, image)).unwrap();
+            },
+        )
+        .unwrap();
+        sender
+            .send(CoverScan {
+                generation: 5,
+                games: vec![(key.sha256.clone(), dir.path().join("test.z64"))],
+            })
+            .unwrap();
+        let (generation, sha, image) = rx.recv_timeout(WAIT).unwrap();
+        assert_eq!(generation, 5);
+        assert_eq!(sha, key.sha256);
+        assert_eq!(&*image.rgba, &PIXEL);
     }
 
     #[test]
@@ -705,7 +873,7 @@ mod tests {
         rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
         rom[0x10..0x18].copy_from_slice(&[0, 0, 17, 17, 34, 34, 51, 51]);
         rom[0x20..0x34].copy_from_slice(b"  Starlight Harbor  ");
-        rom[0x3b..0x3f].copy_from_slice(b"TEST");
+        rom[0x3b..0x3f].fill(b'-');
         let expected = RomArtKey {
             sha256: fn64_net::hex(&Sha256::digest(rom)),
             sha1: catalog_sha1(&rom),
@@ -730,7 +898,7 @@ mod tests {
     fn lookup_prefers_sha256_then_sha1_only_then_crc_then_code() {
         let mut rom = key();
         let data = json!({"version":1, "entries":[
-            {"code":"TEST","title":"serial","boxart_url":"https://example.invalid/d"},
+            {"code":"-".repeat(4),"title":"serial","boxart_url":"https://example.invalid/d"},
             {"crc":rom.crc_pair,"title":"pair","boxart_url":"https://example.invalid/c"},
             {"sha1":rom.sha1.to_uppercase(),"title":"catalog","boxart_url":"https://example.invalid/b"},
             {"sha256":rom.sha256,"title":"exact","boxart_url":"https://example.invalid/a"}
@@ -748,10 +916,16 @@ mod tests {
     }
 
     #[test]
-    fn settings_require_opt_in_and_validate_both_url_sources() {
+    fn auto_fetch_defaults_on_persists_opt_out_and_validates_both_url_sources() {
         let (dir, paths) = profile();
         let settings: BoxArtSettings = toml::from_str("").unwrap();
-        assert!(!settings.auto_fetch);
+        assert!(settings.auto_fetch);
+        let settings = BoxArtSettings {
+            auto_fetch: false,
+            ..settings
+        };
+        settings.save(&paths).unwrap();
+        assert_eq!(BoxArtSettings::load(&paths).unwrap(), settings);
         assert_eq!(settings.manifest_url, DEFAULT_ART_MANIFEST_URL);
         let mut manager = BoxArtManager::new(&paths, settings).unwrap();
         assert_eq!(
@@ -773,7 +947,7 @@ mod tests {
         assert!(toml::from_str::<BoxArtSettings>("manifest_url='http://example.invalid'").is_err());
         for data in [
             json!({"version":2,"entries":[]}),
-            json!({"version":1,"entries":[{"code":"TEST","title":"a","boxart_url":"http://example.invalid"}]}),
+            json!({"version":1,"entries":[{"code":"-".repeat(4),"title":"a","boxart_url":"http://example.invalid"}]}),
             json!({"version":1,"entries":[{"sha1":"bad","title":"a","boxart_url":"https://example.invalid"}]}),
             json!({"version":1,"entries":[{"title":"a","boxart_url":"https://example.invalid"}]}),
         ] {
@@ -787,7 +961,14 @@ mod tests {
         let rom = dir.path().join("sample.z64");
         let key = key();
         let sha = &key.sha256;
-        let mut manager = BoxArtManager::new(&paths, BoxArtSettings::default()).unwrap();
+        let mut manager = BoxArtManager::new(
+            &paths,
+            BoxArtSettings {
+                auto_fetch: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let local = || CoverPaths::new(&paths, sha).unwrap();
         let side = rom.with_extension("png");
         fs::write(&side, png(8, 4)).unwrap();
@@ -924,7 +1105,7 @@ mod tests {
             manifest_url: format!("{base}/index.json"),
         };
         let manifest = json!({"version":1,"entries":[{
-            "code":"TEST","title":"Starlight Harbor","boxart_url":format!("{base}/art.png")
+            "code":"-".repeat(4),"title":"Starlight Harbor","boxart_url":format!("{base}/art.png")
         }]})
         .to_string()
         .into_bytes();
@@ -940,6 +1121,48 @@ mod tests {
             .recv_timeout(WAIT)
             .unwrap();
         update.result
+    }
+
+    #[test]
+    fn public_index_cannot_request_a_loopback_image() {
+        let (_dir, paths) = profile();
+        let (server, _, index) = loopback();
+        atomic_write(&cache_dir(&paths).join("art-manifest.json"), &index).unwrap();
+        assert!(matches!(
+            FetchWorker::default().fetch(&paths, DEFAULT_ART_MANIFEST_URL, &key()),
+            Err(BoxArtError::Http(HttpGetError::InvalidUrl))
+        ));
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn expired_index_refreshes_and_survives_an_offline_start() {
+        let (_dir, paths) = profile();
+        let (server, settings, index) = loopback();
+        let path = cache_dir(&paths).join("art-manifest.json");
+        let expire = || {
+            fs::File::open(&path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - INDEX_TTL)
+                .unwrap()
+        };
+        atomic_write(&path, br#"{"version":1,"entries":[]}"#).unwrap();
+        expire();
+        let responder = thread::spawn(move || serve(request(&server, "/index.json"), &index));
+        let load = || {
+            FetchWorker::default()
+                .load_manifest(&paths, &settings.manifest_url)
+                .unwrap()
+                .unwrap()
+        };
+        assert!(load().lookup(&key()).is_some());
+        responder.join().unwrap();
+        expire();
+        assert!(load().lookup(&key()).is_some());
     }
 
     #[test]

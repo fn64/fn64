@@ -2698,6 +2698,8 @@ impl WindowApp {
             | CouchCommand::SetPeerVoiceVolumePercent { .. }
             | CouchCommand::SetVoiceInputDevice(_)
             | CouchCommand::RefreshVoiceInputDevices
+            | CouchCommand::Profile(_)
+            | CouchCommand::SetAutoFetchArt(_)
             | CouchCommand::OpenRomDialog
             | CouchCommand::PathDropped(_)
             | CouchCommand::CancelLaunch

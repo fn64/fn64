@@ -1,4 +1,4 @@
-//! Local profile storage beside the original saves directory.
+//! Player identity storage beside the original saves directory.
 //!
 //! Pass the original launch paths to `load`, then use `active_paths` for the
 //! selected player's files. The registry never moves into a child profile.
@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fn64_net::room::MemberName;
 use fn64_render_wgpu::texture_pack::{decode_png_strict, encode_rgba8_png, DecodedTexture};
 pub use fn64_ui::couch::profile_picker::{
-    BuiltInAvatar, ProfileAvatar, UserProfile, DEFAULT_PROFILE_ID,
+    Accent, BuiltInAvatar, ProfileAvatar, UserProfile, DEFAULT_PROFILE_ID,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -146,6 +146,7 @@ impl Registry {
                 id: DEFAULT_PROFILE_ID.into(),
                 name: name.unwrap_or_else(|| "Player 1".into()),
                 avatar: ProfileAvatar::default(),
+                accent: Accent::Gold,
                 created_at_epoch_s: timestamp()?,
             }],
         })
@@ -248,7 +249,7 @@ impl UserProfileStore {
             return Ok(self.primary.clone());
         }
         let profile_dir = self.profile_root(id)?;
-        Ok(ProfilePaths::resolve(Some(&profile_dir)))
+        Ok(self.primary.player(&profile_dir))
     }
 
     pub fn active_paths(&self) -> io::Result<ProfilePaths> {
@@ -313,8 +314,18 @@ impl UserProfileStore {
     }
 
     pub fn create_profile(&mut self, name: &str, avatar: ProfileAvatar) -> io::Result<String> {
+        self.create_player(name, avatar, Accent::Gold, None)
+    }
+
+    pub fn create_player(
+        &mut self,
+        name: &str,
+        avatar: ProfileAvatar,
+        accent: Accent,
+        photo: Option<&[u8]>,
+    ) -> io::Result<String> {
         let name = display_name(name).ok_or_else(|| invalid("Enter a display name"))?;
-        if avatar == ProfileAvatar::CustomImage {
+        if avatar == ProfileAvatar::CustomImage && photo.is_none() {
             return Err(invalid("Create the profile before choosing an image"));
         }
         let _lock = self.lock_current()?;
@@ -339,10 +350,17 @@ impl UserProfileStore {
             id: id.clone(),
             name: name.clone(),
             avatar,
+            accent,
             created_at_epoch_s: now.as_secs(),
         });
         fs::create_dir(&dir)?;
-        if let Err(e) = self.commit(next, Some((&dir.join(ROOM_NAME), name.as_bytes()))) {
+        let result = (|| {
+            if let Some(photo) = photo.filter(|_| avatar == ProfileAvatar::CustomImage) {
+                stage(&dir.join(AVATAR), photo)?.persist(dir.join(AVATAR))?;
+            }
+            self.commit(next, Some((&dir.join(ROOM_NAME), name.as_bytes())))
+        })();
+        if let Err(e) = result {
             fs::remove_dir_all(dir)?;
             return Err(e);
         }
@@ -355,26 +373,46 @@ impl UserProfileStore {
         name: &str,
         avatar: ProfileAvatar,
     ) -> io::Result<()> {
+        let accent = self.profiles()[self.registry.index(id)?].accent;
+        self.update_player(id, name, avatar, accent, None)
+    }
+
+    pub fn update_player(
+        &mut self,
+        id: &str,
+        name: &str,
+        avatar: ProfileAvatar,
+        accent: Accent,
+        photo: Option<&[u8]>,
+    ) -> io::Result<()> {
         let name = display_name(name).ok_or_else(|| invalid("Enter a display name"))?;
         let _lock = self.lock_current()?;
         let dir = self.profile_root(id)?;
         let mut next = self.registry.clone();
         let profile = &mut next.profiles[self.registry.index(id)?];
         let custom = profile.avatar == ProfileAvatar::CustomImage;
-        if !custom && avatar == ProfileAvatar::CustomImage {
+        if !custom && avatar == ProfileAvatar::CustomImage && photo.is_none() {
             return Err(invalid("Choose an image before using a custom avatar"));
         }
         let rename = profile.name != name;
         profile.name = name.clone();
         profile.avatar = avatar;
+        profile.accent = accent;
         let room_file = dir.join(ROOM_NAME);
         let image = dir.join(AVATAR);
         let remove_image =
             custom && avatar != ProfileAvatar::CustomImage && check_entry(&image, false)?;
-        self.commit(
-            next,
-            rename.then_some((room_file.as_path(), name.as_bytes())),
-        )?;
+        if let Some(photo) = photo.filter(|_| avatar == ProfileAvatar::CustomImage) {
+            self.commit(next, Some((&image, photo)))?;
+            if rename {
+                stage(&room_file, name.as_bytes())?.persist(&room_file)?;
+            }
+        } else {
+            self.commit(
+                next,
+                rename.then_some((room_file.as_path(), name.as_bytes())),
+            )?;
+        }
         if remove_image {
             fs::remove_file(image)?;
         }
@@ -391,6 +429,20 @@ impl UserProfileStore {
         next.profiles.retain(|p| p.id != id);
         self.commit(next, None)?;
         fs::remove_dir_all(dir)
+    }
+
+    pub fn prepare_photo(
+        paths: &ProfilePaths,
+        source: &Path,
+    ) -> io::Result<(Vec<u8>, egui::ColorImage)> {
+        let rgba = square_avatar(&decode_source(
+            source,
+            paths.saves_dir().parent().expect("profile root"),
+        )?);
+        Ok((
+            encode_rgba8_png(EDGE, EDGE, &rgba).map_err(io::Error::other)?,
+            egui::ColorImage::from_rgba_unmultiplied([EDGE as usize; 2], &rgba),
+        ))
     }
 
     pub fn import_custom_avatar(&mut self, id: &str, source: &Path) -> io::Result<()> {
@@ -423,10 +475,10 @@ impl UserProfileStore {
         &mut self,
         id: &str,
         icon: BuiltInAvatar,
-        accent_rgb: [u8; 3],
+        accent: Accent,
     ) -> io::Result<()> {
         let name = self.profiles()[self.registry.index(id)?].name.clone();
-        self.update_profile(id, &name, ProfileAvatar::BuiltIn { icon, accent_rgb })
+        self.update_player(id, &name, ProfileAvatar::BuiltIn { icon }, accent, None)
     }
 }
 
@@ -454,7 +506,7 @@ fn decode_source(source: &Path, root: &Path) -> io::Result<DecodedTexture> {
         let output = work.path().join("converted.png");
         fs::write(&input, bytes)?;
         let result = Command::new("/usr/bin/sips")
-            .args(["-s", "format", "png"])
+            .args(["-Z", "512", "-s", "format", "png"])
             .arg(input)
             .arg("--out")
             .arg(&output)
@@ -525,6 +577,50 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[test]
+    fn named_profiles_share_the_primary_engine_and_isolate_player_data() {
+        let (_dir, primary, mut store) = setup();
+        let a = store
+            .create_profile("North", ProfileAvatar::default())
+            .unwrap();
+        let b = store
+            .create_profile("South", ProfileAvatar::default())
+            .unwrap();
+        store.switch_profile(&a).unwrap();
+        let first = store.active_paths().unwrap();
+        store.switch_profile(&b).unwrap();
+        let second = store.active_paths().unwrap();
+        assert_eq!(second.household(), primary);
+        assert_eq!(first.aot_engine_dir(), primary.aot_engine_dir());
+        assert_eq!(second.aot_engine_dir(), first.aot_engine_dir());
+        assert_ne!(first.saves_dir(), second.saves_dir());
+        assert_eq!(first.roms_dir(), second.roms_dir());
+        assert_eq!(primary.roms_dir(), second.roms_dir());
+        assert_eq!(primary.aot_cache_dir(), second.aot_cache_dir());
+        assert_ne!(first.states_dir(), second.states_dir());
+    }
+
+    #[test]
+    fn legacy_players_default_to_gold_and_keep_their_own_accent() {
+        let (dir, paths, store) = setup();
+        let path = dir.path().join(REGISTRY);
+        let mut data = serde_json::to_value(&store.registry).unwrap();
+        let player = &mut data["profiles"][0];
+        player.as_object_mut().unwrap().remove("accent");
+        player["avatar"]["built_in"]["accent_rgb"] = serde_json::json!([1, 2, 3]);
+        fs::write(path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let mut store = UserProfileStore::load(&paths).unwrap();
+        assert_eq!(store.active_profile().accent, Accent::Gold);
+        let id = store
+            .create_player("Dot", ProfileAvatar::default(), Accent::Violet, None)
+            .unwrap();
+        store.switch_profile(&id).unwrap();
+        let store = UserProfileStore::load(&paths).unwrap();
+        assert_eq!(store.active_profile().accent, Accent::Violet);
+        assert_eq!(store.room_name().as_str(), "Dot");
+        assert_eq!(store.profiles()[0].accent, Accent::Gold);
+    }
+
     fn setup() -> (TempDir, ProfilePaths, UserProfileStore) {
         let dir = tempfile::tempdir().unwrap();
         let paths = ProfilePaths::resolve(Some(dir.path()));
@@ -593,15 +689,11 @@ mod tests {
             .create_profile("Two", ProfileAvatar::default())
             .unwrap();
         let child = root.join("profiles").join(&id);
-        assert_eq!(
-            store.profile_paths(&id).unwrap(),
-            ProfilePaths::resolve(Some(&child))
-        );
+        assert_eq!(store.profile_paths(&id).unwrap(), paths.player(&child));
         store.switch_profile(&id).unwrap();
         let created = store.active_profile().created_at_epoch_s;
         let avatar = ProfileAvatar::BuiltIn {
-            icon: BuiltInAvatar::Prism,
-            accent_rgb: [55, 88, 133],
+            icon: BuiltInAvatar::Mask,
         };
         store.update_profile(&id, "Sky", avatar).unwrap();
         store.save().unwrap();
@@ -612,6 +704,7 @@ mod tests {
                 id: id.clone(),
                 name: "Sky".into(),
                 avatar,
+                accent: Accent::Gold,
                 created_at_epoch_s: created
             }
         );
@@ -698,7 +791,7 @@ mod tests {
             assert!(store.switch_profile(id).is_err());
             assert!(store.profile_paths(id).is_err());
             assert!(store
-                .clear_custom_avatar(id, BuiltInAvatar::Bolt, [1, 2, 3])
+                .clear_custom_avatar(id, BuiltInAvatar::Bolt, Accent::Cyan)
                 .is_err());
         }
         assert_eq!(fs::read(&registry).unwrap(), original);
@@ -804,14 +897,13 @@ mod tests {
         assert_eq!(reload.custom_avatar(&id).unwrap().unwrap().size, [256, 256]);
         assert_eq!(reload.profiles()[1].avatar, ProfileAvatar::CustomImage);
         reload
-            .clear_custom_avatar(&id, BuiltInAvatar::Wave, [32, 64, 128])
+            .clear_custom_avatar(&id, BuiltInAvatar::Ramen, Accent::Cyan)
             .unwrap();
         assert!(!target.exists());
         assert_eq!(
             UserProfileStore::load(&paths).unwrap().profiles()[1].avatar,
             ProfileAvatar::BuiltIn {
-                icon: BuiltInAvatar::Wave,
-                accent_rgb: [32, 64, 128]
+                icon: BuiltInAvatar::Ramen
             }
         );
     }
@@ -845,9 +937,9 @@ mod tests {
         let (dir, _paths, mut store) = setup();
         let original = dir.path().join("test.png");
         let source = dir.path().join("test image.JPG");
-        png(&original, 8, 6, |_, _| [120, 10, 30, 255]);
+        png(&original, 96, 4, |_, _| [120, 10, 30, 255]);
         let result = std::process::Command::new("/usr/bin/sips")
-            .args(["-s", "format", "jpeg"])
+            .args(["-Z", "4608", "-s", "format", "jpeg"])
             .arg(original)
             .arg("--out")
             .arg(&source)

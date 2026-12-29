@@ -570,6 +570,8 @@ pub struct Cli {
     /// directory instead of the platform config/data directories.
     #[arg(long, value_name = "DIR")]
     pub profile_dir: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "rom")]
+    pub player_id: Option<String>,
 
     /// Print the fully resolved configuration as TOML and exit. Save the
     /// output as `fn64.toml` to make this run's settings the default.
@@ -1185,6 +1187,7 @@ impl Default for DebugKnobs {
 /// settings a function actually depends on.
 #[derive(Debug, Clone)]
 pub struct Knobs {
+    pub player_paths: Option<crate::profile_paths::ProfilePaths>,
     /// ROM image to boot. `None` means "the `ROM` environment variable", which
     /// is what the build-time intake contract has always used.
     pub rom: Option<PathBuf>,
@@ -1332,6 +1335,7 @@ impl PartialEq for Knobs {
             && self.netplay == other.netplay
             && self.room_link == other.room_link
             && self.export_app_identity == other.export_app_identity
+            && self.player_paths == other.player_paths
             && self.profile_dir == other.profile_dir
             && self.games == other.games
     }
@@ -1594,6 +1598,7 @@ pub const DEFAULT_RENDER_BACKEND: RenderBackendKind = if crate::stack::RUNTIME_R
 impl Default for Knobs {
     fn default() -> Self {
         Knobs {
+            player_paths: None,
             rom: None,
             patch: None,
             shard_root: None,
@@ -2245,6 +2250,7 @@ impl Knobs {
         };
 
         Ok(Knobs {
+            player_paths: None,
             rom,
             patch,
             shard_root,
@@ -2649,7 +2655,9 @@ impl Knobs {
     /// Resolve the profile directories (`config/`, `saves/`, `roms/`) honoring
     /// `--profile-dir` isolation when set.
     pub fn profile_paths(&self) -> crate::profile_paths::ProfilePaths {
-        crate::profile_paths::ProfilePaths::resolve(self.profile_dir.as_deref())
+        self.player_paths.clone().unwrap_or_else(|| {
+            crate::profile_paths::ProfilePaths::resolve(self.profile_dir.as_deref())
+        })
     }
 
     /// The `fn64.toml` a changed setting is saved to: the one this run read,
@@ -2695,8 +2703,22 @@ impl Knobs {
             });
             cli
         };
-        let profile_paths =
-            crate::profile_paths::ProfilePaths::resolve(cli.profile_dir.as_deref());
+        let mut cli = cli;
+        let primary = crate::profile_paths::ProfilePaths::resolve(cli.profile_dir.as_deref());
+        let player_paths = cli.player_id.as_deref().map(|id| {
+            crate::user_profiles::UserProfileStore::load(&primary)
+                .and_then(|store| store.profile_paths(id))
+                .unwrap_or_else(|error| {
+                    eprintln!("[fn64-shell] cannot open player: {error}");
+                    std::process::exit(2);
+                })
+        });
+        if let Some(paths) = &player_paths {
+            cli.profile_dir = paths
+                .is_isolated()
+                .then(|| paths.saves_dir().parent().unwrap().to_owned());
+        }
+        let profile_paths = player_paths.as_ref().unwrap_or(&primary);
         #[cfg(windows)]
         crate::windows_startup::install_log(&profile_paths);
         // The shard root the config search uses must come from the flag or the
@@ -2742,6 +2764,7 @@ impl Knobs {
                 eprintln!("[fn64-shell] {error}");
                 std::process::exit(2);
             });
+        knobs.player_paths = player_paths;
         knobs.config_source_path = source_path;
         knobs
     }

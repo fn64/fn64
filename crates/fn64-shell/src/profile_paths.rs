@@ -16,6 +16,7 @@ pub struct ProfilePaths {
     config_dir: Option<PathBuf>,
     saves_dir: PathBuf,
     roms_dir: PathBuf,
+    library_isolated: bool,
 }
 
 impl ProfilePaths {
@@ -46,6 +47,7 @@ impl ProfilePaths {
                 config_dir: Some(root.join("config")),
                 saves_dir: root.join("saves"),
                 roms_dir: root.join("roms"),
+                library_isolated: true,
             };
         }
         let config_dir = platform_config_dir.map(|d| d.join("fn64"));
@@ -57,6 +59,7 @@ impl ProfilePaths {
             config_dir,
             saves_dir: data_root.join("saves"),
             roms_dir: data_root.join("roms"),
+            library_isolated: false,
         }
     }
 
@@ -138,6 +141,30 @@ impl ProfilePaths {
     /// Prebuilt engines, one folder per revision, that compile those games.
     pub fn aot_engine_dir(&self) -> PathBuf {
         self.roms_dir.with_file_name("aot-engine")
+    }
+
+    pub fn library_isolated(&self) -> bool {
+        self.library_isolated
+    }
+
+    /// A native build wait can reopen Home with the pinned player's paths.
+    /// The player registry always lives next to the shared games directory.
+    pub fn household(&self) -> Self {
+        if self.roms_dir.parent() == self.saves_dir.parent() {
+            self.clone()
+        } else if self.library_isolated {
+            Self::resolve(self.roms_dir.parent())
+        } else {
+            Self::resolve(None)
+        }
+    }
+
+    pub fn player(&self, root: &Path) -> Self {
+        Self {
+            roms_dir: self.roms_dir.clone(),
+            library_isolated: self.library_isolated,
+            ..Self::resolve(Some(root))
+        }
     }
 
     pub fn bug_reports_dir(&self) -> PathBuf {

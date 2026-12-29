@@ -808,6 +808,10 @@ pub const LOCAL_RELAY_URL: &str = "ws://127.0.0.1:8787";
 /// Immutable host state rendered by [`super::CouchUi::run_home`].
 #[derive(Debug, Clone, Default)]
 pub struct CouchHomeSnapshot<'a> {
+    pub profiles: &'a [super::profile_picker::UserProfile],
+    pub active_player: Option<&'a str>,
+    pub photos: &'a [(String, egui::TextureId)],
+    pub auto_fetch_art: bool,
     pub games: &'a [CouchGame<'a>],
     /// Most recently played available game id driving the Continue Playing hero.
     pub continue_game_id: Option<&'a str>,
@@ -1468,6 +1472,8 @@ pub struct GameSnapshot<'a> {
 /// Typed user actions from either Couch view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CouchCommand {
+    Profile(super::profile_picker::ProfilePickerAction),
+    SetAutoFetchArt(bool),
     /// Show the host's native file picker for a ROM.
     OpenRomDialog,
     /// A `.z64`/`.n64`/`.v64` file was dropped. Content is not yet validated.

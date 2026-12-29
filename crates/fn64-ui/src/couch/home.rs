@@ -415,37 +415,9 @@ fn draw_top_bar(
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(20.0);
-            // Controller status pill: emit label then dot inside the outer right-to-left
-            // top bar so the pill shrinks to content width while painting `● Name` left-to-right.
-            egui::Frame::new()
-                .fill(SURFACE_ELEVATED)
-                .stroke(Stroke::new(1.0, HAIRLINE))
-                .corner_radius(CornerRadius::same(16))
-                .inner_margin(egui::Margin::symmetric(12, 5))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(snapshot.controller.unwrap_or("No controller"))
-                                    .font(ui_medium(12.5))
-                                    .color(if snapshot.controller.is_some() {
-                                        TEXT_SECONDARY
-                                    } else {
-                                        TEXT_MUTED
-                                    }),
-                            )
-                            .truncate(),
-                        );
-                        let dot_color = if snapshot.controller.is_some() {
-                            READY
-                        } else {
-                            TEXT_MUTED
-                        };
-                        status_dot(ui, dot_color);
-                    });
-                });
-
+            if snapshot.active_player.is_some() {
+                ui.add_space((rect.width() * 0.35).min(238.) + (rect.width() * 0.045).min(58.));
+            }
             if rect.width() >= 900.0 {
                 ui.add_space(8.0);
                 let scale_btn = egui::Button::new(
@@ -782,6 +754,10 @@ fn draw_library(
                 commands.push(CouchCommand::CompileAllNative);
             }
         }
+        ui.menu_button("Settings",|ui|{
+            let mut auto=snapshot.auto_fetch_art;
+            if ui.checkbox(&mut auto,"Fetch Box Art Automatically").changed(){commands.push(CouchCommand::SetAutoFetchArt(auto));}
+        });
         automatic_native_switch(ui, snapshot.automatic_native, commands);
         if let Some(mut play_now) = snapshot.play_while_building {
             let label = RichText::new("Play while building")
@@ -1612,7 +1588,7 @@ fn draw_obsidian_hero(
                     id: game.id.to_owned(),
                 });
             }
-            let cover_btn = ui.small_button("Local Cover...");
+            let cover_btn = secondary_button(ui, "Change Cover Art…");
             hero_zone.register(cover_btn.id);
             if cover_btn.clicked() {
                 commands.push(CouchCommand::ChooseCustomCover {
@@ -1620,7 +1596,7 @@ fn draw_obsidian_hero(
                 });
             }
             if game.has_custom_cover {
-                let reset_cover = ui.small_button("Reset Cover");
+                let reset_cover = secondary_button(ui, "Reset Cover");
                 hero_zone.register(reset_cover.id);
                 if reset_cover.clicked() {
                     commands.push(CouchCommand::ClearCustomCover {

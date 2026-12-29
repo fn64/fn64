@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::aot_manager::Shelved;
 use crate::aot_policy::Source;
-use crate::game_identity::{decode_local_cover_png, LocalCoverImage};
+use crate::game_identity::LocalCoverImage;
 use crate::profile_paths::ProfilePaths;
 
 /// How many games the shelf shows as recently played, and in all.
@@ -113,11 +113,11 @@ fn path_pref_key(path: &Path) -> String {
 }
 
 fn index_file(paths: &ProfilePaths) -> PathBuf {
-    paths.roms_dir().with_file_name("library-index.json")
+    paths.saves_dir().with_file_name("library-index.json")
 }
 
 fn index_lock_file(paths: &ProfilePaths) -> PathBuf {
-    paths.roms_dir().with_file_name("library-index.lock")
+    paths.saves_dir().with_file_name("library-index.lock")
 }
 
 fn with_index_lock<T>(
@@ -268,7 +268,12 @@ pub fn set_custom_cover(
 ) -> Result<LocalCoverImage, String> {
     let abs = std::path::absolute(png_path)
         .map_err(|error| format!("cannot resolve cover path {}: {error}", png_path.display()))?;
-    let decoded = decode_local_cover_png(&abs)?;
+    let abs = if let Some(sha) = &rom.canonical_sha256 {
+        crate::box_art::import_custom_cover(paths, sha, &abs).map_err(|e| e.to_string())?
+    } else {
+        abs
+    };
+    let decoded = crate::box_art::load_cover_image(&abs).map_err(|e| e.to_string())?;
     with_index_lock(paths, || {
         let mut index = load_index(paths);
         let key = rom.preference_key();
@@ -287,6 +292,9 @@ pub fn clear_custom_cover(paths: &ProfilePaths, rom: &ShelfRom) -> std::io::Resu
         let mut index = load_index(paths);
         let key = rom.preference_key();
         let path_key = path_pref_key(&rom.path);
+        if let Some(sha) = &rom.canonical_sha256 {
+            crate::box_art::clear_custom_cover(paths, sha).map_err(std::io::Error::other)?;
+        }
         index.custom_covers.remove(&key);
         index.custom_covers.remove(&path_key);
         save_index(paths, &index)
@@ -785,7 +793,7 @@ fn run_index_pass(
             return None;
         }
         if let Some(cover_path) = &rom.custom_cover_path {
-            if let Ok(image) = decode_local_cover_png(cover_path) {
+            if let Ok(image) = crate::box_art::load_cover_image(cover_path) {
                 covers.insert(rom.preference_key(), image);
             }
         }
@@ -804,7 +812,7 @@ fn run_index_pass(
 }
 
 fn recent_file(paths: &ProfilePaths) -> PathBuf {
-    paths.roms_dir().with_file_name("recent-roms.json")
+    paths.saves_dir().with_file_name("recent-roms.json")
 }
 
 /// Files and folders dropped on the home view.
@@ -926,7 +934,7 @@ fn is_rom(path: &Path) -> bool {
 /// Folders a player can drop ROMs into without a privacy prompt.
 pub fn game_folders(paths: &ProfilePaths) -> Vec<PathBuf> {
     let mut folders = vec![paths.roms_dir().to_path_buf()];
-    if !paths.is_isolated() {
+    if !paths.library_isolated() {
         if let Some(home) = dirs::home_dir() {
             folders.extend(with_subfolders(&home.join("ROMs")));
         }
@@ -1199,6 +1207,22 @@ pub fn build_candidates(paths: &ProfilePaths) -> Vec<Shelved> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn players_share_the_library_and_art_but_keep_personal_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = ProfilePaths::resolve(Some(dir.path()));
+        let other = first.player(&dir.path().join("other"));
+        std::fs::create_dir_all(first.roms_dir()).unwrap();
+        let game = first.roms_dir().join("sample.z64");
+        std::fs::write(&game, b"rom").unwrap();
+        remember(&first, &game).unwrap();
+        assert_eq!(discover(&other)[0].path, game);
+        assert_eq!(added_file(&first), added_file(&other));
+        assert_eq!(covers_dir(&first), covers_dir(&other));
+        assert_ne!(index_file(&first), index_file(&other));
+        assert!(!recent_file(&other).exists());
+    }
 
     #[test]
     fn recent_roms_lead_and_folder_finds_follow_without_duplicates() {
@@ -1585,8 +1609,13 @@ mod tests {
             Some(decoded.id)
         );
 
-        // Corrupting the cover on disk falls back cleanly to procedural art (no crash, covers map omits it).
         std::fs::write(&cover_png, b"corrupted").unwrap();
+        let imported = skyline_fav.custom_cover_path.as_ref().unwrap();
+        assert_ne!(imported, &cover_png);
+        assert!(run_sync(&indexer_a)
+            .covers
+            .contains_key(&skyline_fav.preference_key()));
+        std::fs::write(imported, b"corrupted").unwrap();
         let snap_fallback = run_sync(&indexer_a);
         assert!(!snap_fallback
             .covers

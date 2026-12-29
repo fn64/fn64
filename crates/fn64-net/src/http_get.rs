@@ -90,6 +90,16 @@ impl<'a> Endpoint<'a> {
         })
     }
 
+    fn loopback(&self) -> bool {
+        self.host
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("localhost")
+            || self
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.to_canonical().is_loopback())
+    }
+
     fn redirect(&self, location: &str) -> Result<String, HttpGetError> {
         let scheme = if self.tls { "https" } else { "http" };
         let origin = format!("{scheme}://{}", self.authority);
@@ -108,7 +118,8 @@ impl<'a> Endpoint<'a> {
             let path = self.target.split('?').next().unwrap();
             format!("{origin}{}/{location}", path.rsplit_once('/').unwrap().0)
         };
-        if location.is_empty() || self.tls && !Endpoint::parse(&url)?.tls {
+        let next = Endpoint::parse(&url)?;
+        if location.is_empty() || self.tls && !next.tls || !self.loopback() && next.loopback() {
             return Err(InvalidUrl);
         }
         Ok(url)
@@ -118,6 +129,16 @@ impl<'a> Endpoint<'a> {
 /// Validate a configured GET location before saving it or scheduling any I/O.
 pub fn validate_https_url(url: &str) -> Result<(), HttpGetError> {
     Endpoint::parse(url).map(|_| ())
+}
+
+/// A public catalog must never direct the client to a local service.
+pub fn validate_resource_url(index: &str, resource: &str) -> Result<(), HttpGetError> {
+    let source = Endpoint::parse(index)?;
+    let target = Endpoint::parse(resource)?;
+    if target.loopback() && !source.loopback() {
+        return Err(InvalidUrl);
+    }
+    Ok(())
 }
 
 enum Progress {
@@ -186,6 +207,9 @@ fn fetch(
             "no address",
         ));
         for address in (host, endpoint.port).to_socket_addrs()? {
+            if address.ip().to_canonical().is_loopback() && !endpoint.loopback() {
+                return Err(InvalidUrl);
+            }
             connected = TcpStream::connect_timeout(&address, remaining()?);
             if connected.is_ok() {
                 break;

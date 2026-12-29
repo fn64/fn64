@@ -25,6 +25,19 @@ fn selection(buffer: &[u16], accepted: bool, error: u32) -> Result<Option<&[u16]
 
 #[cfg(windows)]
 pub(super) fn pick_rom() -> Result<Option<std::path::PathBuf>, String> {
+    pick_file(filters(), windows_sys::w!("Choose a ROM"))
+}
+
+#[cfg(windows)]
+pub(super) fn pick_image() -> Result<Option<std::path::PathBuf>, String> {
+    pick_file(
+        "PNG image\0*.png\0\0".encode_utf16().collect(),
+        windows_sys::w!("Choose an image"),
+    )
+}
+
+#[cfg(windows)]
+fn pick_file(filter: Vec<u16>, title: *const u16) -> Result<Option<std::path::PathBuf>, String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -33,12 +46,11 @@ pub(super) fn pick_rom() -> Result<Option<std::path::PathBuf>, String> {
     };
 
     let mut buffer = vec![0u16; 32768];
-    let filter = filters();
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         lpstrFilter: filter.as_ptr(),
         nFilterIndex: 1,
-        lpstrTitle: windows_sys::w!("Choose a Nintendo 64 ROM"),
+        lpstrTitle: title,
         lpstrFile: buffer.as_mut_ptr(),
         nMaxFile: buffer.len() as u32,
         Flags: OFN_EXPLORER

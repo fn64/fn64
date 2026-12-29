@@ -1,4 +1,4 @@
-//! Local profile snapshots and controls. The shell owns paths, images and persistence.
+//! Player snapshots and controls. The shell owns paths, images and persistence.
 
 use egui::{
     vec2, Color32, CornerRadius, Id, Key, Painter, Rect, Response, RichText, Sense, Shape, Stroke,
@@ -12,65 +12,20 @@ use super::focus::{
 };
 use super::theme::{
     display_font, ui_medium, ui_semibold, ALERT, CANVAS, FOCUS_RING, HAIRLINE, HAIRLINE_STRONG,
-    RAISED, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY,
+    RAISED, SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY,
 };
-use super::widgets::{paint_focus_ring, primary_button, secondary_button};
+use super::widgets::{paint_focus_ring, secondary_button};
 use crate::GamepadNavEvent;
 
 pub const DEFAULT_PROFILE_ID: &str = "default";
 pub const MAX_NAME_CHARS: usize = 24;
-pub const ACCENTS: [[u8; 3]; 8] = [
-    [115, 184, 255],
-    [164, 148, 255],
-    [241, 154, 216],
-    [255, 139, 126],
-    [255, 191, 107],
-    [220, 225, 115],
-    [113, 221, 166],
-    [96, 212, 221],
-];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BuiltInAvatar {
-    ControllerPort,
-    Star,
-    Bolt,
-    Crown,
-    Rocket,
-    Shield,
-    Flame,
-    Gem,
-    Orbit,
-    Wave,
-    Prism,
-    Spark,
-}
-
-impl BuiltInAvatar {
-    pub const ALL: [Self; 12] = [
-        Self::ControllerPort,
-        Self::Star,
-        Self::Bolt,
-        Self::Crown,
-        Self::Rocket,
-        Self::Shield,
-        Self::Flame,
-        Self::Gem,
-        Self::Orbit,
-        Self::Wave,
-        Self::Prism,
-        Self::Spark,
-    ];
-}
+mod portraits;
+pub use portraits::{Accent, BuiltInAvatar};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileAvatar {
-    BuiltIn {
-        icon: BuiltInAvatar,
-        accent_rgb: [u8; 3],
-    },
+    BuiltIn { icon: BuiltInAvatar },
     CustomImage,
 }
 
@@ -78,7 +33,6 @@ impl Default for ProfileAvatar {
     fn default() -> Self {
         Self::BuiltIn {
             icon: BuiltInAvatar::ControllerPort,
-            accent_rgb: ACCENTS[0],
         }
     }
 }
@@ -89,148 +43,22 @@ pub struct UserProfile {
     pub id: String,
     pub name: String,
     pub avatar: ProfileAvatar,
+    #[serde(default)]
+    pub accent: Accent,
     pub created_at_epoch_s: u64,
 }
 
-fn color([r, g, b]: [u8; 3]) -> Color32 {
-    Color32::from_rgb(r, g, b)
-}
-
-fn paint_glyph(painter: &Painter, rect: Rect, icon: BuiltInAvatar, accent: Color32) {
-    let ink = if accent.intensity() < 0.45 {
-        TEXT
-    } else {
-        CANVAS
-    };
-    let unit = rect.width() / 32.0;
-    let at = |x: i8, y: i8| rect.center() + vec2(f32::from(x), f32::from(y)) * unit;
-    let stroke = Stroke::new((unit * 2.0).max(1.3), ink);
-    let line = |points: &[(i8, i8)]| {
-        painter.add(Shape::line(
-            points.iter().map(|&(x, y)| at(x, y)).collect(),
-            stroke,
-        ));
-    };
-    let outline = |points: &[(i8, i8)]| {
-        painter.add(Shape::closed_line(
-            points.iter().map(|&(x, y)| at(x, y)).collect(),
-            stroke,
-        ));
-    };
-    match icon {
-        BuiltInAvatar::ControllerPort => super::paint_controller_port(painter, rect, ink, accent),
-        BuiltInAvatar::Star => outline(&[
-            (0, -10),
-            (3, -3),
-            (10, -3),
-            (5, 2),
-            (6, 9),
-            (0, 5),
-            (-6, 9),
-            (-5, 2),
-            (-10, -3),
-            (-3, -3),
-        ]),
-        BuiltInAvatar::Bolt => outline(&[(2, -10), (-7, 2), (-1, 2), (-2, 10), (7, -2), (1, -2)]),
-        BuiltInAvatar::Crown => {
-            outline(&[
-                (-10, -5),
-                (-5, 0),
-                (0, -8),
-                (5, 0),
-                (10, -5),
-                (7, 5),
-                (-7, 5),
-            ]);
-            line(&[(-6, 8), (6, 8)]);
-        }
-        BuiltInAvatar::Rocket => {
-            outline(&[(-6, 1), (1, -6), (8, -8), (6, -1), (-1, 6)]);
-            line(&[(-6, 1), (-9, 0), (-5, -4), (-1, -4)]);
-            line(&[(-1, 6), (0, 9), (4, 5), (4, 1)]);
-            line(&[(-5, 5), (-8, 8)]);
-            painter.circle_filled(at(2, -2), 1.6 * unit, ink);
-        }
-        BuiltInAvatar::Shield => {
-            outline(&[
-                (0, -9),
-                (8, -6),
-                (7, 3),
-                (4, 7),
-                (0, 10),
-                (-4, 7),
-                (-7, 3),
-                (-8, -6),
-            ]);
-            line(&[(-4, 0), (-1, 3), (4, -3)]);
-        }
-        BuiltInAvatar::Flame => {
-            outline(&[
-                (-3, 9),
-                (-7, 5),
-                (-8, 0),
-                (-4, 2),
-                (-4, -3),
-                (0, -10),
-                (2, -3),
-                (6, -5),
-                (8, 1),
-                (6, 6),
-                (3, 9),
-            ]);
-            line(&[(-2, 8), (-2, 5), (1, 1), (3, 7)]);
-        }
-        BuiltInAvatar::Gem => {
-            outline(&[(-10, -2), (-6, -7), (6, -7), (10, -2), (0, 9)]);
-            line(&[(-10, -2), (10, -2)]);
-            line(&[(-3, -2), (0, 8), (3, -2)]);
-        }
-        BuiltInAvatar::Orbit => {
-            painter.circle_stroke(rect.center(), 7.0 * unit, stroke);
-            line(&[(-9, 2), (-11, 6), (-5, 6), (6, 1), (11, -5), (9, -6)]);
-            painter.circle_filled(at(-5, -5), 2.5 * unit, ink);
-        }
-        BuiltInAvatar::Wave => {
-            for y in [-3, 3] {
-                line(&[
-                    (-10, y + 1),
-                    (-6, y - 2),
-                    (-3, y - 2),
-                    (3, y + 2),
-                    (6, y + 2),
-                    (10, y - 1),
-                ]);
-            }
-        }
-        BuiltInAvatar::Prism => {
-            outline(&[(0, -10), (10, 7), (-10, 7)]);
-            line(&[(-5, 6), (0, -3), (5, 6)]);
-        }
-        BuiltInAvatar::Spark => {
-            outline(&[
-                (-2, -9),
-                (1, -1),
-                (8, 2),
-                (1, 4),
-                (-2, 10),
-                (-4, 4),
-                (-10, 2),
-                (-4, -1),
-            ]);
-            line(&[(6, -9), (6, -3)]);
-            line(&[(3, -6), (9, -6)]);
-        }
-    }
-}
-
-fn paint_avatar(ui: &Ui, rect: Rect, avatar: ProfileAvatar, texture: Option<TextureId>) {
+fn paint_avatar(
+    ui: &Ui,
+    rect: Rect,
+    avatar: ProfileAvatar,
+    accent: Accent,
+    name: &str,
+    texture: Option<TextureId>,
+) {
     let radius = rect.width() * 0.5;
     match avatar {
-        ProfileAvatar::BuiltIn { icon, accent_rgb } => {
-            let accent = color(accent_rgb);
-            ui.painter().circle_filled(rect.center(), radius, accent);
-            paint_glyph(ui.painter(), rect, icon, accent);
-        }
+        ProfileAvatar::BuiltIn { icon } => portraits::paint(ui.painter(), rect, icon, accent, name),
         ProfileAvatar::CustomImage => {
             ui.painter().circle_filled(rect.center(), radius, RAISED);
             if let Some(id) = texture {
@@ -288,8 +116,12 @@ pub fn draw_profile_chip(
                     ui,
                     Rect::from_center_size(center, Vec2::splat(30.0)),
                     active.avatar,
+                    active.accent,
+                    &active.name,
                     texture,
                 );
+                ui.painter()
+                    .circle_stroke(center, 16., Stroke::new(1., active.accent.color()));
                 ui.painter().galley(
                     rect.left_center() + vec2(43.0, -0.5 * name.size().y),
                     name,
@@ -319,17 +151,20 @@ pub fn draw_profile_chip(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfilePickerAction {
     Close,
-    SwitchProfile(String),
+
     CreateProfile {
         name: String,
         avatar: ProfileAvatar,
+        accent: Accent,
     },
     UpdateProfile {
         id: String,
         name: String,
         avatar: ProfileAvatar,
+        accent: Accent,
     },
-    PickCustomAvatar(String),
+    PickCustomAvatar,
+    DiscardPhoto,
     DeleteProfile(String),
 }
 
@@ -338,19 +173,25 @@ struct Editor {
     id: Option<String>,
     name: String,
     avatar: ProfileAvatar,
-    original: ProfileAvatar,
-    confirming_delete: bool,
+    accent: Accent,
 }
 
 #[derive(Default)]
 pub struct ProfilePickerState {
     focus: FocusGraph,
     editor: Option<Editor>,
+    deleting: Option<String>,
+    focused_once: bool,
     activation: Option<Id>,
     back: bool,
 }
 
 impl ProfilePickerState {
+    pub fn photo_selected(&mut self) {
+        if let Some(draft) = &mut self.editor {
+            draft.avatar = ProfileAvatar::CustomImage;
+        }
+    }
     pub fn focus_graph(&self) -> &FocusGraph {
         &self.focus
     }
@@ -419,7 +260,7 @@ impl ProfilePickerState {
 
 enum Change {
     Edit(Editor),
-    ConfirmDelete,
+    ConfirmDelete(String),
     Back,
     Emit(ProfilePickerAction),
 }
@@ -447,6 +288,7 @@ impl Controls<'_> {
         let response = ui.add(
             egui::TextEdit::singleline(name)
                 .desired_width(f32::INFINITY)
+                .margin(egui::Margin::symmetric(10, 9))
                 .char_limit(MAX_NAME_CHARS)
                 .font(ui_medium(16.0))
                 .hint_text("Display name"),
@@ -499,195 +341,236 @@ fn destructive(ui: &mut Ui, label: &str) -> Response {
     response
 }
 
-fn list(
-    ui: &mut Ui,
-    nav: &mut Controls<'_>,
-    profiles: &[UserProfile],
-    active: &str,
-    texture: &impl Fn(&str) -> Option<TextureId>,
-) -> Option<Change> {
-    let mut change = None;
-    title(ui, "Profiles");
-    caption(
-        ui,
-        "Each player has their own saves and settings on this device.",
-    );
-    ui.add_space(4.0);
-    let mut players = FocusZone::new(FocusZoneId("profiles.list"));
-    for player in profiles {
-        let current = player.id == active;
-        ui.push_id(&player.id, |ui| {
-            egui::Frame::new()
-                .fill(SURFACE_ELEVATED)
-                .stroke(Stroke::new(1.0, HAIRLINE))
-                .corner_radius(12)
-                .inner_margin(10)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                        paint_avatar(ui, rect, player.avatar, texture(&player.id));
-                        let name_width =
-                            (ui.available_width() - if current { 65.0 } else { 137.0 }).max(20.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(name_width, 40.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_width(name_width);
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&player.name)
-                                            .font(ui_semibold(16.0))
-                                            .color(TEXT),
-                                    )
-                                    .truncate(),
-                                );
-                                if current {
-                                    caption(ui, "Active");
-                                }
-                            },
-                        );
-                        if !current && nav.button(&mut players, secondary_button(ui, "Switch")) {
-                            change = Some(Change::Emit(ProfilePickerAction::SwitchProfile(
-                                player.id.clone(),
-                            )));
-                        }
-                        if nav.button(&mut players, secondary_button(ui, "Edit")) {
-                            change = Some(Change::Edit(Editor {
-                                id: Some(player.id.clone()),
-                                name: player.name.clone(),
-                                avatar: player.avatar,
-                                original: player.avatar,
-                                confirming_delete: false,
-                            }));
-                        }
-                    });
-                });
-        });
+fn player_editor(profile: &UserProfile) -> Editor {
+    Editor {
+        id: Some(profile.id.clone()),
+        name: profile.name.clone(),
+        avatar: profile.avatar,
+        accent: profile.accent,
     }
-    nav.graph.register_zone(players);
-    ui.add_space(5.0);
-    let mut footer = row("profiles.footer");
-    ui.horizontal(|ui| {
-        if nav.button(&mut footer, primary_button(ui, "New profile")) {
-            change = Some(Change::Edit(Editor {
-                name: format!("Player {}", profiles.len() + 1),
-                ..Default::default()
-            }));
-        }
-        if nav.button(&mut footer, secondary_button(ui, "Close")) {
-            change = Some(Change::Back);
-        }
-    });
-    nav.graph.register_zone(footer);
-    change
 }
 
-fn choices(ui: &mut Ui, nav: &mut Controls<'_>, avatar: &mut ProfileAvatar) {
-    let (icon, accent_rgb) = match *avatar {
-        ProfileAvatar::BuiltIn { icon, accent_rgb } => (icon, accent_rgb),
-        ProfileAvatar::CustomImage => (BuiltInAvatar::ControllerPort, ACCENTS[0]),
+fn badge(
+    ui: &mut Ui,
+    name: &str,
+    avatar: ProfileAvatar,
+    accent: Accent,
+    texture: Option<TextureId>,
+    suffix: &str,
+    selected: bool,
+) -> Response {
+    let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), ui_semibold(14.), TEXT);
+    job.wrap.max_width = (ui.available_width() - 90.).clamp(24., 128.);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
+    let width = galley.size().x + if suffix.is_empty() { 50. } else { 84. };
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 36.), Sense::click());
+    let tone = accent.color();
+    let fill = if selected {
+        tone.gamma_multiply(0.13)
+    } else if r.hovered() {
+        RAISED
+    } else {
+        Color32::from_white_alpha(18)
     };
+    ui.painter().rect(
+        rect,
+        18,
+        fill,
+        Stroke::new(
+            1.,
+            if selected {
+                tone.gamma_multiply(0.65)
+            } else {
+                HAIRLINE
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    paint_avatar(
+        ui,
+        Rect::from_center_size(rect.left_center() + vec2(19., 0.), Vec2::splat(26.)),
+        avatar,
+        accent,
+        name,
+        texture,
+    );
+    ui.painter().galley(
+        rect.left_center() + vec2(39., -galley.size().y * 0.5),
+        galley,
+        TEXT,
+    );
+    if suffix == "P1" {
+        ui.painter().rect_filled(
+            Rect::from_center_size(rect.right_center() - vec2(20., 0.), vec2(28., 22.)),
+            11,
+            tone.gamma_multiply(0.18),
+        );
+    }
+    ui.painter().text(
+        rect.right_center() - vec2(12., 0.),
+        egui::Align2::RIGHT_CENTER,
+        suffix,
+        ui_semibold(14.),
+        tone,
+    );
+    paint_focus_ring(ui, &r);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    r
+}
+
+fn choices(ui: &mut Ui, nav: &mut Controls<'_>, draft: &mut Editor) -> Option<Change> {
+    let mut change = None;
     let width = ui.available_width();
-    let gap = 8.0;
-    let tile = ((width - 5.0 * gap) / 6.0).min(62.0);
+    let left = width * 0.61;
+    let tile = (left / 6.).min(61.);
+    let right = width * 0.33;
     let mut icons =
         FocusZone::new(FocusZoneId("profiles.icons")).with_layout(ZoneLayout::Grid { columns: 6 });
-    caption(ui, "Built-in avatars");
-    for group in BuiltInAvatar::ALL.chunks(6) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for &choice in group {
-                let option = ProfileAvatar::BuiltIn {
-                    icon: choice,
-                    accent_rgb,
-                };
-                let (rect, response) = ui.allocate_exact_size(Vec2::splat(tile), Sense::click());
-                let selected = option == *avatar;
-                ui.painter().rect(
-                    rect,
-                    10,
-                    if response.hovered() || selected {
-                        RAISED
-                    } else {
-                        SURFACE_ELEVATED
-                    },
-                    if selected {
-                        Stroke::new(2.0, color(accent_rgb))
-                    } else {
-                        Stroke::new(1.0, HAIRLINE)
-                    },
-                    StrokeKind::Inside,
-                );
-                paint_avatar(ui, rect.shrink(tile * 0.15), option, None);
-                paint_focus_ring(ui, &response);
-                let label = if choice == BuiltInAvatar::ControllerPort {
-                    "Controller port".to_owned()
-                } else {
-                    format!("{choice:?}")
-                };
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label)
+    let mut colors =
+        FocusZone::new(FocusZoneId("profiles.colors")).with_layout(ZoneLayout::Grid { columns: 4 });
+    let mut upload = row("profiles.image");
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = width - left - right;
+        ui.vertical(|ui| {
+            ui.set_width(left);
+            ui.label(RichText::new("Avatar").font(ui_semibold(15.)).color(TEXT));
+            ui.spacing_mut().item_spacing = vec2((left - tile * 6.) / 5., 0.);
+            for group in BuiltInAvatar::ALL.chunks(6) {
+                ui.horizontal(|ui| {
+                    for &icon in group {
+                        let option = ProfileAvatar::BuiltIn { icon };
+                        let (r, response) =
+                            ui.allocate_exact_size(Vec2::splat(tile), Sense::click());
+                        let face = r.shrink(tile * 0.108);
+                        paint_avatar(ui, face, option, draft.accent, &draft.name, None);
+                        if draft.avatar == option || response.hovered() {
+                            ui.painter().circle_stroke(
+                                r.center(),
+                                tile * 0.46,
+                                Stroke::new(
+                                    2.,
+                                    if draft.avatar == option {
+                                        draft.accent.color()
+                                    } else {
+                                        TEXT_MUTED
+                                    },
+                                ),
+                            );
+                        }
+                        paint_focus_ring(ui, &response);
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, icon.label())
+                        });
+                        if nav.button(&mut icons, response.on_hover_text(icon.label())) {
+                            draft.avatar = option;
+                        }
+                    }
                 });
-                if nav.button(&mut icons, response.on_hover_text(label)) {
-                    *avatar = option;
-                }
             }
         });
-    }
-    nav.graph.register_zone(icons);
-
-    caption(ui, "Accent color");
-    let mut colors = row("profiles.colors");
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        let size = ((width - 7.0 * gap) / 8.0).min(44.0);
-        for (accent, label) in ACCENTS.into_iter().zip([
-            "Sky", "Violet", "Orchid", "Coral", "Apricot", "Lime", "Mint", "Aqua",
-        ]) {
-            let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-            let option = ProfileAvatar::BuiltIn {
-                icon,
-                accent_rgb: accent,
-            };
-            let radius = size * 0.37;
-            ui.painter()
-                .circle_filled(rect.center(), radius, color(accent));
-            if *avatar == option || response.hovered() {
-                ui.painter().circle_stroke(
-                    rect.center(),
-                    radius + 3.0,
-                    Stroke::new(2.0, if *avatar == option { TEXT } else { TEXT_MUTED }),
-                );
+        ui.vertical(|ui| {
+            ui.set_width(right);
+            ui.label(
+                RichText::new("Accent Color")
+                    .font(ui_semibold(15.))
+                    .color(TEXT),
+            );
+            ui.spacing_mut().item_spacing = vec2(0., 0.);
+            let size = right / 4.;
+            for group in Accent::ALL.chunks(4) {
+                ui.horizontal(|ui| {
+                    for &accent in group {
+                        let (r, response) =
+                            ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+                        let c = r.center();
+                        ui.painter().circle_filled(c, size * 0.33, accent.color());
+                        if draft.accent == accent || response.hovered() {
+                            ui.painter().circle_stroke(
+                                c,
+                                size * 0.40,
+                                Stroke::new(2., accent.color()),
+                            );
+                        }
+                        if draft.accent == accent {
+                            ui.painter().add(Shape::line(
+                                vec![c + vec2(-6., 0.), c + vec2(-2., 4.), c + vec2(7., -5.)],
+                                Stroke::new(1.8, CANVAS),
+                            ));
+                        }
+                        paint_focus_ring(ui, &response);
+                        let label = format!("{accent:?}");
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label)
+                        });
+                        if nav.button(&mut colors, response.on_hover_text(label)) {
+                            draft.accent = accent;
+                        }
+                    }
+                });
             }
+            ui.add_space(12.);
+            let (r, response) = ui.allocate_exact_size(
+                vec2(right, (4. * tile - 2. * size - 18.).max(64.)),
+                Sense::click(),
+            );
+            let p = ui.painter();
+            let edge = if response.hovered() { TEXT } else { TEXT_MUTED };
+            let rim = r.shrink(2.);
+            let corners = [
+                rim.left_top(),
+                rim.right_top(),
+                rim.right_bottom(),
+                rim.left_bottom(),
+                rim.left_top(),
+            ];
+            p.extend(Shape::dashed_line(&corners, Stroke::new(1., edge), 4., 4.));
+            let c = r.center() - vec2(0., 12.);
+            let stroke = Stroke::new(1.7, TEXT_SECONDARY);
+            p.rect_stroke(
+                Rect::from_center_size(c, vec2(20., 14.)),
+                3,
+                stroke,
+                StrokeKind::Middle,
+            );
+            p.circle_stroke(c, 4., stroke);
+            p.line_segment([c + vec2(-4., -9.), c + vec2(4., -9.)], stroke);
+            p.text(
+                r.center() + vec2(0., 16.),
+                egui::Align2::CENTER_CENTER,
+                "Upload Photo…",
+                ui_semibold(13.),
+                TEXT_SECONDARY,
+            );
             paint_focus_ring(ui, &response);
-            response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-            if nav.button(&mut colors, response.on_hover_text(label)) {
-                *avatar = option;
+            if nav.button(&mut upload, response) {
+                change = Some(Change::Emit(ProfilePickerAction::PickCustomAvatar));
             }
-        }
+        });
     });
+    nav.graph.register_zone(icons);
     nav.graph.register_zone(colors);
+    nav.graph.register_zone(upload);
+    change
 }
 
 fn editor(
     ui: &mut Ui,
     nav: &mut Controls<'_>,
     draft: &mut Editor,
-    saved: Option<&UserProfile>,
+    profiles: &[UserProfile],
     active: &str,
+    deleting: Option<&str>,
     texture: &impl Fn(&str) -> Option<TextureId>,
 ) -> Option<Change> {
     let mut change = None;
-    let id = draft.id.as_deref();
-    let deletable = saved.filter(|p| p.id != DEFAULT_PROFILE_ID && p.id != active);
-    if let Some(player) = deletable.filter(|_| draft.confirming_delete) {
-        title(ui, "Delete profile?");
-        ui.label(RichText::new(&player.name).font(ui_semibold(17.0)));
+    if let Some(player) = profiles.iter().find(|p| Some(p.id.as_str()) == deleting) {
+        title(ui, "Delete player?");
+        ui.label(RichText::new(&player.name).font(ui_semibold(17.)));
         caption(
             ui,
-            "This permanently removes this player’s local saves, settings and avatar.",
+            "This permanently removes this player’s saves, settings and avatar.",
         );
         let mut zone = row("profiles.delete");
         ui.horizontal(|ui| {
@@ -703,77 +586,135 @@ fn editor(
         nav.graph.register_zone(zone);
         return change;
     }
-
-    title(
-        ui,
-        if id.is_some() {
-            "Edit profile"
-        } else {
-            "New profile"
-        },
-    );
+    let mut players = row("profiles.list");
+    let mut close = row("profiles.close");
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
-        paint_avatar(ui, rect, draft.avatar, id.and_then(texture));
-        ui.vertical(|ui| {
-            caption(ui, "Display name · also shown in online rooms");
-            nav.name(ui, &mut draft.name);
+        title(ui, "Your Profile");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if nav.button(&mut close, ui.button("×").on_hover_text("Close")) {
+                change = Some(Change::Back);
+            }
         });
     });
-    ui.add_space(2.0);
-    choices(ui, nav, &mut draft.avatar);
-    if let Some(id) = id {
-        let mut images = row("profiles.image");
-        ui.horizontal_wrapped(|ui| {
-            if nav.button(&mut images, secondary_button(ui, "Choose Image…")) {
-                if draft.original == ProfileAvatar::CustomImage {
-                    draft.avatar = draft.original;
+    egui::ScrollArea::horizontal()
+        .id_salt("player-switch")
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for player in profiles {
+                    let selected = draft.id.as_ref() == Some(&player.id);
+                    let r = badge(
+                        ui,
+                        &player.name,
+                        player.avatar,
+                        player.accent,
+                        texture(&player.id),
+                        if selected { "✓" } else { "" },
+                        selected,
+                    );
+                    if nav.button(&mut players, r) {
+                        change = Some(Change::Edit(player_editor(player)));
+                    }
+                    if !selected
+                        && player.id != active
+                        && player.id != DEFAULT_PROFILE_ID
+                        && nav.button(&mut players, ui.button("×").on_hover_text("Delete player…"))
+                    {
+                        change = Some(Change::ConfirmDelete(player.id.clone()));
+                    }
                 }
-                change = Some(Change::Emit(ProfilePickerAction::PickCustomAvatar(
-                    id.to_owned(),
-                )));
-            }
-            if draft.avatar == ProfileAvatar::CustomImage
-                && nav.button(&mut images, secondary_button(ui, "Reset to Built-In"))
-            {
-                draft.avatar = ProfileAvatar::default();
-            }
+                if nav.button(&mut players, secondary_button(ui, "+ Add Player")) {
+                    change = Some(Change::Edit(Editor {
+                        name: format!("Player {}", profiles.len() + 1),
+                        ..Default::default()
+                    }));
+                }
+            });
         });
-        nav.graph.register_zone(images);
-    } else {
-        caption(ui, "After creating your profile, you can choose a photo.");
+    nav.graph.register_zone(players);
+    ui.separator();
+    let photo = texture("").or_else(|| draft.id.as_deref().and_then(texture));
+    let width = ui.available_width();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.;
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(84.), Sense::hover());
+        for i in 1..=6 {
+            ui.painter().circle_stroke(
+                r.center(),
+                40. + i as f32,
+                Stroke::new(2., draft.accent.color().gamma_multiply(0.02)),
+            );
+        }
+        ui.painter()
+            .circle_stroke(r.center(), 40., Stroke::new(3., draft.accent.color()));
+        paint_avatar(
+            ui,
+            r.shrink(6.),
+            draft.avatar,
+            draft.accent,
+            &draft.name,
+            photo,
+        );
+        ui.vertical(|ui| {
+            ui.set_width((width * 0.415).max(126.));
+            caption(ui, "Display Name");
+            nav.name(ui, &mut draft.name);
+        });
+        ui.vertical(|ui| {
+            ui.set_width((width * 0.36).max(140.));
+            caption(ui, "Online Room Preview");
+            badge(
+                ui,
+                draft.name.trim(),
+                draft.avatar,
+                draft.accent,
+                photo,
+                "P1",
+                true,
+            );
+        });
+    });
+    ui.separator();
+    if let Some(action) = choices(ui, nav, draft) {
+        change = Some(action);
     }
-    ui.add_space(5.0);
     ui.separator();
     let mut footer = row("profiles.save");
-    ui.horizontal_wrapped(|ui| {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let name = draft.name.trim();
         let valid = name.chars().any(|c| !c.is_control() && !c.is_whitespace());
-        let label = if id.is_some() { "Save" } else { "Create" };
-        let save = ui
-            .add_enabled_ui(valid, |ui| primary_button(ui, label))
-            .inner;
+        let save = ui.add_enabled(
+            valid,
+            egui::Button::new(
+                RichText::new("Save Profile")
+                    .font(ui_semibold(14.))
+                    .color(CANVAS),
+            )
+            .fill(Accent::Gold.color())
+            .corner_radius(22)
+            .min_size(vec2(125., 40.)),
+        );
+        paint_focus_ring(ui, &save);
         if nav.button(&mut footer, save) {
-            change = Some(Change::Emit(match id {
+            change = Some(Change::Emit(match &draft.id {
                 Some(id) => ProfilePickerAction::UpdateProfile {
-                    id: id.to_owned(),
-                    name: name.to_owned(),
+                    id: id.clone(),
+                    name: name.into(),
                     avatar: draft.avatar,
+                    accent: draft.accent,
                 },
                 None => ProfilePickerAction::CreateProfile {
-                    name: name.to_owned(),
+                    name: name.into(),
                     avatar: draft.avatar,
+                    accent: draft.accent,
                 },
             }));
         }
         if nav.button(&mut footer, secondary_button(ui, "Cancel")) {
             change = Some(Change::Back);
         }
-        if deletable.is_some() && nav.button(&mut footer, destructive(ui, "Delete profile")) {
-            change = Some(Change::ConfirmDelete);
-        }
     });
     nav.graph.register_zone(footer);
+    nav.graph.register_zone(close);
     change
 }
 
@@ -787,23 +728,8 @@ pub fn draw_profile_modal(
     texture: impl Fn(&str) -> Option<TextureId>,
     state: &mut ProfilePickerState,
 ) -> Option<ProfilePickerAction> {
-    let saved = state
-        .editor
-        .as_ref()
-        .and_then(|draft| draft.id.as_ref())
-        .and_then(|id| profiles.iter().find(|p| p.id == *id));
-    if let Some(draft) = &mut state.editor {
-        if let Some(player) = saved {
-            if player.avatar != draft.original {
-                draft.original = player.avatar;
-                draft.avatar = player.avatar;
-            }
-            if player.id == active {
-                draft.confirming_delete = false;
-            }
-        } else if draft.id.is_some() {
-            *state = ProfilePickerState::default();
-        }
+    if state.editor.is_none() {
+        state.editor = Some(player_editor(profiles.iter().find(|p| p.id == active)?));
     }
     if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
         state.focus.on_pointer_motion(pos);
@@ -822,27 +748,45 @@ pub fn draw_profile_modal(
         .backdrop_color(Color32::from_black_alpha(185))
         .frame(
             egui::Frame::new()
-                .inner_margin(22)
+                .inner_margin(24)
                 .corner_radius(CornerRadius::same(18))
-                .fill(SURFACE)
+                .fill(Color32::from_rgb(32, 35, 40))
                 .stroke(Stroke::new(1.0, HAIRLINE_STRONG)),
         )
         .show(ui.ctx(), |ui| {
-            ui.set_width((screen.width() - 72.0).clamp(220.0, 432.0));
+            ui.set_width((screen.width() - 72.0).clamp(244.0, 634.0));
             ui.set_max_height(height);
-            ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
+            ui.spacing_mut().item_spacing = vec2(8.0, 12.0);
             ui.spacing_mut().button_padding = vec2(12.0, 8.0);
-            let page = state.editor.as_ref().map(|e| e.confirming_delete);
+            let page = state.deleting.is_some();
             egui::ScrollArea::vertical()
                 .id_salt(("profile.page", page))
                 .max_height(height)
                 .show(ui, |ui| {
-                    let change = match &mut state.editor {
-                        Some(draft) => editor(ui, &mut nav, draft, saved, active, &texture),
-                        None => list(ui, &mut nav, profiles, active, &texture),
-                    };
+                    let change = editor(
+                        ui,
+                        &mut nav,
+                        state.editor.as_mut().unwrap(),
+                        profiles,
+                        active,
+                        state.deleting.as_deref(),
+                        &texture,
+                    );
                     if let Some((zone, id)) = nav.clicked {
                         nav.graph.on_pointer_click(zone, id);
+                    }
+                    if !state.focused_once && !page {
+                        let zone = FocusZoneId("profiles.list");
+                        let first = nav
+                            .graph
+                            .zones()
+                            .iter()
+                            .find(|z| z.id() == zone)
+                            .and_then(|z| z.enabled_controls().next())
+                            .map(|c| c.id);
+                        if let Some(id) = first {
+                            state.focused_once = nav.graph.set_active(zone, id);
+                        }
                     }
                     nav.graph.ensure_valid_focus();
                     nav.graph
@@ -859,21 +803,21 @@ pub fn draw_profile_modal(
         modal.inner?
     };
     match change {
-        Change::Edit(draft) => state.editor = Some(draft),
-        Change::ConfirmDelete => {
-            state
-                .editor
-                .as_mut()
-                .expect("editing a profile")
-                .confirming_delete = true
+        Change::Edit(draft) => {
+            state.editor = Some(draft);
+            state.focus = FocusGraph::new();
+            ui.ctx().request_repaint();
+            return Some(ProfilePickerAction::DiscardPhoto);
         }
-        Change::Back => match &mut state.editor {
-            Some(draft) if draft.confirming_delete => draft.confirming_delete = false,
-            Some(_) => state.editor = None,
-            None => return Some(ProfilePickerAction::Close),
-        },
+        Change::ConfirmDelete(id) => state.deleting = Some(id),
+        Change::Back => {
+            if state.deleting.take().is_none() {
+                *state = ProfilePickerState::default();
+                return Some(ProfilePickerAction::Close);
+            }
+        }
         Change::Emit(action) => {
-            if !matches!(action, ProfilePickerAction::PickCustomAvatar(_)) {
+            if !matches!(action, ProfilePickerAction::PickCustomAvatar) {
                 *state = ProfilePickerState::default();
             }
             return Some(action);
@@ -896,6 +840,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             avatar: ProfileAvatar::default(),
+            accent: Accent::Gold,
             created_at_epoch_s: 1,
         }
     }
@@ -967,7 +912,7 @@ mod tests {
                 assert!(output
                     .shapes
                     .iter()
-                    .any(|s| matches!(&s.shape, Shape::Circle(c) if c.fill == color(ACCENTS[0]))));
+                    .any(|s| matches!(&s.shape, Shape::Circle(c) if c.stroke.color == Accent::Gold.color())));
             }
         }
     }
@@ -1052,12 +997,18 @@ mod tests {
     #[test]
     fn modal_mouse_picks_glyph_and_accent_then_saves() {
         let mut picker = Picker::new();
-        assert!(label(&picker.output, "Profiles").is_some());
-        assert!(label(&picker.output, "Sky").is_some());
-        assert_eq!(picker.click("profiles.list", 0), None);
-        picker.settle();
-        assert!(label(&picker.output, "Edit profile").is_some());
-        assert_eq!(picker.zone("profiles.icons").len(), 12);
+        for label_text in [
+            "Your Profile",
+            "Display Name",
+            "Online Room Preview",
+            "P1",
+            "Sky",
+            "Upload Photo…",
+            "Save Profile",
+        ] {
+            assert!(label(&picker.output, label_text).is_some(), "{label_text}");
+        }
+        assert_eq!(picker.zone("profiles.icons").len(), 24);
         assert_eq!(picker.zone("profiles.colors").len(), 8);
         assert_eq!(picker.zone("profiles.save").len(), 2);
         assert_eq!(picker.click("profiles.icons", 4), None);
@@ -1068,33 +1019,39 @@ mod tests {
                 id: "default".into(),
                 name: "River".into(),
                 avatar: ProfileAvatar::BuiltIn {
-                    icon: BuiltInAvatar::Rocket,
-                    accent_rgb: ACCENTS[6]
+                    icon: BuiltInAvatar::Rumble,
                 },
+                accent: Accent::Cyan,
             })
         );
     }
 
     #[test]
-    fn custom_image_action_targets_edited_player_and_reset_changes_draft() {
+    fn custom_photo_stays_a_draft_and_can_be_replaced_by_a_monogram() {
         let mut picker = Picker::new();
-        assert_eq!(picker.click("profiles.list", 2), None);
-        picker.settle();
-        assert!(label(&picker.output, "Choose Image…").is_some());
         assert_eq!(
             picker.click("profiles.image", 0),
-            Some(ProfilePickerAction::PickCustomAvatar("other".into()))
+            Some(ProfilePickerAction::PickCustomAvatar)
         );
-        picker.profiles[1].avatar = ProfileAvatar::CustomImage;
+        picker.state.photo_selected();
         picker.settle();
-        assert!(label(&picker.output, "Reset to Built-In").is_some());
-        assert_eq!(picker.click("profiles.image", 1), None);
+        assert_eq!(picker.click("profiles.colors", 4), None);
+        assert_eq!(
+            picker.state.editor.as_ref().unwrap().avatar,
+            ProfileAvatar::CustomImage
+        );
+        picker.click("profiles.icons", 23);
+        picker.settle();
+        assert!(label(&picker.output, "R").is_some());
         assert_eq!(
             picker.click("profiles.save", 0),
             Some(ProfilePickerAction::UpdateProfile {
-                id: "other".into(),
-                name: "Sky".into(),
-                avatar: ProfileAvatar::default()
+                id: "default".into(),
+                name: "River".into(),
+                avatar: ProfileAvatar::BuiltIn {
+                    icon: BuiltInAvatar::Monogram
+                },
+                accent: Accent::Violet
             })
         );
     }
@@ -1102,7 +1059,7 @@ mod tests {
     #[test]
     fn gamepad_moves_in_grid_and_back_blurs_name_before_leaving_editor() {
         let mut picker = Picker::new();
-        assert_eq!(picker.pad(Activate), None);
+        picker.pad(Down);
         picker.settle();
         assert_eq!(
             picker.state.focus.active_zone(),
@@ -1123,49 +1080,53 @@ mod tests {
         assert!(matches!(
             picker.state.editor.as_ref().unwrap().avatar,
             ProfileAvatar::BuiltIn {
-                icon: BuiltInAvatar::Gem,
+                icon: BuiltInAvatar::Cat,
                 ..
             }
         ));
-        picker.pad(Back);
-        picker.settle();
         assert_eq!(picker.pad(Back), Some(ProfilePickerAction::Close));
     }
 
     #[test]
     fn keyboard_switches_and_new_profile_has_a_controller_ready_name() {
         let mut picker = Picker::new();
-        picker.run(key(Key::ArrowDown));
+        picker.run(key(Key::ArrowRight));
         assert_eq!(
             picker.run(key(Key::Enter)),
-            Some(ProfilePickerAction::SwitchProfile("other".into()))
+            Some(ProfilePickerAction::DiscardPhoto)
         );
         picker.settle();
-        picker.click("profiles.footer", 0);
+        assert_eq!(
+            picker.state.editor.as_ref().unwrap().id.as_deref(),
+            Some("other")
+        );
+        assert!(
+            matches!(picker.click("profiles.save",0),Some(ProfilePickerAction::UpdateProfile{id,..}) if id=="other")
+        );
+        picker.settle();
+        picker.click("profiles.list", 3);
         picker.settle();
         assert_eq!(
             picker.click("profiles.save", 0),
             Some(ProfilePickerAction::CreateProfile {
                 name: "Player 3".into(),
-                avatar: ProfileAvatar::default()
+                avatar: ProfileAvatar::default(),
+                accent: Accent::Gold
             })
         );
     }
-
     #[test]
     fn deleting_an_inactive_profile_requires_a_separate_confirmation() {
         let mut picker = Picker::new();
-        picker.click("profiles.list", 2);
-        picker.settle();
         picker.state.editor.as_mut().unwrap().name = "Unsaved".into();
-        assert_eq!(picker.click("profiles.save", 2), None);
+        assert_eq!(picker.click("profiles.list", 2), None);
         picker.settle();
-        assert!(label(&picker.output, "Delete profile?").is_some());
+        assert!(label(&picker.output, "Delete player?").is_some());
         assert!(label(&picker.output, "Sky").is_some());
         assert!(label(&picker.output, "Unsaved").is_none());
         assert_eq!(picker.pad(Activate), None);
         picker.settle();
-        assert_eq!(picker.click("profiles.save", 2), None);
+        assert_eq!(picker.click("profiles.list", 2), None);
         picker.settle();
         picker.pad(Right);
         assert_eq!(

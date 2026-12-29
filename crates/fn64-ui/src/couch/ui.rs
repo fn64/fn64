@@ -60,6 +60,7 @@ enum View {
 /// Host-neutral state for the Obsidian Cinema home view, FTUE, Join Modal,
 /// `Tab` docked drawer, and Floating `F1` Quick Drawer.
 pub struct CouchUi {
+    profile: Option<super::profile_picker::ProfilePickerState>,
     /// A private [`Overlay`] supplies the egui context and GPU pipeline,
     /// including font-texture replay across surface format changes.
     painter: Overlay,
@@ -148,6 +149,7 @@ impl CouchUi {
             pad_activate_held: false,
             visible_games: Vec::new(),
             launching: false,
+            profile: None,
             ftue_active: false,
             join_modal_open: false,
             mod_preview_open: false,
@@ -161,6 +163,12 @@ impl CouchUi {
             winit_input: crate::winit_input::WinitInputTranslator::new(),
             #[cfg(feature = "winit")]
             cursor: None,
+        }
+    }
+
+    pub fn preview_photo(&mut self) {
+        if let Some(profile) = &mut self.profile {
+            profile.photo_selected();
         }
     }
 
@@ -533,6 +541,9 @@ impl CouchUi {
 
     /// Gamepad navigation. Returns whether the event was consumed.
     pub fn handle_gamepad_nav(&mut self, event: GamepadNavEvent) -> bool {
+        if let Some(profile) = &mut self.profile {
+            return profile.handle_gamepad_nav(event);
+        }
         self.handle_nav_internal(event, true)
     }
 
@@ -934,6 +945,11 @@ impl CouchUi {
                 if pressed {
                     self.active_glyph_set = InputGlyphSet::KeyboardMouse;
                 }
+                if self.profile.is_some() {
+                    self.winit_input
+                        .translate(event, effective_scale, true, &mut self.events);
+                    return true;
+                }
                 if self.view == View::Game && key.logical_key == Key::Named(NamedKey::Tab) {
                     if pressed && !key.repeat {
                         self.toggle_drawer();
@@ -1180,6 +1196,20 @@ impl CouchUi {
         );
         let mut ptt = false;
         let mut join_modal_layer = None;
+        let player = snapshot
+            .profiles
+            .iter()
+            .find(|p| Some(p.id.as_str()) == snapshot.active_player);
+        let photo = |id: &str| {
+            snapshot
+                .photos
+                .iter()
+                .find(|(key, _)| key == id)
+                .map(|(_, t)| *t)
+        };
+        let mut open_picker = false;
+        let mut close_picker = false;
+        let profile = &mut self.profile;
         let full_output = ctx.run_ui(raw, |ui| {
             let mut draw_base = |ui: &mut egui::Ui, commands: &mut Vec<CouchCommand>| {
                 let drew_ftue = snapshot
@@ -1198,8 +1228,45 @@ impl CouchUi {
                         commands,
                     );
                 }
+                if let Some(active) = player.filter(|_| {
+                    snapshot.launch.is_none()
+                        && snapshot.room.is_none()
+                        && snapshot.mod_profile_preview.is_none()
+                }) {
+                    let width = (screen_rect.width() * 0.35).min(238.);
+                    let pad = (screen_rect.width() * 0.045).min(58.);
+                    let chip_rect = Rect::from_min_size(
+                        egui::pos2(screen_rect.right() - pad - width, screen_rect.top() + 10.),
+                        egui::vec2(width, 40.),
+                    );
+                    let mut chip = super::widgets::child_at(ui, chip_rect);
+                    let mut zone = FocusZone::new(FocusZoneId::HOME_TOP_BAR);
+                    if super::profile_picker::draw_profile_chip(
+                        &mut chip,
+                        active,
+                        photo(&active.id),
+                        &mut zone,
+                    )
+                    .clicked()
+                    {
+                        open_picker = true;
+                    }
+                }
             };
-            if snapshot.join_modal_open {
+            if let (Some(picker), Some(active)) = (profile.as_mut(), player) {
+                ui.add_enabled_ui(false, |ui| draw_base(ui, &mut commands));
+                if let Some(action) = super::profile_picker::draw_profile_modal(
+                    ui,
+                    snapshot.profiles,
+                    &active.id,
+                    photo,
+                    picker,
+                ) {
+                    use super::profile_picker::ProfilePickerAction::*;
+                    close_picker = !matches!(action, PickCustomAvatar | DiscardPhoto);
+                    commands.push(CouchCommand::Profile(action));
+                }
+            } else if snapshot.join_modal_open {
                 // Disable underlying Home/FTUE layer so focus and pointer clicks
                 // cannot escape beneath the Join Room modal.
                 ui.add_enabled_ui(false, |ui| draw_base(ui, &mut commands));
@@ -1220,6 +1287,14 @@ impl CouchUi {
             commands.push(CouchCommand::SetPushToTalk(ptt));
         }
         self.last_join_modal_layer = join_modal_layer;
+        if open_picker || close_picker || self.profile.is_some() {
+            if open_picker || close_picker {
+                self.release_focus();
+                self.profile = open_picker.then(Default::default);
+                ctx.request_repaint();
+            }
+            return finish(full_output, commands);
+        }
 
         let (zone_id, layout, bounds, layer_filter, strict_modal) = if snapshot.join_modal_open {
             (

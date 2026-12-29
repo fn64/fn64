@@ -194,7 +194,7 @@ fn extract_ambient_colors(
 }
 
 /// Build the `64×36` pre-blurred ambient backdrop with ±0.5 LSB Bayer ordered
-/// dithering so dark obsidian gradients stay completely smooth without banding.
+/// dithering so dark gradients stay completely smooth without banding.
 pub(crate) fn build_ambient_wash_image(primary: [f32; 3], secondary: [f32; 3]) -> egui::ColorImage {
     let bg = [CANVAS.r() as f32, CANVAS.g() as f32, CANVAS.b() as f32];
     let mut pixels = Vec::with_capacity(AMBIENT_W * AMBIENT_H * 4);
@@ -437,7 +437,7 @@ fn cover_imprint(title: &str, wide: bool) -> String {
     }
 }
 
-/// Paint sleek aspect-ratio-aware Obsidian Cinema procedural cover art strictly
+/// Paint aspect-ratio-aware procedural cover art strictly
 /// using native `egui::Painter` primitives and 4-vertex `egui::Mesh` gradients.
 pub(crate) fn paint_cover(painter: &Painter, rect: Rect, art: CoverArt, title: &str) {
     let clip = rect.intersect(painter.clip_rect());

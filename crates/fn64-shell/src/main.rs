@@ -1242,6 +1242,7 @@ mod game {
         last_resident_post_vi: Option<fn64_render::PresentedPostViField>,
         /// Hands out the never-reused frame-dump suffix.
         screenshotter: crate::screenshot::Screenshotter,
+        boot_art: Option<std::path::PathBuf>,
         reported_first_frame: bool,
         heartbeat_cadence: HeartbeatCadence,
         /// The newest prepared frame whose fresh presentation was reported.
@@ -3241,6 +3242,12 @@ mod game {
                 rgba_holds_a_frame: false,
                 last_resident_post_vi: None,
                 screenshotter: crate::screenshot::Screenshotter::new(),
+                boot_art: knobs.rom.clone().filter(|_| {
+                    knobs.players_game
+                        && knobs.netplay.is_none()
+                        && !capture_mode
+                        && !mod_profile_pinned
+                }),
                 reported_first_frame: false,
                 heartbeat_cadence: HeartbeatCadence::default(),
                 last_reported_seq: 0,
@@ -4072,6 +4079,7 @@ mod game {
                     || self.frame_dump_dir.is_some()
                     || self.frame_trip.is_some()
                     || self.av_sync_frame_dump_dir.is_some()
+                    || self.boot_art.is_some()
                     || !self.reported_first_frame
                     || heartbeat_due
                     || (presentation_identity.is_some() && self.presentation_trace.is_enabled())
@@ -4255,6 +4263,29 @@ mod game {
                 }
                 self.last_resident_post_vi = None;
                 self.rgba_holds_a_frame = true;
+            }
+            if !blank
+                && self.rgba_holds_a_frame
+                && self.boot_art.is_some()
+                && !framebuffer::is_flat(&self.rgba)
+            {
+                let rom = self.boot_art.take().unwrap();
+                let paths = self.effective_profile_paths.clone();
+                let sha = self.identity.id().to_owned();
+                let pixels = self.rgba.clone();
+                let (width, height) = (self.fb_width as u32, self.fb_height as u32);
+                if let Err(error) = std::thread::Builder::new()
+                    .name("fn64-title-cover".into())
+                    .spawn(move || {
+                        if let Err(error) = crate::box_art::save_boot_title_fallback_for_rom(
+                            &paths, &sha, &rom, &pixels, width, height,
+                        ) {
+                            eprintln!("[fn64-shell] cannot store title cover: {error}");
+                        }
+                    })
+                {
+                    eprintln!("[fn64-shell] cannot start title cover writer: {error}");
+                }
             }
             let mut rgba_hash = resident_post_vi_fast
                 .is_none()

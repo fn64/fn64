@@ -233,7 +233,7 @@ pub fn with_no_patch_flag(argv: Vec<OsString>) -> Vec<OsString> {
 
 /// Relaunch into a ROM the player picked on the shelf or dropped on a window.
 pub fn start_players_game(rom: &Path) -> io::Error {
-    start_from_home(rom, StartedBy::Player, true)
+    start_from_home(rom, StartedBy::Player, true, None)
 }
 
 /// Who started a game, and so what its relaunch looks like.
@@ -261,10 +261,24 @@ pub fn build_unpatched_home_argv(
 
 /// Relaunch into a ROM from the home window (stripping any stale `--patch`
 /// and passing `--no-patch` so `fn64.toml` `patch` cannot leak onto it).
-pub fn start_from_home(rom: &Path, started_by: StartedBy, build_first: bool) -> io::Error {
+fn home_args(player: Option<&str>) -> Vec<OsString> {
+    let mut args: Vec<_> = std::env::args_os().collect();
+    if let Some(id) = player {
+        args = without_option(&args, "--player-id");
+        args.extend(["--player-id".into(), id.into()]);
+    }
+    args
+}
+
+pub fn start_from_home(
+    rom: &Path,
+    started_by: StartedBy,
+    build_first: bool,
+    player: Option<&str>,
+) -> io::Error {
     match std::env::current_exe() {
         Ok(exe) => {
-            let current_args: Vec<OsString> = std::env::args_os().collect();
+            let current_args = home_args(player);
             let mut argv = build_unpatched_home_argv(&current_args, rom, started_by, build_first);
             if argv.is_empty() {
                 argv.push(exe.as_os_str().to_os_string());
@@ -311,10 +325,15 @@ pub fn build_patched_relaunch_argv(
 
 /// Relaunch into a soft-patched ROM from the home window on the isolated
 /// offline dynamic engine.
-pub fn start_patched_from_home(rom: &Path, patch: &Path, started_by: StartedBy) -> io::Error {
+pub fn start_patched_from_home(
+    rom: &Path,
+    patch: &Path,
+    started_by: StartedBy,
+    player: Option<&str>,
+) -> io::Error {
     match std::env::current_exe() {
         Ok(exe) => {
-            let current_args: Vec<OsString> = std::env::args_os().collect();
+            let current_args = home_args(player);
             let mut argv = build_patched_relaunch_argv(&current_args, rom, patch);
             if argv.is_empty() {
                 argv.push(exe.as_os_str().to_os_string());
@@ -380,16 +399,13 @@ pub fn start_mod_profile_from_home(
     profile: &Path,
     approved_receipt_hex: &str,
     started_by: StartedBy,
+    player: Option<&str>,
 ) -> io::Error {
     match std::env::current_exe() {
         Ok(exe) => {
-            let current_args: Vec<OsString> = std::env::args_os().collect();
-            let mut argv = build_mod_profile_relaunch_argv(
-                &current_args,
-                rom,
-                profile,
-                approved_receipt_hex,
-            );
+            let current_args = home_args(player);
+            let mut argv =
+                build_mod_profile_relaunch_argv(&current_args, rom, profile, approved_receipt_hex);
             if argv.is_empty() {
                 argv.push(exe.as_os_str().to_os_string());
             } else {
