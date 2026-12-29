@@ -29,7 +29,7 @@ mod start;
 #[cfg(test)]
 mod synthetic_kernel;
 
-pub use context::default_entry_count;
+pub use context::{default_entry_count, Cp0Handoff};
 pub use discover::{DiscoverOptions, ModProfileProvenance, PreparedRom, SessionError};
 pub use elf_boot::ElfBootError;
 pub use fn64_rom_intake::PatchProvenance;

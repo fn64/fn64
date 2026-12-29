@@ -493,14 +493,24 @@ impl Framebuffer {
         let scissor = rect
             .scissor
             .unwrap_or_else(|| ScissorRect::framebuffer(self.width, self.height));
-        let pixel_min = |edge: f32| (edge - 0.5).ceil() as i32;
-        let min_x = pixel_min(rect.ulx).max(pixel_min(scissor.ulx)).max(0);
-        let max_x = (pixel_min(rect.lrx) - 1)
-            .min(pixel_min(scissor.lrx) - 1)
+        // Match raw triangle ownership with AA off. Scissor bounds keep
+        // their separate pixel-center rule.
+        let sample = if rect.source == crate::gbi::TextureRectangleSource::S2dexObject
+            || rect.other_mode.antialias_enabled()
+        {
+            0.5
+        } else {
+            COVERAGE_SAMPLES[0].0 as f32 / 8.0
+        };
+        let edge = |value: f32| (value - sample).ceil() as i32;
+        let clip = |value: f32| (value - 0.5).ceil() as i32;
+        let min_x = edge(rect.ulx).max(clip(scissor.ulx)).max(0);
+        let max_x = (edge(rect.lrx) - 1)
+            .min(clip(scissor.lrx) - 1)
             .min(self.width as i32 - 1);
-        let min_y = pixel_min(rect.uly).max(pixel_min(scissor.uly)).max(0);
-        let max_y = (pixel_min(rect.lry) - 1)
-            .min(pixel_min(scissor.lry) - 1)
+        let min_y = edge(rect.uly).max(clip(scissor.uly)).max(0);
+        let max_y = (edge(rect.lry) - 1)
+            .min(clip(scissor.lry) - 1)
             .min(self.height as i32 - 1);
         if min_x > max_x || min_y > max_y {
             return;

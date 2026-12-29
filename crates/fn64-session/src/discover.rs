@@ -203,6 +203,7 @@ pub struct PreparedRom {
     pub(crate) bank: BootBank,
     /// Set when an ELF executable boots instead of the IPL3 copy.
     pub(crate) elf: Option<ElfBoot>,
+    pub(crate) cp0_handoff: crate::Cp0Handoff,
     pub(crate) tv_type: TvType,
     pub(crate) kernel: KernelPlan,
     pub(crate) flash_handle_vram: Option<u32>,
@@ -415,6 +416,7 @@ impl PreparedRom {
             rom,
             bank,
             elf: None,
+            cp0_handoff: crate::Cp0Handoff::default(),
             tv_type,
             kernel,
             flash_handle_vram,
@@ -429,6 +431,13 @@ impl PreparedRom {
             patch_provenance: None,
             mod_profile_provenance: None,
         }
+    }
+
+    /// Select the loader state for a diagnostic boot independently of discovery.
+    #[must_use]
+    pub fn with_cp0_handoff(mut self, handoff: crate::Cp0Handoff) -> Self {
+        self.cp0_handoff = handoff;
+        self
     }
 
     pub(crate) fn entry_pc(&self) -> u32 {

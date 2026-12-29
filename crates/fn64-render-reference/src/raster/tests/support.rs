@@ -153,6 +153,7 @@ pub(super) fn texture_rectangle(
     combiner: CombinerState,
 ) -> TextureRectangle {
     TextureRectangle {
+        source: TextureRectangleSource::Rdp,
         ulx: 0.0,
         uly: 0.0,
         lrx: 1.0,

@@ -439,6 +439,27 @@ fn primitive_depth_drives_texture_rectangle_compare_and_update() {
 }
 
 #[test]
+fn texture_rectangle_without_aa_owns_only_the_first_quarter_sample() {
+    let passthrough = texel_passthrough_cycle(ColorSource::Texel0, AlphaSource::Texel0);
+    let mut rect = texture_rectangle(
+        solid_texture([255, 0, 0, 255]),
+        OtherMode::default(),
+        repeated_state(passthrough, [0; 4], [0; 4]),
+    );
+    for phase in 0..4 {
+        rect.uly = phase as f32 / 4.0;
+        rect.lry = rect.uly + 0.25;
+        let mut framebuffer = Framebuffer::new(1, 1);
+        framebuffer.draw_texture_rectangle(&rect);
+        assert_eq!(
+            framebuffer.pixels[0],
+            if phase == 0 { 255 } else { 0 },
+            "phase {phase}"
+        );
+    }
+}
+
+#[test]
 fn flipped_texture_rectangle_swaps_s_and_t_screen_axes() {
     let texture = crate::gbi::Texture {
         format: 0,

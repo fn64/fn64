@@ -112,16 +112,23 @@ pub fn boot_rom(
     options: BootOptions,
     generated: Option<GeneratedProgram>,
 ) -> BootInfo {
-    let prepared = PreparedRom::discover(
-        &raw,
-        DiscoverOptions {
-            log_tag: Some(options.log_tag),
-            host_kernel: options.host_kernel,
-        },
-    )
-    .unwrap_or_else(|error| panic!("{error}"));
+    let prepared = options.prepare(&raw);
     drop(raw);
     boot_prepared(prepared, options, generated)
+}
+
+impl BootOptions {
+    /// Discover a headless boot before selecting the loader handoff.
+    pub fn prepare(&self, raw: &[u8]) -> PreparedRom {
+        PreparedRom::discover(
+            raw,
+            DiscoverOptions {
+                log_tag: Some(self.log_tag),
+                host_kernel: self.host_kernel,
+            },
+        )
+        .unwrap_or_else(|error| panic!("{error}"))
+    }
 }
 
 /// The boot after discovery. `options.log_tag` and `options.host_kernel` were

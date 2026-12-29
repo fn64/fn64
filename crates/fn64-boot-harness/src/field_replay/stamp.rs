@@ -80,6 +80,8 @@ pub struct HeadlessPolicy<'a> {
     pub rumble_pak: bool,
     pub diag_entry_count: Option<u32>,
     pub diag_ipl3_stage2: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub diag_flashcart: bool,
     pub initial_save_digest: Option<[u8; 32]>,
     pub initial_pak_digest: Option<[u8; 32]>,
     pub native_artifact: Option<[u8; 32]>,
@@ -100,6 +102,7 @@ impl<'a> HeadlessPolicy<'a> {
             rumble_pak: false,
             diag_entry_count: None,
             diag_ipl3_stage2: false,
+            diag_flashcart: false,
             initial_save_digest: None,
             initial_pak_digest: None,
             native_artifact: None,
@@ -126,12 +129,13 @@ mod tests {
     fn each_simulation_choice_binds_the_stamp() {
         let mut policy = HeadlessPolicy::dynamic("None");
         let base = policy.digest();
-        let changes: [fn(&mut HeadlessPolicy<'_>); 10] = [
+        let changes: [fn(&mut HeadlessPolicy<'_>); 11] = [
             |p: &mut HeadlessPolicy<'_>| p.host_kernel = true,
             |p| p.controller_pak = true,
             |p| p.rumble_pak = true,
             |p| p.diag_entry_count = Some(0),
             |p| p.diag_ipl3_stage2 = true,
+            |p| p.diag_flashcart = true,
             |p| p.initial_save_digest = Some([0; 32]),
             |p| p.initial_pak_digest = Some([0; 32]),
             |p| p.native_artifact = Some([0; 32]),

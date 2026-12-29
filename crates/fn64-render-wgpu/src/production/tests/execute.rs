@@ -1619,6 +1619,48 @@ fn plan_raw_dpc_admits_a_fractional_edge_fill_rectangle() {
 }
 
 #[test]
+fn texrect_without_aa_owns_sample_zero_at_every_quarter_pixel_phase() {
+    let (mut backend, session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut backend);
+    for cycle in [0, 1 << 20] {
+        for opcode in [0x24, 0x25] {
+            for phase in 0..4 {
+                for length in 0..=8 {
+                    for vertical in [true, false] {
+                        let start = 4 + phase;
+                        let end = start + length;
+                        let near = if vertical {
+                            4 << 12 | start
+                        } else {
+                            start << 12 | 4
+                        };
+                        let far = if vertical {
+                            8 << 12 | end
+                        } else {
+                            end << 12 | 8
+                        };
+                        let mut words = Vec::new();
+                        words.extend([word(0x2f, cycle), 0]);
+                        words.extend(set_color_image_rgba16());
+                        words.extend([word(0x2d, 0), (64 << 12) | 32]);
+                        words.extend([word(opcode, far), near, 0, (1 << 26) | (1 << 10)]);
+                        let plan = backend
+                            .plan_raw_dpc(session.plan_request(capture(words)))
+                            .unwrap();
+                        let count = (0..8).filter(|p| (start..end).contains(&(4 * p))).count();
+                        assert_eq!(
+                            plan.declared_color_write_bytes() as usize,
+                            2 * count,
+                            "cycle={cycle} opcode={opcode} vertical={vertical} {start}..{end}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn plan_raw_dpc_admits_fractional_edge_texture_rectangles_across_cycle_modes() {
     let (mut backend, session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut backend);
@@ -1646,9 +1688,7 @@ fn plan_raw_dpc_admits_fractional_edge_texture_rectangles_across_cycle_modes() {
         "Copy-mode fractional 10.2 TextureRectangle must declare exact 5x4 RGBA16 bytes (40)"
     );
 
-    // One-cycle uses `pixel_min(edge) = (raw + 1) >> 2` matching
-    // fn64-render-reference (`(edge - 0.5).ceil()`):
-    // ulx=9 -> 2, lrx=27 -> 7 (5 px); uly=6 -> 1, lry=17 -> 4 (3 rows) = 30 bytes.
+    // Without AA the same wire edges own x=3..7 and y=2..5.
     let mut one_cycle_words = Vec::new();
     one_cycle_words.extend([word(0x2f, 0), 0]);
     one_cycle_words.extend(set_color_image_rgba16());
@@ -1664,12 +1704,27 @@ fn plan_raw_dpc_admits_fractional_edge_texture_rectangles_across_cycle_modes() {
         .expect("One-cycle fractional 10.2 TextureRectangle must plan cleanly");
     assert_eq!(
         one_cycle_planned.declared_color_write_bytes(),
-        30,
-        "One-cycle fractional 10.2 TextureRectangle must declare exact 5x3 RGBA16 bytes (30)"
+        24,
+        "One-cycle fractional 10.2 TextureRectangle must declare exact 4x3 RGBA16 bytes (24)"
     );
 
+    // AA-enabled rectangles still use the existing center approximation.
+    let mut aa_words = vec![word(0x2f, 0), 8];
+    aa_words.extend(set_color_image_rgba16());
+    aa_words.extend([word(0x2d, 0), (64 << 12) | 32]);
+    aa_words.extend([
+        word(0x24, (27 << 12) | 17),
+        (9 << 12) | 6,
+        0,
+        (1 << 26) | (1 << 10),
+    ]);
+    let aa = backend
+        .plan_raw_dpc(session.plan_request(capture(aa_words)))
+        .unwrap();
+    assert_eq!(aa.declared_color_write_bytes(), 30);
+
     // Two-cycle with ulx=2.75(11), uly=1.75(7), lrx=6.75(27), lry=4.75(19):
-    // left=(11+1)>>2=3, right=(27+1)>>2=7 (4 px); top=2, bottom=5 (3 rows) = 24 bytes.
+    // x=3..7 and y=2..5.
     let mut two_cycle_words = Vec::new();
     two_cycle_words.extend([word(0x2f, 1 << 20), 0]);
     two_cycle_words.extend(set_color_image_rgba16());
@@ -1689,15 +1744,15 @@ fn plan_raw_dpc_admits_fractional_edge_texture_rectangles_across_cycle_modes() {
         "Two-cycle fractional 10.2 TextureRectangle must declare exact 4x3 RGBA16 bytes (24)"
     );
 
-    // Sub-pixel empty OneCycle rectangle (ulx=0.0, lrx=0.25 -> left=0, right=0):
+    // Sub-pixel empty OneCycle rectangle (ulx=0.25, lrx=0.5 -> left=1, right=1):
     // must plan 0 bytes as a valid 0-pixel draw rather than failing.
     let mut empty_words = Vec::new();
     empty_words.extend([word(0x2f, 0), 0]);
     empty_words.extend(set_color_image_rgba16());
     empty_words.extend([word(0x2d, 0), ((16u32 << 2) << 12) | (8u32 << 2)]);
     empty_words.extend([
-        word(0x24, (1u32 << 12) | 4u32),
-        0,
+        word(0x24, (2u32 << 12) | 4u32),
+        1 << 12,
         0,
         (1u32 << 26) | (1u32 << 10),
     ]);
@@ -1740,12 +1795,14 @@ fn execute_fractional_one_and_two_cycle_texrect_matches_reference_byte_for_byte(
     let decal_combine = [word(0x3c, 0x0088_7f10), 0x88fc_f279];
 
     let cases: &[(&str, u32, u8, u32, u32, u32, u32)] = &[
-        // OneCycle, origin_offset = (0, 0)
-        ("one_cycle_frac_0_0", 0 << 20, 0x24, 9, 6, 27, 17),
+        ("one_cycle_whole_origin", 0, 0x24, 8, 4, 27, 17),
+        ("one_cycle_frac_quarter_half", 0, 0x24, 9, 6, 27, 17),
+        ("one_cycle_first_quarter", 0, 0x24, 8, 4, 24, 5),
+        ("two_cycle_flip_first_quarter", 1 << 20, 0x25, 8, 4, 9, 20),
         // OneCycle, origin_offset = (1, 1): ulx=2.75(11), uly=1.75(7)
         ("one_cycle_frac_1_1", 0 << 20, 0x24, 11, 7, 27, 19),
         // OneCycle G_TEXRECTFLIP, origin_offset = (1, 0)
-        ("one_cycle_flip_1_0", 0 << 20, 0x25, 11, 5, 23, 19),
+        ("one_cycle_flip_1_0", 0 << 20, 0x25, 11, 4, 23, 19),
         // TwoCycle, origin_offset = (1, 1)
         ("two_cycle_frac_1_1", 1 << 20, 0x24, 7, 11, 21, 21),
     ];
@@ -2025,8 +2082,8 @@ fn execute_standalone_reversed_and_equal_bounds_texrect_retires_cleanly() {
         ("one_cycle_reversed", 0 << 20, 20, 4, 8, 12),
         // OneCycle equal bounds (ulx == lrx)
         ("one_cycle_equal", 0 << 20, 8, 4, 8, 12),
-        // OneCycle sub-pixel empty (0.00..0.25)
-        ("one_cycle_subpixel_empty", 0 << 20, 0, 0, 1, 4),
+        // OneCycle sub-pixel empty (0.25..0.50) excludes sample zero.
+        ("one_cycle_subpixel_empty", 0 << 20, 1, 0, 2, 4),
         // Copy reversed
         ("copy_reversed", 2 << 20, 20, 4, 8, 12),
         // Fill reversed (texture_rectangle_vertices returns None)

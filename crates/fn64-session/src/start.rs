@@ -129,6 +129,7 @@ impl InstalledRom {
             sha256,
             bank,
             elf,
+            cp0_handoff,
             tv_type,
             kernel,
             log_tag,
@@ -171,7 +172,8 @@ impl InstalledRom {
         if diag_ipl3_stage2 {
             log(format_args!("diag_ipl3_stage2 sp_exit={sp}"));
         }
-        let mut boot_context = derive_cic_boot_context(&rom, entry_pc, diag_entry_count, tv_type);
+        let mut boot_context =
+            derive_cic_boot_context(&rom, entry_pc, diag_entry_count, tv_type, cp0_handoff);
         if let Some(elf) = &elf {
             fn64_abi::install_sp_dmem(&elf.sp_dmem(tv_type));
             boot_context.gprs = [0; 32];

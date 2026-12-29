@@ -338,6 +338,7 @@ fn copy_layout_matrix_admits_only_public_direct_pairs() {
         for destination in gbi::ColorImageLayout::ALL {
             let source_image = target(source);
             let rectangle = gbi::TextureRectangle {
+                source: gbi::TextureRectangleSource::Rdp,
                 ulx: 0.0,
                 uly: 0.0,
                 lrx: 0.0,
@@ -388,6 +389,7 @@ fn copy_layout_matrix_admits_only_public_direct_pairs() {
     for source_format in [gbi::ColorImage::I_FORMAT, gbi::ColorImage::IA_FORMAT] {
         for destination in gbi::ColorImageLayout::ALL {
             let rectangle = gbi::TextureRectangle {
+                source: gbi::TextureRectangleSource::Rdp,
                 ulx: 0.0,
                 uly: 0.0,
                 lrx: 0.0,
@@ -443,6 +445,7 @@ fn copy_source_gate_rejects_ci8_tlut_and_undefined_eight_bit_formats() {
         address: 0,
     };
     let mut rectangle = gbi::TextureRectangle {
+        source: gbi::TextureRectangleSource::Rdp,
         ulx: 0.0,
         uly: 0.0,
         lrx: 0.0,
@@ -754,6 +757,7 @@ fn combined_texture_rectangle_rejects_unmodeled_state_by_name() {
         lod: None,
     };
     let mut rectangle = gbi::TextureRectangle {
+        source: gbi::TextureRectangleSource::Rdp,
         ulx: 0.0,
         uly: 0.0,
         lrx: 1.0,
@@ -832,6 +836,7 @@ fn copy_texture_rectangle_rejects_mismatched_memory_layouts() {
         lod: None,
     };
     let mut rectangle = gbi::TextureRectangle {
+        source: gbi::TextureRectangleSource::Rdp,
         ulx: 0.0,
         uly: 0.0,
         lrx: 1.0,
@@ -1150,6 +1155,7 @@ fn fill_cycle_texture_rectangle_is_accepted_and_converts_to_a_fill_rectangle() {
     assert_eq!(fill_cycle.cycle_type(), gbi::CycleType::Fill);
 
     let rectangle = gbi::TextureRectangle {
+        source: gbi::TextureRectangleSource::Rdp,
         ulx: 1.0,
         uly: 2.0,
         lrx: 5.0,
@@ -1189,6 +1195,7 @@ fn fill_cycle_texture_rectangle_still_rejects_an_unsafe_blender_contract() {
     // cycle can hang the RDP.
     let hazardous = gbi::OtherMode::from_raw(3 << 20, 1 << 6, 0);
     let rectangle = gbi::TextureRectangle {
+        source: gbi::TextureRectangleSource::Rdp,
         ulx: 0.0,
         uly: 0.0,
         lrx: 1.0,

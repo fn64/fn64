@@ -22,6 +22,47 @@ next lane doesn't argue it again and a capture can settle it later.
   rules, RSP DMA bank select, libultra semantics). Cite the manual in the
   commit instead.
 
+## CP0 at cartridge and flashcart entry
+
+- **Decision.** `fn64-session::context::derive_cic_boot_context` starts a
+  cold boot with Cause.CE = 3 and all ones in EPC and ErrorEPC. Ordinary
+  cartridge entry keeps Status `0x34000000`. An explicit flashcart handoff
+  starts Status at `0x241000e0`. Neither the ROM nor its IPL3 selects it.
+  Writes and exception entry take over normally (see entry 30).
+- **Sources.** The *VR4300 User's Manual* section 6.3.6 leaves CE undefined
+  outside Coprocessor Unusable. The public-domain
+  [CP0 tests](https://github.com/PeterLemon/N64/tree/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/CPUTest/CP0)
+  expect both CE bits set through software interrupt and Compare writes.
+  MIT nemu64-test [StartupTest](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/startup/mod.rs#L51-L89)
+  distinguishes the loader's Status from ordinary cartridge entry and
+  reports both exception PCs usually read as all ones on first power-up.
+- **Alternatives.** Zeroing CE and the exception PCs loses these observations.
+  Always using the loader's Status would enable extended addressing and set
+  soft reset on ordinary boots. Reset-button state remains outside this choice.
+- **Affected ROMs.** `b4c1dca0e1c5` and `49b54ea468ca`.
+- **Capture.** Read Cause, Status, EPC and ErrorEPC before exception or
+  kernel setup across repeated cold and warm starts on both launch paths.
+
+## Texture rectangle edges with antialiasing disabled
+
+- **Decision.** `planned_texrect_viewport_and_origin_offset` and the
+  reference rasterizer use coverage sample zero for one- and two-cycle
+  RDP texture rectangles with AA disabled. On quarter-pixel wire edges,
+  testing the first eighth of a pixel rounds both half-open bounds up.
+  Texture stepping still starts at the floored origin. AA retains its
+  center approximation. S2DEX object bounds retain the pixel centers used
+  to validate their filter footprints.
+- **Sources.** The triangle rule in `AttributeSampleRow::fragment_mask`
+  follows MIT paraLLEl-RDP `shading.h` (`shade_pixel`) and `coverage.h`
+  (`compute_coverage`). The public-domain
+  [quarter-pixel test](https://github.com/PeterLemon/N64/tree/7085543e4a19d8c539fc9e0a4d2869e788b4ed4b/RDP/TextureCoordinates1)
+  and its 160 by 120 reference agree at every native RGB pixel.
+- **Alternative.** Testing the pixel center with AA off selects the
+  wrong phase for a strip one quarter of a pixel high.
+- **Affected ROM.** `f0df21324e38`.
+- **Capture.** Read back color and coverage before VI filtering for each
+  edge phase on both axes, with AA on and off, in both cycle modes.
+
 ## RSP polling
 
 - **Decision** — `run_pollable_slice` checks the last 64 steps of a

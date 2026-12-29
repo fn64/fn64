@@ -577,10 +577,7 @@ pub(super) fn build_scheduled_texrect_draw(
 ) -> Result<crate::targets::TexrectDraw, crate::targets::TexrectExecutionError> {
     if let Some(rect) = raw_rect {
         if let Some((planned_viewport, origin_offset_x, origin_offset_y)) =
-            crate::raw_dpc::planned_texrect_viewport_and_origin_offset(
-                rect,
-                other_mode.cycle_type(),
-            )
+            crate::raw_dpc::planned_texrect_viewport_and_origin_offset(rect, other_mode)
         {
             return crate::targets::TexrectDraw::try_from_planned_wire(
                 planned_viewport,

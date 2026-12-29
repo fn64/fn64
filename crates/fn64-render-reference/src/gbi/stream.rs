@@ -1406,6 +1406,7 @@ pub(super) fn decode_stream_impl(
                 );
                 let storage = state.tex.tmem.clone();
                 state.ops.push(RenderOp::TextureRectangle(TextureRectangle {
+                    source: TextureRectangleSource::Rdp,
                     ulx: ((w1 >> 12) & 0x0fff) as f32 / 4.0,
                     uly: (w1 & 0x0fff) as f32 / 4.0,
                     lrx: ((w0 >> 12) & 0x0fff) as f32 / 4.0,

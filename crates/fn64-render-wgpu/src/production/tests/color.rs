@@ -6003,7 +6003,7 @@ fn strip_parallel_multi_draw_z_buffered_segment_is_bit_identical_to_sequential()
 
 #[test]
 fn thin_z_enabled_texrect_with_peers_matches_sequential_without_panic() {
-    // A thin 1-cycle texrect at ulx=1, lrx=4, uly=1, lry=4 has an empty stored
+    // A thin AA-enabled texrect at ulx=1, lrx=4, uly=1, lry=4 has an empty stored
     // viewport (`(1+3)>>2 == 1 == (4+3)>>2`, so `texrect_visible_bottom == Some(0)`)
     // while its planned 1-cycle viewport (`(1+1)>>2 = 0 .. (4+1)>>2 = 1`) covers
     // pixel (0, 0). Paired with either a depth-free peer or a depth-using peer at
@@ -6086,7 +6086,7 @@ fn thin_z_enabled_texrect_with_peers_matches_sequential_without_panic() {
         if with_z_peer {
             words.extend([word(SET_Z_IMAGE_OP, 0), Z_ADDR_B]);
         }
-        words.extend(z_texrect_other);
+        words.extend([z_texrect_other[0], z_texrect_other[1] | 0x8]); // AA_EN
         words.extend(prim_combine);
         words.extend([word(SET_PRIM_DEPTH_OP, 0), (0x2000 << 16) | 0x0000]);
         words.extend(crate::wire_words::set_prim_color(0, 0, 0xf800_00ff));

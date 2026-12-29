@@ -2126,49 +2126,27 @@ pub struct FillSeedRead {
     access_index: Option<u32>,
 }
 
-/// Declares the exact ordered `ColorFramebuffer` write accesses one admitted
-/// `TextureRectangle` covers, so the journal carries a write for the
-/// composition layer to order against other writes to the target.
-///
-/// **Destination geometry only.** Nothing here reads TMEM, samples a texel,
-/// or claims what the rectangle's *content* will be. The access run is
-/// derived from the rasterized pixel extent clipped to the staged scissor and
-/// target bounds, then declared through [`plan_render_target_rows`].
-///
-/// The extent is read off [`texture_rectangle::texture_rectangle_vertices`]
-/// -- this crate's ported RT64 `drawTexRect`/`drawRect` -- rather than
-/// re-derived from the wire fields, because copy-mode `lrx |= 3`/`lry |= 3`
-/// mutation and fill/copy UL rounding live inside that function. A second
-/// derivation of the same rectangle is exactly the drift
-/// `ExactRawDpcPlanWriter::finish`'s access-for-access check exists to catch.
-///
-/// Computes the half-open destination pixel viewport and `(dx, dy)` origin
-/// offset from `(ulx.floor(), uly.floor())` for one `TextureRectangle`.
-///
-/// - In `Copy` mode both RT64 (`ul &= !3; lr |= 3`) and `fn64-render-reference`
-///   (`draw.rs:364-375`, `floor(ul)..=floor(lr)`) ignore fractional 10.2 bits
-///   identically, so this delegates directly to `texture_rectangle_vertices`.
-/// - In `OneCycle` / `TwoCycle` mode, `fn64-render-reference`
-///   (`draw.rs:450-464`) includes every pixel whose center `(x + 0.5, y + 0.5)`
-///   lies in `[ul, lr)`, i.e. `pixel_min(edge) = (edge - 0.5).ceil() =
-///   (raw + 1) >> 2`, while measuring texcoord deltas from
-///   `(ulx.floor(), uly.floor())` (`origin_offset = left - (ulx >> 2)` in
-///   `{0, 1}`). For whole-pixel coordinates (`raw & 3 == 0`) this agrees
-///   identically with RT64's `texture_rectangle_vertices`.
+/// Shared write and raster bounds. With AA off, sample zero owns the pixel
+/// (as in AttributeSampleRow::fragment_mask). Its 1/8 offset on each axis falls in
+/// the first 10.2 quarter, so both half-open edges round up. AA retains the
+/// center approximation. Texture stepping starts at the floored wire origin.
 pub(crate) fn planned_texrect_viewport_and_origin_offset(
     rectangle: texture_rectangle::RawTextureRectangle,
-    cycle_type: CycleType,
+    other_mode: OtherMode,
 ) -> Option<(fn64_render::RectViewportPixels, u32, u32)> {
+    let cycle_type = other_mode.cycle_type();
     match cycle_type {
         CycleType::Copy | CycleType::Fill => {
             let vertices = texture_rectangle::texture_rectangle_vertices(rectangle, cycle_type)?;
             Some((vertices.viewport, 0, 0))
         }
         CycleType::OneCycle | CycleType::TwoCycle => {
-            let left = (i32::from(rectangle.ulx()) + 1) >> 2;
-            let top = (i32::from(rectangle.uly()) + 1) >> 2;
-            let right = (i32::from(rectangle.lrx()) + 1) >> 2;
-            let bottom = (i32::from(rectangle.lry()) + 1) >> 2;
+            let bias = if other_mode.antialias_enabled() { 1 } else { 3 };
+            let edge = |raw: u16| (i32::from(raw) + bias) >> 2;
+            let left = edge(rectangle.ulx());
+            let top = edge(rectangle.uly());
+            let right = edge(rectangle.lrx());
+            let bottom = edge(rectangle.lry());
             if right <= left || bottom <= top {
                 return None;
             }
@@ -2243,7 +2221,8 @@ fn plan_texture_rectangle(
     // Compute the destination footprint via the same shared helper the CPU and
     // GPU texrect executors use (`planned_texrect_viewport_and_origin_offset`),
     // so planned RDRAM write spans and rasterized pixels cannot drift.
-    let Some((viewport, _, _)) = planned_texrect_viewport_and_origin_offset(rectangle, cycle_type)
+    let Some((viewport, _, _)) =
+        planned_texrect_viewport_and_origin_offset(rectangle, state.other_mode())
     else {
         // Valid 0-pixel draw (e.g. reversed or sub-pixel-empty in OneCycle/TwoCycle):
         // record a zero-count span so downstream sees `PrimitiveClip::Empty` rather

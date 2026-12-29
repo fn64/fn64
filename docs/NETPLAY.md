@@ -597,6 +597,11 @@ In `exact-v3`, dirty data-cache writebacks consume an armed MI Repeat
 The same protocol adds PI bus sampling, SI short transfers, diagnostic
 registers and MI and DPC mirrors. Save format 24 and digest v11 preserve this state
 ([hardware ambiguity 71](HARDWARE-AMBIGUITY.md#71-register-diagnostics-and-short-transfers)).
+Protocol 38 seeds cold-entry Cause.CE and the exception PCs and changes
+which pixels a texture rectangle owns with AA off. These changes reuse
+the existing register and framebuffer layouts. See the
+[entry state](HARDWARE-AMBIGUITY.md#cp0-at-cartridge-and-flashcart-entry)
+and [rectangle edges](HARDWARE-AMBIGUITY.md#texture-rectangle-edges-with-antialiasing-disabled).
 
 ### Bridge
 

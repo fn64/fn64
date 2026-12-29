@@ -1260,6 +1260,7 @@ impl RdpDecodeState {
         let storage = state.tex.tmem.clone();
         let texture_lut = state.other_mode.texture_lut();
         let rectangle = TextureRectangle {
+            source: TextureRectangleSource::S2dexObject,
             ulx,
             uly,
             lrx: ulx + screen_width - if inclusive { 1.0 } else { 0.0 },

@@ -1781,12 +1781,21 @@ pub struct FillRectangle {
     pub blender: BlenderState,
 }
 
+/// S2DEX validates the filter footprint of its continuous object bounds
+/// at pixel centers. RDP commands instead carry quarter-pixel wire edges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureRectangleSource {
+    Rdp,
+    S2dexObject,
+}
+
 /// One complete 16-byte texture-rectangle command and its decode-time RDP
 /// state. Screen coordinates are pixels, texture origins are texels, and the
 /// gradients remain raw signed S5.10 values so cycle-specific execution can
 /// apply the documented stepping rule without losing precision.
 #[derive(Clone, Debug)]
 pub struct TextureRectangle {
+    pub source: TextureRectangleSource,
     pub ulx: f32,
     pub uly: f32,
     pub lrx: f32,
