@@ -492,6 +492,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         DeviceEvidenceSnapshot {
             guest: self.snapshot(),
             pi_timing_policy,
+            pi_buffer: self.pi_dma.buffer,
             cart_write: self.cart_write,
             pending_pi: self.pending_pi.map(|pending| PendingPiSnapshot {
                 token: pending.token,

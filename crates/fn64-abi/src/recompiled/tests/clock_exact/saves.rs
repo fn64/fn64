@@ -283,8 +283,7 @@ fn with_peer<R>(
 }
 
 /// Recordings hold such digests, so the value for the same state may change only
-/// with the digest's domain. Version 9 folds zero-copy XXH3-128 over physical RDRAM
-/// into the outer SHA-256.
+/// with the digest's domain. Version 10 includes the PI transfer buffer.
 #[test]
 fn s2_a_block_clock_digest_keeps_its_value() {
     with_peer_digest(|digest| {
@@ -296,8 +295,26 @@ fn s2_a_block_clock_digest_keeps_its_value() {
             .collect();
         assert_eq!(
             hex,
-            "59d51976f09821cd28fc0fdd196643cb9b8e97da621d047d0a93147b337b9bb5"
+            "728f10d0dafb512837fc08e1ec3eacf48b86d963ad4c8005a78cca6c4b554137"
         );
+    });
+}
+
+#[test]
+fn peers_compare_pi_buffer_bytes_even_when_registers_and_rdram_match() {
+    with_peer_digest(|digest| {
+        let before = digest();
+        // Use scratch memory so only the retained bus bytes change.
+        with_host(|host| {
+            host.device_fabric.pi_dma_mut().start_dma(
+                &mut fn64_runtime::Rdram::new(16),
+                fn64_runtime::DmaDirection::ToRdram,
+                fn64_runtime::RdramAddr::from_offset(0),
+                fn64_runtime::PiDeviceAddress::Dom1Addr3Offset(0x120),
+                16,
+            );
+        });
+        assert_ne!(before, digest());
     });
 }
 

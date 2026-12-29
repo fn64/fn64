@@ -143,9 +143,10 @@ pub enum SaveBlocker {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CartridgeSaveState {
     pub bytes: Option<Vec<u8>>,
+    pi_buffer: crate::pi_blocks::PiBuffer,
     pending_eeprom_write: Option<PendingEepromWrite>,
 }
-state_struct!(CartridgeSaveState { bytes, pending_eeprom_write });
+state_struct!(CartridgeSaveState { bytes, pi_buffer, pending_eeprom_write });
 
 /// Pointer-free fabric state, ready to encode.
 #[derive(Clone)]
@@ -194,6 +195,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             registers: FabricRegisters::capture(self),
             cartridge: CartridgeSaveState {
                 bytes: self.pi_dma.save_snapshot_bytes(),
+                pi_buffer: self.pi_dma.buffer,
                 pending_eeprom_write: self.pi_dma.pending_eeprom_write(),
             },
         }
@@ -212,6 +214,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         let DeviceFabricState { registers, cartridge } = state;
         self.pending_dpc = None;
         registers.apply(self);
+        self.pi_dma.buffer = cartridge.pi_buffer;
         self.pi_dma
             .load_save_state(cartridge.bytes.as_deref(), cartridge.pending_eeprom_write);
     }

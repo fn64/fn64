@@ -619,10 +619,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             len,
         };
         let capacity = capacity.min(crate::rdram::DEFAULT_RDRAM_SIZE);
-        let bus_len = match direction {
-            DmaDirection::ToRdram => len.next_multiple_of(2),
-            DmaDirection::FromRdram => len,
-        };
+        let bus_len = len.next_multiple_of(2);
         let oversized_save = matches!(device, PiDeviceAddress::SramOffset(_))
             && self
                 .pi_dma
@@ -1504,13 +1501,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         }
                     };
                     self.pending_pi = None;
-                    if let Some(blocks) = completion.blocks() {
-                        // A length write alone continues from here (n64brew
-                        // "Parallel Interface", "Followup transfers").
-                        let physical = physical_pi_device_range(request.device, request.len)?;
-                        self.pi_cart_addr = (physical & !1) + blocks.fetched();
-                        self.pi_dram_addr = RdramAddr::from_offset(blocks.dram_end() & 0x00ff_fffe);
-                    }
+                    // A length write alone continues from the admitted addresses
+                    // (n64brew "Followup transfers", nemu64-test cart_memory/dma.rs).
+                    let physical = physical_pi_device_range(request.device, request.len)?;
+                    let next = completion.addresses(physical);
+                    self.pi_cart_addr = next.cart;
+                    self.pi_dram_addr = RdramAddr::from_offset(next.dram);
                     self.pi_status &= !PI_STATUS_DMA_BUSY;
                     if pi_raw_trace::enabled() {
                         pi_raw_trace::emit(pi_raw_trace::PiRawTraceEvent::Complete {

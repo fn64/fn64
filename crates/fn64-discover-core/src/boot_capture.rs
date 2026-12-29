@@ -35,7 +35,7 @@ use fn64_cpu_runtime::{
     GuestWriteEvent, InstructionBudget, MmioOutcome, MmioPort, Rdram, RecompContext, TlbEntryRaw,
     TranslatedInstructionAddress, RDRAM_LEN,
 };
-use fn64_runtime::pi_blocks::PiBlocks;
+use fn64_runtime::pi_blocks::{PiAddresses, PiBlocks, PiBuffer, PiRead};
 use fn64_runtime::rom::{fill_open_bus_dma, PI_DOM1_ADDR3_BASE};
 use fn64_abi::{BootCaptureDom2, BootDeviceProfile};
 use fn64_runtime::{
@@ -3647,6 +3647,7 @@ fn execute_boot_capture_run_isolated(
         .expect("validated boot physical span");
 
     let pi_domain1 = initial_pi_domain1_timing(&rom.bytes);
+    let mut pi_buffer = [0; 128];
     let _hooks = CaptureHooksGuard::install(CaptureThreadState {
         rom_bytes: rom.bytes.clone(),
         guest_written: WordBitmap::new(),
@@ -4038,15 +4039,11 @@ fn execute_boot_capture_run_isolated(
             (state.pending_pi_dma.take(), state.pending_si_dma.take())
         });
         if let Some(dma) = pending_dma {
-            let blocks = apply_synchronous_pi_dma(&rom.bytes, &mut mem, dma)?;
+            let next = apply_synchronous_pi_dma(&rom.bytes, &mut mem, &mut pi_buffer, dma)?;
             ACTIVE_BOOT_CAPTURE.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
-                    // An RDRAM-to-device transfer leaves both addresses as
-                    // written (docs/HARDWARE-AMBIGUITY.md, 46).
-                    if let Some(blocks) = blocks {
-                        state.pi_dram_addr = blocks.dram_end() & 0x00ff_fffe;
-                        state.pi_cart_addr = state.pi_cart_addr.wrapping_add(blocks.fetched());
-                    }
+                    state.pi_dram_addr = next.dram;
+                    state.pi_cart_addr = next.cart;
                     state.mi_intr |= MI_INTR_PI;
                 }
             });
@@ -4420,13 +4417,13 @@ fn record_executed_word(
     Ok(())
 }
 
-/// Commit a PI DMA at the instruction boundary. A device-to-RDRAM transfer
-/// returns the blocks it moved.
+/// Commit a PI DMA at the instruction boundary and return its address latches.
 fn apply_synchronous_pi_dma(
     rom_bytes: &[u8],
     mem: &mut Rdram<'_>,
+    buffer: &mut PiBuffer,
     dma: PendingPiDma,
-) -> Result<Option<PiBlocks>, BootCaptureError> {
+) -> Result<PiAddresses, BootCaptureError> {
     let out_of_bounds = || BootCaptureError::InvalidPiDma {
         cart_addr: dma.cart_addr,
         dram_phys: dma.dram_phys,
@@ -4446,20 +4443,21 @@ fn apply_synchronous_pi_dma(
             .map_err(|detail| BootCaptureError::SaveDeviceRefused { detail })
     };
     if dma.direction == DmaDirection::FromRdram {
+        let read = PiRead::new(dma.dram_phys, dma.len);
         let target =
-            PiBusTarget::decode_transfer(dma.cart_addr, dma.len).ok_or_else(out_of_bounds)?;
+            PiBusTarget::decode_transfer(dma.cart_addr, read.sent()).ok_or_else(out_of_bounds)?;
         let PiBusTarget::Dom2Save(offset) = target else {
             return Err(out_of_bounds());
         };
-        let start = dma.dram_phys as usize;
-        let end = start + dma.len as usize;
-        if end > MAX_BOOT_CAPTURE_RDRAM_BYTES as usize {
+        if dma.dram_phys + dma.len > MAX_BOOT_CAPTURE_RDRAM_BYTES
+            || read.dram_end() > MAX_BOOT_CAPTURE_RDRAM_BYTES
+        {
             return Err(out_of_bounds());
         }
-        let raw = mem.as_mut_slice();
-        let data: Vec<u8> = (start..end).map(|at| raw[at ^ 3]).collect();
+        let ram = fn64_runtime::RdramViewMut::from_storage(mem.as_mut_slice());
+        let data = read.read(&ram, buffer);
         save_access(&mut |dom2, now| dom2.write_dma(now, offset.0, &data))?;
-        return Ok(None);
+        return Ok(read.addresses(dma.cart_addr));
     }
     let blocks = PiBlocks::new(dma.dram_phys, dma.len);
     let dram_end = blocks.written_end().unwrap_or(dma.dram_phys);
@@ -4488,6 +4486,7 @@ fn apply_synchronous_pi_dma(
             std::borrow::Cow::Owned(buf)
         }
     };
+    blocks.retain(buffer, 0, &fetched);
     for run in blocks.runs() {
         let raw = mem.as_mut_slice();
         let bytes = &fetched[run.fetched as usize..][..run.len as usize];
@@ -4496,7 +4495,7 @@ fn apply_synchronous_pi_dma(
         }
         notify_pi_dma_write(run.dram, run.len);
     }
-    Ok(Some(blocks))
+    Ok(blocks.addresses(dma.cart_addr))
 }
 
 /// Commit a CPU-initiated SP DMA at the instruction boundary. RDRAM->SP marks
@@ -5764,10 +5763,8 @@ mod tests {
             len: 5,
             direction: DmaDirection::ToRdram,
         };
-        let blocks = apply_synchronous_pi_dma(&rom, &mut mem, dma)
-            .unwrap()
-            .unwrap();
-        assert_eq!((blocks.fetched(), blocks.dram_end()), (6, 0x18));
+        let next = apply_synchronous_pi_dma(&rom, &mut mem, &mut [0; 128], dma).unwrap();
+        assert_eq!((next.cart, next.dram), (0x1000_0008, 0x18));
         let written: Vec<u8> = (0x10..0x18).map(|at| mem.as_mut_slice()[at ^ 3]).collect();
         assert_eq!(written, [0, 0, 3, 4, 5, 0, 0, 0]);
     }
@@ -7095,15 +7092,15 @@ mod tests {
     #[test]
     fn pi_rd_len_stores_to_save_storage_and_the_copy_back_is_captured() {
         let boot = [
-            // Build `addiu $v0, $zero, 1; jr $ra; nop; nop` at 0x8030_0000.
+            // The first four-byte DMA skips the padding before jr on continuation.
             0x3c0e_8030, // lui $t6, 0x8030
             0x3c0f_2402, // lui $t7, 0x2402
             0x35ef_0001, // ori $t7, $t7, 1
             0xadcf_0000, // sw  $t7, 0($t6)
             0x3c0f_03e0, // lui $t7, 0x03e0
             0x35ef_0008, // ori $t7, $t7, 8
-            0xadcf_0004, // sw  $t7, 4($t6)
-            0xadc0_0008, // sw  $zero, 8($t6)
+            0xadc0_0004, // sw  $zero, 4($t6)
+            0xadcf_0008, // sw  $t7, 8($t6)
             0xadc0_000c, // sw  $zero, 0xc($t6)
             // PI_RD_LEN: RDRAM 0x0030_0000 -> save offset 0.
             0x3c08_a460, // lui $t0, 0xa460
@@ -7111,12 +7108,16 @@ mod tests {
             0xad09_0000, // sw  $t1, 0($t0)
             0x3c09_0800, // lui $t1, 0x0800
             0xad09_0004, // sw  $t1, 4($t0)
-            0x2409_000f, // addiu $t1, $zero, 15
+            0x2409_0003, // addiu $t1, $zero, 3
             0xad09_0008, // sw  $t1, 8($t0)
+            0x2409_0007, // addiu $t1, $zero, 7
+            0xad09_0008, // continue from both advanced addresses
             // PI_WR_LEN: save offset 0 -> RDRAM 0x0020_0000.
+            0x3c09_0800, // lui $t1, 0x0800
+            0xad09_0004, // sw  $t1, 4($t0)
             0x3c09_0020, // lui $t1, 0x0020
             0xad09_0000, // sw  $t1, 0($t0)
-            0x2409_000f, // addiu $t1, $zero, 15
+            0x2409_000b, // addiu $t1, $zero, 11
             0xad09_000c, // sw  $t1, 0x0c($t0)
             0x3c08_8020, // lui $t0, 0x8020
             0x0100_0008, // jr  $t0
@@ -13098,11 +13099,10 @@ mod tests {
             len: LEN,
             direction: DmaDirection::ToRdram,
         };
-        let blocks = apply_synchronous_pi_dma(&[], &mut mem, dma)
-            .expect("Domain-1 Address-3 ToRdram DMA must succeed")
-            .expect("ToRdram DMA must return PiBlocks");
-        assert_eq!(blocks.fetched(), LEN);
-        assert_eq!(blocks.dram_end(), DRAM_START + LEN);
+        let next = apply_synchronous_pi_dma(&[], &mut mem, &mut [0; 128], dma)
+            .expect("Domain-1 Address-3 ToRdram DMA must succeed");
+        assert_eq!(next.cart, CART_START + LEN);
+        assert_eq!(next.dram, DRAM_START + LEN);
         let raw = mem.as_mut_slice();
         for idx in 0..(LEN / 2) {
             let addr = (DRAM_START + idx * 2) as usize;
@@ -13307,6 +13307,7 @@ mod tests {
         let ok = apply_synchronous_pi_dma(
             &rom,
             &mut mem,
+            &mut [0; 128],
             PendingPiDma {
                 dram_phys: 0x0001_0000,
                 cart_addr: 0x7fff_fffe,
@@ -13314,9 +13315,8 @@ mod tests {
                 direction: DmaDirection::ToRdram,
             },
         )
-        .expect("upper-edge Domain-1 Address-3 transfer must fit")
-        .unwrap();
-        assert_eq!(ok.fetched(), 2);
+        .expect("upper-edge Domain-1 Address-3 transfer must fit");
+        assert_eq!(ok.cart, 0x8000_0000);
         let raw = mem.as_mut_slice();
         assert_eq!([raw[0x0001_0000 ^ 3], raw[0x0001_0001 ^ 3]], [0xff, 0xfe]);
 
@@ -13349,6 +13349,7 @@ mod tests {
             let err = apply_synchronous_pi_dma(
                 &rom,
                 &mut mem,
+                &mut [0; 128],
                 PendingPiDma {
                     dram_phys,
                     cart_addr,

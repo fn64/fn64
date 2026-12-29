@@ -1773,32 +1773,43 @@ that path.
 
 ## 46. What a PI DMA leaves in its address registers
 
-- **Decision** (`PiBlocks` in `crates/fn64-runtime/src/pi_blocks.rs`, used by
-  `DeviceFabric` at completion).
+- **Decision** (`PiBlocks` and `PiRead` in `crates/fn64-runtime/src/pi_blocks.rs`,
+  used by `DeviceFabric` at completion and by synchronous boot capture).
   1. After a device-to-RDRAM transfer `PI_CART_ADDR` is past the last halfword
      fetched and `PI_DRAM_ADDR` is on the next eight-byte boundary. Both change
      when the transfer completes, not block by block.
   2. A transfer the guest resets leaves both at the values it started with.
-  3. After an RDRAM-to-device transfer both stay as written.
-  4. An odd length that ends one byte before a block cut by an RDRAM page keeps
-     its odd length. Only the end of the 128-byte buffer rounds it up.
+  3. After an RDRAM-to-device transfer `PI_CART_ADDR` is past the last
+     halfword sent and `PI_DRAM_ADDR` is past the last aligned eight-byte
+     word read. Each block reads enough words for its length alone. It starts
+     sending at the source's offset within a word, so its tail can come from
+     a previous transfer in either direction.
+  4. For device-to-RDRAM, an odd length that ends one byte before a block
+     cut by an RDRAM page keeps its odd length. Only the end of the 128-byte
+     buffer rounds it up.
+  5. Start the 128-byte buffer at zero, keep it across PI reset and replace
+     only the part a block fills. Wrap a misaligned send that reaches the end
+     of the buffer back to byte zero.
 - **Sources.** The final values in 1 are settled: n64brew
   ([Parallel Interface](https://n64brew.dev/wiki/Parallel_Interface), "Followup
   transfers") and MIT nemu64-test 3.0.0
   ([dma.rs](https://github.com/thelemmy/nemu64-test/blob/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/cart_memory/dma.rs)).
-  n64brew also says that the registers move during the transfer. For 3 it expects
-  reads and writes to behave alike and says nobody has tested it; ISC `ares`
-  (`n64/pi/dma.cpp`, `PI::dmaRead`, read 2026-12-25) leaves both alone. For 4
+  The newer MIT
+  [RDRAM-to-SRAM measurements](https://github.com/thelemmy/nemu64-test/blob/6bc158b7430cedd447aae4410504ff34dc541a4e/src/tests/cart_memory/dma.rs#L487-L508)
+  settle 3 and show stale bytes after an aligned cartridge read. They supersede
+  the earlier decision to hold both addresses. The tests prime the whole buffer
+  after reset and do not send past its end, leaving those details of 5 open.
+  n64brew also says that the registers move during the transfer. For 4
   n64brew and ares agree. A formula in the test rounds up there too, but none of
   its values reaches the case. No source covers 2.
-- **Alternatives.** Move both registers after RDRAM-to-device as well. Move them
-  per block, as hardware does. Entry 60 now gives a time for each block, but the
-  registers were left alone: no ROM is known to read them during a transfer.
-- **Affected ROMs.** None known; the corpus was not searched. A guest that writes
-  both addresses before every transfer cannot tell.
-- **Capture.** Read both registers in a loop during a long transfer, after a
-  reset halfway through one, and after a transfer in each direction. Then read 61
-  bytes into an address ending in 0x7c2.
+- **Alternatives.** Clear the buffer on reset or shorten the first misaligned
+  block. Move the registers per block at the times in entry 60.
+- **Affected ROMs.** The newer hardware suite checks both registers and the
+  contents of SRAM, including transfers started with a length write alone.
+- **Capture.** Read both registers in a loop during a long transfer and after a
+  reset halfway through one. Read 61 bytes into an address ending in 0x7c2.
+  Prime with distinct bytes and inspect a misaligned 128-byte send and a
+  short send after reset.
 
 ## 47. LFV into element 1
 

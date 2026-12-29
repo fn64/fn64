@@ -1517,6 +1517,9 @@ fn try_encode_device_component(
     let sp_latches = (snapshot.guest.sp_mem_addr, snapshot.guest.sp_dram_addr);
     encode_guest_device_snapshot(&mut out, snapshot.guest);
     push_bytes(&mut out, &snapshot.pi_timing_policy);
+    // The live simulation digest binds the PI buffer. The pinned v19/v23
+    // device formats predate it, like the partial block progress below.
+    let _ = snapshot.pi_buffer;
     if matches!(wire, DeviceComponentWire::CurrentV23) {
         match snapshot.cart_write {
             Some(write) => {

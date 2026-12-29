@@ -83,6 +83,7 @@ mod device_b;
 mod dpc_counters;
 mod dpc_retirement;
 mod pi_progress;
+mod pi_sram;
 mod si_interrupt;
 mod si_timing;
 mod yield_request;

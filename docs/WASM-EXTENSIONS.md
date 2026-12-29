@@ -120,7 +120,7 @@ Only module `fn64_v1` function imports matching declared grants are admitted:
   (`FLAG_EXTENSION_CHECKPOINT`, legal only alongside bit 5 `FLAG_MOD_PROFILE`)
   encodes `version=1`, `E`, `vi_ordinal`, `poll_ordinal`, `polls_since_vi`,
   rolling SHA-256 `event_digest`, `fired_effect_mask`, and 64 `u32be` state
-  words. ABI `FORMAT_VERSION` stays `22`; bare `capture()`/`restore()` refuse
+  words. The checkpoint is separate from the ABI payload. Bare `capture()`/`restore()` refuse
   when armed so checkpoints cannot be omitted. `simulation_state_digest()`
   includes the 340-byte checkpoint only when armed.
 - **Offline-only netplay interlock:** combining WASM extensions with netplay or

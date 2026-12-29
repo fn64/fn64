@@ -2344,7 +2344,7 @@ mod simulation_digest {
                 // and device registers before yielding to the CPU, so peers can
                 // compare it deterministically. The fields exist only then;
                 // every other digest (including Paced/Counted tags 0 and 1)
-                // keeps its exact v9 encoding. An unquiesced in-flight phase
+                // keeps its encoding. An unquiesced in-flight phase
                 // without a suspended snapshot still fails loudly with
                 // `RspInFlight`.
                 crate::task_dispatch::with_suspended_rsp(|resume_at, wait, steps, machine| {
@@ -2454,7 +2454,7 @@ mod simulation_digest {
         }
 
         let mut sha = Sha256::new();
-        hash_field(&mut sha, b"fn64-sim-state-digest-v9");
+        hash_field(&mut sha, b"fn64-sim-state-digest-v10");
         hash_field(&mut sha, &state.0);
         sha.update(wire_len(physical_len));
         // Hash the full 8 MiB physical RDRAM in one zero-copy pass with
@@ -2775,6 +2775,7 @@ mod simulation_digest {
     structure!(DeviceEvidenceSnapshot {
         guest,
         pi_timing_policy,
+        pi_buffer,
         cart_write,
         pending_pi,
         current_ai,

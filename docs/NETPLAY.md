@@ -179,7 +179,7 @@ Interleavings covered by tests in `crates/fn64-abi/src/si/netplay_tests.rs`
 Call `fn64_abi::simulation_state_digest()` after the host pump returns, at
 the same committed poll and virtual-time boundary on both peers. Its
 `SimulationStateDigest` wraps a SHA-256 under the
-`fn64-sim-state-digest-v9` domain, folding the full 8 MiB physical RDRAM via a
+`fn64-sim-state-digest-v10` domain, folding the full 8 MiB physical RDRAM via a
 zero-copy XXH3-128 pass alongside the fixed-width encoded CPU/device/fabric
 snapshot. Fixed-width encodings, explicit enum tags,
 and length-prefixed fields make the digest independent of Rust layout and map
@@ -190,7 +190,8 @@ them (#1160). Version 4 binds a pending RSP task's answer to a yield request, an
 FullSync is its own (#1089). Version 5 binds the data-cache tags and dirty bits
 that determine the cost of later accesses (#1121). Version 9 hashes physical RDRAM
 with XXH3-128 before folding into SHA-256 so every committed poll still covers
-100% of physical memory at ~15× lower per-poll cost.
+100% of physical memory at ~15× lower per-poll cost. Version 10 binds the
+128 bytes of the PI transfer buffer.
 A digest never equals one of another version.
 
 The digest covers the eight MiB of physical RDRAM in little-endian host storage order,
@@ -573,6 +574,10 @@ Protocol 35 checks alignment before address translation and backing on the
 block clock for `LWC1`, `SWC1`, `LDC1` and `SDC1`. With CU1 enabled, a
 misaligned transfer raises AdEL or AdES even on a translation miss. With
 CU1 disabled, Coprocessor Unusable still takes priority.
+
+Protocol 36 advances both PI addresses after RDRAM-to-device DMA. Save
+format 23 and digest v10 preserve the PI buffer that supplies the tail of
+misaligned SRAM writes ([hardware ambiguity 46](HARDWARE-AMBIGUITY.md#46-what-a-pi-dma-leaves-in-its-address-registers)).
 
 ### Bridge
 

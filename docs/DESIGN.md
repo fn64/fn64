@@ -1962,7 +1962,10 @@ overwrites the state in place. It never saves or rebuilds a coroutine stack.
   COP0. Format 9 adds the COP2 latch. Format 10 has the whole 64-bit address where
   that is no sign-extended 32-bit one. Format 16 adds a pending RSP task's answer to a
   yield request and its FullSync. Format 17 adds how far a pending PI read has
-  got: its start, its end, its bus timing and the bytes landed.
+  got: its start, its end, its bus timing and the bytes landed. Format 23
+  records the 128-byte PI buffer because a later misaligned DMA can send its
+  remaining bytes to SRAM. Simulation digest v10 includes the buffer. The
+  pinned DeviceState v19 and v23 release formats omit it.
 - **A state belongs to one cache model.** Formats 14 and 15 have the lines of the
   exact data and instruction caches, and play saves without them. Each kind of
   session refuses the other's states.
@@ -4493,10 +4496,18 @@ batch counting loops.
   block loses its last two, four or six bytes, so RDRAM keeps a hole; if that
   block had fewer than eight bytes, the second loses as many. The request keeps
   the length the guest asked for. `PiDmaRequest::rdram_end` bounds what it can
-  touch, which can pass `dram_addr + len` by up to six bytes. At completion
-  `PI_CART_ADDR` moves by the bytes fetched and `PI_DRAM_ADDR` to the next
-  eight-byte boundary, so a length write alone continues the transfer. A raw
-  cartridge read lands block by block while `PI_STATUS` is busy (`PiBytes`). Its one
+  touch. A transfer into RDRAM can pass `dram_addr + len` by up to six bytes.
+  In the reverse direction `PiRead` fetches aligned eight-byte words for
+  each block of up to 128 bytes, ending a block at the RDRAM page boundary.
+  The length alone determines the word count. A misaligned send starts
+  partway into the first word and can reach bytes left in the PI buffer by
+  the previous DMA. An odd SRAM write sends the final halfword in full.
+  Both directions advance `PI_CART_ADDR` by the bus byte count at completion.
+  `PI_DRAM_ADDR` ends on the boundary following the last word accessed, so
+  a length write alone continues the transfer. The runtime and boot capture
+  share these rules from the MIT
+  [RDRAM-to-SRAM hardware tests](https://github.com/thelemmy/nemu64-test/blob/6bc158b7430cedd447aae4410504ff34dc541a4e/src/tests/cart_memory/dma.rs#L487-L508).
+  A raw cartridge read lands block by block while `PI_STATUS` is busy (`PiBytes`). Its one
   scheduled event moves from block to block, so slices and waits end there too,
   and the last block completes the transfer. `PiBytesCommitted` is recorded once,
   with that block. Entry 60 of `docs/HARDWARE-AMBIGUITY.md` has the times. Sources:

@@ -736,13 +736,16 @@ impl PiDmaRequest {
         }
     }
 
-    /// One past the RDRAM this transfer can touch. A device-to-RDRAM transfer
-    /// that leaves a hole can end a few bytes past `dram_addr + len`.
+    /// Bound both the request and any extra bytes touched by aligned RDRAM
+    /// reads or a device-to-RDRAM transfer that leaves a hole.
     pub fn rdram_end(&self) -> Option<u32> {
         let end = self.dram_addr.offset().checked_add(self.len)?;
         end.checked_add(8)?;
         match self.direction {
-            DmaDirection::FromRdram => Some(end),
+            DmaDirection::FromRdram => {
+                let read = crate::pi_blocks::PiRead::new(self.dram_addr.offset(), self.len);
+                Some(end.max(read.dram_end()))
+            }
             DmaDirection::ToRdram => {
                 let blocks = crate::pi_blocks::PiBlocks::new(self.dram_addr.offset(), self.len);
                 Some(blocks.written_end().map_or(end, |written| written.max(end)))
@@ -1696,6 +1699,7 @@ pub struct PiCartWrite {
 pub struct DeviceEvidenceSnapshot {
     pub guest: DeviceSnapshot,
     pub pi_timing_policy: Vec<u8>,
+    pub pi_buffer: crate::pi_blocks::PiBuffer,
     pub cart_write: Option<PiCartWrite>,
     pub pending_pi: Option<PendingPiSnapshot>,
     pub current_ai: Option<PendingAiSnapshot>,

@@ -56,7 +56,8 @@ use std::collections::HashMap;
 /// Version 20 adds pending early DPC target-run publications to the device fabric.
 /// Version 21 distinguishes raw BREAK and direct SI word transactions.
 /// Version 22 records Rumble identification and paused AI progress.
-pub const FORMAT_VERSION: u32 = 22;
+/// Version 23 retains the PI transfer buffer for misaligned writes to SRAM.
+pub const FORMAT_VERSION: u32 = 23;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
@@ -594,8 +595,8 @@ pub fn capture() -> Result<Vec<u8>, SaveStateError> {
     Ok(bytes)
 }
 
-/// Extension-aware session capture. Captures both the machine bytes (format
-/// version 22) and, when a WASM extension is armed, its deterministic 340-byte
+/// Extension-aware session capture. Captures both the machine bytes and,
+/// when a WASM extension is armed, its deterministic 340-byte
 /// [`crate::extension::ExtensionCheckpoint`].
 pub fn capture_with_extension(
 ) -> Result<(Vec<u8>, Option<crate::extension::ExtensionCheckpoint>), SaveStateError> {
@@ -942,7 +943,7 @@ mod tests {
     /// The versions since shapes are pinned, with the first bytes of the SHA-256
     /// of each. Append to it: an entry that changes is a version with two
     /// encodings.
-    const SHAPES: [(u32, &str); 10] = [
+    const SHAPES: [(u32, &str); 11] = [
         (13, "04eefa8e3c4d748e80fd36ef2a25b448"),
         (14, "9b472917790bd23bafceb9e2a2d97237"),
         (15, "b3b32e1e1cbb99a4fd4c68b4687f9d19"),
@@ -953,6 +954,7 @@ mod tests {
         (20, "13e52f3a7c443490d774dca091a33f4f"),
         (21, "f7ba80cc7f244716f14b0458f47f6278"),
         (22, "2d83e0b9469a5ff350320aaf163ea84a"),
+        (23, "3e5ec22b70584d1aa1f2ba27fa118a51"),
     ];
 
     #[test]

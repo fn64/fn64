@@ -1,4 +1,4 @@
-//! Where a device-to-RDRAM PI DMA puts its bytes.
+//! How PI DMA blocks use the shared transfer buffer in each direction.
 //!
 //! The PI fetches at most 128 bytes at a time into a buffer, whole halfwords
 //! from the cartridge bus, and writes each block to RDRAM. The first block
@@ -16,6 +16,75 @@ use crate::rom::{DmaMemory, DmaWriterChannel};
 
 const BUFFER: u32 = 128;
 const RDRAM_PAGE: u32 = 0x800;
+pub type PiBuffer = [u8; BUFFER as usize];
+
+/// Address latches from which a length-only PI DMA continues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PiAddresses {
+    pub cart: u32,
+    pub dram: u32,
+}
+
+impl PiAddresses {
+    fn after(cart: u32, transferred: u32, dram_end: u32) -> Self {
+        Self {
+            cart: (cart & !1).wrapping_add(transferred),
+            dram: dram_end & 0x00ff_fffe,
+        }
+    }
+}
+
+/// PI_RD_LEN counts aligned RDRAM words from the block length alone.
+/// A misaligned source can therefore send bytes left by an earlier DMA.
+/// Hardware measurements: MIT nemu64-test 6bc158b7, cart_memory/dma.rs.
+pub struct PiRead {
+    dram: u32,
+    len: u32,
+}
+
+impl PiRead {
+    pub fn new(dram: u32, len: u32) -> Self {
+        Self { dram: dram & !1, len }
+    }
+
+    pub fn sent(&self) -> u32 {
+        self.len.next_multiple_of(2)
+    }
+
+    pub fn addresses(&self, cart: u32) -> PiAddresses {
+        PiAddresses::after(cart, self.sent(), self.dram_end())
+    }
+
+    pub fn dram_end(&self) -> u32 {
+        // Full buffers preserve the starting skew. A page cut clears it.
+        if self.len > RDRAM_PAGE - self.dram % RDRAM_PAGE {
+            (self.dram + self.len).next_multiple_of(8)
+        } else {
+            (self.dram & !7) + self.len.next_multiple_of(8)
+        }
+    }
+
+    pub fn read<M: DmaMemory + ?Sized>(&self, rdram: &M, buffer: &mut PiBuffer) -> Vec<u8> {
+        let base = self.dram & !7;
+        let words = rdram.dma_read_bytes_flat(base as usize, (self.dram_end() - base) as usize);
+        let mut sent = Vec::with_capacity(self.sent() as usize);
+        let mut dram = self.dram;
+        let end = dram + self.len;
+        while dram < end {
+            let len = (end - dram).min(BUFFER).min(RDRAM_PAGE - dram % RDRAM_PAGE);
+            let offset = ((dram & !7) - base) as usize;
+            let fetched = len.next_multiple_of(8) as usize;
+            buffer[..fetched].copy_from_slice(&words[offset..offset + fetched]);
+            let start = (dram & 7) as usize;
+            let count = len.next_multiple_of(2) as usize;
+            let first = count.min(buffer.len() - start);
+            sent.extend_from_slice(&buffer[start..start + first]);
+            sent.extend_from_slice(&buffer[..count - first]);
+            dram += len;
+        }
+        sent
+    }
+}
 
 /// A contiguous copy out of the fetched bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +169,18 @@ impl PiBlocks {
         self.write_from(rdram, 0, fetched);
     }
 
+    /// Each landed block replaces just the bytes it fetched. A shorter
+    /// following block leaves the rest available to a later PI_RD_LEN.
+    pub fn retain(&self, buffer: &mut PiBuffer, start: u32, fetched: &[u8]) {
+        assert!(fetched.len() <= (self.fetched - start) as usize);
+        let mut offset = 0;
+        while offset < fetched.len() {
+            let end = (self.block_end(start + offset as u32) - start) as usize;
+            buffer[..end - offset].copy_from_slice(&fetched[offset..end]);
+            offset = end;
+        }
+    }
+
     /// Bytes fetched by the end of the block that starts after `fetched` bytes,
     /// which must be zero or the end of another block.
     pub fn block_end(&self, fetched: u32) -> u32 {
@@ -134,6 +215,10 @@ impl PiBlocks {
     /// Bytes read from the device, and how far `PI_CART_ADDR` moves.
     pub const fn fetched(&self) -> u32 {
         self.fetched
+    }
+
+    pub fn addresses(&self, cart: u32) -> PiAddresses {
+        PiAddresses::after(cart, self.fetched, self.dram_end)
     }
 
     /// `PI_DRAM_ADDR` after the transfer.
