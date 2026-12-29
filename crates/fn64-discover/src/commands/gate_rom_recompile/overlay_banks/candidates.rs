@@ -8,9 +8,9 @@
 //! not inflate build time.
 
 use super::{
-    ambiguous, block_extent, code_images_of, code_runs_of, exclusion, extent, merged_extents,
-    overlaps, pages, words, LostWords, OverlayExclusion, OverlayImage, OverlayPlan,
-    MAX_IMAGE_PAGES, MAX_OVERLAY_WORDS, PAGE_BYTES,
+    ambiguous, block_extent, code_images_of, code_runs_of, exclusion, extent, overlaps, pages,
+    words, LostWords, OverlayExclusion, OverlayImage, OverlayPlan, MAX_IMAGE_PAGES,
+    MAX_OVERLAY_WORDS, PAGE_BYTES,
 };
 use crate::commands::gate_rom_recompile::PhysicalBank;
 use fn64_cpu_runtime::{decode, CodeOrigin, DirectMappedSpan, GuestPc, Instruction, ObservedPlanV1};
@@ -428,7 +428,6 @@ impl OverlayPlan {
         );
 
         self.unproven.left_out.extend(initial_left_out);
-        let resident_code = merged_extents(&self.resident.blocks);
         // Bank 0 holds both proven resident blocks and resident gaps; cut
         // candidates around their union so no candidate ever collides with
         // bank 0 in BlockProgram virtual resolution.
@@ -532,7 +531,6 @@ impl OverlayPlan {
                     &candidate.bank,
                     run.start,
                     &candidate.words[from..to],
-                    &resident_code,
                     &cut_around,
                     candidate.origin,
                     &mut self.unproven.lost,
@@ -1035,7 +1033,6 @@ mod tests {
                     words: page.clone(),
                 }],
             },
-            code_follows: false,
             origin: CodeOrigin::ProvenOverlay,
         });
         let receipt = make_receipt(
@@ -1346,7 +1343,7 @@ mod tests {
         let rom = make_rom();
         let boot = make_boot();
         let resident = make_resident();
-        let resident_extents = merged_extents(&resident.blocks);
+        let resident_extents = super::super::merged_extents(&resident.blocks);
 
         // Deterministic PRNG covering varying addresses, overlapping banks, and caps.
         let mut seed = 0x51a7_9921_u64;

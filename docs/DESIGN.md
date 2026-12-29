@@ -3140,7 +3140,7 @@ window only if an interrupt or held switch becomes deliverable.
 
 The oracle's synthetic Status write ends a dynamic block. A preceding
 load interlock then spends one unit of the remaining allowance before
-the next block. A resident turn can reach the same limit one instruction
+the next block. A legacy dense turn can reach the same limit one instruction
 later, splitting a load from its consumer. The missing stall at that
 split explains the single-cycle difference even when no timer is written.
 The test fixture crate emits both resident and fixed-turn code at build
@@ -3926,18 +3926,25 @@ instantiates it with `Rdram`, so it has no test for the mode on an access.
 The dynamic lane and the AOT bank runners (dense and sparse) charge the model
 identically for the same block. `tests/cpi_parity.rs`
 runs one block through all three and requires the same Count. The dynamic
-lane precomputes each admitted block's stall prefix. An AOT runner turn runs
-straight from its entry to its first control transfer, so its arms add the
-same constants and its exit charges the I-cache lines of
+lane precomputes each admitted block's stall prefix. AOT arms add the same
+constants and the turn exit charges the I-cache lines of
 `[entry, entry + 4 * executed)`; it takes the physical address as
 `entry & 0x1FFF_FFFF`, which is exact for KSEG0 code. An interior Count read
 sees earlier blocks and the bus charges so far in its own block. Both count an
 instruction that faults, as the dynamic lane's attempted count does. The
-lanes still differ by a few cycles where only one of them splits a straight
-run: the dynamic lane at 64 instructions or a 4 KiB page, AOT at a shard or
-span end. The interlock across the split is the one that goes uncharged. A
-long AOT turn also checks its budget only against retired instructions, as
-a dynamic block does within its at most 64. A `CACHE` on the instruction cache
+legacy dense emitter can split a straight run at a shard or span end and
+lose the interlock across that split.
+
+Live field builds use `TurnBlock` for resident code, gaps and overlays.
+The planner joins adjacent resident packs before computing dynamic block
+ends. A turn that needs unavailable words goes to the dynamic lane in full.
+The entry bank's `with_dynamic_turns` contract makes that lane stop at the
+same withheld entry as a dynamic-only boot. Other resident words cannot
+split a fallback block. Ordinary static catalogs retain their entry stops.
+See [native turns](FAST-LOOP.md) and the two-lane tests in
+`fn64-cpu-runtime/tests/native_turns.rs`.
+
+A `CACHE` on the instruction cache
 sees and changes the tags in the middle of a turn, so the turn fetches the lines
 up to that instruction first (`TurnFetch::fetch_ahead`). Its exit charges those
 fetches and does not repeat them. The whole-function

@@ -201,8 +201,12 @@ runs in the dynamic runtime.
 when a turn ends, so a load and its use must share a turn in both or in neither.
 `fn64_cpu_runtime_codegen::TurnBlock` applies the dynamic lane's rules: a block
 ends after 64 instructions, at a 4 KiB page, after a transfer pair or a system
-instruction, and before proven resident code. A runner compares every word with
-live memory before the turn starts. A mismatch sends the whole turn to the
+instruction. Contiguous resident packs share one layout, so a pack cut
+between a store and a load cannot drop the interlock. A live driver marks its
+entry bank with `CodeBank::with_dynamic_turns`. When execution falls back to
+the dynamic lane, its only static stop is the withheld boot entry, just as in
+a dynamic-only session. A runner compares every word with live memory before
+the turn starts. A mismatch sends the whole turn to the
 dynamic lane. After each load or store, the runner rechecks the remaining words
 if a write could have reached them. A device callback always triggers this
 comparison. If a word changed, execution resumes at the first unretired
@@ -273,8 +277,7 @@ A possible later step, not built, is to let an active image override resident
 code and fall back to the resident bank when no image matches. It would recover
 `under_resident_code`. It needs a resolver that consults generations before the
 resident bank, and images that reproduce the dynamic build's turns at those
-addresses: a run of words equal to the resident ones is one native turn there,
-and every other word ends a block.
+addresses even when only part of a block has been replaced.
 
 Two images that live memory could match at once are never both compiled. An
 overlay that is TLB-mapped or lies under the IPL3 RSP writeback is left out. So
@@ -316,8 +319,8 @@ program replaces the one `--sample-wait-pc` configured.
 ### Experimental C fixed turns
 
 Pass `--overlays native --shard-backend c` to `build-aot-probe` on a Block-clock
-host to compile both proven resident shards and fixed turns in gaps, overlay
-images and boot captures. Rust remains the default. Use the K10 instructions
+host to compile fixed turns in proven resident code, gaps, overlay images and
+boot captures. Rust remains the default. Use the K10 instructions
 above and a fresh private output path for each build. This experiment requires
 Clang on PATH and rejects `--driver-cache`. The session refuses generated
 programs with `--exact-cache` before dispatch. Exact caches require the
@@ -326,9 +329,7 @@ stepper (`fn64-session/src/start.rs`).
 The C99 emitter follows this repository's `TurnBlock`, dense `emit/mod.rs`,
 `ops.rs` and `semantic/mod.rs`. Shard cuts, lookahead and turn boundaries
 follow the Rust emitters. Fixed entries check the full turn before starting
-and recheck the suffix after writes. Resident entries compare live words
-before retiring them. If a pure run differs, the checked path locates the
-first changed word and retires the preceding instructions.
+and recheck the suffix after writes.
 
 The generated loop in `turns/hot.h` borrows GPRs 1 through 31, the installed
 RDRAM slice and clock cells synchronously. Its direct accesses follow
@@ -357,7 +358,7 @@ runs inside the adapter.
 For `CACHE`, the checked path passes the current turn's start to
 `semantic/mod.rs`. The fetch includes the instruction at the current PC
 or, in a delay slot, the word after the branch. Fixed turns refuse a
-branch with `CACHE` in its slot. Resident turns execute that pair.
+branch with `CACHE` in its slot, leaving the pair to the dynamic lane.
 The raw tests invalidate the line containing the last word in both cases
 and check the final tags and stall charges. They also catch an observer
 panic across the generated C frame, built with `-funwind-tables`.

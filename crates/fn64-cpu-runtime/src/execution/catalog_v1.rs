@@ -294,6 +294,15 @@ impl CatalogBlockProgramV1 {
         self.entry
     }
 
+    /// Live field programs preserve the control's block boundaries, including
+    /// when a compiled entry refuses the current instruction stream.
+    pub fn uses_dynamic_turns(&self) -> bool {
+        self.program
+            .code()
+            .bank(self.entry.bank)
+            .is_some_and(CodeBank::uses_dynamic_turns)
+    }
+
     pub const fn budget(&self) -> InstructionBudget {
         self.budget
     }

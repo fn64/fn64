@@ -17,7 +17,7 @@ pub fn code_bank_0() -> CodeBank {
         let end = start + word_len as usize;
         CodeSpan::new(id, GuestPc::new(va), WORDS_0[start..end].to_vec()).unwrap()
     }).collect();
-    CodeBank::from_spans(id, spans).unwrap()
+    CodeBank::from_spans(id, spans).unwrap().with_dynamic_turns()
 }
 
 const SHARDS_0: &[(u32, u32, ShardRunner)] = &[
@@ -60,7 +60,7 @@ pub fn code_bank_1() -> CodeBank {
         let end = start + word_len as usize;
         CodeSpan::new(id, GuestPc::new(va), WORDS_1[start..end].to_vec()).unwrap()
     }).collect();
-    CodeBank::from_spans(id, spans).unwrap()
+    CodeBank::from_spans(id, spans).unwrap().with_dynamic_turns()
 }
 
 const SHARDS_1: &[(u32, u32, ShardRunner)] = &[
@@ -90,7 +90,7 @@ pub fn register_run_rom_bank_1(program: &mut BlockProgram, code: CodeBank) -> Re
 
 
 fn stage_overlays() {
-    const ARTIFACT: fn64_cpu_runtime::ProgramArtifactIdentity = fn64_cpu_runtime::ProgramArtifactIdentity::new([58, 100, 115, 186, 207, 241, 118, 13, 214, 68, 31, 159, 146, 154, 195, 172, 22, 82, 247, 2, 102, 219, 8, 19, 58, 49, 53, 57, 153, 94, 200, 79]);
+    const ARTIFACT: fn64_cpu_runtime::ProgramArtifactIdentity = fn64_cpu_runtime::ProgramArtifactIdentity::new([22, 182, 8, 1, 240, 153, 53, 14, 188, 125, 214, 13, 16, 252, 62, 117, 51, 237, 165, 248, 145, 100, 189, 51, 120, 15, 41, 52, 65, 16, 17, 66]);
     fn64_abi::recompiled::stage_generated_overlays_v1(fn64_abi::recompiled::GeneratedOverlaysV1 {
         resident: fn64_abi::recompiled::GeneratedBankV1 { code: code_bank_0(), runner: run_rom_bank_0, artifact: ARTIFACT, origin: fn64_cpu_runtime::CodeOrigin::ProvenResident },
         images: vec![
@@ -109,7 +109,7 @@ fn program() -> fn64_shell_play::GeneratedProgram {
         rom_digest: [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
         code: code_bank_0(),
         runner: run_rom_bank_0,
-        artifact: fn64_cpu_runtime::ProgramArtifactIdentity::new([58, 100, 115, 186, 207, 241, 118, 13, 214, 68, 31, 159, 146, 154, 195, 172, 22, 82, 247, 2, 102, 219, 8, 19, 58, 49, 53, 57, 153, 94, 200, 79]),
+        artifact: fn64_cpu_runtime::ProgramArtifactIdentity::new([22, 182, 8, 1, 240, 153, 53, 14, 188, 125, 214, 13, 16, 252, 62, 117, 51, 237, 165, 248, 145, 100, 189, 51, 120, 15, 41, 52, 65, 16, 17, 66]),
     }
 }
 

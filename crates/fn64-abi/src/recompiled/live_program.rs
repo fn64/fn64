@@ -2700,6 +2700,11 @@ impl CanonicalLiveBlockProgramV1 {
     /// Whether a dynamic block running from `source_bank` ends before `pc`.
     #[cfg(feature = "dynamic-mapped-runtime")]
     pub(super) fn ends_dynamic_block(&self, source_bank: BankId, pc: GuestPc) -> bool {
+        if self.install.program.uses_dynamic_turns() {
+            // K10's dynamic control installs only its withheld entry. Stopping
+            // before every compiled word here loses interlocks on fallback.
+            return pc == self.install.entry().pc;
+        }
         let resolved = self.probe_transfer(source_bank, pc);
         match (&self.install.overlays, &self.generations) {
             (Some(overlays), Some(generations)) => {

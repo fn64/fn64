@@ -4,7 +4,7 @@
 //! they refuse. Each turn must retire the same instructions, book the same
 //! stall, leave through the same exit and leave the same registers and memory.
 //!
-//! Resident code has another form, whose turns run on to the next transfer
+//! The legacy dense resident form runs on to the next transfer
 //! (#1122). `support/resident_turns_harness.rs` says how those are compared, and
 //! lists the differences that are known.
 
@@ -31,10 +31,10 @@ const HARNESS: &str = concat!(
 /// How native code stands in for the dynamic lane.
 #[derive(Clone, Copy, PartialEq)]
 enum Form {
-    /// Overlay images and gaps: every turn is one dynamic block, or is refused.
+    /// Live field builds: every turn is one dynamic block, or is refused.
     Fixed,
     FixedC,
-    /// Proven resident code: a turn runs on to the next transfer.
+    /// Legacy dense form: a turn runs on to the next transfer.
     Resident,
     ResidentC,
 }
@@ -744,6 +744,21 @@ fn a_turn_is_never_split_between_the_lanes() {
     let (programs, cases) = scenarios();
     let main = format!("    run_cases({cases});");
     harness("fn64_native_turns", Form::Fixed, &programs, 128, &main);
+}
+
+#[test]
+fn a_resident_store_and_load_share_their_interlock_across_a_shard_target() {
+    // The two-word shard target falls between the store and the load.
+    let words = [NOP, 0xafa0_0004, LW_T0, ADDU_T1, JR_RA, NOP];
+    let program = Program::new("store_load", 0x8000_0500, &words, 0..words.len());
+    let check = format!(
+        "run_cases(&[Case {{ program: 0, name: \"store/load across cut\", entry: {}, instructions: 6,
+            patches: &[], later: &[], status: {CU1}, stall: {}, t1: 14, native_turns: 1,
+            first_budget: None, backed: STORAGE }}]);",
+        program.code_va,
+        LINE_MISS + DATA_MISS + 2
+    );
+    harness("fn64_store_load", Form::Fixed, &[program], 2, &check);
 }
 
 /// A scenario for the resident form: code from 0x80002000 on, and `t1` after it.

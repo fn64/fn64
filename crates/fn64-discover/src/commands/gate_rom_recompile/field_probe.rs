@@ -772,7 +772,7 @@ fn render_field_driver(
     dirty: &str,
 ) -> String {
     let preset = args.profile.name();
-    let mut source = render_bank_dispatchers(units, shards, banks);
+    let mut source = render_bank_dispatchers(super::ExecutionImage::Live, units, shards, banks);
     let overlays = 1..banks.len();
     let native = args.overlays == OverlayPolicy::Native;
     if args.host == Host::Probe {
@@ -867,7 +867,7 @@ fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Re
     };
     let clock = fn64_runtime::TimingRevision::PLAY;
     let tables = if args.turn_check {
-        render_bank_tables(banks, &plan.bank_extents(), native)
+        render_bank_tables(banks, &plan.bank_extents())
     } else {
         String::new()
     };
@@ -930,22 +930,15 @@ fn main() {{
     source
 }
 
-/// Hand the words and shards of every bank to the turn check (#1122). An overlay
-/// has turns of fixed length only, the resident bank has them in its gaps.
+/// Hand the words and fixed turns of every bank to the turn check (#1122).
 fn render_bank_tables(
     banks: &[MaterializedPackedBank],
     proven: &[std::ops::Range<u32>],
-    native: bool,
 ) -> String {
     let tables = banks.iter().zip(proven).enumerate().map(|(index, (bank, proven))| {
         let id = bank.bank_id;
-        let fixed = match index {
-            0 if native => "GAPS.to_vec()",
-            0 => "vec![]",
-            _ => "vec![0..u32::MAX]",
-        };
         format!(
-            "fn64_k10_probe::turn_check::BankTable {{ id: {id:#018X}, words: WORDS_{index}, spans: SPANS_{index}, shards: SHARDS_{index}.iter().map(|shard| (shard.0, shard.1)).collect(), proven: {proven:#010X?}, fixed: {fixed} }}"
+            "fn64_k10_probe::turn_check::BankTable {{ id: {id:#018X}, words: WORDS_{index}, spans: SPANS_{index}, shards: SHARDS_{index}.iter().map(|shard| (shard.0, shard.1)).collect(), proven: {proven:#010X?}, fixed: vec![0..u32::MAX] }}"
         )
     });
     let tables: Vec<_> = tables.collect();
@@ -1532,7 +1525,6 @@ mod tests {
         let mut plan = OverlayPlan::resident_only(&resident);
         plan.images.push(overlay_banks::OverlayImage {
             bank: overlay.clone(),
-            code_follows: false,
             origin: fn64_cpu_runtime::CodeOrigin::BootCapture,
         });
         let args = Args::parse_from([

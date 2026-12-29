@@ -42,7 +42,6 @@ mod overlay_banks;
 pub(super) mod field_probe;
 mod unsupported_summary;
 
-use super::build_aot_probe::ShardBackend;
 use build_profile::{BuildProfile, CompilerFlags};
 use unsupported_summary::{
     summarize_blocking_unsupported, UnsupportedDestinationReasonsSummaryV1,
@@ -2039,7 +2038,6 @@ fn plan_bank_shards_with_guarded_exits(
         bank_index,
         MAX_SHARD_WORDS,
         ExecutionImage::Probe,
-        ShardBackend::Rust,
         guarded_unmapped_targets,
     )
 }
@@ -2084,17 +2082,7 @@ fn emit_bank_shards(
     max_shard_words: usize,
     image: ExecutionImage,
 ) -> Result<Vec<BankShard>, String> {
-    emit_bank_shards_with_backend(bank, bank_index, max_shard_words, image, ShardBackend::Rust)
-}
-
-fn emit_bank_shards_with_backend(
-    bank: &MaterializedPackedBank,
-    bank_index: usize,
-    max_shard_words: usize,
-    image: ExecutionImage,
-    backend: ShardBackend,
-) -> Result<Vec<BankShard>, String> {
-    emit_bank_shards_with_guarded_exits(bank, bank_index, max_shard_words, image, backend, &[])
+    emit_bank_shards_with_guarded_exits(bank, bank_index, max_shard_words, image, &[])
 }
 
 fn emit_bank_shards_with_guarded_exits(
@@ -2102,7 +2090,6 @@ fn emit_bank_shards_with_guarded_exits(
     bank_index: usize,
     max_shard_words: usize,
     image: ExecutionImage,
-    backend: ShardBackend,
     guarded_unmapped_targets: &[u32],
 ) -> Result<Vec<BankShard>, String> {
     assert!(
@@ -2182,42 +2169,24 @@ fn emit_bank_shards_with_guarded_exits(
                 delay_lookahead,
                 verify_live_words: image == ExecutionImage::Live,
             };
-            let (source, c_wrapper) = match backend {
-                ShardBackend::C => {
-                    if !guarded_unmapped_targets.is_empty() {
-                        return Err(
-                            "C shard backend does not support guarded unmapped exits".to_owned()
-                        );
-                    }
-                    let c = fn64_cpu_runtime_codegen::turns::c::resident(
-                        input,
-                        preceding_word_has_delay_slot,
-                        image.link_calls(),
-                    )?;
-                    (c.source, Some(c.descriptor))
-                }
-                ShardBackend::Rust => {
-                    let source = emit_dense_bank_shard_runner_function_with_guarded_exits(
-                        input,
-                        preceding_word_has_delay_slot,
-                        image.link_calls(),
-                        guarded_unmapped_targets,
-                    )
-                    .map_err(|error| {
-                        format!(
-                            "bank {} shard {shard_index} at {shard_start:#010X}: {error:?}",
-                            bank.bank
-                        )
-                    })?;
-                    (source, None)
-                }
-            };
+            let source = emit_dense_bank_shard_runner_function_with_guarded_exits(
+                input,
+                preceding_word_has_delay_slot,
+                image.link_calls(),
+                guarded_unmapped_targets,
+            )
+            .map_err(|error| {
+                format!(
+                    "bank {} shard {shard_index} at {shard_start:#010X}: {error:?}",
+                    bank.bank
+                )
+            })?;
             shards.push(BankShard {
                 bank_index,
                 shard_index,
                 start_va: shard_start,
                 end_va: shard_start + shard_len as u32 * 4,
-                c_wrapper,
+                c_wrapper: None,
                 source,
             });
             offset += shard_len;
@@ -2324,6 +2293,7 @@ fn render_shard_source(unit: &CompileUnit, shards: &[BankShard]) -> String {
 /// that one `BankId` and re-dispatches by range -- no `ResolveTransfer` or
 /// per-shard synthetic `BankId` is needed for shards of the *same* bank.
 fn render_bank_dispatchers(
+    image: ExecutionImage,
     units: &[CompileUnit],
     shards: &[BankShard],
     banks: &[MaterializedPackedBank],
@@ -2394,9 +2364,13 @@ fn render_bank_dispatchers(
                 .checked_add(word_len)
                 .expect("bank word offset exceeds u32");
         }
+        let turns = match image {
+            ExecutionImage::Live => ".with_dynamic_turns()",
+            ExecutionImage::Probe => "",
+        };
         writeln!(
             source,
-            "];\n\npub fn code_bank_{bank_index}() -> CodeBank {{\n    let id = BankId::new({:#018X});\n    let spans = SPANS_{bank_index}.iter().map(|&(va, word_offset, word_len)| {{\n        let start = word_offset as usize;\n        let end = start + word_len as usize;\n        CodeSpan::new(id, GuestPc::new(va), WORDS_{bank_index}[start..end].to_vec()).unwrap()\n    }}).collect();\n    CodeBank::from_spans(id, spans).unwrap()\n}}\n",
+            "];\n\npub fn code_bank_{bank_index}() -> CodeBank {{\n    let id = BankId::new({:#018X});\n    let spans = SPANS_{bank_index}.iter().map(|&(va, word_offset, word_len)| {{\n        let start = word_offset as usize;\n        let end = start + word_len as usize;\n        CodeSpan::new(id, GuestPc::new(va), WORDS_{bank_index}[start..end].to_vec()).unwrap()\n    }}).collect();\n    CodeBank::from_spans(id, spans).unwrap(){turns}\n}}\n",
             bank.bank_id
         )
         .expect("writing generated CodeBank constructor");
@@ -2496,7 +2470,7 @@ fn render_driver_source(
     shards: &[BankShard],
     banks: &[MaterializedPackedBank],
 ) -> String {
-    let mut source = render_bank_dispatchers(units, shards, banks);
+    let mut source = render_bank_dispatchers(ExecutionImage::Probe, units, shards, banks);
     source.push_str(
         "fn probe(program: &BlockProgram, bank: BankId, pc: u32) -> BlockRun {\n    let mut storage = vec![0u8; 8 * 1024 * 1024];\n    let mut mem = Rdram::new(&mut storage);\n    let mut ctx = RecompContext::new();\n    // A fresh context zeroes every TLB entry, which makes all 32 share\n    // entry_hi = 0 and therefore match any address -- the VR4300 calls that\n    // undefined, and the runtime correctly traps it. Give each entry a\n    // distinct VPN so an arbitrary-PC probe faults on the guest code's own\n    // behavior instead of on unconfigured probe state.\n    ctx.initialize_invalid_tlb_entries();\n    ctx.set_r(29, 0x8070_0000);\n    let mut key = ExecutionKey::new(bank, GuestPc::new(pc));\n    let mut remaining = 4096u32;\n    let mut total_instructions = 0u32;\n    loop {\n        let budget = InstructionBudget::new(remaining).unwrap();\n        let run = program.run(key, budget, &mut ctx, &mut mem);\n        total_instructions += run.instructions;\n        remaining = remaining.saturating_sub(run.instructions);\n        // Artificial shard splits return same-bank `BlockExit::Transfer`; keep\n        // stepping until the 4,096-instruction budget is exhausted or a real\n        // exit (host/external transfer, fault, or checkpoint) is reached.\n        match run.exit {\n            BlockExit::Transfer(next) if next.bank == bank && run.instructions > 0 => {\n                if remaining == 0 {\n                    return BlockRun::new(BlockExit::Checkpoint(next), total_instructions);\n                }\n                key = next;\n            }\n            exit => return BlockRun::new(exit, total_instructions),\n        }\n    }\n}\n\nfn main() {\n    let mut program = BlockProgram::new();\n",
     );

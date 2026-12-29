@@ -144,14 +144,34 @@ impl OverlayPlan {
         &self,
         backend: ShardBackend,
     ) -> Result<Vec<BankShard>, String> {
-        let mut shards = super::emit_bank_shards_with_backend(
-            &self.resident,
-            0,
-            MAX_SHARD_WORDS,
-            ExecutionImage::Live,
-            backend,
-        )?;
+        let mut shards = Vec::new();
         let proven = extent(&self.resident);
+        // A pack cut can separate a load from its consumer. Only a hole in
+        // the compiled words prevents planning the entire dynamic block.
+        let runs = self
+            .resident
+            .blocks
+            .chunk_by(|a, b| block_extent(a).end == b.start_va);
+        for run in runs {
+            let words: Vec<_> = run
+                .iter()
+                .flat_map(|block| block.words.iter().copied())
+                .collect();
+            let turns = TurnBlock {
+                start_va: run[0].start_va,
+                words: &words,
+                next_word: None,
+                code_follows: false,
+            };
+            shards.extend(emit_turns(
+                &self.resident,
+                proven.clone(),
+                0,
+                shards.len(),
+                &turns,
+                backend,
+            )?);
+        }
         for gap in &self.gaps {
             let own = block_extent(&gap.block);
             // Proven code is compiled for the extent it always had. A gap beyond
@@ -249,16 +269,12 @@ impl<'a> FromIterator<TurnBlock<'a>> for StagedWords {
 pub(super) struct ResidentGap {
     pub(super) block: MaterializedPackedBlock,
     next_word: u32,
-    /// A proven block starts behind it, rather than words left out.
-    code_follows: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct OverlayImage {
     /// Holds one block.
     pub(super) bank: MaterializedPackedBank,
-    /// Resident code starts behind it.
-    pub(super) code_follows: bool,
     pub(super) origin: CodeOrigin,
 }
 
@@ -268,7 +284,7 @@ impl ResidentGap {
             start_va: self.block.start_va,
             words: &self.block.words,
             next_word: Some(self.next_word),
-            code_follows: self.code_follows,
+            code_follows: false,
         }
     }
 }
@@ -282,7 +298,7 @@ impl OverlayImage {
             // If only the word behind the image changed, its digest would still
             // match and the runtime would select the refusing image again.
             next_word: None,
-            code_follows: self.code_follows,
+            code_follows: false,
         }
     }
 }
@@ -480,7 +496,6 @@ fn resident_gaps(
         }) {
             gaps.push(ResidentGap {
                 next_word: words[run.end],
-                code_follows: run.end == len,
                 block: MaterializedPackedBlock {
                     start_va: gap.start + run.start as u32 * 4,
                     words: words[run].to_vec(),
@@ -523,7 +538,6 @@ fn called_gaps(
         let va = |index: usize| boot.va_start + index as u32 * 4;
         ResidentGap {
             next_word: words[run.end],
-            code_follows: (resident.clear.iter()).any(|block| block.start_va == va(run.end)),
             block: MaterializedPackedBlock {
                 start_va: va(run.start),
                 words: words[run].to_vec(),
@@ -695,14 +709,12 @@ fn code_runs(
 
 /// The images of one contiguous run of code words at `run_start`, cut around
 /// `cut_around` (proven resident code plus any resident gaps in bank 0) and
-/// tagged with `origin`. `code_follows` checks strictly `resident_code`.
-#[allow(clippy::too_many_arguments)]
+/// tagged with `origin`.
 fn code_images_of(
     rom: &NormalizedRom,
     bank_name: &str,
     run_start: u32,
     run_words: &[u32],
-    resident_code: &[Range<u32>],
     cut_around: &[Range<u32>],
     origin: CodeOrigin,
     lost: &mut LostWords,
@@ -720,12 +732,11 @@ fn code_images_of(
             lost.in_short_pieces += words.len();
             continue;
         }
-        let code_follows = resident_code.iter().any(|code| code.start == piece.end);
         let covered = TurnBlock {
             start_va: piece.start,
             words: &words,
             next_word: None,
-            code_follows,
+            code_follows: false,
         }
         .layout()
         .covered_words();
@@ -736,7 +747,6 @@ fn code_images_of(
         }
         words.truncate(covered);
         images.push(OverlayImage {
-            code_follows: code_follows && open == 0,
             origin,
             bank: MaterializedPackedBank {
                 bank: bank_name.to_owned(),
@@ -765,7 +775,6 @@ fn code_images(
         &mapping.bank,
         run.start,
         &words,
-        resident_code,
         resident_code,
         CodeOrigin::ProvenOverlay,
         lost,
@@ -828,6 +837,7 @@ pub(super) mod tests {
     const SLOT: u32 = 0x8000_0500;
     const ADDIU: u32 = 0x2402_0001;
     const JR_RA: u32 = 0x03e0_0008;
+    const LW_T0: u32 = 0x8fa8_0000;
     const BOOT_ROM: u32 = 0x1000;
     const OVERLAY_A_ROM: u32 = 0x2000;
     const OVERLAY_B_ROM: u32 = 0x3000;
@@ -936,6 +946,38 @@ pub(super) mod tests {
 
     pub(in super::super) fn plan_with_two_images() -> OverlayPlan {
         shared_slot(&[0x2402_000b, JR_RA, 0]).plan()
+    }
+
+    #[test]
+    fn resident_turns_ignore_pack_cuts_but_stop_at_dynamic_boundaries() {
+        // The store and load share an interlock even across a pack cut.
+        // The Status write ends the turn before a second load.
+        let words = [0xafa0_0004, LW_T0, 0x4080_6000, LW_T0, JR_RA, 0];
+        let whole = bank("boot", &[(ENTRY, &words)]);
+        let expected = TurnBlock {
+            start_va: ENTRY,
+            words: &words,
+            next_word: None,
+            code_follows: false,
+        };
+        assert_eq!(expected.layout().turns(), [3, 2, 1, 3, 2, 0]);
+        for backend in [ShardBackend::Rust, ShardBackend::C] {
+            let reference = emit_turns(&whole, extent(&whole), 0, 0, &expected, backend).unwrap();
+            for cut in 1..words.len() {
+                let split = bank(
+                    "boot",
+                    &[
+                        (ENTRY, &words[..cut]),
+                        (ENTRY + cut as u32 * 4, &words[cut..]),
+                    ],
+                );
+                let plan = OverlayPlan::resident_only(&split);
+                let shards = plan.emit_with_backend(backend).unwrap();
+                assert_eq!(shards.len(), 1, "pack cut at {cut}");
+                assert_eq!(shards[0].source, reference[0].source, "pack cut at {cut}");
+                assert_eq!(shards[0].c_wrapper, reference[0].c_wrapper);
+            }
+        }
     }
 
     #[test]
@@ -1070,10 +1112,10 @@ pub(super) mod tests {
                 .map(|shard| (shard.start_va, shard.source.clone()))
                 .collect::<Vec<_>>()
         };
-        for (resident, expected) in [
-            (0..4, vec![4..240]),
-            (100..104, vec![0..100, 104..240]),
-            (236..240, vec![0..236]),
+        for (resident, expected, in_open_tails) in [
+            (0..4, vec![4..240], 0),
+            (100..104, vec![0..96, 104..240], 4),
+            (236..240, vec![0..232], 4),
         ] {
             let (fixture, overlay) = over_resident(std::slice::from_ref(&resident), &[]);
             let plan = fixture.plan();
@@ -1082,6 +1124,7 @@ pub(super) mod tests {
                 plan.lost,
                 LostWords {
                     under_resident_code: 4,
+                    in_open_tails,
                     ..LostWords::default()
                 }
             );
@@ -1102,7 +1145,6 @@ pub(super) mod tests {
 
     #[test]
     fn a_cut_never_severs_a_pair_or_a_load_from_its_use() {
-        const LW_T0: u32 = 0x8fa8_0000;
         const ADDU_T1: u32 = 0x0108_4821;
         // A branch right before the cut: the dynamic lane reads its delay slot
         // at the resident address, so the run up to it is not native.
@@ -1116,19 +1158,17 @@ pub(super) mod tests {
         let (fixture, _) = over_resident(&[100..104], &[(98, JR_RA), (99, LW_T0)]);
         let plan = fixture.plan();
         assert_eq!(pieces(&plan), [0..100, 104..240]);
-        assert_eq!((turn_end(&plan, 98), turn_end(&plan, 99)), (100, 100));
+        assert_eq!((turn_end(&plan, 98), turn_end(&plan, 99)), (100, 99));
         let (fixture, _) = over_resident(&[96..99], &[(98, JR_RA), (99, LW_T0)]);
         let plan = fixture.plan();
         assert_eq!(pieces(&plan), [0..96, 99..240]);
         assert_eq!(turn_end(&plan, 99), 104);
 
-        // A load whose use is the first resident word. The dynamic lane ends a
-        // block before resident code too, so the turn may end there.
+        // The load and its first resident consumer must run together dynamically.
         let (fixture, _) = over_resident(&[100..104], &[(99, LW_T0), (100, ADDU_T1)]);
         let plan = fixture.plan();
-        assert_eq!(pieces(&plan), [0..100, 104..240]);
-        assert_eq!(turn_end(&plan, 96), 100);
-        assert!(plan.images[0].code_follows && !plan.images[1].code_follows);
+        assert_eq!(pieces(&plan), [0..96, 104..240]);
+        assert_eq!(plan.lost.in_open_tails, 4);
 
         // A load whose use is the first word behind the resident code.
         let (fixture, _) = over_resident(&[100..104], &[(103, LW_T0), (104, ADDU_T1)]);
@@ -1290,7 +1330,8 @@ pub(super) mod tests {
         };
         let plan = fixture.plan();
         assert_eq!(block_extent(&plan.gaps[0].block), ENTRY + 12..after);
-        assert!(plan.gaps[0].code_follows);
+        let gap = plan.gaps[0].turns().layout();
+        assert_eq!(gap.native_words(SHARD_TARGET_WORDS), 0);
         let banks = plan.banks();
         assert_eq!(banks.len(), 1);
         assert_eq!(banks[0].blocks.len(), 3);
@@ -1498,10 +1539,9 @@ pub(super) mod tests {
             plan.emit().unwrap();
             plan
         };
-        // Straight code ends its turn before the proven block.
+        // A straight turn that needs the next block stays dynamic.
         let plan = plan_of(&[ADDIU, ADDIU], 0x100);
-        assert!(plan.gaps[1].code_follows);
-        assert_eq!(plan.gaps[1].turns().layout().turns(), [2, 1]);
+        assert_eq!(plan.gaps[1].turns().layout().turns(), [0, 0]);
         // A branch takes its delay slot from there, here on the next page.
         let plan = plan_of(&[ADDIU, JR_RA], 0x2fe);
         assert_eq!(plan.gaps[1].next_word, ADDIU);

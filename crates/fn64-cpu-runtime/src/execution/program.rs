@@ -88,6 +88,7 @@ impl CodeSpan {
 pub struct CodeBank {
     id: BankId,
     spans: Vec<CodeSpan>,
+    dynamic_turns: bool,
 }
 
 /// Stable 256-bit identity of the executable artifact installed by a host.
@@ -582,7 +583,22 @@ impl CodeBank {
                 });
             }
         }
-        Ok(Self { id, spans })
+        Ok(Self {
+            id,
+            spans,
+            dynamic_turns: false,
+        })
+    }
+
+    /// Every native entry runs one complete dynamic block or declines before
+    /// retirement. The runner artifact must bind that choice.
+    pub fn with_dynamic_turns(mut self) -> Self {
+        self.dynamic_turns = true;
+        self
+    }
+
+    pub(super) fn uses_dynamic_turns(&self) -> bool {
+        self.dynamic_turns
     }
 
     pub const fn id(&self) -> BankId {

@@ -923,6 +923,30 @@ fn a_restore_brings_back_the_image_of_its_own_time() {
 }
 
 #[test]
+fn a_declined_resident_turn_keeps_the_dynamic_interlocks() {
+    let _reset = PublicSiRuntimeStateTestReset;
+    let mut staged = overlays();
+    staged.resident.code = staged.resident.code.with_dynamic_turns();
+    stage_generated_overlays_v1(staged);
+    let mut booted = boot_with(true).unwrap();
+    // Replace the first proven word. The refused turn must run the same
+    // store/load and load/use pairs as a region with no compiled entries.
+    let mut run = |pc: GuestPc| {
+        let words = [0xafa0_0004, 0x8fa8_0000, ADDU_T1, PROVEN_WORDS[3], 0];
+        for (i, word) in words.into_iter().enumerate() {
+            booted.store(pc.get() + i as u32 * 4, word);
+        }
+        booted.call(pc)
+    };
+    let dynamic = run(GuestPc::new(0x8000_9400));
+    assert_eq!((dynamic.t1, dynamic.instructions), (42, 6));
+    assert_eq!(dynamic.stall, LINE_MISS + DATA_MISS + 2);
+    assert_eq!(run(PROVEN_PC), dynamic);
+    assert_eq!(NATIVE_TURNS.get()[2], 0);
+    assert!(booted.live.ends_dynamic_block(INSTALL_BANK, INSTALL_PC));
+}
+
+#[test]
 fn overlays_do_not_shorten_dynamic_blocks_but_proven_code_does() {
     let _reset = PublicSiRuntimeStateTestReset;
     let mut booted = boot(Build::Native);
