@@ -147,6 +147,10 @@ impl VoiceEngine {
         self.mixer.set_peer_volume(peer_id, volume);
     }
 
+    pub fn reset_peer_jitter(&mut self, peer_id: u8) {
+        self.mixer.reset_peer_jitter(peer_id);
+    }
+
     pub fn peer_left(&mut self, peer_id: u8) {
         self.mixer.peer_left(peer_id);
     }

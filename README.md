@@ -503,6 +503,8 @@ Press **F10** when unbound or choose
 (or `--screenshot-dir`). Turning replay off discards the buffer.
 
 Capture samples the game viewport without menus at up to 320×240 and 15 fps.
+With the original aspect ratio, two-player Solo screen clips keep the wide
+or tall shape of the selected half.
 The bounded host buffer includes stereo output, with silence when unavailable.
 Saving requires `ffmpeg` on PATH with libx264 and AAC support. It writes a
 fast-start H.264 (yuv420p) MP4 in the background. Allow about 110 MB of

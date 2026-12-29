@@ -72,6 +72,12 @@ impl VoiceMixer {
         self.peers.entry(peer_id).or_default().volume = clamped;
     }
 
+    pub fn reset_peer_jitter(&mut self, peer_id: u8) {
+        if let Some(track) = self.peers.get_mut(&peer_id) {
+            track.jitter.reset();
+        }
+    }
+
     pub fn peer_left(&mut self, peer_id: u8) {
         self.peers.remove(&peer_id);
     }

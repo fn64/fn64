@@ -10,8 +10,8 @@
 
 use crate::present::{PresentError, PresentOutcome, Presenter};
 #[cfg(test)]
-use crate::video_config::{AntiAliasing, DisplayFilter};
-use crate::video_config::{FrameShape, ResolvedScale, VideoConfig};
+use crate::video_config::{AntiAliasing, DisplayFilter, FrameShape};
+use crate::video_config::{ResolvedScale, VideoConfig};
 pub use fn64_render_wgpu::PresentationViewport;
 use std::time::{Duration, Instant};
 
@@ -199,8 +199,23 @@ impl AutoScaleController {
 }
 
 /// Derive host composition bounds without consulting the VI sample extent.
+#[cfg(test)]
 pub fn presentation_viewport(surface_size: (u32, u32), shape: FrameShape) -> PresentationViewport {
     fn64_render_wgpu::presentation_viewport(surface_size, shape.presentation())
+}
+
+fn replay_viewport(
+    target_size: (u32, u32),
+    source_size: (u32, u32),
+    video: &VideoConfig,
+) -> PresentationViewport {
+    fn64_render_wgpu::post_process::presentation_viewport_for_crop(
+        target_size,
+        source_size,
+        video.frame_shape().presentation(),
+        false,
+        video.crop_settings(),
+    )
 }
 
 /// Derive host composition bounds honoring [`VideoConfig::effective_integer_scale`].
@@ -427,6 +442,7 @@ impl FramePresenter {
         replay: Option<&mut crate::instant_replay::Replay>,
     ) -> Result<PresentOutcome, PresentError> {
         let motion_size = (resident.width(), resident.height());
+        self.source_size = motion_size;
         self.chain.set_source_texture(resident);
         let outcome = presenter.submit_motion(&mut self.chain, surface_size, motion_size, video);
         let (device, queue, ordinary) = presenter.staged_source();
@@ -455,7 +471,7 @@ impl FramePresenter {
             encoder,
             &target.create_view(&Default::default()),
             target.format(),
-            presentation_viewport((target.width(), target.height()), video.frame_shape()),
+            replay_viewport((target.width(), target.height()), self.source_size, video),
             video.post_process_config(),
             fn64_render_wgpu::PostOutputEncoding::SdrSrgb,
         );
@@ -682,6 +698,24 @@ mod tests {
                 height: 720,
             }
         );
+    }
+
+    #[test]
+    fn replay_preserves_split_crop_aspect() {
+        use fn64_ui::settings::SoloScreenCrop::*;
+
+        let mut video = VideoConfig::default();
+        video.set_integer_scale(true);
+        for (crop, bounds) in [
+            (Split2pTop, (0, 60, 320, 120)),
+            (Split2pBottom, (0, 60, 320, 120)),
+            (Split2pLeft, (80, 0, 160, 240)),
+            (Split2pRight, (80, 0, 160, 240)),
+        ] {
+            video.set_solo_screen_crop(crop);
+            let view = super::replay_viewport((320, 240), (256, 192), &video);
+            assert_eq!((view.x, view.y, view.width, view.height), bounds, "{crop:?}");
+        }
     }
 
     #[test]

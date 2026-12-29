@@ -799,6 +799,8 @@ and per-peer audio controls. In the lobby or the quick drawer’s Online Room vi
 PTT and hold the controller’s confirm button to talk. Releasing the button or moving focus
 off PTT stops transmission in push-to-talk mode. The supervisor drops voice until the room key is established
 and passes voice frames to the mixer only for authenticated roster members who are not host-muted.
+Dropping a host-muted frame clears that sender's jitter buffer while preserving local mute and
+volume. The next accepted frame starts a fresh sequence even after a gap of 32,768 frames or more.
 
 Rooms include optional voice chat routed through the existing room WebSocket (`KIND_VOICE_FRAME = 4`)
 with zero external voice servers, zero peer-IP exposure, and no relay wire-format change

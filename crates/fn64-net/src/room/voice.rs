@@ -187,6 +187,8 @@ impl VoiceView {
 pub trait VoiceHost: Send {
     fn apply_command(&mut self, command: VoiceCommand);
     fn receive_frame(&mut self, from: MemberId, frame: VoiceFrame);
+    /// Forget buffered speech and sequence history without changing local peer controls.
+    fn reset_peer_jitter(&mut self, peer: MemberId);
     fn peer_left(&mut self, peer: MemberId);
     fn poll_outbound(&mut self, now: Instant, max_frames: usize) -> Vec<VoiceFrame>;
     fn snapshot(&mut self) -> VoiceView;
@@ -257,6 +259,8 @@ impl VoiceHost for NoopVoiceHost {
     }
 
     fn receive_frame(&mut self, _from: MemberId, _frame: VoiceFrame) {}
+
+    fn reset_peer_jitter(&mut self, _peer: MemberId) {}
 
     fn peer_left(&mut self, peer: MemberId) {
         self.view.peers.remove(&peer);

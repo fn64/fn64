@@ -92,6 +92,10 @@ impl VoiceHost for ShellVoiceHost {
         let _ = self.live.receive_packet(from.0, &packet);
     }
 
+    fn reset_peer_jitter(&mut self, peer: MemberId) {
+        self.live.engine_mut().reset_peer_jitter(peer.0);
+    }
+
     fn peer_left(&mut self, peer: MemberId) {
         self.live.peer_left(peer.0);
     }
@@ -166,6 +170,7 @@ mod tests {
             volume_pct: 150,
         });
         host.apply_command(VoiceCommand::SetDeafened(true));
+        host.reset_peer_jitter(MemberId(2));
 
         let snap = host.snapshot();
         assert!(snap.deafened);

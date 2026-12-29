@@ -796,6 +796,9 @@ impl Supervisor {
                 Ok(RoomMessage::Voice(frame)) => {
                     if accepts_voice(&self.service, from) {
                         self.voice.receive_frame(from, frame);
+                    } else if self.service.roster().member(from).is_some() {
+                        // A mute can span more than half the u16 sequence space.
+                        self.voice.reset_peer_jitter(from);
                     }
                     false
                 }

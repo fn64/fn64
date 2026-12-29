@@ -34,7 +34,7 @@ use std::net::UdpSocket;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -83,6 +83,7 @@ fn to_audio_codec(codec: VoiceCodecId) -> AudioCodecId {
 struct SyntheticVoiceHandle {
     tone_hz: Arc<Mutex<Option<f64>>>,
     mixed_samples: Arc<Mutex<Vec<f32>>>,
+    seq_offset: Arc<AtomicU16>,
     outbound_packets: Arc<AtomicU64>,
     inbound_packets: Arc<AtomicU64>,
 }
@@ -113,6 +114,7 @@ struct SyntheticVoiceHost {
     engine: VoiceEngine,
     tone_hz: Arc<Mutex<Option<f64>>>,
     mixed_samples: Arc<Mutex<Vec<f32>>>,
+    seq_offset: Arc<AtomicU16>,
     outbound_packets: Arc<AtomicU64>,
     inbound_packets: Arc<AtomicU64>,
     sample_cursor: usize,
@@ -123,12 +125,14 @@ impl SyntheticVoiceHost {
     fn pair() -> (Self, SyntheticVoiceHandle) {
         let tone_hz = Arc::new(Mutex::new(None));
         let mixed_samples = Arc::new(Mutex::new(Vec::new()));
+        let seq_offset = Arc::new(AtomicU16::new(0));
         let outbound_packets = Arc::new(AtomicU64::new(0));
         let inbound_packets = Arc::new(AtomicU64::new(0));
         let host = Self {
             engine: VoiceEngine::default(),
             tone_hz: Arc::clone(&tone_hz),
             mixed_samples: Arc::clone(&mixed_samples),
+            seq_offset: Arc::clone(&seq_offset),
             outbound_packets: Arc::clone(&outbound_packets),
             inbound_packets: Arc::clone(&inbound_packets),
             sample_cursor: 0,
@@ -137,6 +141,7 @@ impl SyntheticVoiceHost {
         let handle = SyntheticVoiceHandle {
             tone_hz,
             mixed_samples,
+            seq_offset,
             outbound_packets,
             inbound_packets,
         };
@@ -172,6 +177,10 @@ impl VoiceHost for SyntheticVoiceHost {
             payload: frame.payload,
         };
         let _ = self.engine.receive_packet(from.0, &packet);
+    }
+
+    fn reset_peer_jitter(&mut self, peer: MemberId) {
+        self.engine.reset_peer_jitter(peer.0);
     }
 
     fn peer_left(&mut self, peer: MemberId) {
@@ -216,7 +225,7 @@ impl VoiceHost for SyntheticVoiceHost {
             .map(|pkt| VoiceFrame {
                 codec: to_wire_codec(pkt.codec),
                 flags: pkt.flags,
-                seq: pkt.seq,
+                seq: pkt.seq.wrapping_add(self.seq_offset.load(Ordering::Acquire)),
                 timestamp_samples: pkt.timestamp_samples,
                 payload: pkt.payload,
             })
@@ -348,6 +357,79 @@ fn voice_survives_public_discovery_and_private_invites_and_stops_on_kick() {
                 && !guest.view().is_open()
         });
     }
+}
+
+#[test]
+fn host_mute_drops_voice_before_mixing_and_resumes_after_long_gap() {
+    use fn64_net::room::MemberName;
+
+    let relay =
+        LocalRelayServer::bind("127.0.0.1:0".parse().unwrap(), RelayConfig::default()).unwrap();
+    let open = |target| {
+        let (voice, probe) = SyntheticVoiceHost::pair();
+        let client = RoomClient::open_with_voice(
+            RoomConfig {
+                relay_url: relay.ws_base_url(),
+                target,
+                name: None,
+            },
+            Box::new(NoopGames),
+            Box::new(voice),
+            || {},
+        )
+        .unwrap();
+        (client, probe)
+    };
+    let (host, received) = open(RoomTarget::Create {
+        private: true,
+        public_listing: None,
+    });
+    until("host open", SOON, || host.view().is_open());
+    let (guest, sent) = open(RoomTarget::Join(
+        Invite::parse(&host.view().invite).unwrap(),
+    ));
+    until("authenticated roster", SOON, || {
+        guest.view().members.len() == 2
+    });
+    let member = guest.view().me;
+    sent.set_tone_hz(Some(440.0));
+    guest.command(RoomCommand::Voice(VoiceCommand::SetMode(
+        VoiceMode::OpenMic,
+    )));
+    until("initial voice", SOON, || host.view().is_speaking(member));
+
+    host.command(RoomCommand::SetPeerChatMuted {
+        member,
+        muted: true,
+    });
+    until("host mute", SOON, || {
+        guest.view().member(member).unwrap().chat_muted
+    });
+    let before = received.inbound_packets();
+    let sent_before = sent.outbound_packets();
+    sent.seq_offset.store(40_000, Ordering::Release);
+    until("muted frames sent", SOON, || {
+        sent.outbound_packets() >= sent_before + 5
+    });
+    // The name change travels behind the muted packets on the same ordered relay stream.
+    guest.command(RoomCommand::SetName(MemberName::new("Marker").unwrap()));
+    until("muted frames processed", SOON, || {
+        host.view().member(member).unwrap().name == "Marker"
+    });
+    assert_eq!(received.inbound_packets(), before);
+
+    until("speaking cleared", SOON, || {
+        !host.view().is_speaking(member)
+    });
+    received.clear_mixed();
+    host.command(RoomCommand::SetPeerChatMuted {
+        member,
+        muted: false,
+    });
+    until("fresh voice delivered", SOON, || {
+        received.inbound_packets() >= before + 10
+    });
+    assert!(rms(&received.take_mixed()) > 0.05, "no audio after unmute");
 }
 
 #[test]
