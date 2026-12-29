@@ -27,6 +27,7 @@ pub mod join_modal;
 mod layout;
 mod logo;
 mod model;
+pub mod profile_picker;
 mod room;
 mod save_cards;
 mod save_model;

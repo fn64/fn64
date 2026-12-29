@@ -273,6 +273,7 @@ mod title;
 /// process exit status. Pure; the caller keeps the write and the printing.
 #[allow(dead_code)]
 mod trip_report;
+mod user_profiles;
 #[allow(dead_code)]
 mod video_config;
 #[cfg(windows)]
