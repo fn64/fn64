@@ -19,6 +19,17 @@ fn64_build_root_key() {
   printf '%s-%s' "$(basename "$phys")" "$(printf %s "$phys" | cksum | cut -d' ' -f1)"
 }
 
+fn64_device_id() {
+  local device
+  device="$(stat -L -c %d "$1" 2>/dev/null)" ||
+    device="$(stat -L -f %d "$1" 2>/dev/null)" || device=""
+  if [[ ! "$device" =~ ^[0-9]+$ ]]; then
+    echo "cannot determine device ID for $1" >&2
+    return 1
+  fi
+  printf '%s\n' "$device"
+}
+
 fn64_build_root_setup() {
   [[ -z "${CARGO_TARGET_DIR:-}" && -z "${CARGO_BUILD_TARGET_DIR:-}" ]] || return 0
   local top root
@@ -43,7 +54,10 @@ fn64_build_root_setup() {
   if [[ -d "$top/target" && -n "$(ls -A "$top/target" 2>/dev/null)" ]]; then
     # A real build dir. On the internal volume it fills the disk (a cold workspace build is
     # about 8 GB per worktree): refuse, with the fix, unless the owner opts in.
-    if [[ "$(stat -f %d "$top/target")" != "$(stat -f %d "$root")" && "${FN64_TARGET_ON_DATA:-}" != "allow" ]]; then
+    local target_device root_device
+    target_device="$(fn64_device_id "$top/target")" || return 1
+    root_device="$(fn64_device_id "$root")" || return 1
+    if [[ "$target_device" != "$root_device" && "${FN64_TARGET_ON_DATA:-}" != "allow" ]]; then
       echo "pipeline-slot: refusing to build: $top/target is a real directory on the system volume." >&2
       echo "  move it with: scripts/pipeline-migrate-targets.sh --idle-min 0 --worktree $top" >&2
       echo "  (run it from another shell once nothing is building here); FN64_TARGET_ON_DATA=allow overrides" >&2

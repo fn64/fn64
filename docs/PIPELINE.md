@@ -529,8 +529,9 @@ second its own (it then builds cold once).
   used to start a cold build on the internal disk.
 - A real, non-empty `./target` on the system volume makes `pipeline-slot.sh` (so the gate, `land.sh` and
   `cargo-slot.sh`) refuse with the migrate command, because a cold workspace build is about 8 GB per worktree;
-  `FN64_TARGET_ON_DATA=allow` overrides it. On the same volume as the build root it is left alone. Migrate it,
-  rather than redirecting it, so a warm build isn't thrown away. `scripts/pipeline-migrate-targets.sh [--dry-run]` moves each *idle* worktree's
+  `FN64_TARGET_ON_DATA=allow` overrides it. On the same volume as the build root it is left alone.
+  Setup and migration both require a readable device ID for each directory when comparing volumes.
+  To preserve warm builds, `scripts/pipeline-migrate-targets.sh [--dry-run]` moves each *idle* worktree's
   `target/` to the External path and leaves a `target` symlink for tools that hard-code it. Idle means
   no process has the worktree path in its command line and nothing in `target/` changed in the last
   10 minutes; it skips the rest and reports them. It deletes no worktree, branch or source file.

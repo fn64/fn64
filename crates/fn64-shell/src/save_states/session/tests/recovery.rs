@@ -541,11 +541,13 @@ fn an_older_backup_that_cannot_come_back_is_kept_for_good() {
 #[test]
 fn a_file_with_a_backups_name_in_capitals_is_never_replaced() {
     on_shell_session_thread(|| {
-        let rig = Rig::new(0xbe);
-        let mut states = rig.open();
-        save_slot_one(&rig, &mut states, 1);
-        rig.save_in_game(pair(2));
-        for file in [rig.pak.path(), &rig.save] {
+        for pak in [true, false] {
+            // A successful load creates both backups, so each case needs fresh paths.
+            let rig = Rig::new(0xbe);
+            let mut states = rig.open();
+            save_slot_one(&rig, &mut states, 1);
+            rig.save_in_game(pair(2));
+            let file = if pak { rig.pak.path() } else { &rig.save };
             let mut name = file.file_name().expect("name").to_owned();
             name.push(BACKUP_SUFFIX);
             let backup = file.with_file_name(&name);
@@ -560,8 +562,6 @@ fn a_file_with_a_backups_name_in_capitals_is_never_replaced() {
             fs::write(&theirs, &same).expect("write");
             assert_eq!(states.load(StateSlot::One, None), !in_the_way);
             assert!(fs::read(&theirs).expect("theirs") == same);
-            fs::remove_file(&theirs).expect("remove");
-            rig.save_in_game(pair(2));
         }
     });
 }

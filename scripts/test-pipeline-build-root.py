@@ -9,7 +9,9 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent / "pipeline-build-root.sh"
-EXTERNAL = Path("/Volumes/External")
+EXTERNAL = next((path for path in (Path("/Volumes/External"), Path("/dev/shm"))
+                 if path.is_dir() and os.access(path, os.W_OK)
+                 and path.stat().st_dev != os.stat(tempfile.gettempdir()).st_dev), None)
 
 
 def key(path: Path) -> str:
@@ -125,16 +127,39 @@ class BuildRoot(unittest.TestCase):
         self.assertEqual(got, "")
         self.assertIn("dangling symlink", err)
 
+    def migrate_dry_run(self, **env):
+        return subprocess.run(
+            ["bash", str(SCRIPT.parent / "pipeline-migrate-targets.sh"), "--dry-run", "--worktree", str(self.wt)],
+            cwd=self.wt, env={**os.environ, "FN64_BUILD_ROOT": str(self.root), **env},
+            capture_output=True, text=True,
+        )
+
     def test_real_nonempty_target_on_the_same_volume_is_left_alone(self):
         (self.wt / "target").mkdir()
         (self.wt / "target" / "x").write_text("warm")
-        got, err = exported(self.wt, self.root)
-        self.assertEqual(got, "")
+        got, err, rc = exported_rc(self.wt, self.root)
+        self.assertEqual((got, rc), ("", 0), err)
         self.assertNotIn("refusing", err)
+        migrate = self.migrate_dry_run()
+        self.assertEqual(migrate.returncode, 0, migrate.stderr)
+        self.assertIn("already on the same volume", migrate.stdout)
         self.assertEqual((self.wt / "target" / "x").read_text(), "warm")
 
-    @unittest.skipUnless(EXTERNAL.is_dir() and os.stat(EXTERNAL).st_dev != os.stat(tempfile.gettempdir()).st_dev,
-                         "needs a second volume at /Volumes/External")
+    def test_unknown_device_stops_setup_and_migration(self):
+        (self.wt / "target").mkdir()
+        (self.wt / "target" / "x").write_text("warm")
+        stat = self.tmp / "stat"
+        stat.write_text("#!/bin/sh\necho 123\nexit 1\n")
+        stat.chmod(0o755)
+        path = f"{self.tmp}{os.pathsep}{os.environ['PATH']}"
+        got, err, rc = exported_rc(self.wt, self.root, PATH=path)
+        self.assertEqual((got, rc), ("", 1))
+        self.assertIn("cannot determine device ID", err)
+        migrate = self.migrate_dry_run(PATH=path)
+        self.assertEqual(migrate.returncode, 1)
+        self.assertIn("cannot determine device ID", migrate.stderr)
+
+    @unittest.skipUnless(EXTERNAL, "needs a writable second volume")
     def test_real_nonempty_target_on_the_system_volume_is_refused(self):
         ext = Path(tempfile.mkdtemp(dir=EXTERNAL))
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(ext)]))

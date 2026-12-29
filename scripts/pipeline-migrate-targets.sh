@@ -75,7 +75,9 @@ for wt in "${worktrees[@]}"; do
     [[ "$x" == "$name" ]] && { echo "skip  $name: --skip"; continue 2; }
   done
   [[ -d "$wt/target" && ! -L "$wt/target" ]] || { echo "skip  $name: no real target/"; continue; }
-  if [[ "$(stat -f %d "$wt/target")" == "$(stat -f %d "$root")" ]]; then
+  target_device="$(fn64_device_id "$wt/target")" || exit 1
+  root_device="$(fn64_device_id "$root")" || exit 1
+  if [[ "$target_device" == "$root_device" ]]; then
     echo "skip  $name: target/ is already on the same volume as $root"; continue
   fi
   if grep -qF -- "$wt" <<<"$procs"; then

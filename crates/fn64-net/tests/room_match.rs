@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const ROM: [u8; 32] = [0x5A; 32];
-const RUNNER_JOB: &str = "ROOM_TEST_RUNNER_JOB";
+const RUNNER_JOB_FILE: &str = "ROOM_TEST_RUNNER_JOB_FILE";
 
 #[derive(Serialize, Deserialize)]
 struct Job {
@@ -74,8 +74,8 @@ fn scripted(port: ControllerPort, poll: u64) -> ContInput {
 #[test]
 #[ignore = "runner process started by the tests in this file"]
 fn fake_runner() {
-    let job = std::env::var(RUNNER_JOB).expect("started by a test");
-    let job: Job = serde_json::from_str(&job).unwrap();
+    let path = std::env::var_os(RUNNER_JOB_FILE).expect("started by a test");
+    let job: Job = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let option = |name: &str| {
         let at = job.netplay_args.iter().position(|arg| arg == name).unwrap();
         job.netplay_args[at + 1].as_str()
@@ -250,9 +250,12 @@ impl GameHost for FakeGames {
             polls: self.polls,
             out: self.out.clone(),
         };
+        // A serialized save can exceed the per-string limit at exec.
+        let job_file = self.out.with_extension("job.json");
+        std::fs::write(&job_file, serde_json::to_vec(&job)?)?;
         let child = Command::new(std::env::current_exe()?)
             .args(["--exact", "fake_runner", "--ignored", "--nocapture"])
-            .env(RUNNER_JOB, serde_json::to_string(&job)?)
+            .env(RUNNER_JOB_FILE, job_file)
             .stdout(Stdio::null())
             .spawn()?;
         *self.runner.lock().unwrap() = Some(child.id());
