@@ -233,11 +233,7 @@ pub fn draw_with_focus(
     ui.add_space(10.0);
 
     // 7 & 8. Studio Monitor CRT (#1271) + 120 Hz Smooth 3D Motion (#1246).
-    let crt_on = enh.studio_monitor_crt
-        || matches!(
-            snapshot.visuals.filter,
-            ViewFilter::ApertureGrille | ViewFilter::CrtScanlines
-        );
+    let crt_on = enh.studio_monitor_crt;
     let smooth_enabled = snapshot.smooth_motion.is_some_and(|sm| sm.enabled);
     let smooth_active = snapshot
         .smooth_motion
@@ -263,7 +259,7 @@ pub fn draw_with_focus(
             zone,
         ) {
             let filter = if next {
-                ViewFilter::ApertureGrille
+                ViewFilter::StudioMonitorCrt
             } else {
                 ViewFilter::Clean
             };
@@ -314,12 +310,7 @@ fn effective_enhancements<'a>(snapshot: &GameSnapshot<'a>) -> EnhancementsState<
 }
 
 fn inferred_visual_preset(snapshot: &GameSnapshot<'_>, enh: &EnhancementsState<'_>) -> VisualPreset {
-    if enh.studio_monitor_crt
-        || matches!(
-            snapshot.visuals.filter,
-            ViewFilter::ApertureGrille | ViewFilter::CrtScanlines
-        )
-    {
+    if enh.studio_monitor_crt || snapshot.visuals.filter == ViewFilter::StudioMonitorCrt {
         VisualPreset::Crt
     } else if snapshot.visuals.resolution != InternalResolution::Original {
         VisualPreset::CrispHd
@@ -1067,6 +1058,7 @@ mod tests {
             }),
             enhancements: Some(EnhancementsState {
                 widescreen_mode: WidescreenMode::Wide16x9,
+                solo_screen_crop_availability: FeatureAvailability::Available,
                 widescreen: FeatureAvailability::Available,
                 anisotropic_16x: true,
                 anisotropic_16x_availability: FeatureAvailability::Available,
@@ -1152,6 +1144,28 @@ mod tests {
             vec![CouchCommand::SetAspect(GameAspect::Ultra21x9)]
         );
 
+        for (title, expected) in [
+            (
+                "16× Anisotropic Filtering",
+                CouchCommand::SetAnisotropic16x(false),
+            ),
+            (
+                "32-Bit Color Debanding",
+                CouchCommand::SetDeband32Bit(false),
+            ),
+            (
+                "High-Precision Geometry",
+                CouchCommand::SetFloatPrecision(false),
+            ),
+            ("Remaster Lighting", CouchCommand::SetRemasterLighting(true)),
+        ] {
+            let row = texts.iter().find(|(t, _)| t == title).unwrap().1;
+            assert_eq!(
+                click_at(&ctx, switch_near(&switches, row.y), &snap),
+                [expected]
+            );
+        }
+
         // Clicking 2D HUD & Sprites -> Sharp emits SetHudSpriteUpscale.
         let pos = texts.iter().find(|(t, _)| t == "Sharp").unwrap().1;
         assert_eq!(
@@ -1169,7 +1183,7 @@ mod tests {
         let crt_switch_pos = switch_near(&switches, crt_row.y);
         assert_eq!(
             click_at(&ctx, crt_switch_pos, &snap),
-            vec![CouchCommand::SetFilter(ViewFilter::ApertureGrille)]
+            vec![CouchCommand::SetFilter(ViewFilter::StudioMonitorCrt)]
         );
 
         // Clicking 120 Hz Smooth 3D Motion switch reuses CouchCommand::SetSmoothMotion.
@@ -1195,6 +1209,7 @@ mod tests {
             in_match: true,
             enhancements: Some(EnhancementsState {
                 widescreen_mode: WidescreenMode::Classic4x3,
+                solo_screen_crop_availability: FeatureAvailability::Available,
                 widescreen: FeatureAvailability::Available, // locked by in_match
                 anisotropic_16x: false,
                 anisotropic_16x_availability: FeatureAvailability::Unavailable {

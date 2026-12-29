@@ -449,6 +449,10 @@ impl CouchDock {
         self.ui.quick_drawer_open()
     }
 
+    pub fn sync_gamepad_ptt(&mut self, held: bool) -> bool {
+        self.ui.sync_gamepad_ptt(self.quick_visible() && held)
+    }
+
     /// Route a gamepad UI navigation event into the drawer (primarily the
     /// floating `F1` Quick Drawer). Returns `true` when consumed.
     pub fn handle_gamepad_nav(&mut self, event: fn64_ui::GamepadNavEvent) -> bool {

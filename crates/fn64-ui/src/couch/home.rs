@@ -11,7 +11,7 @@ use super::focus::{FocusGraph, FocusZone, FocusZoneId};
 use super::ftue::{self, FtueViewState};
 use super::glyphs::{draw_footer_hint_bar, UiAction, UiActionHint};
 use super::icons::{paint_icon, Icon};
-use super::join_modal::{self, JoinModalState};
+use super::join_modal::JoinModalState;
 use super::logo::paint_app_mark;
 use super::model::{
     BuildCenterUi, BuildTrialUi, CouchCommand, CouchGame, CouchHomeSnapshot, EngineMode, HomeTab,
@@ -266,9 +266,6 @@ pub(super) fn draw_home(
                 commands,
             )
         {
-            if snapshot.join_modal_open {
-                join_modal::draw(ui, snapshot, &mut state.join_modal, commands);
-            }
             return false;
         }
     }
@@ -384,18 +381,6 @@ pub(super) fn draw_home(
     );
 
     state.focus.ensure_valid_focus();
-    if snapshot.join_modal_open {
-        if state.join_modal.input.trim().is_empty() {
-            if !state.join_code.trim().is_empty() {
-                state.join_modal.input = state.join_code.clone();
-                state.join_modal.last_preflight_input = state.join_code.trim().to_owned();
-            } else if let Some(preflight) = &snapshot.invite_preflight {
-                state.join_modal.input = preflight.invite_code.to_owned();
-                state.join_modal.last_preflight_input = preflight.invite_code.to_owned();
-            }
-        }
-        join_modal::draw(ui, snapshot, &mut state.join_modal, commands);
-    }
     ptt_held
 }
 
@@ -1847,16 +1832,31 @@ fn draw_multiplayer(
                 .font(ui_medium(14.0))
                 .color(TEXT_SECONDARY),
         );
-        ui.checkbox(&mut state.private, "Only people with the room link can join");
+        let privacy = ui.checkbox(
+            &mut state.private,
+            "Only people with the room link can join",
+        );
+        mp_zone.register(privacy.id);
         ui.add_space(4.0);
-        let host_btn = primary_button(ui, "Host 4P Online");
-        mp_zone.register(host_btn.id);
-        if host_btn.clicked() {
-            commands.push(CouchCommand::HostOnline {
-                id: game.id.to_owned(),
-                private: state.private,
-            });
-        }
+        ui.horizontal_wrapped(|ui| {
+            let host_btn = primary_button(ui, "Host 4P Online");
+            mp_zone.register(host_btn.id);
+            if host_btn.clicked() {
+                commands.push(CouchCommand::HostOnline {
+                    id: game.id.to_owned(),
+                    private: state.private,
+                });
+            }
+            if !state.private {
+                let public = secondary_button(ui, "Host public room");
+                mp_zone.register(public.id);
+                if public.clicked() {
+                    commands.push(CouchCommand::HostPublicRoom {
+                        id: game.id.to_owned(),
+                    });
+                }
+            }
+        });
     });
 
     ui.add_space(10.0);
@@ -1864,7 +1864,14 @@ fn draw_multiplayer(
     // Join card.
     elevated_card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Join").font(display_font(18.0)).color(TEXT));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Join").font(display_font(18.0)).color(TEXT));
+            let browse = secondary_button(ui, "Open Rooms");
+            mp_zone.register(browse.id);
+            if browse.clicked() {
+                commands.push(CouchCommand::OpenJoinModal);
+            }
+        });
         ui.label(
             RichText::new("Everyone needs their own copy of the game.")
                 .font(ui_regular(12.5))

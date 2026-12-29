@@ -165,8 +165,9 @@ pub(super) fn draw_quick_drawer(
                 focus.register_zone(zone);
             }
             QuickSubview::Display => {
-                draw_solo_screen(ui, snapshot, commands);
                 let mut zone = FocusZone::new(FocusZoneId::ENHANCEMENTS);
+                let enabled = snapshot.enhancements.is_none_or(|state| state.solo_screen_crop_availability.is_available());
+                ui.add_enabled_ui(enabled, |ui| draw_solo_screen(ui, snapshot, &mut zone, commands));
                 if !super::enhancements_panel::draw_with_focus(ui, snapshot, &mut zone, commands) {
                     draw_visuals_display_controls(ui, snapshot, commands);
                 }
@@ -728,6 +729,20 @@ fn draw_quick_nav_row(
     activated_by_click_or_gamepad(ui, &response)
 }
 
+fn draw_open_mic(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<CouchCommand>) {
+    if let Some(voice) = snapshot.room.and_then(|room| room.voice) {
+        let open_mic = voice.mode == VoiceModeChoice::OpenMic && !voice.muted && !voice.deafened;
+        if ui.selectable_label(open_mic, "Open Mic").clicked() {
+            let next = if open_mic {
+                VoiceModeChoice::PushToTalk
+            } else {
+                VoiceModeChoice::OpenMic
+            };
+            commands.push(CouchCommand::SetVoiceMode(next));
+        }
+    }
+}
+
 fn draw_quick_online_room(
     ui: &mut Ui,
     snapshot: &GameSnapshot<'_>,
@@ -810,11 +825,12 @@ fn draw_quick_online_room(
             if ui.selectable_label(snapshot.deafened, "Deafen").clicked() {
                 commands.push(CouchCommand::SetDeafened(!snapshot.deafened));
             }
+            draw_open_mic(ui, snapshot, commands);
             let ptt = ui.add_enabled(
-                !snapshot.muted,
+                !snapshot.muted && !snapshot.deafened,
                 egui::Button::new("PTT").sense(Sense::click_and_drag()),
             );
-            ptt_held = ptt.is_pointer_button_down_on() && ptt.enabled();
+            ptt_held = super::room::talk_held(&ptt);
         });
         ui.add_space(8.0);
         ui.label(
@@ -1086,23 +1102,12 @@ fn draw_couch_tab(
                 if ui.selectable_label(snapshot.deafened, "Deafen").clicked() {
                     commands.push(CouchCommand::SetDeafened(!snapshot.deafened));
                 }
-                if let Some(voice) = snapshot.room.and_then(|room| room.voice) {
-                    let open_mic =
-                        voice.mode == VoiceModeChoice::OpenMic && !voice.muted && !voice.deafened;
-                    if ui.selectable_label(open_mic, "Open Mic").clicked() {
-                        let next = if open_mic {
-                            VoiceModeChoice::PushToTalk
-                        } else {
-                            VoiceModeChoice::OpenMic
-                        };
-                        commands.push(CouchCommand::SetVoiceMode(next));
-                    }
-                }
+                draw_open_mic(ui, snapshot, commands);
                 let ptt = ui.add_enabled(
                     snapshot.room.is_some() && !snapshot.muted && !snapshot.deafened,
                     egui::Button::new("PTT").sense(Sense::click_and_drag()),
                 );
-                ptt_held = ptt.is_pointer_button_down_on() && ptt.enabled();
+                ptt_held = super::room::talk_held(&ptt);
             });
             if let Some(status) = snapshot
                 .room
@@ -1392,14 +1397,21 @@ fn draw_visuals_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec
     draw_textures_section(ui, snapshot, commands);
 }
 
-fn draw_solo_screen(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<CouchCommand>) {
+fn draw_solo_screen(
+    ui: &mut Ui,
+    snapshot: &GameSnapshot<'_>,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
     section(ui, "SOLO SCREEN");
     let crop = snapshot.visuals.solo_screen_crop;
     let mut enabled = crop != crate::settings::SoloScreenCrop::Off;
-    if ui.checkbox(&mut enabled, "Solo screen (F7)").changed() {
+    let toggle = ui.checkbox(&mut enabled, "Solo screen (F7)");
+    zone.register_enabled(toggle.id, toggle.enabled());
+    if toggle.changed() {
         commands.push(CouchCommand::ToggleSoloScreenCrop);
     }
-    egui::ComboBox::from_id_salt("solo-screen-crop")
+    let choice = egui::ComboBox::from_id_salt("solo-screen-crop")
         .selected_text(crop.label())
         .show_ui(ui, |ui| {
             for mode in crate::settings::SoloScreenCrop::ALL {
@@ -1408,6 +1420,7 @@ fn draw_solo_screen(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec
                 }
             }
         });
+    zone.register_enabled(choice.response.id, choice.response.enabled());
 }
 
 pub(super) fn draw_visuals_display_controls(

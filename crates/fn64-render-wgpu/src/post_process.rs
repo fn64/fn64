@@ -2931,6 +2931,33 @@ mod gpu_tests {
     }
 
     #[test]
+    fn crop_isolates_deband_and_remaster_before_crt() {
+        let mut config = PostProcessConfig {
+            vi_deblur: true,
+            deband: true,
+            anti_aliasing: PresentationAntiAliasing::Fxaa,
+            remaster_lighting: RemasterLightingMode::Subtle,
+            ..Default::default()
+        };
+        config.crop.mode = crate::SoloScreenCrop::QuadP1;
+        let reference = [80, 80, 80, 255].repeat(32 * 32);
+        let mut split = reference.clone();
+        for (i, pixel) in split.chunks_exact_mut(4).enumerate() {
+            if i % 32 >= 16 || i / 32 >= 16 {
+                pixel.copy_from_slice(&[88, 88, 88, 255]);
+            }
+        }
+        for crt in [PresentationCrtMode::Off, PresentationCrtMode::StudioMonitor] {
+            config.crt = crt;
+            assert_eq!(
+                render_chain_rgba8((32, 32, &split), (64, 48), config),
+                render_chain_rgba8((32, 32, &reference), (64, 48), config),
+                "neighboring seats must not bleed into the selected viewport"
+            );
+        }
+    }
+
+    #[test]
     fn vi_deblur_sharpens_blurred_ramp_without_ringing_flat_or_hard_steps() {
         let cfg = PostProcessConfig {
             anti_aliasing: PresentationAntiAliasing::Off,

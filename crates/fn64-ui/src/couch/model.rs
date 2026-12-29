@@ -717,6 +717,7 @@ impl HudUpscaleMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EnhancementsState<'a> {
     pub widescreen_mode: WidescreenMode,
+    pub solo_screen_crop_availability: FeatureAvailability<'a>,
     pub widescreen: FeatureAvailability<'a>,
     pub anisotropic_16x: bool,
     pub anisotropic_16x_availability: FeatureAvailability<'a>,
@@ -736,7 +737,8 @@ pub struct EnhancementsState<'a> {
 impl<'a> EnhancementsState<'a> {
     /// Whether any enhancement toggle in this snapshot is currently interactive.
     pub const fn any_available(&self) -> bool {
-        self.widescreen.is_available()
+        self.solo_screen_crop_availability.is_available()
+            || self.widescreen.is_available()
             || self.anisotropic_16x_availability.is_available()
             || self.deband_32bit_availability.is_available()
             || self.float_precision_availability.is_available()
@@ -806,6 +808,7 @@ pub struct CouchHomeSnapshot<'a> {
     pub join_modal_open: bool,
     /// Public open rooms filtered for the Join Room modal quick list.
     pub open_rooms: &'a [OpenRoomItem<'a>],
+    pub open_rooms_status: Option<&'a str>,
     /// Non-default relay host awaiting explicit user confirmation before join.
     pub custom_relay_confirmation: Option<&'a str>,
     /// Single active input glyph family for home-view hints.
@@ -1529,6 +1532,10 @@ pub enum CouchCommand {
         id: String,
         /// Admit only players with the room link.
         private: bool,
+    },
+    /// Explicit opt-in to list the selected game in the public directory.
+    HostPublicRoom {
+        id: String,
     },
     /// Join by room code or room link.
     JoinRoom {

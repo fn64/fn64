@@ -643,11 +643,11 @@ Inside the encrypted envelope, a `RoomMessage` is `FN6R`, version byte `1`, a ki
 | 3 | Boot save | Match ID, save kind, and exactly 512, 2,048, 32,768 or 131,072 bytes (cartridge) or 32,768 bytes (Controller Pak) |
 | 4 | Voice frame | Codec tag (`VoiceCodecId`), flags (`0x01` = end-of-talkspurt), `u16` sequence, `u32` 16 kHz sample timestamp, `u16` payload length (`<= 512` B), and encoded audio bytes |
 
-Every `RoomMessage` (control, chat, match frames, and boot saves) is encrypted and authenticated
+Every `RoomMessage` (control, chat, match frames, boot saves, and voice) is encrypted and authenticated
 end-to-end with **ChaCha20-Poly1305 AEAD** inside an `FN6E\x01` envelope before crossing the relay:
 
-- **Private invite rooms (`#key=<64-hex>` / `e2ee_secret`):** the host generates a random 256-bit
-  client-side pre-shared key carried only in the invite link's `#key=<64-hex>` fragment (never sent
+- **Private invite rooms (`psk=<64-hex>` / `e2ee_secret`):** the host generates a random 256-bit
+  client-side pre-shared key carried only in the invite link's `psk=<64-hex>` fragment (never sent
   to the relay) and mixes it into HKDF-SHA256 alongside the ephemeral X25519 shared secret. This
   authenticates the handshake against an active relay MITM (true ciphertext-blind E2EE).
 - **Code-only / public rooms (no client PSK):** peers perform an unauthenticated ephemeral **X25519**
@@ -732,11 +732,12 @@ presentation only; guest audio timing is unaffected.
 
 ### Entering a room
 
-The relay issues a code of six characters and a host secret. Hosts default strictly to **Private**
-(`private: true`, `public_listing: None`): a private room requires a join key and generates a
-client-side 256-bit E2EE secret in the link fragment (never sent to the relay):
-`fn64://room/<CODE>?key=<KEY>&relay=<URL>#key=<64-hex>`. The Join field accepts a code or a
-link. Creating a room is capped at 30 per ten minutes per IP bucket (`429`), and relays with
+The relay issues a six-character code and a host secret. **Host 4P Online** creates an
+unlisted room. Selecting **Only people with the room link can join** also requires a
+join key. In a private link such as `https://fn64.app/join/<CODE>#key=<KEY>&psk=<64-hex>`,
+the client keeps the 256-bit encryption secret (`psk`) separate from the relay join key.
+The Join field accepts codes, web links, native `fn64://join/` links, and legacy
+`fn64://room/` links with a query join key and a client secret in the fragment. Creating a room is capped at 30 per ten minutes per IP bucket (`429`), and relays with
 `CREATE_POW_BITS > 0` (16 bits on the public Worker) return `428` so `WsRelayTransport` silently
 fetches a single-use `GET /challenge` nonce and retries with `X-Fn64-Pow` (~20–50 ms, no CAPTCHA
 UI). A second connection as host without the host secret gets `403`, banned peers get `403`
@@ -746,6 +747,10 @@ Cloudflare WAF rate-limiting (`relay.fn64.app/room*`) + billing usage-alert oper
 `wss://` connections use rustls and the system's root certificates.
 
 ### Hash-matched public room directory (`LOBBY`)
+
+Choose **Multiplayer → Host public room** to list a game. **Open Rooms** in Multiplayer
+or the library opens the join dialog and fetches matches in the background. Selecting
+a row fills the room code and starts the same preflight as a pasted invite.
 
 Hosts may explicitly opt a non-private room (`RoomTarget::Create { private: false, public_listing: Some(meta) }`)
 into the relay's bounded `LOBBY` directory (`PublicLobby` Durable Object on Cloudflare Workers,
@@ -784,6 +789,12 @@ mirrored by `fn64-relay-local`):
 
 ### Built-in room voice chat
 
+The lobby and the in-game **Tab** drawer provide mute, deafen, push-to-talk, open mic,
+and per-peer audio controls. In the lobby or the quick drawer’s Online Room view, focus
+PTT and hold the controller’s confirm button to talk. Releasing the button or moving focus
+off PTT stops transmission in push-to-talk mode. The supervisor drops voice until the room key is established
+and passes only authenticated roster members’ voice frames to the mixer.
+
 Rooms include optional voice chat routed through the existing room WebSocket (`KIND_VOICE_FRAME = 4`)
 with zero external voice servers, zero peer-IP exposure, and no relay wire-format change
 (`infra/fn64-relay` forwards opaque `0xF7` binary frames verbatim, so the deployed Worker supports
@@ -804,8 +815,8 @@ room voice without redeploying):
   capture off. If a runner process exits, crashes, or drops its `RoomLink` while holding
   Push-to-Talk, the room supervisor immediately releases Push-to-Talk so the mic cannot stay stuck
   open. Per-peer mute, per-peer volume (`0%..=200%`), on-demand input device refresh/selection, and
-  live speaking indicators are available in both the Multiplayer lobby and the in-game Couch Drawer
-  (over `RoomLink`).
+  live speaking indicators are available in the Multiplayer lobby. The in-game Couch Drawer
+  routes voice and per-peer controls over `RoomLink`. Change input devices in the lobby.
 - **Zero simulation coupling:** Voice capture, per-peer jitter buffering (2-frame / 40 ms prime,
   6-frame drop-oldest burst cap, smooth fade-to-silence concealment), mixing, and its dedicated
   `cpal` playback stream run off the guest emulation/lockstep thread and separate from the game

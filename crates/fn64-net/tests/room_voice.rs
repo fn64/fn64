@@ -293,6 +293,64 @@ impl GameHost for NoopGames {
 }
 
 #[test]
+fn voice_survives_public_discovery_and_private_invites_and_stops_on_kick() {
+    use fn64_net::fingerprint::SIMULATION_PROTOCOL_VERSION;
+    use fn64_net::room::{
+        fetch_public_rooms, match_rooms_to_library, LobbyFilter, PublicListingMeta,
+    };
+
+    for private in [false, true] {
+        let relay =
+            LocalRelayServer::bind("127.0.0.1:0".parse().unwrap(), RelayConfig::default()).unwrap();
+        let url = relay.ws_base_url();
+        let open = |target, voice| {
+            RoomClient::open_with_voice(
+                RoomConfig {
+                    relay_url: url.clone(),
+                    target,
+                    name: None,
+                },
+                Box::new(NoopGames),
+                Box::new(voice),
+                || {},
+            )
+            .unwrap()
+        };
+        let (receiver, received) = SyntheticVoiceHost::pair();
+        let host = open(RoomTarget::Create {
+            private,
+            public_listing: (!private).then(|| PublicListingMeta::new(Some(ROM)).with_voice_enabled(true)),
+        }, receiver);
+        until("host visibility", SOON, || host.view().is_open() && host.view().public_listed != private);
+        let listings = fetch_public_rooms(&url, &LobbyFilter::default()).unwrap();
+        let invite = if private {
+            assert!(listings.is_empty());
+            let invite = Invite::parse(&host.view().invite).unwrap();
+            assert!(invite.e2ee_secret.is_some() && invite.join_key.is_some());
+            invite
+        } else {
+            let matches = match_rooms_to_library(&listings, [ROM], SIMULATION_PROTOCOL_VERSION);
+            assert_eq!(matches.len(), 1);
+            assert!(matches[0].voice_enabled);
+            matches[0].invite(Some(url.clone())).unwrap()
+        };
+        let (sender, sent) = SyntheticVoiceHost::pair();
+        let guest = open(RoomTarget::Join(invite), sender);
+        until("authenticated roster", SOON, || guest.view().members.len() == 2);
+        let member = guest.view().me;
+        sent.set_tone_hz(Some(440.0));
+        guest.command(RoomCommand::Voice(VoiceCommand::SetMode(VoiceMode::OpenMic)));
+        until("host receives guest voice", SOON, || received.inbound_packets() > 0 && host.view().is_speaking(member));
+        host.command(RoomCommand::KickPeer { member });
+        until("removed from roster and voice", SOON, || {
+            host.view().member(member).is_none()
+                && !host.view().is_speaking(member)
+                && !guest.view().is_open()
+        });
+    }
+}
+
+#[test]
 fn two_peers_exchange_440hz_voice_over_relay_with_privacy_default() {
     let relay =
         LocalRelayServer::bind("127.0.0.1:0".parse().unwrap(), RelayConfig::default()).unwrap();

@@ -1767,6 +1767,7 @@ impl WindowApp {
         let in_match = self.native.as_ref().is_some_and(|native| native.in_match);
         #[cfg(fn64_game_linked)]
         let in_match = false;
+        let in_match = in_match || self.netplay_active;
         #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
         let recording_active = self.recording.strong_count() != 0;
         #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
@@ -1870,9 +1871,7 @@ impl WindowApp {
             pak_restore_busy: self.pak_restore_busy,
         };
         let active_glyph_set = self.input_device.active_glyph_set();
-        let enhancements = self
-            .video
-            .enhancements_state_with_widescreen(crate::widescreen::profile_id().is_some(), in_match);
+        let enhancements = self.video.enhancements_state(in_match);
         let pad_preview_owned = self.gamepads.live_pad_preview(&self.config);
         let active_preset = self.config.effective_controller_preset();
         let prefer_gamepad =
@@ -2137,8 +2136,29 @@ impl WindowApp {
                 }
             }
             CouchCommand::SetAspect(aspect) => {
-                if crate::widescreen::profile_id().is_some() {
-                    self.couch_note("This title's camera is set in settings (F1).");
+                if self.netplay_active {
+                    self.couch_note("Locked during online matches");
+                } else if let Some(profile) = crate::widescreen::profile_id() {
+                    use fn64_ui::CameraAspect;
+                    let aspect = match aspect {
+                        GameAspect::FourThree | GameAspect::Fill => CameraAspect::Original,
+                        GameAspect::Wide16x9 => CameraAspect::Widescreen,
+                        GameAspect::Ultra21x9 => CameraAspect::Ultrawide,
+                    };
+                    crate::overlay::apply_commands_with_lock(
+                        &[fn64_ui::UiCommand::SetGameCamera {
+                            profile_id: profile.to_owned(),
+                            aspect,
+                        }],
+                        &mut self.config,
+                        &mut self.video,
+                        &mut self.audio,
+                        self.audio_controls.as_ref(),
+                        self.window_focused,
+                        self.title_settings.as_mut(),
+                        self.netplay_active,
+                    );
+                    self.invalidate_present_cache();
                 } else {
                     use crate::video_config::WidescreenMode;
                     match aspect {
@@ -2201,6 +2221,10 @@ impl WindowApp {
                 }
             }
             CouchCommand::SetSmoothMotion(enabled) => {
+                if self.netplay_active {
+                    self.couch_note("Locked during online matches");
+                    return;
+                }
                 let mode = if enabled {
                     crate::video_config::MotionInterpolation::Guarded3d
                 } else {
@@ -2536,13 +2560,45 @@ impl WindowApp {
                     self.couch_note("2D HUD & sprite upscaling requires the wgpu renderer.");
                 }
             }
-            CouchCommand::SetAnisotropic16x(_)
-            | CouchCommand::SetDeband32Bit(_)
-            | CouchCommand::SetFloatPrecision(_)
-            | CouchCommand::SetRemasterLighting(_) => {
-                // Honest availability: unshipped enhancement backends remain
-                // unavailable until their renderer pipelines land.
-                self.couch_note("This enhancement is not available in this build yet.");
+            CouchCommand::SetAnisotropic16x(enabled) => {
+                use crate::video_config::AnisotropicFiltering;
+                self.video.set_anisotropic_filtering(if enabled {
+                    AnisotropicFiltering::X16
+                } else {
+                    AnisotropicFiltering::Off
+                });
+                self.video.save();
+                self.invalidate_present_cache();
+            }
+            CouchCommand::SetDeband32Bit(enabled) => {
+                use crate::video_config::Color32BitMode;
+                self.video.set_color_32bit(if enabled {
+                    Color32BitMode::On
+                } else {
+                    Color32BitMode::Off
+                });
+                self.video.save();
+                self.invalidate_present_cache();
+            }
+            CouchCommand::SetFloatPrecision(enabled) => {
+                use crate::video_config::GeometryPrecision;
+                self.video.set_geometry_precision(if enabled {
+                    GeometryPrecision::HighPrecision
+                } else {
+                    GeometryPrecision::Standard
+                });
+                self.video.save();
+                self.invalidate_present_cache();
+            }
+            CouchCommand::SetRemasterLighting(enabled) => {
+                use crate::video_config::RemasterLightingMode;
+                self.video.set_remaster_lighting(if enabled {
+                    RemasterLightingMode::Subtle
+                } else {
+                    RemasterLightingMode::Off
+                });
+                self.video.save();
+                self.invalidate_present_cache();
             }
             // In-room voice commands route via `dock.send_to_room` to the home
             // window's `RoomClient` voice host before reaching this match; the
@@ -2578,6 +2634,7 @@ impl WindowApp {
             | CouchCommand::Play { .. }
             | CouchCommand::PlayDynamic { .. }
             | CouchCommand::HostOnline { .. }
+            | CouchCommand::HostPublicRoom { .. }
             | CouchCommand::JoinRoom { .. }
             | CouchCommand::LeaveRoom
             | CouchCommand::SetPlayerName(_)
@@ -3388,7 +3445,12 @@ impl WindowApp {
             let recording_active = self.recording.strong_count() != 0;
             #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
             let recording_active = false;
-            let mut nav_changed = false;
+            let held = self.window_focused && self.gamepads.is_pressed(gilrs::Button::South);
+            let mut nav_changed = self
+                .presenter
+                .as_mut()
+                .and_then(Presenter::dock_mut)
+                .is_some_and(|dock| dock.sync_gamepad_ptt(held));
             let mut nav_events = self
                 .gamepads
                 .poll_ui_nav(Instant::now(), was_overlay_open || was_quick_open);

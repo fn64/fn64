@@ -1200,6 +1200,7 @@ version = "0.0.0"
 dependencies = [
  "egui",
  "egui-wgpu",
+ "serde",
  "sha2",
  "wgpu",
  "winit",

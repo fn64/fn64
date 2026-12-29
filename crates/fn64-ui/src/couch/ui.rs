@@ -14,7 +14,6 @@ use super::focus::{
 };
 use super::ftue::FtueViewState;
 use super::home::{draw_home, filtered_indices, resolve_selection, HomeState};
-use super::join_modal::JoinModalState;
 use super::layout::{compute_drawer_rect, compute_floating_drawer_rect, ViewportRect};
 use super::model::{
     CouchCommand, CouchHomeSnapshot, DrawerTab, GameSnapshot, HomeTab, InputGlyphSet, Toast,
@@ -68,7 +67,6 @@ pub struct CouchUi {
     scale_mode: UiScaleMode,
     home: HomeState,
     ftue_view: FtueViewState,
-    join_modal: JoinModalState,
     drawer: DrawerState,
     focus: FocusGraph,
     /// Remembered focusable widget id preserved across pointer-mode suppression
@@ -92,6 +90,7 @@ pub struct CouchUi {
     /// Cached foreground Join Modal layer id for strict modal focus harvesting.
     last_join_modal_layer: Option<egui::LayerId>,
     ptt_held: bool,
+    pad_activate_held: bool,
     /// Visible (filtered) game ids and availability from the last home frame,
     /// for gamepad navigation.
     visible_games: Vec<(String, bool)>,
@@ -132,7 +131,6 @@ impl CouchUi {
             scale_mode: UiScaleMode::Desktop,
             home: HomeState::default(),
             ftue_view: FtueViewState::default(),
-            join_modal: JoinModalState::default(),
             drawer: DrawerState::default(),
             focus: FocusGraph::new(),
             saved_focus_anchor: None,
@@ -145,6 +143,7 @@ impl CouchUi {
             last_quick_rect: None,
             last_join_modal_layer: None,
             ptt_held: false,
+            pad_activate_held: false,
             visible_games: Vec::new(),
             launching: false,
             ftue_active: false,
@@ -359,6 +358,8 @@ impl CouchUi {
     /// Prefill the room code or `fn64://room/...` invite link in the Join field.
     pub fn set_join_code(&mut self, code: &str) {
         self.home.join_code = code.to_owned();
+        self.home.join_modal.input = code.to_owned();
+        self.home.join_modal.last_preflight_input = code.trim().to_owned();
     }
 
     /// Open or collapse the `Tab` docked drawer, queuing [`CouchCommand::SetDrawerOpen`].
@@ -470,7 +471,22 @@ impl CouchUi {
         });
     }
 
+    /// The navigation event is a tap. Bind a physical hold only to the
+    /// widget focused at press time, never one reached while still holding.
+    pub fn sync_gamepad_ptt(&mut self, held: bool) -> bool {
+        if self.pad_activate_held == held {
+            return false;
+        }
+        self.pad_activate_held = held;
+        let target = self.context().memory(|m| m.focused()).filter(|_| held);
+        self.context()
+            .data_mut(|d| d.insert_temp(super::room::pad_talk_id(), target));
+        true
+    }
+
     fn release_push_to_talk(&mut self) {
+        self.context()
+            .data_mut(|d| d.remove::<Option<egui::Id>>(super::room::pad_talk_id()));
         if std::mem::take(&mut self.ptt_held) {
             self.pending.push(CouchCommand::SetPushToTalk(false));
         }
@@ -1152,10 +1168,9 @@ impl CouchUi {
             ftue.glyph_set = active_glyph_set;
         }
         let snapshot = &effective_snapshot;
-        let (home, ftue_view, join_modal, focus, scale_mode, hovering, notice) = (
+        let (home, ftue_view, focus, scale_mode, hovering, notice) = (
             &mut self.home,
             &mut self.ftue_view,
-            &mut self.join_modal,
             &mut self.focus,
             &mut self.scale_mode,
             self.hovering_file,
@@ -1186,7 +1201,7 @@ impl CouchUi {
                 // Disable underlying Home/FTUE layer so focus and pointer clicks
                 // cannot escape beneath the Join Room modal.
                 ui.add_enabled_ui(false, |ui| draw_base(ui, &mut commands));
-                let _ = super::join_modal::draw(ui, snapshot, join_modal, &mut commands);
+                let _ = super::join_modal::draw(ui, snapshot, &mut home.join_modal, &mut commands);
                 let layer_id = egui::LayerId::new(
                     egui::Order::Foreground,
                     egui::Id::new("fn64-join-modal-layer"),

@@ -1274,6 +1274,56 @@ fn match_notices_and_the_link_show_in_the_lobby_and_the_drawer() {
 }
 
 #[test]
+fn multiplayer_opens_public_directory_and_requires_explicit_listing() {
+    let mut ui = multiplayer_tab();
+    let frame = home_frame(&mut ui, &home());
+    click(&mut ui, &frame, "Host public room");
+    assert_eq!(
+        home_frame(&mut ui, &home()).commands,
+        [CouchCommand::HostPublicRoom { id: "a".into() }]
+    );
+    let frame = home_frame(&mut ui, &home());
+    click(&mut ui, &frame, "Open Rooms");
+    assert_eq!(
+        home_frame(&mut ui, &home()).commands,
+        [CouchCommand::OpenJoinModal]
+    );
+    let rooms = [crate::couch::OpenRoomItem {
+        code: "ABC234",
+        game_title: "Alpha Racer",
+        host_name: "Guest",
+        seated_count: 1,
+        max_seats: 4,
+        library_match: true,
+        ..Default::default()
+    }];
+    let snapshot = CouchHomeSnapshot {
+        join_modal_open: true,
+        open_rooms: &rooms,
+        ..home()
+    };
+    let frame = home_frame(&mut ui, &snapshot);
+    assert!(label(&frame, "ROM Match").is_some());
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Down));
+    let frame = home_frame(&mut ui, &snapshot);
+    assert_eq!(ui.focus.active_zone(), Some(FocusZoneId::JOIN_MODAL));
+    let join = frame.full_output.shapes.iter().rev().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == "Join" => Some(text.visual_bounding_rect().center()),
+        _ => None,
+    }).expect("join action on the matching room");
+    ui.push_event(egui::Event::PointerMoved(join));
+    ui.push_event(button(join, true));
+    ui.push_event(button(join, false));
+    assert_eq!(
+        home_frame(&mut ui, &snapshot).commands,
+        [CouchCommand::JoinRoom {
+            code: "ABC234".into()
+        }]
+    );
+    assert_eq!(ui.home.join_modal.input, "ABC234");
+}
+
+#[test]
 fn joining_takes_a_code_or_a_whole_room_link() {
     let mut ui = multiplayer_tab();
     let frame = home_frame(&mut ui, &home());
@@ -2580,6 +2630,45 @@ fn lobby_voice_bar_and_per_peer_controls_emit_typed_voice_commands() {
         home_frame(&mut ui, &snap).commands,
         [CouchCommand::SetPushToTalk(false)]
     );
+
+    let ptt_id = ui
+        .focus_graph()
+        .zones()
+        .iter()
+        .find_map(|zone| {
+            zone.enabled_controls()
+                .find(|control| {
+                    zone.control_rect(control.id)
+                        .is_some_and(|rect| rect.contains(pos))
+                })
+                .map(|control| control.id)
+        })
+        .expect("focusable push-to-talk");
+    ui.context().memory_mut(|m| m.request_focus(ptt_id));
+    assert!(ui.sync_gamepad_ptt(true));
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Activate));
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::SetPushToTalk(true)]
+    );
+    assert!(home_frame(&mut ui, &snap).commands.is_empty());
+    assert!(ui.sync_gamepad_ptt(false));
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::SetPushToTalk(false)]
+    );
+    ui.context().memory_mut(|m| m.request_focus(ptt_id));
+    ui.sync_gamepad_ptt(true);
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::SetPushToTalk(true)]
+    );
+    ui.release_focus();
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::SetPushToTalk(false)]
+    );
+    ui.sync_gamepad_ptt(false);
 
     // Opening the lobby microphone selector triggers a single explicit refresh.
     let frame = home_frame(&mut ui, &snap);

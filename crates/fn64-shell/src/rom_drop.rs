@@ -57,7 +57,9 @@ use crate::room_ui::{
     evaluate_invite_preflight, parse_cli_or_deep_link_invite, preflight_from_room_view,
     room_command, BuildCompatInput, HostSavePolicyPreflight, InvitePreflightInput,
     InvitePreflightReport, LocalRomPreflight, ParsedInviteHandoff, PortAvailabilityPreflight,
-    PreflightStatus, RoomScreen, SimulationSettingsPreflight,
+    PreflightStatus, PublicLobbyEntry, RoomScreen, SimulationSettingsPreflight,
+    fetch_matching_public_rooms, local_library_games_from_shelf, private_room_target,
+    public_room_target,
 };
 use crate::save_file::save_path_for_sha;
 use crate::save_lock::{in_use, IN_USE};
@@ -342,6 +344,10 @@ enum Wake {
     },
     /// Background library folder index pass finished.
     LibraryIndexed,
+    OpenRooms {
+        seq: u64,
+        result: Result<Vec<PublicLobbyEntry>, String>,
+    },
     /// Off-thread local custom cover PNG validation/decode completed.
     CoverUpdated {
         pref_key: String,
@@ -369,7 +375,7 @@ enum Wake {
     /// A game to host was hashed.
     Identified {
         game: Result<GameRef, String>,
-        private: bool,
+        target: RoomTarget,
     },
     /// The library search for the room's game finished.
     Searched {
@@ -511,6 +517,9 @@ struct RomDropApp {
     ftue_completed: bool,
     auto_save_on_exit: bool,
     join_modal_open: bool,
+    lobby_seq: u64,
+    open_rooms: Vec<PublicLobbyEntry>,
+    open_rooms_status: Option<String>,
     confirmed_custom_relays: HashSet<String>,
     pending_custom_relay_confirmation: Option<String>,
     pad_preview_config: InputConfig,
@@ -732,6 +741,9 @@ impl RomDropApp {
         let snapshot = self.indexer.snapshot();
         self.library_indexing = snapshot.indexing;
         self.shelf = snapshot.shelf;
+        if self.join_modal_open && !self.library_indexing {
+            self.refresh_open_rooms();
+        }
         self.shelf_ids = shelf_ids(&self.shelf);
         self.covers = snapshot.covers;
         self.refresh_continue_playing();
@@ -753,6 +765,24 @@ impl RomDropApp {
         if let Err(error) = self.native.set_play_while_building(on) {
             self.error = Some(format!("Cannot save play-while-building setting: {error}"));
         }
+    }
+
+    fn refresh_open_rooms(&mut self) {
+        self.lobby_seq = self.lobby_seq.wrapping_add(1);
+        let seq = self.lobby_seq;
+        self.open_rooms.clear();
+        let games = local_library_games_from_shelf(&self.shelf);
+        if games.is_empty() {
+            self.open_rooms_status = Some("Add a game to find matching public rooms.".into());
+            return;
+        }
+        let relay = self.relay_url.clone();
+        self.open_rooms_status = Some("Finding rooms for your library…".into());
+        self.spawn("fn64-public-rooms", move || Wake::OpenRooms {
+            seq,
+            result: fetch_matching_public_rooms(&relay, &games, None)
+                .map_err(|error| format!("Cannot load open rooms: {error}")),
+        });
     }
 
     fn run_invite_preflight(&mut self, raw_code: String) {
@@ -1040,7 +1070,20 @@ impl RomDropApp {
             CouchCommand::OpenRomDialog => self.open_picker(PickerPurpose::OpenRom),
             CouchCommand::HostOnline { id, private } => {
                 if let Some(path) = self.available_shelf_path(&id) {
-                    self.identify(path, private);
+                    let target = if private {
+                        private_room_target()
+                    } else {
+                        RoomTarget::Create {
+                            private: false,
+                            public_listing: None,
+                        }
+                    };
+                    self.identify(path, target);
+                }
+            }
+            CouchCommand::HostPublicRoom { id } => {
+                if let Some(path) = self.available_shelf_path(&id) {
+                    self.identify(path, public_room_target(None, "", 4, false));
                 }
             }
             CouchCommand::RunInvitePreflight { code } | CouchCommand::JoinRoom { code } => {
@@ -1086,6 +1129,7 @@ impl RomDropApp {
             CouchCommand::OpenJoinModal => {
                 self.join_modal_open = true;
                 self.error = None;
+                self.refresh_open_rooms();
             }
             CouchCommand::CloseJoinModal => {
                 self.join_modal_open = false;
@@ -1153,6 +1197,8 @@ impl RomDropApp {
             CouchCommand::SetRelayUrl(url) => {
                 let trimmed = url.trim();
                 if !trimmed.is_empty() {
+                    self.lobby_seq = self.lobby_seq.wrapping_add(1);
+                    self.open_rooms.clear();
                     self.relay_url = trimmed.to_owned();
                     self.couch.set_relay_url(&self.relay_url);
                     self.error = None;
@@ -1192,7 +1238,7 @@ impl RomDropApp {
         self.run_invite_preflight(target);
     }
 
-    fn identify(&mut self, rom: PathBuf, private: bool) {
+    fn identify(&mut self, rom: PathBuf, target: RoomTarget) {
         if self.vetting.is_some() {
             return;
         }
@@ -1216,7 +1262,7 @@ impl RomDropApp {
                     crate::room_games::identify(&vetted.path, &title, &known)
                         .map_err(|error| format!("{}: {error}", rom.display()))
                 });
-            Wake::Identified { game, private }
+            Wake::Identified { game, target }
         });
     }
 
@@ -1236,12 +1282,9 @@ impl RomDropApp {
     }
 
     /// Host this game: in the current room, or in a new one.
-    fn host(&mut self, game: GameRef, private: bool) {
+    fn host(&mut self, game: GameRef, target: RoomTarget) {
         if self.room.is_none() {
-            self.enter_room(RoomTarget::Create {
-                private,
-                public_listing: None,
-            });
+            self.enter_room(target);
         }
         let Some(room) = &mut self.room else {
             return;
@@ -1572,7 +1615,10 @@ impl RomDropApp {
             auto_save_on_exit: self.auto_save_on_exit,
             glyph_set,
         });
+        let open_rooms: Vec<_> = self.open_rooms.iter().map(PublicLobbyEntry::item).collect();
         let snapshot = CouchHomeSnapshot {
+            open_rooms: &open_rooms,
+            open_rooms_status: self.open_rooms_status.as_deref(),
             launch: launching
                 .as_ref()
                 .map(|(game, phase)| game.card(phase.as_ref(), Instant::now())),
@@ -1718,10 +1764,10 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 self.follow_room();
                 self.request_redraw();
             }
-            Wake::Identified { game, private } => {
+            Wake::Identified { game, target } => {
                 self.vetting = None;
                 match game {
-                    Ok(game) => self.host(game, private),
+                    Ok(game) => self.host(game, target),
                     Err(error) => self.error = Some(error),
                 }
                 self.request_redraw();
@@ -1739,6 +1785,18 @@ impl ApplicationHandler<Wake> for RomDropApp {
             Wake::DeepLink(url) => {
                 self.handle_room_deep_link(url);
                 self.request_redraw();
+            }
+            Wake::OpenRooms { seq, result } => {
+                if seq == self.lobby_seq {
+                    match result {
+                        Ok(rooms) => {
+                            self.open_rooms = rooms;
+                            self.open_rooms_status = None;
+                        }
+                        Err(error) => self.open_rooms_status = Some(error),
+                    }
+                    self.request_redraw();
+                }
             }
             Wake::LibraryIndexed => {
                 self.apply_indexed_library();
@@ -1979,7 +2037,12 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 .sticks
                 .command(&fn64_ui::UiCommand::SaveStick, &mut self.pad_preview_config);
         }
-        let mut consumed = false;
+        let mut consumed = self.couch.sync_gamepad_ptt(
+            self.window
+                .as_ref()
+                .is_some_and(|window| window.has_focus())
+                && self.gamepads.is_pressed(gilrs::Button::South),
+        );
         for event in self.gamepads.poll_ui_nav(Instant::now(), true) {
             self.input_device.on_gamepad_activity(p1_family);
             consumed |= self.couch.handle_gamepad_nav(event);
@@ -2515,6 +2578,9 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
         ftue_completed: onboarding.ftue_completed,
         auto_save_on_exit: onboarding.auto_save_on_exit,
         join_modal_open: false,
+        lobby_seq: 0,
+        open_rooms: Vec::new(),
+        open_rooms_status: None,
         confirmed_custom_relays: HashSet::new(),
         pending_custom_relay_confirmation: None,
         pad_preview_config,

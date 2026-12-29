@@ -568,6 +568,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_invites_keep_the_client_secret_separate_from_relay_credentials() {
+        let secret = "ab".repeat(32);
+        let legacy = format!("fn64://room/ABC234?key=join#key={secret}");
+        let parsed = Invite::parse(&legacy).unwrap();
+        assert_eq!(parsed.join_key.as_deref(), Some("join"));
+        assert_eq!(parsed.e2ee_secret, Some([0xab; 32]));
+        for link in [parsed.web_link(), parsed.deep_link()] {
+            assert!(link.ends_with(&format!("#key=join&psk={secret}")));
+            assert_eq!(Invite::parse(&link).as_ref(), Some(&parsed));
+            assert!(Invite::parse(&format!("{link}&psk={secret}")).is_none());
+        }
+        assert!(Invite::parse(&format!("fn64://join/ABC234?psk={secret}")).is_none());
+        assert!(Invite::parse("fn64://join/ABC234#key=join&psk=short").is_none());
+    }
+
+    #[test]
     fn links_round_trip_and_bare_codes_are_enough() {
         let psk = Some([0xAB; 32]);
         for (join_key, relay_url, e2ee_secret) in [

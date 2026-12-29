@@ -267,7 +267,11 @@ pub fn draw(
             }
 
             // Open Rooms quick list.
-            draw_open_rooms_section(ui, snapshot.open_rooms, &mut zone, commands);
+            if let Some(status) = snapshot.open_rooms_status {
+                ui.label(RichText::new(status).color(TEXT_MUTED));
+            } else {
+                draw_open_rooms_section(ui, snapshot.open_rooms, state, &mut zone, commands);
+            }
 
             // Footer action row: Cancel | Watch as Spectator | Join Room.
             ui.add_space(4.0);
@@ -329,7 +333,8 @@ fn emit_join_command(
 ) {
     let raw = state.input.trim();
     if let Some(preflight) = &snapshot.invite_preflight {
-        if preflight.ready_to_join && !preflight.busy {
+        let same_room = matches!(parse_preview(raw, snapshot.relay_url), PreviewResult::Valid(p) if p.code == preflight.invite_code);
+        if same_room && preflight.ready_to_join && !preflight.busy {
             commands.push(CouchCommand::ConfirmJoinAfterPreflight {
                 code: preflight.invite_code.to_owned(),
             });
@@ -672,6 +677,7 @@ fn metric_plate(
 fn draw_open_rooms_section(
     ui: &mut Ui,
     rooms: &[OpenRoomItem<'_>],
+    state: &mut JoinModalState,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
@@ -767,6 +773,8 @@ fn draw_open_rooms_section(
                         );
                         zone.register(btn.id);
                         if btn.clicked() {
+                            state.input = room.code.to_owned();
+                            state.last_preflight_input = state.input.clone();
                             commands.push(CouchCommand::JoinRoom {
                                 code: room.code.to_owned(),
                             });
@@ -859,6 +867,9 @@ fn parse_preview(raw: &str, default_relay_url: &str) -> PreviewResult {
             else {
                 return PreviewResult::Unrecognized;
             };
+            if name.eq_ignore_ascii_case("psk") {
+                return PreviewResult::QueryKeyRejected;
+            }
             if name.eq_ignore_ascii_case("key") {
                 if !legacy_room {
                     return PreviewResult::QueryKeyRejected;
@@ -880,6 +891,7 @@ fn parse_preview(raw: &str, default_relay_url: &str) -> PreviewResult {
     }
 
     if let Some(f) = frag {
+        let mut has_psk = false;
         for pair in f.split('&') {
             if pair.is_empty() {
                 return PreviewResult::Unrecognized;
@@ -891,7 +903,15 @@ fn parse_preview(raw: &str, default_relay_url: &str) -> PreviewResult {
             else {
                 return PreviewResult::Unrecognized;
             };
-            if name.eq_ignore_ascii_case("key") {
+            if name.eq_ignore_ascii_case("psk") || (legacy_room && name == "key") {
+                if has_psk || val.len() != 64 || !val.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return PreviewResult::Unrecognized;
+                }
+                has_psk = true;
+                has_fragment_key = true;
+            } else if legacy_room {
+                return PreviewResult::Unrecognized;
+            } else if name.eq_ignore_ascii_case("key") {
                 if has_key || !is_valid_join_key(&val) {
                     return PreviewResult::Unrecognized;
                 }

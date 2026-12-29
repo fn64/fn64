@@ -1010,8 +1010,8 @@ impl VideoConfig {
     pub fn hud_upscale_mode(&self) -> fn64_ui::couch::HudUpscaleMode {
         match self.effective_sprite_filter() {
             SpriteFilter::Off => fn64_ui::couch::HudUpscaleMode::Original,
-            SpriteFilter::Smooth => fn64_ui::couch::HudUpscaleMode::Sharp,
-            SpriteFilter::EdgeSmooth | SpriteFilter::Smart2d => fn64_ui::couch::HudUpscaleMode::Smart2D,
+            SpriteFilter::Smooth | SpriteFilter::EdgeSmooth => fn64_ui::couch::HudUpscaleMode::Sharp,
+            SpriteFilter::Smart2d => fn64_ui::couch::HudUpscaleMode::Smart2D,
         }
     }
 
@@ -1022,7 +1022,7 @@ impl VideoConfig {
         let filter = match mode {
             fn64_ui::couch::HudUpscaleMode::Original => SpriteFilter::Off,
             fn64_ui::couch::HudUpscaleMode::Sharp => SpriteFilter::Smooth,
-            fn64_ui::couch::HudUpscaleMode::Smart2D => SpriteFilter::EdgeSmooth,
+            fn64_ui::couch::HudUpscaleMode::Smart2D => SpriteFilter::Smart2d,
         };
         self.set_sprite_filter(filter);
     }
@@ -1045,72 +1045,53 @@ impl VideoConfig {
     ) -> fn64_ui::couch::EnhancementsState<'static> {
         use fn64_ui::couch::{EnhancementsState, FeatureAvailability, WidescreenMode};
 
-        const LOCKED_IN_MATCH: &str = "Locked during online matches";
-        const REQUIRES_WGPU: &str = "Requires the wgpu geometry renderer";
-
-        let has_wgpu_geometry = self.geometry_control.is_some();
-        // Reflect the active session camera rather than saved per-game map so
-        // live session overrides are never hidden.
-        let widescreen_mode = match self.field_camera {
-            CameraAspect::Original => WidescreenMode::Classic4x3,
-            CameraAspect::Widescreen => WidescreenMode::Wide16x9,
-            CameraAspect::Ultrawide => WidescreenMode::Ultra21x9,
-        };
-        // SetAspect on profiled titles currently only posts a notice rather
-        // than switching the live 3D camera; fail closed honestly until #1258
-        // wires the live runtime camera command in integration.
-        let _ = widescreen_profiled;
-        let widescreen = FeatureAvailability::Unavailable {
-            reason: "Widescreen 3D toggle pending backend wiring",
-        };
-
-        let hud_upscale_availability = if has_wgpu_geometry {
+        let geometry = if self.geometry_control.is_some() {
             FeatureAvailability::Available
         } else {
             FeatureAvailability::Unavailable {
-                reason: REQUIRES_WGPU,
+                reason: "Requires the wgpu geometry renderer",
             }
         };
-
-        let smooth_motion_availability = if !has_wgpu_geometry {
-            FeatureAvailability::Unavailable {
-                reason: REQUIRES_WGPU,
-            }
-        } else if in_match {
-            FeatureAvailability::LockedInMatch {
-                reason: LOCKED_IN_MATCH,
+        let widescreen_mode = if widescreen_profiled {
+            match self.field_camera {
+                CameraAspect::Original => WidescreenMode::Classic4x3,
+                CameraAspect::Widescreen => WidescreenMode::Wide16x9,
+                CameraAspect::Ultrawide => WidescreenMode::Ultra21x9,
             }
         } else {
-            FeatureAvailability::Available
+            match self.effective_widescreen_mode_for_profile(false) {
+                self::WidescreenMode::Classic => WidescreenMode::Classic4x3,
+                self::WidescreenMode::Wide16x9 => WidescreenMode::Wide16x9,
+                self::WidescreenMode::Ultra21x9 => WidescreenMode::Ultra21x9,
+            }
         };
-
-        EnhancementsState {
+        let state = EnhancementsState {
             widescreen_mode,
-            widescreen,
-            // Core HD Clarity & Remaster Lighting backends are not yet wired on
-            // this revision; report Unavailable honestly so the drawer never
-            // exposes a no-op toggle.
-            anisotropic_16x: false,
-            anisotropic_16x_availability: FeatureAvailability::Unavailable {
-                reason: "16× anisotropic filtering backend is not wired in this build",
+            widescreen: if widescreen_profiled {
+                FeatureAvailability::Available
+            } else {
+                geometry
             },
-            deband_32bit: false,
-            deband_32bit_availability: FeatureAvailability::Unavailable {
-                reason: "32-bit color debanding backend is not wired in this build",
-            },
-            float_precision: false,
-            float_precision_availability: FeatureAvailability::Unavailable {
-                reason: "High-precision geometry backend is not wired in this build",
-            },
-            remaster_lighting: false,
-            remaster_lighting_availability: FeatureAvailability::Unavailable {
-                reason: "Remaster lighting backend is not wired in this build",
-            },
+            solo_screen_crop_availability: FeatureAvailability::Available,
+            anisotropic_16x: self.effective_anisotropic_filtering() == AnisotropicFiltering::X16,
+            anisotropic_16x_availability: geometry,
+            deband_32bit: self.effective_color_32bit_for_post(),
+            deband_32bit_availability: FeatureAvailability::Available,
+            float_precision: self.effective_geometry_precision()
+                == GeometryPrecision::HighPrecision,
+            float_precision_availability: geometry,
+            remaster_lighting: self.effective_remaster_lighting() == RemasterLightingMode::Subtle,
+            remaster_lighting_availability: FeatureAvailability::Available,
             hud_upscale: self.hud_upscale_mode(),
-            hud_upscale_availability,
-            studio_monitor_crt: self.effective_crt() != CrtMode::Off,
+            hud_upscale_availability: geometry,
+            studio_monitor_crt: self.effective_crt() == CrtMode::StudioMonitor,
             studio_monitor_crt_availability: FeatureAvailability::Available,
-            smooth_motion_availability,
+            smooth_motion_availability: geometry,
+        };
+        if in_match {
+            state.locked_for_match("Locked during online matches")
+        } else {
+            state
         }
     }
 
@@ -2402,86 +2383,66 @@ mod tests {
     }
 
     #[test]
-    fn enhancements_state_honestly_gates_wired_vs_unshipped_and_match_locked_backends() {
-        use fn64_ui::couch::{FeatureAvailability, HudUpscaleMode, WidescreenMode};
-
-        // 1. Without wgpu geometry control or widescreen profile: only CRT is available.
+    fn enhancements_follow_live_renderer_and_match_locks() {
+        use fn64_ui::couch::{HudUpscaleMode, WidescreenMode as UiMode};
         let mut video = VideoConfig::default();
-        let ref_enh = video.enhancements_state_with_widescreen(false, false);
-        assert!(ref_enh.studio_monitor_crt_availability.is_available());
-        assert!(!ref_enh.studio_monitor_crt);
-        assert!(ref_enh.widescreen.is_unavailable());
-        assert!(ref_enh.hud_upscale_availability.is_unavailable());
-        assert!(ref_enh.smooth_motion_availability.is_unavailable());
-        // Unshipped backends MUST remain honestly Unavailable and false.
-        assert!(ref_enh.anisotropic_16x_availability.is_unavailable());
-        assert!(!ref_enh.anisotropic_16x);
-        assert!(ref_enh.deband_32bit_availability.is_unavailable());
-        assert!(!ref_enh.deband_32bit);
-        assert!(ref_enh.float_precision_availability.is_unavailable());
-        assert!(!ref_enh.float_precision);
-        assert!(ref_enh.remaster_lighting_availability.is_unavailable());
-        assert!(!ref_enh.remaster_lighting);
+        let native = video.enhancements_state_with_widescreen(false, false);
+        assert!(native.widescreen.is_unavailable());
+        assert!(native.anisotropic_16x_availability.is_unavailable());
+        assert!(native.float_precision_availability.is_unavailable());
+        assert!(native.hud_upscale_availability.is_unavailable());
+        assert!(native.smooth_motion_availability.is_unavailable());
+        assert!(native.deband_32bit_availability.is_available());
+        assert!(native.remaster_lighting_availability.is_available());
+        assert!(native.studio_monitor_crt_availability.is_available());
 
-        // 2. With wgpu geometry control + widescreen profile offline: wired
-        //    enhancements become Available and reflect live VideoConfig values.
         let control = fn64_render_wgpu::PresentationGeometryControl::default();
         video.geometry_control = Some(control.clone());
         video.field_camera = CameraAspect::Widescreen;
+        video.set_widescreen_mode(WidescreenMode::Ultra21x9);
+        video.set_anisotropic_filtering(AnisotropicFiltering::X16);
+        video.set_color_32bit(Color32BitMode::On);
+        video.set_geometry_precision(GeometryPrecision::HighPrecision);
+        video.set_remaster_lighting(RemasterLightingMode::Subtle);
         video.set_crt(CrtMode::ApertureGrille);
-        video.set_hud_upscale(HudUpscaleMode::Sharp);
-        assert_eq!(video.effective_sprite_filter(), SpriteFilter::Smooth);
+        let profiled = video.enhancements_state_with_widescreen(true, false);
+        assert_eq!(profiled.widescreen_mode, UiMode::Wide16x9);
+        assert!(!profiled.studio_monitor_crt);
+        video.set_crt(CrtMode::StudioMonitor);
+        let live = video.enhancements_state_with_widescreen(false, false);
+        assert!(live.widescreen.is_available());
+        assert_eq!(live.widescreen_mode, UiMode::Ultra21x9);
+        assert!(live.anisotropic_16x && live.anisotropic_16x_availability.is_available());
+        assert!(live.float_precision && live.float_precision_availability.is_available());
+        assert!(live.remaster_lighting && live.deband_32bit && live.studio_monitor_crt);
+        assert!(live.hud_upscale_availability.is_available());
         assert_eq!(
-            control.sprite_filter(),
-            fn64_render_wgpu::PresentationSpriteFilter::Smooth
+            control.widescreen_mode(),
+            fn64_render_wgpu::PresentationWidescreenMode::Ultra21x9
         );
+        assert_eq!(
+            control.anisotropy(),
+            fn64_render_wgpu::PresentationAnisotropy::X16
+        );
+        assert!(control.color_32bit());
+        assert!(video.post_process_config().deband);
 
-        let wgpu_enh = video.enhancements_state_with_widescreen(true, false);
-        // True Widescreen fails closed honestly until live camera command wiring lands.
-        assert_eq!(
-            wgpu_enh.widescreen,
-            FeatureAvailability::Unavailable {
-                reason: "Widescreen 3D toggle pending backend wiring",
-            }
-        );
-        assert_eq!(wgpu_enh.widescreen_mode, WidescreenMode::Wide16x9);
-        assert_eq!(
-            wgpu_enh.hud_upscale_availability,
-            FeatureAvailability::Available
-        );
-        assert_eq!(wgpu_enh.hud_upscale, HudUpscaleMode::Sharp);
-        assert!(wgpu_enh.studio_monitor_crt);
-        assert_eq!(
-            wgpu_enh.studio_monitor_crt_availability,
-            FeatureAvailability::Available
-        );
-        assert_eq!(
-            wgpu_enh.smooth_motion_availability,
-            FeatureAvailability::Available
-        );
-        // Unshipped backends stay honestly Unavailable even with wgpu active.
-        assert!(wgpu_enh.anisotropic_16x_availability.is_unavailable());
-        assert!(wgpu_enh.deband_32bit_availability.is_unavailable());
-        assert!(wgpu_enh.float_precision_availability.is_unavailable());
-        assert!(wgpu_enh.remaster_lighting_availability.is_unavailable());
+        let online = video.enhancements_state_with_widescreen(false, true);
+        assert!(online.widescreen.is_locked_in_match());
+        assert!(online.smooth_motion_availability.is_locked_in_match());
+        assert!(online.solo_screen_crop_availability.is_available());
+        assert!(online.hud_upscale_availability.is_available());
+        assert!(online.studio_monitor_crt_availability.is_available());
 
-        // 3. During an online match, smooth motion locks honestly while CRT
-        //    and HUD sprite filter remain Available and widescreen stays Unavailable.
-        let match_enh = video.enhancements_state_with_widescreen(true, true);
-        assert!(match_enh.widescreen.is_unavailable());
-        assert!(match_enh.smooth_motion_availability.is_locked_in_match());
-        assert!(match_enh.hud_upscale_availability.is_available());
-        assert!(match_enh.studio_monitor_crt_availability.is_available());
-
-        // 4. HudUpscaleMode round-trips all three variants cleanly.
         for (mode, expected_filter) in [
             (HudUpscaleMode::Original, SpriteFilter::Off),
             (HudUpscaleMode::Sharp, SpriteFilter::Smooth),
-            (HudUpscaleMode::Smart2D, SpriteFilter::EdgeSmooth),
+            (HudUpscaleMode::Smart2D, SpriteFilter::Smart2d),
         ] {
             video.set_hud_upscale(mode);
             assert_eq!(video.effective_sprite_filter(), expected_filter);
             assert_eq!(video.hud_upscale_mode(), mode);
+            assert_eq!(control.sprite_filter(), expected_filter.presentation());
         }
     }
 }

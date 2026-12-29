@@ -1028,6 +1028,22 @@ pub struct PublicLobbyEntry {
     pub status: LibraryMatchStatus,
 }
 
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+impl PublicLobbyEntry {
+    pub fn item(&self) -> fn64_ui::couch::OpenRoomItem<'_> {
+        fn64_ui::couch::OpenRoomItem {
+            code: &self.invite.code,
+            game_title: &self.local_title,
+            host_name: &self.listing.host_name,
+            seated_count: self.listing.seats_filled,
+            max_seats: self.listing.seats_max,
+            ping_ms: None,
+            region: (!self.listing.region.is_empty()).then_some(&self.listing.region),
+            library_match: self.status == LibraryMatchStatus::ReadyToJoin,
+        }
+    }
+}
+
 /// Extract indexed `(rom_sha256, title)` entries from the local ROM shelf for
 /// hash-only public lobby matching.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
@@ -1074,7 +1090,8 @@ pub fn public_room_target(
             PublicListingMeta::new(rom_sha256)
                 .with_region(region)
                 .with_seats_max(seats_max)
-                .with_cold_aot_ready(cold_aot_ready),
+                .with_cold_aot_ready(cold_aot_ready)
+                .with_voice_enabled(true),
         ),
     }
 }
@@ -1927,6 +1944,10 @@ pub mod tests {
         assert_eq!(resolved[0].local_title, "Local Homebrew Title");
         assert_eq!(resolved[0].seats_label, "1/4");
         assert_eq!(resolved[0].invite.code, "PUB234");
+        let item = resolved[0].item();
+        assert_eq!(item.code, "PUB234");
+        assert_eq!(item.game_title, resolved[0].local_title);
+        assert!(item.library_match);
         assert_eq!(resolved[0].invite.join_key, None);
         assert_eq!(
             resolved[0].invite.relay_url.as_deref(),
