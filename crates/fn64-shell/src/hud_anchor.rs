@@ -1,8 +1,7 @@
 //! Generalized declarative HUD-rect anchoring for 4:3, 16:9 widescreen, and
 //! 21:9 ultrawide across all N64 titles.
 //!
-//! Extracted from `crates/fn64-shell/profiles/wm2000_nwxe/hud.rs`, this module
-//! provides one shared geometric core for both execution boundaries:
+//! This module provides one shared geometric core for both execution boundaries:
 //!
 //! - **Guest-mutating hooks ([`HudHookScope::GuestMatrixMutation`]):** compute
 //!   pre-compensated N64 RDP `G_TEXRECT` display-list words and packed s15.16
@@ -275,8 +274,7 @@ impl SafeAreaInsets {
 }
 
 /// Native logical N64 HUD coordinate canvas (in pixels), displayed
-/// anamorphically at the console's 4:3 aspect ratio (e.g. `480×240` for WM2000,
-/// `320×240` for standard low-res N64 titles).
+/// anamorphically at the console's 4:3 aspect ratio (e.g. `480x240` or `320x240`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HudCanvas {
     pub width: u32,
@@ -772,7 +770,7 @@ fn checked_s5_10_step(axis: &'static str, step: u32) -> u16 {
 /// Compute anchored N64 RDP `G_TEXRECT` command words (`word0`, `word1`,
 /// `dsdx|dtdy`) for a declared HUD rectangle at `aspect`.
 ///
-/// Matches WM2000 NWXE's measured 4:3 and 16:9 clock rectangles to the exact
+/// Matches the measured 4:3 and 16:9 clock rectangles to the exact
 /// bit while generalizing cleanly to `21:9` ultrawide and all six [`HudAnchor`]
 /// modes. Traps loudly if anchoring produces negative coordinates, exceeds
 /// 10.2 RDP coordinate bounds, or overflows positive s5.10 texture steps.
@@ -844,7 +842,7 @@ pub fn anchor_rdp_texrect(
 ///
 /// Uses exact integer rational division (truncating toward zero) when
 /// `safe_area.is_zero()` so 4:3, 16:9, and 21:9 match N64 `guOrtho` and
-/// WM2000's measured meter matrices to the exact fixed-point LSB. Non-zero
+/// the measured meter matrices to the exact fixed-point LSB. Non-zero
 /// `safe_area` insets follow the same truncation-toward-zero convention in
 /// `f64`, which can differ by at most 1 LSB (`1/65536`) near exact integer
 /// boundaries such as infinitesimal insets.
@@ -965,21 +963,21 @@ mod tests {
     use super::*;
     use fn64_ui::{simulation_settings_digest, SettingStore, SettingValue};
 
-    const WM2000_CLOCK_X: [u32; 5] = [204, 219, 232, 245, 260];
+    const CLOCK_X: [u32; 5] = [204, 219, 232, 245, 260];
 
-    fn wm2000_clock_rect(x: u32) -> HudRect {
+    fn clock_rect(x: u32) -> HudRect {
         HudRect::from_u32(x, 208, 16, 16)
     }
 
     #[test]
-    fn wm2000_clock_texrects_match_exact_4x3_16x9_and_21x9_bytes() {
+    fn clock_texrects_match_exact_4x3_16x9_and_21x9_bytes() {
         let canvas = HudCanvas::NTSC_480X240;
 
-        // 4:3 Original: exact match with legacy wm2000_nwxe/hud.rs
-        for x in WM2000_CLOCK_X {
+        // 4:3 Original: exact match with the legacy HUD profile
+        for x in CLOCK_X {
             let words = anchor_rdp_texrect(
                 canvas,
-                wm2000_clock_rect(x),
+                clock_rect(x),
                 HudAnchor::Bottom,
                 CameraAspect::Original,
                 SafeAreaInsets::NONE,
@@ -997,12 +995,12 @@ mod tests {
             );
         }
 
-        // 16:9 Widescreen: bit-exact match with measured WM2000 NWXE contract
+        // 16:9 Widescreen: bit-exact match with measured clock positions
         let expected_16x9_left = [213u32, 224, 234, 244, 255];
-        for (i, x) in WM2000_CLOCK_X.into_iter().enumerate() {
+        for (i, x) in CLOCK_X.into_iter().enumerate() {
             let words = anchor_rdp_texrect(
                 canvas,
-                wm2000_clock_rect(x),
+                clock_rect(x),
                 HudAnchor::Bottom,
                 CameraAspect::Widescreen,
                 SafeAreaInsets::NONE,
@@ -1024,10 +1022,10 @@ mod tests {
         // 21:9 Ultrawide: integral pixels, exact 7/4 texel step (0x0700),
         // monotonic horizontal ordering, centered around x=240.
         let expected_21x9_left = [219u32, 228, 235, 243, 251];
-        for (i, x) in WM2000_CLOCK_X.into_iter().enumerate() {
+        for (i, x) in CLOCK_X.into_iter().enumerate() {
             let words = anchor_rdp_texrect(
                 canvas,
-                wm2000_clock_rect(x),
+                clock_rect(x),
                 HudAnchor::Bottom,
                 CameraAspect::Ultrawide,
                 SafeAreaInsets::NONE,
@@ -1045,7 +1043,7 @@ mod tests {
     }
 
     #[test]
-    fn wm2000_ortho_projection_matches_exact_4x3_16x9_and_21x9_fixed_point() {
+    fn ortho_projection_matches_exact_4x3_16x9_and_21x9_fixed_point() {
         let canvas = HudCanvas::NTSC_480X240;
 
         let p43 = anchor_ortho_projection(

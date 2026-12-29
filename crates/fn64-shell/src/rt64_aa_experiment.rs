@@ -1,6 +1,6 @@
 //! Typed RT64 antialiasing experiment presets and strict TOML loading.
 //!
-//! This module contains no window or renderer ownership. The WM2000 shell
+//! This module contains no window or renderer ownership. The linked shell
 //! includes it by path and applies the resulting complete settings image
 //! through fn64-abi's registered-renderer seam.
 

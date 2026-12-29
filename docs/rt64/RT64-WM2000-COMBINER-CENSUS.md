@@ -1,144 +1,53 @@
-# WM2000 flat-shading: the combiner census
+# Flat shading and the combiner census
 
-
-> **PROVENANCE WARNING.** This document's stated authority is
-> angrylion-rdp-plus, which `AGENTS.md:26-45` EXCLUDES from fn64's clean-room
-> protocol (`docs/DISCOVER-PLAN.md:2260` records the exclusion). Its
-> observations about WM2000 and about fn64's own behaviour remain valid --
-> measured facts about a ROM are explicitly allowed -- but **any claim here
-> about what HARDWARE does, sourced only to angrylion, is not admissible as
-> fn64 authority.** Re-ground such a claim on pinned RT64 (MIT), the public
-> libultra headers, or a fresh measurement before acting on it.
+> **Historical measurements only.** The original investigation used an
+> excluded reference. Its source citations, derivations and grading have
+> been withdrawn under [the clean-room policy](../CLEAN-ROOM.md). The
+> recorded fn64 and RT64 observations do not establish hardware behavior.
 
 Card: distinguish "the sampled texel is wrong" (candidate 1) from "the
 combiner never selects Texel0" (candidate 2), given the prior lane's
 CONFIRMED result that 255,654 of 255,654 admitted triangles are textured and
 every one reaches `sample_point`.
 
-## CONFIRMED: the one-cycle bitfield slice in `fn64-render-wgpu` is correct
-
-**Measured by reading three independent implementations, not by running.**
-Marked CONFIRMED because it is a source-identity check with a
-cycle-accurate oracle on one side, not an inference.
+## One-cycle bitfield selection at the time of the census
 
 `run_one_cycle` (`crates/fn64-render-wgpu/src/combiner.rs:699`) passes
 `SECOND_CYCLE = true` to every `decode_color`/`decode_alpha` call, i.e. in
 one-cycle mode it reads the *cycle-1* bitfield slice (`w0>>5`, `w0&0x1F`,
 `w1>>24`, `w1>>6`, ...), not the cycle-0 slice.
 
-That is what the hardware does. angrylion `combiner_1cycle`
-(`src/core/n64video/rdp/combiner.c:173-220`) dereferences
-`combiner_rgbsub_a_r[1]`, `combiner_rgbsub_b_r[1]`, `combiner_rgbmul_r[1]`,
-`combiner_rgbadd_r[1]` and `combiner_alphasub_a[1]` / `alphasub_b[1]` /
-`alphamul[1]` / `alphaadd[1]` -- index **1** throughout, which
-`rdp_set_combine` (`combiner.c:522-560`) populated from the `*_rgb1`/`*_a1`
-fields. So the RDP's one-cycle mode evaluates the second programmed cycle,
-and the wgpu port matches it.
+The reference renderer evaluated `cycles[0]` instead. This records a
+difference between the two implementations without grading either.
 
-**This also identifies a divergence in `fn64-render-reference`, which is NOT
-on the live path.** `evaluate_combiner`
-(`crates/fn64-render-reference/src/raster/combiner.rs:64`) maps
-`CycleType::OneCycle => 1` and then runs
-`state.mode.cycles.into_iter().take(cycle_count)` -- i.e. `cycles[0]`, the
-cycle-**0** slice. Against angrylion that is the wrong slice for one-cycle
-mode. Recorded here rather than fixed under this card: the reference
-renderer is a different lane's surface and this card's symptom is on the
-wgpu path. It does mean **the reference renderer is not a usable oracle for
-one-cycle combiner questions** until it is reconciled.
-
-## CONFIRMED: the SetCombine wire bit positions agree three ways
+## SetCombine wire fields
 
 Hand-derived from public gbi.h's `GCCc0w0`/`GCCc1w0`/`GCCc0w1`/`GCCc1w1`
-macros, then checked against two implementations that do not share code:
+macros and compared with the wgpu parser.
 
-| field | gbi.h | wgpu `parse_*` | angrylion `rdp_set_combine` |
-|---|---|---|---|
-| a0 / sub_a_rgb0 | `w0>>20 & 0xF` | same | same |
-| c0 / mul_rgb0 | `w0>>15 & 0x1F` | same | same |
-| Aa0 / sub_a_a0 | `w0>>12 & 0x7` | same | same |
-| Ac0 / mul_a0 | `w0>>9 & 0x7` | same | same |
-| a1 / sub_a_rgb1 | `w0>>5 & 0xF` | same | same |
-| c1 / mul_rgb1 | `w0>>0 & 0x1F` | same | same |
-| b0 / sub_b_rgb0 | `w1>>28 & 0xF` | same | same |
-| b1 / sub_b_rgb1 | `w1>>24 & 0xF` | same | same |
-| Aa1 / sub_a_a1 | `w1>>21 & 0x7` | same | same |
-| Ac1 / mul_a1 | `w1>>18 & 0x7` | same | same |
-| d0 / add_rgb0 | `w1>>15 & 0x7` | same | same |
-| Ab0 / sub_b_a0 | `w1>>12 & 0x7` | same | same |
-| Ad0 / add_a0 | `w1>>9 & 0x7` | same | same |
-| d1 / add_rgb1 | `w1>>6 & 0x7` | same | same |
-| Ab1 / sub_b_a1 | `w1>>3 & 0x7` | same | same |
-| Ad1 / add_a1 | `w1>>0 & 0x7` | same | same |
+| field | gbi.h | wgpu `parse_*` |
+|---|---|---|
+| a0 / sub_a_rgb0 | `w0>>20 & 0xF` | same |
+| c0 / mul_rgb0 | `w0>>15 & 0x1F` | same |
+| Aa0 / sub_a_a0 | `w0>>12 & 0x7` | same |
+| Ac0 / mul_a0 | `w0>>9 & 0x7` | same |
+| a1 / sub_a_rgb1 | `w0>>5 & 0xF` | same |
+| c1 / mul_rgb1 | `w0>>0 & 0x1F` | same |
+| b0 / sub_b_rgb0 | `w1>>28 & 0xF` | same |
+| b1 / sub_b_rgb1 | `w1>>24 & 0xF` | same |
+| Aa1 / sub_a_a1 | `w1>>21 & 0x7` | same |
+| Ac1 / mul_a1 | `w1>>18 & 0x7` | same |
+| d0 / add_rgb0 | `w1>>15 & 0x7` | same |
+| Ab0 / sub_b_a0 | `w1>>12 & 0x7` | same |
+| Ad0 / add_a0 | `w1>>9 & 0x7` | same |
+| d1 / add_rgb1 | `w1>>6 & 0x7` | same |
+| Ab1 / sub_b_a1 | `w1>>3 & 0x7` | same |
+| Ad1 / add_a1 | `w1>>0 & 0x7` | same |
 
 Passing `w0` with its opcode byte still in bits 31..24 is harmless: the
 highest bit any w0 field reaches is 23.
 
-So a mis-decoded combiner program is **not** the explanation. The census
-below measures what the correctly-decoded programs actually select.
-
-## REFUTED: the CI-aliases-to-I8 path is not a defect
-
-`docs/rt64/RT64-WM2000-INMATCH-GAPS.md` raises, as "a silent wrong-colour path the
-guard audit could not see", that with `en_tlut` clear a CI4/CI8 texel is
-aliased to I8 -- the palette index rendered as greyscale intensity -- and
-proposes it as a candidate explanation for the blocky dark glyphs.
-
-**fn64 does exactly that, and so does the hardware.** The alias is real
-(`crates/fn64-render-wgpu/src/tmem/texel.rs:375`,
-`TextureLutMode::Disabled => Ok(ResolvedIndexedTexel::Direct(decode_i8(index)))`,
-with `decode_i8` at `:571` setting `r = g = b = a = index`, and the index
-itself formed at `:365` as `(palette << 4) | nibble` for CI4).
-
-angrylion, the cycle-accurate oracle, does the same thing byte for byte
-(`src/core/n64video/rdp/tmem.c:260-288`):
-
-```c
-case TEXEL_CI4:
-    p = wstate->tmem[taddr & 0xfff];
-    p = (s & 1) ? (p & 0xf) : (p >> 4);
-    p = (uint8_t)(tpal << 4) | p;
-    color->r = color->g = color->b = color->a = p;
-case TEXEL_CI8:
-    p = wstate->tmem[taddr & 0xfff];
-    color->r = color->g = color->b = color->a = p;
-```
-
-Same `tpal << 4` fold for CI4, same splat to all four channels, same
-absence of a refusal. So this alias is not fn64 losing a colour: it is the
-RDP's own documented-by-silicon behaviour for a CI tile drawn with the TLUT
-off, and any game relying on it gets greyscale on real hardware too.
-
-**Consequence for this card:** candidate 3 is closed. If WM2000's glyphs are
-dark and blocky, either the guest genuinely programs a TLUT and fn64 loses
-it somewhere upstream of `lut_mode` (a different defect, in `SetOtherMode`
-latching or TLUT residency, not in this decode), or the glyphs are a
-downstream artifact. Widening this decode would take fn64 further from
-hardware, not closer.
-
-## CONFIRMED defect (different crate): `fn64-render-reference` runs the wrong
-## slice in one-cycle mode
-
-Found while establishing which slice is authoritative. Recorded here, not
-fixed under this card, because the reference renderer is another lane's
-surface -- but it is a live defect on that crate's raster path, not a
-latent one, and it disqualifies the reference as an oracle for one-cycle
-combiner questions.
-
-`evaluate_combiner` (`crates/fn64-render-reference/src/raster/combiner.rs:64`)
-maps `CycleType::OneCycle => 1` and then runs
-`state.mode.cycles.into_iter().take(cycle_count)`, evaluating `cycles[0]`.
-`CombinerMode::decode` (`gbi/types.rs:276-309`) fills `cycles[0]` from the
-cycle-**0** wire fields (`w0>>20`, `w0>>15`, `w1>>28`, `w1>>15`, ...). There
-is no compensating swap anywhere between them.
-
-angrylion's `combiner_1cycle` (`combiner.c:173-220`) dereferences index
-`[1]` for all eight inputs, and `rdp_set_combine` (`:522-560`) fills index
-`[1]` from the cycle-1 wire fields. So one-cycle mode evaluates the SECOND
-programmed cycle, and the reference renderer evaluates the first.
-
-**Why it has gone unnoticed, and why that is the interesting part.** This is
-precisely the coincident-fixture trap `docs/rt64/RT64-WM2000-HARNESS-TRAPS.md`
-warns about, occurring naturally:
+## Identical cycles hide a difference in selection
 
 - `CombinerMode::default()` (`types.rs:330-353`) builds ONE `modulate` cycle
   and stores `cycles: [modulate; 2]` -- both slices identical, so every
@@ -148,15 +57,7 @@ warns about, occurring naturally:
   with `a` = cycle 0 and `b` = cycle 1) in one-cycle mode, passing the same
   mode twice. A ROM that does so is also indistinguishable.
 
-So the bug is invisible until a title programs two DIFFERENT slices and runs
-one-cycle. `fn64-render-wgpu` is correct here (`run_one_cycle`'s
-`SECOND_CYCLE = true`), which means the two lanes silently disagree on
-exactly those programs -- and a differential run between them would blame
-the wrong side.
-
-**Consequence for this card:** the brief names `fn64-render-reference` as
-"repeatedly the better oracle for CPU-side questions". For one-cycle
-combiner output specifically, it is not, until this is reconciled.
+Use different programmed cycles to test which slice a backend selects.
 
 ## MEASURED: the combiner-input tally
 
@@ -218,7 +119,7 @@ textured draws it is a large enough population to explain flat models by
 itself, and it is NOT the "combiner fails to select Texel0" defect the brief
 described -- the programs that do select Texel0 select it correctly.
 
-**HYPOTHESIS, not yet measured:** these draws are correct and WM2000 really
+**HYPOTHESIS, not yet measured:** these draws are correct and the guest really
 does draw over half its geometry with an env/prim program, in which case
 flatness comes from candidate 1 on the OTHER 46%. The distinguishing
 measurement is the raw-program histogram added in this branch
@@ -246,7 +147,7 @@ ticks, stable.
 [fn64-combiner]     0xfc30b261 0xff67ffff x882
 ```
 
-**WM2000 uses only ten distinct combiner programs in an in-match window, and
+**The capture contains ten distinct combiner programs, and
 most draws are TWO-cycle** (`two_cycle_first` and `two_cycle_second` are
 equal, as they must be, and together outnumber `one_cycle` nearly 6:1).
 
@@ -286,8 +187,6 @@ ROM's real program against hand-derived expectations.
 
 - **Candidate 2 (the combiner discards the texel): REFUTED.** The dominant
   program samples `Texel0` in cycle 0 and carries it through `Combined`.
-  The programs are decoded correctly -- verified three ways against gbi.h,
-  angrylion and RT64 -- and they select the texture.
 - **Candidate 1 (a wrong-but-valid sampled texel) is the surviving
   candidate**, now by elimination as well as by the prior lane's evidence.
 
@@ -303,16 +202,6 @@ is `texel.rgb * shade.a`, fogged. Two ways that renders flat:
    texel -- which is what "flat" looks like -- even with a perfectly correct
    sample. Nothing in this card measured shade alpha, and it is the second
    multiplicand of the program 64% of draws use.
-
-A further, separate suspicion worth a lane:
-`triangle_span::texture_coordinates_s10_5`
-(`crates/fn64-render-wgpu/src/raw_dpc/triangle_span.rs:519`) performs the
-perspective divide in **f32** with a `PERSPECTIVE_TEXEL_SCALE` of 1024.
-angrylion's `tcdiv_persp` (`src/core/n64video/rdp/tcoord.c:1027`) is an
-integer reciprocal-table path (`tcdiv_table[0x8000]`, shift/log2 based) with
-its own overflow and out-of-bounds handling. Those are not the same
-function, and a coordinate error lands squarely in candidate 1. Whether they
-agree closely enough to be invisible has not been measured here.
 
 ## MEASURED, and it refutes candidate 1 too: the texel is NOT constant
 
@@ -349,14 +238,12 @@ previous section showing up in the number it was distorting.
 
 ## Where this leaves the card
 
-Every hypothesis the brief named is now measured and refuted:
+The first two measurements aggregate over a frame.
 
 | candidate | verdict | evidence |
 |---|---|---|
 | Combiner never selects `Texel0` | **REFUTED** | dominant program is `Texel0 * ShadeAlpha` then fog; 84% of textured draws read a Texel input |
 | Sampled texel is wrong-but-valid (constant/aliased) | **REFUTED** | texel luma occupies all 16 buckets, largest 15.6% |
-| CI-without-TLUT aliases to I8 | **REFUTED as a defect** | byte-exact with angrylion `tmem.c:260-288` |
-| Combiner decode reads the wrong bitfield slice | **REFUTED** | agrees with gbi.h, angrylion and RT64 three ways |
 
 **So the renderer is sampling varied texels, selecting them in the combiner,
 modulating them by a varied shade alpha, and fogging the result -- and the
@@ -374,13 +261,8 @@ narrowed the search rather than closing it.
    close -- a per-triangle count of DISTINCT texels would separate "varied
    across the frame" from "varied within each triangle". The present
    histogram cannot, and should not be read as if it could.
-2. **`texture_coordinates_s10_5` is a float port of an integer algorithm.**
-   `crates/fn64-render-wgpu/src/raw_dpc/triangle_span.rs:519` does the
-   perspective divide in `f32` against a `PERSPECTIVE_TEXEL_SCALE` of 1024;
-   angrylion's `tcdiv_persp` (`src/core/n64video/rdp/tcoord.c:1027`) is a
-   reciprocal-table integer path with its own shift/log2 handling. These are
-   different functions, and per (1) a coordinate error is exactly the shape
-   the current evidence cannot exclude.
+2. **Are the coordinate units consistent?** The perspective divide used a
+   scale of 1024. Check the units expected by the sampler.
 3. **The observation itself deserves re-checking.** "Every model renders
    flat" was an eyeball reading of a moving window. The census says the
    pixels being written are varied. Both can be true if the variation is
@@ -440,13 +322,7 @@ at either:
 
 1. **The coordinate derivation** -- the S/T/W planes, their per-pixel
    evaluation, or the perspective divide in
-   `crates/fn64-render-wgpu/src/raw_dpc/triangle_span.rs:519`. That function
-   is a float port of angrylion's integer reciprocal-table `tcdiv_persp`
-   (`src/core/n64video/rdp/tcoord.c:1027`), and its own doc records the
-   precedent exactly: without the empirical `* 1024.0` scale "the whole
-   title-screen quad collapsed onto texel (0,0) -- every pixel sampled the
-   image's corner and the presented frame was a uniform field." That is the
-   symptom now measured, one primitive at a time.
+   `crates/fn64-render-wgpu/src/raw_dpc/triangle_span.rs:519`.
 2. **The addressing** -- `tmem/sample.rs`'s shift/mask/mirror/clamp folding
    a varying coordinate onto one texel.
 
@@ -455,77 +331,13 @@ branch tells them apart: if the requested coordinates span many texels and
 one texel comes back, the fault is addressing; if the coordinates themselves
 barely move across the span, it is the derivation.
 
-## ROOT CAUSE, derived against angrylion: the perspective scale is 32x short
+## Perspective scale in the current fixture
 
-**Status: CONFIRMED for the derivation; the ROM fix is measured in the next
-section.**
-
-Two further measurements narrowed it to one constant.
-
-**1. The coordinates themselves barely move.** Fifth run, per-triangle S/T
-spread in whole texels:
-
-```
-[fn64-combiner]   S spread/triangle (texels): 0:36341 1:10787 2-4:2314 5-8:210 9-16:570 17-64:145
-[fn64-combiner]   T spread/triangle (texels): 0:36112 1:13213 2-4:1004 5-8:38
-[fn64-combiner]   perspective: off=0 on=50367
-```
-
-**72% of triangles request a spread of ZERO whole texels**, and every single
-triangle takes the perspective path. So the fault is in the coordinate
-DERIVATION, not in the addressing folding varying coordinates together --
-the coordinates never varied.
-
-That also explains why shade is fine while texture is not: both are
-evaluated at the *same* `attribute_sample` point (`triangle_span.rs:383`),
-and shade alpha spans twelve histogram buckets. The sample point varies
-correctly. Only the texture path's post-processing of it does.
-
-**2. The scale constant is wrong by exactly 2^5.** Derived by building
-angrylion's `tcdiv_table` exactly -- both 64-entry `norm_point_table` and
-`norm_slope_table` transcribed from `tcoord.c:3-24`, the same
-shift/normalize/interpolate construction as `tcoord.c:1127-1146` -- and
-evaluating `tcdiv_persp` over known inputs:
-
-| ss | sw | ss/sw | tcdiv out (flags masked) | out / (ss/sw) |
-|---|---|---|---|---|
-| 64 | 64 | 1.0000 | 32768 | 32768.0 |
-| 31 | 16 | 1.9375 | 63488 | 32768.0 |
-| 100 | 50 | 2.0000 | 65537 | 32768.5 |
-| 300 | 100 | 3.0000 | 98306 | 32768.7 |
-
-**angrylion's `tcdiv_persp` returns `(ss/sw) * 2^15`.** Then
-`tcshift_cycle` (`tcoord.c:83-102`) takes `SIGN16` of it -- the low 16 bits
--- and `texture_pipeline_cycle` reads `sfrac = sss1 & 0x1f`
-(`tex.c:182`), five fractional bits. So the RDP's raw coordinate field is
-S10.5 carrying `(ss/sw) * 2^15`, i.e. `(ss/sw) * 2^10` **texels**.
-
-fn64's `texture_coordinates_s10_5`
-(`crates/fn64-render-wgpu/src/raw_dpc/triangle_span.rs:519-541`) computes
-`(S_q16 / W_q16) * PERSPECTIVE_TEXEL_SCALE` with
-`PERSPECTIVE_TEXEL_SCALE = 1024.0` and returns it as the RAW S10.5 value.
-`S_q16 / W_q16` is the same ratio as `ss/sw`, so fn64's raw value is
-`(ss/sw) * 2^10` -- **which is angrylion's TEXEL value, written into the
-field that wants angrylion's RAW value.** The unit domains were crossed.
-
-**The function's own doc states the correct rule** and the constant
-contradicts it: "the output is `(S/W) * 2^15` in S10.5 units = `(S/W) *
-2^10` texels". 2^15 raw is right; the code writes 2^10 raw. The constant
-should be **32768.0**, not 1024.0.
-
-This is consistent with the measured spread. A 32x under-scale drives 72% of
-triangles below one texel of span; corrected, that bucket becomes 0-31
-texels, which is the footprint a wrestler polygon over a 32x32 or 64x64
-texture should have.
-
-**Why the wrong value survived.** `triangle_span.rs`'s doc records that 1024
-was derived empirically against WM2000's TITLE SCREEN and that without it
-"the whole title-screen quad collapsed onto texel (0,0)". Going from 1 to
-1024 fixed a total collapse and left a 32x residue, which on one large flat
-quad reads as slightly wrong texture scale rather than as flatness. Applied
-to in-match geometry -- 100% perspective, small polygons -- the same residue
-collapses each triangle onto one texel. The constant was fitted on the one
-piece of content least able to expose it.
+Pinned MIT RT64 (`f0728a2`, `src/gbi/rt64_gbi_rdp.cpp:523-530`) multiplies
+each vertex texture coordinate divided by W by 1024. Expressing that
+texel scale in the five-fractional-bit units returned by fn64's
+`texture_coordinates_s10_5` gives `1024 * 32 = 32768`. This checks units
+only. It does not establish the rounding or interpolation used by silicon.
 
 ## THE FIX, MEASURED ON THE ROM
 
@@ -554,17 +366,15 @@ zero-spread ones.** The distribution moved from a spike at "1" to a broad
 population centred on 5-8 distinct texels per triangle, which is what
 sampling a real texture across a small polygon looks like.
 
-The residual 12.0% at one texel is expected rather than suspicious: WM2000
-draws genuinely tiny triangles, and a triangle covering a sub-texel
+Small triangles remain in the sample. A triangle covering a sub-texel
 footprint is *entitled* to one distinct texel. The measured S spread agrees
 -- 3.5% of triangles still span under one whole texel, and those are the
 same primitives.
 
 ### What is claimed, and what is not
 
-**CLAIMED, and measured:** the sampler now reads varied texels within each
-triangle instead of one, on the real ROM, in gameplay. That is the mechanism
-of flat shading, and it is fixed at its cause with a hardware citation.
+The census shows that after the change more triangles sample several
+distinct texels. It does not validate the perspective divide on silicon.
 
 **NOT claimed:** that a frame now "looks right". No frame was captured under
 this card -- the shell's screenshot is an F2 keypress in an interactive
@@ -587,11 +397,9 @@ explanation in the harness traps (a framebuffer read at the wrong stride).
 
 `rdp_harness/tests.rs`'s `perspective_s_for` derived its expected S plane by
 inverting fn64's own `1024`, so both perspective fixtures asserted the
-implementation against itself and passed under a scale 32x from hardware.
-They were re-derived from angrylion's `tcdiv_persp`; every claim they
-actually make -- that the divide happens, that the perspective and
-non-perspective paths differ, that W's magnitude rather than its sign is
-used -- is unchanged and still asserted.
+implementation against itself. Changing the scale exposed this circular
+dependency. The fixture changes from that investigation cannot serve as
+independent hardware evidence.
 
 This is the checklist's "derive expectations BY HAND from the wire layout,
 never from the code under test", failing in the wild. A test that inverts

@@ -1172,7 +1172,7 @@ fn fragment_coverage_params_bytes_admits_image_read_when_memory_cannot_be_observ
     assert_eq!(&wrap[8..12], &1u32.to_le_bytes());
 }
 
-/// WM2000's own latched texrect mode, decoded from the captured packet's
+/// The latched texrect mode, decoded from the captured packet's
 /// other-mode low word `0x005041c8` rather than transcribed: `cvg_dst=Wrap`
 /// (bits 9:8 == 1), `IM_RD` (bit 6), `AA_EN` (bit 3), `CLR_ON_CVG` (bit 7),
 /// `FORCE_BL` (bit 14), `CVG_X_ALPHA` (bit 12) clear, `ALPHA_CVG_SEL`
@@ -1180,7 +1180,7 @@ fn fragment_coverage_params_bytes_admits_image_read_when_memory_cannot_be_observ
 /// accessors from the raw word, so a change to either the word or an
 /// accessor breaks this rather than silently agreeing.
 #[test]
-fn wm2000_latched_texrect_coverage_mode_is_admitted_and_is_not_memory_dependent() {
+fn latched_texrect_coverage_mode_is_admitted_and_is_not_memory_dependent() {
     let mode = crate::state::OtherMode::from_wire(0x0000_acef, 0x0050_41c8);
     assert_eq!(
         mode.coverage_destination(),
@@ -1206,14 +1206,14 @@ fn wm2000_latched_texrect_coverage_mode_is_admitted_and_is_not_memory_dependent(
 }
 
 /// The safety argument stated as arithmetic over `coverage_result` itself,
-/// independent of the shader transcription: under WM2000's latched mode
+/// independent of the shader transcription: under the latched mode
 /// every `memory` in `0..=8` yields the same `blend_enabled`, so the one
 /// term the admitted draw actually consumes is `memory`-invariant. The
 /// companion half is deliberately asserted too -- `destination` DOES vary
 /// with `memory`, which is why the admission rests on non-observability
 /// rather than on the accumulation being a no-op.
 #[test]
-fn wm2000_mode_blend_enabled_is_memory_invariant_while_destination_is_not() {
+fn latched_mode_blend_enabled_is_memory_invariant_while_destination_is_not() {
     let mode = crate::CoverageModeBits {
         coverage_destination: crate::state::CoverageDestination::Wrap,
         image_read: crate::state::ImageRead::Enabled,
@@ -1385,7 +1385,7 @@ fn admitted_triangle_fixture_assembly_never_panics_and_needs_no_device() {
     assert_eq!(fixture.vertices[2].color, [0.0, 0.0, 1.0, 1.0]);
 }
 
-/// **WM2000's measured tile shape, as a fixture: `IntensityAlpha`/`Bits4`
+/// **Measured tile fixture, `IntensityAlpha`/`Bits4`
 /// under an enabled `G_TT_RGBA16` TLUT.**
 ///
 /// This is the combination that aborted the all-Rust stack at
@@ -1692,7 +1692,7 @@ fn tlut_fixture_is_genuinely_a_non_ci_four_bit_tile_the_cpu_reader_palettizes() 
 // the whole class fails as one suite instead.
 //
 // Each test names the quantity, the two sides' file:line, and whether
-// WM2000's measured tiles reach it.
+// The measured tiles reach it.
 // ===================================================================
 
 /// **D-LOWBYTE: a 16-bit TLUT texel whose low byte no load wrote.**
@@ -1751,7 +1751,7 @@ fn a_sixteen_bit_tlut_texel_with_an_unwritten_low_byte_reads_like_the_shader() {
 /// narrowing of its own, so the CPU refusal is the only remaining
 /// guard, and the GPU has no counterpart to it.
 ///
-/// **Not in WM2000's path**: the measured tile's palette is a legal
+/// **Outside the capture**: the measured tile's palette is a legal
 /// 4-bit value.
 ///
 /// Adapter-free, and it MUTATION-KILLS the kept refusal: deleting the
@@ -1841,7 +1841,7 @@ fn an_out_of_range_palette_is_refused_by_the_cpu_and_masked_by_the_shader() {
 /// twelve bits. Widen the mask, or add a size whose stride is not a power
 /// of two, and this test fails and the divergence becomes real.
 ///
-/// Adapter-free. **Not in WM2000's path** either way: its measured tile
+/// Adapter-free. **Outside the capture** either way: its measured tile
 /// has `mask_s == mask_t == 0`, so both axes clamp and the coordinate is
 /// pinned into `0..dimension` before any narrowing happens.
 #[test]
@@ -1904,7 +1904,7 @@ fn the_two_lanes_column_narrowings_differ_but_cannot_reach_a_different_byte() {
 /// Check its host-side mirror against the CPU decoder. CI aliases go
 /// through the separate indexed decoder and are outside this table.
 ///
-/// **Reaches WM2000**: WM2000's second measured tile is RGBA16 with the
+/// **Second fixture**: the second measured tile is RGBA16 with the
 /// TLUT disabled, which is the one pair BOTH lanes admit. Every other
 /// direct pair in this table is refused by the shader and accepted by
 /// the CPU reader.
@@ -2260,7 +2260,7 @@ mod host_gpu_tests {
         use wgpu::util::DeviceExt;
 
         let mut cases = vec![
-            (164_113_792, 1_074_461_696), // WM2000 T at (172, 154)
+            (164_113_792, 1_074_461_696), // Captured T at (172, 154)
             (115_728_032, 1_074_461_696), // S at the same pixel
             // For k=5005 the lower midpoint is 5005 - 1/4096.
             // 2^27*n - (5005*4096 - 1)*w is +4 and -7, respectively.
@@ -2411,7 +2411,7 @@ mod host_gpu_tests {
             height: 32,
         };
         let raw = [
-            // Live WM2000 title-scene edge coefficients. This exercises a
+            // Captured edge coefficients. This exercises a
             // large negative slope product and the proven left-major bit.
             coverage_triangle(crate::wire_words::EdgeWords {
                 lft: true,
@@ -2919,7 +2919,7 @@ mod host_gpu_tests {
         );
     }
 
-    /// **The blocker, as a test: WM2000's IA4-under-`G_TT_RGBA16` tile must
+    /// **The blocker, as a test: the IA4-under-`G_TT_RGBA16` tile must
     /// sample on the GPU triangle path.**
     ///
     /// Before the `lut_mode` wiring landed, `tmem_sample.wgsl` consulted
@@ -3071,16 +3071,16 @@ mod host_gpu_tests {
         }
     }
 
-    /// WM2000's OWN sprite-strip tile, rebuilt from its measured wire
+    /// Captured sprite-strip tile, rebuilt from its measured wire
     /// fields -- the shape `tlut_fixture` above cannot express, because
     /// that fixture's `low_t` is 0 (**even**) and it has only two rows, so
     /// its differential agreed about first-row parity vacuously.
     ///
     /// Every constant here is the value instrumented off the real ROM
     /// through the all-Rust lane, and is the same set
-    /// `tmem::read::tests`'s two `wm2000_texrect_*` tests already name.
+    /// `tmem::read::tests`'s two `strip_texrect_*` tests already name.
     /// `low_t.integer()` is `188 >> 2 == 47`, which is **ODD**.
-    mod wm2000_strip_fixture {
+    mod ia4_strip_fixture {
         #[cfg(feature = "host-gpu-tests")]
         use crate::tmem::{TmemGpuProjection, TMEM_VALIDITY_WORDS};
         use crate::{
@@ -3133,10 +3133,10 @@ mod host_gpu_tests {
             )
         }
 
-        /// The exact byte set WM2000's `cmd 39` `LoadTile` validates, built
+        /// The exact byte set the captured `cmd 39` `LoadTile` validates, built
         /// from the WRITER's own two rules rather than from a capture --
         /// character-for-character the derivation
-        /// `tmem::read::tests::wm2000_load_tile_source` uses, so the CPU
+        /// `tmem::read::tests::strip_load_tile_source` uses, so the CPU
         /// and GPU halves of this differential cannot describe different
         /// TMEM:
         ///
@@ -3208,7 +3208,7 @@ mod host_gpu_tests {
         }
     }
 
-    /// **Positive control for the WM2000 fixture, adapter-free.** Proves,
+    /// **Positive control for the strip fixture, adapter-free.** Proves,
     /// without a GPU, that this fixture is genuinely the shape the defect
     /// needs: an IA4 tile under an enabled `G_TT_RGBA16` TLUT whose T
     /// origin is ODD, whose failing texel's two candidate addresses are
@@ -3217,9 +3217,9 @@ mod host_gpu_tests {
     /// fails under the inverted one. Without this, a green GPU test below
     /// could be passing over a tile that never triggers the exchange.
     #[test]
-    fn wm2000_strip_fixture_is_genuinely_an_odd_origin_ia4_tile_under_an_enabled_tlut() {
-        let descriptor = wm2000_strip_fixture::descriptor();
-        let size = wm2000_strip_fixture::size();
+    fn ia4_strip_fixture_is_genuinely_an_odd_origin_ia4_tile_under_an_enabled_tlut() {
+        let descriptor = ia4_strip_fixture::descriptor();
+        let size = ia4_strip_fixture::size();
 
         assert_eq!(descriptor.format(), crate::ImageFormat::IntensityAlpha);
         assert_eq!(descriptor.size(), crate::PixelSize::Bits4);
@@ -3235,7 +3235,7 @@ mod host_gpu_tests {
         // row 1 takes the exchange on BOTH sides, so the exchanged address
         // is the one inside the load. These two used to be the other way
         // round, under a writer that folded in the tile's T origin.
-        let source = wm2000_strip_fixture::source();
+        let source = ia4_strip_fixture::source();
         assert!(
             crate::TmemByteSource::valid_byte(&source, 0x04c).is_some(),
             "tile row 1 is exchanged, so its exchanged byte is the one the load wrote"
@@ -3278,7 +3278,7 @@ mod host_gpu_tests {
     #[test]
     fn the_uploaded_low_t_carries_the_same_first_row_parity_the_cpu_reader_is_given() {
         for (size, expected) in [
-            (wm2000_strip_fixture::size(), crate::TmemFirstRowParity::Odd),
+            (ia4_strip_fixture::size(), crate::TmemFirstRowParity::Odd),
             (tlut_fixture::size(), crate::TmemFirstRowParity::Even),
         ] {
             // `targets/texrect.rs`'s derivation, the CPU reader's input.
@@ -3291,7 +3291,7 @@ mod host_gpu_tests {
 
             // `tmem_sample.wgsl`'s `tmem_first_row_parity_odd`, over the
             // word this binding actually uploads.
-            let params = TileBindingParams::bound(wm2000_strip_fixture::descriptor(), size);
+            let params = TileBindingParams::bound(ia4_strip_fixture::descriptor(), size);
             let shader_says_odd = ((params.low_t >> 2) & 1) != 0;
             assert_eq!(
                 shader_says_odd,
@@ -3302,7 +3302,7 @@ mod host_gpu_tests {
         }
     }
 
-    /// **The blocker, as a test: WM2000's odd-T-origin IA4 strip tile must
+    /// **The blocker, as a test: the odd-T-origin IA4 strip tile must
     /// sample on the GPU triangle path, at the exact texel that aborted.**
     ///
     /// Before the fix, `tmem_sample.wgsl` froze
@@ -3322,13 +3322,13 @@ mod host_gpu_tests {
     /// Adapter-gated (`host-gpu-tests`): panics with a typed reason rather
     /// than skipping when the host has no native adapter, matching this
     /// module's own required-host convention. Its positive control
-    /// (`wm2000_strip_fixture_is_genuinely_an_odd_origin_ia4_tile_...`)
+    /// (`ia4_strip_fixture_is_genuinely_an_odd_origin_ia4_tile_...`)
     /// runs without an adapter.
     #[test]
     fn required_host_an_odd_t_origin_tile_samples_the_same_byte_the_cpu_reader_does() {
         let mut renderer = tlut_renderer();
-        let descriptor = wm2000_strip_fixture::descriptor();
-        let size = wm2000_strip_fixture::size();
+        let descriptor = ia4_strip_fixture::descriptor();
+        let size = ia4_strip_fixture::size();
         let tile_binding =
             TileBindingParams::bound(descriptor, size).with_lut_mode(crate::TextureLutMode::Rgba16);
         assert_eq!(
@@ -3342,7 +3342,7 @@ mod host_gpu_tests {
         // its opposite parity. Column 64 is the production column. Both
         // rows must sample, so inverting the frozen constant fails too.
         for (column, row) in [(64u32, 1u32), (64, 0), (0, 1), (0, 0)] {
-            let (raw_s, raw_t) = wm2000_strip_fixture::raw_coordinates(column, row);
+            let (raw_s, raw_t) = ia4_strip_fixture::raw_coordinates(column, row);
             let vertex = |x: f32, y: f32| fn64_render::NeutralTriangleVertex {
                 x,
                 y,
@@ -3358,7 +3358,7 @@ mod host_gpu_tests {
                     texel0_passthrough_combine_params(),
                     identity_raster_params(),
                     EXTENT,
-                    wm2000_strip_fixture::projection(),
+                    ia4_strip_fixture::projection(),
                     tile_binding,
                     Color4::from_wire(0),
                     Color4::from_wire(0),
@@ -3392,7 +3392,7 @@ mod host_gpu_tests {
             // Differential against the CPU reader, handed the parity
             // `targets/texrect.rs` derives for this same tile.
             let expected = crate::read_texel(
-                &wm2000_strip_fixture::source(),
+                &ia4_strip_fixture::source(),
                 descriptor,
                 crate::AddressedTmemTexel::new(
                     column as u16,
@@ -6153,8 +6153,7 @@ mod host_gpu_tests {
                 0.0,
                 1,
             );
-            let strips: Vec<TriangleFixture> =
-                strip_a.into_iter().chain(strip_b).collect();
+            let strips: Vec<TriangleFixture> = strip_a.into_iter().chain(strip_b).collect();
             let (st_strips, px_strips) = render_4x(&mut renderer, &strips);
             assert_eq!(st_strips, crate::targets::PresentationStatusCheck::Checked(None));
             let expected_teal = at(&px_strips, 8, 8);

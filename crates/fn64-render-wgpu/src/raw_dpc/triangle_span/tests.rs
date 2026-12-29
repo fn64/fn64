@@ -49,13 +49,11 @@ use crate::wire_words::{line, px};
 // ---------------------------------------------------------------------------
 
 #[test]
-fn the_wm2000_title_triangle_spans_run_major_left_to_minor_right() {
-    // Byte-exact coefficients from WM2000's live title-scene XBUS stream,
+fn the_captured_triangle_spans_run_major_left_to_minor_right() {
+    // Byte-exact coefficients from a captured XBUS stream,
     // as pinned by `fn64-render-reference`'s
     // `real_stream_left_major_rect_split_triangle_rasterizes_interior`
-    // (`raster/tests/group2.rs:1336`). This is the ONLY ground truth in the
-    // repo for wire bit 23's polarity: RT64 never decodes raw RDP edge
-    // coefficients at all.
+    // (`raster/tests/group2.rs:1336`).
     //
     // Read the geometry independently of any span code, from the numbers:
     //   xh    =   770048 / 65536 = 11.75 px, and dxhdy == 0 -- a VERTICAL
@@ -97,7 +95,7 @@ fn the_wm2000_title_triangle_spans_run_major_left_to_minor_right() {
 }
 
 #[test]
-fn inverting_bit_twenty_three_makes_the_wm2000_title_triangle_empty() {
+fn inverting_bit_twenty_three_makes_the_captured_triangle_empty() {
     // The failure mode the reference recorded and this lane must never
     // reintroduce: with the polarity flipped, the SAME live-stream triangle
     // computes right < left on every scanline and rasterizes zero pixels --
@@ -115,7 +113,7 @@ fn inverting_bit_twenty_three_makes_the_wm2000_title_triangle_empty() {
 }
 
 #[test]
-fn the_wm2000_title_triangle_covers_its_hand_derived_rows() {
+fn the_captured_triangle_covers_its_hand_derived_rows() {
     let triangle = decode(&wire(
         true, 106, 106, 17, 6832128, -16842729, 770048, 0, 701940, 272435,
     ));
@@ -131,7 +129,7 @@ fn the_wm2000_title_triangle_covers_its_hand_derived_rows() {
     assert_eq!(rows.len(), 23);
 
     // Scanline 15's own range, from the two edge values derived by hand in
-    // `the_wm2000_title_triangle_spans_run_major_left_to_minor_right` --
+    // `the_captured_triangle_spans_run_major_left_to_minor_right` --
     // except that the range is the UNION over the scanline's four sample
     // rows, and the minor edge marches right, so the widest sample row (7/8)
     // sets the right end while the narrowest (1/8) sets the left.

@@ -1,14 +1,9 @@
 # LOOKED AT THE SCREEN after the texel-scale fix
 
-
-> **PROVENANCE WARNING.** This document's stated authority is
-> angrylion-rdp-plus, which `AGENTS.md:26-45` EXCLUDES from fn64's clean-room
-> protocol (`docs/DISCOVER-PLAN.md:2260` records the exclusion). Its
-> observations about WM2000 and about fn64's own behaviour remain valid --
-> measured facts about a ROM are explicitly allowed -- but **any claim here
-> about what HARDWARE does, sourced only to angrylion, is not admissible as
-> fn64 authority.** Re-ground such a claim on pinned RT64 (MIT), the public
-> libultra headers, or a fresh measurement before acting on it.
+> **Historical measurements only.** The original investigation used an
+> excluded reference. Its source citations, derivations and grading have
+> been withdrawn under [the clean-room policy](../CLEAN-ROOM.md). The
+> recorded fn64 and RT64 observations do not establish hardware behavior.
 
 The handoff's step 4 said "look at the screen after the texel-scale fix lands"
 because nobody had. This is that check, done, with the frames committed.
@@ -68,11 +63,11 @@ next fix, not a detour before it.
 
 ## Update: the XOR4 fix landed, and the screen still shows noise
 
-A second cited fix has now landed downstream of the texel-scale one: the
+The next change after the texel-scale fix addressed the
 odd-row XOR4 bank exchange, where the LoadBlock writer derived its parity from
 `source_t.raw()` while the reader derived its own from `low_t.integer()` -- a
 different field in a different unit, disagreeing in 256 of 512 enumerated
-cases. Full derivation and citation in
+cases. The enumeration is recorded in
 [`RT64-WM2000-TEXEL-LOCALISATION.md`](RT64-WM2000-TEXEL-LOCALISATION.md).
 
 **CONFIRMED, by running the ROM on the fixed branch and looking:** it is not
@@ -81,8 +76,7 @@ dumped to swap 5,021, zero panics, zero backend errors) shows correct
 wrestler silhouettes and correct ring structure under dense magenta/green/black
 per-pixel speckle. Same signature as before.
 
-So the count is now **two real, hardware-cited, individually insufficient
-fixes**. The working hypothesis for whoever picks this up: the noise has more
+Neither change was sufficient. The working hypothesis was that noise has more
 than one contributing cause, and single fixes will keep failing to cross the
 visibility threshold until the last one lands. That is the argument for
 finishing the parity corpus rather than continuing to fix-and-look -- see that
@@ -134,9 +128,7 @@ correct skin tones, facial detail, legible orange "AUSTIN 3:16" shirt
 print, shaded steel trusses, readable "Single Match" / "STEVE AUSTIN VS
 STEVE AUSTIN" / "RAW IS WAR".
 
-So the constant that made the parity corpus agree with hardware and RT64
-is safe on real content. Worth stating because it is a live-rasterizer
-change, and the corpus alone could not have told us that.
+The two runs agree on this frame after the change to the plane scale.
 
 # Open, separate: a scene-specific colour cast
 
@@ -161,7 +153,7 @@ by the scene changing, and would have blamed the wrong change.
 
 ---
 
-# Hunting the colour cast: six hypotheses eliminated (2026-08-21)
+# Investigating the colour cast (2026-08-21)
 
 The in-match green/magenta cast. Recorded so none of these is re-walked;
 each died to a measurement, not an argument.
@@ -188,7 +180,7 @@ fact kills every global-transform explanation.
 
 1. **Whole-frame colour averages as the instrument.** Frames 3000-5000 read
    "green-dominant", suggesting a transition near 2400-2600. Frame 2600 is
-   the WrestleMania 2000 title logo, which is legitimately green on black.
+   a green title logo on a black background.
    The probe was measuring scene content. **Averages cannot see this defect.**
 2. **A global R<->G swap.** The numbers fit at first -- swapping R and G
    turns cast skin into a plausible ramp with blue untouched -- but a global
@@ -204,28 +196,21 @@ fact kills every global-transform explanation.
    `Texel0 * ShadeAlpha`, and shade alpha is SCALAR -- it darkens, it cannot
    shift hue. Two-cycle chaining is real (`two_cycle_first` =
    `two_cycle_second` = 2,859,904), so `Combined` is a genuine cycle-0 result.
-5. **IA4 routed through a TLUT.** The affected draws sample
-   `fmt=IntensityAlpha size=Bits4 lut=Rgba16`, which looks wrong -- IA4 is
-   direct-colour. It is not: angrylion's
-   `tlutswitch = (size << 2) | ((format + 2) & 3)` (`tex.c:116`) puts IA4
-   (format 3, size 0) at case 1, the same nibble palette path as CI4
-   (`tmem.c:1691`). fn64 matches hardware.
-6. **The tile-0 hardcoding.** fn64 decodes each triangle's tile index
+5. **The tile-0 hardcoding.** fn64 decodes each triangle's tile index
    (`triangle.rs:183`) and then drops it -- `RdpTriangleCommand` has no tile
    field -- so `TriangleDrawStateCollector` samples every draw through tile 0,
    where RT64 preserves it (`rt64_rdp.cpp:1088-1097`). A real divergence, but
    measured: **1,000,001 raw triangles, every one names tile 0.** Tiles 1-7
    are never used, so tile 0 IS the correct tile here.
 
-Also checked and matching: the CI4/IA4 palette index. fn64's
-`(palette << 4) | texel4` (`texel.rs:365`) is angrylion's
-`p = (tpal << 4) | p` (`tmem.c:271`, `:953`) exactly. The `<< 2` elsewhere in
-angrylion is byte-addressing of the entry, not the index.
+The affected draws also sampled `fmt=IntensityAlpha size=Bits4 lut=Rgba16`.
+The original palette comparison used an excluded reference and cannot
+establish whether this lookup is correct.
 
 ## Two real defects found, neither of them this
 
 - **The triangle tile index is dropped at the IR boundary.** Latent for
-  WM2000, which only names tile 0, but wrong against RT64 and worth a fix
+  this capture, which only names tile 0, but different from RT64 and worth a fix
   plus a guard.
 - **`TriangleDrawStateCollector` has drifted from `production.rs`'s
   `PlanCollector`.** The live path is `PlanCollector`, which carries the
@@ -233,7 +218,7 @@ angrylion is byte-addressing of the entry, not the index.
   `production.rs:787` stating "if `TriangleDrawStateCollector` changes, this
   file's own copy must be updated to match."
 
-## RESOLVED: there is no defect. The oracle renders the same green.
+## Same-scene comparison with RT64
 
 The differential that should have been run first: render the SAME scene
 through RT64 and compare.
@@ -247,19 +232,7 @@ through RT64 and compare.
 are correct. The operator-scratch RT64 capture for the "cast" scene shows the
 same green skin.
 
-So the in-match green is **WM2000's own rendering** -- a green-lit arena --
-faithfully reproduced by both renderers. There was never an fn64 defect
-here.
-
-## What the nine eliminations were actually worth
-
-They were not wasted: each verified a real fn64 path against hardware, and
-two genuine defects surfaced on the way (the dropped triangle tile index and
-the drifted `TriangleDrawStateCollector`). But the whole hunt could have
-been avoided by one differential run at the start.
-
-**The method lesson, which is the durable output here: when a symptom is
-"the picture looks wrong", compare against the oracle BEFORE forming
-hypotheses about the subsystem.** Nine subsystem-level eliminations could
-not distinguish "fn64 is wrong" from "the game looks like that" -- only the
-side-by-side could, and it took one run.
+Both renderers show a green cast at the same swap. The sampled values
+differ, so this observation alone establishes neither pixel parity nor a
+hardware result. Compare the same scene before investigating individual
+subsystems.

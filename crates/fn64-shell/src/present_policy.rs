@@ -127,8 +127,7 @@ pub fn presented_width(src_stride: usize, overscan: usize) -> usize {
 /// presentable range.
 ///
 /// Rows past the guest's own active rectangle were never rendered into, so
-/// presenting a fixed 240 shows stale RDRAM along the bottom -- WM2000
-/// programs 237.
+/// presenting a fixed 240 shows stale RDRAM along the bottom for a 237-line field.
 pub fn presented_height(vi_output_height: usize) -> usize {
     vi_output_height.clamp(1, MAX_SURFACE_DIMENSION)
 }
@@ -366,7 +365,7 @@ mod tests {
 
     #[test]
     fn the_active_output_height_is_clamped_into_a_presentable_range() {
-        // WM2000's real 237, unchanged.
+        // Preserve odd active heights.
         assert_eq!(presented_height(237), 237);
         assert_eq!(presented_height(0), 1);
         assert_eq!(presented_height(100_000), MAX_SURFACE_DIMENSION);

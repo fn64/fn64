@@ -1577,13 +1577,13 @@ pub struct SinkKnobs {
     pub audio_underrun_seq: Option<String>,
 }
 
-/// OoT NTSC 1.0's aligned `__CartRomHandle`. Titles that differ (WM2000/NWXE's
-/// `D_800839A0`) override it; a wrong value aborts boot inside
+/// Default aligned `__CartRomHandle` address. Override it for a different
+/// guest layout. A wrong value aborts boot inside
 /// `osCartRomInit`, so this default is a documented starting point, not a
 /// guess the shell can make on the player's behalf.
 pub const DEFAULT_CART_HANDLE_VRAM: u32 = 0x8000_9EA0;
 
-/// OoT keeps `makerom.ent`/`boot`/`code` resident.
+/// Assume `makerom.ent`, `boot` and `code` are resident.
 pub const DEFAULT_RESIDENT_SECTIONS: usize = 3;
 
 /// The lane this binary was actually compiled on.
@@ -3727,7 +3727,7 @@ mod tests {
     }
 
     #[test]
-    fn wm2000_capture_dir_resolves_flag_then_file_then_env() {
+    fn field_capture_dir_resolves_flag_then_file_then_env() {
         let env = |key: &str| (key == "FN64_WM2000_CAPTURE_DIR").then(|| "/env/dir".to_owned());
         let file = || {
             Some(FileConfig {
@@ -3820,7 +3820,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn wm2000_capture_dir_env_keeps_a_non_utf8_path() {
+    fn field_capture_dir_env_keeps_a_non_utf8_path() {
         use std::os::unix::ffi::OsStringExt as _;
         let raw = std::ffi::OsString::from_vec(b"/captures/\xffmatch".to_vec());
         let expected = PathBuf::from(raw.clone());

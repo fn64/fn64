@@ -604,7 +604,7 @@ mod tests {
     fn legacy_stem_save_migrates_once_and_never_clobbers_existing_sha_save() {
         let tmp = tempfile::tempdir().unwrap();
         let saves = tmp.path();
-        let rom_path = Path::new("/roms/wm2000.z64");
+        let rom_path = Path::new("/roms/synthetic.z64");
         let legacy = legacy_save_path_for_rom(saves, rom_path);
         let original = synthetic_sram(0x42);
         fs::write(&legacy, &original).unwrap();
@@ -706,8 +706,8 @@ mod tests {
     fn legacy_stem_derivation_preserves_old_compatibility_rules() {
         let dir = Path::new("/s");
         assert_eq!(
-            legacy_save_path_for_rom(dir, Path::new("/roms/wm2000.v1.2.z64")),
-            Path::new("/s/wm2000.v1.2.sav")
+            legacy_save_path_for_rom(dir, Path::new("/roms/synthetic.v1.2.z64")),
+            Path::new("/s/synthetic.v1.2.sav")
         );
         assert_eq!(
             legacy_save_path_for_rom(dir, Path::new("/")),

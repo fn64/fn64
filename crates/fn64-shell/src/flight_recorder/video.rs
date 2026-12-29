@@ -973,8 +973,8 @@ impl OfflineCaptureTimeline {
 
         let max_w = fields.iter().map(|f| f.width).max().unwrap_or(FB_WIDTH);
         let max_h = fields.iter().map(|f| f.height).max().unwrap_or(FB_HEIGHT);
-        // YUV420p (H.264 / VP9) requires even width and height. Real N64 titles
-        // such as WM2000 program odd active heights (e.g. 237 lines), so round
+        // YUV420p (H.264 / VP9) requires even width and height. Guests can
+        // program odd active heights (e.g. 237 lines), so round
         // up to the nearest even canvas dimension deterministically.
         let output_width = round_up_even(max_w.max(2));
         let output_height = round_up_even(max_h.max(2));
@@ -2210,7 +2210,7 @@ mod tests {
         ((r5 & 0x1F) << 11) | ((g5 & 0x1F) << 6) | ((b5 & 0x1F) << 1) | 1
     }
 
-    /// Priority-0 idle thread matching OoT/WM2000: calls `pause_self` in an
+    /// Priority-0 idle thread that calls `pause_self` in an
     /// infinite loop, staying runnable forever so a naive `while run_one_step()`
     /// loop hangs indefinitely.
     unsafe extern "C" fn idle_spin_thread(rdram: *mut u8, _ctx: *mut RecompContext) {
@@ -3105,7 +3105,7 @@ mod tests {
             0,
             EmulatedInstant::new(1_562_500),
             320,
-            237, // WM2000-style odd active VI height
+            237, // odd active VI height
             false,
             vec![0x80; 320 * 237 * 4],
         );

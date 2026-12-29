@@ -395,7 +395,7 @@ fn backend_neutral_post_vi_delivery_moves_the_exact_filtered_field_once() {
         );
     }
     let registers = live_registers(
-        wm2000_measured_status(),
+        measured_status(),
         ORIGIN,
         WIDTH,
         0,
@@ -1090,14 +1090,14 @@ fn a_backend_only_presentation_names_the_missing_register_image() {
     );
 }
 
-/// The exact STATUS word measured on the real WM2000 ROM's first present:
+/// The exact STATUS word measured on the first captured present:
 /// pixel type 0 (`Blank`) with AA mode 0 (`AaResampleAlways`).
 ///
 /// Hand-derived from `ViFilterControl::from_status`' documented bit layout,
 /// not captured from this module's output: type occupies bits 0..=1 and the
 /// AA selector bits 8..=9, so a blanked field requesting AA-always is
 /// `(0 << 0) | (0 << 8) == 0x0000`.
-fn wm2000_blank_aa_always_status() -> u32 {
+fn blank_aa_always_status() -> u32 {
     let derived = (0 << status::TYPE.offset) | (0 << status::AA_MODE.offset);
     assert_eq!(derived, 0x0000);
     let filters = fn64_render::ViFilterControl::from_status(derived);
@@ -1117,7 +1117,7 @@ fn wm2000_blank_aa_always_status() -> u32 {
 /// A blanked field that *also* selects silhouette AA is black, not a
 /// refusal.
 ///
-/// This is the WM2000 case. A blanked field scans out no source pixels, so
+/// A blanked field scans out no source pixels, so
 /// the coverage filter has nothing to transform and cannot make the output
 /// wrong. `fn64-render-reference`'s `scanout` returns the cleared field on
 /// `pixel_type == Blank` before it consults `silhouette_aa_enabled`; this
@@ -1127,7 +1127,7 @@ fn wm2000_blank_aa_always_status() -> u32 {
 fn a_blanked_field_selecting_silhouette_aa_is_black_not_a_refusal() {
     let rdram = fresh_rdram();
     let registers = live_registers(
-        wm2000_blank_aa_always_status(),
+        blank_aa_always_status(),
         0x400,
         4,
         0,
@@ -1249,7 +1249,7 @@ fn a_reserved_pixel_type_still_refuses_ahead_of_the_blank_admission() {
 // ---------------------------------------------------------------------
 // VI dither restoration (STATUS bit 16) and resampling (AA modes 0/1/2).
 //
-// Measured on the real WM2000 ROM under `FN64_RENDER=wgpu`: fields 0-19 are
+// Measured under `FN64_RENDER=wgpu`: fields 0-19 are
 // blanked, and field 20 -- the first with content -- latches
 // `status = 0x00013202`. Decoded that is RGBA16 (bits 0-1 = 2), AA mode 2
 // (`ResampleOnly`), `dither_filter` set (bit 16), and `gamma`,
@@ -1258,23 +1258,23 @@ fn a_reserved_pixel_type_still_refuses_ahead_of_the_blank_admission() {
 // the section below implements. The other six stay refusing by name.
 // ---------------------------------------------------------------------
 
-/// WM2000's measured STATUS word, rebuilt from the ported `rt64_vi.h` field
+/// The measured STATUS word, rebuilt from the ported `rt64_vi.h` field
 /// extents and reconciled against the literal the live run printed. Two
 /// independent derivations of one quantity (§3.2): if a field offset were
 /// wrong, the two spellings would disagree here rather than in a pixel.
-fn wm2000_measured_status() -> u32 {
+fn measured_status() -> u32 {
     let derived = (2 << status::TYPE.offset)
         | (2 << status::AA_MODE.offset)
         | (3 << status::PIXEL_ADVANCE.offset)
         | (1 << status::DITHER_FILTER.offset);
     // Rebuilt from the ported `rt64_vi.h` field extents, reconciled against
-    // the literal the live WM2000 run printed. `PIXEL_ADVANCE = 3` is part
+    // the literal the live run printed. `PIXEL_ADVANCE = 3` is part
     // of the measured word and is included so this is the real register
     // image, not a filter-only subset -- it selects no scanout filter and
     // this module does not consume it.
     assert_eq!(
         derived, 0x0001_3202,
-        "the rebuilt WM2000 STATUS word must equal the one the live run printed"
+        "the rebuilt STATUS word must equal the one the live run printed"
     );
     assert_eq!(
         fn64_render::ViFilterControl::from_status(derived),
@@ -1286,17 +1286,17 @@ fn wm2000_measured_status() -> u32 {
             divot: false,
             dither_filter: true,
         },
-        "WM2000's measured field latches exactly dither restoration and resampling"
+        "The measured field latches exactly dither restoration and resampling"
     );
     derived
 }
 
 /// The measured word is the one the running ROM actually programmed. Pinned
 /// as a literal so a later refactor of the field extents cannot quietly
-/// redefine what "WM2000 latches" means.
+/// redefine what "the guest latches" means.
 #[test]
-fn the_wm2000_measured_status_word_selects_exactly_two_filters() {
-    assert_eq!(wm2000_measured_status(), 0x0001_3202);
+fn the_measured_status_word_selects_exactly_two_filters() {
+    assert_eq!(measured_status(), 0x0001_3202);
     let filters = fn64_render::ViFilterControl::from_status(0x0001_3202);
     assert!(filters.dither_filter, "bit 16 is set in the measured word");
     assert!(
@@ -1751,15 +1751,15 @@ fn patterned_rgba16(rdram: &mut [u8], origin: u32, stride: u32, rows: u32) {
     }
 }
 
-/// **The headline differential.** WM2000's measured STATUS word, both of its
+/// **The headline differential.** The measured STATUS word, both of its
 /// filters live at once, compared pixel-for-pixel against the reference
 /// oracle over the same RDRAM.
 #[test]
-fn the_wm2000_filter_pair_agrees_with_the_reference_oracle() {
+fn the_measured_filter_pair_agrees_with_the_reference_oracle() {
     let mut rdram = fresh_rdram();
     patterned_rgba16(&mut rdram, 0x1000, 12, 8);
     let registers = live_registers(
-        wm2000_measured_status(),
+        measured_status(),
         0x1000,
         12,
         0,
@@ -1778,12 +1778,12 @@ fn the_wm2000_filter_pair_agrees_with_the_reference_oracle() {
 /// with restoration is the one measured disagreement, pinned separately in
 /// `the_restoration_bottom_halo_disagreement_is_confined_to_the_last_output_row`.
 #[test]
-fn the_wm2000_filter_pair_agrees_with_the_reference_oracle_under_fractional_scale() {
+fn the_measured_filter_pair_agrees_with_the_reference_oracle_under_fractional_scale() {
     let mut rdram = fresh_rdram();
     patterned_rgba16(&mut rdram, 0x1000, 16, 10);
     for x_scale in [512u32, 683, 1536] {
         let registers = live_registers(
-            wm2000_measured_status(),
+            measured_status(),
             0x1000,
             16,
             0,
@@ -1824,17 +1824,7 @@ fn the_wm2000_filter_pair_agrees_with_the_reference_oracle_under_fractional_scal
 fn the_restoration_bottom_halo_disagreement_is_confined_to_the_last_output_row() {
     let mut rdram = fresh_rdram();
     patterned_rgba16(&mut rdram, 0x1000, 16, 10);
-    let registers = live_registers(
-        wm2000_measured_status(),
-        0x1000,
-        16,
-        0,
-        10,
-        0,
-        12,
-        683,
-        1365,
-    );
+    let registers = live_registers(measured_status(), 0x1000, 16, 0, 10, 0, 12, 683, 1365);
     let vi = presentation(registers);
     let window = registers.active_window().unwrap();
     let (width, height) = (window.output_width(), window.output_height());
@@ -2309,7 +2299,7 @@ fn this_lanes_rgba16_low_bit_is_a_coverage_msb_not_alpha() {
     assert_eq!(geometry.coverage(&memory, None, 1, 0), 8);
 }
 
-/// **WM2000's measured scanout geometry, pinned.**
+/// **The measured scanout geometry, pinned.**
 ///
 /// Measured on the real ROM through the all-Rust stack: `vi_width()` reports
 /// **480** and `vi_output_height()` reports **237**, while the RDP renders
@@ -2323,7 +2313,7 @@ fn this_lanes_rgba16_low_bit_is_a_coverage_msb_not_alpha() {
 /// always coherent; only the reading of them was wrong.
 ///
 /// Nothing else in this file exercises a source stride that is wider than
-/// the output window *at WM2000's real ratio*, so this pins it: the scanout
+/// the output window *at the measured ratio*, so this pins it: the scanout
 /// must advance one source row by `VI_WIDTH` pixels regardless of how many
 /// of them the active window actually shows.
 ///
@@ -2334,9 +2324,9 @@ fn this_lanes_rgba16_low_bit_is_a_coverage_msb_not_alpha() {
 /// the wrong stride lands on a different colour rather than on a
 /// coincidentally-equal pixel.
 #[test]
-fn the_wm2000_480_wide_stride_advances_rows_by_vi_width_not_the_output_width() {
+fn the_measured_480_wide_stride_advances_rows_by_vi_width_not_the_output_width() {
     const ORIGIN: u32 = 0x1000;
-    /// VI_WIDTH as WM2000 programs it, measured.
+    /// VI_WIDTH as measured.
     const STRIDE: u32 = 480;
     /// A narrower active window, so stride and output width genuinely differ.
     const OUT_WIDTH: u32 = 320;
@@ -2372,7 +2362,7 @@ fn the_wm2000_480_wide_stride_advances_rows_by_vi_width_not_the_output_width() {
     );
     let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
     let field = scan_out_guest_rdram(presentation(registers), &memory)
-        .expect("a 480-wide WM2000 scanout must not be refused");
+        .expect("a 480-wide scanout must not be refused");
 
     assert_eq!(
         (field.width, field.height),

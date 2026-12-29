@@ -1206,15 +1206,9 @@ fn linear_byte_address(tile: TileDescriptor, addressed: AddressedTmemTexel) -> u
 ///   `oddRow = (texelInt.y & 1)`, from the tile-relative texel coordinate.
 ///   No tile origin (`tl`/`low_t`) participates.
 ///
-///
-/// **This used to XOR in a `first_row_parity` derived from the tile's
-/// `low_t`.** That term is not on hardware. It was self-cancelling for
-/// LoadTile, whose writer carried the identical term, but the LoadBlock
-/// writer derived its parity from `source_t.raw()` instead -- a different
-/// field in a different unit (`.raw()` versus `.integer()` = `raw >> 2`). The
-/// two disagreed in 256 of 512 enumerated cases, and a disagreeing row
-/// fetched every texel from the wrong 4-byte half of its 64-bit word. See
-/// `docs/rt64/RT64-WM2000-TEXEL-LOCALISATION.md`.
+/// Earlier code mixed the tile origin into the reader and the load
+/// origin into the block writer. The terms can differ, swapping the
+/// two 4-byte halves of the word on readback.
 fn odd_row_exchange(addressed: AddressedTmemTexel) -> bool {
     addressed.row() & 1 != 0
 }
@@ -1260,7 +1254,7 @@ mod tests {
         }
     }
 
-    /// POSITIVE CONTROL for WM2000's failing texrect, end to end through the
+    /// POSITIVE CONTROL for the odd-origin texrect, end to end through the
     /// physical reader rather than the pure value layer.
     ///
     /// The tile below is genuinely `IntensityAlpha`/`Bits8` -- asserted, not
@@ -1740,7 +1734,7 @@ mod tests {
         );
     }
 
-    // --- WM2000's failing texrect: reader/writer odd-row parity ---------
+    // --- the odd-origin texrect: reader/writer odd-row parity ---------
     //
     // Measured on the real ROM through the all-Rust stack
     // (`fn64-cpu-runtime` + `fn64-render-wgpu`), the texrect that aborted
@@ -1770,20 +1764,20 @@ mod tests {
     // the pairing at all. These tests are retained as the regression guard
     // for that, on real measured content.
 
-    /// WM2000's own wire fields, named once so the two tests below cannot
+    /// Captured strip wire fields, named once so the two tests below cannot
     /// drift apart from each other or from the measured packet.
-    const WM2000_LINE_WORDS: u16 = 5;
-    const WM2000_LOW_S_RAW: u16 = 252;
-    const WM2000_LOW_T_RAW: u16 = 188;
-    const WM2000_HIGH_S_RAW: u16 = 512;
-    const WM2000_HIGH_T_RAW: u16 = 384;
+    const STRIP_LINE_WORDS: u16 = 5;
+    const STRIP_LOW_S_RAW: u16 = 252;
+    const STRIP_LOW_T_RAW: u16 = 188;
+    const STRIP_HIGH_S_RAW: u16 = 512;
+    const STRIP_HIGH_T_RAW: u16 = 384;
     /// `ceil(row_bytes / 8)` for this load: 5 destination words per row, of
     /// which the last carries only 2 defined source bytes (34 bytes/row).
-    const WM2000_WORDS_PER_ROW: u16 = 5;
-    const WM2000_DEFINED_TAIL_BYTES: u16 = 2;
-    const WM2000_ROWS: u16 = 50;
+    const STRIP_WORDS_PER_ROW: u16 = 5;
+    const STRIP_DEFINED_TAIL_BYTES: u16 = 2;
+    const STRIP_ROWS: u16 = 50;
 
-    /// Rebuilds the exact TMEM byte set WM2000's `cmd 39` `LoadTile`
+    /// Rebuilds the exact TMEM byte set the captured `cmd 39` `LoadTile`
     /// validates, from the WRITER's own two rules rather than from a
     /// capture:
     ///
@@ -1798,12 +1792,12 @@ mod tests {
     ///
     /// Returns a source whose valid set is precisely that, so a read of any
     /// byte the load did not write fails exactly as production did.
-    fn wm2000_load_tile_source() -> SparseSource {
+    fn strip_load_tile_source() -> SparseSource {
         let mut source = SparseSource::new();
-        for word in 0..WM2000_WORDS_PER_ROW * WM2000_ROWS {
-            let row = word / WM2000_WORDS_PER_ROW;
-            let within = word % WM2000_WORDS_PER_ROW;
-            let destination_word = row * WM2000_LINE_WORDS + within;
+        for word in 0..STRIP_WORDS_PER_ROW * STRIP_ROWS {
+            let row = word / STRIP_WORDS_PER_ROW;
+            let within = word % STRIP_WORDS_PER_ROW;
+            let destination_word = row * STRIP_LINE_WORDS + within;
             // The writer's own parity, not the reader's -- and the writer's
             // rule is the TILE-RELATIVE row alone, with no T-origin term.
             // See `odd_row_exchange` above for the RT64 citation. This
@@ -1811,10 +1805,10 @@ mod tests {
             // writer term that has since been removed from
             // `tmem/types.rs` as not being on hardware.
             let exchange = if row & 1 == 1 { 4 } else { 0 };
-            let defined = if within + 1 < WM2000_WORDS_PER_ROW {
+            let defined = if within + 1 < STRIP_WORDS_PER_ROW {
                 8
             } else {
-                WM2000_DEFINED_TAIL_BYTES
+                STRIP_DEFINED_TAIL_BYTES
             };
             for lane in 0..defined {
                 // A nonzero payload: the CI4 index must resolve to a TLUT
@@ -1828,11 +1822,11 @@ mod tests {
         source
     }
 
-    fn wm2000_tile() -> TileDescriptor {
+    fn strip_tile() -> TileDescriptor {
         TileDescriptor::from_wire(
             ImageFormat::IntensityAlpha,
             PixelSize::Bits4,
-            WM2000_LINE_WORDS,
+            STRIP_LINE_WORDS,
             TmemWordAddress::try_new(0).unwrap(),
             0,
             TileAddressMode::from_wire(0b10),
@@ -1844,24 +1838,24 @@ mod tests {
         )
     }
 
-    /// The reader's addressing for WM2000's texrect pixel `(column, row)`,
+    /// The reader's addressing for the strip texrect pixel `(column, row)`,
     /// hand-derived from the wire fields above rather than routed through
     /// the texrect executor (which this crate's unit tests cannot drive
     /// without a GPU): the rectangle steps exactly one texel per pixel on
     /// both axes, so `s = 2048 + 32 * column` and `t = 1536 + 32 * row` in
     /// S10.5, and `mask == 0` forces the clamp arm of `address_axis_texel`.
-    fn wm2000_addressed(column: u32, row: u32, parity: TmemFirstRowParity) -> AddressedTmemTexel {
-        let dimension_s = i64::from((WM2000_HIGH_S_RAW >> 2) - (WM2000_LOW_S_RAW >> 2) + 1);
-        let dimension_t = i64::from((WM2000_HIGH_T_RAW >> 2) - (WM2000_LOW_T_RAW >> 2) + 1);
-        let s = 2048_i64 + 32 * i64::from(column) - i64::from(WM2000_LOW_S_RAW) * 8;
-        let t = 1536_i64 + 32 * i64::from(row) - i64::from(WM2000_LOW_T_RAW) * 8;
+    fn strip_addressed(column: u32, row: u32, parity: TmemFirstRowParity) -> AddressedTmemTexel {
+        let dimension_s = i64::from((STRIP_HIGH_S_RAW >> 2) - (STRIP_LOW_S_RAW >> 2) + 1);
+        let dimension_t = i64::from((STRIP_HIGH_T_RAW >> 2) - (STRIP_LOW_T_RAW >> 2) + 1);
+        let s = 2048_i64 + 32 * i64::from(column) - i64::from(STRIP_LOW_S_RAW) * 8;
+        let t = 1536_i64 + 32 * i64::from(row) - i64::from(STRIP_LOW_T_RAW) * 8;
         let texel_column = (s >> 5).clamp(0, dimension_s - 1) as u16;
         let texel_row = (t >> 5).clamp(0, dimension_t - 1) as u16;
         AddressedTmemTexel::new(texel_column, texel_row, parity)
     }
 
     /// **Positive control.** Before asserting anything about parity, prove
-    /// this fixture really reaches WM2000's failing pixel and really
+    /// this fixture really reaches the failing pixel and really
     /// reproduces its byte -- otherwise the test below could pass against a
     /// rectangle that never leaves column 0.
     ///
@@ -1871,14 +1865,14 @@ mod tests {
     /// the load did NOT. `0x04c` is the exact address the production abort
     /// named.
     #[test]
-    fn wm2000_texrect_pixel_sixty_three_reads_the_byte_its_own_load_wrote() {
-        let addressed = wm2000_addressed(63, 0, TmemFirstRowParity::Even);
+    fn strip_texrect_pixel_sixty_three_reads_the_byte_its_own_load_wrote() {
+        let addressed = strip_addressed(63, 0, TmemFirstRowParity::Even);
         assert_eq!(
             (addressed.column(), addressed.row()),
             (64, 1),
             "the fixture must reach texel column 64 of tile row 1, not column 0"
         );
-        let source = wm2000_load_tile_source();
+        let source = strip_load_tile_source();
         // Tile-relative row 1 takes the XOR4 exchange, on BOTH sides. The
         // writer put this row's bytes at the exchanged addresses, so the
         // exchanged address is the one inside the load and the un-exchanged
@@ -1903,13 +1897,13 @@ mod tests {
             "row 1's un-exchanged partner must be a byte the load never wrote"
         );
         assert!(
-            read_texel(&source, wm2000_tile(), addressed, TextureLutMode::Rgba16).is_ok(),
+            read_texel(&source, strip_tile(), addressed, TextureLutMode::Rgba16).is_ok(),
             "the pixel that used to abort production must now read a byte its \
              own load wrote"
         );
     }
 
-    /// **Every one of the 3,072 pixels WM2000's texrect draws samples a byte
+    /// **Every one of the 3,072 pixels the strip texrect draws samples a byte
     /// its own `LoadTile` wrote.** Real measured content: this tile's
     /// `low_t.integer()` is 47, an ODD T origin, which is the case every
     /// origin-term defect in this crate has surfaced through.
@@ -1925,13 +1919,13 @@ mod tests {
     /// Swept over the whole rectangle rather than one pixel so a fix that
     /// merely moves the failure along the strip cannot pass.
     #[test]
-    fn wm2000_texrect_reads_only_loaded_bytes_under_the_writers_own_row_parity() {
-        let source = wm2000_load_tile_source();
-        let tile = wm2000_tile();
+    fn strip_texrect_reads_only_loaded_bytes_under_the_writers_own_row_parity() {
+        let source = strip_load_tile_source();
+        let tile = strip_tile();
         assert_eq!(
-            (WM2000_LOW_T_RAW >> 2) & 1,
+            (STRIP_LOW_T_RAW >> 2) & 1,
             1,
-            "this test is only meaningful while WM2000's low_t really is odd"
+            "this test is only meaningful while the strip's low_t really is odd"
         );
 
         // **The footprint is load-bearing, so pin it.** The sweep below
@@ -1941,8 +1935,8 @@ mod tests {
         // footprint falsifiable on its own terms: the load writes exactly
         // `words_per_row * rows` transfer words, of which every row's last
         // is only partly defined, so the valid-byte total is exact.
-        let expected_valid_bytes = u32::from(WM2000_ROWS)
-            * (u32::from(WM2000_WORDS_PER_ROW - 1) * 8 + u32::from(WM2000_DEFINED_TAIL_BYTES));
+        let expected_valid_bytes = u32::from(STRIP_ROWS)
+            * (u32::from(STRIP_WORDS_PER_ROW - 1) * 8 + u32::from(STRIP_DEFINED_TAIL_BYTES));
         let loaded_bytes = (0..0x0800_u16)
             .filter(|address| source.valid_byte(*address).is_some())
             .count() as u32;
@@ -1952,14 +1946,14 @@ mod tests {
         );
         assert_eq!(
             loaded_bytes, 1_700,
-            "WM2000's cmd-39 LoadTile validates exactly 1,700 low-TMEM bytes: 50 rows of 34"
+            "the captured cmd-39 LoadTile validates exactly 1,700 low-TMEM bytes: 50 rows of 34"
         );
         // The load's last written row must be the last row the tile can
         // address, so the sweep cannot be silently reading a shortened
         // fixture that happens to cover the rows it touches.
         assert_eq!(
-            u32::from(WM2000_ROWS),
-            u32::from((WM2000_HIGH_T_RAW >> 2) - (WM2000_LOW_T_RAW >> 2) + 1),
+            u32::from(STRIP_ROWS),
+            u32::from((STRIP_HIGH_T_RAW >> 2) - (STRIP_LOW_T_RAW >> 2) + 1),
             "the load's row count must equal the tile's own addressable T extent"
         );
 
@@ -1971,7 +1965,7 @@ mod tests {
                     (TmemFirstRowParity::Even, &mut even_failures),
                     (TmemFirstRowParity::Odd, &mut odd_failures),
                 ] {
-                    let addressed = wm2000_addressed(column, row, parity);
+                    let addressed = strip_addressed(column, row, parity);
                     if read_texel(&source, tile, addressed, TextureLutMode::Rgba16).is_err() {
                         *failures += 1;
                     }
@@ -1997,7 +1991,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // WM2000 walls 3/4/5: what the RDP does when a TLUT read is not the
+    // TLUT reads: what the RDP does when a TLUT read is not the
     // textbook shape.
     //
     // AUTHORITY, checked against the pinned RT64 port source
@@ -2059,7 +2053,7 @@ mod tests {
         let addressed = AddressedTmemTexel::new(0, 0, TmemFirstRowParity::Even);
 
         // tmem word 256 * 8 == 0x800 exactly: the first byte past the
-        // low half, which is the address the WM2000 run aborted on.
+        // low half, which is the address the captured run aborted on.
         assert_eq!(u64::from(subject.tmem().get()) * 8, 0x800);
 
         let mut source = SparseSource::new();
@@ -2118,7 +2112,7 @@ mod tests {
     /// `TextureDecoder.hlsli:179` and the reference's
     /// `read_tlut` do.
     ///
-    /// The lane pattern is WM2000's own measured one in shape --
+    /// The lane pattern is the measured one in shape --
     /// three agreeing lanes and one foreign -- but the values are
     /// chosen here so the expected color is hand-derivable and so that
     /// reading ANY lane other than 0 gives a different answer.
@@ -2134,7 +2128,7 @@ mod tests {
         source.write(0x000, 0x00);
         // Entry 0 lives at 0x800. Hand-write lanes 0..2 as 0xf801 and
         // lane 3 as 0x07c1, the three-quarters-consistent shape the
-        // WM2000 run reported (`[0100, 0100, 0100, 8f94]`).
+        // capture reported (`[0100, 0100, 0100, 8f94]`).
         for lane in 0..3_u16 {
             source.write(0x800 + lane * 2, 0xf8);
             source.write(0x800 + lane * 2 + 1, 0x01);
@@ -2153,7 +2147,7 @@ mod tests {
     }
 
     /// WALL 5, before/after pin. A TLUT word with only its low four
-    /// bytes valid (`mask 0x0f`, the exact mask the WM2000 run
+    /// bytes valid (`mask 0x0f`, the exact mask the captured run
     /// reported) has a VALID lane 0, so the read succeeds. RT64 and
     /// the reference never address lanes 1..3, so their validity
     /// cannot gate the read.

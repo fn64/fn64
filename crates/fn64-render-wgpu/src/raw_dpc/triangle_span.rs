@@ -16,22 +16,17 @@
 //! from this project's own target ROM. Its
 //! `real_stream_left_major_rect_split_triangle_rasterizes_interior`
 //! (`raster/tests/group2.rs:1336`) carries byte-exact coefficients captured
-//! from WM2000's live title-scene XBUS stream: `lft`=1 with a *constant* XH
+//! from a captured XBUS stream: `lft`=1 with a *constant* XH
 //! (`dxhdy == 0`, `xh == 770048` = 11.75px) and XM marching right
 //! (`dxmdy == 272435` = +4.157px/line). For that triangle the major (H) edge
 //! is unambiguously the LEFT side -- it is the smaller X, and the minor edge
 //! grows away from it. So `lft == 1` means the H edge is on the left.
 //!
-//! RT64 is not an authority here: it is an HLE renderer that never decodes
-//! raw RDP edge coefficients at all (its `drawRect` `flip` parameter is the
-//! TEXRECT flip bit, a different field), so the pinned oracle checkout
-//! contains no ground truth for this bit.
-//!
 //! This module therefore reads the accessor as left-major and says so at
 //! every call site, rather than renaming the decoder's public accessor:
 //! renaming a `pub` accessor is a separate, wider change, and
 //! [`left_major`] here is the one place the polarity is decided.
-//! `the_wm2000_title_triangle_spans_run_major_left_to_minor_right` pins it
+//! `the_captured_triangle_spans_run_major_left_to_minor_right` pins it
 //! against those same live-stream bytes, driven through the real decoder.
 
 use super::triangle::RawTriangle;
@@ -886,26 +881,10 @@ fn coefficient_components(
 ///
 /// # Both factors are grounded on pinned RT64 and the S10.5 wire format
 ///
-/// Both come from `fn64-render-reference`'s `draw_raw_rdp_triangle_impl`
-/// (`raster/draw.rs:898`), which derived them against WM2000's own title
-/// screen and recorded what getting them wrong looks like.
-///
 /// 1. **Perspective.** RT64 multiplies S/W by 1024 in texels.
 ///    The S10.5 result needs another factor of 32 for the fractional
 ///    bits. See [`PERSPECTIVE_TEXEL_SCALE`].
 ///
-///    **This constant was `1024.0` until measured.** It was fitted
-///    empirically against WM2000's title screen, where the reference had
-///    recorded that without a scale at all "the whole title-screen quad
-///    collapsed onto texel (0,0) -- every pixel sampled the image's corner
-///    and the presented frame was a uniform field." Going from 1 to 1024
-///    fixed that total collapse and left a 32x residue, which on one large
-///    flat quad reads as mild mis-scaling. On in-match geometry -- 100%
-///    perspective, small polygons -- the same residue collapsed each
-///    triangle onto a single texel: 72% of textured triangles requested
-///    zero whole texels of span and 87% sampled one distinct texel, while
-///    the frame-wide texel histogram stayed broad and healthy-looking. See
-///    `docs/rt64/RT64-WM2000-COMBINER-CENSUS.md`.
 /// 2. **Non-perspective (`G_TP_NONE`).** The divide is skipped entirely and
 ///    the plane's own s15.16 value converts to S10.5 by dividing by `2^16`
 ///    -- the plane is s15.16, so `>> 16` yields S10.5, and the
@@ -974,15 +953,6 @@ fn saturate_s10_5(value: f32) -> i16 {
 /// which is `(S/W) * 2^10` texels once the field's five fractional bits are
 /// divided out. This function returns the RAW value, so the constant is
 /// `2^15`. See [`texture_coordinates_s10_5`].
-///
-/// **Was `1024.0` (`2^10`), and that was a crossed unit domain**: `2^10` is
-/// the TEXEL-domain scale, written into the field that holds the RAW one, so
-/// every perspective coordinate came out 32x too small. Measured on WM2000
-/// with `FN64_COMBINER_CENSUS=1`: 72% of textured triangles requested a span
-/// of zero whole texels and 87% sampled exactly one distinct texel across
-/// their whole span -- flat-shaded models with a correctly varied frame-wide
-/// texel histogram, which is why every aggregate instrument missed it. See
-/// `docs/rt64/RT64-WM2000-COMBINER-CENSUS.md`.
 ///
 /// **The value is independently derivable from pinned RT64**, so it is not a
 /// refit and no longer rests on an excluded source. RT64's triangle path

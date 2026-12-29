@@ -144,8 +144,7 @@ this branch found from the other direction, and all three shapes
 
 **3. Their `scissor-narrower-than-rect` is NOT this one, despite the shared
 name.** They report RT64 and wgpu byte-identical and both disagreeing with
-the key, hypothesising an RT64/angrylion subpixel scissor-rounding
-disagreement.
+the key. They suspected a difference in subpixel scissor rounding.
 
 This repository's fill fixture of that name cannot be evidence either way:
 its scissor edges are `ulx=0, uly=0, lrx=16, lry=16` quarter-pixels, every

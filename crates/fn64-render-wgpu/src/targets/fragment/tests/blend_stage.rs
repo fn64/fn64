@@ -2,26 +2,25 @@ use super::stages::{blend_texrect_fragment, read_pixel, write_pixel};
 use super::*;
 use crate::blend::{BlendAlphaInput, BlendBInput, BlendColorInput};
 
-/// WM2000 frame 0's latched other-mode words, read off the captured
-/// packet (`docs/rt64/RT64-WM2000-VALIDATION.md` §3): high `0x0000acef`
+/// Captured framebuffer blend mode, high `0x0000acef`
 /// (one-cycle, RGB dither Disabled, alpha dither Noise), low
 /// `0x005041c8` (`AA_EN`, `IM_RD`, `CLR_ON_CVG`, `cvg_dst = Wrap`,
 /// `FORCE_BL`, `CVG_X_ALPHA` and `ALPHA_CVG_SEL` clear).
-const WM2000_OTHER_MODE_HIGH: u32 = 0x0000_acef;
-const WM2000_OTHER_MODE_LOW: u32 = 0x0050_41c8;
+const CAPTURED_HIGH: u32 = 0x0000_acef;
+const CAPTURED_LOW: u32 = 0x0050_41c8;
 
-fn wm2000_other_mode() -> OtherMode {
-    OtherMode::from_wire(WM2000_OTHER_MODE_HIGH, WM2000_OTHER_MODE_LOW)
+fn captured_other_mode() -> OtherMode {
+    OtherMode::from_wire(CAPTURED_HIGH, CAPTURED_LOW)
 }
 
-fn wm2000_blend_state() -> BlendModeState {
+fn captured_blend_state() -> BlendModeState {
     TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0))
-        .mode_state(wm2000_other_mode())
+        .mode_state(captured_other_mode())
 }
 
-fn wm2000_stages() -> TexrectFragmentStages {
-    TexrectFragmentStages::try_new(wm2000_other_mode(), Color4::from_wire(0))
-        .expect("WM2000's frame-0 mode is admitted by every stage")
+fn captured_stages() -> TexrectFragmentStages {
+    TexrectFragmentStages::try_new(captured_other_mode(), Color4::from_wire(0))
+        .expect("captured mode is admitted by every stage")
 }
 
 /// **Positive control for every expectation below.** The two wire words
@@ -32,18 +31,18 @@ fn wm2000_stages() -> TexrectFragmentStages {
 /// either the mask or the transcription contradicts itself rather than
 /// agreeing by construction.
 #[test]
-fn wm2000_frame_zero_other_mode_decodes_to_the_derived_blender_state() {
-    let mode = wm2000_other_mode();
+fn captured_other_mode_decodes_to_the_derived_blender_state() {
+    let mode = captured_other_mode();
     assert_eq!(mode.cycle_type(), CycleType::OneCycle);
     assert_eq!(
-        (WM2000_OTHER_MODE_HIGH >> 20) & 0x3,
+        (CAPTURED_HIGH >> 20) & 0x3,
         0,
         "one-cycle, derived from the literal independently of the accessor"
     );
     assert!(mode.force_blend());
-    assert_eq!(WM2000_OTHER_MODE_LOW & 0x4000, 0x4000, "FORCE_BL is bit 14");
+    assert_eq!(CAPTURED_LOW & 0x4000, 0x4000, "FORCE_BL is bit 14");
     assert!(mode.image_read_enabled());
-    assert_eq!(WM2000_OTHER_MODE_LOW & 0x0040, 0x0040, "IM_RD is bit 6");
+    assert_eq!(CAPTURED_LOW & 0x0040, 0x0040, "IM_RD is bit 6");
 
     let cycle = ResolvedBlendCycleUnderTest::of(mode);
     assert_eq!(cycle.p, BlendColorInput::Combined);
@@ -52,10 +51,10 @@ fn wm2000_frame_zero_other_mode_decodes_to_the_derived_blender_state() {
     assert_eq!(cycle.b, BlendBInput::OneMinusA);
     // The same four selectors, re-derived from the literal's own bit
     // fields rather than from `blender_cycle_1`.
-    assert_eq!((WM2000_OTHER_MODE_LOW >> 30) & 0x3, 0, "P = Combined");
-    assert_eq!((WM2000_OTHER_MODE_LOW >> 26) & 0x3, 0, "A = Combined");
-    assert_eq!((WM2000_OTHER_MODE_LOW >> 22) & 0x3, 1, "M = Framebuffer");
-    assert_eq!((WM2000_OTHER_MODE_LOW >> 18) & 0x3, 0, "B = OneMinusA");
+    assert_eq!((CAPTURED_LOW >> 30) & 0x3, 0, "P = Combined");
+    assert_eq!((CAPTURED_LOW >> 26) & 0x3, 0, "A = Combined");
+    assert_eq!((CAPTURED_LOW >> 22) & 0x3, 1, "M = Framebuffer");
+    assert_eq!((CAPTURED_LOW >> 18) & 0x3, 0, "B = OneMinusA");
 }
 
 struct ResolvedBlendCycleUnderTest;
@@ -67,7 +66,7 @@ impl ResolvedBlendCycleUnderTest {
 
 /// **The hand-derivation the whole card rests on.**
 ///
-/// WM2000's texrect combiner is `(Zero - Zero) * Zero + Primitive` with
+/// The captured texrect combiner is `(Zero - Zero) * Zero + Primitive` with
 /// `SetPrimColor 0xffffffdf`, so the combined fragment is RGB 255 at
 /// alpha 223. The cycle above is `P = Combined, A = Combined,
 /// M = Framebuffer, B = 1 - A`, and `blend_fragment`'s
@@ -80,7 +79,7 @@ impl ResolvedBlendCycleUnderTest {
 /// contradicts itself rather than being confirmed by the implementation
 /// it is supposed to check.
 #[test]
-fn the_wm2000_composite_is_hand_derived_over_a_zero_destination() {
+fn the_captured_composite_is_hand_derived_over_a_zero_destination() {
     const COMBINED: [u8; 4] = [255, 255, 255, 223];
     let destination = BlendFramebufferSample {
         rgba: [0, 0, 0, 255],
@@ -102,8 +101,8 @@ fn the_wm2000_composite_is_hand_derived_over_a_zero_destination() {
     );
     assert_eq!(closed_form, 223, "255 * 223/255 over a zero destination");
 
-    let blended = blend_texrect_fragment(COMBINED, destination, wm2000_blend_state(), 0, 0)
-        .expect("WM2000's mode is admitted");
+    let blended = blend_texrect_fragment(COMBINED, destination, captured_blend_state(), 0, 0)
+        .expect("captured mode is admitted");
     assert_eq!(blended[0..3], [223, 223, 223]);
     // **A corrected derivation, kept as a correction.** The first draft
     // expected 223 here by assuming the alpha channel composites the
@@ -167,19 +166,19 @@ fn skipping_the_blender_would_produce_a_different_pixel() {
         "the pre-blend combiner output, which the port used to publish"
     );
 
-    // A zero destination, which is what WM2000's Fill-cycle
+    // A zero destination, which is what the captured Fill-cycle
     // `0x00010001` decodes to: RGB 0 with the coverage bit set.
     let mut stored = 0x0001u16.to_be_bytes();
     blend_and_write_pixel(
         ColorTargetFormat::Rgba16,
         &mut stored,
         COMBINED,
-        wm2000_blend_state(),
-        wm2000_stages(),
+        captured_blend_state(),
+        captured_stages(),
         0,
         0,
     )
-    .expect("WM2000's mode is admitted");
+    .expect("captured mode is admitted");
     assert_ne!(
         u16::from_be_bytes(stored),
         u16::from_be_bytes(unblended),
@@ -189,7 +188,7 @@ fn skipping_the_blender_would_produce_a_different_pixel() {
         u16::from_be_bytes(stored),
         0xdef7,
         "the blended value derived in \
-         `the_wm2000_composite_is_hand_derived_over_a_zero_destination`"
+         `the_captured_composite_is_hand_derived_over_a_zero_destination`"
     );
 }
 
@@ -204,14 +203,14 @@ fn skipping_the_blender_would_produce_a_different_pixel() {
 #[test]
 fn a_second_write_to_one_pixel_blends_against_the_first() {
     const COMBINED: [u8; 4] = [255, 255, 255, 223];
-    let state = wm2000_blend_state();
+    let state = captured_blend_state();
     let mut stored = 0x0001u16.to_be_bytes();
     blend_and_write_pixel(
         ColorTargetFormat::Rgba16,
         &mut stored,
         COMBINED,
         state,
-        wm2000_stages(),
+        captured_stages(),
         0,
         0,
     )
@@ -222,7 +221,7 @@ fn a_second_write_to_one_pixel_blends_against_the_first() {
         &mut stored,
         COMBINED,
         state,
-        wm2000_stages(),
+        captured_stages(),
         0,
         0,
     )
@@ -246,7 +245,7 @@ fn a_second_write_to_one_pixel_blends_against_the_first() {
 
 /// Source and destination are **not** interchangeable in this
 /// composite. Swapping them is a standard mutation, and without this
-/// it survives on WM2000's own fixture only because its destination is
+/// it survives on the captured fixture only because its destination is
 /// zero -- so the witness deliberately uses a non-zero destination.
 ///
 /// **The first witness was wrong and is recorded as a correction.**
@@ -263,7 +262,7 @@ fn the_blend_source_and_destination_are_not_interchangeable() {
         rgba: [16, 200, 240, 255],
         coverage_count: 8,
     };
-    let state = wm2000_blend_state();
+    let state = captured_blend_state();
     let forward = blend_texrect_fragment(COMBINED, destination, state, 0, 0).unwrap();
 
     let swapped_combined = [
@@ -299,7 +298,7 @@ fn the_blend_source_and_destination_are_not_interchangeable() {
 /// live.
 #[test]
 fn the_blend_composite_rounds_rather_than_truncating() {
-    let state = wm2000_blend_state();
+    let state = captured_blend_state();
     let mut witnesses = 0usize;
     for alpha in [1u8, 64, 128, 200, 223, 254] {
         for source in [0u8, 1, 7, 100, 200, 255] {
@@ -429,7 +428,7 @@ fn read_pixel_inverts_write_pixel_over_every_rgba16_halfword() {
 /// it.
 #[test]
 fn copy_cycle_passes_the_fragment_through_unblended() {
-    let copy_mode = OtherMode::from_wire(2 << 20, WM2000_OTHER_MODE_LOW);
+    let copy_mode = OtherMode::from_wire(2 << 20, CAPTURED_LOW);
     assert_eq!(copy_mode.cycle_type(), CycleType::Copy);
     let state = TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0))
         .mode_state(copy_mode);
@@ -450,20 +449,20 @@ fn copy_cycle_passes_the_fragment_through_unblended() {
 }
 
 /// Each of the three admission refusals fires by name, and none of
-/// them fires on WM2000's own mode.
+/// them fires on the captured mode.
 #[test]
 fn every_unevaluatable_blender_mode_is_refused_by_name() {
-    assert_eq!(require_blendable_mode(wm2000_blend_state()), Ok(()));
+    assert_eq!(require_blendable_mode(captured_blend_state()), Ok(()));
 
     // FORCE_BL clear (bit 14) with AA_EN set (bit 3) AND IM_RD set
     // (bit 6): the one case where `blend_enabled` rests on the coverage
     // count. All three conjuncts are required; see
     // `a_clear_image_read_settles_blend_enabled_without_any_coverage_count`
     // for the IM_RD-clear case this refusal must NOT claim.
-    let no_force = OtherMode::from_wire(WM2000_OTHER_MODE_HIGH, WM2000_OTHER_MODE_LOW & !0x4000);
+    let no_force = OtherMode::from_wire(CAPTURED_HIGH, CAPTURED_LOW & !0x4000);
     assert!(!no_force.force_blend());
-    assert!(no_force.antialias_enabled(), "WM2000's mode sets AA_EN");
-    assert!(no_force.image_read_enabled(), "WM2000's mode sets IM_RD");
+    assert!(no_force.antialias_enabled(), "captured mode sets AA_EN");
+    assert!(no_force.image_read_enabled(), "captured mode sets IM_RD");
     let state =
         TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0)).mode_state(no_force);
     assert_eq!(
@@ -477,10 +476,7 @@ fn every_unevaluatable_blender_mode_is_refused_by_name() {
     // Refusing this case too was measured wrong: three composed
     // one-cycle fixtures in `production.rs` latch other-mode low `0`
     // and had executed correctly for the life of the texrect path.
-    let no_force_no_aa = OtherMode::from_wire(
-        WM2000_OTHER_MODE_HIGH,
-        WM2000_OTHER_MODE_LOW & !0x4000 & !0x0008,
-    );
+    let no_force_no_aa = OtherMode::from_wire(CAPTURED_HIGH, CAPTURED_LOW & !0x4000 & !0x0008);
     assert!(!no_force_no_aa.force_blend());
     assert!(!no_force_no_aa.antialias_enabled());
     let state = TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0))
@@ -511,8 +507,8 @@ fn every_unevaluatable_blender_mode_is_refused_by_name() {
     );
 
     // A = Shade: cycle 1's alpha_a is bits 26:27, encoding 2.
-    let shade_low = (WM2000_OTHER_MODE_LOW & !(0x3 << 26)) | (0x2 << 26);
-    let shade = OtherMode::from_wire(WM2000_OTHER_MODE_HIGH, shade_low);
+    let shade_low = (CAPTURED_LOW & !(0x3 << 26)) | (0x2 << 26);
+    let shade = OtherMode::from_wire(CAPTURED_HIGH, shade_low);
     assert_eq!(
         crate::blend::ResolvedBlendCycle::from_wire(shade.blender_cycle_1()).a,
         BlendAlphaInput::Shade
@@ -529,8 +525,8 @@ fn every_unevaluatable_blender_mode_is_refused_by_name() {
     );
 
     // B = FramebufferAlpha: cycle 1's alpha_b is bits 18:19, encoding 1.
-    let fba_low = (WM2000_OTHER_MODE_LOW & !(0x3 << 18)) | (0x1 << 18);
-    let fba = OtherMode::from_wire(WM2000_OTHER_MODE_HIGH, fba_low);
+    let fba_low = (CAPTURED_LOW & !(0x3 << 18)) | (0x1 << 18);
+    let fba = OtherMode::from_wire(CAPTURED_HIGH, fba_low);
     assert_eq!(
         crate::blend::ResolvedBlendCycle::from_wire(fba.blender_cycle_1()).b,
         BlendBInput::FramebufferAlpha
@@ -560,10 +556,7 @@ fn every_unevaluatable_blender_mode_is_refused_by_name() {
 #[test]
 fn a_clear_image_read_bypasses_antialias_without_force_blend() {
     // FORCE_BL clear (bit 14), AA_EN set (bit 3), IM_RD clear (bit 6).
-    let no_force_no_read = OtherMode::from_wire(
-        WM2000_OTHER_MODE_HIGH,
-        (WM2000_OTHER_MODE_LOW & !0x4000) & !0x0040,
-    );
+    let no_force_no_read = OtherMode::from_wire(CAPTURED_HIGH, (CAPTURED_LOW & !0x4000) & !0x0040);
     assert!(!no_force_no_read.force_blend());
     assert!(no_force_no_read.antialias_enabled());
     assert!(!no_force_no_read.image_read_enabled());
@@ -574,10 +567,7 @@ fn a_clear_image_read_bypasses_antialias_without_force_blend() {
     // **The KEPT arm, pinned in the same test.** Setting IM_RD back --
     // and changing nothing else -- must still refuse, because then and
     // only then does `wraps` depend on `pixel + memory > 8`.
-    let read_enabled = OtherMode::from_wire(
-        WM2000_OTHER_MODE_HIGH,
-        (WM2000_OTHER_MODE_LOW & !0x4000) | 0x0040,
-    );
+    let read_enabled = OtherMode::from_wire(CAPTURED_HIGH, (CAPTURED_LOW & !0x4000) | 0x0040);
     assert!(read_enabled.image_read_enabled());
     let refused = TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0))
         .mode_state(read_enabled);
@@ -604,8 +594,8 @@ fn a_clear_image_read_bypasses_antialias_without_force_blend() {
     );
 
     // The same bypass with `M = Blend` (encoding 2): no register mix.
-    let mixing_low = ((WM2000_OTHER_MODE_LOW & !0x4000) & !0x0040 & !(0x3 << 22)) | (0x2 << 22);
-    let captured_high = WM2000_OTHER_MODE_HIGH;
+    let mixing_low = ((CAPTURED_LOW & !0x4000) & !0x0040 & !(0x3 << 22)) | (0x2 << 22);
+    let captured_high = CAPTURED_HIGH;
     let mixing = OtherMode::from_wire(captured_high, mixing_low);
     let resolved = crate::blend::ResolvedBlendCycle::from_wire(mixing.blender_cycle_1());
     assert_eq!(resolved.p, BlendColorInput::Combined);
@@ -651,8 +641,8 @@ fn a_clear_image_read_bypasses_antialias_without_force_blend() {
 #[test]
 fn a_never_written_blender_register_reads_as_zero_instead_of_refusing() {
     // P = Blend is cycle 1's color_a (bits 30:31) encoding 2.
-    let blend_low = (WM2000_OTHER_MODE_LOW & !(0x3u32 << 30)) | (0x2u32 << 30);
-    let mode = OtherMode::from_wire(WM2000_OTHER_MODE_HIGH, blend_low);
+    let blend_low = (CAPTURED_LOW & !(0x3u32 << 30)) | (0x2u32 << 30);
+    let mode = OtherMode::from_wire(CAPTURED_HIGH, blend_low);
     // Derived by hand: an unwritten register holds four zero bytes.
     let unwritten =
         TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0)).mode_state(mode);
@@ -668,8 +658,8 @@ fn a_never_written_blender_register_reads_as_zero_instead_of_refusing() {
     assert_eq!(written.blend_color_register, [0x11, 0x22, 0x33, 0x44]);
 
     // A = Fog is cycle 1's alpha_a (bits 26:27) encoding 1.
-    let fog_low = (WM2000_OTHER_MODE_LOW & !(0x3 << 26)) | (0x1 << 26);
-    let mode = OtherMode::from_wire(WM2000_OTHER_MODE_HIGH, fog_low);
+    let fog_low = (CAPTURED_LOW & !(0x3 << 26)) | (0x1 << 26);
+    let mode = OtherMode::from_wire(CAPTURED_HIGH, fog_low);
     let unwritten_fog =
         TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0)).mode_state(mode);
     assert_eq!(unwritten_fog.fog_color, [0, 0, 0, 0]);
@@ -678,12 +668,12 @@ fn a_never_written_blender_register_reads_as_zero_instead_of_refusing() {
             .mode_state(mode);
     assert_eq!(written_fog.fog_color, [0x55, 0x66, 0x77, 0x88]);
 
-    // WM2000's own cycle reads neither register; both still carry their
+    // The captured cycle reads neither register; both still carry their
     // real (zero) contents.
-    let wm2000 = TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0))
-        .mode_state(wm2000_other_mode());
-    assert_eq!(wm2000.blend_color_register, [0, 0, 0, 0]);
-    assert_eq!(wm2000.fog_color, [0, 0, 0, 0]);
+    let captured = TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0))
+        .mode_state(captured_other_mode());
+    assert_eq!(captured.blend_color_register, [0, 0, 0, 0]);
+    assert_eq!(captured.fog_color, [0, 0, 0, 0]);
 }
 
 /// With FORCE_BL set and `IM_RD` clear, a `Framebuffer` selector blends
@@ -693,8 +683,8 @@ fn a_never_written_blender_register_reads_as_zero_instead_of_refusing() {
 /// the forced full memory coverage could change for this mode.
 #[test]
 fn a_framebuffer_selector_without_image_read_blends_with_the_destination() {
-    let no_read = OtherMode::from_wire(WM2000_OTHER_MODE_HIGH, WM2000_OTHER_MODE_LOW & !0x0040);
-    let read = wm2000_other_mode();
+    let no_read = OtherMode::from_wire(CAPTURED_HIGH, CAPTURED_LOW & !0x0040);
+    let read = captured_other_mode();
     assert!(!no_read.image_read_enabled());
     assert!(read.image_read_enabled());
     assert!(no_read.force_blend());

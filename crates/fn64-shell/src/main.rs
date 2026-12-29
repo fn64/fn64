@@ -52,7 +52,7 @@
 //! window, presenter, overlay and input (`game/window.rs`) and only presents
 //! what the emulation thread publishes, so a stalled main thread (live
 //! resize, menu tracking, a Space switch) never stalls the guest or its
-//! audio. The headless `--input-probe` and `--wm2000-capture-dir` modes stay
+//! audio. Headless input probes and field captures stay
 //! single-threaded and open no event loop.
 //!
 //! ## Game intake
@@ -659,8 +659,7 @@ fn main() {
 
 /// Crate-root alias for the linked emitted crate. The shared per-title
 /// `host_lookup.rs` refers to `crate::recompiled` so it does not have to
-/// hardcode a harness-specific dependency name (`wm2000-boot` calls it
-/// `wm2000_recompiled`; this shell calls it `game-recompiled`).
+/// hardcode the shell dependency name `game-recompiled`.
 #[cfg(fn64_cpu_runtime)]
 pub(crate) use game_recompiled as recompiled;
 
@@ -3642,11 +3641,11 @@ mod game {
                         }
                         continue;
                     }
-                    // Exact closed loop: after retrace work blocks, OoT's
+                    // Exact closed loop: after retrace work blocks, the
                     // priority-0 idle thread calls pause_self, which makes it
                     // runnable again. The old driver treated every such yield
                     // as progress and resumed it 200,000 times on each of the
-                    // two legitimate no-swap retraces in OoT's 20 fps path.
+                    // two legitimate no-swap retraces at 20 fps.
                     // That consumed ~31 ms, halved VI delivery, and starved
                     // audio. One idle resume preserves its observable turn;
                     // seeing it again means no higher-priority guest work is
@@ -3677,7 +3676,7 @@ mod game {
                 // A VI swap is an observation, not a scheduling boundary.
                 // Returning here used to leave AudioMgr's same-retrace work
                 // runnable. The next pump advanced VI first, so a new retrace
-                // queued behind the unfinished one; OoT deliberately coalesces
+                // queued behind unfinished work. The guest coalesces
                 // queued retraces, dropping one audio update per three after
                 // its title path changes to one framebuffer swap per three
                 // retraces. Drain this retrace to quiescence before time can
@@ -4198,7 +4197,7 @@ mod game {
                 dependency = None;
             } else {
                 // VI_ORIGIN, not the `osViSwapBuffer` bookkeeping pointer:
-                // measured on WM2000 the two differ by one 480-pixel row, and
+                // the two can differ by one measured 480-pixel row, and
                 // only VI_ORIGIN is defined for a game that programs the
                 // register directly. Fall back to the swap pointer only when
                 // VI_ORIGIN has not been programmed at all.
@@ -6387,7 +6386,7 @@ mod game {
         // When no explicit ROM is supplied (ROM-less launch), prefer a
         // verified cached copy in `<roms_dir>/<sha256>.z64` or open the
         // pre-boot ROM Linker strictly before `EmuSession::spawn` / `Shell::boot`.
-        // Headless entrypoints above (`--wm2000-capture-dir`, `--input-probe`)
+        // Headless field captures and input probes above
         // deliberately require an explicit `--rom`.
         if effective_knobs.rom.is_none() {
             if let Some(manifest) = crate::title::LINKED_TITLE_MANIFEST.as_ref() {

@@ -56,7 +56,7 @@ pub(super) struct RdpDrawState {
     /// `raw_dpc::plan_texture_rectangle`. Deriving the executor's
     /// [`ColorTargetKey`] from a packet-local `FillRectangle` instead made
     /// those two derivations disagree for any packet whose texrects follow
-    /// an earlier packet's `SetColorImage`: measured on WM2000, a real
+    /// an earlier packet's `SetColorImage`. One example was a
     /// packet of 14 texrects, 4 TMEM loads and **zero** fills, whose
     /// texrects every one declared a real four-access write run.
     pub(super) color_image: Option<ColorImage>,
@@ -68,14 +68,14 @@ pub(super) struct RdpDrawState {
     /// The RDP's eight tile descriptors are durable registers, so a packet
     /// that re-declares none still has them. Seeding `[(None, None); 8]`
     /// made every texrect in such a packet a `TexrectUnboundTile` refusal:
-    /// measured on WM2000, the packet that follows the load-free texrect
+    /// in one capture, the packet that follows the load-free texrect
     /// admission carries 46 texrects and an entirely empty tile table.
     ///
     /// The whole table, not tile 0 alone, because EVERY admitted draw
     /// names its own tile in its own wire word: a texture rectangle in
     /// word 1 bits 26:24, a raw triangle in word 0 bits 18:16. Tracking
     /// only tile 0 made every non-zero-tile texrect an `UnboundTile`
-    /// refusal (WM2000's do not name tile 0), and made every non-zero-tile
+    /// refusal and made every non-zero-tile
     /// raw triangle silently bind tile 0's descriptor in the GPU uniform.
     pub(super) tiles: [(
         Option<fn64_render::NeutralTileDescriptor>,
@@ -2770,7 +2770,7 @@ impl WgpuBackend {
             // position, never the walk's running final value.
             //
             // Without this the shader saw `lut_mode = Disabled` for every
-            // draw and refused WM2000's IA4-under-`G_TT_RGBA16` tile with
+            // draw and refused the captured IA4-under-`G_TT_RGBA16` tile with
             // `TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT`, for a format the
             // hardware ignores while the TLUT is on.
             let lut_mode = draw.other_mode.texture_lut_mode();
@@ -3528,7 +3528,7 @@ impl RawDpcBackend for WgpuBackend {
         // framebuffer". Guest-visible pixels come from the CPU rasterizer
         // (`targets::raw_triangle`) writing RDRAM, which VI samples.
         //
-        // Measured on WM2000 (rs + wgpu, bounded census, 1200 pumps),
+        // Measured with rs + wgpu over 1200 pumps,
         // timing each layer directly rather than deriving it:
         //
         //     session census `Execute`      18.18 s

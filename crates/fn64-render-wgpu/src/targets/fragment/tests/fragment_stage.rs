@@ -5,35 +5,39 @@ use super::stages::{
 use super::*;
 use crate::state::CoverageDestination;
 
-const WM2000_HIGH: u32 = 0x0000_acef;
-const WM2000_LOW: u32 = 0x0050_41c8;
+const CAPTURED_HIGH: u32 = 0x0000_acef;
+const CAPTURED_LOW: u32 = 0x0050_41c8;
 
 fn mode(high: u32, low: u32) -> OtherMode {
     OtherMode::from_wire(high, low)
 }
 
-/// **Positive control for the whole module**: WM2000's captured words
+/// **Positive control for the whole module**: the captured words
 /// decode to the stage modes every expectation below assumes, and each
 /// field is reconciled against an independent derivation from the same
 /// literal.
 #[test]
-fn wm2000_frame_zero_stage_modes_decode_as_derived() {
-    let m = mode(WM2000_HIGH, WM2000_LOW);
+fn captured_stage_modes_decode_as_derived() {
+    let m = mode(CAPTURED_HIGH, CAPTURED_LOW);
     assert_eq!(m.alpha_compare(), AlphaCompare::None);
-    assert_eq!(WM2000_LOW & 0x3, 0, "G_AC is other-mode low bits 0:1");
+    assert_eq!(CAPTURED_LOW & 0x3, 0, "G_AC is other-mode low bits 0:1");
     assert_eq!(m.alpha_dither(), AlphaDither::Noise);
-    assert_eq!((WM2000_HIGH >> 4) & 0x3, 2, "alpha dither is high bits 4:5");
+    assert_eq!(
+        (CAPTURED_HIGH >> 4) & 0x3,
+        2,
+        "alpha dither is high bits 4:5"
+    );
     assert_eq!(m.rgb_dither(), RgbDither::Disabled);
-    assert_eq!((WM2000_HIGH >> 6) & 0x3, 3, "RGB dither is high bits 6:7");
+    assert_eq!((CAPTURED_HIGH >> 6) & 0x3, 3, "RGB dither is high bits 6:7");
     assert!(!m.coverage_times_alpha());
-    assert_eq!(WM2000_LOW & 0x1000, 0, "CVG_X_ALPHA is low bit 12");
+    assert_eq!(CAPTURED_LOW & 0x1000, 0, "CVG_X_ALPHA is low bit 12");
     assert!(!m.alpha_coverage_select());
-    assert_eq!(WM2000_LOW & 0x2000, 0, "ALPHA_CVG_SEL is low bit 13");
+    assert_eq!(CAPTURED_LOW & 0x2000, 0, "ALPHA_CVG_SEL is low bit 13");
     assert_eq!(m.coverage_destination(), CoverageDestination::Wrap);
-    assert_eq!((WM2000_LOW >> 8) & 0x3, 1, "cvg_dst is low bits 8:9");
+    assert_eq!((CAPTURED_LOW >> 8) & 0x3, 1, "cvg_dst is low bits 8:9");
 
     TexrectFragmentStages::try_new(m, Color4::from_wire(0))
-        .expect("every WM2000 stage mode is admitted");
+        .expect("every captured stage mode is admitted");
 }
 
 /// **The `blend_cycle_count` hazard, settled: the two counts are not
@@ -62,7 +66,7 @@ fn the_two_cycle_counts_disagree_by_design_and_the_reason_is_pinned() {
     use crate::rt64_blender_analysis::{blend_cycle_count, combine_cycle_count};
 
     // FORCE_BL clear: the two disagree, by exactly one.
-    let no_force = mode(WM2000_HIGH, WM2000_LOW & !0x4000);
+    let no_force = mode(CAPTURED_HIGH, CAPTURED_LOW & !0x4000);
     assert!(!no_force.force_blend());
     let state =
         TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0)).mode_state(no_force);
@@ -70,9 +74,9 @@ fn the_two_cycle_counts_disagree_by_design_and_the_reason_is_pinned() {
     assert_eq!(blend_cycle_count(no_force), 0, "no cycle actually blends");
     assert_eq!(state.cycle_count(), 1, "one loop iteration still runs");
 
-    // FORCE_BL set -- WM2000's own mode -- and they agree, which is
+    // FORCE_BL set -- the captured mode -- and they agree, which is
     // why the disagreement is unreachable for this packet.
-    let forced = mode(WM2000_HIGH, WM2000_LOW);
+    let forced = mode(CAPTURED_HIGH, CAPTURED_LOW);
     assert!(forced.force_blend());
     let state =
         TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0)).mode_state(forced);
@@ -89,7 +93,7 @@ fn the_two_cycle_counts_disagree_by_design_and_the_reason_is_pinned() {
             coverage_count: 8,
         },
         TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0))
-            .mode_state(mode(WM2000_HIGH, WM2000_LOW & !0x4000 & !0x0008)),
+            .mode_state(mode(CAPTURED_HIGH, CAPTURED_LOW & !0x4000 & !0x0008)),
         0,
         0,
     )
@@ -183,10 +187,9 @@ fn wraps_is_determined_for_a_full_coverage_fragment() {
     // The inequality, stated independently of the loop.
     assert!(Coverage::FULL.count() + 1 > Coverage::FULL.count());
 
-    // And the executor's own accessor agrees, for the mode WM2000
-    // latches.
+    // The executor's accessor agrees for the captured mode.
     let stages =
-        TexrectFragmentStages::try_new(mode(WM2000_HIGH, WM2000_LOW), Color4::from_wire(0))
+        TexrectFragmentStages::try_new(mode(CAPTURED_HIGH, CAPTURED_LOW), Color4::from_wire(0))
             .unwrap();
     let result = stages.coverage_for(Coverage::FULL, Coverage::FULL).unwrap();
     assert!(result.wraps);
@@ -199,7 +202,7 @@ fn wraps_is_determined_for_a_full_coverage_fragment() {
 #[test]
 fn the_modes_that_expose_the_missing_coverage_bits_are_refused_by_name() {
     // cvg_dst = Save is low bits 8:9 == 3.
-    let save = mode(WM2000_HIGH, (WM2000_LOW & !(0x3 << 8)) | (0x3 << 8));
+    let save = mode(CAPTURED_HIGH, (CAPTURED_LOW & !(0x3 << 8)) | (0x3 << 8));
     assert_eq!(save.coverage_destination(), CoverageDestination::Save);
     let stages = TexrectFragmentStages::try_new(save, Color4::from_wire(0)).unwrap();
     assert_eq!(
@@ -210,7 +213,7 @@ fn the_modes_that_expose_the_missing_coverage_bits_are_refused_by_name() {
     );
 
     let stages =
-        TexrectFragmentStages::try_new(mode(WM2000_HIGH, WM2000_LOW), Color4::from_wire(0))
+        TexrectFragmentStages::try_new(mode(CAPTURED_HIGH, CAPTURED_LOW), Color4::from_wire(0))
             .unwrap();
     assert_eq!(
         stages.coverage_for(Coverage::new(4), Coverage::FULL),
@@ -222,7 +225,10 @@ fn the_modes_that_expose_the_missing_coverage_bits_are_refused_by_name() {
     // With image read disabled the destination count is never read at
     // all, so even `Save` is admitted -- the refusal is about
     // observability, not about the mode's name.
-    let no_read = mode(WM2000_HIGH, (WM2000_LOW & !0x40 & !(0x3 << 8)) | (0x3 << 8));
+    let no_read = mode(
+        CAPTURED_HIGH,
+        (CAPTURED_LOW & !0x40 & !(0x3 << 8)) | (0x3 << 8),
+    );
     assert!(!no_read.image_read_enabled());
     let stages = TexrectFragmentStages::try_new(no_read, Color4::from_wire(0)).unwrap();
     assert!(stages
@@ -299,9 +305,9 @@ fn rgba16_bit_zero_follows_each_coverage_destination_mode() {
 /// everything, including alpha 0.
 #[test]
 fn the_alpha_compare_gate_is_hand_derived_at_its_boundary() {
-    // G_AC_NONE: WM2000's own mode.
+    // G_AC_NONE: the captured mode.
     let stages =
-        TexrectFragmentStages::try_new(mode(WM2000_HIGH, WM2000_LOW), Color4::from_wire(0))
+        TexrectFragmentStages::try_new(mode(CAPTURED_HIGH, CAPTURED_LOW), Color4::from_wire(0))
             .unwrap();
     for alpha in [0u8, 1, 128, 255] {
         assert!(
@@ -312,7 +318,7 @@ fn the_alpha_compare_gate_is_hand_derived_at_its_boundary() {
 
     // G_AC_THRESHOLD (low bits 0:1 == 1) against SetBlendColor alpha.
     const THRESHOLD: u8 = 0x80;
-    let threshold_mode = mode(WM2000_HIGH, (WM2000_LOW & !0x3) | 0x1);
+    let threshold_mode = mode(CAPTURED_HIGH, (CAPTURED_LOW & !0x3) | 0x1);
     assert_eq!(threshold_mode.alpha_compare(), AlphaCompare::Threshold);
     let blend_color = Color4::from_wire(0x0000_0000 | u32::from(THRESHOLD));
     assert_eq!(
@@ -349,7 +355,7 @@ fn the_alpha_compare_gate_is_hand_derived_at_its_boundary() {
 #[test]
 fn an_alpha_compare_rejection_leaves_the_destination_untouched() {
     const THRESHOLD: u8 = 0xc0;
-    let threshold_mode = mode(WM2000_HIGH, (WM2000_LOW & !0x3) | 0x1);
+    let threshold_mode = mode(CAPTURED_HIGH, (CAPTURED_LOW & !0x3) | 0x1);
     let stages =
         TexrectFragmentStages::try_new(threshold_mode, Color4::from_wire(u32::from(THRESHOLD)))
             .unwrap();
@@ -452,7 +458,7 @@ fn the_two_coverage_alpha_bits_are_independent_and_hand_derived() {
 #[test]
 fn the_coverage_alpha_stage_runs_inside_the_pixel_loop() {
     // ALPHA_CVG_SEL is low bit 13.
-    let cvg_sel = mode(WM2000_HIGH, WM2000_LOW | 0x2000);
+    let cvg_sel = mode(CAPTURED_HIGH, CAPTURED_LOW | 0x2000);
     assert!(cvg_sel.alpha_coverage_select());
     let stages = TexrectFragmentStages::try_new(cvg_sel, Color4::from_wire(0)).unwrap();
     let blend_state =
@@ -494,7 +500,7 @@ fn the_coverage_alpha_stage_runs_inside_the_pixel_loop() {
 #[test]
 fn a_zero_coverage_fragment_writes_nothing() {
     // CVG_X_ALPHA is low bit 12.
-    let cvg_x_alpha = mode(WM2000_HIGH, WM2000_LOW | 0x1000);
+    let cvg_x_alpha = mode(CAPTURED_HIGH, CAPTURED_LOW | 0x1000);
     assert!(cvg_x_alpha.coverage_times_alpha());
     assert_eq!(Coverage::FULL.times_alpha(0).count(), 0);
     let stages = TexrectFragmentStages::try_new(cvg_x_alpha, Color4::from_wire(0)).unwrap();
@@ -564,7 +570,7 @@ fn every_unevaluatable_stage_mode_is_refused_by_name() {
     // Retargeted from the assertion that
     // this encoding raised `ReservedAlphaCompare`; see
     // `docs/rt64/RT64-GUARD-AUDIT.md` finding A3.
-    let dither_bit_without_enable = mode(WM2000_HIGH, (WM2000_LOW & !0x3) | 0x2);
+    let dither_bit_without_enable = mode(CAPTURED_HIGH, (CAPTURED_LOW & !0x3) | 0x2);
     assert_eq!(
         dither_bit_without_enable.alpha_compare(),
         AlphaCompare::None,
@@ -578,13 +584,13 @@ fn every_unevaluatable_stage_mode_is_refused_by_name() {
     // the `is_ok` above cannot be produced by an executor that admits
     // every alpha-compare mode.
     assert!(TexrectFragmentStages::try_new(
-        mode(WM2000_HIGH, (WM2000_LOW & !0x3) | 0x3),
+        mode(CAPTURED_HIGH, (CAPTURED_LOW & !0x3) | 0x3),
         Color4::from_wire(0)
     )
     .is_err());
 
     // G_AC_DITHER (encoding 3) needs the per-pixel random value.
-    let ac_dither = mode(WM2000_HIGH, (WM2000_LOW & !0x3) | 0x3);
+    let ac_dither = mode(CAPTURED_HIGH, (CAPTURED_LOW & !0x3) | 0x3);
     assert_eq!(ac_dither.alpha_compare(), AlphaCompare::Dither);
     assert_eq!(
         TexrectFragmentStages::try_new(ac_dither, Color4::from_wire(0)),
@@ -597,7 +603,7 @@ fn every_unevaluatable_stage_mode_is_refused_by_name() {
     // (encoding 3) substitutes Bayer, which is now settled against hardware
     // (paraLLEl-RDP [MIT], ares [ISC], n64brew.dev, RT64 [MIT]) and matches
     // fn64-render-reference at all 16 cells.
-    let bayer = mode((WM2000_HIGH & !(0x3 << 4)) | (0x0 << 4), WM2000_LOW);
+    let bayer = mode((CAPTURED_HIGH & !(0x3 << 4)) | (0x0 << 4), CAPTURED_LOW);
     assert_eq!(bayer.alpha_dither(), AlphaDither::Pattern);
     assert_eq!(bayer.rgb_dither(), RgbDither::Disabled);
     assert!(TexrectFragmentStages::try_new(bayer, Color4::from_wire(0)).is_ok());
@@ -605,8 +611,8 @@ fn every_unevaluatable_stage_mode_is_refused_by_name() {
     // The same Pattern resolving to MagicSquare instead IS admitted --
     // the two ports agree at all 16 of its cells.
     let magic = mode(
-        (WM2000_HIGH & !(0x3 << 4) & !(0x3 << 6)) | (0x0 << 4) | (0x0 << 6),
-        WM2000_LOW,
+        (CAPTURED_HIGH & !(0x3 << 4) & !(0x3 << 6)) | (0x0 << 4) | (0x0 << 6),
+        CAPTURED_LOW,
     );
     assert_eq!(magic.alpha_dither(), AlphaDither::Pattern);
     assert_eq!(magic.rgb_dither(), RgbDither::MagicSquare);
@@ -726,14 +732,15 @@ fn the_alpha_dither_stage_perturbs_where_the_mode_says_it_should() {
         "the executor must have applied the ordered dither before blending"
     );
 
-    // And WM2000's own Noise mode at the endpoint does not.
-    let wm = TexrectFragmentStages::try_new(mode(WM2000_HIGH, WM2000_LOW), Color4::from_wire(0))
-        .unwrap();
+    // And the captured Noise mode at the endpoint does not.
+    let noise =
+        TexrectFragmentStages::try_new(mode(CAPTURED_HIGH, CAPTURED_LOW), Color4::from_wire(0))
+            .unwrap();
     assert_eq!(
         apply_alpha_dither(
             223,
-            wm.alpha_dither,
-            wm.rgb_dither,
+            noise.alpha_dither,
+            noise.rgb_dither,
             0,
             0,
             NOISE_DITHER_THRESHOLD

@@ -70,14 +70,12 @@ const SET_FILL_COLOR: u8 = 0x37;
 const FILL_RECTANGLE: u8 = 0x36;
 const FULL_SYNC: u8 = 0x29;
 /// `G_RDPPIPESYNC` (`0xe7`, `crates/fn64-render-reference/src/gbi/wire.rs`'s
-/// `G_RDPPIPESYNC`); public SGI *RDP Command Summary* "Sync Pipe". WM2000's
-/// most-issued rejected command: 20,800 occurrences, 14.6% of its whole
-/// stream (`docs/rt64/RT64-WM2000-CENSUS.md` §3).
+/// `G_RDPPIPESYNC`); public SGI *RDP Command Summary* "Sync Pipe".
 const SYNC_PIPE: u8 = 0xe7 & 0x3f;
 /// `G_RDPTILESYNC` (`0xe8`); public SGI *RDP Command Summary* "Sync Tile".
 /// 1,808 occurrences in the same census.
 const SYNC_TILE: u8 = 0xe8 & 0x3f;
-/// The id WM2000 writes to end a submission (`0xdf`, the GBI's `G_ENDDL`,
+/// The observed id used to end a submission (`0xdf`, the GBI's `G_ENDDL`,
 /// masked to its command bits). Not an assigned RDP command: it is carved
 /// out of the otherwise-rejected `0x10..=0x23` block by
 /// `fn64_render::raw_rdp_command_width`'s `RDP_STREAM_TERMINATOR_NOOP`,
@@ -1460,19 +1458,8 @@ fn decode_stream(
         let opcode = wire_opcode & 0x3f;
         let kind = match opcode {
             0x00..=0x07 | 0x31 => RawDpcCommandKind::NoOp { variant: opcode },
-            // The three ids WM2000 issues that this decoder used to abort on.
-            // All three are admitted as `NoOp`, which is admitted and
-            // discarded (`production_adapter`'s `NoOp` arm) and stages no
-            // `RdpState`/`RdpStateDelta` -- so admitting them cannot move a
-            // pixel, exactly the property that makes this safe to do without
-            // designing a semantic.
-            //
-            // Measured, not assumed: 20,800 `SyncPipe` + 1,808 `SyncTile` +
-            // 219 terminators, across 218/218 frames
-            // (`docs/rt64/RT64-WM2000-CENSUS.md` §3). Each rejection aborted the
-            // WHOLE stream rather than one command, so these three ids alone
-            // held 0% of frames at zero decoded.
-            //
+            // A 218-frame capture contained 20,800 pipe syncs, 1,808 tile
+            // syncs and 219 terminators. A refusal aborted the entire stream.
             // `SyncPipe`/`SyncTile` are real RDP commands whose effect is
             // pipeline sequencing, not rasterization; `ReferenceBackend`
             // already groups them with `SyncLoad` as a no-op arm
@@ -1862,8 +1849,7 @@ fn plan_fill(
     //   `cycleType == G_CYC_FILL`; every other cycle type falls through to
     //   the ordinary raster shader. RT64 never refuses the command.
     //
-    // - **The guest.** Measured on the real ROM at VI swap 2522
-    //   (`docs/WM2000-FILLRECT-EVIDENCE.txt`): WM2000 stages four
+    // - **The guest.** At VI swap 2522 a measured stream stages four
     //   `SetOtherMode`s, all one-cycle, then issues 60 full-width
     //   `FillRectangle`s and **no `SetFillColor` at all**. It stages
     //   `SetCombine`/`SetPrimColor`/`SetEnvColor` instead. There is no
@@ -2260,7 +2246,7 @@ fn plan_texture_rectangle(
     // combiner), which is the executor's concern, not the journal's. Gating
     // here on Copy/Fill was tried and reverted: it would have refused the
     // one-cycle texrects this crate's own fixtures carry, and no measurement
-    // in this repo establishes which mode WM2000's title-screen texrects use.
+    // in this repo establishes which mode the captured texrects use.
     //
     // `texture_rectangle_vertices` reads `cycle_type` to decide copy-mode
     // `dsdx`/`lrx`/`lry` mutation and fill/copy UL rounding; before any
@@ -2478,12 +2464,8 @@ pub mod raw_triangle_drop_stats {
     /// triangle and silently corrupt the percentage the whole report exists
     /// to state.
     ///
-    /// This is the measurement named as the cheap next step in
-    /// `docs/rt64/RT64-WM2000-INMATCH-GAPS.md` once admission was shown not to be
-    /// the cause of flat-shaded models: it distinguishes "textured triangles
-    /// are drawn but sample wrongly" from "the game issues untextured
-    /// triangles here", which are different investigations and were not
-    /// separable from the drop counters alone.
+    /// Drop counters alone cannot distinguish untextured draws from
+    /// admitted textured triangles that sample incorrectly.
     static ADMITTED_TEXTURED: AtomicU64 = AtomicU64::new(0);
     static ADMITTED_UNTEXTURED: AtomicU64 = AtomicU64::new(0);
 
@@ -2622,7 +2604,7 @@ fn plan_raw_triangle(
     // byte ranges outside the target, which `verify_accesses_inside` refuses
     // for the WHOLE PACKET rather than for the one triangle.
     //
-    // Measured on the real ROM: WM2000 aborted after 280 VI swaps naming
+    // A measured run aborted after 280 VI swaps naming
     // "FillRectangle access #59". The defect predates the texture rung; it
     // was unreachable only because the decoder refused every triangle the
     // ROM emits.

@@ -1287,15 +1287,9 @@ const PERSPECTIVE_W: i32 = 1 << 20;
 /// fixtures isolate scale; the negative-W fixture below independently pins
 /// the denominator's sign.
 ///
-/// **The scale here was `1024` and that made this fixture circular.** It was
-/// derived by inverting fn64's own constant, so it asserted the
-/// implementation against itself and passed under a scale that is 32x short
-/// of the hardware's. The value now matches pinned RT64's
-/// `(texcoord / w) * 1024.0f` (`gbi/rt64_gbi_rdp.cpp:523-530`): S10.5
-/// carries five fractional bits, so 1024 texels is `2^15` in raw units. See
-/// `docs/rt64/RT64-WM2000-COMBINER-CENSUS.md` and
-/// `the_perspective_scale_matches_rt64s_texel_scale`.
-///
+/// Pinned MIT RT64 scales the perspective quotient by 1024 texels
+/// (`src/gbi/rt64_gbi_rdp.cpp:523-530`). In S10.5 that is 32768 raw
+/// units. Keep this derivation independent of the renderer constant.
 /// Everything these fixtures actually claim -- that the divide happens and
 /// that the two paths differ -- is unchanged and still asserted; only the
 /// constant the expectation is built from moved. Signed-W behavior is pinned
@@ -1326,15 +1320,7 @@ fn perspective_texture_planes() -> ([i32; 4], [i32; 4], [i32; 4], [i32; 4]) {
     )
 }
 
-/// **The perspective path -- the one WM2000's own triangles take.**
-///
-/// FAILS BEFORE this lane (no texture rung at all). It also fails if the
-/// `* 32768.0` factor is dropped or shrunk: without it every S10.5
-/// coordinate here collapses to well under one texel and all four columns
-/// sample texel 0, which is precisely the "uniform field" the reference
-/// recorded on the real title screen -- and, at the 1024 this constant used
-/// to hold, precisely the one-texel-per-triangle flatness measured in
-/// WM2000 gameplay (`docs/rt64/RT64-WM2000-COMBINER-CENSUS.md`).
+/// A scale of 1024 in raw S10.5 units collapses all four columns onto texel 0.
 #[test]
 fn a_perspective_textured_triangle_divides_by_w_and_scales_by_2_pow_15() {
     let (value, dx, de, dy) = perspective_texture_planes();
@@ -1514,10 +1500,10 @@ const SECOND_TEXELS: [u16; 4] = [0x8421, 0x1085 ^ 0xFFFE, 0x7BDF, 0x0421];
 /// Two triangles in ONE packet with a `LoadBlock` BETWEEN them. The first
 /// must sample the first load's texels; the second must sample the second's.
 ///
-/// This is the distinction a per-packet TMEM image cannot make. WM2000's own
+/// This is the distinction a per-packet TMEM image cannot make. Captured
 /// triangle packets carry NINE loads each, and the identical defect has
 /// already shipped once in this crate on the GPU side -- a single projection
-/// sealed per `draw_admitted_triangles` call meant WM2000's measured sixth
+/// sealed per `draw_admitted_triangles` call meant the sixth measured
 /// packet drew the seventh sprite seven times. A test that staged both loads
 /// BEFORE both triangles would pass with either implementation, because both
 /// draws would legitimately observe the last load.
@@ -1642,7 +1628,7 @@ fn a_textured_triangle_samples_the_tile_its_own_wire_word_names() {
 /// regression guard for the defect fixed in this lane: the LoadBlock writer
 /// used to add a `source_t` term the reader answered with a `low_t` term, so
 /// the two disagreed and every texel on a disagreeing row came back from the
-/// wrong 4-byte half. See `docs/rt64/RT64-WM2000-TEXEL-LOCALISATION.md`.
+/// wrong 4-byte half.
 ///
 /// **What this harness can and cannot stage.** The harness loads every
 /// texture with a `line = 1` LoadBlock at `DXT = 0`, and a LoadBlock word
@@ -1786,11 +1772,10 @@ fn an_overflowing_texture_coordinate_saturates_to_the_last_texel_not_the_first()
 /// refuses the whole PACKET by name before the executor's own row-count guard
 /// can be consulted.
 ///
-/// Measured on the real ROM: WM2000 aborted at 280 VI swaps with
+/// A captured run aborted at 280 VI swaps with
 /// "FillRectangle access #59 names a range outside its own color target's
 /// full extent". The defect is NOT specific to textured triangles -- it was
-/// simply unreachable while the decoder refused every triangle WM2000
-/// emits.
+/// simply unreachable while the decoder refused every triangle in the stream.
 #[test]
 fn a_triangle_taller_than_its_target_does_not_declare_rows_past_the_targets_end() {
     // A target 4 rows tall, and a triangle spanning 8 -- so rows 4..8 exist

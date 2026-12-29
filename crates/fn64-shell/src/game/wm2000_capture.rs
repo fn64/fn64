@@ -1,4 +1,4 @@
-//! Private regression capture for the retail NWXE match route. The task buffers,
+//! Private regression capture for the linked match replay. The task buffers,
 //! projection and VI origins are observations of this revision.
 
 use super::Shell;

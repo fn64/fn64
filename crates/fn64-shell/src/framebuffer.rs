@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 ///
 /// **`FB_HEIGHT` is not the scanned-out line count.** The VI's active output
 /// rectangle comes from V_START, and a game is free to program fewer lines
-/// than 240 -- WM2000 programs 237. Rows past that rectangle were never
+/// than 240, such as 237. Rows past that rectangle were never
 /// rendered into, so presenting a fixed 240 shows stale RDRAM along the
 /// bottom edge. `fn64_abi::vi_output_height` is the authority; this constant
 /// is only the value to use before the guest has programmed one.
@@ -1516,7 +1516,7 @@ mod tests {
 
     #[test]
     fn full_width_surface_presents_the_whole_line_at_its_real_stride() {
-        // WM2000's case: stride == dst_width == 480. Row 1 begins at source
+        // Full width means stride == dst_width == 480. Row 1 begins at source
         // pixel `stride`, and the surface is wide enough to show the whole
         // line (no crop). Confirm both rows land fully and at the right offset.
         let width = 480usize;
@@ -1665,7 +1665,7 @@ mod tests {
     /// VI active window is shorter had rows of never-rendered RDRAM blitted
     /// into the window as an edge band.
     ///
-    /// WM2000's measured V_START is `0x002501ff` -- half-lines 37..511, i.e.
+    /// The measured V_START is `0x002501ff` -- half-lines 37..511, i.e.
     /// **237** output lines (the same decode `fn64_render::ViActiveWindow`
     /// asserts). The fixture below fills 237 rows with a known value and the
     /// three rows past them with a *different* known value, so reading one
@@ -1673,7 +1673,7 @@ mod tests {
     #[test]
     fn conversion_stops_at_the_programmed_output_height() {
         const STRIDE: usize = 480;
-        const OUT_H: usize = 237; // WM2000's V_START decode
+        const OUT_H: usize = 237; // V_START decode
         const PAST: usize = 3; // rows the guest never rendered
 
         // In-image pixels are white; the rows past the active window hold a

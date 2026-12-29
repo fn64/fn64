@@ -234,7 +234,7 @@ impl Tri {
 
     /// Attaches three S/T/W texture planes, promoting the opcode's texture
     /// bit. Composes with [`Tri::shade`]: a triangle carrying both is opcode
-    /// 0x0e, which is the ONLY opcode WM2000 issues.
+    /// 0x0e, the only triangle opcode in the capture.
     ///
     /// Each array is `[S, T, W, unused]`, in the plane's own Q16.16 units --
     /// stated raw rather than in texels, because the two scale factors
@@ -398,7 +398,7 @@ pub(crate) struct StagedTexture {
     /// The tile's LOW T coordinate, in whole texels. Its PARITY decides which
     /// TMEM rows carry the XOR4 bank exchange, so an odd origin is the only
     /// shape that can distinguish a real parity derivation from a frozen
-    /// `Even` -- and WM2000's own measured sprite-strip tile has `low_t` 47.
+    /// `Even` -- and the measured sprite-strip tile has `low_t` 47.
     low_t: u32,
     /// How many of the packet's triangles this load is emitted AFTER. Zero
     /// puts it before every draw; `n` puts it between triangle `n-1` and
@@ -449,7 +449,7 @@ impl Rdp {
     }
 
     /// Sets `G_TP_PERSP` (other-mode high bit 19), selecting the perspective
-    /// texture path -- the one WM2000's own triangles use, and the one whose
+    /// texture path -- the one the captured triangles use, and the one whose
     /// scale factor differs from `G_TP_NONE`'s.
     pub(crate) fn texture_perspective(mut self) -> Self {
         self.other_mode_high |= OTHER_MODE_TEXTURE_PERSPECTIVE;
@@ -637,7 +637,7 @@ impl Rdp {
         // batched. Each texture names how many triangles precede it, so a
         // fixture can put a load BETWEEN two draws -- which is the only shape
         // that can tell "this draw saw load N" apart from "every draw saw the
-        // last load". WM2000's own triangle packets carry NINE loads each, so
+        // last load". The measured triangle packets carry NINE loads each, so
         // that distinction is live on the real ROM, not hypothetical.
         words.extend(self.set_color_image());
         for (index, triangle) in self.triangles.iter().enumerate() {

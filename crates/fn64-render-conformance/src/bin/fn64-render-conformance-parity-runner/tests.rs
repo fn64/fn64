@@ -590,9 +590,7 @@ fn captured_walk_gives_texrect_sixteen_bytes() {
 }
 
 /// The extent must come from the packet's own SetColorImage/SetScissor.
-/// Reading a captured stream at a guessed width is the documented cause
-/// of "striping" that has been misreported as a renderer defect three
-/// times (docs/rt64/RT64-WM2000-HARNESS-TRAPS.md).
+/// Guessing the width can turn coherent geometry into horizontal stripes.
 #[test]
 fn captured_extent_is_read_from_the_stream() {
     // SetColorImage (0x3f) with width-1 = 479, SetScissor (0x2d) with

@@ -36,6 +36,19 @@ source it came from.
     interfaces are fine for black-box use).
   - ddisasm is AGPL: cite its paper's concepts, never its code.
 
+## Renderer evidence
+
+The [parity runner](rt64/RT64-PARITY.md) grades only its RT64-authoritative
+partition. The reference renderer supplies a diagnostic comparison. Generated
+streams report agreement and refusals without assigning hardware correctness.
+
+Two comments in the archived `native-renderer-rdram-sync` copy of
+`fn64-render-reference/src/raster/draw.rs` cite the excluded reference.
+Those citations are withdrawn. The [build receipt](rt64/RT64-PORT-PARITY.md)
+binds the original source bytes to the retained binary. Keep the snapshot
+intact until that evidence is rebuilt and registered. Use the live sources
+and the allowed references above for any new work.
+
 ## Dated project-owner exceptions
 
 ### N64LoaderWV (2026-07-28)
@@ -122,6 +135,11 @@ Hits that predate the rule sit in a ratchet, `.github/ci/clean-room-names-baseli
 (`sha256(path)[:16]` to allowed count, so the file holds no titles). It only goes down: a new hit
 fails, and `--write-baseline` after a scrub refuses to raise any count (only `--allow-raise`, used when the denylist gains a new kind of name). Do not add baseline entries
 to get a change through.
+
+The remaining counts include historical documents, registered evidence,
+discovery fixtures and legacy command-line and environment names. Changing
+a public spelling needs a compatibility migration. Remove obsolete allowances
+with the same downward-only scan after each cleanup.
 
 ## Excluded tools
 

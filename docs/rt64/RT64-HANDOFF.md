@@ -1,14 +1,9 @@
-# Handoff: WM2000 on the all-Rust stack
+# Handoff for the all-Rust renderer
 
-
-> **PROVENANCE WARNING.** This document's stated authority is
-> angrylion-rdp-plus, which `AGENTS.md:26-45` EXCLUDES from fn64's clean-room
-> protocol (`docs/DISCOVER-PLAN.md:2260` records the exclusion). Its
-> observations about WM2000 and about fn64's own behaviour remain valid --
-> measured facts about a ROM are explicitly allowed -- but **any claim here
-> about what HARDWARE does, sourced only to angrylion, is not admissible as
-> fn64 authority.** Re-ground such a claim on pinned RT64 (MIT), the public
-> libultra headers, or a fresh measurement before acting on it.
+> **Historical measurements only.** The original investigation used an
+> excluded reference. Its source citations, derivations and grading have
+> been withdrawn under [the clean-room policy](../CLEAN-ROOM.md). The
+> recorded fn64 and RT64 observations do not establish hardware behavior.
 
 Written for a session picking this up cold. Everything below is either measured
 or explicitly marked as unverified. Where a prior claim of mine was refuted,
@@ -16,7 +11,7 @@ the refutation is stated rather than the claim quietly dropped.
 
 ## 1. Where things actually are
 
-**WM2000 is playable in a window, with a controller, on fn64's own recompiler
+**The test ROM is playable in a window, with a controller, on fn64's own recompiler
 and renderer.** No N64Recomp C bodies, no RT64 C++ adapter.
 
 ```sh
@@ -90,7 +85,7 @@ fix cannot reach 60 fps." That figure's dominant row was the mirror boundary at
 currently misleading in the direction of "don't bother optimising the
 renderer."
 
-**b. WM2000 renders at 30 Hz.** Budget is **33.333 ms**, not 16.667. Measuring
+**b. The measured scene renders at 30 Hz.** Budget is **33.333 ms**, not 16.667. Measuring
 against 60 Hz overstates every gap by 2x.
 
 **c. The rasterizer is the bottleneck, measured.** Per drawn frame: graphics
@@ -100,34 +95,15 @@ refused on evidence: VI presentation (flat across fast/slow pumps), the
 whole-RDRAM staging copy (`dpc_calls=0.00`, path not taken), and the RSP
 recompiler (0.315 ms here vs 5.09 on the block lane).
 
-**d. ROOT CAUSE FOUND: `PERSPECTIVE_TEXEL_SCALE` is 2^10; angrylion says
-2^15.** A 32x error collapses texture coordinates, so **87% of textured
-triangles sample exactly one texel** -- the sampler runs, reads real TMEM, and
-every pixel lands on the same texel. That is precisely the "flat/untextured"
-symptom, and it is why every earlier diagnostic said textured-admitted-sampled
-while the screen said otherwise.
+**d. Perspective scale.** In the 99,607-triangle census, changing
+`PERSPECTIVE_TEXEL_SCALE` from 1024 to 32768 reduced the number of
+triangles sampling a single texel from 87,115 to 11,987. The earlier
+binding and combiner checks could tell that a texture was sampled, but
+could not tell whether the sample varied across a triangle.
 
-It also explains why three prior hypotheses died: binding was fine (255,654 of
-255,654 admitted triangles take the binding arm and call `sample_point`),
-`Texel0` was not discarded (the fog program samples the texture), and
-CI-without-TLUT aliasing matched angrylion byte for byte. The bug was one
-constant, downstream of all of them.
-
-**Note the pattern:** this is the second scale-factor defect today. A prior
-lane recorded two empirical constants -- `x2^10` perspective and `/2^21`
-non-perspective -- with the instruction "cite these; do not re-derive." One of
-them was wrong. Constants carried forward on citation still need an oracle
-check.
-
-**e. CI-without-TLUT aliasing matches angrylion byte for byte** -- REFUTED as
-the glyph explanation.
-
-**f. In one-cycle mode wgpu is right and `fn64-render-reference` is wrong.**
-**RT64 is the oracle for this port.** `fn64-render-reference` is a second fn64
-implementation, not an authority -- it has happened to be right where wgpu was
-wrong several times, which made it a useful cross-check, but this case is the
-counter-example: here wgpu is right and the reference is wrong. Cross-check
-against it freely; do not promote it to oracle.
+**e. One-cycle combiner.** The two Rust renderers selected different
+programmed cycles at the time of this audit. A fixture with identical
+cycles cannot detect that difference.
 
 ## 4. What to do next, in order
 
@@ -163,7 +139,7 @@ The reasoning is in `docs/rt64/RT64-ENGINEERING-LOOP.md`; the short form:
    reverting the capture to a raw `to_vec()` fails
    `a_texel0_referencing_one_cycle_texrect_reaches_guest_rdram`.
 
-   **CONFIRMED ON SCREEN. WM2000's textures render.** The operator-scratch
+   **CONFIRMED ON SCREEN. Textures render.** The operator-scratch
    byte-lane-fix frame and the before image from the XOR4-only branch show the
    same scene under
    the previous two fixes. The contrast is not subtle:
@@ -199,7 +175,7 @@ The reasoning is in `docs/rt64/RT64-ENGINEERING-LOOP.md`; the short form:
      backends match the key. Mutation-verified: forcing `line = 1` leaves the
      backends agreeing with each other but makes BOTH stop matching the key.
    - **`textured-triangle-point-sampled`** -- the first raw triangle, and the
-     first case on the path WM2000 actually draws through. **wgpu matches the
+     first case exercising the captured draw path. **wgpu matches the
      hand-derived key on all twelve covered pixels; RT64 writes nothing.**
    - **`textured-rect-ci4-tlut`** -- the first colour-indexed case. CI4
      indices in low TMEM, an RGBA16 palette in high TMEM via `LoadTlut`,
@@ -225,12 +201,7 @@ The reasoning is in `docs/rt64/RT64-ENGINEERING-LOOP.md`; the short form:
      cannot be a box. The case emits TWO triangles that tile it.
    - RT64 evaluates S at three VERTICES and only `v3` carries `Dx`, so with
      `De = 0` each half's `base` must be the S of its OWN H edge. Authored
-     that way, at the hardware scale, **RT64 reproduces the key exactly**.
-   - The hardware scale, derived from angrylion (now cloned durably at
-     `<angrylion-rdp-plus>`): `ss = s >> 16` to S10.5
-     (`rasterizer.c:479`), `tcdiv_nopersp` applies NO scale
-     (`tcoord.c:1024`), `*S = locs >> 5` to texels (`tcoord.c:143`). One
-     texel = `2^21` plane units.
+     that way, with `2^21` plane units per texel, RT64 reproduced the key.
    - **That exposed a live wgpu defect.** `PLANE_TO_TEXEL` was `2^21` and
      its result is consumed as S10.5, so the sampler applied the `>>5`
      AGAIN -- the `2^5` counted twice. Fixed to `2^16`. The case is now
@@ -251,15 +222,9 @@ The reasoning is in `docs/rt64/RT64-ENGINEERING-LOOP.md`; the short form:
 
    **One open corpus case, and it is an RT64 difference:**
    `scissor-narrower-than-rect`. RT64 paints all 38,400 pixels the scissor
-   excludes; wgpu leaves them and matches the key. The scissor's encoding
-   was verified against angrylion's `rdp_set_scissor` first and found
-   wrong in the fixture -- the bounds split across BOTH words and the
-   corpus packed them into word 0 -- but correcting that did NOT change the
-   outcome, so it is a real difference on a correctly formed command.
-   **NOT the perspective path**, which is untouched: fn64's `(S/W) * 32768`
-   on raw planes versus angrylion's reciprocal-table divide on the shifted
-   `ss` is a structural difference inspection cannot settle, and guessing
-   is how that constant got its earlier wrong value of `1024`.
+   excludes. The wgpu output matches the key. Moving the scissor bounds
+   from one command word to two did not change the result. This case
+   does not exercise perspective correction.
 4. **DONE, and the texel noise is CLOSED.** The cause was the deferred
    guest-read capture handing the renderer raw ABI storage bytes where
    `CapturedGuestRead`'s contract is N64-logical, so every 32-bit word of
@@ -280,15 +245,8 @@ The reasoning is in `docs/rt64/RT64-ENGINEERING-LOOP.md`; the short form:
    same subsamples, and every admitted triangle samples a texture per pixel.
    Needs ~3x, not 20%. Note the fix above may *raise* cost per pixel by making
    sampling do real work, so re-measure rather than assuming the 67.4% holds.
-6. **Wire angrylion as a conformance runner.** No longer a theoretical
-   argument: **it is what caught the texel-scale defect** (section 3's finding
-   (d), `PERSPECTIVE_TEXEL_SCALE`). Reading its C
-   by hand found a 32x constant error that every in-tree instrument reported as
-   healthy. It is cycle-accurate, currently only read by humans, and wiring it
-   as a runner would catch this class automatically instead of relying on
-   someone thinking to check. It would also make coverage/AA/dither adjudicable
-   instead of permanently UNKNOWN in the guard audit, since RT64 is silent
-   there.
+6. **Keep coverage-dependent results ungraded.** See
+   [the parity report](RT64-PARITY.md) for the limits of RT64 authority.
 7. **Gate parity and the boot ladder.** Both instruments exist; neither is
    wired to anything, so a regression ships silently.
 

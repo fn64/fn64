@@ -1,123 +1,15 @@
 # Localising the wrong texel value
 
-
-> **PROVENANCE WARNING.** This document's stated authority is
-> angrylion-rdp-plus, which `AGENTS.md:26-45` EXCLUDES from fn64's clean-room
-> protocol (`docs/DISCOVER-PLAN.md:2260` records the exclusion). Its
-> observations about WM2000 and about fn64's own behaviour remain valid --
-> measured facts about a ROM are explicitly allowed -- but **any claim here
-> about what HARDWARE does, sourced only to angrylion, is not admissible as
-> fn64 authority.** Re-ground such a claim on pinned RT64 (MIT), the public
-> libultra headers, or a fresh measurement before acting on it.
+> **Historical measurements only.** The original investigation used an
+> excluded reference. Its source citations, derivations and grading have
+> been withdrawn under [the clean-room policy](../CLEAN-ROOM.md). The
+> recorded fn64 and RT64 observations do not establish hardware behavior.
 
 The defect bounded by [`RT64-WM2000-TEXTURE-STATE.md`](RT64-WM2000-TEXTURE-STATE.md):
 coordinates are right, the fetch at those coordinates returns wrong values, so
 surfaces render as noise rather than imagery.
 
-Every claim is marked **CONFIRMED** (measured this session) or **HYPOTHESIS**.
-
-The authority throughout is angrylion (`/private/tmp/angrylion-probe`,
-`src/core/n64video/rdp/`), read by hand and re-implemented in a standalone C
-probe. Expectations are derived from angrylion's source, never from fn64's.
-
-## The hardware pipeline, as angrylion states it
-
-`texture_pipeline_cycle` (`tex.c:168-200`) is, in order:
-
-1. `tcshift_cycle` (`tcoord.c:83`) -- per-axis `shift` on the RAW S10.5 value.
-2. `TRELATIVE(x, sl)` = `x - (sl << 3)` (`n64video.c:21`) -- subtract the tile
-   origin, in S10.5 units.
-3. `sfrac = sss1 & 0x1f` -- five fractional bits taken HERE, before clamping.
-4. `tcclamp_cycle` (`tcoord.c:128`) -- `*S = locs >> 5` to integer texels.
-5. `tcmask_coupled` -- mask/mirror.
-
-Then `fetch_texel` (`tmem.c:63`) addresses TMEM.
-
-## CONFIRMED: TMEM address computation is NOT the defect
-
-`fetch_texel`'s RGBA16 arm (`tmem.c:113-129`) is:
-
-```c
-uint32_t tbase = tile->line * (t & 0xff) + tile->tmem;
-taddr = (tbase << 2) + s;
-taddr ^= ((t & 1) ? WORD_XOR_DWORD_SWAP : WORD_ADDR_XOR);
-c = tc16[taddr & 0x7ff];
-```
-
-with the true-hardware (big-endian) macro values `WORD_ADDR_XOR = 0`,
-`WORD_XOR_DWORD_SWAP = 2`, `BYTE_ADDR_XOR = 0`, `BYTE_XOR_DWORD_SWAP = 4`
-(`src/core/common.h:6-21`). The LSB_FIRST arm of those macros is host
-byte-order compensation for angrylion's own swapped TMEM array, NOT hardware
-semantics; reading it as hardware inverts the byte lanes.
-
-fn64's `linear_byte_address` (`crates/fn64-render-wgpu/src/tmem/read.rs`)
-computes `tmem*8 + row*line*8 + column*bytes_per_texel`, masks, and XORs the
-BYTE address by 4 on odd rows. A standalone C probe implementing both
-formulas and sweeping `line` 1..=16, `tmem` 0..512 step 64, `t` 0..300,
-`s` 0..16 -- 614,400 combinations per pixel size -- finds:
-
-| size | mismatches | condition |
-|---|---|---|
-| 16-bit | 45,056 / 614,400 | only `t >= 256` |
-| 8-bit | 45,056 / 614,400 | only `t >= 256` |
-| 4-bit | 45,056 / 614,400 | only `t >= 256` |
-
-**For every `t < 256`, fn64 and angrylion agree exactly, at all three pixel
-sizes.** The odd-row `^4` byte exchange, the 64-bit-word `line` stride, the
-4-bit nibble halving and the address masks are all correct.
-
-So **the byte-lane mapping and the TMEM address computation are refuted as the
-cause of the noise.** Two of the four suspects in the handoff's list are gone.
-
-### The one real address gap, and why it is not this defect
-
-angrylion masks the row: `tile->line * (t & 0xff)`. fn64 does not. **CONFIRMED**
-as a divergence; **HYPOTHESIS** that it is not the noise cause, on the grounds
-that reaching `t >= 256` requires a tile whose `mask_t` is 0 or >= 9, and a row
-index that large, which is not the common case for the wrestler/mat surfaces.
-Worth fixing on its own merits, with its own fixture.
-
-## CONFIRMED: the `shift` 11..=15 arm diverges
-
-angrylion (`tcoord.c:90-100`), both arms:
-
-```c
-if (shifter < 11) { coord = SIGN16(coord); coord >>= shifter; }
-else              { coord <<= (16 - shifter); coord = SIGN16(coord); }
-```
-
-`SIGN16(x)` is `((int16_t)(x))` (`n64video.c:15`), so the high arm
-**re-truncates to 16 bits after the left shift**. fn64's
-`relative_axis_coordinate` (`crates/fn64-render-wgpu/src/tmem/sample.rs`) does
-`raw * (1_i64 << (16 - shift))` on a widened `i64` with no truncation.
-
-Measured with a C probe over both implementations:
-
-| raw | shift | angrylion | fn64 |
-|---|---|---|---|
-| 32767 | 11 | -32 | 1048544 |
-| 32767 | 15 | -2 | 65534 |
-| -32768 | 11 | 0 | -1048576 |
-| 4096 | 13 | -32768 | 32768 |
-
-**HYPOTHESIS** that this is not the noise cause either: it requires a tile with
-`shift_s`/`shift_t` in 11..=15, which is the "negative shift" encoding and is
-uncommon. Needs a census of WM2000's actual tile descriptors to settle.
-
-## The odd-row XOR4 exchange: writer and reader must agree
-
-The RDP interleaves TMEM rows by XOR-ing the address by 4 bytes on odd rows.
-angrylion does this on BOTH sides using the **tile-relative** row:
-
-- Write (`tex.c:487` `loading_pipeline`): `tc_pipeline_load` applies
-  `TRELATIVE(sst1, tile->tl)` (`tcoord.c:998-999`), making `sst` tile-relative,
-  then `dswap = sst & 1` (`tex.c:583`).
-- Read (`tmem.c:63` `fetch_texel`): `taddr ^= ((t & 1) ? ... )` on the equally
-  tile-relative `t`. **`fetch_texel` never reads `tile->tl`** -- confirmed by
-  grep; `tl` does not appear in the function.
-
-So on hardware the exchange term is `row & 1` and there is no `tl` term
-anywhere. What matters for correctness is only that the two sides agree.
+## Odd-row exchange in the original fn64 writer and reader
 
 ### CONFIRMED: fn64's LoadTile is self-consistent
 
@@ -127,10 +19,6 @@ fn64's writer (`tmem/types.rs`, `TmemLoadKind::Tile` arm) uses
 `first_is_odd = low_t.integer() & 1`. Since
 `(a + b) & 1 == (a & 1) ^ (b & 1)`, these are the same function. Enumerated
 over `low_t` 0..4 x `row` 0..4: **writer and reader agree in all 16 cases.**
-
-fn64 therefore places LoadTile bytes at different absolute addresses than
-angrylion whenever `low_t` is odd, but reads them back through the same
-displacement, so the texel values are unaffected. **Not the noise cause.**
 
 ### CONFIRMED DIVERGENCE: fn64's LoadBlock writer and reader disagree
 
@@ -160,46 +48,11 @@ wrong 4-byte lane of its 64-bit word.
 coordinates, on correctly shaped and lit geometry. That is exactly the
 observed "noise, not imagery".
 
-**HYPOTHESIS** (not yet confirmed) that this is THE cause for WM2000: it
-requires WM2000's textured surfaces to be loaded with `LoadBlock` rather than
-`LoadTile`, and requires the parity mismatch to actually occur for its tiles.
-Both are measurable and are the next step.
-
-## CONFIRMED: hardware's exchange term is the tile-relative row, and nothing else
-
-The earlier note above guessed that the load command ought to latch its
-SL/TL/SH/TH into the tile (which it does -- `rdp_load_block` `tex.c:907-917`,
-`tile_tlut_common_cs_decoder` `:939-970`). That is true but is NOT the fix,
-because on hardware the T origin **cancels out of the exchange entirely**.
-
-`rdp_load_block` seeds the edgewalker's span T with `tl << 3`
-(`lewdata[5] = ((sl << 3) << 16) | (tl << 3)`, `tex.c:929`). `loading_pipeline`
-then takes `st = t >> 16` and hands it to `tc_pipeline_load`, which applies
-`TRELATIVE(sst1, tile->tl)` -- subtracting the very `tl << 3` the span was
-seeded with (`tcoord.c:998-999`). The write parity `dswap = sst & 1`
-(`tex.c:583`) is therefore taken on a **tile-relative** row that starts at zero
-for every load, whatever `tl` is.
-
-The read side is the same: `fetch_texel` uses `(t & 1)` on the equally
-tile-relative row and never reads `tile->tl` at all.
-
-**So the hardware rule, on both sides and for every load kind, is exactly
-`row & 1`.** There is no `tl`, `low_t` or `source_t` term anywhere.
-
-### What fn64 has instead
-
-| site | fn64's term | hardware |
-|---|---|---|
-| LoadTile writer | `(low_t.integer() + row) & 1` | `row & 1` |
-| LoadBlock writer | `(source_t.raw() + advance) & 1` | `row & 1` |
-| reader (both) | `(low_t.integer() & 1) ^ (row & 1)` | `row & 1` |
+### Wider parity sweep
 
 Enumerated over `low_t` 0..8 x `source_t` 0..8 x `row` 0..8 (512 cases):
 
-- Each of the three sites differs from hardware in **256 / 512** cases.
-- **LoadTile writer vs reader: 0 / 512 disagree.** The spurious `low_t` term
-  is present on both sides and cancels, so LoadTile texels come back correct
-  despite sitting at non-hardware absolute addresses.
+- **LoadTile writer vs reader: 0 / 512 disagree.** Both use the same origin.
 - **LoadBlock writer vs reader: 256 / 512 disagree.** The writer's term is
   `source_t.raw()` and the reader's is `low_t.integer()` -- a different field
   in a different unit -- so nothing cancels.
@@ -208,27 +61,19 @@ Enumerated over `low_t` 0..8 x `source_t` 0..8 x `row` 0..8 (512 cases):
 from the wrong 4-byte half of its 64-bit word: wrong colour, at correct
 coordinates, on correctly shaped and lit geometry.
 
-### The fix
+## Independent check of the reader
 
-Remove the spurious origin term from all three sites so every one reads
-`row & 1`, as angrylion does. This simultaneously:
+In pinned MIT RT64 (`f0728a2`, `src/shaders/TextureDecoder.hlsli:149-150`),
+`sampleTMEM` takes parity from the low bit of the texel row. On odd rows
+`implLoadTMEM` (lines 17-25) toggles the low bit of the 32-bit word index
+and preserves the byte offset. That exchanges the two halves of each
+eight-byte word. This checks the reader only.
 
-- makes the LoadBlock writer and reader agree (the defect), and
-- puts fn64's absolute TMEM addresses on hardware's own layout, which the
-  LoadTile pair currently only emulates up to a cancelling displacement.
+## Result after the XOR4 change
 
----
-
-# Session wrap-up: what landed, what is still wrong, what to do next
-
-Written at hand-off. Every claim is **CONFIRMED** (measured this session) or
-**HYPOTHESIS**.
-
-## The headline: the XOR4 fix was real, cited, and NOT sufficient
-
-**CONFIRMED.** The odd-row XOR4 defect above is a genuine defect with a
-hardware citation, it is fixed, and both suites are green with it
-(8683 workspace / 4916 host-gpu). **Textures are still noise.**
+Using the same row parity on both sides removed the disagreement in
+fn64. Both suites passed (8683 workspace / 4916 host-gpu), but textures
+still looked noisy.
 
 I ran the ROM myself on this branch (`docs/tools/wm2000-match-run.sh --frames`,
 2M step budget) and looked at the result. The captured frame is retained in
@@ -244,55 +89,26 @@ described honestly:
 - Zero panics and zero backend errors across 5,160 dumped frames to swap 5,021.
   The sampler is not erroring; it is returning wrong values.
 
-**This is now the second cited, measured, insufficient fix in a row** -- after
-`PERSPECTIVE_TEXEL_SCALE`. Both were real. Neither was the whole story. The
-honest reading is that the noise has more than one contributing cause, and each
-fix removes one without crossing the visibility threshold.
+## Checks on the fn64 path
 
-## What is RULED OUT, with evidence
-
-These are the most valuable results here, because each closes a branch.
-
-1. **TMEM address arithmetic is correct.** CONFIRMED by a standalone C probe
-   implementing angrylion's `fetch_texel` addressing and fn64's
-   `linear_byte_address` side by side over 614,400 combinations per pixel
-   size. They agree exactly for every `t < 256` at 4/8/16-bit. Section 2 above.
-2. **The byte-lane mapping is correct**, same probe.
-3. **A silent fallback colour is not the cause.** CONFIRMED by reading the live
+1. **A silent fallback colour is not the cause.** The live
    path: `targets/raw_triangle.rs:495` propagates every `PointSampleError` into
    `TexrectExecutionError::Sample` and `?`-aborts the whole packet. There is no
    default texel. Combined with the ROM's zero backend errors, every sampled
    byte was a byte the load actually wrote.
-4. **The tile binding is not frozen to tile 0.** CONFIRMED: `production.rs:4188`
+2. **The tile binding is not frozen to tile 0.** `production.rs:4188`
    reads the triangle's own wire tile field and refuses an unbound tile by name.
-5. **First-row parity is not frozen.** CONFIRMED: derived per tile at
+3. **First-row parity is not frozen.** Derived per tile at
    `raw_triangle.rs:392`, and now irrelevant anyway after the XOR4 fix.
-
-## Two divergences found and NOT fixed
-
-Both are real, both are narrow, and neither is likely to be the noise cause.
-
-- **The missing `t & 0xff` row mask.** angrylion masks the row
-  (`tile->line * (t & 0xff)`, `tmem.c:65`); fn64 does not. CONFIRMED
-  divergence, but it only bites at `t >= 256`, which needs `mask_t` 0 or >= 9
-  AND a row index that large. HYPOTHESIS that WM2000 does not reach it.
-- **The un-truncated `shift` 11..=15 arm.** angrylion re-truncates to 16 bits
-  after the left shift (`coord <<= (16 - shifter); coord = SIGN16(coord)`,
-  `tcoord.c:90-100`); fn64 widens to `i64` and does not. CONFIRMED divergence
-  with worked examples in section 3. HYPOTHESIS that WM2000's tiles do not use
-  the 11..=15 shift encoding. **This is cheap to settle and nobody has:** dump
-  the distinct `(shift_s, shift_t)` pairs WM2000 actually binds.
 
 ## The parity corpus extension: roughly 60% done
 
 **What EXISTS and WORKS** (committed, `crates/fn64-render-conformance/src/bin/fn64-render-conformance-parity-runner.rs`):
 
 - `OTHER_MODES_ONE_CYCLE_TEXTURED` -- a one-cycle, non-perspective, TLUT-off,
-  POINT-sampled, no-AA/no-dither other-modes word, hand-derived field by field
-  from angrylion's `rdp_set_other_modes` (`rdp.c:623-660`).
+  point-sampled other-modes word with AA and dither disabled.
 - `SET_COMBINE_TEXEL0` -- `(Zero - Zero) * Zero + Texel0` in both pipes and
-  **both cycles**, hand-packed from `rdp_set_combine`
-  (`combiner.c:522-539`) and its input tables.
+  **both cycles**.
 - `TEXTURE_TEXELS` -- eight RGBA16 texels chosen so no two coincide and no one
   is a byte-swap of another, so a wrong row, a swapped bank and a wrong lane
   each give a different visible answer.
@@ -307,7 +123,7 @@ Both are real, both are narrow, and neither is likely to be the noise cause.
 - `authoritative_cases_use_the_no_coverage_other_modes_word` retargeted from a
   literal-word equality to the three PROPERTIES the partition actually needs
   (dither selectors both 3, and AA_EN / ALPHA_CVG_SEL / CVG_TIMES_ALPHA all
-  clear), checked against angrylion's own bit positions. **This was the single
+  clear). **This was the single
   structural blocker** -- the old test made the corpus incapable of holding any
   non-fill case, because a textured draw cannot run in fill cycle.
 - **All 18 corpus guard tests pass**, and the runner builds and runs.
@@ -341,15 +157,11 @@ Both are real, both are narrow, and neither is likely to be the noise cause.
 ## Dead ends, so nobody pays for them twice
 
 - **Making LoadBlock/LoadTile latch the tile's SL/TL/SH/TH.** I implemented
-  this in `production.rs` and reverted it. Hardware genuinely does it
-  (`rdp_load_block` `tex.c:907-917`), but it is NOT the fix here, because the
-  T origin cancels out of the exchange on both sides anyway (section 4). It
-  may still be worth doing for its own sake; it is not this defect.
+  this in `production.rs` and reverted it. It did not fix the noise.
 - **Making the rdp_harness stage a multi-row LoadBlock with a nonzero DXT.**
   Reverted. With `line == words_per_row`, LoadBlock's destination is
   `word + advance * line`, so a nonzero DXT strides and leaves gaps -- rows
-  cannot be both advanced and contiguous. That is real RDP behaviour, not a
-  bug. Use LoadTile when a fixture wants stated rows.
+  cannot be both advanced and contiguous in this fixture.
 
 ## The next concrete step
 
@@ -366,9 +178,8 @@ cargo build -p fn64-render-conformance --features parity-runner \
 
 Then, in order:
 
-1. Confirm the reference lane no longer refuses the combiner. If it still does,
-   `SET_COMBINE_TEXEL0` is wrong -- re-derive it from `combiner.c:522-539`,
-   not from any fn64 code.
+1. If the reference lane refuses the combiner, check the packing of
+   `SET_COMBINE_TEXEL0` against the public `gbi.h` macros.
 2. Supply the texrect path its `resident_bytes` in
    `wgpu_bytes()` (parity-runner ~line 459), the same way the fill lane seeded
    a partial fill from `guest_rdram`. The guard is correct; feed it.
@@ -522,7 +333,7 @@ key exactly.** Both backends receive the identical `rdram` from `seeded`.
 One reads it correctly and one does not, so the defect cannot be in the
 staging.
 
-### Why this is the WM2000 defect, and why every earlier fix missed it
+### Why the earlier changes missed the byte-order defect
 
 The signature matches `RT64-WM2000-TEXTURE-STATE.md` precisely: correct
 geometry, correct coordinates, dense per-pixel wrong colour. A `^3` lane
@@ -530,7 +341,7 @@ error scrambles bytes WITHIN each 32-bit word, so neighbouring texels swap
 halves -- noise, not imagery, on correctly shaped and lit surfaces.
 
 It also explains why the perspective-scale fix and the odd-row XOR4 fix
-were both real, both cited, and both insufficient: neither touches the byte
+were both insufficient. Neither touches the byte
 lane on the RDRAM->TMEM path, so the texels stayed scrambled no matter how
 correctly they were addressed.
 
@@ -547,7 +358,7 @@ Whether the live ROM path shares this defect or only the conformance
 harness does. The conformance lane slices `rdram.get(start..end)` directly
 (`conformance.rs`, the `guest_rdram` arm), which is raw storage; the
 production lane stages guest reads through `fn64-abi`. If both read raw
-storage the defect is in the shared sampler and WM2000 is affected; if only
+storage, the shared sampler affects both paths. If only
 the conformance path does, the corpus needs the fix and the ROM defect is
 still open. **Settle this before fixing anything** -- and note the fix site
 differs completely between the two answers.
@@ -654,10 +465,9 @@ gap.
 
 ## What is NOT established
 
-That either lane is wrong against hardware. fn64's `2^21` is cited to
-angrylion's `tcdiv_nopersp` and is self-consistent end to end
-(`a_non_perspective_textured_triangles_texels_reach_guest_rdram` stages
-`2^26`-per-texel planes and asserts four distinct texels). But RT64's value
+The comparison cannot settle the hardware scale. The fn64 test
+`a_non_perspective_textured_triangles_texels_reach_guest_rdram` stages
+`2^26`-per-texel planes and asserts four distinct texels. RT64's value
 passes through `perspCorrectionMod` and `gpuTile.tcScale`, which fn64's CPU
 path has no equivalent of, so this is not a constant-for-constant
 comparison. `fn64-render-reference` produces a third answer again and is not
@@ -679,35 +489,7 @@ tree concurrently.
 
 ---
 
-# The hardware derivation, from angrylion
-
-angrylion-rdp-plus is cloned at `<angrylion-rdp-plus>`
-(durable, not `/private/tmp` -- the previous checkout was lost to a reboot).
-Everything below is read from that source.
-
-## CONFIRMED: the non-perspective chain, end to end
-
-```
-wire   s    = (ewdata[24] & 0xffff0000) | (ewdata[28] >> 16)   rasterizer.c:2106
-             -> s15.16: integer half from word 24, fraction from word 28
-span   .s   = ((s & ~0x1ff) + dsdiff - (xfrac * dsdxh)) & ~0x3ff   :2253
-             -> subpixel adjust; units unchanged
-pixel  ss   = s >> 16                                              :479
-             -> drops the 16 fractional bits
-tcdiv  sss  = SIGN16(ss) & 0x1ffff                          tcoord.c:1024
-             -> tcdiv_nopersp does NO division and NO scaling
-texel  sfrac = sss & 0x1f ; *S = locs >> 5                  tex.c:182, tcoord.c:143
-             -> sss is S10.5; whole texel = sss >> 5
-```
-
-So **one texel = `2^21` plane units** on hardware: `>>16` to S10.5, `>>5`
-to whole texels.
-
-This is worth stating plainly because `tcdiv_nopersp` is the function fn64's
-`PLANE_TO_TEXEL` cites, and it does not contain a scale at all -- the `2^21`
-lives in the rasterizer's `>>16` composed with the texture pipeline's `>>5`.
-
-## MEASURED: neither backend samples at that scale
+## Measured output at 2^21 plane units per texel
 
 Authoring the fixture's planes at `2^21` per texel and running it:
 
@@ -717,12 +499,8 @@ Authoring the fixture's planes at `2^21` per texel and running it:
 | RT64 | `7fff 7fff 7fff 7fff` (clamped HIGH) |
 | wgpu | `f801 f801 f801 f801` (texel 0, clamped LOW) |
 
-RT64's effective scale is therefore **higher** than hardware's and fn64's is
-**lower**; `2^21` sits between them. A sweep of `2^21 .. 2^28` finds no value
-where RT64 steps one texel per column.
-
-**So the earlier "32x" framing is not the whole story and should not be
-quoted as settled.** What is settled is the hardware chain above.
+A sweep of `2^21 .. 2^28` found no value where RT64 stepped one texel
+per column with the original fixture.
 
 ## CONFIRMED: RT64 is a VERTEX renderer, and that is the deeper difference
 
@@ -753,7 +531,7 @@ alone, which is why the scale sweep fails.
 
 ## RESOLVED: authored in vertex terms, RT64 matches the key
 
-Two changes together, both derived rather than fitted:
+Two changes to the fixture were needed.
 
 1. **Per-vertex planes.** RT64 evaluates S at three vertices and only `v3`
    carries `Dx`, so with `De = 0` the `base` must be the S of the H edge --
@@ -762,23 +540,21 @@ Two changes together, both derived rather than fitted:
    per pixel of X: the upper-right half's `dx_3` is negative, so the sign
    cancels and no negative gradient is needed. An earlier attempt that
    negated `Dx` for that half double-counted the sign.
-2. **The hardware scale**, `2^21` plane units per texel, from the chain
-   above.
+2. **Plane scale.** Use `2^21` plane units per texel.
 
 MEASURED, same fixture, the two scales:
 
 | planes | RT64 | wgpu |
 |---|---|---|
-| `2^21` (hardware) | **matches the key** | texel 0 everywhere |
+| `2^21` | **matches the key** | texel 0 everywhere |
 | `2^26` | clamps | matches the key |
 
-So RT64 agrees with hardware and **fn64's rasterizer does not**: it wants
+The fn64 rasterizer needed
 planes `2^5` larger for the same texel. The cause is visible in
 `texture_coordinates_s10_5`, which divides by `PLANE_TO_TEXEL = 2^21` and
 returns a value the caller consumes as S10.5 through
 `TextureCoordinateS10_5::from_raw` -- so the sampler applies the `>>5` to
-texels a second time. Hardware's `2^21` is plane -> TEXELS; fn64 treats it
-as plane -> S10.5 and then divides again.
+texels a second time.
 
 **This inverts what the corpus case measures.** It is now evidence against
 wgpu rather than against RT64. The case stays in the non-authoritative
@@ -796,7 +572,7 @@ vertices land on their texel midpoints (sharing one base fails it), and
 `PLANE_TO_TEXEL` is now `2^16`, the plane->S10.5 divisor, leaving the
 `>>5` to whole texels where it belongs -- the sampler's
 `div_euclid(TEXEL_FRACTION_SCALE)` in `tmem/sample.rs`. Total `2^21` from
-plane to texel, matching hardware.
+plane to texel.
 
 **MEASURED: the triangle case is now `identical`** -- key, RT64 and wgpu
 agree byte-for-byte, and the corpus goes 14 -> 15 identical. The case is
@@ -818,20 +594,13 @@ defect, because their constants encoded it.
 `raster/draw.rs:943` is a separate code path with its own conversion, and
 the whole workspace is green.
 
-**NOT touched: the perspective path.** fn64 computes `(S/W) * 32768` on
-the RAW s15.16 planes; angrylion's `tcdiv_persp` is a reciprocal-table
-algorithm operating on the already-shifted `ss = s >> 16`. Whether
-`32768` is right depends on that structural difference, which inspection
-cannot settle -- and guessing at it is exactly how that constant got its
-earlier wrong value of `1024`. It needs its own perspective fixture
-measured against RT64, which the corpus can now express.
+This fixture does not test the perspective path.
 
 ---
 
 # TMEM loads copy WHOLE 64-bit words (2026-08-20)
 
-Found by running the actual goal — WM2000 on `FN64_RECOMP=rs` +
-`FN64_RENDER=wgpu` — rather than by reading code. The stack aborted at 1,887
+With `FN64_RECOMP=rs` and `FN64_RENDER=wgpu`, the stack aborted at 1,887
 VI swaps: `physical TMEM texel byte 0xa98 is invalid`.
 
 ## The measurement
@@ -856,7 +625,7 @@ a 4-byte tail, `line` 17 words) therefore punched holes in an already-loaded
 TLUT, and a texrect sampling one aborted the run. Odd-row exchange
 (`lane ^ 4`) alternates which half is cleared, giving the hi/lo pattern.
 
-## The hardware truth
+## RT64 loader behavior
 
 From the **pinned RT64 oracle's LIVE loader** -- `src/hle/rt64_rdp.cpp`, not
 `rt64_hle_geometry.rs`'s `dumpTexture`, which is a debug-dump heuristic whose

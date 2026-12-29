@@ -3,7 +3,7 @@
 //!
 //! The parity corpus ([`fn64-render-conformance`]) diffs *synthetic* display
 //! lists against RT64. Nothing guarded the frames the **game** actually
-//! produces, so a renderer change could regress WM2000's picture while every
+//! produces, so a renderer change could regress live output while every
 //! corpus case stayed green. This closes that gap with an exact FNV-1a
 //! `rgba_hash` of every presented framebuffer while the tripwire is active.
 //! The shell's per-presentation lazy hash authority shares that pass with any

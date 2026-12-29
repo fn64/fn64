@@ -195,9 +195,7 @@ pub(crate) const OTHER_MODES_ONE_CYCLE_FOG_COLOR: (u32, u32) = (0xef00_00f0, 0xc
 /// band worked" are different pictures.
 pub(crate) const BAND_FILL_COLOR: u16 = 0xf801;
 
-/// The seed the band must overwrite. Deliberately NOT white: the combiner
-/// WM2000 stages resolves to white, so a white seed would make this case
-/// pass even if the command were dropped entirely.
+/// A white seed would hide a dropped command because the combiner writes white.
 pub(crate) const BAND_SEED: u16 = 0x0843;
 
 /// What the measured combiner produces with `shade = texel0 = texel1 = 0`.
@@ -209,31 +207,10 @@ pub(crate) const BAND_COMBINED_OUTPUT: u16 = 0xffff;
 pub(crate) const BAND_TOP: u32 = 64;
 pub(crate) const BAND_BOTTOM: u32 = 127;
 
-/// A **one-cycle** `G_FILLRECT` band over a `STALE`-seeded target.
-///
-/// **What this case is for.** WM2000 clears its framebuffer with roughly
-/// sixty full-width `G_FILLRECT` bands per frame issued in ONE-CYCLE mode,
-/// not fill cycle. fn64's fill executor is reached only for
-/// `CycleType::Fill`, so those bands stage no framebuffer write at all: ABI
-/// dispatch then takes `commit_zero_guest_writes`, whose RDRAM copyback is
-/// guarded by `if !commit_writes.is_empty()`, and VI scans out the
-/// untouched framebuffer. The visible result on the AKI, THQ, JAKKS and
-/// Asmik logo screens is stale content surviving wherever a later primitive
-/// does not happen to overwrite it.
-///
-/// RT64 does not treat cycle type as a gate on whether to draw:
-/// `RDP::fillRect` calls `drawRect` unconditionally and the cycle check only
-/// ORs `lrx |= 3` for COPY/FILL (`rt64_rdp.cpp:1043`), so the rectangle
-/// enters the ordinary draw pipeline as two triangles with zero vertex
-/// colour (`rectColorFloats`, `rt64_rdp.cpp:1253`).
-///
-/// **The key is deliberately NOT asserted here.** What RT64's zero-shade
-/// rectangle resolves to under this combiner is exactly the open question,
-/// so this case is authored to expose the DIFFERENCE between the two
-/// backends rather than to encode a predicted answer. The `expected`
-/// function below states the seed, which is what a backend that drops the
-/// command produces -- so wgpu matching the key while RT64 differs is
-/// itself the finding.
+/// A single band from a measured clear of sixty full-width rectangles.
+/// A decoder that only schedules framebuffer writes in fill cycle leaves
+/// the seed visible here. RT64 dispatches through `RDP::fillRect` in
+/// one-cycle mode too (`src/hle/rt64_rdp.cpp:1038-1049`).
 pub(crate) fn one_cycle_fill_band() -> Vec<(u32, u32)> {
     // The Fill-cycle seed. This half is already proven: `full-target-red`
     // and the textured cases all rely on it.
@@ -243,14 +220,8 @@ pub(crate) fn one_cycle_fill_band() -> Vec<(u32, u32)> {
     words.extend([
         // The ONLY difference from a working fill: the cycle type.
         OTHER_MODES_ONE_CYCLE_NO_AA,
-        // **The combined path needs the combiner state a fill cycle never
-        // reads.** These three words are lifted verbatim from the measured
-        // WM2000 packet in `docs/WM2000-FILLRECT-EVIDENCE.txt`, which stages
-        // exactly this before its sixty one-cycle bands: `SetPrimColor`,
-        // `SetEnvColor`, then the `SetCombine` immediately preceding them.
-        // Using the ROM's own words keeps the fixture honest about what the
-        // game actually programs, rather than inventing a combiner that
-        // happens to be convenient.
+        // The measured clear sets primitive and environment colors and
+        // selects a combiner before issuing its one-cycle rectangles.
         (0xfa00_0000, 0xffff_ffef),
         (0xfb00_0000, 0xffff_ffff),
         (0xfcff_ffff, 0xfffd_f6fb),
@@ -263,18 +234,10 @@ pub(crate) fn one_cycle_fill_band() -> Vec<(u32, u32)> {
 
 /// The hand-derived key.
 ///
-/// Outside the band the seed survives. INSIDE it, both engines were measured
-/// to resolve WM2000's own combiner to white with `shade = texel0 = texel1 =
-/// 0`, and the band uses the EXCLUSIVE lower/right edge that one-/two-cycle
+/// Both engines wrote white inside the band with zero shade and texels.
+/// The band uses the exclusive lower/right edge that one-/two-cycle
 /// mode takes (`crates/fn64-render-reference/src/raster/draw.rs:113-135`),
 /// so the final column and row keep the seed.
-///
-/// **The seed is deliberately not white.** An earlier revision seeded
-/// `STALE` (0xffff), which is exactly what this combiner paints -- so the
-/// case passed whether or not the command executed at all, and could not
-/// tell "wrote white" from "wrote nothing". That is the
-/// fixture-cannot-detect-the-bug trap `docs/rt64/RT64-WM2000-HARNESS-TRAPS.md`
-/// records; seeding a distinct colour is what gives this case teeth.
 pub(crate) fn one_cycle_fill_band_expected(index: u32) -> u16 {
     let y = index / WIDTH;
     let x = index % WIDTH;
@@ -305,9 +268,7 @@ pub(crate) fn one_fill(color: u16, ulx: u32, uly: u32, lrx: u32, lry: u32) -> Ve
 // **Why these exist.** The corpus was fill-rectangles only, which means it
 // could not see any defect in the path that turns a texture coordinate into a
 // texel: TMEM addressing, the tile descriptor's format/size/line fields, the
-// palette, or the byte-lane mapping. That is exactly the layer
-// `docs/rt64/RT64-WM2000-TEXTURE-STATE.md` bounded WM2000's remaining defect to,
-// and localising it took a 20-minute ROM run plus a human reading a PNG.
+// palette, or the byte-lane mapping.
 //
 // Every expected texel below is derived BY HAND from the RGBA16 wire layout
 // and the TMEM addressing rule, never from any fn64 implementation. See
@@ -392,7 +353,7 @@ pub(crate) const TEXRECT_FLIP_EXPECTED: [u16; 16] = [
     0x7fff, 0xfc01, 0xffbf, 0xfc41,
 ];
 
-/// A tall RGBA16 strip reproducing WM2000's measured texrect state without
+/// A tall RGBA16 strip reproducing the measured texrect state without
 /// carrying any game content. The 64-texel source row occupies 16 TMEM
 /// words, while the base tile deliberately declares the measured
 /// `line = 17`, leaving one word of padding between rows. Fourteen rows make
@@ -885,9 +846,7 @@ pub(crate) fn one_yuv16_rect() -> Vec<(u32, u32)> {
 // texel bytes ARE the colour. A colour-indexed texture is a different path --
 // the tile holds 4-bit INDICES, a palette is loaded separately into high TMEM
 // by `LoadTlut`, and `en_tlut` in other-modes switches the sampler onto the
-// lookup. None of that is reachable from an RGBA16 case, and
-// `RT64-WM2000-TEXTURE-STATE.md` names the palette as one of the suspects it
-// could not rule out for the blocky-glyph symptom.
+// lookup. None of that is reachable from an RGBA16 case.
 
 /// Where the CI4 index image and its palette live in staged RDRAM.
 pub(crate) const CI_SOURCE: u32 = 0x4000;
@@ -1058,8 +1017,8 @@ pub(crate) fn one_ci8_rect() -> Vec<(u32, u32)> {
 // Textured raw triangle
 // ---------------------------------------------------------------------------
 //
-// **Why this exists.** Every case above draws with `TextureRectangle`, and
-// WM2000 does not: its packets carry raw TRIANGLES, nine TMEM loads each.
+// **Why this exists.** Every case above draws with `TextureRectangle`, while
+// the measured packets carry raw triangles with nine TMEM loads each.
 // `production.rs` dispatches triangles through their own arm with their own
 // coefficient decode, plane evaluation and span walk -- none of which a
 // texrect case can reach. A defect there is invisible to the whole corpus so

@@ -5,7 +5,7 @@
 //!
 //! ## Why overscan is a setting, not a derived crop
 //!
-//! WM2000 fills framebuffer columns 0..478 of a 480-wide line while the VI
+//! A guest can fill framebuffer columns 0..478 of a 480-wide line while the VI
 //! scans out all 480, so the uncovered rightmost column presents stale RDRAM.
 //! A real N64 hides that column behind the TV's overscan; fn64 shows the whole
 //! scanned rectangle. Which columns are "overscan" is a *display policy*, not
@@ -155,7 +155,7 @@ impl FrameShape {
 }
 
 /// The default right-edge crop: exactly the one uncovered overscan column on
-/// the standard 480-active NTSC framebuffer (WM2000's col 479). Small enough
+/// the standard 480-active NTSC framebuffer (column 479). Small enough
 /// to never eat real content, enough to hide the stale column.
 const DEFAULT_OVERSCAN: u32 = 1;
 

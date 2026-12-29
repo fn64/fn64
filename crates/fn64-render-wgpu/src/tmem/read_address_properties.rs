@@ -16,14 +16,6 @@
 //! documents. It is a SEPARATE expression of the same rule, not a call into
 //! the kernel:
 //!
-//! **On the citation target.** `docs/RDP-SILICON-VECTORS.md` contains no
-//! statement of this addressing rule and no `TextureDecoder.hlsli` reference,
-//! so the transcription is grounded on `odd_row_exchange`'s doc comment and
-//! `docs/rt64/RT64-WM2000-TEXEL-LOCALISATION.md` instead -- both in-tree, and
-//! both resting on pinned RT64 (MIT). No external source was consulted and no
-//! barred tree was read, so the clean-room rule holds; the substitution of
-//! the citation target is recorded here rather than left silent.
-//!
 //! ```text
 //! linear = tmem_word * 8
 //!        + row * line_words * 8

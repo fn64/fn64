@@ -122,7 +122,7 @@ impl Tally {
 ///
 /// # Why this exists
 ///
-/// Hand-authored cases test what the author imagined. A captured WM2000
+/// Hand-authored cases test what the author imagined. A captured display-list
 /// packet tests what the game actually draws, which is the difference between
 /// a toy metric and a real one. `docs/rt64/RT64-PARITY.md` states the corpus
 /// provenance the reported numbers rest on.
@@ -247,7 +247,7 @@ pub(crate) mod captured {
     /// Target extent read from the packet's OWN `SetColorImage` width and
     /// `SetScissor` lower-right Y, never hardcoded. Reading a captured stream
     /// at a guessed extent is the documented way to turn coherent geometry
-    /// into convincing "striping" (`docs/rt64/RT64-WM2000-HARNESS-TRAPS.md`).
+    /// into convincing horizontal stripes.
     pub fn target_extent(commands: &[(usize, u8, u32, u32)]) -> Option<(u32, u32)> {
         let width = commands
             .iter()

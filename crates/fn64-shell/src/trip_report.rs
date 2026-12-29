@@ -110,11 +110,11 @@ mod tests {
     #[test]
     fn matched_passes_on_stdout_with_the_frame_count_and_baseline() {
         assert_eq!(
-            report(&Verdict::Matched(120), "/tmp/wm2000.trip"),
+            report(&Verdict::Matched(120), "/tmp/synthetic.trip"),
             Report {
                 stream: Stream::Stdout,
                 message: "[fn64-shell] frame tripwire: PASS -- 120 frames match \
-                          /tmp/wm2000.trip"
+                          /tmp/synthetic.trip"
                     .to_string(),
                 code: 0,
             }

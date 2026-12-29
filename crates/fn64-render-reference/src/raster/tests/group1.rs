@@ -875,7 +875,7 @@ fn raw_triangle_uses_the_shared_lod_tile_and_fraction_path() {
         },
         shade: None,
         texture_coefficients: Some(crate::gbi::RdpTextureCoefficients {
-            // W = 1024: tcdiv unity under the hardware persp scale
+            // W = 1024 cancels the reference perspective scale
             // (S/W * 2^10 texels), so dstdx/dstdy below read directly
             // in texels per pixel.
             stw: [0, 0, 1024 << 16],
@@ -903,7 +903,7 @@ fn raw_triangle_uses_the_shared_lod_tile_and_fraction_path() {
     framebuffer.draw_raw_rdp_triangle(&triangle);
     assert_eq!(framebuffer.pixels, vec![50, 50, 50, 255]);
 
-    // G_TP_NONE variant of the same primitive: hardware `tcdiv_nopersp`
+    // For G_TP_NONE, draw_raw_rdp_triangle in draw.rs
     // skips the divide entirely and the plane's INTEGER part is the
     // S10.5 texel coordinate, so the same 2.5-texel-per-pixel gradient
     // is spelled `2.5 * 2^21` in plane units and W is irrelevant.

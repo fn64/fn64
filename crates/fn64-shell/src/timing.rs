@@ -854,7 +854,7 @@ mod tests {
     /// The live raw-DPC path schedules FullSync completion one cycle after
     /// synchronous renderer publication. Rounding that deadline up to the next
     /// VI pump inserts an entire field between DP completion and the scheduler
-    /// wake, turning WM2000's two-field frame into the measured three-pump
+    /// wake, turning a two-field frame into the measured three-pump
     /// 3.5/4.4/33 ms rhythm.
     #[test]
     fn a_quiescent_pump_services_full_sync_before_the_next_vi_edge() {
