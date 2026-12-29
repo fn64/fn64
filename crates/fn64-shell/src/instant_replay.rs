@@ -93,6 +93,7 @@ struct Ring {
     frames: VecDeque<(usize, Arc<[u8]>)>,
     audio: Vec<Stereo>,
     cursor: usize,
+    phase: usize,
 }
 
 impl Ring {
@@ -102,6 +103,7 @@ impl Ring {
             frames: VecDeque::with_capacity(FRAMES),
             audio: vec![[0; 2]; SAMPLES],
             cursor: 0,
+            phase: 0,
         }
     }
 
@@ -127,12 +129,16 @@ impl Ring {
                 self.audio[i % SAMPLES] = [0; 2];
             }
             self.cursor = start;
+            self.phase = 0;
         }
-        let count = (pcm.len() * RATE).div_ceil(rate);
-        for i in 0..count {
-            self.audio[self.cursor % SAMPLES] = pcm[i * rate / RATE];
+        // Source position in 1/RATE units, carried across packet boundaries.
+        let span = pcm.len() * RATE;
+        while self.phase < span {
+            self.audio[self.cursor % SAMPLES] = pcm[self.phase / RATE];
             self.cursor += 1;
+            self.phase += rate;
         }
+        self.phase -= span;
     }
 
     fn clip(&self, at: Instant) -> Result<Clip, String> {
@@ -174,38 +180,63 @@ struct Clip {
     audio: Vec<Stereo>,
 }
 
-// Across toggles, at most one export may retain a snapshot alongside the live ring.
-static EXPORTING: AtomicBool = AtomicBool::new(false);
-struct ExportPermit;
-impl Drop for ExportPermit {
-    fn drop(&mut self) {
-        EXPORTING.store(false, Ordering::Release);
+#[derive(Clone, Default)]
+struct Export(Arc<std::sync::Mutex<Option<thread::JoinHandle<()>>>>);
+
+impl Export {
+    fn start(
+        &self,
+        ring: &Ring,
+        at: Instant,
+        dir: &Path,
+        notices: &SyncSender<Toast>,
+        cancel: &Arc<AtomicBool>,
+        encoder: &Path,
+    ) -> Result<(), String> {
+        let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if active.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            return Err("A replay is already saving".into());
+        }
+        if let Some(worker) = active.take() {
+            worker.join().map_err(|_| "Replay worker failed")?;
+        }
+        let clip = ring.clip(at)?;
+        let dir = dir.to_owned();
+        let notices = notices.clone();
+        let cancel = cancel.clone();
+        let encoder = encoder.to_owned();
+        *active = Some(
+            thread::Builder::new()
+                .name("clip-export".into())
+                .spawn(move || {
+                    let result = clip.export(&dir, &encoder, &cancel);
+                    let _ = notices.try_send(result);
+                })
+                .map_err(|e| format!("Cannot start replay export: {e}"))?,
+        );
+        Ok(())
+    }
+
+    fn join(&self) {
+        if let Some(worker) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = worker.join();
+        }
     }
 }
 
-fn save(ring: &Ring, at: Instant, dir: &Path, notices: &SyncSender<Toast>) -> Result<(), String> {
-    if EXPORTING.swap(true, Ordering::AcqRel) {
-        return Err("A replay is already saving".into());
+fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "replay cancelled",
+        ));
     }
-    let permit = ExportPermit;
-    let clip = ring.clip(at)?;
-    let dir = dir.to_owned();
-    let notices = notices.clone();
-    thread::Builder::new()
-        .name("clip-export".into())
-        .spawn(move || {
-            let _permit = permit;
-            let result = clip.export(&dir, Path::new("ffmpeg"));
-            drop(clip);
-            let _ = notices.try_send(result);
-        })
-        .map_err(|e| format!("Cannot start replay export: {e}"))?;
     Ok(())
 }
 
 impl Clip {
-    fn export(&self, dir: &Path, encoder: &Path) -> Toast {
-        self.encode(dir, encoder)
+    fn export(&self, dir: &Path, encoder: &Path, cancel: &AtomicBool) -> Toast {
+        self.encode(dir, encoder, cancel)
             .map(|path| {
                 eprintln!("[fn64-shell] replay saved: {}", path.display());
                 format!("Saved {}s replay clip", self.video.len().div_ceil(FPS))
@@ -213,7 +244,8 @@ impl Clip {
             .map_err(|e| format!("Replay export failed: {e}"))
     }
 
-    fn encode(&self, dir: &Path, encoder: &Path) -> io::Result<PathBuf> {
+    fn encode(&self, dir: &Path, encoder: &Path, cancel: &AtomicBool) -> io::Result<PathBuf> {
+        check_cancel(cancel)?;
         std::fs::create_dir_all(dir)?;
         let temp = tempfile::tempdir_in(dir)?;
         let video = temp.path().join("video.rgb");
@@ -221,15 +253,20 @@ impl Clip {
         let mp4 = temp.path().join("clip.mp4");
         let mut file = std::fs::File::create(&video)?;
         for frame in &self.video {
+            check_cancel(cancel)?;
             file.write_all(frame)?;
         }
         drop(file);
         let mut file = io::BufWriter::new(std::fs::File::create(&audio)?);
-        for sample in self.audio.iter().flatten() {
-            file.write_all(&sample.to_le_bytes())?;
+        for chunk in self.audio.chunks(CHUNK) {
+            check_cancel(cancel)?;
+            for sample in chunk.iter().flatten() {
+                file.write_all(&sample.to_le_bytes())?;
+            }
         }
         file.flush()?;
         drop(file);
+        check_cancel(cancel)?;
         let mut child = Command::new(encoder)
             .args([
                 "-nostdin",
@@ -268,21 +305,26 @@ impl Clip {
             .map_err(|e| io::Error::other(format!("cannot run ffmpeg: {e}")))?;
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
-            if let Some(status) = child.try_wait()? {
-                if !status.success() {
+            let poll = check_cancel(cancel).and_then(|()| child.try_wait());
+            let error = match poll {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) => {
                     return Err(io::Error::other(
                         "ffmpeg failed; check H.264 and AAC encoders",
-                    ));
+                    ))
                 }
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(io::Error::other("ffmpeg timed out"));
-            }
-            thread::sleep(Duration::from_millis(25));
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                Ok(None) => io::Error::other("ffmpeg timed out"),
+                Err(error) => error,
+            };
+            let _ = child.kill();
+            child.wait()?;
+            return Err(error);
         }
+        check_cancel(cancel)?;
         let path = dir.join(format!(
             "replay-{}-{}.mp4",
             crate::screenshot::now_unix_millis(),
@@ -298,6 +340,8 @@ pub struct Replay {
     notices: Receiver<Toast>,
     controls: Option<AudioPresentationControls>,
     stopped: Arc<AtomicBool>,
+    capture_worker: Option<thread::JoinHandle<()>>,
+    export: Export,
     pending: Arc<AtomicBool>,
     epoch: Instant,
     next: usize,
@@ -310,7 +354,12 @@ impl Drop for Replay {
         if let Some(controls) = &self.controls {
             controls.set_output_tap(None);
         }
-        // Detached workers own only bounded host data. Never join a GPU or encoder on exit.
+        // An already received Save can publish its handle after cancellation.
+        // Join its producer before taking the final export handle.
+        if let Some(worker) = self.capture_worker.take() {
+            let _ = worker.join();
+        }
+        self.export.join();
     }
 }
 
@@ -331,12 +380,11 @@ impl Replay {
         let stop = stopped.clone();
         let busy = pending.clone();
         let dir = dir.to_owned();
-        thread::Builder::new()
+        let export = Export::default();
+        let saving = export.clone();
+        let capture_worker = thread::Builder::new()
             .name("clip-buffer".into())
             .spawn(move || {
-                // A fast off/on can start this worker before its predecessor drops the ring.
-                static OWNER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-                let _owner = OWNER.lock().unwrap_or_else(|e| e.into_inner());
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
@@ -365,7 +413,9 @@ impl Replay {
                             busy.store(false, Ordering::Release);
                         }
                         Event::Save(at) => {
-                            if let Err(e) = save(&ring, at, &dir, &tx) {
+                            if let Err(e) =
+                                saving.start(&ring, at, &dir, &tx, &stop, Path::new("ffmpeg"))
+                            {
                                 let _ = tx.try_send(Err(e));
                             }
                         }
@@ -381,6 +431,8 @@ impl Replay {
             notices,
             controls: controls.cloned(),
             stopped,
+            capture_worker: Some(capture_worker),
+            export,
             pending,
             epoch,
             next: 0,
@@ -499,6 +551,23 @@ mod tests {
     }
 
     #[test]
+    fn fractional_resampling_matches_continuous_44100_hz_input() {
+        let epoch = Instant::now();
+        let mut ring = Ring::new(epoch);
+        let input: Vec<_> = (0..441_000).map(|i| [i as i16, 0]).collect();
+        for (i, chunk) in input.chunks(CHUNK).enumerate() {
+            let at = epoch + Duration::from_secs_f64((i * CHUNK) as f64 / 44_100.0);
+            ring.samples(at, 44_100, chunk);
+            let consumed = ((i + 1) * CHUNK).min(input.len());
+            assert_eq!(ring.cursor, (consumed * RATE).div_ceil(44_100));
+        }
+        assert_eq!(ring.cursor, 480_000);
+        for (i, sample) in ring.audio[..ring.cursor].iter().enumerate() {
+            assert_eq!(*sample, input[i * 44_100 / RATE]);
+        }
+    }
+
+    #[test]
     fn full_queue_drops_without_waiting_or_replacing_audio() {
         let (tx, rx) = sync_channel(1);
         let mut tap = Tap(tx);
@@ -524,6 +593,50 @@ mod tests {
         drop(producer);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn drop_reaps_running_encoder_and_removes_temporary_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("encoder");
+        let pid_file = temp.path().join("encoder.pid");
+        std::fs::write(&script, "#!/bin/sh\necho $$ > \"$0.pid\"\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = temp.path().join("captures");
+        let replay = Replay::start(true, &dir, None).unwrap().unwrap();
+        let mut ring = Ring::new(replay.epoch);
+        ring.picture(replay.epoch, vec![0; RGB].into());
+        let (tx, rx) = sync_channel(1);
+        replay
+            .export
+            .start(&ring, replay.epoch, &dir, &tx, &replay.stopped, &script)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "encoder failed to start");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let start = Instant::now();
+        drop(replay);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(rx.try_recv().unwrap().unwrap_err().contains("cancelled"));
+        assert!(!Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    }
+
     fn fixture() -> Clip {
         let epoch = Instant::now();
         let mut ring = Ring::new(epoch);
@@ -545,7 +658,11 @@ mod tests {
         clip.video.truncate(1);
         clip.audio.truncate(RATE / FPS);
         let error = clip
-            .export(temp.path(), &temp.path().join("missing"))
+            .export(
+                temp.path(),
+                &temp.path().join("missing"),
+                &AtomicBool::new(false),
+            )
             .unwrap_err();
         assert!(error.contains("cannot run ffmpeg"));
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
@@ -554,6 +671,16 @@ mod tests {
     #[test]
     #[ignore = "requires a host graphics adapter and ffmpeg"]
     fn submitted_texture_reaches_background_export() {
+        verify_texture_export(false);
+    }
+
+    #[test]
+    #[ignore = "requires a host graphics adapter and ffmpeg"]
+    fn smooth_motion_captures_submitted_subframes_only() {
+        verify_texture_export(true);
+    }
+
+    fn verify_texture_export(motion: bool) {
         use crate::present::pollster_block_on;
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster_block_on(instance.request_adapter(&Default::default())).unwrap();
@@ -586,13 +713,28 @@ mod tests {
         let mut renderer = FramePresenter::from_texture(&device, &queue, &source, source.format());
         let temp = tempfile::tempdir().unwrap();
         let mut replay = Replay::start(true, temp.path(), None).unwrap().unwrap();
-        replay.capture(
-            &device,
-            &queue,
-            &mut renderer,
-            &VideoConfig::default(),
-            Instant::now(),
-        );
+        let video = VideoConfig::default();
+        if motion {
+            use crate::present::PresentOutcome;
+            renderer.capture_motion(
+                PresentOutcome::Skipped,
+                &mut replay,
+                &device,
+                &queue,
+                &video,
+            );
+            assert_eq!(replay.next, 0);
+            renderer.capture_motion(
+                PresentOutcome::Presented,
+                &mut replay,
+                &device,
+                &queue,
+                &video,
+            );
+            assert!(replay.next > 0);
+        } else {
+            replay.capture(&device, &queue, &mut renderer, &video, Instant::now());
+        }
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
@@ -633,7 +775,9 @@ mod tests {
             return;
         }
         let temp = tempfile::tempdir().unwrap();
-        let message = fixture().export(temp.path(), Path::new("ffmpeg")).unwrap();
+        let message = fixture()
+            .export(temp.path(), Path::new("ffmpeg"), &AtomicBool::new(false))
+            .unwrap();
         assert_eq!(message, "Saved 30s replay clip");
         let mut entries = std::fs::read_dir(temp.path()).unwrap();
         let path = entries.next().unwrap().unwrap().path();

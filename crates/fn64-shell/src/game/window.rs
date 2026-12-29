@@ -1327,6 +1327,7 @@ impl WindowApp {
             resident,
             (size.width.max(1), size.height.max(1)),
             &self.video,
+            self.replay.as_mut(),
         ) {
             Ok(outcome) => {
                 self.motion.note_subframe_present_outcome(
@@ -3253,7 +3254,7 @@ impl WindowApp {
         if code == KeyCode::F10
             && pressed
             && self.replay.is_some()
-            && crate::overlay::shortcut_unbound(&self.config, code)
+            && crate::overlay::replay_shortcut_available(&self.config, self.overlay.open)
         {
             self.apply_couch_command(CouchCommand::SaveInstantReplay);
             return;

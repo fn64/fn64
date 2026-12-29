@@ -41,6 +41,7 @@ cc = "1"
 sha2 = "0.10"
 
 [dependencies]
+tempfile = "3"
 fn64-runtime = { path = "../../fn64-runtime" }
 fn64-timing-trace = { path = "../../fn64-timing-trace" }
 fn64-abi = { path = "../../fn64-abi" }

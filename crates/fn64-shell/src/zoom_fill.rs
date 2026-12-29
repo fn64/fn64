@@ -388,6 +388,7 @@ impl FramePresenter {
         resident: &fn64_render_wgpu::GpuComposedImage,
         surface_size: (u32, u32),
         video: &VideoConfig,
+        replay: Option<&mut crate::instant_replay::Replay>,
     ) -> Result<PresentOutcome, PresentError> {
         presenter.set_hdr_mode(video.effective_hdr().presentation());
         let tex = resident.texture();
@@ -404,10 +405,26 @@ impl FramePresenter {
             self.chain
                 .encode(encoder, target, viewport, config, output_encoding);
         });
+        if let (Ok(result), Some(replay)) = (&outcome, replay) {
+            self.capture_motion(*result, replay, presenter.device(), presenter.queue(), video);
+        }
         // Restore ordinary staged texture binding immediately so the next
         // ordinary present or Stage::Keep redraw samples the ordinary image.
         self.refresh_texture(presenter);
         outcome
+    }
+
+    pub(crate) fn capture_motion(
+        &mut self,
+        outcome: PresentOutcome,
+        replay: &mut crate::instant_replay::Replay,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        video: &VideoConfig,
+    ) {
+        if outcome.submitted() {
+            replay.capture(device, queue, self, video, Instant::now());
+        }
     }
 
     pub fn prepare(&mut self, presenter: &Presenter) {

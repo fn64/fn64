@@ -506,7 +506,9 @@ Capture samples the game viewport without menus at up to 320×240 and 15 fps.
 The bounded host buffer includes stereo output, with silence when unavailable.
 Saving requires `ffmpeg` on PATH with libx264 and AAC support. It writes a
 fast-start H.264 (yuv420p) MP4 in the background. Allow about 110 MB of
-temporary disk space plus the clip and wait for the save notice before exiting.
+temporary disk space plus the clip. Turning replay off or quitting cancels an
+unfinished export, stops the encoder, and removes the temporary files. Wait for
+the save notice to keep the clip.
 
 Gamepads use the right stick for C directions and South and West for A and B.
 On an SDL mapping named with an `N64` token and no West button, East

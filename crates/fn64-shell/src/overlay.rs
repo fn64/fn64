@@ -32,6 +32,7 @@ pub(crate) fn resolve_shell_key(physical: PhysicalKey, logical: &Key) -> Option<
         Key::Named(NamedKey::F5) => Some(KeyCode::F5),
         Key::Named(NamedKey::F6) => Some(KeyCode::F6),
         Key::Named(NamedKey::F9) => Some(KeyCode::F9),
+        Key::Named(NamedKey::F10) => Some(KeyCode::F10),
         Key::Named(NamedKey::F11) => Some(KeyCode::F11),
         Key::Named(NamedKey::Escape) => Some(KeyCode::Escape),
         _ => None,
@@ -497,6 +498,10 @@ impl Overlay {
 /// Whether the player has left `code` to the shell.
 pub fn shortcut_unbound(config: &InputConfig, code: KeyCode) -> bool {
     config.button_for_key(code).is_none() && config.stick_axis(code).is_none()
+}
+
+pub fn replay_shortcut_available(config: &InputConfig, overlay_open: bool) -> bool {
+    !overlay_open && shortcut_unbound(config, KeyCode::F10)
 }
 
 pub fn frame_rate_readout(
@@ -1503,6 +1508,17 @@ mod tests {
         assert!(overlay.stick_changed(rest, idle(true)));
         overlay.select_tab(Tab::Video);
         assert!(!overlay.stick_changed((0.4, 0.), pending));
+    }
+
+    #[test]
+    fn instant_replay_shortcut_respects_bindings_and_open_overlay() {
+        let unid = PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified);
+        assert_eq!(resolve_shell_key(unid, &Key::Named(NamedKey::F10)), Some(KeyCode::F10));
+        let mut config = InputConfig::default();
+        assert!(replay_shortcut_available(&config, false));
+        assert!(!replay_shortcut_available(&config, true));
+        config.bind_key(BindTarget::Button(N64Button::A), KeyCode::F10);
+        assert!(!replay_shortcut_available(&config, false));
     }
 
     #[test]
