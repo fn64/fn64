@@ -1,5 +1,53 @@
 use super::*;
 
+fn faulting_function(ctx: &mut RsContext, _mem: &mut Rdram<'_>) {
+    ctx.enter_cop1_transfer_fault(
+        0x8000_4000,
+        true,
+        0xffff_ffff_8000_0011,
+        fn64_cpu_runtime::DataAccessKind::Store,
+    );
+}
+
+#[test]
+#[should_panic(
+    expected = "whole-function exception vector 0x80000180, EPC=0xffffffff80004000, Cause=0x9000002c"
+)]
+fn boot_function_reports_cop1_fault_instead_of_exiting() {
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+    let bytes = crate::test_support::process_lifetime_rdram_with_len(64);
+    // SAFETY: the boot coroutine retains process-lifetime storage.
+    unsafe {
+        boot_thread0(
+            bytes.as_mut_ptr(),
+            bytes.len(),
+            evidence_lookup,
+            faulting_function,
+            1,
+            10,
+        );
+    }
+    crate::run_one_step();
+}
+
+#[test]
+#[should_panic(
+    expected = "whole-function exception vector 0x80000180, EPC=0xffffffff80004000, Cause=0x80000014, BadVAddr=0xffffffff80000011"
+)]
+fn registered_function_reports_cop1_fault_instead_of_returning_success() {
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+    let bytes = crate::test_support::process_lifetime_rdram();
+    set_entry_lookup(|_| faulting_function, bytes.len());
+    let ptr = bytes.as_mut_ptr();
+    // SAFETY: the full process-lifetime allocation contains the saved context.
+    unsafe {
+        let gprs = crate::thread::OsThreadDispatchGprs::read(ptr, 0x8000_0100);
+        run_registered_entry(ptr, 0x8000_4000, 0, 0, Some(1 << 29), gprs);
+    }
+}
+
 #[test]
 pub(super) fn canonical_publication_static_break_replaces_exact_with_parked_fault() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());

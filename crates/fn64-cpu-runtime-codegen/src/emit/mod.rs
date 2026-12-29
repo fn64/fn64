@@ -2700,33 +2700,33 @@ fn emit_control_transfer(
     }
 }
 
-#[test]
-fn cop1_guards_only_cover_congruent_transfers_in_one_arm() {
-    const WORD: u32 = 0xc482_0000;
-    const DOUBLE: u32 = 0xf482_0000;
-    const JR: u32 = 0x03e0_0008;
-    let guards = |words: &[u32]| {
-        emit_function(&FuncInput {
-            name: "transfer",
-            vram: 0x8000_1000,
-            words,
-        })
-        .matches("enter_cop1_transfer_fault")
-        .count()
-    };
-    assert_eq!(guards(&[DOUBLE, WORD | 4, DOUBLE | 8, JR, 0]), 1);
-    assert_eq!(guards(&[WORD, DOUBLE, JR, 0]), 2);
-    assert_eq!(guards(&[WORD, WORD | 1, JR, 0]), 2);
-    assert_eq!(guards(&[WORD, WORD | 1 << 21, JR, 0]), 2);
-    assert_eq!(guards(&[WORD, 0x2484_0001, WORD, JR, 0]), 2);
-    assert_eq!(guards(&[WORD, 0x4080_6000, WORD, JR, 0]), 2);
-    // The branch can bypass the first load and enter at the second one.
-    assert_eq!(guards(&[0x1000_0002, 0, WORD, WORD, JR, WORD]), 3);
-}
-
 #[cfg(test)]
 mod clock_tests {
     use super::*;
+
+    #[test]
+    fn cop1_guards_only_cover_congruent_transfers_in_one_arm() {
+        const WORD: u32 = 0xc482_0000;
+        const DOUBLE: u32 = 0xf482_0000;
+        const JR: u32 = 0x03e0_0008;
+        let guards = |words: &[u32]| {
+            emit_function(&FuncInput {
+                name: "transfer",
+                vram: 0x8000_1000,
+                words,
+            })
+            .matches("enter_cop1_transfer_fault")
+            .count()
+        };
+        assert_eq!(guards(&[DOUBLE, WORD | 4, DOUBLE | 8, JR, 0]), 1);
+        assert_eq!(guards(&[WORD, DOUBLE, JR, 0]), 2);
+        assert_eq!(guards(&[WORD, WORD | 1, JR, 0]), 2);
+        assert_eq!(guards(&[WORD, WORD | 1 << 21, JR, 0]), 2);
+        assert_eq!(guards(&[WORD, 0x2484_0001, WORD, JR, 0]), 2);
+        assert_eq!(guards(&[WORD, 0x4080_6000, WORD, JR, 0]), 2);
+        // The branch can bypass the first load and enter at the second one.
+        assert_eq!(guards(&[0x1000_0002, 0, WORD, WORD, JR, WORD]), 3);
+    }
 
     #[test]
     fn play_clock_is_resolved_before_emitting_a_runner() {

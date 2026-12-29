@@ -2297,6 +2297,18 @@ pub(super) fn run_catalog_block_program(
     }
 }
 
+/// Whole functions have already entered CP0, but their dispatcher cannot
+/// resume at an arbitrary exception vector.
+pub(super) fn run_function_entry(entry: RecompFunc, ctx: &mut RsContext, mem: &mut Rdram<'_>) {
+    entry(ctx, mem);
+    if let Some(vector) = ctx.take_function_exception() {
+        recompiled_gap_panic(format!(
+            "whole-function exception vector {vector}, EPC={:#018x}, Cause={:#010x}, BadVAddr={:#018x}, Status={:#010x}",
+            ctx.cop0_epc, ctx.cop0_cause, ctx.cop0_badvaddr, ctx.cop0_status,
+        ));
+    }
+}
+
 /// Dispatch a newly-created OSThread through the installed typed module.
 /// Returns `false` only for the legacy C configuration.
 ///
@@ -2398,7 +2410,7 @@ pub(crate) unsafe fn run_registered_entry(
     let mut ctx = new_osthread_context(initial_status);
     ctx.set_r(4, arg);
     ctx.set_r(29, sp);
-    lookup(entry_vram)(&mut ctx, &mut mem);
+    run_function_entry(lookup(entry_vram), &mut ctx, &mut mem);
     true
 }
 

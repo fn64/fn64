@@ -1530,7 +1530,7 @@ unsafe fn boot_thread0_config(
                         context.entry_pc,
                     );
                 }
-                entry(&mut ctx, &mut mem);
+                super::runners::run_function_entry(entry, &mut ctx, &mut mem);
             });
         });
         exec.start_thread(thread_id);

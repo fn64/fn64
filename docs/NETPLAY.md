@@ -569,6 +569,11 @@ to `host::event_horizon`, so short in-slice device transfers commit and raise
 interrupts on time across both dynamic and static runners. Save format 22 and
 digest v9 retain the same fields.
 
+Protocol 35 checks alignment before address translation and backing on the
+block clock for `LWC1`, `SWC1`, `LDC1` and `SDC1`. With CU1 enabled, a
+misaligned transfer raises AdEL or AdES even on a translation miss. With
+CU1 disabled, Coprocessor Unusable still takes priority.
+
 ### Bridge
 
 `fn64-net-bridge` stands between two runners. Each runner still speaks the

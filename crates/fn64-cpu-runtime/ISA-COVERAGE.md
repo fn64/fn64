@@ -358,10 +358,11 @@ both clocks. Neither fault writes an FPR or memory. Exception entry sets EXL
 and preserves the previous EPC and BD when EXL was already set (manual §6.3).
 
 Whole functions apply these transfer faults to CP0 and return through generated
-callers. The host takes the vector with `RecompContext::take_function_exception`
-before resuming execution. Other whole-function COP1 operations still assume
-the caller established an FPU context. Only the bank dispatcher automatically
-resolves and runs the exception handler.
+callers. The boot and created-thread hosts take the vector with
+`RecompContext::take_function_exception` and stop with the fault registers.
+Only the bank dispatcher automatically resolves and runs the exception handler.
+Other whole-function COP1 operations still assume the caller established an
+FPU context.
 
 ## COP2 and reserved space
 
