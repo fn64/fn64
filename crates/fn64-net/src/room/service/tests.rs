@@ -268,6 +268,114 @@ fn a_guest_cannot_speak_for_the_host() {
 }
 
 #[test]
+fn ping_replies_require_membership_and_have_independent_sliding_limits() {
+    let mut room = Room::new(3);
+    let now = room.now;
+    let host = room.at(0);
+    host.peer_joined(MemberId(3), now);
+    let mut ping = |from, sent_ms| {
+        host.receive(
+            from,
+            RoomMessage::Control(ControlMessage::Ping { sent_ms }),
+            now + Duration::from_millis(sent_ms),
+        );
+        let outputs = host.take_outputs();
+        if outputs.is_empty() {
+            return false;
+        }
+        assert_eq!(
+            outputs,
+            [Output::Send {
+                to: from,
+                message: RoomMessage::Control(ControlMessage::Pong { sent_ms }),
+            }]
+        );
+        true
+    };
+    let mut replies = [0; 3];
+    for ms in (0..1000).step_by(4) {
+        replies[0] += usize::from(ping(MemberId(3), ms));
+        replies[1] += usize::from(ping(MemberId(1), ms));
+        if ms % 200 == 0 && ms < 600 {
+            replies[2] += usize::from(ping(MemberId(2), ms));
+        }
+    }
+    assert_eq!(replies, [0, 4, 3]);
+    assert!(ping(MemberId(1), 1000));
+    assert!(!ping(MemberId(1), 1001));
+    assert!(!host.is_closed());
+}
+
+#[test]
+fn encrypted_chat_before_hello_cannot_reach_the_room() {
+    use crate::room::{CryptoEvent, RoomCipher};
+
+    let mut room = Room::new(1);
+    let now = room.now;
+    let from = MemberId(1);
+    let host = room.at(0);
+    host.peer_joined(from, now);
+    let mut receiver = RoomCipher::new_host(host.code.clone(), None, None).unwrap();
+    let (mut sender, hello) = RoomCipher::new_guest(from, host.code.clone(), None, None).unwrap();
+    let CryptoEvent::SendHandshakes(grants) = receiver.receive(from, &hello, now).unwrap() else {
+        panic!("expected grant");
+    };
+    assert_eq!(
+        sender.receive(MemberId::HOST, &grants[0].1, now).unwrap(),
+        CryptoEvent::KeyEstablished
+    );
+    let chat = RoomMessage::Control(ControlMessage::Chat {
+        text: ChatText::new("test").unwrap(),
+    });
+    let sealed = sender.seal(&chat.encode(), now).unwrap();
+    let CryptoEvent::Plaintext(bytes) = receiver.receive(from, &sealed, now).unwrap() else {
+        panic!("expected chat");
+    };
+    host.receive(from, RoomMessage::decode(&bytes).unwrap(), now);
+    assert!(host.view().chat.is_empty());
+    assert!(host.take_outputs().is_empty());
+}
+
+#[test]
+fn hello_deadline_is_host_only_and_cannot_be_extended_by_activity() {
+    let mut room = Room::new(2);
+    let now = room.now;
+    let deadline = now + Duration::from_secs(10);
+    for id in [0, 1] {
+        let service = room.at(id);
+        for peer in [MemberId(2), MemberId(3)] {
+            service.peer_joined(peer, now);
+        }
+        let kicks = |service: &mut RoomService, at| {
+            service.tick(at);
+            service
+                .take_outputs()
+                .into_iter()
+                .filter_map(|output| match output {
+                    Output::KickPeer { member } => Some(member),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = deadline - Duration::from_millis(1);
+        service.receive(
+            MemberId(2),
+            RoomMessage::Control(ControlMessage::Ping { sent_ms: 1 }),
+            before,
+        );
+        assert!(kicks(service, before).is_empty());
+        let expected = if id == 0 {
+            vec![MemberId(2), MemberId(3)]
+        } else {
+            vec![]
+        };
+        assert_eq!(kicks(service, deadline), expected);
+        assert!(kicks(service, deadline + Duration::from_secs(1)).is_empty());
+        assert_eq!(service.roster().members.len(), 2);
+    }
+}
+
+#[test]
 fn chat_reaches_everyone_in_order_under_the_senders_own_name() {
     let mut room = Room::new(3);
     room.command(1, RoomCommand::SetName(MemberName::new("Robin").unwrap()));

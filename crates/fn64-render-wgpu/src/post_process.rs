@@ -615,6 +615,41 @@ struct RemasterBloomPipelines {
     blur_v: wgpu::RenderPipeline,
 }
 
+/// The live presentation and a capture can alternate on every submit.
+struct TwoSlot<T> {
+    current: Option<T>,
+    spare: Option<T>,
+}
+
+impl<T> TwoSlot<T> {
+    fn new() -> Self {
+        Self {
+            current: None,
+            spare: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.current.is_none() && self.spare.is_none()
+    }
+
+    fn select(&mut self, matches: impl Fn(&T) -> bool) -> bool {
+        if self.current.as_ref().is_some_and(&matches) {
+            return true;
+        }
+        if self.spare.as_ref().is_some_and(matches) {
+            std::mem::swap(&mut self.current, &mut self.spare);
+            return true;
+        }
+        false
+    }
+
+    fn insert(&mut self, value: T) {
+        self.spare = self.current.replace(value);
+    }
+}
+
 struct RemasterTargets {
     extent: (u32, u32),
     scene_view: wgpu::TextureView,
@@ -638,6 +673,13 @@ struct HdrOverlayTargets {
     scene_view: wgpu::TextureView,
     overlay_view: wgpu::TextureView,
     composite_bg: wgpu::BindGroup,
+}
+
+enum OutputPass {
+    Present,
+    Remaster,
+    Crt,
+    HdrOverlay,
 }
 
 struct OutputPipelines {
@@ -677,7 +719,7 @@ pub struct PostProcessChain {
     /// Separate output pipelines used for auxiliary formats (e.g. `Rgba8UnormSrgb`
     /// for F2 PNG screenshots or `Rgba16Float` for linear HDR scene staging
     /// when the live swapchain uses another format such as `Rgb10a2Unorm`).
-    alt_output: Option<OutputPipelines>,
+    alt_output: TwoSlot<OutputPipelines>,
     /// Linear-light `Rgba16Float` present pipeline used as input to the
     /// remaster lighting or CRT passes.
     crt_stage_present_pipeline: Option<wgpu::RenderPipeline>,
@@ -692,12 +734,12 @@ pub struct PostProcessChain {
     remaster_crt_stage_pipeline: Option<wgpu::RenderPipeline>,
     remaster_params: (wgpu::Buffer, Option<RemasterUniformKey>),
     remaster_crt_stage_params: (wgpu::Buffer, Option<RemasterUniformKey>),
-    remaster_targets: Option<RemasterTargets>,
+    remaster_targets: TwoSlot<RemasterTargets>,
     crt_shader: Option<wgpu::ShaderModule>,
     crt_bgl: Option<wgpu::BindGroupLayout>,
     crt_pipeline_layout: Option<wgpu::PipelineLayout>,
     crt_params: (wgpu::Buffer, Option<CrtUniformKey>),
-    crt_target: Option<CrtViewportTarget>,
+    crt_target: TwoSlot<CrtViewportTarget>,
     hdr_overlay_shader: Option<wgpu::ShaderModule>,
     hdr_overlay_bgl: Option<wgpu::BindGroupLayout>,
     hdr_overlay_pipeline_layout: Option<wgpu::PipelineLayout>,
@@ -854,7 +896,7 @@ impl PostProcessChain {
                 crt: None,
                 hdr_overlay: None,
             },
-            alt_output: None,
+            alt_output: TwoSlot::new(),
             crt_stage_present_pipeline: None,
             vi_deblur: [None, None],
             fxaa: [None, None],
@@ -867,12 +909,12 @@ impl PostProcessChain {
             remaster_crt_stage_pipeline: None,
             remaster_params: (remaster_params_buffer, None),
             remaster_crt_stage_params: (remaster_crt_stage_params_buffer, None),
-            remaster_targets: None,
+            remaster_targets: TwoSlot::new(),
             crt_shader: None,
             crt_bgl: None,
             crt_pipeline_layout: None,
             crt_params: (crt_params_buffer, None),
-            crt_target: None,
+            crt_target: TwoSlot::new(),
             hdr_overlay_shader: None,
             hdr_overlay_bgl: None,
             hdr_overlay_pipeline_layout: None,
@@ -1057,7 +1099,9 @@ impl PostProcessChain {
 
     /// Encode the composed post-processing chain into an arbitrary color target
     /// format (e.g. `Rgba8UnormSrgb` for F2 PNG screenshots even when the live
-    /// swapchain is `Rgba16Float` HDR).
+    /// swapchain is `Rgba16Float` HDR). Replay and live rendering share two cached
+    /// auxiliary formats and two viewport extents per effect. Disabling an
+    /// effect releases both of its intermediate target sets on this encode.
     pub fn encode_for_format(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1073,7 +1117,10 @@ impl PostProcessChain {
         if !has_remaster {
             // Release full-viewport and half-res `Rgba16Float` remaster targets
             // immediately whenever remaster lighting is Off.
-            self.remaster_targets = None;
+            self.remaster_targets = TwoSlot::new();
+        }
+        if !has_crt {
+            self.crt_target = TwoSlot::new();
         }
         let present_to_intermediate = has_remaster || has_crt;
         let filter_slot = usize::from(config.display_filter == PresentationDisplayFilter::Smooth);
@@ -1144,7 +1191,7 @@ impl PostProcessChain {
                 PostPassKind::Present if !present_to_intermediate => {
                     // Direct path: Present writes straight to `target` with `plan.output_encoding`.
                     let present_bg = self.field_output_present_bg(current_slot, filter_slot, false);
-                    self.ensure_output_pipelines(target_format, false, false);
+                    self.ensure_output_pipelines(target_format, OutputPass::Present);
                     let pipeline = crop_pipeline
                         .as_ref()
                         .unwrap_or_else(|| self.output_present_pipeline(target_format));
@@ -1183,6 +1230,7 @@ impl PostProcessChain {
                     let stage_view = if has_remaster {
                         self.ensure_remaster_resources((vp_w, vp_h), target_format, has_crt);
                         self.remaster_targets
+                            .current
                             .as_ref()
                             .expect("remaster_targets ensured")
                             .scene_view
@@ -1190,6 +1238,7 @@ impl PostProcessChain {
                     } else {
                         self.ensure_crt_resources((vp_w, vp_h), target_format);
                         self.crt_target
+                            .current
                             .as_ref()
                             .expect("crt_target ensured")
                             .view
@@ -1227,6 +1276,7 @@ impl PostProcessChain {
                     }
                     let targets = self
                         .remaster_targets
+                        .current
                         .as_ref()
                         .expect("remaster_targets ensured");
                     let bloom_pipelines = self
@@ -1329,6 +1379,7 @@ impl PostProcessChain {
                         }
                         let crt_view = self
                             .crt_target
+                            .current
                             .as_ref()
                             .expect("crt_target ensured")
                             .view
@@ -1416,6 +1467,7 @@ impl PostProcessChain {
                     }
                     let crt_bg = self
                         .crt_target
+                        .current
                         .as_ref()
                         .expect("crt_target ensured")
                         .crt_bind_group
@@ -1797,13 +1849,12 @@ impl PostProcessChain {
                 ));
             }
         } else {
-            self.ensure_output_pipelines(target_format, true, false);
+            self.ensure_output_pipelines(target_format, OutputPass::Remaster);
         }
 
         if self
             .remaster_targets
-            .as_ref()
-            .is_some_and(|targets| targets.extent == extent)
+            .select(|target| target.extent == extent)
         {
             return;
         }
@@ -1875,7 +1926,7 @@ impl PostProcessChain {
             &self.remaster_crt_stage_params.0,
         );
 
-        self.remaster_targets = Some(RemasterTargets {
+        self.remaster_targets.insert(RemasterTargets {
             extent,
             scene_view,
             scene_field_bg,
@@ -1942,13 +1993,9 @@ impl PostProcessChain {
             self.crt_bgl = Some(bgl);
             self.crt_pipeline_layout = Some(layout);
         }
-        self.ensure_output_pipelines(target_format, false, true);
+        self.ensure_output_pipelines(target_format, OutputPass::Crt);
 
-        if self
-            .crt_target
-            .as_ref()
-            .is_some_and(|target| target.extent == extent)
-        {
+        if self.crt_target.select(|target| target.extent == extent) {
             return;
         }
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1969,7 +2016,7 @@ impl PostProcessChain {
         let crt_bgl = self.crt_bgl.as_ref().expect("crt_bgl ensured");
         let crt_bind_group =
             Self::make_texture_uniform_bg(&self.device, crt_bgl, &self.crt_params.0, &texture);
-        self.crt_target = Some(CrtViewportTarget {
+        self.crt_target.insert(CrtViewportTarget {
             extent,
             view,
             crt_bind_group,
@@ -2036,7 +2083,7 @@ impl PostProcessChain {
             self.hdr_overlay_bgl = Some(bgl);
             self.hdr_overlay_pipeline_layout = Some(layout);
         }
-        self.ensure_output_hdr_overlay_pipeline(target_format);
+        self.ensure_output_pipelines(target_format, OutputPass::HdrOverlay);
 
         if self
             .hdr_overlay_targets
@@ -2102,209 +2149,94 @@ impl PostProcessChain {
         });
     }
 
-    fn ensure_output_hdr_overlay_pipeline(&mut self, target_format: wgpu::TextureFormat) {
-        let device = &self.device;
-        let layout = self
-            .hdr_overlay_pipeline_layout
-            .as_ref()
-            .expect("hdr_overlay layout");
-        let shader = self.hdr_overlay_shader.as_ref().expect("hdr_overlay shader");
-        if self.output.format == target_format {
-            if self.output.hdr_overlay.is_none() {
-                self.output.hdr_overlay = Some(Self::build_fullscreen_pipeline(
-                    device,
+    fn ensure_output_pipelines(&mut self, format: wgpu::TextureFormat, pass: OutputPass) {
+        let output = if self.output.format == format {
+            &mut self.output
+        } else {
+            if !self.alt_output.select(|output| output.format == format) {
+                self.alt_output.insert(OutputPipelines {
+                    format,
+                    present: Self::build_present_pipeline(
+                        &self.device,
+                        &self.present_pipeline_layout,
+                        &self.present_shader,
+                        format,
+                    ),
+                    remaster: None,
+                    crt: None,
+                    hdr_overlay: None,
+                });
+            }
+            self.alt_output.current.as_mut().expect("alternate output")
+        };
+        match pass {
+            OutputPass::Present => {}
+            OutputPass::Remaster => {
+                output.remaster.get_or_insert_with(|| Self::build_fullscreen_pipeline(
+                    &self.device,
+                    "fn64 post-process remaster lighting pipeline",
+                    self.remaster_pipeline_layout.as_ref().expect("remaster layout"),
+                    self.remaster_shader.as_ref().expect("remaster shader"),
+                    format,
+                ));
+            }
+            OutputPass::Crt => {
+                output.crt.get_or_insert_with(|| {
+                    Self::build_crt_pipeline(
+                        &self.device,
+                        self.crt_pipeline_layout.as_ref().expect("crt layout"),
+                        self.crt_shader.as_ref().expect("crt shader"),
+                        format,
+                    )
+                });
+            }
+            OutputPass::HdrOverlay => {
+                output.hdr_overlay.get_or_insert_with(|| Self::build_fullscreen_pipeline(
+                    &self.device,
                     "fn64 post-process hdr overlay pipeline",
-                    layout,
-                    shader,
-                    target_format,
+                    self.hdr_overlay_pipeline_layout.as_ref().expect("hdr_overlay layout"),
+                    self.hdr_overlay_shader.as_ref().expect("hdr_overlay shader"),
+                    format,
                 ));
             }
-            return;
         }
-        let rebuild_alt = self
-            .alt_output
+    }
+
+    fn output_for(&self, format: wgpu::TextureFormat) -> &OutputPipelines {
+        if self.output.format == format {
+            &self.output
+        } else {
+            self.alt_output
+                .current
+                .as_ref()
+                .filter(|output| output.format == format)
+                .expect("alternate output ensured")
+        }
+    }
+
+    fn output_present_pipeline(&self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
+        &self.output_for(format).present
+    }
+
+    fn output_remaster_pipeline(&self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
+        self.output_for(format)
+            .remaster
             .as_ref()
-            .is_none_or(|alt| alt.format != target_format);
-        if rebuild_alt {
-            let present = Self::build_present_pipeline(
-                device,
-                &self.present_pipeline_layout,
-                &self.present_shader,
-                target_format,
-            );
-            let hdr_overlay = Some(Self::build_fullscreen_pipeline(
-                device,
-                "fn64 post-process hdr overlay pipeline",
-                layout,
-                shader,
-                target_format,
-            ));
-            self.alt_output = Some(OutputPipelines {
-                format: target_format,
-                present,
-                remaster: None,
-                crt: None,
-                hdr_overlay,
-            });
-        } else {
-            let alt = self.alt_output.as_mut().expect("alt output");
-            if alt.hdr_overlay.is_none() {
-                alt.hdr_overlay = Some(Self::build_fullscreen_pipeline(
-                    device,
-                    "fn64 post-process hdr overlay pipeline",
-                    layout,
-                    shader,
-                    target_format,
-                ));
-            }
-        }
+            .expect("output remaster ensured")
     }
 
-    fn output_hdr_overlay_pipeline(
-        &self,
-        target_format: wgpu::TextureFormat,
-    ) -> &wgpu::RenderPipeline {
-        if self.output.format == target_format {
-            self.output
-                .hdr_overlay
-                .as_ref()
-                .expect("output hdr_overlay ensured")
-        } else {
-            self.alt_output
-                .as_ref()
-                .expect("alt_output ensured")
-                .hdr_overlay
-                .as_ref()
-                .expect("alt hdr_overlay ensured")
-        }
-    }
-
-    fn ensure_output_pipelines(
-        &mut self,
-        target_format: wgpu::TextureFormat,
-        need_remaster: bool,
-        need_crt: bool,
-    ) {
-        let device = &self.device;
-        let present_layout = &self.present_pipeline_layout;
-        let present_shader = &self.present_shader;
-        let remaster_layout = self.remaster_pipeline_layout.as_ref();
-        let remaster_shader = self.remaster_shader.as_ref();
-        let crt_layout = self.crt_pipeline_layout.as_ref();
-        let crt_shader = self.crt_shader.as_ref();
-
-        if self.output.format == target_format {
-            if need_remaster && self.output.remaster.is_none() {
-                self.output.remaster = Some(Self::build_fullscreen_pipeline(
-                    device,
-                    "fn64 post-process remaster lighting pipeline",
-                    remaster_layout.expect("remaster layout"),
-                    remaster_shader.expect("remaster shader"),
-                    target_format,
-                ));
-            }
-            if need_crt && self.output.crt.is_none() {
-                self.output.crt = Some(Self::build_crt_pipeline(
-                    device,
-                    crt_layout.expect("crt layout"),
-                    crt_shader.expect("crt shader"),
-                    target_format,
-                ));
-            }
-            return;
-        }
-        let rebuild_alt = self
-            .alt_output
+    fn output_crt_pipeline(&self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
+        self.output_for(format)
+            .crt
             .as_ref()
-            .is_none_or(|alt| alt.format != target_format);
-        if rebuild_alt {
-            let present =
-                Self::build_present_pipeline(device, present_layout, present_shader, target_format);
-            let remaster = need_remaster.then(|| {
-                Self::build_fullscreen_pipeline(
-                    device,
-                    "fn64 post-process remaster lighting pipeline",
-                    remaster_layout.expect("remaster layout"),
-                    remaster_shader.expect("remaster shader"),
-                    target_format,
-                )
-            });
-            let crt = need_crt.then(|| {
-                Self::build_crt_pipeline(
-                    device,
-                    crt_layout.expect("crt layout"),
-                    crt_shader.expect("crt shader"),
-                    target_format,
-                )
-            });
-            self.alt_output = Some(OutputPipelines {
-                format: target_format,
-                present,
-                remaster,
-                crt,
-                hdr_overlay: None,
-            });
-        } else {
-            let alt = self.alt_output.as_mut().expect("alt output");
-            if need_remaster && alt.remaster.is_none() {
-                alt.remaster = Some(Self::build_fullscreen_pipeline(
-                    device,
-                    "fn64 post-process remaster lighting pipeline",
-                    remaster_layout.expect("remaster layout"),
-                    remaster_shader.expect("remaster shader"),
-                    target_format,
-                ));
-            }
-            if need_crt && alt.crt.is_none() {
-                alt.crt = Some(Self::build_crt_pipeline(
-                    device,
-                    crt_layout.expect("crt layout"),
-                    crt_shader.expect("crt shader"),
-                    target_format,
-                ));
-            }
-        }
+            .expect("output crt ensured")
     }
 
-    fn output_present_pipeline(&self, target_format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
-        if self.output.format == target_format {
-            &self.output.present
-        } else {
-            &self
-                .alt_output
-                .as_ref()
-                .expect("alt_output ensured")
-                .present
-        }
-    }
-
-    fn output_remaster_pipeline(&self, target_format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
-        if self.output.format == target_format {
-            self.output
-                .remaster
-                .as_ref()
-                .expect("output remaster ensured")
-        } else {
-            self.alt_output
-                .as_ref()
-                .expect("alt_output ensured")
-                .remaster
-                .as_ref()
-                .expect("alt remaster ensured")
-        }
-    }
-
-    fn output_crt_pipeline(&self, target_format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
-        if self.output.format == target_format {
-            self.output.crt.as_ref().expect("output crt ensured")
-        } else {
-            self.alt_output
-                .as_ref()
-                .expect("alt_output ensured")
-                .crt
-                .as_ref()
-                .expect("alt crt ensured")
-        }
+    fn output_hdr_overlay_pipeline(&self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
+        self.output_for(format)
+            .hdr_overlay
+            .as_ref()
+            .expect("output hdr_overlay ensured")
     }
 
     fn crop_pipeline(&mut self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
@@ -2487,6 +2419,22 @@ mod tests {
         POST_REMASTER_BLOOM_WGSL, POST_REMASTER_LIGHTING_WGSL, POST_VI_DEBLUR_WGSL,
         PRESENTATION_STATUS_REDUCE_1X_WGSL,
     };
+
+    #[test]
+    fn replay_cache_replaces_only_the_least_recently_used_entry() {
+        let mut cache = TwoSlot::new();
+        assert!(cache.is_empty());
+        let mut allocations = 0;
+        for width in [1280, 320, 1280, 320, 1920, 320, 1920] {
+            if !cache.select(|&key| key == width) {
+                allocations += 1;
+                cache.insert(width);
+            }
+            assert_eq!(cache.current, Some(width));
+        }
+        assert_eq!(allocations, 3);
+        assert!(!cache.select(|&key| key == 1280));
+    }
 
     #[test]
     fn all_post_process_and_1x_status_wgsl_validate_with_naga() {
@@ -2802,6 +2750,95 @@ mod gpu_tests {
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
             .expect("host graphics device");
         (device, queue, poll_timeout)
+    }
+
+    #[test]
+    fn replay_reuses_live_targets_and_auxiliary_pipelines_until_disabled() {
+        let (device, queue, timeout) = gpu_device();
+        let texture = |width, height, format| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let field = texture(320, 240, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let live = texture(1280, 720, wgpu::TextureFormat::Rgba16Float);
+        let replay = texture(320, 240, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let mut chain =
+            PostProcessChain::new(&device, &queue, &field, wgpu::TextureFormat::Rgb10a2Unorm);
+        let render = |chain: &mut PostProcessChain, target: &wgpu::Texture, config| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            chain.encode_for_format(
+                &mut encoder,
+                &target.create_view(&Default::default()),
+                target.format(),
+                PresentationViewport {
+                    x: 0,
+                    y: 0,
+                    width: target.width(),
+                    height: target.height(),
+                },
+                config,
+                if target.format() == live.format() {
+                    PostOutputEncoding::HdrScRgbLinear
+                } else {
+                    PostOutputEncoding::SdrSrgb
+                },
+            );
+            queue.submit([encoder.finish()]);
+        };
+        let config = PostProcessConfig {
+            crt: PresentationCrtMode::StudioMonitor,
+            remaster_lighting: RemasterLightingMode::Subtle,
+            ..PostProcessConfig::default()
+        };
+        // Count distinct GPU handles, keeping them alive so reuse of a freed ID cannot pass.
+        let mut crt = std::collections::HashSet::new();
+        let mut remaster = std::collections::HashSet::new();
+        let mut pipelines = std::collections::HashSet::new();
+        for _ in 0..4 {
+            for target in [&live, &replay] {
+                render(&mut chain, target, config);
+                crt.insert(chain.crt_target.current.as_ref().unwrap().view.clone());
+                let targets = chain.remaster_targets.current.as_ref().unwrap();
+                remaster.insert((
+                    targets.scene_view.clone(),
+                    targets.bloom_a_view.clone(),
+                    targets.bloom_b_view.clone(),
+                ));
+                pipelines.insert(chain.output_crt_pipeline(target.format()).clone());
+            }
+        }
+        assert_eq!((crt.len(), remaster.len(), pipelines.len()), (2, 2, 2));
+        render(
+            &mut chain,
+            &live,
+            PostProcessConfig {
+                crt: PresentationCrtMode::Off,
+                ..config
+            },
+        );
+        assert!(chain.crt_target.is_empty());
+        assert!(!chain.remaster_targets.is_empty());
+        render(&mut chain, &live, PostProcessConfig::default());
+        assert!(chain.remaster_targets.is_empty());
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(timeout),
+            })
+            .unwrap();
     }
 
     fn render_chain_rgba8(
@@ -4201,24 +4238,24 @@ mod gpu_tests {
         // Live toggle Off -> Subtle -> Off -> Subtle -> Off on the same chain.
         let off_1 = run_sdr(&mut chain, RemasterLightingMode::Off, PresentationCrtMode::Off);
         assert!(
-            chain.remaster_targets.is_none(),
+            chain.remaster_targets.is_empty(),
             "Off mode must not allocate remaster intermediate targets"
         );
         let subtle_1 = run_sdr(&mut chain, RemasterLightingMode::Subtle, PresentationCrtMode::Off);
         assert!(
-            chain.remaster_targets.is_some(),
+            !chain.remaster_targets.is_empty(),
             "Subtle mode allocates remaster intermediate targets"
         );
         let off_2 = run_sdr(&mut chain, RemasterLightingMode::Off, PresentationCrtMode::Off);
         assert!(
-            chain.remaster_targets.is_none(),
+            chain.remaster_targets.is_empty(),
             "toggling Subtle -> Off must immediately release remaster intermediate targets"
         );
         let subtle_2 = run_sdr(&mut chain, RemasterLightingMode::Subtle, PresentationCrtMode::Off);
-        assert!(chain.remaster_targets.is_some());
+        assert!(!chain.remaster_targets.is_empty());
         let off_3 = run_sdr(&mut chain, RemasterLightingMode::Off, PresentationCrtMode::Off);
         assert!(
-            chain.remaster_targets.is_none(),
+            chain.remaster_targets.is_empty(),
             "subsequent Subtle -> Off toggle must release remaster intermediate targets"
         );
         assert_eq!(off_1, src_rgba);
@@ -4241,14 +4278,14 @@ mod gpu_tests {
             RemasterLightingMode::Subtle,
             PresentationCrtMode::StudioMonitor,
         );
-        assert!(chain.remaster_targets.is_some());
+        assert!(!chain.remaster_targets.is_empty());
         let studio_only = run_sdr(
             &mut chain,
             RemasterLightingMode::Off,
             PresentationCrtMode::StudioMonitor,
         );
         assert!(
-            chain.remaster_targets.is_none(),
+            chain.remaster_targets.is_empty(),
             "disabling RemasterLighting while StudioMonitor CRT remains on must free remaster_targets"
         );
         assert_ne!(subtle_studio, studio_only);

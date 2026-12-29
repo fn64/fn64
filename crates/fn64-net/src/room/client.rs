@@ -8,18 +8,22 @@ use super::lobby::{
     unlist_public_room, upsert_public_room, PublicListingMeta, LOBBY_HEARTBEAT_INTERVAL,
 };
 use super::message::{
-    BootSave, Hex, MatchPlan, MemberId, MemberName, ROOM_PROTOCOL_VERSION, RomStatus, RoomMessage,
+    BootSave, ControlMessage, Hex, MatchPlan, MemberId, MemberName, RomStatus, RoomMessage,
+    ROOM_PROTOCOL_VERSION,
 };
 use super::runner::{RunnerEvent, RunnerPort, RunnerSpec};
-use super::service::{Output, RoomCommand, RoomService, RunnerExit};
+use super::service::{Output, RoomCommand, RoomService, RunnerExit, SendWindow};
 use super::view::{MatchPhase, RoomStatus, RoomView};
+use super::voice::{
+    NoopVoiceHost, RelayRateBudget, VoiceCommand, VoiceHost, VoiceMode, VoiceView,
+    RELAY_VOICE_SAFE_BUDGET_PER_SEC,
+};
 use crate::fingerprint::SIMULATION_PROTOCOL_VERSION;
 use fn64_relay_local::{
     LobbyUpsertPayload, NetplayTransport, RelayEvent, RemovalReason, RoomEntry, TransportError,
     WsRelayTransport,
 };
 use std::collections::VecDeque;
-use super::voice::{NoopVoiceHost, RelayRateBudget, VoiceCommand, VoiceHost, VoiceMode, VoiceView};
 use std::io;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +37,10 @@ const VOICE_WAKE: Duration = Duration::from_millis(5);
 const LOBBY_WAKE: Duration = Duration::from_millis(10);
 /// The relay cuts off members above 240 messages a second.
 const FRAME_INTERVAL: Duration = Duration::from_millis(5);
+/// Leave room for immediate key changes and match control even at maximum frame cadence.
+const FRAME_BUDGET_PER_SEC: usize = 200;
+const REPLIES_PER_SEC: usize = 24;
+const ROSTERS_PER_SEC: usize = 12;
 const VIEW_INTERVAL: Duration = Duration::from_millis(30);
 /// How long a runner may take to exit after its match ends.
 const STOP_GRACE: Duration = Duration::from_secs(3);
@@ -239,9 +247,9 @@ fn run(
             invite.e2ee_secret,
         ) {
             Ok((cipher, hello)) => {
-                if transport.send_to(Some(MemberId::HOST.0), &hello).is_err() {
+                if let Err(reason) = send_packet(&mut transport, Some(MemberId::HOST), &hello) {
                     return publish(RoomView {
-                        status: RoomStatus::Closed("Lost the connection to the relay.".to_owned()),
+                        status: RoomStatus::Closed(reason.to_owned()),
                         ..RoomView::default()
                     });
                 }
@@ -287,7 +295,9 @@ fn run(
         games,
         voice,
         voice_view,
-        rate_budget: RelayRateBudget::new(),
+        rate_budget: OutboundBudget::default(),
+        packet_logs: SendWindow::default(),
+        roster_due: false,
         runner: None,
         public_lobby,
         last_published_listed: false,
@@ -555,6 +565,47 @@ impl PublicLobbySync {
     }
 }
 
+#[derive(Default)]
+struct OutboundBudget {
+    voice: RelayRateBudget,
+    sent: SendWindow,
+    replies: SendWindow,
+    rosters: SendWindow,
+}
+
+impl OutboundBudget {
+    fn record_priority_send(&mut self, now: Instant) {
+        self.sent.record(now);
+        self.voice.record_priority_send(now);
+    }
+
+    fn try_admit_voice(&mut self, now: Instant) -> bool {
+        if !self.voice.try_admit_voice(now) {
+            return false;
+        }
+        self.sent.record(now);
+        true
+    }
+
+    fn try_admit_reply(&mut self, now: Instant) -> bool {
+        if self.sent.count(now) >= RELAY_VOICE_SAFE_BUDGET_PER_SEC
+            || !self.replies.try_admit(now, REPLIES_PER_SEC)
+        {
+            return false;
+        }
+        self.record_priority_send(now);
+        true
+    }
+
+    fn can_send_frame(&mut self, now: Instant, copies: usize) -> bool {
+        self.sent.count(now) + copies <= FRAME_BUDGET_PER_SEC
+    }
+
+    fn can_send_roster(&mut self, now: Instant) -> bool {
+        self.sent.count(now) < FRAME_BUDGET_PER_SEC && self.rosters.count(now) < ROSTERS_PER_SEC
+    }
+}
+
 struct Supervisor {
     transport: WsRelayTransport,
     cipher: RoomCipher,
@@ -564,7 +615,9 @@ struct Supervisor {
     games: Box<dyn GameHost>,
     voice: Box<dyn VoiceHost>,
     voice_view: VoiceView,
-    rate_budget: RelayRateBudget,
+    rate_budget: OutboundBudget,
+    packet_logs: SendWindow,
+    roster_due: bool,
     runner: Option<Runner>,
     public_lobby: Option<PublicLobbySync>,
     last_published_listed: bool,
@@ -576,6 +629,33 @@ struct Supervisor {
 
 fn accepts_voice(service: &RoomService, from: MemberId) -> bool {
     service.roster().member(from).is_some_and(|member| !member.chat_muted)
+}
+
+fn removal_message(reason: RemovalReason) -> &'static str {
+    match reason {
+        RemovalReason::KickedByHost => "You were kicked by the host (kicked_by_host).",
+        RemovalReason::BannedFromRoom => "You were banned from this room (banned_from_room).",
+    }
+}
+
+fn send_packet(
+    transport: &mut WsRelayTransport,
+    to: Option<MemberId>,
+    bytes: &[u8],
+) -> Result<(), &'static str> {
+    let sent = transport.send_to(to.map(|id| id.0), bytes);
+    if transport.is_closed() {
+        // The reader can queue Removed and close between the supervisor's
+        // last poll and this send. Preserve the reason before ending the room.
+        while let Ok(Some(event)) = transport.try_event() {
+            if let RelayEvent::Removed(reason) = event {
+                return Err(removal_message(reason));
+            }
+        }
+    } else if sent.is_ok() {
+        return Ok(());
+    }
+    Err("Lost the connection to the relay.")
 }
 
 impl Supervisor {
@@ -621,11 +701,31 @@ impl Supervisor {
         if self.service.tick(now) {
             self.mark_changed(now);
         }
-        if now >= self.next_frame {
-            self.service.flush_match_frame();
-        }
-        // Flush lockstep/control outputs strictly before best-effort voice.
         self.perform_outputs(now);
+        if let Some((from, result)) = self.cipher.poll_pending_hello(now) {
+            match result {
+                Ok(packets) => self.send_handshakes(packets, now),
+                Err(error) => self.log_packet_error(from, error, now),
+            }
+        }
+        if self.roster_due && self.rate_budget.can_send_roster(now) {
+            self.transmit(
+                None,
+                &RoomMessage::Control(ControlMessage::Roster {
+                    roster: self.service.roster().clone(),
+                }),
+                now,
+            );
+        }
+        // Leave unsent inputs in lockstep until there is room for every copy.
+        if now >= self.next_frame
+            && self
+                .rate_budget
+                .can_send_frame(now, self.service.match_frame_copies())
+        {
+            self.service.flush_match_frame();
+            self.perform_outputs(now);
+        }
         self.sync_public_lobby(now);
         self.pump_voice(now);
         if self.view_due.is_some_and(|due| now >= due) {
@@ -744,14 +844,7 @@ impl Supervisor {
                     }
                     self.service.peer_left(MemberId(id), now);
                 }
-                RelayEvent::Removed(RemovalReason::KickedByHost) => {
-                    self.service
-                        .close("You were kicked by the host (kicked_by_host).");
-                }
-                RelayEvent::Removed(RemovalReason::BannedFromRoom) => {
-                    self.service
-                        .close("You were banned from this room (banned_from_room).");
-                }
+                RelayEvent::Removed(reason) => self.service.close(removal_message(reason)),
                 RelayEvent::Data { from, payload } => {
                     if !self.handle_cipher_payload(MemberId(from), &payload, now) {
                         continue;
@@ -766,15 +859,8 @@ impl Supervisor {
     fn handle_cipher_payload(&mut self, from: MemberId, payload: &[u8], now: Instant) -> bool {
         match self.cipher.receive(from, payload, now) {
             Ok(CryptoEvent::SendHandshakes(packets)) => {
-                for (to, bytes) in packets {
-                    if self.transport.send_to(Some(to.0), &bytes).is_err()
-                        || self.transport.is_closed()
-                    {
-                        self.service.close("Lost the connection to the relay.");
-                        return true;
-                    }
-                }
-                false
+                self.send_handshakes(packets, now);
+                self.service.is_closed()
             }
             Ok(CryptoEvent::KeyEstablished) => {
                 self.flush_pending_outbound(now);
@@ -808,7 +894,7 @@ impl Supervisor {
                     !is_frame
                 }
                 Err(error) => {
-                    eprintln!("[fn64-net] ignoring member {}: {error}", from.0);
+                    self.log_packet_error(from, error, now);
                     false
                 }
             },
@@ -820,12 +906,15 @@ impl Supervisor {
                 false
             }
             Err(error) => {
-                eprintln!(
-                    "[fn64-net] ignoring encrypted packet from member {}: {error}",
-                    from.0
-                );
+                self.log_packet_error(from, error, now);
                 false
             }
+        }
+    }
+
+    fn log_packet_error(&mut self, from: MemberId, error: impl std::fmt::Display, now: Instant) {
+        if self.packet_logs.try_admit(now, 1) {
+            eprintln!("[fn64-net] ignoring packet from member {}: {error}", from.0);
         }
     }
 
@@ -951,22 +1040,26 @@ impl Supervisor {
             }
             Output::Announce(message) => self.transmit(None, &RoomMessage::Control(message), now),
             Output::KickPeer { member } => {
+                self.rate_budget.record_priority_send(now);
                 if self.transport.kick_peer(member.0).is_err() || self.transport.is_closed() {
                     self.service.close("Lost the connection to the relay.");
                     return;
                 }
                 self.voice.peer_left(member);
-                self.cipher.drop_peer(member);
-                self.rotate_after_departure(now);
+                if self.cipher.drop_peer(member) {
+                    self.rotate_after_departure(now);
+                }
             }
             Output::BanPeer { member } => {
+                self.rate_budget.record_priority_send(now);
                 if self.transport.ban_peer(member.0).is_err() || self.transport.is_closed() {
                     self.service.close("Lost the connection to the relay.");
                     return;
                 }
                 self.voice.peer_left(member);
-                self.cipher.drop_peer(member);
-                self.rotate_after_departure(now);
+                if self.cipher.drop_peer(member) {
+                    self.rotate_after_departure(now);
+                }
             }
             Output::ReadSaves => self.propose(now),
             Output::LaunchRunner { plan, saves } => {
@@ -993,17 +1086,43 @@ impl Supervisor {
 
     fn rotate_after_departure(&mut self, now: Instant) {
         if let Ok(rekeys) = self.cipher.rotate_room_key(now) {
-            for (to, bytes) in rekeys {
-                if self.transport.send_to(Some(to.0), &bytes).is_err() || self.transport.is_closed()
-                {
-                    self.service.close("Lost the connection to the relay.");
-                    return;
-                }
+            self.send_handshakes(rekeys, now);
+        }
+    }
+
+    fn send_handshakes(&mut self, packets: Vec<(MemberId, Vec<u8>)>, now: Instant) {
+        for (to, bytes) in packets {
+            self.rate_budget.record_priority_send(now);
+            if let Err(reason) = send_packet(&mut self.transport, Some(to), &bytes) {
+                self.service.close(reason);
+                return;
             }
         }
     }
 
     fn transmit(&mut self, to: Option<MemberId>, message: &RoomMessage, now: Instant) {
+        match message {
+            RoomMessage::Control(
+                ControlMessage::Ping { .. }
+                | ControlMessage::Pong { .. }
+                | ControlMessage::LinkReport { .. }
+                | ControlMessage::WrongVersion { .. },
+            ) => {
+                if self.cipher.is_established() && self.rate_budget.try_admit_reply(now) {
+                    self.send_encrypted(to, &message.encode(), now);
+                }
+                return;
+            }
+            RoomMessage::Control(ControlMessage::Roster { .. }) => {
+                // Repeated name/seat changes need only the latest authoritative snapshot.
+                self.roster_due = !self.rate_budget.can_send_roster(now);
+                if self.roster_due {
+                    return;
+                }
+                self.rate_budget.rosters.record(now);
+            }
+            _ => {}
+        }
         let plain = message.encode();
         self.transmit_bytes(to, &plain, now);
     }
@@ -1024,9 +1143,8 @@ impl Supervisor {
             self.service.close("Room encryption failed.");
             return;
         };
-        let sent = self.transport.send_to(to.map(|id| id.0), &sealed);
-        if sent.is_err() || self.transport.is_closed() {
-            self.service.close("Lost the connection to the relay.");
+        if let Err(reason) = send_packet(&mut self.transport, to, &sealed) {
+            self.service.close(reason);
         }
     }
 
@@ -1100,6 +1218,59 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for room status; last={:?}", view.status);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn send_after_reader_closes_preserves_queued_removal() {
+        let relay = LocalRelayServer::bind("127.0.0.1:0".parse().unwrap(), RelayConfig::default())
+            .unwrap();
+        let url = relay.ws_base_url();
+        let mut host =
+            WsRelayTransport::connect(&url, RoomEntry::Create { private: false }).unwrap();
+        let mut guest = WsRelayTransport::connect(
+            &url,
+            RoomEntry::Join {
+                code: &host.credentials().unwrap().code,
+                join_key: None,
+            },
+        )
+        .unwrap();
+        host.kick_peer(guest.local_peer_id()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !guest.is_closed() {
+            assert!(Instant::now() < deadline, "relay reader did not finish");
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            send_packet(&mut guest, None, b"pending"),
+            Err("You were kicked by the host (kicked_by_host).")
+        );
+    }
+
+    #[test]
+    fn control_replies_share_the_voice_and_frame_budget() {
+        let mut budget = OutboundBudget::default();
+        let now = Instant::now();
+        for _ in 0..140 {
+            budget.record_priority_send(now);
+        }
+        for _ in 0..49 {
+            assert!(budget.try_admit_voice(now));
+        }
+        assert!(budget.try_admit_reply(now));
+        assert!(!budget.try_admit_voice(now));
+        assert!((0..250).all(|_| !budget.try_admit_reply(now)));
+        assert_eq!(budget.sent.count(now), 190);
+        for _ in 0..8 {
+            budget.record_priority_send(now);
+        }
+        assert!(budget.can_send_frame(now, 2));
+        assert!(!budget.can_send_frame(now, 3));
+        let next = now + Duration::from_secs(1);
+        assert!(budget.can_send_frame(next, 3));
+        let admitted = (0..250).filter(|_| budget.try_admit_reply(next)).count();
+        assert_eq!(admitted, 24);
+        assert!(budget.try_admit_voice(next));
     }
 
     #[test]

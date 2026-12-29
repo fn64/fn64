@@ -620,6 +620,11 @@ lowest free seat. Guests ask for changes; only the host's roster and match messa
 and the relay stamps every message with its real sender. If the host's app leaves, the room closes.
 Seats are fixed from the proposal of a match to its end.
 
+The guest queues `Hello` before its first latency probe. The host kicks a peer that has no
+roster entry 10 seconds after `PeerJoined`, even if it completed `KeyHello` or sent other traffic.
+Only roster members can contribute chat or receive `Pong` replies. Each link allows four replies
+in a sliding second, enough for the three initial latency samples at 200 ms intervals.
+
 Room protocol version is `ROOM_PROTOCOL_VERSION = 3`. Hosts also enforce room moderation:
 
 - **Mute chat and voice (`RoomCommand::SetPeerChatMuted`):** Host toggles `MemberView.chat_muted` (also
@@ -665,11 +670,19 @@ end-to-end with **ChaCha20-Poly1305 AEAD** inside an `FN6E\x01` envelope before 
   `room_code`, `sender_id`, `join_binding`, `epoch`, and `counter`. Plaintext `FN6R\x01` frames,
   unlisted senders, tampered bytes, spoofed sender IDs, duplicate `KeyHello` handshakes for a live
   peer, and replayed counters are rejected fail-closed.
-- The host rotates to `epoch + 1` with a fresh 256-bit `room_key` on every peer join and every
-  departure/kick/ban (`PeerLeft`, `KickPeer`, `BanPeer`), preventing `(key, nonce)` reuse even if a
+- The host admits a burst of four key handshakes, then recovers one admission every 500 ms.
+  It queues one validated request per waiting peer and cancels it on departure. The host rotates
+  to `epoch + 1` with a fresh 256-bit `room_key` on each admission and every departure, kick or ban
+  of a peer with a key. This prevents `(key, nonce)` reuse even if a
   relay reassigns a departed peer ID. Dropping or evicting a peer strips it immediately from both
   `current` and `previous` epoch `allowed_senders` (blocking old-epoch injection after eviction),
-  and the `previous` epoch expires automatically after `PREVIOUS_EPOCH_GRACE` (`5 s`).
+  and each of up to 32 previous epochs expires independently after `PREVIOUS_EPOCH_GRACE` (`5 s`).
+
+The supervisor admits at most 24 latency and version messages per second and stops admitting
+them at 190 total sends in a sliding second. It coalesces roster updates above 12 per second
+and waits for room for every copy of a match frame before draining its inputs. The 200-message
+threshold for frames and rosters leaves space below the relay's 240-message limit for immediate
+key changes and match control. Packet decode errors produce at most one diagnostic per room per second.
 
 **No message carries a ROM, a patch, generated code or an asset.** A room names its game by SHA-256,
 header game code and title. Each app looks for that game in its own library and reports one of: has
@@ -797,7 +810,9 @@ mirrored by `fn64-relay-local`):
 The lobby and the in-game **Tab** drawer provide mute, deafen, push-to-talk, open mic,
 and per-peer audio controls. In the lobby or the quick drawer’s Online Room view, focus
 PTT and hold the controller’s confirm button to talk. Releasing the button or moving focus
-off PTT stops transmission in push-to-talk mode. The supervisor drops voice until the room key is established
+off PTT stops transmission in push-to-talk mode. Opening Settings or losing window focus releases
+Talk over the room link immediately, even when the drawer cannot draw another frame.
+The supervisor drops voice until the room key is established
 and passes voice frames to the mixer only for authenticated roster members who are not host-muted.
 Dropping a host-muted frame clears that sender's jitter buffer while preserving local mute and
 volume. The next accepted frame starts a fresh sequence even after a gap of 32,768 frames or more.

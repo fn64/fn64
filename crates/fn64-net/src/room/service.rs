@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 
 const CHAT_HISTORY: usize = 100;
 const PING_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_PONGS_PER_SECOND: usize = 4;
+const HELLO_GRACE: Duration = Duration::from_secs(10);
 /// Faster lobby cadence until every link has enough samples for a median to
 /// filter out a single cold-connection or transient jitter spike.
 const WARMUP_PING_INTERVAL: Duration = Duration::from_millis(200);
@@ -127,9 +129,39 @@ struct ActiveMatch {
 }
 
 #[derive(Default)]
+pub(super) struct SendWindow(VecDeque<Instant>);
+
+impl SendWindow {
+    pub(super) fn count(&mut self, now: Instant) -> usize {
+        while self
+            .0
+            .front()
+            .is_some_and(|&at| now.duration_since(at) >= Duration::from_secs(1))
+        {
+            self.0.pop_front();
+        }
+        self.0.len()
+    }
+
+    pub(super) fn record(&mut self, now: Instant) {
+        self.count(now);
+        self.0.push_back(now);
+    }
+
+    pub(super) fn try_admit(&mut self, now: Instant, limit: usize) -> bool {
+        if self.count(now) >= limit {
+            return false;
+        }
+        self.0.push_back(now);
+        true
+    }
+}
+
 struct Link {
+    joined_at: Instant,
+    last_heard: Instant,
     recent_ms: VecDeque<u32>,
-    last_heard: Option<Instant>,
+    pongs: SendWindow,
 }
 
 impl Link {
@@ -322,11 +354,12 @@ impl RoomService {
     // --- Membership -------------------------------------------------------
 
     pub fn peer_joined(&mut self, id: MemberId, now: Instant) {
-        let link = Link {
-            last_heard: Some(now),
-            ..Link::default()
-        };
-        self.peers.insert(id, link);
+        self.peers.entry(id).or_insert_with(|| Link {
+            joined_at: now,
+            last_heard: now,
+            recent_ms: VecDeque::new(),
+            pongs: SendWindow::default(),
+        });
         if self.active.is_none() {
             self.next_ping = self.next_ping.min(now + WARMUP_PING_INTERVAL);
         }
@@ -339,10 +372,11 @@ impl RoomService {
             self.close("The host left the room.");
             return;
         }
-        if self.roster.member(id).is_some() {
-            let name = self.name_of(id);
-            self.note(format!("{name} left."));
+        if self.roster.member(id).is_none() {
+            return;
         }
+        let name = self.name_of(id);
+        self.note(format!("{name} left."));
         if self.is_host() {
             self.member_gone(id, GoneReason::LeftRoom, now);
             self.roster.members.retain(|member| member.id != id);
@@ -844,7 +878,7 @@ impl RoomService {
             return;
         }
         if let Some(link) = self.peers.get_mut(&from) {
-            link.last_heard = Some(now);
+            link.last_heard = now;
         }
         match message {
             RoomMessage::Frame { id, frame } => {
@@ -871,12 +905,10 @@ impl RoomService {
         };
         match message {
             ControlMessage::Chat { text } => {
-                // Drop chat frames from host-muted peers fail-closed even if the
-                // remote client ignored its local muted flag.
                 if self
                     .roster
                     .member(from)
-                    .is_some_and(|member| member.chat_muted)
+                    .is_none_or(|member| member.chat_muted)
                 {
                     return;
                 }
@@ -884,9 +916,19 @@ impl RoomService {
                 self.push_chat(Some(author), text.into());
             }
             ControlMessage::Ping { sent_ms } => {
-                self.send(from, ControlMessage::Pong { sent_ms });
+                if self.roster.member(from).is_some()
+                    && self
+                        .peers
+                        .get_mut(&from)
+                        .is_some_and(|link| link.pongs.try_admit(now, MAX_PONGS_PER_SECOND))
+                {
+                    self.send(from, ControlMessage::Pong { sent_ms });
+                }
             }
             ControlMessage::Pong { sent_ms } => {
+                if self.roster.member(from).is_none() {
+                    return;
+                }
                 let rtt = self.clock_ms(now).saturating_sub(sent_ms);
                 let mut settled_link = false;
                 if let Some(link) = self.peers.get_mut(&from) {
@@ -1047,7 +1089,9 @@ impl RoomService {
             }
             ControlMessage::SeatFreeze { id, member } if self.in_match(id) => {
                 let active = self.active.as_mut().expect("in this match");
-                active.playing.remove(&member);
+                if !active.playing.remove(&member) {
+                    return;
+                }
                 active.stall_since.remove(&member);
                 if let Some(lockstep) = active.lockstep.as_mut().filter(|_| member != self.me) {
                     let (held, next) = lockstep.freeze(member);
@@ -1093,15 +1137,32 @@ impl RoomService {
     }
 
     /// Advance timers, lockstep stall attribution, and host timeouts.
-    /// Returns `true` when view-visible stall state changed.
+    /// Returns `true` when a timer changed the view.
     pub fn tick(&mut self, now: Instant) -> bool {
         self.last_tick = now;
         if self.is_closed() {
             return false;
         }
-        let stall_changed = self.update_stall_tracking(now);
+        let mut changed = self.update_stall_tracking(now);
+        if self.is_host() {
+            // Encrypted traffic updates last_heard but cannot extend the Hello deadline.
+            let expired: Vec<_> = self
+                .peers
+                .iter()
+                .filter_map(|(&id, link)| {
+                    (id != MemberId::HOST
+                        && now.duration_since(link.joined_at) >= HELLO_GRACE
+                        && self.roster.member(id).is_none())
+                    .then_some(id)
+                })
+                .collect();
+            for id in expired {
+                self.moderate_remove(id, false, now);
+                changed = true;
+            }
+        }
         if now < self.next_ping {
-            return stall_changed;
+            return changed;
         }
         let warming = self.active.is_none()
             && self
@@ -1120,7 +1181,7 @@ impl RoomService {
         if self.is_host() {
             self.expire_members(now);
         }
-        stall_changed
+        changed
     }
 
     fn update_stall_tracking(&mut self, now: Instant) -> bool {
@@ -1199,8 +1260,7 @@ impl RoomService {
         let silent = |id: &MemberId| {
             self.peers
                 .get(id)
-                .and_then(|link| link.last_heard)
-                .is_some_and(|heard| now.saturating_duration_since(heard) >= SILENCE_LIMIT)
+                .is_some_and(|link| now.duration_since(link.last_heard) >= SILENCE_LIMIT)
         };
         let unready = |id: &MemberId| {
             !active.started

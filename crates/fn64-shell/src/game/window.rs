@@ -3536,12 +3536,12 @@ impl WindowApp {
             let recording_active = self.recording.strong_count() != 0;
             #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
             let recording_active = false;
-            let held = self.window_focused && self.gamepads.is_pressed(gilrs::Button::South);
+            let held = self.gamepads.is_pressed(gilrs::Button::South);
             let mut nav_changed = self
                 .presenter
                 .as_mut()
                 .and_then(Presenter::dock_mut)
-                .is_some_and(|dock| dock.sync_gamepad_ptt(held));
+                .is_some_and(|dock| dock.sync_gamepad_ptt(held, self.window_focused));
             let mut nav_events = self
                 .gamepads
                 .poll_ui_nav(Instant::now(), was_overlay_open || was_quick_open);

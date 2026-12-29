@@ -5,9 +5,9 @@
 //! crossing the relay.
 //!
 //! ## Security model
-//! - **Private invite rooms (with `#key=` / `e2ee_secret`):** the host generates
+//! - **Private invite rooms (with `psk=` / `e2ee_secret`):** the host generates
 //!   a 256-bit client-side pre-shared key carried only in the invite link's
-//!   `#key=<64-hex>` fragment (never transmitted to the relay) and mixes it into
+//!   `psk=<64-hex>` fragment (never transmitted to the relay) and mixes it into
 //!   the HKDF-SHA256 pairwise key derivation alongside the ephemeral X25519
 //!   shared secret. This authenticates the handshake against an active relay
 //!   MITM (true ciphertext-blind E2EE).
@@ -25,13 +25,13 @@
 //!   are derived via HKDF-SHA256 over `(room_key, room_code, epoch, sender_id,
 //!   join_binding)` and NEVER built on demand for unlisted senders.
 //! - The host rotates to `epoch + 1` with a fresh 256-bit `room_key` on every
-//!   peer join (`KeyHello`) and every departure/kick/ban (`PeerLeft`, `KickPeer`,
-//!   `BanPeer`). Even if a malicious relay immediately reassigns a departed
+//!   admitted `KeyHello` and when a peer with a key leaves or is removed.
+//!   Even if a malicious relay immediately reassigns a departed
 //!   `peer_id`, both the fresh epoch/room key and the distinct per-join binding
 //!   guarantee a ChaCha20-Poly1305 `(key, nonce)` pair can never repeat.
 //! - Removing a peer strips it from BOTH `current` and `previous` epoch
 //!   `allowed_senders` immediately so evicted peers cannot inject old-epoch
-//!   frames. The `previous` epoch expires automatically after
+//!   frames. Each retained epoch expires automatically after
 //!   [`PREVIOUS_EPOCH_GRACE`] (`5 s`).
 //! - Duplicate `KeyHello` frames for an already-established `peer_id` are
 //!   rejected fail-closed.
@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 pub const ENVELOPE_MAGIC: [u8; 5] = *b"FN6E\x01";
 
 /// Maximum grace window during which surviving peers' in-flight frames from the
-/// immediately preceding epoch remain decryptable after a key rotation.
+/// preceding epochs remain decryptable after a key rotation.
 pub const PREVIOUS_EPOCH_GRACE: Duration = Duration::from_secs(5);
 
 const KIND_KEY_HELLO: u8 = 0x01;
@@ -66,6 +66,9 @@ const BINDING_LEN: usize = 32;
 const HANDSHAKE_NONCE_LEN: usize = 16;
 const MAX_ROOM_MEMBERS: usize = 16;
 const MAX_FUTURE_EPOCH_AHEAD: u32 = 4;
+const MAX_PREVIOUS_EPOCHS: usize = 32;
+const JOIN_BURST: u32 = 4;
+const JOIN_SPACING: Duration = Duration::from_millis(500);
 
 struct Raw32;
 impl KeyType for Raw32 {
@@ -192,10 +195,38 @@ struct GuestHandshake {
     client_nonce: [u8; HANDSHAKE_NONCE_LEN],
 }
 
+type HandshakePackets = Vec<(MemberId, Vec<u8>)>;
+
+struct KeyHello {
+    from: MemberId,
+    protocol: u16,
+    client_pubkey: [u8; PUBKEY_LEN],
+    client_nonce: [u8; HANDSHAKE_NONCE_LEN],
+}
+
+#[derive(Default)]
+struct JoinQueue {
+    pending: VecDeque<KeyHello>,
+    // Time at which the bucket will be full again, one token per JOIN_SPACING.
+    full_at: Option<Instant>,
+}
+
+impl JoinQueue {
+    fn admit(&mut self, now: Instant) -> bool {
+        let full_at = self.full_at.unwrap_or(now).max(now) + JOIN_SPACING;
+        if full_at > now + JOIN_SPACING * JOIN_BURST {
+            return false;
+        }
+        self.full_at = Some(full_at);
+        true
+    }
+}
+
 enum Role {
     Host {
         /// Pairwise keys established with each live guest, for key rotation.
         pairwise: BTreeMap<MemberId, PairwiseLink>,
+        joins: JoinQueue,
     },
     Guest {
         pending: Option<GuestHandshake>,
@@ -235,6 +266,7 @@ impl RoomCipher {
             e2ee_secret,
             role: Role::Host {
                 pairwise: BTreeMap::new(),
+                joins: JoinQueue::default(),
             },
             current: Some(EpochKeys::new(1, room_key, allowed)),
             previous: VecDeque::new(),
@@ -300,13 +332,13 @@ impl RoomCipher {
 
     fn push_previous(&mut self, keys: EpochKeys, now: Instant) {
         self.expire_previous(now);
+        if self.previous.len() == MAX_PREVIOUS_EPOCHS {
+            self.previous.pop_front();
+        }
         self.previous.push_back(PreviousEpoch {
             keys,
             expires_at: now + PREVIOUS_EPOCH_GRACE,
         });
-        while self.previous.len() > MAX_FUTURE_EPOCH_AHEAD as usize {
-            self.previous.pop_front();
-        }
     }
 
     /// Remove a departed/kicked/banned peer's pairwise key and exclude it
@@ -314,7 +346,8 @@ impl RoomCipher {
     /// Returns `true` if the peer had an active key or authorization entry.
     pub fn drop_peer(&mut self, peer: MemberId) -> bool {
         let mut removed = false;
-        if let Role::Host { pairwise } = &mut self.role {
+        if let Role::Host { pairwise, joins } = &mut self.role {
+            joins.pending.retain(|hello| hello.from != peer);
             removed |= pairwise.remove(&peer).is_some();
         }
         if let Some(cur) = &mut self.current {
@@ -335,7 +368,7 @@ impl RoomCipher {
         now: Instant,
     ) -> Result<Vec<(MemberId, Vec<u8>)>, CryptoError> {
         self.expire_previous(now);
-        let Role::Host { pairwise } = &mut self.role else {
+        let Role::Host { pairwise, .. } = &mut self.role else {
             return Err(CryptoError::UnexpectedHandshake(self.me));
         };
         let prev = self.current.take().ok_or(CryptoError::NotEstablished)?;
@@ -386,6 +419,7 @@ impl RoomCipher {
     }
 
     /// Process an incoming binary payload from `from` over the relay.
+    /// An empty `SendHandshakes` defers a join until [`Self::poll_pending_hello`].
     /// Rejects plaintext (`FN6R\x01`), unauthorized/evicted senders, tampered
     /// ciphertexts, wrong-sender frames, wrong-room frames, expired epochs, and
     /// replayed counters fail-closed.
@@ -417,7 +451,7 @@ impl RoomCipher {
         body: &[u8],
         now: Instant,
     ) -> Result<CryptoEvent, CryptoError> {
-        let Role::Host { pairwise } = &mut self.role else {
+        let Role::Host { pairwise, joins } = &mut self.role else {
             return Err(CryptoError::UnexpectedHandshake(from));
         };
         if from == MemberId::HOST {
@@ -425,15 +459,54 @@ impl RoomCipher {
         }
         // Reject duplicate KeyHello for an already-established peer so a
         // replayed or spoofed handshake can never overwrite a live pairwise key.
-        if pairwise.contains_key(&from) {
+        if pairwise.contains_key(&from) || joins.pending.iter().any(|hello| hello.from == from) {
             return Err(CryptoError::DuplicateHandshake(from));
         }
-        let (protocol, client_pubkey, client_nonce) = decode_key_hello(body)?;
+        let hello = decode_key_hello(from, body)?;
+        if !joins.pending.is_empty() || !joins.admit(now) {
+            if joins.pending.len() >= MAX_ROOM_MEMBERS {
+                return Err(CryptoError::MalformedHandshake);
+            }
+            // The guest sends KeyHello only once. Keep one validated request per live peer.
+            joins.pending.push_back(hello);
+            return Ok(CryptoEvent::SendHandshakes(Vec::new()));
+        }
+        self.grant_hello(hello, now)
+            .map(CryptoEvent::SendHandshakes)
+    }
+
+    /// Hosts poll after processing departures and moderation each tick. Returns
+    /// the joining peer and the grant/rekey packets to send, or its error.
+    pub fn poll_pending_hello(
+        &mut self,
+        now: Instant,
+    ) -> Option<(MemberId, Result<HandshakePackets, CryptoError>)> {
+        let Role::Host { joins, .. } = &mut self.role else {
+            return None;
+        };
+        if joins.pending.is_empty() || !joins.admit(now) {
+            return None;
+        }
+        let hello = joins.pending.pop_front()?;
+        Some((hello.from, self.grant_hello(hello, now)))
+    }
+
+    fn grant_hello(
+        &mut self,
+        hello: KeyHello,
+        now: Instant,
+    ) -> Result<HandshakePackets, CryptoError> {
+        let KeyHello {
+            from,
+            protocol,
+            client_pubkey,
+            client_nonce,
+        } = hello;
+        let Role::Host { pairwise, .. } = &mut self.role else {
+            return Err(CryptoError::UnexpectedHandshake(from));
+        };
         if protocol != ROOM_PROTOCOL_VERSION {
-            return Ok(CryptoEvent::SendHandshakes(vec![(
-                from,
-                encode_version_mismatch(ROOM_PROTOCOL_VERSION),
-            )]));
+            return Ok(vec![(from, encode_version_mismatch(ROOM_PROTOCOL_VERSION))]);
         }
 
         let cur_members = self
@@ -538,7 +611,7 @@ impl RoomCipher {
         self.current = Some(EpochKeys::new(next_epoch, next_room_key, next_allowed));
         self.outbound_counter = 0;
 
-        Ok(CryptoEvent::SendHandshakes(packets))
+        Ok(packets)
     }
 
     fn on_key_grant(&mut self, from: MemberId, body: &[u8]) -> Result<CryptoEvent, CryptoError> {
@@ -1072,16 +1145,19 @@ fn encode_key_hello(
     out
 }
 
-fn decode_key_hello(
-    body: &[u8],
-) -> Result<(u16, [u8; PUBKEY_LEN], [u8; HANDSHAKE_NONCE_LEN]), CryptoError> {
+fn decode_key_hello(from: MemberId, body: &[u8]) -> Result<KeyHello, CryptoError> {
     if body.len() != 2 + PUBKEY_LEN + HANDSHAKE_NONCE_LEN {
         return Err(CryptoError::MalformedHandshake);
     }
     let protocol = u16::from_le_bytes(body[0..2].try_into().unwrap());
-    let pubkey = body[2..34].try_into().unwrap();
-    let nonce = body[34..50].try_into().unwrap();
-    Ok((protocol, pubkey, nonce))
+    let client_pubkey = body[2..34].try_into().unwrap();
+    let client_nonce = body[34..50].try_into().unwrap();
+    Ok(KeyHello {
+        from,
+        protocol,
+        client_pubkey,
+        client_nonce,
+    })
 }
 
 fn encode_key_grant(
@@ -1326,6 +1402,91 @@ mod tests {
             );
             assert!(!mitm_relay_as_guest.is_established());
         }
+    }
+
+    #[test]
+    fn in_flight_match_frame_survives_eight_rotations_only_until_its_deadline() {
+        use crate::room::{Hex, MatchFrame};
+
+        let now = Instant::now();
+        let (mut host, mut guest) = pair("ABC234", None, None, now);
+        let epoch = host.current_epoch().unwrap();
+        let frame = RoomMessage::Frame {
+            id: Hex([7; 16]),
+            frame: MatchFrame {
+                inputs: vec![(1, vec![fn64_runtime::ContInput::default()])],
+                digests: Vec::new(),
+            },
+        }
+        .encode();
+        let first = guest.seal(&frame, now).unwrap();
+        let late = guest.seal(&frame, now).unwrap();
+        for _ in 0..8 {
+            let packets = host.rotate_room_key(now).unwrap();
+            guest.receive(MemberId::HOST, &packets[0].1, now).unwrap();
+        }
+        let expires = now + PREVIOUS_EPOCH_GRACE;
+        assert_eq!(
+            host.receive(MemberId(1), &first, expires - Duration::from_millis(1)),
+            Ok(CryptoEvent::Plaintext(frame))
+        );
+        assert_eq!(
+            host.receive(MemberId(1), &late, expires),
+            Err(CryptoError::UnknownEpoch(epoch))
+        );
+        assert!(host.previous.is_empty());
+        for _ in 0..40 {
+            host.rotate_room_key(expires).unwrap();
+        }
+        assert_eq!(host.previous.len(), 32);
+    }
+
+    #[test]
+    fn host_spaces_repeated_key_hellos_after_the_initial_burst() {
+        let now = Instant::now();
+        let mut host = RoomCipher::new_host("ABC234".into(), None, None).unwrap();
+        for id in 1..=4 {
+            let peer = MemberId(id);
+            let (_, hello) = RoomCipher::new_guest(peer, "ABC234".into(), None, None).unwrap();
+            let CryptoEvent::SendHandshakes(packets) = host.receive(peer, &hello, now).unwrap()
+            else {
+                panic!("expected handshake");
+            };
+            assert_eq!(packets.len(), 1);
+            assert!(host.drop_peer(peer));
+            host.rotate_room_key(now).unwrap();
+        }
+        let enqueue = |host: &mut RoomCipher, peer| {
+            let (guest, hello) = RoomCipher::new_guest(peer, "ABC234".into(), None, None).unwrap();
+            assert_eq!(
+                host.receive(peer, &hello, now),
+                Ok(CryptoEvent::SendHandshakes(Vec::new()))
+            );
+            assert_eq!(
+                host.receive(peer, &hello, now),
+                Err(CryptoError::DuplicateHandshake(peer))
+            );
+            guest
+        };
+        let mut fifth = enqueue(&mut host, MemberId(5));
+        let _sixth = enqueue(&mut host, MemberId(6));
+        assert!(host
+            .poll_pending_hello(now + Duration::from_millis(499))
+            .is_none());
+        assert_eq!(host.current_epoch(), Some(9));
+        let ready = now + Duration::from_millis(500);
+        let (peer, packets) = host.poll_pending_hello(ready).unwrap();
+        assert_eq!(peer, MemberId(5));
+        assert_eq!(
+            fifth.receive(MemberId::HOST, &packets.unwrap()[0].1, ready),
+            Ok(CryptoEvent::KeyEstablished)
+        );
+        assert!(host.poll_pending_hello(ready).is_none());
+        assert!(!host.drop_peer(MemberId(6)));
+        assert!(host
+            .poll_pending_hello(now + Duration::from_secs(1))
+            .is_none());
+        assert_eq!(host.current_epoch(), Some(10));
     }
 
     #[test]

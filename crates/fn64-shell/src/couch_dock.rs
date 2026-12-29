@@ -287,6 +287,7 @@ pub struct CouchDock {
     ui: CouchUi,
     prepared: Option<PreparedOverlayPaint>,
     suspended: bool,
+    wait_for_talk_release: bool,
     /// The app that launched this game for a room's match.
     room: Option<RoomLinkClient>,
     shown: Option<Arc<RoomView>>,
@@ -344,6 +345,7 @@ impl CouchDock {
             ui: CouchUi::new(),
             prepared: None,
             suspended: false,
+            wait_for_talk_release: false,
             room,
             shown: None,
             notes: Vec::new(),
@@ -410,11 +412,25 @@ impl CouchDock {
 
     /// Route a window event. `true` means the game and shell must not see it.
     pub fn on_window_event(&mut self, event: &winit::event::WindowEvent, scale: f32) -> bool {
+        if matches!(event, winit::event::WindowEvent::Focused(false)) {
+            self.ui.on_window_event(event, scale);
+            self.release_push_to_talk();
+            return false;
+        }
         !self.suspended && self.ui.on_window_event(event, scale)
+    }
+
+    fn release_push_to_talk(&mut self) {
+        self.wait_for_talk_release |= self.ui.sync_gamepad_ptt(false);
+        // The UI queues its release for the next frame, which may never run.
+        self.send_to_room(&CouchCommand::SetPushToTalk(false));
     }
 
     /// Hide the drawer and give the game the whole window (settings overlay).
     pub fn set_suspended(&mut self, suspended: bool) {
+        if suspended && !self.suspended {
+            self.on_window_event(&winit::event::WindowEvent::Focused(false), 1.0);
+        }
         self.suspended = suspended;
         if suspended {
             self.warnings.clear();
@@ -449,8 +465,12 @@ impl CouchDock {
         self.ui.quick_drawer_open()
     }
 
-    pub fn sync_gamepad_ptt(&mut self, held: bool) -> bool {
-        self.ui.sync_gamepad_ptt(self.quick_visible() && held)
+    pub fn sync_gamepad_ptt(&mut self, held: bool, focused: bool) -> bool {
+        // Losing focus does not mean the physical button was released.
+        self.wait_for_talk_release =
+            held && (self.wait_for_talk_release || self.suspended || !focused);
+        self.ui
+            .sync_gamepad_ptt(self.quick_visible() && held && !self.wait_for_talk_release)
     }
 
     /// Route a gamepad UI navigation event into the drawer (primarily the
@@ -972,6 +992,56 @@ mod tests {
         assert_eq!(shown(3_603), (warning, None));
         assert!(board.clear_warning(Warning::PakNotSaving));
         assert_eq!(shown(3_604), (None, None));
+    }
+
+    #[test]
+    fn suspension_releases_push_to_talk_over_room_link_without_a_redraw() {
+        use std::io::{BufRead, BufReader};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let link =
+            RoomLinkClient::connect(listener.local_addr().unwrap(), &[1; 16], || {}).unwrap();
+        let (app, _) = listener.accept().unwrap();
+        let mut dock = CouchDock::new(Some(link));
+        assert!(dock.toggle_quick_drawer());
+        assert!(dock.sync_gamepad_ptt(true, true));
+        assert!(dock.send_to_room(&CouchCommand::SetPushToTalk(true)));
+        app.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut lines = BufReader::new(app).lines().skip(1);
+        let mut expect_hold = |held| {
+            let command = lines.next().unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<fn64_net::room::RoomCommand>(&command).unwrap(),
+                room_command(&CouchCommand::SetPushToTalk(held)).unwrap()
+            );
+        };
+        expect_hold(true);
+        dock.set_suspended(true);
+        expect_hold(false);
+        dock.set_suspended(true);
+        dock.set_suspended(false);
+        assert!(!dock.sync_gamepad_ptt(true, true));
+        assert!(!dock.sync_gamepad_ptt(false, true));
+        assert!(dock.sync_gamepad_ptt(true, true));
+        drop(dock);
+        assert!(lines.next().is_none());
+    }
+
+    #[test]
+    fn focus_loss_clears_push_to_talk_even_while_suspended() {
+        for suspended in [false, true] {
+            let mut dock = CouchDock::new(None);
+            assert!(dock.toggle_quick_drawer());
+            dock.set_suspended(suspended);
+            assert!(dock.ui.sync_gamepad_ptt(true));
+            assert!(!dock.on_window_event(&winit::event::WindowEvent::Focused(false), 1.0));
+            assert!(!dock.ui.sync_gamepad_ptt(false), "held after focus loss");
+            assert!(!dock.sync_gamepad_ptt(true, false));
+            dock.set_suspended(false);
+            assert!(!dock.sync_gamepad_ptt(true, true));
+            assert!(!dock.sync_gamepad_ptt(false, true));
+            assert!(dock.sync_gamepad_ptt(true, true));
+        }
     }
 
     #[test]
