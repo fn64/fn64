@@ -12,8 +12,8 @@
 //! ## Security & structural invariants
 //! - Non-blocking regular-file open (`O_NONBLOCK | O_NOCTTY`, `is_file()`) with
 //!   hard container cap (`128 MiB`).
-//! - Exact EOCD ending (zero trailing bytes / zero comment hiding), single disk,
-//!   no ZIP64, no encryption, no data descriptors, no extra fields, no comments.
+//! - Exact EOCD ending, single disk, no ZIP64, encryption or data descriptors.
+//!   Only text comments and validated timestamp and owner metadata are ignored.
 //! - Exact central-directory bounds (`<= 2 MiB`, `<= 2,048` records) contiguous
 //!   with EOCD; every local header must match its central directory entry
 //!   (name, flags, method, sizes, CRC-32) and all `[local_header, data_end)`
@@ -334,17 +334,7 @@ impl BoundedZipArchive {
             return Err(ZipInspectionError::MissingExactEocd { len: raw.len() });
         }
 
-        // Require exact EOCD ending: EOCD must end at raw.len() with zero comment.
-        let eocd_off = raw.len() - 22;
-        if read_u32_le(&raw, eocd_off) != Some(ZIP_EOCD_SIG) {
-            return Err(ZipInspectionError::MissingExactEocd { len: raw.len() });
-        }
-        let eocd_comment_len = read_u16_le(&raw, eocd_off + 20).unwrap();
-        if eocd_comment_len != 0 {
-            return Err(ZipInspectionError::HiddenPayload(format!(
-                "non-empty EOCD comment length {eocd_comment_len}"
-            )));
-        }
+        let eocd_off = exact_eocd(&raw)?;
 
         // Detect ZIP64 EOCD locator immediately preceding EOCD.
         if eocd_off >= 20 && read_u32_le(&raw, eocd_off - 20) == Some(ZIP64_EOCD_LOCATOR_SIG) {
@@ -459,7 +449,9 @@ impl BoundedZipArchive {
             {
                 return Err(ZipInspectionError::Zip64Unsupported);
             }
-            if extra_len != 0 || comment_len != 0 {
+            if !valid_extra_fields(&raw[name_end..name_end + extra_len], Header::Central)
+                || !text_comment(&raw[name_end + extra_len..next])
+            {
                 return Err(ZipInspectionError::ExtraFieldOrCommentUnsupported { name });
             }
             if flags & 0x2041 != 0 {
@@ -562,9 +554,6 @@ impl BoundedZipArchive {
             let lfh_uncomp = read_u32_le(&raw, lfh + 22).unwrap();
             let lfh_name_len = usize::from(read_u16_le(&raw, lfh + 26).unwrap());
             let lfh_extra_len = usize::from(read_u16_le(&raw, lfh + 28).unwrap());
-            if lfh_extra_len != 0 {
-                return Err(ZipInspectionError::ExtraFieldOrCommentUnsupported { name });
-            }
             if lfh_flags != flags
                 || lfh_method != method
                 || lfh_crc32 != crc32
@@ -590,7 +579,15 @@ impl BoundedZipArchive {
                     detail: "local header filename differs from central directory".into(),
                 });
             }
-            let data_offset = lfh_name_end;
+            let data_offset = lfh_name_end
+                .checked_add(lfh_extra_len)
+                .filter(|&end| end <= cd_start)
+                .ok_or_else(|| {
+                    ZipInspectionError::MalformedStructure("truncated local extra fields".into())
+                })?;
+            if !valid_extra_fields(&raw[lfh_name_end..data_offset], Header::Local) {
+                return Err(ZipInspectionError::ExtraFieldOrCommentUnsupported { name });
+            }
             let data_len = compressed_size as usize;
             let data_end = data_offset.checked_add(data_len).ok_or_else(|| {
                 ZipInspectionError::MalformedStructure("local member extent overflow".into())
@@ -833,6 +830,93 @@ impl BoundedZipArchive {
 
         Ok(out)
     }
+}
+
+// APPNOTE 4.3.16: only an EOCD whose declared comment ends exactly at EOF
+// can delimit the directory. Reject competing interpretations.
+fn exact_eocd(raw: &[u8]) -> Result<usize, ZipInspectionError> {
+    let last = raw.len() - 22;
+    let mut candidates = (last.saturating_sub(u16::MAX as usize)..=last)
+        .rev()
+        .filter(|&off| {
+            read_u32_le(raw, off) == Some(ZIP_EOCD_SIG)
+                && read_u16_le(raw, off + 20) == Some((last - off) as u16)
+        });
+    let offset = candidates
+        .next()
+        .ok_or(ZipInspectionError::MissingExactEocd { len: raw.len() })?;
+    if candidates.next().is_some() || !text_comment(&raw[offset + 22..]) {
+        return Err(ZipInspectionError::HiddenPayload(
+            "ambiguous EOCD or non-text archive comment".into(),
+        ));
+    }
+    Ok(offset)
+}
+
+fn text_comment(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| {
+        text.chars()
+            .all(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Header {
+    Local,
+    Central,
+}
+
+// APPNOTE 4.5 extra records. Only inert time and owner metadata is
+// admitted. A second name, link, size or encryption field is never safe.
+fn valid_extra_fields(mut bytes: &[u8], header: Header) -> bool {
+    let mut seen = 0;
+    while !bytes.is_empty() {
+        let (Some(tag), Some(len)) = (read_u16_le(bytes, 0), read_u16_le(bytes, 2)) else {
+            return false;
+        };
+        let Some((data, rest)) = bytes[4..].split_at_checked(usize::from(len)) else {
+            return false;
+        };
+        let bit = match tag {
+            // Extended timestamp. Only mtime appears in the central record
+            // even if the flags also announce local access/creation times.
+            0x5455 => {
+                let Some((&flags, times)) = data.split_first() else {
+                    return false;
+                };
+                let fields = match header {
+                    Header::Central => flags & 1,
+                    Header::Local => flags,
+                };
+                if flags & !7 != 0 || times.len() != 4 * fields.count_ones() as usize {
+                    return false;
+                }
+                1
+            }
+            // Info-ZIP Unix v1, independently length-prefixed uid and gid.
+            0x7875 => {
+                let [1, uid_len @ 1..=8, ids @ ..] = data else {
+                    return false;
+                };
+                let Some([gid_len @ 1..=8, gid @ ..]) = ids.get(usize::from(*uid_len)..) else {
+                    return false;
+                };
+                if gid.len() != usize::from(*gid_len) {
+                    return false;
+                }
+                2
+            }
+            // NTFS reserved word and one tag containing three FILETIMEs.
+            0x000a if data.len() == 32 && data.starts_with(&[0, 0, 0, 0, 1, 0, 24, 0]) => 4,
+            _ => return false,
+        };
+        if seen & bit != 0 {
+            return false;
+        }
+        seen |= bit;
+        bytes = rest;
+    }
+    true
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {

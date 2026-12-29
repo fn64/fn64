@@ -4372,6 +4372,10 @@ mod game {
                             .as_ref()?
                             .take_completed_for_within(due, std::time::Duration::from_millis(2))
                     });
+                if let Some(control) = &self.video.geometry_control {
+                    self.geometry_playback
+                        .sync_raster_revision(control.raster_revision());
+                }
                 self.geometry_playback.select(
                     presented_post_vi.as_ref().map(|field| {
                         (field, self.last_presented_post_vi_generation.unwrap().get())

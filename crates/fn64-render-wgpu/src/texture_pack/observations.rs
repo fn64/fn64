@@ -13,7 +13,7 @@
 //! - Hard caps: `MAX_TILE_OBSERVATIONS` (16,384) entries and
 //!   `MAX_OBSERVATION_METADATA_BYTES` (8 MiB).
 //! - Deduplicated by complete input so repeated frames do not consume budget.
-//! - Any cap overflow or lost observation (e.g. dumper channel full) marks the
+//! - Any cap overflow or lost observation marks the
 //!   store invalidated for automatic matching until reset/re-configured.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -328,8 +328,8 @@ impl TileObservationStore {
         self.revision.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Record a lost observation (for example, async dumper channel overflow),
-    /// invalidating automatic foreign-hash matching for this scan.
+    /// Only a lost observation invalidates matching. A full PNG queue after
+    /// synchronous observation does not lose evidence.
     pub fn mark_observation_lost(&self) {
         let mut inner = self
             .inner
@@ -367,18 +367,7 @@ impl TileObservationStore {
         let Ok((decoded, _)) = decode_tmem_tile(tmem, clamped_tile) else {
             return;
         };
-        let original = ObservedOriginalTile::from_decoded(&decoded);
-        let rt64_foreign = compute_admitted_rt64_v5_hash(tmem, original_tile)
-            .ok()
-            .map(|h| (ForeignHashAlgorithm::Rt64, RT64_V5_HASH_VERSION, h.to_hex()));
-
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if inner.record_original_and_foreign(&rom_sha, original, rt64_foreign) {
-            self.revision.fetch_add(1, Ordering::AcqRel);
-        }
+        self.record_decoded(&rom_sha, tmem, original_tile, &decoded);
     }
 
     /// Observe an already-decoded original tile together with its exact
@@ -400,16 +389,27 @@ impl TileObservationStore {
             return;
         };
 
+        self.record_decoded(&rom_sha, tmem, original_tile, decoded);
+    }
+
+    fn record_decoded(
+        &self,
+        rom_sha: &RomSha256,
+        tmem: &TmemGpuProjection,
+        original_tile: TileBindingParams,
+        decoded: &DecodedTexture,
+    ) {
         let original = ObservedOriginalTile::from_decoded(decoded);
         let rt64_foreign = compute_admitted_rt64_v5_hash(tmem, original_tile)
             .ok()
+            .filter(|h| (h.geometry.width, h.geometry.height) == (original.width, original.height))
             .map(|h| (ForeignHashAlgorithm::Rt64, RT64_V5_HASH_VERSION, h.to_hex()));
 
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if inner.record_original_and_foreign(&rom_sha, original, rt64_foreign) {
+        if inner.record_original_and_foreign(rom_sha, original, rt64_foreign) {
             self.revision.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -467,6 +467,57 @@ mod tests {
         }
         let decoded = DecodedTexture::try_new(w, h, pixels).unwrap();
         ObservedOriginalTile::from_decoded(&decoded)
+    }
+
+    #[test]
+    fn rt64_v5_odd_width_preserves_both_native_keys_and_refusals_stay_native() {
+        let store = TileObservationStore::default();
+        let rom = test_rom('e');
+        store.set_rom_sha(Some(rom.clone()));
+        let mut tmem = TmemGpuProjection {
+            bytes: [0; 4096],
+            validity_words: [u32::MAX; 128],
+        };
+        let tile = TileBindingParams {
+            bound: 1,
+            format: 4,
+            high_s: 2 << 2,
+            line_words: 1,
+            ..TileBindingParams::unbound()
+        };
+        let id = compute_admitted_rt64_v5_hash(&tmem, tile).unwrap().to_hex();
+        store.observe_tmem_tile(&tmem, tile);
+        // v5 floors the byte count, but the reader decodes the third texel.
+        tmem.bytes[1] = 0xf0;
+        let (decoded, _) = decode_tmem_tile(&tmem, tile).unwrap();
+        store.observe_decoded_with_tmem(&tmem, tile, &decoded);
+        let rev = store.revision();
+        store.observe_tmem_tile(&tmem, tile);
+        assert_eq!(store.revision(), rev);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.originals_by_key.len(), 2);
+        assert_eq!(
+            snapshot
+                .lookup_foreign(&rom, ForeignHashAlgorithm::Rt64, 5, &id)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        store.clear();
+        let wrong_size = DecodedTexture::try_new(1, 1, vec![255; 4]).unwrap();
+        store.observe_decoded_with_tmem(&tmem, tile, &wrong_size);
+        store.observe_tmem_tile(
+            &tmem,
+            TileBindingParams {
+                low_s: 3,
+                high_s: 4,
+                ..tile
+            },
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.originals_by_key.len(), 2);
+        assert!(snapshot.foreign_to_originals.is_empty());
     }
 
     #[test]

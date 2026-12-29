@@ -137,6 +137,7 @@ const RECOVER: u16 = PRIME * 4;
 const MAX_RECOVER: u16 = RECOVER * 4;
 
 struct Recovery {
+    raster_invalidated: bool,
     required: u16,
     consecutive: u16,
 }
@@ -144,6 +145,7 @@ struct Recovery {
 impl Default for Recovery {
     fn default() -> Self {
         Self {
+            raster_invalidated: false,
             required: PRIME,
             consecutive: 0,
         }
@@ -152,18 +154,20 @@ impl Default for Recovery {
 
 impl Recovery {
     fn on_time(&mut self) -> bool {
+        self.raster_invalidated = false;
         self.consecutive = self.consecutive.saturating_add(1);
         self.consecutive >= self.required
     }
 
     fn miss(&mut self) {
-        if self.consecutive >= self.required {
+        if !self.raster_invalidated && self.consecutive >= self.required {
             self.required = if self.consecutive - self.required < STABLE {
                 (self.required * 2).clamp(RECOVER, MAX_RECOVER)
             } else {
                 PRIME
             };
         }
+        self.raster_invalidated = false;
         self.consecutive = 0;
     }
 }
@@ -180,6 +184,7 @@ pub struct GeometryPlayback {
     mode: Option<DisplayMode>,
     displayed_tick: Option<u64>,
     recovery: Recovery,
+    raster_revision: Option<u64>,
     unavailable: u64,
     late: u64,
     rejected: u64,
@@ -204,6 +209,19 @@ pub enum FrameChoice {
 }
 
 impl GeometryPlayback {
+    /// The worker drops old rasters when an override finishes loading.
+    /// That gap says nothing about sustained throughput at the new revision.
+    pub fn sync_raster_revision(&mut self, revision: u64) {
+        if self
+            .raster_revision
+            .replace(revision)
+            .is_some_and(|old| old != revision)
+        {
+            self.recovery.required = PRIME;
+            self.recovery.raster_invalidated = true;
+        }
+    }
+
     /// Reset pipeline and recovery state to fresh 8-field priming while keeping
     /// the rolling HD coverage window intact (used when shell suppression such
     /// as diagnostic mode temporarily pauses geometry selection).
@@ -718,6 +736,91 @@ pub(crate) mod tests {
             assert_eq!(advance(&mut buffer, false, false), i == RECOVER * 2);
         }
         assert_eq!((buffer.rejected, buffer.unavailable), (2, 1));
+    }
+
+    #[test]
+    fn hd_override_reaches_display_after_a_fresh_prime_despite_prior_backoff() {
+        use fn64_render_wgpu::texture_pack::{
+            encode_rgba8_png, OverrideLoadStatus, RomSha256, TextureHash, TexturePackConfig,
+        };
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let control = PresentationGeometryControl::default();
+        let rom = RomSha256::try_new("c".repeat(64)).unwrap();
+        let cfg = TexturePackConfig::for_rom(tmp.path(), &rom);
+        let key = TextureHash::from_rgba8(3, 2, &[1; 24]).unwrap();
+        let pixels = [0x12, 0x34, 0x56, 0xff].repeat(24);
+        std::fs::create_dir_all(&cfg.override_dir).unwrap();
+        std::fs::write(
+            cfg.override_dir.join(format!("{key}.png")),
+            encode_rgba8_png(6, 4, &pixels).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(control.configure_texture_pack(cfg).unwrap(), 1);
+        assert!(control.wait_for_boot_texture_staging(Duration::from_secs(5)));
+        let mut playback = GeometryPlayback::default();
+        let mut previous = field(0);
+        playback.sync_raster_revision(control.raster_revision());
+        choose(&mut playback, &previous, None);
+        for i in 1..=PRIME {
+            let current = field(u64::from(i) * 10);
+            choose(&mut playback, &current, Some(complete(&previous)));
+            previous = current;
+        }
+        let mut tick = previous.presentation().noise_seed + 10;
+        previous = field(tick);
+        choose(&mut playback, &previous, None);
+        assert_eq!(playback.recovery.required, RECOVER);
+        let pack = control.texture_pack();
+        let _ = pack.poll_or_request_override(&key);
+        assert!(control.wait_for_pending_texture_overrides(Duration::from_secs(5)));
+        let OverrideLoadStatus::Ready(image) = pack.poll_or_request_override(&key) else {
+            panic!("expected the loaded override");
+        };
+        for i in 1..=PRIME {
+            tick += 10;
+            let next = field(tick);
+            playback.sync_raster_revision(control.raster_revision());
+            let mut hd = previous.share_native_field();
+            hd.set_presentation_geometry(Ok(PresentationGeometry::rgba8888(
+                0,
+                2,
+                6,
+                4,
+                image.mip_levels()[0].clone(),
+            )
+            .unwrap()));
+            let choice = choose(&mut playback, &next, Some(hd));
+            assert_eq!(enhanced(&choice), i == PRIME);
+            if i == PRIME {
+                let FrameChoice::Buffered(selected) = choice else {
+                    panic!("expected HD field")
+                };
+                assert!(selected.same_native_field(&previous));
+                assert_eq!(selected.presentation_geometry().unwrap().rgba8(), pixels);
+                assert_eq!(playback.current_fallback(), None);
+            }
+            previous = next;
+        }
+    }
+
+    #[test]
+    fn raster_invalidation_only_forgives_the_transition_gap() {
+        let mut playback = GeometryPlayback::default();
+        playback.sync_raster_revision(1);
+        for _ in 0..PRIME {
+            playback.recovery.on_time();
+        }
+        playback.sync_raster_revision(2);
+        playback.recovery.miss();
+        assert_eq!(playback.recovery.required, PRIME);
+        for i in 1..=PRIME {
+            playback.sync_raster_revision(2 + u64::from(i));
+            assert_eq!(playback.recovery.on_time(), i == PRIME);
+        }
+        playback.recovery.miss();
+        assert_eq!(playback.recovery.required, RECOVER);
     }
 
     #[test]

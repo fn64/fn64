@@ -52,12 +52,25 @@ Implemented in
   deduplicated by complete input. Overflow (count or metadata budget) or an
   explicitly dropped observation invalidates automatic foreign-hash matching
   for that scan until reset or reconfigured.
-- **Admitted MIT RT64 v5 subset:** unwrapped `RGBA16` (`G_IM_FMT_RGBA`,
-  `G_IM_SIZ_16b`), no TLUT (`lut_mode == Disabled`), contiguous full rows with
-  exact original stride (`line_words * 8 == width * 2`), exact original
-  unclamped `TileBindingParams` (refuses tiles modified by presentation
-  row-stride clamping), and all hashed TMEM bytes valid. Every other tile
-  returns a typed `Rt64V5Rejection`.
+- **Admitted MIT RT64 v5 tile hashes** cover direct RGBA16, IA4/8/16
+  and I4/8, split-bank RGBA32, and CI4/8 with RGBA16 or IA16 TLUT.
+  Indexed IA/I aliases retain their format byte. The pinned RT64
+  `src/shared/rt64_other_mode.h` and `src/hle/rt64_state.cpp` pass the
+  masked high-word TLUT bits, so fn64 shifts the decoded mode left by 14
+  once for the little-endian trailer.
+- The pinned `TMEMHasher::hash` uses physical TMEM order. A wider stride
+  skips padding and selects the odd row's partial word in physical order.
+  Equal or overlapping rows form a single span. Spans may wrap within a
+  bank. RGBA32 hashes the low bank before the high bank. Indexed layouts
+  append all eight bytes of each used palette entry in ascending index order.
+  Every byte consumed by the hash must be valid, including palette replicas.
+- The original binding must agree with both the initial RT64 extent and
+  fn64's decoded dimensions. Presentation width changes, unresolved extents
+  and the separate `requiresRawTMEM` upload path in the pinned
+  `src/hle/rt64_rdp_tmem.cpp` preclude automatic association. A successful
+  native decode still records its key. Odd-width 4-bit rows can share a
+  foreign ID because v5 rounds down with a one-byte minimum. The multimap
+  preserves all candidates.
 
 ### Parsers and zero-guess join
 
@@ -106,8 +119,14 @@ from the single-ROM extractor in `crates/fn64-rom-intake/src/archive.rs`):
   parity, strictly disjoint and gap-free member extents partitioning `[0, cd_offset)`,
   streamed `cap + 1` sentinels, exact deflate input consumption, and full
   CRC-32 verification before exposing bytes.
-- Rejects encryption, data descriptors, ZIP64, multidisk, extra fields,
-  comments, symlinks, non-regular entries, path escapes, duplicate or
+- Accepts UTF-8 text comments within the declared record lengths. The EOCD
+  must be unique and end exactly at EOF including its comment. Each header
+  independently validates extended timestamps (`0x5455`), Info-ZIP Unix
+  UID/GID (`0x7875`) and NTFS time records (`0x000a`). Local and central
+  timestamps may differ in length. Metadata never changes a path, file type
+  or data size.
+- Rejects encryption, data descriptors, ZIP64, multidisk, unknown, duplicate
+  or malformed extra fields, symlinks, non-regular entries, path escapes, duplicate or
   case-colliding names, nested archives (by extension and decompressed magic),
   and hidden/unindexed payloads. Performs zero disk extraction and spawns zero
   external programs.
@@ -166,9 +185,9 @@ Implemented in `crates/fn64-shell/src/game/window/textures/import/proof.rs`,
 
 - A single runtime observation proves only the local observed association for
   active ROM `D` and never claims corpus coverage.
-- Only unwrapped, contiguous, non-TLUT `RGBA16` tiles are admitted by the
-  automatic RT64 v5 producer in v1; CI4/CI8/RGBA32/wrapped/padded tiles require
-  explicit manual dump pairing or future admitted extensions.
+- A valid ZIP can still be inspection-only. Only observed, uniquely proven
+  rows in eligible packs can be converted automatically. Raw-TMEM and
+  unresolved geometry require separate evidence or manual pairing.
 - Standalone Rice hash computation, DDS/RTZ/HTC/HTS/HTP decoding, half-texel
   RT64 shift compensation, and `.nrm` code/patch activation are deliberately
   outside M3.

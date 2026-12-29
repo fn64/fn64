@@ -201,6 +201,10 @@ Measurements live in the
   comparator's alternating field durations preserve the one-field queue.
   A miss after 120 more on-time fields returns to that threshold. Shorter HD
   runs back off to 32, 64, then 128 fields to limit visible switching.
+  A change to the renderer's raster revision, including a newly decoded
+  texture override, returns the threshold to eight. The worker discards old
+  rasters at this boundary, so a transition gap restarts the on-time count
+  without increasing backoff. Matching completions retain their streak.
   The 4 Hz drawer reports the submitted scale and, during warm-up, the
   current count, threshold and last blocker. `FN64_GEOMETRY_TRACE` joins
   scanout registers, replay target, submission wait and playback selection
@@ -285,8 +289,10 @@ Measurements live in the
   multimap (`crates/fn64-render-wgpu/src/texture_pack/observations.rs`, capped
   at 16,384 entries / 8 MiB metadata, with overflow/loss invalidating automatic
   matching) joining original TMEM tiles before substitution via the admitted
-  MIT RT64 v5 unwrapped contiguous `RGBA16` path (`rt64_v5.rs`, using locked
-  `xxhash-rust` `xxh3`; GPL `texture_hasher` excluded). The shell importer
+  MIT RT64 v5 direct, split-bank and indexed layouts (`rt64_v5.rs`, using
+  locked `xxhash-rust` `xxh3`). Automatic matching requires agreement on
+  decoded dimensions and validity of all hashed TMEM bytes. Raw-TMEM uploads
+  and GPL `texture_hasher` remain excluded. The shell importer
   (`crates/fn64-shell/src/game/window/textures/import/`) parses RT64 v3/v5
   `rt64.json`, narrow Rice PNG suffixes, explicit manual dump pairings, and
   user-selected `.nrm` archives through `fn64-rom-intake`'s bounded single-disk

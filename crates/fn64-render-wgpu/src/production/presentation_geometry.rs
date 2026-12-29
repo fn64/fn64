@@ -493,6 +493,12 @@ impl std::fmt::Debug for PresentationGeometryControl {
 }
 
 impl PresentationGeometryControl {
+    /// Opaque settings revision used to invalidate raster jobs, including
+    /// when a lazily decoded texture becomes available.
+    pub fn raster_revision(&self) -> u64 {
+        self.0.stamp.load(Ordering::Acquire)
+    }
+
     /// Take the oldest finished result for this scene and settings.
     pub fn take_completed(&self) -> Option<fn64_render::PresentedPostViField> {
         self.0.take(None)

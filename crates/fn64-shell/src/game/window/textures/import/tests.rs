@@ -369,12 +369,61 @@ fn ci4_same_indices_with_red_vs_blue_tlut_produce_distinct_keys() {
         reserved_zero: 0,
     };
 
+    assert_eq!(
+        compute_admitted_rt64_v5_hash(&tmem_red, tile)
+            .unwrap()
+            .to_hex(),
+        "7473fb81d5b64373"
+    );
+    assert_eq!(
+        compute_admitted_rt64_v5_hash(&tmem_blue, tile)
+            .unwrap()
+            .to_hex(),
+        "510dd6babb76a346"
+    );
     let (dec_red, _) = decode_tmem_tile(&tmem_red, tile).unwrap();
     let (dec_blue, _) = decode_tmem_tile(&tmem_blue, tile).unwrap();
     assert_ne!(
         TextureHash::from_decoded(&dec_red),
         TextureHash::from_decoded(&dec_blue)
     );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("textures");
+    let rom = rom_sha('b');
+    let control = PresentationGeometryControl::default();
+    control
+        .configure_texture_pack(TexturePackConfig::for_rom(&root, &rom))
+        .unwrap();
+    let pack = control.texture_pack();
+    pack.record_observed_tmem_tile(&tmem_red, tile);
+    pack.record_observed_tmem_tile(&tmem_blue, tile);
+    let db = br#"{"configuration":{"configurationVersion":3,"hashVersion":5,"autoPath":"rt64"},
+        "textures":[{"hashes":{"rt64":"7473fb81d5b64373"},"path":"a.png"},
+                    {"hashes":{"rt64":"510dd6babb76a346"},"path":"b.png"}]}"#;
+    let archive = build_zip(&[
+        (
+            "mod.json",
+            br#"{"id":"synth.palette","game_id":"SYNTH","version":"1"}"#,
+            0,
+        ),
+        ("rt64.json", db, 8),
+        ("a.png", &solid_png(32, 2, [7, 8, 9, 255]), 8),
+        ("b.png", &solid_png(32, 2, [9, 8, 7, 255]), 8),
+    ]);
+    let path = tmp.path().join("palette.nrm");
+    fs::write(&path, archive).unwrap();
+    let preview = preview_nrm_file_import(&path, &rom, &control, None).unwrap();
+    assert_eq!(preview.counts.proven, 2);
+    let committed = confirm_import_preview(&preview, false, &root, &control, None, None).unwrap();
+    assert_eq!(committed.report.matched.len(), 2);
+    for (source, pixel) in [(&dec_red, [7, 8, 9, 255]), (&dec_blue, [9, 8, 7, 255])] {
+        let image = pack
+            .load_override(&TextureHash::from_decoded(source))
+            .unwrap()
+            .unwrap();
+        assert_eq!(image.mip_levels()[0], pixel.repeat(64));
+    }
 }
 
 #[test]

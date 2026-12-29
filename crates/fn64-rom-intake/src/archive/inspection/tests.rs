@@ -11,6 +11,7 @@ struct SyntheticZipEntry<'a> {
     flags: u16,
     version_made_by: u16,
     external_attrs: u32,
+    local_extra: Option<&'a [u8]>,
     extra: &'a [u8],
     comment: &'a [u8],
     local_name_override: Option<&'a str>,
@@ -27,6 +28,7 @@ impl<'a> SyntheticZipEntry<'a> {
             flags: 0,
             version_made_by: (3u16 << 8) | 20,
             external_attrs: (0o100644u32) << 16,
+            local_extra: None,
             extra: &[],
             comment: &[],
             local_name_override: None,
@@ -73,9 +75,10 @@ fn build_synthetic_zip(entries: &[SyntheticZipEntry<'_>]) -> Vec<u8> {
         out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
         out.extend_from_slice(&declared_uncomp.to_le_bytes());
         out.extend_from_slice(&(local_name.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(entry.extra.len() as u16).to_le_bytes());
+        let local_extra = entry.local_extra.unwrap_or(entry.extra);
+        out.extend_from_slice(&(local_extra.len() as u16).to_le_bytes());
         out.extend_from_slice(local_name);
-        out.extend_from_slice(entry.extra);
+        out.extend_from_slice(local_extra);
         out.extend_from_slice(&compressed);
 
         cd.extend_from_slice(&ZIP_CENTRAL_DIR_SIG.to_le_bytes());
@@ -122,6 +125,7 @@ fn accepts_valid_stored_and_deflated_members_with_m3_hash_filenames() {
         flags: 0,
         version_made_by: (3u16 << 8) | 20,
         external_attrs: (0o040755u32) << 16,
+        local_extra: None,
         extra: &[],
         comment: &[],
         local_name_override: None,
@@ -373,4 +377,74 @@ fn rejects_overlapping_extents_hidden_payload_crc_mismatch_nested_zip_and_bomb()
         forged_arch.read_member_bytes(0, 1024),
         Err(ZipInspectionError::MemberTooLarge { .. })
     ));
+}
+
+#[test]
+fn nrm_accepts_infozip_metadata_and_exact_text_comments() {
+    let mut dir = SyntheticZipEntry::stored("textures/", b"");
+    dir.external_attrs = (0o040755u32 << 16) | 0x10;
+    let mut png = SyntheticZipEntry::deflated("textures/sample.png", b"sample");
+    for member in [&mut dir, &mut png] {
+        member.extra = &[
+            0x55, 0x54, 5, 0, 3, 1, 2, 3, 4, 0x75, 0x78, 11, 0, 1, 4, 1, 0, 0, 0, 4, 0, 0, 0, 0,
+        ];
+        member.local_extra = Some(&[
+            0x55, 0x54, 9, 0, 3, 1, 2, 3, 4, 5, 6, 7, 8, 0x75, 0x78, 11, 0, 1, 4, 1, 0, 0, 0, 4, 0,
+            0, 0, 0,
+        ]);
+        member.comment = b"ordinary member";
+    }
+    let mut zip = build_synthetic_zip(&[dir, png]);
+    let len = zip.len();
+    zip[len - 2..].copy_from_slice(&4u16.to_le_bytes());
+    zip.extend_from_slice(b"pack");
+    let archive =
+        BoundedZipArchive::from_bytes(zip.clone(), ZipInspectionLimits::default()).unwrap();
+    assert!(archive.members()[0].is_dir);
+    assert_eq!(archive.read_member_bytes(1, 64).unwrap(), b"sample");
+    zip.push(0);
+    assert!(BoundedZipArchive::from_bytes(zip, ZipInspectionLimits::default()).is_err());
+}
+
+#[test]
+fn nrm_rejects_unknown_malformed_or_repeated_metadata_in_either_header() {
+    for bad in [
+        &[0x55, 0x54, 9, 0, 3, 1, 2, 3, 4][..],
+        &[0x55, 0x54, 1, 0, 8],
+        &[0x55, 0x54, 1, 0, 0, 0x55, 0x54, 1, 0, 0],
+        &[0x75, 0x78, 4, 0, 1, 1, 0, 8],
+        &[0x75, 0x78, 5, 0, 1, 8, 0, 1, 0],
+        &[1, 0, 0, 0],
+        &[0x75, 0x70, 1, 0, 1],
+        &[0x6e, 0x75, 1, 0, 0],
+        &[0x0a, 0, 0, 0],
+        &[1, 0, 0],
+    ] {
+        for (local, central) in [(bad, &[][..]), (&[][..], bad)] {
+            let mut entry = SyntheticZipEntry::stored("mod.json", b"{}");
+            entry.extra = central;
+            entry.local_extra = Some(local);
+            assert!(
+                matches!(
+                    BoundedZipArchive::from_bytes(
+                        build_synthetic_zip(&[entry]),
+                        ZipInspectionLimits::default()
+                    ),
+                    Err(ZipInspectionError::ExtraFieldOrCommentUnsupported { .. })
+                ),
+                "{local:?} {central:?}"
+            );
+        }
+    }
+    let mut entry = SyntheticZipEntry::stored("mod.json", b"{}");
+    entry.comment = b"PK\x03\x04";
+    assert!(BoundedZipArchive::from_bytes(
+        build_synthetic_zip(&[entry]),
+        ZipInspectionLimits::default()
+    )
+    .is_err());
+    let mut zip = build_synthetic_zip(&[]);
+    zip[20..].copy_from_slice(&22u16.to_le_bytes());
+    zip.extend(build_synthetic_zip(&[]));
+    assert!(BoundedZipArchive::from_bytes(zip, ZipInspectionLimits::default()).is_err());
 }

@@ -12,70 +12,33 @@
 //! - Exclusions: `src/tools/texture_hasher` (GPL-derived Rice helper) is
 //!   strictly excluded. No standalone Rice hash is computed here.
 //!
-//! ## Admitted M3.1 v1 subset
-//! Only the exact contiguous, unwrapped RGBA16 direct case with no TLUT is
-//! admitted:
-//! - `bound != 0`
-//! - `format == ImageFormat::Rgba` (`G_IM_FMT_RGBA = 0`)
-//! - `pixel_size == PixelSize::Bits16` (`G_IM_SIZ_16b = 2`)
-//! - `lut_mode == TLUT_MODE_DISABLED` (`tlut = 0`)
-//! - Exact original unclamped `TileBindingParams` (refuses any tile whose
-//!   `SetTileSize` width would be modified by presentation row-stride clamping)
-//! - Exact contiguous full rows: `tmem_bytes_per_row == draw_bytes_per_row`
-//!   (`(line_words << 3) == ((width << 2) >> 1)`), so `needsToHashRowsIndividually`
-//!   is `false` and rows neither pad nor overlap
-//! - Unwrapped TMEM extent: `tmem_word_address < 512` and
-//!   `(tmem_word_address * 8) + draw_bytes_total <= 4096`
-//! - All hashed TMEM bytes marked valid in `TmemGpuProjection::validity_words`
-//!
-//! Every tile outside this admitted subset returns a typed [`Rt64V5Rejection`]
-//! rather than guessing or falling back.
+//! - TLUT bits and upload selection: the same pin's `src/shared/rt64_other_mode.h`,
+//!   `src/hle/rt64_state.cpp` and `src/hle/rt64_rdp_tmem.cpp`. Raw-TMEM uploads
+//!   and tiles with different presentation geometry cannot prove a tile ID.
 
+use std::ops::Range;
 use xxhash_rust::xxh3::Xxh3;
 
+use super::decode_tile::{resolve_tile_geometry, ResolvedTileGeometry};
 use crate::tmem::{
-    TileBindingParams, TmemGpuProjection, TLUT_MODE_DISABLED,
+    TileBindingParams, TmemGpuProjection, TLUT_MODE_DISABLED, TLUT_MODE_IA16, TLUT_MODE_RGBA16,
 };
 
-use super::decode_tile::{resolve_tile_geometry, ResolvedTileGeometry, MAX_N64_TILE_DIM};
-
-/// RT64 `TMEMHasher::CurrentHashVersion` verified against port authority
-/// `d9817c68ffd7328cd0af383af124971489366e18`.
 pub const RT64_V5_HASH_VERSION: u32 = 5;
+const TMEM_BYTES: usize = fn64_render_ir::TMEM_BYTES as usize;
+const HALF: usize = TMEM_BYTES / 2;
 
-const G_IM_FMT_RGBA: u8 = 0;
-const G_IM_SIZ_16B: u8 = 2;
-const TMEM_BYTES: usize = 4096;
-const TMEM_MAX_WORDS: u32 = 512;
-
-/// Typed refusal when an original bound tile lies outside the admitted M3.1
-/// MIT RT64 v5 subset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rt64V5Rejection {
     UnboundTile,
-    UnsupportedFormatOrSize {
-        format: u32,
-        pixel_size: u32,
-    },
-    TlutEnabled {
-        lut_mode: u32,
-    },
+    UnsupportedFormatOrSize { format: u32, pixel_size: u32 },
+    UnsupportedLutMode { lut_mode: u32 },
     PresentationClampedTile,
     InvalidGeometry,
-    NonContiguousRowStride {
-        draw_bytes_per_row: u32,
-        tmem_bytes_per_row: u32,
-    },
-    TmemAddressOutOfRange {
-        tmem_word_address: u32,
-    },
-    WrappedTmem {
-        tmem_offset: usize,
-        draw_bytes_total: usize,
-    },
-    UnwrittenTmemByte {
-        address: u16,
-    },
+    GeometryMismatch,
+    TmemAddressOutOfRange { tmem_word_address: u32 },
+    RawTmemRequired,
+    UnwrittenTmemByte { address: u16 },
 }
 
 /// Verified RT64 v5 hash output for one admitted original TMEM tile.
@@ -99,118 +62,220 @@ pub fn format_rt64_hash_hex(hash: u64) -> String {
     format!("{hash:016x}")
 }
 
-fn tmem_byte_is_valid(tmem: &TmemGpuProjection, addr: usize) -> bool {
-    let word = addr >> 5;
-    let bit = addr & 31;
-    tmem.validity_words
-        .get(word)
-        .is_some_and(|w| ((w >> bit) & 1) != 0)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum V5Layout {
+    Direct,
+    SplitRgba32,
+    Indexed { palette_base: usize },
 }
 
-/// Compute the MIT RT64 v5 64-bit XXH3 tile hash for one admitted original
-/// unwrapped RGBA16 (no TLUT) TMEM tile.
-///
-/// Callers MUST pass the exact original `TileBindingParams` before any
-/// presentation-only clamping (`with_presentation_row_stride_clamp`).
-pub fn compute_admitted_rt64_v5_hash(
-    tmem: &TmemGpuProjection,
-    original_tile: TileBindingParams,
-) -> Result<Rt64V5Hash, Rt64V5Rejection> {
-    if original_tile.bound == 0 {
-        return Err(Rt64V5Rejection::UnboundTile);
-    }
-    if original_tile.lut_mode != TLUT_MODE_DISABLED {
-        return Err(Rt64V5Rejection::TlutEnabled {
-            lut_mode: original_tile.lut_mode,
-        });
-    }
-    if original_tile.format != u32::from(G_IM_FMT_RGBA)
-        || original_tile.pixel_size != u32::from(G_IM_SIZ_16B)
-    {
-        return Err(Rt64V5Rejection::UnsupportedFormatOrSize {
-            format: original_tile.format,
-            pixel_size: original_tile.pixel_size,
-        });
-    }
-    // Refuse if presentation clamping would alter this tile's SetTileSize width.
-    if original_tile.with_presentation_row_stride_clamp() != original_tile {
-        return Err(Rt64V5Rejection::PresentationClampedTile);
-    }
-    let geometry =
-        resolve_tile_geometry(original_tile).map_err(|_| Rt64V5Rejection::InvalidGeometry)?;
-    if geometry.width == 0
-        || geometry.height == 0
-        || geometry.width > MAX_N64_TILE_DIM
-        || geometry.height > MAX_N64_TILE_DIM
-    {
+struct V5Tile {
+    layout: V5Layout,
+    geometry: ResolvedTileGeometry,
+    offset: usize,
+    stride: usize,
+    row_bytes: usize,
+    span: usize,
+    bank_size: usize,
+    format: u8,
+    size: u8,
+    tlut: u32,
+}
+
+fn axis(low: u32, high: u32, clamp: u32, mask: u32) -> Result<u32, Rt64V5Rejection> {
+    if mask > 15 || low > 0xfff || high > 0xfff {
         return Err(Rt64V5Rejection::InvalidGeometry);
     }
-    let width_u16 = u16::try_from(geometry.width).map_err(|_| Rt64V5Rejection::InvalidGeometry)?;
-    let height_u16 =
-        u16::try_from(geometry.height).map_err(|_| Rt64V5Rejection::InvalidGeometry)?;
-    let line_u16 =
-        u16::try_from(original_tile.line_words).map_err(|_| Rt64V5Rejection::InvalidGeometry)?;
+    let unbounded = u32::from(u16::MAX);
+    let extent = if clamp != 0 || mask == 0 {
+        let delta = high
+            .checked_sub(low)
+            .ok_or(Rt64V5Rejection::InvalidGeometry)?;
+        (delta + 4) / 4
+    } else {
+        unbounded
+    };
+    Ok(extent.min(if mask == 0 { unbounded } else { 1 << mask }))
+}
 
-    // Exact MIT RT64 `drawBytesPerRow` and `tmemBytesPerRow` for RGBA16:
-    // `drawBytesPerRow = max((width << G_IM_SIZ_16b) >> 1, 1) = width * 2`
-    // `tmemBytesPerRow = line << 3 = line * 8`
-    let draw_bytes_per_row = ((geometry.width << u32::from(G_IM_SIZ_16B)) >> 1).max(1);
-    let tmem_bytes_per_row = u32::from(line_u16) << 3;
-    if tmem_bytes_per_row != draw_bytes_per_row {
-        return Err(Rt64V5Rejection::NonContiguousRowStride {
-            draw_bytes_per_row,
-            tmem_bytes_per_row,
-        });
+impl V5Tile {
+    fn parse(tile: TileBindingParams) -> Result<Self, Rt64V5Rejection> {
+        use Rt64V5Rejection as Reject;
+        if tile.bound == 0 {
+            return Err(Reject::UnboundTile);
+        }
+        if tile.tmem_word_address >= 512 {
+            return Err(Reject::TmemAddressOutOfRange {
+                tmem_word_address: tile.tmem_word_address,
+            });
+        }
+        if tile.line_words >= 512 || tile.palette > 15 {
+            return Err(Reject::InvalidGeometry);
+        }
+        let layout = match (tile.lut_mode, tile.format, tile.pixel_size) {
+            (TLUT_MODE_DISABLED, 0, 3) => V5Layout::SplitRgba32,
+            (TLUT_MODE_DISABLED, 0, 2)
+            | (TLUT_MODE_DISABLED, 3, 0..=2)
+            | (TLUT_MODE_DISABLED, 4, 0..=1) => V5Layout::Direct,
+            (TLUT_MODE_RGBA16 | TLUT_MODE_IA16, 2..=4, 0..=1) => {
+                let palette = if tile.pixel_size == 0 {
+                    tile.palette as usize
+                } else {
+                    0
+                };
+                V5Layout::Indexed {
+                    palette_base: HALF + palette * 128,
+                }
+            }
+            (TLUT_MODE_DISABLED, format, pixel_size) => {
+                return Err(Reject::UnsupportedFormatOrSize { format, pixel_size })
+            }
+            (lut_mode, _, _) => return Err(Reject::UnsupportedLutMode { lut_mode }),
+        };
+        let width = axis(tile.low_s, tile.high_s, tile.mode_s_clamp, tile.mask_s)?;
+        let height = axis(tile.low_t, tile.high_t, tile.mode_t_clamp, tile.mask_t)?;
+        if tile.with_presentation_row_stride_clamp() != tile {
+            return Err(Reject::PresentationClampedTile);
+        }
+        let geometry = resolve_tile_geometry(tile).map_err(|_| Reject::InvalidGeometry)?;
+        if (geometry.width, geometry.height) != (width, height) {
+            return Err(Reject::GeometryMismatch);
+        }
+        let bank_size = if layout == V5Layout::Direct {
+            TMEM_BYTES
+        } else {
+            HALF
+        };
+        let offset = (tile.tmem_word_address as usize * 8) & (bank_size - 1);
+        let stride = tile.line_words as usize * 8;
+        // Bounds above and resolve_tile_geometry limit each axis to 1024.
+        // requiresRawTMEM uses the *unrounded* final row, even for 1x1 I4.
+        let last = ((width as usize) << tile.pixel_size.min(2)) >> 1;
+        let prefix = stride * (height as usize - 1);
+        if prefix + last > bank_size {
+            return Err(Reject::RawTmemRequired);
+        }
+        let row_bytes = last.max(1);
+        Ok(Self {
+            layout,
+            geometry,
+            offset,
+            stride,
+            row_bytes,
+            span: prefix + row_bytes,
+            bank_size,
+            format: tile.format as u8,
+            size: tile.pixel_size as u8,
+            tlut: tile.lut_mode << 14,
+        })
     }
 
-    if original_tile.tmem_word_address >= TMEM_MAX_WORDS {
-        return Err(Rt64V5Rejection::TmemAddressOutOfRange {
-            tmem_word_address: original_tile.tmem_word_address,
-        });
+    fn visit_texels(
+        &self,
+        mut emit: impl FnMut(Range<usize>) -> Result<(), Rt64V5Rejection>,
+    ) -> Result<(), Rt64V5Rejection> {
+        let banks = if self.layout == V5Layout::SplitRgba32 {
+            2
+        } else {
+            1
+        };
+        for bank in 0..banks {
+            let mut visit = |start: usize, mut len: usize, odd: bool| {
+                let mut base = start & (self.bank_size - 1);
+                let suffix = self.bank_size - base;
+                if len > suffix {
+                    emit(bank * HALF + base..bank * HALF + self.bank_size)?;
+                    len = (len - suffix).min(base);
+                    base = 0;
+                }
+                base += bank * HALF;
+                // Odd rows swap word halves. v5 emits selected bytes in
+                // physical order, so only a partial final word needs splitting.
+                let tail = if odd { len % 8 } else { 0 };
+                let word = base + len - tail;
+                let end = word + tail.saturating_sub(4);
+                if end > base {
+                    emit(base..end)?;
+                }
+                if tail != 0 {
+                    emit(word + 4..word + 4 + tail.min(4))?;
+                }
+                Ok(())
+            };
+            if self.stride > self.row_bytes {
+                for row in 0..self.geometry.height as usize {
+                    visit(
+                        self.offset + row * self.stride,
+                        self.row_bytes,
+                        row % 2 != 0,
+                    )?;
+                }
+            } else {
+                visit(self.offset, self.span, false)?;
+            }
+        }
+        Ok(())
     }
-    let tmem_offset = (original_tile.tmem_word_address as usize) << 3;
-    let draw_bytes_total = (tmem_bytes_per_row as usize)
-        .checked_mul(usize::from(height_u16 - 1))
-        .and_then(|prefix| prefix.checked_add(draw_bytes_per_row as usize))
-        .ok_or(Rt64V5Rejection::InvalidGeometry)?;
-    let tmem_end = tmem_offset
-        .checked_add(draw_bytes_total)
-        .ok_or(Rt64V5Rejection::InvalidGeometry)?;
-    if tmem_end > TMEM_BYTES {
-        return Err(Rt64V5Rejection::WrappedTmem {
-            tmem_offset,
-            draw_bytes_total,
-        });
-    }
+}
 
-    // Never hash unwritten/power-on TMEM bytes.
-    for addr in tmem_offset..tmem_end {
-        if !tmem_byte_is_valid(tmem, addr) {
+fn validated_bytes(
+    tmem: &TmemGpuProjection,
+    range: Range<usize>,
+) -> Result<&[u8], Rt64V5Rejection> {
+    for addr in range.clone() {
+        if tmem.validity_words[addr / 32] & (1 << (addr % 32)) == 0 {
             return Err(Rt64V5Rejection::UnwrittenTmemByte {
                 address: addr as u16,
             });
         }
     }
+    Ok(&tmem.bytes[range])
+}
 
-    // Exact MIT RT64 v5 non-row-split, non-wrapped, non-TLUT XXH3-64 update
-    // sequence (`rt64_tmem_hasher.h:129-195`), using explicit little-endian
-    // wire encoding matching x86_64/arm64 hosts.
-    let tlut_u32 = 0u32;
+/// Hash the physical bytes of an original binding before presentation clamping.
+/// Automatic association additionally requires a successful native decode.
+pub fn compute_admitted_rt64_v5_hash(
+    tmem: &TmemGpuProjection,
+    original_tile: TileBindingParams,
+) -> Result<Rt64V5Hash, Rt64V5Rejection> {
+    let tile = V5Tile::parse(original_tile)?;
     let mut hasher = Xxh3::new();
-    hasher.update(&tmem.bytes[tmem_offset..tmem_end]);
-    hasher.update(&width_u16.to_le_bytes());
-    hasher.update(&height_u16.to_le_bytes());
-    hasher.update(&tlut_u32.to_le_bytes());
-    hasher.update(&line_u16.to_le_bytes());
-    hasher.update(&[G_IM_SIZ_16B]);
-    hasher.update(&[G_IM_FMT_RGBA]);
-    let hash = hasher.digest();
+    let mut indices = [0u64; 4];
+    tile.visit_texels(|range| {
+        let bytes = validated_bytes(tmem, range)?;
+        hasher.update(bytes);
+        if matches!(tile.layout, V5Layout::Indexed { .. }) {
+            for &byte in bytes {
+                if tile.size == 0 {
+                    indices[0] |= (1 << (byte >> 4)) | (1 << (byte & 15));
+                } else {
+                    indices[usize::from(byte >> 6)] |= 1 << (byte & 63);
+                }
+            }
+        }
+        Ok(())
+    })?;
+    if let V5Layout::Indexed { palette_base } = tile.layout {
+        for (group, mut used) in indices.into_iter().enumerate() {
+            while used != 0 {
+                let index = group * 64 + used.trailing_zeros() as usize;
+                let start = palette_base + 8 * index;
+                hasher.update(validated_bytes(tmem, start..start + 8)?);
+                used &= used - 1;
+            }
+        }
+    }
+    hasher.update(&(tile.geometry.width as u16).to_le_bytes());
+    hasher.update(&(tile.geometry.height as u16).to_le_bytes());
+    hasher.update(&tile.tlut.to_le_bytes());
+    hasher.update(&(original_tile.line_words as u16).to_le_bytes());
+    hasher.update(&[tile.size, tile.format]);
 
     Ok(Rt64V5Hash {
-        hash,
-        geometry,
-        tmem_offset,
-        draw_bytes_total,
+        hash: hasher.digest(),
+        geometry: tile.geometry,
+        tmem_offset: tile.offset,
+        draw_bytes_total: tile.span,
     })
 }
 
@@ -289,67 +354,299 @@ mod tests {
         assert_eq!(result.to_hex(), format!("{expected_hash:016x}"));
     }
 
-    #[test]
-    fn refuses_mismatched_stride_and_presentation_clamped_tile() {
-        let pixels = vec![0xAAu8; 64];
-        let proj = valid_rgba16_projection(0, &pixels);
+    fn patterned() -> TmemGpuProjection {
+        TmemGpuProjection {
+            bytes: std::array::from_fn(|i| (37 * i + 13 * (i >> 8) + 7) as u8),
+            validity_words: [u32::MAX; 128],
+        }
+    }
 
-        // Stride too wide (line=2 => 16 bytes/row, width=4 => 8 bytes/row)
-        let wide_stride = rgba16_tile(0, 2, 4, 2);
-        assert_eq!(
-            compute_admitted_rt64_v5_hash(&proj, wide_stride),
-            Err(Rt64V5Rejection::NonContiguousRowStride {
-                draw_bytes_per_row: 8,
-                tmem_bytes_per_row: 16,
-            })
+    #[test]
+    fn direct_and_split_v5_vectors() {
+        // Golden XXH3-64 of hand-listed physical spans and the 12-byte trailer.
+        for (format, pixel_size, width, line, word, expected) in [
+            (0, 2, 4, 1, 2, "9b03a366f04743d3"),
+            (3, 0, 7, 1, 0, "cc3108678be4a818"),
+            (3, 1, 6, 1, 0, "8ad6f9602c77d802"),
+            (3, 2, 7, 2, 0, "6815ab48ef1c42e3"),
+            (4, 0, 1, 1, 0, "7a385798702c20ae"),
+            (4, 1, 8, 1, 511, "a12ed23a2aa9560a"),
+            (0, 3, 3, 1, 0, "b91cb8998fff73de"),
+            (0, 3, 4, 1, 255, "0cbef73e580e260b"),
+        ] {
+            let tile = TileBindingParams {
+                format,
+                pixel_size,
+                ..rgba16_tile(word, line, width, 2)
+            };
+            let result = compute_admitted_rt64_v5_hash(&patterned(), tile).unwrap();
+            assert_eq!(result.to_hex(), expected, "{tile:?}");
+        }
+    }
+
+    #[test]
+    fn indexed_v5_vectors_use_shifted_lut_bits_and_sorted_distinct_entries() {
+        let mut tmem = patterned();
+        tmem.bytes[..3].copy_from_slice(&[0xf1, 0x13, 0x31]);
+        tmem.bytes[12..15].copy_from_slice(&[0x11, 0x73, 0x7f]);
+        let ci4 = TileBindingParams {
+            format: 2,
+            pixel_size: 0,
+            palette: 3,
+            lut_mode: 2,
+            ..rgba16_tile(0, 1, 6, 2)
+        };
+        let check = |tmem: &TmemGpuProjection, tile, expected| {
+            assert_eq!(
+                compute_admitted_rt64_v5_hash(tmem, tile).unwrap().to_hex(),
+                expected
+            );
+        };
+        check(&tmem, ci4, "1096f63774f9378f");
+        check(
+            &tmem,
+            TileBindingParams { lut_mode: 3, ..ci4 },
+            "eb258cec8d4e8765",
         );
 
-        // Width wider than line stride on multi-row tile => presentation-clamped refusal
-        let clamped_tile = rgba16_tile(0, 1, 8, 2);
-        assert_eq!(
-            compute_admitted_rt64_v5_hash(&proj, clamped_tile),
-            Err(Rt64V5Rejection::PresentationClampedTile)
+        let mut tmem = patterned();
+        tmem.bytes[..8].copy_from_slice(&0x0123456789abcdefu64.to_be_bytes());
+        check(
+            &tmem,
+            TileBindingParams {
+                palette: 15,
+                high_s: 60,
+                high_t: 0,
+                ..ci4
+            },
+            "26d7f58e53d9d777",
+        );
+
+        let ci8 = TileBindingParams {
+            pixel_size: 1,
+            high_s: 28,
+            high_t: 0,
+            lut_mode: 3,
+            ..ci4
+        };
+        tmem.bytes[..8].copy_from_slice(&[0xff, 0, 0x40, 0x3f, 0x40, 0xc0, 0x7f, 0x80]);
+        check(&tmem, ci8, "20a6762f3ed5ab69");
+        for (i, byte) in tmem.bytes[..64].iter_mut().enumerate() {
+            *byte = 127 - i as u8;
+        }
+        check(
+            &tmem,
+            TileBindingParams {
+                line_words: 8,
+                high_s: 252,
+                lut_mode: 2,
+                ..ci8
+            },
+            "f4f2a6cf6b05b38c",
         );
     }
 
     #[test]
-    fn refuses_wrapped_tmem_tlut_non_rgba16_and_unwritten_bytes() {
-        let pixels = vec![0x55u8; 16];
-        let proj = valid_rgba16_projection(4088, &pixels[..8]);
-        // Starts at word 511 (byte 4088), needs 16 bytes -> wraps past 4096.
-        let wrapped = rgba16_tile(511, 1, 4, 2);
-        assert_eq!(
-            compute_admitted_rt64_v5_hash(&proj, wrapped),
-            Err(Rt64V5Rejection::WrappedTmem {
-                tmem_offset: 4088,
-                draw_bytes_total: 16,
-            })
-        );
+    fn row_visitor_matches_physical_order_across_wrap_and_all_odd_tails() {
+        for width in 8..=16 {
+            for word in [0, 508, 511] {
+                let tile = TileBindingParams {
+                    format: 4,
+                    pixel_size: 1,
+                    ..rgba16_tile(word, 3, width, 3)
+                };
+                let mut actual = Vec::new();
+                V5Tile::parse(tile)
+                    .unwrap()
+                    .visit_texels(|range| {
+                        actual.extend(range);
+                        Ok(())
+                    })
+                    .unwrap();
+                let mut expected = Vec::new();
+                for row in 0..3 {
+                    let mut columns: Vec<_> = (0..width).map(|x| x ^ (row % 2 * 4)).collect();
+                    columns.sort_unstable();
+                    expected.extend(
+                        columns
+                            .into_iter()
+                            .map(|x| ((word * 8 + row * 24 + x) % 4096) as usize),
+                    );
+                }
+                assert_eq!(actual, expected, "{tile:?}");
+            }
+        }
+    }
 
-        let full_proj = valid_rgba16_projection(0, &pixels);
-        let mut tlut_tile = rgba16_tile(0, 1, 4, 2);
-        tlut_tile.lut_mode = 2;
+    #[test]
+    fn overlap_zero_line_and_padding_follow_physical_spans() {
+        let mut proj = patterned();
+        for line in [0, 1] {
+            let tile = TileBindingParams {
+                mask_s: 3,
+                ..rgba16_tile(0, line, 8, 2)
+            };
+            let mut addresses = Vec::new();
+            V5Tile::parse(tile)
+                .unwrap()
+                .visit_texels(|range| {
+                    addresses.extend(range);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(addresses, (0..16 + line as usize * 8).collect::<Vec<_>>());
+        }
+        let padded = rgba16_tile(0, 2, 4, 2);
+        let result = compute_admitted_rt64_v5_hash(&proj, padded).unwrap();
+        assert_eq!(result.draw_bytes_total, 24);
+        proj.bytes[8..16].fill(0);
+        proj.validity_words[0] &= !0xff00;
+        assert_eq!(compute_admitted_rt64_v5_hash(&proj, padded), Ok(result));
+        proj.validity_words[0] &= !(1 << 16);
         assert_eq!(
-            compute_admitted_rt64_v5_hash(&full_proj, tlut_tile),
-            Err(Rt64V5Rejection::TlutEnabled { lut_mode: 2 })
+            compute_admitted_rt64_v5_hash(&proj, padded),
+            Err(Rt64V5Rejection::UnwrittenTmemByte { address: 16 })
         );
+    }
 
-        let mut ci4_tile = rgba16_tile(0, 1, 4, 2);
-        ci4_tile.format = 2;
-        ci4_tile.pixel_size = 0;
+    #[test]
+    fn only_used_palette_entries_and_both_split_banks_require_valid_bytes() {
+        let mut tmem = patterned();
+        tmem.bytes[..8].fill(0x11);
+        let ci4 = TileBindingParams {
+            format: 2,
+            pixel_size: 0,
+            lut_mode: 2,
+            ..rgba16_tile(0, 1, 16, 1)
+        };
+        let rgba32 = TileBindingParams {
+            pixel_size: 3,
+            ..rgba16_tile(0, 1, 4, 1)
+        };
+        for tile in [ci4, rgba32] {
+            let alias = TileBindingParams {
+                tmem_word_address: 256,
+                ..tile
+            };
+            assert_eq!(
+                compute_admitted_rt64_v5_hash(&tmem, tile).unwrap(),
+                compute_admitted_rt64_v5_hash(&tmem, alias).unwrap()
+            );
+        }
+        let expected = compute_admitted_rt64_v5_hash(&tmem, ci4).unwrap();
+        for format in [3, 4] {
+            let alias = TileBindingParams { format, ..ci4 };
+            assert_ne!(
+                compute_admitted_rt64_v5_hash(&tmem, alias).unwrap(),
+                expected
+            );
+        }
+        tmem.bytes[2048] ^= 1;
+        tmem.validity_words[64] &= !1;
+        assert_eq!(compute_admitted_rt64_v5_hash(&tmem, ci4), Ok(expected));
         assert_eq!(
-            compute_admitted_rt64_v5_hash(&full_proj, ci4_tile),
-            Err(Rt64V5Rejection::UnsupportedFormatOrSize {
-                format: 2,
-                pixel_size: 0,
-            })
+            compute_admitted_rt64_v5_hash(&tmem, rgba32),
+            Err(Rt64V5Rejection::UnwrittenTmemByte { address: 2048 })
         );
+        tmem.validity_words[64] &= !(1 << 15);
+        assert_eq!(
+            compute_admitted_rt64_v5_hash(&tmem, ci4),
+            Err(Rt64V5Rejection::UnwrittenTmemByte { address: 2063 })
+        );
+    }
 
-        // Unwritten byte at address 15
-        let partial_proj = valid_rgba16_projection(0, &pixels[..15]);
-        assert_eq!(
-            compute_admitted_rt64_v5_hash(&partial_proj, rgba16_tile(0, 1, 4, 2)),
-            Err(Rt64V5Rejection::UnwrittenTmemByte { address: 15 })
+    #[test]
+    fn raw_upload_geometry_and_unsupported_formats_are_refused() {
+        use Rt64V5Rejection::*;
+        let base = rgba16_tile(0, 1, 4, 2);
+        let check = |tile, reason| {
+            assert_eq!(
+                compute_admitted_rt64_v5_hash(&patterned(), tile),
+                Err(reason)
+            )
+        };
+        check(rgba16_tile(0, 1, 8, 2), PresentationClampedTile);
+        check(
+            TileBindingParams {
+                mask_s: 10,
+                mask_t: 10,
+                ..rgba16_tile(0, 82, 1024, 1024)
+            },
+            RawTmemRequired,
         );
+        check(
+            TileBindingParams {
+                low_s: 3,
+                high_s: 4,
+                ..base
+            },
+            GeometryMismatch,
+        );
+        check(
+            TileBindingParams {
+                mask_t: 11,
+                mode_t_clamp: 0,
+                ..base
+            },
+            GeometryMismatch,
+        );
+        for tile in [
+            TileBindingParams {
+                line_words: 512,
+                ..base
+            },
+            TileBindingParams {
+                palette: 16,
+                ..base
+            },
+            TileBindingParams { mask_s: 16, ..base },
+            TileBindingParams {
+                low_t: 1,
+                high_t: 0,
+                ..base
+            },
+        ] {
+            check(tile, InvalidGeometry);
+        }
+        check(TileBindingParams { bound: 0, ..base }, UnboundTile);
+        check(
+            TileBindingParams {
+                tmem_word_address: 512,
+                ..base
+            },
+            TmemAddressOutOfRange {
+                tmem_word_address: 512,
+            },
+        );
+        for lut_mode in [1, 2, 3, 4] {
+            check(
+                TileBindingParams { lut_mode, ..base },
+                UnsupportedLutMode { lut_mode },
+            );
+        }
+        for (format, pixel_size) in [(0, 0), (1, 2), (2, 0), (2, 1), (3, 3), (4, 2), (5, 0)] {
+            check(
+                TileBindingParams {
+                    format,
+                    pixel_size,
+                    ..base
+                },
+                UnsupportedFormatOrSize { format, pixel_size },
+            );
+        }
+
+        let mut narrow = TileBindingParams {
+            pixel_size: 0,
+            format: 4,
+            ..rgba16_tile(0, 256, 1, 3)
+        };
+        assert_eq!(
+            compute_admitted_rt64_v5_hash(&patterned(), narrow)
+                .unwrap()
+                .draw_bytes_total,
+            4097
+        );
+        narrow.high_s = 4;
+        check(narrow, RawTmemRequired);
     }
 }
