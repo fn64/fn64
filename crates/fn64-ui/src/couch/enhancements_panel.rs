@@ -436,12 +436,20 @@ fn section_header(ui: &mut Ui, label: &str) {
 }
 
 fn draw_availability_caption(ui: &mut Ui, availability: FeatureAvailability<'_>, default_sub: &str) {
-    let (text, color) = match availability {
-        FeatureAvailability::Available => (default_sub, TEXT_MUTED),
-        FeatureAvailability::Unavailable { reason } => (reason, TEXT_MUTED),
-        FeatureAvailability::LockedInMatch { reason } => (reason, BUILDING),
+    let text = match availability {
+        FeatureAvailability::Unavailable { reason } => reason,
+        _ => default_sub,
     };
-    ui.label(RichText::new(text).font(ui_regular(11.5)).color(color));
+    ui.label(RichText::new(text).font(ui_regular(11.5)).color(TEXT_MUTED));
+    if let FeatureAvailability::LockedInMatch { reason } = availability {
+        paint_pill_badge(
+            ui,
+            PillBadge {
+                label: reason,
+                accent: TEXT_SECONDARY,
+            },
+        );
+    }
 }
 
 fn fullwidth_segmented<T: Copy + PartialEq>(
@@ -496,15 +504,9 @@ fn fullwidth_segmented_gated<T: Copy + PartialEq>(
                             }
                         }
                         zone.register_enabled(resp.id, opt_enabled);
-                        let seg_fill = if !opt_enabled {
-                            if active {
-                                SURFACE_ELEVATED
-                            } else {
-                                Color32::TRANSPARENT
-                            }
-                        } else if active {
+                        let seg_fill = if active {
                             RAISED
-                        } else if resp.hovered() {
+                        } else if opt_enabled && resp.hovered() {
                             SURFACE
                         } else {
                             Color32::TRANSPARENT
@@ -512,7 +514,7 @@ fn fullwidth_segmented_gated<T: Copy + PartialEq>(
                         let seg_stroke = if opt_enabled && resp.has_focus() {
                             Stroke::new(1.5, FOCUS_RING)
                         } else if active {
-                            Stroke::new(1.0, if opt_enabled { HAIRLINE_STRONG } else { HAIRLINE })
+                            Stroke::new(1.0, HAIRLINE_STRONG)
                         } else {
                             Stroke::NONE
                         };
@@ -523,12 +525,10 @@ fn fullwidth_segmented_gated<T: Copy + PartialEq>(
                             seg_stroke,
                             StrokeKind::Inside,
                         );
-                        let text_color = if !opt_enabled {
-                            TEXT_MUTED
-                        } else if active {
-                            TEXT
-                        } else {
-                            TEXT_SECONDARY
+                        let text_color = match (opt_enabled, active) {
+                            (true, true) => TEXT,
+                            (false, false) => TEXT_MUTED,
+                            _ => TEXT_SECONDARY,
                         };
                         ui.painter().text(
                             rect.center(),
@@ -651,12 +651,7 @@ fn enhancement_toggle_row(
                         paint_pill_badge(ui, pill);
                     }
                 });
-                let (sub_text, sub_color) = match availability {
-                    FeatureAvailability::Available => (subtitle, TEXT_MUTED),
-                    FeatureAvailability::Unavailable { reason } => (reason, TEXT_MUTED),
-                    FeatureAvailability::LockedInMatch { reason } => (reason, BUILDING),
-                };
-                ui.label(RichText::new(sub_text).font(ui_regular(11.5)).color(sub_color));
+                draw_availability_caption(ui, availability, subtitle);
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -673,12 +668,7 @@ fn enhancement_toggle_row(
 
                 let track_fill = if locked {
                     if effective_checked {
-                        Color32::from_rgba_unmultiplied(
-                            BUILDING.r(),
-                            BUILDING.g(),
-                            BUILDING.b(),
-                            95,
-                        )
+                        TEXT_SECONDARY
                     } else {
                         SURFACE
                     }
@@ -695,17 +685,7 @@ fn enhancement_toggle_row(
                 };
                 let track_stroke = if enabled && resp.has_focus() {
                     Stroke::new(1.5, FOCUS_RING)
-                } else if locked {
-                    Stroke::new(
-                        1.0,
-                        Color32::from_rgba_unmultiplied(
-                            BUILDING.r(),
-                            BUILDING.g(),
-                            BUILDING.b(),
-                            130,
-                        ),
-                    )
-                } else if enabled && resp.hovered() {
+                } else if locked || (enabled && resp.hovered()) {
                     Stroke::new(1.0, HAIRLINE_STRONG)
                 } else {
                     Stroke::new(1.0, HAIRLINE)
@@ -722,18 +702,12 @@ fn enhancement_toggle_row(
                 } else {
                     rect.left() + 10.0
                 };
-                let knob_color = if locked {
-                    if effective_checked {
-                        TEXT
-                    } else {
-                        TEXT_MUTED
-                    }
-                } else if !enabled {
-                    TEXT_MUTED
-                } else if effective_checked {
+                let knob_color = if effective_checked {
                     CANVAS
-                } else {
+                } else if enabled {
                     TEXT_SECONDARY
+                } else {
+                    TEXT_MUTED
                 };
                 ui.painter()
                     .circle_filled(Pos2::new(knob_x, rect.center().y), 6.5, knob_color);
@@ -821,13 +795,17 @@ fn draw_sync_and_latency_disclosure(
                 mono_medium(11.5),
                 TEXT_SECONDARY,
             );
-            ui.painter().text(
-                Pos2::new(rect.right() - 4.0, rect.center().y),
-                Align2::RIGHT_CENTER,
-                if open { "v" } else { ">" },
-                mono_medium(11.5),
+            let center = Pos2::new(rect.right() - 6.0, rect.center().y);
+            let triangle = if open {
+                [(-4.0, -2.5), (4.0, -2.5), (0.0, 3.0)]
+            } else {
+                [(-2.5, -4.0), (-2.5, 4.0), (3.0, 0.0)]
+            };
+            ui.painter().add(egui::Shape::convex_polygon(
+                triangle.map(|(x, y)| center + Vec2::new(x, y)).to_vec(),
                 TEXT_MUTED,
-            );
+                Stroke::NONE,
+            ));
             let toggle = resp.clicked()
                 || (resp.has_focus()
                     && ui.input(|i| {
@@ -1254,6 +1232,36 @@ mod tests {
     }
 
     #[test]
+    fn sync_disclosure_paints_a_directional_triangle_for_both_states() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply_couch_theme(&ctx);
+        for open in [false, true] {
+            ctx.data_mut(|data| data.insert_temp(Id::new("fn64-enh-sync-latency-open"), open));
+            let mut output = ctx.run_ui(base_input(), |ui| {
+                ui.set_width(300.0);
+                draw_sync_and_latency_disclosure(
+                    ui,
+                    &GameSnapshot::default(),
+                    &mut FocusZone::new(FocusZoneId::ENHANCEMENTS),
+                    &mut Vec::new(),
+                );
+            });
+            output.textures_delta.clear();
+            let points = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Path(path) if path.closed && path.points.len() == 3 => {
+                        Some(&path.points)
+                    }
+                    _ => None,
+                })
+                .expect("painted disclosure");
+            assert_eq!(points[0].y == points[1].y, open);
+        }
+    }
+
+    #[test]
     fn unavailable_and_locked_in_match_toggles_display_reasons_and_never_emit_commands() {
         let ctx = egui::Context::default();
         super::super::theme::apply_couch_theme(&ctx);
@@ -1430,6 +1438,30 @@ mod tests {
         assert!(
             sm_knob.x > sm_switch.center().x,
             "LockedInMatch toggle with checked=true must render knob on the ON (right) side: knob={sm_knob:?}, switch={sm_switch:?}"
+        );
+
+        assert!(texts
+            .iter()
+            .any(|(text, _)| text.starts_with("Guarded 3D camera interpolation")));
+        assert!(texts.iter().any(|(text, _)| text == "Active"));
+        assert!(output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect == *sm_switch && r.fill == TEXT_SECONDARY)));
+        let segment_color = |label: &str| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.fallback_color),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            segment_color(WidescreenMode::Classic4x3.label()),
+            Some(TEXT_SECONDARY)
+        );
+        assert_eq!(
+            segment_color(WidescreenMode::Wide16x9.label()),
+            Some(TEXT_MUTED)
         );
 
         // Clicking the locked switch must emit zero commands.

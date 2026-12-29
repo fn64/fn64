@@ -1,5 +1,5 @@
 //! The in-game Obsidian Cinema drawers:
-//! - Docked 75/25 Couch Drawer (`Tab`, ideal for side-by-side online room chat)
+//! - Docked Couch Drawer (`Tab`, ideal for side-by-side online room chat)
 //! - Floating smoked-obsidian `F1` Quick Drawer (`rgba(10, 11, 15, 0.92)`,
 //!   unobstructed live game on the left, coexisting cleanly with `Tab` chat).
 
@@ -20,9 +20,10 @@ use super::model::{
     FastForwardHotkey, GameAspect, GameSnapshot, InputGlyphSet, InternalResolution,
     LatencyPresetChoice, LiveStats, MouseRouteMode, P1AccessoryChoice, PortOccupant,
     PresentModeOption, RoomPhase, TextureAction, TextureImportAction, ViewFilter, VisualPreset,
-    VoiceModeChoice,
 };
-use super::room::{chat_composer, chat_lines, link_indicator, notice_card};
+use super::room::{
+    chat_composer, chat_lines, link_indicator, member_controls, notice_card, voice_controls,
+};
 use super::save_cards::{
     draw_active_save_summary, draw_quick_save_strip, draw_saves_manager_from_snapshot,
     draw_saves_tab, SaveCardsState,
@@ -33,8 +34,9 @@ use super::theme::{
     TEXT_MUTED, TEXT_SECONDARY,
 };
 use super::widgets::{
-    automatic_native_switch, card_frame, child_at, hline, native_status, port_badge, port_status,
-    primary_button, secondary_button, segmented, status_dot, tab, COMPILE_NATIVE,
+    automatic_native_switch, card_frame, child_at, hline, native_status, paint_focus_ring,
+    port_badge, port_status, primary_button, secondary_button, segmented, status_dot, tab,
+    COMPILE_NATIVE,
 };
 
 const CHAT_MIN_HEIGHT: f32 = 96.0;
@@ -176,7 +178,7 @@ pub(super) fn draw_quick_drawer(
             QuickSubview::ControllersAndPaks => {
                 if !super::controller_panel::draw_with_focus(ui, snapshot, commands, focus) {
                     if let Some(controls) = snapshot.controls {
-                        draw_controls_body(ui, controls, commands);
+                        draw_controls_body(ui, controls, glyph_set, commands);
                     } else {
                         ui.label(
                             RichText::new("Controller settings are not available in this session.")
@@ -320,19 +322,18 @@ pub(super) fn draw_quick_drawer(
                     ViewFilter::CrtScanlines => "Scanlines",
                     ViewFilter::ApertureGrille => "Grille",
                     ViewFilter::StudioMonitorCrt => "Studio CRT",
-                    ViewFilter::N64Blur => "N64 Blur",
+                    ViewFilter::N64Blur => "Hardware VI Blur",
                 };
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(format!("{aspect_str} · {filter_str} ›"))
-                                .font(mono_medium(11.0))
-                                .color(TEXT_MUTED),
-                        )
-                        .frame(false),
+                let summary = ui.add(
+                    egui::Button::new(
+                        RichText::new(format!("{aspect_str} · {filter_str} ›"))
+                            .font(mono_medium(11.0))
+                            .color(TEXT_MUTED),
                     )
-                    .clicked()
-                {
+                    .frame(false),
+                );
+                paint_focus_ring(ui, &summary);
+                if summary.clicked() {
                     state.quick_subview = QuickSubview::Display;
                 }
             });
@@ -468,52 +469,32 @@ pub(super) fn draw_quick_drawer(
     footer.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let btn_w = ((ui.available_width() - 12.0) / 3.0).max(70.0);
-        if ui
-            .add_sized(
+        let mut action = |label: &str| {
+            let response = ui.add_sized(
                 Vec2::new(btn_w, 30.0),
                 egui::Button::new(
-                    RichText::new("Export App")
+                    RichText::new(label)
                         .font(ui_medium(12.0))
                         .color(TEXT_SECONDARY),
                 )
                 .fill(SURFACE_ELEVATED)
                 .stroke(Stroke::new(1.0, HAIRLINE))
                 .corner_radius(CornerRadius::same(8)),
-            )
-            .clicked()
-        {
+            );
+            paint_focus_ring(ui, &response);
+            response
+        };
+        if action("Export App").clicked() {
             state.quick_subview = QuickSubview::ExportAndEngine;
         }
-        if ui
-            .add_sized(
-                Vec2::new(btn_w, 30.0),
-                egui::Button::new(
-                    RichText::new("Settings")
-                        .font(ui_medium(12.0))
-                        .color(TEXT_SECONDARY),
-                )
-                .fill(SURFACE_ELEVATED)
-                .stroke(Stroke::new(1.0, HAIRLINE))
-                .corner_radius(CornerRadius::same(8)),
-            )
+        if action("Settings")
             .on_hover_text("Open full settings overlay (keybinds, camera, audio, debug)")
             .clicked()
         {
             outcome.close_quick = true;
             commands.push(CouchCommand::OpenAdvancedSettings);
         }
-        if ui
-            .add_sized(
-                Vec2::new(btn_w, 30.0),
-                egui::Button::new(
-                    RichText::new("Library")
-                        .font(ui_medium(12.0))
-                        .color(TEXT_SECONDARY),
-                )
-                .fill(SURFACE_ELEVATED)
-                .stroke(Stroke::new(1.0, HAIRLINE))
-                .corner_radius(CornerRadius::same(8)),
-            )
+        if action("Library")
             .on_hover_text("Return to Library")
             .clicked()
         {
@@ -567,14 +548,7 @@ fn draw_resume_button(ui: &mut Ui, request_focus: bool, glyph_set: InputGlyphSet
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(10), fill);
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            rect.expand(2.0),
-            CornerRadius::same(12),
-            Stroke::new(1.5, Color32::from_rgba_unmultiplied(244, 245, 247, 175)),
-            StrokeKind::Outside,
-        );
-    }
+    paint_focus_ring(ui, &response);
     let icon_rect = Rect::from_center_size(
         Pos2::new(rect.left() + 20.0, rect.center().y),
         Vec2::splat(13.0),
@@ -648,7 +622,9 @@ fn draw_fullwidth_resolution_bar(
                         Stroke::NONE
                     })
                     .corner_radius(CornerRadius::same(7));
-                    if ui.add_sized(Vec2::new(w, 28.0), btn).clicked() && !active {
+                    let response = ui.add_sized(Vec2::new(w, 28.0), btn);
+                    paint_focus_ring(ui, &response);
+                    if response.clicked() && !active {
                         commands.push(CouchCommand::SetResolution(res));
                     }
                 }
@@ -729,18 +705,25 @@ fn draw_quick_nav_row(
     activated_by_click_or_gamepad(ui, &response)
 }
 
-fn draw_open_mic(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<CouchCommand>) {
-    if let Some(voice) = snapshot.room.and_then(|room| room.voice) {
-        let open_mic = voice.mode == VoiceModeChoice::OpenMic && !voice.muted && !voice.deafened;
-        if ui.selectable_label(open_mic, "Open Mic").clicked() {
-            let next = if open_mic {
-                VoiceModeChoice::PushToTalk
-            } else {
-                VoiceModeChoice::OpenMic
-            };
-            commands.push(CouchCommand::SetVoiceMode(next));
-        }
+fn drawer_voice(
+    ui: &mut Ui,
+    snapshot: &GameSnapshot<'_>,
+    commands: &mut Vec<CouchCommand>,
+) -> bool {
+    if snapshot.room.is_some_and(|room| room.muted_by_host()) {
+        ui.label(RichText::new("Chat and voice muted by host").color(ALERT));
     }
+    ui.horizontal_wrapped(|ui| {
+        voice_controls(
+            ui,
+            snapshot.room.as_ref(),
+            snapshot.muted,
+            snapshot.deafened,
+            None,
+            commands,
+        )
+    })
+    .inner
 }
 
 fn draw_quick_online_room(
@@ -752,10 +735,11 @@ fn draw_quick_online_room(
     commands: &mut Vec<CouchCommand>,
 ) -> bool {
     let mut ptt_held = false;
-    let dock_label = if docked_open {
-        "Hide Docked Room Chat (Tab)"
-    } else {
-        "Dock Room Chat Beside Game (Tab)"
+    let dock_label = match (docked_open, snapshot.glyph_set.is_gamepad()) {
+        (true, true) => "Hide Docked Room Chat",
+        (false, true) => "Dock Room Chat Beside Game",
+        (true, false) => "Hide Docked Room Chat (Tab)",
+        (false, false) => "Dock Room Chat Beside Game (Tab)",
     };
     if secondary_button(ui, dock_label).clicked() {
         *toggle_docked = true;
@@ -818,20 +802,7 @@ fn draw_quick_online_room(
             }
         });
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(snapshot.muted, "Mute").clicked() {
-                commands.push(CouchCommand::SetMuted(!snapshot.muted));
-            }
-            if ui.selectable_label(snapshot.deafened, "Deafen").clicked() {
-                commands.push(CouchCommand::SetDeafened(!snapshot.deafened));
-            }
-            draw_open_mic(ui, snapshot, commands);
-            let ptt = ui.add_enabled(
-                !snapshot.muted && !snapshot.deafened,
-                egui::Button::new("PTT").sense(Sense::click_and_drag()),
-            );
-            ptt_held = super::room::talk_held(&ptt);
-        });
+        ptt_held = drawer_voice(ui, snapshot, commands);
         ui.add_space(8.0);
         ui.label(
             RichText::new("ROOM CHAT")
@@ -844,7 +815,7 @@ fn draw_quick_online_room(
             chat_lines(ui, "fn64-quick-room-chat", snapshot.chat, 180.0);
         }
         ui.add_space(6.0);
-        chat_composer(ui, true, &mut state.chat_input, commands);
+        chat_composer(ui, !room.muted_by_host(), &mut state.chat_input, commands);
     } else {
         ui.add_space(8.0);
         ui.label(
@@ -855,7 +826,7 @@ fn draw_quick_online_room(
     ptt_held
 }
 
-/// Draw the docked 75/25 `Tab` Couch Drawer into `rect` and report whether the
+/// Draw the docked `Tab` Couch Drawer into `rect` and report whether the
 /// push-to-talk button is held.
 pub(super) fn draw_drawer(
     ui: &mut Ui,
@@ -892,17 +863,28 @@ pub(super) fn draw_drawer(
     hline(ui, rect, ui.cursor().top());
     ui.add_space(6.0);
 
+    let mut available = ui.available_rect_before_wrap();
+    if snapshot.glyph_set.is_gamepad() {
+        let stacked = available.width() < 236.0;
+        let height = if stacked { 54.0 } else { 28.0 };
+        let top = (available.bottom() - height).max(available.top());
+        let footer = Rect::from_min_max(Pos2::new(available.left(), top), available.max);
+        available.max.y = top;
+        draw_dock_hints(&mut child_at(ui, footer), snapshot.glyph_set, stacked);
+    }
     let (body_rect, stats_rect) = if let Some(stats) = snapshot.live_stats {
-        let extra_rows = usize::from(stats.predicted_raster.is_some() || stats.hd_coverage.is_some())
-            + usize::from(
-                stats.negotiated_present_mode.is_some() || stats.audio_underrun_delta.is_some(),
-            );
+        let extra_rows =
+            usize::from(stats.predicted_raster.is_some() || stats.hd_coverage.is_some())
+                + usize::from(
+                    stats.negotiated_present_mode.is_some()
+                        || stats.latency_preset_label.is_some()
+                        || stats.audio_underrun_delta.is_some_and(|n| n > 0),
+                );
         let panel_height = if extra_rows > 0 {
             LIVE_STATS_EXTENDED_HEIGHT
         } else {
             LIVE_STATS_BASE_HEIGHT
         };
-        let available = ui.available_rect_before_wrap();
         let split = (available.bottom() - panel_height).max(available.top());
         (
             Rect::from_min_max(available.min, egui::pos2(available.right(), split)),
@@ -912,7 +894,7 @@ pub(super) fn draw_drawer(
             )),
         )
     } else {
-        (ui.available_rect_before_wrap(), None)
+        (available, None)
     };
 
     let mut body_ui = child_at(ui, body_rect);
@@ -949,6 +931,33 @@ pub(super) fn draw_drawer(
     }
 
     ptt_held
+}
+
+fn draw_dock_hints(ui: &mut Ui, set: InputGlyphSet, stacked: bool) {
+    let caption = |text| {
+        RichText::new(text)
+            .font(ui_medium(11.5))
+            .color(TEXT_SECONDARY)
+    };
+    let tabs = |ui: &mut Ui| {
+        paint_glyph_cap(ui, set, UiAction::PrevTab);
+        paint_glyph_cap(ui, set, UiAction::NextTab);
+        ui.label(caption("Tabs"));
+    };
+    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+    ui.horizontal(|ui| {
+        for (action, label) in [(UiAction::Select, "Select"), (UiAction::Back, "Close")] {
+            paint_glyph_cap(ui, set, action);
+            ui.label(caption(label));
+            ui.add_space(4.0);
+        }
+        if !stacked {
+            tabs(ui);
+        }
+    });
+    if stacked {
+        ui.horizontal(tabs);
+    }
 }
 
 fn scroll(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
@@ -1008,66 +1017,29 @@ fn draw_couch_tab(
                                 )
                                 .truncate(),
                             );
-                            if port.occupant == PortOccupant::Remote {
-                                if let Some((member_id, voice)) = snapshot.room.and_then(|room| {
-                                    let voice = room.voice?;
-                                    let member = room
-                                        .members
-                                        .iter()
-                                        .find(|m| !m.me && m.seat == Some(index as u8 + 1))?;
-                                    Some((member.id, voice))
-                                }) {
-                                    let peer = voice.peer(member_id);
-                                    ui.horizontal(|ui| {
-                                        let label = if peer.muted { "Unmute" } else { "Mute" };
-                                        if ui.small_button(label).clicked() {
-                                            commands.push(CouchCommand::SetPeerVoiceMuted {
-                                                member: member_id,
-                                                muted: !peer.muted,
-                                            });
-                                        }
-                                        if ui.small_button("-").clicked() {
-                                            commands.push(
-                                                CouchCommand::SetPeerVoiceVolumePercent {
-                                                    member: member_id,
-                                                    volume_pct: peer.volume_pct.saturating_sub(25),
-                                                },
-                                            );
-                                        }
-                                        ui.label(
-                                            RichText::new(format!("{}%", peer.volume_pct))
-                                                .small()
-                                                .color(TEXT_MUTED),
-                                        );
-                                        if ui.small_button("+").clicked() {
-                                            commands.push(
-                                                CouchCommand::SetPeerVoiceVolumePercent {
-                                                    member: member_id,
-                                                    volume_pct: (peer.volume_pct + 25).min(200),
-                                                },
-                                            );
-                                        }
-                                    });
-                                }
-                            }
                         }
                     });
                 });
+                if let Some(room) = &snapshot.room {
+                    if let Some(member) = room
+                        .members
+                        .iter()
+                        .find(|m| !m.me && m.seat == Some(index as u8 + 1))
+                    {
+                        member_controls(ui, room, member, None, commands);
+                    }
+                }
             }
             if let Some(room) = &snapshot.room {
-                let watching: Vec<&str> = room
-                    .members
-                    .iter()
-                    .filter(|member| member.seat.is_none())
-                    .map(|member| member.name)
-                    .collect();
-                if !watching.is_empty() {
-                    let text = format!("Watching: {}", watching.join(", "));
+                for member in room.members.iter().filter(|member| member.seat.is_none()) {
                     ui.label(
-                        RichText::new(text)
+                        RichText::new(format!("Watching: {}", member.name))
                             .font(ui_regular(12.0))
                             .color(TEXT_MUTED),
                     );
+                    if !member.me {
+                        member_controls(ui, room, member, None, commands);
+                    }
                 }
                 if let Some(link) = room.link {
                     link_indicator(ui, link);
@@ -1095,20 +1067,7 @@ fn draw_couch_tab(
                     }
                 }
             });
-            ui.horizontal_wrapped(|ui| {
-                if ui.selectable_label(snapshot.muted, "Mute").clicked() {
-                    commands.push(CouchCommand::SetMuted(!snapshot.muted));
-                }
-                if ui.selectable_label(snapshot.deafened, "Deafen").clicked() {
-                    commands.push(CouchCommand::SetDeafened(!snapshot.deafened));
-                }
-                draw_open_mic(ui, snapshot, commands);
-                let ptt = ui.add_enabled(
-                    snapshot.room.is_some() && !snapshot.muted && !snapshot.deafened,
-                    egui::Button::new("PTT").sense(Sense::click_and_drag()),
-                );
-                ptt_held = super::room::talk_held(&ptt);
-            });
+            ptt_held = drawer_voice(ui, snapshot, commands);
             if let Some(status) = snapshot
                 .room
                 .and_then(|room| room.voice)
@@ -1124,7 +1083,7 @@ fn draw_couch_tab(
             }
             if let Some(controls) = snapshot.controls {
                 ui.add_space(6.0);
-                draw_controls_section(ui, controls, commands);
+                draw_controls_section(ui, controls, snapshot.glyph_set, commands);
             }
             if let Some(accessories) = snapshot.accessories.as_ref() {
                 ui.add_space(6.0);
@@ -1154,8 +1113,8 @@ fn draw_couch_tab(
     let mut lower_ui = child_at(ui, lower);
     let ui = &mut lower_ui;
     ui.add_space(6.0);
-    let in_room = snapshot.room.is_some();
-    chat_composer(ui, in_room, &mut state.chat_input, commands);
+    let can_chat = snapshot.room.is_some_and(|room| !room.muted_by_host());
+    chat_composer(ui, can_chat, &mut state.chat_input, commands);
     if snapshot.live_stats.is_none() {
         telemetry_pill(ui, snapshot);
     }
@@ -1188,26 +1147,28 @@ fn format_rate_line(stats: &LiveStats<'_>) -> String {
 fn format_scale_line(stats: &LiveStats<'_>) -> (String, ScaleTone) {
     let req = stats.requested_scale.max(1);
     let act = stats.actual_scale.max(1);
-    if req <= 1 {
-        ("1x (native)".to_owned(), ScaleTone::Normal)
-    } else if act >= req {
-        (format!("{req}x -> {act}x"), ScaleTone::Active)
+    if req == 1 && act == 1 {
+        ("1× (native)".to_owned(), ScaleTone::Normal)
+    } else if act == req {
+        (format!("{act}×"), ScaleTone::Active)
+    } else if act > req {
+        (format!("{req}× → {act}×"), ScaleTone::Active)
     } else if let Some(progress) = stats.recovery {
         let reason = progress.last_blocker.unwrap_or("warming up");
         (
             format!(
-                "{req}x -> {act}x · {}/{} · {reason}",
+                "{req}× → {act}× · {}/{} · {reason}",
                 progress.consecutive, progress.required
             ),
             ScaleTone::Fallback,
         )
     } else if let Some(reason) = stats.scale_fallback_reason {
         (
-            format!("{req}x -> {act}x (fallback: {reason})"),
+            format!("{req}× → {act}× (fallback: {reason})"),
             ScaleTone::Fallback,
         )
     } else {
-        (format!("{req}x -> {act}x (fallback)"), ScaleTone::Fallback)
+        (format!("{req}× → {act}× (fallback)"), ScaleTone::Fallback)
     }
 }
 
@@ -1248,7 +1209,7 @@ fn format_latency_line(stats: &LiveStats<'_>) -> Option<(String, bool)> {
         parts.push(preset.to_owned());
     }
     let underrun_warn = stats.audio_underrun_delta.is_some_and(|delta| delta > 0);
-    if let Some(delta) = stats.audio_underrun_delta {
+    if let Some(delta) = stats.audio_underrun_delta.filter(|&n| n > 0) {
         parts.push(format!("underruns +{delta}"));
     }
     (!parts.is_empty()).then(|| (parts.join(" · "), underrun_warn))
@@ -1406,7 +1367,12 @@ fn draw_solo_screen(
     section(ui, "SOLO SCREEN");
     let crop = snapshot.visuals.solo_screen_crop;
     let mut enabled = crop != crate::settings::SoloScreenCrop::Off;
-    let toggle = ui.checkbox(&mut enabled, "Solo screen (F7)");
+    let label = if snapshot.glyph_set.is_gamepad() {
+        "Solo screen"
+    } else {
+        "Solo screen (F7)"
+    };
+    let toggle = ui.checkbox(&mut enabled, label);
     zone.register_enabled(toggle.id, toggle.enabled());
     if toggle.changed() {
         commands.push(CouchCommand::ToggleSoloScreenCrop);
@@ -1479,6 +1445,8 @@ pub(super) fn draw_visuals_display_controls(
         ui.label(camera);
         ui.small(if snapshot.in_match {
             "Camera changes are locked during online matches."
+        } else if snapshot.glyph_set.is_gamepad() {
+            "Change the camera in Settings. Presets leave it unchanged."
         } else {
             "Change the camera in Settings (F1). Presets leave it unchanged."
         });
@@ -1514,7 +1482,7 @@ pub(super) fn draw_visuals_display_controls(
             (ViewFilter::CrtScanlines, "Scanlines"),
             (ViewFilter::ApertureGrille, "Grille"),
             (ViewFilter::StudioMonitorCrt, "Studio Monitor CRT"),
-            (ViewFilter::N64Blur, "N64 Blur"),
+            (ViewFilter::N64Blur, "Hardware VI Blur"),
         ],
     ) {
         commands.push(CouchCommand::SetFilter(value));
@@ -2179,6 +2147,7 @@ fn draw_export_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<
 fn draw_controls_section(
     ui: &mut Ui,
     controls: ControlsState<'_>,
+    glyph_set: InputGlyphSet,
     commands: &mut Vec<CouchCommand>,
 ) {
     let header = if controls.per_game_profile {
@@ -2193,12 +2162,15 @@ fn draw_controls_section(
     )
     .id_salt("fn64-drawer-controls")
     .default_open(false)
-    .show(ui, |ui| draw_controls_body(ui, controls, commands));
+    .show(ui, |ui| {
+        draw_controls_body(ui, controls, glyph_set, commands)
+    });
 }
 
 pub(super) fn draw_controls_body(
     ui: &mut Ui,
     controls: ControlsState<'_>,
+    glyph_set: InputGlyphSet,
     commands: &mut Vec<CouchCommand>,
 ) {
     ui.horizontal_wrapped(|ui| {
@@ -2278,32 +2250,35 @@ pub(super) fn draw_controls_body(
                 commands.push(CouchCommand::SetMouseInvertY(inv_y));
             }
         });
-        let cap_note = if controls.mouse_captured {
-            "Mouse captured (Esc, Tab, or focus loss releases)."
-        } else {
-            "Close drawer (Tab) and click game to capture. Esc or focus loss releases."
-        };
-        ui.small(cap_note);
+        if !glyph_set.is_gamepad() {
+            ui.small(if controls.mouse_captured {
+                "Mouse captured (Esc, Tab, or focus loss releases)."
+            } else {
+                "Close drawer (Tab) and click game to capture. Esc or focus loss releases."
+            });
+        }
     }
 
-    section(ui, "FAST-FORWARD (HOLD)");
-    if let Some(hotkey) = segmented(
-        ui,
-        controls.fast_forward_hotkey,
-        &[
-            (FastForwardHotkey::Space, FastForwardHotkey::Space.label()),
-            (
-                FastForwardHotkey::Backquote,
-                FastForwardHotkey::Backquote.label(),
-            ),
-            (FastForwardHotkey::F8, FastForwardHotkey::F8.label()),
-            (
-                FastForwardHotkey::Disabled,
-                FastForwardHotkey::Disabled.label(),
-            ),
-        ],
-    ) {
-        commands.push(CouchCommand::SetFastForwardHotkey(hotkey));
+    if !glyph_set.is_gamepad() {
+        section(ui, "FAST-FORWARD (HOLD)");
+        if let Some(hotkey) = segmented(
+            ui,
+            controls.fast_forward_hotkey,
+            &[
+                (FastForwardHotkey::Space, FastForwardHotkey::Space.label()),
+                (
+                    FastForwardHotkey::Backquote,
+                    FastForwardHotkey::Backquote.label(),
+                ),
+                (FastForwardHotkey::F8, FastForwardHotkey::F8.label()),
+                (
+                    FastForwardHotkey::Disabled,
+                    FastForwardHotkey::Disabled.label(),
+                ),
+            ],
+        ) {
+            commands.push(CouchCommand::SetFastForwardHotkey(hotkey));
+        }
     }
     if let Some(reason) = controls.fast_forward_blocked {
         ui.label(
@@ -2317,7 +2292,7 @@ pub(super) fn draw_controls_body(
                 .font(ui_regular(12.0))
                 .color(READY),
         );
-    } else {
+    } else if !glyph_set.is_gamepad() {
         ui.small("Hold key to accelerate eligible offline play.");
     }
 }
@@ -2502,6 +2477,81 @@ mod controls_and_accessories_tests {
                 }
             }
             _ => {}
+        }
+    }
+
+    #[test]
+    fn keyboard_shortcuts_stay_out_of_gamepad_display_chat_settings_and_controls() {
+        use super::super::model::{RoomInfo, VisualsState};
+        use super::super::theme::apply_couch_theme;
+        use super::{DrawerState, FocusZone, FocusZoneId, InputGlyphSet, ViewFilter};
+
+        let ctx = egui::Context::default();
+        apply_couch_theme(&ctx);
+        for glyph_set in [
+            InputGlyphSet::KeyboardMouse,
+            InputGlyphSet::StandardAbxy,
+            InputGlyphSet::ShapeButtons,
+            InputGlyphSet::ClassicSixButton,
+        ] {
+            for captured in [true, false] {
+                let snap = GameSnapshot {
+                    glyph_set,
+                    room: Some(RoomInfo::default()),
+                    visuals: VisualsState {
+                        camera: Some("Default"),
+                        filter: ViewFilter::N64Blur,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let controls = ControlsState {
+                    mouse_mode: MouseRouteMode::CButtons,
+                    mouse_captured: captured,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    ui.set_width(400.0);
+                    let mut commands = Vec::new();
+                    let mut zone = FocusZone::new(FocusZoneId::ENHANCEMENTS);
+                    super::draw_solo_screen(ui, &snap, &mut zone, &mut commands);
+                    super::draw_visuals_display_controls(ui, &snap, &mut commands);
+                    super::draw_quick_online_room(
+                        ui,
+                        &snap,
+                        &mut DrawerState::default(),
+                        captured,
+                        &mut false,
+                        &mut commands,
+                    );
+                    super::draw_controls_body(ui, controls, glyph_set, &mut commands);
+                });
+                output.textures_delta.clear();
+                let mut labels = Vec::new();
+                for shape in &output.shapes {
+                    collect_shape_text(&shape.shape, &mut labels);
+                }
+                let text = labels.join(" ");
+                for title in [
+                    "Solo screen",
+                    "Hardware VI Blur",
+                    "Room Chat",
+                    "Settings",
+                    "Sensitivity",
+                ] {
+                    assert!(text.contains(title), "missing {title} in {text}");
+                }
+                for key in ["F1", "F7", "F8", "Tab", "Esc", "Space", "Hold key", "`"] {
+                    assert_eq!(
+                        text.contains(key),
+                        !glyph_set.is_gamepad(),
+                        "{glyph_set:?}: {key} in {text}"
+                    );
+                }
+                for key in ["F5", "F9", "F10", "F12"] {
+                    assert!(!text.contains(key));
+                }
+            }
         }
     }
 

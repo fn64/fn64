@@ -2691,6 +2691,9 @@ impl WindowApp {
             | CouchCommand::SetDeafened(_)
             | CouchCommand::SetPushToTalk(_)
             | CouchCommand::SetVoiceMode(_)
+            | CouchCommand::SetPeerChatMuted { .. }
+            | CouchCommand::KickPeer { .. }
+            | CouchCommand::BanPeer { .. }
             | CouchCommand::SetPeerVoiceMuted { .. }
             | CouchCommand::SetPeerVoiceVolumePercent { .. }
             | CouchCommand::SetVoiceInputDevice(_)

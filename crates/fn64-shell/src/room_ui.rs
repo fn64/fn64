@@ -1225,6 +1225,7 @@ impl RoomScreen {
                 ping_ms: member.ping_ms,
                 me: member.id == self.view.me,
                 host: member.id == fn64_net::room::MemberId::HOST,
+                chat_muted: member.chat_muted,
             })
             .collect()
     }
@@ -1382,6 +1383,16 @@ pub fn room_command(command: &CouchCommand) -> Option<RoomCommand> {
             VoiceModeChoice::PushToTalk => VoiceMode::PushToTalk,
             VoiceModeChoice::OpenMic => VoiceMode::OpenMic,
         })),
+        CouchCommand::SetPeerChatMuted { member, muted } => RoomCommand::SetPeerChatMuted {
+            member: MemberId(*member),
+            muted: *muted,
+        },
+        CouchCommand::KickPeer { member } => RoomCommand::KickPeer {
+            member: MemberId(*member),
+        },
+        CouchCommand::BanPeer { member } => RoomCommand::BanPeer {
+            member: MemberId(*member),
+        },
         CouchCommand::SetPeerVoiceMuted { member, muted } => {
             RoomCommand::Voice(VoiceCommand::SetPeerMuted {
                 member: MemberId(*member),
@@ -1443,6 +1454,32 @@ pub mod tests {
             }),
             ..RoomView::default()
         }
+    }
+
+    #[test]
+    fn host_moderation_round_trips_authoritative_mute_and_forwards_peer_ids() {
+        let mut view = sample_view();
+        view.members[1].chat_muted = true;
+        let screen = RoomScreen::new(Arc::new(view));
+        let members = screen.members();
+        assert!(!members[0].chat_muted);
+        assert!(members[1].chat_muted);
+
+        let member = MemberId(17);
+        for muted in [false, true] {
+            assert_eq!(
+                room_command(&CouchCommand::SetPeerChatMuted { member: 17, muted }),
+                Some(RoomCommand::SetPeerChatMuted { member, muted })
+            );
+        }
+        assert_eq!(
+            room_command(&CouchCommand::KickPeer { member: 17 }),
+            Some(RoomCommand::KickPeer { member })
+        );
+        assert_eq!(
+            room_command(&CouchCommand::BanPeer { member: 17 }),
+            Some(RoomCommand::BanPeer { member })
+        );
     }
 
     #[test]

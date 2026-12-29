@@ -24,7 +24,7 @@ use super::theme::{
     HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED,
     TEXT_SECONDARY,
 };
-use super::widgets::{card_frame, secondary_button, status_dot};
+use super::widgets::{card_frame, paint_focus_ring, secondary_button, status_dot};
 use crate::input_visualizer::{N64_OCTAGON_DIAGONAL_RATIO, N64_STICK_VISUAL_SCALE};
 use crate::model::N64Button;
 
@@ -189,7 +189,7 @@ fn draw_device_header(
         preview.device_name
     };
     let subtitle = if studio.has_custom_calibration {
-        format!("Port 1 · {} · Calibrated", preview.family.label())
+        format!("Port 1 · {}\nCalibrated", preview.family.label())
     } else {
         format!("Port 1 · {}", preview.family.label())
     };
@@ -221,7 +221,7 @@ fn draw_device_header(
                                 .font(ui_regular(11.5))
                                 .color(TEXT_MUTED),
                         )
-                        .truncate(),
+                        .wrap(),
                     );
                 },
             );
@@ -245,6 +245,7 @@ fn draw_device_header(
                     .stroke(stroke)
                     .corner_radius(CornerRadius::same(7));
                     let resp = ui.add_enabled(controls.can_use_per_game, btn);
+                    paint_focus_ring(ui, &resp);
                     zone.register_enabled(resp.id, controls.can_use_per_game);
                     if resp.clicked() {
                         commands.push(CouchCommand::SetPerGameInputProfile(!active));
@@ -331,6 +332,7 @@ fn draw_fullwidth_segmented<T: Copy + PartialEq>(
                     .stroke(stroke)
                     .corner_radius(CornerRadius::same(7));
                     let resp = ui.add_enabled(enabled, btn.min_size(Vec2::new(cell_w, 28.0)));
+                    paint_focus_ring(ui, &resp);
                     zone.register_enabled(resp.id, enabled);
                     if resp.clicked() && !active {
                         on_pick(value);
@@ -379,13 +381,13 @@ fn draw_stick_calibration_card(
                     let gate_caption = match studio.calibration {
                         StickCalibrationUiState::Idle => {
                             if studio.has_custom_calibration {
-                                "Gate: Custom Octagon · +/-80 max".to_owned()
+                                "Custom Octagon · ±80".to_owned()
                             } else {
-                                "Gate: Octagonal · +/-80 max".to_owned()
+                                "Octagonal · ±80".to_owned()
                             }
                         }
                         StickCalibrationUiState::Sweeping { progress_percent } => {
-                            format!("Rotate stick full 360 deg ({progress_percent}%)")
+                            format!("Rotate stick 360° ({progress_percent}%)")
                         }
                     };
                     ui.label(
@@ -433,51 +435,54 @@ fn draw_stick_calibration_card(
                 let row_w = ui.available_width();
                 ui.set_width(row_w);
                 ui.set_max_width(row_w);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Deadzone").font(ui_medium(13.0)).color(TEXT));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let plus = ui.add_enabled(
-                            can_inc,
-                            egui::Button::new(
-                                RichText::new("+").font(mono_medium(13.0)).color(TEXT),
-                            )
-                            .fill(RAISED)
-                            .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::new(26.0, 24.0)),
-                        );
-                        ui.label(
-                            RichText::new(&dz_label)
-                                .font(mono_medium(12.5))
-                                .color(TEXT),
-                        );
-                        let minus = ui.add_enabled(
-                            can_dec,
-                            egui::Button::new(
-                                RichText::new("-").font(mono_medium(13.0)).color(TEXT),
-                            )
-                            .fill(RAISED)
-                            .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::new(26.0, 24.0)),
-                        );
-                        zone.register_enabled(minus.id, can_dec);
-                        zone.register_enabled(plus.id, can_inc);
-                        if minus.clicked() {
-                            let next = dz.saturating_sub(1).max(DEADZONE_MIN_PERCENT);
-                            if next != dz {
-                                commands.push(CouchCommand::SetStickDeadzonePercent(next));
+                ui.allocate_ui_with_layout(
+                    Vec2::new(row_w, 24.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new("Deadzone").font(ui_medium(13.0)).color(TEXT));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
+                            let plus = ui.add_enabled(
+                                can_inc,
+                                egui::Button::new(
+                                    RichText::new("+").font(mono_medium(13.0)).color(TEXT),
+                                )
+                                .fill(RAISED)
+                                .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(26.0, 24.0)),
+                            );
+                            ui.label(RichText::new(&dz_label).font(mono_medium(12.5)).color(TEXT));
+                            let minus = ui.add_enabled(
+                                can_dec,
+                                egui::Button::new(
+                                    RichText::new("-").font(mono_medium(13.0)).color(TEXT),
+                                )
+                                .fill(RAISED)
+                                .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(26.0, 24.0)),
+                            );
+                            paint_focus_ring(ui, &minus);
+                            paint_focus_ring(ui, &plus);
+                            zone.register_enabled(minus.id, can_dec);
+                            zone.register_enabled(plus.id, can_inc);
+                            if minus.clicked() {
+                                let next = dz.saturating_sub(1).max(DEADZONE_MIN_PERCENT);
+                                if next != dz {
+                                    commands.push(CouchCommand::SetStickDeadzonePercent(next));
+                                }
                             }
-                        }
-                        if plus.clicked() {
-                            let next = dz.saturating_add(1).min(DEADZONE_MAX_PERCENT);
-                            if next != dz {
-                                commands.push(CouchCommand::SetStickDeadzonePercent(next));
+                            if plus.clicked() {
+                                let next = dz.saturating_add(1).min(DEADZONE_MAX_PERCENT);
+                                if next != dz {
+                                    commands.push(CouchCommand::SetStickDeadzonePercent(next));
+                                }
                             }
-                        }
-                    });
-                });
+                        });
+                    },
+                );
             });
     });
 }
@@ -630,7 +635,7 @@ fn draw_button_remapper(
         draw_remap_grid(ui, &DPAD_REMAP_BUTTONS, studio, glyph_set, commands, zone);
         if let Some(controls) = snapshot.controls {
             ui.add_space(8.0);
-            super::drawer::draw_controls_body(ui, controls, commands);
+            super::drawer::draw_controls_body(ui, controls, glyph_set, commands);
         }
     });
     zone.register(disclosure.header_response.id);
@@ -721,6 +726,7 @@ fn draw_remap_cell(
     );
     let max_cap_w = (width - btn_galley.size().x - 26.0).max(32.0);
     let cap_pad = if glyph_set.is_gamepad() { 7.0 } else { 5.0 };
+    let bound_label = bound_label.replace("R-Stick ", "RS ");
     let mut cap_galley = ui
         .painter()
         .layout_no_wrap(bound_label.to_owned(), mono_medium(10.5), TEXT_SECONDARY);
@@ -728,7 +734,7 @@ fn draw_remap_cell(
         let compact = bound_label
             .split_once(" (")
             .map(|(short, _)| short.trim().to_owned())
-            .unwrap_or_else(|| bound_label.replace("R-Stick ", "RS "));
+            .unwrap_or_else(|| bound_label.clone());
         cap_galley = ui
             .painter()
             .layout_no_wrap(compact, mono_medium(10.5), TEXT_SECONDARY);
@@ -787,6 +793,7 @@ fn draw_listening_row(
                         .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
                         .corner_radius(CornerRadius::same(6)),
                     );
+                    paint_focus_ring(ui, &cancel_resp);
                     zone.register(cancel_resp.id);
                     if cancel_resp.clicked() {
                         commands.push(CouchCommand::CancelButtonRemap);
@@ -1282,6 +1289,46 @@ mod tests {
         });
         out.textures_delta.clear();
         (out.shapes, graph)
+    }
+
+    #[test]
+    fn narrow_studio_keeps_calibration_and_binding_labels_readable() {
+        let ctx = egui::Context::default();
+        apply_couch_theme(&ctx);
+        let bindings = [
+            (N64Button::CUp, "R-Stick Up"),
+            (N64Button::CDown, "R-Stick Down"),
+        ];
+        let snapshot = sample_snapshot(&bindings, &[], None, InputGlyphSet::StandardAbxy);
+        for width in [298.0, 270.0] {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 1600.0))),
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(1.5);
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.set_width(width);
+                draw(ui, &snapshot, &mut Vec::new());
+            });
+            out.textures_delta.clear();
+            for label in ["Calibrated", "RS Up", "RS Down", "Custom Octagon · ±80"] {
+                let galley = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text().contains(label) => Some(&t.galley),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label} at {width}"));
+                assert!(!galley.elided, "{label} at {width}");
+            }
+            let title = find_text_center(&out.shapes, "Deadzone").unwrap();
+            let plus = find_text_center(&out.shapes, "+").unwrap();
+            assert!((title.y - plus.y).abs() < 1.5, "{title:?} vs {plus:?}");
+        }
     }
 
     #[test]

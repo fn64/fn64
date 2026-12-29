@@ -70,7 +70,9 @@ pub(super) fn segmented<T: Copy + PartialEq>(
             .fill(fill)
             .stroke(stroke)
             .corner_radius(CornerRadius::same(7));
-            if ui.add(btn).clicked() && !active {
+            let response = ui.add(btn);
+            paint_focus_ring(ui, &response);
+            if response.clicked() && !active {
                 picked = Some(value);
             }
         }
@@ -78,9 +80,22 @@ pub(super) fn segmented<T: Copy + PartialEq>(
     picked
 }
 
+/// Explicit button strokes replace egui's state stroke. The focus graph
+/// synchronizes directional focus to egui and releases it on pointer motion.
+pub(super) fn paint_focus_ring(ui: &Ui, response: &egui::Response) {
+    if response.enabled() && response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect.expand(2.0),
+            CornerRadius::same(11),
+            Stroke::new(1.5, FOCUS_RING),
+            StrokeKind::Outside,
+        );
+    }
+}
+
 /// Primary titanium-ivory CTA button (`FOCUS_RING` fill, `CANVAS` ink).
 pub(super) fn primary_button(ui: &mut Ui, label: &str) -> egui::Response {
-    ui.add(
+    let response = ui.add(
         egui::Button::new(
             RichText::new(label)
                 .font(ui_semibold(13.5))
@@ -89,17 +104,21 @@ pub(super) fn primary_button(ui: &mut Ui, label: &str) -> egui::Response {
         .fill(FOCUS_RING)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(9)),
-    )
+    );
+    paint_focus_ring(ui, &response);
+    response
 }
 
 /// Secondary obsidian button (`SURFACE_ELEVATED` fill, crisp hairline rim).
 pub(super) fn secondary_button(ui: &mut Ui, label: &str) -> egui::Response {
-    ui.add(
+    let response = ui.add(
         egui::Button::new(RichText::new(label).font(ui_medium(13.5)).color(TEXT))
             .fill(SURFACE_ELEVATED)
             .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
             .corner_radius(CornerRadius::same(9)),
-    )
+    );
+    paint_focus_ring(ui, &response);
+    response
 }
 
 /// Quiet 7 px status indicator dot.
@@ -490,6 +509,7 @@ pub(super) fn stepper_row(
                             .corner_radius(CornerRadius::same(6))
                             .min_size(Vec2::new(26.0, 24.0)),
                     );
+                    paint_focus_ring(ui, &plus);
                     if plus.clicked() {
                         delta = Some(StepperDelta::Increment);
                     }
@@ -506,6 +526,7 @@ pub(super) fn stepper_row(
                             .corner_radius(CornerRadius::same(6))
                             .min_size(Vec2::new(26.0, 24.0)),
                     );
+                    paint_focus_ring(ui, &minus);
                     if minus.clicked() {
                         delta = Some(StepperDelta::Decrement);
                     }
@@ -518,6 +539,49 @@ pub(super) fn stepper_row(
 #[cfg(test)]
 mod primitive_tests {
     use super::*;
+    use crate::couch::focus::{FocusDirection, FocusGraph, FocusZone, FocusZoneId};
+
+    #[test]
+    fn shared_buttons_paint_an_outer_ring_only_for_the_focused_control() {
+        let ctx = egui::Context::default();
+        crate::couch::theme::apply_couch_theme(&ctx);
+        let mut graph = FocusGraph::new();
+        for focus in [None, Some(0), Some(1)] {
+            if focus.is_some() {
+                let id = if focus == Some(0) {
+                    graph.ensure_valid_focus()
+                } else {
+                    graph.navigate(FocusDirection::Next)
+                }
+                .unwrap();
+                assert!(graph.is_focused_visible(id));
+                graph.sync_egui_focus(&ctx);
+            }
+            let mut zone = FocusZone::new(FocusZoneId::QUICK_ROOT);
+            let mut rects = Vec::new();
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                for response in [primary_button(ui, "Play"), secondary_button(ui, "Cancel")] {
+                    zone.register(response.id);
+                    rects.push(response.rect);
+                }
+            });
+            output.textures_delta.clear();
+            graph.register_zone(zone);
+            for (index, rect) in rects.iter().enumerate() {
+                let ring = output.shapes.iter().any(|s| {
+                    matches!(&s.shape,
+                    egui::Shape::Rect(r) if r.rect == rect.expand(2.0)
+                        && r.stroke == Stroke::new(1.5, FOCUS_RING)
+                        && r.stroke_kind == StrokeKind::Outside)
+                });
+                assert_eq!(
+                    ring,
+                    focus == Some(index),
+                    "button {index}, focus {focus:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn stepper_delta_clamps_within_bounds() {

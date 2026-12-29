@@ -26,8 +26,8 @@ use super::theme::{
 };
 use super::widgets::{
     automatic_native_switch, card_frame, child_at, drop_zone, elevated_card_frame, hline,
-    native_status, port_badge, port_status, primary_button, secondary_button, status_dot, tab,
-    COMPILE_NATIVE, STOP_NATIVE,
+    native_status, paint_focus_ring, port_badge, port_status, primary_button, secondary_button,
+    status_dot, tab, COMPILE_NATIVE, STOP_NATIVE,
 };
 
 const TOP_BAR: f32 = 56.0;
@@ -455,8 +455,9 @@ fn draw_top_bar(
                 .fill(SURFACE)
                 .stroke(Stroke::new(1.0, HAIRLINE))
                 .corner_radius(CornerRadius::same(14));
-                if ui
-                    .add(scale_btn)
+                let scale = ui.add(scale_btn);
+                paint_focus_ring(ui, &scale);
+                if scale
                     .on_hover_text("Switch between Desktop (1.0×) and Couch TV (1.5×) scale")
                     .clicked()
                 {
@@ -1073,7 +1074,7 @@ fn filter_pill_response(ui: &mut Ui, label: &str, active: bool) -> egui::Respons
         Stroke::NONE
     };
     let color = if active { TEXT } else { TEXT_MUTED };
-    ui.add(
+    let response = ui.add(
         egui::Button::new(
             RichText::new(label)
                 .font(if active { ui_semibold(12.5) } else { ui_medium(12.5) })
@@ -1082,7 +1083,9 @@ fn filter_pill_response(ui: &mut Ui, label: &str, active: bool) -> egui::Respons
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(14)),
-    )
+    );
+    paint_focus_ring(ui, &response);
+    response
 }
 
 fn inline_building_pill(ui: &mut Ui, text: &str) {
@@ -1519,7 +1522,7 @@ fn draw_obsidian_hero(
             if wide {
                 let join_field = ui.add(
                     egui::TextEdit::singleline(&mut state.inline_join_input)
-                        .hint_text("Paste fn64.app/join link or 6-char code…")
+                        .hint_text("Room code or invite link")
                         .margin(egui::Margin::symmetric(10, 6))
                         .desired_width(220.0)
                         .char_limit(JOIN_CHAR_LIMIT),
@@ -1580,6 +1583,7 @@ fn draw_obsidian_hero(
                 ))
                 .corner_radius(CornerRadius::same(12)),
             );
+            paint_focus_ring(ui, &open_rooms_btn);
             hero_zone.register(open_rooms_btn.id);
             if open_rooms_btn.clicked() {
                 commands.push(CouchCommand::OpenJoinModal);
@@ -2039,6 +2043,7 @@ fn draw_invite_preflight(
                                 .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(8)),
                             );
+                            paint_focus_ring(ui, &confirm_btn);
                             zone.register(confirm_btn.id);
                             if confirm_btn.clicked() {
                                 *confirmed_custom_relay = Some(host.to_owned());

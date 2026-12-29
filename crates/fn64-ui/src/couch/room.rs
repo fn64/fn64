@@ -20,7 +20,7 @@ use super::theme::{
     CANVAS, FOCUS_RING, HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT,
     TEXT_MUTED, TEXT_SECONDARY,
 };
-use super::widgets::{keycap, primary_button, secondary_button, status_dot};
+use super::widgets::{keycap, paint_focus_ring, primary_button, secondary_button, status_dot};
 
 pub(super) fn pad_talk_id() -> egui::Id {
     egui::Id::new("fn64-pad-talk-target")
@@ -340,14 +340,11 @@ pub(super) fn draw_lobby(
                 });
         });
     });
+    if room.muted_by_host() {
+        ui.label(RichText::new("Chat and voice muted by host").color(ALERT));
+    }
     if let Some(voice) = room.voice {
-        ptt_held = draw_lobby_voice_bar(
-            ui,
-            voice,
-            room.phase == RoomPhase::Lobby,
-            &mut zone,
-            commands,
-        );
+        ptt_held = draw_lobby_voice_bar(ui, room, voice, &mut zone, commands);
     }
 
     ui.add_space(16.0);
@@ -400,7 +397,7 @@ pub(super) fn draw_lobby(
             ui.spacing_mut().item_spacing.x = split_gap;
             ui.vertical(|ui| {
                 ui.set_width(left_w);
-                draw_room_chat_stage(ui, chat, chat_input, &mut zone, commands);
+                draw_room_chat_stage(ui, room, chat, chat_input, &mut zone, commands);
             });
             ui.vertical(|ui| {
                 ui.set_width(right_w);
@@ -426,7 +423,7 @@ pub(super) fn draw_lobby(
             commands,
         );
         ui.add_space(12.0);
-        draw_room_chat_stage(ui, chat, chat_input, &mut zone, commands);
+        draw_room_chat_stage(ui, room, chat, chat_input, &mut zone, commands);
     }
 
     focus.register_zone(zone);
@@ -441,8 +438,8 @@ pub(super) fn paint_speaking_dot(ui: &mut Ui, speaking: bool) {
 
 fn draw_lobby_voice_bar(
     ui: &mut Ui,
+    room: &RoomInfo<'_>,
     voice: VoiceState<'_>,
-    allow_device_refresh: bool,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) -> bool {
@@ -450,34 +447,15 @@ fn draw_lobby_voice_bar(
     ui.horizontal_wrapped(|ui| {
         paint_speaking_dot(ui, voice.local_speaking);
         ui.label(RichText::new("Voice").small().strong().color(TEXT_MUTED));
-        let mute = ui.selectable_label(voice.muted, "Mute");
-        zone.register(mute.id);
-        if mute.clicked() {
-            commands.push(CouchCommand::SetMuted(!voice.muted));
-        }
-        let deafen = ui.selectable_label(voice.deafened, "Deafen");
-        zone.register(deafen.id);
-        if deafen.clicked() {
-            commands.push(CouchCommand::SetDeafened(!voice.deafened));
-        }
-        let open_mic = voice.mode == VoiceModeChoice::OpenMic && !voice.muted && !voice.deafened;
-        let mic = ui.selectable_label(open_mic, "Open Mic");
-        zone.register(mic.id);
-        if mic.clicked() {
-            let next = if open_mic {
-                VoiceModeChoice::PushToTalk
-            } else {
-                VoiceModeChoice::OpenMic
-            };
-            commands.push(CouchCommand::SetVoiceMode(next));
-        }
-        let ptt = ui.add_enabled(
-            !voice.muted && !voice.deafened,
-            egui::Button::new("PTT").sense(Sense::click_and_drag()),
+        ptt_held = voice_controls(
+            ui,
+            Some(room),
+            voice.muted,
+            voice.deafened,
+            Some(zone),
+            commands,
         );
-        zone.register_enabled(ptt.id, ptt.enabled());
-        ptt_held = talk_held(&ptt);
-        if allow_device_refresh {
+        if room.phase == RoomPhase::Lobby {
             let selected = voice.input_device.unwrap_or("Default mic");
             let combo_id = ui.make_persistent_id("fn64-voice-input-device");
             let was_open_id = combo_id.with("was_open");
@@ -519,47 +497,196 @@ fn draw_lobby_voice_bar(
     ptt_held
 }
 
-fn member_voice(
+fn room_button(
+    ui: &mut Ui,
+    zone: &mut Option<&mut FocusZone>,
+    enabled: bool,
+    button: egui::Button<'_>,
+) -> egui::Response {
+    let response = ui.add_enabled(enabled, button);
+    paint_focus_ring(ui, &response);
+    if let Some(zone) = zone {
+        zone.register_enabled(response.id, response.enabled());
+    }
+    response
+}
+
+fn voice_button(label: &str, active: bool) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(label).font(ui_medium(12.0)).color(if active {
+        CANVAS
+    } else {
+        TEXT_SECONDARY
+    }))
+    .fill(if active { TEXT } else { SURFACE_ELEVATED })
+    .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+    .corner_radius(CornerRadius::same(8))
+    .min_size(Vec2::new(0.0, 24.0))
+}
+
+pub(super) fn voice_controls(
+    ui: &mut Ui,
+    room: Option<&RoomInfo<'_>>,
+    muted: bool,
+    deafened: bool,
+    mut zone: Option<&mut FocusZone>,
+    commands: &mut Vec<CouchCommand>,
+) -> bool {
+    ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
+    ui.spacing_mut().item_spacing.x = 5.0;
+    let mic = room_button(ui, &mut zone, true, voice_button("Mute Mic", muted));
+    if mic.clicked() {
+        commands.push(CouchCommand::SetMuted(!muted));
+    }
+    let deafen = room_button(ui, &mut zone, true, voice_button("Deafen", deafened));
+    if deafen.clicked() {
+        commands.push(CouchCommand::SetDeafened(!deafened));
+    }
+    let voice = room.and_then(|room| room.voice);
+    let open = voice.is_some_and(|voice| voice.mode == VoiceModeChoice::OpenMic);
+    if voice.is_some() {
+        let mode = room_button(ui, &mut zone, true, voice_button("Open Mic", open));
+        if mode.clicked() {
+            commands.push(CouchCommand::SetVoiceMode(if open {
+                VoiceModeChoice::PushToTalk
+            } else {
+                VoiceModeChoice::OpenMic
+            }));
+        }
+    }
+    let ptt = room_button(
+        ui,
+        &mut zone,
+        room.is_some_and(|room| !room.muted_by_host()) && !open && !muted && !deafened,
+        voice_button("PTT", voice.is_some_and(|v| v.ptt_active)).sense(Sense::click_and_drag()),
+    );
+    talk_held(&ptt)
+}
+
+pub(super) fn member_controls(
     ui: &mut Ui,
     room: &RoomInfo<'_>,
     member: &RoomMember<'_>,
-    zone: &mut FocusZone,
+    mut zone: Option<&mut FocusZone>,
     commands: &mut Vec<CouchCommand>,
 ) {
-    let Some(voice) = room.voice else { return };
-    ui.horizontal_wrapped(|ui| {
-        paint_speaking_dot(ui, if member.me { voice.local_speaking } else { voice.peer(member.id).speaking });
-        if !member.me {
+    if let Some(voice) = room.voice {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().button_padding = Vec2::new(5.0, 2.0);
             let peer = voice.peer(member.id);
-            let mute_label = if peer.muted { "Unmute" } else { "Mute" };
-            let mute = ui.small_button(mute_label);
-            zone.register(mute.id);
+            if member.me {
+                paint_speaking_dot(ui, voice.local_speaking);
+                return;
+            }
+            paint_speaking_dot(ui, peer.speaking);
+            let label = if peer.muted {
+                "Unmute Peer"
+            } else {
+                "Mute Peer"
+            };
+            let mute = room_button(
+                ui,
+                &mut zone,
+                true,
+                voice_button(label, peer.muted).min_size(Vec2::new(90.0, 24.0)),
+            );
             if mute.clicked() {
                 commands.push(CouchCommand::SetPeerVoiceMuted {
                     member: member.id,
                     muted: !peer.muted,
                 });
             }
-            let quieter = ui.small_button("-");
-            zone.register(quieter.id);
-            if quieter.clicked() {
+            let quieter = room_button(
+                ui,
+                &mut zone,
+                true,
+                egui::Button::new(RichText::new("-").font(mono_medium(11.0)))
+                    .min_size(Vec2::splat(24.0)),
+            );
+            ui.add_sized(
+                [36.0, 24.0],
+                egui::Label::new(
+                    RichText::new(format!("{}%", peer.volume_pct))
+                        .font(mono_medium(11.0))
+                        .color(TEXT_SECONDARY),
+                ),
+            );
+            let louder = room_button(
+                ui,
+                &mut zone,
+                true,
+                egui::Button::new(RichText::new("+").font(mono_medium(11.0)))
+                    .min_size(Vec2::splat(24.0)),
+            );
+            if quieter.clicked() || louder.clicked() {
                 commands.push(CouchCommand::SetPeerVoiceVolumePercent {
                     member: member.id,
-                    volume_pct: peer.volume_pct.saturating_sub(25),
+                    volume_pct: if quieter.clicked() {
+                        peer.volume_pct.saturating_sub(25)
+                    } else {
+                        (peer.volume_pct + 25).min(200)
+                    },
                 });
             }
-            ui.label(
-                RichText::new(format!("{}%", peer.volume_pct))
-                    .small()
-                    .color(TEXT_MUTED),
-            );
-            let louder = ui.small_button("+");
-            zone.register(louder.id);
-            if louder.clicked() {
-                commands.push(CouchCommand::SetPeerVoiceVolumePercent {
-                    member: member.id,
-                    volume_pct: (peer.volume_pct + 25).min(200),
-                });
+        });
+    }
+    if !room.is_host || member.me || member.host {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.spacing_mut().button_padding = Vec2::new(6.0, 4.0);
+        let label = if member.chat_muted {
+            "Unmute Room"
+        } else {
+            "Mute Room"
+        };
+        let mute = room_button(
+            ui,
+            &mut zone,
+            true,
+            egui::Button::new(RichText::new(label).font(ui_medium(12.0))),
+        )
+        .on_hover_text("Control this member’s chat and voice for everyone in the room");
+        if mute.clicked() {
+            commands.push(CouchCommand::SetPeerChatMuted {
+                member: member.id,
+                muted: !member.chat_muted,
+            });
+        }
+        let kick = room_button(
+            ui,
+            &mut zone,
+            true,
+            egui::Button::new(RichText::new("Kick").font(ui_medium(12.0)).color(ALERT)),
+        );
+        if kick.clicked() {
+            commands.push(CouchCommand::KickPeer { member: member.id });
+        }
+        let confirm_id = ui.make_persistent_id(("ban", room.code, member.id, member.name));
+        let now = ui.input(|input| input.time);
+        let armed = ui.data(|d| {
+            d.get_temp::<f64>(confirm_id)
+                .is_some_and(|until| now < until)
+        });
+        let ban = room_button(
+            ui,
+            &mut zone,
+            true,
+            egui::Button::new(
+                RichText::new(if armed { "Confirm Ban" } else { "Ban" })
+                    .font(ui_medium(12.0))
+                    .color(ALERT),
+            ),
+        );
+        if ban.clicked() && !armed {
+            ui.data_mut(|d| d.insert_temp(confirm_id, now + 4.0));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(4));
+        } else if ban.clicked() || ban.clicked_elsewhere() {
+            ui.data_mut(|d| d.remove::<f64>(confirm_id));
+            if ban.clicked() {
+                commands.push(CouchCommand::BanPeer { member: member.id });
             }
         }
     });
@@ -646,7 +773,7 @@ fn draw_seat_tile(
                     });
                 }
 
-                member_voice(ui, room, member, zone, commands);
+                member_controls(ui, room, member, Some(zone), commands);
                 // Lobby seat controls (real shipped actions only).
                 if room.phase == RoomPhase::Lobby {
                     ui.horizontal_wrapped(|ui| {
@@ -725,6 +852,7 @@ fn draw_empty_seat_tile(
 
 fn draw_room_chat_stage(
     ui: &mut Ui,
+    room: &RoomInfo<'_>,
     chat: &[ChatLine<'_>],
     chat_input: &mut String,
     zone: &mut FocusZone,
@@ -746,8 +874,8 @@ fn draw_room_chat_stage(
         chat_lines(ui, "fn64-lobby-chat", chat, LOBBY_CHAT_HEIGHT);
     }
     ui.add_space(10.0);
-    let field = chat_composer(ui, true, chat_input, commands);
-    zone.register_text_edit(field.id, true);
+    let field = chat_composer(ui, !room.muted_by_host(), chat_input, commands);
+    zone.register_text_edit(field.id, field.enabled());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -792,7 +920,6 @@ fn draw_match_setup_column(
                 .color(TEXT_MUTED),
         );
         for member in spectators {
-            member_voice(ui, room, member, zone, commands);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(
@@ -842,6 +969,7 @@ fn draw_match_setup_column(
                     }
                 }
             });
+            member_controls(ui, room, member, Some(zone), commands);
         }
         ui.add_space(10.0);
     }

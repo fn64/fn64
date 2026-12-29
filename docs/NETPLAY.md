@@ -660,6 +660,9 @@ end-to-end with **ChaCha20-Poly1305 AEAD** inside an `FN6E\x01` envelope before 
   client-side pre-shared key carried only in the invite link's `psk=<64-hex>` fragment (never sent
   to the relay) and mixes it into HKDF-SHA256 alongside the ephemeral X25519 shared secret. This
   authenticates the handshake against an active relay MITM (true ciphertext-blind E2EE).
+  The Join preview labels these links **End-to-End Encrypted**. The same applies to a
+  legacy `fn64://room/` link with a valid `#key=` secret. A modern `#key=` alone
+  is a relay access credential and does not trigger the badge.
 - **Code-only / public rooms (no client PSK):** peers perform an unauthenticated ephemeral **X25519**
   handshake (`KeyHello` / `KeyGrant`) over TLS, providing forward-secret encryption against passive
   or logging relays without an out-of-band client secret.
@@ -807,8 +810,13 @@ mirrored by `fn64-relay-local`):
 
 ### Built-in room voice chat
 
-The lobby and the in-game **Tab** drawer provide mute, deafen, push-to-talk, open mic,
-and per-peer audio controls. In the lobby or the quick drawer’s Online Room view, focus
+In the lobby and the in-game **Tab** drawer, **Mute Mic** and **Deafen** affect
+your own audio. **Mute Peer** and volume adjust local playback for one member.
+Hosts can also use **Mute Room** on a member to block their chat and voice for
+everyone, **Kick** to remove them, or **Ban** followed by **Confirm Ban** to
+prevent rejoining until the room closes. The confirmation expires after four seconds.
+
+**Open Mic** disables the **PTT** button. In the lobby or the quick drawer’s Online Room view, focus
 PTT and hold the controller’s confirm button to talk. Releasing the button or moving focus
 off PTT stops transmission in push-to-talk mode. Opening Settings or losing window focus releases
 Talk over the room link immediately, even when the drawer cannot draw another frame.

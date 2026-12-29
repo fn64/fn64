@@ -125,6 +125,66 @@ fn click(ui: &mut CouchUi, frame: &CouchFrame, text: &str) {
 }
 
 #[test]
+fn home_invite_hint_fits_the_couch_field() {
+    let mut ui = CouchUi::new();
+    ui.run_home((1920, 1080), 1.5, &home())
+        .full_output
+        .textures_delta
+        .clear();
+    let mut frame = ui.run_home((1920, 1080), 1.5, &home());
+    frame.full_output.textures_delta.clear();
+    assert!(frame.full_output.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Text(t) if t.galley.text() == "Room code or invite link"
+            && !t.galley.elided && t.galley.size().x <= 220.0
+    )));
+}
+
+#[test]
+fn gamepad_dock_pins_actions_below_live_stats_on_every_tab() {
+    let mut ui = CouchUi::new();
+    let snapshot = GameSnapshot {
+        glyph_set: InputGlyphSet::StandardAbxy,
+        live_stats: Some(LiveStats {
+            requested_scale: 4,
+            actual_scale: 4,
+            negotiated_present_mode: Some("FIFO"),
+            audio_underrun_delta: Some(0),
+            ..Default::default()
+        }),
+        ..game()
+    };
+    for (viewport, height) in [((1920, 1080), 720.0), ((1280, 720), 480.0)] {
+        for tab in [
+            DrawerTab::Couch,
+            DrawerTab::Saves,
+            DrawerTab::VisualsAndMods,
+            DrawerTab::Export,
+        ] {
+            ui.select_drawer_tab(tab);
+            let mut frame = ui.run_game(viewport, 1.5, &snapshot);
+            frame.full_output.textures_delta.clear();
+            for text in ["A", "Select", "B", "Close", "LB", "RB", "Tabs"] {
+                assert!(
+                    frame
+                        .full_output
+                        .shapes
+                        .iter()
+                        .any(|shape| matches!(&shape.shape,
+                            egui::Shape::Text(t) if t.galley.text() == text
+                                && t.pos.y >= height - 65.0
+                                && shape.clip_rect.contains_rect(t.visual_bounding_rect())
+                        )),
+                    "missing or clipped {text} on {tab:?} at {viewport:?}"
+                );
+            }
+            assert!(label(&frame, "4×").is_some());
+            assert!(label(&frame, "FIFO").is_some());
+            assert!(label(&frame, "FIFO · underruns +0").is_none());
+        }
+    }
+}
+
+#[test]
 fn home_renders_brand_shelf_and_couch_bar_and_emits_hero_commands() {
     let mut ui = CouchUi::new();
     let frame = home_frame(&mut ui, &home());
@@ -250,7 +310,7 @@ fn drawer_paints_only_the_right_quarter_and_collapses_to_nothing() {
         "Couch",
         "Visuals & Mods",
         "Export",
-        "Mute",
+        "Mute Mic",
         "PTT",
         "hello there",
     ] {
@@ -1064,6 +1124,7 @@ const MEMBERS: [RoomMember<'static>; 3] = [
         ping_ms: None,
         me: true,
         host: true,
+        chat_muted: false,
     },
     RoomMember {
         id: 1,
@@ -1073,6 +1134,7 @@ const MEMBERS: [RoomMember<'static>; 3] = [
         ping_ms: Some(34),
         me: false,
         host: false,
+        chat_muted: false,
     },
     RoomMember {
         id: 2,
@@ -1082,6 +1144,7 @@ const MEMBERS: [RoomMember<'static>; 3] = [
         ping_ms: Some(51),
         me: false,
         host: false,
+        chat_muted: false,
     },
 ];
 
@@ -1384,7 +1447,7 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
             "LIVE STATS · EEPROM 4K",
             "60 fps · 59.9 VI/s · 16.7 ms",
             "Static AOT",
-            "4x -> 4x",
+            "4×",
         ] {
             assert!(
                 label(&frame, expected).is_some(),
@@ -1415,7 +1478,7 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
         "LIVE STATS · SRAM",
         "58 fps · 60.0 VI/s · 16.7 ms",
         "Dynamic",
-        "4x -> 1x (fallback: unsupported scene)",
+        "4× → 1× (fallback: unsupported scene)",
     ] {
         assert!(
             label(&frame, expected).is_some(),
@@ -1432,14 +1495,14 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
         last_blocker: Some("timed out"),
     });
     let frame = game_frame(&mut ui, &warming);
-    assert!(label(&frame, "4x -> 1x · 7/32 · timed out").is_some());
+    assert!(label(&frame, "4× → 1× · 7/32 · timed out").is_some());
 
     // Collapsing the drawer removes all live stats (never overlaid on game).
     ui.toggle_drawer();
     let collapsed = game_frame(&mut ui, &fallback_snapshot);
     assert!(label(&collapsed, "LIVE STATS · SRAM").is_none());
     assert!(label(&collapsed, "Dynamic").is_none());
-    assert!(label(&collapsed, "4x -> 1x (fallback: unsupported scene)").is_none());
+    assert!(label(&collapsed, "4× → 1× (fallback: unsupported scene)").is_none());
 }
 
 #[test]
@@ -2695,6 +2758,7 @@ fn drawer_voice_controls_support_open_mic_and_remote_peer_mute() {
             ping_ms: None,
             me: true,
             host: true,
+            chat_muted: false,
         },
         RoomMember {
             id: 1,
@@ -2704,6 +2768,7 @@ fn drawer_voice_controls_support_open_mic_and_remote_peer_mute() {
             ping_ms: Some(32),
             me: false,
             host: false,
+            chat_muted: false,
         },
     ];
     let peers = [VoicePeerUi {
@@ -2762,4 +2827,226 @@ fn drawer_voice_controls_support_open_mic_and_remote_peer_mute() {
         game_frame(&mut ui, &snap).commands,
         [CouchCommand::SetVoiceMode(VoiceModeChoice::OpenMic)]
     );
+}
+
+#[test]
+fn only_hosts_see_moderation_for_other_members_in_both_views() {
+    for is_host in [true, false] {
+        let room = RoomInfo {
+            is_host,
+            ..hosted()
+        };
+        let mut snapshot = game();
+        snapshot.room = Some(room);
+        snapshot.ports[2].occupant = PortOccupant::Remote;
+        snapshot.ports[2].name = "Blake";
+        for frame in [
+            home_frame(&mut multiplayer_tab(), &lobby(room)),
+            game_frame(&mut CouchUi::new(), &snapshot),
+        ] {
+            for label in ["Mute Room", "Kick", "Ban"] {
+                let count = frame.full_output.shapes.iter().filter(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == label)
+                }).count();
+                assert_eq!(count, if is_host { 2 } else { 0 }, "{label}");
+            }
+        }
+    }
+}
+
+#[test]
+fn room_moderation_and_local_voice_actions_target_the_right_peer() {
+    use crate::couch::{VoiceModeChoice, VoiceState};
+
+    for docked in [false, true] {
+        for muted in [false, true] {
+            let mut ui = multiplayer_tab();
+            let members = [
+                MEMBERS[0],
+                RoomMember {
+                    id: 17,
+                    seat: Some(2),
+                    chat_muted: muted,
+                    ..MEMBERS[1]
+                },
+            ];
+            let room = RoomInfo {
+                members: &members,
+                voice: Some(VoiceState {
+                    mode: VoiceModeChoice::OpenMic,
+                    ..Default::default()
+                }),
+                ..hosted()
+            };
+            let mut snapshot = game();
+            snapshot.room = Some(room);
+            snapshot.ports[1].occupant = PortOccupant::Remote;
+            snapshot.ports[1].name = members[1].name;
+            let render = |ui: &mut CouchUi| {
+                if docked {
+                    game_frame(ui, &snapshot)
+                } else {
+                    home_frame(
+                        ui,
+                        &CouchHomeSnapshot {
+                            room: Some(room),
+                            ..home()
+                        },
+                    )
+                }
+            };
+            let mut frame = render(&mut ui);
+            let pos = label(&frame, "PTT").unwrap();
+            ui.push_event(egui::Event::PointerMoved(pos));
+            ui.push_event(button(pos, true));
+            assert!(render(&mut ui).commands.is_empty(), "Open Mic disables PTT");
+            ui.push_event(button(pos, false));
+            frame = render(&mut ui);
+            assert!(frame.commands.is_empty());
+            for (text, expected) in [
+                ("Mute Mic", Some(CouchCommand::SetMuted(true))),
+                ("Deafen", Some(CouchCommand::SetDeafened(true))),
+                (
+                    "Mute Peer",
+                    Some(CouchCommand::SetPeerVoiceMuted {
+                        member: 17,
+                        muted: true,
+                    }),
+                ),
+                (
+                    if muted { "Unmute Room" } else { "Mute Room" },
+                    Some(CouchCommand::SetPeerChatMuted {
+                        member: 17,
+                        muted: !muted,
+                    }),
+                ),
+                ("Kick", Some(CouchCommand::KickPeer { member: 17 })),
+                ("Ban", None),
+                ("Confirm Ban", Some(CouchCommand::BanPeer { member: 17 })),
+            ] {
+                click(&mut ui, &frame, text);
+                frame = render(&mut ui);
+                assert_eq!(
+                    frame.commands,
+                    Vec::from_iter(expected),
+                    "{text}, docked={docked}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn muted_guest_sees_host_notice_and_cannot_send_chat() {
+    let members = [
+        RoomMember {
+            me: false,
+            ..MEMBERS[0]
+        },
+        RoomMember {
+            me: true,
+            chat_muted: true,
+            ..MEMBERS[1]
+        },
+    ];
+    let room = RoomInfo {
+        is_host: false,
+        members: &members,
+        ..hosted()
+    };
+    for docked in [false, true] {
+        let mut ui = multiplayer_tab();
+        let render = |ui: &mut CouchUi| {
+            if docked {
+                game_frame(
+                    ui,
+                    &GameSnapshot {
+                        room: Some(room),
+                        ..game()
+                    },
+                )
+            } else {
+                home_frame(
+                    ui,
+                    &CouchHomeSnapshot {
+                        room: Some(room),
+                        ..home()
+                    },
+                )
+            }
+        };
+        let frame = render(&mut ui);
+        assert!(label(&frame, "Chat and voice muted by host").is_some());
+        assert!(label(&frame, "Kick").is_none());
+        click(&mut ui, &frame, "Message room...");
+        render(&mut ui);
+        assert!(!ui.wants_keyboard_input());
+    }
+}
+
+#[test]
+fn narrow_dock_aligns_tabs_and_peer_volume_columns_across_mute_states() {
+    use crate::couch::{VoicePeerUi, VoiceState};
+
+    let peers = [
+        VoicePeerUi {
+            member_id: 1,
+            volume_pct: 75,
+            ..Default::default()
+        },
+        VoicePeerUi {
+            member_id: 2,
+            muted: true,
+            ..Default::default()
+        },
+    ];
+    let members = [
+        MEMBERS[0],
+        MEMBERS[1],
+        RoomMember {
+            seat: Some(4),
+            ..MEMBERS[2]
+        },
+    ];
+    let mut snap = game();
+    snap.room = Some(RoomInfo {
+        members: &members,
+        voice: Some(VoiceState {
+            peers: &peers,
+            ..Default::default()
+        }),
+        ..hosted()
+    });
+    for member in &members[1..] {
+        let port = &mut snap.ports[usize::from(member.seat.unwrap() - 1)];
+        port.occupant = PortOccupant::Remote;
+        port.name = member.name;
+    }
+    let mut ui = CouchUi::new();
+    let mut frame = ui.run_game((1000, 800), 1.0, &snap);
+    frame.full_output.textures_delta.clear();
+    assert_eq!(ui.last_docked_rect.unwrap().left(), 700.0);
+    let tab_y = label(&frame, "Couch").unwrap().y;
+    assert!((tab_y - label(&frame, "Export").unwrap().y).abs() < 2.0);
+    let centers = |label: &str| {
+        frame
+            .full_output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for button in ["-", "+"] {
+        let column = centers(button);
+        assert_eq!(column.len(), 2);
+        assert!((column[0].x - column[1].x).abs() < 1.0, "{column:?}");
+        for (pos, value) in column.iter().zip(["75%", "100%"]) {
+            assert!((pos.y - centers(value)[0].y).abs() < 1.0, "{pos:?} {value}");
+        }
+    }
 }

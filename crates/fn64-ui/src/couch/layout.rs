@@ -19,9 +19,10 @@ impl ViewportRect {
     }
 }
 
-/// The docked drawer (`Tab`): the right 25% of the window, full height.
+/// Reserve the same physical gutter for the game, dock and adjacent quick drawer.
+/// The shell provides physical size only. Leave half the window for very small games.
 pub fn compute_drawer_rect(window_size: (u32, u32)) -> ViewportRect {
-    let width = window_size.0 / 4;
+    let width = (window_size.0 / 4).max(300).min(window_size.0 / 2);
     ViewportRect {
         x: window_size.0 - width,
         y: 0,
@@ -68,9 +69,9 @@ pub fn compute_floating_drawer_rect(
 }
 
 /// Where the game frame goes: the largest 4:3 (or 16:9) rectangle centred in
-/// the window, or in the 75% left of the drawer when it is open.
+/// the window, or in the space left of the drawer when it is open.
 ///
-/// A 16:9 window with the drawer open and 4:3 selected is filled exactly. Other
+/// A 16:9 window at least 1200 pixels wide with the dock open and 4:3 selected fills exactly. Other
 /// window shapes cannot keep the aspect ratio without bars.
 pub fn compute_game_viewport_rect(
     window_size: (u32, u32),
@@ -110,6 +111,18 @@ mod tests {
             y,
             width,
             height,
+        }
+    }
+
+    #[test]
+    fn narrow_dock_reserves_space_without_overlapping_the_game_or_quick_drawer() {
+        for width in [640, 900, 1024, 1199] {
+            let window = (width, 720);
+            let dock = compute_drawer_rect(window);
+            assert_eq!(dock.width, 300);
+            assert_eq!(dock.right(), width);
+            assert!(compute_game_viewport_rect(window, true, true).right() <= dock.x);
+            assert!(compute_floating_drawer_rect(window, 1.5, true).right() <= dock.x);
         }
     }
 

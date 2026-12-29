@@ -15,7 +15,7 @@ use egui::{
 
 use super::cover::{cover_art, paint_cover};
 use super::focus::{FocusGraph, FocusZone, FocusZoneId};
-use super::glyphs::{draw_footer_hint_bar, paint_glyph_cap, UiAction, UiActionHint};
+use super::glyphs::{draw_footer_hint_bar, paint_glyph_cap, UiAction, FTUE_FOOTER_HINTS};
 use super::icons::{paint_icon, Icon};
 use super::logo::paint_app_mark;
 use super::model::{
@@ -404,11 +404,9 @@ fn draw_step_1_card(
 
             step_header(ui, "01", "Add Your Games", &badge, badge_color, false);
             ui.label(
-                RichText::new(
-                    "Drag in individual N64 ROM files or point fn64 at your local library folder.",
-                )
-                .font(ui_regular(12.5))
-                .color(TEXT_MUTED),
+                RichText::new("Drag in your ROM files or point fn64 at your local library folder.")
+                    .font(ui_regular(12.5))
+                    .color(TEXT_MUTED),
             );
 
             // Obsidian drag-drop target.
@@ -960,14 +958,7 @@ fn draw_footer_bar(ui: &mut Ui, pad: Option<LivePadPreview<'_>>, glyph_set: Inpu
                 .color(TEXT_MUTED),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let hints = [
-                UiActionHint::new(UiAction::Navigate, "Switch Step"),
-                UiActionHint::new(UiAction::Select, "Select"),
-                UiActionHint::new(UiAction::Back, "Back"),
-                UiActionHint::new(UiAction::Skip, "Skip Setup"),
-                UiActionHint::new(UiAction::QuickMenu, "Quick Menu"),
-            ];
-            draw_footer_hint_bar(ui, glyph_set, &hints);
+            draw_footer_hint_bar(ui, glyph_set, &FTUE_FOOTER_HINTS);
         });
     });
 }
@@ -1042,6 +1033,34 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             },
         ]
+    }
+
+    #[test]
+    fn setup_footer_has_one_distinct_binding_for_each_real_action() {
+        let ctx = egui::Context::default();
+        apply_couch_theme(&ctx);
+        for set in [
+            InputGlyphSet::KeyboardMouse,
+            InputGlyphSet::StandardAbxy,
+            InputGlyphSet::ShapeButtons,
+            InputGlyphSet::ClassicSixButton,
+        ] {
+            let mut out = ctx.run_ui(Default::default(), |ui| draw_footer_bar(ui, None, set));
+            out.textures_delta.clear();
+            let mut caps = std::collections::HashSet::new();
+            for hint in FTUE_FOOTER_HINTS {
+                assert!(caps.insert(set.cap_label(hint.action)));
+                let count = out
+                    .shapes
+                    .iter()
+                    .filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == hint.label))
+                    .count();
+                assert_eq!(count, 1, "{set:?} {}", hint.label);
+            }
+            for stale in ["Back", "Skip Setup", "Quick Menu"] {
+                assert!(find_label(&out, stale).is_none());
+            }
+        }
     }
 
     #[test]

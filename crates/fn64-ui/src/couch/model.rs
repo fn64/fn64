@@ -323,6 +323,8 @@ pub struct RoomMember<'a> {
     pub ping_ms: Option<u32>,
     pub me: bool,
     pub host: bool,
+    /// Host-enforced room chat and voice mute, independent of local playback.
+    pub chat_muted: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -436,6 +438,14 @@ pub struct RoomInfo<'a> {
     pub link: Option<LinkQuality>,
     pub notice: Option<RoomNotice<'a>>,
     pub voice: Option<VoiceState<'a>>,
+}
+
+impl RoomInfo<'_> {
+    pub(super) fn muted_by_host(&self) -> bool {
+        self.members
+            .iter()
+            .any(|member| member.me && member.chat_muted)
+    }
 }
 
 /// A game the player started that waits for its native build. Shown in place
@@ -1568,6 +1578,16 @@ pub enum CouchCommand {
     /// Emitted on press (`true`) and release (`false`).
     SetPushToTalk(bool),
     SetVoiceMode(VoiceModeChoice),
+    SetPeerChatMuted {
+        member: u8,
+        muted: bool,
+    },
+    KickPeer {
+        member: u8,
+    },
+    BanPeer {
+        member: u8,
+    },
     SetPeerVoiceMuted {
         member: u8,
         muted: bool,

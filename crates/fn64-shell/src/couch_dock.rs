@@ -1904,6 +1904,7 @@ mod tests {
                 game: MemberGame::Ready,
                 ping_ms: None,
                 me: true,
+                chat_muted: false,
                 host: true,
             },
             RoomMember {
@@ -1913,6 +1914,7 @@ mod tests {
                 game: MemberGame::Ready,
                 ping_ms: Some(18),
                 me: false,
+                chat_muted: false,
                 host: false,
             },
             RoomMember {
@@ -1922,6 +1924,7 @@ mod tests {
                 game: MemberGame::Ready,
                 ping_ms: Some(24),
                 me: false,
+                chat_muted: false,
                 host: false,
             },
             RoomMember {
@@ -1931,6 +1934,7 @@ mod tests {
                 game: MemberGame::Ready,
                 ping_ms: Some(21),
                 me: false,
+                chat_muted: false,
                 host: false,
             },
         ];

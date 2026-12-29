@@ -81,11 +81,12 @@ pub struct CouchUi {
     last_gamepad_glyph_set: Option<InputGlyphSet>,
     /// Last glyph set received in a host snapshot, to detect host-side switches.
     last_host_glyph_set: Option<InputGlyphSet>,
-    /// `Tab` 75/25 docked side drawer (for side-by-side online room chat).
+    /// `Tab` docked side drawer (for side-by-side online room chat).
     drawer_open: bool,
     /// `F1` floating smoked-obsidian Quick Drawer (coexists cleanly with `Tab`).
     quick_drawer_open: bool,
-    /// Cached floating drawer bounds in logical points for pointer hit-testing.
+    /// Last painted bounds in logical points for pointer hit-testing.
+    last_docked_rect: Option<Rect>,
     last_quick_rect: Option<Rect>,
     /// Cached foreground Join Modal layer id for strict modal focus harvesting.
     last_join_modal_layer: Option<egui::LayerId>,
@@ -140,6 +141,7 @@ impl CouchUi {
             last_host_glyph_set: None,
             drawer_open: true,
             quick_drawer_open: false,
+            last_docked_rect: None,
             last_quick_rect: None,
             last_join_modal_layer: None,
             ptt_held: false,
@@ -1036,10 +1038,10 @@ impl CouchUi {
                 }
                 let over_docked = self.view == View::Game
                     && self.drawer_open
-                    && self.cursor.is_some_and(|cursor| {
-                        let width = self.context().content_rect().width();
-                        cursor.x >= width * 0.75
-                    });
+                    && self
+                        .cursor
+                        .zip(self.last_docked_rect)
+                        .is_some_and(|(cursor, rect)| rect.contains(cursor));
                 let over_quick = self.view == View::Game
                     && self.quick_drawer_open
                     && self
@@ -1375,6 +1377,7 @@ impl CouchUi {
                 draw_toast(ui, game, toast);
             }
         });
+        self.last_docked_rect = docked_open.then_some(drawer_rect);
         self.last_quick_rect = quick_open.then_some(quick_rect);
 
         if quick_open {

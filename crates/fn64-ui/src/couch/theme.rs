@@ -240,6 +240,7 @@ pub(crate) fn apply_couch_theme(ctx: &egui::Context) {
         ] {
             style.text_styles.insert(text_style, font_id);
         }
+        style.spacing.scroll = egui::style::ScrollStyle::solid();
         style.spacing.item_spacing = Vec2::new(8.0, 8.0);
         style.spacing.button_padding = Vec2::new(12.0, 6.5);
         style.interaction.selectable_labels = false;
@@ -249,6 +250,15 @@ pub(crate) fn apply_couch_theme(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solid_scrollbar_reserves_a_gutter_beside_cards() {
+        let ctx = egui::Context::default();
+        apply_couch_theme(&ctx);
+        let scroll = ctx.global_style().spacing.scroll;
+        assert!(!scroll.floating);
+        assert!(scroll.bar_inner_margin >= 4.0);
+    }
 
     #[test]
     fn bundled_ofl_licenses_exist_and_declare_zero_reserved_font_names() {

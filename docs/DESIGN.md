@@ -1130,8 +1130,10 @@ payloads, directories and titles.
 ABI state and the event loop are once-per-process, so a
 choice, there or a drop on a running game, is vetted and then relaunches the
 process with `--rom`. In game, the Couch Drawer (`couch_dock.rs`, `Tab`)
-takes the right quarter of the window and the frame is fitted into the rest;
-opening the settings overlay hides it. A saved HUD choice is not applied at
+takes the right quarter of the window, with a 300-pixel minimum capped at
+half the window width. The frame fits into the remaining space. Gamepad
+hints stay below the scrollable controls and live stats. Opening the
+settings overlay hides the drawer. A saved HUD choice is not applied at
 launch on this lane, so nothing covers the game until F3. Resolution supports
 explicit `1×`/`2×`/`4×` plus opt-in `Auto` display-fit mode (`zoom_fill.rs`),
 which picks the highest legal `{1×, 2×, 4×}` scale fitting the actual viewport,

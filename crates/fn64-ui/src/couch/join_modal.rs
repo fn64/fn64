@@ -27,7 +27,7 @@ use super::theme::{
     HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED,
     TEXT_SECONDARY,
 };
-use super::widgets::{primary_button, secondary_button, status_dot};
+use super::widgets::{paint_focus_ring, primary_button, secondary_button, status_dot};
 
 const MAX_INVITE_BYTES: usize = 512;
 const WEB_JOIN_PREFIX: &str = "https://fn64.app/join/";
@@ -50,10 +50,17 @@ impl JoinModalState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InvitePrivacy {
+    Open,
+    AccessKey,
+    EndToEnd,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedPreview {
     code: String,
-    has_fragment_key: bool,
+    privacy: InvitePrivacy,
     relay_host: Option<String>,
     is_custom_relay: bool,
 }
@@ -366,10 +373,24 @@ fn draw_parse_status_line(ui: &mut Ui, preview: &PreviewResult) {
                         .font(mono_medium(12.0))
                         .color(READY),
                 );
-                let note = if parsed.has_fragment_key {
-                    "· Private fragment key stays local"
-                } else {
-                    "· Open room"
+                if parsed.privacy == InvitePrivacy::EndToEnd {
+                    egui::Frame::new()
+                        .fill(READY.gamma_multiply(0.12))
+                        .stroke(Stroke::new(1.0, READY.gamma_multiply(0.5)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("End-to-End Encrypted")
+                                    .font(ui_semibold(11.0))
+                                    .color(READY),
+                            );
+                        });
+                }
+                let note = match parsed.privacy {
+                    InvitePrivacy::EndToEnd => "· Private fragment key stays local",
+                    InvitePrivacy::AccessKey => "· Access key included",
+                    InvitePrivacy::Open => "· Open room",
                 };
                 ui.label(
                     RichText::new(note)
@@ -472,6 +493,7 @@ fn draw_custom_relay_gate(
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(8)),
                 );
+                paint_focus_ring(ui, &confirm_btn);
                 zone.register(confirm_btn.id);
                 if confirm_btn.clicked() {
                     state.confirmed_custom_relay = Some(host.to_owned());
@@ -748,9 +770,10 @@ fn draw_open_rooms_section(
                                     .font(ui_medium(11.5))
                                     .color(match_color),
                             );
-                            let mut meta = format!("{} / {} seats", room.seated_count, room.max_seats);
+                            let mut meta =
+                                format!("· {} / {} seats", room.seated_count, room.max_seats);
                             if let Some(ping) = room.ping_ms {
-                                meta.push_str(&format!("  {ping} ms"));
+                                meta.push_str(&format!(" · {ping} ms"));
                             }
                             if let Some(region) = room.region {
                                 meta.push_str(&format!(" · {region}"));
@@ -771,6 +794,7 @@ fn draw_open_rooms_section(
                             .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
                             .corner_radius(CornerRadius::same(8)),
                         );
+                        paint_focus_ring(ui, &btn);
                         zone.register(btn.id);
                         if btn.clicked() {
                             state.input = room.code.to_owned();
@@ -802,7 +826,7 @@ fn parse_preview(raw: &str, default_relay_url: &str) -> PreviewResult {
         if is_valid_room_code(&upper) {
             return PreviewResult::Valid(ParsedPreview {
                 code: upper,
-                has_fragment_key: false,
+                privacy: InvitePrivacy::Open,
                 relay_host: None,
                 is_custom_relay: false,
             });
@@ -852,7 +876,6 @@ fn parse_preview(raw: &str, default_relay_url: &str) -> PreviewResult {
     }
 
     let mut has_key = false;
-    let mut has_fragment_key = false;
     let mut relay_url: Option<String> = None;
 
     if let Some(q) = query {
@@ -890,8 +913,10 @@ fn parse_preview(raw: &str, default_relay_url: &str) -> PreviewResult {
         }
     }
 
+    // Modern #key grants relay access. Only #psk (legacy room links: #key)
+    // supplies the end-to-end secret in fn64_net::room::Invite.
+    let mut has_psk = false;
     if let Some(f) = frag {
-        let mut has_psk = false;
         for pair in f.split('&') {
             if pair.is_empty() {
                 return PreviewResult::Unrecognized;
@@ -903,12 +928,12 @@ fn parse_preview(raw: &str, default_relay_url: &str) -> PreviewResult {
             else {
                 return PreviewResult::Unrecognized;
             };
-            if name.eq_ignore_ascii_case("psk") || (legacy_room && name == "key") {
+            if (!legacy_room && name.eq_ignore_ascii_case("psk")) || (legacy_room && name == "key")
+            {
                 if has_psk || val.len() != 64 || !val.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return PreviewResult::Unrecognized;
                 }
                 has_psk = true;
-                has_fragment_key = true;
             } else if legacy_room {
                 return PreviewResult::Unrecognized;
             } else if name.eq_ignore_ascii_case("key") {
@@ -916,7 +941,6 @@ fn parse_preview(raw: &str, default_relay_url: &str) -> PreviewResult {
                     return PreviewResult::Unrecognized;
                 }
                 has_key = true;
-                has_fragment_key = true;
             } else if name.eq_ignore_ascii_case("relay") {
                 if relay_url.is_some() {
                     return PreviewResult::Unrecognized;
@@ -948,7 +972,13 @@ fn parse_preview(raw: &str, default_relay_url: &str) -> PreviewResult {
 
     PreviewResult::Valid(ParsedPreview {
         code,
-        has_fragment_key,
+        privacy: if has_psk {
+            InvitePrivacy::EndToEnd
+        } else if has_key {
+            InvitePrivacy::AccessKey
+        } else {
+            InvitePrivacy::Open
+        },
         relay_host,
         is_custom_relay,
     })
@@ -1193,6 +1223,34 @@ mod tests {
     }
 
     #[test]
+    fn encryption_badge_follows_the_invite_secret_not_the_relay_access_key() {
+        let ctx = egui::Context::default();
+        apply_couch_theme(&ctx);
+        let secret = "ab".repeat(32);
+        for (input, encrypted) in [
+            (format!("fn64://room/ABC234#key={secret}"), true),
+            (format!("https://fn64.app/join/ABC234#psk={secret}"), true),
+            (format!("fn64://join/ABC234#key=access&psk={secret}"), true),
+            ("fn64://join/ABC234#key=access".into(), false),
+            ("fn64://join/ABC234#psk=short".into(), false),
+            ("ABC234".into(), false),
+        ] {
+            let preview = parse_preview(&input, PRODUCTION_RELAY_URL);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                draw_parse_status_line(ui, &preview)
+            });
+            out.textures_delta.clear();
+            assert_eq!(
+                find_label(&out, "End-to-End Encrypted").is_some(),
+                encrypted
+            );
+            if encrypted {
+                assert!(find_label(&out, "· Private fragment key stays local").is_some());
+            }
+        }
+    }
+
+    #[test]
     fn custom_relay_gate_blocks_join_until_explicit_amber_confirmation() {
         let ctx = egui::Context::default();
         apply_couch_theme(&ctx);
@@ -1291,6 +1349,7 @@ mod tests {
         assert!(find_label(&out, "ROM Mismatch").is_some());
         assert!(find_label(&out, "Locate Matching ROM…").is_some());
         assert!(find_label(&out, "Add the matching ROM revision to your Library.").is_some());
+        assert!(find_label(&out, "· 2 / 4 seats · 31 ms · US-East").is_some());
         assert!(find_label(&out, "Starlight Harbor").is_some());
 
         // Clicking Locate Matching ROM… emits OpenRomDialog.
