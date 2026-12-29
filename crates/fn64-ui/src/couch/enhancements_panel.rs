@@ -170,7 +170,7 @@ pub fn draw_with_focus(
             ui,
             "float-precision",
             "High-Precision Geometry",
-            "Float vertices & 32-bit depth reduce z-fighting.",
+            "Reduces depth shimmer where surfaces overlap.",
             None,
             enh.float_precision,
             enh.float_precision_availability,
@@ -189,7 +189,7 @@ pub fn draw_with_focus(
             ui,
             "remaster-lighting",
             "Remaster Lighting",
-            "Subtle SSAO contact shadows and gentle sunset bloom.",
+            "Contact Shadows add depth. Bright areas glow softly.",
             Some(PillBadge::amber("Optional")),
             enh.remaster_lighting,
             enh.remaster_lighting_availability,
@@ -236,12 +236,11 @@ pub fn draw_with_focus(
     let smooth_active = snapshot
         .smooth_motion
         .is_some_and(|sm| sm.enabled && sm.active);
-    let smooth_subtitle = match snapshot.smooth_motion {
-        Some(sm) if sm.enabled && !sm.active => sm
-            .inactive_reason
-            .unwrap_or("Guarded 3D camera interpolation; HUD stays locked."),
-        _ => "Guarded 3D camera interpolation; HUD stays locked.",
-    };
+    let smooth_subtitle = snapshot
+        .smooth_motion
+        .filter(|sm| sm.enabled && !sm.active)
+        .and_then(|sm| sm.inactive_reason)
+        .unwrap_or("Smooth 3D camera motion keeps the HUD steady.");
     let smooth_badge = smooth_active.then_some(PillBadge::ready("Active"));
 
     draw_grouped_toggle_card(ui, "crt-and-motion-card", |ui| {
@@ -747,7 +746,7 @@ fn draw_sync_and_latency_disclosure(
             "Sync & Latency · {} {} ms · {}",
             lat.preset.label(),
             lat.audio_target_ms,
-            lat.negotiated_present_mode
+            PresentModeOption::negotiated_label(lat.negotiated_present_mode)
         ),
         None => format!(
             "Sync & Latency · V-Sync {}",
@@ -1134,6 +1133,22 @@ mod tests {
         assert!(has("16× Anisotropic Filtering"));
         assert!(has("32-Bit Color Debanding"));
         assert!(has("High-Precision Geometry"));
+        for term in [
+            "Contact Shadows",
+            "depth shimmer",
+            "Smooth 3D camera motion",
+            "Low Latency",
+        ] {
+            assert!(texts.iter().any(|(text, _)| text.contains(term)), "{term}");
+        }
+        for term in [
+            "SSAO",
+            "z-fighting",
+            "Guarded 3D camera interpolation",
+            "Mailbox",
+        ] {
+            assert!(!texts.iter().any(|(text, _)| text.contains(term)), "{term}");
+        }
         assert!(has("Remaster Lighting"));
         assert!(has("Optional"));
         assert!(has("2D HUD & SPRITES"));
@@ -1429,7 +1444,7 @@ mod tests {
 
         assert!(texts
             .iter()
-            .any(|(text, _)| text.starts_with("Guarded 3D camera interpolation")));
+            .any(|(text, _)| text.starts_with("Smooth 3D camera motion")));
         assert!(texts.iter().any(|(text, _)| text == "Active"));
         assert!(output
             .shapes

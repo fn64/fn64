@@ -684,7 +684,7 @@ fn visuals_and_export_controls_emit_commands() {
         game_frame(&mut ui, &game()).commands.is_empty(),
         "export is disabled until the host says it is ready"
     );
-    click(&mut ui, &frame, "Local Native AOT");
+    click(&mut ui, &frame, "Native Build");
     assert_eq!(
         game_frame(&mut ui, &game()).commands,
         [CouchCommand::SetEngineMode(EngineMode::LocalNativeAot)]
@@ -763,7 +763,7 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
     };
     let frame = home_frame(&mut ui, &done);
     assert!(label(&frame, "Native Failed: discovery rejected").is_some());
-    assert!(label(&frame, "Native Ready").is_some());
+    assert!(label(&frame, "Native Ready").is_none());
     assert!(label(&frame, "Compile Native").is_some(), "retry");
     assert!(label(&frame, "Stop Building").is_none());
 }
@@ -772,11 +772,7 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
 fn the_shelf_switches_a_native_game_to_instant_play_and_back() {
     let mut ui = CouchUi::new();
     for (native, button, mode) in [
-        (
-            NativeStatus::Ready,
-            "Use Instant Play",
-            EngineMode::InstantPlay,
-        ),
+        (NativeStatus::Ready, "Instant Play", EngineMode::InstantPlay),
         (
             NativeStatus::Declined,
             "Use Native",
@@ -803,7 +799,7 @@ fn the_shelf_switches_a_native_game_to_instant_play_and_back() {
             ..home()
         };
         let frame = home_frame(&mut ui, &shelf);
-        for button in ["Use Instant Play", "Use Native"] {
+        for button in ["Instant Play", "Use Native"] {
             assert!(label(&frame, button).is_none(), "{native:?}: {button}");
         }
     }
@@ -873,12 +869,12 @@ fn a_ready_native_build_waits_until_the_match_is_left() {
     let frame = game_frame(&mut ui, &playing);
     assert!(label(&frame, "Restart in Native").is_none());
     assert!(label(&frame, "Leave the match to restart in native.").is_some());
-    click(&mut ui, &frame, "Local Native AOT");
+    click(&mut ui, &frame, "Native Build");
     assert!(game_frame(&mut ui, &playing).commands.is_empty());
 
     playing.in_match = false;
     let frame = game_frame(&mut ui, &playing);
-    click(&mut ui, &frame, "Local Native AOT");
+    click(&mut ui, &frame, "Native Build");
     assert_eq!(
         game_frame(&mut ui, &playing).commands,
         [CouchCommand::SetEngineMode(EngineMode::LocalNativeAot)]
@@ -1386,6 +1382,182 @@ fn multiplayer_opens_public_directory_and_requires_explicit_listing() {
     assert_eq!(ui.home.join_modal.input, "ABC234");
 }
 
+fn painted_text(frame: &CouchFrame) -> Vec<&str> {
+    fn collect<'a>(shape: &'a egui::Shape, texts: &mut Vec<&'a str>) {
+        match shape {
+            egui::Shape::Text(text) => texts.push(text.galley.text()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect(shape, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    for clipped in &frame.full_output.shapes {
+        collect(&clipped.shape, &mut texts);
+    }
+    texts
+}
+
+#[test]
+fn private_invites_stay_masked_during_edits_and_submit_intact() {
+    let prefix = "https://fn64.app/join/ABC234";
+    // Neither digit occurs elsewhere in these frames, so even a single exposed glyph fails.
+    let link = format!("{prefix}#key={}&psk={}", "9".repeat(64), "8".repeat(64));
+    for (mut ui, hint, submit, modal) in [
+        (CouchUi::new(), "Room code or invite link", "Join", false),
+        (multiplayer_tab(), "Room code or link", "Join Room", false),
+        (
+            CouchUi::new(),
+            "https://fn64.app/join/CODE#key=… or 6-char code",
+            "Join Room",
+            true,
+        ),
+    ] {
+        let snap = CouchHomeSnapshot {
+            join_modal_open: modal,
+            ..home()
+        };
+        let frame = home_frame(&mut ui, &snap);
+        click(&mut ui, &frame, hint);
+        home_frame(&mut ui, &snap);
+        ui.push_event(egui::Event::Paste(link.clone()));
+        let edit_frame = |ui: &mut CouchUi| {
+            let mut first = ui.run_home(WINDOW, 1.0, &snap);
+            first.full_output.textures_delta.clear();
+            assert!(painted_text(&first).iter().all(|t| !t.contains(['9', '8'])));
+            home_frame(ui, &snap)
+        };
+        let assert_masked = |frame: &CouchFrame, len| {
+            let masked = format!("{prefix}#key={}&psk={}", "•".repeat(64), "•".repeat(len));
+            let texts = painted_text(frame);
+            assert!(
+                texts.contains(&masked.as_str()),
+                "unmasked or missing input in {hint}"
+            );
+            assert!(texts.iter().all(|t| !t.contains(['9', '8'])));
+        };
+        assert_masked(&edit_frame(&mut ui), 64);
+        ui.push_key(egui::Key::Backspace, egui::Modifiers::NONE);
+        assert_masked(&edit_frame(&mut ui), 63);
+        ui.push_event(egui::Event::Text("8".into()));
+        assert_masked(&edit_frame(&mut ui), 64);
+        ui.push_key(egui::Key::A, egui::Modifiers::COMMAND);
+        ui.push_key(egui::Key::Backspace, egui::Modifiers::NONE);
+        assert!(label(&home_frame(&mut ui, &snap), hint).is_some());
+        ui.push_event(egui::Event::Paste(link.clone()));
+        let frame = edit_frame(&mut ui);
+        assert_masked(&frame, 64);
+        click(&mut ui, &frame, submit);
+        let joined = home_frame(&mut ui, &snap);
+        assert_masked(&joined, 64);
+        if submit == "Join" {
+            assert_eq!(ui.home.join_modal.input, link);
+            assert_eq!(
+                joined.commands,
+                [
+                    CouchCommand::OpenJoinModal,
+                    CouchCommand::RunInvitePreflight { code: link.clone() },
+                ]
+            );
+        } else {
+            assert_eq!(
+                joined.commands,
+                [CouchCommand::JoinRoom { code: link.clone() }]
+            );
+        }
+    }
+}
+
+#[test]
+fn consumer_home_and_stats_keep_diagnostic_labels_out_of_view() {
+    let mut ui = CouchUi::new();
+    for chip in ["EEPROM 16K", "EEPROM 4K", "FlashRAM", "SRAM"] {
+        let detail = format!("USA · {chip} · Recently played");
+        let games = GAMES.map(|game| CouchGame {
+            detail: Some(&detail),
+            disambiguator: Some(chip),
+            native: NativeStatus::Ready,
+            launch_route: LaunchRoute::CachedNative,
+            ..game
+        });
+        let frame = home_frame(
+            &mut ui,
+            &CouchHomeSnapshot {
+                games: &games,
+                ..home()
+            },
+        );
+        let texts = painted_text(&frame);
+        assert!(texts.contains(&"Ready to Play"));
+        assert!(texts.contains(&"USA · Save Ready · Recently played"));
+        assert!(texts.iter().filter(|&&t| t == "Native Ready").count() <= 1);
+        let stats = game_frame(
+            &mut ui,
+            &GameSnapshot {
+                engine: EngineMode::LocalNativeAot,
+                save_chip: Some(chip),
+                live_stats: Some(LiveStats {
+                    negotiated_present_mode: Some("Mailbox"),
+                    max_frame_latency: Some(2),
+                    ..Default::default()
+                }),
+                ..game()
+            },
+        );
+        let stats_texts = painted_text(&stats);
+        assert!(stats_texts.contains(&"Native Build"));
+        assert!(stats_texts.contains(&"Low Latency"));
+        for text in texts.iter().chain(&stats_texts) {
+            for jargon in [
+                chip,
+                "Launch: Cached Native",
+                "Static AOT",
+                "Use Instant Play",
+                "Mailbox",
+                "VI/s",
+            ] {
+                assert!(!text.contains(jargon), "unexpected {jargon} in {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn consumer_home_tooltips_explain_actions_without_developer_options() {
+    let games = [CouchGame {
+        launch_route: LaunchRoute::BuildAndWait,
+        ..GAMES[0]
+    }];
+    let snap = CouchHomeSnapshot {
+        games: &games,
+        ..home()
+    };
+    for (button, description) in [
+        ("Play on Dynamic", "Play now without waiting"),
+        ("Mod Profile...", "Preview your mods"),
+    ] {
+        let mut ui = CouchUi::new();
+        ui.context().all_styles_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let frame = home_frame(&mut ui, &snap);
+        ui.push_event(egui::Event::PointerMoved(label(&frame, button).unwrap()));
+        let hovered = home_frame(&mut ui, &snap);
+        let texts = painted_text(&hovered);
+        assert!(
+            texts.iter().any(|text| text.contains(description)),
+            "{button}"
+        );
+        assert!(texts.iter().all(
+            |text| !text.contains("--no-build-first") && !text.contains("fn64.mod-profile.v1")
+        ));
+    }
+}
+
 #[test]
 fn joining_takes_a_code_or_a_whole_room_link() {
     let mut ui = multiplayer_tab();
@@ -1397,7 +1569,12 @@ fn joining_takes_a_code_or_a_whole_room_link() {
         "a".repeat(32)
     );
     ui.push_event(egui::Event::Paste(link.clone()));
-    home_frame(&mut ui, &home());
+    let frame = home_frame(&mut ui, &home());
+    let masked = format!(
+        "fn64://room/ABC234?key={}&relay=wss://relay.example.com",
+        "•".repeat(32)
+    );
+    assert!(painted_text(&frame).contains(&masked.as_str()));
     ui.push_key(egui::Key::Enter, egui::Modifiers::NONE);
     assert_eq!(
         home_frame(&mut ui, &home()).commands,
@@ -1444,9 +1621,9 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
             );
         }
         for expected in [
-            "LIVE STATS · EEPROM 4K",
-            "60 fps · 59.9 VI/s · 16.7 ms",
-            "Static AOT",
+            "LIVE STATS · Save Ready",
+            "60 fps · 59.9 Hz · 16.7 ms",
+            "Native Build",
             "4×",
         ] {
             assert!(
@@ -1456,7 +1633,7 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
         }
     }
 
-    // Fallback state shows requested -> actual with reason, and Dynamic mode.
+    // Fallback state shows requested -> actual with reason, and Instant Play.
     ui.select_drawer_tab(DrawerTab::VisualsAndMods);
     let fallback_snapshot = GameSnapshot {
         engine: EngineMode::InstantPlay,
@@ -1475,9 +1652,9 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
     };
     let frame = game_frame(&mut ui, &fallback_snapshot);
     for expected in [
-        "LIVE STATS · SRAM",
-        "58 fps · 60.0 VI/s · 16.7 ms",
-        "Dynamic",
+        "LIVE STATS · Save Ready",
+        "58 fps · 60.0 Hz · 16.7 ms",
+        "Instant Play",
         "4× → 1× (fallback: unsupported scene)",
     ] {
         assert!(
@@ -1500,8 +1677,8 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
     // Collapsing the drawer removes all live stats (never overlaid on game).
     ui.toggle_drawer();
     let collapsed = game_frame(&mut ui, &fallback_snapshot);
-    assert!(label(&collapsed, "LIVE STATS · SRAM").is_none());
-    assert!(label(&collapsed, "Dynamic").is_none());
+    assert!(label(&collapsed, "LIVE STATS · Save Ready").is_none());
+    assert!(label(&collapsed, "Instant Play").is_none());
     assert!(label(&collapsed, "4× → 1× (fallback: unsupported scene)").is_none());
 }
 
@@ -1558,10 +1735,10 @@ fn drawer_surfaces_auto_scale_hd_coverage_and_latency_presets_honestly() {
     let frame = game_frame(&mut ui, &snapshot);
     for expected in [
         "Auto -> 2× · 2048×1040 (8.4M px cap)",
-        "Present: Mailbox (max latency 1)",
+        "Display · Low Latency",
         "Audio queue target: 40 ms · underrun delta +2",
         "2048×1040 (Auto, cap) · HD 92% (110/4/6)",
-        "Mailbox (L1) · Low · underruns +2",
+        "Low Latency · Low preset · underruns +2",
     ] {
         assert!(
             label(&frame, expected).is_some(),
@@ -1578,7 +1755,7 @@ fn drawer_surfaces_auto_scale_hd_coverage_and_latency_presets_honestly() {
         game_frame(&mut ui, &snapshot).commands,
         [CouchCommand::SetLatencyPreset(LatencyPresetChoice::Safe)]
     );
-    click(&mut ui, &frame, "Mailbox");
+    click(&mut ui, &frame, "Low Latency");
     assert_eq!(
         game_frame(&mut ui, &snapshot).commands,
         [CouchCommand::SetPresentMode(PresentModeOption::Mailbox)]
@@ -1620,8 +1797,8 @@ fn shelf_hero_surfaces_launch_route_and_play_dynamic_shortcut_only_when_waiting(
         ..home()
     };
     let frame = home_frame(&mut ui, &cached_snap);
-    assert!(label(&frame, "Launch: Cached Native").is_some());
-    assert!(label(&frame, "Starts immediately with your cached native binary.").is_some());
+    assert!(label(&frame, "Ready to Play").is_some());
+    assert!(label(&frame, "Native Ready").is_none());
     assert!(label(&frame, "Play on Dynamic").is_none());
 
     // Early-crash / dynamic fallback route surfaces reason honestly with no wait button.

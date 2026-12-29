@@ -65,7 +65,7 @@ impl LaunchRoute<'_> {
     pub const fn label(self) -> Option<&'static str> {
         match self {
             Self::Unknown => None,
-            Self::CachedNative => Some("Launch: Cached Native"),
+            Self::CachedNative => Some("Ready to Play"),
             Self::BuildAndWait => Some("Launch: Build Native, then Play (wait)"),
             Self::BuildingAndWait => Some("Launch: Finish Native Build, then Play (wait)"),
             Self::TrialAndWait => Some("Launch: Test Native Build, then Play (brief wait)"),
@@ -77,8 +77,7 @@ impl LaunchRoute<'_> {
 
     pub const fn detail(&self) -> Option<&str> {
         match self {
-            Self::Unknown => None,
-            Self::CachedNative => Some("Starts immediately with your cached native binary."),
+            Self::Unknown | Self::CachedNative => None,
             Self::BuildAndWait => Some(
                 "One-time compile and trial before play, or play on Dynamic now (native applies after a restart).",
             ),
@@ -930,11 +929,18 @@ pub enum PresentModeOption {
 }
 
 impl PresentModeOption {
+    pub(super) fn negotiated_label(mode: &str) -> &str {
+        match mode {
+            "Mailbox" => Self::Mailbox.label(),
+            other => other,
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
             Self::Fifo => "FIFO",
-            Self::Mailbox => "Mailbox",
+            Self::Mailbox => "Low Latency",
             Self::FifoRelaxed => "FIFO Relaxed",
             Self::Immediate => "Immediate",
         }
@@ -984,16 +990,20 @@ impl EngineMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::InstantPlay => "Instant Play",
-            Self::LocalNativeAot => "Local Native AOT",
+            Self::LocalNativeAot => "Native Build",
         }
     }
 
     /// Short mode label shown in the compact side-panel live stats readout.
     pub const fn stats_label(self) -> &'static str {
-        match self {
-            Self::InstantPlay => "Dynamic",
-            Self::LocalNativeAot => "Static AOT",
-        }
+        self.label()
+    }
+}
+
+pub(super) fn save_label(label: &str) -> &str {
+    match label {
+        "EEPROM 16K" | "EEPROM 4K" | "FlashRAM" | "SRAM" => "Save Ready",
+        other => other,
     }
 }
 

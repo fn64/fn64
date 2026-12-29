@@ -11,12 +11,13 @@ use super::focus::{FocusGraph, FocusZone, FocusZoneId};
 use super::ftue::{self, FtueViewState};
 use super::glyphs::{draw_footer_hint_bar, UiAction, UiActionHint};
 use super::icons::{paint_icon, Icon};
-use super::join_modal::JoinModalState;
+use super::join_modal::{invite_layout, JoinModalState};
 use super::logo::paint_app_mark;
 use super::model::{
-    BuildCenterUi, BuildTrialUi, CouchCommand, CouchGame, CouchHomeSnapshot, EngineMode, HomeTab,
-    InvitePreflightUi, LaunchCard, LaunchRoute, LaunchStage, ModProfilePreviewUi, NativeStatus,
-    PortOccupant, PreflightCheckStatus, LOCAL_RELAY_URL, PRODUCTION_RELAY_URL,
+    save_label, BuildCenterUi, BuildTrialUi, CouchCommand, CouchGame, CouchHomeSnapshot,
+    EngineMode, HomeTab, InvitePreflightUi, LaunchCard, LaunchRoute, LaunchStage,
+    ModProfilePreviewUi, NativeStatus, PortOccupant, PreflightCheckStatus, LOCAL_RELAY_URL,
+    PRODUCTION_RELAY_URL,
 };
 use super::room::draw_lobby;
 use super::theme::{
@@ -972,7 +973,7 @@ fn draw_library(
                             if let Some(tag) = game.disambiguator {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(tag)
+                                        RichText::new(shelf_metadata(tag))
                                             .font(ui_regular(11.5))
                                             .color(TEXT_MUTED),
                                     )
@@ -990,7 +991,9 @@ fn draw_library(
                                     .truncate(),
                                 );
                             }
-                            native_status(ui, game.native, false);
+                            if !matches!(game.native, NativeStatus::Ready) {
+                                native_status(ui, game.native, false);
+                            }
                         }
                     });
                     ui.add_space(card_gap);
@@ -1008,6 +1011,14 @@ fn draw_library(
             ui.add_space(6.0);
         });
     state.focus.register_zone(library_zone);
+}
+
+fn shelf_metadata(detail: &str) -> String {
+    detail
+        .split(" · ")
+        .map(save_label)
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn infer_region_pill(game: &CouchGame<'_>) -> Option<&'static str> {
@@ -1420,7 +1431,7 @@ fn draw_obsidian_hero(
     if let Some(detail) = game.detail {
         content.add(
             egui::Label::new(
-                RichText::new(detail)
+                RichText::new(shelf_metadata(detail))
                     .font(ui_regular(13.5))
                     .color(TEXT_SECONDARY),
             )
@@ -1497,7 +1508,7 @@ fn draw_obsidian_hero(
             }
             if game.launch_route.can_play_dynamic_now() {
                 let dynamic = secondary_button(ui, "Play on Dynamic").on_hover_text(
-                    "Start on Dynamic now without waiting (--no-build-first); native build applies after a restart.",
+                    "Play now without waiting for the build. Restart the game to use it once it’s ready.",
                 );
                 hero_zone.register(dynamic.id);
                 if dynamic.clicked() {
@@ -1522,6 +1533,7 @@ fn draw_obsidian_hero(
             if wide {
                 let join_field = ui.add(
                     egui::TextEdit::singleline(&mut state.inline_join_input)
+                        .layouter(&mut invite_layout)
                         .hint_text("Room code or invite link")
                         .margin(egui::Margin::symmetric(10, 6))
                         .desired_width(220.0)
@@ -1544,7 +1556,7 @@ fn draw_obsidian_hero(
                 }
             }
             let mod_resp = secondary_button(ui, "Mod Profile...").on_hover_text(
-                "Preview and launch a pinned offline fn64.mod-profile.v1 with isolated saves.",
+                "Preview your mods and play offline with separate saves.",
             );
             hero_zone.register(mod_resp.id);
             if mod_resp.clicked() {
@@ -1635,7 +1647,9 @@ fn draw_obsidian_hero(
                 }
             }
             let other = match game.native {
-                NativeStatus::Ready => Some(("Use Instant Play", EngineMode::InstantPlay)),
+                NativeStatus::Ready => {
+                    Some((EngineMode::InstantPlay.label(), EngineMode::InstantPlay))
+                }
                 NativeStatus::Declined => Some(("Use Native", EngineMode::LocalNativeAot)),
                 _ => None,
             };
@@ -1649,7 +1663,7 @@ fn draw_obsidian_hero(
                     });
                 }
             }
-            if game.launch_route.label().is_some() && game.native.label().is_some() {
+            if game.launch_route.label().is_some() && !matches!(game.native, NativeStatus::Ready) {
                 native_status(ui, game.native, true);
             }
         });
@@ -1885,6 +1899,7 @@ fn draw_multiplayer(
         ui.horizontal_wrapped(|ui| {
             let field = ui.add(
                 egui::TextEdit::singleline(&mut state.join_code)
+                    .layouter(&mut invite_layout)
                     .hint_text("Room code or link")
                     .margin(egui::Margin::symmetric(10, 7))
                     .desired_width(280.0)

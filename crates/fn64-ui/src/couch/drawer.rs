@@ -16,7 +16,7 @@ use super::glyphs::{
 };
 use super::icons::{paint_icon, Icon};
 use super::model::{
-    AccessoriesState, ControlsState, CouchCommand, DrawerTab, EngineMode, ExportStatus,
+    save_label, AccessoriesState, ControlsState, CouchCommand, DrawerTab, EngineMode, ExportStatus,
     FastForwardHotkey, GameAspect, GameSnapshot, InputGlyphSet, InternalResolution,
     LatencyPresetChoice, LiveStats, MouseRouteMode, P1AccessoryChoice, PortOccupant,
     PresentModeOption, RoomPhase, TextureAction, TextureImportAction, ViewFilter, VisualPreset,
@@ -371,18 +371,13 @@ pub(super) fn draw_quick_drawer(
                                     .font(ui_medium(13.0))
                                     .color(TEXT),
                             );
+                            let mode = PresentModeOption::negotiated_label(
+                                latency.negotiated_present_mode,
+                            );
                             let sub = if latency.audio_available {
-                                format!(
-                                    "Audio {} ms · {} (L{})",
-                                    latency.audio_target_ms,
-                                    latency.negotiated_present_mode,
-                                    latency.max_frame_latency
-                                )
+                                format!("Audio {} ms · {mode}", latency.audio_target_ms)
                             } else {
-                                format!(
-                                    "{} (L{})",
-                                    latency.negotiated_present_mode, latency.max_frame_latency
-                                )
+                                mode.to_owned()
                             };
                             ui.label(
                                 RichText::new(sub)
@@ -1147,7 +1142,7 @@ fn format_rate_line(stats: &LiveStats<'_>) -> String {
     let vi = stats
         .vi_fps
         .filter(|v| v.is_finite())
-        .map_or_else(|| "-- VI/s".to_owned(), |v| format!("{v:.1} VI/s"));
+        .map_or_else(|| "-- Hz".to_owned(), |v| format!("{v:.1} Hz"));
     let ms = stats
         .frame_time_ms
         .filter(|v| v.is_finite())
@@ -1210,14 +1205,10 @@ fn format_hd_line(stats: &LiveStats<'_>) -> Option<(&'static str, String)> {
 fn format_latency_line(stats: &LiveStats<'_>) -> Option<(String, bool)> {
     let mut parts = Vec::new();
     if let Some(mode) = stats.negotiated_present_mode {
-        if let Some(latency) = stats.max_frame_latency {
-            parts.push(format!("{mode} (L{latency})"));
-        } else {
-            parts.push(mode.to_owned());
-        }
+        parts.push(PresentModeOption::negotiated_label(mode).to_owned());
     }
     if let Some(preset) = stats.latency_preset_label {
-        parts.push(preset.to_owned());
+        parts.push(format!("{preset} preset"));
     }
     let underrun_warn = stats.audio_underrun_delta.is_some_and(|delta| delta > 0);
     if let Some(delta) = stats.audio_underrun_delta.filter(|&n| n > 0) {
@@ -1244,7 +1235,7 @@ fn draw_live_stats_panel(
 
 fn draw_live_stats_card(ui: &mut Ui, snapshot: &GameSnapshot<'_>, stats: LiveStats<'_>) {
     let header = match snapshot.save_chip {
-        Some(chip) if !chip.is_empty() => format!("LIVE STATS · {chip}"),
+        Some(chip) if !chip.is_empty() => format!("LIVE STATS · {}", save_label(chip)),
         _ => "LIVE STATS".to_owned(),
     };
     let rate_text = format_rate_line(&stats);
@@ -1339,7 +1330,7 @@ fn telemetry_pill(ui: &mut Ui, snapshot: &GameSnapshot<'_>) {
         .map_or_else(|| "-- fps".to_owned(), |fps| format!("{fps:.0} fps"));
     let text = format!(
         "{} · {fps} · {}",
-        snapshot.save_chip.unwrap_or("no save"),
+        snapshot.save_chip.map(save_label).unwrap_or("no save"),
         snapshot.engine.label()
     );
     egui::Frame::new()
@@ -1544,8 +1535,8 @@ pub(super) fn draw_visuals_display_controls(
             commands.push(CouchCommand::SetLatencyPreset(value));
         }
         ui.small(format!(
-            "Present: {} (max latency {})",
-            latency.negotiated_present_mode, latency.max_frame_latency
+            "Display · {}",
+            PresentModeOption::negotiated_label(latency.negotiated_present_mode)
         ));
         if latency.audio_available {
             let delta = latency.audio_underrun_delta.unwrap_or(0);

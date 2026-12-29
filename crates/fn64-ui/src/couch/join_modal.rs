@@ -75,6 +75,44 @@ enum PreviewResult {
     Unrecognized,
 }
 
+// Mask even rejected or incomplete links. One bullet per character keeps egui's
+// cursor and selection offsets aligned with the original edit buffer.
+fn masked_invite(raw: &str) -> String {
+    let mut display = String::with_capacity(raw.len());
+    let boundary = |c: char| matches!(c, '?' | '#' | '&') || c.is_whitespace();
+    for part in raw.split_inclusive(boundary) {
+        let pair = part.trim_end_matches(boundary);
+        let Some((name, value)) = pair.split_once('=') else {
+            display.push_str(part);
+            continue;
+        };
+        if percent_decode_strict(name).is_some_and(|name| {
+            name.eq_ignore_ascii_case("key") || name.eq_ignore_ascii_case("psk")
+        }) {
+            display.push_str(name);
+            display.push('=');
+            display.extend(value.chars().map(|_| '•'));
+            display.push_str(&part[pair.len()..]);
+        } else {
+            display.push_str(part);
+        }
+    }
+    display
+}
+
+pub(super) fn invite_layout(
+    ui: &Ui,
+    buffer: &dyn egui::TextBuffer,
+    _width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let job = egui::text::LayoutJob::simple_singleline(
+        masked_invite(buffer.as_str()),
+        egui::FontSelection::default().resolve(ui.style()),
+        Color32::PLACEHOLDER,
+    );
+    ui.painter().layout_job(job)
+}
+
 /// Render the Join Room modal when open. Returns `true` when this modal painted
 /// over the current view (`snapshot.join_modal_open == true`).
 pub fn draw(
@@ -208,6 +246,7 @@ pub fn draw(
                 let input_w = (ui.available_width() - 88.0).max(180.0);
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut state.input)
+                        .layouter(&mut invite_layout)
                         .hint_text("https://fn64.app/join/CODE#key=… or 6-char code")
                         .margin(egui::Margin::symmetric(12, 9))
                         .desired_width(input_w)
@@ -1220,6 +1259,22 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             },
         ]
+    }
+
+    #[test]
+    fn invite_mask_covers_mixed_case_encoded_and_rejected_query_parameters() {
+        for (raw, masked) in [
+            ("ABC234", "ABC234"),
+            ("?key=ab&psk=cd", "?key=••&psk=••"),
+            ("#PSK=123&%6Bey=é", "#PSK=•••&%6Bey=•"),
+            ("?pSk=1#key=2&relay=host", "?pSk=•#key=•&relay=host"),
+            (
+                "Join fn64://join/ABC234#key=a=b now",
+                "Join fn64://join/ABC234#key=••• now",
+            ),
+        ] {
+            assert_eq!(masked_invite(raw), masked);
+        }
     }
 
     #[test]
