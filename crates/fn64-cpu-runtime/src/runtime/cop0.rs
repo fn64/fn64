@@ -28,13 +28,9 @@ const COMPARE: u8 = 11;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompareWrite {
     pub value: u32,
-    /// CPU cycles of the open slice in front of the write, as an interior Count
-    /// read there has them: without the slice's earlier turns when no Count
-    /// write shares the slice, and with them when one does so Count and
-    /// Compare share one slice-relative timeline. Every deadline ahead of the
-    /// Count the guest sees so stays ahead of the write. Zero from code that
-    /// has no instruction clock. The issue clock ends the slice at the write
-    /// and does not need it.
+    /// CPU cycles from the start of the slice, including earlier turns and
+    /// booked stalls. Clockless callers use zero. Issue ends the slice at
+    /// completion and does not use the offset.
     pub cycles: u32,
 }
 
@@ -46,6 +42,8 @@ pub enum Cop0ReadSource {
     Register,
     /// Count, which also moves with the instructions this block has retired.
     Count,
+    /// Cause samples the timer at the same instant as Count.
+    Cause,
     /// Random, which needs an instruction clock.
     Random,
 }
@@ -56,6 +54,7 @@ impl Cop0ReadSource {
         match register {
             1 => Self::Random,
             9 => Self::Count,
+            13 => Self::Cause,
             _ => Self::Register,
         }
     }
@@ -126,6 +125,9 @@ impl RecompContext {
     pub fn write_cop0_64_interior(&mut self, reg: u8, value: u64, retired_since_entry: u32) {
         self.write_cop0_64(reg, value);
         if reg == 9 {
+            // Settle the old Count through the write (including fetch stalls)
+            // before another instruction can read Cause or replace Count again.
+            super::request_interrupt_window_boundary();
             let slice_cycles = super::host::mmio_turn_base()
                 .wrapping_add(retired_since_entry)
                 .wrapping_add(super::host::mmio_stall_cycles())
@@ -137,9 +139,6 @@ impl RecompContext {
                 settled: false,
             });
         } else if reg == COMPARE {
-            // The cycles that a Count read by this instruction would add when
-            // no Count write shares the slice; `turn_base` aligns Compare onto
-            // Count's slice-relative timeline if the slice also writes Count.
             let cycles = retired_since_entry.wrapping_add(super::host::mmio_stall_cycles());
             let after_unsettled_count = self
                 .cop0_count_write_anchor

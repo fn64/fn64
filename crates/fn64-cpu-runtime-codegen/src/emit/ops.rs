@@ -277,9 +277,13 @@ pub(super) fn emit_bank_exception_exit(
 fn cop0_read(mem_fault: &MemFault, reg: u8) -> Option<String> {
     Some(match (Cop0ReadSource::of(reg), mem_fault) {
         (Cop0ReadSource::Count, MemFault::Panic) => "ctx.cop0_count".to_owned(),
-        (Cop0ReadSource::Count, MemFault::Fault { .. }) => {
-            "ctx.read_cop0_count_interior(executed)".to_owned()
+        (Cop0ReadSource::Count, MemFault::Fault { retired, .. }) => {
+            format!("ctx.read_cop0_count_interior({retired})")
         }
+        (Cop0ReadSource::Cause, MemFault::Fault { retired, .. }) => {
+            format!("ctx.read_cop0_cause_interior({retired})")
+        }
+        (Cop0ReadSource::Cause, MemFault::Panic) => "ctx.read_cop0_64(13)".to_owned(),
         (Cop0ReadSource::Random, MemFault::Panic) => return None,
         (Cop0ReadSource::Random | Cop0ReadSource::Register, _) => {
             format!("ctx.read_cop0_64({reg})")

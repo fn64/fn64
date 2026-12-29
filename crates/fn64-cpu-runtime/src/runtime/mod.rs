@@ -1122,7 +1122,7 @@ impl RecompContext {
         let compare = self
             .cop0_compare_write
             .take()
-            .map(|pending| pending.resolve(count.is_some()));
+            .map(|pending| pending.resolve());
         (count, compare)
     }
 
@@ -1142,7 +1142,7 @@ impl RecompContext {
         let compare = self
             .cop0_compare_write
             .take()
-            .map(|pending| pending.resolve(count.is_some()));
+            .map(|pending| pending.resolve());
         (count, compare)
     }
 
@@ -2263,30 +2263,50 @@ impl RecompContext {
         }
     }
 
+    /// PClocks since the Count base, including its half-rate phase.
+    #[inline]
+    fn count_cycles(&self, slice_cycles: u64) -> u64 {
+        let base = self.cop0_count_write_anchor.map_or(0, |a| u64::from(a.slice_cycles));
+        slice_cycles.saturating_sub(base) + u64::from(self.cop0_count_phase)
+    }
+
+    #[inline]
+    fn block_cycles(retired: u32) -> u64 {
+        u64::from(host::mmio_turn_base()) + u64::from(retired) + u64::from(host::mmio_stall_cycles())
+    }
+
     /// Sample Count at half the CPU rate without advancing the executor.
-    /// The block clock uses its local retired count plus booked stalls.
-    /// The issue clock uses the same slice-relative instant as the bus,
-    /// including enclosing turns, the current interlock and the branch
-    /// preceding a delay slot. Only the checkpoint advances persistent time.
+    /// Issue includes the current interlock and the branch preceding a slot.
     #[inline]
     pub fn read_cop0_count_interior(&self, retired_since_entry: u32) -> u32 {
-        if crate::cpi::issue_timing() {
-            let elapsed = host::mmio_elapsed_cycles() + u64::from(self.cop0_count_phase);
-            return self.cop0_count.wrapping_add((elapsed / 2) as u32);
-        }
-        let cycles = match self.cop0_count_write_anchor {
-            Some(anchor) => {
-                let slice_now = host::mmio_turn_base()
-                    .wrapping_add(retired_since_entry)
-                    .wrapping_add(host::mmio_stall_cycles());
-                slice_now.saturating_sub(anchor.slice_cycles)
-            }
-            None => u32::from(self.cop0_count_phase)
-                .wrapping_add(host::mmio_turn_base())
-                .wrapping_add(retired_since_entry)
-                .wrapping_add(host::mmio_stall_cycles()),
+        let cycles = if crate::cpi::issue_timing() {
+            host::mmio_elapsed_cycles() + u64::from(self.cop0_count_phase)
+        } else {
+            self.count_cycles(Self::block_cycles(retired_since_entry))
         };
-        self.cop0_count.wrapping_add(cycles / 2)
+        self.cop0_count.wrapping_add((cycles / 2) as u32)
+    }
+
+    /// Project only IP7. Issue already samples interrupt lines at the word
+    /// boundary. The executor owns delivery and the persistent timer latch.
+    pub fn read_cop0_cause_interior(&self, retired_since_entry: u32) -> u32 {
+        let cause = self.read_cop0(13);
+        let ip7 = crate::execution::CpuInterruptLine::TIMER.cause_bit();
+        if cause & ip7 != 0 || crate::cpi::issue_timing() {
+            return cause;
+        }
+        let now = self.count_cycles(Self::block_cycles(retired_since_entry)) / 2;
+        let acknowledged = self.cop0_compare_write.map_or(0, |pending| {
+            self.count_cycles(u64::from(pending.resolve().cycles)) / 2
+        });
+        // VR4300 UM 6.3.3-4: match on an increment onto Compare. Equality
+        // at the write itself waits for a full wrap (ambiguity 31).
+        let start = self.cop0_count.wrapping_add(acknowledged as u32);
+        let distance = match self.cop0_compare.wrapping_sub(start) {
+            0 => 1u64 << 32,
+            ticks => u64::from(ticks),
+        };
+        if now >= acknowledged + distance { cause | ip7 } else { cause }
     }
 
     /// Signed word multiplication (`MULT`). The multiplier takes all of `rs` and
@@ -2354,7 +2374,7 @@ impl PendingCompareWrite {
         }
     }
 
-    const fn resolve(self, _with_count_write: bool) -> CompareWrite {
+    const fn resolve(self) -> CompareWrite {
         CompareWrite {
             value: self.write.value,
             cycles: self.write.cycles.wrapping_add(self.turn_base),

@@ -451,7 +451,13 @@ impl Start<'_> {
                 blocks += u32::from(!stayed);
                 // A block that stops with room for more served a request inside it.
                 let served = matches!(run.exit, BlockExit::Checkpoint(_)) && self.room(done, limit);
-                window.set(served || fn64_cpu_runtime::take_interrupt_window_boundary());
+                // Preserve a request still open at a budget checkpoint (e.g.
+                // a Count write in the slot of an unaligned register jump).
+                if matches!(run.exit, BlockExit::Checkpoint(_)) {
+                    window.set(served);
+                } else {
+                    window.set(fn64_cpu_runtime::take_interrupt_window_boundary());
+                }
                 let straight_on = matches!(
                     run.exit,
                     BlockExit::Transfer(_)
@@ -470,6 +476,9 @@ impl Start<'_> {
         left.first_block = first_block.get();
         // Both are left over only if the last block panicked.
         left.stall -= passed.get();
+        if matches!(left.raw, Ok(BlockExit::Checkpoint(_))) {
+            left.requests[2] = left.window == Some(true);
+        }
         left.window = Some(window.get() || left.window == Some(true));
         left
     }
@@ -741,9 +750,8 @@ fn registers_that_differ(
     names
 }
 
-/// Where the two lanes are known to disagree. #1057 tracks all of these except
-/// Count in a delay slot, which is #1096. A fix has to remove its class, whose
-/// scenario fails once the lanes agree. Pages are from the VR4300 User's Manual
+/// Known differences (#1057). A fix has to remove its class, whose
+/// scenario fails once both executions agree. Pages are from the VR4300 User's Manual
 /// (U10504EJ7V0UM00).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Known {
@@ -757,9 +765,6 @@ enum Known {
     /// error on the fetch, as the dynamic lane (6.4.7, p. 186). How soon after
     /// the MTC0 that changes the mode is open.
     UserMode,
-    /// Count in a delay slot: the resident lane counts the pair, the dynamic
-    /// lane does not. No document settles it (#1096).
-    CountInDelaySlot,
     /// The resident lane panics at an instruction neither lane models, where the
     /// dynamic lane has a typed fault.
     Unsupported,
@@ -835,29 +840,6 @@ fn known_instruction(
     }
     if native.retired < 2 || !start.in_slot(end - 4) {
         return None;
-    }
-    let slot = start.word(end - 4);
-    // MFC0 or DMFC0 of Count.
-    if slot & 0xffc0_ffff == 0x4000_4800 {
-        let before = start.after(catalog, native.retired - 2);
-        let ctx = &before.machine.ctx;
-        // Both values follow from the state in front of the pair.
-        let count = |retired: u32| {
-            let open = start.machine.open + before.bus_stall;
-            let elapsed = u32::from(before.half_count) + open + retired;
-            let count = ctx.cop0_count.wrapping_add(elapsed / 2);
-            if slot >> 21 & 1 == 1 {
-                count.into()
-            } else {
-                count as i32 as i64 as u64
-            }
-        };
-        let rt = (slot >> 16 & 31) as usize;
-        return (only(&format!("r{rt}"))
-            && !start.annuls_slot(end - 8, ctx)
-            && a.gprs[rt] == count(native.retired)
-            && b.gprs[rt] == count(native.retired - 2))
-        .then_some(Known::CountInDelaySlot);
     }
     let CpuFault {
         at,
@@ -1477,9 +1459,9 @@ fn changed_bytes<'a>(before: &'a [u8], after: &'a [u8]) -> impl Iterator<Item = 
 /// What every program of a sweep has to reach, for a test that names it.
 enum Reaches {
     Anything,
-    /// This word retires natively in a turn from the start of the program, and the
-    /// dynamic lane runs it in a later block than the first.
-    InLaterBlock(&'static [usize]),
+    /// Word index and retired prefix within its native turn. The dynamic
+    /// runner must reach the word in a later block of that same turn.
+    InLaterBlock(&'static [(usize, u32)]),
     /// Two stores: name, words, and the bytes of data that it has to change.
     Stores(&'static [[(&'static str, std::ops::Range<u32>, std::ops::Range<u32>); 2]]),
 }
@@ -1527,9 +1509,9 @@ fn run_resident_cuts(registers: Registers, expected: &[Known], reaches: Reaches)
         let missed = match &reaches {
             Reaches::Anything => None,
             Reaches::InLaterBlock(words) => {
-                let word = words[index];
-                (seen.later_block[word] != Some(word as u32)).then(|| {
-                    format!("word {word} was not {word} instructions into a turn, in a later block")
+                let (word, prefix) = words[index];
+                (seen.later_block[word] != Some(prefix)).then(|| {
+                    format!("word {word} was not {prefix} instructions into a turn, in a later block")
                 })
             }
             Reaches::Stores(pairs) => pairs[index].iter().find_map(|(name, words, bytes)| {

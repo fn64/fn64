@@ -724,11 +724,9 @@ impl Straight {
             FaultSite::straight(pc)
         };
         let fetched = retired + if pair { 2 } else { 1 };
-        let mut offset = retired;
         if word >> 26 == 16 {
             use crate::Instruction::*;
             match crate::decode(word) {
-                Mfc0 { .. } | Dmfc0 { .. } if pair => offset = fetched,
                 Mtc0 { rt, cop0d: 9 } | Dmtc0 { rt, cop0d: 9 }
                     if ctx.cop0_usable()
                         && !(word >> 21 & 31 == 5 && ctx.reserves_64_bit_operations()) =>
@@ -749,7 +747,7 @@ impl Straight {
             self.bank,
             site,
             word,
-            offset,
+            retired,
             ctx,
             mem,
             Some(turn),

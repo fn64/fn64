@@ -445,8 +445,8 @@ a proven overlay image.
 The synthetic tests compare 960 raw Rust/C exits and 288 local dispatch
 cases across fixed and resident code. Separate instrumentation of the
 synthetic loop observed up to 83 callbacks in a single C invocation for
-each form. The resident comparisons against dynamic blocks retain the
-known Count-in-delay-slot difference tracked in #1122.
+each form. The original resident comparisons against dynamic blocks recorded a
+Count difference in delay slots (#1122).
 
 C v2 improved cold builds and missed the Rust throughput target on both
 keys. Sampling `c2e8d6f62dc7` showed active C chain frames, with the largest
@@ -464,8 +464,8 @@ paired tests compare 2,520 raw Rust/C exits and 792 local dispatch cases
 (11 programs, two forms, three dispatcher modes and 12 budgets), including
 observer timing and native entry counts. The generated fixed-turn sweep
 checked 97,415 turns without a difference, of which 46,709 ran natively
-and 8,373 exercised chaining. The resident versus dynamic tests still
-distinguish their known discrepancies, including Count in a delay slot.
+and 8,373 exercised chaining. Under protocol 37, resident and dynamic tests also require Count and
+Cause reads in a delay slot to sample the prefix before the pair (#1295).
 
 The three lanes repeat the previous pilot protocol on the same machine.
 Rust O2 used the original pilot gate, C v2 used its release gate, and

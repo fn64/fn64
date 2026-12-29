@@ -1425,12 +1425,15 @@ that path.
 - **Alternatives.** Match at once when Compare is between the Count at the start
   of the slice and the Count at the write, as fn64 did. That is an artefact of
   charging a slice after it has run.
-- **Affected ROMs.** Every ROM that sets Compare from a Count it read. The
-  timing changes only for a Compare that is already behind Count.
-- **Not modelled.** Under block timing a Count read leaves out the slice's
-  earlier turns, and the place of the write does too. A Compare between that
-  Count and the real one still matches at once. The boot capture tool still
-  matches at once for any Compare behind Count.
+- **Reads (#1295).** On the block clock, Cause and Count include earlier
+  turns, the retired prefix and booked stalls. An increment onto Compare
+  sets IP7 even when masked, until another Compare write. A Count write
+  closes the slice so a match through its completion survives the reset.
+  The executor alone admits interrupts. Sources are UM 6.3.3–4 and MIT
+  [Compare (signalling)](https://github.com/thelemmy/nemu64-test/blob/6bc158b7430cedd447aae4410504ff34dc541a4e/src/tests/cop0/compare.rs#L15-L69).
+- **Affected ROMs.** Guests polling Cause across a match within a slice.
+- **Not modelled.** The base tests do not establish pipeline hazard timing.
+  The boot capture tool still matches at once for any Compare behind Count.
 - **Capture.** Write Compare from a Count read, with offsets from -4 to 4, and
   poll Cause for a few hundred instructions.
 

@@ -2751,3 +2751,61 @@ fn erl_32bit_store_with_xkphys_upper_bits_stays_uncached_and_consumes_mi_repeat(
     super::set_mi_repeat_hook(|| None);
     super::set_mmio_hooks(previous_mmio.0, previous_mmio.1);
 }
+
+#[test]
+fn interior_cause_tracks_only_matches_after_the_last_acknowledgement() {
+    let ip7 = 1 << 15;
+    let other = (2 << 28) | (1 << 10) | (3 << 8);
+    let previous = super::set_rcp_interrupt_line(Some(|| true));
+    for base in [100u32, u32::MAX - 1] {
+        for phase in [0, 1] {
+            for ahead in -2..=8 {
+                let compare = base.wrapping_add_signed(ahead);
+                for write_at in 0..=10 {
+                    let mut ctx = RecompContext::new();
+                    ctx.synchronize_cop0_timing(base, phase, compare);
+                    ctx.cop0_cause = (other & !(1 << 10)) | ip7;
+                    let mut count = base;
+                    let mut pending = true;
+                    for cycle in 0..=16 {
+                        if cycle != 0 && (cycle + u32::from(phase)) % 2 == 0 {
+                            count = count.wrapping_add(1);
+                            pending |= count == compare;
+                        }
+                        if cycle == write_at {
+                            ctx.write_cop0_64_interior(11, compare.into(), cycle);
+                            pending = false;
+                        }
+                        assert_eq!(ctx.read_cop0_count_interior(cycle), count);
+                        assert_eq!(
+                            ctx.read_cop0_cause_interior(cycle),
+                            other | if pending { ip7 } else { 0 },
+                            "{base:#x}+{ahead}, phase {phase}, write {write_at}, cycle {cycle}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    super::set_rcp_interrupt_line(previous);
+}
+
+#[test]
+fn interior_cause_accounts_for_turns_and_stalls_once() {
+    let mut ctx = RecompContext::new();
+    ctx.synchronize_cop0_timing(100, 1, 0);
+    super::with_mmio_turn(30, || {
+        crate::charge_mmio_stall_cycles(4);
+        ctx.write_cop0_64_interior(11, 118, 1);
+        ctx.write_cop0_64_interior(11, 121, 2);
+    });
+    super::with_mmio_turn(34, || {
+        crate::charge_cpu_stall_cycles(2);
+        assert_eq!(ctx.read_cop0_cause_interior(0), 0);
+        assert_eq!(ctx.read_cop0_cause_interior(1), 1 << 15);
+        assert_eq!(ctx.read_cop0_count_interior(1), 121);
+        ctx.write_cop0_64_interior(11, 121, 1);
+        assert_eq!(ctx.read_cop0_cause_interior(100), 0);
+    });
+    assert_eq!(crate::take_mmio_stall_cycles(), 6);
+}

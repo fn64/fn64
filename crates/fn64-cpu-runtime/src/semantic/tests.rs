@@ -2516,3 +2516,37 @@
         assert!(is_plain_pair(jal, &on_sp, &ctx, &mem));
         assert!(is_plain_pair(jal, &or_ra, &ctx, &mem));
     }
+
+    #[test]
+    fn interior_cause_samples_the_count_edge_in_both_move_widths() {
+        let mut storage = [0u8; 8];
+        let mut mem = Rdram::new(&mut storage);
+        let ip7 = 1 << 15;
+        let other = (1 << 31) | (2 << 28) | (3 << 8);
+        for phase in [0, 1] {
+            for wide in [false, true] {
+                let mut ctx = RecompContext::new();
+                ctx.synchronize_cop0_timing(100, phase, 0);
+                ctx.cop0_status = 0;
+                ctx.cop0_cause = other | ip7;
+                ctx.set_r(8, 102);
+                let mut op = |ctx: &mut RecompContext, word, offset| {
+                    let word = word | (u32::from(wide) << 21);
+                    execute_straight_word(BANK, VA, word, offset, ctx, &mut mem).unwrap();
+                };
+                op(&mut ctx, 0x4088_5800, 1);
+                for offset in 2..=5 {
+                    op(&mut ctx, 0x4009_4800, offset);
+                    op(&mut ctx, 0x400a_6800, offset);
+                    let count = 100 + (offset + u32::from(phase)) / 2;
+                    assert_eq!(ctx.r_u32(9), count);
+                    let cause = other | if offset >= 4 - u32::from(phase) { ip7 } else { 0 };
+                    assert_eq!(ctx.r(10), if wide { u64::from(cause) } else { cause as i32 as u64 });
+                    assert_eq!((ctx.cop0_count, ctx.cop0_cause), (100, other));
+                }
+                op(&mut ctx, 0x4088_5800, 6);
+                op(&mut ctx, 0x400a_6800, 7);
+                assert_eq!(ctx.r_u32(10), other);
+            }
+        }
+    }

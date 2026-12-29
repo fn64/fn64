@@ -143,12 +143,10 @@ fn latch_authorized_interrupt_lines(ctx: &mut RsContext) -> bool {
     guest_owns_rcp
 }
 
-/// An issue-clock MTC0 ends the slice. No spin iterations may be appended
-/// after its completion. The block clock queues both writes before batching
-/// and charging the slice so each takes effect at its slice-relative cycle
-/// offset: Count after its MTC0 (resetting the half-rate phase), Compare as of
-/// its MTC0. IP7 must not stay set while the checkpoint suspends, or an
-/// interrupt that the handler acknowledged would enter again after ERET.
+/// Issue ends the slice on either write, block on Count. No spin iterations
+/// may be appended across that boundary. Block commits Count after its MTC0
+/// (resetting the half-rate phase) and Compare as of its MTC0. Clear acknowledged IP7 before
+/// the checkpoint suspends to prevent re-entry after ERET.
 fn defer_timing_write(ctx: &mut RsContext, instructions: u32) -> bool {
     use fn64_runtime::executor::Cp0TimingWrite;
     let (count, compare) = ctx.take_cop0_timing_writes_with_cycles();
@@ -171,7 +169,7 @@ fn defer_timing_write(ctx: &mut RsContext, instructions: u32) -> bool {
             if let Some(write) = compare {
                 executor.write_cp0_compare_within_checkpoint(write.value, write.cycles);
             }
-            false
+            count.is_some()
         }
     })
 }
@@ -1727,7 +1725,7 @@ fn run_block_slice(
     clean_handoff::clear_proven_clean_for_next_reconcile();
     // After interrupt sampling, which can suspend this coroutine.
     let tlb_at_start = load_shared_tlb(ctx);
-    // Device state, interrupts and IP7 change between slices only. The executor
+    // Interrupt delivery is sampled between slices. The executor
     // cannot name an event while its compatibility retrace ticker is armed, but
     // Compare still ends the slice then.
     let limit = live.next_dispatch_budget();

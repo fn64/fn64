@@ -11,7 +11,7 @@ impl TimingRevision {
 
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Block => "block-v2",
+            Self::Block => "block-v3",
             Self::Issue => "issue-v2",
         }
     }
@@ -19,7 +19,7 @@ impl TimingRevision {
     /// Raise the version here and in `name` when the play clock changes.
     pub const fn cache_suffix(self) -> &'static [u8] {
         match self {
-            Self::Block => b"\0fn64-clock-block-v2",
+            Self::Block => b"\0fn64-clock-block-v3",
             Self::Issue => b"\0fn64-clock-issue-v2",
         }
     }
@@ -38,6 +38,8 @@ mod tests {
     #[test]
     fn block_artifacts_before_data_miss_timing_are_incompatible() {
         assert_ne!(Block.name(), "block");
+        assert_ne!(Block.name(), "block-v2");
+        assert_ne!(Block.cache_suffix(), b"\0fn64-clock-block-v2");
         assert!(!Block.cache_suffix().is_empty());
         assert_ne!(Block.cache_suffix(), Issue.cache_suffix());
     }

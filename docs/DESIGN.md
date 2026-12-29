@@ -3126,7 +3126,7 @@ load-use stalls, Count offsets and budget cuts independent of cache history
 across aliases, eviction, save load and undo.
 
 The CPU timing revision in `fn64-runtime` selects the clock contract.
-Play uses `block-v2`. Its native program, shard and driver hashes include
+Play uses `block-v3`. Its native program, shard and driver hashes include
 the timing suffix. App receipts without a timing field imply the original
 `block` and require a rebuild. The `issue-v2` revision has separate keys.
 Save format 18 records the data tags and dirty bits.
@@ -3233,8 +3233,8 @@ live line is a probe fn64-abi installs beside the MMIO hooks under
 `GuestKernel` only (`fn64_cpu_runtime::set_rcp_interrupt_line`): MI pending &
 mask. It matters because a context's Cause.IP2 is a copy refreshed only at a
 sample. Not covered: a host shim reached by a call runs before the sample (#414), the
-whole-function boot lane has no block boundaries, and an IP7 compare crossing
-inside a slice is still sampled at the next slice start. Under `HostKernel`
+whole-function boot has no block boundaries, and interrupt admission for
+an IP7 match inside a slice still waits for the next slice start. Under `HostKernel`
 the same gate releases a held thread switch. A thread that checkpoints with RCP
 and timer interrupts both masked keeps the CPU over a higher priority readied
 meanwhile (#411). While such a switch is held, an ERET or MTC0 Status/Cause that
@@ -4129,7 +4129,14 @@ write is, and the executor leaves out a match up to there. The place is the one
 that an interior Count read has, including earlier turns in the same slice
 (Protocol 31), so Count and Compare share one monotonic slice-relative timeline
 across turns. A Count write takes effect after its MTC0 at the recorded
-slice-relative offset, resetting the half-rate phase to zero. Boot capture uses
+slice-relative offset, resetting the half-rate phase to zero. Under protocol 37
+a Count write closes the block slice, including an indivisible branch and slot.
+The executor can then latch a match through the reset before the guest reads
+Cause or replaces Count again. A Compare write can bring the deadline into
+the open slice. MFC0 and DMFC0 Cause project IP7 through the same prefix as
+Count, excluding matches through the last Compare write. Status still gates
+delivery at the checkpoint (VR4300 UM 6.3.3–4, HARDWARE-AMBIGUITY 31).
+Boot capture uses
 retired instructions for its budget, VI and
 half-rate Count. It discards play-clock stalls at each instruction boundary
 so they cannot accumulate across Count reads or writes. A Compare behind
@@ -4208,9 +4215,9 @@ instruction it lands on, in both lanes (#1087). Recordings, build receipts,
 artifact keys and online peers carry the version, so nothing made under
 the first one is accepted. Until the switch, the version names an unfinished
 clock: builds of two revisions can differ, so keep no issue artifact or
-recording across revisions. The play clock remains Block. Its `block-v2`
-name and key separate the data-cache and VI timing changes from the original
-block clock.
+recording across revisions. The play clock remains Block. Its `block-v3`
+name and key invalidate generated programs that sampled an entry snapshot
+of the timer line or counted a branch and slot before a clock read in that slot.
 
 The exact issue clock runs an uncertain boundary through a stepper (#1087):
 one word at a time, in `fn64-abi/src/recompiled/runners/stepper.rs`

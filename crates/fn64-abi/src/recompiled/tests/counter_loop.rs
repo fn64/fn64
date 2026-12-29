@@ -1096,19 +1096,17 @@ fn clock_oracle_warm_slot_write_cuts_before_the_following_count_sample() {
                 let clock = with_executor(|e| {
                     (end.count, e.cp0_count_phase(), e.cp0_compare(), e.cp0_timer_pending())
                 });
-                if revision == Block {
-                    assert_eq!(end.at, 7);
-                    let expected = match write {
-                        Count(_) => ((43, 1, 77, false), 41),
-                        Compare(_) => ((3, 1, 3, true), 1),
-                    };
-                    assert_eq!((clock, end.cpu.gprs[9]), expected);
+                if revision == Block && matches!(write, Compare(_)) {
+                    assert_eq!((end.at, clock, end.cpu.gprs[9]), (7, (3, 1, 3, true), 1));
                     continue;
                 }
                 assert_eq!((end.at, end.cpu.gprs[9]), (3, 0));
-                let expected = match write {
-                    Count(_) => ((41, 0, 77, false), 41),
-                    Compare(_) => ((1, 1, 3, false), 1),
+                let expected = match (revision, write) {
+                    // The block anchor uses the prefix before the indivisible
+                    // pair. The slot's remaining cycle advances the new phase.
+                    (Block, Count(_)) => ((41, 1, 77, false), 41),
+                    (Issue, Count(_)) => ((41, 0, 77, false), 41),
+                    (_, Compare(_)) => ((1, 1, 3, false), 1),
                 };
                 assert_eq!((clock, guest.step().cpu.gprs[9]), expected);
                 assert_eq!(ran_dynamically(words), runner.is_none());
@@ -1319,6 +1317,84 @@ fn compare_matches_only_behind_the_instruction_that_writes_it() {
         }
         assert!((-2..=2).all(|ahead| near.contains(&ahead)), "{near:?}");
     }
+}
+
+#[test]
+fn interior_cause_is_visible_to_the_polling_guest() {
+    use fn64_clock_fixtures as code;
+    use fn64_cpu_runtime::GeneratedBankFn;
+    use fn64_runtime::TimingRevision::{Block, Issue};
+    for (revision, runner) in [
+        (Block, None),
+        (Block, Some(code::xbracket as GeneratedBankFn)),
+        (Block, Some(code::xbracket_sparse)),
+        (Block, Some(code::xbracket_fixed)),
+        (Issue, None),
+    ] {
+        for offset in [500, 2_000, 30_000] {
+            for budget in [5, 7, 64, 4096] {
+                let writer = CompareWriter {
+                    words: code::XBRACKET,
+                    runner,
+                    offset,
+                    budget,
+                    revision,
+                };
+                let guest = writer.boot(writer.words, runner);
+                if matches!(budget, 7 | 4096) {
+                    warm_icache(&[0, 32, 64].map(|i| GuestPc::new(CompareWriter::PC + i)));
+                }
+                with_executor(|e| e.restore_cp0_clock(0, u32::MAX, false));
+                use super::super::runners::stepper::{select, Turns};
+                if revision == Issue {
+                    guest.step();
+                    select(Turns::Steps);
+                }
+                loop {
+                    let now = guest.step();
+                    assert!(now.at < 80_000, "{revision:?} {budget} {offset}");
+                    let regs = now.cpu.gprs;
+                    if regs[16] == 1 {
+                        assert_eq!(regs[15], 0, "IP7 before Count reached Compare");
+                        assert!(regs[12] >= regs[9]);
+                        assert_ne!(regs[10] & 0x8000, 0, "{revision:?} {budget} {offset}");
+                        select(Turns::OfTheClock);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn interior_cause_survives_count_resets_until_one_acknowledged_interrupt() {
+    let handler = 0x8000_0180;
+    let guest = Guest::boot(
+        &[
+            (LOOP_PC, 0x4088_4800), // mtc0 t0,Count
+            (LOOP_PC + 4, 0x4080_4800), // mtc0 zero,Count
+            (LOOP_PC + 8, 0x4009_6800), // mfc0 t1,Cause
+            (LOOP_PC + 12, 0x340a_8001), // ori t2,zero,IM7|IE
+            (LOOP_PC + 16, 0x408a_6000), // mtc0 t2,Status
+            (LOOP_PC + 20, B_SELF),
+            (LOOP_PC + 24, 0),
+            (handler, 0x256b_0001), // addiu t3,t3,1
+            (handler + 4, 0x4080_5800), // mtc0 zero,Compare
+            (handler + 8, 0x4200_0018), // eret
+        ],
+        LOOP_PC,
+        0x1000,
+        64,
+    );
+    warm_icache(&[LOOP_PC, handler].map(GuestPc::new));
+    // The entry stub and first MTC0 bring the old Count to Compare.
+    with_executor(|e| e.restore_cp0_clock(0, 1, false));
+    let end = guest.step_to(512);
+    assert_ne!(end.cpu.gprs[9] & 0x8000, 0);
+    assert_eq!(end.cpu.gprs[T3], 1);
+    assert_eq!(end.cpu.cop0_status & 2, 0);
+    assert!(!with_executor(|e| e.cp0_timer_pending()));
 }
 
 /// B1: an inert idle batch in the same slice as an MTC0 Count must stop at the

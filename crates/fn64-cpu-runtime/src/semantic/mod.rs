@@ -2648,11 +2648,11 @@ fn exec_register_only(instr: Instruction, ctx: &mut RecompContext) {
     }
 }
 
-/// COP0 register `reg` as DMFC0 reads it, with the instructions this turn has
-/// retired counted into Count.
+/// DMFC0 samples Count and the timer line at the same instruction offset.
 fn read_cop0(ctx: &RecompContext, reg: u8, retired_before: u32) -> u64 {
     match Cop0ReadSource::of(reg) {
         Cop0ReadSource::Count => ctx.read_cop0_count_interior(retired_before).into(),
+        Cop0ReadSource::Cause => ctx.read_cop0_cause_interior(retired_before).into(),
         Cop0ReadSource::Random | Cop0ReadSource::Register => ctx.read_cop0_64(reg),
     }
 }
@@ -2718,11 +2718,8 @@ fn exec_cached_straight(
 /// immediately BEFORE `instr` (never including `instr` itself, and never
 /// including an in-flight, not-yet-committed branch/delay pair — see
 /// `Interp::run`'s `executed` accumulator, which is exactly this value at
-/// every call site). MFC0 and DMFC0 are the only arms that read it, to
-/// give a mid-block Count read the interior visibility
-/// `RecompContext::read_cop0_count_interior` documents; every other arm
-/// ignores it, matching the AOT lane exactly (see that method's doc comment
-/// for why this cannot double-count against the block-boundary sync).
+/// every call site). It places Count and Cause reads and clock writes on
+/// the same timeline as the generated code.
 #[inline(always)]
 fn exec_straight_on<M: DataBus>(
     instr: Instruction,

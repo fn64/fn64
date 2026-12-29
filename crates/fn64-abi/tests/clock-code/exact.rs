@@ -38,6 +38,18 @@ pub fn emit_all(out: &mut String) {
         emit(out, name, &words);
         sparse(out, &format!("{name}_sparse"), &words);
     };
+    // Set Compare in a slot. Bracket each Cause sample with Count, keep
+    // any early signal in t7, and read Cause again after reaching the target.
+    all("xbracket", spin_after(&[
+        0x0000_0018, 0x0000_5812, // mult zero,zero / mflo t3
+        0x4009_4800, 0x0128_4821, // mfc0 t1,Count / addu t1,t1,t0
+        0x1000_0001, 0x4089_5800, // b next / mtc0 t1,Compare
+        0x400b_4800, 0x402a_6800, 0x400c_4800, // Count, Cause, Count
+        0x0189_682b, 0x314e_8000, 0x000e_702b, // t4 < t1 / mask IP7 / bool
+        0x01cd_7024, 0x01ee_7825, // and t6,t6,t5 / or t7,t7,t6
+        0x15a0_fff7, 0, // bnez t5,loop / nop
+        0x400a_6800, 0x2410_0001, // mfc0 t2,Cause / addiu s0,zero,1
+    ]));
     all("xline", spin_after(&[0; 24]));
     // lw t0,0(sp) / addu t1,t0,t0
     all(

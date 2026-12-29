@@ -88,7 +88,7 @@ fn report<E: std::fmt::Debug>(
     status: u32,
     args: [u64; 4],
     words: &[u32],
-    run: impl FnOnce(
+    mut run: impl FnMut(
         ExecutionKey,
         InstructionBudget,
         &mut RecompContext,
@@ -112,12 +112,24 @@ fn report<E: std::fmt::Debug>(
     // A read of Count sees the stalls that earlier runs in this thread booked.
     fn64_cpu_runtime::runtime::take_mmio_stall_cycles();
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run(
+        let mut mem = Rdram::new(&mut storage);
+        let first = run(
             ExecutionKey::new(BankId::new(BANK), GuestPc::new(VRAM)),
             InstructionBudget::new(128).unwrap(),
             &mut ctx,
-            &mut Rdram::new(&mut storage),
-        )
+            &mut mem,
+        )?;
+        // A Count write now returns to the clock. Keep the same instruction
+        // origin for the register probes that follow it in this program.
+        if let BlockExit::Checkpoint(next) = first.exit {
+            if ctx.evidence_snapshot_v1().cop0_count_write.is_some() {
+                ctx.settle_count_write_turn();
+                return fn64_cpu_runtime::with_mmio_turn(first.instructions, || {
+                    run(next, InstructionBudget::new(128 - first.instructions).unwrap(), &mut ctx, &mut mem)
+                });
+            }
+        }
+        Ok(first)
     }));
     let registers = format!("{:?}", ctx.evidence_snapshot_v1());
     let written = match ctx.take_cop0_timing_writes() {

@@ -925,7 +925,7 @@ const RESIDENT_CASES: [ResidentCase; 44] = {
             OLD_T1,
         ),
         // mfc0 t1, Count
-        case("Count in a delay slot", &[JR_RA, 0x4009_4800], OLD_T1),
+        case("Count in a delay slot", &[JR_RA, 0x4009_4800], 0),
         ResidentCase {
             status: 0,
             // bnel t0, zero, +2
@@ -1121,7 +1121,6 @@ fn resident_turns_match_the_dynamic_lane_where_they_stop() {
             "RandomAfterUntakenTrap",
         ),
         ("a turn in user mode", "UserMode"),
-        ("Count in a delay slot", "CountInDelaySlot"),
         ("an unsupported ldc2", "Unsupported"),
         ("an unsupported lwc2", "Unsupported"),
         (
@@ -1166,17 +1165,9 @@ fn counting(index: usize) -> Program {
         } else {
             (rng.below(6) as usize, rng.below(6) as usize)
         };
-        // The lanes are known to disagree on a read in a slot, and the rest of the
-        // program is then not compared.
-        let read = place > 0 && COUNT_OPS[op] == MFC0_T2_COUNT;
-        let op = if read && element > 0 { 0 } else { op };
         put_in_place(&mut code, place, COUNT_OPS[op]);
     }
-    // `Known` has no read in a slot in front of a fetch that faults.
-    let op = match (index % 5, COUNT_OPS[index / 5 % 6]) {
-        (1 | 2, MFC0_T2_COUNT) => ADDIU_T1,
-        (_, op) => op,
-    };
+    let op = COUNT_OPS[index / 5 % 6];
     code.extend(match index % 5 {
         0 => [JR_RA, op, NOP],
         1 => [0x0160_0008, op, NOP], // jr t3, which is unaligned
@@ -1313,20 +1304,22 @@ fn stores_match_wherever_the_budget_ends() {
     );
 }
 
-/// A straight read of Count in a later dynamic block, one to nine instructions
-/// into the turn. The block in front of it ends in a write to Count or Compare.
-/// Returns the word of the read as well.
-fn reading(index: usize) -> (Program, usize) {
+/// A Count write starts a new turn. Compare ends a dynamic block but
+/// allows the native turn to continue to the Count read.
+fn reading(index: usize) -> (Program, (usize, u32)) {
     let (before, between) = (index % 6, index / 6 % 4);
-    let end = [0x4088_4800, 0x4080_5800][index / 24]; // mtc0 t0, Count; mtc0 zero, Compare
     let mut code = vec![NOP; before];
-    code.push(end);
+    if index < 24 {
+        code.push(0x4088_4800); // mtc0 t0, Count
+    }
+    let start = if index < 24 { code.len() } else { 0 };
+    code.push(0x4080_5800); // mtc0 zero, Compare
     code.extend(vec![ADDIU_T1; between]);
     let read = code.len();
     code.extend([MFC0_T2_COUNT, JR_RA, NOP]);
     let len = code.len();
     let program = Program::new(&format!("reading_{index}"), 0x8000_2000, &code, 0..len);
-    (program, read)
+    (program, (read, (read - start) as u32))
 }
 
 /// Each program fits into one shard. A shard that ends in front of the read would
@@ -1404,7 +1397,7 @@ fn writes_to_count_match_wherever_they_stand_and_the_budget_ends() {
         Form::Resident,
         &programs,
         7,
-        "    run_resident_cuts(Registers::Plain, &[Known::CountInDelaySlot], Reaches::Anything);",
+        "    run_resident_cuts(Registers::Plain, &[], Reaches::Anything);",
     );
     print!("{stdout}");
 }

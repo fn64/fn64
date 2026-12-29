@@ -2269,3 +2269,27 @@ fn a_held_checkpoint_keeps_the_cpu_until_the_thread_asks() {
         assert_eq!(exec.peek_next_thread(), Some(3));
     }
 }
+
+#[test]
+fn count_reset_preserves_a_timer_edge_through_its_completion() {
+    for phase in [0, 1] {
+        for reset in 1..=7 {
+            for split in 0..=12 {
+                let mut exec = Executor::new();
+                exec.restore_cp0_clock(u32::MAX - 1, 0, false);
+                exec.cp0_count_phase = phase;
+                exec.set_cp0_count_within_checkpoint(u32::MAX - 2, reset);
+                let first = if reset >= 4 - u32::from(phase) {
+                    4 - u32::from(phase)
+                } else {
+                    reset + 6
+                };
+                assert_eq!(exec.cp0_compare_match_instant().get(), u64::from(first));
+                for cut in [split, 14] {
+                    exec.advance_clock_to(u64::from(cut));
+                    assert_eq!(exec.cp0_timer_pending(), cut >= first);
+                }
+            }
+        }
+    }
+}
