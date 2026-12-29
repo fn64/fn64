@@ -257,6 +257,10 @@ pub(super) fn draw_quick_drawer(
             ui.add_space(8.0);
         }
 
+        if crate::overlay::diagnostic_action(ui, snapshot.diagnostics) {
+            commands.push(CouchCommand::ExportDiagnosticZip);
+        }
+
         if draw_quick_save_strip(
             ui,
             snapshot.save_states.as_ref(),

@@ -27,6 +27,7 @@ pub(super) struct ReadyInfo {
     /// device-loss recovery count), when audio output is active.
     pub audio_controls: Option<fn64_audio::AudioPresentationControls>,
     pub active_renderer: &'static str,
+    pub engine: crate::diagnostics_export::Engine,
     pub screenshot_dir: PathBuf,
     pub census_armed: bool,
     /// Every completed field must be observed (frame trip/dump, traces), so

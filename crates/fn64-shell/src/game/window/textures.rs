@@ -436,6 +436,7 @@ impl TextureFolder {
     }
 
     fn set_error_message(&mut self, message: impl Into<String>) {
+        crate::diagnostics_export::record(crate::diagnostics_export::Event::TextureFailed);
         self.message = Some(message.into());
         self.message_is_error = true;
     }
@@ -1090,6 +1091,9 @@ impl TextureFolder {
                 false
             }
         };
+        if invalidate {
+            crate::diagnostics_export::record(crate::diagnostics_export::Event::TextureApplied);
+        }
         if let Some(control) = control {
             self.preview.sync_if_needed(control);
         }

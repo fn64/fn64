@@ -203,7 +203,10 @@ pub fn verify_relaunch(path: &Path, expected: &str) -> Result<(), String> {
 
 /// Check that `path` holds a ROM this build can boot.
 pub fn vet_rom(path: &Path) -> Result<VettedRom, String> {
-    let describe = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
+    let describe = |error: &dyn std::fmt::Display| {
+        crate::diagnostics_export::record(crate::diagnostics_export::Event::RomRejected);
+        format!("{}: {error}", path.display())
+    };
     let image = fn64_rom_intake::ingest_rom_file(path).map_err(|error| describe(&error))?;
     fn64_session::PreparedRom::discover(&image.bytes, Default::default())
         .map_err(|error| describe(&error))?;

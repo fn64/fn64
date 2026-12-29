@@ -328,6 +328,10 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    pub(crate) fn execution_lane(&self) -> ExecutionLane {
+        self.lane
+    }
+
     pub fn new(lane: ExecutionLane, probe: Option<crate::cli::PerfProbe>) -> Self {
         fn64_abi::record_pump_stages(probe.is_none());
         Self {
@@ -682,8 +686,8 @@ impl Recorder {
         video: &crate::video_config::VideoConfig,
     ) -> io::Result<PathBuf> {
         let revision = option_env!("FN64_AOT_CACHE_REVISION")
-            .filter(|s| valid_revision(s))
-            .or_else(|| option_env!("FN64_BUILD_SHA").filter(|s| valid_revision(s)));
+            .filter(|s| crate::cli::valid_revision(s))
+            .or_else(crate::cli::build_commit);
         let counts: std::collections::BTreeMap<_, _> = CAUSES
             .iter()
             .map(|&cause| (cause, self.late[cause as usize]))
@@ -767,10 +771,6 @@ fn new_report(path: &Path) -> io::Result<(PathBuf, std::fs::File)> {
         }
     }
     unreachable!()
-}
-
-fn valid_revision(s: &str) -> bool {
-    matches!(s.len(), 40 | 64) && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 #[cfg(test)]

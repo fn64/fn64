@@ -135,6 +135,8 @@ mod couch_dock;
 mod demo;
 #[allow(dead_code)]
 mod device_timing_trace;
+#[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
+mod diagnostics_export;
 mod display_title;
 /// The dedicated `fn64-emu` thread: boot, pacing and ABI teardown off the
 /// AppKit main thread, behind an explicit session value.
@@ -309,6 +311,7 @@ fn should_check_launch_mode_early(knobs: &cli::Knobs) -> bool {
 }
 
 fn launch_knobs() -> Option<cli::Knobs> {
+    diagnostics_export::record(diagnostics_export::Event::Startup);
     #[cfg(windows)]
     windows_startup::initialize();
     let knobs = cli::Knobs::from_process();
@@ -2613,6 +2616,9 @@ mod game {
                 println!(
                     "[fn64-shell] raw-DPC session registered (wgpu plan/execute/publish seam)"
                 );
+            }
+            if active_renderer == "reference-fallback" {
+                crate::diagnostics_export::record(crate::diagnostics_export::Event::RendererFailed);
             }
             println!("[fn64-shell] render backend registered ({active_renderer}, 320x240)");
             // The banner again, now that the renderer is a RESOLVED fact
@@ -5814,6 +5820,7 @@ mod game {
                 title_settings: self.title_settings.take(),
                 audio_controls: self.audio_controls.clone(),
                 active_renderer: self.active_renderer,
+                engine: self.perf.execution_lane().into(),
                 screenshot_dir: crate::screenshot::resolve_dir(
                     knobs
                         .video

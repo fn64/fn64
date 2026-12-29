@@ -490,9 +490,7 @@ pub(crate) fn build_test_zip_with_options(
     let flags: u16 = if data_descriptor { 0x0008 } else { 0 };
 
     for &(name, data, method) in entries {
-        let mut crc = Crc32Hasher::new();
-        crc.update(data);
-        let crc32 = crc.finalize();
+        let crc32 = crate::zip_crc32(data);
         let compressed = match method {
             ZIP_METHOD_STORED => data.to_vec(),
             ZIP_METHOD_DEFLATE => {

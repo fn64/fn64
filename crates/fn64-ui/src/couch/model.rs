@@ -1464,6 +1464,7 @@ impl From<GameAudioChange> for crate::UiCommand {
 /// Immutable host state rendered by [`super::CouchUi::run_game`].
 #[derive(Debug, Clone, Default)]
 pub struct GameSnapshot<'a> {
+    pub diagnostics: crate::model::DiagnosticStatus<'a>,
     /// Active game display title shown in the Floating `F1` Quick Drawer header.
     pub game_title: Option<&'a str>,
     pub ports: [CouchPort<'a>; 4],
@@ -1517,6 +1518,7 @@ pub struct GameSnapshot<'a> {
 /// Typed user actions from either Couch view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CouchCommand {
+    ExportDiagnosticZip,
     Profile(super::profile_picker::ProfilePickerAction),
     SetAutoFetchArt(bool),
     /// Show the host's native file picker for a ROM.

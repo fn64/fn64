@@ -2674,6 +2674,46 @@ fn quick_drawer_saves_a_clip_only_when_instant_replay_is_enabled() {
 }
 
 #[test]
+fn quick_diagnostic_export_at_720p_preserves_footer_and_drawer() {
+    use crate::model::DiagnosticStatus;
+    for input in ["mouse", "gamepad", "keyboard"] {
+        let mut ui = CouchUi::new();
+        ui.set_drawer_open(false);
+        ui.set_quick_drawer_open(true);
+        ui.drawer.quick_opened_at = None;
+        let mut snapshot = GameSnapshot {
+            diagnostics: DiagnosticStatus::Ready,
+            ..game()
+        };
+        let frame = |ui: &mut CouchUi, snapshot: &GameSnapshot<'_>| {
+            let mut result = ui.run_game((1280, 720), 1.0, snapshot);
+            result.full_output.textures_delta.clear();
+            result
+        };
+        frame(&mut ui, &snapshot);
+        let layout = frame(&mut ui, &snapshot);
+        for name in ["Export Diagnostic Zip", "Export App", "Settings", "Quit"] {
+            assert!(label(&layout, name).unwrap().y < 720.0, "{name}");
+        }
+        if input == "mouse" {
+            click(&mut ui, &layout, "Export Diagnostic Zip");
+        } else {
+            let pad = input == "gamepad";
+            assert!(ui.handle_nav_internal(GamepadNavEvent::Down, pad));
+            frame(&mut ui, &snapshot);
+            assert!(ui.handle_nav_internal(GamepadNavEvent::Activate, pad));
+        }
+        assert_eq!(frame(&mut ui, &snapshot).commands, [CouchCommand::ExportDiagnosticZip], "{input}");
+        assert!(ui.quick_drawer_open());
+        snapshot.diagnostics = DiagnosticStatus::Writing;
+        let writing = frame(&mut ui, &snapshot);
+        assert!(label(&writing, "Saving\u{2026}").is_some());
+        click(&mut ui, &writing, "Export Diagnostic Zip");
+        assert!(frame(&mut ui, &snapshot).commands.is_empty());
+    }
+}
+
+#[test]
 fn quick_drawer_crop_toggle_works_in_match() {
     let mut ui = CouchUi::new();
     ui.set_drawer_open(false);

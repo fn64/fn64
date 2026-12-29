@@ -34,6 +34,10 @@ The finished build runs on your next launch.
 For **Instant Play only** on any of the three systems, run `cargo build --release -p fn64-shell`
 from the checkout. Open `target/release/fn64` (`target\release\fn64.exe` on Windows).
 
+For a bug report, choose **Export Diagnostic Zip** in the **F1** Quick Drawer
+or full **Settings**. The window shows where the file was saved. You decide
+whether to share it. See [what the report contains](docs/RELEASE-DESKTOP.md#local-diagnostic-reports).
+
 ### Open a single-game ZIP
 
 Drop a ZIP on Home, add its folder to the library, or run `fn64 game.zip`.

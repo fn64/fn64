@@ -172,6 +172,8 @@ pub struct Overlay {
     inner: fn64_ui::Overlay,
     drawn_stick: ((f32, f32), fn64_ui::StickCalibration),
     restart_requested: bool,
+    diagnostic_requested: bool,
+    pub diagnostics: crate::diagnostics_export::Export,
     simulation_locked: bool,
     debug_commands: Vec<DebugCommand>,
     netplay_lobby: NetplayLobbyState,
@@ -209,6 +211,8 @@ impl Overlay {
             inner: fn64_ui::Overlay::new(),
             drawn_stick: Default::default(),
             restart_requested: false,
+            diagnostic_requested: false,
+            diagnostics: Default::default(),
             simulation_locked: false,
             debug_commands: Vec::new(),
             netplay_lobby: NetplayLobbyState::new(relay_url),
@@ -233,6 +237,10 @@ impl Overlay {
     /// True if the player clicked "Restart now" on the pending-restart banner.
     pub fn take_restart_requested(&mut self) -> bool {
         std::mem::replace(&mut self.restart_requested, false)
+    }
+
+    pub fn take_diagnostic_requested(&mut self) -> bool {
+        std::mem::take(&mut self.diagnostic_requested)
     }
 
     /// Drain any Debug tab actions emitted during the last frame.
@@ -389,6 +397,7 @@ impl Overlay {
             restart_pending,
             debug,
         );
+        snapshot.diagnostics = self.diagnostics.status();
         snapshot.video.motion_active = self.motion_active;
         snapshot.video.motion_inactive_reason = self.motion_inactive_reason.as_deref();
         gamepads.sticks.sync_overlay(&mut self.inner);
@@ -402,6 +411,7 @@ impl Overlay {
             gamepads.sticks.command(cmd, config);
             self.netplay_lobby.apply_ui_command(cmd);
             match cmd {
+                fn64_ui::UiCommand::ExportDiagnosticZip => self.diagnostic_requested = true,
                 fn64_ui::UiCommand::ToggleFlightRecording => {
                     self.debug_commands.push(DebugCommand::ToggleFlightRecording);
                 }
@@ -572,6 +582,7 @@ fn build_snapshot<'a>(
     });
 
     fn64_ui::UiSnapshot {
+        diagnostics: Default::default(),
         input: fn64_ui::InputSnapshot {
             active_pad_name,
             raw_stick,
@@ -849,6 +860,7 @@ pub fn apply_commands_with_lock(
             | fn64_ui::UiCommand::SaveStick
             | fn64_ui::UiCommand::ToggleFlightRecording
             | fn64_ui::UiCommand::CaptureStateDigest
+            | fn64_ui::UiCommand::ExportDiagnosticZip
             | fn64_ui::UiCommand::ExportBugReportBundle
             | fn64_ui::UiCommand::ToggleTextureDump
             | fn64_ui::UiCommand::NetplaySetMode(_)

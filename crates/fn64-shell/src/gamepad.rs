@@ -414,7 +414,8 @@ impl RightStickTracker {
 
 /// Honest host force-feedback capability on one controller port, strictly
 /// separate from guest N64 Rumble Pak motor state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HostHapticSupport {
     /// No physical gamepad is connected to this port (P1 may still be keyboard).
     NoGamepad,
@@ -1017,6 +1018,7 @@ impl Gamepads {
                     }
                 }
                 EventType::Connected => {
+                    crate::diagnostics_export::record(crate::diagnostics_export::Event::PadConnected);
                     let pad = gilrs.gamepad(id);
                     let name = pad.name().to_string();
                     let key = device_reconnect_key(pad.uuid(), &name);
@@ -1039,6 +1041,7 @@ impl Gamepads {
                     }
                 }
                 EventType::Disconnected => {
+                    crate::diagnostics_export::record(crate::diagnostics_export::Event::PadDisconnected);
                     if let Some(port) = self.ports.remove(id) {
                         println!("[fn64-shell] gamepad disconnected from P{}", port + 1);
                         if let Some(effect) = self.rumble_effects[port].take() {

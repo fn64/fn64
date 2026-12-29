@@ -470,6 +470,7 @@ impl Overlay {
                     snapshot.debug.as_ref(),
                     snapshot.title_settings,
                     snapshot.restart_pending,
+                    snapshot.diagnostics,
                     &mut tab,
                     &mut capture,
                     &mut reset_armed,
@@ -765,6 +766,7 @@ fn draw_ui(
     debug: Option<&DebugSnapshot<'_>>,
     title_settings: &[crate::settings::TitleSettingEntry<'_>],
     restart_pending: bool,
+    diagnostics: crate::model::DiagnosticStatus<'_>,
     tab: &mut Tab,
     capture: &mut Option<Capture>,
     reset_armed: &mut bool,
@@ -785,7 +787,11 @@ fn draw_ui(
 
     let screen = ctx.content_rect();
     // Room for the title bar, the hint row, and the window frame's padding.
-    let chrome = 142.0;
+    let chrome = if matches!(diagnostics, crate::model::DiagnosticStatus::Hidden) {
+        142.0
+    } else {
+        172.0
+    };
     // NO lower floor here: a `.max(160.0)` would win whenever the viewport is
     // under 256px tall and hand the ScrollArea more height than the screen
     // has, reintroducing the clipped-title bug it exists to fix.
@@ -877,6 +883,9 @@ fn draw_ui(
             }
 
             ui.add_space(6.0);
+            if diagnostic_action(ui, diagnostics) {
+                commands.push(UiCommand::ExportDiagnosticZip);
+            }
             if restart_pending {
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(0x2A, 0x18, 0x1A))
@@ -917,6 +926,35 @@ fn draw_ui(
             };
             ui.label(RichText::new(hint).color(MUTED).small());
         });
+}
+
+pub(crate) fn diagnostic_action(
+    ui: &mut egui::Ui,
+    status: crate::model::DiagnosticStatus<'_>,
+) -> bool {
+    use crate::model::DiagnosticStatus;
+    let notice = match status {
+        DiagnosticStatus::Hidden => return false,
+        DiagnosticStatus::Ready => None,
+        DiagnosticStatus::Writing => Some("Saving\u{2026}"),
+        DiagnosticStatus::Saved(path) => Some(path),
+        DiagnosticStatus::Failed => Some("Could not save report"),
+    };
+    ui.horizontal(|ui| {
+        let response = ui.add_enabled(
+            !matches!(status, DiagnosticStatus::Writing),
+            egui::Button::new("Export Diagnostic Zip"),
+        );
+        if let Some(text) = notice {
+            if response.has_focus() && matches!(status, DiagnosticStatus::Saved(_)) {
+                response.show_tooltip_text(text);
+            }
+            ui.add(egui::Label::new(egui::RichText::new(text).small()).truncate())
+                .on_hover_text(text);
+        }
+        response.clicked()
+    })
+    .inner
 }
 
 fn draw_input_tab(
@@ -2222,6 +2260,7 @@ mod tests {
             input_visualizer: None,
             title_settings: &[],
             restart_pending: false,
+            diagnostics: Default::default(),
             audio: AudioSnapshot::default(),
             netplay: NetplaySnapshot::default(),
             debug: None,
@@ -2281,6 +2320,7 @@ mod tests {
                     input_visualizer: None,
                     title_settings: &[],
                     restart_pending: false,
+                    diagnostics: Default::default(),
                     audio: AudioSnapshot::default(),
                     netplay: NetplaySnapshot::default(),
                     debug: None,
@@ -2441,6 +2481,64 @@ mod tests {
                 value: SettingValue::Bool(true),
             }]
         );
+    }
+
+    #[test]
+    fn diagnostic_export_without_debug_at_720p() {
+        use crate::model::DiagnosticStatus;
+        for input in ["mouse", "gamepad", "keyboard"] {
+            let mut overlay = Overlay::new();
+            overlay.open = true;
+            overlay.select_tab(Tab::Audio);
+            let mut snapshot = UiSnapshot {
+                diagnostics: DiagnosticStatus::Ready,
+                ..Default::default()
+            };
+            let frame = |overlay: &mut Overlay, snapshot: &UiSnapshot<'_>| {
+                let mut result = overlay.run_frame((1280, 720), 1.0, snapshot);
+                result.full_output.textures_delta.clear();
+                result
+            };
+            frame(&mut overlay, &snapshot);
+            let layout = frame(&mut overlay, &snapshot);
+            let pos = label_center(&layout.full_output, "Export Diagnostic Zip").unwrap();
+            assert!(pos.y < 720.0);
+            if input == "mouse" {
+                for event in click(pos) {
+                    overlay.push_event(event);
+                }
+            } else {
+                for _ in 0..32 {
+                    if input == "gamepad" {
+                        overlay.handle_gamepad_nav(GamepadNavEvent::Down);
+                    } else {
+                        overlay.push_nav_key(egui::Key::Tab, egui::Modifiers::NONE);
+                    }
+                    frame(&mut overlay, &snapshot);
+                    if overlay.ctx.memory(|m| m.focused())
+                        .and_then(|id| overlay.ctx.read_response(id))
+                        .is_some_and(|r| r.rect.contains(pos))
+                    {
+                        break;
+                    }
+                }
+                if input == "gamepad" {
+                    overlay.handle_gamepad_nav(GamepadNavEvent::Activate);
+                } else {
+                    overlay.push_nav_key(egui::Key::Enter, egui::Modifiers::NONE);
+                }
+            }
+            let result = frame(&mut overlay, &snapshot);
+            assert_eq!(result.commands, [UiCommand::ExportDiagnosticZip], "{input}");
+            snapshot.diagnostics = DiagnosticStatus::Writing;
+            frame(&mut overlay, &snapshot);
+            for event in click(pos) {
+                overlay.push_event(event);
+            }
+            let result = frame(&mut overlay, &snapshot);
+            assert!(result.commands.is_empty());
+            assert!(label_center(&result.full_output, "Saving\u{2026}").is_some());
+        }
     }
 
     #[test]

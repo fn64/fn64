@@ -32,6 +32,11 @@ use fn64_title::{
     is_valid_sha256_hex, sha256_hex, AcceptedRomInput, RomTransform, TitleManifest,
 };
 
+/// IEEE CRC-32 of the uncompressed bytes of a ZIP member.
+pub fn zip_crc32(bytes: &[u8]) -> u32 {
+    crc32fast::hash(bytes)
+}
+
 pub use archive::inspection::{
     validate_m3_relative_path, BoundedZipArchive, RelativePathError, ZipInspectionError,
     ZipInspectionLimits, ZipMemberRecord, MAX_REL_PATH_BYTES, MAX_REL_PATH_COMPONENTS,

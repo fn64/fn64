@@ -3768,6 +3768,36 @@ pub fn import_legacy_configs_once_checked(
     })
 }
 
+pub(crate) fn build_commit() -> Option<&'static str> {
+    option_env!("FN64_BUILD_SHA").filter(|s| valid_revision(s))
+}
+
+pub(crate) fn valid_revision(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum BuildFeature {
+    RuntimeRom,
+    Rt64,
+    PlayRecording,
+}
+
+pub(crate) fn build_features() -> Vec<BuildFeature> {
+    let mut features = Vec::new();
+    if cfg!(feature = "runtime-rom") {
+        features.push(BuildFeature::RuntimeRom);
+    }
+    if cfg!(feature = "rt64") {
+        features.push(BuildFeature::Rt64);
+    }
+    if cfg!(all(feature = "play-recording", not(fn64_game_linked))) {
+        features.push(BuildFeature::PlayRecording);
+    }
+    features
+}
+
 /// Build metadata emitted by `--print-build-info` as JSON.
 pub fn build_info_json() -> String {
     #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
@@ -3779,16 +3809,7 @@ pub fn build_info_json() -> String {
         .as_ref()
         .map(|manifest| manifest.title);
 
-    let mut features: Vec<&'static str> = Vec::new();
-    if cfg!(feature = "runtime-rom") {
-        features.push("runtime-rom");
-    }
-    if cfg!(feature = "rt64") {
-        features.push("rt64");
-    }
-
-    #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
-    features.push("play-recording");
+    let features = build_features();
     #[cfg_attr(
         not(all(fn64_runtime_rom, not(fn64_game_linked))),
         allow(unused_mut)

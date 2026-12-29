@@ -829,6 +829,10 @@ impl Presenter {
         self.output_encoding
     }
 
+    pub(crate) fn diagnostic_adapter(&self) -> crate::diagnostics_export::Adapter {
+        crate::diagnostics_export::Adapter::from(&self.adapter_info)
+    }
+
     /// Whether the active presentation surface actually negotiated HDR output.
     pub fn hdr_active(&self) -> bool {
         self.hdr_active

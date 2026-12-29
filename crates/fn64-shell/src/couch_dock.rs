@@ -39,6 +39,7 @@ const STATS_REFRESH: Duration = Duration::from_millis(250);
 
 /// Host facts the drawer shows that the dock does not own.
 pub struct DockHost<'a> {
+    pub diagnostics: fn64_ui::model::DiagnosticStatus<'a>,
     pub game_title: Option<&'a str>,
     pub video: &'a VideoConfig,
     pub presets: &'a crate::video_config::PresetHistory,
@@ -700,6 +701,7 @@ impl CouchDock {
         let snapshot = GameSnapshot {
             game_title: host.game_title,
             game_audio: host.game_audio,
+            diagnostics: host.diagnostics,
             save_states: Some(SaveStates {
                 availability,
                 active: host.state_slot,
@@ -1520,6 +1522,7 @@ mod tests {
             auto_save_enabled: false,
             auto_save_card: None,
             glyph_set: InputGlyphSet::default(),
+            diagnostics: Default::default(),
         };
 
         // Run two frames so egui finishes layout measurement and texture uploads.

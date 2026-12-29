@@ -9,6 +9,7 @@ use super::protocol::{
     Stage, UiState, VideoKey,
 };
 use crate::couch_dock::{CouchDock, DockHost};
+use crate::diagnostics_export::{self, Event as DiagnosticEvent};
 use crate::emulation_session::{EmulationSession, SessionEvent};
 use crate::framebuffer::{self, FB_HEIGHT, FB_WIDTH};
 use crate::gamepad::{Gamepads, InteractiveRemapCapture, RemapCaptureOutcome, RemapInputMode};
@@ -426,6 +427,8 @@ pub(super) struct WindowApp {
     title: String,
     icon_rgba: Vec<u8>,
     active_renderer: &'static str,
+    engine: diagnostics_export::Engine,
+    report_dir: std::path::PathBuf,
     census_armed: bool,
     needs_every_presentation: bool,
     pad: PadState,
@@ -628,6 +631,8 @@ impl WindowApp {
         let display_pacer =
             crate::timing::HostDisplayPacer::new(ready.video.effective_frame_rate().presentation());
         let mut overlay = Overlay::with_relay_url(ready.netplay_relay_url);
+        overlay.diagnostics = diagnostics_export::Export::Ready;
+        diagnostics_export::record(DiagnosticEvent::EngineSelected);
         if ready.netplay_active || ready.mod_profile_pinned {
             overlay.lock_simulation_settings();
         }
@@ -677,6 +682,8 @@ impl WindowApp {
             title: ready.title,
             icon_rgba: ready.icon_rgba,
             active_renderer: ready.active_renderer,
+            engine: ready.engine,
+            report_dir: profile_paths.bug_reports_dir(),
             census_armed: ready.census_armed,
             needs_every_presentation: ready.needs_every_presentation,
             pad: PadState::new(),
@@ -903,6 +910,7 @@ impl WindowApp {
         path: &'static str,
         error: crate::present::PresentError,
     ) {
+        diagnostics_export::record(DiagnosticEvent::RendererFailed);
         eprintln!("[fn64-shell] {path}: {error}");
         self.shutdown(event_loop, path, Some(1));
     }
@@ -1675,6 +1683,9 @@ impl WindowApp {
             for cmd in self.overlay.take_debug_commands() {
                 self.send(EmuCommand::Debug(cmd));
             }
+            if self.overlay.take_diagnostic_requested() {
+                self.export_diagnostics();
+            }
             if self.overlay.take_restart_requested() {
                 self.restart("user-restart-now", None);
             }
@@ -2069,6 +2080,7 @@ impl WindowApp {
             scale,
             &DockHost {
                 game_title: Some(&self.title),
+                diagnostics: self.overlay.diagnostics.status(),
                 engine,
                 native,
                 automatic_native,
@@ -2236,8 +2248,35 @@ impl WindowApp {
         self.couch_note(&msg);
     }
 
+    fn export_diagnostics(&mut self) {
+        let window = Arc::clone(self.window.as_ref().expect("export requires an open window"));
+        #[cfg(not(fn64_game_linked))]
+        let automatic = self
+            .native
+            .as_ref()
+            .and_then(|native| native.builds.automatic());
+        #[cfg(fn64_game_linked)]
+        let automatic = None;
+        self.overlay.diagnostics.start(
+            self.report_dir.clone(),
+            || {
+                diagnostics_export::Snapshot::capture(
+                    self.active_renderer,
+                    self.engine,
+                    automatic,
+                    &self.video,
+                    self.presenter.as_ref(),
+                    &self.gamepads,
+                )
+            },
+            move || window.request_redraw(),
+        );
+        self.request_redraw_if_visible();
+    }
+
     fn apply_couch_command(&mut self, command: CouchCommand) {
         match command {
+            CouchCommand::ExportDiagnosticZip => self.export_diagnostics(),
             CouchCommand::RomDropped(path) => {
                 let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);
                 if dock.is_some_and(|dock| dock.in_room()) {
@@ -2971,6 +3010,7 @@ impl WindowApp {
         let win_size = window.inner_size();
         match Presenter::new(Arc::clone(&window), FB_WIDTH as u32, FB_HEIGHT as u32) {
             Ok(mut px) => {
+                diagnostics_export::record(DiagnosticEvent::AdapterSelected);
                 px.set_occluded(self.surface_occluded);
                 if let (Some(control), Some((device, queue, info, downlevel))) =
                     (self.video.geometry_control.as_ref(), px.geometry_device())
@@ -3045,6 +3085,9 @@ impl WindowApp {
     fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
         if event_loop.exiting() {
             return;
+        }
+        if matches!(event, WindowEvent::RedrawRequested) {
+            self.overlay.diagnostics.poll();
         }
         match &event {
             WindowEvent::KeyboardInput { event: key_ev, .. }
@@ -3335,6 +3378,9 @@ impl WindowApp {
                     } else {
                         for cmd in self.overlay.take_debug_commands() {
                             self.send(EmuCommand::Debug(cmd));
+                        }
+                        if self.overlay.take_diagnostic_requested() {
+                            self.export_diagnostics();
                         }
                         if self.overlay.take_restart_requested() {
                             self.restart("user-restart-now", None);

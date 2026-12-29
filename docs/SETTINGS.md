@@ -11,7 +11,7 @@ after a [source install](../README.md#install-from-source), or use your Cargo bu
 
 ```sh
 fn64                              # open the library
-fn64 --rom game.z64               # also accepts .n64 and .v64
+fn64 --rom game.z64               # also accepts .n64, .v64 and single-game ZIPs
 fn64 --rom game.z64 --no-native   # use Instant Play once
 fn64 --demo                       # try the window without a ROM
 fn64 --help                       # list flags for this build
@@ -87,7 +87,7 @@ save-type = "eeprom4k"   # none, eeprom4k, eeprom16k, sram, flash
 | **F2** | Save a screenshot at the displayed size, aspect and filter. It includes the game's HUD and excludes the shell UI and black bars. |
 | **F3** | Toggle the performance HUD. Pass `--hud` to show it at launch. |
 | **F4** | With the HUD visible and geometry controls available, cycle Native, 2×, 4× and Auto if the key is unbound. |
-| **F5**, **F9** | Save or load the active state slot. Choose a slot in the **Tab** drawer. |
+| **F5**, **F9** | Save or load the active state slot. With instant replay on, **F9** saves a clip. Load states from the **Tab** drawer. |
 | **F6**, **F7** | Cycle the host frame rate or toggle the last Solo screen selection. |
 | **F10** | Save an instant replay if enabled and the key is unbound. |
 | **F11**, **Esc** | Toggle fullscreen or exit. |
@@ -303,16 +303,17 @@ simulation timing.
 **Instant replay** is off by default. Enable it for one launch with
 `--instant-replay`, or persist it with `instant-replay = true` under `[video]`
 or the **Instant Replay** toggle in **Display & Latency** or **Visuals & Mods**.
-Press **F10** when unbound or choose
-**Save Last 30s Clip** to export the available history to `screenshots/`
+Press **F9** or **F10** when unbound or choose
+**Save Last 15s Clip** in the Quick Drawer to export the available history to `screenshots/`
 (or `--screenshot-dir`). Turning replay off discards the buffer.
 
 Capture samples the game viewport without menus at up to 320×240 and 15 fps.
 With the original aspect ratio, two-player Solo screen clips keep the wide
 or tall shape of the selected half.
-The bounded host buffer includes stereo output, with silence when unavailable.
+The last 15 seconds include 48 kHz stereo output, with silence when unavailable.
+Capture uses up to 55 MB, with another 55 MB during a background save.
 Saving requires `ffmpeg` on PATH with libx264 and AAC support. It writes a
-fast-start H.264 (yuv420p) MP4 in the background. Allow about 110 MB of
+fast-start H.264 (yuv420p) MP4 in the background. Allow about 55 MB of
 temporary disk space plus the clip. Turning replay off or quitting cancels an
 unfinished export, stops the encoder, and removes the temporary files. Wait for
 the save notice to keep the clip.

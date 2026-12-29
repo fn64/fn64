@@ -861,9 +861,21 @@ pub struct DebugSnapshot<'a> {
     pub achievements_unlocked: usize,
 }
 
+/// Local report status. The path is for display only.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum DiagnosticStatus<'a> {
+    #[default]
+    Hidden,
+    Ready,
+    Writing,
+    Saved(&'a str),
+    Failed,
+}
+
 /// Read-only snapshot handed to [`crate::Overlay::run_frame`] each frame.
 #[derive(Debug, Clone, Default)]
 pub struct UiSnapshot<'a> {
+    pub diagnostics: DiagnosticStatus<'a>,
     pub input: InputSnapshot<'a>,
     pub video: VideoSnapshot<'a>,
     pub audio: AudioSnapshot<'a>,
@@ -887,6 +899,7 @@ pub struct UiSnapshot<'a> {
 /// host validates, applies, and persists these commands in one place.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
+    ExportDiagnosticZip,
     /// Update analog deadzone. `commit` is true only when a drag ends or a
     /// non-drag click adjusts the slider, matching auto-save semantics.
     SetDeadzone {

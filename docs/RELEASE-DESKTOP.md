@@ -26,6 +26,28 @@ When no art exists, offline play can supply a nonblank frame as a thumbnail.
 Reset Cover removes the shared override. Local PNG works directly. The
 macOS picker also supports JPEG, WebP and HEIC through the system converter.
 
+## Local diagnostic reports
+
+Choose **Export Diagnostic Zip** in the **F1** Quick Drawer or full **Settings**,
+including before play. The shell saves a new file in the active player's
+`bug-reports` folder and displays its path. No recorder, debug mode or network
+connection is required. The shell never uploads the report. Review it before
+attaching it to a public issue.
+
+The archive is limited to 1 MiB. Its four entries contain only selected facts.
+
+- `build.json` gives the package version, build features, OS and architecture,
+  plus the engine revision when it matches the build commit.
+- `runtime.json` gives the engine and renderer, display settings, GPU backend,
+  device type and numeric vendor and device IDs, and controller family.
+- `controllers.json` shows connection and rumble status for each of four ports.
+- `events.jsonl` holds up to 256 event codes from the last 60 seconds of this
+  process, with relative times. An empty event list is valid.
+
+The report excludes raw logs, paths, game names and identifiers, device names,
+network addresses, room and invite details, chat, input values, saves and images.
+The separate debug flight recorder bundle can contain game and replay data.
+
 ## First run and offline play
 
 Check input with the keyboard or a connected gamepad, then select **Add Games
