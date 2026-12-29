@@ -1,16 +1,25 @@
-# Deterministic multiplayer-input foundation
+# Online play and deterministic input
 
-The authoritative SI/PIF poll gate, simulation-state digest, delayed-lockstep
-coordinator, and two-peer loopback UDP adapter are implemented. ROM-free ABI
-tests exercise two independent simulations. Separate runtime tests exercise
-real UDP sockets through a fault-injecting relay with deterministic inputs and
-fixture digests. The interactive shell wires the netplay CLI, handshake, and
-lockstep pump on top of those primitives, and a ROM-free test runs the shell's
-session module against real SI/PIF and RDRAM in two OS processes. The desktop
-app also plays a real ROM on its dynamic lane in two processes, through the
-[`fn64-net` bridge](#bridge). Up to four players meet in an [online room](#online-rooms) over the relay,
-where each player's app supervises its own game process. Linked-game playback (C and rs lanes) has not yet
-been executed.
+Up to four players can [join a room](#entering-a-room) from **Multiplayer**.
+Everyone needs a local copy of the same ROM revision. The host supplies the
+starting saves. [Voice chat](#built-in-room-voice-chat) starts muted.
+
+## Live relay verification
+
+As of 2026-12-29, [fn64.app](https://fn64.app) reports four-player sessions
+across **22 games** on `wss://relay.fn64.app`, with **zero desyncs** and
+matching rendered frames across all four peers throughout the recorded runs.
+
+The app uses secure WebSockets for [online rooms](#online-rooms). In room
+protocol version 3, each peer runs the game locally and exchanges controller
+inputs and simulation digests. The [lockstep check](#during-a-match) compares
+guest state at committed controller polls. It does not compare screen pixels.
+Frame agreement is a separate observation from the verification runs.
+
+The published totals do not specify the machine count, builds, session lengths
+or CPU and OS combinations. The [local tests](#room-evidence) below document
+different runs with known conditions. [Cross-platform determinism](#remaining-integration-and-explicit-nonclaims)
+remains open.
 
 ## Scope
 
@@ -409,10 +418,10 @@ exits. Every netplay session reports its digest cost and poll rate on exit.
 The handshake carries the normalized ROM SHA-256, television standard, semantic
 build fingerprint, and simulation-policy digest. The versioned policy digest
 covers the applied title settings, active ports, whether P1 has a Controller
-Pak, the execution lane (`dynamic`, `native-resident`, `native-overlays`, `linked-c`, or
+Pak, the execution mode (`dynamic`, `native-resident`, `native-overlays`, `linked-c`, or
 `linked-rs`), the resolved renderer and its wgpu options, boot handles, resident-section setting,
-and the identity-checked IPL3 boot context on the rs lane. Lanes charge guest time differently, so
-players on different lanes are refused. `native-resident` compiles the resident code and
+and the identity-checked IPL3 boot context for linked Rust. Execution modes charge guest time differently, so
+players using different modes are refused. `native-resident` compiles the resident code and
 `native-overlays` the overlays too. Builds from before 2026-12-24 called both of them `native`, so
 that name is retired and those builds are refused by both. Rooms negotiate cold
 Static AOT (`--overlays native --profile play-native`, without machine-local
@@ -444,7 +453,7 @@ VI wall clock so elapsed wall time during the stall does not schedule a burst
 of fields. A terminal protocol or digest error ends the session with nonzero
 status. Desync diagnostics carry the ordinal and both hex digests.
 
-On the desktop app's guest-kernel lane, a field that stops at a missing poll
+On the desktop app's guest kernel, a field that stops at a missing poll
 keeps its drain state and chosen time target, and commits pending HostKernel
 work as its own step. A peer that waited therefore captures its digest at the
 same instant as one that did not. New inputs and digests are sent when they are
@@ -467,7 +476,7 @@ change that moves guest-visible state or timing must bump
 `SIMULATION_PROTOCOL_VERSION`. If the bump is missed, the peers connect and the
 per-poll digest stops them at the first difference.
 
-The shell policy digest v3 uses the clock of the active lane, and names the
+The shell policy digest v3 uses the clock of the active execution mode, and names the
 RDP retirement policy when it is not `fn64.rdp-retirement.compatibility.v2`. Linked C
 always uses `linked-c`. Linked Rust, dynamic and native use the CPU timing
 revision. The same rule labels replay stamps. A v2 peer cannot join v3.
@@ -730,8 +739,8 @@ reports an identical cold-AOT build key (without machine-local `PlayObserved` pa
 to `--no-native` (`dynamic`) otherwise.
 
 The input delay covers half the slowest round trip between any two members, plus 8 ms and one poll,
-between 2 and 15 polls. The indicator shows it as `Delay X ms · Ping Y ms`, counting one poll per
-60 Hz field.
+between 2 and 15 polls. The indicator shows delay and ping in milliseconds, counting one poll
+per 60 Hz field.
 
 ### During a match
 
@@ -894,11 +903,11 @@ involved:
   and field on all four screens.
 
 `cargo run --release -p fn64-net --example room_soak` does the same with real `fn64` processes and a
-ROM you supply. On one Apple silicon Mac with 30 ms one way between members, four muted
+ROM you supply on a local relay. On one Apple silicon Mac with 30 ms one way between members, four muted
 runners played 1,800 fields and committed 873 polls with equal digests in 45 s; two runners took
 40 s. The first launch of a new build took 72 s, and the cause was not isolated. Killing one of four runners
-12 s into a 900-field match left the other three with 423 equal polls. No run covered two machines or the
-public Internet.
+12 s into a 900-field match left the other three with 423 equal polls. These timings
+apply only to that local setup.
 
 ### Limits
 
@@ -942,7 +951,7 @@ and a guest that owns no ports. All eight digests and the final digest match.
 and two `fn64` processes with separate empty profiles and no audio. It passes
 only if both runners finish every field, all committed polls were compared by
 both runners and by the bridge, and no digest differed. Measured on 2026-12-23
-on one Apple silicon Mac, release build, `dynamic` lane, `wgpu` renderer, delay
+on one Apple silicon Mac, release build, `dynamic` execution, `wgpu` renderer, delay
 2, with other builds running:
 
 | Workload | Fields | Digests compared | Mismatches | Seconds | Polls/s | Digest µs (mean / p50 / p99 / max) |
@@ -964,11 +973,15 @@ presses buttons blindly; which scenes it reached was not recorded.
   tests cover `resume_held_controller_time_target` across `D < T` commits. The
   `#[cfg(fn64_game_linked)]` shell pump (`pump_field`, `boot_step`, `emu_pump`,
   `schedule`) has no automated linked-ROM test yet, and no two-process session
-  has been run on a linked C-lane or rs-lane title.
-- **One machine:** Both real-game peers ran the same executable on one Mac.
-  Separately compiled builds and different CPUs or GPUs are admitted but not
-  yet proven to simulate identically. No `native` lane session has been run, and
-  a `native` peer does not match a `dynamic` one; pass `--no-native` to both.
+  has been run with a linked C or Rust game.
+- **Cross-platform determinism** remains unverified. The two-process measurements
+  above used one executable on one Mac. The live relay results do not establish
+  agreement between independently compiled builds, across CPU architectures,
+  or between Windows and macOS. A matching fingerprint permits a session to
+  start. Only the subsequent poll comparisons test agreement during play.
+- **Native execution** requires matching [cold builds](#starting-a-match) in a
+  room. The public totals do not break down results by execution mode. For a
+  direct two-process test with mixed installs, pass `--no-native` to both peers.
 - **Guest-initiated time advances:** Guest-initiated advances (for example,
   EEPROM busy-wait shims) still trap if they reach a poll whose input has not
   arrived.
@@ -1005,17 +1018,13 @@ successful polls against a recording independently of packet arrival order.
 ## Why this is not rollback
 
 Delayed lockstep waits for authoritative future inputs. It does not rewind.
-The current whole-function execution lane cannot serialize or restore an
-arbitrary native coroutine continuation. `docs/DESIGN.md` records this as
-"Instruction-exact savestate transplant is NOT REPRESENTABLE on the function lanes": a saved
-PC normally lies inside a recompiled native function, while the lane exposes
-only whole-function entry points.
+As described in the [design](DESIGN.md), a saved program counter can lie
+inside a recompiled function. Whole-function execution exposes only entry
+points, so it cannot resume an arbitrary native coroutine at that instruction.
 
-Consequently this module makes no savestate, resynchronization, prediction, or
-GGPO-style rollback claim. Generic rollback requires the arbitrary-PC block
-lane plus portable state for every runnable/suspended thread and every future-
-affecting device. That is a separate architecture program, not an extension of
-this input queue.
+Rollback would require resuming at arbitrary instructions and restoring
+every runnable or suspended thread and every device that affects future
+state. The input queue provides neither prediction nor resynchronization.
 
 ## Staged path
 
@@ -1025,7 +1034,7 @@ this input queue.
 4. **Done:** Versioned loopback UDP, strict handshake, configurable retry
    policy, and two real endpoints under relay-injected faults.
 5. **Done:** Four-seat rooms over the WebSocket relay, with text chat and supervised runners.
-6. **Partial (wiring, synthetic two-process soak and desktop dynamic-lane
+6. **Partial (wiring, synthetic two-process soak and desktop Instant Play
    playback done; linked-game playback and LAN sockets pending):** Interactive
    shell CLI/pump wiring, a ROM-free, separate-process loopback differential
    with real SI/PIF polls and digest comparison, and the bridged real-game soak. Real linked-game two-process session evidence (including

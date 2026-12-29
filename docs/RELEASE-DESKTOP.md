@@ -1,4 +1,11 @@
-# Desktop Release Packaging
+# Desktop release packaging for v0.1.0
+
+[fn64.app](https://fn64.app) is live. For now, [build from source](../README.md#install-from-source)
+on macOS while Apple Developer ID signing and notarization are pending.
+The portable packages below provide Instant Play only. The [source installer](../scripts/install-desktop-app.sh)
+also builds the local Native engine and installs a standalone executable at
+`~/.local/bin/fn64-preview`. It does not register a macOS URL handler.
+Paste invites into **Multiplayer → Join**.
 
 ## Players and cover art
 
@@ -49,9 +56,8 @@ zip's SHA-256 and size in bytes even when the zip stays on the runner.
 **Any signed-in GitHub user can download an uploaded zip** because this
 repository is public. Enable `upload` only when the build is cleared for
 distribution. To run an uploaded build, download `fn64-windows-x64.zip`,
-extract all three files and open `fn64.exe`. Choose a local image or drop
-it onto the home window. The unsigned build runs the
-runtime-ROM lane. It ships no native build engine, installer or game data.
+extract all seven files and open `fn64.exe`. Choose a local image or drop
+it onto the home window. The unsigned build includes no installer or game data.
 
 [The release build](../scripts/build-windows.py) uses `-Ctarget-feature=+crt-static`
 and remaps source paths for both Rust and native code. Native dependencies
@@ -72,8 +78,8 @@ macOS exercises none of the Windows system calls.
 
 [The packager](../scripts/package-windows.py) checks the x64 GUI header, requires
 explicit null linked title and engine revision plus the runtime-ROM feature,
-and reuses the macOS file, host-path and private name audits. Only the executable
-and both licenses are staged. A host-path failure reports counts by staged
+and reuses the macOS file, host-path and private name audits. It stages the executable, both fn64 licenses,
+the cartridge accessory data license and three font licenses. A host-path failure reports counts by staged
 file, PE section, encoding and path category without printing path values.
 The zip is read back and compared byte for byte
 with that set. The hosted runner has no private denylist. Only an unsigned
@@ -94,7 +100,7 @@ The following sections cover the portable, content-free `fn64.app` and `.dmg` fo
 
 ## Boundary: Desktop App vs. Per-Game Bundles
 
-`fn64.app` is the content-free desktop shell (`CFBundleIdentifier`: `app.fn64.desktop`, default `runtime-rom` feature, Instant Play only, no linked title, no embedded ROM). Only linked builds support the scripted field-capture flag, environment variable and configuration key. The planned distribution site is `https://fn64.app` (not registered or live yet).
+`fn64.app` is the content-free desktop shell (`CFBundleIdentifier`: `app.fn64.desktop`, default `runtime-rom` feature, Instant Play only, no linked title, no embedded ROM). Only linked builds support the scripted field-capture flag, environment variable and configuration key.
 
 Per-game bundles are built separately by [`scripts/package-macos-game.py`](../scripts/package-macos-game.py) (`CFBundleIdentifier`: `org.fn64.game.<sha256>`). The two pipelines **never** share an output directory:
 
@@ -114,7 +120,7 @@ Per-game bundles are built separately by [`scripts/package-macos-game.py`](../sc
 Run from a clean git checkout on Apple silicon macOS:
 
 ```bash
-scripts/release-desktop.sh --dry-run
+scripts/release-desktop.sh --dry-run --version 0.1.0
 ```
 
 What this does:
@@ -151,7 +157,7 @@ locked font from the local Cargo registry.
 Once the company Apple Developer ID Application certificate and `notarytool` keychain profile are configured on the release machine:
 
 ```bash
-scripts/release-desktop.sh \
+scripts/release-desktop.sh --version 0.1.0 \
   --sign-identity "Developer ID Application: <Company Name> (<TEAMID>)" \
   --team-id "<TEAMID>" \
   --notary-profile "<notarytool-keychain-profile>"
@@ -161,7 +167,7 @@ Without `--dry-run`, the script requires all three arguments and refuses loudly 
 
 ## What Is Currently Unsigned
 
-Until the company Apple Developer account is unblocked:
+The dry run produces local test artifacts only.
 
 - `fn64.app` is **ad-hoc signed** (`codesign -s -`) only. Apple silicon requires at least an ad-hoc signature to launch a binary.
 - `fn64.app` does **not** carry a Developer ID Application signature, hardened runtime flag, Apple timestamp, notarization ticket, or stapled ticket.
@@ -170,18 +176,14 @@ Until the company Apple Developer account is unblocked:
 
 ## What a Tester Sees on First Open (Unsigned Build)
 
-When a tester downloads an unsigned `.dmg` via a browser or AirDrop, macOS attaches the `com.apple.quarantine` extended attribute. After dragging `fn64.app` to Applications and double-clicking it:
+For normal use, build from a clean checkout with `./scripts/install-desktop-app.sh`.
+Keep the ad-hoc DMG for internal testing until the signed release passes verification.
 
-- Gatekeeper blocks launch with a warning that the developer cannot be verified (or that macOS cannot verify the app is free of malware).
-- To open an internal unsigned test build:
-  1. Right-click (Control-click) `fn64.app` and choose **Open**, or open **System Settings > Privacy & Security** and click **Open Anyway** after the first blocked attempt.
-  2. Alternatively, for local command-line testing of a trusted build, clear the quarantine attribute before opening:
-
-     ```bash
-     xattr -dr com.apple.quarantine /Applications/fn64.app
-     ```
-
-Running `fn64.app` directly from the mounted read-only `.dmg` works for testing, though macOS App Translocation will isolate its launch path; dragging to `/Applications` (or a writable folder) is recommended.
+On macOS 15 and later, copy the test app into Applications and try to launch it.
+If Gatekeeper cannot verify the developer, first verify the origin and integrity
+of the test build. Only for a trusted copy, follow [Apple’s instructions](https://support.apple.com/en-us/102445)
+and choose **System Settings → Privacy & Security → Open Anyway**, then confirm
+the prompt. Stop if macOS reports damage or malware.
 
 ## What Changes Once Signing Works
 
@@ -191,7 +193,7 @@ When built with `--signing developer-id` (the default without `--dry-run`):
 2. `codesign --verify --deep --strict` validates the bundle signature.
 3. `fn64.app` is zipped with `ditto`, submitted to Apple via `xcrun notarytool submit --wait`, stapled with `xcrun stapler staple`, validated with `xcrun stapler validate`, and checked with `spctl --assess --type execute --verbose`.
 4. The `.dmg` is built from the stapled `fn64.app`, signed with the same Developer ID identity, submitted to `notarytool`, stapled, and validated.
-5. On a second Mac, downloading the `.dmg` in a browser, dragging `fn64.app` to Applications, and opening it shows only the standard macOS first-open prompt ("fn64 is an app downloaded from the internet. Are you sure you want to open it?") with no Gatekeeper block.
+5. On a second Mac, download the DMG in a browser, drag `fn64.app` to Applications and confirm that it opens without a Gatekeeper override.
 
 ## Build Info Inspection
 
@@ -201,7 +203,9 @@ Any packaged or local `fn64` binary prints its build metadata as JSON:
 fn64 --print-build-info
 ```
 
-Example output for a portable desktop release build:
+Expected fields when the workspace version is `0.1.0` and the build is portable.
+The packaging flag `--version` sets the bundle version. Verify the compiled version
+separately before release.
 
 ```json
 {
