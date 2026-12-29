@@ -223,7 +223,7 @@ checksum = "d45db016d36b838f563236e9193d0ee6ce38f3f68b6c94e914b4929c96bbb890"
 
 [[package]]
 name = "fn64-abi"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "corosensei",
  "fn64-audio",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-audio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "cpal",
  "crossbeam-queue",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-boot-harness"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "fn64-abi",
  "fn64-audio",
@@ -264,11 +264,11 @@ dependencies = [
 
 [[package]]
 name = "fn64-diag"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "fn64-render"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "fn64-render-ir",
  "fn64-runtime",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-render-ir"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "sha2",
  "thiserror 2.0.20",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-render-reference"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "fn64-render",
  "fn64-runtime",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-runtime"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "corosensei",
  "fn64-diag",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-title"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "fn64-runtime",
  "sha2",

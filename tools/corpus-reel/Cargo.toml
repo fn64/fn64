@@ -1,6 +1,6 @@
 [package]
 name = "fn64-corpus-reel"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2021"
 publish = false
 description = "Headless per-ROM boot capture (poster, MP4, JSON record) for the private corpus reel"

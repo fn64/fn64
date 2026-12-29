@@ -171,6 +171,6 @@ Example output for a portable desktop release build:
     "runtime-rom"
   ],
   "linked_title": null,
-  "version": "0.0.0"
+  "version": "0.1.0"
 }
 ```

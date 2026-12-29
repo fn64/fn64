@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-abi"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "corosensei",
  "fn64-audio",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-audio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "claxon",
  "cpal",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-boot-harness"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "fn64-abi",
  "fn64-audio",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-cpu-runtime"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "rustc_apfloat",
  "serde",
@@ -470,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-cpu-runtime-codegen"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "fn64-cpu-runtime",
  "fn64-recomp",
@@ -482,11 +482,11 @@ dependencies = [
 
 [[package]]
 name = "fn64-diag"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "fn64-discover-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "csv",
  "flate2",
@@ -507,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-recomp"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "serde",
  "thiserror 2.0.18",
@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-render"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "fn64-render-ir",
  "fn64-runtime",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-render-ir"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "sha2",
  "thiserror 2.0.18",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-render-wgpu"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-rom-intake"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-runtime"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "corosensei",
  "fn64-diag",
@@ -577,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-session"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "flate2",
  "fn64-abi",
@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-stage-d"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "fn64-abi",
  "fn64-audio",
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-timing-trace"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "fn64-runtime",
  "serde",
@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "fn64-title"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "fn64-runtime",
  "sha2",

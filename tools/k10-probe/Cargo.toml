@@ -1,6 +1,6 @@
 [package]
 name = "fn64-k10-probe"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2021"
 publish = false
 description = "Headless dynamic-mapped boot of one ROM: per-field trace, run record, stall diagnostics"

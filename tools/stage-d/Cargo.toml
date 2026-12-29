@@ -1,6 +1,6 @@
 [package]
 name = "fn64-stage-d"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2021"
 publish = false
 description = "Stage D probe: adaptive title-agnostic input and per-field evidence for the playability verdict"
