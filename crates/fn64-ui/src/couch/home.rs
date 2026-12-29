@@ -1312,7 +1312,7 @@ fn draw_drop_prompt(
         };
         ui.label(RichText::new(title).font(display_font(19.0)).color(TEXT));
         ui.label(
-            RichText::new(".z64  .n64  .v64")
+            RichText::new(".z64  .n64  .v64  .zip")
                 .font(mono_medium(12.0))
                 .color(TEXT_MUTED),
         );

@@ -27,7 +27,7 @@
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 use std::path::Path;
 
-const EXTENSIONS: [&str; 5] = ["z64", "n64", "v64", "rom", "bin"];
+const EXTENSIONS: [&str; 6] = ["z64", "n64", "v64", "rom", "bin", "zip"];
 
 #[rustfmt::skip]
 const REGIONS: &[&str] = &[
@@ -485,6 +485,8 @@ mod tests {
             ("Lantern Harbor.v64", "Lantern Harbor"),
             ("Lantern Harbor.RoM", "Lantern Harbor"),
             ("Lantern Harbor.bin", "Lantern Harbor"),
+            ("Lantern Harbor (USA).ZIP", "Lantern Harbor"),
+            ("Lantern Harbor.z64.zip", "Lantern Harbor"),
             ("Lantern Harbor.z64.n64", "Lantern Harbor"),
             ("Lantern Harbor.z64 (U).z64", "Lantern Harbor"),
             ("Dr. Lantern vs. Mr. Fog", "Dr. Lantern vs. Mr. Fog"),

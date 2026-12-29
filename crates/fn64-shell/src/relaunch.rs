@@ -10,6 +10,14 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::Path;
 
+/// A ROM that was checked: `rom_drop::vet_rom`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VettedRom {
+    /// Absolute, as the shelf names it.
+    pub path: std::path::PathBuf,
+    pub sha256: String,
+}
+
 /// Suppress any `memory-rules` from `fn64.toml` when launching a different ROM
 /// from the home window, dropping a ROM, or spawning an online room runner.
 pub const NO_MEMORY_RULES_FLAG: &str = "--no-memory-rules";
@@ -75,6 +83,8 @@ fn existing_rom_arg(args: &[OsString]) -> Option<OsString> {
 /// was passed, those flags are stripped and `--no-patch` / `--no-memory-rules`
 /// are emitted so patches and rules cannot leak across ROMs.
 pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path>) -> Vec<OsString> {
+    let normalized = crate::cli::normalize_rom_argv(current_args.to_vec());
+    let current_args = normalized.as_slice();
     let rom_changed = rom_override.is_some_and(|new_rom| {
         existing_rom_arg(current_args).is_none_or(|old| Path::new(&old) != new_rom)
     });
@@ -188,6 +198,9 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
     }
     if let Some(rom) = rom_override {
         out = without_option(&out, "--home-action");
+        if rom_changed {
+            out = without_option(&out, "--expected-rom-sha256");
+        }
         out.push(OsString::from("--rom"));
         out.push(rom.as_os_str().to_os_string());
     }
@@ -233,9 +246,10 @@ pub fn with_no_patch_flag(argv: Vec<OsString>) -> Vec<OsString> {
 }
 
 /// Relaunch into a ROM the player picked on the shelf or dropped on a window.
-pub fn start_players_game(rom: &Path) -> io::Error {
+pub fn start_players_game(rom: &VettedRom) -> io::Error {
     start_from_home(
-        rom,
+        &rom.path,
+        &rom.sha256,
         StartedBy::Player,
         true,
         None,
@@ -284,6 +298,7 @@ pub fn with_player_id(args: &[OsString], id: &str) -> Vec<OsString> {
 
 pub fn start_from_home(
     rom: &Path,
+    sha256: &str,
     started_by: StartedBy,
     build_first: bool,
     player: Option<&str>,
@@ -293,6 +308,8 @@ pub fn start_from_home(
         Ok(exe) => {
             let current_args = home_args(player);
             let mut argv = build_unpatched_home_argv(&current_args, rom, started_by, build_first);
+            argv = without_option(&argv, "--expected-rom-sha256");
+            argv.extend(["--expected-rom-sha256".into(), sha256.into()]);
             use clap::ValueEnum;
             argv.extend([
                 "--home-action".into(),

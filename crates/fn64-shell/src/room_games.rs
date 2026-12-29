@@ -135,9 +135,14 @@ impl KnownGames {
     }
 }
 
-fn digest(rom: &Path) -> Result<[u8; 32], String> {
-    let sha256 = crate::aot_manager::rom_sha256(rom)?;
-    Ok(fn64_net::parse_hex(&sha256).expect("a SHA-256 is 64 hex digits"))
+fn identity(rom: &Path) -> Result<([u8; 32], [u8; 4]), String> {
+    let fp = fn64_rom_intake::fingerprint_rom_file(rom, || false)
+        .map_err(|error| error.to_string())?
+        .expect("uncancelled");
+    Ok((
+        fn64_net::parse_hex(&fp.sha256).expect("canonical SHA-256"),
+        fp.header[0x3b..0x3f].try_into().unwrap(),
+    ))
 }
 
 /// Header bytes 0x3B..0x3F of a ROM in any of its three byte orders.
@@ -158,8 +163,7 @@ fn game_code(rom: &Path) -> Option<[u8; 4]> {
 
 /// Identify a ROM to host. Slow: hashes the whole file.
 pub fn identify(rom: &Path, title: &str, known: &KnownGames) -> Result<GameRef, String> {
-    let sha256 = digest(rom)?;
-    let game_code = game_code(rom).ok_or("its header is unreadable")?;
+    let (sha256, game_code) = identity(rom)?;
     known.insert(sha256, rom.to_owned());
     Ok(GameRef {
         rom_sha256: Hex(sha256),
@@ -174,14 +178,20 @@ pub fn identify(rom: &Path, title: &str, known: &KnownGames) -> Result<GameRef, 
 pub fn find(game: &GameRef, roms: &[PathBuf], known: &KnownGames) -> RomStatus {
     let mut status = RomStatus::MissingGame;
     for rom in roms {
-        let Some(code) = game_code(rom) else {
+        if !crate::rom_shelf::is_zip(rom)
+            && game_code(rom)
+                .is_some_and(|code| code != game.game_code.0 && !game.same_family(code))
+        {
+            continue;
+        }
+        let Ok((sha256, code)) = identity(rom) else {
             continue;
         };
         let same_family = game.same_family(code);
         if !same_family && code != game.game_code.0 {
             continue;
         }
-        if digest(rom).is_ok_and(|sha256| sha256 == game.rom_sha256.0) {
+        if sha256 == game.rom_sha256.0 {
             known.insert(game.rom_sha256.0, rom.clone());
             return RomStatus::HasGame;
         }

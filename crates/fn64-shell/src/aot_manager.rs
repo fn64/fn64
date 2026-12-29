@@ -109,7 +109,7 @@ impl RomImage {
     fn read(rom: &Path) -> Result<Self, String> {
         let image = fn64_rom_intake::ingest_rom_file(rom).map_err(|error| error.to_string())?;
         Ok(Self {
-            sha256: hex_digest(&image.bytes),
+            sha256: image.sha256,
             bytes: image.bytes,
         })
     }
@@ -1436,15 +1436,17 @@ pub fn cold_aot_build(paths: &ProfilePaths, rom_sha256: &str) -> Option<ColdAotB
 }
 
 /// How this process should play `rom`, given the profile's native builds.
-pub fn choose_start(paths: &ProfilePaths, rom: &Path) -> Start {
+pub fn choose_start(paths: &ProfilePaths, rom: &Path, verified: Option<&str>) -> Start {
     let Some(revision) = engine_revision() else {
         return Start::AsIs;
     };
-    Cache::new(paths.aot_cache_dir(), revision).start_rom(
-        rom,
-        crate::native_program::installed().as_deref(),
-        std::env::current_exe().ok().as_deref(),
-    )
+    let cache = Cache::new(paths.aot_cache_dir(), revision);
+    let installed = crate::native_program::installed();
+    let exe = std::env::current_exe().ok();
+    match verified {
+        Some(sha) => cache.start(sha, installed.as_deref(), exe.as_deref()),
+        None => cache.start_rom(rom, installed.as_deref(), exe.as_deref()),
+    }
 }
 
 /// Where one ROM stands on its way to native code.
@@ -3925,6 +3927,29 @@ pub(crate) mod tests {
                         while [ ! -e $B/go ]; do sleep 0.01; done\nkill $!\n";
     /// Reports what this engine should, except what the script has set.
     pub(crate) const BUILT: &str = r#"echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"$SHA\",\"build_secs\":1.5,\"fn64_sha\":\"${REV-$(basename $TMPDIR)}\",\"dirty\":\"${DIRTY-false}\",\"profile\":\"${PROFILE-$AS_PROFILE}\",\"overlay_policy\":\"${OVERLAYS-$AS_OVERLAYS}\",\"timing_revision\":\"${CLOCK-$AS_CLOCK}\",\"overlays\":{\"compiled\":3}}""#;
+
+    #[test]
+    fn zip_native_build_stages_canonical_bytes_and_raw_copy_reuses_receipt() {
+        let bench = Bench::new(&format!("echo x >> $B/runs\ngame native\n{BUILT}"));
+        let raw = bench.rom("source.z64", 9);
+        let sha = rom_sha256(&raw).unwrap();
+        let mut bytes = std::fs::read(&raw).unwrap();
+        bytes.chunks_exact_mut(2).for_each(<[u8]>::reverse);
+        let archive = raw.with_extension("zip");
+        let original = crate::zip_fixture::build_zip(&[("copy.v64", &bytes, 8)]);
+        std::fs::write(&archive, &original).unwrap();
+        let manager = bench.manager();
+        manager.request([archive.clone()]);
+        until("archive ready", || {
+            manager.phase(&archive) == Some(Phase::Ready)
+        });
+        assert!(bench.cache(REVISION).lookup(&sha).is_some());
+        let next = bench.manager();
+        next.shelve(shelf(&[(&raw, Source::Found)]));
+        until("raw ready", || next.phase(&raw) == Some(Phase::Ready));
+        assert_eq!(bench.count("runs"), 1);
+        assert_eq!(std::fs::read(&archive).unwrap(), original);
+    }
 
     #[test]
     fn a_build_publishes_one_native_game_that_later_managers_find() {

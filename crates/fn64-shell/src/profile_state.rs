@@ -41,6 +41,8 @@ impl Default for OnboardingState {
 pub struct ContinuePlayingEntry {
     pub rom_path: PathBuf,
     pub game_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_sha256: Option<String>,
     pub title: String,
     pub last_played_epoch_secs: u64,
     pub has_auto_save: bool,
@@ -197,10 +199,11 @@ impl ProfileState {
     }
 
     /// Record a game launch for the Continue Playing hero (`#1257`), ordering
-    /// most-recently-played first and deduplicating by ROM path.
+    /// most-recently-played first and deduplicating by source identity and path.
     pub fn record_game_played(
         &self,
         rom_path: &Path,
+        canonical_sha256: Option<&str>,
         title: &str,
         has_auto_save: bool,
     ) -> io::Result<()> {
@@ -208,23 +211,29 @@ impl ProfileState {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        self.record_game_played_at(rom_path, title, has_auto_save, epoch_secs)
+        self.record_game_played_at(rom_path, canonical_sha256, title, has_auto_save, epoch_secs)
     }
 
     /// Deterministic timestamp variant of [`Self::record_game_played`].
     pub fn record_game_played_at(
         &self,
         rom_path: &Path,
+        canonical_sha256: Option<&str>,
         title: &str,
         has_auto_save: bool,
         last_played_epoch_secs: u64,
     ) -> io::Result<()> {
         let mut entries = self.continue_playing_recents()?;
         let normalized = rom_path.to_path_buf();
-        entries.retain(|entry| entry.rom_path != normalized);
+        entries.retain(|entry| {
+            entry.rom_path != normalized
+                && (canonical_sha256.is_none()
+                    || entry.canonical_sha256.as_deref() != canonical_sha256)
+        });
         entries.insert(
             0,
             ContinuePlayingEntry {
+                canonical_sha256: canonical_sha256.map(str::to_owned),
                 game_id: normalized.to_string_lossy().into_owned(),
                 rom_path: normalized,
                 title: title.to_owned(),
@@ -258,6 +267,7 @@ impl ProfileState {
 
     /// Return the most recently played ROM that is currently available on disk,
     /// skipping disconnected drives so the hero always defaults to a playable game.
+    #[cfg(test)]
     pub fn continue_playing_candidate(&self) -> io::Result<Option<ContinuePlayingEntry>> {
         let recents = self.continue_playing_recents()?;
         Ok(recents.into_iter().find(|entry| entry.rom_path.is_file()))
@@ -423,14 +433,14 @@ mod tests {
         std::fs::write(&rom_b, b"rom-b").unwrap();
 
         state
-            .record_game_played_at(&rom_a, "Alpenglow GP", true, 1000)
+            .record_game_played_at(&rom_a, None, "Alpenglow GP", true, 1000)
             .unwrap();
         state
-            .record_game_played_at(&rom_b, "Starlight Harbor", false, 2000)
+            .record_game_played_at(&rom_b, None, "Starlight Harbor", false, 2000)
             .unwrap();
         // Re-playing A moves it back to the top without duplicating.
         state
-            .record_game_played_at(&rom_a, "Alpenglow GP", true, 3000)
+            .record_game_played_at(&rom_a, None, "Alpenglow GP", true, 3000)
             .unwrap();
 
         let recents = state.continue_playing_recents().unwrap();
@@ -473,7 +483,7 @@ mod tests {
         let rom = dir.path().join("cinder.z64");
         std::fs::write(&rom, b"rom").unwrap();
         state
-            .record_game_played_at(&rom, "Cinder Vale", true, 5000)
+            .record_game_played_at(&rom, None, "Cinder Vale", true, 5000)
             .unwrap();
 
         let reloaded = ProfileState::new(&paths, None);

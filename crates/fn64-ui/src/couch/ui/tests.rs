@@ -397,9 +397,12 @@ fn dropped_roms_emit_commands_and_other_files_are_refused() {
     game_frame(&mut ui, &game());
     assert!(!ui.file_dropped(PathBuf::from("/x/notes.txt")));
     assert!(game_frame(&mut ui, &game()).commands.is_empty());
-    ui.select_drawer_tab(DrawerTab::VisualsAndMods);
-    game_frame(&mut ui, &game());
-    assert!(!ui.file_dropped(PathBuf::from("/x/pack.zip")));
+    assert!(ui.file_dropped(PathBuf::from("/x/game.ZiP")));
+    assert_eq!(
+        game_frame(&mut ui, &game()).commands,
+        [CouchCommand::RomDropped(PathBuf::from("/x/game.ZiP"))]
+    );
+    assert!(!ui.file_dropped(PathBuf::from("/x/pack.7z")));
     assert!(game_frame(&mut ui, &game()).commands.is_empty());
 }
 

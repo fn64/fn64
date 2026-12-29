@@ -189,6 +189,18 @@ pub fn vet_patched_to_play(
     Ok(vetted)
 }
 
+pub const SOURCE_CHANGED: &str = "Game changed after validation. Open the updated copy again.";
+
+pub fn verify_relaunch(path: &Path, expected: &str) -> Result<(), String> {
+    let fp = fn64_rom_intake::fingerprint_rom_file(path, || false)
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .expect("uncancelled");
+    if fp.sha256 != expected {
+        return Err(SOURCE_CHANGED.into());
+    }
+    Ok(())
+}
+
 /// Check that `path` holds a ROM this build can boot.
 pub fn vet_rom(path: &Path) -> Result<VettedRom, String> {
     let describe = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
@@ -218,6 +230,7 @@ fn free_to_play(rom: VettedRom, saves: &Path) -> Result<VettedRom, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Boot {
     rom: PathBuf,
+    source_sha256: String,
     patch: Option<PathBuf>,
     mod_profile: Option<(PathBuf, String)>,
     started_by: StartedBy,
@@ -425,6 +438,7 @@ fn follow(
 fn boot(waiting: &Waiting, saves: &Path, build_first: bool) -> Result<Boot, String> {
     let rom = free_to_play(waiting.rom.clone(), saves)?;
     Ok(Boot {
+        source_sha256: rom.sha256,
         rom: rom.path,
         patch: None,
         mod_profile: None,
@@ -541,7 +555,7 @@ struct RomDropApp {
     library_indexing: bool,
     /// Shallow folder/file signature from the last started index pass so
     /// `Focused(true)` never cancels an unchanged in-progress scan.
-    last_index_signature: Vec<PathBuf>,
+    last_index_signature: crate::rom_shelf::FolderSignature,
     status: Option<String>,
     picking: bool,
     gamepads: Gamepads,
@@ -582,23 +596,25 @@ struct RomDropApp {
 impl RomDropApp {
     fn finish(&mut self, event_loop: &ActiveEventLoop, outcome: Outcome) {
         if let Outcome::Boot(ref boot) = outcome {
-            self.record_continue_playing(&boot.rom);
+            self.record_continue_playing(&boot.rom, &boot.source_sha256);
         }
         end(&mut self.outcome, outcome);
         event_loop.exit();
     }
 
-    fn record_continue_playing(&self, rom_path: &Path) {
+    fn record_continue_playing(&self, rom_path: &Path, sha: &str) {
         let title = self
             .shelf
             .iter()
             .find(|rom| rom.path == rom_path)
             .map(|rom| rom.title.clone())
             .unwrap_or_else(|| title_from_path(rom_path));
-        if let Err(error) =
-            self.profile_state
-                .record_game_played(rom_path, &title, self.auto_save_on_exit)
-        {
+        if let Err(error) = self.profile_state.record_game_played(
+            rom_path,
+            Some(sha),
+            &title,
+            self.auto_save_on_exit,
+        ) {
             eprintln!("[fn64-shell] cannot record continue-playing recent: {error}");
         }
     }
@@ -624,6 +640,7 @@ impl RomDropApp {
             // exists yet, launch immediately on Dynamic (`build_first = false`)
             // so time-to-input is immediate while compilation runs beside play.
             let boot = Boot {
+                source_sha256: rom.sha256,
                 rom: rom.path,
                 patch: None,
                 mod_profile: None,
@@ -709,15 +726,26 @@ impl RomDropApp {
             ([only], 0) if only.is_dir() => {
                 self.error = Some(format!("No ROMs in {}.", only.display()));
             }
+            ([only], 0)
+                if only
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("7z")) =>
+            {
+                self.error = Some(
+                    "Extract the .7z first, then open the ROM or a single-game ZIP.".to_owned(),
+                );
+            }
             (_, 0) => {
-                self.error = Some("Not a ROM: use a .z64, .n64, or .v64 file.".to_owned());
+                self.error = Some("Open a .z64, .n64, .v64, or single-game ZIP file.".to_owned());
             }
             (_, count) => {
                 self.error = crate::rom_shelf::add(&self.paths, &drops)
                     .err()
                     .map(|error| format!("cannot remember the added ROMs: {error}"));
                 self.refresh_shelf();
-                self.status = Some(if self.native.may_build_automatically() {
+                self.status = Some(if roms.iter().any(|p| crate::rom_shelf::is_zip(p)) {
+                    "Checking archives\u{2026}".into()
+                } else if self.native.may_build_automatically() {
                     format!("Added {count} ROMs. Building their native versions in the background.")
                 } else {
                     format!("Added {count} ROMs.")
@@ -781,18 +809,37 @@ impl RomDropApp {
 
     fn apply_indexed_library(&mut self) {
         let snapshot = self.indexer.snapshot();
-        self.library_indexing = snapshot.indexing;
+        if !self.library_indexing || snapshot.indexing {
+            return;
+        }
+        // A ZIP may have been replaced while the worker decoded a cover.
+        if self.last_index_signature != crate::rom_shelf::shallow_folder_signature(&self.paths)
+            && snapshot.auto_relinked == 0
+        {
+            self.refresh_shelf();
+            return;
+        }
+        self.library_indexing = false;
         self.shelf = snapshot.shelf;
-        if self.join_modal_open && !self.library_indexing {
+        if self.join_modal_open {
             self.refresh_open_rooms();
         }
         self.shelf_ids = shelf_ids(&self.shelf);
         self.covers = snapshot.covers;
-        if !self.library_indexing {
-            self.scan_art();
-        }
+        self.scan_art();
         self.refresh_continue_playing();
-        if snapshot.auto_relinked > 0 {
+        if snapshot.rejected_archives > 0 {
+            self.status = Some(format!(
+                "Skipped {} ZIP file(s). {}",
+                snapshot.rejected_archives,
+                snapshot.archive_examples.join(" / ")
+            ));
+        } else if self.status.as_deref() == Some("Checking archives\u{2026}") {
+            self.status = Some(format!(
+                "{} games available.",
+                self.shelf.iter().filter(|r| r.available).count()
+            ));
+        } else if snapshot.auto_relinked > 0 {
             self.status = Some(format!(
                 "Relinked {} moved ROM(s) automatically.",
                 snapshot.auto_relinked
@@ -1165,6 +1212,7 @@ impl RomDropApp {
                     ) {
                         Ok(_) => {
                             let boot = Boot {
+                                source_sha256: pending.preview.source_sha256.to_hex(),
                                 rom: pending.preview.rom_path,
                                 patch: None,
                                 mod_profile: Some((
@@ -1762,7 +1810,7 @@ impl RomDropApp {
             auto_fetch_art: self.art_settings.auto_fetch,
             visible: self.ftue_visible,
             completed: self.ftue_completed,
-            indexed_game_count: self.shelf.len(),
+            indexed_game_count: self.shelf.iter().filter(|rom| rom.available).count(),
             pad_preview: Some(pad_preview),
             auto_save_on_exit: self.auto_save_on_exit,
             glyph_set,
@@ -1869,7 +1917,7 @@ impl RomDropApp {
                 waiting.rom.path.display()
             ),
             None => {
-                println!("[fn64-shell] no ROM given -- drop a .z64, .n64 or .v64 ROM on the window")
+                println!("[fn64-shell] no ROM given -- drop a .z64, .n64, .v64 or single-game ZIP on the window")
             }
         }
         self.window = Some(window);
@@ -1897,6 +1945,7 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 match vetted(rom, self.room.is_some()) {
                     Ok(rom) if !build_first => {
                         let boot = Boot {
+                            source_sha256: rom.sha256,
                             rom: rom.path,
                             patch: None,
                             mod_profile: None,
@@ -2578,18 +2627,28 @@ fn resolve_continue_game_id(
     shelf: &[ShelfRom],
     shelf_ids: &[String],
 ) -> Option<String> {
-    let candidate = profile.continue_playing_candidate().ok().flatten()?;
-    if let Some(idx) = shelf
-        .iter()
-        .position(|rom| rom.available && rom.path == candidate.rom_path)
-    {
-        return shelf_ids.get(idx).cloned();
-    }
-    shelf_ids
-        .iter()
-        .zip(shelf)
-        .find(|(id, rom)| rom.available && id.as_str() == candidate.game_id)
-        .map(|(id, _)| id.clone())
+    profile
+        .continue_playing_recents()
+        .ok()?
+        .into_iter()
+        .find_map(|candidate| {
+            shelf_ids
+                .iter()
+                .zip(shelf)
+                .find(|(id, rom)| {
+                    rom.available
+                        && match &candidate.canonical_sha256 {
+                            Some(sha) => rom.canonical_sha256.as_ref() == Some(sha),
+                            None => {
+                                rom.path == candidate.rom_path
+                                    || rom.duplicate_paths.contains(&candidate.rom_path)
+                                    || id.as_str() == candidate.game_id
+                            }
+                        }
+                        && rom.path.is_file()
+                })
+                .map(|(id, _)| id.clone())
+        })
 }
 
 /// Whether cold launch should open the 3-step FTUE welcome flow (`#1272`).
@@ -2763,7 +2822,7 @@ mod macos_deep_link {
 
 /// Run the window, then relaunch into the chosen ROM or exit the process.
 /// `given` is the ROM of the command line, to be compiled first.
-pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
+pub fn run(knobs: &Knobs, given: Option<VettedRom>, launch_error: Option<String>) -> ! {
     let event_loop = EventLoop::<Wake>::with_user_event()
         .build()
         .expect("fn64-shell: failed to build winit event loop");
@@ -2853,7 +2912,7 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
         mod_profile_preview: None,
         render_backend: knobs.render.backend,
         preflight_seq: 0,
-        error: None,
+        error: launch_error,
         outcome: None,
         relay_url: knobs.netplay_relay_url.clone(),
         config: knobs.config_location(),
@@ -2870,11 +2929,14 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
         art_generation: 0,
         shortcut_held: false,
     };
-    let has_explicit_launch = given.is_some() || knobs.room_invite.is_some();
+    let has_explicit_launch = given.is_some() || knobs.room_invite.is_some() || app.error.is_some();
     app.waiting = given.map(|rom| Waiting::begin(&app.native, rom, StartedBy::CommandLine));
     app.refresh_shelf();
-    app.ftue_visible =
-        initial_ftue_visible(&app.profile_state, app.shelf.len(), has_explicit_launch);
+    app.ftue_visible = initial_ftue_visible(
+        &app.profile_state,
+        app.shelf.iter().filter(|rom| rom.available).count(),
+        has_explicit_launch,
+    );
     resume_unfinished_builds(&app.native, &app.paths);
     if let Some(invite) = knobs.room_invite.clone() {
         app.handle_room_deep_link(invite);
@@ -2915,6 +2977,7 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
                 }
                 (None, None) => crate::relaunch::start_from_home(
                     path,
+                    &boot.source_sha256,
                     boot.started_by,
                     boot.build_first,
                     player,
@@ -3059,10 +3122,10 @@ mod tests {
         std::fs::write(&rom_a, b"rom-a").unwrap();
         std::fs::write(&rom_b, b"rom-b").unwrap();
         profile
-            .record_game_played_at(&rom_a, "Alpenglow GP", true, 100)
+            .record_game_played_at(&rom_a, None, "Alpenglow GP", true, 100)
             .unwrap();
         profile
-            .record_game_played_at(&rom_b, "Starlight Harbor", true, 200)
+            .record_game_played_at(&rom_b, None, "Starlight Harbor", true, 200)
             .unwrap();
 
         let make_shelf = |path: &Path, title: &str, available: bool| ShelfRom {
@@ -3136,6 +3199,7 @@ mod tests {
     fn a_build_that_finishes_while_the_window_closes_starts_nothing() {
         let boot = || {
             Outcome::Boot(Boot {
+                source_sha256: "a".repeat(64),
                 rom: "game.z64".into(),
                 patch: None,
                 mod_profile: None,
@@ -3189,6 +3253,7 @@ mod tests {
             });
             let started = |build_first| {
                 Ok(Boot {
+                    source_sha256: rom.sha256.clone(),
                     rom: rom.path.clone(),
                     patch: None,
                     mod_profile: None,
@@ -3225,11 +3290,7 @@ mod tests {
         assert!(error.contains("boot bank open"), "{error}");
     }
 
-    #[test]
-    fn vet_patched_rom_reports_patch_errors_and_isolates_save_lock_from_base_rom() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = ProfilePaths::resolve(Some(dir.path()));
-
+    fn bootable_image() -> Vec<u8> {
         // Minimal synthetic ELF-bootable N64 ROM (so PreparedRom::discover passes
         // without needing any retail IPL3 bytes).
         let mut z64 = vec![0u8; 0x4000];
@@ -3260,6 +3321,89 @@ mod tests {
         z64[ph + 20..ph + 24].copy_from_slice(&0x100u32.to_be_bytes()); // p_memsz
         z64[ph + 24..ph + 28].copy_from_slice(&0x5u32.to_be_bytes()); // p_flags = PF_R | PF_X
 
+        z64
+    }
+
+    #[test]
+    fn zip_orders_share_vetting_saves_room_art_native_and_continue_playing() {
+        use crate::{box_art::RomArtKey, rom_shelf, room_games};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+        let profile = ProfileState::new(&paths, None);
+        let raw = dir.path().join("sample.z64");
+        let image = bootable_image();
+        std::fs::write(&raw, &image).unwrap();
+        let expected = vet_rom(&raw).unwrap();
+        let key = RomArtKey::from_path(&raw).unwrap();
+        let known = KnownGames::default();
+        let game = room_games::identify(&raw, "Sample", &known).unwrap();
+        let source = dir.path().join("Sample (USA).ZIP");
+        let save = save_path_for_sha(paths.saves_dir(), &expected.sha256);
+        let _lock = crate::save_lock::SaveLock::acquire(&save).unwrap();
+        for (name, width) in [("copy.z64", 1), ("copy.v64", 2), ("copy.n64", 4)] {
+            let mut data = image.clone();
+            data.chunks_exact_mut(width).for_each(<[u8]>::reverse);
+            for method in [0, 8] {
+                let bytes = crate::zip_fixture::build_zip(&[(name, &data, method)]);
+                std::fs::write(&source, &bytes).unwrap();
+                let vetted = vet_rom(&source).unwrap();
+                assert_eq!(vetted.path, source);
+                assert_eq!(vetted.sha256, expected.sha256);
+                assert_eq!(vet_to_play(&source, paths.saves_dir()).unwrap_err(), IN_USE);
+                assert_eq!(
+                    crate::aot_manager::rom_sha256(&source).unwrap(),
+                    expected.sha256
+                );
+                assert_eq!(RomArtKey::from_path(&source).unwrap(), key);
+                assert_eq!(
+                    room_games::identify(&source, "Sample", &known).unwrap(),
+                    game
+                );
+                assert_eq!(
+                    room_games::find(&game, std::slice::from_ref(&source), &known),
+                    RomStatus::HasGame
+                );
+                assert_eq!(std::fs::read(&source).unwrap(), bytes);
+            }
+        }
+        verify_relaunch(&source, &expected.sha256).unwrap();
+        let mut changed = image.clone();
+        changed[64] ^= 1;
+        std::fs::write(
+            &source,
+            crate::zip_fixture::build_zip(&[("copy.z64", &changed, 0)]),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_relaunch(&source, &expected.sha256).unwrap_err(),
+            SOURCE_CHANGED
+        );
+        assert_ne!(
+            room_games::find(&game, std::slice::from_ref(&source), &known),
+            RomStatus::HasGame
+        );
+        profile
+            .record_game_played(&source, Some(&expected.sha256), "Sample", true)
+            .unwrap();
+        std::fs::remove_file(&source).unwrap();
+        rom_shelf::remember(&paths, &raw).unwrap();
+        let mut shelf = rom_shelf::discover(&paths);
+        shelf[0].canonical_sha256 = Some(expected.sha256);
+        let ids = shelf_ids(&shelf);
+        assert_eq!(
+            resolve_continue_game_id(&profile, &shelf, &ids),
+            Some(ids[0].clone())
+        );
+        shelf[0].canonical_sha256 = Some("b".repeat(64));
+        assert_eq!(resolve_continue_game_id(&profile, &shelf, &ids), None);
+    }
+
+    #[test]
+    fn vet_patched_rom_reports_patch_errors_and_isolates_save_lock_from_base_rom() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+
+        let z64 = bootable_image();
         // Store source as byte-swapped .v64 to prove normalization before patching.
         let mut v64 = z64.clone();
         for pair in v64.as_chunks_mut::<2>().0 {

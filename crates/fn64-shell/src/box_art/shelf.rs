@@ -688,6 +688,43 @@ mod tests {
     }
 
     #[test]
+    fn zip_cover_worker_prefers_the_outer_sidecar_over_cached_art() {
+        let (dir, paths) = profile();
+        let mut bytes = vec![0; 128];
+        bytes[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        let archive = dir.path().join("outer.zip");
+        let zip = crate::zip_fixture::build_zip(&[
+            ("inner.z64", &bytes, 8),
+            ("inner.png", &png(8, 8), 0),
+        ]);
+        fs::write(&archive, zip).unwrap();
+        let key = RomArtKey::from_path(&archive).unwrap();
+        save_boot_title_fallback(&paths, &key.sha256, &PIXEL, 1, 1).unwrap();
+        fs::write(archive.with_extension("png"), png(3, 2)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let worker = library_worker(
+            &paths,
+            BoxArtSettings {
+                auto_fetch: false,
+                ..Default::default()
+            },
+            move |_, sha, image| {
+                tx.send((sha, image)).unwrap();
+            },
+        )
+        .unwrap();
+        worker
+            .send(CoverScan {
+                generation: 1,
+                games: vec![(key.sha256.clone(), archive)],
+            })
+            .unwrap();
+        let (sha, image) = rx.recv_timeout(WAIT).unwrap();
+        assert_eq!(sha, key.sha256);
+        assert_eq!((image.width, image.height), (3, 2));
+    }
+
+    #[test]
     fn library_worker_decodes_offline_title_art_on_refresh() {
         let (dir, paths) = profile();
         let key = key();

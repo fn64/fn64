@@ -59,7 +59,7 @@
 //!
 //! A recompiled game is linked at BUILD time from `RECOMPILED_DIR`/
 //! `RECOMP_H_DIR`/`ROM` (see `build.rs`). When those are unset the shell
-//! boots any `.z64`/`.n64`/`.v64` ROM at runtime through `fn64-session`:
+//! boots raw ROMs and single-game ZIPs at runtime through `fn64-session`:
 //! `fn64 --rom <path>`, or a file dropped on the window that opens when no
 //! ROM is given (`rom_drop.rs`). `cargo build --workspace` stays green with
 //! zero game content either way.
@@ -283,6 +283,8 @@ mod video_config;
 mod windows_startup;
 #[allow(dead_code)]
 mod zoom_fill;
+#[cfg(test)]
+mod zip_fixture;
 
 /// Tests that start child processes hold this shared; a test that drops a file
 /// lock and takes it again holds it alone. A child forked in between would
@@ -510,7 +512,8 @@ fn enter_native_build(knobs: &mut cli::Knobs) -> Option<before_play::VettedRom> 
     }
     let rom = knobs.rom.clone().filter(|_| !knobs.no_native)?;
     let paths = knobs.profile_paths();
-    let (why, dynamic) = match aot_manager::choose_start(&paths, &rom) {
+    let start = aot_manager::choose_start(&paths, &rom, knobs.expected_rom_sha256.as_deref());
+    let (why, dynamic) = match start {
         // An ordinary build of fn64 compiles nothing, and says so.
         Start::AsIs
             if aot_manager::engine_revision().is_none()
@@ -574,8 +577,17 @@ fn run_unlinked() {
         return game::try_start(&knobs);
     }
     #[cfg(fn64_runtime_rom)]
+    if let (Some(expected), Some(path)) = (&knobs.expected_rom_sha256, &knobs.rom) {
+        if let Err(error) = rom_drop::verify_relaunch(path, expected) {
+            eprintln!("[fn64-shell] {error}");
+            knobs.expected_rom_sha256 = None;
+            knobs.rom = None;
+            rom_drop::run(&knobs, None, Some(error));
+        }
+    }
+    #[cfg(fn64_runtime_rom)]
     if let Some(rom) = enter_native_build(&mut knobs) {
-        rom_drop::run(&knobs, Some(rom));
+        rom_drop::run(&knobs, Some(rom), None);
     }
     // Unconditional, and FIRST: a content-free build is itself a stack fact
     // worth naming, and the demo path opens a window with no game behind it.
@@ -623,7 +635,7 @@ fn run_unlinked() {
             fn64_abi::install_crash_panic_hook();
             game::run(&knobs);
         } else {
-            rom_drop::run(&knobs, None);
+            rom_drop::run(&knobs, None, None);
         }
     }
     #[cfg(not(fn64_runtime_rom))]
@@ -1686,6 +1698,14 @@ mod game {
                             rom_path.display()
                         )
                     });
+                if knobs
+                    .expected_rom_sha256
+                    .as_ref()
+                    .is_some_and(|expected| expected != &source_ingested.sha256)
+                {
+                    eprintln!("[fn64-shell] {}", crate::rom_drop::SOURCE_CHANGED);
+                    std::process::exit(1);
+                }
                 let (ingested, patch_provenance) = if let Some(patch_path) = &knobs.patch {
                     let patched = fn64_rom_intake::read_patch_file(patch_path)
                         .and_then(|patch_bytes| {

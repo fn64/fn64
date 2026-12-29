@@ -128,6 +128,7 @@ mod tests {
         let parts: Vec<_> = filter.split('\0').collect();
         assert_eq!(parts.len(), 6);
         assert_eq!(&parts[2..], &["All files", "*.*", "", ""]);
+        assert!(parts[1].split(';').any(|p| p == "*.zip"));
         for ext in fn64_ui::couch::ROM_EXTENSIONS {
             assert!(parts[1].split(';').any(|p| p == format!("*.{ext}")));
         }

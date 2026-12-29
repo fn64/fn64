@@ -1,7 +1,7 @@
 //! What the player who leaves this game asked for, and whether the app starts
 //! again once it has ended.
 
-use std::path::{Path, PathBuf};
+use crate::relaunch::VettedRom;
 
 /// The only way to a restart, because one ends an online match for everyone
 /// in it.
@@ -9,7 +9,7 @@ pub(super) struct Restart {
     in_match: bool,
     requested: bool,
     /// A vetted ROM dropped on the running game; the restart boots it.
-    next_rom: Option<PathBuf>,
+    next_rom: Option<VettedRom>,
     /// Why the game was last asked to end. Unanswered so far.
     leaving: Option<&'static str>,
 }
@@ -38,7 +38,7 @@ impl Restart {
     pub(super) fn request(
         &mut self,
         why: &'static str,
-        next_rom: Option<PathBuf>,
+        next_rom: Option<VettedRom>,
     ) -> Result<bool, &'static str> {
         self.allowed()?;
         (self.requested, self.next_rom) = (true, next_rom);
@@ -65,8 +65,8 @@ impl Restart {
         self.requested
     }
 
-    pub(super) fn next_rom(&self) -> Option<&Path> {
-        self.next_rom.as_deref()
+    pub(super) fn next_rom(&self) -> Option<&VettedRom> {
+        self.next_rom.as_ref()
     }
 }
 
@@ -76,7 +76,13 @@ mod tests {
 
     #[test]
     fn a_match_goes_on_whoever_asks_for_a_restart() {
-        for next_rom in [None, Some(PathBuf::from("dropped.z64"))] {
+        for next_rom in [
+            None,
+            Some(VettedRom {
+                path: "dropped.z64".into(),
+                sha256: "a".repeat(64),
+            }),
+        ] {
             let mut restart = Restart::new(true);
             assert!(restart.allowed().is_err());
             assert!(restart.request("restart", next_rom.clone()).is_err());
@@ -86,13 +92,18 @@ mod tests {
             let mut restart = Restart::new(false);
             assert_eq!(restart.request("restart", next_rom.clone()), Ok(true));
             assert!(restart.requested());
-            assert_eq!(restart.next_rom(), next_rom.as_deref());
+            assert_eq!(restart.next_rom(), next_rom.as_ref());
         }
     }
 
     #[test]
     fn a_restart_the_game_refused_does_not_happen_later() {
-        let rom = || Some(PathBuf::from("dropped.z64"));
+        let rom = || {
+            Some(VettedRom {
+                path: "dropped.z64".into(),
+                sha256: "a".repeat(64),
+            })
+        };
         let mut restart = Restart::new(false);
         assert_eq!(restart.request("restart", rom()), Ok(true));
         restart.stays();

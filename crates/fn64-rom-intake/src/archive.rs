@@ -20,8 +20,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Read};
 use std::path::Path;
 
+use crate::{CHUNK, MAX_CONTAINER, MAX_ROM_BYTES};
 use crc32fast::Hasher as Crc32Hasher;
-use flate2::read::{DeflateDecoder, MultiGzDecoder};
+use flate2::read::MultiGzDecoder;
+use flate2::{Decompress, FlushDecompress, Status};
 
 use crate::RomIntakeError;
 
@@ -70,10 +72,12 @@ pub(crate) fn read_file_bounded(
     let mut limited = file.take(limit);
     let mut chunk = [0u8; 64 * 1024];
     loop {
-        let n = limited.read(&mut chunk).map_err(|source| RomIntakeError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let n = limited
+            .read(&mut chunk)
+            .map_err(|source| RomIntakeError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
         if n == 0 {
             break;
         }
@@ -134,237 +138,328 @@ fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(slice.try_into().ok()?))
 }
 
-/// True for macOS metadata entries (`__MACOSX/...` or AppleDouble `._*`) that
-/// should be skipped when scanning a `.zip` for the cartridge ROM.
-fn is_macos_junk_entry(name: &str) -> bool {
-    let normalized = name.replace('\\', "/");
-    for component in normalized.split('/').filter(|c| !c.is_empty()) {
-        if component == "__MACOSX" || component.starts_with("._") {
-            return true;
-        }
-    }
-    normalized == ".DS_Store" || normalized.ends_with("/.DS_Store")
+const ROM_RECORD_LIMIT: usize = 256;
+const TOTAL_LIMIT: u64 = MAX_ROM_BYTES as u64 + 32 * 1024 * 1024;
+const NAME_LIMIT: usize = 1024;
+const COMPONENT_LIMIT: usize = 32;
+
+fn corrupt(reason: &str) -> RomIntakeError {
+    RomIntakeError::ArchiveCorrupt(reason.into())
 }
 
-struct ZipEntry {
-    name: String,
+fn take<'a>(bytes: &mut &'a [u8], len: usize) -> Result<&'a [u8], RomIntakeError> {
+    let (field, rest) = bytes
+        .split_at_checked(len)
+        .ok_or_else(|| corrupt("truncated ZIP record"))?;
+    *bytes = rest;
+    Ok(field)
+}
+
+fn extras(mut fields: &[u8]) -> Result<(), RomIntakeError> {
+    while !fields.is_empty() {
+        let header = take(&mut fields, 4)?;
+        if read_u16_le(header, 0) == Some(1) {
+            return Err(corrupt("ZIP64 is unsupported"));
+        }
+        take(&mut fields, read_u16_le(header, 2).unwrap() as usize)?;
+    }
+    Ok(())
+}
+
+fn is_rom_name(
+    name: &[u8],
     flags: u16,
-    method: u16,
-    expected_crc32: u32,
-    compressed_size: u32,
-    uncompressed_size: u32,
-    local_header_offset: u32,
+    host: u16,
+    attrs: u32,
+    size: u32,
+) -> Result<bool, RomIntakeError> {
+    if name.len() > NAME_LIMIT
+        || name.iter().any(|b| b.is_ascii_control() || *b == b':')
+        || (flags & 0x800 != 0 && std::str::from_utf8(name).is_err())
+    {
+        return Err(corrupt("invalid ZIP filename"));
+    }
+    let directory = name.ends_with(b"/") || name.ends_with(b"\\");
+    if (directory && size != 0) || (!directory && attrs & 0x10 != 0) {
+        return Err(corrupt("invalid ZIP directory"));
+    }
+    inspection::validate_external_attrs("", host, attrs, directory)
+        .map_err(|_| corrupt("ZIP links and special files are unsupported"))?;
+    let path = &name[..name.len() - usize::from(directory)];
+    let mut ignored = directory;
+    let mut leaf = &[][..];
+    for (i, part) in path.split(|b| matches!(b, b'/' | b'\\')).enumerate() {
+        if i >= COMPONENT_LIMIT || matches!(part, b"" | b"." | b"..") {
+            return Err(corrupt("unsafe ZIP path"));
+        }
+        ignored |= matches!(part, b"__MACOSX" | b".DS_Store") || part.starts_with(b"._");
+        leaf = part;
+    }
+    Ok(!ignored
+        && leaf.len() > 4
+        && [b".z64", b".v64", b".n64"]
+            .iter()
+            .any(|suffix| leaf[leaf.len() - 4..].eq_ignore_ascii_case(*suffix)))
 }
 
-/// Extract the single ROM candidate from a `.zip` archive in memory, verifying
-/// CRC-32, rejecting zip bombs beyond `max_bytes`, ignoring `__MACOSX/` and
-/// `._*` junk entries, and rejecting encrypted or ambiguous multi-file archives.
-pub(crate) fn extract_zip_rom(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, RomIntakeError> {
-    if raw.len() < 22 {
-        return Err(RomIntakeError::ArchiveCorrupt(
-            "zip archive too small to contain an end-of-central-directory record".into(),
-        ));
-    }
+struct ZipEntry<'a> {
+    name: &'a [u8],
+    rom: bool,
+    offset: usize,
+    method: u16,
+    flags: u16,
+    crc: u32,
+    compressed: u32,
+    expanded: u32,
+}
 
-    // Locate EOCD scanning backward within the maximum 65535-byte comment tail.
-    let search_start = raw.len().saturating_sub(22 + 65535);
-    let mut eocd_off = None;
-    for pos in (search_start..=raw.len() - 22).rev() {
-        if read_u32_le(raw, pos) == Some(ZIP_EOCD_SIG) {
-            let comment_len = read_u16_le(raw, pos + 20).unwrap_or(0) as usize;
-            if pos + 22 + comment_len == raw.len() {
-                eocd_off = Some(pos);
-                break;
+impl<'a> ZipEntry<'a> {
+    fn parse(directory: &mut &'a [u8]) -> Result<Self, RomIntakeError> {
+        let header = take(directory, 46)?;
+        if read_u32_le(header, 0) != Some(ZIP_CENTRAL_DIR_SIG) || read_u16_le(header, 34) != Some(0)
+        {
+            return Err(corrupt("invalid or split ZIP central directory"));
+        }
+        let flags = read_u16_le(header, 8).unwrap();
+        let method = read_u16_le(header, 10).unwrap();
+        if flags & 0x41 != 0 {
+            return Err(corrupt(
+                "encrypted ZIP files are unsupported. Open an unencrypted copy.",
+            ));
+        }
+        let allowed = match method {
+            ZIP_METHOD_STORED => 0x808,
+            ZIP_METHOD_DEFLATE => 0x80e,
+            other => {
+                return Err(corrupt(&format!(
+                    "unsupported ZIP compression method {other}. Use Stored or Deflate."
+                )))
             }
+        };
+        if flags & !allowed != 0 {
+            return Err(corrupt("unsupported ZIP flags"));
         }
-    }
-    let eocd_off = eocd_off.ok_or_else(|| {
-        RomIntakeError::ArchiveCorrupt("missing ZIP end-of-central-directory record".into())
-    })?;
-
-    let disk_num = read_u16_le(raw, eocd_off + 4).unwrap();
-    let cd_disk = read_u16_le(raw, eocd_off + 6).unwrap();
-    if disk_num != 0 || cd_disk != 0 {
-        return Err(RomIntakeError::ArchiveCorrupt(
-            "multi-disk ZIP archives are not supported".into(),
-        ));
-    }
-    let entry_count = read_u16_le(raw, eocd_off + 10).unwrap();
-    let cd_size = read_u32_le(raw, eocd_off + 12).unwrap();
-    let cd_offset = read_u32_le(raw, eocd_off + 16).unwrap();
-    if entry_count == u16::MAX || cd_size == u32::MAX || cd_offset == u32::MAX {
-        return Err(RomIntakeError::ArchiveCorrupt(
-            "ZIP64 archives are not supported for N64 ROMs (128 MiB ceiling)".into(),
-        ));
-    }
-    let cd_start = cd_offset as usize;
-    let cd_end = cd_start
-        .checked_add(cd_size as usize)
-        .filter(|&end| end <= eocd_off)
-        .ok_or_else(|| {
-            RomIntakeError::ArchiveCorrupt("ZIP central directory bounds out of range".into())
-        })?;
-
-    let mut entries = Vec::new();
-    let mut cursor = cd_start;
-    for _ in 0..entry_count {
-        if cursor + 46 > cd_end || read_u32_le(raw, cursor) != Some(ZIP_CENTRAL_DIR_SIG) {
-            return Err(RomIntakeError::ArchiveCorrupt(
-                "malformed ZIP central directory header".into(),
-            ));
+        let compressed = read_u32_le(header, 20).unwrap();
+        let expanded = read_u32_le(header, 24).unwrap();
+        let offset = read_u32_le(header, 42).unwrap();
+        if [compressed, expanded, offset].contains(&u32::MAX) {
+            return Err(corrupt("ZIP64 is unsupported"));
         }
-        let flags = read_u16_le(raw, cursor + 8).unwrap();
-        let method = read_u16_le(raw, cursor + 10).unwrap();
-        let expected_crc32 = read_u32_le(raw, cursor + 16).unwrap();
-        let compressed_size = read_u32_le(raw, cursor + 20).unwrap();
-        let uncompressed_size = read_u32_le(raw, cursor + 24).unwrap();
-        let name_len = read_u16_le(raw, cursor + 28).unwrap() as usize;
-        let extra_len = read_u16_le(raw, cursor + 30).unwrap() as usize;
-        let comment_len = read_u16_le(raw, cursor + 32).unwrap() as usize;
-        let local_header_offset = read_u32_le(raw, cursor + 42).unwrap();
-        let name_start = cursor + 46;
-        let name_end = name_start + name_len;
-        let next = name_end + extra_len + comment_len;
-        if next > cd_end {
-            return Err(RomIntakeError::ArchiveCorrupt(
-                "ZIP central directory entry truncated".into(),
-            ));
-        }
-        let name = String::from_utf8_lossy(&raw[name_start..name_end]).into_owned();
-        cursor = next;
-
-        // Skip directory placeholders and macOS archive metadata.
-        if name.ends_with('/') || name.ends_with('\\') || is_macos_junk_entry(&name) {
-            continue;
-        }
-        entries.push(ZipEntry {
-            name,
-            flags,
-            method,
-            expected_crc32,
-            compressed_size,
-            uncompressed_size,
-            local_header_offset,
-        });
-    }
-
-    if entries.is_empty() {
-        return Err(RomIntakeError::ArchiveEmpty);
-    }
-
-    // If multiple files remain (e.g. a ROM plus a readme.txt), prefer entries
-    // with an N64 ROM extension; reject if 0 or >1 ROM entries match.
-    let selected = if entries.len() == 1 {
-        &entries[0]
-    } else {
-        let rom_named: Vec<&ZipEntry> = entries
-            .iter()
-            .filter(|e| {
-                Path::new(&e.name)
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        matches!(
-                            ext.to_ascii_lowercase().as_str(),
-                            "z64" | "v64" | "n64" | "rom"
-                        )
-                    })
-            })
-            .collect();
-        if rom_named.len() == 1 {
-            rom_named[0]
-        } else {
-            let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-            return Err(RomIntakeError::AmbiguousArchive {
-                entries: names.into_iter().map(str::to_owned).collect(),
+        if expanded as usize > MAX_ROM_BYTES {
+            return Err(RomIntakeError::ExceedsSizeLimit {
+                limit_bytes: MAX_ROM_BYTES,
+                context: "ZIP member".into(),
             });
         }
+        if u64::from(expanded) > u64::from(compressed) * inspection::MAX_ZIP_EXPANSION_RATIO {
+            return Err(corrupt("ZIP expansion exceeds 100:1"));
+        }
+        if method == ZIP_METHOD_STORED && compressed != expanded {
+            return Err(corrupt("inconsistent Stored ZIP lengths"));
+        }
+        let name = take(directory, read_u16_le(header, 28).unwrap() as usize)?;
+        let rom = is_rom_name(
+            name,
+            flags,
+            read_u16_le(header, 4).unwrap(),
+            read_u32_le(header, 38).unwrap(),
+            expanded,
+        )?;
+        extras(take(directory, read_u16_le(header, 30).unwrap() as usize)?)?;
+        take(directory, read_u16_le(header, 32).unwrap() as usize)?;
+        Ok(Self {
+            name,
+            rom,
+            offset: offset as usize,
+            method,
+            flags,
+            crc: read_u32_le(header, 16).unwrap(),
+            compressed,
+            expanded,
+        })
+    }
+
+    // Each record owns exactly the span up to the next local header or directory.
+    fn payload(&self, mut span: &'a [u8]) -> Result<&'a [u8], RomIntakeError> {
+        let header = take(&mut span, 30)?;
+        if read_u32_le(header, 0) != Some(ZIP_LOCAL_HEADER_SIG)
+            || read_u16_le(header, 6) != Some(self.flags)
+            || read_u16_le(header, 8) != Some(self.method)
+            || take(&mut span, read_u16_le(header, 26).unwrap() as usize)? != self.name
+        {
+            return Err(corrupt("ZIP local header differs from directory"));
+        }
+        extras(take(&mut span, read_u16_le(header, 28).unwrap() as usize)?)?;
+        let payload = take(&mut span, self.compressed as usize)?;
+        let descriptor = self.flags & 8 != 0;
+        if descriptor && span.len() == 16 && read_u32_le(span, 0) == Some(0x0807_4b50) {
+            span = &span[4..];
+        }
+        if span.len() != if descriptor { 12 } else { 0 } {
+            return Err(corrupt("unexpected ZIP record boundary"));
+        }
+        for (i, expected) in [self.crc, self.compressed, self.expanded]
+            .into_iter()
+            .enumerate()
+        {
+            let local = read_u32_le(header, 14 + 4 * i).unwrap();
+            if (local != expected && !(descriptor && local == 0))
+                || (descriptor && read_u32_le(span, 4 * i) != Some(expected))
+            {
+                return Err(corrupt("inconsistent ZIP checksum or size"));
+            }
+        }
+        Ok(payload)
+    }
+}
+
+fn select_zip_rom(raw: &[u8]) -> Result<(ZipEntry<'_>, &[u8]), RomIntakeError> {
+    if raw.len() > MAX_CONTAINER {
+        return Err(RomIntakeError::ExceedsSizeLimit {
+            limit_bytes: MAX_CONTAINER,
+            context: "ZIP".into(),
+        });
+    }
+    let end = raw
+        .len()
+        .checked_sub(22)
+        .ok_or_else(|| corrupt("truncated ZIP"))?;
+    let pos = (end.saturating_sub(65535)..=end)
+        .rev()
+        .find(|&i| {
+            read_u32_le(raw, i) == Some(ZIP_EOCD_SIG)
+                && read_u16_le(raw, i + 20) == Some((end - i) as u16)
+                && u64::from(read_u32_le(raw, i + 16).unwrap())
+                    + u64::from(read_u32_le(raw, i + 12).unwrap())
+                    == i as u64
+        })
+        .ok_or_else(|| corrupt("missing or invalid ZIP end record"))?;
+    let count = read_u16_le(raw, pos + 10).unwrap() as usize;
+    let start = read_u32_le(raw, pos + 16).unwrap() as usize;
+    if read_u32_le(raw, pos + 4) != Some(0)
+        || read_u16_le(raw, pos + 8) != Some(count as u16)
+        || (pos >= 20 && read_u32_le(raw, pos - 20) == Some(0x0706_4b50))
+    {
+        return Err(corrupt("split archives and ZIP64 are unsupported"));
+    }
+    if count > ROM_RECORD_LIMIT || pos - start > inspection::MAX_ZIP_CENTRAL_DIR_BYTES {
+        return Err(corrupt("ZIP directory exceeds its size or entry limit"));
+    }
+    let mut directory = &raw[start..pos];
+    let mut entries = Vec::with_capacity(count);
+    let mut total = 0u64;
+    for _ in 0..count {
+        let entry = ZipEntry::parse(&mut directory)?;
+        total = total
+            .checked_add(u64::from(entry.expanded))
+            .filter(|&n| n <= TOTAL_LIMIT)
+            .ok_or_else(|| corrupt("ZIP contents exceed 160 MiB"))?;
+        entries.push(entry);
+    }
+    entries.sort_unstable_by_key(|e| e.offset);
+    if !directory.is_empty() || entries.first().map_or(start, |e| e.offset) != 0 {
+        return Err(corrupt("unexpected data in ZIP"));
+    }
+    let mut selected = None;
+    let mut names = Vec::new();
+    let mut boundary = start;
+    for entry in entries.into_iter().rev() {
+        let span = raw
+            .get(entry.offset..boundary)
+            .ok_or_else(|| corrupt("overlapping ZIP entries"))?;
+        boundary = entry.offset;
+        let payload = entry.payload(span)?;
+        if entry.rom {
+            names.push(
+                String::from_utf8_lossy(entry.name)
+                    .chars()
+                    .take(80)
+                    .collect(),
+            );
+            selected = Some((entry, payload));
+        }
+    }
+    if names.len() > 1 {
+        return Err(RomIntakeError::AmbiguousArchive { entries: names });
+    }
+    selected.ok_or(RomIntakeError::ArchiveEmpty)
+}
+
+/// The sink is provisional until the entire original byte stream passes CRC.
+pub(super) fn stream_zip_rom(
+    raw: &[u8],
+    cancelled: impl Fn() -> bool,
+    mut sink: impl FnMut(&[u8]) -> Result<(), RomIntakeError>,
+) -> Result<bool, RomIntakeError> {
+    let (entry, input) = select_zip_rom(raw)?;
+    let mut crc = Crc32Hasher::new();
+    let mut emit = |bytes: &[u8]| {
+        crc.update(bytes);
+        sink(bytes)
     };
-
-    if selected.flags & 0x0001 != 0 {
-        return Err(RomIntakeError::ArchiveCorrupt(format!(
-            "ZIP entry {:?} is encrypted",
-            selected.name
-        )));
-    }
-    if selected.compressed_size == u32::MAX || selected.uncompressed_size == u32::MAX {
-        return Err(RomIntakeError::ExceedsSizeLimit {
-            limit_bytes: max_bytes,
-            context: format!("ZIP entry {:?}", selected.name),
-        });
-    }
-    if selected.uncompressed_size as usize > max_bytes {
-        return Err(RomIntakeError::ExceedsSizeLimit {
-            limit_bytes: max_bytes,
-            context: format!("ZIP entry {:?}", selected.name),
-        });
-    }
-
-    let lfh = selected.local_header_offset as usize;
-    if lfh + 30 > raw.len() || read_u32_le(raw, lfh) != Some(ZIP_LOCAL_HEADER_SIG) {
-        return Err(RomIntakeError::ArchiveCorrupt(format!(
-            "invalid local file header for ZIP entry {:?}",
-            selected.name
-        )));
-    }
-    let lfh_name_len = read_u16_le(raw, lfh + 26).unwrap() as usize;
-    let lfh_extra_len = read_u16_le(raw, lfh + 28).unwrap() as usize;
-    let data_start = lfh
-        .checked_add(30)
-        .and_then(|v| v.checked_add(lfh_name_len))
-        .and_then(|v| v.checked_add(lfh_extra_len))
-        .ok_or_else(|| RomIntakeError::ArchiveCorrupt("ZIP local header offset overflow".into()))?;
-    let data_end = data_start
-        .checked_add(selected.compressed_size as usize)
-        .filter(|&end| end <= raw.len())
-        .ok_or_else(|| {
-            RomIntakeError::ArchiveCorrupt(format!(
-                "ZIP entry {:?} compressed payload out of bounds",
-                selected.name
-            ))
-        })?;
-    let compressed = &raw[data_start..data_end];
-
-    let payload = match selected.method {
-        ZIP_METHOD_STORED => {
-            if compressed.len() > max_bytes {
+    if entry.method == ZIP_METHOD_STORED {
+        for bytes in input.chunks(CHUNK) {
+            if cancelled() {
+                return Ok(false);
+            }
+            emit(bytes)?;
+        }
+    } else {
+        let mut decoder = Decompress::new(false);
+        let mut buffer = vec![0; CHUNK];
+        let limit = entry.expanded as usize;
+        loop {
+            if cancelled() {
+                return Ok(false);
+            }
+            let offset = decoder.total_in() as usize;
+            let produced = decoder.total_out() as usize;
+            let cap = CHUNK.min(limit + 1 - produced);
+            let status = decoder
+                .decompress(
+                    &input[offset..input.len().min(offset + CHUNK)],
+                    &mut buffer[..cap],
+                    FlushDecompress::None,
+                )
+                .map_err(|_| corrupt("invalid ZIP Deflate stream"))?;
+            let end = decoder.total_out() as usize;
+            if end > limit {
                 return Err(RomIntakeError::ExceedsSizeLimit {
-                    limit_bytes: max_bytes,
-                    context: format!("ZIP entry {:?}", selected.name),
+                    limit_bytes: limit,
+                    context: "ZIP member".into(),
                 });
             }
-            compressed.to_vec()
+            if end > produced {
+                emit(&buffer[..end - produced])?;
+            }
+            if status == Status::StreamEnd {
+                if decoder.total_in() as usize != input.len() || end != limit {
+                    return Err(corrupt("ZIP stream length mismatch"));
+                }
+                break;
+            }
+            if decoder.total_in() as usize == offset && end == produced {
+                return Err(corrupt("incomplete ZIP Deflate stream"));
+            }
         }
-        ZIP_METHOD_DEFLATE => {
-            let decoder = DeflateDecoder::new(Cursor::new(compressed));
-            read_stream_bounded(decoder, max_bytes, &format!("ZIP entry {:?}", selected.name))?
-        }
-        other => {
-            return Err(RomIntakeError::ArchiveCorrupt(format!(
-                "ZIP entry {:?} uses unsupported compression method {other} (expected Stored=0 or Deflate=8)",
-                selected.name
-            )));
-        }
-    };
+    }
+    if crc.finalize() != entry.crc {
+        return Err(corrupt("ZIP CRC-32 mismatch"));
+    }
+    Ok(true)
+}
 
-    if payload.len() != selected.uncompressed_size as usize {
-        return Err(RomIntakeError::ArchiveCorrupt(format!(
-            "ZIP entry {:?} decompressed to {} bytes, expected {}",
-            selected.name,
-            payload.len(),
-            selected.uncompressed_size
-        )));
-    }
-    let mut crc = Crc32Hasher::new();
-    crc.update(&payload);
-    let actual_crc = crc.finalize();
-    if actual_crc != selected.expected_crc32 {
-        return Err(RomIntakeError::ArchiveCorrupt(format!(
-            "ZIP entry {:?} CRC-32 mismatch (expected {:#010x}, got {:#010x})",
-            selected.name, selected.expected_crc32, actual_crc
-        )));
-    }
-    Ok(payload)
+pub(super) fn extract_zip_rom(raw: &[u8]) -> Result<Vec<u8>, RomIntakeError> {
+    let mut image = Vec::new();
+    stream_zip_rom(
+        raw,
+        || false,
+        |chunk| {
+            image.extend_from_slice(chunk);
+            Ok(())
+        },
+    )?;
+    Ok(image)
 }
 
 /// Fsync a directory after an atomic file install.
@@ -474,3 +569,6 @@ pub(crate) fn build_test_zip_with_options(
 
     Ok(out)
 }
+
+#[cfg(test)]
+mod zip_tests;

@@ -17,6 +17,7 @@
 //!   atomically via temp-file + `sync_all` + rename + directory fsync.
 
 mod archive;
+mod fingerprint;
 mod header;
 mod patch;
 pub mod stack;
@@ -37,6 +38,7 @@ pub use archive::inspection::{
     MAX_ZIP_CENTRAL_DIR_BYTES, MAX_ZIP_CONTAINER_BYTES, MAX_ZIP_EXPANSION_RATIO,
     MAX_ZIP_MEMBER_BYTES, MAX_ZIP_RECORDS, MAX_ZIP_TOTAL_EXPANDED_BYTES,
 };
+pub use fingerprint::{fingerprint_rom_file, RomFingerprint};
 pub use header::decode_n64_header_title;
 pub use patch::{
     apply_bps, apply_ips, apply_patch_bytes, apply_soft_patch_to_image, apply_vcdiff,
@@ -52,6 +54,9 @@ pub use stack::{
 
 /// Hard decompressed ceiling: 128 MiB including expanded cartridges.
 pub const MAX_ROM_BYTES: usize = 128 * 1024 * 1024;
+
+const MAX_CONTAINER: usize = MAX_ROM_BYTES + 1024 * 1024;
+const CHUNK: usize = 64 * 1024;
 
 const MAGIC_Z64: [u8; 4] = [0x80, 0x37, 0x12, 0x40];
 const MAGIC_V64: [u8; 4] = [0x37, 0x80, 0x40, 0x12];
@@ -121,9 +126,9 @@ pub enum RomIntakeError {
     NotWordAligned { len: usize },
     #[error("unrecognized N64 ROM magic (expected .z64, .v64, or .n64 header)")]
     UnknownMagic { magic: [u8; 4] },
-    #[error("archive is empty (no ROM file found inside)")]
+    #[error("No N64 ROM found in this ZIP.")]
     ArchiveEmpty,
-    #[error("archive contains multiple candidate files ({entries:?}); supply an archive with a single N64 ROM")]
+    #[error("This ZIP has {} ROMs. Choose a ZIP with one game or open a ROM directly.", .entries.len())]
     AmbiguousArchive { entries: Vec<String> },
     #[error("archive is corrupt or unsupported: {0}")]
     ArchiveCorrupt(String),
@@ -187,43 +192,56 @@ impl fmt::Debug for RomIntakeError {
     }
 }
 
-/// Normalize raw N64 ROM bytes (`.z64`, `.v64`, or `.n64`) to canonical
-/// big-endian `.z64`, compute SHA-256, and decode the Shift-JIS + NFKC header
-/// title. A partial final big-endian word is zero-filled before hashing.
-/// Swapped input must already consist of complete words.
-pub fn normalize_rom_bytes(mut raw: Vec<u8>) -> Result<NormalizedRomImage, RomIntakeError> {
-    if raw.len() < 0x40 {
-        return Err(RomIntakeError::TooSmall { len: raw.len() });
+fn validate_length(len: usize) -> Result<(), RomIntakeError> {
+    if len < 0x40 {
+        return Err(RomIntakeError::TooSmall { len });
     }
-    if raw.len() > MAX_ROM_BYTES {
+    if len > MAX_ROM_BYTES {
         return Err(RomIntakeError::ExceedsSizeLimit {
             limit_bytes: MAX_ROM_BYTES,
             context: "ROM image".into(),
         });
     }
-    let magic = [raw[0], raw[1], raw[2], raw[3]];
-    let source_order = match magic {
-        MAGIC_Z64 => {
-            raw.resize(raw.len().next_multiple_of(4), 0);
-            RomByteOrder::Z64
-        }
-        MAGIC_V64 | MAGIC_N64 if !raw.len().is_multiple_of(4) => {
-            return Err(RomIntakeError::NotWordAligned { len: raw.len() });
-        }
-        MAGIC_V64 => {
-            for pair in raw.as_chunks_mut::<2>().0 {
-                pair.swap(0, 1);
-            }
-            RomByteOrder::V64
-        }
-        MAGIC_N64 => {
-            for word in raw.as_chunks_mut::<4>().0 {
-                word.reverse();
-            }
-            RomByteOrder::N64
-        }
-        _ => return Err(RomIntakeError::UnknownMagic { magic }),
-    };
+    Ok(())
+}
+
+fn normalized_length(len: usize, order: RomByteOrder) -> Result<usize, RomIntakeError> {
+    if order != RomByteOrder::Z64 && !len.is_multiple_of(4) {
+        return Err(RomIntakeError::NotWordAligned { len });
+    }
+    Ok(len.next_multiple_of(4))
+}
+
+fn byte_order(magic: [u8; 4]) -> Result<RomByteOrder, RomIntakeError> {
+    match magic {
+        MAGIC_Z64 => Ok(RomByteOrder::Z64),
+        MAGIC_V64 => Ok(RomByteOrder::V64),
+        MAGIC_N64 => Ok(RomByteOrder::N64),
+        _ => Err(RomIntakeError::UnknownMagic { magic }),
+    }
+}
+
+fn normalize_words(raw: &mut [u8], order: RomByteOrder) {
+    match order {
+        RomByteOrder::Z64 => {}
+        RomByteOrder::V64 => raw.chunks_exact_mut(2).for_each(<[u8]>::reverse),
+        RomByteOrder::N64 => raw.chunks_exact_mut(4).for_each(<[u8]>::reverse),
+    }
+}
+
+fn is_zip(raw: &[u8]) -> bool {
+    raw.starts_with(&MAGIC_ZIP) || raw.starts_with(b"PK\x05\x06")
+}
+
+/// Normalize raw N64 ROM bytes (`.z64`, `.v64`, or `.n64`) to canonical
+/// big-endian `.z64`, compute SHA-256, and decode the Shift-JIS + NFKC header
+/// title. A partial final big-endian word is zero-filled before hashing.
+/// Swapped input must already consist of complete words.
+pub fn normalize_rom_bytes(mut raw: Vec<u8>) -> Result<NormalizedRomImage, RomIntakeError> {
+    validate_length(raw.len())?;
+    let source_order = byte_order(raw[..4].try_into().unwrap())?;
+    raw.resize(normalized_length(raw.len(), source_order)?, 0);
+    normalize_words(&mut raw, source_order);
     let sha256 = sha256_hex(&raw);
     let header_title = decode_n64_header_title(&raw[0x20..0x34]);
     Ok(NormalizedRomImage {
@@ -247,8 +265,7 @@ pub fn read_rom_file(path: &Path) -> Result<Vec<u8>, RomIntakeError> {
     // Raw container cap: a Stored ZIP of a 128 MiB ROM adds at most a few KiB of
     // headers; allow 129 MiB on the outer container while strictly enforcing
     // 128 MiB on the extracted ROM image.
-    let container_cap = MAX_ROM_BYTES + 1024 * 1024;
-    archive::read_file_bounded(file, path, container_cap)
+    archive::read_file_bounded(file, path, MAX_CONTAINER)
 }
 
 /// Ingest an in-memory ROM or archive payload (raw `.z64`/`.v64`/`.n64`,
@@ -257,11 +274,11 @@ pub fn ingest_rom_payload(raw: Vec<u8>) -> Result<NormalizedRomImage, RomIntakeE
     if raw.starts_with(&MAGIC_7Z) {
         return Err(RomIntakeError::UnsupportedArchiveFormat {
             format: "7z",
-            hint: "extract the .7z archive to .z64, .v64, .n64, .zip, or .gz first",
+            hint: "Extract the .7z first, then open the ROM or a single-game ZIP.",
         });
     }
-    let rom_bytes = if raw.starts_with(&MAGIC_ZIP) {
-        archive::extract_zip_rom(&raw, MAX_ROM_BYTES)?
+    let rom_bytes = if is_zip(&raw) {
+        archive::extract_zip_rom(&raw)?
     } else if raw.starts_with(&MAGIC_GZIP) {
         archive::extract_gzip(&raw, MAX_ROM_BYTES)?
     } else {
@@ -501,7 +518,7 @@ mod tests {
     fn unaligned_archive_uses_magic_before_padding_and_hashing() {
         let mut rom = make_synthetic_z64(b"PARTIAL WORD", 0);
         rom.push(0xab);
-        let zip = archive::build_test_zip(&[("image.rom", &rom, 8)]).unwrap();
+        let zip = archive::build_test_zip(&[("image.z64", &rom, 8)]).unwrap();
         let image = ingest_rom_payload(zip).unwrap();
         rom.extend_from_slice(&[0; 3]);
         assert_eq!(image.bytes, rom);
@@ -538,7 +555,7 @@ mod tests {
         );
 
         // Over-limit Deflated ZIP bomb with FORGED declared size (4 KiB in headers)
-        // so the streaming `read_stream_bounded` ceiling itself is proven!
+        // so the streaming expansion ceiling itself is proven!
         let big = vec![0u8; MAX_ROM_BYTES + 1];
         let forged_zip_bomb =
             archive::build_test_zip_with_options(&[("bomb.z64", &big, 8)], false, Some(4096))

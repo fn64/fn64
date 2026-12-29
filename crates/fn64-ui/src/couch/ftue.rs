@@ -222,7 +222,7 @@ pub(super) fn draw_with_games(
         ui,
         Rect::from_min_max(screen.min + vec2(10., 62.), screen.max - vec2(10., 8.)),
     );
-    let ready = state.indexed_game_count.max(games.len()) > 0;
+    let ready = state.indexed_game_count > 0;
     view.active_step = usize::from(ready);
     let height = body.available_height();
     egui::ScrollArea::vertical()
@@ -259,9 +259,11 @@ pub(super) fn draw_with_games(
                         ui.add_space(3.);
                         ui.separator();
                         ui.label(
-                            RichText::new("2   Choose your games folder")
-                                .font(ui_semibold(14.))
-                                .color(TEXT_SECONDARY),
+                            RichText::new(
+                                "2   Choose a folder with .z64, .n64, .v64 or .zip files",
+                            )
+                            .font(ui_semibold(14.))
+                            .color(TEXT_SECONDARY),
                         );
                         if ready {
                             if let Some(game) = games.iter().find(|g| g.available) {

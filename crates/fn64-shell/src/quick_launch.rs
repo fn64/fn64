@@ -911,11 +911,11 @@ mod tests {
 
     #[cfg(fn64_runtime_rom)]
     #[test]
-    fn first_launch_captures_and_a_fresh_guest_restores_the_same_title() {
+    fn zip_guest_restores_quick_launch_captured_from_raw() {
         use fn64_session::save_states::{capture_session, decode_file_with_meta, SaveStatePolicy};
         use fn64_session::{PreparedRom, StartOptions};
 
-        fn boot(save_byte: u8) -> [u8; 32] {
+        fn boot(save_byte: u8, path: &std::path::Path) -> [u8; 32] {
             use fn64_runtime::{InMemorySaveStorage, SaveStorage, SaveType};
             const ENTRY: u32 = 0x8000_0400;
             let mut image = vec![0; 0x2000];
@@ -924,8 +924,14 @@ mod tests {
             // Synthetic guest increments a register in a branch delay slot.
             image[0x1000..0x1004].copy_from_slice(&0x1000_ffff_u32.to_be_bytes());
             image[0x1004..0x1008].copy_from_slice(&0x2508_0001_u32.to_be_bytes());
+            if path.extension().unwrap() == "zip" {
+                image.chunks_exact_mut(4).for_each(<[u8]>::reverse);
+                image = crate::zip_fixture::build_zip(&[("test.n64", &image, 8)]);
+            }
+            fs::write(path, image).unwrap();
+            let image = fn64_rom_intake::ingest_rom_file(path).unwrap();
             let guest = PreparedRom::from_boot_bank_for_test(
-                image,
+                image.bytes,
                 0x1000,
                 0x2000,
                 ENTRY,
@@ -943,7 +949,9 @@ mod tests {
         }
 
         let (_root, paths) = profile();
-        let store = QuickLaunchStore::new(&paths, boot(1));
+        let raw = _root.path().join("test.z64");
+        let archive = _root.path().join("test.zip");
+        let store = QuickLaunchStore::new(&paths, boot(1, &raw));
         let policy = SaveStatePolicy::default();
         let start = || QuickLaunchSession::start(true, false, false, &store, &policy);
         let mut session = start();
@@ -960,7 +968,9 @@ mod tests {
         assert!(store.png_path().exists());
         let (_, saved) = decode_file_with_meta(store.rom_digest, &store.read().unwrap()).unwrap();
         let _ = fn64_abi::teardown_and_reset_session();
-        assert_eq!(boot(1), store.rom_digest);
+        let restored_store = QuickLaunchStore::new(&paths, boot(1, &archive));
+        assert_eq!(restored_store.rom_digest, store.rom_digest);
+        let start = || QuickLaunchSession::start(true, false, false, &restored_store, &policy);
         assert!(fn64_abi::emulated_now() < saved_time);
         let started = Instant::now();
         let restored = start();
@@ -975,7 +985,7 @@ mod tests {
         assert!(!restored.should_turbo_warp());
         assert!(!restored.should_mute_audio());
         let _ = fn64_abi::teardown_and_reset_session();
-        assert_eq!(boot(2), store.rom_digest);
+        assert_eq!(boot(2, &archive), store.rom_digest);
         let changed = start();
         assert_warp(&changed, true);
         assert_eq!(fn64_abi::save_state::live_saves().0.unwrap()[0], 2);

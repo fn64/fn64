@@ -4,14 +4,12 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::aot_manager::Shelved;
 use crate::aot_policy::Source;
@@ -22,12 +20,6 @@ use crate::profile_paths::ProfilePaths;
 const RECENT_LIMIT: usize = 12;
 const SHELF_LIMIT: usize = 256;
 const INDEX_SCHEMA: &str = "fn64.library-index.v1";
-const HASH_CHUNK_BYTES: usize = 64 * 1024;
-/// Upper bound on local ROM file size accepted for streaming SHA-256 indexing
-/// (256 MiB — 4x the largest 64 MiB N64 cartridge, guarding against huge
-/// non-ROM files accidentally picked during manual relink).
-pub const MAX_INDEXED_ROM_BYTES: u64 = 256 * 1024 * 1024;
-
 /// Process-local serialization paired with `library-index.lock` so concurrent
 /// UI preference toggles and background `LibraryIndexer` passes never clobber
 /// each other's updates to `library-index.json`.
@@ -147,7 +139,7 @@ fn short_sha(sha: &str) -> &str {
 
 /// Fast shallow snapshot of remembered lists and immediate folder entries used
 /// to skip redundant `Focused(true)` restarts when nothing on disk changed.
-pub fn shallow_folder_signature(paths: &ProfilePaths) -> Vec<PathBuf> {
+pub fn shallow_folder_signature(paths: &ProfilePaths) -> FolderSignature {
     let mut sig = load_list(&recent_file(paths));
     let added = load_list(&added_file(paths));
     sig.extend(added.iter().cloned());
@@ -161,7 +153,22 @@ pub fn shallow_folder_signature(paths: &ProfilePaths) -> Vec<PathBuf> {
             }
         }
     }
-    sig
+    sig.into_iter()
+        .map(|path| {
+            let stamp = is_zip(&path).then(|| file_stamp(&path)).flatten();
+            (path, stamp)
+        })
+        .collect()
+}
+
+pub type FolderSignature = Vec<(PathBuf, Option<FileStamp>)>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
+    size_bytes: u64,
+    modified_unix_secs: u64,
+    #[serde(default)]
+    modified_subsec_nanos: Option<u32>,
 }
 
 /// Opt-in local custom cover directory inside the profile (zero network I/O).
@@ -172,8 +179,8 @@ pub fn covers_dir(paths: &ProfilePaths) -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexedFile {
     pub sha256: String,
-    pub size_bytes: u64,
-    pub modified_unix_secs: u64,
+    #[serde(flatten)]
+    stamp: FileStamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,119 +308,35 @@ pub fn clear_custom_cover(paths: &ProfilePaths, rom: &ShelfRom) -> std::io::Resu
     })
 }
 
-/// Streaming normalized SHA-256 of an N64 ROM (`.z64`, `.v64`, `.n64`) with
-/// cooperative cancellation checked every 64 KiB chunk. Never runs full
-/// `PreparedRom::discover` and never allocates the entire ROM in memory.
 pub fn normalized_rom_sha256_cancellable(
     path: &Path,
     cancel: &AtomicBool,
 ) -> Result<Option<String>, String> {
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(None);
-    }
-    let meta = std::fs::metadata(path)
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-    let len = meta.len();
-    if len > MAX_INDEXED_ROM_BYTES {
-        return Err(format!(
-            "{}: file size ({len} bytes) exceeds maximum N64 ROM index limit ({MAX_INDEXED_ROM_BYTES} bytes)",
-            path.display()
-        ));
-    }
-    if len < 0x40 || !len.is_multiple_of(4) {
-        return Err(format!(
-            "{}: not a word-aligned N64 ROM image ({len} bytes)",
-            path.display()
-        ));
-    }
-    let mut file = std::fs::File::open(path)
-        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic)
-        .map_err(|error| format!("cannot read header of {}: {error}", path.display()))?;
-    #[derive(Clone, Copy)]
-    enum Order {
-        Z64,
-        V64,
-        N64,
-    }
-    let order = match magic {
-        [0x80, 0x37, 0x12, 0x40] => Order::Z64,
-        [0x37, 0x80, 0x40, 0x12] => Order::V64,
-        [0x40, 0x12, 0x37, 0x80] => Order::N64,
-        _ => {
-            return Err(format!(
-                "{}: unrecognized N64 ROM magic {:02x?}",
-                path.display(),
-                magic
-            ))
-        }
-    };
-    let mut hasher = Sha256::new();
-    let mut normalized_magic = magic;
-    match order {
-        Order::Z64 => {}
-        Order::V64 => {
-            normalized_magic[0..2].reverse();
-            normalized_magic[2..4].reverse();
-        }
-        Order::N64 => normalized_magic.reverse(),
-    }
-    hasher.update(normalized_magic);
-
-    let mut buf = vec![0u8; HASH_CHUNK_BYTES];
-    let mut carry = [0u8; 4];
-    let mut carry_len = 0usize;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        let read = file
-            .read(&mut buf[carry_len..])
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        if read == 0 {
-            if carry_len != 0 {
-                return Err(format!("{}: trailing non-word bytes", path.display()));
-            }
-            break;
-        }
-        buf[..carry_len].copy_from_slice(&carry[..carry_len]);
-        let total = carry_len + read;
-        let aligned = total & !3;
-        let slice = &mut buf[..aligned];
-        match order {
-            Order::Z64 => {}
-            Order::V64 => {
-                for pair in slice.chunks_exact_mut(2) {
-                    pair.swap(0, 1);
-                }
-            }
-            Order::N64 => {
-                for word in slice.chunks_exact_mut(4) {
-                    word.reverse();
-                }
-            }
-        }
-        hasher.update(slice);
-        carry_len = total - aligned;
-        if carry_len > 0 {
-            carry[..carry_len].copy_from_slice(&buf[aligned..total]);
-        }
-    }
-    Ok(Some(format!("{:x}", hasher.finalize())))
+    fn64_rom_intake::fingerprint_rom_file(path, || cancel.load(Ordering::Relaxed))
+        .map(|result| result.map(|fp| fp.sha256))
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+fn file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
     let mtime = meta
         .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    Some((meta.len(), mtime))
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    Some(FileStamp {
+        size_bytes: meta.len(),
+        modified_unix_secs: mtime.as_secs(),
+        modified_subsec_nanos: Some(mtime.subsec_nanos()),
+    })
+}
+
+pub fn is_zip(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
 }
 
 fn migrate_path_in_list(file: &Path, old_path: &Path, new_path: &Path) -> std::io::Result<bool> {
@@ -459,10 +382,13 @@ pub fn relink_missing_rom(
         ));
     }
     let cancel = AtomicBool::new(false);
+    let stamp = file_stamp(&abs_new).ok_or("Cannot inspect replacement ROM")?;
     let new_sha = normalized_rom_sha256_cancellable(&abs_new, &cancel)?
         .ok_or_else(|| "relink cancelled".to_owned())?;
-    let stamp = file_stamp(&abs_new);
     with_index_lock(paths, || {
+        if file_stamp(&abs_new) != Some(stamp) {
+            return Err(std::io::Error::other("Replacement ROM changed during validation"));
+        }
         let mut index = load_index(paths);
         if let Some(previous) = index.entries.get(missing_path) {
             if previous.sha256 != new_sha {
@@ -487,16 +413,13 @@ pub fn relink_missing_rom(
             index.custom_covers.entry(new_sha.clone()).or_insert(cover);
         }
         index.entries.remove(missing_path);
-        if let Some((size_bytes, modified_unix_secs)) = stamp {
-            index.entries.insert(
-                abs_new,
-                IndexedFile {
-                    sha256: new_sha.clone(),
-                    size_bytes,
-                    modified_unix_secs,
-                },
-            );
-        }
+        index.entries.insert(
+            abs_new,
+            IndexedFile {
+                sha256: new_sha.clone(),
+                stamp,
+            },
+        );
         save_index(paths, &index)
     })
     .map_err(|error| error.to_string())?;
@@ -513,6 +436,8 @@ pub struct LibraryIndexSnapshot {
     pub covers: HashMap<String, LocalCoverImage>,
     /// Count of previously missing entries automatically relinked on this pass.
     pub auto_relinked: usize,
+    pub rejected_archives: usize,
+    pub archive_examples: Vec<String>,
 }
 
 /// Asynchronous background library indexer with cooperative cancellation.
@@ -542,6 +467,8 @@ impl LibraryIndexer {
                 shelf: initial_shelf,
                 covers: HashMap::new(),
                 auto_relinked: 0,
+                rejected_archives: 0,
+                archive_examples: Vec::new(),
             })),
         }
     }
@@ -591,6 +518,7 @@ impl LibraryIndexer {
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&cancel));
         {
             let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+            latest.generation = generation;
             latest.indexing = true;
         }
         let paths = self.paths.clone();
@@ -601,14 +529,15 @@ impl LibraryIndexer {
                 let result = run_index_pass(&paths, generation, &cancel, per_file_hook);
                 if let Some(snapshot) = result {
                     let mut guard = latest.lock().unwrap_or_else(PoisonError::into_inner);
-                    if snapshot.generation >= guard.generation {
+                    // A newer refresh may start after the last hash but before publication.
+                    if snapshot.generation == guard.generation && !cancel.load(Ordering::Acquire) {
                         *guard = snapshot;
+                        drop(guard);
+                        notify();
                     }
-                    drop(guard);
-                    notify();
                 } else {
                     let mut guard = latest.lock().unwrap_or_else(PoisonError::into_inner);
-                    if guard.generation < generation {
+                    if guard.generation == generation {
                         guard.indexing = false;
                     }
                 }
@@ -637,7 +566,6 @@ fn run_index_pass(
         return None;
     }
     let index = load_index(paths);
-    let mut index_dirty = false;
 
     let recent = load_list(&recent_file(paths));
     let added = load_list(&added_file(paths));
@@ -666,105 +594,105 @@ fn run_index_pass(
         }
     }
 
-    // Hash any reachable file whose size/mtime changed since last index pass.
-    let mut sha_to_reachable: HashMap<String, PathBuf> = HashMap::new();
-    let mut hashed_updates: BTreeMap<PathBuf, IndexedFile> = BTreeMap::new();
-    let mut promoted_keys: Vec<(String, String)> = Vec::new();
-    for path in &reachable_files {
-        if cancel.load(Ordering::Relaxed) {
+    let mut results = Vec::new();
+    for path in reachable_files {
+        if cancel.load(Ordering::Acquire) {
             return None;
         }
         per_file_hook();
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        let Some((size_bytes, modified_unix_secs)) = file_stamp(path) else {
+        let Some(stamp) = file_stamp(&path) else {
             continue;
         };
-        let cached_sha = index.entries.get(path).and_then(|entry| {
-            (entry.size_bytes == size_bytes && entry.modified_unix_secs == modified_unix_secs)
-                .then(|| entry.sha256.clone())
-        });
-        let sha = match cached_sha {
-            Some(sha) => sha,
-            None => match normalized_rom_sha256_cancellable(path, cancel) {
-                Ok(Some(sha)) => {
-                    hashed_updates.insert(
-                        path.clone(),
-                        IndexedFile {
-                            sha256: sha.clone(),
-                            size_bytes,
-                            modified_unix_secs,
-                        },
-                    );
-                    index_dirty = true;
-                    sha
-                }
+        let identity = match index.entries.get(&path).filter(|e| e.stamp == stamp) {
+            Some(entry) => Ok(entry.sha256.clone()),
+            None => match fn64_rom_intake::fingerprint_rom_file(&path, || {
+                cancel.load(Ordering::Acquire)
+            }) {
+                Ok(Some(fp)) => Ok(fp.sha256),
                 Ok(None) => return None,
-                Err(_) => continue,
+                Err(error) => Err(error),
             },
         };
-        let pkey = path_pref_key(path);
-        promoted_keys.push((pkey, sha.clone()));
-        sha_to_reachable
-            .entry(sha)
-            .or_insert_with(|| path.clone());
+        results.push((path, stamp, identity));
     }
 
-    // Automatic missing-file relink: if a previously indexed missing path's
-    // SHA-256 now lives at a reachable path in the user's folders, relink it.
-    let mut auto_relinked = 0usize;
-    let mut removed_missing: Vec<PathBuf> = Vec::new();
-    let missing_remembered: Vec<PathBuf> = recent
-        .iter()
-        .chain(added.iter().filter(|p| is_rom(p)))
-        .filter(|p| !p.is_file())
-        .cloned()
-        .collect();
-    for missing in missing_remembered {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        let Some(recorded) = index.entries.get(&missing).cloned() else {
-            continue;
-        };
-        let Some(found) = sha_to_reachable.get(&recorded.sha256) else {
-            continue;
-        };
-        if found == &missing {
-            continue;
-        }
-        let mut migrated = false;
-        if let Ok(true) = migrate_path_in_list(&recent_file(paths), &missing, found) {
-            migrated = true;
-        }
-        if let Ok(true) = migrate_path_in_list(&added_file(paths), &missing, found) {
-            migrated = true;
-        }
-        if migrated {
-            promoted_keys.push((path_pref_key(&missing), recorded.sha256.clone()));
-            removed_missing.push(missing);
-            index_dirty = true;
-            auto_relinked += 1;
-        }
-    }
-
-    if cancel.load(Ordering::Relaxed) {
-        return None;
-    }
-    // Reload latest `favorites` and `custom_covers` under the lock and merge
-    // our computed `entries` + key promotions so concurrent UI toggles are
-    // never overwritten by a background scan finishing after the toggle.
+    let mut rejected_archives = 0;
+    let mut archive_examples = Vec::new();
+    let mut auto_relinked = 0;
+    // Recheck stamps after acquiring the lock. A file can change while another
+    // preference write holds the lock or while a later ROM is still hashing.
     let merged_index = match with_index_lock(paths, || {
         let mut latest = load_index(paths);
-        let mut changed = index_dirty;
-        for (path, entry) in hashed_updates {
-            latest.entries.insert(path, entry);
+        let mut changed = false;
+        let mut reachable = HashMap::new();
+        let mut promotions = Vec::new();
+        for (path, stamp, identity) in results {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            if file_stamp(&path) != Some(stamp) {
+                continue;
+            }
+            let sha = match identity {
+                Ok(sha) => sha,
+                Err(error) => {
+                    changed |= latest.entries.remove(&path).is_some();
+                    if is_zip(&path)
+                        && !matches!(error, fn64_rom_intake::RomIntakeError::ArchiveEmpty)
+                    {
+                        rejected_archives += 1;
+                        if archive_examples.len() < 3 {
+                            let name: String = path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .chars()
+                                .take(60)
+                                .collect();
+                            archive_examples
+                                .push(format!("{name}: {error}").chars().take(160).collect());
+                        }
+                    }
+                    continue;
+                }
+            };
+            let record = IndexedFile {
+                sha256: sha.clone(),
+                stamp,
+            };
+            if latest.entries.get(&path) != Some(&record) {
+                latest.entries.insert(path.clone(), record);
+                changed = true;
+            }
+            promotions.push((path_pref_key(&path), sha.clone()));
+            reachable.entry(sha).or_insert(path);
         }
-        for missing in removed_missing {
-            latest.entries.remove(&missing);
+        for missing in recent.iter().chain(added.iter().filter(|p| is_rom(p))) {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            if missing.is_file() {
+                continue;
+            }
+            let Some(record) = latest.entries.get(missing) else {
+                continue;
+            };
+            let Some(found) = reachable.get(&record.sha256) else {
+                continue;
+            };
+            if file_stamp(found) != latest.entries.get(found).map(|e| e.stamp) {
+                continue;
+            }
+            let played = migrate_path_in_list(&recent_file(paths), missing, found)?;
+            let added = migrate_path_in_list(&added_file(paths), missing, found)?;
+            if played || added {
+                promotions.push((path_pref_key(missing), record.sha256.clone()));
+                latest.entries.remove(missing);
+                changed = true;
+                auto_relinked += 1;
+            }
         }
-        for (old_key, sha) in promoted_keys {
+        for (old_key, sha) in promotions {
             if latest.favorites.remove(&old_key) {
                 latest.favorites.insert(sha.clone());
                 changed = true;
@@ -774,12 +702,15 @@ fn run_index_pass(
                 changed = true;
             }
         }
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         if changed {
             save_index(paths, &latest)?;
         }
-        Ok(latest)
+        Ok(Some(latest))
     }) {
-        Ok(latest) => latest,
+        Ok(result) => result?,
         Err(error) => {
             eprintln!("[fn64-shell] cannot save library index: {error}");
             load_index(paths)
@@ -808,6 +739,8 @@ fn run_index_pass(
         shelf,
         covers,
         auto_relinked,
+        rejected_archives,
+        archive_examples,
     })
 }
 
@@ -977,7 +910,14 @@ fn apply_index(shelf: Vec<ShelfRom>, index: &LibraryIndex, covers_root: &Path) -
     let mut by_sha: HashMap<String, usize> = HashMap::new();
 
     for mut rom in shelf {
-        let sha = index.entries.get(&rom.path).map(|e| e.sha256.clone());
+        let sha = index
+            .entries
+            .get(&rom.path)
+            .filter(|e| !rom.available || file_stamp(&rom.path) == Some(e.stamp))
+            .map(|e| e.sha256.clone());
+        if is_zip(&rom.path) && sha.is_none() {
+            continue;
+        }
         let pkey = path_pref_key(&rom.path);
         let fav = sha
             .as_ref()
@@ -1138,6 +1078,13 @@ fn library_with_index(
     index: &LibraryIndex,
 ) -> Vec<ShelfRom> {
     let mut recent = load_list(&recent_file(paths));
+    recent.retain(|path| {
+        !is_zip(path)
+            || index
+                .entries
+                .get(path)
+                .is_some_and(|entry| !path.is_file() || file_stamp(path) == Some(entry.stamp))
+    });
     recent.truncate(played);
     let raw = collect(recent, load_list(&added_file(paths)), &game_folders(paths));
     let mut grouped = apply_index(raw, index, &covers_dir(paths));
@@ -1470,6 +1417,111 @@ mod tests {
     }
 
     #[test]
+    fn zip_shelf_verifies_before_grouping_builds_and_relink() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(temp.path()));
+        let folder = temp.path().join("games");
+        let raw = folder.join("sample.z64");
+        write_synthetic_rom(&raw, "z64", 5);
+        let data = std::fs::read(&raw).unwrap();
+        let expected = fn64_rom_intake::ingest_rom_file(&raw).unwrap().sha256;
+        std::fs::remove_file(&raw).unwrap();
+        add(&paths, std::slice::from_ref(&folder)).unwrap();
+        let zip = folder.join("Sample.z64.ZIP");
+        let scan = || run_index_pass(&paths, 1, &AtomicBool::new(false), || {}).unwrap();
+        for (name, width) in [("inner.z64", 1), ("inner.n64", 4), ("inner.v64", 2)] {
+            let mut swapped = data.clone();
+            swapped.chunks_exact_mut(width).for_each(<[u8]>::reverse);
+            for method in [0, 8] {
+                let archive = crate::zip_fixture::build_zip(&[
+                    (name, &swapped, method),
+                    ("notes", b"hello", 0),
+                ]);
+                std::fs::write(&zip, &archive).unwrap();
+                let shelf = scan().shelf;
+                assert_eq!(shelf.len(), 1);
+                assert_eq!(shelf[0].title, "Sample");
+                assert_eq!(shelf[0].path, zip);
+                assert_eq!(shelf[0].canonical_sha256.as_ref(), Some(&expected));
+                assert_eq!(build_candidates(&paths)[0].path, zip);
+            }
+        }
+        let mut index = load_index(&paths);
+        index
+            .entries
+            .get_mut(&zip)
+            .unwrap()
+            .stamp
+            .modified_subsec_nanos = None;
+        save_index(&paths, &index).unwrap();
+        assert!(discover(&paths).is_empty());
+        assert!(build_candidates(&paths).is_empty());
+        let shelf = scan().shelf;
+        assert!(toggle_favorite(&paths, &shelf[0]).unwrap());
+        std::fs::write(&raw, data).unwrap();
+        let grouped = scan().shelf;
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].duplicate_paths.len(), 1);
+        assert!(grouped[0].favorite);
+        assert_eq!(build_candidates(&paths).len(), 1);
+        remember(&paths, &zip).unwrap();
+        std::fs::remove_file(&zip).unwrap();
+        assert_eq!(relink_missing_rom(&paths, &zip, &raw).unwrap(), expected);
+        assert_eq!(discover(&paths)[0].path, raw);
+    }
+
+    #[test]
+    fn zip_invalid_replacement_clears_identity_and_reports_once_per_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(temp.path()));
+        let folder = paths.roms_dir();
+        std::fs::create_dir_all(folder).unwrap();
+        let zip = folder.join("sample.zip");
+        let mut data = vec![1; 128];
+        data[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        let mut bytes = crate::zip_fixture::build_zip(&[("inner.z64", &data, 0)]);
+        std::fs::write(&zip, &bytes).unwrap();
+        remember(&paths, &zip).unwrap();
+        let scan = || run_index_pass(&paths, 1, &AtomicBool::new(false), || {}).unwrap();
+        assert!(discover(&paths).is_empty());
+        assert!(build_candidates(&paths).is_empty());
+        assert_eq!(scan().shelf.len(), 1);
+        let sig = shallow_folder_signature(&paths);
+        let time = std::fs::metadata(&zip).unwrap().modified().unwrap();
+        let second = time.duration_since(UNIX_EPOCH).unwrap();
+        let new_time = UNIX_EPOCH
+            + std::time::Duration::new(second.as_secs(), second.subsec_nanos() ^ 1_000_000);
+        bytes[55] ^= 1;
+        std::fs::write(&zip, &bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&zip)
+            .unwrap()
+            .set_modified(new_time)
+            .unwrap();
+        assert_ne!(sig, shallow_folder_signature(&paths));
+        assert!(discover(&paths).is_empty());
+        assert!(build_candidates(&paths).is_empty());
+        let bad = scan();
+        assert!(bad.shelf.is_empty());
+        assert_eq!(bad.rejected_archives, 1);
+        assert_eq!(bad.archive_examples.len(), 1);
+        assert!(!load_index(&paths).entries.contains_key(&zip));
+        for n in 0..4 {
+            std::fs::write(folder.join(format!("bad{n}.zip")), b"PK\x03\x04").unwrap();
+        }
+        std::fs::write(
+            folder.join("other.zip"),
+            crate::zip_fixture::build_zip(&[("notes", b"ok", 0)]),
+        )
+        .unwrap();
+        let bad = scan();
+        assert_eq!(bad.rejected_archives, 5);
+        assert_eq!(bad.archive_examples.len(), 3);
+        assert!(bad.shelf.is_empty());
+    }
+
+    #[test]
     fn f8_async_folder_scan_cancellation_stops_stale_pass_deterministically() {
         use std::sync::mpsc;
 
@@ -1734,8 +1786,11 @@ mod tests {
             missing.clone(),
             IndexedFile {
                 sha256: "abc".to_owned(),
-                size_bytes: 0x2000,
-                modified_unix_secs: 1,
+                stamp: FileStamp {
+                    size_bytes: 0x2000,
+                    modified_unix_secs: 1,
+                    modified_subsec_nanos: None,
+                },
             },
         );
         save_index(&paths, &bad_index).unwrap();

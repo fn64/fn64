@@ -6,6 +6,7 @@
 //! [`Waiting`] is a game held back in the home window ([`crate::rom_drop`])
 //! while [`AotManager`] compiles and tries it.
 
+#[cfg(test)]
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -15,13 +16,7 @@ use crate::aot_manager::{AotManager, NotNative, Phase};
 use crate::cli::Knobs;
 use crate::relaunch::StartedBy;
 
-/// A ROM that was checked: [`crate::rom_drop::vet_rom`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VettedRom {
-    /// Absolute, as the shelf names it.
-    pub path: PathBuf,
-    pub sha256: String,
-}
+pub use crate::relaunch::VettedRom;
 
 /// What a start that is not the native game does.
 #[derive(Debug, PartialEq, Eq)]

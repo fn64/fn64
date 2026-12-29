@@ -27,7 +27,9 @@ use crate::overlay::Overlay;
 use crate::overlay::PreparedOverlayPaint;
 
 /// ROM filename extensions accepted by drag-and-drop, case-insensitively.
-pub const ROM_EXTENSIONS: [&str; 3] = ["z64", "n64", "v64"];
+pub const RAW_ROM_EXTENSIONS: [&str; 3] = ["z64", "n64", "v64"];
+/// Candidate extensions. Archives require validation before display.
+pub const ROM_EXTENSIONS: [&str; 4] = ["z64", "n64", "v64", "zip"];
 
 /// Top bar and bottom couch bar heights in `home.rs`, used to bound modal
 /// body focus harvesting without touching Home's layout module.
@@ -533,7 +535,17 @@ impl CouchUi {
             self.notice = None;
             self.pending.push(CouchCommand::PathDropped(path));
         } else {
-            self.notice = Some("Not a ROM: use a .z64, .n64, or .v64 file.".to_owned());
+            self.notice = Some(
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"))
+                {
+                    "Extract the .7z first, then open the ROM or a single-game ZIP."
+                } else {
+                    "Open a .z64, .n64, .v64, or single-game ZIP file."
+                }
+                .to_owned(),
+            );
             return false;
         }
         true

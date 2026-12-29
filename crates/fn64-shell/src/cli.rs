@@ -255,7 +255,9 @@ impl RenderBackendKind {
 #[derive(Debug, Default, Parser)]
 #[command(name = "fn64", version, about, long_about = None)]
 pub struct Cli {
-    /// ROM image to boot. Overrides the `ROM` environment variable.
+    #[arg(long, hide = true)]
+    pub expected_rom_sha256: Option<String>,
+    /// ROM image or single-game ZIP to boot. Overrides the `ROM` environment variable.
     #[arg(long, value_name = "PATH")]
     pub rom: Option<PathBuf>,
 
@@ -1138,6 +1140,23 @@ pub(crate) fn is_room_deep_link_arg(arg: &std::ffi::OsStr) -> bool {
         .is_some_and(|text| room_link_prefix(text.trim()).is_some())
 }
 
+/// Normalize the first file argument before parsing and before replacing it on relaunch.
+pub(crate) fn normalize_rom_argv(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    if args.get(1).is_some_and(|arg| {
+        !arg.as_encoded_bytes().starts_with(b"-")
+            && !is_room_deep_link_arg(arg)
+            && std::path::Path::new(arg).extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("7z")
+                    || fn64_ui::couch::ROM_EXTENSIONS
+                        .iter()
+                        .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+            })
+    }) {
+        args.insert(1, "--rom".into());
+    }
+    args
+}
+
 /// Route a bare URL from an OS handler through the existing invite flag.
 pub(crate) fn normalize_deep_link_argv(
     args: impl IntoIterator<Item = std::ffi::OsString>,
@@ -1213,6 +1232,7 @@ pub struct Knobs {
     pub mod_profile: Option<PathBuf>,
     /// Internal comparison pin for an approved mod profile receipt (`R`).
     pub approved_mod_receipt: Option<String>,
+    pub expected_rom_sha256: Option<String>,
     pub recomp: RecompLane,
     pub render: RenderKnobs,
     pub audio: AudioKnobs,
@@ -1313,6 +1333,7 @@ impl PartialEq for Knobs {
         // (`video_cli_overrides`, `config_source_path`) records *where* a
         // value came from rather than *what* the run resolved to.
         self.rom == other.rom
+            && self.expected_rom_sha256 == other.expected_rom_sha256
             && self.patch == other.patch
             && self.shard_root == other.shard_root
             && self.boot_context == other.boot_context
@@ -1618,6 +1639,7 @@ impl Default for Knobs {
             memory_rules: None,
             mod_profile: None,
             approved_mod_receipt: None,
+            expected_rom_sha256: None,
             // Not `RecompLane::default()`: the lane is whatever this binary
             // was compiled with, and there is no such thing as a "default"
             // that differs from it.
@@ -2271,6 +2293,7 @@ impl Knobs {
             memory_rules,
             mod_profile,
             approved_mod_receipt,
+            expected_rom_sha256: cli.expected_rom_sha256,
             recomp,
             render: RenderKnobs { backend, wgpu },
             audio: AudioKnobs {
@@ -2698,7 +2721,7 @@ impl Knobs {
     /// This is `main`'s entry point and the ONLY path that touches global
     /// state. Everything downstream takes the `Knobs` it returns.
     pub fn from_process() -> Self {
-        let argv = normalize_deep_link_argv(std::env::args_os());
+        let argv = normalize_rom_argv(normalize_deep_link_argv(std::env::args_os()));
         let cli = Cli::parse_from(argv);
         #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
         if cli.record_flight.is_some() {
@@ -3646,6 +3669,19 @@ pub fn build_info_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zip_positional_argument_survives_relaunch_and_is_replaced_on_switch() {
+        let args = ["fn64", "sample.ZIP", "--no-native"].map(std::ffi::OsString::from);
+        let cli = Cli::try_parse_from(normalize_rom_argv(args.to_vec())).unwrap();
+        assert_eq!(cli.rom, Some(PathBuf::from("sample.ZIP")));
+        let next =
+            crate::relaunch::build_relaunch_argv(&args, Some(std::path::Path::new("other.zip")));
+        assert_eq!(
+            Cli::try_parse_from(next).unwrap().rom,
+            Some(PathBuf::from("other.zip"))
+        );
+    }
 
     #[cfg(all(feature = "motion-qualification", not(fn64_game_linked)))]
     #[test]

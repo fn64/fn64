@@ -34,7 +34,7 @@ pub(super) fn is_rom_file(path: &Path) -> bool {
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| {
-                fn64_ui::couch::ROM_EXTENSIONS
+                fn64_ui::couch::RAW_ROM_EXTENSIONS
                     .iter()
                     .any(|rom| ext.eq_ignore_ascii_case(rom))
             })

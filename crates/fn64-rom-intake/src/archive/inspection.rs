@@ -37,7 +37,7 @@ use crc32fast::Hasher as Crc32Hasher;
 use flate2::read::DeflateDecoder;
 use sha2::{Digest, Sha256};
 
-use super::{open_regular_file_nonblocking, read_file_bounded};
+use super::{open_regular_file_nonblocking, read_file_bounded, read_u16_le, read_u32_le};
 
 #[cfg(test)]
 mod tests;
@@ -919,16 +919,6 @@ fn valid_extra_fields(mut bytes: &[u8], header: Header) -> bool {
     true
 }
 
-fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
-    let slice = buf.get(off..off + 2)?;
-    Some(u16::from_le_bytes(slice.try_into().ok()?))
-}
-
-fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
-    let slice = buf.get(off..off + 4)?;
-    Some(u32::from_le_bytes(slice.try_into().ok()?))
-}
-
 fn check_ratio(
     context: &str,
     compressed: u64,
@@ -958,7 +948,7 @@ fn check_ratio(
     Ok(())
 }
 
-fn validate_external_attrs(
+pub(super) fn validate_external_attrs(
     name: &str,
     version_made_by: u16,
     external_attrs: u32,

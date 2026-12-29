@@ -489,6 +489,8 @@ pub(super) struct WindowApp {
     exit_code: Option<i32>,
     shutdown_sent: bool,
     restart: Restart,
+    #[cfg(not(fn64_game_linked))]
+    switching: Option<std::sync::mpsc::Receiver<Result<crate::relaunch::VettedRom, String>>>,
     on_screen: crate::leave::OnScreen,
     /// The game did not end, and the window has yet to show why.
     owes_a_warning: bool,
@@ -518,9 +520,9 @@ struct NativeBuild {
 #[cfg(not(fn64_game_linked))]
 impl NativeBuild {
     /// Whether another window plays that game. This one plays its own.
-    fn is_open_elsewhere(&self, rom_sha256: &str) -> bool {
+    fn is_open_elsewhere(&self, rom_sha256: &str, playing: Option<&str>) -> bool {
         in_use(&save_path_for_sha(self.paths.saves_dir(), rom_sha256))
-            && crate::aot_manager::rom_sha256(&self.rom).as_deref() != Ok(rom_sha256)
+            && playing != Some(rom_sha256)
     }
 
     /// Whether an automatic build could still help the next launch.
@@ -736,6 +738,8 @@ impl WindowApp {
             exit_code: None,
             shutdown_sent: false,
             restart: Restart::new(ready.netplay_active),
+            #[cfg(not(fn64_game_linked))]
+            switching: None,
             on_screen: Default::default(),
             owes_a_warning: false,
             #[cfg(not(fn64_game_linked))]
@@ -872,6 +876,10 @@ impl WindowApp {
         {
             self.dispatch_save_auto();
         }
+        #[cfg(not(fn64_game_linked))]
+        {
+            self.switching = None;
+        }
         if self.restart.close(path) {
             self.leave(path);
         }
@@ -968,12 +976,16 @@ impl WindowApp {
         self.restart.requested()
     }
 
-    pub(super) fn next_rom(&self) -> Option<&std::path::Path> {
+    pub(super) fn next_rom(&self) -> Option<&crate::relaunch::VettedRom> {
         self.restart.next_rom()
     }
 
     /// Save and close this game, then start `next_rom` or the same one.
-    fn restart(&mut self, why: &'static str, next_rom: Option<std::path::PathBuf>) {
+    fn restart(&mut self, why: &'static str, next_rom: Option<crate::relaunch::VettedRom>) {
+        #[cfg(not(fn64_game_linked))]
+        {
+            self.switching = None;
+        }
         match self.restart.request(why, next_rom) {
             Ok(true) => self.leave(why),
             Ok(false) => {}
@@ -996,26 +1008,68 @@ impl WindowApp {
             );
             return;
         }
-        match crate::rom_drop::vet_rom(&path) {
+        if let Err(reason) = self.restart.allowed() {
+            self.couch_note(reason);
+            return;
+        }
+        if self.restart.leaving().is_some() || self.switching.is_some() {
+            self.couch_note("Wait for the current game check to finish.");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let window = self.window.as_ref().map(Arc::downgrade);
+        let spawned = std::thread::Builder::new()
+            .name("fn64-rom-switch".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(|| crate::rom_drop::vet_rom(&path))
+                    .unwrap_or_else(|_| Err(format!("{}: ROM discovery failed", path.display())));
+                let _ = tx.send(result);
+                if let Some(window) = window.and_then(|w| w.upgrade()) {
+                    window.request_redraw();
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.switching = Some(rx);
+                self.couch_note("Checking game\u{2026}");
+            }
+            Err(error) => self.couch_note(&format!("Cannot check game: {error}")),
+        }
+        self.request_redraw_if_visible();
+    }
+
+    #[cfg(not(fn64_game_linked))]
+    fn poll_switch(&mut self) {
+        // Closing or restarting drops this request's receiver. A late validation
+        // cannot replace the player's newer decision, even if leaving was refused.
+        let Some(rx) = &self.switching else { return };
+        let result = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => Err("Game check stopped. Try opening the file again.".to_owned()),
+            Ok(result) => result,
+        };
+        self.switching = None;
+        if let Err(reason) = self.restart.allowed() {
+            self.couch_note(reason);
+            return;
+        }
+        match result {
             Ok(rom)
-                if (self.native.as_ref()).is_some_and(|own| own.is_open_elsewhere(&rom.sha256)) =>
+                if self.native.as_ref().is_some_and(|own| {
+                    own.is_open_elsewhere(&rom.sha256, self.video.rom_sha.as_deref())
+                }) =>
             {
                 self.couch_note(IN_USE);
-                self.request_redraw_if_visible();
             }
-            Ok(rom) => {
-                println!(
-                    "[fn64-shell] switching to dropped ROM {}",
-                    rom.path.display()
-                );
-                self.restart("dropped-rom", Some(rom.path));
-            }
+            Ok(rom) => self.restart("dropped-rom", Some(rom)),
             Err(error) => {
                 #[cfg(windows)]
                 crate::windows_startup::rom_rejected();
+                self.couch_note(&error);
                 eprintln!("[fn64-shell] dropped file rejected, game continues: {error}");
             }
         }
+        self.request_redraw_if_visible();
     }
 
     fn drawer_visible(&mut self) -> bool {
@@ -3512,6 +3566,8 @@ impl WindowApp {
             self.thermal_sample = Some(Instant::now());
         }
         #[cfg(not(fn64_game_linked))]
+        self.poll_switch();
+        #[cfg(not(fn64_game_linked))]
         if let Some(building) = self.native.as_ref().and_then(NativeBuild::take_building) {
             crate::perf::set_build_running(building);
         }
@@ -4303,13 +4359,19 @@ mod tests {
         };
         let [played, other] =
             [played, other].map(|rom| crate::aot_manager::rom_sha256(&rom).unwrap());
-        assert!(!native.is_open_elsewhere(&other), "nobody plays it");
+        assert!(
+            !native.is_open_elsewhere(&other, Some(&played)),
+            "nobody plays it"
+        );
         let _locks = [&played, &other].map(|sha256| {
             let save = super::save_path_for_sha(native.paths.saves_dir(), sha256);
             crate::save_lock::SaveLock::acquire(&save).unwrap()
         });
-        assert!(native.is_open_elsewhere(&other));
-        assert!(!native.is_open_elsewhere(&played), "its own lock");
+        assert!(native.is_open_elsewhere(&other, Some(&played)));
+        assert!(
+            !native.is_open_elsewhere(&played, Some(&played)),
+            "its own lock"
+        );
     }
 
     #[test]

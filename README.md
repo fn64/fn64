@@ -25,7 +25,7 @@ cd fn64
 ~/.local/bin/fn64-preview
 ```
 
-Drop a local `.z64`, `.n64` or `.v64` file onto the library window.
+Drop a local `.z64`, `.n64` or `.v64` file or a single-game ZIP onto the library window.
 During play, press **F1** to open the Quick Drawer for **Game Volume**, **Mute** and full **Settings**.
 **Instant Play** runs the game dynamically. The installer also adds the **Native** engine.
 It normally compiles before play. To play while it builds, [enable background compilation](docs/SETTINGS.md#launching).
@@ -33,6 +33,22 @@ The finished build runs on your next launch.
 
 For **Instant Play only** on any of the three systems, run `cargo build --release -p fn64-shell`
 from the checkout. Open `target/release/fn64` (`target\release\fn64.exe` on Windows).
+
+### Open a single-game ZIP
+
+Drop a ZIP on Home, add its folder to the library, or run `fn64 game.zip`.
+The archive must contain exactly one `.z64`, `.v64`, or `.n64` file. Safe
+sidecars are ignored. A lone unnamed or `.rom` member no longer qualifies.
+Standalone raw `.rom` files still work with `--rom`.
+
+The library checks Stored and Deflate archives in memory before listing them.
+It accepts up to 129 MiB on disk, 256 entries, a 2 MiB directory, 128 MiB per
+file, 160 MiB total declared output and 100:1 expansion. Encrypted, split and
+ZIP64 archives, links and unsafe paths are rejected. The original archive
+stays in place. Its filename supplies the display title and adjacent cover
+path. Equivalent raw and archived copies share one library entry, cover key,
+save and state identity, online match digest and native cache key through
+SHA-256 of the normalized big-endian image.
 
 ## Status and capabilities
 

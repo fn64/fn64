@@ -1521,7 +1521,7 @@ pub enum CouchCommand {
     SetAutoFetchArt(bool),
     /// Show the host's native file picker for a ROM.
     OpenRomDialog,
-    /// A `.z64`/`.n64`/`.v64` file was dropped. Content is not yet validated.
+    /// A `.z64`/`.n64`/`.v64`/`.zip` file was dropped. Content is not yet validated.
     RomDropped(PathBuf),
     /// Anything else dropped on the home view, such as a folder of ROMs. The
     /// host decides what it is.

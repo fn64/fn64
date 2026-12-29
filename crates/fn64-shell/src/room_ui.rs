@@ -727,7 +727,7 @@ pub fn rom_mismatch_guidance(rom: &LocalRomPreflight) -> Option<RomMismatchGuida
         LocalRomPreflight::Missing { title, .. } => Some(RomMismatchGuidance {
             headline: format!("{title} is missing from your library."),
             explanation:
-                "Add your own matching .z64, .n64 or .v64 file. fn64 never transfers game files."
+                "Add your own matching .z64, .n64, .v64 or single-game ZIP. fn64 never transfers game files."
                     .into(),
         }),
     }
