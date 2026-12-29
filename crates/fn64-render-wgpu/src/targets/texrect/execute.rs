@@ -129,6 +129,7 @@ pub(crate) struct PreparedTexrectStrip<S: crate::TmemByteSource + Sync> {
     y_min: u32,
     y_max: u32,
     drawn_pixels: u64,
+    sampling: TexrectSampling,
     rank_one: Option<RankOneCi4Rgba16>,
     prepared_sampler: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
     prepared_sampler1: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
@@ -226,6 +227,7 @@ impl<S: crate::TmemByteSource + Sync> PreparedTexrectStrip<S> {
             self.clipped,
             self.draw,
             self.bytes_per_pixel,
+            self.sampling,
             self.rank_one,
             self.prepared_sampler,
             self.prepared_sampler1,
@@ -278,10 +280,8 @@ pub(crate) fn prepare_texrect_strip<S: crate::TmemByteSource + Sync>(
         }
         None => (None, CombinerTileUsage::Tile0Only, None),
     };
-    let TexrectTileBindings {
-        tile0: active_tile0,
-        tile1: active_tile1,
-    } = draw.active_tiles(tiles, tile_usage, other_mode, shading)?;
+    let (active, sampling) = draw.active_tiles(tiles, tile_usage, other_mode, shading)?;
+    let [active_tile0, active_tile1] = [active.tile0, active.tile1];
     for tile in [active_tile0, active_tile1].into_iter().flatten() {
         tile.count_power_on("rdp.tile_unset");
     }
@@ -426,6 +426,7 @@ pub(crate) fn prepare_texrect_strip<S: crate::TmemByteSource + Sync>(
             y_min,
             y_max,
             drawn_pixels,
+            sampling,
             rank_one,
             prepared_sampler,
             prepared_sampler1,
@@ -495,10 +496,8 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
         }
         None => (None, CombinerTileUsage::Tile0Only, None),
     };
-    let TexrectTileBindings {
-        tile0: active_tile0,
-        tile1: active_tile1,
-    } = draw.active_tiles(tiles, tile_usage, other_mode, shading)?;
+    let (active, sampling) = draw.active_tiles(tiles, tile_usage, other_mode, shading)?;
+    let [active_tile0, active_tile1] = [active.tile0, active.tile1];
     for tile in [active_tile0, active_tile1].into_iter().flatten() {
         tile.count_power_on("rdp.tile_unset");
     }
@@ -736,6 +735,7 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
                         clipped,
                         draw,
                         bytes_per_pixel,
+                        sampling,
                         rank_one,
                         prepared_sampler,
                         prepared_sampler1,
@@ -775,6 +775,7 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
                         clipped,
                         draw,
                         bytes_per_pixel,
+                        sampling,
                         rank_one,
                         prepared_sampler,
                         prepared_sampler1,
@@ -803,6 +804,7 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
             clipped,
             draw,
             bytes_per_pixel,
+            sampling,
             rank_one,
             prepared_sampler,
             prepared_sampler1,
@@ -853,6 +855,53 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
     Ok(crate::targets::PrimitiveClip::Visible(completed))
 }
 
+type BoundSampler<'a, S> = (crate::tmem::BoundPreparedTextureSampler<'a, S>, TmemFirstRowParity);
+
+impl TexrectSampling {
+    #[inline]
+    pub(in crate::targets) fn sample_pair<S: crate::TmemByteSource + ?Sized>(
+        self,
+        draw: TexrectDraw,
+        column: u32,
+        row: u32,
+        [base, next]: [Option<&mut BoundSampler<'_, S>>; 2],
+        copy_index8: bool,
+        convert: [Option<crate::state::CombinerConstantRegisters>; 2],
+    ) -> Result<([u8; 4], [u8; 4]), TexrectExecutionError> {
+        let st = draw.coordinates_at(column, row);
+        let coordinates = PointSampleCoordinates::new(
+            TextureCoordinateS10_5::from_raw(st.0),
+            TextureCoordinateS10_5::from_raw(st.1),
+        );
+        let sample = |binding: Option<&mut BoundSampler<'_, S>>, index: usize| {
+            let Some((sampler, parity)) = binding else {
+                return Ok([0; 4]);
+            };
+            let request = PointSampleRequest::new(coordinates, *parity);
+            let texel = if copy_index8 {
+                sampler.sample_copy_index8(request)
+            } else {
+                sampler.sample(request)
+            }
+            .map_err(|source| TexrectExecutionError::Sample { column, row, source })?;
+            Ok::<_, TexrectExecutionError>(match convert[index] {
+                Some(registers) => registers.convert_texel(texel),
+                None => texel,
+            })
+        };
+        if let Self::VariableDetail { lod, usage } = self {
+            if draw.lod_offsets_at(lod, column, row, st)[0] == 1 {
+                let texel = sample(next, 1)?;
+                return Ok((texel, texel));
+            }
+            if !usage.needs_tile1() {
+                return Ok((sample(base, 0)?, [0; 4]));
+            }
+        }
+        Ok((sample(base, 0)?, sample(next, 1)?))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
     band_bytes: &mut [u8],
@@ -866,6 +915,7 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
     clipped: super::geometry::ClippedTexrectExtent,
     draw: TexrectDraw,
     bytes_per_pixel: usize,
+    sampling: TexrectSampling,
     rank_one: Option<RankOneCi4Rgba16>,
     prepared_sampler: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
     prepared_sampler1: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
@@ -882,8 +932,7 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
         prepared_sampler.map(|(sampler, parity)| (sampler.bind(tmem), parity));
     let mut bound_sampler1 =
         prepared_sampler1.map(|(sampler, parity)| (sampler.bind(tmem), parity));
-    let samples_any_tile =
-        rank_one.is_some() || bound_sampler.is_some() || bound_sampler1.is_some();
+    let samples_any_tile = bound_sampler.is_some() || bound_sampler1.is_some();
     // Each band starts at an arbitrary physical row. Align it to the
     // clipped field without rebasing the texture's T ramp or the byte slice.
     debug_assert!(matches!(clipped.row_step, 1 | 2));
@@ -896,46 +945,18 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
             .map(|cov| &mut cov[band_row_idx * row_pixels..(band_row_idx + 1) * row_pixels]);
         let screen_y = draw.top() + row;
         for column in clipped.first_column..clipped.column_limit {
-            let (sampled_rgba, sampled_rgba1) = if samples_any_tile {
+            let (sampled_rgba, sampled_rgba1) = if let Some(specialized) = rank_one {
                 let (s, t) = draw.coordinates_at(column, row);
-                let coordinates = PointSampleCoordinates::new(
-                    TextureCoordinateS10_5::from_raw(s),
-                    TextureCoordinateS10_5::from_raw(t),
-                );
-                let sampled_rgba = match (rank_one, bound_sampler.as_mut()) {
-                    (Some(specialized), _) => specialized.sample(tmem, s, t),
-                    (None, Some((sampler, parity))) if copy_index8 => sampler
-                        .sample_copy_index8(PointSampleRequest::new(coordinates, *parity))
-                        .map_err(|source| TexrectExecutionError::Sample {
-                            column,
-                            row,
-                            source,
-                        })?,
-                    (None, Some((sampler, parity))) => sampler
-                        .sample(PointSampleRequest::new(coordinates, *parity))
-                        .map_err(|source| TexrectExecutionError::Sample {
-                            column,
-                            row,
-                            source,
-                        })?,
-                    (None, None) => [0; 4],
-                };
-                let sampled_rgba1 = match bound_sampler1.as_mut() {
-                    Some((sampler1, parity1)) => sampler1
-                        .sample(PointSampleRequest::new(coordinates, *parity1))
-                        .map_err(|source| TexrectExecutionError::Sample {
-                            column,
-                            row,
-                            source,
-                        })?,
-                    None => [0; 4],
-                };
-                let [convert0, convert1] =
-                    texel_convert.map(|registers| move |texel| match registers {
-                        Some(registers) => registers.convert_texel(texel),
-                        None => texel,
-                    });
-                (convert0(sampled_rgba), convert1(sampled_rgba1))
+                (specialized.sample(tmem, s, t), [0; 4])
+            } else if samples_any_tile {
+                sampling.sample_pair(
+                    draw,
+                    column,
+                    row,
+                    [bound_sampler.as_mut(), bound_sampler1.as_mut()],
+                    copy_index8,
+                    texel_convert,
+                )?
             } else {
                 ([0; 4], [0; 4])
             };

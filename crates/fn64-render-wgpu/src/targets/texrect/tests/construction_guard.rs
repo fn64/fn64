@@ -61,6 +61,53 @@ fn flipped_axes_advance_s_by_row_and_t_by_column() {
     assert_eq!(flipped.coordinates_at(0, 1), (32, 0));
 }
 
+#[test]
+fn texrect_lod_tracks_fractional_detail_steps_across_wrap_and_origin_offsets() {
+    let mode = OtherMode::from_wire((1 << 16) | (2 << 17), 0);
+    let shading = TexrectShading::new(
+        CombineParams::from_wire(0, 0),
+        Color4::from_wire(0),
+        PrimColor::from_wire(0, 0),
+    );
+    let viewport = RectViewportPixels { left: 0, top: 0, right: 32, bottom: 32 };
+    for flip in [false, true] {
+        for step in [1023, 1000, -1025, -1055] {
+            let start = if step < 0 { -32720 } else { 32720 };
+            let draw = TexrectDraw::try_from_planned_wire(
+                viewport, start, 0, step, 0, false, flip, 1, 1,
+            )
+            .unwrap();
+            let (_, sampling) = draw
+                .active_tiles(
+                    TexrectTileBindings::default(),
+                    CombinerTileUsage::BothTiles,
+                    mode,
+                    shading,
+                )
+                .unwrap();
+            let TexrectSampling::VariableDetail { lod, .. } = sampling else {
+                panic!("step {step} crosses the detail threshold");
+            };
+            for i in 0..32 {
+                let (x, y) = if flip { (0, i) } else { (i, 0) };
+                let phase = (i + 1) % 32;
+                let next = match step {
+                    1023 => phase != 0,
+                    1000 => phase % 4 == 3,
+                    -1025 => phase == 0,
+                    -1055 => phase != 31,
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    draw.lod_offsets_at(lod, x, y, draw.coordinates_at(x, y)),
+                    [usize::from(next), 1],
+                    "step={step} flip={flip} phase={phase}",
+                );
+            }
+        }
+    }
+}
+
 /// Kills the `viewport.left < 0` half of the `NegativeViewportOrigin`
 /// guard. `left` alone is negative; every other field stays admitted,
 /// so the `EmptyViewport` guard below it does **not** also fire and

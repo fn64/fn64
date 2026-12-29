@@ -264,39 +264,14 @@ impl CpuRdpRasterBackend {
             for src_col in clipped.first_column()..clipped.column_limit() {
                 let dst_x = draw.left() + src_col;
                 let (tex0, tex1) = if bound0.is_some() || bound1.is_some() {
-                    let (s_raw, t_raw) = draw.coordinates_at(src_col, src_row);
-                    let coords = PointSampleCoordinates::new(
-                        TextureCoordinateS10_5::from_raw(s_raw),
-                        TextureCoordinateS10_5::from_raw(t_raw),
-                    );
-                    let tex0 = match &mut bound0 {
-                        Some((b0, p0)) if copy_index8 => b0
-                            .sample_copy_index8(PointSampleRequest::new(coords, *p0))
-                            .map_err(|source| TexrectExecutionError::Sample {
-                                column: src_col,
-                                row: src_row,
-                                source,
-                            })?,
-                        Some((b0, p0)) => b0
-                            .sample(PointSampleRequest::new(coords, *p0))
-                            .map_err(|source| TexrectExecutionError::Sample {
-                                column: src_col,
-                                row: src_row,
-                                source,
-                            })?,
-                        None => [0u8; 4],
-                    };
-                    let tex1 = match &mut bound1 {
-                        Some((b1, p1)) => b1
-                            .sample(PointSampleRequest::new(coords, *p1))
-                            .map_err(|source| TexrectExecutionError::Sample {
-                                column: src_col,
-                                row: src_row,
-                                source,
-                            })?,
-                        None => [0u8; 4],
-                    };
-                    (tex0, tex1)
+                    op.sampling.sample_pair(
+                        draw,
+                        src_col,
+                        src_row,
+                        [bound0.as_mut(), bound1.as_mut()],
+                        copy_index8,
+                        [None; 2],
+                    )?
                 } else {
                     ([0u8; 4], [0u8; 4])
                 };

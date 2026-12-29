@@ -491,29 +491,70 @@ pub(crate) fn compute_lod(
 /// Rectangles carry the primitive tile but no max-level field (see the
 /// reference decoder's G_TEXRECT in gbi/stream.rs). At level zero the
 /// only possible offsets are 0 and 1, even with detail enabled.
-pub(crate) fn texrect_tile_offsets(
-    other_mode: OtherMode,
-    ds: i32,
-    dt: i32,
-    prim_lod: PrimLod,
-) -> Result<[usize; 2], TexrectExecutionError> {
-    let mode = TextureLodMode::from_other_mode(other_mode);
-    if mode.detail == TextureDetail::SharpenAndDetail {
-        return Err(TexrectExecutionError::ReservedTextureDetail);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TexrectLod {
+    mode: TextureLodMode,
+    min_lod: MinLod,
+}
+
+impl TexrectLod {
+    pub(crate) fn try_new(
+        other_mode: OtherMode,
+        prim_lod: PrimLod,
+    ) -> Result<Self, TexrectExecutionError> {
+        let mode = TextureLodMode::from_other_mode(other_mode);
+        if mode.detail == TextureDetail::SharpenAndDetail {
+            return Err(TexrectExecutionError::ReservedTextureDetail);
+        }
+        Ok(Self {
+            mode,
+            min_lod: MinLod::from_prim_lod(prim_lod),
+        })
     }
-    let selection = compute_lod(
-        TileIndex::try_new(0).unwrap(),
-        MaxLevel(0),
-        MinLod::from_prim_lod(prim_lod),
-        LodTexelCoordinates {
-            st: [0, 0],
-            st_dx: [ds, 0],
-            st_dy: [0, dt],
-            overflow: PerspectiveOverflow::InRange,
-        },
-        mode,
-    );
-    Ok([selection.tile0.array_index(), selection.tile1.array_index()])
+
+    /// Adjacent floors of an affine ramp differ by either floor(step)
+    /// or ceil(step). A fixed sampler must cover every combination.
+    pub(crate) fn invariant_offsets(
+        self,
+        ds: i32,
+        dt: i32,
+        s_div: i32,
+        t_div: i32,
+    ) -> Option<[usize; 2]> {
+        let steps = |delta: i32, div: i32| {
+            let low = delta.div_euclid(div);
+            [low, low + i32::from(delta.rem_euclid(div) != 0)]
+        };
+        let [s0, s1] = steps(ds, s_div);
+        let [t0, t1] = steps(dt, t_div);
+        let pair = self.offsets(s0, t0);
+        if self.mode.detail.detail()
+            && ((s1 != s0 && self.offsets(s1, t0) != pair)
+                || (t1 != t0 && self.offsets(s0, t1) != pair)
+                || (s1 != s0 && t1 != t0 && self.offsets(s1, t1) != pair))
+        {
+            return None;
+        }
+        Some(pair)
+    }
+
+    pub(crate) fn offsets(self, ds: i32, dt: i32) -> [usize; 2] {
+        // Translating the current pixel to zero and transposing the axes
+        // leave compute_lod's maximum signed magnitude unchanged.
+        let selection = compute_lod(
+            TileIndex::try_new(0).unwrap(),
+            MaxLevel(0),
+            self.min_lod,
+            LodTexelCoordinates {
+                st: [0, 0],
+                st_dx: [ds, 0],
+                st_dy: [0, dt],
+                overflow: PerspectiveOverflow::InRange,
+            },
+            self.mode,
+        );
+        [selection.tile0.array_index(), selection.tile1.array_index()]
+    }
 }
 
 /// The LOD stage for one admitted raw triangle: every per-triangle input

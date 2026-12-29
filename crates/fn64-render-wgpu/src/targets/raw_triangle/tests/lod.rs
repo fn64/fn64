@@ -35,12 +35,11 @@ fn selection(tile0: u8, tile1: u8, fraction: i16) -> LodSelection {
 #[test]
 fn texrect_lod_pair_uses_zero_max_level_and_signed_s10_5_steps() {
     let select = |detail: u32, ds, dt, prim| {
-        texrect_tile_offsets(
+        TexrectLod::try_new(
             OtherMode::from_wire((1 << 16) | (detail << 17), 0),
-            ds,
-            dt,
             PrimLod::from_wire(prim),
         )
+        .map(|lod| lod.offsets(ds, dt))
     };
     for prim in [0, 0x1f80, 0x1fff] {
         for (ds, dt) in [(0, 0), (31, -32), (32, 0), (0, -33), (512, 128)] {

@@ -977,6 +977,49 @@ fn gpu_rdp_raster_backend_matches_cpu_oracle_bit_exact_fill_and_texrect() {
 
 #[cfg(feature = "host-gpu-tests")]
 #[test]
+fn gpu_texrect_lod_requires_an_invariant_detail_pair() {
+    let (device, queue) = request_host_gpu_device();
+    let mut gpu = super::gpu::GpuRdpRasterBackend::new(device, queue);
+    let key = test_key(32, 1, ColorTargetFormat::Rgba16);
+    let (tmem, tile) = make_rgba16_tmem_snapshot(32, 1, 1);
+    let draw = TexrectDraw::try_from_viewport_and_texcoords(
+        RectViewportPixels { left: 0, top: 0, right: 32, bottom: 1 },
+        [0.0, 0.0],
+        [32.0, 1.0],
+    ).unwrap();
+    // Equal descriptors isolate the LOD guard from the single-sampler guard.
+    for (ds, dt, invariant) in [(1023, 0, false), (1000, 0, false), (1000, 1024, true)] {
+        let op = RdpTexRectOp::try_new(
+            OtherMode::from_wire((1 << 16) | (2 << 17) | 0xf0, 2 << 8),
+            draw.with_wire_gradients(ds, dt, false),
+            crate::targets::TexrectTileBindings::new(Some(tile), Some(tile)),
+            tmem.clone(),
+            TextureLutMode::Disabled,
+            TexrectShading::new(
+                combine_tex0_x_prim_one_cycle(),
+                Color4::from_wire(0),
+                PrimColor::from_wire(0, u32::MAX),
+            ),
+            TexrectBlendRegisters::default(),
+            Some(full_scissor(32, 1)),
+        ).unwrap();
+        let batch = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::TexRect(op)]).unwrap();
+        let mut surface = gpu.create_surface(key, SurfaceSeed::ZeroedFullCoverage).unwrap();
+        let result = gpu.submit_batch(&mut surface, RdpBatchDepthAttachment::None, &batch);
+        if invariant {
+            let fence = result.unwrap().color_fence();
+            gpu.readback_surface(&surface, fence).unwrap();
+        } else {
+            assert!(matches!(
+                result,
+                Err(RdpRasterError::GpuUnsupported(reason)) if reason.contains("per-pixel detail LOD")
+            ));
+        }
+    }
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
 fn reversed_clamp_filtered_triangle_mirrors_the_endpoint_on_gpu() {
     let (device, queue) = request_host_gpu_device();
     let mut gpu = super::gpu::GpuRdpRasterBackend::new(device, queue);

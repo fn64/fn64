@@ -35,7 +35,7 @@ use crate::targets::fragment::{
     TexrectTileBinding, TexrectTileBindings,
 };
 use crate::targets::raw_triangle::DepthCell;
-use crate::targets::texrect::TexrectDraw;
+use crate::targets::texrect::{TexrectDraw, TexrectSampling};
 use crate::targets::{
     ColorCoverageState, ColorTargetExtent, ColorTargetKey, RdpScissorRect, TargetError,
 };
@@ -748,6 +748,7 @@ impl RdpFillRectOp {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RdpTexRectOp {
     draw: TexrectDraw,
+    sampling: TexrectSampling,
     tile: Option<TexrectTileBinding>,
     tile1: Option<TexrectTileBinding>,
     tmem: TmemSnapshot,
@@ -785,7 +786,7 @@ impl RdpTexRectOp {
             Some(cycles) => shading.tile_usage(cycles),
             None => CombinerTileUsage::Tile0Only,
         };
-        let active = draw.active_tiles(tiles, tile_usage, other_mode, shading)?;
+        let (active, sampling) = draw.active_tiles(tiles, tile_usage, other_mode, shading)?;
         let blend_state = blend_registers.mode_state(other_mode);
         require_blendable_mode_for(
             blend_state,
@@ -802,6 +803,7 @@ impl RdpTexRectOp {
         };
         Ok(Self {
             draw,
+            sampling,
             tile: active.tile0,
             tile1: active.tile1,
             tmem,

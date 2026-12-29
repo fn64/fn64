@@ -1368,31 +1368,48 @@ impl Texture {
 
     /// G_TEXRECT has no maximum mip field. At level zero the pair is
     /// always distant (paraLLEl-RDP texture.h, compute_lod_2cycle).
-    /// The signed near-absolute test includes -1 and excludes +1.
     pub(crate) fn texrect_lod_selection(
         &self,
-        derivatives: TextureDerivatives,
-        other_mode: OtherMode,
-        min_level: u8,
+        request: TextureSampleRequest,
+        st_dx: (f32, f32),
+        st_dy: (f32, f32),
     ) -> TextureLodSelection {
         let snapshot = self.lod.as_deref().expect("G_TL_LOD rectangle needs a tile snapshot");
-        let mut selection = Self::lod_selection(snapshot, derivatives, other_mode, min_level);
+        let TextureSampleRequest { s, t, derivatives, other_mode, min_level, .. } = request;
+        let base = snapshot.primitive_tile;
         // An explicitly constructed high-level snapshot can carry a mip chain.
-        if snapshot.max_level != 0 {
+        if snapshot.max_level != 0 || other_mode.texture_detail() != 2 {
+            let mut selection = Self::lod_selection(snapshot, derivatives, other_mode, min_level);
+            if snapshot.max_level == 0 {
+                selection.tile0 = base;
+                selection.tile1 = base;
+            }
             return selection;
         }
-        let base = snapshot.primitive_tile;
-        let next = base.wrapping_add(1) & 7;
-        let magnify = [derivatives.dsdx, derivatives.dtdx, derivatives.dsdy, derivatives.dtdy]
-            .into_iter()
-            .all(|step| (-1.0..1.0).contains(&step));
-        (selection.tile0, selection.tile1) = match other_mode.texture_detail() {
-            0 | 1 => (base, base),
-            2 if magnify => (base, next),
-            2 => (next, next),
-            _ => unreachable!("reserved texture detail"),
+
+        let distance = |current, neighbor| {
+            let a = TextureCoordinateS10_5::from_texels_bounded(current).0;
+            let b = TextureCoordinateS10_5::from_texels_bounded(neighbor).0;
+            let delta = i32::from(b.wrapping_sub(a));
+            delta ^ (delta >> 31)
         };
-        selection
+        let max_d = distance(s, st_dx.0)
+            .max(distance(t, st_dx.1))
+            .max(distance(s, st_dy.0))
+            .max(distance(t, st_dy.1));
+        let next = base.wrapping_add(1) & 7;
+        let fraction = if max_d < 32 {
+            max_d.max(i32::from(min_level & 31)) << 3
+        } else if max_d >= 0x4000 {
+            255
+        } else {
+            ((max_d << 3) >> (max_d >> 5).ilog2()) & 255
+        };
+        TextureLodSelection {
+            tile0: if max_d < 32 { base } else { next },
+            tile1: next,
+            fraction: fraction as f32 / 256.0,
+        }
     }
 
     pub(crate) fn sample_rdp_pair(

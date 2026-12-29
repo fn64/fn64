@@ -383,8 +383,8 @@ impl ConstantRegisterReads {
 ///
 /// `docs/rt64/RT64-LANE-DIVERGENCES.md` D4/D30: `Texel1` and `Texel1Alpha`
 /// (plus `AlphaInput::Texel1`) are admitted on `TextureRectangle` and textured
-/// `RawTriangle`. Under `G_TL_LOD`, rectangles select a pair once from
-/// the affine steps and triangles select per pixel. Non-LOD draws sample
+/// `RawTriangle`. Under `G_TL_LOD`, detail rectangles and triangles can
+/// select a different pair at each pixel. Non-LOD draws sample
 /// `tile1 = (tile_index + 1) & 7` when
 /// referenced (binding the power-on all-zero tile, with a `NeverWritten`
 /// diag, if `tile1` has no `SetTile`/`SetTileSize`). An untextured

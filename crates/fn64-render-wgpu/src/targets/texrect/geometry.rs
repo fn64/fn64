@@ -1,4 +1,5 @@
 use super::*;
+use crate::targets::raw_triangle::lod::TexrectLod;
 use crate::CycleType;
 
 /// The already-decoded S10.5 texture-coordinate endpoints and pixel extent
@@ -25,6 +26,16 @@ pub struct TexrectDraw {
     /// up past the pixel center; always `0` in `Copy` and whole-pixel draws).
     pub(super) origin_offset_x: u32,
     pub(super) origin_offset_y: u32,
+}
+
+/// With maximum level zero only detail can vary, and only TEXEL0 moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::targets) enum TexrectSampling {
+    Fixed,
+    VariableDetail {
+        lod: TexrectLod,
+        usage: CombinerTileUsage,
+    },
 }
 
 impl TexrectDraw {
@@ -232,35 +243,54 @@ impl TexrectDraw {
         }
     }
 
+    pub(super) fn lod_offsets_at(
+        self,
+        lod: TexrectLod,
+        column: u32,
+        row: u32,
+        (s, t): (i16, i16),
+    ) -> [usize; 2] {
+        let dx = self.coordinates_at(column + 1, row);
+        let dy = self.coordinates_at(column, row + 1);
+        let (next_s, next_t) = if self.flipped_axes {
+            (dy.0, dx.1)
+        } else {
+            (dx.0, dy.1)
+        };
+        // Recover signed steps across the modular S10.5 register boundary.
+        lod.offsets(
+            i32::from(next_s.wrapping_sub(s)),
+            i32::from(next_t.wrapping_sub(t)),
+        )
+    }
+
     pub(in crate::targets) fn active_tiles(
         self,
         tiles: TexrectTileBindings,
         usage: CombinerTileUsage,
         mode: OtherMode,
         shading: TexrectShading,
-    ) -> Result<TexrectTileBindings, TexrectExecutionError> {
-        let [first, second] = if mode.texture_lod()
+    ) -> Result<(TexrectTileBindings, TexrectSampling), TexrectExecutionError> {
+        let (offsets, sampling) = if mode.texture_lod()
             && mode.cycle_type() != CycleType::Copy
             && usage.needs_any()
         {
-            // Use the unwrapped S10.5 steps. Flipping permutes the axes,
-            // leaving the maximum of the two derivatives unchanged.
+            let lod = TexrectLod::try_new(mode, shading.prim_lod())?;
             let (_, _, ds, dt, s_div, t_div, _) = self.gpu_step_params();
-            crate::targets::raw_triangle::lod::texrect_tile_offsets(
-                mode,
-                ds.div_euclid(s_div),
-                dt.div_euclid(t_div),
-                shading.prim_lod(),
-            )?
+            match lod.invariant_offsets(ds, dt, s_div, t_div) {
+                Some(pair) => (pair, TexrectSampling::Fixed),
+                None => ([0, 1], TexrectSampling::VariableDetail { lod, usage }),
+            }
         } else {
-            [0, 1]
+            ([0, 1], TexrectSampling::Fixed)
         };
         let candidates = [tiles.tile0, tiles.tile1];
         let bind = |slot: usize| candidates[slot].unwrap_or_else(TexrectTileBinding::power_on);
-        Ok(TexrectTileBindings::new(
-            usage.needs_tile0().then(|| bind(first)),
-            usage.needs_tile1().then(|| bind(second)),
-        ))
+        let active = TexrectTileBindings::new(
+            usage.needs_tile0().then(|| bind(offsets[0])),
+            (usage.needs_tile1() || sampling != TexrectSampling::Fixed).then(|| bind(offsets[1])),
+        );
+        Ok((active, sampling))
     }
 
     /// Integer stepping parameters `(s_start, t_start, s_delta, t_delta, s_div, t_div, flipped_axes)`

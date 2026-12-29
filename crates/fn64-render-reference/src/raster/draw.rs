@@ -498,22 +498,22 @@ impl Framebuffer {
                 ..TextureDerivatives::default()
             }
         };
-        let selection = rect.other_mode.texture_lod().then(|| {
-            texture0.texrect_lod_selection(derivatives, rect.other_mode, rect.combiner.min_lod_level)
-        });
+        let coordinates_at = |x: i32, y: i32| {
+            let dx = x as f32 - origin_x;
+            let dy = y as f32 - origin_y;
+            if rect.flip {
+                (rect.s + dy * ds, rect.t + dx * dt)
+            } else {
+                (rect.s + dx * ds, rect.t + dy * dt)
+            }
+        };
         let require_texel1 = rect.combiner.mode.uses_texel1(cycle_type);
         for y in min_y..=max_y {
             if !scissor.line_enabled(y) {
                 continue;
             }
             for x in min_x..=max_x {
-                let dx = x as f32 - origin_x;
-                let dy = y as f32 - origin_y;
-                let (s, t) = if rect.flip {
-                    (rect.s + dy * ds, rect.t + dx * dt)
-                } else {
-                    (rect.s + dx * ds, rect.t + dy * dt)
-                };
+                let (s, t) = coordinates_at(x, y);
                 let request = TextureSampleRequest {
                     s,
                     t,
@@ -523,9 +523,15 @@ impl Framebuffer {
                     min_level: rect.combiner.min_lod_level,
                     require_texel1,
                 };
-                let (texel0, texel1, lod_fraction) = match selection {
-                    Some(pair) => texture0.sample_selected_pair(request, pair),
-                    None => texture0.sample_rdp_pair(rect.texture1.as_ref(), request),
+                let (texel0, texel1, lod_fraction) = if rect.other_mode.texture_lod() {
+                    let pair = texture0.texrect_lod_selection(
+                        request,
+                        coordinates_at(x + 1, y),
+                        coordinates_at(x, y + 1),
+                    );
+                    texture0.sample_selected_pair(request, pair)
+                } else {
+                    texture0.sample_rdp_pair(rect.texture1.as_ref(), request)
                 };
                 // Rectangle commands carry no shade attributes. Validation
                 // rejects programs selecting SHADE, so zero is an inert and

@@ -360,11 +360,14 @@ With `G_TL_LOD`, the command supplies a base tile and no maximum mip field
 (MIT paraLLEl-RDP `388d70f5`, `texture.h` `compute_lod_2cycle`) therefore
 uses maximum level zero. Clamp and sharpen select the base for both inputs.
 Detail selects the base and its wrapped successor during magnification,
-and the successor twice otherwise. The affine S10.5 steps determine that
-pair once per draw, before filtering by combiner usage. Copy always uses
-the base. An undefined selected tile reads power-on state and counts
-`rdp.tile_unset`. GPU compute can use one sampler for coincident LOD tiles
-or a single referenced tile. Distinct pairs use the CPU executor.
+and the successor twice otherwise. A fractional step can straddle the
+magnification threshold. For example, `dsdx = 1023` advances by 31 S10.5
+units once and 32 units 31 times in each 32-pixel period. The CPU compares
+each pixel's quantized coordinates with its horizontal and vertical
+neighbors whenever those steps can select different pairs. GPU compute
+requires an invariant selection and a single sampler. Copy always uses the
+base. An undefined selected tile reads power-on state and counts
+`rdp.tile_unset`.
 
 `TexrectDraw` retains exact `i32` S10.5 endpoints (covering
 half-open `1024.0` = `32768` endpoints and multi-wrap positive/negative spans),

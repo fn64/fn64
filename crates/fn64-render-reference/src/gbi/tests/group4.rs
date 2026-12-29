@@ -2261,3 +2261,26 @@ fn filtered_tmem_requires_every_contributing_corner() {
         }
     }
 }
+
+#[test]
+fn texrect_lod_detail_fraction_follows_the_quantized_neighbor() {
+    let texture = checker_2x2(true).with_lod_snapshot(std::array::from_fn(|_| None), 7, 0);
+    let step = 1023.0 / 1024.0;
+    let at = |s| {
+        texture.texrect_lod_selection(
+            TextureSampleRequest {
+                s,
+                t: 0.0,
+                derivatives: TextureDerivatives { dsdx: step, ..TextureDerivatives::default() },
+                other_mode: OtherMode::from_raw((1 << 16) | (2 << 17), 0, 0),
+                convert: ConvertState::default(),
+                min_level: 0,
+                require_texel1: true,
+            },
+            (s + step, 0.0),
+            (s, 0.0),
+        )
+    };
+    assert_eq!(at(0.0), TextureLodSelection { tile0: 7, tile1: 0, fraction: 31.0 / 32.0 });
+    assert_eq!(at(step), TextureLodSelection { tile0: 0, tile1: 0, fraction: 0.0 });
+}

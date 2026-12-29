@@ -618,6 +618,11 @@ impl GpuRdpRasterBackend {
                 "TextureRectangle requires field scissoring".into(),
             ));
         }
+        if op.sampling != super::TexrectSampling::Fixed {
+            return Err(RdpRasterError::GpuUnsupported(
+                "TextureRectangle requires per-pixel detail LOD on the CPU".into(),
+            ));
+        }
         // The compute shader can feed both combiner inputs from one
         // sampler when LOD selects the same tile, or only TEXEL1 is read.
         let tile0 = match (op.tile(), op.tile1()) {

@@ -936,7 +936,7 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
         ("UnsupportedBlendFramebufferAlpha", "requires a blend program reading framebuffer alpha"),
         ("BlendEnabledNotDerivable", "requires an other-mode whose blend enable is ambiguous"),
         ("UnsupportedIntensityCopy", "raw triangles do not use the rectangle copy path"),
-        ("ReservedTextureConvert", "requires a rectangle sampling a YUV tile"),
+        ("ReservedTextureConvert", "requires a rectangle with a reserved texture-convert mode"),
         ("ReservedTextureDetail", "texture-only"),
         ("UnboundLodTile", "texture-only: requires a LOD tile"),
         ("ScissoredAway", "this fixture stages no scissor, so the target bounds apply"),
@@ -4380,6 +4380,59 @@ fn cross_backend_differential_texrect_texel1_and_texel1_alpha() {
             let tile_word = words.len() - 3;
             words[tile_word] &= !(7 << 24);
             assert_eq!(run_both("lod-wrapped-base", &words, &blobs), detail);
+        }
+    }
+
+    // Detail LOD across a full S5.10 remainder period. Solid clamped
+    // tiles make every color change a tile change, including tile 7 -> 0.
+    let red = 0xf801_u16.to_be_bytes().repeat(4);
+    let green = 0x07c1_u16.to_be_bytes().repeat(4);
+    for (flip, ds, dt, period, successor) in [
+        (false, 1023, 0, 32, 31),
+        (false, 1000, 0, 4, 1),
+        (true, 1000, 0, 4, 1),
+        (false, 0, 1008, 2, 1),
+        (false, -1025, 0, 32, 1),
+        (true, 0, -1040, 2, 1),
+    ] {
+        let mut words = Vec::new();
+        words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+        words.extend([0x2f30_0000, 0]);
+        words.extend(set_color_image_words(CBUF_ADDR, W));
+        words.extend(set_fill_color_words(0x0001_0001));
+        words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+        for (tile, word, addr) in [(7, 0, TEX0_ADDR), (0, 1, TEX1_ADDR)] {
+            words.extend(set_texture_image_words(0, 2, 4, addr));
+            words.extend(set_tile_words(0, 2, 1, word, tile, 0, 2, 0, 0, 2, 0, 0));
+            words.extend(load_sync_words());
+            words.extend(load_tile_words(tile, 0, 0, 3 * 4, 0));
+        }
+        let rgb = [15, 15, 16, 1];
+        let alpha = [7, 7, 7, 1];
+        words.extend(pack_combine(rgb, alpha, rgb, alpha));
+        let [hi, lo] = set_other_modes_combined(0, 0, 0, 0x0f0a_4000);
+        words.extend([hi | (1 << 16) | (2 << 17), lo]);
+        words.extend(texrect_cmd(flip, 7, 0, 0, 32 * 4, 32 * 4, 0, 0, ds, dt));
+        let out = run_both(
+            "fractional-detail-lod",
+            &words,
+            &[(TEX0_ADDR, &red), (TEX1_ADDR, &green)],
+        );
+        for y in 0..32 {
+            for x in 0..32 {
+                let step = if flip ^ (dt != 0) { y } else { x };
+                let use_next = if ds < 0 || dt < 0 {
+                    step % period < successor
+                } else {
+                    step % period >= period - successor
+                };
+                let expected = if use_next { &green } else { &red };
+                let offset = (y * W as usize + x) * 2;
+                assert_eq!(
+                    &out[offset..offset + 2], &expected[..2],
+                    "({x},{y}) ds={ds} dt={dt} flip={flip}",
+                );
+            }
         }
     }
 

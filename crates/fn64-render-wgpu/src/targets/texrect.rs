@@ -63,8 +63,8 @@
 //! `Primitive`, `Environment`, `Zero` and `One`
 //! (`docs/rt64/RT64-WM2000-CYCLE-MODES.md` §§1-2). `Texel1` and `Texel1Alpha`
 //! use the adjacent tile on `G_TL_TILE` draws. With `G_TL_LOD` the
-//! rectangle's constant derivatives select the tile pair through the
-//! integer LOD stage in `raw_triangle::lod`, with maximum level zero.
+//! integer LOD stage in `raw_triangle::lod` selects the tile pair with
+//! maximum level zero. Detail can switch TEXEL0 between adjacent pixels.
 //! `PRIM_LOD_FRAC` remains a separate register input. Rectangle programs
 //! reading the computed `LOD_FRACTION` are still refused by name.
 //! `Combined` is admitted in exactly one place, a two-cycle program's
@@ -252,6 +252,7 @@ pub(crate) use execute::{
     PreparedRectDepthConfig, PreparedTexrectStrip,
 };
 pub(crate) use geometry::clip_texrect_extent_for_cycle;
+pub(super) use geometry::TexrectSampling;
 #[cfg(test)]
 pub(crate) use geometry::clip_texrect_pixel_bounds;
 pub(crate) use geometry::{clip_texrect_pixel_bounds_for_cycle, ClippedPixelBounds};

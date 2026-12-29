@@ -483,36 +483,29 @@ and the tile's format/size/TLUT codes, so the shape is measured at the abort.
   through its own tile descriptor, TLUT mode, filter, and clamp/mirror/mask.
 - **Disagreement.** D4's partial update (`e50789de`) misread
   `validate.rs:479-483` as saying a rectangle binds one tile. On the RDP and in
-  `fn64-render-reference`, a `G_TEXRECT` / `G_TEXRECTFLIP` naming `tile` binds
+  `fn64-render-reference`, a non-LOD `G_TEXRECT` / `G_TEXRECTFLIP` naming `tile` binds
   `tile1 = (tile + 1) & 7` as its second tile (`PlannedTriangle::neutral_tiles`
   in `crates/fn64-render-wgpu/src/production/plan.rs` already snapshots all
   eight tiles at the command's stream position).
 - **Which lane was right: REFERENCE.**
-- **Status: FIXED (non-LOD `G_TL_TILE` draws; `G_TL_LOD` trapped loudly).**
-  `TexrectShading` admits `ColorInput::Texel1`, `ColorInput::Texel1Alpha`, and
-  `AlphaInput::Texel1` on `TextureRectangle` (`texel1_available = true`) while
-  keeping `texel1_available = false` on single-tile `RawTriangle` and combined
-  `FillRectangle`. Whenever an evaluated combiner slice references `tile1`
-  (any `Texel1` / `Texel1Alpha` selector in `OneCycle` or `TwoCycle`, or a
-  cycle-1 `Texel0` / `Texel0Alpha` selector in `TwoCycle` under RT64's cycle-1
-  `TEXEL0`/`TEXEL1` swap, using the existing narrow selector-reference check
-  including A/B slots), `execute_texture_rectangle_owned` first traps loudly
-  with `TexrectExecutionError::UnsupportedLodTexel1` if `other_mode.texture_lod()`
-  (`G_TL_LOD`) is enabled (where hardware and `fn64-render-reference` select
-  tiles by LOD level rather than always binding `(tile_index + 1) & 7`), and
-  otherwise binds and samples `tile1 = (tile_index + 1) & 7` with its own
-  `PreparedTextureSampler` and `low_t`-derived `TmemFirstRowParity` (across
-  both single-threaded and `band_pool` parallel execution) into
-  `PreparedCombiner::combine_rgba8_pair`. Missing `SetTile`/`SetTileSize` on
-  `tile1` traps loudly with `TexrectUnboundTile` / `UnboundTile`, and an unused
-  `tile1` is never consulted. Pinned byte-for-byte against `ReferenceBackend`
-  by `rdp_harness::tests::cross_backend_differential_texrect_texel1_and_texel1_alpha`
-  (covering `OneCycle`, `TwoCycle` including observable `ColorInput::Texel1Alpha`,
-  `G_TEXRECTFLIP`, `Point`/`Bilinear`, odd `ult` parity on `tile1`,
-  `tile 7 -> tile 0` `CI4` + `G_TT_RGBA16` wraparound, `G_TL_LOD` refusal, and
-  unbound/invalid `tile1` negative controls).
-- **Explicit nonclaims:** Parity is bounded to non-LOD (`G_TL_TILE`) draws;
-  `G_TL_LOD` + `Texel1` traps loudly with `UnsupportedLodTexel1`. Neither
+- **Status: FIXED for rectangle tile selection.** With `G_TL_TILE`,
+  `TEXEL1` and `TEXEL1_ALPHA` use the wrapped successor of the primitive
+  tile. With `G_TL_LOD`, rectangles have maximum level zero (reference
+  `gbi/stream.rs`, `G_TEXRECT`). Clamp and sharpen reuse the base tile.
+  In detail mode, the second tile is the wrapped successor and the first
+  switches from base to successor outside magnification. Fractional steps
+  can change that decision between pixels. Both lanes compare adjacent
+  S10.5 coordinates using the signed magnitude rule in MIT paraLLEl-RDP
+  `texture.h` (`compute_lod_2cycle`, revision `388d70f5`).
+  Wgpu keeps each selected tile's sampler, palette and first-row parity.
+  An undefined selected tile reads power-on state and counts `rdp.tile_unset`.
+  GPU compute requires an invariant pair and a single sampler.
+  `rdp_harness::tests::cross_backend_differential_texrect_texel1_and_texel1_alpha`
+  compares resident bytes and guest copyback with the reference lane for
+  both cycles, flipped axes, point and bilinear filtering, odd row parity,
+  tile 7 to 0 wraparound and fractional detail LOD.
+- **Explicit nonclaims:** Rectangle `LOD_FRACTION` remains unsupported on
+  wgpu. Neither
   `fn64-render-wgpu` (MIT RT64 `rt64_color_combiner.h`) nor
   `fn64-render-reference` models the silicon horizontal next-pixel `TEXEL1`
   pipeline prefetch; both sample `tile1` at the current pixel's `(s, t)`. In
