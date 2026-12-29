@@ -7,7 +7,7 @@ use egui::{
 
 use super::focus::{FocusZone, FocusZoneId};
 use super::glyphs::{draw_footer_hint_bar, UiAction, UiActionHint};
-use super::model::{CouchCommand, GameSnapshot, StateSlot};
+use super::model::{CouchCommand, GameSnapshot, InputGlyphSet, StateSlot};
 use super::save_model::{
     AutoSaveCard, SaveManagerView, SaveStateBindings, SaveStates, SaveStatesAvailability,
     SlotCardState, ThumbnailImage, UndoBanner, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH,
@@ -506,17 +506,19 @@ pub(super) fn draw_active_save_summary(
 pub(super) fn draw_saves_tab(
     ui: &mut Ui,
     states: Option<&SaveStates<'_>>,
+    glyph_set: InputGlyphSet,
     state: &mut SaveCardsState,
     commands: &mut Vec<CouchCommand>,
 ) {
     let mut zone = FocusZone::new(FocusZoneId::SAVES);
-    draw_saves_tab_with_focus(ui, states, state, &mut zone, commands);
+    draw_saves_tab_with_focus(ui, states, glyph_set, state, &mut zone, commands);
 }
 
 #[allow(dead_code)]
 pub(super) fn draw_saves_tab_with_focus(
     ui: &mut Ui,
     states: Option<&SaveStates<'_>>,
+    glyph_set: InputGlyphSet,
     state: &mut SaveCardsState,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
@@ -530,7 +532,8 @@ pub(super) fn draw_saves_tab_with_focus(
         return;
     }
 
-    draw_now_preview(ui, states, state);
+    let show_keyboard_hotkeys = glyph_set == InputGlyphSet::KeyboardMouse;
+    draw_now_preview(ui, states, show_keyboard_hotkeys, state);
     if let Some(banner) = states.undo_banner {
         ui.add_space(8.0);
         draw_undo_banner(
@@ -574,6 +577,7 @@ pub(super) fn draw_saves_tab_with_focus(
             transition_busy,
             states.cards[index],
             states.bindings,
+            show_keyboard_hotkeys,
             &mut state.slot_textures[index],
             &mut state.texture_uploads,
             Some(zone),
@@ -643,6 +647,7 @@ pub(crate) fn draw_saves_manager(
     ui.add_space(4.0);
 
     // 2. Manual visual thumbnail slot cards (Slots 1–4).
+    let show_keyboard_hotkeys = view.glyph_set == InputGlyphSet::KeyboardMouse;
     for slot in StateSlot::ALL {
         let index = slot.index();
         let active = states.active == slot;
@@ -653,6 +658,7 @@ pub(crate) fn draw_saves_manager(
             transition_busy,
             states.cards[index],
             states.bindings,
+            show_keyboard_hotkeys,
             &mut state.slot_textures[index],
             &mut state.texture_uploads,
             Some(zone),
@@ -964,7 +970,12 @@ fn draw_unavailable_banner(ui: &mut Ui, reason: &str) {
     });
 }
 
-fn draw_now_preview(ui: &mut Ui, states: &SaveStates<'_>, state: &mut SaveCardsState) {
+fn draw_now_preview(
+    ui: &mut Ui,
+    states: &SaveStates<'_>,
+    show_keyboard_hotkeys: bool,
+    state: &mut SaveCardsState,
+) {
     let thumb_id = sync_texture(
         ui.ctx(),
         &mut state.live_texture,
@@ -1010,11 +1021,13 @@ fn draw_now_preview(ui: &mut Ui, states: &SaveStates<'_>, state: &mut SaveCardsS
                             .font(ui_regular(12.0))
                             .color(TEXT_MUTED),
                     );
-                    ui.label(
-                        RichText::new(format_bindings_summary(states.bindings))
-                            .font(mono_medium(11.0))
-                            .color(TEXT_MUTED),
-                    );
+                    if show_keyboard_hotkeys {
+                        ui.label(
+                            RichText::new(format_bindings_summary(states.bindings))
+                                .font(mono_medium(11.0))
+                                .color(TEXT_MUTED),
+                        );
+                    }
                     if let Some(note) = states.bindings.note {
                         ui.label(
                             RichText::new(note)
@@ -1123,6 +1136,7 @@ fn draw_slot_card(
     transition_busy: bool,
     card: SlotCardState<'_>,
     bindings: SaveStateBindings<'_>,
+    show_keyboard_hotkeys: bool,
     cached_tex: &mut Option<(u64, egui::TextureHandle)>,
     uploads: &mut u64,
     mut zone: Option<&mut FocusZone>,
@@ -1168,7 +1182,7 @@ fn draw_slot_card(
                     if pick.clicked() && !active {
                         commands.push(CouchCommand::SelectStateSlot(slot));
                     }
-                    if active {
+                    if active && show_keyboard_hotkeys {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let badge = format_bindings_badge(bindings);
                             ui.label(
@@ -1705,6 +1719,11 @@ mod tests {
             save_states: Some(SaveStates {
                 availability: SaveStatesAvailability::Available,
                 active: StateSlot::One,
+                bindings: SaveStateBindings {
+                    save_key: Some("F5"),
+                    load_key: Some("F9"),
+                    note: None,
+                },
                 cards: [SlotCardState::Empty; 4],
                 ..SaveStates::default()
             }),
@@ -1731,6 +1750,10 @@ mod tests {
         assert!(texts.iter().any(|(t, _)| t == "Capture"));
         assert!(!texts.iter().any(|(t, _)| t == "F12"));
         assert!(!texts.iter().any(|(t, _)| t == "Arrows"));
+        assert!(
+            !texts.iter().any(|(t, _)| t.contains("F5") || t.contains("F9")),
+            "gamepad glyph mode must omit F5/F9 keyboard hotkey hints on slot cards: {texts:?}"
+        );
 
         // Neither Load Auto-Save nor the toggle may emit commands during a match.
         let load_auto_pos = texts.iter().find(|(t, _)| t == "Load Auto-Save").unwrap().1;
@@ -1759,5 +1782,67 @@ mod tests {
         let cmds =
             run_manager(&ctx, click_input(toggle_pos, false), &snapshot, &mut cards_state).commands;
         assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn docked_saves_tab_hides_keyboard_hotkeys_in_gamepad_mode_and_shows_them_on_keyboard() {
+        let ctx = egui::Context::default();
+        super::super::theme::apply_couch_theme(&ctx);
+        let states = SaveStates {
+            availability: SaveStatesAvailability::Available,
+            active: StateSlot::One,
+            bindings: SaveStateBindings {
+                save_key: Some("F5"),
+                load_key: Some("F9"),
+                note: None,
+            },
+            cards: [SlotCardState::Empty; 4],
+            ..SaveStates::default()
+        };
+
+        let render_texts = |glyph_set: InputGlyphSet| -> Vec<String> {
+            let mut cards_state = SaveCardsState::default();
+            let mut commands = Vec::new();
+            let mut out = ctx.run_ui(base_input(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw_saves_tab(ui, Some(&states), glyph_set, &mut cards_state, &mut commands);
+                });
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                let mut stack = vec![&clipped.shape];
+                while let Some(shape) = stack.pop() {
+                    match shape {
+                        egui::epaint::Shape::Text(t) => texts.push(t.galley.text().to_owned()),
+                        egui::epaint::Shape::Vec(v) => stack.extend(v.iter()),
+                        _ => {}
+                    }
+                }
+            }
+            texts
+        };
+
+        let kb_texts = render_texts(InputGlyphSet::KeyboardMouse);
+        assert!(
+            kb_texts.iter().any(|t| t == "F5 / F9"),
+            "keyboard mode must show F5 / F9 badge: {kb_texts:?}"
+        );
+        assert!(
+            kb_texts.iter().any(|t| t == "F5 Save · F9 Load"),
+            "keyboard mode must show bindings summary: {kb_texts:?}"
+        );
+
+        for pad_set in [
+            InputGlyphSet::StandardAbxy,
+            InputGlyphSet::ShapeButtons,
+            InputGlyphSet::ClassicSixButton,
+        ] {
+            let pad_texts = render_texts(pad_set);
+            assert!(
+                !pad_texts.iter().any(|t| t.contains("F5") || t.contains("F9")),
+                "docked Saves tab in {pad_set:?} mode must omit F5/F9 hints: {pad_texts:?}"
+            );
+        }
     }
 }

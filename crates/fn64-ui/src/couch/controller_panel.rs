@@ -196,24 +196,35 @@ fn draw_device_header(
     let dot_color = if preview.connected { READY } else { TEXT_MUTED };
 
     card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
+        let avail_w = ui.available_width();
+        ui.set_width(avail_w);
+        ui.set_max_width(avail_w);
+        let badge_reserve = if snapshot.controls.is_some() { 76.0 } else { 0.0 };
+        let left_w = (avail_w - badge_reserve - 22.0).max(96.0);
         ui.horizontal(|ui| {
             status_dot(ui, dot_color);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.add(
-                    egui::Label::new(RichText::new(device_name).font(ui_semibold(13.5)).color(TEXT))
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(left_w);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(device_name).font(ui_semibold(13.5)).color(TEXT),
+                        )
                         .truncate(),
-                );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(subtitle)
-                            .font(ui_regular(11.5))
-                            .color(TEXT_MUTED),
-                    )
-                    .truncate(),
-                );
-            });
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(subtitle)
+                                .font(ui_regular(11.5))
+                                .color(TEXT_MUTED),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
 
             if let Some(controls) = snapshot.controls {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -226,9 +237,10 @@ fn draw_device_header(
                     };
                     let btn = egui::Button::new(
                         RichText::new("Per-Game")
-                            .font(if active { ui_semibold(11.5) } else { ui_medium(11.5) })
+                            .font(if active { ui_semibold(11.0) } else { ui_medium(11.0) })
                             .color(if active { TEXT } else { TEXT_SECONDARY }),
                     )
+                    .wrap_mode(egui::TextWrapMode::Extend)
                     .fill(fill)
                     .stroke(stroke)
                     .corner_radius(CornerRadius::same(7));
@@ -241,6 +253,14 @@ fn draw_device_header(
             }
         });
     });
+}
+
+fn preset_compact_label(preset: ControllerPreset) -> &'static str {
+    match preset {
+        ControllerPreset::ClassicSixButton => "Classic 6-Btn",
+        ControllerPreset::ModernDualStick => "Dual-Stick",
+        ControllerPreset::Keyboard => "Keyboard",
+    }
 }
 
 fn draw_preset_picker(
@@ -257,7 +277,7 @@ fn draw_preset_picker(
     draw_fullwidth_segmented(
         ui,
         active_preset,
-        &choices.map(|p| (p, p.label())),
+        &choices.map(|p| (p, preset_compact_label(p))),
         true,
         zone,
         |picked| commands.push(CouchCommand::SelectControllerPreset(picked)),
@@ -278,12 +298,15 @@ fn draw_fullwidth_segmented<T: Copy + PartialEq>(
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(3))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            let inner_w = ui.available_width();
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
             let gap = 4.0;
             let count = choices.len().max(1) as f32;
-            let cell_w = ((ui.available_width() - gap * (count - 1.0)) / count).max(52.0);
+            let cell_w = ((inner_w - gap * (count - 1.0)) / count).floor().max(52.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
+                ui.spacing_mut().button_padding = Vec2::new(4.0, 4.0);
                 for &(value, label) in choices {
                     let active = value == current;
                     let fill = if active { RAISED } else { Color32::TRANSPARENT };
@@ -301,14 +324,13 @@ fn draw_fullwidth_segmented<T: Copy + PartialEq>(
                     };
                     let btn = egui::Button::new(
                         RichText::new(label)
-                            .font(if active { ui_semibold(11.5) } else { ui_medium(11.5) })
+                            .font(if active { ui_semibold(11.0) } else { ui_medium(11.0) })
                             .color(text_color),
                     )
                     .fill(fill)
                     .stroke(stroke)
-                    .corner_radius(CornerRadius::same(7))
-                    .min_size(Vec2::new(cell_w, 28.0));
-                    let resp = ui.add_enabled(enabled, btn);
+                    .corner_radius(CornerRadius::same(7));
+                    let resp = ui.add_enabled(enabled, btn.min_size(Vec2::new(cell_w, 28.0)));
                     zone.register_enabled(resp.id, enabled);
                     if resp.clicked() && !active {
                         on_pick(value);
@@ -330,65 +352,72 @@ fn draw_stick_calibration_card(
     let preview = studio.pad_preview;
 
     card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
         let avail_w = ui.available_width();
-        let canvas_side = (avail_w * 0.44).clamp(112.0, 144.0);
+        ui.set_width(avail_w);
+        ui.set_max_width(avail_w);
+        let canvas_side = (avail_w * 0.37).clamp(96.0, 124.0);
+        let right_w = (avail_w - canvas_side - 12.0).max(110.0);
 
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             paint_octagonal_stick_canvas(ui, canvas_side, &preview, dz, studio.calibration);
 
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                ui.label(
-                    RichText::new(format!(
-                        "X:{:+04}  Y:{:+04}",
-                        preview.n64_stick_x, preview.n64_stick_y
-                    ))
-                    .font(mono_semibold(12.5))
-                    .color(TEXT),
-                );
-                let gate_caption = match studio.calibration {
-                    StickCalibrationUiState::Idle => {
-                        if studio.has_custom_calibration {
-                            "Gate: Custom Octagon · +/-80 max".to_owned()
-                        } else {
-                            "Gate: Octagonal · +/-80 max".to_owned()
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(right_w);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.label(
+                        RichText::new(format!(
+                            "X:{:+04}  Y:{:+04}",
+                            preview.n64_stick_x, preview.n64_stick_y
+                        ))
+                        .font(mono_semibold(12.5))
+                        .color(TEXT),
+                    );
+                    let gate_caption = match studio.calibration {
+                        StickCalibrationUiState::Idle => {
+                            if studio.has_custom_calibration {
+                                "Gate: Custom Octagon · +/-80 max".to_owned()
+                            } else {
+                                "Gate: Octagonal · +/-80 max".to_owned()
+                            }
                         }
-                    }
-                    StickCalibrationUiState::Sweeping { progress_percent } => {
-                        format!("Rotate stick full 360 deg ({progress_percent}%)")
-                    }
-                };
-                ui.label(
-                    RichText::new(gate_caption)
-                        .font(ui_regular(11.0))
-                        .color(match studio.calibration {
-                            StickCalibrationUiState::Idle => TEXT_MUTED,
-                            StickCalibrationUiState::Sweeping { .. } => BUILDING,
-                        }),
-                );
+                        StickCalibrationUiState::Sweeping { progress_percent } => {
+                            format!("Rotate stick full 360 deg ({progress_percent}%)")
+                        }
+                    };
+                    ui.label(
+                        RichText::new(gate_caption)
+                            .font(ui_regular(11.0))
+                            .color(match studio.calibration {
+                                StickCalibrationUiState::Idle => TEXT_MUTED,
+                                StickCalibrationUiState::Sweeping { .. } => BUILDING,
+                            }),
+                    );
 
-                ui.add_space(4.0);
-                let cal_label = match studio.calibration {
-                    StickCalibrationUiState::Idle => "Calibrate Stick...",
-                    StickCalibrationUiState::Sweeping { .. } => "Calibrating...",
-                };
-                let cal_enabled = matches!(studio.calibration, StickCalibrationUiState::Idle);
-                let cal_resp = ui
-                    .add_enabled_ui(cal_enabled, |ui| secondary_button(ui, cal_label))
-                    .inner;
-                zone.register_enabled(cal_resp.id, cal_enabled);
-                if cal_resp.clicked() {
-                    commands.push(CouchCommand::BeginStickCalibration);
-                }
+                    ui.add_space(4.0);
+                    let cal_label = match studio.calibration {
+                        StickCalibrationUiState::Idle => "Calibrate Stick...",
+                        StickCalibrationUiState::Sweeping { .. } => "Calibrating...",
+                    };
+                    let cal_enabled = matches!(studio.calibration, StickCalibrationUiState::Idle);
+                    let cal_resp = ui
+                        .add_enabled_ui(cal_enabled, |ui| secondary_button(ui, cal_label))
+                        .inner;
+                    zone.register_enabled(cal_resp.id, cal_enabled);
+                    if cal_resp.clicked() {
+                        commands.push(CouchCommand::BeginStickCalibration);
+                    }
 
-                let reset_resp = secondary_button(ui, "Reset");
-                zone.register(reset_resp.id);
-                if reset_resp.clicked() {
-                    commands.push(CouchCommand::ResetStickCalibration);
-                }
-            });
+                    let reset_resp = secondary_button(ui, "Reset");
+                    zone.register(reset_resp.id);
+                    if reset_resp.clicked() {
+                        commands.push(CouchCommand::ResetStickCalibration);
+                    }
+                },
+            );
         });
 
         ui.add_space(8.0);
@@ -401,7 +430,9 @@ fn draw_stick_calibration_card(
             .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                let row_w = ui.available_width();
+                ui.set_width(row_w);
+                ui.set_max_width(row_w);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Deadzone").font(ui_medium(13.0)).color(TEXT));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -631,7 +662,7 @@ fn draw_remap_grid(
                 continue;
             }
             let gap = 6.0;
-            let cell_w = ((ui.available_width() - gap) * 0.5).max(110.0);
+            let cell_w = ((ui.available_width() - gap) * 0.5).floor().max(80.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 draw_remap_cell(ui, left, binding_for(studio, left), glyph_set, cell_w, commands, zone);
@@ -682,11 +713,29 @@ fn draw_remap_cell(
     );
 
     // Device-pure cap on the right: rounded pill for gamepad, keycap for keyboard.
-    let cap_galley = ui
+    // Trim parenthetical alias when narrow so the cap never overlaps the button name.
+    let btn_galley = ui.painter().layout_no_wrap(
+        button.label().to_owned(),
+        ui_medium(12.0),
+        TEXT,
+    );
+    let max_cap_w = (width - btn_galley.size().x - 26.0).max(32.0);
+    let cap_pad = if glyph_set.is_gamepad() { 7.0 } else { 5.0 };
+    let mut cap_galley = ui
         .painter()
-        .layout_no_wrap(bound_label.to_owned(), mono_medium(11.0), TEXT_SECONDARY);
-    let cap_pad = if glyph_set.is_gamepad() { 8.0 } else { 6.0 };
-    let cap_w = (cap_galley.size().x + cap_pad * 2.0).max(24.0);
+        .layout_no_wrap(bound_label.to_owned(), mono_medium(10.5), TEXT_SECONDARY);
+    if cap_galley.size().x + cap_pad * 2.0 > max_cap_w {
+        let compact = bound_label
+            .split_once(" (")
+            .map(|(short, _)| short.trim().to_owned())
+            .unwrap_or_else(|| bound_label.replace("R-Stick ", "RS "));
+        cap_galley = ui
+            .painter()
+            .layout_no_wrap(compact, mono_medium(10.5), TEXT_SECONDARY);
+    }
+    let cap_w = (cap_galley.size().x + cap_pad * 2.0)
+        .max(24.0)
+        .min(max_cap_w);
     let cap_rect = Rect::from_center_size(
         Pos2::new(rect.right() - 8.0 - cap_w * 0.5, rect.center().y),
         Vec2::new(cap_w, 20.0),
@@ -1249,15 +1298,15 @@ mod tests {
 
         let (shapes, mut graph) = layout_pass(&ctx, &snapshot);
         let texts = collect_text(&shapes);
-        assert!(texts.iter().any(|t| t.contains("Classic 6-Button")));
-        assert!(texts.iter().any(|t| t.contains("Modern Dual-Stick")));
+        assert!(texts.iter().any(|t| t.contains("Classic 6-Btn")));
+        assert!(texts.iter().any(|t| t.contains("Dual-Stick")));
         assert!(texts.iter().any(|t| t.contains("X:+054  Y:+062")));
         assert!(texts.iter().any(|t| t.contains("Host Haptics")));
 
         // Verify all preset & device labels remain strictly neutral.
         for expected in [
-            "Classic 6-Button",
-            "Modern Dual-Stick",
+            "Classic 6-Btn",
+            "Dual-Stick",
             "Keyboard",
             "Rumble Pak",
             "Controller Pak",
@@ -1356,7 +1405,7 @@ mod tests {
         let (shapes, _) = layout_pass(&ctx, &snapshot);
 
         // 1. SelectControllerPreset(ModernDualStick)
-        let modern_pos = find_text_center(&shapes, "Modern Dual-Stick").expect("Modern preset btn");
+        let modern_pos = find_text_center(&shapes, "Dual-Stick").expect("Modern preset btn");
         let cmds = click_pos_and_collect(&ctx, modern_pos, &snapshot);
         assert!(
             cmds.contains(&CouchCommand::SelectControllerPreset(

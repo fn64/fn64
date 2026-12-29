@@ -907,6 +907,7 @@ pub(super) fn draw_drawer(
                 draw_saves_tab(
                     ui,
                     snapshot.save_states.as_ref(),
+                    snapshot.glyph_set,
                     &mut state.save_cards,
                     commands,
                 );

@@ -60,7 +60,7 @@ pub fn draw_with_focus(
             (VisualPreset::CrispHd, "Crisp HD", true, None),
             (
                 VisualPreset::Crt,
-                "Studio Monitor CRT",
+                "Studio CRT",
                 enh.studio_monitor_crt_availability.is_available(),
                 enh.studio_monitor_crt_availability.reason(),
             ),
@@ -1240,11 +1240,11 @@ mod tests {
         assert!(has("HUD upscale requires wgpu"));
         assert!(has("CRT filter unavailable"));
 
-        // Clicking the Look Preset Studio Monitor CRT segment when CRT is
+        // Clicking the Look Preset Studio CRT segment when CRT is
         // Unavailable MUST NOT emit ApplyPreset(VisualPreset::Crt).
         let crt_preset_pos = texts
             .iter()
-            .filter(|(t, _)| t == "Studio Monitor CRT")
+            .filter(|(t, _)| t == "Studio CRT")
             .min_by(|a, b| a.1.y.total_cmp(&b.1.y))
             .expect("Look Preset CRT segment")
             .1;

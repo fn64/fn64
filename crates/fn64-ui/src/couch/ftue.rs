@@ -148,25 +148,46 @@ pub(super) fn draw_with_games(
                 let col_w = ((avail_w - 2.0 * gap) / 3.0).floor().max(260.0);
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    draw_step_1_card(
-                        ui,
-                        col_w,
-                        indexed_count,
-                        games,
-                        hovering_file,
-                        &mut step1_zone,
-                        commands,
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_max_width(col_w);
+                            draw_step_1_card(
+                                ui,
+                                col_w,
+                                indexed_count,
+                                games,
+                                hovering_file,
+                                &mut step1_zone,
+                                commands,
+                            );
+                        },
                     );
-                    draw_step_2_card(ui, col_w, pad, glyph_set, &mut step2_zone, commands);
-                    draw_step_3_card(
-                        ui,
-                        col_w,
-                        has_games,
-                        games,
-                        state.auto_save_on_exit,
-                        glyph_set,
-                        &mut step3_zone,
-                        commands,
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_max_width(col_w);
+                            draw_step_2_card(ui, col_w, pad, glyph_set, &mut step2_zone, commands);
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_max_width(col_w);
+                            draw_step_3_card(
+                                ui,
+                                col_w,
+                                has_games,
+                                games,
+                                state.auto_save_on_exit,
+                                glyph_set,
+                                &mut step3_zone,
+                                commands,
+                            );
+                        },
                     );
                 });
             } else {
@@ -265,22 +286,32 @@ fn draw_top_bar(
 fn draw_welcome_header(ui: &mut Ui) {
     ui.vertical_centered(|ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
-        egui::Frame::new()
-            .fill(SURFACE_ELEVATED)
-            .stroke(Stroke::new(1.0, HAIRLINE))
-            .corner_radius(CornerRadius::same(14))
-            .inner_margin(egui::Margin::symmetric(12, 4))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    status_dot(ui, BUILDING);
-                    ui.label(
-                        RichText::new("First-Time Setup · Ready in 10 seconds")
-                            .font(ui_medium(12.0))
-                            .color(TEXT_SECONDARY),
-                    );
-                });
-            });
+        let badge_text = "First-Time Setup · Ready in 10 seconds";
+        let galley = ui.painter().layout_no_wrap(
+            badge_text.to_owned(),
+            ui_medium(12.0),
+            TEXT_SECONDARY,
+        );
+        let pill_w = galley.size().x + 36.0;
+        let pill_h = 26.0;
+        let (pill_rect, _) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::hover());
+        ui.painter().rect(
+            pill_rect,
+            CornerRadius::same(13),
+            SURFACE_ELEVATED,
+            Stroke::new(1.0, HAIRLINE),
+            StrokeKind::Inside,
+        );
+        ui.painter().circle_filled(
+            Pos2::new(pill_rect.left() + 14.0, pill_rect.center().y),
+            3.5,
+            BUILDING,
+        );
+        let text_pos = Pos2::new(
+            pill_rect.left() + 24.0,
+            pill_rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, TEXT_SECONDARY);
         ui.label(
             RichText::new("Welcome to fn64.")
                 .font(display_font(36.0))
@@ -594,16 +625,20 @@ fn draw_step_2_card(
 
             // Live 110 px octagonal-gate stick visualizer + live button chips.
             let preview = pad.unwrap_or_default();
+            let box_inner_w = (inner_w - 26.0).max(180.0);
+            let right_col_w = (box_inner_w - 110.0 - 14.0).max(96.0);
             egui::Frame::new()
                 .fill(SURFACE_ELEVATED)
                 .stroke(Stroke::new(1.0, HAIRLINE))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
-                    ui.set_width(inner_w - 26.0);
+                    ui.set_width(box_inner_w);
+                    ui.set_max_width(box_inner_w);
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 14.0;
                         ui.vertical(|ui| {
+                            ui.set_max_width(114.0);
                             ui.spacing_mut().item_spacing.y = 6.0;
                             let (oct_rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(110.0), Sense::hover());
@@ -625,58 +660,71 @@ fn draw_step_2_card(
                                 });
                         });
 
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            ui.label(
-                                RichText::new("LIVE INPUT")
-                                    .font(mono_medium(10.5))
-                                    .color(TEXT_MUTED),
-                            );
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                                for (name, mask) in LIVE_BUTTONS {
-                                    let active = (preview.buttons_mask & mask) != 0;
-                                    let fill = if active {
-                                        Color32::from_rgba_unmultiplied(229, 169, 60, 42)
-                                    } else {
-                                        SURFACE
-                                    };
-                                    let stroke = if active {
-                                        Stroke::new(1.2, BUILDING)
-                                    } else {
-                                        Stroke::new(1.0, HAIRLINE)
-                                    };
-                                    let ink = if active { BUILDING } else { TEXT_MUTED };
-                                    egui::Frame::new()
-                                        .fill(fill)
-                                        .stroke(stroke)
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(egui::Margin::symmetric(7, 3))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(name)
-                                                    .font(mono_medium(11.0))
-                                                    .color(ink),
-                                            );
-                                        });
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(right_col_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_max_width(right_col_w);
+                                ui.spacing_mut().item_spacing.y = 6.0;
                                 ui.label(
-                                    RichText::new("Press")
-                                        .font(ui_regular(11.5))
+                                    RichText::new("LIVE INPUT")
+                                        .font(mono_medium(10.5))
                                         .color(TEXT_MUTED),
                                 );
-                                paint_glyph_cap(ui, glyph_set, UiAction::QuickMenu);
-                                ui.label(
-                                    RichText::new("anytime to remap.")
-                                        .font(ui_regular(11.5))
-                                        .color(TEXT_MUTED),
-                                );
-                            });
-                        });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                                    for (name, mask) in LIVE_BUTTONS {
+                                        let active = (preview.buttons_mask & mask) != 0;
+                                        let fill = if active {
+                                            Color32::from_rgba_unmultiplied(229, 169, 60, 42)
+                                        } else {
+                                            SURFACE
+                                        };
+                                        let stroke = if active {
+                                            Stroke::new(1.2, BUILDING)
+                                        } else {
+                                            Stroke::new(1.0, HAIRLINE)
+                                        };
+                                        let ink = if active { BUILDING } else { TEXT_MUTED };
+                                        let galley = ui.painter().layout_no_wrap(
+                                            name.to_owned(),
+                                            mono_medium(11.0),
+                                            ink,
+                                        );
+                                        let chip_w = (galley.size().x + 12.0).max(24.0);
+                                        let (chip_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(chip_w, 22.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect(
+                                            chip_rect,
+                                            CornerRadius::same(6),
+                                            fill,
+                                            stroke,
+                                            StrokeKind::Inside,
+                                        );
+                                        let pos = Align2::CENTER_CENTER
+                                            .align_size_within_rect(galley.size(), chip_rect);
+                                        ui.painter().galley(pos.min, galley, ink);
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.label(
+                                        RichText::new("Press")
+                                            .font(ui_regular(11.5))
+                                            .color(TEXT_MUTED),
+                                    );
+                                    paint_glyph_cap(ui, glyph_set, UiAction::QuickMenu);
+                                    ui.label(
+                                        RichText::new("anytime to remap.")
+                                            .font(ui_regular(11.5))
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+                            },
+                        );
                     });
                 });
 
