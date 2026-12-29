@@ -205,7 +205,7 @@ fn read_absent_n64dd_asic(vaddr: u64) -> Option<u32> {
     if crate::pi::mmio::PI_DOM2_ADDR1.contains(&physical) {
         if absent_n64dd_enabled() {
             record_absent_n64dd_access();
-            return Some(pi_open_bus_word(physical));
+            return Some(sample_pi_word(pi_open_bus_word(physical)));
         }
         return None;
     }
@@ -335,6 +335,10 @@ fn census_counter_read(vaddr: u64, value: u32) {
     }
 }
 
+fn sample_pi_word(word: u32) -> u32 {
+    with_host(|host| host.device_fabric.pi_dma_mut().latch_bus_word(word))
+}
+
 fn read_raw_mmio_word_inner(vaddr: u64, elapsed: Cycles) -> Option<u32> {
     if crate::boot_probe_enabled() {
         let low = vaddr as u32;
@@ -384,7 +388,7 @@ fn read_raw_mmio_word_inner(vaddr: u64, elapsed: Cycles) -> Option<u32> {
                 return word;
             }
             if let Some(word) = crate::debug_port::read(0x1000_0000 + offset) {
-                return word;
+                return host.device_fabric.pi_dma_mut().latch_bus_word(word);
             }
             let pi_dma = host.device_fabric.pi_dma();
             // Past the mask ROM in PI_DOM1_ADDR2 (e.g. retail SN64 probe at
@@ -405,12 +409,12 @@ fn read_raw_mmio_word_inner(vaddr: u64, elapsed: Cycles) -> Option<u32> {
             if in_rom > 0 {
                 pi_dma.read_rom_bytes(offset, &mut bytes[..in_rom]);
             }
-            u32::from_be_bytes(bytes)
+            host.device_fabric.pi_dma_mut().latch_bus_word(u32::from_be_bytes(bytes))
         }));
     }
     if let Some(physical) = pi_dom1_addr3_physical(vaddr) {
         fn64_diag::hit(fn64_diag::Kind::Unmodeled, "read.pi_open_bus.dom1_addr3");
-        return Some(pi_open_bus_word(physical));
+        return Some(sample_pi_word(pi_open_bus_word(physical)));
     }
     if let Some(offset) = pi_dom2_addr2_offset(vaddr) {
         let device = with_host(classify_pi_dom2_addr2_device);
@@ -429,14 +433,14 @@ fn read_raw_mmio_word_inner(vaddr: u64, elapsed: Cycles) -> Option<u32> {
                     offset as usize,
                     4,
                 );
-                return Some(word);
+                return Some(sample_pi_word(word));
             }
             PiDom2Addr2Device::FlashRam => {
-                return Some(crate::save::flash_mmio_read_word(offset));
+                return Some(sample_pi_word(crate::save::flash_mmio_read_word(offset)));
             }
             PiDom2Addr2Device::Unpopulated => {
                 fn64_diag::hit(fn64_diag::Kind::Unmodeled, "read.pi_open_bus.dom2_addr2");
-                return Some(pi_open_bus_word(0x0800_0000u32.wrapping_add(offset)));
+                return Some(sample_pi_word(pi_open_bus_word(0x0800_0000u32.wrapping_add(offset))));
             }
         }
     }
@@ -526,11 +530,12 @@ pub(crate) fn write_raw_mmio_word_at(vaddr: u64, value: u32, elapsed: Cycles) ->
         return true;
     }
     if pi_dom1_addr3_physical(vaddr).is_some() {
-        // The absent IS-Viewer/devkit window has no cartridge bus latch.
+        sample_pi_word(value);
         fn64_diag::hit(fn64_diag::Kind::Unmodeled, "write.pi_dom1_discard");
         return true;
     }
     if let Some(offset) = pi_dom2_addr2_offset(vaddr) {
+        sample_pi_word(value);
         let device = with_host(classify_pi_dom2_addr2_device);
         match device {
             PiDom2Addr2Device::SramBanked => {
@@ -1755,7 +1760,7 @@ pub(crate) unsafe fn epi_read_io_impl(rdram: *mut u8, ctx: *mut RecompContext, u
     if let fn64_runtime::PiDeviceAddress::SramOffset(offset) = target {
         match with_host(classify_pi_dom2_addr2_device) {
             PiDom2Addr2Device::FlashRam => {
-                let buf = crate::save::flash_mmio_read_word(offset).to_be_bytes();
+                let buf = sample_pi_word(crate::save::flash_mmio_read_word(offset)).to_be_bytes();
                 let swz = [buf[3], buf[2], buf[1], buf[0]];
                 unsafe {
                     std::ptr::copy_nonoverlapping(swz.as_ptr(), rdram.add(dram_addr), 4);
@@ -1765,9 +1770,9 @@ pub(crate) unsafe fn epi_read_io_impl(rdram: *mut u8, ctx: *mut RecompContext, u
             }
             PiDom2Addr2Device::Unpopulated => {
                 fn64_diag::hit(fn64_diag::Kind::Unmodeled, "read.pi_open_bus.dom2_addr2");
-                let buf = pi_open_bus_word(
+                let buf = sample_pi_word(pi_open_bus_word(
                     fn64_runtime::rom::PI_DOM2_ADDR2_BASE.wrapping_add(offset),
-                )
+                ))
                 .to_be_bytes();
                 let swz = [buf[3], buf[2], buf[1], buf[0]];
                 unsafe {
@@ -1811,6 +1816,7 @@ pub(crate) unsafe fn epi_read_io_impl(rdram: *mut u8, ctx: *mut RecompContext, u
                 false
             }
         };
+        dma.latch_bus_word(u32::from_be_bytes(buf));
         // Same word-swizzle as PiDma::start_dma / Rdram::write_bytes: rdram is
         // native-endian-WORD storage, so a big-endian cartridge word must be
         // stored byte-reversed or a later MEM_W/MEM_BU reads it swapped. A flat
@@ -1936,6 +1942,7 @@ pub unsafe extern "C" fn osEPiWriteIo_recomp(rdram: *mut u8, ctx: *mut RecompCon
             unsafe { resolve_epi_device_address(rdram, ctx.r4, ctx.r5 as u32, "osEPiWriteIo_recomp") };
         match target {
             fn64_runtime::PiDeviceAddress::SramOffset(offset) => {
+                sample_pi_word(ctx.r6 as u32);
                 match with_host(classify_pi_dom2_addr2_device) {
                     PiDom2Addr2Device::FlashRam => {
                         crate::save::flash_mmio_write_word(offset, ctx.r6 as u32);
@@ -1970,6 +1977,7 @@ pub unsafe extern "C" fn osEPiWriteIo_recomp(rdram: *mut u8, ctx: *mut RecompCon
                     "osEPiWriteIo_recomp: PI_DOM1_ADDR3 physical address {physical:#010x} must be \
                  4-byte aligned"
                 );
+                sample_pi_word(ctx.r6 as u32);
                 // Retail hardware discards programmed-IO writes to absent PI Domain 1
                 // Address 3 (IS-Viewer / devkit), matching direct CPU writes.
                 ctx.r2 = 0;

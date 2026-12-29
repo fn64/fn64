@@ -363,6 +363,7 @@ pub enum PiDmaError {
 pub struct PiDma<R: RomStorage> {
     rom: R,
     pub(crate) buffer: PiBuffer,
+    pub(crate) bus_latch: u32,
     /// Cartridge storage shared by the PI and Joybus protocol implementations.
     save: Option<Box<dyn SaveStorage>>,
     pending_eeprom_write: Option<PendingEepromWrite>,
@@ -401,9 +402,24 @@ impl<R: RomStorage> PiDma<R> {
         PiDma {
             rom,
             buffer: [0; 128],
+            bus_latch: 0,
             save: None,
             pending_eeprom_write: None,
             save_operations: Vec::new(),
+        }
+    }
+
+    /// A PIO transaction drives a whole word. Reading the diagnostic ports
+    /// neither consumes the sample nor completes a posted write.
+    pub fn latch_bus_word(&mut self, word: u32) -> u32 {
+        self.bus_latch = word;
+        word
+    }
+
+    /// The final 16-bit transfer drives both halves of the idle bus sample.
+    pub fn latch_dma_tail(&mut self, bytes: &[u8]) {
+        if let [.., hi, lo] = bytes {
+            self.bus_latch = u32::from_be_bytes([*hi, *lo, *hi, *lo]);
         }
     }
 
@@ -809,6 +825,7 @@ impl<R: RomStorage> PiDma<R> {
             }
         }
         let blocks = PiBlocks::new(request.dram_addr.offset(), request.len);
+        self.latch_dma_tail(&buf);
         blocks.retain(&mut self.buffer, fetched.start, &buf);
         blocks.write_from(rdram, fetched.start, &buf);
     }
@@ -836,6 +853,7 @@ impl<R: RomStorage> PiDma<R> {
                 let blocks = blocks();
                 let mut buf = vec![0u8; blocks.fetched() as usize];
                 self.read_rom_dma_bytes(rom_offset, &mut buf);
+                self.latch_dma_tail(&buf);
                 blocks.retain(&mut self.buffer, 0, &buf);
                 blocks.write(rdram, &buf);
             }
@@ -850,6 +868,7 @@ impl<R: RomStorage> PiDma<R> {
                     let blocks = blocks();
                     let mut buf = vec![0u8; blocks.fetched() as usize];
                     self.sram_read_into(sram_offset, &mut buf);
+                    self.latch_dma_tail(&buf);
                     blocks.retain(&mut self.buffer, 0, &buf);
                     blocks.write(rdram, &buf);
                 }
@@ -862,6 +881,7 @@ impl<R: RomStorage> PiDma<R> {
                     == PiDom2DmaHandling::DefaultSram
                 {
                     let flat = PiRead::new(dram_addr.offset(), len).read(rdram, &mut self.buffer);
+                    self.latch_dma_tail(&flat);
                     self.sram_write_from(sram_offset, &flat);
                 }
             }
@@ -872,6 +892,7 @@ impl<R: RomStorage> PiDma<R> {
                 let blocks = blocks();
                 let mut buf = vec![0u8; blocks.fetched() as usize];
                 fill_open_bus_dma(PI_DOM1_ADDR3_BASE.wrapping_add(offset), &mut buf);
+                self.latch_dma_tail(&buf);
                 blocks.retain(&mut self.buffer, 0, &buf);
                 blocks.write(rdram, &buf);
             }

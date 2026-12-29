@@ -76,6 +76,10 @@ const DPC_CLOCK_REG: MmioAddr = MmioAddr::new(0xA410_0010);
 const DPC_BUFBUSY_REG: MmioAddr = MmioAddr::new(0xA410_0014);
 const DPC_PIPEBUSY_REG: MmioAddr = MmioAddr::new(0xA410_0018);
 const DPC_TMEM_REG: MmioAddr = MmioAddr::new(0xA410_001C);
+const DPS_TBIST_REG: MmioAddr = MmioAddr::new(0xA420_0000);
+const DPS_TEST_MODE_REG: MmioAddr = MmioAddr::new(0xA420_0004);
+const DPS_BUFTEST_ADDR_REG: MmioAddr = MmioAddr::new(0xA420_0008);
+const DPS_BUFTEST_DATA_REG: MmioAddr = MmioAddr::new(0xA420_000C);
 const VI_STATUS_REG: MmioAddr = MmioAddr::new(0xA440_0000);
 const VI_ORIGIN_REG: MmioAddr = MmioAddr::new(0xA440_0004);
 const VI_INTR_REG: MmioAddr = MmioAddr::new(0xA440_000C);
@@ -83,6 +87,8 @@ const VI_CURRENT_REG: MmioAddr = MmioAddr::new(0xA440_0010);
 const VI_V_SYNC_REG: MmioAddr = MmioAddr::new(0xA440_0018);
 const VI_H_SYNC_REG: MmioAddr = MmioAddr::new(0xA440_001C);
 const VI_Y_SCALE_REG: MmioAddr = MmioAddr::new(0xA440_0034);
+const VI_TEST_ADDR_REG: MmioAddr = MmioAddr::new(0xA440_0038);
+const VI_STAGED_DATA_REG: MmioAddr = MmioAddr::new(0xA440_003C);
 const AI_DRAM_ADDR_REG: MmioAddr = MmioAddr::new(0xA450_0000);
 const AI_LEN_REG: MmioAddr = MmioAddr::new(0xA450_0004);
 const AI_CONTROL_REG: MmioAddr = MmioAddr::new(0xA450_0008);
@@ -91,7 +97,9 @@ const AI_DACRATE_REG: MmioAddr = MmioAddr::new(0xA450_0010);
 const AI_BITRATE_REG: MmioAddr = MmioAddr::new(0xA450_0014);
 const SI_DRAM_ADDR_REG: MmioAddr = MmioAddr::new(0xA480_0000);
 const SI_PIF_ADDR_RD64B_REG: MmioAddr = MmioAddr::new(0xA480_0004);
+const SI_PIF_ADDR_WR4B_REG: MmioAddr = MmioAddr::new(0xA480_0008);
 const SI_PIF_ADDR_WR64B_REG: MmioAddr = MmioAddr::new(0xA480_0010);
+const SI_PIF_ADDR_RD4B_REG: MmioAddr = MmioAddr::new(0xA480_0014);
 const SI_STATUS_REG: MmioAddr = MmioAddr::new(0xA480_0018);
 const PI_DRAM_ADDR_REG: MmioAddr = MmioAddr::new(0xA460_0000);
 const PI_CART_ADDR_REG: MmioAddr = MmioAddr::new(0xA460_0004);
@@ -106,6 +114,8 @@ const PI_DOM2_LAT_REG: MmioAddr = MmioAddr::new(0xA460_0024);
 const PI_DOM2_PWD_REG: MmioAddr = MmioAddr::new(0xA460_0028);
 const PI_DOM2_PGS_REG: MmioAddr = MmioAddr::new(0xA460_002C);
 const PI_DOM2_RLS_REG: MmioAddr = MmioAddr::new(0xA460_0030);
+const PI_BUS_DATA_REG: MmioAddr = MmioAddr::new(0xA460_0034);
+const PI_BUS_DATA_ALIAS_REG: MmioAddr = MmioAddr::new(0xA460_0038);
 const PI_DOM1_ADDR2_START: u32 = 0x1000_0000;
 const PI_DOM1_ADDR2_END: u32 = 0x1FC0_0000;
 const PI_DOM2_ADDR2_START: u32 = 0x0800_0000;
@@ -122,6 +132,7 @@ const SP_DMA_FULL_REG: MmioAddr = MmioAddr::new(0xA404_0014);
 const SP_DMA_BUSY_REG: MmioAddr = MmioAddr::new(0xA404_0018);
 const SP_SEMAPHORE_REG: MmioAddr = MmioAddr::new(0xA404_001C);
 const SP_PC_REG: MmioAddr = MmioAddr::new(0xA408_0000);
+const SP_IBIST_REG: MmioAddr = MmioAddr::new(0xA408_0004);
 
 pub const SP_STATUS_HALT: u32 = 1;
 pub const SP_STATUS_BROKE: u32 = 1 << 1;
@@ -275,7 +286,7 @@ pub struct MmioAddr(u32);
 
 impl MmioAddr {
     pub const fn new(value: u32) -> Self {
-        Self(value)
+        Self(crate::mmio::canonical_register(value))
     }
 
     pub const fn get(self) -> u32 {
@@ -1701,6 +1712,10 @@ pub struct DeviceEvidenceSnapshot {
     pub pi_timing_policy: Vec<u8>,
     pub pi_buffer: crate::pi_blocks::PiBuffer,
     pub cart_write: Option<PiCartWrite>,
+    pub pi_bus_latch: u32,
+    pub diagnostics: DiagnosticRegisters,
+    pub si_word_addr: u16,
+    pub si_word_data: u32,
     pub pending_pi: Option<PendingPiSnapshot>,
     pub current_ai: Option<PendingAiSnapshot>,
     pub queued_ai: Option<QueuedAiSnapshot>,
@@ -1739,6 +1754,8 @@ pub struct DeviceEvidenceSnapshot {
 
 /// One authoritative device state machine.
 pub mod access_cost;
+mod diagnostics;
+pub use diagnostics::DiagnosticRegisters;
 mod fabric;
 mod fabric_ops;
 mod pi_raw_trace;

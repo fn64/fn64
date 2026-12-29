@@ -2627,3 +2627,50 @@ that path.
 - **Capture.** Record SP status and independently timestamp SP and DP
   interrupts relative to launch and VI on hardware across display-list
   sizes, including back-to-back submissions.
+
+## 71. Register diagnostics and short transfers
+
+- **PI.** The [register decoder](https://github.com/ares-emulator/ares/blob/e4500a5579214f1236e09016e2267b181cdbb859/ares/n64/pi/io.cpp)
+  and [bus operations](https://github.com/ares-emulator/ares/blob/e4500a5579214f1236e09016e2267b181cdbb859/ares/n64/pi/bus.hpp)
+  of the ISC reference expose one word at offsets 0x34 and 0x38.
+  `PiDma` starts at zero and clears the sample on PI reset. PIO reads and
+  accepted writes latch the word. DMA data blocks leave the last halfword
+  replicated. The two ports ignore stores. Sampling never consumes the
+  posted write or changes IO_BUSY, and expiry preserves the sample. Offset
+  0x3c remains unassigned.
+- **SI.** The [short packet description](https://n64brew.dev/wiki/Serial_Interface)
+  describes selecting a PIF address by reading the mapped word. Both
+  short ports read the current data. WR4B posts the supplied data using
+  the same owner, boot control mask, busy bits, deadline and interrupt as
+  a direct word store. RD4B samples the selected word synchronously without
+  an interrupt. Overlap with another owner sets DMA_ERROR. Before the
+  first selection the address is in the locked boot ROM. A completed
+  full transfer leaves the last PIF RAM word selected.
+- **Diagnostics.** [DPS span ports](https://n64brew.dev/wiki/Reality_Display_Processor/Interface)
+  and [VI test ports](https://n64brew.dev/wiki/Video_Interface) address
+  independent 128-word test arrays. Test mode gates data access. Disabled
+  reads return zero and stores have no effect. Each four span words expose
+  32, 32, 8 and 0 bits. No scanout or draw updates these arrays or the
+  undocumented counters. For [SP IBIST](https://github.com/ares-emulator/ares/blob/e4500a5579214f1236e09016e2267b181cdbb859/ares/n64/rsp/io.cpp)
+  and DPS TBIST we model a fault-free synchronous test. GO returns DONE,
+  otherwise only CHECK is retained. The [MI map](https://n64brew.dev/wiki/MIPS_Interface)
+  and DPC map above specify 16-byte and 32-byte register periods respectively.
+  MI version is read-only. Save format 24 and simulation protocol 37 include
+  the additional registers and test memories.
+- **RDP.** The [raw command table](https://n64brew.dev/wiki/Reality_Display_Processor/Commands)
+  and the [marker emitter](https://github.com/DragonMinded/libdragon/blob/e356bf3f56f7afbf7e5246329562f145965cfdfc/src/rdpq/rdpq_debug.c)
+  identify masked 0x31 as a one-word no-op. Its payload is opaque.
+  [Image setters](https://github.com/DragonMinded/libdragon/blob/e356bf3f56f7afbf7e5246329562f145965cfdfc/src/rdpq/rdpq.c)
+  detach by binding 0x00800000. The raw decoder retains the 24-bit
+  color and depth registers. Draws still check installed memory. Rejecting
+  out-of-range draws remains a limitation compared with the reference
+  renderer's handling of unbacked color writes.
+- **Affected ROMs.** `84eec81df44d` samples PI during initialization.
+  `d8c7b1fe252d` initializes detached targets. Diagnostic port and marker
+  coverage comes from synthetic commands.
+- **Alternatives and capture.** Reset could preserve PI data, short reads
+  could complete asynchronously, and test memory could reflect active
+  video traffic. On hardware, sample both PI ports across reset, PIO and
+  each DMA direction. Record SI status, data and IRQ around short packets.
+  Compare self-test flags and test buffers before and after a known draw
+  and scanout. Record color, depth and DP events across detach and rebind.

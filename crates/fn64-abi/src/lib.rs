@@ -532,7 +532,7 @@ pub extern "C" fn fn64_c_mmio_write_w(vaddr: u64, value: u32) {
             pi::write_raw_mmio_word(vaddr, value),
             "generated-C raw MMIO write is outside the modeled RCP window: {vaddr:#018X}"
         );
-        if vaddr as u32 == 0xA430_000C {
+        if fn64_runtime::mmio::canonical_register(vaddr as u32) == 0xA430_000C {
             synchronize_active_saved_rcp_interrupt_mask_from_live();
             sample_legacy_c_host_interrupt_boundary();
         }

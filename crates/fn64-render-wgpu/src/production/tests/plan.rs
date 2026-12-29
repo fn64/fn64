@@ -2177,7 +2177,7 @@ fn raw_dpc_setup_registers_persist_across_committed_batches() {
     let key_gb_words = vec![0xea12_3def, 0x4567_89ab];
     let rejected = vec![
         session.plan_request(capture(setup.clone())),
-        session.plan_request(capture(vec![0xf100_0000, 0])),
+        session.plan_request(capture(vec![0xffe0_0000, 0])),
     ];
     assert!(backend.plan_raw_dpc_task_batch(rejected).is_err());
     assert_eq!(backend.rdp_state(), &RdpState::default());

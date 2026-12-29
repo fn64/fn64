@@ -270,6 +270,38 @@ int main(int argc, char** argv) {
         return 8;
     }
 
+    const gpr mi = UINT64_C(0xFFFFFFFFA4300000);
+    const gpr dps = UINT64_C(0xFFFFFFFFA4200000);
+    const gpr vi = UINT64_C(0xFFFFFFFFA4400000);
+    const gpr si = UINT64_C(0xFFFFFFFFA4800000);
+    const gpr pi = UINT64_C(0xFFFFFFFFA4600000);
+    MEM_W(0x14, mi) = 0;
+    MEM_W(0x1c, mi) = 8;
+    MEM_W(4, dps) = 1;
+    MEM_W(8, dps) = 2;
+    MEM_W(12, dps) = 0x1234;
+    MEM_W(0, vi) = 0x880;
+    MEM_W(0x38, vi) = 5;
+    MEM_W(0x3c, vi) = 0x76543210;
+    MEM_W(0, UINT64_C(0xFFFFFFFFA4080004)) = 2;
+    MEM_W(0, UINT64_C(0xFFFFFFFFA410002C)) = 8;
+    if (static_cast<uint32_t>(MEM_W(0x14, mi)) != 0x02020102 ||
+        static_cast<uint32_t>(MEM_W(12, mi)) != 0x13 ||
+        static_cast<uint32_t>(MEM_W(12, dps)) != 0x34 ||
+        static_cast<uint32_t>(MEM_W(0x3c, vi)) != 0x76543210 ||
+        static_cast<uint32_t>(MEM_W(0, UINT64_C(0xFFFFFFFFA4080004))) != 4 ||
+        static_cast<uint32_t>(MEM_W(0, UINT64_C(0xFFFFFFFFA410000C))) != 0x82 ||
+        static_cast<uint32_t>(MEM_W(0x34, pi)) != 0 ||
+        static_cast<uint32_t>(MEM_W(0x38, pi)) != 0) {
+        return 40;
+    }
+    const gpr pif = UINT64_C(0xFFFFFFFFBFC007C0);
+    if (static_cast<uint32_t>(MEM_W(16, pif)) != 0) return 41;
+    MEM_W(8, si) = 0x12345678;
+    if (static_cast<uint32_t>(MEM_W(16, pif)) != 0x12345678) return 42;
+    MEM_W(0x14, si) = 0;
+    if (static_cast<uint32_t>(MEM_W(8, si)) != 0x12345678) return 43;
+
     std::puts("fn64 generated-C MMIO proxy: live DeviceFabric round-trip OK");
     return 0;
 }

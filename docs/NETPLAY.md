@@ -188,7 +188,7 @@ Interleavings covered by tests in `crates/fn64-abi/src/si/netplay_tests.rs`
 Call `fn64_abi::simulation_state_digest()` after the host pump returns, at
 the same committed poll and virtual-time boundary on both peers. Its
 `SimulationStateDigest` wraps a SHA-256 under the
-`fn64-sim-state-digest-v10` domain, folding the full 8 MiB physical RDRAM via a
+`fn64-sim-state-digest-v11` domain, folding the full 8 MiB physical RDRAM via a
 zero-copy XXH3-128 pass alongside the fixed-width encoded CPU/device/fabric
 snapshot. Fixed-width encodings, explicit enum tags,
 and length-prefixed fields make the digest independent of Rust layout and map
@@ -200,7 +200,9 @@ FullSync is its own (#1089). Version 5 binds the data-cache tags and dirty bits
 that determine the cost of later accesses (#1121). Version 9 hashes physical RDRAM
 with XXH3-128 before folding into SHA-256 so every committed poll still covers
 100% of physical memory at ~15× lower per-poll cost. Version 10 binds the
-128 bytes of the PI transfer buffer.
+128 bytes of the PI transfer buffer. Version 11 binds the PI bus sample,
+SI word selection and data, and the SP, DPS and VI diagnostic state.
+With exact caches it also binds `MI_MODE`, which controls dirty writebacks.
 A digest never equals one of another version.
 
 The digest covers the eight MiB of physical RDRAM in little-endian host storage order,
@@ -235,7 +237,7 @@ pointers and file paths, wall-clock timestamps, and renderer, audio, and trace
 diagnostics are excluded. Also currently excluded (and therefore outside this
 digest's authority): native coroutine stacks, execution state held only by a
 recompiler or renderer backend, compatibility `MmioSpace` fallback registers
-not owned by `DeviceFabric` (such as `MI_MODE` at `0xA430_0000`),
+not owned by `DeviceFabric` (except `MI_MODE` with exact caches),
 `GRAPHICS_TASK_EXECUTION_POLICY`, `RspArchitecturalState`'s internal
 `rdram_read_epoch` / `rdram_before_images` / `rdram_storage_identity` replay
 metadata, and program compatibility policy. The digest compares the exposed
@@ -485,7 +487,7 @@ Native peers must also agree on the generated program. The shell builder
 hashes the preset name, generated bank dispatchers (including bank IDs,
 guest words, spans and routing), then the ordered shard sources. Each input
 is prefixed by its byte length as a little-endian u64. SHA-256 also covers
-the timing suffix, now nonempty for `block-v2`. Generation uses the planned bank
+the timing suffix for `block-v3`. Generation uses the planned bank
 geometry before parallel compilation. User, paths, worker count, compiler
 outputs and the later driver entry point stay out of the program digest.
 The handshake checks the normalized ROM separately.
@@ -587,6 +589,14 @@ CU1 disabled, Coprocessor Unusable still takes priority.
 Protocol 36 advances both PI addresses after RDRAM-to-device DMA. Save
 format 23 and digest v10 preserve the PI buffer that supplies the tail of
 misaligned SRAM writes ([hardware ambiguity 46](HARDWARE-AMBIGUITY.md#46-what-a-pi-dma-leaves-in-its-address-registers)).
+
+Protocol 37 samples Cause.IP7 at the Count read offset on `block-v3`
+([hardware ambiguity 31](HARDWARE-AMBIGUITY.md#31-compare-written-behind-count-or-equal-to-it)).
+In `exact-v3`, dirty data-cache writebacks consume an armed MI Repeat
+([hardware ambiguity 53](HARDWARE-AMBIGUITY.md#53-mi-repeat-stores)).
+The same protocol adds PI bus sampling, SI short transfers, diagnostic
+registers and MI and DPC mirrors. Save format 24 and digest v11 preserve this state
+([hardware ambiguity 71](HARDWARE-AMBIGUITY.md#71-register-diagnostics-and-short-transfers)).
 
 ### Bridge
 

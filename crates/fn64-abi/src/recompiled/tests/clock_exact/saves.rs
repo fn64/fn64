@@ -289,7 +289,7 @@ fn with_digest_input<R>(
 }
 
 /// Recordings hold such digests, so the value for the same state may change only
-/// with the digest's domain. Version 10 includes the PI transfer buffer.
+/// with the digest's domain. Version 11 includes bus latches and diagnostic buffers.
 #[test]
 fn s2_a_block_clock_digest_keeps_its_value() {
     with_peer_digest(|digest| {
@@ -301,8 +301,30 @@ fn s2_a_block_clock_digest_keeps_its_value() {
             .collect();
         assert_eq!(
             hex,
-            "728f10d0dafb512837fc08e1ec3eacf48b86d963ad4c8005a78cca6c4b554137"
+            "57177117fcf8e8f8dbb31cc6844c31e72351e7ef944fb94fd9e24363d9fadef8"
         );
+    });
+}
+
+#[test]
+fn register_coverage_peers_compare_bus_and_test_memory() {
+    with_peer_digest(|digest| {
+        let before = digest();
+        with_host(|host| host.device_fabric.pi_dma_mut().latch_bus_word(0x1234_5678));
+        let after_pi = digest();
+        assert_ne!(before, after_pi);
+        with_host(|host| host.device_fabric.pif_ram_cpu_read_w(16));
+        let after_si = digest();
+        assert_ne!(after_pi, after_si);
+        with_host(|host| {
+            for (addr, data) in [(0xa420_0004, 1), (0xa420_000c, 5), (0xa420_0004, 0)] {
+                let effect = host.device_fabric
+                    .write_mmio(fn64_runtime::MmioAddr::new(addr), data)
+                    .unwrap();
+                assert!(matches!(effect, fn64_runtime::DeviceMmioWriteEffect::None));
+            }
+        });
+        assert_ne!(after_si, digest());
     });
 }
 
@@ -312,6 +334,7 @@ fn peers_compare_pi_buffer_bytes_even_when_registers_and_rdram_match() {
         let before = digest();
         // Use scratch memory so only the retained bus bytes change.
         with_host(|host| {
+            let latch = host.device_fabric.evidence_snapshot().pi_bus_latch;
             host.device_fabric.pi_dma_mut().start_dma(
                 &mut fn64_runtime::Rdram::new(16),
                 fn64_runtime::DmaDirection::ToRdram,
@@ -319,6 +342,7 @@ fn peers_compare_pi_buffer_bytes_even_when_registers_and_rdram_match() {
                 fn64_runtime::PiDeviceAddress::Dom1Addr3Offset(0x120),
                 16,
             );
+            host.device_fabric.pi_dma_mut().latch_bus_word(latch);
         });
         assert_ne!(before, digest());
     });

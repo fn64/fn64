@@ -1505,9 +1505,9 @@ fn repeated_exact_occurrence_never_source_deduplicates_silently() {
             })
         );
         assert_eq!(
-            fabric.write_mmio(MmioAddr::new(0xA460_0034), 7),
+            fabric.write_mmio(MmioAddr::new(0xA460_003C), 7),
             Err(DeviceFault::UnmodeledMmioWrite {
-                addr: MmioAddr::new(0xA460_0034),
+                addr: MmioAddr::new(0xA460_003C),
                 value: 7,
             })
         );

@@ -2455,7 +2455,7 @@ mod simulation_digest {
         }
 
         let mut sha = Sha256::new();
-        hash_field(&mut sha, b"fn64-sim-state-digest-v10");
+        hash_field(&mut sha, b"fn64-sim-state-digest-v11");
         hash_field(&mut sha, &state.0);
         sha.update(wire_len(physical_len));
         // Hash the full 8 MiB physical RDRAM in one zero-copy pass with
@@ -2773,11 +2773,19 @@ mod simulation_digest {
         pi_domain1,
         pi_domain2,
     });
+    use fn64_runtime::device::DiagnosticRegisters;
+    structure!(DiagnosticRegisters {
+        ibist, tbist, span_test, span_addr, spans, line_addr, lines
+    });
     structure!(DeviceEvidenceSnapshot {
         guest,
         pi_timing_policy,
         pi_buffer,
         cart_write,
+        pi_bus_latch,
+        diagnostics,
+        si_word_addr,
+        si_word_data,
         pending_pi,
         current_ai,
         queued_ai,

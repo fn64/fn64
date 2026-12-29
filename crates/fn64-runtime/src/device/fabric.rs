@@ -74,6 +74,9 @@ pub struct DeviceFabric<R: RomStorage, T: PiTimingModel> {
     /// retirements, ordered by `(deadline, event_token)`.
     pub(crate) pending_dpc_publications: VecDeque<PendingDpcPublication>,
     pub(crate) si_dram_addr: RdramAddr,
+    pub(crate) diagnostics: DiagnosticRegisters,
+    pub(crate) si_word_addr: u16,
+    pub(crate) si_word_data: u32,
     pub(crate) si_dma_error: bool,
     pub(crate) pending_si: Option<PendingSi>,
     pub(crate) si_latency_override: Option<Cycles>,
@@ -149,6 +152,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             pending_dpc_retirements: VecDeque::new(),
             pending_dpc_publications: VecDeque::new(),
             si_dram_addr: RdramAddr::from_offset(0),
+            diagnostics: DiagnosticRegisters::default(),
+            si_word_addr: 0,
+            si_word_data: 0,
             si_dma_error: false,
             pending_si: None,
             si_latency_override: None,
@@ -244,6 +250,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 .checked_add(elapsed)
                 .and_then(|start| start.checked_add(duration))
                 .expect("PI I/O deadline overflow");
+            self.pi_dma.latch_bus_word(word);
             self.cart_write = Some(PiCartWrite { word, expires_at });
         }
     }
@@ -494,6 +501,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             pi_timing_policy,
             pi_buffer: self.pi_dma.buffer,
             cart_write: self.cart_write,
+            pi_bus_latch: self.pi_dma.bus_latch,
+            diagnostics: self.diagnostics.clone(),
+            si_word_addr: self.si_word_addr,
+            si_word_data: self.si_word_data,
             pending_pi: self.pending_pi.map(|pending| PendingPiSnapshot {
                 token: pending.token,
                 request: pending.request,
@@ -779,9 +790,21 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// CPU loads as well as SI DMA; AKI-era hand-rolled joybus code and
     /// boot-handshake polls read it directly (e.g. the terminate-boot status
     /// word at 0x1FC007FC).
-    pub fn pif_ram_cpu_read_w(&self, offset: usize) -> u32 {
-        let offset = offset & !3;
-        u32::from_be_bytes(self.pif_ram[offset..offset + 4].try_into().unwrap())
+    pub fn pif_ram_cpu_read_w(&mut self, offset: usize) -> u32 {
+        self.si_word_addr = 0x7c0 | (offset as u16 & 0x3c);
+        self.sample_pif_word()
+    }
+
+    pub(crate) fn sample_pif_word(&mut self) -> u32 {
+        self.si_word_data = match self.si_word_addr & 0x7fc {
+            address @ 0x7c0..=0x7fc => {
+                let offset = usize::from(address & 0x3c);
+                // host-invariant: The mask caps the offset at 60, so all four bytes fit in 64-byte PIF RAM.
+                u32::from_be_bytes(self.pif_ram[offset..offset + 4].try_into().unwrap())
+            }
+            _ => 0, // Boot ROM is locked.
+        };
+        self.si_word_data
     }
 
     /// Direct CPU word store into PIF RAM.
@@ -791,14 +814,17 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// Validation and deadline arithmetic precede byte mutation so a rejected
     /// overlap or overflow cannot leave a half-admitted command image.
     pub fn pif_ram_cpu_write_w(&mut self, offset: usize, value: u32) -> Result<(), DeviceFault> {
-        let offset = offset & !3;
+        self.post_pif_word(0x7c0 | (offset as u16 & 0x3c), value)
+    }
+
+    pub(crate) fn post_pif_word(&mut self, address: u16, value: u32) -> Result<(), DeviceFault> {
+        let address = address & 0x7fc;
         if self.pending_si.is_some() {
             self.si_dma_error = true;
             return Err(DeviceFault::SiBusy);
         }
         // Only the boot termination strobe belongs to the direct word path.
-        let value = if offset == 60 { value & 0xffff_ff08 } else { value };
-        let command = if offset == 60 && value & 8 != 0 {
+        let command = if address == 0x7fc && value & 8 != 0 {
             PifControlCommand::TerminateBoot
         } else {
             PifControlCommand::WordWrite
@@ -807,7 +833,13 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .ok_or(DeviceFault::DeadlineOverflow)?;
         let token = self.next_event_sequence;
         self.next_event_sequence = token.checked_add(1).ok_or(DeviceFault::DeadlineOverflow)?;
-        self.pif_ram[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        self.si_word_addr = address;
+        self.si_word_data = value;
+        if address >= 0x7c0 {
+            let offset = usize::from(address & 0x3c);
+            let stored = if offset == 60 { value & 0xffff_ff08 } else { value };
+            self.pif_ram[offset..offset + 4].copy_from_slice(&stored.to_be_bytes());
+        }
         self.pending_si = Some(PendingSi::PifControl { token, command });
         self.events.insert((deadline, token), DeviceEvent::PifControl { token });
         self.record(DeviceTraceKind::PifControlStarted(command));

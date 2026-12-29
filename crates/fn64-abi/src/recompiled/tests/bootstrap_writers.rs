@@ -1826,3 +1826,34 @@ fn writer_runtime_state_error_messages_are_byte_identical_to_the_manual_impl() {
         format!("invalid RDP renderer writer runtime-state prerequisite: {err:?}")
     );
 }
+
+#[test]
+fn register_coverage_cpu_hooks_and_c_proxy_share_device_state() {
+    crate::load_rom(vec![0x80, 0x37, 0x12, 0x40]);
+    let cart = 0xffff_ffff_b000_0000;
+    assert_eq!(read_raw_mmio(cart), Some(0x8037_1240));
+    assert_eq!(crate::fn64_c_mmio_read_w(0xa460_0034) as u32, 0x8037_1240);
+    crate::fn64_c_mmio_write_w(cart, 0x4567_89ab);
+    assert_eq!(read_raw_mmio(0xa460_0038), Some(0x4567_89ab));
+    assert_eq!(crate::fn64_c_mmio_read_w(cart) as u32, 0x4567_89ab);
+    for (addr, value, readback) in [
+        (0xa408_0004, 2, 4),
+        (0xa420_0000, 2, 4),
+        (0xa420_0004, 1, 1),
+        (0xa420_0008, 0x81, 1),
+        (0xa420_000c, 0x8765_4321, 0x8765_4321),
+        (0xa440_0000, 0x880, 0x880),
+        (0xa440_0038, 0x93, 0x13),
+        (0xa440_003c, 0x8765_4321, 0x8765_4321),
+        (0xa430_0014, 0, 0x0202_0102),
+        (0xa410_002c, 8, 0x82),
+    ] {
+        assert!(write_raw_mmio(addr, value));
+        assert_eq!(crate::fn64_c_mmio_read_w(addr) as u32, readback);
+    }
+    assert_eq!(read_raw_mmio(0xbfc0_07dc), Some(0));
+    assert!(write_raw_mmio(0xa480_0008, 77));
+    assert_eq!(crate::fn64_c_mmio_read_w(0xbfc0_07dc), 77);
+    crate::fn64_c_mmio_write_w(0xa480_0014, 0);
+    assert_eq!(read_raw_mmio(0xa480_0008), Some(77));
+}

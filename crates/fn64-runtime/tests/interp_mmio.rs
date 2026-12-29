@@ -446,8 +446,8 @@ fn non_mmio_out_of_rdram_still_faults_typed_with_the_fabric_port_present() {
 /// survives the seam.
 #[test]
 fn in_window_unmodeled_register_is_a_typed_fault_not_a_silent_zero() {
-    // lui $t0,0xA460 ; lw $v0,0x34($t0)  — PI +0x34 is not a decoded register.
-    let catalog = catalog_of(&[0x3C08_A460, 0x8D02_0034, 0x03E0_0008, 0x0000_0000]);
+    // lui $t0,0xA460 ; lw $v0,0x3c($t0)  — PI +0x3c is not a decoded register.
+    let catalog = catalog_of(&[0x3C08_A460, 0x8D02_003C, 0x03E0_0008, 0x0000_0000]);
     let mut fabric = fabric();
     let mut storage = vec![0u8; 16];
     let mut mem = Rdram::new(&mut storage);

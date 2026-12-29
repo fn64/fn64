@@ -116,6 +116,15 @@ mod base {
     pub const SI: u32 = 0x0080_0000;
 }
 
+/// Only the low register-select bits are wired inside these two banks.
+pub const fn canonical_register(addr: u32) -> u32 {
+    match addr {
+        0xa410_0000..=0xa41f_ffff => 0xa410_0000 | (addr & 0x1f),
+        0xa430_0000..=0xa43f_ffff => 0xa430_0000 | (addr & 0x0f),
+        _ => addr,
+    }
+}
+
 /// Fixed post-IPL board profile. See HARDWARE-AMBIGUITY §67.
 pub fn board_register(addr: u32) -> Option<u32> {
     match addr {
@@ -127,7 +136,7 @@ pub fn board_register(addr: u32) -> Option<u32> {
     }
 }
 
-/// Read-only DPC registers (`DPC_CURRENT` and counters), SP FIFO flags, and the fixed RI profile (ambiguity §68).
+/// Read-only status, counter and bus-sample ports and the fixed board profile.
 pub fn ignores_register_write(addr: u32) -> bool {
     matches!(
         addr,
@@ -138,6 +147,9 @@ pub fn ignores_register_write(addr: u32) -> bool {
             | 0xa410_0014
             | 0xa410_0018
             | 0xa410_001c
+            | 0xa430_0004
+            | 0xa460_0034
+            | 0xa460_0038
     )
         || ((0xa470_0000..=0xa470_001c).contains(&addr) && addr.is_multiple_of(4))
 }
@@ -441,7 +453,9 @@ impl MmioSpace {
     /// existing "translate once, pass a resolved offset" convention), then
     /// subtract this module's window base before calling in.
     pub fn read_w(&mut self, window_offset: u32) -> u32 {
-        if let Some(value) = board_register(0xa400_0000u32.wrapping_add(window_offset)) {
+        let addr = canonical_register(0xa400_0000u32.wrapping_add(window_offset));
+        let window_offset = addr.wrapping_sub(0xa400_0000);
+        if let Some(value) = board_register(addr) {
             return value;
         }
         match window_offset {
@@ -495,7 +509,9 @@ impl MmioSpace {
 
     /// Word write, same `window_offset` convention as `read_w`.
     pub fn write_w(&mut self, window_offset: u32, value: u32) {
-        if ignores_register_write(0xa400_0000u32.wrapping_add(window_offset)) {
+        let addr = canonical_register(0xa400_0000u32.wrapping_add(window_offset));
+        let window_offset = addr.wrapping_sub(0xa400_0000);
+        if ignores_register_write(addr) {
             return;
         }
         match window_offset {

@@ -1414,6 +1414,19 @@ fn census_draw(opcode: u8, state: &RdpState, admitted: bool) {
     }
 }
 
+// Registers can point beyond installed memory. Preserve the narrower identity
+// for resident bindings. Draws derive their bounds from the packet layout.
+fn image_address(
+    layout: fn64_render_ir::PhysicalMemoryLayout,
+    word: u32,
+) -> fn64_render_ir::PhysicalAddress {
+    let address = word & 0x00ff_ffff;
+    layout.address(address).unwrap_or_else(|_| {
+        fn64_render_ir::PhysicalAddress::try_new(address)
+            .expect("masked image address fits the RDP bus")
+    })
+}
+
 fn decode_stream(
     stream: &FlattenedStream,
     layout: fn64_render_ir::PhysicalMemoryLayout,
@@ -1446,7 +1459,7 @@ fn decode_stream(
         let w1 = u32::from_be_bytes(command[4..8].try_into().expect("width is at least 8"));
         let opcode = wire_opcode & 0x3f;
         let kind = match opcode {
-            0x00..=0x07 => RawDpcCommandKind::NoOp { variant: opcode },
+            0x00..=0x07 | 0x31 => RawDpcCommandKind::NoOp { variant: opcode },
             // The three ids WM2000 issues that this decoder used to abort on.
             // All three are admitted as `NoOp`, which is admitted and
             // discarded (`production_adapter`'s `NoOp` arm) and stages no
@@ -1513,34 +1526,14 @@ fn decode_stream(
                         reason: "SetColorImage address is not 8-byte aligned (lane gap shared with fn64-render-reference)",
                     });
                 }
-                let address =
-                    layout
-                        .address(address)
-                        .map_err(|_| RawDpcDecodeError::InvalidCommand {
-                            location,
-                            reason: "SetColorImage address is outside installed RDRAM",
-                        })?;
+                let address = image_address(layout, address);
                 let value = ColorImage::from_wire(format, size, (w0 & 0x0fff) + 1, address);
                 delta.set_color_image(value);
                 state.apply(delta);
                 RawDpcCommandKind::SetColorImage(value)
             }
             SET_Z_IMAGE => {
-                // Both `G_SETZIMG` (`0xfe`) and `G_SETMASKIMG` (`0x3e`)
-                // funnel here (both mask to `0x3e`). The physical RDRAM
-                // address is masked to 24 bits, range-checked against
-                // installed RDRAM (matching `SetColorImage`), and applied
-                // durably to `RdpState` so subsequent packets and task-batch
-                // runs inherit the bound depth surface.
-                let address = w1 & 0x00ff_ffff;
-                let address =
-                    layout
-                        .address(address)
-                        .map_err(|_| RawDpcDecodeError::InvalidCommand {
-                            location,
-                            reason: "SetZImage address is outside installed RDRAM",
-                        })?;
-                let value = ZImage::from_wire(address);
+                let value = ZImage::from_wire(image_address(layout, w1));
                 delta.set_z_image(value);
                 state.apply(delta);
                 RawDpcCommandKind::SetZImage(value)
@@ -2119,16 +2112,7 @@ fn derive_color_target_key(
     layout: fn64_render_ir::PhysicalMemoryLayout,
 ) -> Result<crate::targets::ColorTargetKey, RawDpcDecodeError> {
     use crate::targets::TargetError;
-    // An inherited `SetColorImage` carries the layout it was decoded under;
-    // the key and its resident rows belong to this packet's RDRAM.
-    let address = layout.address(image.address().get()).map_err(|_| {
-        RawDpcDecodeError::InvalidCommand {
-            location,
-            reason: "color image lies outside installed RDRAM",
-        }
-    })?;
-    let image = ColorImage::from_wire(image.format(), image.size(), image.width(), address);
-    crate::targets::ColorTargetKey::bind_color_image(image, height).map_err(|error| {
+    crate::targets::ColorTargetKey::bind_packet_image(image, height, layout).map_err(|error| {
         let reason = match error {
             TargetError::UnsupportedColorTargetFormat { .. } => "color image size has no byte width",
             TargetError::ZeroExtent { .. } | TargetError::ExtentOverflow { .. } => {

@@ -325,9 +325,7 @@ fn neutral_color_image(
         format: neutral_image_format(image.format()),
         size: neutral_pixel_size(image.size()),
         width: image.width(),
-        address: layout
-            .address(image.address().get())
-            .expect("decoder-staged color image address already fits the capture's own layout"),
+        address: super::image_address(layout, image.address().get()),
     }
 }
 

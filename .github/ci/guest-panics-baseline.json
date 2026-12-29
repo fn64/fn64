@@ -299,7 +299,6 @@
     "crates/fn64-runtime/src/device/fabric.rs::DeviceFabric::move_now_to": 1,
     "crates/fn64-runtime/src/device/fabric.rs::DeviceFabric::park_dpc_submission": 5,
     "crates/fn64-runtime/src/device/fabric.rs::DeviceFabric::pending_pif_execution": 1,
-    "crates/fn64-runtime/src/device/fabric.rs::DeviceFabric::pif_ram_cpu_read_w": 1,
     "crates/fn64-runtime/src/device/fabric.rs::DeviceFabric::post_cart_write": 1,
     "crates/fn64-runtime/src/device/fabric.rs::DeviceFabric::pull_in_dpc_retirement": 1,
     "crates/fn64-runtime/src/device/fabric.rs::DeviceFabric::raise_interrupt_occurrence": 2,

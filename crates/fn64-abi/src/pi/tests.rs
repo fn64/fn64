@@ -3973,7 +3973,8 @@ fn hw2b_raw_mi_ri_and_pi_error() {
             fn64_runtime::MmioSpace::new().read_w(addr - 0xa400_0000),
             value
         );
-        assert_eq!(live_device_mmio_addr(u64::from(addr), true).is_some(), addr != 0xa430_0004);
+        assert!(write_live_device_mmio(u64::from(addr), u32::MAX));
+        assert_eq!(read_live_device_mmio(u64::from(addr)), Some(value));
     }
     let mut data = [0x55u8; 64];
     with_host(|host| {
@@ -4153,4 +4154,85 @@ fn raw_ai_dma_24bit_wrap_reads_unpopulated_zero_and_wraps_into_low_rdram() {
     );
 
     crate::task_dispatch::set_audio_digest_capture(false);
+}
+
+#[test]
+fn register_coverage_pi_bus_samples_are_non_consuming() {
+    load_rom(vec![0x80, 0x37, 0x12, 0x40]);
+    let cart = 0xffff_ffff_b000_0000;
+    let sample = |expected| {
+        for addr in [0xa460_0034, 0xa460_0038, 0xa460_0034] {
+            assert_eq!(read_raw_mmio_word(addr), Some(expected));
+        }
+    };
+    sample(0);
+    assert_eq!(read_raw_mmio_word(cart), Some(0x8037_1240));
+    sample(0x8037_1240);
+    assert!(write_raw_mmio_word(cart, 0x1234_5678));
+    assert!(write_raw_mmio_word(cart, 9));
+    sample(0x1234_5678);
+    assert_eq!(
+        read_raw_mmio_word(0xa460_0010),
+        Some(fn64_runtime::PI_STATUS_IO_BUSY)
+    );
+    assert_eq!(read_raw_mmio_word(cart), Some(0x1234_5678));
+    sample(0x1234_5678);
+    assert!(write_raw_mmio_word(cart, 42));
+    with_host(|host| {
+        host.device_fabric
+            .expire_cart_write(fn64_runtime::Cycles::new(10000))
+    });
+    sample(42);
+    assert!(write_raw_mmio_word(0xa460_0010, 1));
+    sample(0);
+}
+
+#[test]
+fn register_coverage_si_short_transactions_share_the_mapped_address() {
+    load_rom(vec![0; 64]);
+    let pif = 0xffff_ffff_bfc0_07d4;
+    assert_eq!(read_raw_mmio_word(pif), Some(0));
+    assert!(write_raw_mmio_word(0xa480_0008, 0x1234_5678));
+    assert_eq!(read_raw_mmio_word(0xa480_0018).unwrap() & 3, 3);
+    assert_eq!(read_raw_mmio_word(pif), Some(0x1234_5678));
+    assert!(write_raw_mmio_word(0xa480_0018, 0));
+    assert!(write_raw_mmio_word(0xa480_0014, 0));
+    for addr in [0xa480_0008, 0xa480_0014] {
+        assert_eq!(read_raw_mmio_word(addr), Some(0x1234_5678));
+    }
+}
+
+#[test]
+fn register_coverage_diagnostics_and_mirrors() {
+    load_rom(vec![0; 64]);
+    for (addr, value, expected) in [
+        (0xa43f_fff4, 0, 0x0202_0102),
+        (0xa410_0020, 0x1230, 0x1230),
+        (0xa408_0004, 2, 4),
+        (0xa420_0000, 2, 4),
+        (0xa420_0004, 1, 1),
+        (0xa420_0008, 0x82, 2),
+        (0xa420_000c, 0x1234, 0x34),
+        (0xa440_0000, 0x880, 0x880),
+        (0xa440_0038, 0x81, 1),
+        (0xa440_003c, 0xcafe_1234, 0xcafe_1234),
+    ] {
+        assert!(write_raw_mmio_word(addr, value));
+        assert_eq!(read_raw_mmio_word(addr), Some(expected), "{addr:#x}");
+    }
+    assert_eq!(read_raw_mmio_word(0xa410_0000), Some(0x1230));
+    with_host(|host| {
+        host.device_fabric
+            .raise_interrupt(fn64_runtime::InterruptSource::Dp)
+    });
+    assert!(write_raw_mmio_word(0xa430_0010, (1 << 11) | (1 << 8) | 7));
+    assert_eq!(read_raw_mmio_word(0xa430_0000).unwrap() & 127, 7);
+    assert_eq!(read_raw_mmio_word(0xa430_0018).unwrap() & 32, 0);
+}
+
+#[test]
+#[should_panic(expected = "unmodeled hardware register")]
+fn register_coverage_pi_unassigned_word_still_traps() {
+    load_rom(vec![0; 64]);
+    read_raw_mmio_word(0xa460_003c);
 }

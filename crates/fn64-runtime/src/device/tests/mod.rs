@@ -87,3 +87,4 @@ mod pi_sram;
 mod si_interrupt;
 mod si_timing;
 mod yield_request;
+mod registers;

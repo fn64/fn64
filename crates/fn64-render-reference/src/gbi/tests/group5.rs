@@ -431,7 +431,7 @@ fn raw_rdp_full_sync_inspection_reports_a_truncated_command_as_incomplete() {
 /// which is why the omission survived until a second title booted.
 #[test]
 fn raw_rdp_low_no_operation_block_is_accepted_and_one_word_wide() {
-    for opcode in 0x01u8..=0x07 {
+    for opcode in (0x01u8..=0x07).chain([0x31, 0x71, 0xb1, 0xf1]) {
         let mut rdram = vec![0u8; 16];
         wr_cmd(&mut rdram, 0, (opcode as u32) << 24, 0);
         wr_cmd(&mut rdram, 8, (G_RDPFULLSYNC as u32) << 24, 0);

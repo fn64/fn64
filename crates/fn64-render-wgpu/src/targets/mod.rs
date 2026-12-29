@@ -372,6 +372,18 @@ impl ColorTargetKey {
         })
     }
 
+    /// A register can be detached or inherited from a different capture.
+    /// Only the packet's installed memory limits resident rows.
+    pub(crate) fn bind_packet_image(
+        image: ColorImage,
+        rows: u32,
+        layout: PhysicalMemoryLayout,
+    ) -> Result<Self, TargetError> {
+        let address = layout.address(image.address().get())?;
+        let image = ColorImage::from_wire(image.format(), image.size(), image.width(), address);
+        Self::bind_color_image(image, rows)
+    }
+
     /// The key for a bound `SetColorImage`, given the host's configured target
     /// height. Every key derived from a colour image goes through here, so
     /// the decoder, executor and HLE agree on it.

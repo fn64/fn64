@@ -3187,7 +3187,7 @@ pub(super) fn color_target_key_for_image(
         return Err(WgpuRawDpcExecutionError::NoColorTargetHeight);
     };
     let rows = collector.plan.target_rows.rows(image, extent.height);
-    let key = ColorTargetKey::bind_color_image(image, rows)?;
+    let key = ColorTargetKey::bind_packet_image(image, rows, packet.memory_layout())?;
     if collector.color_targets.is_none() {
         *collector.color_targets = Some(ColorTargetRegistry::try_new(
             packet.memory_layout(),

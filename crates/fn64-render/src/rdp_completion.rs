@@ -21,8 +21,8 @@ const G_NOOP: u8 = 0x00;
 /// of that same block, spelled with its public GBI name because `gDPNoOp` /
 /// `gDPNoOpTag` emit it.
 ///
-/// The same table marks `0x10..=0x23` and `0x31` No Operation too, and those
-/// are deliberately NOT accepted here. Nothing observed emits them, the
+/// The eight-byte range also includes the 0x31 debug marker. Most of
+/// `0x10..=0x23` stays excluded to detect lost command boundaries. The
 /// reference decoder already pins `0x10` as an unrecognized-command rejection
 /// (`gbi/tests/group5.rs`, `raw_rdp_unknown_opcode_records_returned_error`),
 /// and `0x10..=0x23` overlaps the wire bytes a mis-synchronized scan is most

@@ -14,7 +14,7 @@ mod load_span;
 
 const LAYOUT_BYTES: u32 = 0x4000;
 const COMMAND_START: u32 = 0x1000;
-const UNSUPPORTED_OPCODE: u8 = 0x31;
+const RESERVED_COLOR: u32 = 7 << 21;
 
 /// `note_textured` must route each arm to its OWN counter.
 ///
@@ -503,20 +503,6 @@ fn decode(words: Vec<u32>) -> Result<DecodedRawDpc, RawDpcDecodeError> {
     decode_raw_dpc(submitted, &RdpState::default())
 }
 
-#[test]
-fn every_public_width_is_used_before_subset_rejection() {
-    let wire = 0x80 | UNSUPPORTED_OPCODE;
-    let error = decode(vec![word(0x80, UNSUPPORTED_OPCODE, 0), 0]).unwrap_err();
-    assert!(matches!(
-        error,
-        RawDpcDecodeError::UnsupportedCommand {
-            location,
-            decoded_opcode: UNSUPPORTED_OPCODE,
-            width: 8,
-        } if location.wire_opcode() == wire
-    ));
-}
-
 /// `SetZImage` (`0xfe`) and its `SetMaskImage` (`0x3e`) alias both mask
 /// to `0x3e` and both bind the depth buffer at `w1 & 0x00ff_ffff` -- the
 /// direct probe `gen-zbuffer-setmaskimage-binds-z-image` asserts on the
@@ -711,20 +697,20 @@ fn unknown_width_is_loud_with_complete_location() {
 }
 
 #[test]
-fn unsupported_offset_table_is_byte_exact() {
+fn invalid_command_offset_table_is_byte_exact() {
     for noops in [0usize, 1, 3, 7] {
         let mut words = vec![0; noops * 2];
-        words.extend([word(0x40, UNSUPPORTED_OPCODE, 0), 0]);
+        words.extend([word(0x40, SET_COLOR_IMAGE, RESERVED_COLOR), 0]);
         let submitted = submit(packet(7, words, &[]));
         let error = decode_raw_dpc(submitted, &RdpState::default()).unwrap_err();
         let rendered = error.to_string();
-        let RawDpcDecodeError::UnsupportedCommand { location, .. } = error else {
-            panic!("expected unsupported command");
+        let RawDpcDecodeError::InvalidCommand { location, .. } = error else {
+            panic!("expected invalid command");
         };
         let offset = u32::try_from(noops * 8).unwrap();
         assert_eq!(location.stream_byte_offset(), offset);
         assert_eq!(location.source_byte_offset(), COMMAND_START + offset);
-        assert_eq!(location.wire_opcode(), 0x40 | UNSUPPORTED_OPCODE);
+        assert_eq!(location.wire_opcode(), 0x40 | SET_COLOR_IMAGE);
         assert!(rendered.contains("chunk 0 source byte offset"));
     }
 }
@@ -747,7 +733,7 @@ fn source_offset_selects_the_exact_chunk() {
                 second_range,
                 {
                     let mut words = vec![0; 8];
-                    words[0] = word(0x80, UNSUPPORTED_OPCODE, 0);
+                    words[0] = word(0x80, SET_COLOR_IMAGE, RESERVED_COLOR);
                     words
                 },
                 TemporalBoundary::new(2, DpInterruptState::Clear),
@@ -782,15 +768,15 @@ fn source_offset_selects_the_exact_chunk() {
         )
         .unwrap(),
     );
-    let RawDpcDecodeError::UnsupportedCommand { location, .. } =
+    let RawDpcDecodeError::InvalidCommand { location, .. } =
         decode_raw_dpc(submitted, &RdpState::default()).unwrap_err()
     else {
-        panic!("expected unsupported command");
+        panic!("expected invalid command");
     };
     assert_eq!(location.chunk_index(), 1);
     assert_eq!(location.stream_byte_offset(), 8);
     assert_eq!(location.source_byte_offset(), COMMAND_START + 8);
-    assert_eq!(location.wire_opcode(), 0x80 | UNSUPPORTED_OPCODE);
+    assert_eq!(location.wire_opcode(), 0x80 | SET_COLOR_IMAGE);
 }
 
 #[test]
@@ -1013,8 +999,6 @@ fn a_mid_stream_terminator_does_not_truncate_what_follows() {
 ///   test against `decode_raw_dpc` and watching the packet builder panic
 ///   instead; asserting at the decoder would have been asserting against
 ///   a layer that never sees the input.
-/// - `0x31` has an admitted width but no decode arm, so it reaches the
-///   match's catch-all and names itself.
 #[test]
 fn the_neighbouring_ids_are_still_refused() {
     let layout = PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
@@ -1041,19 +1025,6 @@ fn the_neighbouring_ids_are_still_refused() {
     // everything put in front of them.
     one_command_stream(STREAM_TERMINATOR)
         .expect("the measured terminator must be accepted where its neighbours are not");
-
-    let submitted = submit(packet(7, vec![word(0, UNSUPPORTED_OPCODE, 0), 0], &[]));
-    let error = decode_raw_dpc(submitted, &RdpState::default())
-        .expect_err("an unadmitted command must be refused");
-    assert!(matches!(
-        error,
-        RawDpcDecodeError::UnsupportedCommand {
-            decoded_opcode: UNSUPPORTED_OPCODE,
-            width: 8,
-            ..
-        }
-    ));
-    assert!(error.to_string().contains("outside the M3.2 subset"));
 }
 
 #[test]
@@ -1281,10 +1252,12 @@ fn hostile_state_mutation_table_is_loud_and_located() {
             "unaligned image",
             vec![word(0, SET_COLOR_IMAGE, 3 << 19 | 1), 4],
         ),
-        (
-            "image outside RDRAM",
-            vec![word(0, SET_COLOR_IMAGE, 3 << 19 | 1), LAYOUT_BYTES],
-        ),
+        ("draw outside RDRAM", {
+            let mut words = state_words(0);
+            words[3] = LAYOUT_BYTES;
+            words.extend([word(0, FILL_RECTANGLE, 4 << 12), 0]);
+            words
+        }),
     ];
     let mut unsupported_image = vec![
         word(0, SET_OTHER_MODE, 3 << 20),
@@ -5713,4 +5686,59 @@ fn overhanging_color_target_admits_resident_rows_and_refuses_rows_past_rdram() {
     let decoded = plan(13, 0, partial, set_scissor_words(0, 0, 5 << 2, 0, 8 << 2, 8 << 2), triangle(4, 5))
         .unwrap_or_else(|error| panic!("horizontally scissored row must plan: {error}"));
     assert!(accesses(&decoded, AccessMode::Write).is_empty());
+}
+
+#[test]
+fn register_coverage_detached_targets_survive_packet_boundaries() {
+    let first = decode(vec![
+        0xff10_0001,
+        0x100,
+        0xfe00_0000,
+        0x200,
+        0xff88_1c07,
+        0x0080_0000,
+        0xfe00_0000,
+        0x0080_0000,
+    ])
+    .unwrap();
+    let (state, ..) = first.into_staged_state().into_parts();
+    assert_eq!(state.color_image().unwrap().address().get(), 0x0080_0000);
+    assert_eq!(state.z_image().unwrap().address().get(), 0x0080_0000);
+    let mut words = fixture_words(0);
+    words[3] = 0x300;
+    words.splice(0..0, [0xfe00_0000, 0x400]);
+    let next = decode_raw_dpc(submit(packet(8, words, &[(0x300, 0x310)])), &state).unwrap();
+    assert_eq!(
+        next.staged_state().color_image().unwrap().address().get(),
+        0x300
+    );
+    assert_eq!(
+        next.into_staged_state()
+            .into_parts()
+            .0
+            .z_image()
+            .unwrap()
+            .address()
+            .get(),
+        0x400
+    );
+}
+
+#[test]
+fn register_coverage_marker_preserves_fill_and_sync() {
+    for prefix in [0, 0x40, 0x80, 0xc0] {
+        let mut words = fixture_words(0);
+        words.splice(6..6, [word(prefix, 0x31, 0x123456), u32::MAX]);
+        let decoded =
+            decode_raw_dpc(submit(packet(7, words, &[(0, 16)])), &RdpState::default()).unwrap();
+        assert!(matches!(
+            decoded.commands()[3].kind(),
+            RawDpcCommandKind::NoOp { variant: 0x31 }
+        ));
+        assert_eq!(decoded.commands()[4].location().stream_byte_offset(), 32);
+        assert!(matches!(
+            decoded.commands()[5].kind(),
+            RawDpcCommandKind::FullSync(_)
+        ));
+    }
 }

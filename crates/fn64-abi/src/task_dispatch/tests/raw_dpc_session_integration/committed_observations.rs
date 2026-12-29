@@ -208,3 +208,65 @@ fn mixed_sources_follow_overlay_recognition() {
         );
     });
 }
+
+#[test]
+fn register_coverage_split_detach_rebind_fills_only_the_new_target() {
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    prepare_renderer_rdram(&mut rdram);
+    register_session_backend_for_fills(rdram.len());
+    let previous = 0x2000;
+    rdram[previous..previous + FILL_TARGET_BYTES].fill(0x55);
+    rdram[..FILL_TARGET_BYTES].fill(0xaa);
+    dispatch_words(
+        &mut rdram,
+        &[
+            set_color_image_rgba16()[0],
+            previous as u32,
+            0xfe00_0000,
+            0x3000,
+        ],
+    );
+    dispatch_words(
+        &mut rdram,
+        &[
+            0xff88_1c07,
+            0x0080_0000,
+            0xfe00_0000,
+            0x0080_0000,
+            0xf100_0000,
+            u32::MAX,
+        ],
+    );
+    let mut words = vec![
+        0xe700_0000,
+        0,
+        0xfe00_0000,
+        0x5000,
+        0xed00_0000,
+        (FILL_TARGET_WIDTH << 14) | (FILL_TARGET_HEIGHT << 2),
+    ];
+    words.extend(whole_target_fill_words());
+    words.extend(FULL_SYNC_WORDS);
+    dispatch_words(&mut rdram, &words);
+    assert_eq!(
+        read_fill_target_logical(&rdram),
+        expected_whole_target_image(0x0842_1085)
+    );
+    assert_eq!(rdram[..FILL_TARGET_BYTES], [0xaa; FILL_TARGET_BYTES]);
+    assert_eq!(
+        rdram[previous..previous + FILL_TARGET_BYTES],
+        [0x55; FILL_TARGET_BYTES]
+    );
+    let snapshot = with_host(|host| host.device_fabric.evidence_snapshot());
+    assert!(snapshot.pending_dp_token.is_some());
+    assert_eq!(
+        snapshot
+            .scheduled_events
+            .iter()
+            .filter(|event| event.kind == fn64_runtime::device::ScheduledDeviceEventKind::Dp)
+            .count(),
+        1
+    );
+    teardown();
+}

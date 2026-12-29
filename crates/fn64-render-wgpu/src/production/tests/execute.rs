@@ -5445,3 +5445,62 @@ fn ring_wrapped_split_texture_rectangle_matches_contiguous_stream_byte_for_byte(
         );
     }
 }
+
+#[test]
+fn register_coverage_detached_bindings_restore_and_refuse_unbacked_draws() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut backend);
+    let words = vec![
+        0xff88_1c07,
+        0x0080_0000,
+        0xfe00_0000,
+        0x00ff_fff8,
+        0xf100_0000,
+        u32::MAX,
+    ];
+    let planned = backend
+        .plan_raw_dpc(session.plan_request(capture(words)))
+        .unwrap();
+    assert!(planned.guest_read_plan().reads().is_empty());
+    assert_eq!(planned.declared_color_write_bytes(), 0);
+    let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
+    let prepared = backend.execute_raw_dpc(bound).unwrap();
+    let committed = session.commit_zero_guest_writes(prepared).unwrap();
+    let mut fabric = admitted_fabric();
+    let token = fabric.pending_dpc_submission().unwrap().token;
+    let ready = fabric.prepare_dpc_commit(token).unwrap();
+    backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+    let mut ram = vec![0x55; LAYOUT_BYTES as usize];
+    let saved = backend.save_renderer_state(&mut ram).unwrap();
+    let (mut restored, mut session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut restored);
+    restored.load_renderer_state(&saved).unwrap();
+    assert_eq!(
+        restored.rdp_state().color_image().unwrap().address().get(),
+        0x0080_0000
+    );
+    assert_eq!(
+        restored.rdp_state().z_image().unwrap().address().get(),
+        0x00ff_fff8
+    );
+    assert!(ram.iter().all(|&byte| byte == 0x55));
+    let mut fill = whole_target_fill_words();
+    fill.drain(2..4);
+    assert!(restored
+        .plan_raw_dpc(session.plan_request(capture(fill)))
+        .is_err());
+    for depth in [0x10, 0x20] {
+        let mut words = whole_target_fill_words();
+        words[0] = word(SET_OTHER_MODE, 0);
+        words[1] = depth;
+        let err = restored
+            .plan_raw_dpc(session.plan_request(capture(words)))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("Z image row"), "{err}");
+    }
+    assert!(restored.color_targets().is_none());
+    let writes = publish_one_fill(&mut restored, &mut session, whole_target_fill_words());
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].byte_count(), FILL_TARGET_STRIDE);
+}

@@ -88,6 +88,9 @@ state_owner! {
             pending_dpc_retirements: VecDeque<PendingDpcRetirement>,
             pending_dpc_publications: VecDeque<PendingDpcPublication>,
             si_dram_addr: RdramAddr,
+            diagnostics: DiagnosticRegisters,
+            si_word_addr: u16,
+            si_word_data: u32,
             si_dma_error: bool,
             pending_si: Option<PendingSi>,
             pif_ram: [u8; 64],
@@ -144,9 +147,10 @@ pub enum SaveBlocker {
 pub struct CartridgeSaveState {
     pub bytes: Option<Vec<u8>>,
     pi_buffer: crate::pi_blocks::PiBuffer,
+    pi_bus_latch: u32,
     pending_eeprom_write: Option<PendingEepromWrite>,
 }
-state_struct!(CartridgeSaveState { bytes, pi_buffer, pending_eeprom_write });
+state_struct!(CartridgeSaveState { bytes, pi_buffer, pi_bus_latch, pending_eeprom_write });
 
 /// Pointer-free fabric state, ready to encode.
 #[derive(Clone)]
@@ -196,6 +200,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             cartridge: CartridgeSaveState {
                 bytes: self.pi_dma.save_snapshot_bytes(),
                 pi_buffer: self.pi_dma.buffer,
+                pi_bus_latch: self.pi_dma.bus_latch,
                 pending_eeprom_write: self.pi_dma.pending_eeprom_write(),
             },
         }
@@ -215,6 +220,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         self.pending_dpc = None;
         registers.apply(self);
         self.pi_dma.buffer = cartridge.pi_buffer;
+        self.pi_dma.bus_latch = cartridge.pi_bus_latch;
         self.pi_dma
             .load_save_state(cartridge.bytes.as_deref(), cartridge.pending_eeprom_write);
     }

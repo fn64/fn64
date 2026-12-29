@@ -237,11 +237,14 @@ impl MemberPlan {
     pub(in crate::production) fn from_decode(
         decoded: &crate::raw_dpc::PlanningDecodedRawDpc,
         state: &RdpState,
+        layout: fn64_render_ir::PhysicalMemoryLayout,
         stamp: u64,
         rows: impl Fn(crate::ColorImage) -> u32,
     ) -> Self {
         let bind = |image: Option<crate::ColorImage>| {
-            image.and_then(|image| ColorTargetKey::bind_color_image(image, rows(image)).ok())
+            image.and_then(|image| {
+                ColorTargetKey::bind_packet_image(image, rows(image), layout).ok()
+            })
         };
         let mut target = bind(state.color_image());
         let mut z_image = state.z_image().map(|z| z.address().get());

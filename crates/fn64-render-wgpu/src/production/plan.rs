@@ -598,6 +598,7 @@ pub(super) fn plan_raw_dpc_inner(
         super::presentation_geometry::MemberPlan::from_decode(
             &decoded,
             durable_state,
+            layout,
             stamp,
             |image| decoded.color_target_rows(image).unwrap_or(height),
         )

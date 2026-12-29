@@ -548,6 +548,15 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 Ok(previous)
             }
             SP_PC_REG => Ok(self.sp_pc),
+            SP_IBIST_REG => Ok(self.diagnostics.ibist),
+            DPS_TBIST_REG => Ok(self.diagnostics.tbist),
+            DPS_TEST_MODE_REG => Ok(u32::from(self.diagnostics.span_test)),
+            DPS_BUFTEST_ADDR_REG => Ok(u32::from(self.diagnostics.span_addr)),
+            DPS_BUFTEST_DATA_REG => Ok(self.diagnostics.span_data()),
+            VI_TEST_ADDR_REG => Ok(u32::from(self.diagnostics.line_addr)),
+            VI_STAGED_DATA_REG => Ok(self.diagnostics.line_data(self.vi_control())),
+            PI_BUS_DATA_REG | PI_BUS_DATA_ALIAS_REG => Ok(self.pi_dma.bus_latch),
+            SI_PIF_ADDR_WR4B_REG | SI_PIF_ADDR_RD4B_REG => Ok(self.si_word_data),
             DPC_START_REG => Ok(self.dpc.start),
             DPC_END_REG => Ok(self.dpc.end),
             DPC_CURRENT_REG => Ok(self.dpc.current),
@@ -1034,6 +1043,34 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 .rsp_memory
                 .write_word(RspMemAddr::from_register(addr.get() - SP_DMEM_START), value)
                 .map_err(DeviceFault::SpDmaMemory),
+            SP_IBIST_REG => {
+                self.diagnostics.ibist = diagnostics::bist_result(value);
+                Ok(())
+            }
+            DPS_TBIST_REG => {
+                self.diagnostics.tbist = diagnostics::bist_result(value);
+                Ok(())
+            }
+            DPS_TEST_MODE_REG => {
+                self.diagnostics.span_test = value & 1 != 0;
+                Ok(())
+            }
+            DPS_BUFTEST_ADDR_REG => {
+                self.diagnostics.span_addr = (value & 127) as u8;
+                Ok(())
+            }
+            DPS_BUFTEST_DATA_REG => {
+                self.diagnostics.write_span(value);
+                Ok(())
+            }
+            VI_TEST_ADDR_REG => {
+                self.diagnostics.line_addr = (value & 127) as u8;
+                Ok(())
+            }
+            VI_STAGED_DATA_REG => {
+                self.diagnostics.write_line(self.vi_control(), value);
+                Ok(())
+            }
             SP_MEM_ADDR_REG => {
                 self.sp_mem_addr = RspMemAddr::from_register(value);
                 Ok(())
@@ -1180,6 +1217,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     self.pending_pi = None;
                     self.pi_status = 0;
                     self.cart_write = None;
+                    self.pi_dma.latch_bus_word(0);
                 }
                 if value & 0b10 != 0 {
                     self.clear_interrupt(InterruptSource::Pi);
@@ -1216,6 +1254,15 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             }
             PI_DOM2_RLS_REG => {
                 self.pi_domain2.release = (value & 0x3) as u8;
+                Ok(())
+            }
+            SI_PIF_ADDR_WR4B_REG => self.post_pif_word(self.si_word_addr, value),
+            SI_PIF_ADDR_RD4B_REG => {
+                if self.pending_si.is_some() {
+                    self.si_dma_error = true;
+                    return Err(DeviceFault::SiBusy);
+                }
+                self.sample_pif_word();
                 Ok(())
             }
             SI_DRAM_ADDR_REG => {
@@ -1651,6 +1698,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                             execute_pif(self.now, &mut self.pif_ram, &mut self.pi_dma);
                         }
                     }
+                    self.pif_ram_cpu_read_w(60);
                     self.record(DeviceTraceKind::SiBytesCommitted(request));
                     self.pending_si = None;
                     self.record(DeviceTraceKind::SiBusyCleared);

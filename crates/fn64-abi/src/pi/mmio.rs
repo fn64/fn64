@@ -868,7 +868,7 @@ pub(crate) fn live_device_mmio_addr(vaddr: u64, write: bool) -> Option<MmioAddr>
     if upper != 0 && upper != u32::MAX as u64 {
         return None;
     }
-    let addr = vaddr as u32;
+    let addr = MmioAddr::new(vaddr as u32).get();
     let is_sp = (0xA400_0000..0xA400_2000).contains(&addr)
         || matches!(
             addr,
@@ -881,6 +881,7 @@ pub(crate) fn live_device_mmio_addr(vaddr: u64, write: bool) -> Option<MmioAddr>
                 | 0xA404_0018
                 | 0xA404_001C
                 | 0xA408_0000
+                | 0xA408_0004
         );
     let is_pi_write = write && (0xA460_0000..=0xA460_0030).contains(&addr);
     let is_pi_read = !write
@@ -899,6 +900,8 @@ pub(crate) fn live_device_mmio_addr(vaddr: u64, write: bool) -> Option<MmioAddr>
                 | 0xA460_0028
                 | 0xA460_002C
                 | 0xA460_0030
+                | 0xA460_0034
+                | 0xA460_0038
         );
     let is_mi_read = !write
         && (matches!(addr, 0xA430_0008 | 0xA430_000C)
@@ -919,14 +922,16 @@ pub(crate) fn live_device_mmio_addr(vaddr: u64, write: bool) -> Option<MmioAddr>
                 | 0xA410_001C
         );
     let is_dpc_write = write && matches!(addr, 0xA410_0000 | 0xA410_0004 | 0xA410_000C);
-    let is_vi = (VI_MMIO_BASE..VI_MMIO_END).contains(&addr);
+    let is_dps = matches!(addr, 0xA420_0000 | 0xA420_0004 | 0xA420_0008 | 0xA420_000C);
+    let is_vi = (VI_MMIO_BASE..VI_MMIO_END).contains(&addr)
+        || matches!(addr, 0xA440_0038 | 0xA440_003C);
     let is_ai = matches!(
         addr,
         0xA450_0000 | 0xA450_0004 | 0xA450_0008 | 0xA450_000C | 0xA450_0010 | 0xA450_0014
     );
     let is_si = matches!(
         addr,
-        0xA480_0000 | 0xA480_0004 | 0xA480_0010 | SI_STATUS_REG
+        0xA480_0000 | 0xA480_0004 | 0xA480_0008 | 0xA480_0010 | 0xA480_0014 | SI_STATUS_REG
     );
     ((write && fn64_runtime::mmio::ignores_register_write(addr))
         || is_sp
@@ -935,6 +940,7 @@ pub(crate) fn live_device_mmio_addr(vaddr: u64, write: bool) -> Option<MmioAddr>
         || is_mi_read
         || is_mi_write
         || is_dpc_read
+        || is_dps
         || is_dpc_write
         || is_vi
         || is_ai
@@ -1474,7 +1480,7 @@ fn write_raw_si_status(value: u32) {
 /// clear DP interrupt, and writes to VI_CURRENT, AI_STATUS, and SI_STATUS as
 /// acknowledgements of their respective interrupt lines.
 pub(crate) fn observe_live_interrupt_mmio(vaddr: u64, value: u32) {
-    let addr = vaddr as u32;
+    let addr = MmioAddr::new(vaddr as u32).get();
     match addr {
         0xA404_0010 => {
             match fn64_runtime::device::decode_exclusive_clear_set(
@@ -1563,7 +1569,9 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
         } else {
             fabric.write_mmio(addr, value)
         };
-        if is_si_dma_start && matches!(write_result, Err(DeviceFault::SiBusy)) {
+        if (is_si_dma_start || matches!(addr.get(), 0xA480_0008 | 0xA480_0014))
+            && matches!(write_result, Err(DeviceFault::SiBusy))
+        {
             return (
                 fn64_runtime::DeviceMmioWriteEffect::None,
                 rdram,

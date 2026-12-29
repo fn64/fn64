@@ -530,6 +530,7 @@ impl fn64_runtime::PiDom2DmaHandler for FlashDom2DmaHandler<'_> {
                             fn64_runtime::rom::PI_DOM2_ADDR2_BASE.wrapping_add(dom2_offset),
                             &mut buf,
                         );
+                        pi_dma.latch_dma_tail(&buf);
                         blocks.write(rdram, &buf);
                     }
                     fn64_runtime::DmaDirection::FromRdram => {
@@ -548,6 +549,7 @@ impl fn64_runtime::PiDom2DmaHandler for FlashDom2DmaHandler<'_> {
                 let blocks = fn64_runtime::pi_blocks::PiBlocks::new(dram_addr.offset(), len);
                 let mut buf = vec![0u8; blocks.fetched() as usize];
                 let array_offset = self.flash.bus_fill(pi_dma, dom2_offset, &mut buf);
+                pi_dma.latch_dma_tail(&buf);
                 blocks.write(rdram, &buf);
                 if let Some(offset) = array_offset {
                     pi_dma.push_save_operation(fn64_runtime::SaveOperationEvent {
@@ -562,6 +564,7 @@ impl fn64_runtime::PiDom2DmaHandler for FlashDom2DmaHandler<'_> {
             fn64_runtime::DmaDirection::FromRdram => {
                 let flat = rdram.dma_read_bytes_flat(dram_addr.offset() as usize, len as usize);
                 self.flash.bus_accept(dom2_offset, &flat);
+                pi_dma.latch_dma_tail(&flat);
             }
         }
         fn64_runtime::PiDom2DmaHandling::Handled
