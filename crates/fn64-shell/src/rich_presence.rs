@@ -1203,7 +1203,7 @@ mod tests {
             let hp = snapshot.get_i64("player_hp").unwrap_or(0);
             Some(
                 RichPresenceState::new(format!("In Match — Score {score}"))
-                    .with_state(format!("Arena: {arena} · HP {hp}")),
+                    .with_state(format!("Arena: {arena} / HP {hp}")),
             )
         }
     }
@@ -1642,7 +1642,7 @@ mod tests {
             recorded[1],
             WatcherEvent::RichPresenceUpdated(Some(
                 RichPresenceState::new("In Match — Score 250")
-                    .with_state("Arena: Arena Alpha · HP 100")
+                    .with_state("Arena: Arena Alpha / HP 100")
             ))
         );
         assert_eq!(
@@ -1658,7 +1658,7 @@ mod tests {
             recorded[3],
             WatcherEvent::RichPresenceUpdated(Some(
                 RichPresenceState::new("In Match — Score 1250")
-                    .with_state("Arena: Arena Alpha · HP 100")
+                    .with_state("Arena: Arena Alpha / HP 100")
             ))
         );
         assert_eq!(
@@ -1683,7 +1683,7 @@ mod tests {
         assert_eq!(ipc["args"]["activity"]["details"], "In Match — Score 1250");
         assert_eq!(
             ipc["args"]["activity"]["state"],
-            "Arena: Arena Alpha · HP 100"
+            "Arena: Arena Alpha / HP 100"
         );
         assert_eq!(ipc["nonce"], "nonce-1");
 

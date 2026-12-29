@@ -66,11 +66,10 @@ impl LaunchRoute<'_> {
         match self {
             Self::Unknown => None,
             Self::CachedNative => Some("Ready to Play"),
-            Self::BuildAndWait => Some("Launch: Build Native, then Play (wait)"),
-            Self::BuildingAndWait => Some("Launch: Finish Native Build, then Play (wait)"),
-            Self::TrialAndWait => Some("Launch: Test Native Build, then Play (brief wait)"),
-            Self::FailedPrompt { .. } => Some("Launch: Native Failed — Retry or Dynamic"),
-            Self::Dynamic { .. } => Some("Launch: Dynamic (Instant Play)"),
+            Self::BuildAndWait | Self::BuildingAndWait => Some("Preparing to Play"),
+            Self::TrialAndWait => Some("Checking Game"),
+            Self::FailedPrompt { .. } => Some("Try Again or Play Now"),
+            Self::Dynamic { .. } => Some("Ready to Play"),
             Self::InRoom => Some("In Online Room"),
         }
     }
@@ -78,14 +77,8 @@ impl LaunchRoute<'_> {
     pub const fn detail(&self) -> Option<&str> {
         match self {
             Self::Unknown | Self::CachedNative => None,
-            Self::BuildAndWait => Some(
-                "One-time compile and trial before play, or play on Dynamic now (native applies after a restart).",
-            ),
-            Self::BuildingAndWait => Some(
-                "Waits for the in-progress build and trial, or play on Dynamic now (native applies after a restart).",
-            ),
-            Self::TrialAndWait => Some(
-                "Built and awaiting a quick trial before play, or play on Dynamic now (trial runs after play).",
+            Self::BuildAndWait | Self::BuildingAndWait | Self::TrialAndWait => Some(
+                "Quick Launch waits for optimization. Choose Play Now in game actions to skip the wait.",
             ),
             Self::FailedPrompt { reason } => Some(reason),
             Self::Dynamic { reason, .. } => Some(reason),
@@ -98,7 +91,7 @@ impl LaunchRoute<'_> {
     pub const fn background_note(&self) -> Option<&str> {
         match self {
             Self::FailedPrompt { .. } => {
-                Some("Play Now opens Retry / Dynamic options, or choose Play on Dynamic directly.")
+                Some("Quick Launch lets you retry or play now.")
             }
             Self::Dynamic {
                 background_note, ..
@@ -200,10 +193,34 @@ pub enum PreflightCheckStatus {
     Fail,
 }
 
-/// One check row in the "Join with Confidence" Invite Preflight card.
+/// One domain checked during pre-join netplay invite preflight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreflightCheckKind {
+    BuildProtocol,
+    LocalRom,
+    SimulationSettings,
+    PortAvailability,
+    HostSavePolicy,
+    RelayLatency,
+}
+
+impl PreflightCheckKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BuildProtocol => "fn64 version",
+            Self::LocalRom => "Your game",
+            Self::SimulationSettings => "Game settings",
+            Self::PortAvailability => "Seats",
+            Self::HostSavePolicy => "Saves",
+            Self::RelayLatency => "Connection",
+        }
+    }
+}
+
+/// One invite check. Keep its identity independent of the displayed text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreflightCheckRow<'a> {
-    pub label: &'a str,
+    pub kind: PreflightCheckKind,
     pub status: PreflightCheckStatus,
     pub summary: &'a str,
     pub remedy: Option<&'a str>,
@@ -1419,6 +1436,31 @@ pub struct SmoothMotionState<'a> {
     pub distinct_scene_hz: Option<u16>,
 }
 
+/// Game output is independent of the microphone and room voice controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GameAudio {
+    pub volume_percent: u8,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameAudioChange {
+    Volume { percent: u8, commit: bool },
+    Mute(bool),
+}
+
+impl From<GameAudioChange> for crate::UiCommand {
+    fn from(change: GameAudioChange) -> Self {
+        match change {
+            GameAudioChange::Volume { percent, commit } => Self::SetMasterVolume {
+                volume: f32::from(percent.min(100)) / 100.0,
+                commit,
+            },
+            GameAudioChange::Mute(muted) => Self::SetMuted(muted),
+        }
+    }
+}
+
 /// Immutable host state rendered by [`super::CouchUi::run_game`].
 #[derive(Debug, Clone, Default)]
 pub struct GameSnapshot<'a> {
@@ -1433,6 +1475,7 @@ pub struct GameSnapshot<'a> {
     pub save_chip: Option<&'a str>,
     pub fps: Option<f32>,
     pub engine: EngineMode,
+    pub game_audio: Option<GameAudio>,
     pub visuals: VisualsState,
     pub latency: Option<LatencyState<'a>>,
     pub motion: Option<&'a str>,
@@ -1562,8 +1605,6 @@ pub enum CouchCommand {
     ConfirmJoinAfterPreflight {
         code: String,
     },
-    /// Dismiss the current invite preflight card.
-    DismissInvitePreflight,
     /// Host a room for this game, or switch the hosted room to it.
     HostOnline {
         id: String,
@@ -1638,6 +1679,7 @@ pub enum CouchCommand {
     SetVsync(bool),
     SetSmoothMotion(bool),
     SetLatencyPreset(LatencyPresetChoice),
+    GameAudio(GameAudioChange),
     SetPresentMode(PresentModeOption),
     ApplyPreset(VisualPreset),
     RestorePreset,

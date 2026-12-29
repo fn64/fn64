@@ -494,14 +494,10 @@ more. The desktop shell currently builds the registry from zero or one
 linked manifest. It rejects a library launch until #439 adds the multi-title
 build, desktop window, in-game trigger and production switching loop.
 
-In `fn64-ui`, the stick and D-pad wrap around the list. A (South) launches
-the focused title and B (East) quits. The view fits up to eight rows in the
-available space, abbreviates long labels and keeps focus visible. Each frame
-returns at most one command. A pending gamepad launch traps if the registry
-size or the selected row's title ID changes before the next frame.
-
-The switch test in `crates/fn64-shell/src/library.rs` sends gamepad events
-through the view and uses each `AppFlow` boot index to select a plugin. It
+The desktop game shelf lives in `fn64_ui::couch`. The separate linked-title
+library window and its UI exports have been removed. The switch test in
+`crates/fn64-shell/src/library.rs` drives `AppFlow` directly and uses each
+boot index to select a plugin. It
 calls `open_library` to simulate leaving Title A, then waits for Title B's
 pump to signal its own exit before joining. Each guest-free session verifies
 its manifest ID, mutates ABI host state and checks that the Stage 8a reset
@@ -511,7 +507,7 @@ baseline after each join. Guest teardown and second-boot digest checks live
 in the Stage 8a `session_teardown` suite.
 
 Run `cargo test -p fn64-app` and `cargo clippy -p fn64-app --all-targets -- -D warnings`
-alongside the library UI and shell checks. The app tests cover invalid
+alongside the shelf UI and shell checks. The app tests cover invalid
 registry entries and illegal transitions that the shell switch never takes.
 
 ### Render integration design
@@ -1113,7 +1109,7 @@ boot, the shell runs guest work and device events until VI restarts. The
 first new edge gets a fresh wall-clock epoch.
 
 With no `--rom`, `crates/fn64-shell/src/rom_drop.rs` opens the `fn64-ui` library
-view (`fn64_ui::couch`): a shelf of recent ROMs and those in the profile's
+view (`fn64_ui::couch`), with a shelf of recent ROMs and those in the profile's
 `roms` folder, `~/ROMs` and its immediate subfolders, a file dialog (macOS and
 Windows x64), and drag and drop. A game's title there, in an online room and
 in the window of a game started from its file is the file or header name without
@@ -1135,7 +1131,18 @@ basenames and line numbers, and ROM rejection events. It omits panic
 payloads, directories and titles.
 ABI state and the event loop are once-per-process, so a
 choice, there or a drop on a running game, is vetted and then relaunches the
-process with `--rom`. In game, the Couch Drawer (`couch_dock.rs`, `Tab`)
+process with `--rom`. **Settings → Advanced** holds automatic builds, play
+while building, batch compilation and the Build Center when available. The
+launch screen shows the game title and an indeterminate activity indicator.
+**Play Now** starts the compatibility engine without waiting for optimization.
+
+The **F1** Quick Drawer uses the same look presets and widescreen availability
+checks as the display panel. Its Game Volume and Mute controls send
+`GameAudioChange` through the settings command handler. Dragging updates the
+live mixer and releasing saves the preference. Room voice has separate controls.
+**F6** posts the new frame rate target through the drawer’s toast queue.
+
+In game, the Couch Drawer (`couch_dock.rs`, `Tab`)
 takes the right quarter of the window, with a 300-pixel minimum capped at
 half the window width. The frame fits into the remaining space. Gamepad
 hints stay below the scrollable controls and live stats. Opening the

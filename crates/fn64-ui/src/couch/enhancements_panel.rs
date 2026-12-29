@@ -1,15 +1,19 @@
 //! Floating Quick Drawer — Video Enhancements panel (`#1268`/`#1258`/`#1269`/
 //! `#1270`/`#1271`/`#1246`).
 //!
-//! Renders the Obsidian Cinema Video Enhancements sub-view with strict
+//! Renders the Video Enhancements sub-view with strict
 //! [`FeatureAvailability`] gating on every enhancement toggle so unshipped,
 //! unsupported, or match-locked controls cannot emit commands and always
 //! display an honest reason. Every interactive control registers with
 //! [`FocusZoneId::ENHANCEMENTS`]. The drawer pins the hints below the panel.
 
-use egui::{Align2, Color32, CornerRadius, Id, Pos2, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{
+    Align2, Color32, CornerRadius, Id, Pos2, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+};
 
-use super::focus::{FocusZone, FocusZoneId};
+use super::focus::FocusZone;
+#[cfg(test)]
+use super::focus::FocusZoneId;
 use super::model::{
     CouchCommand, EnhancementsState, FeatureAvailability, GameAspect, GameSnapshot, HudUpscaleMode,
     InternalResolution, LatencyPresetChoice, PresentModeOption, ViewFilter, VisualPreset,
@@ -23,14 +27,6 @@ use super::widgets::{secondary_button, status_dot};
 
 const MATCH_LOCK_REASON: &str = "Locked during online matches";
 
-/// Render the Video Enhancements sub-view inside the Floating Quick Drawer.
-/// Always returns `true` so `drawer.rs` renders this panel instead of the
-/// legacy fallback controls.
-pub fn draw(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<CouchCommand>) -> bool {
-    let mut zone = FocusZone::new(FocusZoneId::ENHANCEMENTS);
-    draw_with_focus(ui, snapshot, &mut zone, commands)
-}
-
 /// Render the Video Enhancements sub-view while registering every control into
 /// `zone` (`FocusZoneId::ENHANCEMENTS`) for dual-input traversal.
 pub fn draw_with_focus(
@@ -38,7 +34,7 @@ pub fn draw_with_focus(
     snapshot: &GameSnapshot<'_>,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
-) -> bool {
+) {
     let enh = effective_enhancements(snapshot);
 
     draw_summary_strip(ui, snapshot, &enh);
@@ -48,25 +44,7 @@ pub fn draw_with_focus(
     // Gate Studio Monitor CRT on its live FeatureAvailability so an
     // unavailable/locked CRT backend cannot emit ApplyPreset(Crt).
     section_header(ui, "LOOK PRESET");
-    let active_preset = inferred_visual_preset(snapshot, &enh);
-    if let Some(preset) = fullwidth_segmented_gated(
-        ui,
-        "look-preset",
-        active_preset,
-        &[
-            (VisualPreset::Original, "Original", true, None),
-            (VisualPreset::CrispHd, "Crisp HD", true, None),
-            (
-                VisualPreset::Crt,
-                "Studio CRT",
-                enh.studio_monitor_crt_availability.is_available(),
-                enh.studio_monitor_crt_availability.reason(),
-            ),
-        ],
-        zone,
-    ) {
-        commands.push(CouchCommand::ApplyPreset(preset));
-    }
+    draw_look_presets(ui, snapshot, &enh, zone, commands);
     if snapshot.can_restore || snapshot.preset_message.is_some() {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -240,7 +218,7 @@ pub fn draw_with_focus(
         .smooth_motion
         .filter(|sm| sm.enabled && !sm.active)
         .and_then(|sm| sm.inactive_reason)
-        .unwrap_or("Smooth 3D camera motion keeps the HUD steady.");
+        .unwrap_or("Smooth 3D camera motion adds 17–50 ms of visual latency.");
     let smooth_badge = smooth_active.then_some(PillBadge::ready("Active"));
 
     draw_grouped_toggle_card(ui, "crt-and-motion-card", |ui| {
@@ -307,11 +285,37 @@ pub fn draw_with_focus(
 
     // 9. Collapsed Sync & Latency disclosure row.
     draw_sync_and_latency_disclosure(ui, snapshot, zone, commands);
-
-    true
 }
 
-fn effective_enhancements<'a>(snapshot: &GameSnapshot<'a>) -> EnhancementsState<'a> {
+pub(super) fn draw_look_presets(
+    ui: &mut Ui,
+    snapshot: &GameSnapshot<'_>,
+    enh: &EnhancementsState<'_>,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let active_preset = inferred_visual_preset(snapshot, enh);
+    if let Some(preset) = fullwidth_segmented_gated(
+        ui,
+        "look-preset",
+        active_preset,
+        &[
+            (VisualPreset::Original, "Original", true, None),
+            (VisualPreset::CrispHd, "Crisp HD", true, None),
+            (
+                VisualPreset::Crt,
+                "Studio CRT",
+                enh.studio_monitor_crt_availability.is_available(),
+                enh.studio_monitor_crt_availability.reason(),
+            ),
+        ],
+        zone,
+    ) {
+        commands.push(CouchCommand::ApplyPreset(preset));
+    }
+}
+
+pub(super) fn effective_enhancements<'a>(snapshot: &GameSnapshot<'a>) -> EnhancementsState<'a> {
     let base = snapshot.enhancements.unwrap_or_default();
     if snapshot.in_match {
         base.locked_for_match(MATCH_LOCK_REASON)
@@ -362,7 +366,7 @@ fn draw_summary_strip(ui: &mut Ui, snapshot: &GameSnapshot<'_>, enh: &Enhancemen
         status_dot(ui, READY);
         ui.add(
             egui::Label::new(
-                RichText::new(format!("{title}  ·  {res}  ·  {aspect}  ·  {hz}"))
+                RichText::new(format!("{title}   /   {res}   /   {aspect}   /   {hz}"))
                     .font(mono_medium(11.5))
                     .color(TEXT_SECONDARY),
             )
@@ -380,13 +384,13 @@ fn draw_resolution_readout(ui: &mut Ui, snapshot: &GameSnapshot<'_>) {
         visuals.raster_budget_capped,
     ) {
         (Some((w, h)), true, Some(scale), true) => {
-            format!("{w} × {h} · Auto {scale}× (8.4M px cap)")
+            format!("{w} × {h} / Auto {scale}× (8.4M px cap)")
         }
         (Some((w, h)), true, Some(scale), false) => {
-            format!("{w} × {h} · Auto {scale}× · Per-game setting")
+            format!("{w} × {h} / Auto {scale}× / Per-game setting")
         }
-        (Some((w, h)), _, _, _) => format!("{w} × {h} · Per-game setting"),
-        (None, true, Some(scale), _) => format!("Auto {scale}× · Per-game setting"),
+        (Some((w, h)), _, _, _) => format!("{w} × {h} / Per-game setting"),
+        (None, true, Some(scale), _) => format!("Auto {scale}× / Per-game setting"),
         (None, _, _, _) => "Per-game setting".to_owned(),
     };
     let hd_pct = snapshot
@@ -743,13 +747,13 @@ fn draw_sync_and_latency_disclosure(
 
     let summary = match snapshot.latency {
         Some(lat) => format!(
-            "Sync & Latency · {} {} ms · {}",
+            "Sync & Latency / {} {} ms / {}",
             lat.preset.label(),
             lat.audio_target_ms,
             PresentModeOption::negotiated_label(lat.negotiated_present_mode)
         ),
         None => format!(
-            "Sync & Latency · V-Sync {}",
+            "Sync & Latency / V-Sync {}",
             if snapshot.visuals.vsync { "On" } else { "Off" }
         ),
     };
@@ -909,7 +913,6 @@ mod tests {
     }
 
     struct PanelRun {
-        rendered: bool,
         commands: Vec<CouchCommand>,
         zone: FocusZone,
         texts: Vec<(String, Pos2)>,
@@ -921,20 +924,18 @@ mod tests {
         input: egui::RawInput,
         snapshot: &GameSnapshot<'_>,
     ) -> PanelRun {
-        let mut rendered = false;
         let mut commands = Vec::new();
         let mut zone = FocusZone::new(FocusZoneId::ENHANCEMENTS);
         let mut output = ctx.run_ui(input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.set_max_width(400.0);
-                rendered = draw_with_focus(ui, snapshot, &mut zone, &mut commands);
+                draw_with_focus(ui, snapshot, &mut zone, &mut commands);
             });
         });
         output.textures_delta.clear();
         let texts = collect_texts(&output.shapes);
         let switches = collect_switch_rects(&output.shapes);
         PanelRun {
-            rendered,
             commands,
             zone,
             texts,
@@ -1098,31 +1099,18 @@ mod tests {
     }
 
     #[test]
-    fn draw_returns_true_renders_all_sections_and_reuses_existing_commands() {
+    fn draw_renders_all_sections_and_reuses_existing_commands() {
         let ctx = egui::Context::default();
         super::super::theme::apply_couch_theme(&ctx);
         let modes = [PresentModeOption::Fifo, PresentModeOption::Mailbox];
         let snap = full_available_snapshot(&modes);
 
-        let mut direct_cmds = Vec::new();
-        let mut direct_rendered = false;
-        let mut out = ctx.run_ui(base_input(), |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(400.0);
-                direct_rendered = draw(ui, &snap, &mut direct_cmds);
-            });
-        });
-        out.textures_delta.clear();
-        assert!(direct_rendered, "enhancements_panel::draw must return true");
-
         let PanelRun {
-            rendered,
             zone,
             texts,
             switches,
             ..
         } = run_panel(&ctx, base_input(), &snap);
-        assert!(rendered);
         assert!(zone.has_enabled_controls());
 
         let has = |needle: &str| texts.iter().any(|(t, _)| t == needle);
@@ -1391,7 +1379,7 @@ mod tests {
         let mut output = ctx.run_ui(base_input(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.set_max_width(400.0);
-                let _ = draw_with_focus(ui, &snap, &mut zone, &mut cmds);
+                draw_with_focus(ui, &snap, &mut zone, &mut cmds);
             });
         });
         output.textures_delta.clear();
@@ -1479,11 +1467,10 @@ mod tests {
             ..GameSnapshot::default()
         };
 
-        let PanelRun {
-            rendered, texts, ..
-        } = run_panel(&ctx, base_input(), &snap);
-        assert!(rendered);
-        assert!(texts.iter().any(|(t, _)| t == "Not available in this build"));
+        let PanelRun { texts, .. } = run_panel(&ctx, base_input(), &snap);
+        assert!(texts
+            .iter()
+            .any(|(t, _)| t == "Not available in this build"));
 
         let wide_pos = texts.iter().find(|(t, _)| t == "16:9 Wide").unwrap().1;
         assert!(click_at(&ctx, wide_pos, &snap).is_empty());

@@ -4,14 +4,12 @@
 //! ## Architecture: one-way `UiSnapshot` -> `Vec<UiCommand>`
 //!
 //! `fn64-ui` owns presentation state for the settings overlay, HUD, and
-//! Multi-Title Library, but never touches disk, process-global state,
+//! game library, but never touches disk, process-global state,
 //! `fn64-abi`, `fn64-runtime`, or controller/window backends directly. Every
 //! frame, the host builds an immutable [`UiSnapshot`] and calls
 //! [`Overlay::run_frame`]; the UI renders widgets and returns a [`UiFrame`]
 //! carrying typed [`UiCommand`]s for the host to validate, apply, and persist.
-//! The Multi-Title Library ([`library`]) follows the same one-way boundary
-//! with its own [`library::LibrarySnapshot`] / [`library::LibraryCommand`]
-//! pair, consumed by hosts that resolve a multi-title `fn64-app` registry.
+//! The [couch] module follows the same boundary for the library and in-game drawers.
 //!
 //! ## Why no `egui-winit`
 //!
@@ -22,7 +20,6 @@
 
 pub mod couch;
 pub mod input_visualizer;
-pub mod library;
 pub mod model;
 pub mod overlay;
 pub mod rom_linker;
@@ -31,7 +28,6 @@ pub mod settings;
 #[cfg(feature = "winit")]
 pub mod winit_input;
 
-pub use library::{Library, LibraryCommand, LibraryEntry, LibraryFrame, LibrarySnapshot};
 pub use model::{
     apply_deadzone_f, camera_readout, geometry_readout, AntiAliasing, AudioSnapshot, BindTarget,
     CameraAspect, Capture, CaptureResolution, ControllerVisualizerState, CrtMode, DebugSnapshot,

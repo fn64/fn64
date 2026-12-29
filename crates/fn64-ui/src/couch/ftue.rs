@@ -285,12 +285,19 @@ pub(super) fn draw_with_games(
                             }
                         }
                         let mut auto = state.auto_fetch_art;
-                        let art = ui.checkbox(
-                            &mut auto,
-                            RichText::new("Fetch Box Art Automatically")
-                                .font(ui_medium(13.))
-                                .color(TEXT_SECONDARY),
-                        );
+                        let art = ui
+                            .scope(|ui| {
+                                ui.visuals_mut().widgets.inactive.bg_stroke =
+                                    Stroke::new(1.5, TEXT_SECONDARY);
+                                ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::new(1.5, TEXT);
+                                ui.checkbox(
+                                    &mut auto,
+                                    RichText::new("Fetch Box Art Automatically")
+                                        .font(ui_medium(13.))
+                                        .color(TEXT_SECONDARY),
+                                )
+                            })
+                            .inner;
                         actions.register(art.id);
                         if art.changed() {
                             commands.push(CouchCommand::SetAutoFetchArt(auto));

@@ -93,10 +93,27 @@ fn open_home_menu(ui: &mut CouchUi, snapshot: &CouchHomeSnapshot<'_>, title: &st
     home_frame(ui, snapshot)
 }
 
+fn advanced_menu(ui: &mut CouchUi, snapshot: &CouchHomeSnapshot<'_>) -> CouchFrame {
+    ui.context().global_style_mut(|s| s.animation_time = 0.);
+    let frame = open_home_menu(ui, snapshot, "Settings");
+    if label(&frame, "Compile All Native").is_none()
+        && label(&frame, "Build native versions automatically").is_none()
+    {
+        click(ui, &frame, "Advanced");
+        home_frame(ui, snapshot)
+    } else {
+        frame
+    }
+}
+
 fn game_frame(ui: &mut CouchUi, snapshot: &GameSnapshot<'_>) -> CouchFrame {
-    let mut first = ui.run_game(WINDOW, 1.0, snapshot);
+    game_frame_at(ui, snapshot, WINDOW)
+}
+
+fn game_frame_at(ui: &mut CouchUi, snapshot: &GameSnapshot<'_>, size: (u32, u32)) -> CouchFrame {
+    let mut first = ui.run_game(size, 1.0, snapshot);
     first.full_output.textures_delta.clear();
-    let mut frame = ui.run_game(WINDOW, 1.0, snapshot);
+    let mut frame = ui.run_game(size, 1.0, snapshot);
     frame.full_output.textures_delta.clear();
     frame.commands.splice(0..0, first.commands);
     frame
@@ -122,6 +139,16 @@ fn button(pos: Pos2, pressed: bool) -> egui::Event {
         pressed,
         modifiers: egui::Modifiers::NONE,
     }
+}
+
+fn click_last(ui: &mut CouchUi, frame: &CouchFrame, text: &str) {
+    let pos = frame.full_output.shapes.iter().rev().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
+        _ => None,
+    }).unwrap();
+    ui.push_event(egui::Event::PointerMoved(pos));
+    ui.push_event(button(pos, true));
+    ui.push_event(button(pos, false));
 }
 
 fn click(ui: &mut CouchUi, frame: &CouchFrame, text: &str) {
@@ -192,7 +219,7 @@ fn gamepad_dock_pins_actions_below_live_stats_on_every_tab() {
             }
             assert!(label(&frame, "4×").is_some());
             assert!(label(&frame, "FIFO").is_some());
-            assert!(label(&frame, "FIFO · underruns +0").is_none());
+            assert!(label(&frame, "FIFO / underruns +0").is_none());
         }
     }
 }
@@ -268,13 +295,6 @@ fn home_renders_brand_shelf_and_couch_bar_and_emits_hero_commands() {
     }
     for (text, expected) in [
         ("Quick Launch", CouchCommand::Play { id: "a".into() }),
-        (
-            "Play Online",
-            CouchCommand::HostOnline {
-                id: "a".into(),
-                private: false,
-            },
-        ),
         ("Add Folder…", CouchCommand::AddLibraryFolder),
     ] {
         click(&mut ui, &frame, text);
@@ -303,16 +323,13 @@ fn home_renders_brand_shelf_and_couch_bar_and_emits_hero_commands() {
         click(&mut ui, &actions, text);
         assert_eq!(home_frame(&mut ui, &home()).commands, [expected], "{text}");
     }
-    ui.select_home_tab(HomeTab::Multiplayer);
+    egui::Popup::close_all(ui.context());
     let frame = home_frame(&mut ui, &home());
-    for text in ["Player one", "P4", "Local / Ready"] {
-        assert!(label(&frame, text).is_some(), "{text}");
-    }
-    click(&mut ui, &frame, "Invite");
-    assert_eq!(
-        home_frame(&mut ui, &home()).commands,
-        [CouchCommand::InvitePort { port: 2 }]
-    );
+    click(&mut ui, &frame, "Play Online");
+    let online = home_frame(&mut ui, &home());
+    assert_eq!(ui.home_tab(), HomeTab::Multiplayer);
+    assert!(online.commands.is_empty());
+    assert!(label(&online, "Invite").is_none());
 }
 
 #[test]
@@ -412,7 +429,7 @@ fn drawer_paints_only_the_right_quarter_and_collapses_to_nothing() {
     ] {
         assert!(label(&frame, text).is_some(), "missing {text:?}");
     }
-    assert!(label(&frame, "no save · 60 fps · Instant Play").is_some());
+    assert!(label(&frame, "no save / 60 fps / Instant Play").is_some());
 
     ui.toggle_drawer();
     let frame = game_frame(&mut ui, &game());
@@ -492,6 +509,11 @@ fn drawer_visuals_aspect_selector_exposes_true_widescreen_and_fill_without_camer
 
 #[test]
 fn drawer_visuals_actions_and_disabled_reasons() {
+    // Keep the expanded texture tools in view for pointer hit testing.
+    fn game_frame(ui: &mut CouchUi, snapshot: &GameSnapshot<'_>) -> CouchFrame {
+        game_frame_at(ui, snapshot, (1600, 1800))
+    }
+
     use crate::couch::{
         LocalTextures, TextureAction, TextureConflictItem, TextureInvalidItem, TextureMatchedItem,
         VisualPreset, VisualsState,
@@ -522,7 +544,7 @@ fn drawer_visuals_actions_and_disabled_reasons() {
             camera: Some("21:9 camera active"),
             ..Default::default()
         },
-        motion: Some("120 Hz target · native motion"),
+        motion: Some("120 Hz target / native motion"),
         fps: Some(119.5),
         textures: Some(LocalTextures {
             folder: "/folder",
@@ -557,15 +579,26 @@ fn drawer_visuals_actions_and_disabled_reasons() {
         },
         ..game()
     };
+    ui.context().global_style_mut(|s| s.animation_time = 0.);
+    let closed = game_frame(&mut ui, &snapshot);
+    for text in [
+        "Dump textures",
+        "Import Pack…",
+        "Pair Dump…",
+        "2 indexed overrides (1 loaded) / gen 3",
+    ] {
+        assert!(label(&closed, text).is_none(), "{text}");
+    }
+    click(&mut ui, &closed, "Advanced");
     let frame = game_frame(&mut ui, &snapshot);
     for name in [
-        "120 Hz target · native motion",
+        "120 Hz target / native motion",
         "FIFO requires V-Sync.",
         "21:9 camera active",
-        "2 indexed overrides (1 loaded) · gen 3",
-        "Replay inactive",
+        "2 indexed overrides (1 loaded) / gen 3",
+        "Couldn’t load this pack. See Advanced for details.",
         "Drop folder or .nrm archive to inspect/load textures",
-        "Dumped: 5 tiles · 1 existing",
+        "Dumped: 5 tiles / 1 existing",
         "Dumps in /folder/dumps",
         "Changed overscan",
     ] {
@@ -629,7 +662,7 @@ fn drawer_visuals_actions_and_disabled_reasons() {
         "Format conflicts (1)",
         "0123456789abcdef0123456789abcdef.ktx2 shadows 0123456789abcdef0123456789abcdef.png",
         "Matched keys (2)",
-        "0123456789ab… · KTX2 · 64×64",
+        "0123456789ab… / KTX2 / 64×64",
         "+1 more matched",
     ] {
         assert!(label(&tall_frame, name).is_some(), "{name}");
@@ -652,7 +685,7 @@ fn m3_texture_import_and_nrm_preview_controls_emit_nested_texture_actions() {
         source_path: "tex.png",
         category: "proven",
         target_key: Some("0123456789abcdef0123456789abcdef"),
-        detail: "proven (RT64 v5) · 4x4",
+        detail: "proven (RT64 v5) / 4x4",
     }];
     let nrm_info = TextureImportNrmInfo {
         id: "synth.pack",
@@ -696,12 +729,17 @@ fn m3_texture_import_and_nrm_preview_controls_emit_nested_texture_actions() {
 
     let mut warm = ui.run_game((1600, 1600), 1.0, &snapshot);
     warm.full_output.textures_delta.clear();
+    ui.context().global_style_mut(|s| s.animation_time = 0.);
+    let mut frame = ui.run_game((1600, 1600), 1.0, &snapshot);
+    frame.full_output.textures_delta.clear();
+    assert!(label(&frame, "Observed tiles (session): 3").is_none());
+    click(&mut ui, &frame, "Advanced");
     let mut frame = ui.run_game((1600, 1600), 1.0, &snapshot);
     frame.full_output.textures_delta.clear();
     for expected_label in [
         "Observed tiles (session): 3",
-        "NRM IMPORT PREVIEW · Job #7",
-        "synth.pack v1.0.0 · game_id: SYNTH",
+        "NRM IMPORT PREVIEW / Job #7",
+        "synth.pack v1.0.0 / game_id: SYNTH",
         "Unknown fields (not granted): extra_key",
     ] {
         assert!(label(&frame, expected_label).is_some(), "{expected_label}");
@@ -812,6 +850,11 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
         games: &games,
         ..home()
     };
+    let settings = open_home_menu(&mut ui, &idle, "Settings");
+    assert!(label(&settings, "Advanced").is_some());
+    for name in ["Compile All Native", "Build Center", "Build native versions automatically"] {
+        assert!(label(&settings, name).is_none(), "{name}");
+    }
     let frame = open_home_menu(&mut ui, &idle, "…");
     assert!(label(&frame, "No Native Build").is_some());
     click(&mut ui, &frame, "Compile Native");
@@ -819,7 +862,7 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
         home_frame(&mut ui, &idle).commands,
         [CouchCommand::CompileNative { id: "a".into() }]
     );
-    let frame = open_home_menu(&mut ui, &idle, "Settings");
+    let frame = advanced_menu(&mut ui, &idle);
     click(&mut ui, &frame, "Compile All Native");
     assert_eq!(
         home_frame(&mut ui, &idle).commands,
@@ -835,7 +878,7 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
     for text in [
         "Building native version…",
         "Waiting to build",
-        "2 native builds to go",
+        "Optimizing 2 games…",
         "Quick Launch",
     ] {
         assert!(label(&frame, text).is_some(), "{text}");
@@ -915,7 +958,7 @@ fn both_views_switch_automatic_builds_and_hide_the_switch_without_an_engine() {
             automatic_native: Some(on),
             ..home()
         };
-        let frame = open_home_menu(&mut ui, &snapshot, "Settings");
+        let frame = advanced_menu(&mut ui, &snapshot);
         click(&mut ui, &frame, SWITCH);
         assert_eq!(home_frame(&mut ui, &snapshot).commands, expected);
         let snapshot = GameSnapshot {
@@ -1000,14 +1043,10 @@ fn a_waiting_game_shows_its_build_and_leaves_two_ways_out() {
     let mut ui = CouchUi::new();
     let compiling = building(NativeStatus::Compiling);
     let frame = home_frame(&mut ui, &compiling);
-    for text in [
-        "Compiling native build for Alpha Racer",
-        "Building native version…",
-        "1:15",
-    ] {
+    for text in ["Alpha Racer", "Preparing your game…"] {
         assert!(label(&frame, text).is_some(), "missing {text:?}");
     }
-    for hidden in ["Play Now", "LIBRARY", "Try Again"] {
+    for hidden in ["Compile All Native", "LIBRARY", "Try Again"] {
         assert!(
             label(&frame, hidden).is_none(),
             "{hidden:?} is out of place"
@@ -1015,10 +1054,7 @@ fn a_waiting_game_shows_its_build_and_leaves_two_ways_out() {
     }
     for (text, command) in [
         ("Cancel", CouchCommand::CancelLaunch),
-        (
-            "Play on Dynamic While Building",
-            CouchCommand::PlayOnDynamic,
-        ),
+        ("Play Now", CouchCommand::PlayOnDynamic),
     ] {
         click(&mut ui, &frame, text);
         assert_eq!(home_frame(&mut ui, &compiling).commands, [command]);
@@ -1032,12 +1068,12 @@ fn a_waiting_game_shows_its_build_and_leaves_two_ways_out() {
         reason: "not supported yet",
     });
     let frame = home_frame(&mut ui, &stopped);
-    for text in ["No native build for Alpha Racer", "not supported yet"] {
+    for text in ["Couldn’t finish preparing the game.", "Details"] {
         assert!(label(&frame, text).is_some(), "missing {text:?}");
     }
     for (text, command) in [
         ("Try Again", CouchCommand::RetryLaunch),
-        ("Play on Dynamic", CouchCommand::PlayOnDynamic),
+        ("Play Now", CouchCommand::PlayOnDynamic),
         ("Back", CouchCommand::CancelLaunch),
     ] {
         click(&mut ui, &frame, text);
@@ -1082,7 +1118,7 @@ fn small_windows_keep_the_launch_buttons_visible() {
     first.full_output.textures_delta.clear();
     let mut frame = ui.run_home(size, 1.0, &snapshot);
     frame.full_output.textures_delta.clear();
-    for text in ["Cancel", "Play on Dynamic While Building"] {
+    for text in ["Cancel", "Play Now"] {
         let at = label(&frame, text).unwrap_or_else(|| panic!("missing {text:?}"));
         assert!(at.x < 640.0 && at.y < 480.0 - 76.0, "{text:?} at {at:?}");
     }
@@ -1284,7 +1320,7 @@ fn the_host_sees_every_seat_and_can_arrange_them() {
         "ABC234",
         "Alpha Racer",
         "Avery",
-        "You · Host",
+        "You (Host)",
         "Has game",
         "Missing game",
         "Different version",
@@ -1423,7 +1459,7 @@ fn match_notices_and_the_link_show_in_the_lobby_and_the_drawer() {
         );
         for frame in [&in_lobby, &in_game] {
             assert!(label(frame, title).is_some(), "{title}");
-            assert!(label(frame, "Delay 50 ms · Ping 34 ms").is_some());
+            assert!(label(frame, "Delay 50 ms / Ping 34 ms").is_some());
             assert!(label(frame, "End Match").is_some());
         }
     }
@@ -1433,7 +1469,20 @@ fn match_notices_and_the_link_show_in_the_lobby_and_the_drawer() {
 fn multiplayer_opens_public_directory_and_requires_explicit_listing() {
     let mut ui = multiplayer_tab();
     let frame = home_frame(&mut ui, &home());
-    click(&mut ui, &frame, "Host public room");
+    click(&mut ui, &frame, "Invite Only");
+    let private = home_frame(&mut ui, &home());
+    click(&mut ui, &private, "Host Room");
+    assert_eq!(
+        home_frame(&mut ui, &home()).commands,
+        [CouchCommand::HostOnline {
+            id: "a".into(),
+            private: true
+        }]
+    );
+    click(&mut ui, &frame, "Public");
+    let listing = home_frame(&mut ui, &home());
+    assert!(listing.commands.is_empty());
+    click(&mut ui, &listing, "Host Room");
     assert_eq!(
         home_frame(&mut ui, &home()).commands,
         [CouchCommand::HostPublicRoom { id: "a".into() }]
@@ -1508,7 +1557,7 @@ fn private_invites_stay_masked_during_edits_and_submit_intact() {
         (multiplayer_tab(), "Room code or link", "Join Room", false),
         (
             CouchUi::new(),
-            "https://fn64.app/join/CODE#key=… or 6-char code",
+            "Room code or invite link",
             "Join Room",
             true,
         ),
@@ -1554,7 +1603,7 @@ fn private_invites_stay_masked_during_edits_and_submit_intact() {
         click(&mut ui, &frame, submit);
         let joined = home_frame(&mut ui, &snap);
         assert_masked(&joined, 64);
-        if submit == "Join" {
+        if !modal {
             assert_eq!(ui.home.join_modal.input, link);
             assert_eq!(
                 joined.commands,
@@ -1587,7 +1636,7 @@ fn consumer_home_and_stats_keep_diagnostic_labels_out_of_view() {
         ("None", "No Save"),
         ("none", "No Save"),
     ] {
-        let detail = format!("USA · {chip} · Recently played");
+        let detail = format!("USA / {chip} / Recently played");
         let games = GAMES.map(|game| CouchGame {
             detail: Some(&detail),
             disambiguator: Some(chip),
@@ -1624,7 +1673,7 @@ fn consumer_home_and_stats_keep_diagnostic_labels_out_of_view() {
         );
         let stats_texts = painted_text(&stats);
         assert!(
-            stats_texts.contains(&format!("LIVE STATS · {expected}").as_str()),
+            stats_texts.contains(&format!("LIVE STATS / {expected}").as_str()),
             "{chip}"
         );
         assert!(stats_texts.contains(&"Native Build"));
@@ -1655,7 +1704,7 @@ fn consumer_home_tooltips_explain_actions_without_developer_options() {
         ..home()
     };
     for (button, description) in [
-        ("Play on Dynamic", "Play now without waiting"),
+        ("Play Now", "Play now without waiting"),
         ("Mod Profile...", "Preview your mods"),
     ] {
         let mut ui = CouchUi::new();
@@ -1678,6 +1727,23 @@ fn consumer_home_tooltips_explain_actions_without_developer_options() {
 }
 
 #[test]
+fn reopening_the_join_dialog_rechecks_the_invite_once() {
+    let mut ui = multiplayer_tab();
+    ui.set_join_code("ABC234");
+    let opened = CouchHomeSnapshot {
+        join_modal_open: true,
+        ..home()
+    };
+    assert!(home_frame(&mut ui, &opened).commands.is_empty());
+    home_frame(&mut ui, &home());
+    assert_eq!(
+        home_frame(&mut ui, &opened).commands,
+        [CouchCommand::RunInvitePreflight { code: "ABC234".to_owned() }]
+    );
+    assert!(home_frame(&mut ui, &opened).commands.is_empty());
+}
+
+#[test]
 fn joining_takes_a_code_or_a_whole_room_link() {
     let mut ui = multiplayer_tab();
     let frame = home_frame(&mut ui, &home());
@@ -1697,7 +1763,10 @@ fn joining_takes_a_code_or_a_whole_room_link() {
     ui.push_key(egui::Key::Enter, egui::Modifiers::NONE);
     assert_eq!(
         home_frame(&mut ui, &home()).commands,
-        [CouchCommand::JoinRoom { code: link }]
+        [
+            CouchCommand::OpenJoinModal,
+            CouchCommand::RunInvitePreflight { code: link }
+        ]
     );
 }
 
@@ -1740,8 +1809,8 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
             );
         }
         for expected in [
-            "LIVE STATS · Save Ready",
-            "60 fps · 59.9 Hz · 16.7 ms",
+            "LIVE STATS / Save Ready",
+            "60 fps / 59.9 Hz / 16.7 ms",
             "Native Build",
             "4×",
         ] {
@@ -1771,8 +1840,8 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
     };
     let frame = game_frame(&mut ui, &fallback_snapshot);
     for expected in [
-        "LIVE STATS · Save Ready",
-        "58 fps · 60.0 Hz · 16.7 ms",
+        "LIVE STATS / Save Ready",
+        "58 fps / 60.0 Hz / 16.7 ms",
         "Instant Play",
         "4× → 1× (fallback: unsupported scene)",
     ] {
@@ -1791,12 +1860,12 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
         last_blocker: Some("timed out"),
     });
     let frame = game_frame(&mut ui, &warming);
-    assert!(label(&frame, "4× → 1× · 7/32 · timed out").is_some());
+    assert!(label(&frame, "4× → 1× / 7/32 / timed out").is_some());
 
     // Collapsing the drawer removes all live stats (never overlaid on game).
     ui.toggle_drawer();
     let collapsed = game_frame(&mut ui, &fallback_snapshot);
-    assert!(label(&collapsed, "LIVE STATS · Save Ready").is_none());
+    assert!(label(&collapsed, "LIVE STATS / Save Ready").is_none());
     assert!(label(&collapsed, "Instant Play").is_none());
     assert!(label(&collapsed, "4× → 1× (fallback: unsupported scene)").is_none());
 }
@@ -1853,11 +1922,11 @@ fn drawer_surfaces_auto_scale_hd_coverage_and_latency_presets_honestly() {
     };
     let frame = game_frame(&mut ui, &snapshot);
     for expected in [
-        "Auto -> 2× · 2048×1040 (8.4M px cap)",
-        "Display · Low Latency",
-        "Audio queue target: 40 ms · underrun delta +2",
-        "2048×1040 (Auto, cap) · HD 92% (110/4/6)",
-        "Low Latency · Low preset · underruns +2",
+        "Auto -> 2× / 2048×1040 (8.4M px cap)",
+        "Display / Low Latency",
+        "Audio queue target: 40 ms / underrun delta +2",
+        "2048×1040 (Auto, cap) / HD 92% (110/4/6)",
+        "Low Latency / Low preset / underruns +2",
     ] {
         assert!(
             label(&frame, expected).is_some(),
@@ -1896,9 +1965,9 @@ fn shelf_hero_surfaces_launch_route_and_play_dynamic_shortcut_only_when_waiting(
         ..home()
     };
     let frame = open_home_menu(&mut ui, &cold_snap, "…");
-    assert!(label(&frame, "Launch: Build Native, then Play (wait)").is_some());
-    assert!(label(&frame, "Play on Dynamic").is_some());
-    click(&mut ui, &frame, "Play on Dynamic");
+    assert!(label(&frame, "Preparing to Play").is_some());
+    assert!(label(&frame, "Play Now").is_some());
+    click(&mut ui, &frame, "Play Now");
     assert_eq!(
         home_frame(&mut ui, &cold_snap).commands,
         [CouchCommand::PlayDynamic { id: "a".into() }]
@@ -1918,7 +1987,7 @@ fn shelf_hero_surfaces_launch_route_and_play_dynamic_shortcut_only_when_waiting(
     let frame = open_home_menu(&mut ui, &cached_snap, "…");
     assert!(label(&frame, "Ready to Play").is_some());
     assert!(label(&frame, "Native Ready").is_none());
-    assert!(label(&frame, "Play on Dynamic").is_none());
+    assert!(label(&frame, "Play Now").is_none());
 
     // Early-crash / dynamic fallback route surfaces reason honestly with no wait button.
     let crash_games = [CouchGame {
@@ -1935,13 +2004,13 @@ fn shelf_hero_surfaces_launch_route_and_play_dynamic_shortcut_only_when_waiting(
         ..home()
     };
     let frame = open_home_menu(&mut ui, &crash_snap, "…");
-    assert!(label(&frame, "Launch: Dynamic (Instant Play)").is_some());
+    assert!(label(&frame, "Ready to Play").is_some());
     assert!(label(
         &frame,
         "Native build crashed early last time — next launch uses Dynamic, then tries Native again."
     )
-    .is_some());
-    assert!(label(&frame, "Play on Dynamic").is_none());
+    .is_none());
+    assert!(label(&frame, "Play Now").is_none());
 
     // Failed build under automatic builds shows Retry-or-Dynamic route and
     // offers direct Play on Dynamic shortcut matching `--no-build-first`.
@@ -1960,9 +2029,9 @@ fn shelf_hero_surfaces_launch_route_and_play_dynamic_shortcut_only_when_waiting(
         ..home()
     };
     let frame = open_home_menu(&mut ui, &failed_snap, "…");
-    assert!(label(&frame, "Launch: Native Failed — Retry or Dynamic").is_some());
-    assert!(label(&frame, "Play on Dynamic").is_some());
-    click(&mut ui, &frame, "Play on Dynamic");
+    assert!(label(&frame, "Try Again or Play Now").is_some());
+    assert!(label(&frame, "Play Now").is_some());
+    click(&mut ui, &frame, "Play Now");
     assert_eq!(
         home_frame(&mut ui, &failed_snap).commands,
         [CouchCommand::PlayDynamic { id: "a".into() }]
@@ -1991,7 +2060,7 @@ fn shelf_filter_recent_toggle_duplicates_disconnected_paths_and_stable_identity(
         CouchGame {
             id: "/roms/us/alpha.z64",
             title: "Alpha Racer",
-            detail: Some("Recently played · us/alpha.z64"),
+            detail: Some("Recently played / us/alpha.z64"),
             disambiguator: Some("us/alpha.z64"),
             content_hash: "01",
             native: NativeStatus::Ready,
@@ -2006,7 +2075,7 @@ fn shelf_filter_recent_toggle_duplicates_disconnected_paths_and_stable_identity(
         CouchGame {
             id: "/roms/eu/alpha.z64",
             title: "Alpha Racer",
-            detail: Some("Found on this Mac · eu/alpha.z64"),
+            detail: Some("Found on this Mac / eu/alpha.z64"),
             disambiguator: Some("eu/alpha.z64"),
             content_hash: "02",
             native: NativeStatus::InstantReady,
@@ -2021,7 +2090,7 @@ fn shelf_filter_recent_toggle_duplicates_disconnected_paths_and_stable_identity(
         CouchGame {
             id: "/Volumes/External/gamma.z64",
             title: "Gamma Drift",
-            detail: Some("Recently played · Path unavailable"),
+            detail: Some("Recently played / Path unavailable"),
             disambiguator: None,
             content_hash: "03",
             native: NativeStatus::Unavailable,
@@ -2191,8 +2260,8 @@ fn couch_tab_save_summary_uses_actual_bindings_without_hardcoded_f5_f9() {
     let frame = game_frame(&mut ui, &snap);
     assert!(label(&frame, "ACTIVE SAVE").is_some());
     assert!(label(&frame, "Slot 2").is_some());
-    assert!(label(&frame, "F7 Save · F8 Load").is_some());
-    assert!(label(&frame, "F5 Save · F9 Load").is_none());
+    assert!(label(&frame, "F7 Save / F8 Load").is_some());
+    assert!(label(&frame, "F5 Save / F9 Load").is_none());
 
     // Clicking "All Slots" jumps straight to the Saves tab.
     click(&mut ui, &frame, "All Slots");
@@ -2283,7 +2352,7 @@ fn filtered_selection_stays_stable_across_reorders_and_drives_multiplayer_host()
     let mp_frame = home_frame(&mut ui, &reordered_snap);
     assert!(label(&mp_frame, "Beta Quest").is_some());
     assert!(label(&mp_frame, "Alpha Racer").is_none());
-    click(&mut ui, &mp_frame, "Host 4P Online");
+    click(&mut ui, &mp_frame, "Host Room");
     assert_eq!(
         home_frame(&mut ui, &reordered_snap).commands,
         [CouchCommand::HostOnline {
@@ -2311,7 +2380,7 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
         CouchGame {
             id: "a",
             title: "Alpha Racer",
-            detail: Some("Recently played · 2 copies"),
+            detail: Some("Recently played / 2 copies"),
             disambiguator: None,
             content_hash: "01",
             native: NativeStatus::Failed {
@@ -2336,7 +2405,7 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
         CouchGame {
             id: "b",
             title: "Missing Drift",
-            detail: Some("Added by you · Path unavailable"),
+            detail: Some("Added by you / Path unavailable"),
             disambiguator: None,
             content_hash: "02",
             native: NativeStatus::Unavailable,
@@ -2372,7 +2441,7 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
         automatic: Some(true),
         play_while_building: Some(false),
         engine_ready: true,
-        engine_requirement: "Local native engine ready (rev-1 · >= 5 GB free required).",
+        engine_requirement: "Local native engine ready (rev-1 / >= 5 GB free required).",
         play_state_label: "Idle — full speed builds permitted",
         cache_total_bytes: 2 * 1024 * 1024,
         cache_entry_count: 1,
@@ -2392,7 +2461,7 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
     let frame = home_frame(&mut ui, &snap);
     assert!(label(&frame, "Indexing library…").is_some());
     assert!(label(&frame, "2 copies").is_some());
-    let frame = open_home_menu(&mut ui, &snap, "Settings");
+    let frame = advanced_menu(&mut ui, &snap);
 
     // Toggle Play while building preference.
     click(&mut ui, &frame, "Play while building");
@@ -2416,7 +2485,7 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
     );
 
     // Open Native Build Center and click Retry.
-    let frame = open_home_menu(&mut ui, &snap, "Settings");
+    let frame = advanced_menu(&mut ui, &snap);
     click(&mut ui, &frame, "Build Center (1)");
     let bc_frame = home_frame(&mut ui, &snap);
     assert!(label(&bc_frame, "Native Build Center").is_some());
@@ -2439,13 +2508,15 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
     // F9 Invite Preflight card: failed check disables Join Room Now and surfaces Remedy;
     // passing preflight enables Join Room Now -> ConfirmJoinAfterPreflight.
     ui.select_home_tab(HomeTab::Multiplayer);
+    ui.set_join_code("ABC234");
     let failed_checks = [PreflightCheckRow {
-        label: "Relay & latency",
+        kind: crate::couch::PreflightCheckKind::RelayLatency,
         status: PreflightCheckStatus::Fail,
         summary: "Relay outage at 127.0.0.1:8787",
-        remedy: Some("Check relay health or update --relay-url."),
+        remedy: Some("Check your connection."),
     }];
     let fail_snap = CouchHomeSnapshot {
+        join_modal_open: true,
         invite_preflight: Some(InvitePreflightUi {
             invite_code: "ABC234",
             relay_url: "ws://127.0.0.1:8787",
@@ -2457,13 +2528,9 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
         ..snap.clone()
     };
     let fail_frame = home_frame(&mut ui, &fail_snap);
-    assert!(label(&fail_frame, "Invite Preflight / ABC234").is_some());
-    assert!(label(
-        &fail_frame,
-        "Remedy: Check relay health or update --relay-url."
-    )
-    .is_some());
-    click(&mut ui, &fail_frame, "Join Room Now");
+    assert!(label(&fail_frame, "Connection").is_some());
+    assert!(label(&fail_frame, "Check your connection.").is_some());
+    click_last(&mut ui, &fail_frame, "Join Room");
     assert!(
         home_frame(&mut ui, &fail_snap).commands.is_empty(),
         "Join Room Now must stay disabled while any preflight check fails"
@@ -2471,19 +2538,20 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
 
     let pass_checks = [
         PreflightCheckRow {
-            label: "Build & protocol",
+            kind: crate::couch::PreflightCheckKind::BuildProtocol,
             status: PreflightCheckStatus::Pending,
             summary: "Verified on lobby connect",
             remedy: None,
         },
         PreflightCheckRow {
-            label: "Relay & latency",
+            kind: crate::couch::PreflightCheckKind::RelayLatency,
             status: PreflightCheckStatus::Pass,
             summary: "Relay reachable (24 ms)",
             remedy: None,
         },
     ];
     let pass_snap = CouchHomeSnapshot {
+        join_modal_open: true,
         invite_preflight: Some(InvitePreflightUi {
             invite_code: "ABC234",
             relay_url: "ws://127.0.0.1:8787",
@@ -2495,8 +2563,8 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
         ..snap
     };
     let pass_frame = home_frame(&mut ui, &pass_snap);
-    assert!(label(&pass_frame, "PENDING").is_some());
-    click(&mut ui, &pass_frame, "Join Room Now");
+    assert!(label(&pass_frame, "Verified on lobby connect").is_some());
+    click_last(&mut ui, &pass_frame, "Join Room");
     assert_eq!(
         home_frame(&mut ui, &pass_snap).commands,
         [CouchCommand::ConfirmJoinAfterPreflight {
@@ -2512,6 +2580,11 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
         relay_url: "wss://relay.fn64.app",
         ..home()
     };
+    relay_ui
+        .context()
+        .global_style_mut(|s| s.animation_time = 0.);
+    let closed = home_frame(&mut relay_ui, &relay_snap);
+    click(&mut relay_ui, &closed, "Custom Relay (Advanced)");
     let f1 = home_frame(&mut relay_ui, &relay_snap);
     click(&mut relay_ui, &f1, "Local");
     let f2 = home_frame(&mut relay_ui, &relay_snap);
@@ -2590,7 +2663,7 @@ fn quick_drawer_crop_toggle_works_in_match() {
         ..game()
     };
     let frame = game_frame(&mut ui, &snapshot);
-    click(&mut ui, &frame, "4:3 · Clean ›");
+    click(&mut ui, &frame, "Display & Latency ›");
     let display = game_frame(&mut ui, &snapshot);
     click(&mut ui, &display, "Solo screen (F7)");
     assert_eq!(
@@ -2658,34 +2731,33 @@ fn floating_f1_quick_drawer_works_and_coexists_cleanly_with_tab_docked_chat() {
         "Alpenglow GP",
         "Resume",
         "Save States",
-        "Save Slot 1",
+        "Save",
         "Load Slot 1",
-        "Display & Latency",
-        "2× HD",
-        "4× HD",
-        "Latency Preset",
+        "Display & Latency ›",
+        "Look & Feel",
+        "Widescreen",
+        "Crisp HD",
         "Controllers & Paks",
         "Mods & Textures",
         "Online Room",
         "Settings",
-        "Library",
+        "Quit",
     ] {
         assert!(label(&frame, expected).is_some(), "missing {expected:?}");
     }
 
-    // Clicking 2× HD emits SetResolution(Double).
-    click(&mut ui, &frame, "2× HD");
+    click(&mut ui, &frame, "Original");
     assert_eq!(
         game_frame(&mut ui, &snap).commands,
-        [CouchCommand::SetResolution(InternalResolution::Double)]
+        [CouchCommand::ApplyPreset(
+            crate::couch::VisualPreset::Original
+        )]
     );
-
-    // Clicking Safe emits SetLatencyPreset(Safe).
     let frame = game_frame(&mut ui, &snap);
-    click(&mut ui, &frame, "Safe");
+    click(&mut ui, &frame, "Quit");
     assert_eq!(
         game_frame(&mut ui, &snap).commands,
-        [CouchCommand::SetLatencyPreset(LatencyPresetChoice::Safe)]
+        [CouchCommand::ReturnToLibrary]
     );
 
     // Coexistence: open Tab docked room chat while F1 Quick Drawer stays open!
@@ -2775,7 +2847,7 @@ fn floating_f1_quick_drawer_gamepad_nav_focuses_resume_activates_controls_and_cl
     // 3. Pressing Down navigates to Save Slot 1 and pressing Activate (A) emits SaveState(One).
     ui.set_quick_drawer_open(true);
     let frame = game_frame(&mut ui, &snap);
-    let save_pos = label(&frame, "Save Slot 1").expect("Save Slot 1 visible");
+    let save_pos = label(&frame, "Save").expect("Save Slot 1 visible");
     let mut reached_save = false;
     for _ in 0..16 {
         assert!(ui.handle_gamepad_nav(GamepadNavEvent::Down));
@@ -2907,30 +2979,20 @@ fn visuals_tab_smooth_3d_motion_toggle_discloses_latency_and_truthful_inactive_r
         frame_active.full_output.shapes.iter().any(|c| matches!(
             &c.shape,
             egui::Shape::Text(t)
-                if t.galley.text().contains("Active · 30 Hz scene · Guest 30 · Subframes 90")
+                if t.galley.text().contains("Active / 30 Hz scene / Guest 30 / Subframes 90")
         )),
         "active state must report guest frames and interpolated subframes separately"
     );
 
-    // Floating F1 Quick Drawer also exposes the Smooth 3D motion card
-    // inside Display & Latency with the exact latency disclosure and toggle.
     let mut quick_ui = CouchUi::new();
     quick_ui.set_drawer_open(false);
     quick_ui.set_quick_drawer_open(true);
-    let quick_frame = game_frame(&mut quick_ui, &snap_off);
-    assert!(label(&quick_frame, "Smooth 3D motion").is_some());
-    assert!(
-        quick_frame.full_output.shapes.iter().any(|c| matches!(
-            &c.shape,
-            egui::Shape::Text(t) if t.galley.text().contains("17–50 ms")
-        )),
-        "Floating F1 Quick Drawer must disclose the 17–50 ms visual latency"
-    );
-    click(&mut quick_ui, &quick_frame, "Smooth 3D motion");
-    assert_eq!(
-        game_frame(&mut quick_ui, &snap_off).commands,
-        [CouchCommand::SetSmoothMotion(true)]
-    );
+    quick_ui.drawer.quick_opened_at = None;
+    let root = game_frame_at(&mut quick_ui, &snap_off, (1600, 1800));
+    assert!(label(&root, "Smooth 3D motion").is_none());
+    click(&mut quick_ui, &root, "Display & Latency ›");
+    let display = game_frame_at(&mut quick_ui, &snap_off, (1600, 1800));
+    assert!(label(&display, "120 Hz Smooth 3D Motion").is_some());
 }
 
 #[test]
@@ -3352,4 +3414,187 @@ fn narrow_dock_aligns_tabs_and_peer_volume_columns_across_mute_states() {
             assert!((pos.y - centers(value)[0].y).abs() < 1.0, "{pos:?} {value}");
         }
     }
+}
+
+#[test]
+fn player_screens_render_without_middot_separators() {
+    use crate::couch::profile_picker::{Accent, ProfileAvatar, UserProfile};
+    fn check(frame: CouchFrame, heading: &str) {
+        assert!(label(&frame, heading).is_some(), "missing {heading}");
+        fn check_shape(shape: &egui::Shape) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let copy = text.galley.text();
+                    assert!(!copy.contains('\u{b7}'), "unexpected separator in {copy:?}");
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(check_shape),
+                _ => {}
+            }
+        }
+        for clipped in &frame.full_output.shapes {
+            check_shape(&clipped.shape);
+        }
+    }
+
+    let players = [UserProfile {
+        id: "default".into(),
+        name: "Sky".into(),
+        avatar: ProfileAvatar::default(),
+        accent: Accent::Cobalt,
+        created_at_epoch_s: 0,
+    }];
+    let snap = CouchHomeSnapshot {
+        profiles: &players,
+        active_player: Some("default"),
+        ..home()
+    };
+    let mut ui = CouchUi::new();
+    let frame = home_frame(&mut ui, &snap);
+    click(&mut ui, &frame, "Sky");
+    check(frame, "Quick Launch");
+    home_frame(&mut ui, &snap);
+    check(home_frame(&mut ui, &snap), "Your Profile");
+    let welcome = CouchHomeSnapshot {
+        ftue: Some(crate::couch::FtueState {
+            visible: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    check(
+        home_frame(&mut CouchUi::new(), &welcome),
+        "Add Games Folder…",
+    );
+    let mut ui = CouchUi::new();
+    ui.select_home_tab(HomeTab::Multiplayer);
+    check(home_frame(&mut ui, &snap), "Join Room");
+    ui.set_drawer_open(false);
+    ui.set_quick_drawer_open(true);
+    check(game_frame(&mut ui, &game()), "Resume");
+}
+
+#[test]
+fn play_online_keeps_server_controls_and_build_tools_out_of_the_way() {
+    let mut ui = CouchUi::new();
+    ui.context().global_style_mut(|s| s.animation_time = 0.);
+    ui.select_home_tab(HomeTab::Multiplayer);
+    let snap = CouchHomeSnapshot {
+        relay_url: "wss://relay.fn64.app",
+        ..home()
+    };
+    let frame = home_frame(&mut ui, &snap);
+    for clipped in &frame.full_output.shapes {
+        if let egui::Shape::Text(text) = &clipped.shape {
+            if matches!(text.galley.text(), "Join Room" | "Host Room" | "Open Rooms") {
+                assert!(
+                    clipped.clip_rect.contains_rect(text.visual_bounding_rect()),
+                    "{} must fit within the card",
+                    text.galley.text(),
+                );
+            }
+        }
+    }
+    for text in [
+        "Play Online",
+        "Join Room",
+        "Custom Relay (Advanced)",
+        "Host Room",
+    ] {
+        assert!(label(&frame, text).is_some(), "missing {text}");
+    }
+    for text in [
+        "Production",
+        "Local",
+        snap.relay_url,
+        "Preflight Check",
+        "Build Center",
+    ] {
+        assert!(label(&frame, text).is_none(), "unexpected {text}");
+    }
+    click(&mut ui, &frame, "Custom Relay (Advanced)");
+    let expanded = home_frame(&mut ui, &snap);
+    for text in ["Production", "Local"] {
+        assert!(label(&expanded, text).is_some(), "missing {text}");
+    }
+}
+
+#[test]
+fn quick_drawer_game_volume_and_mute_are_independent_of_voice_chat() {
+    use crate::couch::{GameAudio, GameAudioChange};
+    let mut ui = CouchUi::new();
+    ui.set_drawer_open(false);
+    ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
+    let mut snap = GameSnapshot {
+        game_audio: Some(GameAudio {
+            volume_percent: 70,
+            muted: false,
+        }),
+        muted: true,
+        ..game()
+    };
+    let frame = game_frame(&mut ui, &snap);
+    assert!(label(&frame, "Game Volume").is_some());
+    assert!(label(&frame, "70%").is_some());
+    click(&mut ui, &frame, "Mute");
+    assert_eq!(
+        game_frame(&mut ui, &snap).commands,
+        [CouchCommand::GameAudio(GameAudioChange::Mute(true))]
+    );
+    snap.game_audio.as_mut().unwrap().muted = true;
+    let muted = game_frame(&mut ui, &snap);
+    click(&mut ui, &muted, "Unmute");
+    assert_eq!(
+        game_frame(&mut ui, &snap).commands,
+        [CouchCommand::GameAudio(GameAudioChange::Mute(false))]
+    );
+
+    let id = ui.drawer.volume_slider.expect("volume slider");
+    let slider = ui.context().read_response(id).unwrap();
+    let pos = slider.rect.center();
+    ui.push_event(egui::Event::PointerMoved(pos));
+    ui.push_event(button(pos, true));
+    let mut drag = ui.run_game(WINDOW, 1., &snap);
+    drag.full_output.textures_delta.clear();
+    assert_eq!(
+        drag.commands,
+        [CouchCommand::GameAudio(GameAudioChange::Volume {
+            percent: 50,
+            commit: false
+        })]
+    );
+    snap.game_audio.as_mut().unwrap().volume_percent = 50;
+    ui.push_event(button(pos, false));
+    assert_eq!(
+        game_frame(&mut ui, &snap).commands,
+        [CouchCommand::GameAudio(GameAudioChange::Volume {
+            percent: 50,
+            commit: true
+        })]
+    );
+
+    ui.set_quick_drawer_open(false);
+    ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
+    game_frame(&mut ui, &snap);
+    for _ in 0..20 {
+        if ui.context().memory(|m| m.has_focus(id)) {
+            break;
+        }
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Down));
+        game_frame(&mut ui, &snap);
+    }
+    assert!(ui.context().memory(|m| m.has_focus(id)));
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Right));
+    assert_eq!(
+        game_frame(&mut ui, &snap).commands,
+        [CouchCommand::GameAudio(GameAudioChange::Volume {
+            percent: 51,
+            commit: true
+        })]
+    );
+    snap.game_audio = None;
+    let inactive = game_frame(&mut ui, &snap);
+    assert!(label(&inactive, "Game audio unavailable").is_some());
+    assert!(ui.drawer.volume_slider.is_none());
 }

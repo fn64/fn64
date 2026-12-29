@@ -1,18 +1,20 @@
-//! Obsidian Cinema design tokens, bundled SIL OFL-1.1 typography, and
+//! design tokens, bundled SIL OFL-1.1 typography, and
 //! desktop/TV scale density shared by the Home view, Floating `F1` Quick Drawer,
 //! Docked Couch Drawer, and 4P Online Room.
 
 use std::sync::Arc;
 
-use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Vec2};
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Vec2,
+};
 
-// ── Obsidian Cinema v1 Color Tokens ──────────────────────────────────────────
+// ── Color Tokens ──────────────────────────────────────────
 
 pub const CANVAS: Color32 = Color32::from_rgb(0x06, 0x07, 0x0A);
 pub const SURFACE: Color32 = Color32::from_rgb(0x0E, 0x10, 0x16);
 pub const SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x14, 0x17, 0x20);
 pub const RAISED: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x2A);
-/// Honest no-blur `egui 0.36` smoked-obsidian glass fill (`rgba(10, 11, 15, 0.92)`).
+/// Honest no-blur `egui 0.36` glass fill (`rgba(10, 11, 15, 0.92)`).
 pub const GLASS: Color32 = Color32::from_rgba_premultiplied(9, 10, 14, 235);
 /// Quiet 1 px borders and dividers (`rgba(255, 255, 255, 0.08)`).
 pub const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);

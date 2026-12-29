@@ -19,8 +19,8 @@ use egui::{Color32, CornerRadius, Id, Rect, RichText, Sense, Stroke, StrokeKind,
 use super::focus::{FocusGraph, FocusZone, FocusZoneId};
 use super::glyphs::{paint_glyph_cap, UiAction};
 use super::model::{
-    CouchCommand, CouchHomeSnapshot, InvitePreflightUi, OpenRoomItem, PreflightCheckStatus,
-    PRODUCTION_RELAY_URL,
+    CouchCommand, CouchHomeSnapshot, InvitePreflightUi, OpenRoomItem, PreflightCheckKind,
+    PreflightCheckStatus, PRODUCTION_RELAY_URL,
 };
 use super::theme::{
     display_font, mono_medium, ui_medium, ui_regular, ui_semibold, ALERT, BUILDING, CANVAS,
@@ -231,160 +231,172 @@ pub fn draw(
                 .id_salt("fn64-join-modal-scroll")
                 .auto_shrink([false, false])
                 .show(&mut content_ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
+                    ui.spacing_mut().item_spacing.y = 10.0;
 
-            // Header row.
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
-                        RichText::new("Join Online Room")
-                            .font(display_font(22.0))
-                            .color(TEXT),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Paste any invite link or 6-character code — fn64 checks ROM match and latency automatically.",
-                        )
-                        .font(ui_regular(12.5))
-                        .color(TEXT_MUTED),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    let close_cap = paint_glyph_cap(ui, snapshot.glyph_set, UiAction::Back);
-                    let close_click = ui.interact(close_cap.rect, Id::new("join-modal-close"), Sense::click());
-                    zone.register(close_click.id);
-                    if close_click.clicked() {
-                        commands.push(CouchCommand::CloseJoinModal);
-                    }
-                });
-            });
-
-            // Input bar + Check button.
-            let mut enter_pressed = false;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let input_w = (ui.available_width() - 88.0).max(180.0);
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut state.input)
-                        .layouter(&mut invite_layout)
-                        .hint_text("https://fn64.app/join/CODE#key=… or 6-char code")
-                        .margin(egui::Margin::symmetric(12, 9))
-                        .desired_width(input_w)
-                        .char_limit(MAX_INVITE_BYTES + 16),
-                );
-                zone.register_text_edit(field.id, true);
-                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    enter_pressed = true;
-                }
-                let check_enabled = !state.input.trim().is_empty();
-                let check_btn = ui
-                    .add_enabled_ui(check_enabled, |ui| secondary_button(ui, "Check"))
-                    .inner;
-                zone.register_enabled(check_btn.id, check_enabled);
-                if check_btn.clicked() && check_enabled {
-                    let raw = state.input.trim().to_owned();
-                    state.last_preflight_input = raw.clone();
-                    commands.push(CouchCommand::RunInvitePreflight { code: raw });
-                }
-            });
-
-            // Live security-checked parse preview.
-            let preview = parse_preview(&state.input, default_relay);
-            if let PreviewResult::Valid(_) = &preview {
-                let trimmed = state.input.trim();
-                if state.last_preflight_input != trimmed {
-                    state.last_preflight_input = trimmed.to_owned();
-                    commands.push(CouchCommand::RunInvitePreflight {
-                        code: trimmed.to_owned(),
+                    // Header row.
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new("Join Online Room")
+                                    .font(display_font(22.0))
+                                    .color(TEXT),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Paste an invite link or enter a six-character room code.",
+                                )
+                                .font(ui_regular(12.5))
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            let close_cap = paint_glyph_cap(ui, snapshot.glyph_set, UiAction::Back);
+                            let close_click = ui.interact(
+                                close_cap.rect,
+                                Id::new("join-modal-close"),
+                                Sense::click(),
+                            );
+                            zone.register(close_click.id);
+                            if close_click.clicked() {
+                                commands.push(CouchCommand::CloseJoinModal);
+                            }
+                        });
                     });
-                }
-            }
 
-            draw_parse_status_line(ui, &preview);
+                    // Input bar + Check button.
+                    let mut enter_pressed = false;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let input_w = (ui.available_width() - 88.0).max(180.0);
+                        let field = ui.add(
+                            egui::TextEdit::singleline(&mut state.input)
+                                .layouter(&mut invite_layout)
+                                .hint_text("Room code or invite link")
+                                .margin(egui::Margin::symmetric(12, 9))
+                                .desired_width(input_w)
+                                .char_limit(MAX_INVITE_BYTES + 16),
+                        );
+                        zone.register_text_edit(field.id, true);
+                        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            enter_pressed = true;
+                        }
+                        let check_enabled = !state.input.trim().is_empty();
+                        let check_btn = ui
+                            .add_enabled_ui(check_enabled, |ui| secondary_button(ui, "Check"))
+                            .inner;
+                        zone.register_enabled(check_btn.id, check_enabled);
+                        if check_btn.clicked() && check_enabled {
+                            let raw = state.input.trim().to_owned();
+                            state.last_preflight_input = raw.clone();
+                            commands.push(CouchCommand::RunInvitePreflight { code: raw });
+                        }
+                    });
 
-            // Mandatory amber Custom Relay confirmation gate.
-            let custom_relay_host: Option<String> = snapshot
-                .custom_relay_confirmation
-                .map(str::to_owned)
-                .or_else(|| match &preview {
-                    PreviewResult::Valid(p) if p.is_custom_relay => p.relay_host.clone(),
-                    _ => None,
-                });
-
-            let custom_relay_unconfirmed = match custom_relay_host.as_deref() {
-                Some(host) => state.confirmed_custom_relay.as_deref() != Some(host),
-                None => false,
-            };
-
-            if let Some(host) = custom_relay_host.as_deref() {
-                draw_custom_relay_gate(
-                    ui,
-                    host,
-                    !custom_relay_unconfirmed,
-                    &mut zone,
-                    state,
-                    commands,
-                );
-            }
-
-            // Preflight ROM match + Region/Ping + Seats/Delay + Voice/Save summary.
-            if let Some(preflight) = &snapshot.invite_preflight {
-                draw_preflight_summary(ui, preflight, &mut zone, commands);
-            }
-
-            // Open Rooms quick list.
-            if let Some(status) = snapshot.open_rooms_status {
-                ui.label(RichText::new(status).color(TEXT_MUTED));
-            } else {
-                draw_open_rooms_section(ui, snapshot.open_rooms, state, &mut zone, commands);
-            }
-
-            // Footer action row: Cancel | Watch as Spectator | Join Room.
-            ui.add_space(4.0);
-            let parsed_code = match &preview {
-                PreviewResult::Valid(p) => Some(p.code.as_str()),
-                _ => None,
-            };
-            let preflight_blocks = snapshot
-                .invite_preflight
-                .as_ref()
-                .is_some_and(|p| p.busy || !p.ready_to_join);
-            let can_connect =
-                parsed_code.is_some() && !preflight_blocks && !custom_relay_unconfirmed;
-
-            ui.horizontal(|ui| {
-                let cancel_btn = secondary_button(ui, "Cancel");
-                zone.register(cancel_btn.id);
-                if cancel_btn.clicked() {
-                    commands.push(CouchCommand::CloseJoinModal);
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    paint_glyph_cap(ui, snapshot.glyph_set, UiAction::Select);
-                    let join_btn = ui
-                        .add_enabled_ui(can_connect, |ui| primary_button(ui, "Join Room"))
-                        .inner;
-                    zone.register_enabled(join_btn.id, can_connect);
-
-                    let spectate_btn = ui
-                        .add_enabled_ui(can_connect, |ui| {
-                            secondary_button(ui, "Watch as Spectator")
-                        })
-                        .inner;
-                    zone.register_enabled(spectate_btn.id, can_connect);
-
-                    if can_connect && (join_btn.clicked() || enter_pressed) {
-                        state.spectator_requested = false;
-                        emit_join_command(snapshot, state, commands);
-                    } else if can_connect && spectate_btn.clicked() {
-                        state.spectator_requested = true;
-                        emit_join_command(snapshot, state, commands);
-                        commands.push(CouchCommand::RequestSeat { seat: None });
+                    // Live security-checked parse preview.
+                    let preview = parse_preview(&state.input, default_relay);
+                    if let PreviewResult::Valid(_) = &preview {
+                        let trimmed = state.input.trim();
+                        if state.last_preflight_input != trimmed {
+                            state.last_preflight_input = trimmed.to_owned();
+                            commands.push(CouchCommand::RunInvitePreflight {
+                                code: trimmed.to_owned(),
+                            });
+                        }
                     }
-                });
-            });
+
+                    draw_parse_status_line(ui, &preview);
+
+                    // Mandatory amber Custom Relay confirmation gate.
+                    let custom_relay_host: Option<String> = snapshot
+                        .custom_relay_confirmation
+                        .map(str::to_owned)
+                        .or_else(|| match &preview {
+                            PreviewResult::Valid(p) if p.is_custom_relay => p.relay_host.clone(),
+                            _ => None,
+                        });
+
+                    let custom_relay_unconfirmed = match custom_relay_host.as_deref() {
+                        Some(host) => state.confirmed_custom_relay.as_deref() != Some(host),
+                        None => false,
+                    };
+
+                    if let Some(host) = custom_relay_host.as_deref() {
+                        draw_custom_relay_gate(
+                            ui,
+                            host,
+                            !custom_relay_unconfirmed,
+                            &mut zone,
+                            state,
+                            commands,
+                        );
+                    }
+
+                    if let Some(error) = snapshot.error {
+                        ui.colored_label(ALERT, error);
+                    }
+                    if let Some(preflight) = &snapshot.invite_preflight {
+                        draw_preflight_summary(ui, preflight, &mut zone, commands);
+                    }
+
+                    // Open Rooms quick list.
+                    if let Some(status) = snapshot.open_rooms_status {
+                        ui.label(RichText::new(status).color(TEXT_MUTED));
+                    } else {
+                        draw_open_rooms_section(
+                            ui,
+                            snapshot.open_rooms,
+                            state,
+                            &mut zone,
+                            commands,
+                        );
+                    }
+
+                    // Footer action row: Cancel | Watch as Spectator | Join Room.
+                    ui.add_space(4.0);
+                    let parsed_code = match &preview {
+                        PreviewResult::Valid(p) => Some(p.code.as_str()),
+                        _ => None,
+                    };
+                    let preflight_blocks = snapshot
+                        .invite_preflight
+                        .as_ref()
+                        .is_some_and(|p| p.busy || !p.ready_to_join);
+                    let can_connect =
+                        parsed_code.is_some() && !preflight_blocks && !custom_relay_unconfirmed;
+
+                    ui.horizontal(|ui| {
+                        let cancel_btn = secondary_button(ui, "Cancel");
+                        zone.register(cancel_btn.id);
+                        if cancel_btn.clicked() {
+                            commands.push(CouchCommand::CloseJoinModal);
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            paint_glyph_cap(ui, snapshot.glyph_set, UiAction::Select);
+                            let join_btn = ui
+                                .add_enabled_ui(can_connect, |ui| primary_button(ui, "Join Room"))
+                                .inner;
+                            zone.register_enabled(join_btn.id, can_connect);
+
+                            let spectate_btn = ui
+                                .add_enabled_ui(can_connect, |ui| {
+                                    secondary_button(ui, "Watch as Spectator")
+                                })
+                                .inner;
+                            zone.register_enabled(spectate_btn.id, can_connect);
+
+                            if can_connect && (join_btn.clicked() || enter_pressed) {
+                                state.spectator_requested = false;
+                                emit_join_command(snapshot, state, commands);
+                            } else if can_connect && spectate_btn.clicked() {
+                                state.spectator_requested = true;
+                                emit_join_command(snapshot, state, commands);
+                                commands.push(CouchCommand::RequestSeat { seat: None });
+                            }
+                        });
+                    });
                 });
         });
 
@@ -419,17 +431,11 @@ fn draw_parse_status_line(ui: &mut Ui, preview: &PreviewResult) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         match preview {
-            PreviewResult::Empty => {
-                ui.label(
-                    RichText::new("Also accepts fn64://join/CODE#key=… or a bare 6-character code.")
-                        .font(ui_regular(11.5))
-                        .color(TEXT_MUTED),
-                );
-            }
+            PreviewResult::Empty => {}
             PreviewResult::Valid(parsed) => {
                 status_dot(ui, READY);
                 ui.label(
-                    RichText::new(format!("Parsed room {}", parsed.code))
+                    RichText::new(format!("Room {}", parsed.code))
                         .font(mono_medium(12.0))
                         .color(READY),
                 );
@@ -448,9 +454,9 @@ fn draw_parse_status_line(ui: &mut Ui, preview: &PreviewResult) {
                         });
                 }
                 let note = match parsed.privacy {
-                    InvitePrivacy::EndToEnd => "· Private fragment key stays local",
-                    InvitePrivacy::AccessKey => "· Access key included",
-                    InvitePrivacy::Open => "· Open room",
+                    InvitePrivacy::EndToEnd => "Private link",
+                    InvitePrivacy::AccessKey => "Access key included",
+                    InvitePrivacy::Open => "Open room",
                 };
                 ui.label(
                     RichText::new(note)
@@ -461,7 +467,7 @@ fn draw_parse_status_line(ui: &mut Ui, preview: &PreviewResult) {
             PreviewResult::TooLong => {
                 status_dot(ui, ALERT);
                 ui.label(
-                    RichText::new("Rejected: invite exceeds 512-byte safety limit.")
+                    RichText::new("This invite is too long. Try the room code instead.")
                         .font(ui_medium(12.0))
                         .color(ALERT),
                 );
@@ -470,7 +476,7 @@ fn draw_parse_status_line(ui: &mut Ui, preview: &PreviewResult) {
                 status_dot(ui, ALERT);
                 ui.label(
                     RichText::new(
-                        "Rejected: private keys must use #key= fragment, never ?key= query.",
+                        "This link exposes a private key. Ask the host to copy a new invite.",
                     )
                     .font(ui_medium(12.0))
                     .color(ALERT),
@@ -480,7 +486,7 @@ fn draw_parse_status_line(ui: &mut Ui, preview: &PreviewResult) {
                 status_dot(ui, ALERT);
                 ui.label(
                     RichText::new(
-                        "Rejected: relay must use wss:// (or loopback ws://) without credentials.",
+                        "This server address isn’t safe to use. Ask the host for a new invite.",
                     )
                     .font(ui_medium(12.0))
                     .color(ALERT),
@@ -489,11 +495,9 @@ fn draw_parse_status_line(ui: &mut Ui, preview: &PreviewResult) {
             PreviewResult::Unrecognized => {
                 status_dot(ui, BUILDING);
                 ui.label(
-                    RichText::new(
-                        "Enter a 6-character room code or an explicit fn64 invite link.",
-                    )
-                    .font(ui_regular(12.0))
-                    .color(TEXT_MUTED),
+                    RichText::new("Check your room code or paste a complete invite link.")
+                        .font(ui_regular(12.0))
+                        .color(TEXT_MUTED),
                 );
             }
         }
@@ -569,190 +573,70 @@ fn draw_preflight_summary(
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
-    let rom_check = preflight
-        .checks
-        .iter()
-        .find(|c| c.label.eq_ignore_ascii_case("Local ROM identity"));
-    let relay_check = preflight
-        .checks
-        .iter()
-        .find(|c| c.label.eq_ignore_ascii_case("Relay & latency"));
-    let ports_check = preflight
-        .checks
-        .iter()
-        .find(|c| c.label.eq_ignore_ascii_case("Ports & seats"));
-
+    if preflight.busy {
+        ui.label("Checking your invite…");
+        return;
+    }
     egui::Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, HAIRLINE))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(egui::Margin::same(12))
+        .corner_radius(12)
+        .inner_margin(12)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
-
-            // Row 1: ROM Match / Mismatch guidance.
-            ui.horizontal_wrapped(|ui| {
-                let (badge_text, badge_color, detail) = match rom_check {
-                    Some(check) if check.status == PreflightCheckStatus::Pass => {
-                        ("Exact ROM Match", READY, check.summary)
-                    }
-                    Some(check) if check.status == PreflightCheckStatus::Fail => {
-                        ("ROM Mismatch", ALERT, check.summary)
-                    }
-                    Some(check) => ("Checked on Connect", TEXT_SECONDARY, check.summary),
-                    None if preflight.busy => ("Checking…", BUILDING, "Verifying invite…"),
-                    None => (
-                        "Checked on Connect",
-                        TEXT_SECONDARY,
-                        "Local ROM is verified by SHA-256 on connect.",
-                    ),
+            for check in preflight.checks {
+                let color = match check.status {
+                    PreflightCheckStatus::Pass => READY,
+                    PreflightCheckStatus::Pending => TEXT_MUTED,
+                    PreflightCheckStatus::Warning => BUILDING,
+                    PreflightCheckStatus::Fail => ALERT,
                 };
-                status_dot(ui, badge_color);
-                ui.label(
-                    RichText::new(badge_text)
-                        .font(ui_semibold(13.0))
-                        .color(badge_color),
-                );
-                ui.label(
-                    RichText::new(detail)
-                        .font(ui_regular(12.0))
-                        .color(TEXT_SECONDARY),
-                );
-            });
-
-            if let Some(check) = rom_check.filter(|c| c.status == PreflightCheckStatus::Fail) {
-                let is_different_revision = check
-                    .summary
-                    .to_ascii_lowercase()
-                    .contains("different revision");
-                let action_label = if is_different_revision {
-                    "Locate Matching ROM…"
-                } else {
-                    "Locate ROM…"
-                };
-                let guidance_text = check.remedy.unwrap_or(
-                    "Add the exact matching ROM revision (.z64, .n64, or .v64) to your local library before joining; fn64 never transfers ROM files.",
-                );
-                egui::Frame::new()
-                    .fill(SURFACE_ELEVATED)
-                    .stroke(Stroke::new(1.0, ALERT.gamma_multiply(0.65)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 6.0;
+                ui.horizontal_top(|ui| {
+                    status_dot(ui, color);
+                    ui.add_sized(
+                        Vec2::new(98.0, 18.0),
+                        egui::Label::new(
+                            RichText::new(check.kind.label())
+                                .font(ui_medium(12.5))
+                                .color(TEXT),
+                        ),
+                    );
+                    ui.vertical(|ui| {
                         ui.label(
-                            RichText::new(guidance_text)
-                                .font(ui_regular(12.0))
+                            RichText::new(check.summary)
+                                .font(ui_regular(12.5))
                                 .color(TEXT_SECONDARY),
                         );
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let locate = secondary_button(ui, action_label);
-                            zone.register(locate.id);
-                            if locate.clicked() {
-                                commands.push(CouchCommand::OpenRomDialog);
-                            }
-                            let add_folder = secondary_button(ui, "Add Folder…");
-                            zone.register(add_folder.id);
-                            if add_folder.clicked() {
-                                commands.push(CouchCommand::AddLibraryFolder);
-                            }
-                        });
+                        if let Some(remedy) = check.remedy {
+                            ui.label(RichText::new(remedy).font(ui_medium(12.0)).color(color));
+                        }
+                        if check.kind == PreflightCheckKind::LocalRom
+                            && check.status == PreflightCheckStatus::Fail
+                        {
+                            ui.horizontal_wrapped(|ui| {
+                                let locate = secondary_button(ui, "Locate Game…");
+                                zone.register(locate.id);
+                                if locate.clicked() {
+                                    commands.push(CouchCommand::OpenRomDialog);
+                                }
+                                let folder = secondary_button(ui, "Add Folder…");
+                                zone.register(folder.id);
+                                if folder.clicked() {
+                                    commands.push(CouchCommand::AddLibraryFolder);
+                                }
+                            });
+                        }
                     });
-            }
-
-            // Row 2: 3 compact metric plates (Region & Ping, Seats & Delay, Voice Chat).
-            let inner_w = ui.available_width();
-            let gap = 8.0;
-            let tile_w = ((inner_w - 2.0 * gap) / 3.0).floor().max(120.0);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                metric_plate(
-                    ui,
-                    tile_w,
-                    "Region & Ping",
-                    relay_check.map(|c| c.status),
-                    relay_check
-                        .map(|c| c.summary)
-                        .unwrap_or("Probing relay latency…"),
-                );
-                metric_plate(
-                    ui,
-                    tile_w,
-                    "Seats & Delay",
-                    ports_check.map(|c| c.status),
-                    ports_check
-                        .map(|c| c.summary)
-                        .unwrap_or("Seats verified on connect"),
-                );
-                let save_note = if preflight.host_save_disclosure.is_empty() {
-                    "Host save shared · Your saves stay untouched"
-                } else {
-                    preflight.host_save_disclosure
-                };
-                metric_plate(
-                    ui,
-                    tile_w,
-                    "Voice & Saves",
-                    Some(PreflightCheckStatus::Pass),
-                    save_note,
-                );
-            });
-
-            // Surface any other failing preflight remedies cleanly.
-            for check in preflight.checks {
-                if check.status == PreflightCheckStatus::Fail
-                    && !check.label.eq_ignore_ascii_case("Local ROM identity")
-                {
-                    if let Some(remedy) = check.remedy {
-                        ui.label(
-                            RichText::new(format!("{}: {remedy}", check.label))
-                                .font(ui_regular(11.5))
-                                .color(ALERT),
-                        );
-                    }
-                }
-            }
-        });
-}
-
-fn metric_plate(
-    ui: &mut Ui,
-    width: f32,
-    title: &str,
-    status: Option<PreflightCheckStatus>,
-    value: &str,
-) {
-    let dot_color = match status {
-        Some(PreflightCheckStatus::Pass) => READY,
-        Some(PreflightCheckStatus::Warning) => BUILDING,
-        Some(PreflightCheckStatus::Fail) => ALERT,
-        _ => TEXT_MUTED,
-    };
-    egui::Frame::new()
-        .fill(SURFACE_ELEVATED)
-        .stroke(Stroke::new(1.0, HAIRLINE))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.set_width((width - 18.0).max(80.0));
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.horizontal(|ui| {
-                    status_dot(ui, dot_color);
-                    ui.label(RichText::new(title).font(ui_medium(11.0)).color(TEXT_MUTED));
                 });
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(value)
-                            .font(ui_regular(11.5))
-                            .color(TEXT_SECONDARY),
-                    )
-                    .truncate(),
-                );
-            });
+            }
+            if !preflight.host_save_disclosure.is_empty()
+                && !preflight
+                    .checks
+                    .iter()
+                    .any(|check| check.summary == preflight.host_save_disclosure)
+            {
+                ui.label(preflight.host_save_disclosure);
+            }
         });
 }
 
@@ -812,7 +696,7 @@ fn draw_open_rooms_section(
                                     .color(TEXT),
                             );
                             ui.label(
-                                RichText::new(format!("· Host: {}", room.host_name))
+                                RichText::new(format!("Host: {}", room.host_name))
                                     .font(ui_regular(12.0))
                                     .color(TEXT_MUTED),
                             );
@@ -831,12 +715,12 @@ fn draw_open_rooms_section(
                                     .color(match_color),
                             );
                             let mut meta =
-                                format!("· {} / {} seats", room.seated_count, room.max_seats);
+                                format!("{} / {} seats", room.seated_count, room.max_seats);
                             if let Some(ping) = room.ping_ms {
-                                meta.push_str(&format!(" · {ping} ms"));
+                                meta.push_str(&format!(" / {ping} ms"));
                             }
                             if let Some(region) = room.region {
-                                meta.push_str(&format!(" · {region}"));
+                                meta.push_str(&format!(" / {region}"));
                             }
                             ui.label(
                                 RichText::new(meta)
@@ -1345,7 +1229,7 @@ mod tests {
                 encrypted
             );
             if encrypted {
-                assert!(find_label(&out, "· Private fragment key stays local").is_some());
+                assert!(find_label(&out, "Private link").is_some());
             }
         }
     }
@@ -1420,7 +1304,7 @@ mod tests {
             library_match: true,
         }];
         let checks = [PreflightCheckRow {
-            label: "Local ROM identity",
+            kind: PreflightCheckKind::LocalRom,
             status: PreflightCheckStatus::Fail,
             summary: "Different revision of Alpenglow GP in local library.",
             remedy: Some("Add the matching ROM revision to your Library."),
@@ -1443,17 +1327,17 @@ mod tests {
         let (out, _, _) = run_modal(&ctx, &snap, &mut state, Vec::new());
         assert!(find_label(
             &out,
-            "Rejected: private keys must use #key= fragment, never ?key= query."
+            "This link exposes a private key. Ask the host to copy a new invite."
         )
         .is_some());
-        assert!(find_label(&out, "ROM Mismatch").is_some());
-        assert!(find_label(&out, "Locate Matching ROM…").is_some());
+        assert!(find_label(&out, "Your game").is_some());
+        assert!(find_label(&out, "Locate Game…").is_some());
         assert!(find_label(&out, "Add the matching ROM revision to your Library.").is_some());
-        assert!(find_label(&out, "· 2 / 4 seats · 31 ms · US-East").is_some());
+        assert!(find_label(&out, "2 / 4 seats / 31 ms / US-East").is_some());
         assert!(find_label(&out, "Starlight Harbor").is_some());
 
-        // Clicking Locate Matching ROM… emits OpenRomDialog.
-        let locate_pos = find_label(&out, "Locate Matching ROM…").unwrap();
+        // Clicking Locate Game… emits OpenRomDialog.
+        let locate_pos = find_label(&out, "Locate Game…").unwrap();
         let (_, locate_cmds, _) = run_modal(&ctx, &snap, &mut state, click_events(locate_pos));
         assert_eq!(locate_cmds, [CouchCommand::OpenRomDialog]);
 

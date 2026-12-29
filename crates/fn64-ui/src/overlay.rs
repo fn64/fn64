@@ -911,9 +911,9 @@ fn draw_ui(
             });
             ui.add_space(3.0);
             let hint = match capture {
-                Some(Capture::Key(_)) => "press a key to bind · Delete clears · Esc cancels",
-                Some(Capture::Pad(_)) => "press a controller button · Delete clears · Esc cancels",
-                None => "F1/F2/F3 switch tabs · Esc closes · F11 fullscreen",
+                Some(Capture::Key(_)) => "press a key to bind / Delete clears / Esc cancels",
+                Some(Capture::Pad(_)) => "press a controller button / Delete clears / Esc cancels",
+                None => "F1/F2/F3 switch tabs / Esc closes / F11 fullscreen",
             };
             ui.label(RichText::new(hint).color(MUTED).small());
         });
@@ -1856,7 +1856,7 @@ fn draw_debug_tab(
             ui.label(RichText::new("Watchers").color(MUTED).small());
             ui.label(
                 RichText::new(format!(
-                    "{} active · {} achievements unlocked",
+                    "{} active / {} achievements unlocked",
                     debug.rdram_watchers_count, debug.achievements_unlocked
                 ))
                 .monospace()
@@ -2325,31 +2325,31 @@ mod tests {
     fn hud_distinguishes_staged_extensions_from_selected_settings() {
         assert_eq!(
             geometry_readout(Some(RenderResolution::Quadruple), 1, 480, 237),
-            "Native (1×) · 480×237 · 4× selected"
+            "Native (1×) / 480×237 / 4× selected"
         );
         assert_eq!(
             geometry_readout(Some(RenderResolution::Quadruple), 4, 1916, 948),
-            "4× active · 1916×948 · 4× selected"
+            "4× active / 1916×948 / 4× selected"
         );
         assert_eq!(
             camera_readout(CameraAspect::Original, Some(CameraAspect::Widescreen)),
-            "4:3 active · 16:9 selected"
+            "4:3 active / 16:9 selected"
         );
         assert_eq!(
             camera_readout(CameraAspect::Widescreen, Some(CameraAspect::Widescreen)),
-            "16:9 active · 16:9 selected"
+            "16:9 active / 16:9 selected"
         );
         assert_eq!(
             camera_readout(CameraAspect::Original, None),
-            "4:3 active · widescreen unavailable"
+            "4:3 active / widescreen unavailable"
         );
         assert_eq!(
             camera_readout(CameraAspect::Ultrawide, Some(CameraAspect::Ultrawide)),
-            "21:9 active · 21:9 selected"
+            "21:9 active / 21:9 selected"
         );
         assert_eq!(
             geometry_readout(None, 1, 320, 240),
-            "Native (1×) · 320×240 · upscaling unavailable"
+            "Native (1×) / 320×240 / upscaling unavailable"
         );
     }
 
@@ -3223,7 +3223,7 @@ mod tests {
         let mut f2 = overlay.run_frame((800, 900), 1.0, &snapshot);
         f2.full_output.textures_delta.clear();
 
-        assert!(label_center(&f2.full_output, "4 active · 2 achievements unlocked").is_some());
+        assert!(label_center(&f2.full_output, "4 active / 2 achievements unlocked").is_some());
         assert!(label_center(&f2.full_output, "In Match — 1P vs CPU").is_some());
         assert!(label_center(&f2.full_output, "Arena: Alpha").is_some());
     }

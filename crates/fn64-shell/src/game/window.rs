@@ -2019,7 +2019,14 @@ impl WindowApp {
                     .staged_hd_coverage
                     .map(crate::geometry_playback::HdCoverageSnapshot::as_ui),
                 latency_preset: self.audio.effective_latency_preset(),
-                audio_available: self.audio_controls.is_some(),
+                game_audio: self
+                    .audio_controls
+                    .as_ref()
+                    .map(|_| fn64_ui::couch::GameAudio {
+                        volume_percent: (self.audio.master_volume.clamp(0.0, 1.0) * 100.0).round()
+                            as u8,
+                        muted: self.audio.muted,
+                    }),
                 audio_underrun_events,
                 negotiated_present_mode,
                 max_frame_latency,
@@ -2347,6 +2354,18 @@ impl WindowApp {
                 self.video.save();
                 self.invalidate_present_cache();
                 self.request_redraw_if_visible();
+            }
+            CouchCommand::GameAudio(change) => {
+                crate::overlay::apply_commands_with_lock(
+                    &[change.into()],
+                    &mut self.config,
+                    &mut self.video,
+                    &mut self.audio,
+                    self.audio_controls.as_ref(),
+                    self.window_focused,
+                    self.title_settings.as_mut(),
+                    self.netplay_active,
+                );
             }
             CouchCommand::SetLatencyPreset(preset) => {
                 let effective_preset = apply_latency_preset_choice(
@@ -2748,7 +2767,6 @@ impl WindowApp {
             | CouchCommand::AddLibraryFolder
             | CouchCommand::RunInvitePreflight { .. }
             | CouchCommand::ConfirmJoinAfterPreflight { .. }
-            | CouchCommand::DismissInvitePreflight
             | CouchCommand::Play { .. }
             | CouchCommand::ColdBoot { .. }
             | CouchCommand::ManageSaves { .. }
@@ -2828,7 +2846,7 @@ impl WindowApp {
                     dir.display()
                 );
                 self.save_states
-                    .post(format!("Screenshot failed · {e}"), true);
+                    .post(format!("Screenshot failed: {e}"), true);
                 self.request_redraw_if_visible();
             }
         }
@@ -3372,13 +3390,8 @@ impl WindowApp {
                 self.video.set_frame_rate(next);
                 self.video.save();
                 self.display_pacer.set_target(next.presentation());
-                let compat = self.video.frame_rate_compatibility();
-                println!(
-                    "[fn64-shell] frame rate -> {} (F6, {}: {})",
-                    next.label(),
-                    compat.short_badge(),
-                    compat.detail_text()
-                );
+                self.save_states
+                    .post(format!("Frame rate target: {}", next.label()), false);
                 self.invalidate_present_cache();
                 self.request_redraw_if_visible();
             }
@@ -4729,7 +4742,7 @@ mod dual_input_isolation_tests {
             .wait_toast(Duration::from_secs(5))
             .expect("background screenshot worker must emit completion toast");
         assert!(!toast.failed, "unexpected failure toast: {toast:?}");
-        assert_eq!(toast.text, format!("Screenshot saved · {file}"));
+        assert_eq!(toast.text, format!("Screenshot saved: {file}"));
         assert!(dir.path().join(&file).is_file());
 
         // 5. Periodic + clean-exit auto-save hooks fire offline and stay blocked online.

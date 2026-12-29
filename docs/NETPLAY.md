@@ -773,9 +773,12 @@ presentation only; guest audio timing is unaffected.
 
 ### Entering a room
 
-The relay issues a six-character code and a host secret. **Host 4P Online** creates an
-unlisted room. Selecting **Only people with the room link can join** also requires a
-join key. In a private link such as `https://fn64.app/join/<CODE>#key=<KEY>&psk=<64-hex>`,
+The relay issues a six-character code and a host secret. **Play Online** opens
+the Multiplayer screen. Choose **Unlisted** (the default), **Invite Only** or
+**Public**, then select **Host Room**. Invite Only requires a join key.
+**Custom Relay (Advanced)** holds the relay address and presets. **Join Room**
+opens the same invite checks as a pasted link in the library. A custom relay
+in an invite still requires confirmation before connecting. In a private link such as `https://fn64.app/join/<CODE>#key=<KEY>&psk=<64-hex>`,
 the client keeps the 256-bit encryption secret (`psk`) separate from the relay join key.
 The Join field accepts codes, web links, native `fn64://join/` links, and legacy
 `fn64://room/` links with a query join key and a client secret in the fragment. It masks
@@ -793,7 +796,7 @@ Cloudflare WAF rate-limiting (`relay.fn64.app/room*`) + billing usage-alert oper
 
 ### Hash-matched public room directory (`LOBBY`)
 
-Choose **Multiplayer → Host public room** to list a game. **Open Rooms** in Multiplayer
+Choose **Multiplayer → Public → Host Room** to list a game. **Open Rooms** in Multiplayer
 or the library opens the join dialog and fetches matches in the background. Selecting
 a row fills the room code and starts the same preflight as a pasted invite.
 

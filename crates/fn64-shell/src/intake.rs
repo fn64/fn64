@@ -48,9 +48,9 @@ pub fn contract_notice() -> String {
 /// hint that lies in one of two modes is worse than no hint.
 pub fn hotkey_hint(screenshot_dir: &std::path::Path) -> String {
     format!(
-        "[fn64-shell] hotkeys: F1 settings · F2 screenshot (PNG into {}/, override with \
-         --screenshot-dir <dir>) · F3 stack/fps HUD (--hud starts it open) · F5 save state · \
-         F6 frame rate · F9 load state · F11 fullscreen · \
+        "[fn64-shell] hotkeys: F1 settings / F2 screenshot (PNG into {}/, override with \
+         --screenshot-dir <dir>) / F3 stack/fps HUD (--hud starts it open) / F5 save state / \
+         F6 frame rate / F9 load state / F11 fullscreen / \
          Esc exit",
         screenshot_dir.display(),
     )
@@ -125,9 +125,9 @@ mod tests {
     fn hotkey_hint_is_pinned_and_interpolates_the_screenshot_dir() {
         assert_eq!(
             hotkey_hint(std::path::Path::new("/tmp/shots")),
-            "[fn64-shell] hotkeys: F1 settings · F2 screenshot (PNG into /tmp/shots/, override \
-             with --screenshot-dir <dir>) · F3 stack/fps HUD (--hud starts it open) · F5 \
-             save state · F6 frame rate · F9 load state · F11 fullscreen · Esc exit"
+            "[fn64-shell] hotkeys: F1 settings / F2 screenshot (PNG into /tmp/shots/, override \
+             with --screenshot-dir <dir>) / F3 stack/fps HUD (--hud starts it open) / F5 \
+             save state / F6 frame rate / F9 load state / F11 fullscreen / Esc exit"
         );
     }
 

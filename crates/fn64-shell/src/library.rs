@@ -19,7 +19,7 @@ pub fn library_title_for_manifest(manifest: &TitleManifest) -> LibraryTitle {
         manifest.normalized_rom_sha256,
         manifest.title,
         Some(format!(
-            "{:?} · {} ports",
+            "{:?} / {} ports",
             manifest.tv_standard, manifest.port_count
         )),
     )
@@ -53,9 +53,7 @@ mod tests {
     use fn64_app::{AppFlow, AppStage, AppTransition};
     use fn64_boot_harness::{AcceptedRomInput, CartridgeSaveChip, TvType};
     use fn64_runtime::SessionTeardownSummary;
-    use fn64_ui::{
-        GamepadNavEvent, Library, LibraryCommand, LibraryEntry, LibrarySnapshot, SettingDecl,
-    };
+    use fn64_ui::SettingDecl;
     use std::process::Command;
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
@@ -316,26 +314,6 @@ mod tests {
         .unwrap_or_else(|error| panic!("{label}: failed to spawn fn64-emu session: {error}"))
     }
 
-    fn apply_library_commands(flow: &mut AppFlow, commands: &[LibraryCommand]) -> AppTransition {
-        match commands {
-            [LibraryCommand::Launch { index }] => flow.launch(*index),
-            [LibraryCommand::Quit] => flow.quit(),
-            _ => panic!("expected one library command, got {commands:?}"),
-        }
-    }
-
-    fn gamepad_action(
-        library: &mut Library,
-        snapshot: &LibrarySnapshot<'_>,
-        flow: &mut AppFlow,
-        event: GamepadNavEvent,
-    ) -> AppTransition {
-        assert!(library.handle_gamepad_nav(event));
-        let mut frame = library.run_frame((800, 600), 1.0, snapshot);
-        frame.full_output.textures_delta.clear();
-        apply_library_commands(flow, &frame.commands)
-    }
-
     fn run_child_switch_proof() {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let baseline = os_thread_count();
@@ -347,30 +325,7 @@ mod tests {
         assert_eq!(transition, AppTransition::ShowLibrary);
         assert_eq!(flow.stage(), AppStage::Library);
 
-        let rows: Vec<LibraryEntry<'_>> = registry
-            .entries()
-            .iter()
-            .map(|entry| LibraryEntry {
-                id: &entry.title.id,
-                title: &entry.title.name,
-                detail: entry.title.detail.as_deref(),
-            })
-            .collect();
-        let snapshot = LibrarySnapshot {
-            entries: &rows,
-            status: None,
-            error: None,
-        };
-        let mut library = Library::new();
-        let mut frame = library.run_frame((800, 600), 1.0, &snapshot);
-        frame.full_output.textures_delta.clear();
-
-        let boot = gamepad_action(
-            &mut library,
-            &snapshot,
-            &mut flow,
-            GamepadNavEvent::Activate,
-        );
+        let boot = flow.launch(0);
         assert_eq!(flow.stage(), AppStage::Running { index: 0 });
 
         // Simulate the host requesting the library while A is running.
@@ -414,13 +369,7 @@ mod tests {
         assert_os_thread_count_returns_to(baseline, "post-Title-A");
 
         let initial_state_a = exit.initial_state;
-        assert!(library.handle_gamepad_nav(GamepadNavEvent::Down));
-        let boot = gamepad_action(
-            &mut library,
-            &snapshot,
-            &mut flow,
-            GamepadNavEvent::Activate,
-        );
+        let boot = flow.launch(1);
         assert_eq!(flow.stage(), AppStage::Running { index: 1 });
 
         let (ack, pump_exited) = mpsc::channel();
@@ -461,10 +410,7 @@ mod tests {
         assert_eq!(flow.stage(), AppStage::Library);
         assert_eq!(registry.launch_plan(), LaunchPlan::Library);
 
-        assert_eq!(
-            gamepad_action(&mut library, &snapshot, &mut flow, GamepadNavEvent::Back),
-            AppTransition::Exit
-        );
+        assert_eq!(flow.quit(), AppTransition::Exit);
 
         // Idempotent teardown on the untouched child thread: the Stage 8a reset
         // is callable and reports zero reclaimed owners.

@@ -15,9 +15,8 @@ use super::join_modal::{invite_layout, JoinModalState};
 use super::logo::paint_app_mark;
 use super::model::{
     save_label, BuildCenterUi, BuildTrialUi, CouchCommand, CouchGame, CouchHomeSnapshot,
-    EngineMode, HomeTab, InvitePreflightUi, LaunchCard, LaunchRoute, LaunchStage,
-    ModProfilePreviewUi, NativeStatus, PortOccupant, PreflightCheckStatus, LOCAL_RELAY_URL,
-    PRODUCTION_RELAY_URL,
+    EngineMode, HomeTab, LaunchCard, LaunchStage, ModProfilePreviewUi, NativeStatus, PortOccupant,
+    LOCAL_RELAY_URL, PRODUCTION_RELAY_URL,
 };
 use super::room::draw_lobby;
 use super::theme::{
@@ -37,6 +36,14 @@ const MARGIN: f32 = 76.0;
 /// Room around the shelf for the selection ring.
 const RING: f32 = 6.0;
 const FOCUS_GLIDE_SECS: f32 = 0.14;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum RoomPrivacy {
+    InviteOnly,
+    #[default]
+    Unlisted,
+    Public,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct HomeState {
@@ -70,8 +77,7 @@ pub(super) struct HomeState {
     pub join_code: String,
     pub player_name: String,
     pub relay_url: String,
-    /// Host rooms that a code alone does not open.
-    pub private: bool,
+    privacy: RoomPrivacy,
     pub chat_input: String,
     /// Inline smart join bar input in the Library hero (`#1272`).
     pub inline_join_input: String,
@@ -283,7 +289,8 @@ pub(super) fn draw_home(
         }
     }
     resolve_selection(snapshot.games, &visible, state);
-    if state.tab == HomeTab::Library {
+    let online_setup = state.tab == HomeTab::Multiplayer && snapshot.room.is_none();
+    if state.tab == HomeTab::Library || online_setup {
         if let Some(&idx) = visible.get(state.selected) {
             let game = &snapshot.games[idx];
             state.ambient.paint(
@@ -295,7 +302,7 @@ pub(super) fn draw_home(
                 game.title,
                 game.custom_cover,
             );
-            if snapshot.launch.is_none() && snapshot.mod_profile_preview.is_none() {
+            if !online_setup && snapshot.launch.is_none() && snapshot.mod_profile_preview.is_none() {
                 let art = Rect::from_min_max(
                     egui::pos2(screen.left() + screen.width() * 0.27, screen.top()),
                     egui::pos2(screen.right(), screen.top() + screen.height() * 0.75),
@@ -326,7 +333,7 @@ pub(super) fn draw_home(
     }
 
     let top = Rect::from_min_size(screen.min, Vec2::new(screen.width(), TOP_BAR));
-    let footer = state.tab == HomeTab::Multiplayer;
+    let footer = state.tab == HomeTab::Multiplayer && snapshot.room.is_some();
     let bottom = Rect::from_min_max(
         egui::pos2(
             screen.left(),
@@ -335,11 +342,16 @@ pub(super) fn draw_home(
         screen.max,
     );
     let pad_x = MARGIN.min(screen.width() * 0.045);
-    let body = Rect::from_min_max(
+    let mut body = Rect::from_min_max(
         egui::pos2(screen.left(), top.bottom()),
         egui::pos2(screen.right(), bottom.top()),
     )
     .shrink2(Vec2::new(pad_x, 12.0));
+    if online_setup && snapshot.launch.is_none() && snapshot.mod_profile_preview.is_none() {
+        let inset = ((body.width() - 760.0) * 0.5).max(0.0);
+        body = body.shrink2(Vec2::new(inset, 0.0));
+        body.min.y += ((body.height() - 560.0) * 0.35).max(0.0);
+    }
 
     draw_top_bar(
         &mut child_at(ui, top),
@@ -445,7 +457,7 @@ fn draw_top_bar(
                 n => format!("{n} Open Rooms Live"),
             };
             if snapshot.open_rooms.is_empty() {
-                let join = ui.button(rooms);
+                let join = secondary_button(ui, &rooms);
                 egui::Popup::from_toggle_button_response(&join)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
@@ -469,7 +481,7 @@ fn draw_top_bar(
 
                         if submitted || (join_btn.clicked() && !trimmed.is_empty()) {
                             state.join_modal.input = trimmed.clone();
-                            state.join_modal.last_preflight_input.clear();
+                            state.join_modal.last_preflight_input = trimmed.clone();
                             commands.push(CouchCommand::OpenJoinModal);
                             commands.push(CouchCommand::RunInvitePreflight { code: trimmed });
                         }
@@ -478,65 +490,71 @@ fn draw_top_bar(
                             commands.push(CouchCommand::OpenJoinModal);
                         }
                     });
-            } else if tab(ui, &rooms, false) {
+            } else if secondary_button(ui, &rooms).clicked() {
                 commands.push(CouchCommand::OpenJoinModal);
             }
         }
         if snapshot.launch.is_some() || snapshot.mod_profile_preview.is_some() {
             return;
         }
-        ui.menu_button("Settings", |ui| {
-            ui.set_min_width(226.);
-            ui.spacing_mut().item_spacing.y = 7.;
-            let mut auto = snapshot.auto_fetch_art;
-            if ui
-                .checkbox(&mut auto, "Fetch Box Art Automatically")
-                .changed()
-            {
-                commands.push(CouchCommand::SetAutoFetchArt(auto));
-            }
-            if let Some(mut save) = snapshot.ftue.as_ref().map(|f| f.auto_save_on_exit) {
-                if ui.checkbox(&mut save, "Auto-save on exit").changed() {
-                    commands.push(CouchCommand::SetAutoSaveEnabled(save));
+        let settings = secondary_button(ui, "Settings");
+        egui::Popup::from_toggle_button_response(&settings)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(226.);
+                ui.spacing_mut().item_spacing.y = 7.;
+                let mut auto = snapshot.auto_fetch_art;
+                if ui
+                    .checkbox(&mut auto, "Fetch Box Art Automatically")
+                    .changed()
+                {
+                    commands.push(CouchCommand::SetAutoFetchArt(auto));
                 }
-            }
-            if ui.button(scale_mode.label()).clicked() {
-                *scale_mode = scale_mode.toggled();
-                ui.ctx().request_repaint();
-            }
-            ui.separator();
-            if ui.button("Open ROM...").clicked() {
-                commands.push(CouchCommand::OpenRomDialog);
-            }
-            automatic_native_switch(ui, snapshot.automatic_native, commands);
-            if let Some(mut play_now) = snapshot.play_while_building {
-                if ui.checkbox(&mut play_now, "Play while building").changed() {
-                    commands.push(CouchCommand::SetPlayWhileBuilding(play_now));
+                if let Some(mut save) = snapshot.ftue.as_ref().map(|f| f.auto_save_on_exit) {
+                    if ui.checkbox(&mut save, "Auto-save on exit").changed() {
+                        commands.push(CouchCommand::SetAutoSaveEnabled(save));
+                    }
+                }
+                if ui.button(scale_mode.label()).clicked() {
+                    *scale_mode = scale_mode.toggled();
+                    ui.ctx().request_repaint();
+                }
+                ui.separator();
+                if ui.button("Open ROM...").clicked() {
+                    commands.push(CouchCommand::OpenRomDialog);
                     ui.close();
                 }
-            }
-            if snapshot
-                .games
-                .iter()
-                .any(|game| game.available && game.native.can_compile())
-                && ui.button("Compile All Native").clicked()
-            {
-                commands.push(CouchCommand::CompileAllNative);
-                ui.close();
-            }
-            if let Some(center) = &snapshot.build_center {
-                let label = if center.active_count > 0 {
-                    format!("Build Center ({})", center.active_count)
-                } else {
-                    "Build Center".to_owned()
-                };
-                if ui.button(label).clicked() {
-                    state.build_center_open = !state.build_center_open;
-                    state.tab = HomeTab::Library;
-                    ui.close();
-                }
-            }
-        });
+                ui.collapsing("Advanced", |ui| {
+                    automatic_native_switch(ui, snapshot.automatic_native, commands);
+                    if let Some(mut play_now) = snapshot.play_while_building {
+                        if ui.checkbox(&mut play_now, "Play while building").changed() {
+                            commands.push(CouchCommand::SetPlayWhileBuilding(play_now));
+                            ui.close();
+                        }
+                    }
+                    if snapshot
+                        .games
+                        .iter()
+                        .any(|game| game.available && game.native.can_compile())
+                        && ui.button("Compile All Native").clicked()
+                    {
+                        commands.push(CouchCommand::CompileAllNative);
+                        ui.close();
+                    }
+                    if let Some(center) = &snapshot.build_center {
+                        let label = if center.active_count > 0 {
+                            format!("Build Center ({})", center.active_count)
+                        } else {
+                            "Build Center".to_owned()
+                        };
+                        if ui.button(label).clicked() {
+                            state.build_center_open = !state.build_center_open;
+                            state.tab = HomeTab::Library;
+                            ui.close();
+                        }
+                    }
+                });
+            });
     });
 }
 
@@ -616,97 +634,73 @@ fn draw_mod_profile_preview(
 }
 
 fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCommand>) {
-    ui.add_space((ui.available_height() * 0.16).min(100.0));
-    let cover = Vec2::new(132.0, 176.0_f32.min(ui.available_height() * 0.6));
-    card_frame()
-        .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_top(|ui| {
-                let (art, _) = ui.allocate_exact_size(cover, Sense::hover());
-                paint_cover(ui.painter(), art, cover_art("", launch.title), launch.title);
-                ui.add_space(16.0);
-                ui.vertical(|ui| match launch.stage {
-                    LaunchStage::Building { step, elapsed } => {
-                        let title = format!("Compiling native build for {}", launch.title);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(title).font(display_font(22.0)).color(TEXT),
-                            )
-                            .truncate(),
-                        );
-                        ui.horizontal(|ui| {
-                            status_dot(ui, BUILDING);
-                            ui.label(
-                                RichText::new(step.label().unwrap_or("Starting…"))
-                                    .font(ui_medium(13.5))
-                                    .color(TEXT_SECONDARY),
-                            );
-                            let seconds = elapsed.as_secs();
-                            let clock = format!("{}:{:02}", seconds / 60, seconds % 60);
-                            ui.label(
-                                RichText::new(clock)
-                                    .font(mono_medium(12.5))
-                                    .color(TEXT_MUTED),
-                            );
-                        });
-                        // Calm 3 px building hairline indicator.
-                        let (bar_rect, _) = ui.allocate_exact_size(
-                            Vec2::new((ui.available_width() * 0.55).clamp(120.0, 260.0), 3.0),
-                            Sense::hover(),
-                        );
-                        ui.painter()
-                            .rect_filled(bar_rect, CornerRadius::same(2), RAISED);
-                        let fill_rect = Rect::from_min_size(
-                            bar_rect.min,
-                            Vec2::new(bar_rect.width() * 0.55, bar_rect.height()),
-                        );
-                        ui.painter()
-                            .rect_filled(fill_rect, CornerRadius::same(2), BUILDING);
-                        let text = match step {
-                            NativeStatus::TrialQueued => {
-                                "The build is done. fn64 tests it once no other game is running, then starts it. Playing on Dynamic uses it after a restart."
-                            }
-                            _ => "The game starts when this is done. Playing on Dynamic now compiles beside play for a later restart (never switched mid-session).",
-                        };
-                        ui.label(RichText::new(text).color(TEXT_MUTED));
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if secondary_button(ui, "Cancel").clicked() {
-                                commands.push(CouchCommand::CancelLaunch);
-                            }
-                            if primary_button(ui, "Play on Dynamic While Building").clicked() {
-                                commands.push(CouchCommand::PlayOnDynamic);
-                            }
-                        });
-                    }
-                    LaunchStage::Stopped { reason } => {
-                        let title = format!("No native build for {}", launch.title);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(title).font(display_font(22.0)).color(TEXT),
-                            )
-                            .truncate(),
-                        );
-                        ui.label(RichText::new(reason).color(ALERT));
-                        let text = "You can still play it on the dynamic engine, which is slower.";
-                        ui.label(RichText::new(text).color(TEXT_MUTED));
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if primary_button(ui, "Try Again").clicked() {
-                                commands.push(CouchCommand::RetryLaunch);
-                            }
-                            if secondary_button(ui, "Play on Dynamic").clicked() {
-                                commands.push(CouchCommand::PlayOnDynamic);
-                            }
-                            if secondary_button(ui, "Back").clicked() {
-                                commands.push(CouchCommand::CancelLaunch);
-                            }
-                        });
-                    }
+    let size = (ui.available_width() * 0.058).clamp(28.0, 68.0);
+    ui.add_space((ui.available_height() * 0.32).clamp(12.0, 290.0));
+    ui.vertical_centered(|ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(launch.title)
+                    .font(display_font(size))
+                    .color(TEXT),
+            )
+            .truncate(),
+        );
+        ui.add_space(18.0);
+        match launch.stage {
+            LaunchStage::Building { step, .. } => {
+                let status = match step {
+                    NativeStatus::Queued => "Waiting to start…",
+                    NativeStatus::TrialQueued | NativeStatus::Trying => "Checking the game…",
+                    _ => "Preparing your game…",
+                };
+                let (track, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width().min(360.0), 4.0),
+                    Sense::hover(),
+                );
+                ui.painter().rect_filled(track, 2, RAISED);
+                // Build steps have no percentage. Move a short highlight without implying progress.
+                let phase = ui.input(|i| (i.time * 2.0).sin() as f32);
+                let center = track.center() + Vec2::new(phase * track.width() * 0.35, 0.0);
+                let bar =
+                    Rect::from_center_size(center, Vec2::new(track.width() * 0.3, track.height()));
+                ui.painter()
+                    .rect_filled(bar, 2, super::profile_picker::Accent::Gold.color());
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(33));
+                ui.add_space(12.0);
+                ui.label(RichText::new(status).font(ui_medium(16.0)).color(TEXT));
+                ui.label(
+                    RichText::new(
+                        "Play now to skip the wait. Optimizations apply on a later launch.",
+                    )
+                    .color(TEXT_SECONDARY),
+                );
+            }
+            LaunchStage::Stopped { reason } => {
+                ui.label(RichText::new("Couldn’t finish preparing the game.").color(ALERT));
+                ui.label("You can still play in compatibility mode.");
+                ui.collapsing("Details", |ui| {
+                    ui.label(reason);
                 });
-            });
+            }
+        }
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            let stopped = matches!(launch.stage, LaunchStage::Stopped { .. });
+            ui.add_space(
+                ((ui.available_width() - if stopped { 260.0 } else { 166.0 }) * 0.5).max(0.0),
+            );
+            if secondary_button(ui, if stopped { "Back" } else { "Cancel" }).clicked() {
+                commands.push(CouchCommand::CancelLaunch);
+            }
+            if stopped && secondary_button(ui, "Try Again").clicked() {
+                commands.push(CouchCommand::RetryLaunch);
+            }
+            if primary_button(ui, "Play Now").clicked() {
+                commands.push(CouchCommand::PlayOnDynamic);
+            }
         });
+    });
 }
 
 fn draw_library(
@@ -826,7 +820,7 @@ fn draw_library(
             if n > 0 && ui.available_width() > 165. {
                 inline_building_pill(
                     ui,
-                    &format!("{n} native build{} to go", if n == 1 { "" } else { "s" }),
+                    &format!("Optimizing {n} game{}…", if n == 1 { "" } else { "s" }),
                 );
             }
         });
@@ -1033,7 +1027,7 @@ fn draw_library(
 
 fn shelf_metadata(detail: &str) -> String {
     detail
-        .split(" \u{b7} ")
+        .split(" / ")
         .map(save_label)
         .collect::<Vec<_>>()
         .join(" / ")
@@ -1360,19 +1354,30 @@ fn draw_hero(
         .truncate(),
     );
     content.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
         if let Some(detail) = game.detail {
-            ui.label(
-                RichText::new(shelf_metadata(detail))
-                    .font(ui_medium(14.))
-                    .color(TEXT_SECONDARY),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(shelf_metadata(detail))
+                        .font(ui_medium(14.))
+                        .color(TEXT_SECONDARY),
+                )
+                .truncate(),
             );
         }
         if let Some(route) = game.launch_route.label() {
-            let r = ui.label(
-                RichText::new(route)
-                    .font(ui_medium(13.))
-                    .color(TEXT_SECONDARY),
-            );
+            let r = egui::Frame::new()
+                .fill(SURFACE_ELEVATED)
+                .corner_radius(14)
+                .inner_margin(egui::Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(route)
+                            .font(ui_medium(13.))
+                            .color(TEXT_SECONDARY),
+                    )
+                })
+                .response;
             if let Some(detail) = game.launch_route.detail() {
                 r.on_hover_text(detail);
             }
@@ -1380,18 +1385,6 @@ fn draw_hero(
             native_status(ui, game.native, true);
         }
     });
-    if let LaunchRoute::Dynamic { .. } = game.launch_route {
-        if let Some(reason) = game.launch_route.detail() {
-            content.add(
-                egui::Label::new(
-                    RichText::new(reason)
-                        .font(ui_regular(12.))
-                        .color(TEXT_MUTED),
-                )
-                .truncate(),
-            );
-        }
-    }
     let id = || game.id.to_owned();
     if !game.available {
         content.label(
@@ -1434,10 +1427,13 @@ fn draw_hero(
         );
         hero_zone.register(online.id);
         if online.clicked() {
-            commands.push(CouchCommand::HostOnline {
-                id: id(),
-                private: state.private,
-            });
+            if snapshot.room.is_some_and(|room| room.is_host) {
+                commands.push(CouchCommand::HostOnline {
+                    id: id(),
+                    private: false,
+                });
+            }
+            state.tab = HomeTab::Multiplayer;
         }
         ui.spacing_mut().button_padding.x = 10.;
         let more = secondary_button(ui, "…").on_hover_text("Game actions");
@@ -1478,11 +1474,7 @@ fn draw_hero(
             );
             ui.separator();
             if game.launch_route.can_play_dynamic_now() {
-                let dynamic = action(
-                    ui,
-                    "Play on Dynamic",
-                    CouchCommand::PlayDynamic { id: id() },
-                );
+                let dynamic = action(ui, "Play Now", CouchCommand::PlayDynamic { id: id() });
                 if dynamic.hovered() || dynamic.has_focus() {
                     dynamic.show_tooltip_text(
                         "Play now without waiting for the build. \
@@ -1524,27 +1516,32 @@ fn draw_multiplayer(
     state: &mut HomeState,
     commands: &mut Vec<CouchCommand>,
 ) -> bool {
-    ui.add_space(6.0);
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new("Play Online")
+            .font(display_font(34.0))
+            .color(TEXT),
+    );
+    ui.add_space(18.0);
     if let Some(room) = &snapshot.room {
         return draw_lobby(
             ui,
             room,
             snapshot.chat,
             &mut state.chat_input,
-            snapshot.relay_url,
             snapshot.glyph_set,
             &mut state.focus,
             commands,
         );
     }
 
-    let mut mp_zone = FocusZone::new(FocusZoneId("home.multiplayer"));
+    let mut mp_zone = FocusZone::new(FocusZoneId::HOME_MULTIPLAYER);
 
     if state.relay_url.is_empty() && !snapshot.relay_url.is_empty() {
         state.relay_url = snapshot.relay_url.to_owned();
     }
 
-    // Identity & relay bar.
+    // Identity
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.label(
@@ -1563,110 +1560,106 @@ fn draw_multiplayer(
         if field.changed() {
             commands.push(CouchCommand::SetPlayerName(state.player_name.clone()));
         }
-
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("Relay")
-                .font(ui_medium(12.5))
-                .color(TEXT_MUTED),
-        );
-        let relay_field = ui.add(
-            egui::TextEdit::singleline(&mut state.relay_url)
-                .hint_text(PRODUCTION_RELAY_URL)
-                .margin(egui::Margin::symmetric(10, 6))
-                .desired_width(230.0)
-                .char_limit(256),
-        );
-        mp_zone.register_text_edit(relay_field.id, true);
-        if relay_field.changed() {
-            let trimmed = state.relay_url.trim();
-            if !trimmed.is_empty() {
-                commands.push(CouchCommand::SetRelayUrl(trimmed.to_owned()));
-            }
-        }
-        let is_prod = state.relay_url.trim() == PRODUCTION_RELAY_URL;
-        let is_local = state.relay_url.trim() == LOCAL_RELAY_URL;
-        let prod_resp = filter_pill_response(ui, "Production", is_prod);
-        mp_zone.register(prod_resp.id);
-        if prod_resp.clicked() && !is_prod {
-            state.relay_url = PRODUCTION_RELAY_URL.to_owned();
-            commands.push(CouchCommand::SetRelayUrl(PRODUCTION_RELAY_URL.to_owned()));
-        }
-        let local_resp = filter_pill_response(ui, "Local", is_local);
-        mp_zone.register(local_resp.id);
-        if local_resp.clicked() && !is_local {
-            state.relay_url = LOCAL_RELAY_URL.to_owned();
-            commands.push(CouchCommand::SetRelayUrl(LOCAL_RELAY_URL.to_owned()));
-        }
-        let current = state.relay_url.trim();
-        if !current.is_empty() && !current.starts_with("wss://") && !current.starts_with("ws://") {
-            ui.label(
-                RichText::new("Use ws:// or wss://")
-                    .font(ui_regular(12.0))
-                    .color(ALERT),
-            );
-        }
     });
 
     ui.add_space(10.0);
 
     // Host card.
-    elevated_card_frame().show(ui, |ui| {
+    elevated_card_frame().inner_margin(22).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Host").font(display_font(18.0)).color(TEXT));
         let selected_game = state
             .active_id
             .as_deref()
             .and_then(|id| snapshot.games.iter().find(|game| game.id == id))
             .filter(|game| game.available);
         let Some(game) = selected_game else {
+            ui.label(RichText::new("Host").font(display_font(20.0)).color(TEXT));
             let message = if snapshot.games.is_empty() {
-                "Add a ROM to host a room."
+                "Add a game to host a room."
             } else {
-                "Select an available ROM in Library to host a room."
+                "Choose a game in your Library to host a room."
             };
             ui.label(RichText::new(message).color(TEXT_MUTED));
             return;
         };
-        ui.label(
-            RichText::new(game.title)
-                .font(ui_medium(14.0))
-                .color(TEXT_SECONDARY),
-        );
-        let privacy = ui.checkbox(
-            &mut state.private,
-            "Only people with the room link can join",
-        );
-        mp_zone.register(privacy.id);
-        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let (art, _) = ui.allocate_exact_size(Vec2::new(84.0, 54.0), Sense::hover());
+            paint_game_cover(
+                ui.ctx(),
+                ui.painter(),
+                art,
+                &mut state.cover_cache,
+                game.id,
+                game.custom_cover,
+                game.content_hash,
+                "",
+            );
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Host")
+                        .font(ui_medium(13.0))
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(game.title)
+                            .font(display_font(20.0))
+                            .color(TEXT),
+                    )
+                    .truncate(),
+                );
+            });
+        });
+        ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
-            let host_btn = primary_button(ui, "Host 4P Online");
-            mp_zone.register(host_btn.id);
-            if host_btn.clicked() {
-                commands.push(CouchCommand::HostOnline {
-                    id: game.id.to_owned(),
-                    private: state.private,
-                });
-            }
-            if !state.private {
-                let public = secondary_button(ui, "Host public room");
-                mp_zone.register(public.id);
-                if public.clicked() {
-                    commands.push(CouchCommand::HostPublicRoom {
-                        id: game.id.to_owned(),
-                    });
+            for (privacy, name) in [
+                (RoomPrivacy::InviteOnly, "Invite Only"),
+                (RoomPrivacy::Unlisted, "Unlisted"),
+                (RoomPrivacy::Public, "Public"),
+            ] {
+                let choice = filter_pill_response(ui, name, state.privacy == privacy);
+                mp_zone.register(choice.id);
+                if choice.clicked() {
+                    state.privacy = privacy;
                 }
             }
+            ui.add_space((ui.available_rect_before_wrap().width() - 118.0).max(0.0));
+            let host = primary_button(ui, "Host Room");
+            mp_zone.register(host.id);
+            if host.clicked() {
+                let id = game.id.to_owned();
+                commands.push(match state.privacy {
+                    RoomPrivacy::Public => CouchCommand::HostPublicRoom { id },
+                    privacy => CouchCommand::HostOnline {
+                        id,
+                        private: privacy == RoomPrivacy::InviteOnly,
+                    },
+                });
+            }
         });
+        let description = match state.privacy {
+            RoomPrivacy::InviteOnly => "Only people with the full invite link can join.",
+            RoomPrivacy::Unlisted => {
+                "Anyone with the code can join. Your room stays off the public list."
+            }
+            RoomPrivacy::Public => "Players with this game can find your room in Open Rooms.",
+        };
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(description)
+                .font(ui_regular(13.0))
+                .color(TEXT_SECONDARY),
+        );
     });
-
-    ui.add_space(10.0);
+    ui.add_space(14.0);
 
     // Join card.
-    elevated_card_frame().show(ui, |ui| {
+    elevated_card_frame().inner_margin(22).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Join").font(display_font(18.0)).color(TEXT));
+            ui.label(RichText::new("Join").font(display_font(20.0)).color(TEXT));
+            ui.add_space((ui.available_rect_before_wrap().width() - 118.0).max(0.0));
             let browse = secondary_button(ui, "Open Rooms");
             mp_zone.register(browse.id);
             if browse.clicked() {
@@ -1675,278 +1668,89 @@ fn draw_multiplayer(
         });
         ui.label(
             RichText::new("Everyone needs their own copy of the game.")
-                .font(ui_regular(12.5))
-                .color(TEXT_MUTED),
+                .font(ui_regular(13.0))
+                .color(TEXT_SECONDARY),
         );
-        ui.add_space(4.0);
+        ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             let field = ui.add(
                 egui::TextEdit::singleline(&mut state.join_code)
                     .layouter(&mut invite_layout)
                     .hint_text("Room code or link")
                     .margin(egui::Margin::symmetric(10, 7))
-                    .desired_width(280.0)
+                    .desired_width((ui.available_rect_before_wrap().width() - 150.0).max(190.0))
                     .char_limit(JOIN_CHAR_LIMIT),
             );
             mp_zone.register_text_edit(field.id, true);
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let code = state.join_code.trim();
-            let check = ui
-                .add_enabled_ui(!code.is_empty(), |ui| {
-                    secondary_button(ui, "Preflight Check")
-                })
-                .inner;
-            mp_zone.register_enabled(check.id, !code.is_empty());
-            if check.clicked() && !code.is_empty() {
-                commands.push(CouchCommand::RunInvitePreflight {
-                    code: code.to_owned(),
-                });
-            }
             let join = ui
                 .add_enabled_ui(!code.is_empty(), |ui| primary_button(ui, "Join Room"))
                 .inner;
             mp_zone.register_enabled(join.id, !code.is_empty());
             if (join.clicked() || enter) && !code.is_empty() {
-                commands.push(CouchCommand::JoinRoom {
+                state.join_modal.input = code.to_owned();
+                state.join_modal.last_preflight_input = code.to_owned();
+                commands.push(CouchCommand::OpenJoinModal);
+                commands.push(CouchCommand::RunInvitePreflight {
                     code: code.to_owned(),
                 });
             }
         });
-        if let Some(preflight) = &snapshot.invite_preflight {
-            ui.add_space(10.0);
-            draw_invite_preflight(
-                ui,
-                preflight,
-                snapshot.relay_url,
-                snapshot.custom_relay_confirmation,
-                &mut state.join_modal.confirmed_custom_relay,
-                &mut mp_zone,
-                commands,
-            );
-        }
     });
+    ui.add_space(14.0);
+    let relay = ui.collapsing("Custom Relay (Advanced)", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Relay")
+                    .font(ui_medium(12.5))
+                    .color(TEXT_MUTED),
+            );
+            let relay_field = ui.add(
+                egui::TextEdit::singleline(&mut state.relay_url)
+                    .hint_text(PRODUCTION_RELAY_URL)
+                    .margin(egui::Margin::symmetric(10, 6))
+                    .desired_width(230.0)
+                    .char_limit(256),
+            );
+            mp_zone.register_text_edit(relay_field.id, true);
+            if relay_field.changed() {
+                let trimmed = state.relay_url.trim();
+                if !trimmed.is_empty() {
+                    commands.push(CouchCommand::SetRelayUrl(trimmed.to_owned()));
+                }
+            }
+            let is_prod = state.relay_url.trim() == PRODUCTION_RELAY_URL;
+            let is_local = state.relay_url.trim() == LOCAL_RELAY_URL;
+            let prod_resp = filter_pill_response(ui, "Production", is_prod);
+            mp_zone.register(prod_resp.id);
+            if prod_resp.clicked() && !is_prod {
+                state.relay_url = PRODUCTION_RELAY_URL.to_owned();
+                commands.push(CouchCommand::SetRelayUrl(PRODUCTION_RELAY_URL.to_owned()));
+            }
+            let local_resp = filter_pill_response(ui, "Local", is_local);
+            mp_zone.register(local_resp.id);
+            if local_resp.clicked() && !is_local {
+                state.relay_url = LOCAL_RELAY_URL.to_owned();
+                commands.push(CouchCommand::SetRelayUrl(LOCAL_RELAY_URL.to_owned()));
+            }
+            let current = state.relay_url.trim();
+            if !current.is_empty()
+                && !current.starts_with("wss://")
+                && !current.starts_with("ws://")
+            {
+                ui.label(
+                    RichText::new("Use ws:// or wss://")
+                        .font(ui_regular(12.0))
+                        .color(ALERT),
+                );
+            }
+        });
+    });
+    mp_zone.register(relay.header_response.id);
     state.focus.register_zone(mp_zone);
     false
-}
-
-fn draw_invite_preflight(
-    ui: &mut Ui,
-    preflight: &InvitePreflightUi<'_>,
-    configured_relay_url: &str,
-    shell_custom_relay_confirmation: Option<&str>,
-    confirmed_custom_relay: &mut Option<String>,
-    zone: &mut FocusZone,
-    commands: &mut Vec<CouchCommand>,
-) {
-    let custom_relay_host: Option<String> = shell_custom_relay_confirmation
-        .map(str::to_owned)
-        .or_else(|| {
-            let configured = configured_relay_url.trim();
-            if configured.is_empty() {
-                return None;
-            }
-            let target = preflight.relay_url.trim();
-            if normalize_relay_authority(target) != normalize_relay_authority(configured) {
-                Some(extract_relay_host_label(target))
-            } else {
-                None
-            }
-        });
-    let custom_relay_unconfirmed = match custom_relay_host.as_deref() {
-        Some(host) => {
-            shell_custom_relay_confirmation.is_some()
-                || confirmed_custom_relay
-                    .as_deref()
-                    .is_none_or(|c| !c.eq_ignore_ascii_case(host))
-        }
-        None => false,
-    };
-
-    card_frame()
-        .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!("Invite Preflight / {}", preflight.invite_code))
-                        .font(ui_semibold(14.0))
-                        .color(TEXT),
-                );
-                ui.label(
-                    RichText::new(preflight.relay_url)
-                        .font(mono_medium(11.5))
-                        .color(TEXT_MUTED),
-                );
-                let (badge, dot_color, text_color) = if preflight.busy {
-                    ("Checking…", BUILDING, TEXT_SECONDARY)
-                } else if custom_relay_unconfirmed {
-                    ("Confirm custom relay", BUILDING, BUILDING)
-                } else if preflight.ready_to_join {
-                    ("Ready to join", READY, READY)
-                } else {
-                    ("Action required", ALERT, ALERT)
-                };
-                status_dot(ui, dot_color);
-                ui.label(
-                    RichText::new(badge)
-                        .font(ui_semibold(12.0))
-                        .color(text_color),
-                );
-            });
-            if let Some(host) = custom_relay_host.as_deref() {
-                ui.add_space(6.0);
-                let confirmed = !custom_relay_unconfirmed;
-                egui::Frame::new()
-                    .fill(SURFACE_ELEVATED)
-                    .stroke(Stroke::new(
-                        1.2,
-                        if confirmed {
-                            READY.gamma_multiply(0.75)
-                        } else {
-                            BUILDING
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            status_dot(ui, if confirmed { READY } else { BUILDING });
-                            ui.label(
-                                RichText::new(if confirmed {
-                                    "Custom Relay Confirmed"
-                                } else {
-                                    "Custom Relay"
-                                })
-                                .font(ui_semibold(12.5))
-                                .color(if confirmed { READY } else { BUILDING }),
-                            );
-                            ui.label(RichText::new(host).font(mono_medium(11.5)).color(TEXT));
-                        });
-                        if !confirmed {
-                            ui.label(
-                                RichText::new(
-                                    "Confirm only if you trust the operator running this non-default relay host.",
-                                )
-                                .font(ui_regular(11.5))
-                                .color(TEXT_SECONDARY),
-                            );
-                            let confirm_btn = ui.add(
-                                egui::Button::new(
-                                    RichText::new("Confirm Custom Relay")
-                                        .font(ui_semibold(12.0))
-                                        .color(CANVAS),
-                                )
-                                .fill(BUILDING)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(8)),
-                            );
-                            paint_focus_ring(ui, &confirm_btn);
-                            zone.register(confirm_btn.id);
-                            if confirm_btn.clicked() {
-                                *confirmed_custom_relay = Some(host.to_owned());
-                                commands.push(CouchCommand::ConfirmCustomRelay(host.to_owned()));
-                            }
-                        }
-                    });
-            }
-            if !preflight.host_save_disclosure.is_empty() {
-                ui.label(
-                    RichText::new(preflight.host_save_disclosure)
-                        .font(ui_regular(12.0))
-                        .color(TEXT_MUTED),
-                );
-            }
-            ui.add_space(4.0);
-            for check in preflight.checks {
-                let (tag, color) = match check.status {
-                    PreflightCheckStatus::Pass => ("PASS", READY),
-                    PreflightCheckStatus::Pending => ("PENDING", TEXT_MUTED),
-                    PreflightCheckStatus::Warning => ("WARN", BUILDING),
-                    PreflightCheckStatus::Fail => ("FAIL", ALERT),
-                };
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(tag).font(mono_medium(11.5)).color(color));
-                    ui.label(
-                        RichText::new(check.label)
-                            .font(ui_semibold(12.5))
-                            .color(TEXT),
-                    );
-                    ui.label(
-                        RichText::new(check.summary)
-                            .font(ui_regular(12.0))
-                            .color(TEXT_MUTED),
-                    );
-                });
-                if let Some(remedy) = check.remedy {
-                    ui.label(
-                        RichText::new(format!("Remedy: {remedy}"))
-                            .font(ui_regular(12.0))
-                            .color(if check.status == PreflightCheckStatus::Fail {
-                                ALERT
-                            } else {
-                                TEXT_SECONDARY
-                            }),
-                    );
-                }
-            }
-            ui.add_space(6.0);
-            let can_join =
-                preflight.ready_to_join && !preflight.busy && !custom_relay_unconfirmed;
-            ui.horizontal_wrapped(|ui| {
-                let join = ui.add_enabled_ui(can_join, |ui| primary_button(ui, "Join Room Now"));
-                zone.register_enabled(join.inner.id, can_join);
-                if can_join && join.inner.clicked() {
-                    commands.push(CouchCommand::ConfirmJoinAfterPreflight {
-                        code: preflight.invite_code.to_owned(),
-                    });
-                }
-                let recheck = ui
-                    .add_enabled_ui(!preflight.busy, |ui| secondary_button(ui, "Re-check"))
-                    .inner;
-                zone.register_enabled(recheck.id, !preflight.busy);
-                if recheck.clicked() {
-                    commands.push(CouchCommand::RunInvitePreflight {
-                        code: preflight.invite_code.to_owned(),
-                    });
-                }
-                let dismiss = secondary_button(ui, "Dismiss");
-                zone.register(dismiss.id);
-                if dismiss.clicked() {
-                    commands.push(CouchCommand::DismissInvitePreflight);
-                }
-            });
-        });
-}
-
-fn normalize_relay_authority(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("wss://") {
-        let auth = rest.split(['/', '?']).next().unwrap_or(rest);
-        let auth = auth.strip_suffix(":443").unwrap_or(auth);
-        format!("wss://{auth}")
-    } else if let Some(rest) = lower.strip_prefix("ws://") {
-        let auth = rest.split(['/', '?']).next().unwrap_or(rest);
-        let auth = auth.strip_suffix(":80").unwrap_or(auth);
-        format!("ws://{auth}")
-    } else {
-        lower
-    }
-}
-
-fn extract_relay_host_label(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let rest = trimmed
-        .strip_prefix("wss://")
-        .or_else(|| trimmed.strip_prefix("ws://"))
-        .or_else(|| trimmed.strip_prefix("WSS://"))
-        .or_else(|| trimmed.strip_prefix("WS://"))
-        .unwrap_or(trimmed);
-    rest.split(['/', '?'])
-        .next()
-        .unwrap_or(rest)
-        .to_ascii_lowercase()
 }
 
 fn draw_couch_bar(
@@ -2020,7 +1824,7 @@ fn draw_couch_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::couch::model::{InputGlyphSet, OpenRoomItem};
+    use crate::couch::model::{InputGlyphSet, LaunchRoute, OpenRoomItem};
     use crate::couch::theme::apply_couch_theme;
 
     fn run_home_ui(
@@ -2149,8 +1953,8 @@ mod tests {
         assert!(find_label(&out, "Play Online").is_some());
         assert!(find_label(&out, "1 Open Room Live").is_some());
         // Singular pluralization fix for 1 active native build!
-        assert!(find_label(&out, "1 native build to go").is_some());
-        assert!(find_label(&out, "1 native builds to go").is_none());
+        assert!(find_label(&out, "Optimizing 1 game…").is_some());
+        assert!(find_label(&out, "Optimizing 1 games…").is_none());
         // Region pills rendered on cover rail.
         assert!(find_label(&out, "USA").is_some());
         assert!(find_label(&out, "JPN").is_some());
@@ -2169,66 +1973,5 @@ mod tests {
         let zone_ids: Vec<FocusZoneId> = state.focus.zones().iter().map(|z| z.id()).collect();
         assert!(zone_ids.contains(&FocusZoneId::HOME_HERO));
         assert!(zone_ids.contains(&FocusZoneId::HOME_LIBRARY));
-    }
-
-    #[test]
-    fn multiplayer_preflight_blocks_join_room_now_until_custom_relay_is_confirmed() {
-        let ctx = egui::Context::default();
-        apply_couch_theme(&ctx);
-        let mut state = HomeState {
-            tab: HomeTab::Multiplayer,
-            ..HomeState::default()
-        };
-        let snap = CouchHomeSnapshot {
-            relay_url: PRODUCTION_RELAY_URL,
-            custom_relay_confirmation: Some("custom.example.com"),
-            invite_preflight: Some(InvitePreflightUi {
-                invite_code: "K7M4P2",
-                relay_url: "wss://custom.example.com",
-                busy: false,
-                ready_to_join: true,
-                host_save_disclosure: "Host save shared.",
-                checks: &[],
-            }),
-            ..CouchHomeSnapshot::default()
-        };
-
-        let _ = run_home_ui(&ctx, &snap, &mut state, Vec::new());
-        let (out, _) = run_home_ui(&ctx, &snap, &mut state, Vec::new());
-        assert!(find_label(&out, "Custom Relay").is_some());
-        assert!(find_label(&out, "Confirm Custom Relay").is_some());
-
-        // Clicking Join Room Now while custom relay is unconfirmed emits nothing!
-        let join_pos = find_label(&out, "Join Room Now").unwrap();
-        let (_, cmds) = run_home_ui(&ctx, &snap, &mut state, click_events(join_pos));
-        assert!(
-            cmds.is_empty(),
-            "Join Room Now must be blocked until custom relay is confirmed"
-        );
-
-        // Clicking Confirm Custom Relay emits ConfirmCustomRelay.
-        let confirm_pos = find_label(&out, "Confirm Custom Relay").unwrap();
-        let (_, cmds) = run_home_ui(&ctx, &snap, &mut state, click_events(confirm_pos));
-        assert_eq!(
-            cmds,
-            [CouchCommand::ConfirmCustomRelay(
-                "custom.example.com".into()
-            )]
-        );
-
-        // Once shell clears custom_relay_confirmation, Join Room Now succeeds.
-        let confirmed_snap = CouchHomeSnapshot {
-            custom_relay_confirmation: None,
-            ..snap
-        };
-        let (out2, _) = run_home_ui(&ctx, &confirmed_snap, &mut state, Vec::new());
-        let join_pos2 = find_label(&out2, "Join Room Now").unwrap();
-        let (_, cmds) = run_home_ui(&ctx, &confirmed_snap, &mut state, click_events(join_pos2));
-        assert_eq!(
-            cmds,
-            [CouchCommand::ConfirmJoinAfterPreflight {
-                code: "K7M4P2".into(),
-            }]
-        );
     }
 }

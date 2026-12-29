@@ -154,6 +154,17 @@ mod tests {
     }
 
     #[test]
+    fn classic_port_stamp_uses_only_the_bezel_and_pins_as_ink() {
+        let pixels = ICON_RGBA.chunks_exact(4);
+        let count = pixels.len();
+        let ink = pixels.filter(|pixel| pixel[0] > 12).count();
+        assert_eq!((ink * 1000 + count / 2) / count, 196);
+        let is_ink = |x: usize| ICON_RGBA[(128 * 256 + x) * 4] > 12;
+        assert!([92, 128, 164].into_iter().all(is_ink));
+        assert!([30, 110, 146, 226].into_iter().all(|x| !is_ink(x)));
+    }
+
+    #[test]
     fn embedded_icon_is_complete_rgba_and_constructible() {
         assert_eq!(ICON_RGBA.len(), ICON_SIZE as usize * ICON_SIZE as usize * 4);
         let _ = window_icon();

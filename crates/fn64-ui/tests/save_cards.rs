@@ -576,16 +576,21 @@ fn undo_and_redo_banner_shows_buttons_hover_text_disables_while_busy_and_hides_w
     }));
     let frame = game_frame(&mut ui, &undo_only);
     assert!(label(&frame, "Loaded slot 2").is_some());
-    assert!(label(&frame, "Loaded slot 2 ·").is_none());
+    assert!(label(&frame, "Loaded slot 2 \u{b7}").is_none());
     assert!(label(&frame, "Undo").is_some());
-    assert!(label(&frame, "Redo").is_none(), "Redo appears only when redo_depth > 0");
+    assert!(
+        label(&frame, "Redo").is_none(),
+        "Redo appears only when redo_depth > 0"
+    );
 
     let undo_pos = label(&frame, "Undo").expect("Undo button");
     ui.push_event(egui::Event::PointerMoved(undo_pos));
     let hovered = game_frame(&mut ui, &undo_only);
-    assert!(
-        label(&hovered, "Step back to the previous state (1 undo step available)").is_some()
-    );
+    assert!(label(
+        &hovered,
+        "Step back to the previous state (1 undo step available)"
+    )
+    .is_some());
 
     click(&mut ui, &frame, "Undo");
     assert_eq!(
@@ -608,7 +613,7 @@ fn undo_and_redo_banner_shows_buttons_hover_text_disables_while_busy_and_hides_w
     }));
     let frame = game_frame(&mut ui, &undo_and_redo);
     let label_pos = label(&frame, "Undid load").expect("Undid load label without trailing dot");
-    assert!(label(&frame, "Undid load ·").is_none());
+    assert!(label(&frame, "Undid load \u{b7}").is_none());
     let undo_btn = label(&frame, "Undo").expect("Undo button");
     let redo_btn = label(&frame, "Redo").expect("Redo button");
     assert!(
@@ -653,7 +658,7 @@ fn undo_and_redo_banner_shows_buttons_hover_text_disables_while_busy_and_hides_w
     }));
     let frame = game_frame(&mut ui, &redo_only);
     assert!(label(&frame, "Back to pre-load state").is_some());
-    assert!(label(&frame, "Back to pre-load state ·").is_none());
+    assert!(label(&frame, "Back to pre-load state \u{b7}").is_none());
     assert!(label(&frame, "Undo").is_none());
     assert!(label(&frame, "Redo").is_some());
 
@@ -672,7 +677,7 @@ fn undo_and_redo_banner_shows_buttons_hover_text_disables_while_busy_and_hides_w
     }));
     let frame = game_frame(&mut ui, &restart);
     let restart_label = label(&frame, "Before your last load").expect("restart label");
-    assert!(label(&frame, "Before your last load ·").is_none());
+    assert!(label(&frame, "Before your last load \u{b7}").is_none());
     let restart_undo = label(&frame, "Undo").expect("restart Undo");
     assert!(
         (restart_label.y - restart_undo.y).abs() <= 1.5,
@@ -948,10 +953,10 @@ fn active_slot_thumbnail_actual_bindings_and_restrictions_surface_in_couch_and_s
     assert!(label(&couch, "ACTIVE SAVE").is_some());
     assert!(label(&couch, "Slot 3").is_some());
     assert!(label(&couch, "5 min ago").is_some());
-    assert!(label(&couch, "Save unbound · F9 Load").is_some());
+    assert!(label(&couch, "Save unbound / F9 Load").is_some());
     assert!(label(&couch, rebound_note).is_some());
     assert!(
-        label(&couch, "F5 Save · F9 Load").is_none(),
+        label(&couch, "F5 Save / F9 Load").is_none(),
         "must not hardcode F5 when F5 is rebound to controller input"
     );
 
@@ -967,7 +972,7 @@ fn active_slot_thumbnail_actual_bindings_and_restrictions_surface_in_couch_and_s
     ui.select_drawer_tab(DrawerTab::Saves);
     let saves = game_frame(&mut ui, &snapshot);
     assert_eq!(ui.thumbnail_uploads(), 1);
-    assert!(label(&saves, "Save unbound · F9 Load").is_some());
+    assert!(label(&saves, "Save unbound / F9 Load").is_some());
     assert!(label(&saves, "— / F9").is_some());
     assert!(label(&saves, "F5 / F9").is_none());
     assert!(label(&saves, rebound_note).is_some());

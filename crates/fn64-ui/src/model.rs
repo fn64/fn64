@@ -592,7 +592,7 @@ pub struct HudReadout {
     pub geometry: String,
     pub camera: String,
     /// Concise live frame-rate target & automatic compatibility status
-    /// (e.g. `Native`, `120 Hz · Supported`, `30 Hz · Warning`).
+    /// (e.g. `Native`, `120 Hz / Supported`, `30 Hz / Warning`).
     pub frame_rate: String,
     pub profile: Option<&'static str>,
     pub geometry_supported: bool,
@@ -994,9 +994,9 @@ pub fn geometry_readout(
         |scale| format!("{}× selected", scale.factor()),
     );
     if staged_scale == 1 {
-        format!("Native (1×) · {width}×{height} · {setting}")
+        format!("Native (1×) / {width}×{height} / {setting}")
     } else {
-        format!("{staged_scale}× active · {width}×{height} · {setting}")
+        format!("{staged_scale}× active / {width}×{height} / {setting}")
     }
 }
 
@@ -1012,5 +1012,5 @@ pub fn camera_readout(field: CameraAspect, selected: Option<CameraAspect>) -> St
         Some(CameraAspect::Widescreen) => "16:9 selected",
         Some(CameraAspect::Ultrawide) => "21:9 selected",
     };
-    format!("{active} active · {setting}")
+    format!("{active} active / {setting}")
 }

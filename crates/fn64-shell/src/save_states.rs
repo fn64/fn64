@@ -2039,15 +2039,15 @@ mod session {
                     0x11 ^ 0x5a,
                     "Controller Pak file on disk must be flushed immediately after load (M2)"
                 );
-                assert_eq!(std::fs::read(&save_path).expect("save after load")[..8], SAVE_1);
+                assert_eq!(
+                    std::fs::read(&save_path).expect("save after load")[..8],
+                    SAVE_1
+                );
 
                 // Simulate restart with the safety copy on disk: new SaveStates
-                // must offer "Before your last load · Undo" and actually restore live_state.
-                let mut restarted = SaveStates::new(
-                    slots.clone(),
-                    save_path.clone(),
-                    Rc::downgrade(&pak_file),
-                );
+                // must offer "Before your last load / Undo" and actually restore live_state.
+                let mut restarted =
+                    SaveStates::new(slots.clone(), save_path.clone(), Rc::downgrade(&pak_file));
                 let restart_snap = restarted.board().snapshot();
                 assert_eq!(restart_snap.undo_depth, 1);
                 assert_eq!(

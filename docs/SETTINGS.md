@@ -18,7 +18,8 @@ fn64 --help                       # list flags for this build
 ```
 
 With the native engine installed, fn64 normally waits for the first build.
-Use `--no-build-first` to start playing while it compiles. To keep that choice,
+Enable **Settings → Advanced → Play while building** or pass `--no-build-first`
+to start playing while it compiles. To keep that choice in the config file,
 set `play-while-building = true` under `[native]` in `fn64.toml`. Use `--build-first`
 to wait for a particular launch. A ready build takes effect at launch. Switching
 engines during play requires a restart.
@@ -82,7 +83,7 @@ save-type = "eeprom4k"   # none, eeprom4k, eeprom16k, sram, flash
 
 | Key | During play |
 | --- | --- |
-| **F1** | Open the Quick Drawer for display, controllers, textures, online play and full Settings. |
+| **F1** | Open the Quick Drawer to save or load a slot, choose a look, change widescreen or adjust game audio. It also opens display and latency settings, controllers, texture packs, online play and full Settings. |
 | **F2** | Save a screenshot at the displayed size, aspect and filter. It includes the game's HUD and excludes the shell UI and black bars. |
 | **F3** | Toggle the performance HUD. Pass `--hud` to show it at launch. |
 | **F4** | With the HUD visible and geometry controls available, cycle Native, 2×, 4× and Auto if the key is unbound. |
@@ -103,7 +104,7 @@ Open **F1 → Display & Latency** or **Settings → Video**.
 ### Frame rate and motion
 
 `--frame-rate native|30hz|60hz|120hz` or `[video] frame-rate` sets the host
-presentation target. **F6** changes it during play. Game logic and audio keep
+presentation target. **F6** changes it during play and shows the new target on screen. Game logic and audio keep
 their original timing. A higher target can repeat frames.
 
 **Smooth 3D motion** is a separate opt-in control. Use
@@ -212,6 +213,9 @@ PNGs under `<data_dir>/fn64/textures/<rom_sha>/dumps/` off the render thread.
 Neither feature alters guest RDRAM or simulation digests.
 
 ## Audio
+
+Open the **F1** Quick Drawer to adjust **Game Volume** or **Mute** game audio
+without affecting room voice.
 
 Host audio overrides include `volume`, `music-volume`,
 and `sfx-volume` (0.0–1.0), `muted`, `mute-on-unfocus`, `limiter` (0.85-knee

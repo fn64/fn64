@@ -56,9 +56,9 @@ impl SaveCardsState {
 
 pub(super) fn format_bindings_summary(bindings: SaveStateBindings<'_>) -> String {
     match (bindings.save_key, bindings.load_key) {
-        (Some(save), Some(load)) => format!("{save} Save · {load} Load"),
-        (Some(save), None) => format!("{save} Save · Load unbound"),
-        (None, Some(load)) => format!("Save unbound · {load} Load"),
+        (Some(save), Some(load)) => format!("{save} Save / {load} Load"),
+        (Some(save), None) => format!("{save} Save / Load unbound"),
+        (None, Some(load)) => format!("Save unbound / {load} Load"),
         (None, None) => "No save/load hotkeys".to_owned(),
     }
 }
@@ -84,6 +84,35 @@ fn load_hotkey_tooltip(bindings: SaveStateBindings<'_>) -> String {
         .load_key
         .map(str::to_owned)
         .unwrap_or_else(|| bindings.note.unwrap_or("No load hotkey").to_owned())
+}
+
+pub(super) fn quick_save_button(
+    ui: &mut Ui,
+    states: Option<&SaveStates<'_>>,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let Some(states) =
+        states.filter(|s| matches!(s.availability, SaveStatesAvailability::Available))
+    else {
+        return;
+    };
+    let slot = states.active;
+    let enabled = matches!(
+        states.cards[slot.index()],
+        SlotCardState::Empty | SlotCardState::Filled { .. }
+    );
+    if ui
+        .add_enabled_ui(enabled, |ui| super::widgets::secondary_button(ui, "Save"))
+        .inner
+        .on_hover_text(format!(
+            "Save Slot {} / {}",
+            slot.label(),
+            save_hotkey_tooltip(states.bindings)
+        ))
+        .clicked()
+    {
+        commands.push(CouchCommand::SaveState(slot));
+    }
 }
 
 /// Horizontal 4-slot visual save-state strip rendered inside the Floating `F1`
@@ -260,27 +289,18 @@ pub(super) fn draw_quick_save_strip(
             .cards
             .iter()
             .any(|c| matches!(c, SlotCardState::Loading { .. }));
-    let can_save = matches!(
-        active_card,
-        SlotCardState::Empty | SlotCardState::Filled { .. }
-    );
     let can_load = matches!(active_card, SlotCardState::Filled { .. }) && !transition_busy;
-    let can_undo = states
-        .undo_banner
-        .is_some_and(|b| b.can_undo && !b.busy);
-    let can_redo = states
-        .undo_banner
-        .is_some_and(|b| b.can_redo && !b.busy);
+    let can_undo = states.undo_banner.is_some_and(|b| b.can_undo && !b.busy);
+    let can_redo = states.undo_banner.is_some_and(|b| b.can_redo && !b.busy);
 
     ui.add_space(6.0);
     let avail = ui.available_width();
     let undo_w = 64.0;
     let redo_w = if can_redo { 64.0 } else { 0.0 };
     let gaps = if can_redo { 18.0 } else { 12.0 };
-    let primary_w = ((avail - undo_w - redo_w - gaps) * 0.5).max(88.0);
+    let primary_w = (avail - undo_w - redo_w - gaps + 6.0).max(88.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let save_label = format!("Save Slot {}", active_slot.label());
         let load_label = format!("Load Slot {}", active_slot.label());
         let quick_btn = |label: &str, w: f32| {
             egui::Button::new(RichText::new(label).font(ui_medium(12.5)).color(TEXT))
@@ -289,13 +309,6 @@ pub(super) fn draw_quick_save_strip(
                 .corner_radius(CornerRadius::same(8))
                 .min_size(Vec2::new(w, 30.0))
         };
-        if ui
-            .add_enabled(can_save, quick_btn(&save_label, primary_w))
-            .on_hover_text(save_hotkey_tooltip(states.bindings))
-            .clicked()
-        {
-            commands.push(CouchCommand::SaveState(active_slot));
-        }
         if ui
             .add_enabled(can_load, quick_btn(&load_label, primary_w))
             .on_hover_text(load_hotkey_tooltip(states.bindings))
@@ -813,7 +826,7 @@ fn draw_pinned_auto_save_card(
                                 ..
                             } => {
                                 let meta = match play_time {
-                                    Some(pt) => format!("{relative_time} · {pt} play time"),
+                                    Some(pt) => format!("{relative_time} / {pt} play time"),
                                     None => relative_time.to_owned(),
                                 };
                                 ui.label(
@@ -1829,7 +1842,7 @@ mod tests {
             "keyboard mode must show F5 / F9 badge: {kb_texts:?}"
         );
         assert!(
-            kb_texts.iter().any(|t| t == "F5 Save · F9 Load"),
+            kb_texts.iter().any(|t| t == "F5 Save / F9 Load"),
             "keyboard mode must show bindings summary: {kb_texts:?}"
         );
 

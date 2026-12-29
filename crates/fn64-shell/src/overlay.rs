@@ -511,7 +511,7 @@ pub fn frame_rate_readout(
     if target == FrameRateTarget::Native {
         "Native (F6)".to_owned()
     } else {
-        format!("{} · {} (F6)", target.label(), compatibility.short_badge())
+        format!("{} / {} (F6)", target.label(), compatibility.short_badge())
     }
 }
 
@@ -1319,6 +1319,45 @@ mod tests {
         assert_eq!(config.keyboard.get(&N64Button::A), Some(&KeyCode::KeyX));
         assert!(!config.persist);
         crate::widescreen::request(CameraAspect::Original);
+    }
+
+    #[test]
+    fn quick_drawer_game_audio_reaches_the_live_mixer_and_preferences() {
+        use fn64_ui::couch::GameAudioChange;
+        let mut config = scratch_config();
+        let mut video = VideoConfig {
+            persist: false,
+            ..VideoConfig::default()
+        };
+        let mut audio = scratch_audio();
+        let controls = fn64_audio::AudioPresentationControls::new();
+        for change in [
+            GameAudioChange::Volume {
+                percent: 37,
+                commit: false,
+            },
+            GameAudioChange::Volume {
+                percent: 37,
+                commit: true,
+            },
+            GameAudioChange::Mute(true),
+            GameAudioChange::Mute(false),
+        ] {
+            apply_commands_with_lock(
+                &[change.into()],
+                &mut config,
+                &mut video,
+                &mut audio,
+                Some(&controls),
+                true,
+                None,
+                true,
+            );
+            assert!((controls.volume() - 0.37).abs() < 1e-6);
+            assert_eq!(audio.master_volume, controls.volume());
+            assert_eq!(audio.muted, matches!(change, GameAudioChange::Mute(true)));
+            assert_eq!(controls.muted(), audio.muted);
+        }
     }
 
     #[test]

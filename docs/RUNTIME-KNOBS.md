@@ -38,7 +38,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 
 ## Environment variables
 
-303 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
+304 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
 
 | Crate | Name | First site | Reads | Read kind | Class | Note |
 |---|---|---|---|---|---|---|
@@ -344,4 +344,5 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-shell | `FN64_SCREENSHOT_DIR` | `crates/fn64-shell/src/cli.rs` | 4 | unknown | user | Output directory for shell screenshots; a normal player-facing setting. |
 | fn64-shell | `FN64_SHELL_BUILD_ROM` | `crates/fn64-shell/src/stack.rs` | 1 | build-time | build-time | option_env! pinning the ROM path baked into a shell binary at compile time; set by a packager building a fixed-ROM shell, never read at runtime. |
 | fn64-shell | `FN64_SHELL_GAME_SOURCE` | `crates/fn64-shell/src/stack.rs` | 1 | build-time | build-time | option_env! pinning the game-source label baked into a shell binary at compile time; set by a packager building a fixed-game shell, never read at runtime. |
+| fn64-shell | `FN64_UI_PROOF_DIR` | `crates/fn64-shell/src/couch_dock.rs` | 1 | runtime | test-only | Output directory for the shell’s ignored render_couch_ui_proof_pngs test. When unset, the test renders and validates the views without saving PNGs. |
 | fn64-shell | `FN64_WM2000_CAPTURE_DIR` | `crates/fn64-shell/src/cli.rs` | 8 | unknown | diagnostic | Capture the original NWXE ROM's scripted match fields offscreen with in-memory saves. scripts/capture-wm2000-widescreen.py drives and checks the paired runs. |

@@ -106,7 +106,7 @@ pub struct SaveStates<'a> {
     pub live_play_time: Option<&'a str>,
     /// Visual state for slots 1 through 4.
     pub cards: [SlotCardState<'a>; 4],
-    /// Persistent `"Loaded slot N · Undo"` / `"Before your last load · Undo"`
+    /// Persistent `"Loaded slot N / Undo"` / `"Before your last load / Undo"`
     /// row (with `"Redo"` only when redo history is non-empty).
     pub undo_banner: Option<UndoBanner<'a>>,
     /// Entries currently held in the undo stack.

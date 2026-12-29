@@ -1,10 +1,5 @@
 //! De-boxed Active 4P Online Room and shared room chat/notice controls.
 //!
-//! Generates privacy-preserving shareable links (`https://fn64.app/join/<CODE>#key=<KEY>`
-//! or `fn64://join/<CODE>#key=<KEY>&relay=...`, never `?key=`), registers every
-//! interactive lobby control with [`FocusZone`] / [`FocusGraph`], and renders
-//! single-device-pure dynamic glyphs via [`InputGlyphSet`].
-
 use egui::{CornerRadius, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::cover::{cover_art, paint_cover};
@@ -12,7 +7,7 @@ use super::focus::{FocusGraph, FocusZone, FocusZoneId};
 use super::glyphs::{paint_glyph_cap, UiAction};
 use super::model::{
     ChatLine, CouchCommand, InputGlyphSet, LinkQuality, MemberGame, RoomInfo, RoomMember,
-    RoomNotice, RoomPhase, PRODUCTION_RELAY_URL,
+    RoomNotice, RoomPhase,
     VoiceModeChoice, VoiceState,
 };
 use super::theme::{
@@ -47,71 +42,13 @@ const LOBBY_CHAT_HEIGHT: f32 = 220.0;
 const GOOD_PING_MS: u32 = 90;
 const FAIR_PING_MS: u32 = 180;
 
-/// Format a shareable room invite link with fragment-only secret privacy
-/// (`#key=` NEVER `?key=`).
-///
-/// Uses `https://fn64.app/join/<CODE>#key=<KEY>` for the default relay
-/// (normalizing optional `:443` port and trailing `/`) and
-/// `fn64://join/<CODE>#key=<KEY>&relay=<encoded>` for custom/local relays.
-pub fn format_shareable_room_link(
-    code: &str,
-    join_key: Option<&str>,
-    relay_url: Option<&str>,
-) -> String {
-    let code = code.trim().to_ascii_uppercase();
-    let custom_relay = relay_url
-        .map(str::trim)
-        .filter(|url| !url.is_empty() && !is_default_production_relay(url));
-    let mut link = if custom_relay.is_some() {
-        format!("fn64://join/{code}")
-    } else {
-        format!("https://fn64.app/join/{code}")
-    };
-    let mut first = true;
-    if let Some(key) = join_key.map(str::trim).filter(|k| !k.is_empty()) {
-        link.push('#');
-        link.push_str("key=");
-        link.push_str(key);
-        first = false;
-    }
-    if let Some(relay) = custom_relay {
-        link.push(if first { '#' } else { '&' });
-        link.push_str("relay=");
-        link.push_str(&percent_encode_component(relay));
-    }
-    link
-}
-
-fn is_default_production_relay(url: &str) -> bool {
-    let trimmed = url.trim().trim_end_matches('/');
-    trimmed.eq_ignore_ascii_case(PRODUCTION_RELAY_URL)
-        || trimmed.eq_ignore_ascii_case("wss://relay.fn64.app:443")
-}
-
-fn percent_encode_component(input: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        let unreserved =
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
-        if unreserved {
-            out.push(char::from(byte));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[(byte >> 4) as usize]));
-            out.push(char::from(HEX[(byte & 0x0F) as usize]));
-        }
-    }
-    out
-}
-
 pub(super) fn link_indicator(ui: &mut Ui, link: LinkQuality) {
     let dot_color = match link.ping_ms {
         ..=GOOD_PING_MS => READY,
         91..=FAIR_PING_MS => BUILDING,
         _ => ALERT,
     };
-    let text = format!("Delay {} ms · Ping {} ms", link.delay_ms, link.ping_ms);
+    let text = format!("Delay {} ms / Ping {} ms", link.delay_ms, link.ping_ms);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         status_dot(ui, dot_color);
@@ -221,7 +158,6 @@ pub(super) fn draw_lobby(
     room: &RoomInfo<'_>,
     chat: &[ChatLine<'_>],
     chat_input: &mut String,
-    relay_url: &str,
     glyph_set: InputGlyphSet,
     focus: &mut FocusGraph,
     commands: &mut Vec<CouchCommand>,
@@ -233,12 +169,6 @@ pub(super) fn draw_lobby(
         notice_card(ui, notice);
         ui.add_space(10.0);
     }
-
-    let preview_link = format_shareable_room_link(
-        room.code,
-        None,
-        (!relay_url.trim().is_empty()).then_some(relay_url),
-    );
 
     // 1. De-boxed Room Header: Game cover + title + readiness left, Code + actions right.
     ui.horizontal_wrapped(|ui| {
@@ -309,9 +239,7 @@ pub(super) fn draw_lobby(
             if leave_btn.clicked() {
                 commands.push(CouchCommand::LeaveRoom);
             }
-            let copy_btn = secondary_button(ui, "Copy Room Link").on_hover_text(format!(
-                "Copies shareable link ({preview_link}) — private key stays in #key= fragment."
-            ));
+            let copy_btn = secondary_button(ui, "Copy Room Link").on_hover_text("Copy invite link");
             zone.register(copy_btn.id);
             if copy_btn.clicked() {
                 commands.push(CouchCommand::CopyRoomLink);
@@ -740,7 +668,7 @@ fn draw_seat_tile(
                             .color(TEXT),
                     );
                     let role = match (member.me, member.host) {
-                        (true, true) => Some("You · Host"),
+                        (true, true) => Some("You (Host)"),
                         (true, false) => Some("You"),
                         (false, true) => Some("Host"),
                         (false, false) => None,
@@ -928,7 +856,7 @@ fn draw_match_setup_column(
                         .color(TEXT),
                 );
                 let role = match (member.me, member.host) {
-                    (true, true) => Some("You · Host"),
+                    (true, true) => Some("You (Host)"),
                     (true, false) => Some("You"),
                     (false, true) => Some("Host"),
                     (false, false) => None,
@@ -1050,36 +978,5 @@ fn match_controls(
                 commands.push(CouchCommand::EndMatch);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shareable_room_link_uses_fragment_keys_and_never_emits_query_keys() {
-        assert_eq!(
-            format_shareable_room_link("k7m4p2", None, None),
-            "https://fn64.app/join/K7M4P2"
-        );
-        assert_eq!(
-            format_shareable_room_link("K7M4P2", Some("9f2a"), Some(PRODUCTION_RELAY_URL)),
-            "https://fn64.app/join/K7M4P2#key=9f2a"
-        );
-        assert_eq!(
-            format_shareable_room_link("K7M4P2", Some("9f2a"), Some("wss://relay.fn64.app:443/")),
-            "https://fn64.app/join/K7M4P2#key=9f2a"
-        );
-        let custom = format_shareable_room_link(
-            "K7M4P2",
-            Some("9f2a"),
-            Some("wss://relay.example.com"),
-        );
-        assert_eq!(
-            custom,
-            "fn64://join/K7M4P2#key=9f2a&relay=wss%3A%2F%2Frelay.example.com"
-        );
-        assert!(!custom.contains("?key="));
     }
 }

@@ -74,7 +74,7 @@ pub trait AutoSaveScreenshotHook {
     }
 }
 
-/// Unobtrusive obsidian toast payload emitted after an asynchronous lossless
+/// Unobtrusive toast payload emitted after an asynchronous lossless
 /// PNG capture finishes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -85,10 +85,10 @@ pub struct ScreenshotToast {
     pub file_name: Option<String>,
 }
 
-/// Format the player-facing obsidian toast message for a saved screenshot.
+/// Format the player-facing toast message for a saved screenshot.
 #[allow(dead_code)]
 pub fn format_saved_toast(file_name: &str) -> String {
-    format!("Screenshot saved · {file_name}")
+    format!("Screenshot saved: {file_name}")
 }
 
 struct CaptureJob {
@@ -109,7 +109,7 @@ struct CaptureJob {
 ///   [`AutoSaveScheduler`].
 /// - Bounded, non-blocking background lossless PNG encoding that never stalls
 ///   frame pacing and emits [`ScreenshotToast`] payloads
-///   (`"Screenshot saved · <name>.png"`).
+///   (`"Screenshot saved: <name>.png"`).
 #[allow(dead_code)]
 pub struct AutoSaveScreenshotController {
     auto_save: AutoSaveScheduler,
@@ -192,7 +192,7 @@ impl AutoSaveScreenshotController {
                                 job.dir.display()
                             );
                             ScreenshotToast {
-                                text: format!("Screenshot failed · {err}"),
+                                text: format!("Screenshot failed: {err}"),
                                 failed: true,
                                 path: None,
                                 file_name: None,
@@ -215,7 +215,7 @@ impl AutoSaveScreenshotController {
             Err(err) => {
                 eprintln!("[fn64-shell] failed to spawn screenshot encoder worker: {err}");
                 self.pending_toasts.push_back(ScreenshotToast {
-                    text: format!("Screenshot failed · could not start encoder ({err})"),
+                    text: format!("Screenshot failed: could not start encoder ({err})"),
                     failed: true,
                     path: None,
                     file_name: None,
@@ -279,7 +279,7 @@ impl AutoSaveScreenshotController {
                 eprintln!("[fn64-shell] screenshot encoder worker stopped unexpectedly");
                 self.job_tx = None;
                 self.pending_toasts.push_back(ScreenshotToast {
-                    text: "Screenshot failed · encoder worker stopped".to_owned(),
+                    text: "Screenshot failed: encoder worker stopped".to_owned(),
                     failed: true,
                     path: None,
                     file_name: None,
@@ -862,7 +862,7 @@ mod tests {
     }
 
     #[test]
-    fn async_capture_writes_lossless_png_and_emits_obsidian_toast_payload() {
+    fn async_capture_writes_lossless_png_and_emits_toast_payload() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut controller = AutoSaveScreenshotController::default();
 
@@ -882,14 +882,20 @@ mod tests {
             .wait_toast(Duration::from_secs(5))
             .expect("screenshot worker emits toast");
         assert!(!toast.failed);
-        assert_eq!(toast.text, "Screenshot saved · alpenglow-gp-20261231.png");
-        assert_eq!(toast.file_name.as_deref(), Some("alpenglow-gp-20261231.png"));
+        assert_eq!(toast.text, "Screenshot saved: alpenglow-gp-20261231.png");
+        assert_eq!(
+            toast.file_name.as_deref(),
+            Some("alpenglow-gp-20261231.png")
+        );
         let path = toast.path.expect("written path");
         assert_eq!(path, dir.path().join("alpenglow-gp-20261231.png"));
 
         // Verify valid PNG signature + IHDR dimensions + IDAT + IEND chunks.
         let bytes = std::fs::read(&path).expect("read written png");
-        assert_eq!(&bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert_eq!(
+            &bytes[0..8],
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+        );
         assert_eq!(&bytes[12..16], b"IHDR");
         assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 4);
         assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), 3);
@@ -902,7 +908,7 @@ mod tests {
             .wait_toast(Duration::from_secs(5))
             .expect("error toast");
         assert!(err_toast.failed);
-        assert!(err_toast.text.starts_with("Screenshot failed · "));
+        assert!(err_toast.text.starts_with("Screenshot failed: "));
         assert!(err_toast.path.is_none());
     }
 

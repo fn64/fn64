@@ -1,6 +1,6 @@
-//! The in-game Obsidian Cinema drawers:
+//! The in-game drawers:
 //! - Docked Couch Drawer (`Tab`, ideal for side-by-side online room chat)
-//! - Floating smoked-obsidian `F1` Quick Drawer (`rgba(10, 11, 15, 0.92)`,
+//! - Floating `F1` Quick Drawer (`rgba(10, 11, 15, 0.92)`,
 //!   unobstructed live game on the left, coexisting cleanly with `Tab` chat).
 
 use std::time::Instant;
@@ -17,9 +17,10 @@ use super::glyphs::{
 use super::icons::{paint_icon, Icon};
 use super::model::{
     save_label, AccessoriesState, ControlsState, CouchCommand, DrawerTab, EngineMode, ExportStatus,
-    FastForwardHotkey, GameAspect, GameSnapshot, InputGlyphSet, InternalResolution,
-    LatencyPresetChoice, LiveStats, MouseRouteMode, P1AccessoryChoice, PortOccupant,
-    PresentModeOption, RoomPhase, TextureAction, TextureImportAction, ViewFilter, VisualPreset,
+    FastForwardHotkey, GameAspect, GameAudio, GameAudioChange, GameSnapshot, InputGlyphSet,
+    InternalResolution, LatencyPresetChoice, LiveStats, MouseRouteMode, P1AccessoryChoice,
+    PortOccupant, PresentModeOption, RoomPhase, TextureAction, TextureImportAction, ViewFilter,
+    VisualPreset,
 };
 use super::room::{
     chat_composer, chat_lines, link_indicator, member_controls, notice_card, voice_controls,
@@ -35,8 +36,7 @@ use super::theme::{
 };
 use super::widgets::{
     automatic_native_switch, card_frame, child_at, hline, native_status, paint_focus_ring,
-    port_badge, port_status, primary_button, secondary_button, segmented, status_dot, tab,
-    COMPILE_NATIVE,
+    port_badge, port_status, primary_button, secondary_button, segmented, tab, COMPILE_NATIVE,
 };
 
 const CHAT_MIN_HEIGHT: f32 = 96.0;
@@ -66,6 +66,7 @@ pub(super) struct DrawerState {
     pub focus_resume_next_frame: bool,
     pub chat_input: String,
     pub save_cards: SaveCardsState,
+    pub volume_slider: Option<egui::Id>,
 }
 
 impl DrawerState {
@@ -97,7 +98,7 @@ pub(super) struct QuickDrawerOutcome {
     pub ptt_held: bool,
 }
 
-/// Draw the Floating Smoked-Obsidian `F1` Quick Drawer (`rgba(10, 11, 15, 0.92)`
+/// Draw the Floating `F1` Quick Drawer (`rgba(10, 11, 15, 0.92)`
 /// honest no-blur baseline, 1 px hairline border, unobstructed live game on the left).
 pub(super) fn draw_quick_drawer(
     ui: &mut Ui,
@@ -113,6 +114,7 @@ pub(super) fn draw_quick_drawer(
         return outcome;
     }
 
+    state.volume_slider = None;
     let glyph_set = snapshot.glyph_set;
 
     // 180 ms slide-in (Δx 24px -> 0, α 0 -> 0.92) when opened.
@@ -179,32 +181,13 @@ pub(super) fn draw_quick_drawer(
                 let mut zone = FocusZone::new(FocusZoneId::ENHANCEMENTS);
                 let enabled = snapshot.enhancements.is_none_or(|state| state.solo_screen_crop_availability.is_available());
                 ui.add_enabled_ui(enabled, |ui| draw_solo_screen(ui, snapshot, &mut zone, commands));
-                if !super::enhancements_panel::draw_with_focus(ui, snapshot, &mut zone, commands) {
-                    draw_visuals_display_controls(ui, snapshot, commands);
-                }
+                super::enhancements_panel::draw_with_focus(ui, snapshot, &mut zone, commands);
                 focus.register_zone(zone);
             }
             QuickSubview::ControllersAndPaks => {
-                if !super::controller_panel::draw_with_focus(ui, snapshot, commands, focus) {
-                    if let Some(controls) = snapshot.controls {
-                        draw_controls_body(ui, controls, glyph_set, commands);
-                    } else {
-                        ui.label(
-                            RichText::new("Controller settings are not available in this session.")
-                                .color(TEXT_MUTED),
-                        );
-                    }
-                    if let Some(accessories) = snapshot.accessories.as_ref() {
-                        ui.add_space(10.0);
-                        draw_accessories_body(ui, accessories, commands);
-                    }
-                }
+                super::controller_panel::draw_with_focus(ui, snapshot, commands, focus);
             }
             QuickSubview::ModsAndTextures => {
-                if let Some(stats) = snapshot.live_stats {
-                    draw_live_stats_card(ui, snapshot, stats);
-                    ui.add_space(8.0);
-                }
                 draw_textures_section(ui, snapshot, commands);
             }
             QuickSubview::OnlineRoom => {
@@ -241,66 +224,30 @@ pub(super) fn draw_quick_drawer(
 
     let mut body = child_at(ui, body_rect);
     scroll(&mut body, "fn64-quick-root", |ui| {
-        // 1. Header: Game Title + dynamic QuickMenu glyph + Engine/Scale/FPS status line.
-        ui.horizontal(|ui| {
-            let title = snapshot.game_title.unwrap_or("fn64");
-            ui.add(
-                egui::Label::new(
-                    RichText::new(title)
-                        .font(display_font(20.0))
-                        .color(TEXT),
-                )
-                .truncate(),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                paint_glyph_cap(ui, glyph_set, UiAction::QuickMenu);
-            });
-        });
-
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let dot_color = match snapshot.engine {
-                EngineMode::LocalNativeAot => READY,
-                EngineMode::InstantPlay => TEXT_MUTED,
-            };
-            status_dot(ui, dot_color);
-            let res_label = match snapshot.visuals.resolution {
-                InternalResolution::Original => "1×",
-                InternalResolution::Double => "2× HD",
-                InternalResolution::Quadruple => "4× HD",
-                InternalResolution::Auto => match snapshot.visuals.resolved_scale {
-                    Some(4) => "Auto 4× HD",
-                    Some(2) => "Auto 2× HD",
-                    _ => "Auto",
-                },
-            };
-            let fps_label = snapshot
-                .fps
-                .filter(|v| v.is_finite())
-                .map_or_else(|| "60 Hz".to_owned(), |v| format!("{v:.0} Hz"));
-            ui.label(
-                RichText::new(format!(
-                    "{}  ·  {}  ·  {}",
-                    snapshot.engine.label(),
-                    res_label,
-                    fps_label
-                ))
-                .font(ui_regular(12.0))
-                .color(TEXT_MUTED),
-            );
-        });
-
-        ui.add_space(10.0);
-
-        // 2. Primary CTA: Full-width titanium-ivory Resume button (focused by default on open).
-        let focus_resume = std::mem::take(&mut state.focus_resume_next_frame);
-        if draw_resume_button(ui, focus_resume, glyph_set) {
-            outcome.close_quick = true;
-        }
-
+        ui.add(
+            egui::Label::new(
+                RichText::new(snapshot.game_title.unwrap_or("fn64"))
+                    .font(display_font(23.0))
+                    .color(TEXT),
+            )
+            .truncate(),
+        );
         ui.add_space(12.0);
-
-        // 3. Save States 4-slot visual strip + Undo.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let focus_resume = std::mem::take(&mut state.focus_resume_next_frame);
+            if draw_resume_button(ui, focus_resume, glyph_set) {
+                outcome.close_quick = true;
+            }
+            super::save_cards::quick_save_button(ui, snapshot.save_states.as_ref(), commands);
+            if secondary_button(ui, "Quit")
+                .on_hover_text("Return to Library")
+                .clicked()
+            {
+                commands.push(CouchCommand::ReturnToLibrary);
+            }
+        });
+        ui.add_space(14.0);
         if draw_quick_save_strip(
             ui,
             snapshot.save_states.as_ref(),
@@ -314,98 +261,55 @@ pub(super) fn draw_quick_drawer(
         hline(ui, inner, ui.cursor().top());
         ui.add_space(10.0);
 
-        // 4. Display & Latency section.
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Display & Latency")
-                    .font(ui_semibold(13.0))
+                RichText::new("Look & Feel")
+                    .font(ui_semibold(14.0))
                     .color(TEXT),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let aspect_str = match snapshot.visuals.aspect {
-                    GameAspect::FourThree => "4:3",
-                    GameAspect::Wide16x9 => "16:9",
-                    GameAspect::Ultra21x9 => "21:9",
-                    GameAspect::Fill => "Fill",
-                };
-                let filter_str = match snapshot.visuals.filter {
-                    ViewFilter::Clean => "Clean",
-                    ViewFilter::CrtScanlines => "Scanlines",
-                    ViewFilter::ApertureGrille => "Grille",
-                    ViewFilter::StudioMonitorCrt => "Studio CRT",
-                    ViewFilter::N64Blur => "Hardware VI Blur",
-                };
-                let summary = ui.add(
+                let display = ui.add(
                     egui::Button::new(
-                        RichText::new(format!("{aspect_str} · {filter_str} ›"))
-                            .font(mono_medium(11.0))
-                            .color(TEXT_MUTED),
+                        RichText::new("Display & Latency ›")
+                            .font(ui_medium(12.0))
+                            .color(TEXT_SECONDARY),
                     )
                     .frame(false),
                 );
-                paint_focus_ring(ui, &summary);
-                if summary.clicked() {
+                paint_focus_ring(ui, &display);
+                if display.clicked() {
                     state.quick_subview = QuickSubview::Display;
                 }
             });
         });
-
         ui.add_space(6.0);
-        // Full-width 3-column resolution segmented bar (1× / 2× HD / 4× HD).
-        draw_fullwidth_resolution_bar(ui, snapshot.visuals.resolution, commands);
-
-        if let Some(latency) = snapshot.latency {
-            ui.add_space(8.0);
-            egui::Frame::new()
-                .fill(SURFACE_ELEVATED)
-                .stroke(Stroke::new(1.0, HAIRLINE))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(12, 9))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(
-                                RichText::new("Latency Preset")
-                                    .font(ui_medium(13.0))
-                                    .color(TEXT),
-                            );
-                            let mode = PresentModeOption::negotiated_label(
-                                latency.negotiated_present_mode,
-                            );
-                            let sub = if latency.audio_available {
-                                format!("Audio {} ms · {mode}", latency.audio_target_ms)
-                            } else {
-                                mode.to_owned()
-                            };
-                            ui.label(
-                                RichText::new(sub)
-                                    .font(mono_medium(11.0))
-                                    .color(TEXT_MUTED),
-                            );
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(picked) = segmented(
-                                ui,
-                                latency.preset,
-                                &[
-                                    (LatencyPresetChoice::Low, "Low"),
-                                    (LatencyPresetChoice::Safe, "Safe"),
-                                ],
-                            ) {
-                                commands.push(CouchCommand::SetLatencyPreset(picked));
-                            }
-                        });
-                    });
-                });
+        let enh = super::enhancements_panel::effective_enhancements(snapshot);
+        let mut zone = FocusZone::new(FocusZoneId::QUICK_ROOT);
+        super::enhancements_panel::draw_look_presets(ui, snapshot, &enh, &mut zone, commands);
+        focus.register_zone(zone);
+        ui.add_space(8.0);
+        if let Some(wide) = super::widgets::toggle_row(
+            ui,
+            "Widescreen",
+            enh.widescreen.reason(),
+            matches!(
+                snapshot.visuals.aspect,
+                GameAspect::Wide16x9 | GameAspect::Ultra21x9
+            ),
+            enh.widescreen.is_available(),
+        ) {
+            commands.push(CouchCommand::SetAspect(if wide {
+                GameAspect::Wide16x9
+            } else {
+                GameAspect::FourThree
+            }));
         }
-
-        if let Some(sm) = snapshot.smooth_motion {
-            ui.add_space(8.0);
-            draw_smooth_motion_card(ui, sm, commands);
+        ui.add_space(8.0);
+        if let Some(audio) = snapshot.game_audio {
+            state.volume_slider = Some(draw_game_audio(ui, audio, commands));
+        } else {
+            ui.label(RichText::new("Game audio unavailable").color(TEXT_MUTED));
         }
-
         ui.add_space(12.0);
         hline(ui, inner, ui.cursor().top());
         ui.add_space(10.0);
@@ -413,7 +317,7 @@ pub(super) fn draw_quick_drawer(
         // 5. Drill-down navigation cards (Controllers & Paks, Mods & Textures, Online Room).
         let ctrl_summary = match (&snapshot.accessories, snapshot.controls) {
             (Some(acc), Some(ctrl)) => format!(
-                "P1 {} · {}",
+                "P1 {} / {}",
                 acc.active_p1.label(),
                 if ctrl.per_game_profile {
                     "Per-Game"
@@ -437,13 +341,10 @@ pub(super) fn draw_quick_drawer(
         ui.add_space(6.0);
 
         let tex_summary = match snapshot.textures {
-            Some(pack) => match pack.indexed {
-                Some(n) if n > 0 => format!("{n} local overrides · Live stats"),
-                _ => "Local textures · Live stats".to_owned(),
-            },
-            None => "Live stats · Textures".to_owned(),
+            Some(pack) if pack.overrides_enabled => "Texture packs on",
+            _ => "Texture packs",
         };
-        if draw_quick_nav_row(ui, Icon::Layers, "Mods & Textures", &tex_summary, None) {
+        if draw_quick_nav_row(ui, Icon::Layers, "Mods & Textures", tex_summary, None) {
             state.quick_subview = QuickSubview::ModsAndTextures;
         }
         ui.add_space(6.0);
@@ -453,28 +354,28 @@ pub(super) fn draw_quick_drawer(
                 let seated = room.members.iter().filter(|m| m.seat.is_some()).count();
                 let ping = room
                     .link
-                    .map(|l| format!(" · {} ms", l.ping_ms))
+                    .map(|l| format!(" / {} ms", l.ping_ms))
                     .unwrap_or_default();
                 (
-                    format!("Room {} · {seated}/4 seated{ping}", room.code),
+                    format!("Room {} / {seated}/4 seated{ping}", room.code),
                     Some(READY),
                 )
             }
-            None => ("Offline · Join from Library".to_owned(), None),
+            None => ("Offline / Join from Library".to_owned(), None),
         };
         if draw_quick_nav_row(ui, Icon::Users, "Online Room", &room_summary, room_dot) {
             state.quick_subview = QuickSubview::OnlineRoom;
         }
     });
 
-    // 6. Pinned bottom footer: Export Standalone + Return to Library + Settings + hints.
+    // Keep navigation hints reachable above the bottom edge.
     let mut footer = child_at(ui, footer_rect);
     footer.add_space(4.0);
     hline(&footer, inner, footer.cursor().top());
     footer.add_space(8.0);
     footer.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let btn_w = ((ui.available_width() - 12.0) / 3.0).max(70.0);
+        let btn_w = ((ui.available_width() - 6.0) / 2.0).max(70.0);
         let mut action = |label: &str| {
             let response = ui.add_sized(
                 Vec2::new(btn_w, 30.0),
@@ -499,12 +400,6 @@ pub(super) fn draw_quick_drawer(
         {
             outcome.close_quick = true;
             commands.push(CouchCommand::OpenAdvancedSettings);
-        }
-        if action("Library")
-            .on_hover_text("Return to Library")
-            .clicked()
-        {
-            commands.push(CouchCommand::ReturnToLibrary);
         }
     });
     footer.add_space(6.0);
@@ -542,7 +437,7 @@ fn activated_by_click_or_gamepad(ui: &Ui, response: &egui::Response) -> bool {
 }
 
 fn draw_resume_button(ui: &mut Ui, request_focus: bool, glyph_set: InputGlyphSet) -> bool {
-    let size = Vec2::new(ui.available_width(), 42.0);
+    let size = Vec2::new((ui.available_width() - 155.0).clamp(144.0, 230.0), 38.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::CLICK | Sense::FOCUSABLE);
     if request_focus {
         response.request_focus();
@@ -552,8 +447,7 @@ fn draw_resume_button(ui: &mut Ui, request_focus: bool, glyph_set: InputGlyphSet
     } else {
         FOCUS_RING
     };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(10), fill);
+    ui.painter().rect_filled(rect, CornerRadius::same(19), fill);
     paint_focus_ring(ui, &response);
     let icon_rect = Rect::from_center_size(
         Pos2::new(rect.left() + 20.0, rect.center().y),
@@ -590,52 +484,47 @@ fn draw_resume_button(ui: &mut Ui, request_focus: bool, glyph_set: InputGlyphSet
     activated_by_click_or_gamepad(ui, &response)
 }
 
-fn draw_fullwidth_resolution_bar(
-    ui: &mut Ui,
-    current: InternalResolution,
-    commands: &mut Vec<CouchCommand>,
-) {
-    let choices = [
-        (InternalResolution::Original, "1×"),
-        (InternalResolution::Double, "2× HD"),
-        (InternalResolution::Quadruple, "4× HD"),
-    ];
-    egui::Frame::new()
-        .fill(SURFACE_ELEVATED)
-        .stroke(Stroke::new(1.0, HAIRLINE))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(3))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let w = ((ui.available_width() - 8.0) / 3.0).max(54.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (res, label) in choices {
-                    let active = current == res;
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .font(if active { ui_semibold(12.5) } else { ui_medium(12.5) })
-                            .color(if active { TEXT } else { TEXT_MUTED }),
-                    )
-                    .fill(if active {
-                        Color32::from_rgb(0x28, 0x2E, 0x3E)
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .stroke(if active {
-                        Stroke::new(1.0, HAIRLINE_STRONG)
-                    } else {
-                        Stroke::NONE
-                    })
-                    .corner_radius(CornerRadius::same(7));
-                    let response = ui.add_sized(Vec2::new(w, 28.0), btn);
-                    paint_focus_ring(ui, &response);
-                    if response.clicked() && !active {
-                        commands.push(CouchCommand::SetResolution(res));
-                    }
-                }
-            });
-        });
+fn draw_game_audio(ui: &mut Ui, audio: GameAudio, commands: &mut Vec<CouchCommand>) -> egui::Id {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let label = ui.label(
+            RichText::new("Game Volume")
+                .font(ui_medium(13.0))
+                .color(TEXT),
+        );
+        ui.spacing_mut().slider_width = (ui.available_width() - 120.0).max(72.0);
+        let mut percent = audio.volume_percent;
+        let slider = ui
+            .add(
+                egui::Slider::new(&mut percent, 0..=100)
+                    .step_by(1.0)
+                    .show_value(false)
+                    .trailing_fill(true),
+            )
+            .labelled_by(label.id);
+        paint_focus_ring(ui, &slider);
+        if slider.changed() || slider.drag_stopped() {
+            commands.push(CouchCommand::GameAudio(GameAudioChange::Volume {
+                percent,
+                commit: !slider.dragged() || slider.drag_stopped(),
+            }));
+        }
+        ui.add_sized(
+            Vec2::new(38.0, 24.0),
+            egui::Label::new(
+                RichText::new(format!("{percent}%"))
+                    .font(mono_medium(12.0))
+                    .color(TEXT_SECONDARY),
+            ),
+        );
+        let mute = ui.selectable_label(audio.muted, if audio.muted { "Unmute" } else { "Mute" });
+        paint_focus_ring(ui, &mute);
+        if mute.clicked() {
+            commands.push(CouchCommand::GameAudio(GameAudioChange::Mute(!audio.muted)));
+        }
+        slider.id
+    })
+    .inner
 }
 
 fn draw_quick_nav_row(
@@ -1147,7 +1036,7 @@ fn format_rate_line(stats: &LiveStats<'_>) -> String {
         .frame_time_ms
         .filter(|v| v.is_finite())
         .map_or_else(|| "-- ms".to_owned(), |v| format!("{v:.1} ms"));
-    format!("{fps} · {vi} · {ms}")
+    format!("{fps} / {vi} / {ms}")
 }
 
 fn format_scale_line(stats: &LiveStats<'_>) -> (String, ScaleTone) {
@@ -1163,7 +1052,7 @@ fn format_scale_line(stats: &LiveStats<'_>) -> (String, ScaleTone) {
         let reason = progress.last_blocker.unwrap_or("warming up");
         (
             format!(
-                "{req}× → {act}× · {}/{} · {reason}",
+                "{req}× → {act}× / {}/{} / {reason}",
                 progress.consecutive, progress.required
             ),
             ScaleTone::Fallback,
@@ -1195,7 +1084,7 @@ fn format_hd_line(stats: &LiveStats<'_>) -> Option<(&'static str, String)> {
         })
     });
     match (raster, coverage) {
-        (Some(r), Some(c)) => Some(("HD", format!("{r} · {c}"))),
+        (Some(r), Some(c)) => Some(("HD", format!("{r} / {c}"))),
         (None, Some(c)) => Some(("HD", c)),
         (Some(r), None) => Some(("Raster", r)),
         (None, None) => None,
@@ -1214,7 +1103,7 @@ fn format_latency_line(stats: &LiveStats<'_>) -> Option<(String, bool)> {
     if let Some(delta) = stats.audio_underrun_delta.filter(|&n| n > 0) {
         parts.push(format!("underruns +{delta}"));
     }
-    (!parts.is_empty()).then(|| (parts.join(" · "), underrun_warn))
+    (!parts.is_empty()).then(|| (parts.join(" / "), underrun_warn))
 }
 
 fn draw_live_stats_panel(
@@ -1235,7 +1124,7 @@ fn draw_live_stats_panel(
 
 fn draw_live_stats_card(ui: &mut Ui, snapshot: &GameSnapshot<'_>, stats: LiveStats<'_>) {
     let header = match snapshot.save_chip {
-        Some(chip) if !chip.is_empty() => format!("LIVE STATS · {}", save_label(chip)),
+        Some(chip) if !chip.is_empty() => format!("LIVE STATS / {}", save_label(chip)),
         _ => "LIVE STATS".to_owned(),
     };
     let rate_text = format_rate_line(&stats);
@@ -1329,7 +1218,7 @@ fn telemetry_pill(ui: &mut Ui, snapshot: &GameSnapshot<'_>) {
         .fps
         .map_or_else(|| "-- fps".to_owned(), |fps| format!("{fps:.0} fps"));
     let text = format!(
-        "{} · {fps} · {}",
+        "{} / {fps} / {}",
         snapshot.save_chip.map(save_label).unwrap_or("no save"),
         snapshot.engine.label()
     );
@@ -1436,8 +1325,8 @@ pub(super) fn draw_visuals_display_controls(
             visuals.resolved_scale,
             visuals.raster_budget_capped,
         ) {
-            (true, Some(scale), true) => format!("Auto -> {scale}× · {w}×{h} (8.4M px cap)"),
-            (true, Some(scale), false) => format!("Auto -> {scale}× · {w}×{h}"),
+            (true, Some(scale), true) => format!("Auto -> {scale}× / {w}×{h} (8.4M px cap)"),
+            (true, Some(scale), false) => format!("Auto -> {scale}× / {w}×{h}"),
             _ => format!("Predicted raster: {w}×{h}"),
         };
         ui.small(note);
@@ -1535,13 +1424,13 @@ pub(super) fn draw_visuals_display_controls(
             commands.push(CouchCommand::SetLatencyPreset(value));
         }
         ui.small(format!(
-            "Display · {}",
+            "Display / {}",
             PresentModeOption::negotiated_label(latency.negotiated_present_mode)
         ));
         if latency.audio_available {
             let delta = latency.audio_underrun_delta.unwrap_or(0);
             ui.small(format!(
-                "Audio queue target: {} ms · underrun delta +{delta}",
+                "Audio queue target: {} ms / underrun delta +{delta}",
                 latency.audio_target_ms
             ));
         } else {
@@ -1595,11 +1484,11 @@ pub(super) fn draw_smooth_motion_card(
                 if sm.active {
                     let rate_suffix = sm
                         .distinct_scene_hz
-                        .map(|hz| format!(" · {hz} Hz scene"))
+                        .map(|hz| format!(" / {hz} Hz scene"))
                         .unwrap_or_default();
                     ui.label(
                         RichText::new(format!(
-                            "Active{rate_suffix} · Guest {} · Subframes {}",
+                            "Active{rate_suffix} / Guest {} / Subframes {}",
                             sm.guest_frames, sm.interpolated_subframes
                         ))
                         .font(mono_medium(11.0))
@@ -1629,7 +1518,7 @@ fn draw_textures_section(
 ) {
     section(ui, "LOCAL TEXTURES");
     let Some(pack) = snapshot.textures else {
-        ui.small("Texture folders need a game profile.");
+        ui.small("Texture packs need a game profile.");
         return;
     };
     let drop_stroke = if pack.drop_hovered {
@@ -1647,14 +1536,13 @@ fn draw_textures_section(
             let prompt = if pack.drop_hovered {
                 "Drop folder or .nrm archive to inspect/load textures"
             } else {
-                "Drop a local pack folder or .nrm archive here, or use Import below."
+                "Drop a texture folder or .nrm archive here."
             };
             let color = if pack.drop_hovered { READY } else { TEXT_MUTED };
             ui.label(RichText::new(prompt).font(ui_regular(12.0)).color(color));
         });
 
     let mut overrides_enabled = pack.overrides_enabled;
-    let mut dump_enabled = pack.dumping;
     ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(
@@ -1670,44 +1558,62 @@ fn draw_textures_section(
         if ui
             .add_enabled(
                 pack.indexed.is_some() && !pack.busy,
-                egui::Checkbox::new(&mut dump_enabled, "Dump textures"),
+                egui::Button::new("Choose Folder…"),
             )
-            .changed()
+            .clicked()
         {
-            commands.push(CouchCommand::Texture(TextureAction::SetDump(dump_enabled)));
+            commands.push(CouchCommand::Texture(TextureAction::ChooseFolder));
+        }
+        if pack.busy && ui.button("Cancel").clicked() {
+            commands.push(CouchCommand::Texture(TextureAction::Cancel));
         }
     });
+    if pack.busy {
+        ui.label("Working…");
+    } else if pack.import_preview.is_some() {
+        ui.label("Open Advanced to review or cancel this import.");
+    } else if pack.rejected_preview || pack.message_is_error {
+        ui.colored_label(ALERT, "Couldn’t load this pack. See Advanced for details.");
+    } else if let Some(reason) = pack.inactive_reason {
+        ui.label(reason);
+    } else if let Some(count) = pack.indexed {
+        ui.label(format!("{count} textures available"));
+    }
+    ui.collapsing("Advanced", |ui| draw_texture_tools(ui, pack, commands));
+}
 
+fn draw_texture_tools(
+    ui: &mut Ui,
+    pack: super::model::LocalTextures<'_>,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let mut dump_enabled = pack.dumping;
+    if ui
+        .add_enabled(
+            pack.indexed.is_some() && !pack.busy,
+            egui::Checkbox::new(&mut dump_enabled, "Dump textures"),
+        )
+        .changed()
+    {
+        commands.push(CouchCommand::Texture(TextureAction::SetDump(dump_enabled)));
+    }
     if let Some(count) = pack.indexed {
         let mut summary = format!("{count} indexed overrides");
         if pack.loaded_on_gpu > 0 {
             summary.push_str(&format!(" ({} loaded)", pack.loaded_on_gpu));
         }
         if pack.generation > 0 {
-            summary.push_str(&format!(" · gen {}", pack.generation));
+            summary.push_str(&format!(" / gen {}", pack.generation));
         }
         ui.label(summary);
     }
-    if let Some(reason) = pack.inactive_reason {
-        ui.label(
-            RichText::new(reason)
-                .font(ui_regular(12.0))
-                .color(TEXT_SECONDARY),
-        );
-    }
-
     ui.horizontal_wrapped(|ui| {
         for (name, action) in [
-            ("Choose Folder…", TextureAction::ChooseFolder),
             ("Open Texture Folder", TextureAction::OpenFolder),
             ("Copy Path", TextureAction::CopyPath),
             ("Reload", TextureAction::Reload),
         ] {
-            let needs_renderer = matches!(
-                action,
-                TextureAction::ChooseFolder | TextureAction::Reload
-            );
-            let available = !needs_renderer || pack.indexed.is_some();
+            let available = action != TextureAction::Reload || pack.indexed.is_some();
             if ui
                 .add_enabled(available && !pack.busy, egui::Button::new(name))
                 .clicked()
@@ -1725,9 +1631,6 @@ fn draw_textures_section(
         {
             commands.push(CouchCommand::Texture(TextureAction::ResetFolder));
         }
-        if pack.busy && ui.button("Cancel").clicked() {
-            commands.push(CouchCommand::Texture(TextureAction::Cancel));
-        }
     });
     ui.add(egui::Label::new(pack.folder).selectable(true).wrap());
     if pack.dumping
@@ -1737,10 +1640,10 @@ fn draw_textures_section(
     {
         let mut progress = format!("Dumped: {} tiles", pack.dumped_count);
         if pack.skipped_existing_dumps > 0 {
-            progress.push_str(&format!(" · {} existing", pack.skipped_existing_dumps));
+            progress.push_str(&format!(" / {} existing", pack.skipped_existing_dumps));
         }
         if pack.dump_errors > 0 {
-            progress.push_str(&format!(" · {} errors", pack.dump_errors));
+            progress.push_str(&format!(" / {} errors", pack.dump_errors));
         }
         ui.label(
             RichText::new(progress)
@@ -1798,11 +1701,11 @@ fn draw_textures_section(
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             let title = if preview.inspection_only {
-                format!("INSPECT ONLY · Job #{}", preview.job_id)
+                format!("INSPECT ONLY / Job #{}", preview.job_id)
             } else if preview.is_nrm {
-                format!("NRM IMPORT PREVIEW · Job #{}", preview.job_id)
+                format!("NRM IMPORT PREVIEW / Job #{}", preview.job_id)
             } else {
-                format!("IMPORT PREVIEW · Job #{}", preview.job_id)
+                format!("IMPORT PREVIEW / Job #{}", preview.job_id)
             };
             ui.label(
                 RichText::new(title)
@@ -1824,7 +1727,7 @@ fn draw_textures_section(
             if let Some(nrm) = preview.nrm_info {
                 let mut id_line = format!("{} v{}", nrm.id, nrm.version);
                 if !nrm.game_id.is_empty() {
-                    id_line.push_str(&format!(" · game_id: {}", nrm.game_id));
+                    id_line.push_str(&format!(" / game_id: {}", nrm.game_id));
                 }
                 ui.label(RichText::new(id_line).font(mono_medium(11.5)).color(TEXT));
                 if let Some(name) = nrm.display_name {
@@ -1853,7 +1756,7 @@ fn draw_textures_section(
             }
 
             let counts_line = format!(
-                "Proven {} · Manual {} · Unmatched {} · Ambiguous {} · Unsupported {} · Invalid {} · Unsafe {}",
+                "Proven {} / Manual {} / Unmatched {} / Ambiguous {} / Unsupported {} / Invalid {} / Unsafe {}",
                 preview.proven_count,
                 preview.manual_count,
                 preview.unmatched_count,
@@ -1973,9 +1876,6 @@ fn draw_textures_section(
         });
     }
 
-    if pack.busy {
-        ui.label("Working…");
-    }
     if let Some(message) = pack.message {
         let color = if pack.message_is_error { ALERT } else { TEXT };
         ui.label(RichText::new(message).color(color));
@@ -2058,11 +1958,11 @@ fn draw_textures_section(
             let short_hash = &item.hash[..item.hash.len().min(12)];
             let label = if item.width > 0 && item.height > 0 {
                 format!(
-                    "{short_hash}… · {} · {}×{}",
+                    "{short_hash}… / {} / {}×{}",
                     item.format, item.width, item.height
                 )
             } else {
-                format!("{short_hash}… · {} · validating…", item.format)
+                format!("{short_hash}… / {} / validating…", item.format)
             };
             ui.label(RichText::new(label).font(mono_medium(11.5)).color(TEXT));
         }
@@ -2153,9 +2053,9 @@ fn draw_controls_section(
     commands: &mut Vec<CouchCommand>,
 ) {
     let header = if controls.per_game_profile {
-        "CONTROLS · Per-Game"
+        "CONTROLS / Per-Game"
     } else {
-        "CONTROLS · Global"
+        "CONTROLS / Global"
     };
     egui::CollapsingHeader::new(
         RichText::new(header)
@@ -2304,7 +2204,7 @@ fn draw_accessories_section(
     accessories: &AccessoriesState<'_>,
     commands: &mut Vec<CouchCommand>,
 ) {
-    let header = format!("ACCESSORIES · P1 {}", accessories.active_p1.label());
+    let header = format!("ACCESSORIES / P1 {}", accessories.active_p1.label());
     egui::CollapsingHeader::new(
         RichText::new(header)
             .font(ui_semibold(11.5))
@@ -2339,7 +2239,7 @@ pub(super) fn draw_accessories_body(
             };
             let host_haptics = port.host_haptics.label();
             ui.label(
-                RichText::new(format!("{guest_motor} · {host_haptics}"))
+                RichText::new(format!("{guest_motor} / {host_haptics}"))
                     .font(ui_regular(12.0))
                     .color(if port.guest_motor_active {
                         READY
@@ -2708,11 +2608,13 @@ mod controls_and_accessories_tests {
         let texts = extract_texts(&frame);
         frame.full_output.textures_delta.clear();
         assert!(
-            texts.iter().any(|t| t.contains("CONTROLS · Per-Game")),
+            texts.iter().any(|t| t.contains("CONTROLS / Per-Game")),
             "expected controls header in {texts:?}"
         );
         assert!(
-            texts.iter().any(|t| t.contains("ACCESSORIES · P1 Rumble Pak")),
+            texts
+                .iter()
+                .any(|t| t.contains("ACCESSORIES / P1 Rumble Pak")),
             "expected accessories header in {texts:?}"
         );
         assert!(

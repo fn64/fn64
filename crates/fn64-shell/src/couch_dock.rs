@@ -59,7 +59,7 @@ pub struct DockHost<'a> {
     pub auto_scale_capped: bool,
     pub hd_coverage: Option<HdCoverageStats>,
     pub latency_preset: LatencyPreset,
-    pub audio_available: bool,
+    pub game_audio: Option<fn64_ui::couch::GameAudio>,
     pub audio_underrun_events: Option<u64>,
     pub negotiated_present_mode: NegotiatedPresentMode,
     pub max_frame_latency: u32,
@@ -689,20 +689,17 @@ impl CouchDock {
         let latency = Some(LatencyState {
             preset: latency_preset_to_ui(host.latency_preset),
             audio_target_ms: host.latency_preset.target_depth_ms(),
-            audio_available: host.audio_available,
+            audio_available: host.game_audio.is_some(),
             audio_underrun_delta: underrun_delta,
             negotiated_present_mode: host.negotiated_present_mode.label(),
             max_frame_latency: host.max_frame_latency,
             selected_present_mode: present_mode_pref_to_ui(host.video.effective_present_mode()),
             supported_present_modes: &supported_modes,
         });
-        let motion = self.showing_visuals().then(|| {
-            host.video
-                .frame_rate_compatibility()
-                .motion_readout(host.video.effective_frame_rate().presentation())
-        });
+        let motion = self.showing_visuals().then(|| motion_label(host.video));
         let snapshot = GameSnapshot {
             game_title: host.game_title,
+            game_audio: host.game_audio,
             save_states: Some(SaveStates {
                 availability,
                 active: host.state_slot,
@@ -823,6 +820,13 @@ fn present_mode_pref_to_ui(pref: PresentModePreference) -> PresentModeOption {
         PresentModePreference::FifoRelaxed => PresentModeOption::FifoRelaxed,
         PresentModePreference::Immediate => PresentModeOption::Immediate,
     }
+}
+
+fn motion_label(video: &VideoConfig) -> String {
+    video
+        .frame_rate_compatibility()
+        .motion_readout(video.effective_frame_rate().presentation())
+        .replace('\u{b7}', "/")
 }
 
 fn visuals(
@@ -1174,10 +1178,8 @@ mod tests {
         assert_eq!(state.camera, None);
         assert!(state.vsync && state.vsync_locked.unwrap().contains("FIFO"));
         assert_eq!(
-            video
-                .frame_rate_compatibility()
-                .motion_readout(video.effective_frame_rate().presentation()),
-            "120 Hz target · native motion"
+            motion_label(&video),
+            "120 Hz target / native motion"
         );
         video.field_camera = crate::video_config::CameraAspect::Ultrawide;
         assert_eq!(
@@ -1502,7 +1504,10 @@ mod tests {
             auto_scale_capped: false,
             hd_coverage: None,
             latency_preset: LatencyPreset::Safe,
-            audio_available: true,
+            game_audio: Some(fn64_ui::couch::GameAudio {
+                volume_percent: 100,
+                muted: false,
+            }),
             audio_underrun_events: Some(0),
             negotiated_present_mode: NegotiatedPresentMode::Fifo,
             max_frame_latency: 2,
@@ -1673,7 +1678,7 @@ mod tests {
     /// the profile editor, first run and the online room) to PNG files.
     #[test]
     #[ignore = "requires a host graphics adapter"]
-    fn render_obsidian_ui_proof_pngs() {
+    fn render_couch_ui_proof_pngs() {
         use fn64_ui::couch::{
             AccessoriesState, ControlsState, CouchGame, CouchHomeSnapshot, HomeTab, LaunchRoute,
             LinkQuality, LocalTextures, MemberGame, P1AccessoryChoice, PortAccessoryStatus,
@@ -1689,7 +1694,7 @@ mod tests {
 
         let (width, height) = (1920u32, 1080u32);
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let out_dir = std::env::var("OBSIDIAN_UI_PROOF_DIR").ok();
+        let out_dir = std::env::var("FN64_UI_PROOF_DIR").ok();
         if let Some(dir) = &out_dir {
             std::fs::create_dir_all(dir).expect("create proof dir");
         }
@@ -1770,7 +1775,7 @@ mod tests {
             CouchGame {
                 id: "alpenglow",
                 title: "Alpenglow GP",
-                detail: Some("Alpine Circuit · USA · EEPROM 16K · Last played 14 min ago"),
+                detail: Some("Alpine Circuit / USA / EEPROM 16K / Last played 14 min ago"),
                 disambiguator: None,
                 content_hash: "alpenglow-gp-seed-2",
                 native: NativeStatus::Ready,
@@ -1785,7 +1790,7 @@ mod tests {
             CouchGame {
                 id: "aether",
                 title: "Aether Drift",
-                detail: Some("Orbital Vector · USA · SRAM"),
+                detail: Some("Orbital Vector / USA / SRAM"),
                 disambiguator: None,
                 content_hash: "aether-drift-seed-1",
                 native: NativeStatus::Compiling,
@@ -1800,7 +1805,7 @@ mod tests {
             CouchGame {
                 id: "cinder",
                 title: "Cinder Vale",
-                detail: Some("Volcanic Keep · USA · FlashRAM"),
+                detail: Some("Volcanic Keep / USA / FlashRAM"),
                 disambiguator: None,
                 content_hash: "cinder-vale-seed-3",
                 native: NativeStatus::Ready,
@@ -1815,7 +1820,7 @@ mod tests {
             CouchGame {
                 id: "vespera",
                 title: "Vespera Circuit",
-                detail: Some("Coastal Stage · JPN · EEPROM 4K"),
+                detail: Some("Coastal Stage / JPN / EEPROM 4K"),
                 disambiguator: None,
                 content_hash: "vespera-circuit-seed-0",
                 native: NativeStatus::InstantReady,
@@ -1833,7 +1838,7 @@ mod tests {
             CouchGame {
                 id: "kestrel",
                 title: "Kestrel Spire",
-                detail: Some("Skyline Run · USA · Controller Pak"),
+                detail: Some("Skyline Run / USA / Controller Pak"),
                 disambiguator: None,
                 content_hash: "kestrel-spire-seed-4",
                 native: NativeStatus::Ready,
@@ -1848,7 +1853,7 @@ mod tests {
             CouchGame {
                 id: "boreal",
                 title: "Boreal Harbor",
-                detail: Some("Northern Fjord · EUR · EEPROM 4K"),
+                detail: Some("Northern Fjord / EUR / EEPROM 4K"),
                 disambiguator: None,
                 content_hash: "boreal-harbor-seed-5",
                 native: NativeStatus::Ready,
@@ -1904,7 +1909,13 @@ mod tests {
                 ..CouchHomeSnapshot::default()
             };
             let (tex, view) = make_target("proof-home");
-            for name in ["01-home-library.png", "04-profile.png", "05-first-run.png"] {
+            for name in [
+                "01-home-library.png",
+                "04-profile.png",
+                "05-first-run.png",
+                "06-play-online.png",
+                "07-boot.png",
+            ] {
                 if name == "05-first-run.png" {
                     ui = CouchUi::new();
                     snap.games = &[];
@@ -1912,6 +1923,24 @@ mod tests {
                         visible: true,
                         auto_fetch_art: true,
                         ..Default::default()
+                    });
+                }
+                if name == "06-play-online.png" {
+                    ui = CouchUi::new();
+                    ui.select_home_tab(HomeTab::Multiplayer);
+                    ui.set_player_name("Jeremy");
+                    snap.games = &games;
+                    snap.ftue = None;
+                    snap.relay_url = "wss://relay.fn64.app";
+                }
+                if name == "07-boot.png" {
+                    ui = CouchUi::new();
+                    snap.launch = Some(fn64_ui::couch::LaunchCard {
+                        title: games[0].title,
+                        stage: fn64_ui::couch::LaunchStage::Building {
+                            step: NativeStatus::Compiling,
+                            elapsed: Duration::from_secs(3),
+                        },
                     });
                 }
                 let mut labels = Vec::new();
@@ -1958,9 +1987,46 @@ mod tests {
                     "04-profile.png" => {
                         assert!(labels.iter().any(|(label, _)| label == "Your Profile"))
                     }
-                    _ => assert!(labels.iter().any(|(label, _)| label == "Add Games Folder…")),
+                    "05-first-run.png" => assert!(labels.iter().any(|(label, _)| label == "Add Games Folder…")),
+                    "06-play-online.png" => {
+                        assert!(labels.iter().any(|(label, _)| label == "Play Online"));
+                        assert!(!labels.iter().any(|(label, _)| label.contains("wss://")));
+                    }
+                    "07-boot.png" => assert!(labels.iter().any(|(label, _)| label == "Preparing your game…")),
+                    _ => unreachable!(),
                 }
             }
+        }
+
+        {
+            let mut ui = CouchUi::new();
+            let (tex, view) = make_target("proof-app-mark");
+            let output = ui.context().run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width as f32, height as f32),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let rect = ui.max_rect();
+                    ui.painter()
+                        .rect_filled(rect, 0, fn64_ui::couch::SURFACE_ELEVATED);
+                    fn64_ui::couch::paint_app_mark(
+                        ui.painter(),
+                        egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(720.0)),
+                    );
+                },
+            );
+            let prepared = ui.prepare_gpu_frame(&device, &queue, format, output, (width, height));
+            let mut encoder = device.create_command_encoder(&Default::default());
+            ui.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
+            queue.submit(std::iter::once(encoder.finish()));
+            ui.finish_gpu_frame(prepared);
+            let rgba = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
+                .expect("readback app mark");
+            save_png("00-controller-port.png", &rgba);
         }
 
         // 2. Active 4P Online Room (1920x1080)
@@ -2071,6 +2137,15 @@ mod tests {
         let supported_modes = [PresentModeOption::Fifo, PresentModeOption::Mailbox];
         let game_snap = GameSnapshot {
             game_title: Some("Alpenglow GP"),
+            game_audio: Some(fn64_ui::couch::GameAudio {
+                volume_percent: 72,
+                muted: false,
+            }),
+            enhancements: Some(EnhancementsState {
+                widescreen: fn64_ui::couch::FeatureAvailability::Available,
+                studio_monitor_crt_availability: fn64_ui::couch::FeatureAvailability::Available,
+                ..Default::default()
+            }),
             ports: [
                 CouchPort {
                     occupant: PortOccupant::Local,

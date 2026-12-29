@@ -1,6 +1,6 @@
 //! Floating Quick Drawer — Controllers & Paks studio panel.
 //!
-//! Renders the Obsidian Cinema controller preset picker (`Classic 6-Button` /
+//! Renders the controller preset picker (`Classic 6-Button` /
 //! `Modern Dual-Stick` / `Keyboard`), live octagonal-gate stick visualizer
 //! reusing [`N64_OCTAGON_DIAGONAL_RATIO`], deadzone stepper (`5%..=25%`),
 //! interactive button remapper with warm amber listening state, Port 1 Pak
@@ -53,14 +53,6 @@ const DPAD_REMAP_BUTTONS: [N64Button; 4] = [
     N64Button::DRight,
 ];
 
-/// Render the Controllers & Paks sub-view inside the Floating `F1` Quick Drawer.
-/// Always returns `true` so `drawer.rs` delegates exclusively to this studio panel.
-pub fn draw(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<CouchCommand>) -> bool {
-    let mut zone = FocusZone::new(FocusZoneId::CONTROLLERS);
-    draw_inner(ui, snapshot, commands, &mut zone);
-    true
-}
-
 /// Render the Controllers & Paks sub-view and register every interactive control
 /// into `focus_graph` under [`FocusZoneId::CONTROLLERS`].
 pub fn draw_with_focus(
@@ -68,11 +60,10 @@ pub fn draw_with_focus(
     snapshot: &GameSnapshot<'_>,
     commands: &mut Vec<CouchCommand>,
     focus_graph: &mut FocusGraph,
-) -> bool {
+) {
     let mut zone = FocusZone::new(FocusZoneId::CONTROLLERS);
     draw_inner(ui, snapshot, commands, &mut zone);
     focus_graph.register_zone(zone);
-    true
 }
 
 fn resolved_studio<'a>(snapshot: &'a GameSnapshot<'a>) -> ControllerStudioState<'a> {
@@ -190,9 +181,9 @@ fn draw_device_header(
         preview.device_name
     };
     let subtitle = if studio.has_custom_calibration {
-        format!("Port 1 · {}\nCalibrated", preview.family.label())
+        format!("Port 1 / {}\nCalibrated", preview.family.label())
     } else {
-        format!("Port 1 · {}", preview.family.label())
+        format!("Port 1 / {}", preview.family.label())
     };
     let dot_color = if preview.connected { READY } else { TEXT_MUTED };
 
@@ -382,9 +373,9 @@ fn draw_stick_calibration_card(
                     let gate_caption = match studio.calibration {
                         StickCalibrationUiState::Idle => {
                             if studio.has_custom_calibration {
-                                "Custom Octagon · ±80".to_owned()
+                                "Custom Octagon / ±80".to_owned()
                             } else {
-                                "Octagonal · ±80".to_owned()
+                                "Octagonal / ±80".to_owned()
                             }
                         }
                         StickCalibrationUiState::Sweeping { progress_percent } => {
@@ -886,7 +877,7 @@ fn draw_pak_and_rumble(
     } else {
         "Motor idle"
     };
-    let haptics_sub = format!("{} · {motor_text}", p1.host_haptics.label());
+    let haptics_sub = format!("{} / {motor_text}", p1.host_haptics.label());
     egui::Frame::new()
         .fill(SURFACE_ELEVATED)
         .stroke(Stroke::new(1.0, HAIRLINE))
@@ -1260,13 +1251,23 @@ mod tests {
         };
         let mut out = ctx.run_ui(make_input(true), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                assert!(draw(ui, snapshot, &mut cmds));
+                draw_inner(
+                    ui,
+                    snapshot,
+                    &mut cmds,
+                    &mut FocusZone::new(FocusZoneId::CONTROLLERS),
+                );
             });
         });
         out.textures_delta.clear();
         let mut out = ctx.run_ui(make_input(false), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                assert!(draw(ui, snapshot, &mut cmds));
+                draw_inner(
+                    ui,
+                    snapshot,
+                    &mut cmds,
+                    &mut FocusZone::new(FocusZoneId::CONTROLLERS),
+                );
             });
         });
         out.textures_delta.clear();
@@ -1285,7 +1286,7 @@ mod tests {
         };
         let mut out = ctx.run_ui(raw, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                assert!(draw_with_focus(ui, snapshot, &mut cmds, &mut graph));
+                draw_with_focus(ui, snapshot, &mut cmds, &mut graph);
             });
         });
         out.textures_delta.clear();
@@ -1312,10 +1313,15 @@ mod tests {
                 .native_pixels_per_point = Some(1.5);
             let mut out = ctx.run_ui(raw, |ui| {
                 ui.set_width(width);
-                draw(ui, &snapshot, &mut Vec::new());
+                draw_inner(
+                    ui,
+                    &snapshot,
+                    &mut Vec::new(),
+                    &mut FocusZone::new(FocusZoneId::CONTROLLERS),
+                );
             });
             out.textures_delta.clear();
-            for label in ["Calibrated", "RS Up", "RS Down", "Custom Octagon · ±80"] {
+            for label in ["Calibrated", "RS Up", "RS Down", "Custom Octagon / ±80"] {
                 let galley = out
                     .shapes
                     .iter()
@@ -1333,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn draw_returns_true_registers_focus_zone_and_stays_trademark_free() {
+    fn draw_registers_focus_zone_and_stays_trademark_free() {
         let ctx = egui::Context::default();
         apply_couch_theme(&ctx);
         let bindings = sample_bindings();
@@ -1432,12 +1438,17 @@ mod tests {
             .expect("must advance focus");
         assert_ne!(first, second);
 
-        // Fallback path when controller_studio is None still renders cleanly and returns true.
+        // Fallback path when controller_studio is None still renders cleanly.
         let fallback_snap = GameSnapshot::default();
         let mut fallback_cmds = Vec::new();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                assert!(draw(ui, &fallback_snap, &mut fallback_cmds));
+                draw_inner(
+                    ui,
+                    &fallback_snap,
+                    &mut fallback_cmds,
+                    &mut FocusZone::new(FocusZoneId::CONTROLLERS),
+                );
             });
         });
         out.textures_delta.clear();

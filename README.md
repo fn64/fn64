@@ -25,7 +25,8 @@ cd fn64
 ~/.local/bin/fn64-preview
 ```
 
-Drop a local `.z64`, `.n64` or `.v64` file onto the library window. Press **F1** during play for settings.
+Drop a local `.z64`, `.n64` or `.v64` file onto the library window.
+During play, press **F1** to open the Quick Drawer for **Game Volume**, **Mute** and full **Settings**.
 **Instant Play** runs the game dynamically. The installer also adds the **Native** engine.
 It normally compiles before play. To play while it builds, [enable background compilation](docs/SETTINGS.md#launching).
 The finished build runs on your next launch.
@@ -41,8 +42,9 @@ The v0.1.0 preview has separate checks for boot, play and online synchronization
 - [Online play](docs/NETPLAY.md#live-relay-verification) was verified with four peers across 22 games on `wss://relay.fn64.app` with zero reported desyncs. Cross-platform determinism remains unverified.
 - [Hardware accuracy](docs/CI.md#hardware-test-suite) is measured with the pinned `n64-systemtest` suite. The [standard baseline](.github/ci/hardware-suite-baseline.json) passes 4,676 of 4,715 checks. The separate [exact-cache baseline](.github/ci/hardware-suite-exact-baseline.json) passes all 4,715. Normal play uses the standard cache behavior.
 
-For online play, each player needs the same ROM revision. Open **Multiplayer** to host a room
-or paste an invite into **Join**. Voice starts muted. The room uses Native only when all players
+For online play, each player needs the same ROM revision. Open **Play Online** and select
+**Public → Host Room** to list a game, or paste an invite into **Join** and select **Join Room**.
+Voice starts muted. The room uses Native only when all players
 have matching eligible builds. Otherwise everyone uses Instant Play.
 
 See [Settings and command-line options](docs/SETTINGS.md) for controls, saves, display options

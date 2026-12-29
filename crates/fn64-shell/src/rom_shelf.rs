@@ -102,7 +102,7 @@ impl ShelfRom {
                     .iter()
                     .map(Cow::as_ref)
                     .collect::<Vec<_>>()
-                    .join(" · "),
+                    .join(" / "),
             )
         }
     }

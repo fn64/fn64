@@ -31,7 +31,7 @@ pub fn compute_drawer_rect(window_size: (u32, u32)) -> ViewportRect {
     }
 }
 
-/// The floating smoked-obsidian `F1` Quick Drawer, in physical pixels.
+/// The floating `F1` Quick Drawer, in physical pixels.
 ///
 /// When the `Tab` docked drawer is closed, floats inset from the right edge so
 /// the full-bleed game frame stays unobstructed on the left. When `Tab` docked

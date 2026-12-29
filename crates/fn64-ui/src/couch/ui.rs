@@ -630,6 +630,22 @@ impl CouchUi {
             return true;
         }
 
+        if self.quick_drawer_open
+            && matches!(event, GamepadNavEvent::Left | GamepadNavEvent::Right)
+            && self
+                .drawer
+                .volume_slider
+                .is_some_and(|id| self.context().memory(|m| m.has_focus(id)))
+        {
+            let key = if event == GamepadNavEvent::Right {
+                egui::Key::ArrowRight
+            } else {
+                egui::Key::ArrowLeft
+            };
+            self.push_key(key, egui::Modifiers::NONE);
+            return true;
+        }
+
         // Mirror directional step into the live FocusGraph when zones are populated.
         if !self.focus.zones().is_empty() {
             match event {
@@ -1163,6 +1179,9 @@ impl CouchUi {
         self.sync_host_glyph_set(snapshot.glyph_set);
         self.launching = snapshot.launch.is_some();
         self.ftue_active = snapshot.ftue.as_ref().is_some_and(|ftue| ftue.visible);
+        if self.join_modal_open && !snapshot.join_modal_open {
+            self.home.join_modal.last_preflight_input.clear();
+        }
         self.join_modal_open = snapshot.join_modal_open;
         self.mod_preview_open = snapshot.mod_profile_preview.is_some();
         self.in_room_lobby = snapshot.room.is_some();

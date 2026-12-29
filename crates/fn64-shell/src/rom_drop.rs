@@ -830,6 +830,13 @@ impl RomDropApp {
         });
     }
 
+    fn close_join_modal(&mut self) {
+        self.join_modal_open = false;
+        self.preflight_seq = self.preflight_seq.wrapping_add(1);
+        self.invite_preflight = None;
+        self.pending_custom_relay_confirmation = None;
+    }
+
     fn run_invite_preflight(&mut self, raw_code: String) {
         self.error = None;
         self.status = None;
@@ -1271,10 +1278,7 @@ impl RomDropApp {
                 self.error = None;
                 self.refresh_open_rooms();
             }
-            CouchCommand::CloseJoinModal => {
-                self.join_modal_open = false;
-                self.pending_custom_relay_confirmation = None;
-            }
+            CouchCommand::CloseJoinModal => self.close_join_modal(),
             CouchCommand::ConfirmCustomRelay(host) => {
                 let normalized = host.trim().to_ascii_lowercase();
                 if !normalized.is_empty() {
@@ -1305,10 +1309,7 @@ impl RomDropApp {
                     &self.confirmed_custom_relays,
                 ) {
                     Ok(handoff) => {
-                        self.preflight_seq = self.preflight_seq.wrapping_add(1);
-                        self.invite_preflight = None;
-                        self.join_modal_open = false;
-                        self.pending_custom_relay_confirmation = None;
+                        self.close_join_modal();
                         self.enter_room(RoomTarget::Join(handoff.invite));
                     }
                     Err(CustomRelayJoinError::UnconfirmedCustomRelay { host }) => {
@@ -1321,11 +1322,6 @@ impl RomDropApp {
                         self.error = Some(error);
                     }
                 }
-            }
-            CouchCommand::DismissInvitePreflight => {
-                self.preflight_seq = self.preflight_seq.wrapping_add(1);
-                self.invite_preflight = None;
-                self.pending_custom_relay_confirmation = None;
             }
             CouchCommand::CopyRoomLink | CouchCommand::InvitePort { .. } => self.copy_invite(),
             CouchCommand::SetPlayerName(name) => {
@@ -1639,7 +1635,7 @@ impl RomDropApp {
                 .checks
                 .iter()
                 .map(|check| PreflightCheckRow {
-                    label: check.kind.label(),
+                    kind: check.kind,
                     status: match check.status {
                         PreflightStatus::Pass => PreflightCheckStatus::Pass,
                         PreflightStatus::Pending => PreflightCheckStatus::Pending,
@@ -1662,7 +1658,7 @@ impl RomDropApp {
                 relay_url,
                 busy: true,
                 ready_to_join: false,
-                host_save_disclosure: "Checking invite compatibility, relay reachability, and host save policy…",
+                host_save_disclosure: "Checking your invite…",
                 checks: &[],
             }),
             Some(PreflightUiState::Ready { report, .. }) => Some(InvitePreflightUi {
@@ -2217,9 +2213,8 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 // Escape closes an open Join Modal first; otherwise one stray key
                 // must not end an active online room.
                 if escape && !consumed && self.join_modal_open {
-                    self.join_modal_open = false;
-                    self.pending_custom_relay_confirmation = None;
-                    window.request_redraw();
+                    self.close_join_modal();
+                    self.request_redraw();
                     return;
                 }
                 if escape && !consumed && self.room.is_none() {

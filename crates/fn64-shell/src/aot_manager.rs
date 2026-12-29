@@ -2280,7 +2280,7 @@ impl Shared {
                     )
                 } else {
                     format!(
-                        "Local native engine ready ({} · rustc + linker · >= {} GB free required).",
+                        "Local native engine ready ({} / rustc + linker / >= {} GB free required).",
                         self.cache.revision,
                         engine.free_space_floor.div_ceil(1_000_000_000),
                     )

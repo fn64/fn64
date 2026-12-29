@@ -352,14 +352,14 @@ impl TryFrom<String> for SoloScreenCrop {
 const CROP_VARIANTS: &[(&str, &str)] = &[
     ("off", "Off"),
     ("auto", "Auto (My Seat)"),
-    ("p1", "P1 · top left"),
-    ("p2", "P2 · top right"),
-    ("p3", "P3 · bottom left"),
-    ("p4", "P4 · bottom right"),
-    ("2p-top", "2P · top"),
-    ("2p-bottom", "2P · bottom"),
-    ("2p-left", "2P · left"),
-    ("2p-right", "2P · right"),
+    ("p1", "P1 / top left"),
+    ("p2", "P2 / top right"),
+    ("p3", "P3 / bottom left"),
+    ("p4", "P4 / bottom right"),
+    ("2p-top", "2P / top"),
+    ("2p-bottom", "2P / bottom"),
+    ("2p-left", "2P / left"),
+    ("2p-right", "2P / right"),
 ];
 
 pub const SOLO_SCREEN_CROP_SETTING: SettingDecl = SettingDecl {

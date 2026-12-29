@@ -277,7 +277,7 @@ impl HudSample {
     /// two differ by the wait and confusing them is the documented artifact.
     pub fn line(&self) -> String {
         format!(
-            "{:.1} fps · pump p50/p95/max {:.1}/{:.1}/{:.1} ms · n={}",
+            "{:.1} fps / pump p50/p95/max {:.1}/{:.1}/{:.1} ms / n={}",
             self.fps, self.pump_p50_ms, self.pump_p95_ms, self.pump_max_ms, self.samples
         )
     }

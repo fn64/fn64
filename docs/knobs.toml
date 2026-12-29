@@ -365,6 +365,10 @@ note = "Traces PI DMA activity."
 class = "diagnostic"
 note = "Traces register-level PI DMA starts, PI_STATUS commands and completions."
 
+[FN64_UI_PROOF_DIR]
+class = "test-only"
+note = "Output directory for the shell’s ignored render_couch_ui_proof_pngs test. When unset, the test renders and validates the views without saving PNGs."
+
 [FN64_XBUS_DIFF_TRACE]
 class = "diagnostic"
 note = "Traces XBUS diff activity."

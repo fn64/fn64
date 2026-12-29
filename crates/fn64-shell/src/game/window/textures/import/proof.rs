@@ -169,7 +169,7 @@ impl ImportRowStatus {
                 proof_kind,
                 ..
             } => format!(
-                "{} · {replacement_width}x{replacement_height}",
+                "{} / {replacement_width}x{replacement_height}",
                 proof_kind.label()
             ),
             Self::Manual {

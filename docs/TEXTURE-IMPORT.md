@@ -150,6 +150,10 @@ Implemented in `crates/fn64-shell/src/game/window/textures/import/nrm.rs`:
   unrecognized entries classify the **entire** archive as **inspection-only**
   with zero importable entries.
 
+Open **F1 → Mods & Textures** to enable a pack or choose a folder.
+Expand **Advanced** for conversion, inspection, dump pairing, import approval,
+and diagnostic details. The docked **Visuals & Mods** tab uses the same controls.
+
 ### Pinned preview, canonical tree, and generation-checked atomic swap
 
 Implemented in `crates/fn64-shell/src/game/window/textures/import/proof.rs`,

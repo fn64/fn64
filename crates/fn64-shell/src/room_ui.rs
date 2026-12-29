@@ -35,31 +35,8 @@ pub const PREFLIGHT_GOOD_PING_MS: u32 = 90;
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 pub const PREFLIGHT_FAIR_PING_MS: u32 = 180;
 
-/// One domain checked during pre-join netplay invite preflight.
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreflightCheckKind {
-    BuildProtocol,
-    LocalRom,
-    SimulationSettings,
-    PortAvailability,
-    HostSavePolicy,
-    RelayLatency,
-}
-
-#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
-impl PreflightCheckKind {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::BuildProtocol => "Build & protocol",
-            Self::LocalRom => "Local ROM identity",
-            Self::SimulationSettings => "Simulation settings",
-            Self::PortAvailability => "Ports & seats",
-            Self::HostSavePolicy => "Host save policy",
-            Self::RelayLatency => "Relay & latency",
-        }
-    }
-}
+use fn64_ui::couch::PreflightCheckKind;
 
 /// Outcome of one pre-join check.
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
@@ -176,32 +153,22 @@ pub enum LocalRomPreflight {
     /// The invite link carries no game identity yet; matched by SHA-256 on lobby connect.
     PendingHostSelection,
     /// Exact normalized SHA-256 match found locally.
-    Matched { title: String, sha256_prefix: String },
+    Matched { title: String },
     /// Same cartridge family found locally, but normalized SHA-256 differs.
-    DifferentVersion { title: String, expected_sha256_prefix: String },
+    DifferentVersion { title: String },
     /// No matching ROM found in the local library.
-    Missing { title: String, expected_sha256_prefix: String },
+    Missing { title: String },
 }
 
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 impl LocalRomPreflight {
     pub fn from_status(game: &GameRef, status: RomStatus) -> Self {
         let title = game.title.as_str().to_owned();
-        let hex = fn64_net::hex(&game.rom_sha256.0);
-        let prefix = hex.get(..12).unwrap_or(&hex).to_owned();
         match status {
-            RomStatus::HasGame => Self::Matched {
-                title,
-                sha256_prefix: prefix,
-            },
-            RomStatus::DifferentVersion => Self::DifferentVersion {
-                title,
-                expected_sha256_prefix: prefix,
-            },
-            RomStatus::MissingGame | RomStatus::Checking => Self::Missing {
-                title,
-                expected_sha256_prefix: prefix,
-            },
+            RomStatus::HasGame => Self::Matched { title },
+            RomStatus::DifferentVersion => Self::DifferentVersion { title },
+            RomStatus::MissingGame => Self::Missing { title },
+            RomStatus::Checking => Self::PendingHostSelection,
         }
     }
 }
@@ -335,15 +302,6 @@ impl InvitePreflightReport {
     }
 }
 
-/// Estimate delayed-lockstep input delay in milliseconds using the room rule
-/// (`half slowest RTT + 8 ms + one 60 Hz poll`, clamped to `2..=15` polls).
-#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
-pub fn estimate_lockstep_delay_ms(rtt_ms: u32) -> u32 {
-    let raw_ms = rtt_ms / 2 + 8 + 17;
-    let polls = raw_ms.div_ceil(17).clamp(2, 15);
-    polls * 1000 / 60
-}
-
 /// Build a local [`SemanticIdentity`] fingerprint for preflight comparison.
 #[cfg(test)]
 pub fn local_semantic_fingerprint(
@@ -369,77 +327,38 @@ pub fn evaluate_invite_preflight(input: &InvitePreflightInput) -> InvitePrefligh
     let mut checks = Vec::with_capacity(6);
 
     // 1. Build & protocol compatibility.
-    let build_check = if let Some(expected_wire) = input
-        .build
+    let build = &input.build;
+    let version_differs = build
         .expected_wire_protocol
-        .filter(|&w| w != input.build.local_wire_protocol)
-    {
+        .is_some_and(|v| v != build.local_wire_protocol)
+        || build
+            .expected_sim_protocol
+            .is_some_and(|v| v != build.local_sim_protocol);
+    let fingerprints = build.local_fingerprint.zip(build.expected_fingerprint);
+    let build_check = if version_differs {
         PreflightCheck::fail(
             PreflightCheckKind::BuildProtocol,
-            format!(
-                "Netplay wire protocol mismatch: local v{}, room expects v{expected_wire}.",
-                input.build.local_wire_protocol
-            ),
-            format!(
-                "Install the fn64 release speaking netplay wire protocol v{expected_wire} before joining."
-            ),
+            "Your version of fn64 isn’t compatible with this room.",
+            "Make sure everyone has the same version of fn64.",
         )
-    } else if let Some(expected_sim) = input
-        .build
-        .expected_sim_protocol
-        .filter(|&s| s != input.build.local_sim_protocol)
-    {
+    } else if fingerprints.is_some_and(|(local, host)| local != host) {
         PreflightCheck::fail(
             PreflightCheckKind::BuildProtocol,
-            format!(
-                "Simulation protocol mismatch: local v{}, room expects v{expected_sim}.",
-                input.build.local_sim_protocol
-            ),
-            format!(
-                "Update fn64 to match simulation protocol v{expected_sim} (both peers run --no-native dynamic engine)."
-            ),
+            "Your game setup differs from the host’s.",
+            "Check your version of fn64, game edition and game settings with the host.",
         )
-    } else if let (Some(local_fp), Some(expected_fp)) =
-        (input.build.local_fingerprint, input.build.expected_fingerprint)
-    {
-        if local_fp != expected_fp {
-            let local_hex = fn64_net::hex(&local_fp);
-            let expected_hex = fn64_net::hex(&expected_fp);
-            PreflightCheck::fail(
-                PreflightCheckKind::BuildProtocol,
-                format!(
-                    "Semantic build fingerprint mismatch (local {}, room {}).",
-                    local_hex.get(..12).unwrap_or(&local_hex),
-                    expected_hex.get(..12).unwrap_or(&expected_hex),
-                ),
-                "Align fn64 build version, ROM revision, and simulation settings with the host before joining.",
-            )
-        } else {
-            PreflightCheck::pass(
-                PreflightCheckKind::BuildProtocol,
-                format!(
-                    "Compatible: wire v{} · sim v{} · semantic fingerprint matched (dynamic engine).",
-                    input.build.local_wire_protocol, input.build.local_sim_protocol
-                ),
-            )
-        }
-    } else if input.build.expected_wire_protocol.is_some()
-        || input.build.expected_sim_protocol.is_some()
+    } else if fingerprints.is_some()
+        || build.expected_wire_protocol.is_some()
+        || build.expected_sim_protocol.is_some()
     {
         PreflightCheck::pass(
             PreflightCheckKind::BuildProtocol,
-            format!(
-                "Compatible: wire v{} · sim v{} (all room runners use --no-native dynamic engine).",
-                input.build.local_wire_protocol, input.build.local_sim_protocol
-            ),
+            "Compatible with the host.",
         )
     } else {
         PreflightCheck::pending(
             PreflightCheckKind::BuildProtocol,
-            format!(
-                "Local build: wire v{} · sim v{} (dynamic --no-native); host compatibility is verified on lobby connect.",
-                input.build.local_wire_protocol, input.build.local_sim_protocol
-            ),
+            "We’ll check your version when you join.",
             None,
         )
     };
@@ -449,123 +368,74 @@ pub fn evaluate_invite_preflight(input: &InvitePreflightInput) -> InvitePrefligh
     let rom_check = match &input.rom {
         LocalRomPreflight::PendingHostSelection => PreflightCheck::pending(
             PreflightCheckKind::LocalRom,
-            "Game is not in the invite link; local library will be matched by SHA-256 on lobby connect (ROM bytes are never sent).",
+            "We’ll check your copy when you join.",
             None,
         ),
-        LocalRomPreflight::Matched {
-            title,
-            sha256_prefix,
-        } => PreflightCheck::pass(
+        LocalRomPreflight::Matched { title, .. } => PreflightCheck::pass(
             PreflightCheckKind::LocalRom,
-            format!("Exact local ROM match for {title} ({sha256_prefix}…); no ROM bytes sent."),
+            format!("Your copy of {title} matches the host’s."),
         ),
         LocalRomPreflight::DifferentVersion { .. } | LocalRomPreflight::Missing { .. } => {
             let guidance = rom_mismatch_guidance(&input.rom)
-                .expect("mismatch or missing ROM always yields guidance");
+                .expect("mismatch or missing game always yields guidance");
             PreflightCheck::fail(
                 PreflightCheckKind::LocalRom,
-                format!(
-                    "{} (room expects SHA-256 {}…).",
-                    guidance.headline, guidance.expected_sha256_prefix
-                ),
-                format!(
-                    "{} Next step: {}",
-                    guidance.explanation, guidance.action_label
-                ),
+                guidance.headline,
+                guidance.explanation,
             )
         }
     };
     checks.push(rom_check);
 
     // 3. Simulation settings digest & offline-modifier disclosure.
-    let settings_check = if let (Some(local_tv), Some(expected_tv)) =
-        (input.settings.local_tv_type, input.settings.expected_tv_type)
+    let settings = &input.settings;
+    let digests = settings.local_digest.zip(settings.expected_digest);
+    let kind = PreflightCheckKind::SimulationSettings;
+    let settings_check = if settings
+        .local_tv_type
+        .zip(settings.expected_tv_type)
+        .is_some_and(|(a, b)| a != b)
     {
-        if local_tv != expected_tv {
-            Some(PreflightCheck::fail(
-                PreflightCheckKind::SimulationSettings,
-                format!("TV standard mismatch: local {local_tv:?}, room expects {expected_tv:?}."),
-                format!("Use the {expected_tv:?} ROM revision matching the room's TV standard."),
-            ))
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-    .or_else(|| {
-        if let (Some(local_save), Some(expected_save)) = (
-            input.settings.local_save_type,
-            input.settings.expected_save_type,
+        PreflightCheck::fail(
+            kind,
+            "Your game uses a different TV standard.",
+            "Use the same regional edition as the host.",
+        )
+    } else if settings
+        .local_save_type
+        .zip(settings.expected_save_type)
+        .is_some_and(|(a, b)| a != b)
+    {
+        PreflightCheck::fail(
+            kind,
+            "Your save format differs from the host’s.",
+            "Reset the game’s save format to its default.",
+        )
+    } else if digests.is_some_and(|(a, b)| a != b) {
+        PreflightCheck::fail(
+            kind,
+            "Your game settings differ from the host’s.",
+            "Match the host’s game settings, including the Controller Pak selection.",
+        )
+    } else if settings.local_patch_active || settings.local_memory_rules_active {
+        let changes = match (
+            settings.local_patch_active,
+            settings.local_memory_rules_active,
         ) {
-            if local_save != expected_save {
-                return Some(PreflightCheck::fail(
-                    PreflightCheckKind::SimulationSettings,
-                    format!(
-                        "Cartridge save type mismatch: local {local_save:?}, room expects {expected_save:?}."
-                    ),
-                    format!("Reset local save-type overrides so both peers resolve {expected_save:?}."),
-                ));
-            }
-        }
-        None
-    })
-    .or_else(|| {
-        if let (Some(local_digest), Some(expected_digest)) =
-            (input.settings.local_digest, input.settings.expected_digest)
-        {
-            if local_digest != expected_digest {
-                let local_hex = fn64_net::hex(local_digest.as_bytes());
-                let expected_hex = fn64_net::hex(expected_digest.as_bytes());
-                return Some(PreflightCheck::fail(
-                    PreflightCheckKind::SimulationSettings,
-                    format!(
-                        "Simulation settings digest mismatch: local {}, room {}.",
-                        local_hex.get(..12).unwrap_or(&local_hex),
-                        expected_hex.get(..12).unwrap_or(&expected_hex),
-                    ),
-                    "Match the host's simulation settings (such as Controller Pak selection) in fn64.toml before starting.",
-                ));
-            }
-        }
-        None
-    })
-    .unwrap_or_else(|| {
-        if input.settings.local_patch_active || input.settings.local_memory_rules_active {
-            let mut active = Vec::new();
-            if input.settings.local_patch_active {
-                active.push("soft patch (--no-patch)");
-            }
-            if input.settings.local_memory_rules_active {
-                active.push("memory rules (--no-memory-rules)");
-            }
-            PreflightCheck::warn(
-                PreflightCheckKind::SimulationSettings,
-                format!(
-                    "Configured {} will be disabled automatically for online matches; host settings digest is verified at match start.",
-                    active.join(" and ")
-                ),
-                None,
-            )
-        } else if let (Some(local_digest), Some(_)) =
-            (input.settings.local_digest, input.settings.expected_digest)
-        {
-            let hex = fn64_net::hex(local_digest.as_bytes());
-            PreflightCheck::pass(
-                PreflightCheckKind::SimulationSettings,
-                format!(
-                    "Simulation settings digest {}… matched (no offline patches or memory rules).",
-                    hex.get(..12).unwrap_or(&hex)
-                ),
-            )
-        } else {
-            PreflightCheck::pending(
-                PreflightCheckKind::SimulationSettings,
-                "Host simulation settings digest is verified at match start (offline patches and memory rules are disabled automatically).",
-                None,
-            )
-        }
-    });
+            (true, true) => "patches and memory rules",
+            (true, false) => "patches",
+            _ => "memory rules",
+        };
+        PreflightCheck::warn(
+            kind,
+            format!("Offline {changes} turn off automatically for online play."),
+            None,
+        )
+    } else if digests.is_some() {
+        PreflightCheck::pass(kind, "Your settings match the host’s.")
+    } else {
+        PreflightCheck::pending(kind, "We’ll check game settings before the match.", None)
+    };
     checks.push(settings_check);
 
     // 4. Port availability & seat-loss policy (2-seat and 4-seat rooms).
@@ -583,10 +453,8 @@ pub fn evaluate_invite_preflight(input: &InvitePreflightInput) -> InvitePrefligh
             } else if open == 0 && !input.ports.join_as_spectator {
                 PreflightCheck::fail(
                     PreflightCheckKind::PortAvailability,
-                    format!("All {cap} controller seats (P1–P{cap}) are occupied."),
-                    format!(
-                        "Ask the host to free one of the {cap} seats or switch to Watch (spectator) mode."
-                    ),
+                    format!("All {cap} seats are taken."),
+                    format!("Ask the host to free one of the {cap} seats or join as a spectator."),
                 )
             } else if !input.ports.lost_seats.is_empty() {
                 let seats = input
@@ -599,7 +467,7 @@ pub fn evaluate_invite_preflight(input: &InvitePreflightInput) -> InvitePrefligh
                 PreflightCheck::warn(
                     PreflightCheckKind::PortAvailability,
                     format!(
-                        "Seat loss detected ({seats} dropped and reads idle until the next match); {open} of {cap} seats open."
+                        "{seats} dropped out and will be idle until the next match. {open} of {cap} seats open."
                     ),
                     Some(
                         "Wait for the next match or ask the host to reassign seats before restarting."
@@ -609,9 +477,7 @@ pub fn evaluate_invite_preflight(input: &InvitePreflightInput) -> InvitePrefligh
             } else if input.ports.local_gamepads == 0 {
                 PreflightCheck::warn(
                     PreflightCheckKind::PortAvailability,
-                    format!(
-                        "{open} of {cap} seats open (no physical gamepad connected — keyboard drives your assigned port)."
-                    ),
+                    format!("{open} of {cap} seats open. You can play with the keyboard."),
                     Some(
                         "Connect a controller now if you prefer gamepad input over keyboard."
                             .to_owned(),
@@ -620,58 +486,41 @@ pub fn evaluate_invite_preflight(input: &InvitePreflightInput) -> InvitePrefligh
             } else {
                 PreflightCheck::pass(
                     PreflightCheckKind::PortAvailability,
-                    format!(
-                        "{open} of {cap} seats open · {} physical gamepad(s) ready (dropped seats stay idle until next match).",
-                        input.ports.local_gamepads
-                    ),
+                    format!("{open} of {cap} seats open. Controller ready."),
                 )
             }
         }
-        _ => {
+        _ => PreflightCheck::pending(
+            PreflightCheckKind::PortAvailability,
             if input.ports.local_gamepads == 0 {
-                PreflightCheck::pending(
-                    PreflightCheckKind::PortAvailability,
-                    "Open seats (up to 4) are checked on lobby connect · no physical gamepad connected (keyboard covers your assigned port).",
-                    Some(
-                        "Connect a controller if you prefer gamepad input over keyboard."
-                            .to_owned(),
-                    ),
-                )
+                "No controller connected. You can play with the keyboard."
             } else {
-                PreflightCheck::pending(
-                    PreflightCheckKind::PortAvailability,
-                    format!(
-                        "Open seats (up to 4) are checked on lobby connect · {} physical gamepad(s) ready.",
-                        input.ports.local_gamepads
-                    ),
-                    None,
-                )
-            }
-        }
+                "Controller ready. We’ll check for open seats when you join."
+            },
+            (input.ports.local_gamepads == 0)
+                .then(|| "Connect a controller if you prefer.".to_owned()),
+        ),
     };
     checks.push(port_check);
 
     // 5. Host-save policy disclosure.
-    let host_save_disclosure = if input.host_save.is_host {
-        if input.host_save.host_uses_controller_pak {
-            "Host save policy: you play from your own profile and keep progress; your cartridge save and P1 Controller Pak are shared with seated guests for this match."
-                .to_owned()
-        } else {
-            "Host save policy: you play from your own profile and keep progress; your cartridge save is shared with seated guests for this match (Controller Pak is off)."
-                .to_owned()
-        }
-    } else if input.host_save.host_uses_controller_pak {
-        "Host save policy: you boot from the host's cartridge save and P1 Controller Pak in a throwaway match profile; your own saves are never read or modified."
-            .to_owned()
+    let shared = if input.host_save.host_uses_controller_pak {
+        "game save and P1 Controller Pak"
     } else {
-        "Host save policy: you boot from the host's cartridge save in a throwaway match profile; your own saves are never read or modified."
-            .to_owned()
+        "game save"
     };
-    let save_check = if let Some(blocker) = &input.host_save.blocker {
+    let host_save_disclosure = if input.host_save.is_host {
+        format!("Players share your {shared} for this match. You keep the progress.")
+    } else {
+        format!(
+            "You’ll use a temporary copy of the host’s {shared}. Your own saves stay untouched."
+        )
+    };
+    let save_check = if input.host_save.blocker.is_some() {
         PreflightCheck::fail(
             PreflightCheckKind::HostSavePolicy,
-            format!("Host save check failed: {blocker}"),
-            "Close any other fn64 window holding this game's save and verify the save file size before starting.",
+            "The host’s save isn’t available.",
+            "Ask the host to close other windows using this save and check the save file.",
         )
     } else {
         PreflightCheck::pass(
@@ -682,61 +531,39 @@ pub fn evaluate_invite_preflight(input: &InvitePreflightInput) -> InvitePrefligh
     checks.push(save_check);
 
     // 6. Relay reachability & peer latency status.
+    let kind = PreflightCheckKind::RelayLatency;
     let relay_check = match &input.relay {
-        RelayLatencyPreflight::UnconfirmedCustomRelay { endpoint } => PreflightCheck::warn(
-            PreflightCheckKind::RelayLatency,
-            format!(
-                "Invite specifies custom relay {endpoint} (not probed before you confirm Join)."
-            ),
-            Some(
-                "Verify you trust this relay host before clicking Join Room Now.".to_owned(),
-            ),
+        RelayLatencyPreflight::UnconfirmedCustomRelay { .. } => PreflightCheck::warn(
+            kind,
+            "This invite uses a custom relay.",
+            Some("Only connect if you trust its operator.".into()),
         ),
-        RelayLatencyPreflight::InvalidUrl { raw, error } => PreflightCheck::fail(
-            PreflightCheckKind::RelayLatency,
-            format!("Invalid relay URL `{raw}`: {error}"),
-            "Provide a valid ws:// or wss:// relay URL via the invite link or --relay-url.",
+        RelayLatencyPreflight::InvalidUrl { .. } => PreflightCheck::fail(
+            kind,
+            "The relay address is invalid.",
+            "Check Custom Relay or ask for a new invite.",
         ),
-        RelayLatencyPreflight::Unreachable { endpoint, error } => PreflightCheck::fail(
-            PreflightCheckKind::RelayLatency,
-            format!("Relay outage at {endpoint}: {error}"),
-            format!(
-                "Check that the relay at {endpoint} is reachable, or switch --relay-url / [netplay] relay-url to a healthy relay."
-            ),
+        RelayLatencyPreflight::Unreachable { .. } => PreflightCheck::fail(
+            kind,
+            "Can’t reach the room server.",
+            "Check your connection and try again.",
         ),
         RelayLatencyPreflight::Reachable {
-            endpoint,
             relay_rtt_ms,
             slowest_peer_ping_ms,
+            ..
         } => {
-            let effective_rtt = slowest_peer_ping_ms.unwrap_or(*relay_rtt_ms);
-            let est_delay = estimate_lockstep_delay_ms(effective_rtt);
-            if effective_rtt > PREFLIGHT_FAIR_PING_MS {
+            let ping = slowest_peer_ping_ms.unwrap_or(*relay_rtt_ms);
+            if ping > PREFLIGHT_FAIR_PING_MS {
                 PreflightCheck::warn(
-                    PreflightCheckKind::RelayLatency,
-                    format!(
-                        "High latency via {endpoint}: RTT {effective_rtt} ms (estimated lockstep delay ~{est_delay} ms)."
-                    ),
-                    Some(
-                        "Use wired Ethernet or a geographically closer relay to reduce input delay."
-                            .to_owned(),
-                    ),
+                    kind,
+                    format!("Slow ({ping} ms). You may notice input delay."),
+                    Some("Try a wired connection or a closer server.".into()),
                 )
-            } else if effective_rtt > PREFLIGHT_GOOD_PING_MS {
-                PreflightCheck::warn(
-                    PreflightCheckKind::RelayLatency,
-                    format!(
-                        "Fair latency via {endpoint}: RTT {effective_rtt} ms (estimated lockstep delay ~{est_delay} ms)."
-                    ),
-                    None,
-                )
+            } else if ping > PREFLIGHT_GOOD_PING_MS {
+                PreflightCheck::warn(kind, format!("Fair ({ping} ms)."), None)
             } else {
-                PreflightCheck::pass(
-                    PreflightCheckKind::RelayLatency,
-                    format!(
-                        "Relay {endpoint} reachable: RTT {effective_rtt} ms (estimated lockstep delay ~{est_delay} ms)."
-                    ),
-                )
+                PreflightCheck::pass(kind, format!("Good ({ping} ms)."))
             }
         }
     };
@@ -757,19 +584,19 @@ pub const fn remedy_for_identity_field(field: IdentityField) -> &'static str {
         IdentityField::WireProtocol
         | IdentityField::SimulationProtocol
         | IdentityField::Fingerprint => {
-            "Update all room members to the same fn64 build and simulation protocol version."
+            "Make sure everyone uses the same version of fn64."
         }
         IdentityField::Rom => {
-            "Ensure every seated player has the exact same normalized ROM revision (SHA-256); fn64 never sends ROM bytes."
+            "Use the same edition of the game as the host. Each player needs their own copy."
         }
         IdentityField::TvType | IdentityField::SaveType | IdentityField::SimulationSettings => {
-            "Align TV standard, save type, and simulation settings (such as Controller Pak) with the host before starting."
+            "Match the host’s game region, save format and Controller Pak settings."
         }
         IdentityField::Ports | IdentityField::PortOwnership | IdentityField::Role => {
             "Reassign controller seats (P1–P4) in the lobby so each player owns a distinct seat before starting."
         }
         IdentityField::Session | IdentityField::InputDelay | IdentityField::Capacity => {
-            "Re-join the room via a fresh invite link so all members share the current match plan."
+            "Ask the host for a new invite and rejoin the room."
         }
     }
 }
@@ -795,7 +622,7 @@ pub fn preflight_from_admission_mismatch(mismatch: &IdentityMismatch) -> Preflig
     };
     PreflightCheck::fail(
         kind,
-        mismatch.to_string(),
+        "Your setup doesn’t match this room.",
         remedy_for_identity_field(mismatch.field),
     )
 }
@@ -883,8 +710,6 @@ pub fn preflight_from_room_view(
 pub struct RomMismatchGuidance {
     pub headline: String,
     pub explanation: String,
-    pub action_label: &'static str,
-    pub expected_sha256_prefix: String,
 }
 
 /// Produce plain-English guidance for missing or mismatched ROMs during invite
@@ -893,27 +718,17 @@ pub struct RomMismatchGuidance {
 pub fn rom_mismatch_guidance(rom: &LocalRomPreflight) -> Option<RomMismatchGuidance> {
     match rom {
         LocalRomPreflight::PendingHostSelection | LocalRomPreflight::Matched { .. } => None,
-        LocalRomPreflight::DifferentVersion {
-            title,
-            expected_sha256_prefix,
-        } => Some(RomMismatchGuidance {
-            headline: format!("Different revision of {title}"),
-            explanation: format!(
-                "Your copy of {title} has a different regional or revision checksum than the host's copy (expected SHA-256 {expected_sha256_prefix}…). Online play requires an exact match, and fn64 never transfers ROM files."
-            ),
-            action_label: "Locate Matching ROM…",
-            expected_sha256_prefix: expected_sha256_prefix.clone(),
+        LocalRomPreflight::DifferentVersion { title, .. } => Some(RomMismatchGuidance {
+            headline: format!("Different edition of {title}"),
+            explanation:
+                "Choose the same region and revision as the host. fn64 never transfers game files."
+                    .into(),
         }),
-        LocalRomPreflight::Missing {
-            title,
-            expected_sha256_prefix,
-        } => Some(RomMismatchGuidance {
-            headline: format!("{title} not found in Library"),
-            explanation: format!(
-                "Add your own copy of {title} (.z64, .n64, or .v64 matching SHA-256 {expected_sha256_prefix}…) to your local library before joining. fn64 never downloads or shares ROM files."
-            ),
-            action_label: "Locate ROM…",
-            expected_sha256_prefix: expected_sha256_prefix.clone(),
+        LocalRomPreflight::Missing { title, .. } => Some(RomMismatchGuidance {
+            headline: format!("{title} is missing from your library."),
+            explanation:
+                "Add your own matching .z64, .n64 or .v64 file. fn64 never transfers game files."
+                    .into(),
         }),
     }
 }
@@ -956,9 +771,7 @@ pub fn parse_cli_or_deep_link_invite(
     default_relay_url: &str,
 ) -> Result<ParsedInviteHandoff, String> {
     if raw.len() > fn64_net::room::Invite::parse_limit_bytes() {
-        return Err(
-            "Invite exceeds the 512-byte safety limit and was rejected before parsing.".to_owned(),
-        );
+        return Err("This invite is too long. Ask for a new link or use the room code.".to_owned());
     }
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -972,15 +785,14 @@ pub fn parse_cli_or_deep_link_invite(
             });
             if has_query_key {
                 return Err(
-                    "Rejected invite link: private keys must use #key= fragment, never ?key= query."
+                    "This link exposes a private key. Ask the host to copy a new invite."
                         .to_owned(),
                 );
             }
         }
     }
     let invite = Invite::parse(raw).ok_or_else(|| {
-        "That is not a valid 6-character room code or fn64 invite link (https://fn64.app/join/ or fn64://join/)."
-            .to_owned()
+        "Enter a six-character room code or paste an fn64 invite link.".to_owned()
     })?;
     let relay_url = invite
         .relay_url
@@ -1184,7 +996,10 @@ impl RoomScreen {
             })
             .collect();
         Self {
-            start_block: view.start_block.as_ref().map(|block| view.explain(block)),
+            start_block: view
+                .start_block
+                .as_ref()
+                .map(|block| explain_start_block(&view, block)),
             notice: view.outcome.as_ref().map(|outcome| notice(&view, outcome)),
             voice_peers,
             view,
@@ -1308,17 +1123,16 @@ impl RoomScreen {
     }
 }
 
+fn explain_start_block(view: &RoomView, block: &StartBlock) -> String {
+    match block {
+        StartBlock::Mismatch { field, .. } => remedy_for_identity_field(*field).to_owned(),
+        _ => view.explain(block),
+    }
+}
+
 fn notice(view: &RoomView, outcome: &MatchOutcome) -> Notice {
     match outcome {
-        MatchOutcome::Refused(StartBlock::Mismatch { field, .. }) => {
-            let reason = view.explain(match outcome {
-                MatchOutcome::Refused(block) => block,
-                _ => unreachable!(),
-            });
-            let remedy = remedy_for_identity_field(*field);
-            Notice::Refused(format!("{reason} Remedy: {remedy}"))
-        }
-        MatchOutcome::Refused(block) => Notice::Refused(view.explain(block)),
+        MatchOutcome::Refused(block) => Notice::Refused(explain_start_block(view, block)),
         MatchOutcome::Desync { poll, odd } => {
             let who = odd
                 .as_ref()
@@ -1624,10 +1438,36 @@ pub mod tests {
         assert!(!report_2p.rom_bytes_transmitted);
         assert!(report_2p
             .host_save_disclosure
-            .contains("your own saves are never read or modified"));
-        assert!(report_2p
-            .host_save_disclosure
-            .contains("Controller Pak"));
+            .contains("Your own saves stay untouched"));
+        assert!(report_2p.host_save_disclosure.contains("Controller Pak"));
+
+        for (relay, status) in [
+            (
+                RelayLatencyPreflight::InvalidUrl {
+                    raw: "private-address".into(),
+                    error: "internal-error".into(),
+                },
+                PreflightStatus::Fail,
+            ),
+            (
+                RelayLatencyPreflight::UnconfirmedCustomRelay {
+                    endpoint: "private-address".into(),
+                },
+                PreflightStatus::Warning,
+            ),
+        ] {
+            let report = evaluate_invite_preflight(&InvitePreflightInput {
+                relay,
+                ..clean_2p.clone()
+            });
+            let check = report.check(PreflightCheckKind::RelayLatency).unwrap();
+            assert_eq!(check.status, status);
+            let hint = check.remedy.as_deref().expect("explain the next step");
+            for text in [check.summary.as_str(), hint] {
+                assert!(!text.contains("private-address"));
+                assert!(!text.contains("internal-error"));
+            }
+        }
 
         let mut custom = clean_2p.clone();
         custom.relay = RelayLatencyPreflight::UnconfirmedCustomRelay {
@@ -1635,7 +1475,7 @@ pub mod tests {
         };
         let report = evaluate_invite_preflight(&custom);
         let relay = report.check(PreflightCheckKind::RelayLatency).unwrap();
-        assert_eq!(relay.kind.label(), "Relay & latency");
+        assert_eq!(relay.kind.label(), "Connection");
         assert_eq!(relay.status, PreflightStatus::Warning);
         custom.relay = RelayLatencyPreflight::InvalidUrl {
             raw: "invalid".into(),
@@ -1706,7 +1546,7 @@ pub mod tests {
             .remedy
             .as_deref()
             .unwrap()
-            .contains("never transfers ROM"));
+            .contains("never transfers game files"));
         assert!(report_4p
             .check(PreflightCheckKind::PortAvailability)
             .unwrap()
@@ -1743,7 +1583,7 @@ pub mod tests {
             .check(PreflightCheckKind::SimulationSettings)
             .unwrap();
         assert_eq!(patch_warn.status, PreflightStatus::Warning);
-        assert!(patch_warn.summary.contains("--no-patch"));
+        assert!(patch_warn.summary.contains("patches"));
 
         // 4. Real 2-seat and 4-seat AdmissionGate mismatch -> actionable preflight check.
         let make_offer = |rom_sha256: [u8; 32],
@@ -1788,7 +1628,11 @@ pub mod tests {
         let mapped_rom = preflight_from_admission_mismatch(&rom_mismatch);
         assert_eq!(mapped_rom.kind, PreflightCheckKind::LocalRom);
         assert_eq!(mapped_rom.status, PreflightStatus::Fail);
-        assert!(mapped_rom.remedy.as_deref().unwrap().contains("SHA-256"));
+        assert!(mapped_rom
+            .remedy
+            .as_deref()
+            .unwrap()
+            .contains("same edition"));
 
         let four_ports = ControllerPortSet::from_ports([
             ControllerPort::PORT_1,
@@ -1862,21 +1706,30 @@ pub mod tests {
         );
         assert_eq!(report.failed_count(), 0);
         assert_eq!(
-            report.check(PreflightCheckKind::BuildProtocol).unwrap().status,
+            report
+                .check(PreflightCheckKind::BuildProtocol)
+                .unwrap()
+                .status,
             PreflightStatus::Pending
         );
         assert_eq!(
             report.check(PreflightCheckKind::LocalRom).unwrap().status,
             PreflightStatus::Pending
         );
-        let settings = report.check(PreflightCheckKind::SimulationSettings).unwrap();
+        let settings = report
+            .check(PreflightCheckKind::SimulationSettings)
+            .unwrap();
         assert_eq!(settings.status, PreflightStatus::Warning);
-        assert!(settings.summary.contains("--no-patch"));
-        assert!(settings.summary.contains("--no-memory-rules"));
+        assert!(settings.summary.contains("patches"));
+        assert!(settings.summary.contains("memory rules"));
         let ports = report.check(PreflightCheckKind::PortAvailability).unwrap();
         assert_eq!(ports.status, PreflightStatus::Pending);
-        assert!(ports.summary.contains("no physical gamepad connected"));
-        assert!(ports.remedy.as_deref().unwrap().contains("Connect a controller"));
+        assert!(ports.summary.contains("No controller connected"));
+        assert!(ports
+            .remedy
+            .as_deref()
+            .unwrap()
+            .contains("Connect a controller"));
 
         // Without local patch/memory-rules, pre-connect settings is also honest Pending.
         let clean_preconnect = InvitePreflightInput {
@@ -1906,13 +1759,13 @@ pub mod tests {
         let Some(RoomNotice::Refused { detail }) = screen.info(&[], &[]).notice else {
             panic!("expected Refused notice");
         };
-        assert!(detail.contains("Remedy:"));
-        assert!(detail.contains("SHA-256"));
+        assert!(!detail.contains("aaaa"));
+        assert!(detail.contains("same edition"));
         let live_report = preflight_from_room_view(&view, "ws://127.0.0.1:8787", 0);
         assert!(!live_report.ready_to_join());
         let rom_fail = live_report.check(PreflightCheckKind::LocalRom).unwrap();
         assert_eq!(rom_fail.status, PreflightStatus::Fail);
-        assert!(rom_fail.remedy.as_deref().unwrap().contains("SHA-256"));
+        assert!(rom_fail.remedy.as_deref().unwrap().contains("same edition"));
     }
 
     #[test]
@@ -2136,7 +1989,7 @@ pub mod tests {
             default_relay,
         )
         .unwrap_err()
-        .contains("#key="));
+        .contains("private key"));
 
         // 3. Rejects ?key=, >512B input, non-loopback ws://, and prose words ("thanks!").
         assert!(parse_cli_or_deep_link_invite(
@@ -2144,10 +1997,12 @@ pub mod tests {
             default_relay,
         )
         .unwrap_err()
-        .contains("#key="));
-        assert!(parse_cli_or_deep_link_invite(&"A".repeat(513), default_relay)
-            .unwrap_err()
-            .contains("512-byte"));
+        .contains("private key"));
+        assert!(
+            parse_cli_or_deep_link_invite(&"A".repeat(513), default_relay)
+                .unwrap_err()
+                .contains("too long")
+        );
         assert!(parse_cli_or_deep_link_invite(
             "fn64://join/K7M4P2#relay=ws%3A%2F%2Fevil.example%3A8787",
             default_relay,
@@ -2162,20 +2017,18 @@ pub mod tests {
         );
         let diff = rom_mismatch_guidance(&LocalRomPreflight::DifferentVersion {
             title: "Alpenglow GP".into(),
-            expected_sha256_prefix: "abcdef123456".into(),
         })
         .unwrap();
         assert!(diff.headline.contains("Alpenglow GP"));
-        assert!(diff.explanation.contains("abcdef123456"));
-        assert!(diff.explanation.contains("never transfers ROM"));
+        assert!(diff.explanation.contains("region and revision"));
+        assert!(diff.explanation.contains("never transfers game files"));
 
         let missing = rom_mismatch_guidance(&LocalRomPreflight::Missing {
             title: "Starlight Harbor".into(),
-            expected_sha256_prefix: "112233445566".into(),
         })
         .unwrap();
         assert!(missing.headline.contains("Starlight Harbor"));
-        assert_eq!(missing.action_label, "Locate ROM…");
+        assert!(missing.explanation.contains("Add your own"));
     }
 }
 

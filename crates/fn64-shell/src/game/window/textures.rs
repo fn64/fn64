@@ -1028,12 +1028,12 @@ impl TextureFolder {
                 let thumb_note = preview
                     .nrm_thumbnail
                     .as_ref()
-                    .map(|t| format!(" · thumb {}x{}", t.width, t.height))
+                    .map(|t| format!(" / thumb {}x{}", t.width, t.height))
                     .unwrap_or_default();
                 let hint_note = if preview.ignored_hints.is_empty() {
                     String::new()
                 } else {
-                    format!(" · {} ignored hint(s)", preview.ignored_hints.len())
+                    format!(" / {} ignored hint(s)", preview.ignored_hints.len())
                 };
                 let summary = if preview.inspection_only {
                     format!(
@@ -1105,7 +1105,7 @@ fn format_commit_summary(verb: &str, report: &TexturePackScanReport) -> String {
     if !report.invalid.is_empty() {
         parts.push(format!("{} skipped file(s)", report.invalid.len()));
     }
-    format!("{}.", parts.join(" · "))
+    format!("{}.", parts.join(" / "))
 }
 
 fn stage_dropped_path(
