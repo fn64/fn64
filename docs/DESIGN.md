@@ -4473,7 +4473,11 @@ batch counting loops.
   after a rejected length trigger. Raw range and busy errors set PI_STATUS
   ERROR without creating another event (hardware ambiguity 67). SRAM chip addressing inside an admitted
   Domain 2 range still masks the installed power-of-two part's real address
-  lines and may wrap once. Raw lengths exceeding the part set ERROR. In the
+  lines and may wrap once. Raw lengths exceeding the part set ERROR.
+  On [Joybus EEPROM cartridges](rfcs/deterministic-boot-capture.md), Domain 2
+  Address 2 is unpopulated. DMA reads return AD16 open bus and writes complete
+  without touching EEPROM. Neither EEPROM capacity nor programming state
+  affects PI admission or completion. In the
   public PI register convention, `PI_WR_LEN` starts device-to-RDRAM and
   `PI_RD_LEN` starts RDRAM-to-device; a ROM write is a loud typed rejection.
   `fn64_runtime::pi_blocks::PiBlocks` says where every device-to-RDRAM

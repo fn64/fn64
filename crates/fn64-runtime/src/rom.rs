@@ -355,10 +355,7 @@ pub enum PiDmaError {
 /// calls to reason about interleaved transfers.
 pub struct PiDma<R: RomStorage> {
     rom: R,
-    /// The save-backing store domain-2 (SRAM/FlashRAM) DMAs route to, `None`
-    /// when no cartridge save store is installed. When unpopulated, domain-2
-    /// reads return AD16 open-bus halfwords and writes discard cleanly (never
-    /// routing to the ROM image or panicking the host).
+    /// Cartridge storage shared by the PI and Joybus protocol implementations.
     save: Option<Box<dyn SaveStorage>>,
     pending_eeprom_write: Option<PendingEepromWrite>,
     /// Successful EEPROM storage actions and timed SRAM DMA commits observed
@@ -401,10 +398,8 @@ impl<R: RomStorage> PiDma<R> {
         }
     }
 
-    /// Register the domain-2 (SRAM/EEPROM/Flash) save-backing store this PI
-    /// engine routes [`PiDeviceAddress::SramOffset`] DMAs to. Mirrors how the
-    /// ROM is installed at construction -- the harness/`fn64-shell` supplies
-    /// an `InMemorySaveStorage`/`FileSaveStorage` of the game's save size.
+    /// Register the cartridge save store. EEPROM is reached through Joybus
+    /// only, even though its backing store also lives here.
     pub fn set_save(&mut self, save: Box<dyn SaveStorage>) {
         assert!(
             self.pending_eeprom_write.is_none(),
@@ -429,6 +424,12 @@ impl<R: RomStorage> PiDma<R> {
     /// EEPROM types without duplicating ownership of the backing store.
     pub fn save_len(&self) -> Option<usize> {
         self.save.as_deref().map(SaveStorage::len)
+    }
+
+    /// Only PI-visible parts constrain Domain-2 DMA lengths and respond to I/O.
+    pub(crate) fn dom2_save_len(&self) -> Option<usize> {
+        self.save_len()
+            .filter(|&len| EepromKind::from_byte_len(len).is_none())
     }
 
     /// Successful EEPROM reads, matured programming operations, and SRAM DMA
@@ -635,14 +636,14 @@ impl<R: RomStorage> PiDma<R> {
 
     /// Read `buf.len()` SRAM bytes at the device-relative `sram_offset`
     /// carried by [`PiDeviceAddress::SramOffset`] into `buf` as FLAT bytes -- the save chip is a
-    /// plain byte buffer. When no save store is installed, Domain-2 Address-2
+    /// plain byte buffer. Without a PI save device, Domain-2 Address-2
     /// is unpopulated on the cartridge bus and returns AD16 open-bus halfwords
     /// (`PI_DOM2_ADDR2_BASE + sram_offset`). The caller word-swizzles into rdram (see
     /// `osEPiStartDma_recomp`), exactly like a ROM DMA-in, because the guest
     /// reads the destination back via `MEM_BU` (`^3` byte-lane XOR, recomp.h)
     /// -- a flat rdram write would read back byte-swapped within each word.
     pub fn sram_read_into(&mut self, sram_offset: u32, buf: &mut [u8]) {
-        if self.save.is_none() {
+        if self.dom2_save_len().is_none() {
             fn64_diag::hit(fn64_diag::Kind::Unmodeled, "read.pi_open_bus.dom2_addr2");
             fill_open_bus_dma(PI_DOM2_ADDR2_BASE.wrapping_add(sram_offset), buf);
             return;
@@ -657,13 +658,13 @@ impl<R: RomStorage> PiDma<R> {
     }
 
     /// Write FLAT `data` bytes to the save chip at the device-relative
-    /// `sram_offset` carried by [`PiDeviceAddress::SramOffset`]. When no save
-    /// store is installed, Domain-2 Address-2 is unpopulated and writes are
+    /// `sram_offset` carried by [`PiDeviceAddress::SramOffset`]. Without a PI
+    /// save device, Domain-2 Address-2 is unpopulated and writes are
     /// discarded cleanly. The caller un-swizzles rdram's native-word bytes
     /// back to flat save order first (see `osEPiStartDma_recomp`'s FromRdram
     /// arm).
     pub fn sram_write_from(&mut self, sram_offset: u32, data: &[u8]) {
-        if self.save.is_none() {
+        if self.dom2_save_len().is_none() {
             fn64_diag::hit(fn64_diag::Kind::Unmodeled, "write.pi_dom2_addr2_discard");
             return;
         }

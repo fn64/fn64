@@ -626,7 +626,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         let oversized_save = matches!(device, PiDeviceAddress::SramOffset(_))
             && self
                 .pi_dma
-                .save_len()
+                .dom2_save_len()
                 .is_some_and(|size| bus_len as usize > size);
         if self.pending_pi.is_some()
             || (direction == DmaDirection::FromRdram

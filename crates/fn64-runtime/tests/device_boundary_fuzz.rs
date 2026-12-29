@@ -325,6 +325,84 @@ fn mbc3_gb_rom() -> Vec<u8> {
     rom
 }
 
+#[test]
+fn pi_domain2_write_during_eeprom_programming_survives_restore() {
+    let mut live = make_fabric(TvType::Ntsc, false);
+    let mut live_ram = Rdram::new(RDRAM_LEN);
+    apply_fabric_op(
+        &mut live,
+        &mut live_ram,
+        &FabricOp::WriteMmio {
+            addr: 0xA460_0004,
+            value: 0x0800_0000,
+            commit_dpc: false,
+        },
+    );
+    let mut wire = Vec::new();
+    live.save_state().encode(&mut wire);
+    let mut restored = make_fabric(TvType::Ntsc, false);
+    restored.load_state(DeviceFabricState::decode(&mut StateReader::new(&wire)).unwrap());
+    let mut restored_ram = Rdram::new(RDRAM_LEN);
+
+    for op in [
+        FabricOp::EepromWrite {
+            block: 0,
+            data: [0; 8],
+        },
+        FabricOp::WriteMmio {
+            addr: 0xA460_0008,
+            value: 0x1000_0000,
+            commit_dpc: false,
+        },
+        FabricOp::Advance { delta: 29 },
+    ] {
+        apply_fabric_op(&mut live, &mut live_ram, &op);
+        apply_fabric_op(&mut restored, &mut restored_ram, &op);
+        assert_eq!(live.snapshot(), restored.snapshot());
+    }
+    for fabric in [&mut live, &mut restored] {
+        assert!(fabric.interrupt_pending(fn64_runtime::device::InterruptSource::Pi));
+        let pending = fabric.pi_dma().pending_eeprom_write_snapshot().unwrap();
+        let mut bytes = [0; 8];
+        fabric.pi_dma_mut().save_read_into(0, &mut bytes);
+        assert_eq!(bytes, [0xff; 8]);
+        assert_eq!(
+            fabric
+                .pi_dma_mut()
+                .eeprom_read_block(pending.ready_at, 0)
+                .unwrap(),
+            [0; 8]
+        );
+    }
+    assert_eq!(
+        live_ram.read_bytes(0, RDRAM_LEN),
+        restored_ram.read_bytes(0, RDRAM_LEN)
+    );
+}
+
+#[test]
+fn eeprom_capacity_does_not_limit_or_populate_pi_domain2() {
+    for large in [false, true] {
+        let mut fabric = make_fabric(TvType::Ntsc, large);
+        let dma = fabric.pi_dma_mut();
+        dma.sram_write_from(0x20, &[0x55; 4]);
+        let mut bytes = [0; 4];
+        dma.save_read_into(0x20, &mut bytes);
+        assert_eq!(bytes, [0xff; 4]);
+        dma.sram_read_into(0x20, &mut bytes);
+        assert_eq!(bytes, [0, 0x20, 0, 0x22]);
+
+        for reg in [0xA460_0008, 0xA460_000C] {
+            let mut fabric = make_fabric(TvType::Ntsc, large);
+            let _ = fabric
+                .write_mmio(MmioAddr::new(0xA460_0004), 0x0800_0000)
+                .unwrap();
+            let _ = fabric.write_mmio(MmioAddr::new(reg), 4095).unwrap();
+            assert!(fabric.pending_pi_request().is_some());
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         failure_persistence: None,
