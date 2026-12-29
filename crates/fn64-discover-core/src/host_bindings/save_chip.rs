@@ -3,6 +3,10 @@
 //! constants (Joybus channel-4 EEPROM commands, PI Domain 2 Address 2 SRAM
 //! handles/DMA, and FlashRAM host bindings).
 //!
+//! For message-mediated libultra `osEepromProbe` calls, follow the SI request
+//! tag and stack reply to the caller. An equality branch to a permanent loop
+//! excludes that probe type. Explicit large transfers still take precedence.
+//!
 //! No per-ROM digest, game code, or title lookup table is used anywhere here.
 //! When the boot bank carries no recognizable save driver (for example, a
 //! Controller-Pak-only title, a save-free cartridge, or a compressed loader
@@ -570,6 +574,159 @@ fn resolve_wrapper_arg(source: WrapperArgSource, regs: &[Option<u32>; 32], is_bl
     }
 }
 
+fn bank_index(base: u32, addr: u32) -> Option<usize> {
+    addr.checked_sub(base)
+        .filter(|v| v.is_multiple_of(4))
+        .map(|v| (v / 4) as usize)
+}
+
+// Match a stack request to its reply by the message pointer and result offset.
+fn returns_reply(body: &[u32], tag_reg: u32, result: i16, send: Option<u32>) -> bool {
+    body.iter().enumerate().any(|(i, &sh)| {
+        if op(sh) != 0x29 || rs(sh) != 29 || rt(sh) != tag_reg {
+            return false;
+        }
+        let Some(offset) = imm(sh).checked_add(result) else {
+            return false;
+        };
+        body[i..].iter().enumerate().any(|(j, &w)| {
+            op(w) == 0x23
+                && rs(w) == 29
+                && rt(w) == 2
+                && imm(w) == offset
+                && body[..i + j].iter().any(|&a| is_addiu(a, 5, 29, imm(sh)))
+                && body[i..i + j]
+                    .iter()
+                    .any(|&a| op(a) == 3 && send.is_none_or(|s| a == s))
+        })
+    })
+}
+
+// Switch-based SI managers branch on the request halfword and jump to a
+// common reply tail that stores the probe result in the send delay slot.
+fn queued_probe(words: &[u32], base: u32, call: usize) -> Option<u32> {
+    let jump = *words.get(call + 2)?;
+    if op(jump) != 2 {
+        return None;
+    }
+    let tail = bank_index(base, (base & 0xf000_0000) | ((jump & 0x03ff_ffff) << 2))?;
+    let pair = words
+        .get(tail..)?
+        .windows(2)
+        .take(8)
+        .find(|p| op(p[0]) == 3 && op(p[1]) == 0x2b && rt(p[1]) == 2)?;
+    let start = func_start_before(words, call, 48)?;
+    let tag = words[start..call]
+        .windows(3)
+        .enumerate()
+        .find_map(|(i, p)| {
+            let (load, tag, branch) = (p[0], p[1], p[2]);
+            (matches!(op(load), 0x21 | 0x25)
+                && rs(load) == rs(pair[1])
+                && imm(load) == 0
+                && is_zero_imm(tag, tag as u16)
+                && op(branch) == 4
+                && rs(branch) == rt(load)
+                && rt(branch) == rt(tag)
+                && (start + i + 3)
+                    .checked_add_signed(imm(branch) as isize)
+                    .is_some_and(|t| (call - 1..=call).contains(&t)))
+            .then_some(tag as u16)
+        })?;
+    words.iter().enumerate().find_map(|(i, &w)| {
+        if !is_zero_imm(w, tag) {
+            return None;
+        }
+        let frame = func_start_before(words, i, 12)?;
+        let end = func_end(words, frame, 64)?;
+        returns_reply(words.get(i..end)?, rt(w), imm(pair[1]), Some(pair[0]))
+            .then_some(base + frame as u32 * 4)
+    })
+}
+
+// Table-based SI managers split the selector into a device group and a
+// handler index. The descriptor following the table points back to it.
+fn table_probe(words: &[u32], base: u32, call: usize) -> Option<u32> {
+    let frame = func_start_before(words, call, 8)?;
+    let end = func_end(words, frame, 14)?;
+    if end != call + 6 && end != call + 5 {
+        return None;
+    }
+    let handler = base + frame as u32 * 4;
+    let selector = words.windows(2).enumerate().find_map(|(descriptor, p)| {
+        let table = bank_index(base, p[0])?;
+        // A null-terminated callback array precedes the link, table pointer
+        // and group halfword. Slot zero is reserved for initialization.
+        let handlers = words.get(table..descriptor.checked_sub(2)?)?;
+        if handlers.len() > 256 || handlers.first() != Some(&0) || words[descriptor - 2] != 0 {
+            return None;
+        }
+        let slot = handlers.iter().position(|&a| a == handler)?;
+        let group = (p[1] >> 16) as u16;
+        (group != 0 && group & 0xff == 0).then_some(group | slot as u16)
+    })?;
+    words.iter().enumerate().find_map(|(i, &w)| {
+        if rt(w) != 4 || !is_zero_imm(w, selector) {
+            return None;
+        }
+        let request = func_start_before(words, i, 6)?;
+        let target = words[i..]
+            .iter()
+            .take(4)
+            .find_map(|&a| jal_target_vram(a, base))?;
+        let sender = bank_index(base, target)?;
+        let end = func_end(words, sender, 48)?;
+        returns_reply(&words[sender..end], 4, 8, None).then_some(base + request as u32 * 4)
+    })
+}
+
+fn message_probe_requires_4k(words: &[u32], base: u32, probes: &BTreeSet<u32>) -> bool {
+    let mut checks_one = false;
+    for (i, &word) in words.iter().enumerate() {
+        if !probes.contains(&word) {
+            continue;
+        }
+        let Some(sender) = queued_probe(words, base, i).or_else(|| table_probe(words, base, i))
+        else {
+            continue;
+        };
+        let targets = caller_jal_words(sender);
+        for (j, &w) in words.iter().enumerate() {
+            if !targets.contains(&w) {
+                continue;
+            }
+            for (k, pair) in words[j..].windows(2).enumerate().skip(2).take(12) {
+                let (value, branch) = (pair[0], pair[1]);
+                // Stay within a chain of immediate comparisons on the original v0.
+                if value == 0 || matches!(op(value), 4 | 5 | 0x14 | 0x15) {
+                    continue;
+                }
+                if !is_zero_imm(value, value as u16) || matches!(rt(value), 0 | 2) {
+                    break;
+                }
+                if !matches!(op(branch), 4 | 5 | 0x14 | 0x15)
+                    || rs(branch) != 2
+                    || rt(branch) != rt(value)
+                {
+                    continue;
+                }
+                let dest = (j + k + 2).checked_add_signed(imm(branch) as isize);
+                let traps = dest.is_some_and(|t| words.get(t..t + 2) == Some(&[0x1000_ffff, 0]));
+                let equal = matches!(op(branch), 4 | 0x14);
+                // A type-2 equality edge into a self-loop rejects 16K.
+                // Other type-2 checks or a rejected type 1 are ambiguous.
+                match (value as u16, equal, traps) {
+                    (2, true, true) => {}
+                    (2, _, _) | (1, true, true) => return false,
+                    (1, _, _) => checks_one = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    checks_one
+}
+
 fn classify_16k_capable_eeprom(
     words: &[u32],
     va_start: u32,
@@ -907,6 +1064,7 @@ fn classify_16k_capable_eeprom(
             provenance: SaveChipInferenceProvenance::Eeprom16kCallerBounds,
         }
     } else if cmp_1
+        || message_probe_requires_4k(words, va_start, &probe_jals)
         || (saw_whole_4k_transfer && !saw_unbounded_512_transfer)
         || ((saw_512 || saw_proven_4k_transfer) && !saw_unbounded_transfer)
     {
@@ -1383,6 +1541,143 @@ mod tests {
         assert_eq!(
             result.provenance,
             SaveChipInferenceProvenance::Eeprom4kCallerBounds
+        );
+    }
+
+    fn message_probe_bank() -> (Vec<u32>, u32) {
+        let mut words = vec![NOP; 8];
+        let status = VA_START + words.len() as u32 * 4;
+        words.extend(synthetic_eep_status(VA_START));
+        let probe = VA_START + words.len() as u32 * 4;
+        words.extend(synthetic_probe_16k(VA_START, status, VA_START));
+        (words, probe)
+    }
+
+    #[test]
+    fn queued_probe_matches_request_tag_and_reply_slot() {
+        let (mut words, probe) = message_probe_bank();
+        let send = jal(VA_START);
+        let reply = VA_START + (words.len() as u32 + 9) * 4;
+        words.extend([
+            addiu(29, 29, -32),
+            i_type(0x21, 17, 8, 0),
+            addiu(9, 0, 77),
+            beq(8, 9, 1),
+            NOP,
+            jal(probe),
+            NOP,
+            (2 << 26) | ((reply >> 2) & 0x03ff_ffff),
+            NOP,
+            lw(4, 4, 17),
+            send,
+            sw(2, 12, 17),
+            JR_RA,
+            addiu(29, 29, 32),
+        ]);
+        let sender = VA_START + words.len() as u32 * 4;
+        let tag = words.len() + 1;
+        words.extend([
+            addiu(29, 29, -64),
+            addiu(16, 0, 77),
+            addiu(5, 29, 24),
+            i_type(0x29, 29, 16, 24),
+            send,
+            NOP,
+            jal(VA_START + 4),
+            NOP,
+            lw(2, 36, 29),
+            JR_RA,
+            addiu(29, 29, 64),
+            jal(sender),
+            NOP,
+            addiu(3, 0, 1),
+            bne(2, 3, 3),
+            NOP,
+        ]);
+        let infer = |w: &[u32]| infer_cartridge_save_chip(w, VA_START, &[]).provenance;
+        assert_eq!(
+            infer(&words),
+            SaveChipInferenceProvenance::Eeprom4kCallerBounds
+        );
+        words[tag] = addiu(16, 0, 78);
+        assert_eq!(
+            infer(&words),
+            SaveChipInferenceProvenance::Eeprom16kSdkDefault
+        );
+        words[tag] = addiu(16, 0, 77);
+        words[tag + 7] = lw(2, 40, 29);
+        assert_eq!(
+            infer(&words),
+            SaveChipInferenceProvenance::Eeprom16kSdkDefault
+        );
+    }
+
+    #[test]
+    fn table_probe_rejects_type_two_only_when_branch_traps() {
+        let (mut words, probe) = message_probe_bank();
+        let handler = VA_START + words.len() as u32 * 4;
+        words.extend([
+            addiu(29, 29, -24),
+            jal(probe),
+            NOP,
+            lw(31, 16, 29),
+            JR_RA,
+            addiu(29, 29, 24),
+        ]);
+        let table = VA_START + words.len() as u32 * 4;
+        words.extend([0, handler, handler + 24, handler + 48, 0, 0, table, 7 << 24]);
+        let dispatch = VA_START + words.len() as u32 * 4;
+        words.extend([
+            addiu(29, 29, -64),
+            i_type(0x29, 29, 4, 32),
+            addiu(5, 29, 32),
+            jal(VA_START),
+            NOP,
+            jal(VA_START + 4),
+            NOP,
+            lw(2, 40, 29),
+            JR_RA,
+            addiu(29, 29, 64),
+        ]);
+        let request = VA_START + words.len() as u32 * 4;
+        words.extend([
+            addiu(29, 29, -24),
+            addiu(4, 0, 0x701),
+            addu(5, 0, 0),
+            jal(dispatch),
+            NOP,
+            lw(31, 16, 29),
+            JR_RA,
+            addiu(29, 29, 24),
+            jal(request),
+            NOP,
+            addiu(3, 0, 2),
+            beq(2, 3, 4),
+            NOP,
+            addiu(3, 0, 1),
+            beq(2, 3, 3),
+            NOP,
+            beq(0, 0, -1),
+            NOP,
+            JR_RA,
+            NOP,
+        ]);
+        let infer = |w: &[u32]| infer_cartridge_save_chip(w, VA_START, &[]).provenance;
+        assert_eq!(
+            infer(&words),
+            SaveChipInferenceProvenance::Eeprom4kCallerBounds
+        );
+        let trap = words.len() - 4;
+        words[trap - 3] = addiu(2, 0, 1);
+        assert_eq!(
+            infer(&words),
+            SaveChipInferenceProvenance::Eeprom16kSdkDefault
+        );
+        words[trap - 3] = addiu(3, 0, 1);
+        words[trap] = NOP;
+        assert_eq!(
+            infer(&words),
+            SaveChipInferenceProvenance::Eeprom16kSdkDefault
         );
     }
 
