@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
+import os
 from pathlib import Path
 import plistlib
 import subprocess
@@ -17,6 +20,52 @@ SPEC = importlib.util.spec_from_file_location("package_desktop_app", SCRIPT_PATH
 assert SPEC is not None and SPEC.loader is not None
 MOD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MOD)
+
+
+class EmbeddedFontScanTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+        fonts = (cargo_home / "registry/src").glob("*/epaint_default_fonts-0.36.1/fonts/Hack-Regular.ttf")
+        for path in fonts:
+            font = path.read_bytes()
+            if hashlib.sha256(font).hexdigest() == "15f55cc0c85a2988d2b4b3a8cdb5d77fdfbaf319e1bb5309d725db9818fb7125":
+                cls.font = font
+                cls.collision = font[167_286:167_290]
+                return
+        raise RuntimeError("Expected pinned Hack-Regular.ttf in Cargo registry. Fetch locked dependencies first.")
+
+    def scan(self, payload: bytes, name: str = "examplecanarytitle") -> tuple[bool, int]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "fn64.app"
+            bundle.mkdir()
+            (bundle / "fn64").write_bytes(b"prefix\0" + payload + b"\0suffix")
+            denylist = root / "denylist.json"
+            denylist.write_text(json.dumps({
+                "schema": "fn64.title-denylist.v1",
+                "names": [name],
+                "cart_ids": [self.collision.decode("ascii")],
+            }), encoding="utf-8")
+            return MOD.scan_bundle_for_title_denylist(bundle, denylist_path=denylist)
+
+    def test_exact_font(self) -> None:
+        self.assertEqual(self.scan(self.font), (True, 0))
+
+    def test_changed_font(self) -> None:
+        for index in (0, -1):
+            changed = bytearray(self.font)
+            changed[index] ^= 1
+            self.assertEqual(self.scan(changed), (True, 1))
+
+    def test_matches_outside_glyph(self) -> None:
+        self.assertEqual(self.scan(self.collision + b"\0" + self.font + b"\0" + self.collision), (True, 2))
+        self.assertEqual(self.scan(self.font + b"\0Example Canary Title"), (True, 1))
+
+    def test_other_match_in_same_printable_run(self) -> None:
+        lint = MOD._load_clean_room_names_module()
+        name = lint.normalize(self.font[167_290:167_302].decode("ascii"))
+        self.assertEqual(self.scan(self.font, name), (True, 1))
 
 
 class PackageDesktopAppTests(unittest.TestCase):

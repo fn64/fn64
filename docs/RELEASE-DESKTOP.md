@@ -92,6 +92,21 @@ What this does:
 
 Pass `--force` to replace existing artifacts in `--output-dir`, or `--version <X.Y.Z>` to override the workspace version from [`Cargo.toml`](../Cargo.toml). There is no upload or publish step in this script.
 
+### Embedded source and font checks
+
+WGSL comments ship in the executable. After editing comments in the combined
+fragment shader, compare the non-comment source and refresh the exact byte
+count and both hashes in `shader_manifest.rs` using the ignored
+`triangle_pipeline_fragment_fixture_freeze_prints_digests` test. The freeze
+continues to cover every byte submitted to the GPU.
+
+The bundle scan discounts one four-byte ID match at offset 167286 in the
+`glyf` table of `epaint_default_fonts` 0.36.1's `Hack-Regular.ttf` only when
+all 309408 bytes match the SHA-256 pinned in the packager. A changed or
+truncated font receives no exemption. Every other match still counts,
+including any title in the same printable run. The packaging tests use the
+locked font from the local Cargo registry.
+
 ### Signed and Notarized Release Build (Deferred Until Company Developer ID Is Active)
 
 Once the company Apple Developer ID Application certificate and `notarytool` keychain profile are configured on the release machine:

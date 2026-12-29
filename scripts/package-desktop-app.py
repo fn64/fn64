@@ -20,6 +20,7 @@ Signing modes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -47,6 +48,10 @@ BUNDLE_ID = "app.fn64.desktop"
 PER_GAME_BUNDLE_PREFIX = "org.fn64.game."
 TEAM_ID_RE = re.compile(r"^[A-Z0-9]{10}$")
 PRINTABLE_ASCII_RUN_RE = re.compile(rb"[ -~]{4,}")
+# epaint_default_fonts 0.36.1, Hack-Regular.ttf, glyf table.
+HACK_FONT_SIZE = 309_408
+HACK_FONT_SHA256 = "15f55cc0c85a2988d2b4b3a8cdb5d77fdfbaf319e1bb5309d725db9818fb7125"
+HACK_GLYPH_OFFSET = 167_286
 
 
 def read_workspace_version(cargo_toml: Path = REPO_ROOT / "Cargo.toml") -> str:
@@ -195,6 +200,14 @@ def _load_clean_room_names_module():
     return module
 
 
+def _is_pinned_glyph(blob: bytes, offset: int) -> bool:
+    start = offset - HACK_GLYPH_OFFSET
+    end = start + HACK_FONT_SIZE
+    if start < 0 or end > len(blob):
+        return False
+    return hashlib.sha256(memoryview(blob)[start:end]).hexdigest() == HACK_FONT_SHA256
+
+
 def scan_bundle_for_title_denylist(
     bundle: Path,
     *,
@@ -221,9 +234,16 @@ def scan_bundle_for_title_denylist(
             if entry.is_symlink() or not entry.is_file():
                 continue
             blob = entry.read_bytes()
-            for run in PRINTABLE_ASCII_RUN_RE.findall(blob):
-                text = run.decode("ascii", errors="ignore")
-                total_matches += denylist.count(text)
+            for run in PRINTABLE_ASCII_RUN_RE.finditer(blob):
+                text = run.group().decode("ascii")
+                matches = denylist.count(text)
+                # Only the initial four-byte ID collides. Keep every other
+                # match, including titles in the same printable run.
+                if matches and denylist.ids is not None:
+                    first_id = denylist.ids.match(text)
+                    if first_id and first_id.end() == 4 and _is_pinned_glyph(blob, run.start()):
+                        matches -= 1
+                total_matches += matches
     return (True, total_matches)
 
 
