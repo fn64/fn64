@@ -1281,6 +1281,12 @@ impl Gamepads {
         (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY))
     }
 
+    pub fn has_analog_stick(&self) -> bool {
+        self.p1_pad().is_some_and(|pad| {
+            pad.axis_code(Axis::LeftStickX).is_some() && pad.axis_code(Axis::LeftStickY).is_some()
+        })
+    }
+
     /// Resolve P1 (`port = 0`) against `config`.
     pub fn resolve(&self, config: &InputConfig) -> (u16, i8, i8) {
         self.resolve_port(0, config)

@@ -57,7 +57,7 @@ enum View {
     Game,
 }
 
-/// Host-neutral state for the Obsidian Cinema home view, FTUE, Join Modal,
+/// Host-neutral state for the home view, FTUE, Join Modal,
 /// `Tab` docked drawer, and Floating `F1` Quick Drawer.
 pub struct CouchUi {
     profile: Option<super::profile_picker::ProfilePickerState>,
@@ -84,7 +84,7 @@ pub struct CouchUi {
     last_host_glyph_set: Option<InputGlyphSet>,
     /// `Tab` docked side drawer (for side-by-side online room chat).
     drawer_open: bool,
-    /// `F1` floating smoked-obsidian Quick Drawer (coexists cleanly with `Tab`).
+    /// `F1` floating Quick Drawer (coexists cleanly with `Tab`).
     quick_drawer_open: bool,
     /// Last painted bounds in logical points for pointer hit-testing.
     last_docked_rect: Option<Rect>,
@@ -267,7 +267,7 @@ impl CouchUi {
         self.drawer_open
     }
 
-    /// Whether the floating smoked-obsidian `F1` Quick Drawer is currently open.
+    /// Whether the floating `F1` Quick Drawer is currently open.
     pub fn quick_drawer_open(&self) -> bool {
         self.quick_drawer_open
     }
@@ -731,7 +731,7 @@ impl CouchUi {
             return true;
         }
 
-        // 3. 3-Step FTUE onboarding screen (never leaks to Home tabs behind it).
+        // 3. FTUE onboarding screen (never leaks to Home tabs behind it).
         if self.view == View::Home && self.ftue_active {
             match event {
                 GamepadNavEvent::Up | GamepadNavEvent::Left | GamepadNavEvent::PrevTab => {
@@ -1172,6 +1172,7 @@ impl CouchUi {
             snapshot.games,
             &self.home.search_query,
             self.home.recent_only,
+            self.home.favorites_only,
         );
         resolve_selection(snapshot.games, &visible, &mut self.home);
 
@@ -1216,7 +1217,27 @@ impl CouchUi {
                     .ftue
                     .as_ref()
                     .filter(|ftue| ftue.visible)
-                    .is_some_and(|ftue| super::ftue::draw(ui, ftue, ftue_view, commands));
+                    .is_some_and(|ftue| {
+                        super::ftue::draw_with_games(
+                            ui,
+                            ftue,
+                            snapshot.games,
+                            hovering,
+                            ftue_view,
+                            commands,
+                        )
+                    });
+                if drew_ftue {
+                    if let Some(error) = snapshot.error.or(notice.as_deref()) {
+                        ui.painter().text(
+                            screen_rect.center_bottom() - egui::vec2(0., 16.),
+                            egui::Align2::CENTER_BOTTOM,
+                            error,
+                            super::theme::ui_medium(13.),
+                            super::theme::ALERT,
+                        );
+                    }
+                }
                 if !drew_ftue {
                     ptt = draw_home(
                         ui,
@@ -1350,6 +1371,7 @@ impl CouchUi {
             snapshot.games,
             &self.home.search_query,
             self.home.recent_only,
+            self.home.favorites_only,
         );
         resolve_selection(snapshot.games, &post_visible, &mut self.home);
         self.visible_games = post_visible
@@ -1809,6 +1831,8 @@ mod dual_input_nav_tests {
         //    Back / Skip emits SkipFtue without switching Home tabs behind it.
         let mut ftue_snap = sample_home(InputGlyphSet::ClassicSixButton);
         ftue_snap.ftue = Some(FtueState {
+            auto_fetch_art: true,
+            has_analog_stick: false,
             visible: true,
             completed: false,
             indexed_game_count: 0,

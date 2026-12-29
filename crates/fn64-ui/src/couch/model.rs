@@ -596,9 +596,11 @@ pub struct LivePadPreview<'a> {
     pub buttons_mask: u16,
 }
 
-/// Immutable host state for the 3-step First-Time User Experience screen.
+/// Immutable host state for the First-Time User Experience screen.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FtueState<'a> {
+    pub auto_fetch_art: bool,
+    pub has_analog_stick: bool,
     pub visible: bool,
     pub completed: bool,
     pub indexed_game_count: usize,
@@ -815,7 +817,7 @@ pub struct CouchHomeSnapshot<'a> {
     pub games: &'a [CouchGame<'a>],
     /// Most recently played available game id driving the Continue Playing hero.
     pub continue_game_id: Option<&'a str>,
-    /// 3-step First-Time User Experience state, when onboarding is active.
+    /// First-Time User Experience state, when onboarding is active.
     pub ftue: Option<FtueState<'a>>,
     /// Whether the Frictionless Join Room modal is currently open.
     pub join_modal_open: bool,
@@ -1482,6 +1484,12 @@ pub enum CouchCommand {
     /// host decides what it is.
     PathDropped(PathBuf),
     Play {
+        id: String,
+    },
+    ColdBoot {
+        id: String,
+    },
+    ManageSaves {
         id: String,
     },
     /// Start this shelf game immediately on the dynamic engine (`--no-build-first`)

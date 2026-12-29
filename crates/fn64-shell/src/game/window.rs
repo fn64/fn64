@@ -476,6 +476,9 @@ pub(super) struct WindowApp {
     staged_visualizer_state: Option<ControllerVisualizerState>,
     save_chip: String,
     save_states: SaveStateBoard,
+    pub(super) manage_saves: bool,
+    input_seen: bool,
+    overwrite: OverwriteConfirmation,
     /// The slot F5, F9 and the drawer act on.
     state_slot: StateSlot,
     hud_line: Option<String>,
@@ -721,6 +724,9 @@ impl WindowApp {
             staged_visualizer_state: None,
             save_chip: ready.save_chip,
             save_states: ready.save_states,
+            manage_saves: false,
+            input_seen: false,
+            overwrite: OverwriteConfirmation::default(),
             state_slot: StateSlot::default(),
             hud_line: None,
             started: false,
@@ -2054,12 +2060,36 @@ impl WindowApp {
         self.presenter.as_mut()?.capture_thumbnail()
     }
 
+    fn note_input(&mut self) {
+        if !self.input_seen {
+            self.input_seen = true;
+            self.send(EmuCommand::UserInput);
+        }
+    }
+
     fn dispatch_save_state(&mut self, slot: StateSlot) {
+        let board = self.save_states.snapshot();
+        let occupied = board.slots[slot.index()]
+            .as_ref()
+            .map(|entry| entry.saved_at);
+        if board.pending_slot.is_some() || !self.overwrite.allow(slot, occupied, Instant::now()) {
+            if board.pending_slot.is_none() {
+                self.save_states.post(
+                    format!(
+                        "Slot {} is occupied. Save again within 5 seconds to overwrite.",
+                        slot.label()
+                    ),
+                    false,
+                );
+            }
+            return;
+        }
         let thumbnail = self.capture_save_thumbnail();
         self.send(EmuCommand::SaveState { slot, thumbnail });
     }
 
     fn dispatch_load_state(&mut self, slot: StateSlot) {
+        self.overwrite.0 = None;
         if !self.save_states.try_begin_transition(Some(slot)) {
             return;
         }
@@ -2720,6 +2750,8 @@ impl WindowApp {
             | CouchCommand::ConfirmJoinAfterPreflight { .. }
             | CouchCommand::DismissInvitePreflight
             | CouchCommand::Play { .. }
+            | CouchCommand::ColdBoot { .. }
+            | CouchCommand::ManageSaves { .. }
             | CouchCommand::PlayDynamic { .. }
             | CouchCommand::HostOnline { .. }
             | CouchCommand::HostPublicRoom { .. }
@@ -2892,7 +2924,11 @@ impl WindowApp {
                     }
                 }
                 if docked {
-                    px.set_dock(CouchDock::new(self.room.take()));
+                    let mut dock = CouchDock::new(self.room.take());
+                    if self.manage_saves {
+                        dock.open_saves_tab();
+                    }
+                    px.set_dock(dock);
                 }
                 px.set_latency_policy(
                     self.audio.effective_latency_preset(),
@@ -2918,9 +2954,10 @@ impl WindowApp {
             return;
         }
         match &event {
-            WindowEvent::KeyboardInput {
-                event: key_ev, ..
-            } if key_ev.state == ElementState::Pressed => {
+            WindowEvent::KeyboardInput { event: key_ev, .. }
+                if key_ev.state == ElementState::Pressed =>
+            {
+                self.note_input();
                 self.input_device.on_keyboard_or_pointer();
             }
             WindowEvent::MouseInput {
@@ -2928,6 +2965,7 @@ impl WindowApp {
                 ..
             }
             | WindowEvent::MouseWheel { .. } => {
+                self.note_input();
                 self.input_device.on_keyboard_or_pointer();
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -3499,6 +3537,7 @@ impl WindowApp {
             || raw_sx.abs() > GLYPH_STICK_ACTIVITY_THRESHOLD
             || raw_sy.abs() > GLYPH_STICK_ACTIVITY_THRESHOLD
         {
+            self.note_input();
             self.input_device.on_gamepad_activity(p1_family);
         }
         let poll_now = Instant::now();
@@ -3973,6 +4012,7 @@ impl ApplicationHandler<SessionEvent> for WindowApp {
             {
                 if let Some(session) = &self.session {
                     session.mouse().push_raw_delta(dx, dy);
+                    self.note_input();
                 }
             }
         }
@@ -4892,4 +4932,41 @@ mod dual_input_isolation_tests {
             AutoSaveScreenshotAction::TriggerAutoSave
         );
     }
+}
+
+#[derive(Default)]
+struct OverwriteConfirmation(Option<(StateSlot, std::time::SystemTime, Instant)>);
+
+impl OverwriteConfirmation {
+    fn allow(
+        &mut self,
+        slot: StateSlot,
+        occupied: Option<std::time::SystemTime>,
+        now: Instant,
+    ) -> bool {
+        let previous = self.0.take();
+        let Some(saved) = occupied else { return true };
+        if previous.is_some_and(|(target, revision, at)| {
+            target == slot && revision == saved && now.duration_since(at) < Duration::from_secs(5)
+        }) {
+            return true;
+        }
+        self.0 = Some((slot, saved, now));
+        false
+    }
+}
+
+#[test]
+fn overwrite_requires_two_requests_for_the_same_revision_in_time() {
+    let mut confirm = OverwriteConfirmation::default();
+    let at = Instant::now();
+    let saved = std::time::SystemTime::now();
+    assert!(confirm.allow(StateSlot::One, None, at));
+    assert!(!confirm.allow(StateSlot::One, Some(saved), at));
+    assert!(!confirm.allow(StateSlot::Two, Some(saved), at));
+    assert!(!confirm.allow(StateSlot::Two, Some(saved + Duration::from_secs(1)), at));
+    let later = at + Duration::from_secs(6);
+    assert!(!confirm.allow(StateSlot::Two, Some(saved), later));
+    assert!(confirm.allow(StateSlot::Two, Some(saved), later));
+    assert!(!confirm.allow(StateSlot::Two, Some(saved), later));
 }

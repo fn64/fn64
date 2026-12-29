@@ -443,6 +443,11 @@ impl CouchDock {
                 || self.ui.quick_subview_wants_textures())
     }
 
+    pub fn open_saves_tab(&mut self) {
+        self.ui.set_drawer_open(true);
+        self.ui.select_drawer_tab(DrawerTab::Saves);
+    }
+
     pub fn open_visuals_tab(&mut self) {
         self.ui.set_drawer_open(true);
         self.ui.select_drawer_tab(DrawerTab::VisualsAndMods);
@@ -453,7 +458,7 @@ impl CouchDock {
         !self.suspended && self.ui.drawer_open()
     }
 
-    /// True when the floating smoked-obsidian `F1` Quick Drawer is visible.
+    /// True when the floating `F1` Quick Drawer is visible.
     pub fn quick_visible(&self) -> bool {
         !self.suspended && self.ui.quick_drawer_open()
     }
@@ -1665,8 +1670,7 @@ mod tests {
 
     /// Headless wgpu visual proof rendering real compiled `CouchUi` views
     /// (Home Library, Floating `F1` Quick Drawer, `F1` + `Tab` Coexistence,
-    /// and De-Boxed 4P Online Room) to `1920×1080` PNGs when
-    /// `OBSIDIAN_UI_PROOF_DIR` is set.
+    /// the profile editor, first run and the online room) to PNG files.
     #[test]
     #[ignore = "requires a host graphics adapter"]
     fn render_obsidian_ui_proof_pngs() {
@@ -1715,12 +1719,12 @@ mod tests {
             if let Some(dir) = &out_dir {
                 let path = std::path::Path::new(dir).join(name);
                 fn64_render_reference::png_dump::write_png(&path, width, height, rgba)
-                    .expect("write obsidian proof PNG");
+                    .expect("write desktop proof PNG");
             }
         };
 
         // Synthetic alpine-racing backdrop painted behind the in-game drawer proofs so
-        // the smoked-obsidian `rgba(10,11,15,0.92)` translucency is directly visible.
+        // the drawer’s `rgba(10,11,15,0.92)` translucency is directly visible.
         let mut game_backdrop = vec![0u8; (width * height * 4) as usize];
         for y in 0..height {
             let fy = y as f32 / height as f32;
@@ -1871,28 +1875,92 @@ mod tests {
             CouchPort::default(),
         ];
 
-        // 1. Home Library Hero & Shelf (1920x1080)
         {
+            use fn64_ui::couch::profile_picker::{Accent, BuiltInAvatar, ProfileAvatar, UserProfile};
+            let players = [
+                (
+                    "default",
+                    "Jeremy",
+                    BuiltInAvatar::ControllerPort,
+                    Accent::Gold,
+                ),
+                ("other", "Alex", BuiltInAvatar::Fox, Accent::Cobalt),
+            ]
+            .map(|(id, name, icon, accent)| UserProfile {
+                id: id.into(),
+                name: name.into(),
+                avatar: ProfileAvatar::BuiltIn { icon },
+                accent,
+                created_at_epoch_s: 0,
+            });
             let mut ui = CouchUi::new();
-            let snap = CouchHomeSnapshot {
+            let mut snap = CouchHomeSnapshot {
                 games: &games,
+                profiles: &players,
+                active_player: Some("default"),
                 ports: home_ports,
                 controller: Some("Wireless Controller"),
+                auto_fetch_art: true,
                 ..CouchHomeSnapshot::default()
             };
             let (tex, view) = make_target("proof-home");
-            for _ in 0..3 {
-                let frame = ui.run_home((width, height), 1.0, &snap);
-                let prepared =
-                    ui.prepare_gpu_frame(&device, &queue, format, frame.full_output, (width, height));
-                let mut encoder = device.create_command_encoder(&Default::default());
-                ui.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
-                queue.submit(std::iter::once(encoder.finish()));
-                ui.finish_gpu_frame(prepared);
+            for name in ["01-home-library.png", "04-profile.png", "05-first-run.png"] {
+                if name == "05-first-run.png" {
+                    ui = CouchUi::new();
+                    snap.games = &[];
+                    snap.ftue = Some(fn64_ui::couch::FtueState {
+                        visible: true,
+                        auto_fetch_art: true,
+                        ..Default::default()
+                    });
+                }
+                let mut labels = Vec::new();
+                for i in 0..4 {
+                    let frame = ui.run_home((width, height), 1.0, &snap);
+                    if i == 3 {
+                        for shape in &frame.full_output.shapes {
+                            if let egui::Shape::Text(text) = &shape.shape {
+                                labels.push((
+                                    text.galley.text().to_owned(),
+                                    text.visual_bounding_rect().center(),
+                                ));
+                            }
+                        }
+                    }
+                    let prepared = ui.prepare_gpu_frame(
+                        &device,
+                        &queue,
+                        format,
+                        frame.full_output,
+                        (width, height),
+                    );
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    ui.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
+                    queue.submit(std::iter::once(encoder.finish()));
+                    ui.finish_gpu_frame(prepared);
+                }
+                let rgba = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
+                    .expect("readback home");
+                save_png(name, &rgba);
+                match name {
+                    "01-home-library.png" => {
+                        let pos = labels.iter().find(|(text, _)| text == "Jeremy").unwrap().1;
+                        ui.push_event(egui::Event::PointerMoved(pos));
+                        for pressed in [true, false] {
+                            ui.push_event(egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            });
+                        }
+                    }
+                    "04-profile.png" => {
+                        assert!(labels.iter().any(|(label, _)| label == "Your Profile"))
+                    }
+                    _ => assert!(labels.iter().any(|(label, _)| label == "Add Games Folder…")),
+                }
             }
-            let rgba = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
-                .expect("readback home");
-            save_png("01-home-library.png", &rgba);
         }
 
         // 2. Active 4P Online Room (1920x1080)

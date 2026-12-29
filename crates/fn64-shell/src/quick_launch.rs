@@ -218,6 +218,7 @@ impl QuickLaunchSession {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SnapshotMeta {
+    controller_mask: u8,
     protocol_version: u16,
     rom_sha256: String,
     captured_at_epoch_s: u64,
@@ -231,6 +232,7 @@ const MAX_STATE_BYTES: u64 = 64 << 20;
 
 #[derive(Debug)]
 pub struct QuickLaunchStore {
+    controller_mask: u8,
     directory: PathBuf,
     rom_digest: [u8; 32],
 }
@@ -238,9 +240,15 @@ pub struct QuickLaunchStore {
 impl QuickLaunchStore {
     pub fn new(paths: &ProfilePaths, rom_digest: [u8; 32]) -> Self {
         Self {
+            controller_mask: 1,
             directory: paths.states_dir().join(hex(&rom_digest)),
             rom_digest,
         }
+    }
+
+    fn with_controller_mask(mut self, mask: u8) -> Self {
+        self.controller_mask = mask;
+        self
     }
 
     pub fn state_path(&self) -> PathBuf {
@@ -268,6 +276,7 @@ impl QuickLaunchStore {
             ));
         }
         let meta = SnapshotMeta {
+            controller_mask: self.controller_mask,
             protocol_version: SIMULATION_PROTOCOL_VERSION,
             rom_sha256: hex(&self.rom_digest),
             captured_at_epoch_s: SystemTime::now()
@@ -296,7 +305,8 @@ impl QuickLaunchStore {
 
     fn read(&self) -> io::Result<Vec<u8>> {
         let meta: SnapshotMeta = serde_json::from_slice(&read_bounded(&self.meta_path(), 4096)?)?;
-        if meta.protocol_version != SIMULATION_PROTOCOL_VERSION
+        if meta.controller_mask != self.controller_mask
+            || meta.protocol_version != SIMULATION_PROTOCOL_VERSION
             || meta.rom_sha256 != hex(&self.rom_digest)
         {
             return Err(io::Error::new(
@@ -355,6 +365,9 @@ fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(fn64_runtime_rom)]
+pub use live::{Launch, LiveLaunch};
+
+#[cfg(fn64_runtime_rom)]
 mod live {
     use super::*;
     use fn64_session::save_states::{
@@ -362,6 +375,94 @@ mod live {
         encode_file_with_meta, prepare_extension_restore_from_meta, restore_session_with_extension,
         LoadableState, SaveStateError, SaveStatePolicy, SlotMeta,
     };
+
+    pub enum Launch {
+        Inactive,
+        Pending,
+        Running(LiveLaunch),
+    }
+
+    impl Launch {
+        pub fn new(requested: bool) -> Self {
+            if requested {
+                Self::Pending
+            } else {
+                Self::Inactive
+            }
+        }
+
+        pub fn pending(&self) -> bool {
+            matches!(self, Self::Pending)
+        }
+
+        pub fn warping(&self) -> bool {
+            matches!(self, Self::Running(launch) if launch.warping())
+        }
+
+        pub fn cancel(&mut self) {
+            if let Self::Running(launch) = self {
+                launch.on_user_input();
+            }
+            *self = Self::Inactive;
+        }
+    }
+
+    pub struct LiveLaunch {
+        store: QuickLaunchStore,
+        policy: SaveStatePolicy,
+        session: QuickLaunchSession,
+        operations: usize,
+    }
+
+    impl LiveLaunch {
+        pub fn start(
+            paths: &ProfilePaths,
+            digest: [u8; 32],
+            mask: u8,
+            policy: &SaveStatePolicy,
+        ) -> Self {
+            let store = QuickLaunchStore::new(paths, digest).with_controller_mask(mask);
+            let session = QuickLaunchSession::start(true, false, false, &store, policy);
+            Self {
+                store,
+                policy: policy.clone(),
+                session,
+                operations: 0,
+            }
+        }
+
+        pub fn warping(&self) -> bool {
+            self.session.should_turbo_warp()
+        }
+
+        pub fn on_user_input(&mut self) {
+            self.session.on_user_input();
+        }
+
+        pub fn field(&mut self, mask: u8, displayed: Option<&[u8]>) -> io::Result<()> {
+            if mask != self.store.controller_mask {
+                self.on_user_input();
+            }
+            if !self.warping() {
+                return Ok(());
+            }
+            let events = fn64_abi::copy_controller_operations_since(self.operations);
+            self.operations += events.len();
+            let polled = events.iter().any(|op| {
+                op.device == fn64_runtime::ControllerOperationDevice::StandardController
+                    && op.operation == fn64_runtime::ControllerOperationKind::Read
+            });
+            // Release the ABI borrow before capture settles guest devices.
+            let field = fn64_abi::inspect_pending_vi_fields(|current, _| match current {
+                Some(fn64_abi::PresentedPostViFieldDelivery::Ready { field, .. }) => {
+                    Some(field.share_native_field())
+                }
+                _ => None,
+            });
+            self.session
+                .observe_vi(&self.store, &self.policy, field.as_ref(), polled, displayed)
+        }
+    }
 
     impl QuickLaunchSession {
         /// Probe once, only after the offline guard. A missing file is a normal first boot.
@@ -399,6 +500,17 @@ mod live {
             field: Option<&PresentedPostViField>,
             controller_polled: bool,
         ) -> io::Result<()> {
+            self.observe_vi(store, policy, field, controller_polled, None)
+        }
+
+        fn observe_vi(
+            &mut self,
+            store: &QuickLaunchStore,
+            policy: &SaveStatePolicy,
+            field: Option<&PresentedPostViField>,
+            controller_polled: bool,
+            displayed: Option<&[u8]>,
+        ) -> io::Result<()> {
             if !self.should_turbo_warp() {
                 return Ok(());
             }
@@ -407,7 +519,9 @@ mod live {
                 .map(PresentedPostViField::try_rgba8)
                 .transpose();
             let pixels = match pixels {
-                Ok(pixels) => pixels.unwrap_or_default(),
+                Ok(pixels) => pixels
+                    .or(displayed.filter(|_| controller_polled))
+                    .unwrap_or_default(),
                 Err(error) => {
                     self.on_field(false, 0, controller_polled);
                     return Err(io::Error::other(error));
@@ -664,10 +778,16 @@ mod tests {
         second.write(b"other profile", 100, None).unwrap();
         fs::create_dir_all(&directory).unwrap();
         let protected = [
+            "slot-0.fn64state",
             "slot-1.fn64state",
             "slot-2.fn64state",
             "slot-3.fn64state",
             "slot-4.fn64state",
+            "slot-5.fn64state",
+            "slot-6.fn64state",
+            "slot-7.fn64state",
+            "slot-8.fn64state",
+            "slot-9.fn64state",
             crate::save_states::AUTO_SAVE_FILE_NAME,
             "auto.state",
         ];
@@ -716,6 +836,15 @@ mod tests {
         assert!(!store.state_path().exists());
         assert!(!store.meta_path().exists());
         assert!(!store.png_path().exists());
+    }
+
+    #[test]
+    fn changed_controller_ports_require_a_fresh_boot() {
+        let (_root, paths) = profile();
+        let store = QuickLaunchStore::new(&paths, [4; 32]).with_controller_mask(3);
+        store.write(b"two players", 113, None).unwrap();
+        assert_eq!(store.read().unwrap(), b"two players");
+        assert_rejected(&store.with_controller_mask(1));
     }
 
     #[test]

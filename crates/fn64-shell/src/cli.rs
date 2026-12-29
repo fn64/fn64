@@ -53,6 +53,14 @@ use crate::video_config::{
 };
 use clap::Parser;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum HomeAction {
+    #[default]
+    ColdBoot,
+    QuickLaunch,
+    ManageSaves,
+}
+
 /// Lab-only measurement controls. Ordinary launches always record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum PerfProbe {
@@ -572,6 +580,8 @@ pub struct Cli {
     pub profile_dir: Option<PathBuf>,
     #[arg(long, hide = true, requires = "rom")]
     pub player_id: Option<String>,
+    #[arg(long, hide = true, requires = "rom", default_value = "cold-boot")]
+    pub home_action: HomeAction,
 
     /// Print the fully resolved configuration as TOML and exit. Save the
     /// output as `fn64.toml` to make this run's settings the default.
@@ -1231,6 +1241,7 @@ pub struct Knobs {
     pub trial_start: bool,
     /// The player picked `rom` in the app; see [`Self::is_players_own_game`].
     pub players_game: bool,
+    pub home_action: HomeAction,
     pub settings: bool,
     /// Content-free UI demo instead of a game boot.
     pub demo: bool,
@@ -1326,6 +1337,7 @@ impl PartialEq for Knobs {
             && self.finish_native_build == other.finish_native_build
             && self.trial_start == other.trial_start
             && self.players_game == other.players_game
+            && self.home_action == other.home_action
             && self.settings == other.settings
             && self.demo == other.demo
             && self.print_config == other.print_config
@@ -1685,6 +1697,7 @@ impl Default for Knobs {
             finish_native_build: false,
             trial_start: false,
             players_game: false,
+            home_action: HomeAction::ColdBoot,
             settings: false,
             demo: false,
             print_config: false,
@@ -2365,6 +2378,7 @@ impl Knobs {
             finish_native_build: cli.finish_native_build,
             trial_start: cli.trial_start,
             players_game: cli.players_game,
+            home_action: cli.home_action,
             settings: cli.settings,
             demo: cli.demo,
             print_config: cli.print_config,
@@ -2622,6 +2636,14 @@ impl Knobs {
     /// whose picture is not dumped for a comparison.
     pub fn is_players_own_game(&self) -> bool {
         self.players_game && !self.is_scripted()
+    }
+
+    pub fn quick_launch_allowed(&self) -> bool {
+        self.home_action == HomeAction::QuickLaunch
+            && self.is_players_own_game()
+            && self.is_attended()
+            && self.patch.is_none()
+            && self.mod_profile.is_none()
     }
 
     /// Online, or with input that is recorded or scripted, or with a picture
@@ -3865,6 +3887,44 @@ mod tests {
             RenderBackendKind::Reference,
             "the flag must beat the file"
         );
+    }
+
+    #[test]
+    fn quick_launch_bypasses_recordings_replays_and_rooms() {
+        let allowed = |action: &str, flags: &[&str]| {
+            let args = [
+                "fn64",
+                "--rom",
+                "/a.z64",
+                "--players-game",
+                "--home-action",
+                action,
+            ];
+            Knobs::resolve(Cli::parse_from(args.iter().chain(flags)), None, |_| None)
+                .quick_launch_allowed()
+        };
+        assert!(allowed("quick-launch", &[]));
+        assert!(!allowed("manage-saves", &[]));
+        assert!(!allowed("cold-boot", &[]));
+        for flags in [
+            &["--record-flight=/x"][..],
+            &["--replay-flight=/x"],
+            &["--field-replay=/x", "--field-record=/y"],
+            &["--controller-replay=/x"],
+            &[
+                "--netplay-role=host",
+                "--netplay-bind=127.0.0.1:0",
+                "--netplay-peer=127.0.0.1:9",
+                "--netplay-session=00000000000000000000000000000001",
+                "--netplay-delay=3",
+                "--netplay-capacity=8",
+                "--netplay-host-ports=1",
+                "--netplay-guest-ports=2",
+                "--netplay-handshake-timeout-ms=1000",
+            ],
+        ] {
+            assert!(!allowed("quick-launch", flags), "{flags:?}");
+        }
     }
 
     #[test]

@@ -293,6 +293,47 @@ fn child() {
             trial::play(&knobs, 20);
         }
         "early play" => early_play(&knobs),
+        "quick launch" => {
+            knobs.players_game = true;
+            knobs.home_action = crate::cli::HomeAction::QuickLaunch;
+            knobs.profile_paths().create_saves_dir().unwrap();
+            let session = EmuSession::spawn(Arc::new(|_| {}), move |endpoint| {
+                let ports = endpoint.port_mask();
+                let (mut shell, _abi) = Shell::boot(
+                    &knobs,
+                    false,
+                    endpoint.pad(),
+                    ports.clone(),
+                    endpoint.rumble(),
+                );
+                assert!(shell.quick_launch.pending());
+                ports.store_mask(3);
+                shell.command(
+                    &endpoint,
+                    EmuCommand::Start {
+                        worker_presentation: false,
+                    },
+                );
+                assert!(shell.sync_fast_forward(Instant::now()));
+                assert!(shell.quick_launch.warping());
+                shell.pump(&endpoint);
+                assert!(
+                    shell.quick_launch.warping(),
+                    "the window's port mask must be in effect before boot"
+                );
+                shell.command(&endpoint, EmuCommand::UserInput);
+                assert!(!shell.sync_fast_forward(Instant::now()));
+                assert!(!shell.quick_launch.warping());
+                ExitReport {
+                    exit_code: None,
+                    observed_plan_updated: false,
+                }
+            })
+            .unwrap();
+            if let Err(error) = session.join() {
+                std::panic::resume_unwind(error);
+            }
+        }
         "restore geometry" => {
             use crate::geometry_playback::tests::prime_from;
             use crate::present::field::tests::sample;
@@ -742,6 +783,12 @@ fn instant_replay_stops_before_window_finish_returns() {
 #[test]
 fn loaded_timeline_discards_the_old_field_and_primes_from_scratch() {
     let output = GAME.play("restore geometry");
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn quick_launch_uses_live_ports_and_releases_turbo_on_input() {
+    let output = GAME.play("quick launch");
     assert!(output.status.success(), "{output:?}");
 }
 

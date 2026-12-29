@@ -356,7 +356,12 @@ pub fn cover_art(content_hash: &str, title: &str) -> CoverArt {
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round() as u8 };
-    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+    Color32::from_rgba_premultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
 }
 
 fn bilinear_color(
@@ -372,7 +377,7 @@ fn bilinear_color(
     lerp_color(top, bot, v)
 }
 
-fn paint_gradient_quad(
+pub(super) fn paint_gradient_quad(
     painter: &Painter,
     rect: Rect,
     radius: f32,
@@ -651,6 +656,15 @@ pub(crate) fn paint_cover(painter: &Painter, rect: Rect, art: CoverArt, title: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hero_wash_preserves_transparency_over_the_artwork() {
+        let clear = Color32::TRANSPARENT;
+        let sample = |x| bilinear_color(CANVAS, clear, CANVAS, clear, x, 0.5);
+        assert_eq!(sample(1.), clear);
+        assert_eq!(sample(0.5).a(), 128);
+        assert_eq!(sample(0.), CANVAS);
+    }
 
     #[test]
     fn art_is_deterministic_and_prefers_the_content_hash() {

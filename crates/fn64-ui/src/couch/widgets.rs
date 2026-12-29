@@ -1,4 +1,4 @@
-//! Small painted controls shared by the Obsidian Cinema Couch views.
+//! Small painted controls shared by the Couch views.
 
 use egui::{
     Align2, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
@@ -39,7 +39,7 @@ pub(super) fn tab(ui: &mut Ui, label: &str, selected: bool) -> bool {
     response.clicked()
 }
 
-/// One-of-N choice row styled as a clean obsidian segmented control; returns a
+/// One-of-N choice row styled as a clean segmented control; returns a
 /// newly picked value.
 pub(super) fn segmented<T: Copy + PartialEq>(
     ui: &mut Ui,
@@ -96,29 +96,34 @@ pub(super) fn paint_focus_ring(ui: &Ui, response: &egui::Response) {
     }
 }
 
-/// Primary titanium-ivory CTA button (`FOCUS_RING` fill, `CANVAS` ink).
 pub(super) fn primary_button(ui: &mut Ui, label: &str) -> egui::Response {
+    action_button(ui, label, true)
+}
+
+pub(super) fn secondary_button(ui: &mut Ui, label: &str) -> egui::Response {
+    action_button(ui, label, false)
+}
+
+fn action_button(ui: &mut Ui, label: &str, primary: bool) -> egui::Response {
+    let (fill, stroke, ink) = if primary {
+        (
+            super::profile_picker::Accent::Gold.color(),
+            Stroke::NONE,
+            CANVAS,
+        )
+    } else {
+        (SURFACE_ELEVATED, Stroke::new(1., HAIRLINE_STRONG), TEXT)
+    };
     let response = ui.add(
         egui::Button::new(
             RichText::new(label)
-                .font(ui_semibold(13.5))
-                .color(CANVAS),
+                .font(ui_semibold(if primary { 14.5 } else { 13.5 }))
+                .color(ink),
         )
-        .fill(FOCUS_RING)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(9)),
-    );
-    paint_focus_ring(ui, &response);
-    response
-}
-
-/// Secondary obsidian button (`SURFACE_ELEVATED` fill, crisp hairline rim).
-pub(super) fn secondary_button(ui: &mut Ui, label: &str) -> egui::Response {
-    let response = ui.add(
-        egui::Button::new(RichText::new(label).font(ui_medium(13.5)).color(TEXT))
-            .fill(SURFACE_ELEVATED)
-            .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-            .corner_radius(CornerRadius::same(9)),
+        .min_size(Vec2::new(0., if primary { 40. } else { 34. }))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(24),
     );
     paint_focus_ring(ui, &response);
     response
@@ -228,8 +233,8 @@ pub(super) fn port_status(port: &CouchPort<'_>) -> String {
     };
     let ready = if port.ready { "Ready" } else { "Not ready" };
     match port.ping_ms {
-        Some(ping) => format!("{who} · {ready} · {ping} ms"),
-        None => format!("{who} · {ready}"),
+        Some(ping) => format!("{who} / {ready} / {ping} ms"),
+        None => format!("{who} / {ready}"),
     }
 }
 
@@ -367,7 +372,7 @@ impl StepperDelta {
     }
 }
 
-/// Shared Obsidian Cinema section container card with title and optional
+/// Shared section container card with title and optional
 /// 1-line muted subtitle.
 #[allow(dead_code)]
 pub(super) fn section_card(
@@ -388,7 +393,7 @@ pub(super) fn section_card(
     });
 }
 
-/// Shared Obsidian Cinema one-way toggle row: paints a crisp vector capsule
+/// Shared one-way toggle row: paints a crisp vector capsule
 /// switch and returns `Some(!checked)` when activated while `enabled == true`.
 #[allow(dead_code)]
 pub(super) fn toggle_row(
@@ -476,7 +481,7 @@ pub(super) fn toggle_row(
     toggled
 }
 
-/// Shared Obsidian Cinema compact stepper row (`-` / value / `+`) returning
+/// Shared compact stepper row (`-` / value / `+`) returning
 /// [`StepperDelta`] when a bound-enabled step button is activated.
 #[allow(dead_code)]
 pub(super) fn stepper_row(

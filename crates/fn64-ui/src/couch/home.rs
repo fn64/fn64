@@ -1,4 +1,4 @@
-//! The Obsidian Cinema Home view (Library Hero & Shelf, Multiplayer, Add ROM).
+//! The Home view (Library Hero & Shelf, Multiplayer, Add ROM).
 
 use std::time::Instant;
 
@@ -22,7 +22,7 @@ use super::model::{
 use super::room::draw_lobby;
 use super::theme::{
     display_font, mono_medium, ui_medium, ui_regular, ui_semibold, UiScaleMode, ALERT, BUILDING,
-    CANVAS, FOCUS_RING, HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT,
+    CANVAS, FOCUS_RING, HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE_ELEVATED, TEXT,
     TEXT_MUTED, TEXT_SECONDARY,
 };
 use super::widgets::{
@@ -33,7 +33,7 @@ use super::widgets::{
 
 const TOP_BAR: f32 = 56.0;
 const COUCH_BAR: f32 = 58.0;
-const MARGIN: f32 = 28.0;
+const MARGIN: f32 = 76.0;
 /// Room around the shelf for the selection ring.
 const RING: f32 = 6.0;
 const FOCUS_GLIDE_SECS: f32 = 0.14;
@@ -77,7 +77,7 @@ pub(super) struct HomeState {
     pub inline_join_input: String,
     /// Last `continue_game_id` automatically applied on initial launch (`#1257`).
     applied_continue_id: Option<String>,
-    /// Persistent state for the 3-step FTUE welcome view (`#1272`).
+    /// Persistent state for the welcome view (`#1272`).
     pub ftue: FtueViewState,
     /// Persistent state for the Frictionless Join Room modal.
     pub join_modal: JoinModalState,
@@ -182,14 +182,6 @@ pub(super) fn filtered_indices(
     games: &[CouchGame<'_>],
     query: &str,
     recent_only: bool,
-) -> Vec<usize> {
-    filtered_indices_all(games, query, recent_only, false)
-}
-
-fn filtered_indices_all(
-    games: &[CouchGame<'_>],
-    query: &str,
-    recent_only: bool,
     favorites_only: bool,
 ) -> Vec<usize> {
     games
@@ -276,7 +268,7 @@ pub(super) fn draw_home(
     ui.painter().rect_filled(screen, CornerRadius::ZERO, CANVAS);
 
     // Pre-blurred 64×36 Bayer-dithered ambient cinema wash reacting to focused cover.
-    let visible = filtered_indices_all(
+    let visible = filtered_indices(
         snapshot.games,
         &state.search_query,
         state.recent_only,
@@ -308,26 +300,60 @@ pub(super) fn draw_home(
                 game.title,
                 game.custom_cover,
             );
+            if snapshot.launch.is_none() && snapshot.mod_profile_preview.is_none() {
+                let art = Rect::from_min_max(
+                    egui::pos2(screen.left() + screen.width() * 0.27, screen.top()),
+                    egui::pos2(screen.right(), screen.top() + screen.height() * 0.75),
+                );
+                paint_game_cover(
+                    ui.ctx(),
+                    ui.painter(),
+                    art,
+                    &mut state.cover_cache,
+                    game.id,
+                    game.custom_cover,
+                    game.content_hash,
+                    "",
+                );
+                let clear = Color32::TRANSPARENT;
+                let dark = CANVAS.linear_multiply(0.52);
+                let shade = super::cover::paint_gradient_quad;
+                let lead = Rect::from_min_max(screen.min, art.left_bottom());
+                shade(ui.painter(), lead, 0., clear, CANVAS, clear, CANVAS);
+                shade(ui.painter(), art, 0., CANVAS, clear, CANVAS, clear);
+                shade(ui.painter(), art, 0., dark, clear, dark, clear);
+                shade(ui.painter(), art, 0., dark, dark, clear, clear);
+                let mut fade = art;
+                fade.set_top(art.center().y);
+                shade(ui.painter(), fade, 0., clear, clear, CANVAS, CANVAS);
+            }
         }
     }
 
     let top = Rect::from_min_size(screen.min, Vec2::new(screen.width(), TOP_BAR));
+    let footer = state.tab == HomeTab::Multiplayer;
     let bottom = Rect::from_min_max(
         egui::pos2(
             screen.left(),
-            (screen.bottom() - COUCH_BAR).max(top.bottom()),
+            (screen.bottom() - if footer { COUCH_BAR } else { 0. }).max(top.bottom()),
         ),
         screen.max,
     );
-    let pad_x = MARGIN.min(screen.width() * 0.035);
+    let pad_x = MARGIN.min(screen.width() * 0.045);
     let body = Rect::from_min_max(
         egui::pos2(screen.left(), top.bottom()),
         egui::pos2(screen.right(), bottom.top()),
     )
     .shrink2(Vec2::new(pad_x, 12.0));
 
-    draw_top_bar(&mut child_at(ui, top), top, snapshot, state, scale_mode);
-    hline(ui, screen, top.bottom());
+    draw_top_bar(
+        &mut child_at(ui, top),
+        top,
+        snapshot,
+        state,
+        scale_mode,
+        commands,
+    );
 
     let mut body_ui = child_at(ui, body);
     egui::ScrollArea::vertical()
@@ -371,16 +397,20 @@ pub(super) fn draw_home(
             }
         });
 
-    ui.painter()
-        .rect_filled(bottom, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(6, 7, 10, 235));
-    hline(ui, screen, bottom.top());
-    draw_couch_bar(
-        ui,
-        bottom.shrink2(Vec2::new(pad_x, 8.0)),
-        snapshot,
-        commands,
-    );
-
+    if footer {
+        ui.painter().rect_filled(
+            bottom,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(6, 7, 10, 235),
+        );
+        hline(ui, screen, bottom.top());
+        draw_couch_bar(
+            ui,
+            bottom.shrink2(Vec2::new(pad_x, 8.0)),
+            snapshot,
+            commands,
+        );
+    }
     state.focus.ensure_valid_focus();
     ptt_held
 }
@@ -391,51 +421,124 @@ fn draw_top_bar(
     snapshot: &CouchHomeSnapshot<'_>,
     state: &mut HomeState,
     scale_mode: &mut UiScaleMode,
+    commands: &mut Vec<CouchCommand>,
 ) {
     ui.set_min_size(rect.size());
     ui.horizontal_centered(|ui| {
-        ui.add_space(20.0);
-        let (mark, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+        ui.add_space(MARGIN.min(rect.width() * 0.045));
+        let (mark, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
         paint_app_mark(ui.painter(), mark);
         ui.add_space(2.0);
-        ui.label(RichText::new("fn64").font(display_font(19.0)).color(TEXT));
-        ui.add_space(24.0);
+        ui.label(RichText::new("fn64").font(display_font(24.0)).color(TEXT));
+        ui.add_space(if rect.width() > 900. { 32. } else { 4. });
         // Behind a waiting game there is no tab to see.
         ui.add_enabled_ui(snapshot.launch.is_none(), |ui| {
             for (value, label) in [
                 (HomeTab::Library, "Library"),
                 (HomeTab::Multiplayer, "Multiplayer"),
-                (HomeTab::AddRom, "Add ROM"),
             ] {
                 if tab(ui, label, state.tab == value) {
                     state.tab = value;
                 }
-                ui.add_space(10.0);
+                ui.add_space(4.0);
             }
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(20.0);
-            if snapshot.active_player.is_some() {
-                ui.add_space((rect.width() * 0.35).min(238.) + (rect.width() * 0.045).min(58.));
+        if rect.width() > 860. && state.tab == HomeTab::Library && snapshot.launch.is_none() {
+            let rooms = match snapshot.open_rooms.len() {
+                0 => "Join by Code".to_owned(),
+                1 => "1 Open Room Live".to_owned(),
+                n => format!("{n} Open Rooms Live"),
+            };
+            if snapshot.open_rooms.is_empty() {
+                let join = ui.button(rooms);
+                egui::Popup::from_toggle_button_response(&join)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(250.);
+                        let join_field = ui.add(
+                            egui::TextEdit::singleline(&mut state.inline_join_input)
+                                .layouter(&mut invite_layout)
+                                .hint_text("Room code or invite link")
+                                .margin(egui::Margin::symmetric(10, 6))
+                                .desired_width(220.0)
+                                .char_limit(JOIN_CHAR_LIMIT),
+                        );
+
+                        let trimmed = state.inline_join_input.trim().to_owned();
+                        let submitted = join_field.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && !trimmed.is_empty();
+                        let join_btn = ui
+                            .add_enabled_ui(!trimmed.is_empty(), |ui| secondary_button(ui, "Join"))
+                            .inner;
+
+                        if submitted || (join_btn.clicked() && !trimmed.is_empty()) {
+                            state.join_modal.input = trimmed.clone();
+                            state.join_modal.last_preflight_input.clear();
+                            commands.push(CouchCommand::OpenJoinModal);
+                            commands.push(CouchCommand::RunInvitePreflight { code: trimmed });
+                        }
+
+                        if ui.button("Open Rooms").clicked() {
+                            commands.push(CouchCommand::OpenJoinModal);
+                        }
+                    });
+            } else if tab(ui, &rooms, false) {
+                commands.push(CouchCommand::OpenJoinModal);
             }
-            if rect.width() >= 900.0 {
-                ui.add_space(8.0);
-                let scale_btn = egui::Button::new(
-                    RichText::new(scale_mode.label())
-                        .font(mono_medium(11.0))
-                        .color(TEXT_MUTED),
-                )
-                .fill(SURFACE)
-                .stroke(Stroke::new(1.0, HAIRLINE))
-                .corner_radius(CornerRadius::same(14));
-                let scale = ui.add(scale_btn);
-                paint_focus_ring(ui, &scale);
-                if scale
-                    .on_hover_text("Switch between Desktop (1.0×) and Couch TV (1.5×) scale")
-                    .clicked()
-                {
-                    *scale_mode = scale_mode.toggled();
-                    ui.ctx().request_repaint();
+        }
+        if snapshot.launch.is_some() || snapshot.mod_profile_preview.is_some() {
+            return;
+        }
+        ui.menu_button("Settings", |ui| {
+            ui.set_min_width(226.);
+            ui.spacing_mut().item_spacing.y = 7.;
+            let mut auto = snapshot.auto_fetch_art;
+            if ui
+                .checkbox(&mut auto, "Fetch Box Art Automatically")
+                .changed()
+            {
+                commands.push(CouchCommand::SetAutoFetchArt(auto));
+            }
+            if let Some(mut save) = snapshot.ftue.as_ref().map(|f| f.auto_save_on_exit) {
+                if ui.checkbox(&mut save, "Auto-save on exit").changed() {
+                    commands.push(CouchCommand::SetAutoSaveEnabled(save));
+                }
+            }
+            if ui.button(scale_mode.label()).clicked() {
+                *scale_mode = scale_mode.toggled();
+                ui.ctx().request_repaint();
+            }
+            ui.separator();
+            if ui.button("Open ROM...").clicked() {
+                commands.push(CouchCommand::OpenRomDialog);
+            }
+            automatic_native_switch(ui, snapshot.automatic_native, commands);
+            if let Some(mut play_now) = snapshot.play_while_building {
+                if ui.checkbox(&mut play_now, "Play while building").changed() {
+                    commands.push(CouchCommand::SetPlayWhileBuilding(play_now));
+                    ui.close();
+                }
+            }
+            if snapshot
+                .games
+                .iter()
+                .any(|game| game.available && game.native.can_compile())
+                && ui.button("Compile All Native").clicked()
+            {
+                commands.push(CouchCommand::CompileAllNative);
+                ui.close();
+            }
+            if let Some(center) = &snapshot.build_center {
+                let label = if center.active_count > 0 {
+                    format!("Build Center ({})", center.active_count)
+                } else {
+                    "Build Center".to_owned()
+                };
+                if ui.button(label).clicked() {
+                    state.build_center_open = !state.build_center_open;
+                    state.tab = HomeTab::Library;
+                    ui.close();
                 }
             }
         });
@@ -456,7 +559,7 @@ fn draw_mod_profile_preview(
         );
         ui.label(
             RichText::new(format!(
-                "Receipt {} · Sim policy {} · Isolated offline dynamic runtime",
+                "Receipt {} / Sim policy {} / Isolated offline dynamic runtime",
                 preview.receipt_prefix, preview.sim_policy_prefix
             ))
             .font(mono_medium(11.5))
@@ -618,7 +721,7 @@ fn draw_library(
     hovering_file: bool,
     commands: &mut Vec<CouchCommand>,
 ) {
-    let mut visible = filtered_indices_all(
+    let mut visible = filtered_indices(
         snapshot.games,
         &state.search_query,
         state.recent_only,
@@ -629,17 +732,15 @@ fn draw_library(
         .get(state.selected)
         .map(|&index| &snapshot.games[index]);
 
-    // Short windows shrink the hero and covers so the shelf stays on screen;
-    // cinema desktop viewports (1080p+) scale 6 cards cleanly across the stage.
     let body_height = ui.available_height();
     let width = ui.available_width();
-    let hero_height = (body_height * 0.36).clamp(152.0, 290.0);
-    let max_card_h = (body_height - hero_height - 118.0).clamp(96.0, 380.0);
-    let card_gap = 18.0;
-    let ideal_w = ((width - 2.0 * RING - 5.0 * card_gap) / 6.0).clamp(132.0, 286.0);
-    let card_h = (ideal_w * (4.0 / 3.0)).min(max_card_h);
-    let card_w = (card_h * 0.75).max(96.0);
-    let card = Vec2::new(card_w, card_h);
+    let columns = ((width / 147.).floor() as usize).clamp(2, 6);
+    let card_gap = (width * 0.014).clamp(10., 26.);
+    let card_w = (width - 2. * RING - card_gap * (columns - 1) as f32) / columns as f32;
+    let card = Vec2::new(card_w, card_w * 0.68);
+    let hero_height = (body_height * 0.59)
+        .min(body_height - card.y - 170.)
+        .max(140.);
 
     let mut hero_zone = FocusZone::new(FocusZoneId::HOME_HERO);
     let mut library_zone = FocusZone::new(FocusZoneId::HOME_LIBRARY);
@@ -647,7 +748,7 @@ fn draw_library(
     match selected {
         None => draw_drop_prompt(ui, Vec2::new(width, hero_height), hovering_file, commands),
         Some(game) => {
-            draw_obsidian_hero(
+            draw_hero(
                 ui,
                 snapshot,
                 game,
@@ -663,132 +764,81 @@ fn draw_library(
 
     ui.add_space(10.0);
     let mut filter_changed = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.label(
-            RichText::new("LIBRARY")
-                .font(ui_semibold(13.0))
-                .color(TEXT),
+    ui.horizontal(|ui| {
+        ui.set_height(38.);
+        ui.spacing_mut().item_spacing.x = if width < 750. { 3. } else { 10. };
+        for (label, favorites, recent) in [
+            ("All", false, false),
+            ("Favorites", true, false),
+            ("Recent", false, true),
+        ] {
+            let active = state.recent_only == recent && state.favorites_only == favorites;
+            let response = filter_pill_response(ui, label, active);
+            library_zone.register(response.id);
+            if response.clicked() {
+                state.recent_only = recent;
+                state.favorites_only = favorites;
+                filter_changed = true;
+            }
+        }
+        let search = ui.add(
+            egui::TextEdit::singleline(&mut state.search_query)
+                .hint_text("Filter library…")
+                .margin(egui::Margin::symmetric(11, 7))
+                .desired_width((width * 0.19).clamp(90., 250.))
+                .char_limit(SEARCH_CHAR_LIMIT),
         );
-        if !snapshot.games.is_empty() {
-            let count_label = if state.has_active_filter() {
-                format!("{} of {}", visible.len(), snapshot.games.len())
-            } else {
-                format!("{} titles", snapshot.games.len())
-            };
-            ui.label(
-                RichText::new(count_label)
-                    .font(ui_regular(12.0))
-                    .color(TEXT_MUTED),
+        library_zone.register_text_edit(search.id, true);
+        filter_changed |= search.changed();
+        if state.has_active_filter() {
+            let clear = secondary_button(ui, "Clear");
+            library_zone.register(clear.id);
+            if clear.clicked() {
+                state.clear_filter();
+                filter_changed = true;
+            }
+            if width > 730. {
+                ui.label(
+                    RichText::new(format!("{} of {}", visible.len(), snapshot.games.len()))
+                        .color(TEXT_MUTED),
+                );
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().button_padding.x = 20.;
+            let add_folder = secondary_button(ui, "Add Folder…");
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(
+                    add_folder.rect.left_center() + Vec2::new(12., 0.),
+                    Vec2::splat(14.),
+                ),
+                Icon::Plus,
+                TEXT,
             );
-
-            let all_active = !state.recent_only && !state.favorites_only;
-            let all_resp = filter_pill_response(ui, "All", all_active);
-            library_zone.register(all_resp.id);
-            if all_resp.clicked() && !all_active {
-                state.recent_only = false;
-                state.favorites_only = false;
-                filter_changed = true;
+            library_zone.register(add_folder.id);
+            if add_folder.clicked() {
+                commands.push(CouchCommand::AddLibraryFolder);
             }
-            let recent_resp = filter_pill_response(ui, "Recent", state.recent_only);
-            library_zone.register(recent_resp.id);
-            if recent_resp.clicked() {
-                state.recent_only = !state.recent_only;
-                filter_changed = true;
+            if snapshot.library_indexing && ui.available_width() > 145. {
+                inline_building_pill(ui, "Indexing library…");
             }
-            // Quiet search input pill immediately after Recent so gamepad Tab
-            // steps cleanly into and past Search without trapping focus.
-            let search = ui.add(
-                egui::TextEdit::singleline(&mut state.search_query)
-                    .hint_text("Filter library…")
-                    .margin(egui::Margin::symmetric(10, 4))
-                    .desired_width(148.0)
-                    .char_limit(SEARCH_CHAR_LIMIT),
-            );
-            library_zone.register_text_edit(search.id, true);
-            if search.changed() {
-                filter_changed = true;
-            }
-            let fav_resp = filter_pill_response(ui, "Favorites", state.favorites_only);
-            library_zone.register(fav_resp.id);
-            if fav_resp.clicked() {
-                state.favorites_only = !state.favorites_only;
-                filter_changed = true;
-            }
-            if state.has_active_filter() {
-                let clear = ui.small_button("Clear");
-                library_zone.register(clear.id);
-                if clear.clicked() {
-                    state.clear_filter();
-                    filter_changed = true;
-                }
-            }
-        }
-        let add_folder = ui.small_button("Add Folder...");
-        library_zone.register(add_folder.id);
-        if add_folder.clicked() {
-            commands.push(CouchCommand::AddLibraryFolder);
-        }
-        if snapshot.library_indexing {
-            inline_building_pill(ui, "Indexing library…");
-        }
-        let count = |test: fn(NativeStatus<'_>) -> bool| {
-            snapshot
+            let n = snapshot
                 .games
                 .iter()
-                .filter(|game| game.available && test(game.native))
-                .count()
-        };
-        let building = count(|status| status.in_progress());
-        if building > 0 {
-            let text = if building == 1 {
-                "1 native build to go".to_owned()
-            } else {
-                format!("{building} native builds to go")
-            };
-            inline_building_pill(ui, &text);
-        } else if count(|status| status == NativeStatus::InstantReady) > 1 {
-            let compile_all = ui.small_button("Compile All Native");
-            library_zone.register(compile_all.id);
-            if compile_all.clicked() {
-                commands.push(CouchCommand::CompileAllNative);
+                .filter(|game| game.available && game.native.in_progress())
+                .count();
+            if n > 0 && ui.available_width() > 165. {
+                inline_building_pill(
+                    ui,
+                    &format!("{n} native build{} to go", if n == 1 { "" } else { "s" }),
+                );
             }
-        }
-        ui.menu_button("Settings",|ui|{
-            let mut auto=snapshot.auto_fetch_art;
-            if ui.checkbox(&mut auto,"Fetch Box Art Automatically").changed(){commands.push(CouchCommand::SetAutoFetchArt(auto));}
         });
-        automatic_native_switch(ui, snapshot.automatic_native, commands);
-        if let Some(mut play_now) = snapshot.play_while_building {
-            let label = RichText::new("Play while building")
-                .font(ui_regular(12.0))
-                .color(TEXT_MUTED);
-            if ui
-                .checkbox(&mut play_now, label)
-                .on_hover_text(
-                    "Start immediately on Dynamic on cold launches while native compiles in the background (applies after a restart).",
-                )
-                .changed()
-            {
-                commands.push(CouchCommand::SetPlayWhileBuilding(play_now));
-            }
-        }
-        if let Some(center) = &snapshot.build_center {
-            let label = if center.active_count > 0 {
-                format!("Build Center ({})", center.active_count)
-            } else {
-                "Build Center".to_owned()
-            };
-            let bc_resp = filter_pill_response(ui, &label, state.build_center_open);
-            library_zone.register(bc_resp.id);
-            if bc_resp.clicked() {
-                state.build_center_open = !state.build_center_open;
-            }
-        }
     });
-
+    ui.add_space(8.);
     if filter_changed {
-        visible = filtered_indices_all(
+        visible = filtered_indices(
             snapshot.games,
             &state.search_query,
             state.recent_only,
@@ -822,7 +872,7 @@ fn draw_library(
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new(message).color(TEXT_MUTED));
-            let show_all = ui.small_button("Show All");
+            let show_all = secondary_button(ui, "Show All");
             library_zone.register(show_all.id);
             if show_all.clicked() {
                 state.clear_filter();
@@ -836,165 +886,164 @@ fn draw_library(
     let reveal = std::mem::take(&mut state.reveal_selected);
     let mut selected_card_rect: Option<Rect> = None;
 
-    egui::ScrollArea::horizontal()
-        .id_salt("fn64-couch-shelf")
-        .show(ui, |ui| {
+    ui.add_space(RING);
+    for (row, group) in visible.chunks(columns).enumerate() {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = card_gap;
             ui.add_space(RING);
-            ui.horizontal_top(|ui| {
-                ui.add_space(RING);
-                for (vis_index, &raw_index) in visible.iter().enumerate() {
-                    let game = &snapshot.games[raw_index];
-                    ui.vertical(|ui| {
-                        ui.set_width(card.x);
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        // Clickable but not focusable: the shelf has its own
-                        // gamepad cursor, the titanium-ivory focus ring.
-                        let (rect, response) = ui.allocate_exact_size(card, Sense::CLICK);
-                        library_zone.register(response.id);
-                        // Paint cover without redundant uppercase imprint so
-                        // every card shows a single clean title below the art.
-                        if game.custom_cover.is_some() {
-                            paint_game_cover(
-                                ui.ctx(),
-                                ui.painter(),
-                                rect,
-                                &mut state.cover_cache,
-                                game.id,
-                                game.custom_cover,
-                                game.content_hash,
-                                "",
-                            );
-                        } else {
-                            paint_cover(
-                                ui.painter(),
-                                rect,
-                                cover_art(game.content_hash, game.title),
-                                "",
-                            );
-                        }
-                        if let Some(region) = infer_region_pill(game) {
-                            paint_region_pill(ui.painter(), rect, region);
-                        }
-                        // Calm 3 px amber hairline along the bottom edge of compiling covers.
-                        if game.native.in_progress() {
-                            let bar = Rect::from_min_max(
-                                egui::pos2(rect.left() + 2.0, rect.bottom() - 4.0),
-                                egui::pos2(rect.right() - 2.0, rect.bottom() - 1.0),
-                            );
-                            ui.painter().rect_filled(bar, CornerRadius::same(2), RAISED);
-                            let prog = Rect::from_min_size(
-                                bar.min,
-                                Vec2::new(bar.width() * 0.62, bar.height()),
-                            );
-                            ui.painter().rect_filled(prog, CornerRadius::same(2), BUILDING);
-                        }
-
-                        let is_selected = vis_index == state.selected;
-                        if is_selected {
-                            selected_card_rect = Some(rect.expand(3.0));
-                        } else if response.hovered() {
-                            ui.painter().rect_stroke(
-                                rect.expand(2.0),
-                                CornerRadius::same(11),
-                                Stroke::new(1.5, HAIRLINE_STRONG),
-                                StrokeKind::Outside,
-                            );
-                        }
-                        if is_selected && reveal {
-                            ui.scroll_to_rect(rect.expand(8.0), None);
-                        }
-                        if response.clicked() {
-                            state.selected = vis_index;
-                            let id = game.id.to_owned();
-                            state.preferred_id = Some(id.clone());
-                            state.active_id = Some(id);
-                        }
-                        if response.double_clicked() && game.available {
-                            commands.push(CouchCommand::Play {
-                                id: game.id.to_owned(),
-                            });
-                        }
-                        ui.add_space(5.0);
-                        let card_title = if game.favorite {
-                            format!("★ {}", game.title)
-                        } else {
-                            game.title.to_owned()
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(card_title)
-                                    .font(if is_selected {
-                                        ui_semibold(13.5)
-                                    } else {
-                                        ui_medium(13.0)
-                                    })
-                                    .color(if is_selected { TEXT } else { TEXT_SECONDARY }),
-                            )
-                            .truncate(),
+            for (offset, &raw_index) in group.iter().enumerate() {
+                let vis_index = row * columns + offset;
+                let game = &snapshot.games[raw_index];
+                ui.vertical(|ui| {
+                    ui.set_width(card.x);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    // Clickable but not focusable: the shelf has its own
+                    // gamepad cursor, the titanium-ivory focus ring.
+                    let (rect, response) = ui.allocate_exact_size(card, Sense::CLICK);
+                    library_zone.register(response.id);
+                    // Paint cover without redundant uppercase imprint so
+                    // every card shows a single clean title below the art.
+                    if game.custom_cover.is_some() {
+                        paint_game_cover(
+                            ui.ctx(),
+                            ui.painter(),
+                            rect,
+                            &mut state.cover_cache,
+                            game.id,
+                            game.custom_cover,
+                            game.content_hash,
+                            "",
                         );
-                        if !game.available {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                status_dot(ui, BUILDING);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new("Path unavailable")
-                                            .font(ui_regular(11.5))
-                                            .color(TEXT_MUTED),
-                                    )
-                                    .truncate(),
-                                );
-                            });
-                        } else {
-                            if let Some(tag) = game.disambiguator {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(shelf_metadata(tag))
-                                            .font(ui_regular(11.5))
-                                            .color(TEXT_MUTED),
-                                    )
-                                    .truncate(),
-                                );
-                            }
-                            if game.duplicate_count > 0 {
-                                let copies = format!("{} copies", game.duplicate_count + 1);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(copies)
-                                            .font(ui_regular(11.5))
-                                            .color(TEXT_MUTED),
-                                    )
-                                    .truncate(),
-                                );
-                            }
-                            if !matches!(game.native, NativeStatus::Ready) {
-                                native_status(ui, game.native, false);
-                            }
+                    } else {
+                        paint_cover(
+                            ui.painter(),
+                            rect,
+                            cover_art(game.content_hash, game.title),
+                            "",
+                        );
+                    }
+                    if let Some(region) = infer_region_pill(game) {
+                        paint_region_pill(ui.painter(), rect, region);
+                    }
+                    // Calm 3 px amber hairline along the bottom edge of compiling covers.
+                    if game.native.in_progress() {
+                        let bar = Rect::from_min_max(
+                            egui::pos2(rect.left() + 2.0, rect.bottom() - 4.0),
+                            egui::pos2(rect.right() - 2.0, rect.bottom() - 1.0),
+                        );
+                        ui.painter().rect_filled(bar, CornerRadius::same(2), RAISED);
+                        let prog = Rect::from_min_size(
+                            bar.min,
+                            Vec2::new(bar.width() * 0.62, bar.height()),
+                        );
+                        ui.painter().rect_filled(prog, CornerRadius::same(2), BUILDING);
+                    }
+
+                    let is_selected = vis_index == state.selected;
+                    if is_selected {
+                        selected_card_rect = Some(rect.expand(3.0));
+                    } else if response.hovered() {
+                        ui.painter().rect_stroke(
+                            rect.expand(2.0),
+                            CornerRadius::same(11),
+                            Stroke::new(1.5, HAIRLINE_STRONG),
+                            StrokeKind::Outside,
+                        );
+                    }
+                    if is_selected && reveal {
+                        ui.scroll_to_rect(rect.expand(8.0), None);
+                    }
+                    if response.clicked() {
+                        state.selected = vis_index;
+                        let id = game.id.to_owned();
+                        state.preferred_id = Some(id.clone());
+                        state.active_id = Some(id);
+                    }
+                    if response.double_clicked() && game.available {
+                        commands.push(CouchCommand::Play {
+                            id: game.id.to_owned(),
+                        });
+                    }
+                    ui.add_space(5.0);
+                    let card_title = if game.favorite {
+                        format!("★ {}", game.title)
+                    } else {
+                        game.title.to_owned()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(card_title)
+                                .font(if is_selected {
+                                    ui_semibold(13.5)
+                                } else {
+                                    ui_medium(13.0)
+                                })
+                                .color(if is_selected { TEXT } else { TEXT_SECONDARY }),
+                        )
+                        .truncate(),
+                    );
+                    if !game.available {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            status_dot(ui, BUILDING);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("Path unavailable")
+                                        .font(ui_regular(11.5))
+                                        .color(TEXT_MUTED),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    } else {
+                        if let Some(tag) = game.disambiguator {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(shelf_metadata(tag))
+                                        .font(ui_regular(11.5))
+                                        .color(TEXT_MUTED),
+                                )
+                                .truncate(),
+                            );
                         }
-                    });
-                    ui.add_space(card_gap);
-                }
-            });
-            if let Some(target_rect) = selected_card_rect {
-                let animated = state.animate_focus_ring(ui.ctx(), target_rect);
-                ui.painter().rect_stroke(
-                    animated,
-                    CornerRadius::same(12),
-                    Stroke::new(2.0, FOCUS_RING),
-                    StrokeKind::Outside,
-                );
+                        if game.duplicate_count > 0 {
+                            let copies = format!("{} copies", game.duplicate_count + 1);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(copies)
+                                        .font(ui_regular(11.5))
+                                        .color(TEXT_MUTED),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        if !matches!(game.native, NativeStatus::Ready) {
+                            native_status(ui, game.native, false);
+                        }
+                    }
+                });
             }
-            ui.add_space(6.0);
         });
+        ui.add_space(card_gap);
+    }
+    if let Some(target_rect) = selected_card_rect {
+        let animated = state.animate_focus_ring(ui.ctx(), target_rect);
+        ui.painter().rect_stroke(
+            animated,
+            CornerRadius::same(12),
+            Stroke::new(2.0, FOCUS_RING),
+            StrokeKind::Outside,
+        );
+    }
     state.focus.register_zone(library_zone);
 }
 
 fn shelf_metadata(detail: &str) -> String {
     detail
-        .split(" · ")
+        .split(" \u{b7} ")
         .map(save_label)
         .collect::<Vec<_>>()
-        .join(" · ")
+        .join(" / ")
 }
 
 fn infer_region_pill(game: &CouchGame<'_>) -> Option<&'static str> {
@@ -1069,7 +1118,8 @@ fn filter_pill_response(ui: &mut Ui, label: &str, active: bool) -> egui::Respons
         )
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(14)),
+        .min_size(Vec2::new(52., 32.))
+        .corner_radius(CornerRadius::same(16)),
     );
     paint_focus_ring(ui, &response);
     response
@@ -1149,7 +1199,7 @@ fn draw_build_center(
                         .font(ui_regular(12.0))
                         .color(TEXT_MUTED),
                 );
-                ui.label(RichText::new("·").font(ui_regular(12.0)).color(TEXT_MUTED));
+                ui.label(RichText::new("/").font(ui_regular(12.0)).color(TEXT_MUTED));
                 ui.label(
                     RichText::new(center.play_state_label)
                         .font(ui_regular(12.0))
@@ -1187,7 +1237,7 @@ fn draw_build_center(
                     native_status(ui, row.status, false);
                     if let Some(pace) = row.pace_label {
                         ui.label(
-                            RichText::new(format!("{} · {pace}", row.work_label))
+                            RichText::new(format!("{} / {pace}", row.work_label))
                                 .font(ui_regular(12.0))
                                 .color(TEXT_MUTED),
                         );
@@ -1218,7 +1268,7 @@ fn draw_build_center(
                     );
                     ui.label(
                         RichText::new(format!(
-                            "Input: {} · Native: {} · {}",
+                            "Input: {} / Native: {} / {}",
                             row.time_to_input_label,
                             row.native_readiness_label,
                             format_bytes(row.cache_bytes)
@@ -1226,12 +1276,12 @@ fn draw_build_center(
                         .font(mono_medium(11.5))
                         .color(TEXT_MUTED),
                     );
-                    if row.can_retry && ui.small_button("Retry").clicked() {
+                    if row.can_retry && secondary_button(ui, "Retry").clicked() {
                         commands.push(CouchCommand::RetryNativeBuild {
                             id: row.id.to_owned(),
                         });
                     }
-                    if row.can_stop && ui.small_button(STOP_NATIVE).clicked() {
+                    if row.can_stop && secondary_button(ui, STOP_NATIVE).clicked() {
                         commands.push(CouchCommand::StopNative {
                             id: row.id.to_owned(),
                         });
@@ -1281,7 +1331,7 @@ fn draw_drop_prompt(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_obsidian_hero(
+fn draw_hero(
     ui: &mut Ui,
     snapshot: &CouchHomeSnapshot<'_>,
     game: &CouchGame<'_>,
@@ -1291,418 +1341,128 @@ fn draw_obsidian_hero(
     hero_zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
-    let hosting = snapshot.room.is_some_and(|room| room.is_host);
-    let private = state.private;
-    let is_continue = snapshot.continue_game_id == Some(game.id) && game.available;
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let wide = size.x >= 940.0;
-    let right_width = if wide {
-        (size.x * 0.36).clamp(280.0, 460.0)
-    } else {
-        (size.x * 0.32).clamp(180.0, 260.0)
-    };
-    let gap = 24.0;
-    let left_rect = Rect::from_min_max(
-        rect.min,
-        egui::pos2((rect.right() - right_width - gap).max(rect.left() + 260.0), rect.bottom()),
+    let compact = size.y < 220.;
+    let width = (size.x * 0.66).max(458.).min(size.x);
+    let height = if compact { 138. } else { 194. };
+    let pos = rect.left_center() - Vec2::new(0., height * 0.5);
+    let mut content = child_at(ui, Rect::from_min_size(pos, Vec2::new(width, height)));
+    content.spacing_mut().item_spacing.y = if compact { 4. } else { 10. };
+    if hovering_file {
+        content.label(RichText::new("Release to add").color(FOCUS_RING));
+    }
+    let title_size = (size.x * 0.048).clamp(28., if compact { 36. } else { 68. });
+    content.add(
+        egui::Label::new(
+            RichText::new(game.title)
+                .font(display_font(title_size))
+                .color(TEXT),
+        )
+        .truncate(),
     );
-    let right_rect = Rect::from_min_max(
-        egui::pos2(left_rect.right() + gap, rect.top()),
-        rect.max,
-    );
-
-    // Left stage: clean unboxed cinema typography + primary actions.
-    let mut content = child_at(ui, left_rect);
-    content.spacing_mut().item_spacing.y = 6.0;
-    content.add_space((size.y * 0.05).min(12.0));
-
-    // Top metadata line (Continue Playing eyebrow `#1257` or launch route / native status).
-    if is_continue {
-        content.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            status_dot(ui, READY);
+    content.horizontal(|ui| {
+        if let Some(detail) = game.detail {
             ui.label(
-                RichText::new("Continue Playing")
-                    .font(ui_medium(12.5))
+                RichText::new(shelf_metadata(detail))
+                    .font(ui_medium(14.))
                     .color(TEXT_SECONDARY),
             );
-            egui::Frame::new()
-                .fill(SURFACE_ELEVATED)
-                .stroke(Stroke::new(1.0, BUILDING.gamma_multiply(0.5)))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(8, 2))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Auto-Save Ready")
-                            .font(ui_medium(11.0))
-                            .color(BUILDING),
-                    );
-                });
-            if let Some(route_label) = game.launch_route.label() {
-                ui.label(
-                    RichText::new(format!("· {route_label}"))
-                        .font(ui_regular(12.0))
-                        .color(TEXT_MUTED),
-                );
+        }
+        if let Some(route) = game.launch_route.label() {
+            let r = ui.label(
+                RichText::new(route)
+                    .font(ui_medium(13.))
+                    .color(TEXT_SECONDARY),
+            );
+            if let Some(detail) = game.launch_route.detail() {
+                r.on_hover_text(detail);
             }
-        });
-    } else if let Some(route_label) = game.launch_route.label() {
-        let dot_color = match game.launch_route {
-            LaunchRoute::CachedNative => READY,
-            LaunchRoute::FailedPrompt { .. } => ALERT,
-            LaunchRoute::BuildAndWait
-            | LaunchRoute::BuildingAndWait
-            | LaunchRoute::TrialAndWait
-            | LaunchRoute::InRoom => BUILDING,
-            LaunchRoute::Dynamic { .. } | LaunchRoute::Unknown => TEXT_MUTED,
-        };
-        let label_color = match game.launch_route {
-            LaunchRoute::FailedPrompt { .. } => ALERT,
-            _ => TEXT_SECONDARY,
-        };
-        content.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            status_dot(ui, dot_color);
-            let mut resp = ui.add(
+        } else if game.native.label().is_some() {
+            native_status(ui, game.native, true);
+        }
+    });
+    if let LaunchRoute::Dynamic { .. } = game.launch_route {
+        if let Some(reason) = game.launch_route.detail() {
+            content.add(
                 egui::Label::new(
-                    RichText::new(route_label)
-                        .font(ui_medium(12.5))
-                        .color(label_color),
+                    RichText::new(reason)
+                        .font(ui_regular(12.))
+                        .color(TEXT_MUTED),
                 )
                 .truncate(),
             );
-            if let Some(detail) = game.launch_route.detail() {
-                let hover = match game.launch_route.background_note() {
-                    Some(note) => format!("{detail} {note}"),
-                    None => detail.to_owned(),
-                };
-                resp = resp.on_hover_text(hover);
-                let _ = resp;
-            }
-        });
-    } else if game.native.label().is_some() {
-        native_status(&mut content, game.native, true);
+        }
     }
-
-    // Hero title + quiet inline utility pills.
-    let title_size = if size.y >= 240.0 {
-        48.0
-    } else if size.y >= 200.0 {
-        36.0
-    } else {
-        26.0
-    };
-    content.horizontal_wrapped(|ui| {
-        ui.add(
-            egui::Label::new(
-                RichText::new(game.title)
-                    .font(display_font(title_size))
-                    .color(TEXT),
-            )
-            .truncate(),
-        );
-    });
-
-    // Subtitle: game detail + launch route detail.
-    if let Some(detail) = game.detail {
-        content.add(
-            egui::Label::new(
-                RichText::new(shelf_metadata(detail))
-                    .font(ui_regular(13.5))
-                    .color(TEXT_SECONDARY),
-            )
-            .truncate(),
-        );
-    }
-    if let Some(detail) = game.launch_route.detail() {
-        let hover = match game.launch_route.background_note() {
-            Some(note) => format!("{detail} {note}"),
-            None => detail.to_owned(),
-        };
-        content.add(
-            egui::Label::new(
-                RichText::new(hover)
-                    .font(ui_regular(12.0))
-                    .color(TEXT_MUTED),
-            )
-            .truncate(),
-        );
-    }
-
+    let id = || game.id.to_owned();
     if !game.available {
-        content.horizontal(|ui| {
-            status_dot(ui, BUILDING);
-            ui.label(
-                RichText::new("Path unavailable")
-                    .font(ui_semibold(12.5))
-                    .color(TEXT_SECONDARY),
-            );
-        });
-        content.add(
-            egui::Label::new(
-                RichText::new("Reconnect the drive or re-add this ROM to play.")
-                    .font(ui_regular(12.0))
-                    .color(TEXT_MUTED),
-            )
-            .truncate(),
+        content.label(
+            RichText::new("Reconnect the drive or re-add this ROM to play.").color(TEXT_SECONDARY),
         );
-        content.horizontal_wrapped(|ui| {
-            let repair = primary_button(ui, "Locate / Relink ROM...");
-            hero_zone.register(repair.id);
-            if repair.clicked() {
-                commands.push(CouchCommand::RepairMissingRom {
-                    id: game.id.to_owned(),
-                });
-            }
-            ui.add_enabled_ui(false, |ui| {
-                let _ = primary_button(ui, "Play Now");
-                let _ = secondary_button(ui, "Mod Profile...");
-                let host = if hosting {
-                    "Use in Room"
-                } else {
-                    "Host 4P Online"
-                };
-                let _ = secondary_button(ui, host);
-            });
-        });
-    } else {
-        content.add_space(4.0);
-        // Primary action row: Play / Continue Playing, Host 4P Online, inline Smart Join bar.
-        content.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let play_label = if is_continue {
-                "Continue Playing"
-            } else {
-                "Play Now"
-            };
-            let play_resp = primary_button(ui, play_label);
-            hero_zone.register(play_resp.id);
-            if play_resp.clicked() {
-                commands.push(CouchCommand::Play {
-                    id: game.id.to_owned(),
-                });
-            }
-            if game.launch_route.can_play_dynamic_now() {
-                let dynamic = secondary_button(ui, "Play on Dynamic").on_hover_text(
-                    "Play now without waiting for the build. Restart the game to use it once it’s ready.",
-                );
-                hero_zone.register(dynamic.id);
-                if dynamic.clicked() {
-                    commands.push(CouchCommand::PlayDynamic {
-                        id: game.id.to_owned(),
-                    });
-                }
-            }
-            let host = if hosting {
-                "Use in Room"
-            } else {
-                "Host 4P Online"
-            };
-            let host_resp = secondary_button(ui, host);
-            hero_zone.register(host_resp.id);
-            if host_resp.clicked() {
-                commands.push(CouchCommand::HostOnline {
-                    id: game.id.to_owned(),
-                    private,
-                });
-            }
-            if wide {
-                let join_field = ui.add(
-                    egui::TextEdit::singleline(&mut state.inline_join_input)
-                        .layouter(&mut invite_layout)
-                        .hint_text("Room code or invite link")
-                        .margin(egui::Margin::symmetric(10, 6))
-                        .desired_width(220.0)
-                        .char_limit(JOIN_CHAR_LIMIT),
-                );
-                hero_zone.register_text_edit(join_field.id, true);
-                let trimmed = state.inline_join_input.trim().to_owned();
-                let submitted = join_field.lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    && !trimmed.is_empty();
-                let join_btn = ui
-                    .add_enabled_ui(!trimmed.is_empty(), |ui| secondary_button(ui, "Join"))
-                    .inner;
-                hero_zone.register_enabled(join_btn.id, !trimmed.is_empty());
-                if submitted || (join_btn.clicked() && !trimmed.is_empty()) {
-                    state.join_modal.input = trimmed.clone();
-                    state.join_modal.last_preflight_input.clear();
-                    commands.push(CouchCommand::OpenJoinModal);
-                    commands.push(CouchCommand::RunInvitePreflight { code: trimmed });
-                }
-            }
-            let mod_resp = secondary_button(ui, "Mod Profile...").on_hover_text(
-                "Preview your mods and play offline with separate saves.",
-            );
-            hero_zone.register(mod_resp.id);
-            if mod_resp.clicked() {
-                commands.push(CouchCommand::ChooseModProfile {
-                    id: game.id.to_owned(),
-                });
-            }
-        });
+        let repair = primary_button(&mut content, "Locate / Relink ROM...");
+        hero_zone.register(repair.id);
+        if repair.clicked() {
+            commands.push(CouchCommand::RepairMissingRom { id: id() });
+        }
+        return;
+    }
 
-        // Quiet utility row (Open Rooms chip, favorite, opt-in cover hook, native controls).
-        content.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let open_rooms_label = match snapshot.open_rooms.len() {
-                0 => "Open Rooms".to_owned(),
-                1 => "1 Open Room Live".to_owned(),
-                n => format!("{n} Open Rooms Live"),
-            };
-            let open_rooms_btn = ui.add(
-                egui::Button::new(
-                    RichText::new(open_rooms_label)
-                        .font(ui_medium(12.0))
-                        .color(if snapshot.open_rooms.is_empty() {
-                            TEXT_SECONDARY
-                        } else {
-                            READY
-                        }),
-                )
-                .fill(SURFACE_ELEVATED)
-                .stroke(Stroke::new(
-                    1.0,
-                    if snapshot.open_rooms.is_empty() {
-                        HAIRLINE
-                    } else {
-                        READY.gamma_multiply(0.45)
-                    },
-                ))
-                .corner_radius(CornerRadius::same(12)),
-            );
-            paint_focus_ring(ui, &open_rooms_btn);
-            hero_zone.register(open_rooms_btn.id);
-            if open_rooms_btn.clicked() {
-                commands.push(CouchCommand::OpenJoinModal);
-            }
-            let fav_label = if game.favorite {
-                "★ Favorite"
-            } else {
-                "☆ Favorite"
-            };
-            let fav_btn = ui.small_button(fav_label);
-            hero_zone.register(fav_btn.id);
-            if fav_btn.clicked() {
-                commands.push(CouchCommand::ToggleFavorite {
-                    id: game.id.to_owned(),
-                });
-            }
-            let cover_btn = secondary_button(ui, "Change Cover Art…");
-            hero_zone.register(cover_btn.id);
-            if cover_btn.clicked() {
-                commands.push(CouchCommand::ChooseCustomCover {
-                    id: game.id.to_owned(),
-                });
-            }
-            if game.has_custom_cover {
-                let reset_cover = secondary_button(ui, "Reset Cover");
-                hero_zone.register(reset_cover.id);
-                if reset_cover.clicked() {
-                    commands.push(CouchCommand::ClearCustomCover {
-                        id: game.id.to_owned(),
-                    });
+    content.add_space(if compact { 2. } else { 10. });
+    content.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.;
+        ui.spacing_mut().button_padding.x = 22.;
+        let launch = primary_button(ui, "Quick Launch");
+        paint_icon(ui.painter(), Rect::from_center_size(launch.rect.left_center()+Vec2::new(12.,0.),Vec2::splat(16.)),Icon::Play,CANVAS);
+        hero_zone.register(launch.id);
+        if launch.clicked() { commands.push(CouchCommand::Play { id: id() }); }
+        ui.spacing_mut().button_padding.x = 15.;
+        let online = secondary_button(ui, if snapshot.room.is_some_and(|room| room.is_host) { "Use in Room" } else { "Play Online" });
+        hero_zone.register(online.id);
+        if online.clicked() { commands.push(CouchCommand::HostOnline { id: id(), private: state.private }); }
+        ui.spacing_mut().button_padding.x = 10.;
+        let more = secondary_button(ui, "…").on_hover_text("Game actions");
+        hero_zone.register(more.id);
+        egui::Popup::menu(&more).show(|ui| {
+            ui.set_min_width(192.);
+            ui.spacing_mut().item_spacing.y = 4.;
+            let mut action = |ui: &mut Ui, label: &str, command: CouchCommand| {
+                let response = ui.button(label);
+                if response.clicked() {
+                    commands.push(command);
+                    ui.close();
                 }
+                response
+            };
+            action(ui, "Cold Boot", CouchCommand::ColdBoot { id: id() });
+            action(ui, "Change Cover Art…", CouchCommand::ChooseCustomCover { id: id() });
+            ui.add_enabled_ui(game.has_custom_cover, |ui| {
+                action(ui, "Reset Cover", CouchCommand::ClearCustomCover { id: id() });
+            });
+            action(ui, "Manage Saves", CouchCommand::ManageSaves { id: id() });
+            action(ui, if game.favorite { "★ Favorite" } else { "☆ Favorite" }, CouchCommand::ToggleFavorite { id: id() });
+            ui.separator();
+            if game.launch_route.can_play_dynamic_now() {
+                let dynamic = action(ui, "Play on Dynamic", CouchCommand::PlayDynamic { id: id() });
+                if dynamic.hovered() || dynamic.has_focus() {
+                    dynamic.show_tooltip_text("Play now without waiting for the build. Restart the game to use it once it’s ready.");
+                }
+            }
+            let mods = action(ui, "Mod Profile...", CouchCommand::ChooseModProfile { id: id() });
+            if mods.hovered() || mods.has_focus() {
+                mods.show_tooltip_text("Preview your mods and play offline with separate saves.");
             }
             if game.native.can_compile() {
-                let compile = ui.small_button(COMPILE_NATIVE);
-                hero_zone.register(compile.id);
-                if compile.clicked() {
-                    commands.push(CouchCommand::CompileNative {
-                        id: game.id.to_owned(),
-                    });
-                }
+                action(ui, COMPILE_NATIVE, CouchCommand::CompileNative { id: id() });
             }
             if game.native.in_progress() {
-                let stop = ui.small_button(STOP_NATIVE);
-                hero_zone.register(stop.id);
-                if stop.clicked() {
-                    commands.push(CouchCommand::StopNative {
-                        id: game.id.to_owned(),
-                    });
-                }
+                action(ui, STOP_NATIVE, CouchCommand::StopNative { id: id() });
             }
             let other = match game.native {
-                NativeStatus::Ready => {
-                    Some((EngineMode::InstantPlay.label(), EngineMode::InstantPlay))
-                }
+                NativeStatus::Ready => Some((EngineMode::InstantPlay.label(), EngineMode::InstantPlay)),
                 NativeStatus::Declined => Some(("Use Native", EngineMode::LocalNativeAot)),
                 _ => None,
             };
-            if let Some((text, mode)) = other {
-                let engine_btn = ui.small_button(text);
-                hero_zone.register(engine_btn.id);
-                if engine_btn.clicked() {
-                    commands.push(CouchCommand::ChooseEngine {
-                        id: game.id.to_owned(),
-                        mode,
-                    });
-                }
-            }
-            if game.launch_route.label().is_some() && !matches!(game.native, NativeStatus::Ready) {
-                native_status(ui, game.native, true);
-            }
-        });
-    }
-
-    // Right stage: sleek landscape hero cover plate + quiet ROM drop strip.
-    let drop_h = 44.0_f32.min(right_rect.height() * 0.34);
-    let art_rect = Rect::from_min_max(
-        right_rect.min,
-        egui::pos2(right_rect.right(), (right_rect.bottom() - drop_h - 8.0).max(right_rect.top() + 48.0)),
-    );
-    if game.custom_cover.is_some() {
-        paint_game_cover(
-            ui.ctx(),
-            ui.painter(),
-            art_rect,
-            &mut state.cover_cache,
-            game.id,
-            game.custom_cover,
-            game.content_hash,
-            "",
-        );
-    } else {
-        paint_cover(
-            ui.painter(),
-            art_rect,
-            cover_art(game.content_hash, game.title),
-            "",
-        );
-    }
-
-    let strip_rect = Rect::from_min_max(
-        egui::pos2(right_rect.left(), art_rect.bottom() + 8.0),
-        right_rect.max,
-    );
-    drop_zone(ui, strip_rect, hovering_file);
-    let mut strip_ui = child_at(ui, strip_rect.shrink2(Vec2::new(10.0, 4.0)));
-    strip_ui.horizontal_centered(|ui| {
-        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-        paint_icon(
-            ui.painter(),
-            icon_rect,
-            Icon::Plus,
-            if hovering_file { FOCUS_RING } else { TEXT_MUTED },
-        );
-        let prompt = if hovering_file {
-            "Release to add"
-        } else {
-            "Drop ROMs or a folder here"
-        };
-        ui.add(
-            egui::Label::new(
-                RichText::new(prompt)
-                    .font(ui_regular(12.0))
-                    .color(if hovering_file { TEXT } else { TEXT_MUTED }),
-            )
-            .truncate(),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let open_btn = ui.small_button("Open ROM...");
-            hero_zone.register(open_btn.id);
-            if open_btn.clicked() {
-                commands.push(CouchCommand::OpenRomDialog);
+            if let Some((label, mode)) = other {
+                action(ui, label, CouchCommand::ChooseEngine { id: id(), mode });
             }
         });
     });
@@ -1961,7 +1721,7 @@ fn draw_invite_preflight(
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(format!("Invite Preflight · {}", preflight.invite_code))
+                    RichText::new(format!("Invite Preflight / {}", preflight.invite_code))
                         .font(ui_semibold(14.0))
                         .color(TEXT),
                 );
@@ -2165,7 +1925,7 @@ fn draw_couch_bar(
         content.horizontal_centered(|ui| {
             port_badge(ui, index, port);
             if port.occupant == PortOccupant::Empty {
-                if ui.small_button("Invite").clicked() {
+                if secondary_button(ui, "Invite").clicked() {
                     commands.push(CouchCommand::InvitePort {
                         port: index as u8 + 1,
                     });
@@ -2290,7 +2050,7 @@ mod tests {
             CouchGame {
                 id: "starlight",
                 title: "Starlight Harbor",
-                detail: Some("USA · Instant Play"),
+                detail: Some("USA / Instant Play"),
                 disambiguator: None,
                 content_hash: "11",
                 native: NativeStatus::Ready,
@@ -2305,7 +2065,7 @@ mod tests {
             CouchGame {
                 id: "alpenglow",
                 title: "Alpenglow GP",
-                detail: Some("JPN · Cached Native"),
+                detail: Some("JPN / Cached Native"),
                 disambiguator: None,
                 content_hash: "22",
                 native: NativeStatus::Compiling,
@@ -2340,8 +2100,8 @@ mod tests {
         let (out, _) = run_home_ui(&ctx, &snap, &mut state, Vec::new());
 
         assert_eq!(state.active_id.as_deref(), Some("alpenglow"));
-        assert!(find_label(&out, "Continue Playing").is_some());
-        assert!(find_label(&out, "Auto-Save Ready").is_some());
+        assert!(find_label(&out, "Quick Launch").is_some());
+        assert!(find_label(&out, "Play Online").is_some());
         assert!(find_label(&out, "1 Open Room Live").is_some());
         // Singular pluralization fix for 1 active native build!
         assert!(find_label(&out, "1 native build to go").is_some());

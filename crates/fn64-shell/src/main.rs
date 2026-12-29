@@ -1126,6 +1126,8 @@ mod game {
         /// `None` when no slot can belong to this session, as in netplay.
         #[cfg(not(fn64_game_linked))]
         save_states: Option<crate::save_states::SaveStates>,
+        #[cfg(not(fn64_game_linked))]
+        quick_launch: crate::quick_launch::Launch,
         save_state_board: crate::save_states::SaveStateBoard,
         title_settings: Option<crate::title::TitleSettingsState>,
         #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
@@ -3174,6 +3176,8 @@ mod game {
                 save_state_board,
                 #[cfg(not(fn64_game_linked))]
                 save_states,
+                #[cfg(not(fn64_game_linked))]
+                quick_launch: crate::quick_launch::Launch::new(knobs.quick_launch_allowed()),
                 stall_fade: Default::default(),
                 identity,
                 title_settings: Some(title_settings),
@@ -3422,9 +3426,7 @@ mod game {
                 && !self.capture_mode
         }
 
-        fn prepare_field_live_input(&mut self) {
-            let live_mouse = self.live_mouse_input_allowed();
-            self.mouse_latch.set_accepts_live_input(live_mouse);
+        fn sync_live_ports(&mut self) {
             if self.controller_replay.is_none() && self.netplay.is_none() {
                 self.applied_port_mask = sync_pif_ports(
                     self.applied_port_mask,
@@ -3433,6 +3435,12 @@ mod game {
                     fn64_abi::set_controller_port_state,
                 );
             }
+        }
+
+        fn prepare_field_live_input(&mut self) {
+            self.sync_live_ports();
+            let live_mouse = self.live_mouse_input_allowed();
+            self.mouse_latch.set_accepts_live_input(live_mouse);
             if live_mouse {
                 let (dx_q, dy_q) = self.mouse_latch.take_quantized_delta();
                 self.field_mouse_input =
@@ -3545,6 +3553,9 @@ mod game {
                 let mut state = self.pad_latch.load_port(port);
                 if port == 0 {
                     state = merge_pad_and_mouse(state, self.field_mouse_input);
+                }
+                if state != (0, 0, 0) {
+                    self.cancel_quick_launch();
                 }
                 if state != self.last_pushed_pads[port] {
                     self.last_pushed_pads[port] = state;
@@ -5152,10 +5163,8 @@ mod game {
             }
         }
 
-        fn sync_fast_forward(&mut self, now: std::time::Instant) -> bool {
-            self.mouse_latch
-                .set_accepts_live_input(self.live_mouse_input_allowed());
-            let block = if self.netplay.is_some() {
+        fn fast_forward_block(&self) -> FastForwardBlockReason {
+            if self.netplay.is_some() {
                 FastForwardBlockReason::Netplay
             } else if {
                 #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
@@ -5176,9 +5185,25 @@ mod game {
                 FastForwardBlockReason::Diagnostics
             } else {
                 FastForwardBlockReason::Eligible
-            };
+            }
+        }
+
+        fn cancel_quick_launch(&mut self) {
+            #[cfg(not(fn64_game_linked))]
+            self.quick_launch.cancel();
+        }
+
+        fn sync_fast_forward(&mut self, now: std::time::Instant) -> bool {
+            self.mouse_latch
+                .set_accepts_live_input(self.live_mouse_input_allowed());
+            let block = self.fast_forward_block();
+            if block != FastForwardBlockReason::Eligible {
+                self.cancel_quick_launch();
+            }
             self.fast_forward_latch.set_block_reason(block);
             let want = self.fast_forward_latch.is_requested_and_eligible();
+            #[cfg(not(fn64_game_linked))]
+            let want = want || self.quick_launch.warping();
             if want != self.fast_forward_active {
                 self.fast_forward_active = want;
                 self.fast_forward_latch.set_active(want);
@@ -5317,6 +5342,17 @@ mod game {
             }
             #[cfg(not(fn64_game_linked))]
             self.early_play.note_field();
+            #[cfg(not(fn64_game_linked))]
+            if let crate::quick_launch::Launch::Running(launch) = &mut self.quick_launch {
+                let displayed = self.rgba_holds_a_frame.then_some(self.rgba.as_slice());
+                if let Err(error) = launch.field(self.port_mask.load_mask(), displayed) {
+                    eprintln!("[fn64-shell] Quick Launch ended: {error}");
+                    launch.on_user_input();
+                }
+                if !launch.warping() {
+                    self.quick_launch = crate::quick_launch::Launch::Inactive;
+                }
+            }
             self.resume_netplay_clock(std::time::Instant::now());
             let wall_clock = self
                 .emulated_wall_clock
@@ -5833,6 +5869,9 @@ mod game {
         }
 
         fn command(&mut self, endpoint: &Endpoint, command: EmuCommand) -> Flow {
+            if command.cancels_quick_launch() {
+                self.cancel_quick_launch();
+            }
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             if self.recording.is_some() {
                 self.play_command(&command);
@@ -5841,9 +5880,30 @@ mod game {
                 EmuCommand::Start {
                     worker_presentation,
                 } => {
+                    // Start follows the window's first controller sync. At ABI boot
+                    // the port latch still contains only the keyboard default.
+                    #[cfg(not(fn64_game_linked))]
+                    if self.quick_launch.pending()
+                        && self.fast_forward_block() == FastForwardBlockReason::Eligible
+                    {
+                        self.sync_live_ports();
+                        self.quick_launch = crate::quick_launch::Launch::Inactive;
+                        if let Some(states) = &self.save_states {
+                            let launch = states.start_quick_launch(
+                                &self.effective_profile_paths,
+                                self.port_mask.load_mask(),
+                            );
+                            if launch.warping() {
+                                self.quick_launch = crate::quick_launch::Launch::Running(launch);
+                            } else {
+                                self.follow_loaded_timeline();
+                            }
+                        }
+                    }
                     self.started = true;
                     self.worker_presentation = worker_presentation;
                 }
+                EmuCommand::UserInput => {}
                 EmuCommand::Ui(ui) => self.ui = ui,
                 EmuCommand::Video(video) => self.update_video(*video),
                 EmuCommand::InvalidatePresentCache => self.invalidate_present_cache(),
@@ -6081,6 +6141,7 @@ mod game {
                     | EmuCommand::UndoLoad { .. }
                     | EmuCommand::RedoLoad { .. }
                     | EmuCommand::Leave { .. }
+                    | EmuCommand::UserInput
                     | EmuCommand::InvalidatePresentCache => false,
                 },
             );
@@ -6412,6 +6473,7 @@ mod game {
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             checked_pads,
         );
+        app.manage_saves = effective_knobs.home_action == crate::cli::HomeAction::ManageSaves;
         #[cfg(not(fn64_game_linked))]
         if let Some(rom) = effective_knobs.rom.as_ref().filter(|_| {
             effective_knobs.patch.is_none()

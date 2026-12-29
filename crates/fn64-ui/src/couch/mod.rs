@@ -1,5 +1,5 @@
-//! Obsidian Cinema Desktop App UI: Home Library, De-Boxed 4P Online Room,
-//! `Tab` Docked Couch Drawer, and Floating Smoked-Obsidian `F1` Quick Drawer.
+//! Desktop UI with the library, online rooms,
+//! `Tab` Docked Couch Drawer, and floating `F1` Quick Drawer.
 //!
 //! Follows the crate's one-way boundary: the host builds an immutable snapshot,
 //! [`CouchUi`] renders it and returns typed [`CouchCommand`]s. The UI never

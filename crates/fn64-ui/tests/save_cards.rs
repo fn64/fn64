@@ -66,7 +66,7 @@ fn visit_rect_shapes<'a>(shape: &'a egui::Shape, f: &mut impl FnMut(&'a egui::ep
     }
 }
 
-/// True when the painted button at `pos` uses the primary titanium-ivory (`FOCUS_RING`) fill.
+/// True when the painted button at `pos` uses the primary gold fill.
 fn button_is_highlighted(frame: &CouchFrame, pos: Pos2) -> bool {
     let mut best: Option<(f32, egui::Color32)> = None;
     for clipped in &frame.full_output.shapes {
@@ -79,7 +79,7 @@ fn button_is_highlighted(frame: &CouchFrame, pos: Pos2) -> bool {
             }
         });
     }
-    best.is_some_and(|(_, fill)| fill == FOCUS_RING)
+    best.is_some_and(|(_, fill)| fill == fn64_ui::couch::profile_picker::Accent::Gold.color())
 }
 
 /// True when the card enclosing `pos` carries the active titanium-ivory (`FOCUS_RING`) outline.

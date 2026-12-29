@@ -140,6 +140,7 @@ pub(super) struct UiState {
 }
 
 pub(super) enum EmuCommand {
+    UserInput,
     /// The window and presenter exist and the presentation path is warm:
     /// guest/host wall time may begin.
     Start { worker_presentation: bool },
@@ -223,5 +224,42 @@ pub(super) fn video_key(video: &VideoConfig) -> VideoKey {
         anti_aliasing: video.effective_anti_aliasing(),
         frame_rate: video.effective_frame_rate(),
         motion_interpolation: video.effective_motion_interpolation(),
+    }
+}
+
+impl EmuCommand {
+    pub(super) fn cancels_quick_launch(&self) -> bool {
+        matches!(
+            self,
+            Self::UserInput
+                | Self::SaveState { .. }
+                | Self::LoadState { .. }
+                | Self::SaveAuto { .. }
+                | Self::LoadAuto { .. }
+                | Self::UndoLoad { .. }
+                | Self::RedoLoad { .. }
+        )
+    }
+}
+
+#[cfg(all(test, fn64_runtime_rom))]
+#[test]
+fn quick_launch_never_starts_over_an_existing_timeline_or_live_input() {
+    for command in [
+        EmuCommand::UserInput,
+        EmuCommand::LoadState {
+            slot: fn64_ui::couch::StateSlot::One,
+            thumbnail: None,
+        },
+        EmuCommand::LoadAuto { thumbnail: None },
+        EmuCommand::UndoLoad { thumbnail: None },
+        EmuCommand::RedoLoad { thumbnail: None },
+    ] {
+        let mut launch = crate::quick_launch::Launch::new(true);
+        assert!(launch.pending());
+        if command.cancels_quick_launch() {
+            launch.cancel();
+        }
+        assert!(!launch.pending() && !launch.warping());
     }
 }

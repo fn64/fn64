@@ -761,6 +761,19 @@ mod session {
             }
         }
 
+        pub fn start_quick_launch(
+            &self,
+            paths: &crate::profile_paths::ProfilePaths,
+            mask: u8,
+        ) -> crate::quick_launch::LiveLaunch {
+            crate::quick_launch::LiveLaunch::start(
+                paths,
+                self.slots.rom_sha256(),
+                mask,
+                self.slots.policy(),
+            )
+        }
+
         pub fn board(&self) -> SaveStateBoard {
             self.board.clone()
         }

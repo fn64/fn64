@@ -679,40 +679,44 @@ fn editor(
     }
     ui.separator();
     let mut footer = row("profiles.save");
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let name = draft.name.trim();
-        let valid = name.chars().any(|c| !c.is_control() && !c.is_whitespace());
-        let save = ui.add_enabled(
-            valid,
-            egui::Button::new(
-                RichText::new("Save Profile")
-                    .font(ui_semibold(14.))
-                    .color(CANVAS),
-            )
-            .fill(Accent::Gold.color())
-            .corner_radius(22)
-            .min_size(vec2(125., 40.)),
-        );
-        paint_focus_ring(ui, &save);
-        if nav.button(&mut footer, save) {
-            change = Some(Change::Emit(match &draft.id {
-                Some(id) => ProfilePickerAction::UpdateProfile {
-                    id: id.clone(),
-                    name: name.into(),
-                    avatar: draft.avatar,
-                    accent: draft.accent,
-                },
-                None => ProfilePickerAction::CreateProfile {
-                    name: name.into(),
-                    avatar: draft.avatar,
-                    accent: draft.accent,
-                },
-            }));
-        }
-        if nav.button(&mut footer, secondary_button(ui, "Cancel")) {
-            change = Some(Change::Back);
-        }
-    });
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 40.),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            let name = draft.name.trim();
+            let valid = name.chars().any(|c| !c.is_control() && !c.is_whitespace());
+            let save = ui.add_enabled(
+                valid,
+                egui::Button::new(
+                    RichText::new("Save Profile")
+                        .font(ui_semibold(14.))
+                        .color(CANVAS),
+                )
+                .fill(Accent::Gold.color())
+                .corner_radius(22)
+                .min_size(vec2(125., 40.)),
+            );
+            paint_focus_ring(ui, &save);
+            if nav.button(&mut footer, save) {
+                change = Some(Change::Emit(match &draft.id {
+                    Some(id) => ProfilePickerAction::UpdateProfile {
+                        id: id.clone(),
+                        name: name.into(),
+                        avatar: draft.avatar,
+                        accent: draft.accent,
+                    },
+                    None => ProfilePickerAction::CreateProfile {
+                        name: name.into(),
+                        avatar: draft.avatar,
+                        accent: draft.accent,
+                    },
+                }));
+            }
+            if nav.button(&mut footer, secondary_button(ui, "Cancel")) {
+                change = Some(Change::Back);
+            }
+        },
+    );
     nav.graph.register_zone(footer);
     nav.graph.register_zone(close);
     change
@@ -744,7 +748,9 @@ pub fn draw_profile_modal(
     };
     let screen = ui.ctx().content_rect();
     let height = (screen.height() - 72.0).max(90.0);
-    let modal = egui::Modal::new(Id::new("profiles.modal"))
+    let id = Id::new("profiles.modal");
+    let modal = egui::Modal::new(id)
+        .area(egui::Modal::default_area(id).fade_in(false))
         .backdrop_color(Color32::from_black_alpha(185))
         .frame(
             egui::Frame::new()

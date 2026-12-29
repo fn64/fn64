@@ -18,6 +18,26 @@ When no art exists, offline play can supply a nonblank frame as a thumbnail.
 Reset Cover removes the shared override. Local PNG works directly. The
 macOS picker also supports JPEG, WebP and HEIC through the system converter.
 
+## First run and offline play
+
+Check input with the keyboard or a connected gamepad, then select **Add Games
+Folder…** or drop a game. Stick calibration appears for analog controllers.
+Home shows the selected game above the library. Use **Settings** for automatic
+cover lookup, native builds and auto-save.
+
+**Quick Launch** tries to restore the last verified title snapshot for this
+game and player. It checks the simulation protocol, connected controller ports
+and saved progress before applying it. Without a usable snapshot the game
+starts from the beginning, muted and at increased speed for up to 600 fields
+or ten seconds. Sustained controller polling and a visible picture are a
+heuristic for reaching the title. Input ends acceleration immediately.
+
+Use **…** for **Cold Boot** to start from the beginning at normal speed or
+**Manage Saves** to open the Saves drawer. Online matches, input recording,
+playback and loading a save bypass Quick Launch. Its snapshot is separate
+from auto-save and manual slots. Saving to an occupied manual slot requires
+a second save request for the same slot within five seconds.
+
 ## Windows x64 preview
 
 Run [Windows x64 desktop preview](../.github/workflows/release-windows.yml) manually

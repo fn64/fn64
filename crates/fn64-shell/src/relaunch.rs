@@ -187,6 +187,7 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
         out.push(NO_MOD_PROFILE_FLAG.into());
     }
     if let Some(rom) = rom_override {
+        out = without_option(&out, "--home-action");
         out.push(OsString::from("--rom"));
         out.push(rom.as_os_str().to_os_string());
     }
@@ -233,7 +234,13 @@ pub fn with_no_patch_flag(argv: Vec<OsString>) -> Vec<OsString> {
 
 /// Relaunch into a ROM the player picked on the shelf or dropped on a window.
 pub fn start_players_game(rom: &Path) -> io::Error {
-    start_from_home(rom, StartedBy::Player, true, None)
+    start_from_home(
+        rom,
+        StartedBy::Player,
+        true,
+        None,
+        crate::cli::HomeAction::ColdBoot,
+    )
 }
 
 /// Who started a game, and so what its relaunch looks like.
@@ -275,11 +282,17 @@ pub fn start_from_home(
     started_by: StartedBy,
     build_first: bool,
     player: Option<&str>,
+    action: crate::cli::HomeAction,
 ) -> io::Error {
     match std::env::current_exe() {
         Ok(exe) => {
             let current_args = home_args(player);
             let mut argv = build_unpatched_home_argv(&current_args, rom, started_by, build_first);
+            use clap::ValueEnum;
+            argv.extend([
+                "--home-action".into(),
+                action.to_possible_value().unwrap().get_name().into(),
+            ]);
             if argv.is_empty() {
                 argv.push(exe.as_os_str().to_os_string());
             } else {
@@ -537,10 +550,26 @@ mod tests {
     #[test]
     fn an_option_is_removed_in_both_spellings() {
         let args = os(&["--a", "1", "--b=2", "--bc", "--b", "3", "c"]);
-        assert_eq!(
-            without_option(&args, "--b"),
-            os(&["--a", "1", "--bc", "c"])
-        );
+        assert_eq!(without_option(&args, "--b"), os(&["--a", "1", "--bc", "c"]));
+    }
+
+    #[test]
+    fn quick_launch_survives_engine_handoff_but_never_leaks_to_another_game() {
+        let args = os(&[
+            "fn64",
+            "--rom",
+            "/one.z64",
+            "--player-id",
+            "default",
+            "--home-action",
+            "quick-launch",
+        ]);
+        assert_eq!(build_relaunch_argv(&args, None), args);
+        let switched = build_relaunch_argv(&args, Some(Path::new("/two.z64")));
+        assert!(!switched
+            .iter()
+            .any(|a| a == "--home-action" || a == "quick-launch"));
+        assert!(switched.iter().any(|a| a == "--player-id"));
     }
 
     #[test]

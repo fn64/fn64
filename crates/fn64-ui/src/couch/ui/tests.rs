@@ -86,6 +86,13 @@ fn home_frame(ui: &mut CouchUi, snapshot: &CouchHomeSnapshot<'_>) -> CouchFrame 
     frame
 }
 
+fn open_home_menu(ui: &mut CouchUi, snapshot: &CouchHomeSnapshot<'_>, title: &str) -> CouchFrame {
+    egui::Popup::close_all(ui.context());
+    let frame = home_frame(ui, snapshot);
+    click(ui, &frame, title);
+    home_frame(ui, snapshot)
+}
+
 fn game_frame(ui: &mut CouchUi, snapshot: &GameSnapshot<'_>) -> CouchFrame {
     let mut first = ui.run_game(WINDOW, 1.0, snapshot);
     first.full_output.textures_delta.clear();
@@ -127,6 +134,12 @@ fn click(ui: &mut CouchUi, frame: &CouchFrame, text: &str) {
 #[test]
 fn home_invite_hint_fits_the_couch_field() {
     let mut ui = CouchUi::new();
+    ui.run_home((1920, 1080), 1.5, &home())
+        .full_output
+        .textures_delta
+        .clear();
+    let home_bar = ui.run_home((1920, 1080), 1.5, &home());
+    click(&mut ui, &home_bar, "Join by Code");
     ui.run_home((1920, 1080), 1.5, &home())
         .full_output
         .textures_delta
@@ -185,6 +198,58 @@ fn gamepad_dock_pins_actions_below_live_stats_on_every_tab() {
 }
 
 #[test]
+fn profile_picker_opens_from_the_player_chip_and_traps_activation() {
+    use crate::couch::profile_picker::{Accent, ProfileAvatar, UserProfile};
+    let players = [UserProfile {
+        id: "default".into(),
+        name: "Sky".into(),
+        avatar: ProfileAvatar::default(),
+        accent: Accent::Cobalt,
+        created_at_epoch_s: 0,
+    }];
+    let snapshot = CouchHomeSnapshot {
+        profiles: &players,
+        active_player: Some("default"),
+        ..home()
+    };
+    let mut ui = CouchUi::new();
+    let frame = home_frame(&mut ui, &snapshot);
+    click(&mut ui, &frame, "Sky");
+    home_frame(&mut ui, &snapshot);
+    let modal = home_frame(&mut ui, &snapshot);
+    assert!(label(&modal, "Your Profile").is_some());
+    assert!(label(&modal, "Online Room Preview").is_some());
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Activate));
+    let frame = home_frame(&mut ui, &snapshot);
+    assert!(!frame
+        .commands
+        .iter()
+        .any(|c| matches!(c, CouchCommand::Play { .. })));
+}
+
+#[test]
+fn favorites_filter_launches_only_the_visible_game() {
+    let mut games = GAMES;
+    games[1].favorite = true;
+    let snap = CouchHomeSnapshot {
+        games: &games,
+        ..home()
+    };
+    let mut ui = CouchUi::new();
+    let frame = home_frame(&mut ui, &snap);
+    click(&mut ui, &frame, "Favorites");
+    let frame = home_frame(&mut ui, &snap);
+    assert_eq!(ui.selected_game_id(), Some(games[1].id));
+    click(&mut ui, &frame, "Quick Launch");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::Play {
+            id: games[1].id.into()
+        }]
+    );
+}
+
+#[test]
 fn home_renders_brand_shelf_and_couch_bar_and_emits_hero_commands() {
     let mut ui = CouchUi::new();
     let frame = home_frame(&mut ui, &home());
@@ -192,31 +257,62 @@ fn home_renders_brand_shelf_and_couch_bar_and_emits_hero_commands() {
         "fn64",
         "Library",
         "Multiplayer",
-        "Add ROM",
-        "Drop ROMs or a folder here",
+        "Settings",
+        "All",
+        "Favorites",
+        "Recent",
         "Beta Quest",
-        "Player one",
-        "Local · Ready",
-        "P4",
-        "No controller",
+        "Add Folder…",
     ] {
         assert!(label(&frame, text).is_some(), "missing {text:?}");
     }
     for (text, expected) in [
-        ("Play Now", CouchCommand::Play { id: "a".into() }),
+        ("Quick Launch", CouchCommand::Play { id: "a".into() }),
         (
-            "Host 4P Online",
+            "Play Online",
             CouchCommand::HostOnline {
                 id: "a".into(),
                 private: false,
             },
         ),
-        ("Open ROM...", CouchCommand::OpenRomDialog),
-        ("Invite", CouchCommand::InvitePort { port: 2 }),
+        ("Add Folder…", CouchCommand::AddLibraryFolder),
     ] {
         click(&mut ui, &frame, text);
         assert_eq!(home_frame(&mut ui, &home()).commands, [expected]);
     }
+    for (menu, text, expected) in [
+        ("Settings", "Open ROM...", CouchCommand::OpenRomDialog),
+        (
+            "Settings",
+            "Fetch Box Art Automatically",
+            CouchCommand::SetAutoFetchArt(!home().auto_fetch_art),
+        ),
+        ("…", "Cold Boot", CouchCommand::ColdBoot { id: "a".into() }),
+        (
+            "…",
+            "Manage Saves",
+            CouchCommand::ManageSaves { id: "a".into() },
+        ),
+        (
+            "…",
+            "Change Cover Art…",
+            CouchCommand::ChooseCustomCover { id: "a".into() },
+        ),
+    ] {
+        let actions = open_home_menu(&mut ui, &home(), menu);
+        click(&mut ui, &actions, text);
+        assert_eq!(home_frame(&mut ui, &home()).commands, [expected], "{text}");
+    }
+    ui.select_home_tab(HomeTab::Multiplayer);
+    let frame = home_frame(&mut ui, &home());
+    for text in ["Player one", "P4", "Local / Ready"] {
+        assert!(label(&frame, text).is_some(), "{text}");
+    }
+    click(&mut ui, &frame, "Invite");
+    assert_eq!(
+        home_frame(&mut ui, &home()).commands,
+        [CouchCommand::InvitePort { port: 2 }]
+    );
 }
 
 #[test]
@@ -716,14 +812,14 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
         games: &games,
         ..home()
     };
-    let frame = home_frame(&mut ui, &idle);
+    let frame = open_home_menu(&mut ui, &idle, "…");
     assert!(label(&frame, "No Native Build").is_some());
     click(&mut ui, &frame, "Compile Native");
     assert_eq!(
         home_frame(&mut ui, &idle).commands,
         [CouchCommand::CompileNative { id: "a".into() }]
     );
-    let frame = home_frame(&mut ui, &idle);
+    let frame = open_home_menu(&mut ui, &idle, "Settings");
     click(&mut ui, &frame, "Compile All Native");
     assert_eq!(
         home_frame(&mut ui, &idle).commands,
@@ -735,12 +831,12 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
         games: &games,
         ..home()
     };
-    let frame = home_frame(&mut ui, &busy);
+    let frame = open_home_menu(&mut ui, &busy, "…");
     for text in [
         "Building native version…",
         "Waiting to build",
         "2 native builds to go",
-        "Play Now",
+        "Quick Launch",
     ] {
         assert!(label(&frame, text).is_some(), "{text}");
     }
@@ -761,7 +857,7 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
         games: &games,
         ..home()
     };
-    let frame = home_frame(&mut ui, &done);
+    let frame = open_home_menu(&mut ui, &done, "…");
     assert!(label(&frame, "Native Failed: discovery rejected").is_some());
     assert!(label(&frame, "Native Ready").is_none());
     assert!(label(&frame, "Compile Native").is_some(), "retry");
@@ -784,7 +880,7 @@ fn the_shelf_switches_a_native_game_to_instant_play_and_back() {
             games: &games,
             ..home()
         };
-        let frame = home_frame(&mut ui, &shelf);
+        let frame = open_home_menu(&mut ui, &shelf, "…");
         click(&mut ui, &frame, button);
         let id = "a".into();
         assert_eq!(
@@ -798,7 +894,7 @@ fn the_shelf_switches_a_native_game_to_instant_play_and_back() {
             games: &games,
             ..home()
         };
-        let frame = home_frame(&mut ui, &shelf);
+        let frame = open_home_menu(&mut ui, &shelf, "…");
         for button in ["Instant Play", "Use Native"] {
             assert!(label(&frame, button).is_none(), "{native:?}: {button}");
         }
@@ -809,7 +905,8 @@ fn the_shelf_switches_a_native_game_to_instant_play_and_back() {
 fn both_views_switch_automatic_builds_and_hide_the_switch_without_an_engine() {
     const SWITCH: &str = "Build native versions automatically";
     let mut ui = CouchUi::new();
-    assert!(label(&home_frame(&mut ui, &home()), SWITCH).is_none());
+    assert!(label(&open_home_menu(&mut ui, &home(), "Settings"), SWITCH).is_none());
+    egui::Popup::close_all(ui.context());
     ui.select_drawer_tab(DrawerTab::Export);
     assert!(label(&game_frame(&mut ui, &game()), SWITCH).is_none());
     for on in [true, false] {
@@ -818,7 +915,7 @@ fn both_views_switch_automatic_builds_and_hide_the_switch_without_an_engine() {
             automatic_native: Some(on),
             ..home()
         };
-        let frame = home_frame(&mut ui, &snapshot);
+        let frame = open_home_menu(&mut ui, &snapshot, "Settings");
         click(&mut ui, &frame, SWITCH);
         assert_eq!(home_frame(&mut ui, &snapshot).commands, expected);
         let snapshot = GameSnapshot {
@@ -1003,7 +1100,7 @@ fn small_windows_keep_play_and_the_shelf_visible() {
         }
         let mut frame = ui.run_home(size, 1.0, &home());
         frame.full_output.textures_delta.clear();
-        for text in ["Play Now", "Host 4P Online", "Beta Quest"] {
+        for text in ["Quick Launch", "Play Online", "Beta Quest"] {
             let pos = label(&frame, text).unwrap_or_else(|| panic!("{size:?}: no {text:?}"));
             assert!(
                 pos.x < size.0 as f32 && pos.y < size.1 as f32 - 76.0,
@@ -1420,7 +1517,11 @@ fn private_invites_stay_masked_during_edits_and_submit_intact() {
             join_modal_open: modal,
             ..home()
         };
-        let frame = home_frame(&mut ui, &snap);
+        let frame = if submit == "Join" {
+            open_home_menu(&mut ui, &snap, "Join by Code")
+        } else {
+            home_frame(&mut ui, &snap)
+        };
         click(&mut ui, &frame, hint);
         home_frame(&mut ui, &snap);
         ui.push_event(egui::Event::Paste(link.clone()));
@@ -1504,7 +1605,7 @@ fn consumer_home_and_stats_keep_diagnostic_labels_out_of_view() {
         let texts = painted_text(&frame);
         assert!(texts.contains(&"Ready to Play"));
         assert!(
-            texts.contains(&format!("USA · {expected} · Recently played").as_str()),
+            texts.contains(&format!("USA / {expected} / Recently played").as_str()),
             "{chip}"
         );
         assert!(texts.iter().filter(|&&t| t == "Native Ready").count() <= 1);
@@ -1562,7 +1663,7 @@ fn consumer_home_tooltips_explain_actions_without_developer_options() {
             style.interaction.tooltip_delay = 0.0;
             style.interaction.show_tooltips_only_when_still = false;
         });
-        let frame = home_frame(&mut ui, &snap);
+        let frame = open_home_menu(&mut ui, &snap, "…");
         ui.push_event(egui::Event::PointerMoved(label(&frame, button).unwrap()));
         let hovered = home_frame(&mut ui, &snap);
         let texts = painted_text(&hovered);
@@ -1794,7 +1895,7 @@ fn shelf_hero_surfaces_launch_route_and_play_dynamic_shortcut_only_when_waiting(
         automatic_native: Some(true),
         ..home()
     };
-    let frame = home_frame(&mut ui, &cold_snap);
+    let frame = open_home_menu(&mut ui, &cold_snap, "…");
     assert!(label(&frame, "Launch: Build Native, then Play (wait)").is_some());
     assert!(label(&frame, "Play on Dynamic").is_some());
     click(&mut ui, &frame, "Play on Dynamic");
@@ -1814,7 +1915,7 @@ fn shelf_hero_surfaces_launch_route_and_play_dynamic_shortcut_only_when_waiting(
         automatic_native: Some(true),
         ..home()
     };
-    let frame = home_frame(&mut ui, &cached_snap);
+    let frame = open_home_menu(&mut ui, &cached_snap, "…");
     assert!(label(&frame, "Ready to Play").is_some());
     assert!(label(&frame, "Native Ready").is_none());
     assert!(label(&frame, "Play on Dynamic").is_none());
@@ -1833,7 +1934,7 @@ fn shelf_hero_surfaces_launch_route_and_play_dynamic_shortcut_only_when_waiting(
         automatic_native: Some(true),
         ..home()
     };
-    let frame = home_frame(&mut ui, &crash_snap);
+    let frame = open_home_menu(&mut ui, &crash_snap, "…");
     assert!(label(&frame, "Launch: Dynamic (Instant Play)").is_some());
     assert!(label(
         &frame,
@@ -1858,7 +1959,7 @@ fn shelf_hero_surfaces_launch_route_and_play_dynamic_shortcut_only_when_waiting(
         automatic_native: Some(true),
         ..home()
     };
-    let frame = home_frame(&mut ui, &failed_snap);
+    let frame = open_home_menu(&mut ui, &failed_snap, "…");
     assert!(label(&frame, "Launch: Native Failed — Retry or Dynamic").is_some());
     assert!(label(&frame, "Play on Dynamic").is_some());
     click(&mut ui, &frame, "Play on Dynamic");
@@ -1992,7 +2093,7 @@ fn shelf_filter_recent_toggle_duplicates_disconnected_paths_and_stable_identity(
         "Reconnect the drive or re-add this ROM to play."
     )
     .is_some());
-    click(&mut ui, &disconnected_frame, "Play Now");
+    assert!(label(&disconnected_frame, "Quick Launch").is_none());
     assert!(home_frame(&mut ui, &snap).commands.is_empty());
     ui.handle_gamepad_nav(GamepadNavEvent::Activate);
     assert!(home_frame(&mut ui, &snap).commands.is_empty());
@@ -2291,7 +2392,7 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
     let frame = home_frame(&mut ui, &snap);
     assert!(label(&frame, "Indexing library…").is_some());
     assert!(label(&frame, "2 copies").is_some());
-    assert!(label(&frame, "Reset Cover").is_some());
+    let frame = open_home_menu(&mut ui, &snap, "Settings");
 
     // Toggle Play while building preference.
     click(&mut ui, &frame, "Play while building");
@@ -2301,11 +2402,13 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
     );
 
     // Toggle Favorite and Reset Cover on selected game.
+    let frame = open_home_menu(&mut ui, &snap, "…");
     click(&mut ui, &frame, "★ Favorite");
     assert_eq!(
         home_frame(&mut ui, &snap).commands,
         [CouchCommand::ToggleFavorite { id: "a".into() }]
     );
+    let frame = open_home_menu(&mut ui, &snap, "…");
     click(&mut ui, &frame, "Reset Cover");
     assert_eq!(
         home_frame(&mut ui, &snap).commands,
@@ -2313,6 +2416,7 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
     );
 
     // Open Native Build Center and click Retry.
+    let frame = open_home_menu(&mut ui, &snap, "Settings");
     click(&mut ui, &frame, "Build Center (1)");
     let bc_frame = home_frame(&mut ui, &snap);
     assert!(label(&bc_frame, "Native Build Center").is_some());
@@ -2353,8 +2457,12 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
         ..snap.clone()
     };
     let fail_frame = home_frame(&mut ui, &fail_snap);
-    assert!(label(&fail_frame, "Invite Preflight · ABC234").is_some());
-    assert!(label(&fail_frame, "Remedy: Check relay health or update --relay-url.").is_some());
+    assert!(label(&fail_frame, "Invite Preflight / ABC234").is_some());
+    assert!(label(
+        &fail_frame,
+        "Remedy: Check relay health or update --relay-url."
+    )
+    .is_some());
     click(&mut ui, &fail_frame, "Join Room Now");
     assert!(
         home_frame(&mut ui, &fail_snap).commands.is_empty(),
@@ -2804,7 +2912,7 @@ fn visuals_tab_smooth_3d_motion_toggle_discloses_latency_and_truthful_inactive_r
         "active state must report guest frames and interpolated subframes separately"
     );
 
-    // Floating F1 Quick Drawer also exposes the Obsidian Smooth 3D motion card
+    // Floating F1 Quick Drawer also exposes the Smooth 3D motion card
     // inside Display & Latency with the exact latency disclosure and toggle.
     let mut quick_ui = CouchUi::new();
     quick_ui.set_drawer_open(false);

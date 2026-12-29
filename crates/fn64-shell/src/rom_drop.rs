@@ -535,6 +535,7 @@ struct RomDropApp {
     confirmed_custom_relays: HashSet<String>,
     pending_custom_relay_confirmation: Option<String>,
     pad_preview_config: InputConfig,
+    preview_keys: HashSet<KeyCode>,
     input_device: crate::game::ActiveInputDeviceTracker,
     covers: HashMap<String, LocalCoverImage>,
     library_indexing: bool,
@@ -547,6 +548,7 @@ struct RomDropApp {
     window: Option<Arc<Window>>,
     presenter: Option<Presenter>,
     vetting: Option<Vetting>,
+    launch_target: Option<(PathBuf, crate::cli::HomeAction)>,
     /// The game that starts once its native build is ready.
     waiting: Option<Waiting>,
     /// Pre-join netplay invite preflight card state.
@@ -669,6 +671,7 @@ impl RomDropApp {
         }
         self.error = None;
         self.status = None;
+        self.launch_target = None;
         self.vetting = Some(Vetting {
             message: format!("Checking {}…", title_from_path(&path)),
             build_first,
@@ -1127,6 +1130,8 @@ impl RomDropApp {
                 self.open_picker(PickerPurpose::AddFolder);
             }
             CouchCommand::Play { .. }
+            | CouchCommand::ColdBoot { .. }
+            | CouchCommand::ManageSaves { .. }
             | CouchCommand::PlayDynamic { .. }
             | CouchCommand::ChooseModProfile { .. }
             | CouchCommand::ApproveAndLaunchModProfile
@@ -1180,9 +1185,21 @@ impl RomDropApp {
                 self.mod_profile_preview = None;
                 self.status = Some("Mod profile preview canceled.".to_owned());
             }
-            CouchCommand::Play { id } => {
-                if let Some(path) = self.available_shelf_path(&id) {
-                    self.vet(path, true);
+            CouchCommand::Play { ref id }
+            | CouchCommand::ColdBoot { ref id }
+            | CouchCommand::ManageSaves { ref id } => {
+                use crate::cli::HomeAction;
+                if self.vetting.is_none() && self.waiting.is_none() {
+                    if let Some(path) = self.available_shelf_path(id) {
+                        let action = match command {
+                            CouchCommand::Play { .. } => HomeAction::QuickLaunch,
+                            CouchCommand::ManageSaves { .. } => HomeAction::ManageSaves,
+                            _ => HomeAction::ColdBoot,
+                        };
+                        self.vet(path.clone(), true);
+                        self.launch_target =
+                            Some((std::path::absolute(&path).unwrap_or(path), action));
+                    }
                 }
             }
             CouchCommand::PlayDynamic { id } => {
@@ -1695,28 +1712,34 @@ impl RomDropApp {
                     .collect()
             })
             .unwrap_or_default();
-        let mod_profile_preview = self.mod_profile_preview.as_ref().map(|pending| {
-            ModProfilePreviewUi {
-                profile_id: &pending.preview.profile_id,
-                source_summary: &pending.source_summary,
-                derived_summary: &pending.derived_summary,
-                receipt_prefix: &pending.receipt_prefix,
-                sim_policy_prefix: &pending.sim_policy_prefix,
-                effects_summary: &pending.effects_summary,
-                permissions_summary: &pending.permissions_summary,
-                conflicts_summary: pending.conflicts_summary.as_deref(),
-                save_location: &pending.save_location,
-                packages: &mod_profile_pkg_rows,
-                already_approved: pending.preview.already_approved,
-            }
-        });
+        let mod_profile_preview =
+            self.mod_profile_preview
+                .as_ref()
+                .map(|pending| ModProfilePreviewUi {
+                    profile_id: &pending.preview.profile_id,
+                    source_summary: &pending.source_summary,
+                    derived_summary: &pending.derived_summary,
+                    receipt_prefix: &pending.receipt_prefix,
+                    sim_policy_prefix: &pending.sim_policy_prefix,
+                    effects_summary: &pending.effects_summary,
+                    permissions_summary: &pending.permissions_summary,
+                    conflicts_summary: pending.conflicts_summary.as_deref(),
+                    save_location: &pending.save_location,
+                    packages: &mod_profile_pkg_rows,
+                    already_approved: pending.preview.already_approved,
+                });
         let (raw_stick_x, raw_stick_y) = self.gamepads.raw_stick();
-        let (buttons_mask, n64_stick_x, n64_stick_y) =
-            self.gamepads.resolve(&self.pad_preview_config);
+
         let detected_family = crate::gamepad::database::detect_p1_family(&self.gamepads);
         self.input_device.sync_p1_family(detected_family);
-        let (pad_connected, pad_family) = resolve_home_pad_family(detected_family, controller.is_some());
+        let (pad_connected, pad_family) =
+            resolve_home_pad_family(detected_family, controller.is_some());
         let glyph_set = self.input_device.active_glyph_set();
+        let (buttons_mask, n64_stick_x, n64_stick_y) = if pad_connected && glyph_set.is_gamepad() {
+            self.gamepads.resolve(&self.pad_preview_config)
+        } else {
+            keyboard_preview(&self.preview_keys, &self.pad_preview_config)
+        };
         let pad_preview = LivePadPreview {
             device_name: controller.as_deref().unwrap_or("Keyboard"),
             family: pad_family,
@@ -1733,6 +1756,8 @@ impl RomDropApp {
             buttons_mask,
         };
         let ftue = Some(FtueState {
+            has_analog_stick: self.gamepads.has_analog_stick(),
+            auto_fetch_art: self.art_settings.auto_fetch,
             visible: self.ftue_visible,
             completed: self.ftue_completed,
             indexed_game_count: self.shelf.len(),
@@ -2092,10 +2117,23 @@ impl ApplicationHandler<Wake> for RomDropApp {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match &event {
-            WindowEvent::KeyboardInput { event: key_ev, .. }
-                if key_ev.state == ElementState::Pressed =>
-            {
-                self.input_device.on_keyboard_or_pointer();
+            WindowEvent::KeyboardInput { event: key, .. } => {
+                let pressed = key.state == ElementState::Pressed;
+                if pressed {
+                    self.input_device.on_keyboard_or_pointer();
+                }
+                if let PhysicalKey::Code(code) = key.physical_key {
+                    if pressed && self.ftue_visible {
+                        self.preview_keys.insert(code);
+                    } else {
+                        self.preview_keys.remove(&code);
+                    }
+                }
+            }
+            WindowEvent::Focused(false) => self.preview_keys.clear(),
+            WindowEvent::ModifiersChanged(m) if !m.state().shift_key() => {
+                self.preview_keys.remove(&KeyCode::ShiftLeft);
+                self.preview_keys.remove(&KeyCode::ShiftRight);
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -2126,6 +2164,9 @@ impl ApplicationHandler<Wake> for RomDropApp {
                     state.control_key()
                 };
                 if let Some(window) = &self.window {
+                    if self.ftue_visible {
+                        window.request_redraw();
+                    }
                     let scale = window.scale_factor() as f32;
                     let event = WindowEvent::ModifiersChanged(modifiers);
                     self.couch.on_window_event(&event, scale);
@@ -2214,13 +2255,41 @@ impl ApplicationHandler<Wake> for RomDropApp {
             consumed |= self.couch.handle_gamepad_nav(event);
         }
         let glyph_changed = self.input_device.active_glyph_set() != prev_glyph;
-        let ftue_live = self.ftue_visible && (pad_press.is_some() || stick_active);
+        let ftue_live = self.ftue_visible && self.input_device.active_glyph_set().is_gamepad();
         let ticked = (self.waiting.as_mut()).is_some_and(|game| game.take_tick(Instant::now()));
         if consumed || ticked || glyph_changed || ftue_live {
             self.request_redraw();
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + GAMEPAD_POLL));
     }
+}
+
+fn keyboard_preview(held: &HashSet<KeyCode>, config: &InputConfig) -> (u16, i8, i8) {
+    use crate::input_map::{N64Button, STICK_FULL};
+    use KeyCode::*;
+    let mut pad = crate::input_map::PadState::default();
+    for &key in held {
+        pad.apply(config, key, true);
+    }
+    let (mut buttons, x, y) = pad.resolve();
+    let down = |k| {
+        held.contains(&k) && config.button_for_key(k).is_none() && config.stick_axis(k).is_none()
+    };
+    if down(Space) {
+        buttons |= N64Button::A.bit();
+    }
+    if down(ShiftRight) {
+        buttons |= N64Button::Z.bit();
+    }
+    let axis = |v: i8, positive, negative| {
+        v.saturating_add((i8::from(down(positive)) - i8::from(down(negative))) * STICK_FULL)
+            .clamp(-STICK_FULL, STICK_FULL)
+    };
+    (
+        buttons,
+        axis(x, ArrowRight, ArrowLeft),
+        axis(y, ArrowUp, ArrowDown),
+    )
 }
 
 /// Convert live `detect_p1_family(...)` into `(connected, ui_family)` for Home,
@@ -2766,6 +2835,7 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
         confirmed_custom_relays: HashSet::new(),
         pending_custom_relay_confirmation: None,
         pad_preview_config,
+        preview_keys: HashSet::new(),
         input_device,
         covers: HashMap::new(),
         library_indexing: false,
@@ -2776,6 +2846,7 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
         window: None,
         presenter: None,
         vetting: None,
+        launch_target: None,
         waiting: None,
         invite_preflight: None,
         mod_profile_preview: None,
@@ -2846,6 +2917,14 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>) -> ! {
                     boot.started_by,
                     boot.build_first,
                     player,
+                    match boot.started_by {
+                        StartedBy::CommandLine => knobs.home_action,
+                        StartedBy::Player => app
+                            .launch_target
+                            .filter(|(target, _)| target == path)
+                            .map(|(_, action)| action)
+                            .unwrap_or_default(),
+                    },
                 ),
             };
             eprintln!(
@@ -3258,6 +3337,24 @@ mod tests {
             !accept_preflight_completion(3, 3, false),
             "completion arriving after Dismiss must not reopen the preflight panel"
         );
+    }
+
+    #[test]
+    fn keyboard_preview_tracks_bindings_aliases_diagonals_and_releases() {
+        use KeyCode::*;
+        let cfg = InputConfig::default();
+        let mut keys = HashSet::new();
+        for key in [
+            KeyW, KeyA, KeyS, KeyD, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, KeyZ, KeyX, KeyK,
+            KeyJ, Enter, Space, ShiftLeft, ShiftRight,
+        ] {
+            keys.insert(key);
+            assert_ne!(keyboard_preview(&keys, &cfg), (0, 0, 0), "{key:?}");
+            keys.remove(&key);
+            assert_eq!(keyboard_preview(&keys, &cfg), (0, 0, 0));
+        }
+        keys.extend([KeyW, ArrowRight, KeyZ, ShiftLeft]);
+        assert_eq!(keyboard_preview(&keys, &cfg), (0x6000, 80, 80));
     }
 
     #[test]
