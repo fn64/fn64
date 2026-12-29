@@ -183,7 +183,7 @@ export class RelayRoom extends DurableObject<Env> {
 
   private maxBytesPerSec(): number {
     const limit = Number(this.env.MAX_BYTES_PER_SEC);
-    return Number.isSafeInteger(limit) && limit > 0 ? limit : 524288;
+    return Number.isSafeInteger(limit) && limit > 0 ? limit : 1048576;
   }
 
   private activeSockets(): WebSocket[] {
@@ -485,7 +485,7 @@ export class RelayRoom extends DurableObject<Env> {
     sender.windowBytes +=
       typeof raw === "string" ? new TextEncoder().encode(raw).byteLength : raw.byteLength;
     if (sender.windowBytes > this.maxBytesPerSec()) {
-      safeClose(ws, 1008, "Bandwidth rate limit exceeded");
+      safeClose(ws, 1008, "bandwidth rate limit exceeded");
       await this.removePeer(ws);
       return;
     }

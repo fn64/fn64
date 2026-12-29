@@ -1474,7 +1474,18 @@ fn private_invites_stay_masked_during_edits_and_submit_intact() {
 #[test]
 fn consumer_home_and_stats_keep_diagnostic_labels_out_of_view() {
     let mut ui = CouchUi::new();
-    for chip in ["EEPROM 16K", "EEPROM 4K", "FlashRAM", "SRAM"] {
+    for (chip, expected) in [
+        ("EEPROM 16K", "Save Ready"),
+        ("EEPROM 4K", "Save Ready"),
+        ("FlashRAM", "Save Ready"),
+        ("SRAM", "Save Ready"),
+        ("Eeprom4k", "Save Ready"),
+        ("Eeprom16k", "Save Ready"),
+        ("SramBanked", "Save Ready"),
+        ("FlashRam", "Save Ready"),
+        ("None", "No Save"),
+        ("none", "No Save"),
+    ] {
         let detail = format!("USA · {chip} · Recently played");
         let games = GAMES.map(|game| CouchGame {
             detail: Some(&detail),
@@ -1492,7 +1503,10 @@ fn consumer_home_and_stats_keep_diagnostic_labels_out_of_view() {
         );
         let texts = painted_text(&frame);
         assert!(texts.contains(&"Ready to Play"));
-        assert!(texts.contains(&"USA · Save Ready · Recently played"));
+        assert!(
+            texts.contains(&format!("USA · {expected} · Recently played").as_str()),
+            "{chip}"
+        );
         assert!(texts.iter().filter(|&&t| t == "Native Ready").count() <= 1);
         let stats = game_frame(
             &mut ui,
@@ -1508,6 +1522,10 @@ fn consumer_home_and_stats_keep_diagnostic_labels_out_of_view() {
             },
         );
         let stats_texts = painted_text(&stats);
+        assert!(
+            stats_texts.contains(&format!("LIVE STATS · {expected}").as_str()),
+            "{chip}"
+        );
         assert!(stats_texts.contains(&"Native Build"));
         assert!(stats_texts.contains(&"Low Latency"));
         for text in texts.iter().chain(&stats_texts) {

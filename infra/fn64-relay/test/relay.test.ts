@@ -371,28 +371,48 @@ describe("RelayRoom per-socket bandwidth", () => {
     return { room, peers };
   }
 
-  function broadcast(bytes: number) {
+  function dataFrame(bytes: number, destination = 0xff) {
     const frame = new Uint8Array(bytes);
-    frame.set([0xf7, 0xff]);
+    frame.set([0xf7, destination]);
     return frame.buffer;
   }
 
-  it("blocks the fourth maximum frame before fan-out and removes only its sender", async () => {
-    const { room, peers: [host, sender, second, third] } = await fourPeers();
-    const frame = broadcast(143360);
-    for (let i = 0; i < 4; i++) await room.webSocketMessage(sender as never, frame);
-    assert.deepEqual(sender.closed, { code: 1008, reason: "Bandwidth rate limit exceeded" });
-    await room.webSocketMessage(sender as never, broadcast(3));
-    for (const peer of [host, second, third]) {
+  it("forwards four-player match-start saves and 50 voice frames in one window", async () => {
+    const { room, peers: [host, ...guests] } = await fourPeers();
+    for (const id of [1, 2, 3]) {
+      await room.webSocketMessage(host as never, dataFrame(131072, id));
+      await room.webSocketMessage(host as never, dataFrame(32768, id));
+    }
+    const voice = dataFrame(256);
+    for (let i = 0; i < 50; i++) await room.webSocketMessage(host as never, voice);
+    assert.equal(host.closed, null);
+    for (const peer of guests) {
       assert.equal(peer.closed, null);
-      assert.deepEqual(peer.sent.map((f) => f.byteLength), [143360, 143360, 143360, 3]);
-      assert.deepEqual([...peer.sent[3]], [0xf6, 0x03, 1]);
+      assert.deepEqual(peer.sent.map((f) => f.byteLength), [131072, 32768, ...Array(50).fill(256)]);
     }
   });
 
+  for (const limit of [undefined, "0", "-1"]) {
+    it(`allows exactly 1 MiB then blocks broadcast and closes only the sender (limit ${limit})`, async () => {
+      const env = limit === undefined ? {} : { MAX_BYTES_PER_SEC: limit };
+      const { room, peers: [host, sender, second, third] } = await fourPeers(env);
+      const frame = dataFrame(131072);
+      for (let i = 0; i < 8; i++) await room.webSocketMessage(sender as never, frame);
+      assert.equal(sender.closed, null);
+      await room.webSocketMessage(sender as never, dataFrame(4));
+      assert.deepEqual(sender.closed, { code: 1008, reason: "bandwidth rate limit exceeded" });
+      await room.webSocketMessage(sender as never, dataFrame(3));
+      for (const peer of [host, second, third]) {
+        assert.equal(peer.closed, null);
+        assert.deepEqual(peer.sent.map((f) => f.byteLength), [...Array(8).fill(131072), 3]);
+        assert.deepEqual([...peer.sent[8]], [0xf6, 0x03, 1]);
+      }
+    });
+  }
+
   it("forwards four simultaneous bursts and resets both counters after one second", async () => {
     const { room, peers } = await fourPeers();
-    const frame = broadcast(2048);
+    const frame = dataFrame(2048);
     for (let second = 0; second < 2; second++) {
       for (let i = 0; i < 190; i++) {
         for (const peer of peers) await room.webSocketMessage(peer as never, frame);
@@ -408,14 +428,14 @@ describe("RelayRoom per-socket bandwidth", () => {
 
   it("allows the configured byte ceiling and counts UTF-8 before rejecting text", async () => {
     const { room, peers: [host, sender] } = await fourPeers({ MAX_BYTES_PER_SEC: "10" });
-    await room.webSocketMessage(sender as never, broadcast(10));
+    await room.webSocketMessage(sender as never, dataFrame(10));
     assert.equal(sender.closed, null);
     assert.equal(host.sent.length, 1);
     mockNowMs += 1000;
-    await room.webSocketMessage(sender as never, broadcast(8));
+    await room.webSocketMessage(sender as never, dataFrame(8));
     mockNowMs += 999;
     await room.webSocketMessage(sender as never, "€");
-    assert.deepEqual(sender.closed, { code: 1008, reason: "Bandwidth rate limit exceeded" });
+    assert.deepEqual(sender.closed, { code: 1008, reason: "bandwidth rate limit exceeded" });
   });
 });
 

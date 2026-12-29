@@ -79,23 +79,44 @@ enum PreviewResult {
 // cursor and selection offsets aligned with the original edit buffer.
 fn masked_invite(raw: &str) -> String {
     let mut display = String::with_capacity(raw.len());
-    let boundary = |c: char| matches!(c, '?' | '#' | '&') || c.is_whitespace();
-    for part in raw.split_inclusive(boundary) {
-        let pair = part.trim_end_matches(boundary);
-        let Some((name, value)) = pair.split_once('=') else {
-            display.push_str(part);
-            continue;
+    let mut name_start = 0;
+    let mut masking = false;
+    let mut i = 0;
+    while let Some(c) = raw[i..].chars().next() {
+        // Recognize escaped punctuation without decoding the displayed text.
+        let (symbol, width) = match raw[i..].get(..3) {
+            Some("%23") => ('#', 3),
+            Some("%26") => ('&', 3),
+            Some("%3F" | "%3f") => ('?', 3),
+            Some("%3B" | "%3b") => (';', 3),
+            Some("%3D" | "%3d") => ('=', 3),
+            _ => (c, c.len_utf8()),
         };
-        if percent_decode_strict(name).is_some_and(|name| {
-            name.eq_ignore_ascii_case("key") || name.eq_ignore_ascii_case("psk")
-        }) {
-            display.push_str(name);
-            display.push('=');
-            display.extend(value.chars().map(|_| '•'));
-            display.push_str(&part[pair.len()..]);
-        } else {
-            display.push_str(part);
+        let mut end = i + width;
+        if matches!(symbol, '?' | '#' | '&' | ';') || (masking && c.is_whitespace()) {
+            name_start = end;
+            masking = false;
         }
+        if masking {
+            display.extend(raw[i..end].chars().map(|_| '•'));
+        } else {
+            if symbol == '=' {
+                masking = raw[name_start..i]
+                    .split_whitespace()
+                    .next_back()
+                    .and_then(percent_decode_strict)
+                    .is_some_and(|name| {
+                        let name = name.trim_ascii();
+                        name.eq_ignore_ascii_case("key") || name.eq_ignore_ascii_case("psk")
+                    });
+                if masking {
+                    end = raw.len() - raw[end..].trim_ascii_start().len();
+                }
+                name_start = end;
+            }
+            display.push_str(&raw[i..end]);
+        }
+        i = end;
     }
     display
 }
@@ -1268,12 +1289,36 @@ mod tests {
             ("?key=ab&psk=cd", "?key=••&psk=••"),
             ("#PSK=123&%6Bey=é", "#PSK=•••&%6Bey=•"),
             ("?pSk=1#key=2&relay=host", "?pSk=•#key=•&relay=host"),
+            ("#psk=é%3D🌐%3Brelay=x", "#psk=•••••%3Brelay=x"),
+            ("#key=é%26psk%3d秘密;relay=x", "#key=•%26psk%3d••;relay=x"),
             (
                 "Join fn64://join/ABC234#key=a=b now",
                 "Join fn64://join/ABC234#key=••• now",
             ),
         ] {
-            assert_eq!(masked_invite(raw), masked);
+            let display = masked_invite(raw);
+            assert_eq!(display.chars().count(), raw.chars().count());
+            assert_eq!(display, masked);
+        }
+
+        for raw in [
+            "https://fn64.app/join/ABC234%23key=SECRET",
+            "https://fn64.app/join/ABC234%3Fkey=SECRET",
+            "https://fn64.app/join/ABC234#psk%3DSECRET",
+            "https://fn64.app/join/ABC234%23psk%3DSECRET",
+            "https://fn64.app/join/ABC234#relay=wss%3A%2F%2Fx%26psk=SECRET",
+            "https://l.example/l.php?u=https%3A%2F%2Ffn64.app%2Fjoin%2FABC234%23psk%3DSECRET",
+            "#key =SECRET",
+            "#key =  SECRET",
+            "%23psk%20%3DSECRET",
+            "?relay=x; psk\t=SECRET",
+            "?relay=x%3b%6Bey%3dSECRET",
+            "%3fkey%3DSECRET",
+        ] {
+            let masked = masked_invite(raw);
+            assert_eq!(masked.chars().count(), raw.chars().count());
+            let prefix = raw.strip_suffix("SECRET").unwrap();
+            assert_eq!(masked, format!("{prefix}••••••"));
         }
     }
 

@@ -685,10 +685,13 @@ The supervisor admits at most 24 latency and version messages per second and sto
 them at 190 total sends in a sliding second. It coalesces roster updates above 12 per second
 and waits for room for every copy of a match frame before draining its inputs. The 200-message
 threshold for frames and rosters leaves space below the relay's 240-message limit for immediate
-key changes and match control. The hosted relay limits each socket to 240 messages and 512 KiB
-(`MAX_BYTES_PER_SEC = 524288`) per fixed one-second window. It closes an over-limit sender with
-code 1008 before forwarding the excess message. Packet decode errors produce at most one diagnostic
-per room per second.
+key changes and match control. The hosted relay defaults to 240 messages and 1 MiB
+(`MAX_BYTES_PER_SEC = 1048576`) per socket per fixed one-second window. At four-player
+match start, the host can send each of three guests a 128 KiB FlashRAM save and a 32 KiB
+Controller Pak save (491,520 bytes total). The limit leaves room for voice and control
+traffic while bounding malicious broadcast fan-out. The relay closes only the over-limit
+sender with code 1008 before forwarding the excess message. Packet decode errors produce
+at most one diagnostic per room per second.
 
 **No message carries a ROM, a patch, generated code or an asset.** A room names its game by SHA-256,
 header game code and title. Each app looks for that game in its own library and reports one of: has
@@ -761,7 +764,11 @@ unlisted room. Selecting **Only people with the room link can join** also requir
 join key. In a private link such as `https://fn64.app/join/<CODE>#key=<KEY>&psk=<64-hex>`,
 the client keeps the 256-bit encryption secret (`psk`) separate from the relay join key.
 The Join field accepts codes, web links, native `fn64://join/` links, and legacy
-`fn64://room/` links with a query join key and a client secret in the fragment. Creating a room is capped at 30 per ten minutes per IP bucket (`429`), and relays with
+`fn64://room/` links with a query join key and a client secret in the fragment. It masks
+`key` and `psk` values even in incomplete links and links with percent-encoded separators,
+preserving cursor positions with one bullet per input character.
+
+Creating a room is capped at 30 per ten minutes per IP bucket (`429`), and relays with
 `CREATE_POW_BITS > 0` (16 bits on the public Worker) return `428` so `WsRelayTransport` silently
 fetches a single-use `GET /challenge` nonce and retries with `X-Fn64-Pow` (~20–50 ms, no CAPTCHA
 UI). A second connection as host without the host secret gets `403`, banned peers get `403`

@@ -1002,7 +1002,9 @@ impl EngineMode {
 
 pub(super) fn save_label(label: &str) -> &str {
     match label {
-        "EEPROM 16K" | "EEPROM 4K" | "FlashRAM" | "SRAM" => "Save Ready",
+        "EEPROM 16K" | "EEPROM 4K" | "FlashRAM" | "SRAM" | "Eeprom4k" | "Eeprom16k"
+        | "SramBanked" | "FlashRam" => "Save Ready",
+        "None" | "none" => "No Save",
         other => other,
     }
 }
