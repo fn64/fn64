@@ -16,7 +16,6 @@ use super::service::{Output, RoomCommand, RoomService, RunnerExit, SendWindow};
 use super::view::{MatchPhase, RoomStatus, RoomView};
 use super::voice::{
     NoopVoiceHost, RelayRateBudget, VoiceCommand, VoiceHost, VoiceMode, VoiceView,
-    RELAY_VOICE_SAFE_BUDGET_PER_SEC,
 };
 use crate::fingerprint::SIMULATION_PROTOCOL_VERSION;
 use fn64_relay_local::{
@@ -588,7 +587,7 @@ impl OutboundBudget {
     }
 
     fn try_admit_reply(&mut self, now: Instant) -> bool {
-        if self.sent.count(now) >= RELAY_VOICE_SAFE_BUDGET_PER_SEC
+        if self.sent.count(now) >= FRAME_BUDGET_PER_SEC
             || !self.replies.try_admit(now, REPLIES_PER_SEC)
         {
             return false;
@@ -1251,21 +1250,21 @@ mod tests {
     fn control_replies_share_the_voice_and_frame_budget() {
         let mut budget = OutboundBudget::default();
         let now = Instant::now();
-        for _ in 0..140 {
+        for _ in 0..141 {
             budget.record_priority_send(now);
         }
         for _ in 0..49 {
             assert!(budget.try_admit_voice(now));
         }
-        assert!(budget.try_admit_reply(now));
-        assert!(!budget.try_admit_voice(now));
-        assert!((0..250).all(|_| !budget.try_admit_reply(now)));
         assert_eq!(budget.sent.count(now), 190);
-        for _ in 0..8 {
-            budget.record_priority_send(now);
+        assert!(!budget.try_admit_voice(now));
+        for sent in 190..200 {
+            assert!(budget.can_send_frame(now, 200 - sent));
+            assert!(!budget.can_send_frame(now, 201 - sent));
+            assert!(budget.try_admit_reply(now));
         }
-        assert!(budget.can_send_frame(now, 2));
-        assert!(!budget.can_send_frame(now, 3));
+        assert_eq!(budget.sent.count(now), 200);
+        assert!(!budget.try_admit_reply(now));
         let next = now + Duration::from_secs(1);
         assert!(budget.can_send_frame(next, 3));
         let admitted = (0..250).filter(|_| budget.try_admit_reply(next)).count();

@@ -155,9 +155,10 @@ fn draw_inner(
     // 5. Port 1 Pak & Rumble + P1-P4 status bar + Pak backups.
     section_heading(ui, "PORT 1 PAK & RUMBLE");
     draw_pak_and_rumble(ui, &studio, snapshot, commands, zone);
-    ui.add_space(10.0);
+}
 
-    // 6. Single-device-pure Footer Hint Bar.
+pub(super) fn draw_footer(ui: &mut Ui, snapshot: &GameSnapshot<'_>) {
+    let glyph_set = resolved_studio(snapshot).glyph_set;
     let hints = [
         UiActionHint::new(UiAction::Navigate, "Navigate"),
         UiActionHint::new(UiAction::Select, "Rebind"),
@@ -1543,18 +1544,21 @@ mod tests {
     fn footer_glyphs_stay_single_device_pure_for_keyboard_and_gamepad() {
         let ctx = egui::Context::default();
         apply_couch_theme(&ctx);
-        let bindings = sample_bindings();
-
-        let kb_snap = sample_snapshot(&bindings, &[], None, InputGlyphSet::KeyboardMouse);
-        let (kb_shapes, _) = layout_pass(&ctx, &kb_snap);
-        let kb_texts = collect_text(&kb_shapes);
+        let footer_text = |glyph_set| {
+            let snapshot = GameSnapshot {
+                glyph_set,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(Default::default(), |ui| draw_footer(ui, &snapshot));
+            output.textures_delta.clear();
+            collect_text(&output.shapes)
+        };
+        let kb_texts = footer_text(InputGlyphSet::KeyboardMouse);
         assert!(kb_texts.iter().any(|t| t == "Arrows"));
         assert!(kb_texts.iter().any(|t| t == "Esc"));
         assert!(!kb_texts.iter().any(|t| t == "D-Pad"));
 
-        let pad_snap = sample_snapshot(&bindings, &[], None, InputGlyphSet::ShapeButtons);
-        let (pad_shapes, _) = layout_pass(&ctx, &pad_snap);
-        let pad_texts = collect_text(&pad_shapes);
+        let pad_texts = footer_text(InputGlyphSet::ShapeButtons);
         assert_eq!(
             InputGlyphSet::ShapeButtons.cap_label(UiAction::Navigate),
             "D-Pad"

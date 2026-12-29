@@ -153,7 +153,16 @@ pub(super) fn draw_quick_drawer(
         ui.add_space(6.0);
         hline(ui, inner, ui.cursor().top());
         ui.add_space(8.0);
-        scroll(ui, "fn64-quick-subview", |ui| match state.quick_subview {
+        let available = ui.available_rect_before_wrap();
+        let footer_height = match state.quick_subview {
+            QuickSubview::Root | QuickSubview::SaveManager => 0.0,
+            _ => 28.0,
+        };
+        let (body, footer) = available.split_top_bottom_at_y(
+            (available.bottom() - footer_height).max(available.top()),
+        );
+        let mut body = child_at(ui, body);
+        scroll(&mut body, "fn64-quick-subview", |ui| match state.quick_subview {
             QuickSubview::Root => {}
             QuickSubview::SaveManager => {
                 let mut zone = FocusZone::new(FocusZoneId::SAVES);
@@ -197,8 +206,6 @@ pub(super) fn draw_quick_drawer(
                     ui.add_space(8.0);
                 }
                 draw_textures_section(ui, snapshot, commands);
-                ui.add_space(10.0);
-                draw_footer_hint_bar(ui, glyph_set, &QUICK_SUBVIEW_FOOTER_HINTS);
             }
             QuickSubview::OnlineRoom => {
                 outcome.ptt_held = draw_quick_online_room(
@@ -209,15 +216,19 @@ pub(super) fn draw_quick_drawer(
                     &mut outcome.toggle_docked,
                     commands,
                 );
-                ui.add_space(10.0);
-                draw_footer_hint_bar(ui, glyph_set, &QUICK_SUBVIEW_FOOTER_HINTS);
             }
             QuickSubview::ExportAndEngine => {
                 draw_export_tab(ui, snapshot, commands);
-                ui.add_space(10.0);
-                draw_footer_hint_bar(ui, glyph_set, &QUICK_SUBVIEW_FOOTER_HINTS);
             }
         });
+        if footer.is_positive() {
+            let mut footer = child_at(ui, footer);
+            if state.quick_subview == QuickSubview::ControllersAndPaks {
+                super::controller_panel::draw_footer(&mut footer, snapshot);
+            } else {
+                draw_footer_hint_bar(&mut footer, glyph_set, &QUICK_SUBVIEW_FOOTER_HINTS);
+            }
+        }
         return outcome;
     }
 
@@ -2477,6 +2488,86 @@ mod controls_and_accessories_tests {
                 }
             }
             _ => {}
+        }
+    }
+
+    #[test]
+    fn quick_footer_stays_visible_while_scrolling_at_720p() {
+        use super::{DrawerState, FocusGraph, InputGlyphSet, QuickSubview};
+        use egui::{pos2, vec2, Rect};
+
+        let viewport = crate::couch::layout::compute_floating_drawer_rect((1280, 720), 1.0, false);
+        let drawer = Rect::from_min_size(
+            pos2(viewport.x as f32, viewport.y as f32),
+            vec2(viewport.width as f32, viewport.height as f32),
+        );
+        let snapshot = GameSnapshot {
+            glyph_set: InputGlyphSet::StandardAbxy,
+            ..Default::default()
+        };
+        for (quick_subview, heading, action) in [
+            (QuickSubview::Display, "LOOK PRESET", "Toggle"),
+            (QuickSubview::ControllersAndPaks, "LAYOUT PRESET", "Rebind"),
+        ] {
+            let ctx = egui::Context::default();
+            crate::couch::theme::apply_couch_theme(&ctx);
+            let mut state = DrawerState {
+                quick_subview,
+                ..Default::default()
+            };
+            let mut frame = |scroll| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                    events: vec![egui::Event::PointerMoved(drawer.center())],
+                    ..Default::default()
+                };
+                if scroll {
+                    input.events.push(egui::Event::MouseWheel {
+                        phase: egui::TouchPhase::Move,
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -24.0),
+                        modifiers: Default::default(),
+                    });
+                }
+                let mut output = ctx.run_ui(input, |ui| {
+                    super::draw_quick_drawer(
+                        ui,
+                        drawer,
+                        &snapshot,
+                        &mut state,
+                        false,
+                        &mut FocusGraph::new(),
+                        &mut vec![],
+                    );
+                });
+                output.textures_delta.clear();
+                let label = |name: &str| {
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(t) if t.galley.text() == name => {
+                                let rect = Rect::from_min_size(t.pos, t.galley.size());
+                                assert!(
+                                    drawer.intersect(shape.clip_rect).contains_rect(rect),
+                                    "{name}: {rect:?}"
+                                );
+                                Some(rect)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("missing {name} in {quick_subview:?}"))
+                };
+                (
+                    label(heading).top(),
+                    [label("Navigate"), label(action), label("Back")],
+                )
+            };
+            let (before, hints) = frame(false);
+            frame(true);
+            let (after, scrolled_hints) = frame(false);
+            assert!(after < before);
+            assert_eq!(hints, scrolled_hints);
         }
     }
 

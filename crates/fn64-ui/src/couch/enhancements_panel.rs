@@ -5,13 +5,11 @@
 //! [`FeatureAvailability`] gating on every enhancement toggle so unshipped,
 //! unsupported, or match-locked controls cannot emit commands and always
 //! display an honest reason. Every interactive control registers with
-//! [`FocusZoneId::ENHANCEMENTS`] and renders single-device-pure hints via
-//! [`draw_footer_hint_bar`].
+//! [`FocusZoneId::ENHANCEMENTS`]. The drawer pins the hints below the panel.
 
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use super::focus::{FocusZone, FocusZoneId};
-use super::glyphs::{draw_footer_hint_bar, UiAction, UiActionHint};
 use super::model::{
     CouchCommand, EnhancementsState, FeatureAvailability, GameAspect, GameSnapshot, HudUpscaleMode,
     InternalResolution, LatencyPresetChoice, PresentModeOption, ViewFilter, VisualPreset,
@@ -310,17 +308,6 @@ pub fn draw_with_focus(
 
     // 9. Collapsed Sync & Latency disclosure row.
     draw_sync_and_latency_disclosure(ui, snapshot, zone, commands);
-
-    ui.add_space(12.0);
-    draw_footer_hint_bar(
-        ui,
-        snapshot.glyph_set,
-        &[
-            UiActionHint::new(UiAction::Navigate, "Navigate"),
-            UiActionHint::new(UiAction::Select, "Toggle"),
-            UiActionHint::new(UiAction::Back, "Back"),
-        ],
-    );
 
     true
 }

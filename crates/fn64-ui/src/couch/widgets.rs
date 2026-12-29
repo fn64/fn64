@@ -84,7 +84,10 @@ pub(super) fn segmented<T: Copy + PartialEq>(
 /// synchronizes directional focus to egui and releases it on pointer motion.
 pub(super) fn paint_focus_ring(ui: &Ui, response: &egui::Response) {
     if response.enabled() && response.has_focus() {
-        ui.painter().rect_stroke(
+        // with_clip_rect intersects the existing clip and cannot widen it.
+        let mut painter = ui.painter().clone();
+        painter.set_clip_rect(ui.clip_rect().expand(4.0));
+        painter.rect_stroke(
             response.rect.expand(2.0),
             CornerRadius::same(11),
             Stroke::new(1.5, FOCUS_RING),
@@ -560,6 +563,8 @@ mod primitive_tests {
             let mut zone = FocusZone::new(FocusZoneId::QUICK_ROOT);
             let mut rects = Vec::new();
             let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.set_clip_rect(ui.available_rect_before_wrap());
+                ui.add_space(8.0);
                 for response in [primary_button(ui, "Play"), secondary_button(ui, "Cancel")] {
                     zone.register(response.id);
                     rects.push(response.rect);
@@ -568,17 +573,20 @@ mod primitive_tests {
             output.textures_delta.clear();
             graph.register_zone(zone);
             for (index, rect) in rects.iter().enumerate() {
-                let ring = output.shapes.iter().any(|s| {
+                let ring = output.shapes.iter().find(|s| {
                     matches!(&s.shape,
                     egui::Shape::Rect(r) if r.rect == rect.expand(2.0)
                         && r.stroke == Stroke::new(1.5, FOCUS_RING)
                         && r.stroke_kind == StrokeKind::Outside)
                 });
                 assert_eq!(
-                    ring,
+                    ring.is_some(),
                     focus == Some(index),
                     "button {index}, focus {focus:?}"
                 );
+                if let Some(ring) = ring {
+                    assert!(ring.clip_rect.contains_rect(rect.expand(3.5)));
+                }
             }
         }
     }
