@@ -132,6 +132,24 @@ fn ipl3_image_seeding_uses_the_public_rom_and_rdram_ranges() {
         view.read_u8(fn64_runtime::RdramAddr::from_offset(0x10_03ff)),
         0x34
     );
+
+    // Non-default KSEG0 header entry places the 1 MiB boot copy at the
+    // entry's physical RDRAM offset.
+    let mut shifted_rom = vec![0u8; 0x10_1000];
+    shifted_rom[0x08..0x0c].copy_from_slice(&0x8000_0480u32.to_be_bytes());
+    shifted_rom[0x1000] = 0x56;
+    shifted_rom[0x10_0fff] = 0x78;
+    let mut shifted_rdram = vec![0u8; 0x10_0480];
+    seed_ipl3_image(&mut shifted_rdram, &shifted_rom);
+    let shifted_view = fn64_runtime::RdramView::from_storage(&shifted_rdram);
+    assert_eq!(
+        shifted_view.read_u8(fn64_runtime::RdramAddr::from_offset(0x480)),
+        0x56
+    );
+    assert_eq!(
+        shifted_view.read_u8(fn64_runtime::RdramAddr::from_offset(0x10_047f)),
+        0x78
+    );
 }
 
 #[test]

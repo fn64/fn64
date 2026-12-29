@@ -68,17 +68,14 @@ pub const BOOT_BANK: &str = "boot";
 /// 7102 MD5 `955894C2E40A698BF98A67B78A4E28FA`, CRC32 `0x009E9EA3`); the same
 /// procedure reproduced all three digests above, confirming the method.
 ///
-/// Their deltas are proven two independent ways. Documentary: en64
-/// <https://en64.shoutwiki.com/wiki/ROM> records that 6101/6102/6105 do not
-/// relocate, 6103 subtracts 0x100000, and 6106 subtracts 0x200000, and states
-/// 7102 is the PAL counterpart of the non-relocating 6101 type. Empirical:
-/// counting boot-copy `jal` targets that land inside
-/// `[entry - delta, entry - delta + 0x100000)` selects exactly one delta per
-/// ROM -- 0x200000 for the three permitted 6106 cartridges (68.5%, 76.5%, and
-/// 77.0% of targets in-bank, against ~0% at the other candidates) and 0 for
-/// the permitted 7102 cartridge (88.4%). Running the same procedure on SM64,
-/// whose zero delta is already proven above, returns 0 at 86.8%, so the
-/// method reproduces a known-good answer before being trusted on new data.
+/// Their relocation rules are proven directly from the IPL3 stage-2 machine
+/// code and cross-checked empirically: 6101/6102/7101/6105/7105 load at the
+/// header entry point, 6103/7103 subtracts `0x10_0000`, 6106/7106 subtracts
+/// `0x20_0000`, and CIC-7102 stage-2 (`rom[0x4c0..0x750]`, measured on
+/// `6604c219c283`) ignores `header[0x08]` and hardcodes `0x8000_0480` for both
+/// `PI_DRAM_ADDR` (`rom[0x4c8..0x4d4]`) and `jr` (`rom[0x740..0x748]`).
+/// [`fn64_runtime::Ipl3Build::effective_boot_entry`] is the workspace's single
+/// authority for this mapping.
 ///
 /// The additional 6101 digest matches the public 6101 MD5 and CRC32 in
 /// the same CC0 table. N64brew CIC-NUS specifies the header entry as its
@@ -108,6 +105,25 @@ impl RecognizedIpl3 {
         }
     }
 
+    pub const fn to_build(self) -> Ipl3Build {
+        match self {
+            Self::Cic6102Or7101 => Ipl3Build::Cic6102Or7101,
+            Self::Cic6103Or7103 => Ipl3Build::Cic6103Or7103,
+            Self::Cic6105Or7105 => Ipl3Build::Cic6105Or7105,
+            Self::Cic6106Or7106 => Ipl3Build::Cic6106Or7106,
+            Self::Cic6101 => Ipl3Build::Cic6101,
+            Self::Cic7102 => Ipl3Build::Cic7102,
+        }
+    }
+
+    pub const fn effective_boot_entry(self, header_entry: u32) -> u32 {
+        self.to_build().effective_boot_entry(header_entry)
+    }
+
+    pub const fn checked_effective_boot_entry(self, header_entry: u32) -> Option<u32> {
+        self.to_build().checked_effective_boot_entry(header_entry)
+    }
+
     pub fn load_delta(self) -> u32 {
         match self {
             Self::Cic6102Or7101 | Self::Cic6105Or7105 | Self::Cic7102 | Self::Cic6101 => 0,
@@ -123,7 +139,7 @@ impl RecognizedIpl3 {
             Self::Cic6105Or7105 => "CIC-6105/7105 IPL3 (loads at header entry)",
             Self::Cic6106Or7106 => "CIC-6106/7106 IPL3 (loads at entry - 0x200000)",
             Self::Cic6101 => "CIC-6101 IPL3 (loads at header entry)",
-            Self::Cic7102 => "CIC-7102 IPL3 (loads at header entry)",
+            Self::Cic7102 => "CIC-7102 IPL3 (hardcoded load/entry 0x80000480)",
         }
     }
 }
@@ -219,7 +235,7 @@ fn publish_boot_bank(
     ipl3_sha256: String,
 ) -> BootBankDiscovery {
     let load_delta = ipl3.load_delta();
-    let Some(va_start) = rom.header.entry_point.checked_sub(load_delta) else {
+    let Some(va_start) = ipl3.checked_effective_boot_entry(rom.header.entry_point) else {
         return record_boot_open(
             rom,
             db,

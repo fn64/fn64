@@ -1025,13 +1025,16 @@ and installs the IPL-owned `osTvType`, `osRomType`, `osRomBase`, `osResetType`,
 and `osMemSize` globals before thread 0 runs; `osMemSize` reports the 8 MiB
 `DEFAULT_RDRAM_SIZE` fn64 populates. The ROM's IPL3 build (`Ipl3Build`, keyed
 by the SHA-256 of ROM `[0x40, 0x1000)`) selects the CIC-specific words. Measured
-from the unencrypted IPL3 code of three builds in the permitted corpus: the
+from the unencrypted IPL3 code of builds in the permitted corpus: the
 6103/7103 build stores `osCicId = 6103` at `0x8000_0310`; the 6105/7105 build
 stores `osCicId = 6105` and also writes the RDRAM size to `0x8000_03F0` before
-copying it to `osMemSize`; the 6102/7101 build never writes `osCicId`. The
-6106/7106 second stage, decrypted as described in [the IPL3 notes](HARDWARE-AMBIGUITY.md#14-low-rdram-left-by-ipl3),
+copying it to `osMemSize`; the 6102/7101 and 7102 (`6604c219c283`) builds never
+write `osCicId`. The 6106/7106 second stage, decrypted as described in
+[the IPL3 notes](HARDWARE-AMBIGUITY.md#14-low-rdram-left-by-ipl3),
 stores `osCicId = 6104`. The shared corpus boot retains measured stage 2
-bytes and SP exit banks. For 6101, 7102 and unrecognized IPL3 builds,
+bytes and SP exit banks (including 7102 `0x4c0..0x750` and zero-filled SP
+banks, plus its hardcoded `0x8000_0480` boot load/entry via
+`Ipl3Build::effective_boot_entry`). For 6101 and unrecognized IPL3 builds,
 CIC-specific global stores remain unmeasured. Installation reports this
 on stderr (`CicIdStore::Unmeasured`). A ROM whose unknown IPL3 would load an
 ELF executable boots through fn64's own loader instead

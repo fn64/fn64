@@ -674,10 +674,8 @@ fn resolve_resident_bank_name_for_build(
     build: fn64_runtime::Ipl3Build,
     physical: &[PhysicalBank],
 ) -> String {
-    let load_delta = fn64_discover::banks::RecognizedIpl3::from_build(build)
-        .map_or(0, fn64_discover::banks::RecognizedIpl3::load_delta);
-    let entry_point = header_entry_point
-        .checked_sub(load_delta)
+    let entry_point = build
+        .checked_effective_boot_entry(header_entry_point)
         .unwrap_or(header_entry_point);
     physical
         .iter()
@@ -6478,6 +6476,31 @@ mod tests {
                 0x8020_0400,
                 fn64_runtime::Ipl3Build::Cic6106Or7106,
                 &physical,
+            ),
+            BOOT_BANK
+        );
+        // CIC-7102 ignores header 0x8000_0400 and hardcodes 0x8000_0480.
+        let cic7102_physical = vec![
+            PhysicalBank {
+                bank: "low_overlay".to_owned(),
+                rom_start: 0x0008_0000,
+                rom_end: 0x0008_0080,
+                va_start: 0x8000_0400,
+                va_end: 0x8000_0480,
+            },
+            PhysicalBank {
+                bank: BOOT_BANK.to_owned(),
+                rom_start: 0x1000,
+                rom_end: 0x1000 + 0x0008_0000,
+                va_start: 0x8000_0480,
+                va_end: 0x8008_0480,
+            },
+        ];
+        assert_eq!(
+            resolve_resident_bank_name_for_build(
+                0x8000_0400,
+                fn64_runtime::Ipl3Build::Cic7102,
+                &cic7102_physical,
             ),
             BOOT_BANK
         );

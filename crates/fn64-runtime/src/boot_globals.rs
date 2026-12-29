@@ -86,7 +86,9 @@ pub enum Ipl3Build {
     Cic6105Or7105,
     /// Its encrypted second stage stores 6104 as osCicId.
     Cic6106Or7106,
-    /// Absent from the measured corpus.
+    /// Measured PAL IPL3 (`6604c219c283`): stage 2 (`rom[0x4c0..0x750]`)
+    /// ignores `header[0x08]` and hardcodes `0x8000_0480` for both PI DMA and
+    /// `jr`, leaves `osCicId` unwritten, and zero-fills both SP banks.
     Cic7102,
     /// Distinct NTSC IPL3. Its low-memory stores remain unmeasured.
     Cic6101,
@@ -95,6 +97,11 @@ pub enum Ipl3Build {
 }
 
 impl Ipl3Build {
+    /// Hardcoded KSEG0 load and jump address in the measured CIC-7102 stage-2
+    /// (`rom[0x4c8..0x4d4]` PI DMA and `rom[0x740..0x748]` `jr`, ignoring
+    /// `header[0x08]`).
+    pub const CIC_7102_BOOT_ENTRY: u32 = 0x8000_0480;
+
     /// Every build with a measured digest.
     pub const RECOGNIZED: [Self; 6] = [
         Self::Cic6102Or7101,
@@ -131,15 +138,46 @@ impl Ipl3Build {
         }
     }
 
-    /// `osCicId` as this IPL3 build stores it; the 6102/7101 build never
-    /// writes the word, so it keeps its cold zero fill.
+    /// Effective KSEG0/KSEG1 virtual address where this IPL3 build places the
+    /// 1 MiB boot copy (`rom[0x1000..0x10_1000]`) and jumps on exit.
+    ///
+    /// - `Cic7102`: ignores `header_entry` and hardcodes `0x8000_0480`.
+    /// - `Cic6103Or7103`: subtracts `0x10_0000` (wrapping).
+    /// - `Cic6106Or7106`: subtracts `0x20_0000` (wrapping).
+    /// - All other builds: `header_entry` unchanged.
+    pub const fn effective_boot_entry(self, header_entry: u32) -> u32 {
+        match self {
+            Self::Cic7102 => Self::CIC_7102_BOOT_ENTRY,
+            Self::Cic6103Or7103 => header_entry.wrapping_sub(0x10_0000),
+            Self::Cic6106Or7106 => header_entry.wrapping_sub(0x20_0000),
+            Self::Cic6101 | Self::Cic6102Or7101 | Self::Cic6105Or7105 | Self::Unrecognized => {
+                header_entry
+            }
+        }
+    }
+
+    /// Checked variant of [`Self::effective_boot_entry`] that returns `None` if
+    /// subtracting the CIC-6103/6106 relocation delta underflows `u32`.
+    pub const fn checked_effective_boot_entry(self, header_entry: u32) -> Option<u32> {
+        match self {
+            Self::Cic7102 => Some(Self::CIC_7102_BOOT_ENTRY),
+            Self::Cic6103Or7103 => header_entry.checked_sub(0x10_0000),
+            Self::Cic6106Or7106 => header_entry.checked_sub(0x20_0000),
+            Self::Cic6101 | Self::Cic6102Or7101 | Self::Cic6105Or7105 | Self::Unrecognized => {
+                Some(header_entry)
+            }
+        }
+    }
+
+    /// `osCicId` as this IPL3 build stores it; the 6102/7101 and 7102 builds
+    /// never write the word, so it keeps its cold zero fill.
     pub const fn os_cic_id(self) -> CicIdStore {
         match self {
             Self::Cic6103Or7103 => CicIdStore::Writes(6103),
             Self::Cic6105Or7105 => CicIdStore::Writes(6105),
-            Self::Cic6102Or7101 => CicIdStore::NotWritten,
+            Self::Cic6102Or7101 | Self::Cic7102 => CicIdStore::NotWritten,
             Self::Cic6106Or7106 => CicIdStore::Writes(CIC_6106_STAGE2_OS_CIC_ID),
-            Self::Cic7102 | Self::Cic6101 | Self::Unrecognized => CicIdStore::Unmeasured,
+            Self::Cic6101 | Self::Unrecognized => CicIdStore::Unmeasured,
         }
     }
 
@@ -159,7 +197,8 @@ impl Ipl3Build {
             Self::Cic6103Or7103 => (0x4c0, 0x768, 0, None),
             Self::Cic6105Or7105 => (0x554, 0x888, 4, None),
             Self::Cic6106Or7106 => (0x4f0, 0x7ac, 0, Some(CIC_6106_SEED)),
-            Self::Cic7102 | Self::Unrecognized => return None,
+            Self::Cic7102 => (0x4c0, 0x750, 0, None),
+            Self::Unrecognized => return None,
         };
         Some(Ipl3Stage2 {
             rom_start,
@@ -177,7 +216,7 @@ impl Ipl3Build {
     /// builds.
     pub const fn sp_exit(self) -> Option<Ipl3SpExit> {
         match self {
-            Self::Cic6101 | Self::Cic6102Or7101 => Some(Ipl3SpExit {
+            Self::Cic6101 | Self::Cic6102Or7101 | Self::Cic7102 => Some(Ipl3SpExit {
                 fill: 0,
                 imem_word0: None,
             }),
@@ -189,7 +228,7 @@ impl Ipl3Build {
                 fill: u32::MAX,
                 imem_word0: Some(CIC_6106_STAGE2_OS_CIC_ID),
             }),
-            Self::Cic6105Or7105 | Self::Cic7102 | Self::Unrecognized => None,
+            Self::Cic6105Or7105 | Self::Unrecognized => None,
         }
     }
 }
@@ -429,7 +468,15 @@ mod tests {
         assert_eq!(&plain.image(&rom).unwrap()[0..4], &[1, 2, 3, 4]);
         assert_eq!(plain.image(&rom[..0x500]), None);
         assert_eq!(Ipl3Build::Unrecognized.stage2(), None);
-        assert_eq!(Ipl3Build::Cic7102.stage2(), None);
+        assert_eq!(
+            Ipl3Build::Cic7102.stage2(),
+            Some(Ipl3Stage2 {
+                rom_start: 0x4c0,
+                rom_end: 0x750,
+                ram_offset: 0,
+                key: None,
+            })
+        );
         assert_eq!(Ipl3Build::Cic6105Or7105.stage2().unwrap().ram_offset, 4);
     }
 
@@ -491,7 +538,17 @@ mod tests {
         assert!(imem[4..].iter().all(|&b| b == 0xff));
         let [dmem, imem] = Ipl3Build::Cic6102Or7101.sp_exit().unwrap().banks();
         assert!(dmem.iter().chain(imem.iter()).all(|&b| b == 0));
+        let [dmem7102, imem7102] = Ipl3Build::Cic7102.sp_exit().unwrap().banks();
+        assert_eq!(
+            Ipl3Build::Cic7102.sp_exit(),
+            Some(Ipl3SpExit {
+                fill: 0,
+                imem_word0: None,
+            })
+        );
+        assert!(dmem7102.iter().chain(imem7102.iter()).all(|&b| b == 0));
         assert_eq!(Ipl3Build::Cic6105Or7105.sp_exit(), None);
+        assert_eq!(Ipl3Build::Unrecognized.sp_exit(), None);
     }
 
     #[test]
@@ -541,20 +598,84 @@ mod tests {
     }
 
     #[test]
+    fn effective_boot_entry_matches_all_cic_variants() {
+        assert_eq!(
+            Ipl3Build::Cic6101.effective_boot_entry(0x8000_0400),
+            0x8000_0400
+        );
+        assert_eq!(
+            Ipl3Build::Cic6102Or7101.effective_boot_entry(0x8000_0400),
+            0x8000_0400
+        );
+        assert_eq!(
+            Ipl3Build::Cic6102Or7101.effective_boot_entry(0x8024_1800),
+            0x8024_1800
+        );
+        assert_eq!(
+            Ipl3Build::Cic6105Or7105.effective_boot_entry(0x8008_0000),
+            0x8008_0000
+        );
+        assert_eq!(
+            Ipl3Build::Cic6103Or7103.effective_boot_entry(0x8010_0400),
+            0x8000_0400
+        );
+        assert_eq!(
+            Ipl3Build::Cic6106Or7106.effective_boot_entry(0x8020_0400),
+            0x8000_0400
+        );
+        // CIC-7102 ignores header[0x08] and hardcodes 0x8000_0480.
+        assert_eq!(
+            Ipl3Build::Cic7102.effective_boot_entry(0x8000_0400),
+            0x8000_0480
+        );
+        assert_eq!(
+            Ipl3Build::Cic7102.effective_boot_entry(0x8012_3456),
+            0x8000_0480
+        );
+        assert_eq!(
+            Ipl3Build::Cic7102.effective_boot_entry(0x0000_0000),
+            0x8000_0480
+        );
+        assert_eq!(
+            Ipl3Build::Unrecognized.effective_boot_entry(0x8000_0400),
+            0x8000_0400
+        );
+        // Checked variant rejects 6103/6106 underflow while never failing for 7102.
+        assert_eq!(
+            Ipl3Build::Cic6103Or7103.checked_effective_boot_entry(0x0000_0400),
+            None
+        );
+        assert_eq!(
+            Ipl3Build::Cic6106Or7106.checked_effective_boot_entry(0x0010_0400),
+            None
+        );
+        assert_eq!(
+            Ipl3Build::Cic7102.checked_effective_boot_entry(0x0000_0400),
+            Some(0x8000_0480)
+        );
+        assert_eq!(
+            Ipl3Build::Cic6103Or7103.effective_boot_entry(0x0000_0400),
+            0x0000_0400u32.wrapping_sub(0x10_0000)
+        );
+        assert_eq!(
+            Ipl3Build::Cic6106Or7106.effective_boot_entry(0x0010_0400),
+            0x0010_0400u32.wrapping_sub(0x20_0000)
+        );
+    }
+
+    #[test]
     fn cic_id_matches_the_measured_ipl3_stores() {
         assert_eq!(Ipl3Build::Cic6102Or7101.os_cic_id(), CicIdStore::NotWritten);
+        assert_eq!(Ipl3Build::Cic7102.os_cic_id(), CicIdStore::NotWritten);
         assert_eq!(Ipl3Build::Cic6103Or7103.os_cic_id(), CicIdStore::Writes(6103));
         assert_eq!(Ipl3Build::Cic6105Or7105.os_cic_id(), CicIdStore::Writes(6105));
         assert_eq!(Ipl3Build::Cic6106Or7106.os_cic_id(), CicIdStore::Writes(6104));
-        for unmeasured in [
-            Ipl3Build::Cic7102,
-            Ipl3Build::Cic6101,
-            Ipl3Build::Unrecognized,
-        ] {
+        for unmeasured in [Ipl3Build::Cic6101, Ipl3Build::Unrecognized] {
             assert_eq!(unmeasured.os_cic_id(), CicIdStore::Unmeasured);
         }
         assert!(Ipl3Build::Cic6105Or7105.stores_mem_size_at_0x3f0());
         assert!(!Ipl3Build::Cic6103Or7103.stores_mem_size_at_0x3f0());
+        assert!(!Ipl3Build::Cic7102.stores_mem_size_at_0x3f0());
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! range compose cleanly through `GenerationTopologyV1` and
 //! `BackedPrecompiledGenerationCatalogV1`.
 
-use super::{RecognizedIpl3, BOOT_BANK};
+use super::BOOT_BANK;
 use crate::cfg::{BlockTerminator, Cfg, WordClass};
 use crate::facts::FactDb;
 use crate::hardware_address::direct_mapped_physical_span;
@@ -251,10 +251,9 @@ pub fn validate_resident_boot_prefix_trim_with_overwrites(
         return Err(BootTailTrimRefusal::BootBytesUnavailable);
     };
 
-    let load_delta =
-        RecognizedIpl3::from_build(fn64_runtime::Ipl3Build::identify(&rom.bytes))
-            .map_or(0, RecognizedIpl3::load_delta);
-    let Some(entry_point) = rom.header.entry_point.checked_sub(load_delta) else {
+    let Some(entry_point) = fn64_runtime::Ipl3Build::identify(&rom.bytes)
+        .checked_effective_boot_entry(rom.header.entry_point)
+    else {
         return Err(BootTailTrimRefusal::EntryOutsidePrefix);
     };
     if !(boot.va_start <= entry_point && entry_point < split) || !entry_point.is_multiple_of(4) {
@@ -448,10 +447,9 @@ pub fn validate_resident_boot_overwrites(
     else {
         return Err(BootTailTrimRefusal::BootBytesUnavailable);
     };
-    let load_delta =
-        RecognizedIpl3::from_build(fn64_runtime::Ipl3Build::identify(&rom.bytes))
-            .map_or(0, RecognizedIpl3::load_delta);
-    let Some(entry_point) = rom.header.entry_point.checked_sub(load_delta) else {
+    let Some(entry_point) = fn64_runtime::Ipl3Build::identify(&rom.bytes)
+        .checked_effective_boot_entry(rom.header.entry_point)
+    else {
         return Err(BootTailTrimRefusal::EntryOutsidePrefix);
     };
     if !(boot.va_start <= entry_point && entry_point < boot.va_end)

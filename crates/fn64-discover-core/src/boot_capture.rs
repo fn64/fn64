@@ -1374,10 +1374,19 @@ fn two_run_boot_capture_with_trace(
     Ok((receipt, run1))
 }
 
+fn resolve_rom_tv_type(rom_bytes: &[u8]) -> TvType {
+    rom_bytes
+        .get(0x3e)
+        .copied()
+        .and_then(|code| TvType::from_destination_code(code).ok().flatten())
+        .unwrap_or(TvType::Ntsc)
+}
+
 /// Once per capture entry point, not per run: the seeded words are a property
 /// of the ROM, so every run and rung of one capture shares the same gap.
 fn warn_if_ipl3_stores_unmeasured(rom: &NormalizedRom) {
-    let ipl_globals = IplBootGlobals::cold(TvType::Ntsc, Ipl3Build::identify(&rom.bytes));
+    let tv_type = resolve_rom_tv_type(&rom.bytes);
+    let ipl_globals = IplBootGlobals::cold(tv_type, Ipl3Build::identify(&rom.bytes));
     if let Some(warning) = ipl_globals.unmeasured_store_warning() {
         eprintln!("{warning}");
     }
@@ -3530,11 +3539,9 @@ fn resolve_initial_boot_geometry(rom: &NormalizedRom) -> Result<(u32, u32, u32),
     }
     let mut probe_facts = FactDb::new();
     let (boot_va_start, boot_copy_len) = match discover_boot_bank(rom, &mut probe_facts) {
-        BootBankDiscovery::Proven { load_delta, .. } => {
-            let va_start = rom
-                .header
-                .entry_point
-                .checked_sub(load_delta)
+        BootBankDiscovery::Proven { ipl3, .. } => {
+            let va_start = ipl3
+                .checked_effective_boot_entry(rom.header.entry_point)
                 .ok_or_else(|| BootCaptureError::InvalidBootGeometry {
                     reason: "IPL3 load delta underflowed header entry point".to_owned(),
                 })?;
@@ -3543,7 +3550,10 @@ fn resolve_initial_boot_geometry(rom: &NormalizedRom) -> Result<(u32, u32, u32),
         BootBankDiscovery::Open { .. } => {
             let available = (rom.len() - BOOT_COPY_ROM_START as usize).min(BOOT_COPY_SIZE as usize);
             let copy_len = (available as u32) & !3;
-            (rom.header.entry_point, copy_len)
+            let va_start = Ipl3Build::identify(&rom.bytes)
+                .checked_effective_boot_entry(rom.header.entry_point)
+                .unwrap_or(rom.header.entry_point);
+            (va_start, copy_len)
         }
     };
     if boot_copy_len == 0 || !boot_va_start.is_multiple_of(4) {
@@ -3582,9 +3592,9 @@ fn resolve_initial_boot_geometry(rom: &NormalizedRom) -> Result<(u32, u32, u32),
 }
 
 /// Install the words the boot harness installs, from the runtime's own table,
-/// so a capture sees the same osCicId and CIC-6105 RDRAM-size word.
-fn seed_ipl_boot_globals(mem: &mut Rdram<'_>, ipl3: Ipl3Build) {
-    for (address, value) in IplBootGlobals::cold(TvType::Ntsc, ipl3).words() {
+/// so a capture sees the same osTvType, osCicId, and CIC-6105 RDRAM-size word.
+fn seed_ipl_boot_globals(mem: &mut Rdram<'_>, tv_type: TvType, ipl3: Ipl3Build) {
+    for (address, value) in IplBootGlobals::cold(tv_type, ipl3).words() {
         mem.store_w(0xffff_ffff_8000_0000 | u64::from(address.offset()), value);
     }
 }
@@ -3608,7 +3618,8 @@ fn execute_boot_capture_run_isolated(
     // Seed the IPL-owned low-memory globals and the initial IPL3 boot copy
     // BEFORE installing write observers so only guest-produced mutations are
     // tracked.
-    seed_ipl_boot_globals(&mut mem, ipl3);
+    let tv_type = resolve_rom_tv_type(&rom.bytes);
+    seed_ipl_boot_globals(&mut mem, tv_type, ipl3);
 
     let rom_boot_start = BOOT_COPY_ROM_START as usize;
     let rom_boot_end = rom_boot_start + boot_copy_len as usize;
@@ -4289,16 +4300,12 @@ fn execute_boot_capture_run_isolated(
     };
 
     // Seed `derive_boot_authority_roots` from the IPL3-adjusted hardware entry
-    // point (handling CIC-6103/6106 load deltas) when it falls inside the
-    // proven boot span, or `boot_va_start` for synthetic/non-standard boot
-    // headers whose entry point lies outside the truncated copy.
-    let load_delta =
-        crate::banks::RecognizedIpl3::from_build(fn64_runtime::Ipl3Build::identify(&rom.bytes))
-            .map_or(0, crate::banks::RecognizedIpl3::load_delta);
-    let adjusted_entry = rom
-        .header
-        .entry_point
-        .checked_sub(load_delta)
+    // point (handling CIC-6103/6106 load deltas and CIC-7102 hardcoded
+    // 0x8000_0480) when it falls inside the proven boot span, or `boot_va_start`
+    // for synthetic/non-standard boot headers whose entry point lies outside
+    // the truncated copy.
+    let adjusted_entry = Ipl3Build::identify(&rom.bytes)
+        .checked_effective_boot_entry(rom.header.entry_point)
         .unwrap_or(rom.header.entry_point);
     let boot_entry_for_roots = if boot_va_span.contains(adjusted_entry) {
         adjusted_entry
@@ -5533,28 +5540,59 @@ mod tests {
 
     #[test]
     fn capture_seeds_exactly_the_boot_harness_ipl_globals_for_every_build() {
-        for ipl3 in fn64_runtime::Ipl3Build::RECOGNIZED
-            .into_iter()
-            .chain([fn64_runtime::Ipl3Build::Unrecognized])
-        {
-            // A non-zero fill makes every zero-valued word an observable store.
-            let mut capture_backing = vec![0xa5u8; RDRAM_LEN];
-            let mut mem = Rdram::new(&mut capture_backing);
-            seed_ipl_boot_globals(&mut mem, ipl3);
-            drop(mem);
-            let mut harness_backing = vec![0xa5u8; RDRAM_LEN];
-            IplBootGlobals::cold(TvType::Ntsc, ipl3).install(&mut harness_backing);
-            assert_eq!(
-                capture_backing[..0x400],
-                harness_backing[..0x400],
-                "low-memory IPL globals differ for {ipl3:?}"
-            );
+        for tv_type in [TvType::Pal, TvType::Ntsc, TvType::Mpal] {
+            for ipl3 in fn64_runtime::Ipl3Build::RECOGNIZED
+                .into_iter()
+                .chain([fn64_runtime::Ipl3Build::Unrecognized])
+            {
+                // A non-zero fill makes every zero-valued word an observable store.
+                let mut capture_backing = vec![0xa5u8; RDRAM_LEN];
+                {
+                    let mut mem = Rdram::new(&mut capture_backing);
+                    seed_ipl_boot_globals(&mut mem, tv_type, ipl3);
+                }
+                let mut harness_backing = vec![0xa5u8; RDRAM_LEN];
+                IplBootGlobals::cold(tv_type, ipl3).install(&mut harness_backing);
+                assert_eq!(
+                    capture_backing[..0x400],
+                    harness_backing[..0x400],
+                    "low-memory IPL globals differ for {tv_type:?} / {ipl3:?}"
+                );
+            }
         }
         let mut backing = vec![0u8; RDRAM_LEN];
         let mut mem = Rdram::new(&mut backing);
-        seed_ipl_boot_globals(&mut mem, fn64_runtime::Ipl3Build::Cic6105Or7105);
+        seed_ipl_boot_globals(&mut mem, TvType::Pal, fn64_runtime::Ipl3Build::Cic6105Or7105);
+        assert_eq!(mem.load_w(0xffff_ffff_8000_0300) as u32, TvType::Pal as u32);
         assert_eq!(mem.load_w(0xffff_ffff_8000_0310) as u32, 6105);
         assert_eq!(mem.load_w(0xffff_ffff_8000_03f0) as u32, RDRAM_LEN as u32);
+    }
+
+    #[test]
+    fn capture_resolves_pal_ntsc_mpal_tv_type_from_destination_byte_safely() {
+        assert_eq!(resolve_rom_tv_type(&[]), TvType::Ntsc);
+        assert_eq!(resolve_rom_tv_type(&[0u8; 0x3e]), TvType::Ntsc);
+        for (code, expected) in [
+            (b'P', TvType::Pal),
+            (b'F', TvType::Pal),
+            (b'X', TvType::Pal),
+            (b'Y', TvType::Pal),
+            (b'D', TvType::Pal),
+            (b'E', TvType::Ntsc),
+            (b'J', TvType::Ntsc),
+            (b'B', TvType::Mpal),
+            (b'A', TvType::Ntsc),
+            (0x00, TvType::Ntsc),
+            (0xff, TvType::Ntsc),
+        ] {
+            let mut rom = vec![0u8; 0x40];
+            rom[0x3e] = code;
+            assert_eq!(
+                resolve_rom_tv_type(&rom),
+                expected,
+                "destination code 0x{code:02x}"
+            );
+        }
     }
 
     const XOR_KEY: u8 = 0x5a;

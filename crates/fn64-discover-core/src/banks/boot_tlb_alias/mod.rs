@@ -1230,13 +1230,16 @@ pub fn scan_boot_tlb_alias_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootTl
         return report;
     }
 
-    // Use the proven hardware entry point (handles standard and relocated CIC
-    // boot entries identically).
-    let entry_point = if boot_va_start <= rom.header.entry_point
-        && rom.header.entry_point < boot_va_end
-        && rom.header.entry_point.is_multiple_of(4)
+    // Use the proven hardware entry point (handles standard, relocated, and
+    // CIC-7102 hardcoded boot entries identically).
+    let effective_entry = fn64_runtime::Ipl3Build::identify(&rom.bytes)
+        .checked_effective_boot_entry(rom.header.entry_point)
+        .unwrap_or(rom.header.entry_point);
+    let entry_point = if boot_va_start <= effective_entry
+        && effective_entry < boot_va_end
+        && effective_entry.is_multiple_of(4)
     {
-        rom.header.entry_point
+        effective_entry
     } else if db.proven_function_entries(BOOT_BANK).contains(&boot_va_start)
         && boot_va_start.is_multiple_of(4)
     {

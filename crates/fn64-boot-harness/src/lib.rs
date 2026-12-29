@@ -190,27 +190,39 @@ pub fn new_rdram(tv_type: TvType, rom: &[u8]) -> Vec<u8> {
 }
 
 /// Reproduce the IPL3 cartridge DMA that establishes the initial executable
-/// image before `recomp_entrypoint` runs: one MiB from ROM `0x1000` to RDRAM
-/// `0x400`. Translated CPU bodies do not need their own code bytes, but real
+/// image before `recomp_entrypoint` runs: one MiB from ROM `0x1000` to the
+/// physical RDRAM destination selected by [`fn64_runtime::Ipl3Build::effective_boot_entry`]
+/// (`0x400` for standard builds with header entry `0x8000_0400`, `0x480` for
+/// CIC-7102). Translated CPU bodies do not need their own code bytes, but real
 /// consumers such as `osSpTaskLoad` DMA rspboot from this resident image.
 pub fn seed_ipl3_image(rdram: &mut [u8], rom: &[u8]) {
     const ROM_START: usize = 0x1000;
-    const RDRAM_START: u32 = 0x400;
+    const DEFAULT_BOOT_ENTRY: u32 = 0x8000_0400;
     const COPY_LEN: usize = 0x10_0000;
     let rom_end = ROM_START + COPY_LEN;
-    let rdram_end = RDRAM_START as usize + COPY_LEN;
     assert!(
         rom.len() >= rom_end,
         "IPL3 initial DMA needs ROM bytes through {rom_end:#x}, got {:#x}",
         rom.len()
     );
+    let header_entry = u32::from_be_bytes(rom[0x08..0x0c].try_into().expect("header entry"));
+    let build = fn64_runtime::Ipl3Build::identify(rom);
+    let effective_va = if (0x8000_0000..0xc000_0000).contains(&header_entry)
+        || build == fn64_runtime::Ipl3Build::Cic7102
+    {
+        build.effective_boot_entry(header_entry)
+    } else {
+        DEFAULT_BOOT_ENTRY
+    };
+    let rdram_start = effective_va & 0x1fff_ffff;
+    let rdram_end = rdram_start as usize + COPY_LEN;
     assert!(
         rdram.len() >= rdram_end,
         "IPL3 initial DMA needs RDRAM bytes through {rdram_end:#x}, got {:#x}",
         rdram.len()
     );
     fn64_runtime::RdramViewMut::from_storage(rdram).write_logical_bytes(
-        fn64_runtime::RdramAddr::from_offset(RDRAM_START),
+        fn64_runtime::RdramAddr::from_offset(rdram_start),
         &rom[ROM_START..rom_end],
     );
     if let Some(writeback) = fn64_abi::Ipl3RspWriteback::from_rom(rom) {

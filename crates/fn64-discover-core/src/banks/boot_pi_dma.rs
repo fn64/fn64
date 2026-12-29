@@ -407,7 +407,11 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
     if !boot_bytes.len().is_multiple_of(4) {
         return Err(ScanUnavailable::BootMapping);
     }
-    let entry_point = rom.header.entry_point;
+    let Some(entry_point) = fn64_runtime::Ipl3Build::identify(&rom.bytes)
+        .checked_effective_boot_entry(rom.header.entry_point)
+    else {
+        return Err(ScanUnavailable::BootEntry);
+    };
     if !entry_point.is_multiple_of(4)
         || !(boot_va_start <= entry_point && entry_point < boot_va_end)
     {

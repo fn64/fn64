@@ -641,6 +641,71 @@
         assert_eq!(RecognizedIpl3::Cic6105Or7105.load_delta(), 0);
         assert_eq!(RecognizedIpl3::Cic6106Or7106.load_delta(), 0x20_0000);
         assert_eq!(RecognizedIpl3::Cic7102.load_delta(), 0);
+        assert_eq!(
+            RecognizedIpl3::Cic6101.effective_boot_entry(0x8000_0400),
+            0x8000_0400
+        );
+        assert_eq!(
+            RecognizedIpl3::Cic6102Or7101.effective_boot_entry(0x8000_0400),
+            0x8000_0400
+        );
+        assert_eq!(
+            RecognizedIpl3::Cic6103Or7103.effective_boot_entry(0x8010_0400),
+            0x8000_0400
+        );
+        assert_eq!(
+            RecognizedIpl3::Cic6105Or7105.effective_boot_entry(0x8000_0400),
+            0x8000_0400
+        );
+        assert_eq!(
+            RecognizedIpl3::Cic6106Or7106.effective_boot_entry(0x8020_0400),
+            0x8000_0400
+        );
+        assert_eq!(
+            RecognizedIpl3::Cic7102.effective_boot_entry(0x8000_0400),
+            0x8000_0480
+        );
+    }
+
+    #[test]
+    fn cic7102_boot_bank_ignores_header_entry_and_publishes_0x8000_0480() {
+        let rom = make_test_rom(0x8000_0400, BOOT_COPY_SIZE as usize + 0x1000);
+        let mut db = FactDb::new();
+        let outcome = publish_boot_bank(
+            &rom,
+            &mut db,
+            RecognizedIpl3::Cic7102,
+            ipl3_digest_hex(Ipl3Build::Cic7102),
+        );
+        assert!(matches!(
+            outcome,
+            BootBankDiscovery::Proven {
+                ipl3: RecognizedIpl3::Cic7102,
+                load_delta: 0,
+                ..
+            }
+        ));
+        let mapping = db
+            .facts()
+            .iter()
+            .find(|f| matches!(f, Fact::RomMapping { bank, .. } if bank == BOOT_BANK))
+            .expect("boot mapping published");
+        match mapping {
+            Fact::RomMapping {
+                rom_start,
+                rom_end,
+                va_start,
+                va_end,
+                ..
+            } => {
+                assert_eq!(*rom_start, BOOT_COPY_ROM_START);
+                assert_eq!(*rom_end, BOOT_COPY_ROM_START + BOOT_COPY_SIZE);
+                assert_eq!(*va_start, 0x8000_0480);
+                assert_eq!(*va_end, 0x8000_0480 + BOOT_COPY_SIZE);
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(db.proven_function_entries(BOOT_BANK), vec![0x8000_0480]);
     }
 
     #[test]

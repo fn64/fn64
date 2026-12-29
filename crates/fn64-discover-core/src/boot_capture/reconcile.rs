@@ -108,8 +108,8 @@ fn boot_copy_geometry(rom: &NormalizedRom) -> Option<BootCopyGeometry> {
     }
     let mut probe_facts = FactDb::new();
     match discover_boot_bank(rom, &mut probe_facts) {
-        BootBankDiscovery::Proven { load_delta, .. } => {
-            let va_start = rom.header.entry_point.checked_sub(load_delta)?;
+        BootBankDiscovery::Proven { ipl3, .. } => {
+            let va_start = ipl3.checked_effective_boot_entry(rom.header.entry_point)?;
             Some(BootCopyGeometry {
                 va_start,
                 copy_len: BOOT_COPY_SIZE,
@@ -118,8 +118,11 @@ fn boot_copy_geometry(rom: &NormalizedRom) -> Option<BootCopyGeometry> {
         BootBankDiscovery::Open { .. } => {
             let available = (rom.len() - BOOT_COPY_ROM_START as usize).min(BOOT_COPY_SIZE as usize);
             let copy_len = (available as u32) & !3;
+            let va_start = fn64_runtime::Ipl3Build::identify(&rom.bytes)
+                .checked_effective_boot_entry(rom.header.entry_point)
+                .unwrap_or(rom.header.entry_point);
             (copy_len > 0).then_some(BootCopyGeometry {
-                va_start: rom.header.entry_point,
+                va_start,
                 copy_len,
             })
         }

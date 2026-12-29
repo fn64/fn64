@@ -173,18 +173,15 @@ Mechanically:
    showed five distinct IPL3 blobs rather than three. Both were identified by
    re-deriving their IPL3 MD5 *and* CRC32 and matching the published clusters;
    the same procedure reproduced the three digests above before being trusted
-   on new data. Their relocation deltas are proven independently of that
-   identity: [en64](https://en64.shoutwiki.com/wiki/ROM) records that 6106
-   subtracts `0x200000` and that 7102 is the PAL counterpart of the
-   non-relocating 6101 type, and counting boot-copy `jal` targets that land
-   inside `[entry - delta, entry - delta + 0x100000)` selects exactly one
-   delta per ROM — `0x200000` for the three permitted 6106 cartridges (68.5%,
-   76.5%, 77.0% in-bank against ~0% elsewhere) and `0` for the permitted 7102
-   cartridge (88.4%). The same measurement returns `0` at 86.8% for a ROM whose
-   zero delta is already proven, so the method reproduces a known-good answer
-   before being relied on. `crates/fn64-runtime/src/boot_globals.rs` holds and
-   tests the digests; `crates/fn64-discover-core/src/banks/tests.rs` asserts every
-   delta above.
+   on new data. Their boot-entry rules are proven directly from stage-2 code
+   and cross-checked empirically: 6103/7103 subtracts `0x100000`, 6106/7106
+   subtracts `0x200000` (68.5%, 76.5%, 77.0% in-bank `jal` targets against ~0%
+   elsewhere), and 7102 stage-2 (`rom[0x4c0..0x750]` on `6604c219c283`) ignores
+   `header[0x08]` and hardcodes `0x8000_0480` for both `PI_DRAM_ADDR`
+   (`rom[0x4c8..0x4d4]`) and `jr` (`rom[0x740..0x748]`).
+   `crates/fn64-runtime/src/boot_globals.rs` holds and tests the digests and
+   `Ipl3Build::effective_boot_entry`; `crates/fn64-discover-core/src/banks/tests.rs`
+   asserts every effective entry above.
 6. Reject malformed or unexpected inputs before analysis.
 
 All downstream artifacts and cache keys must bind to the normalized ROM

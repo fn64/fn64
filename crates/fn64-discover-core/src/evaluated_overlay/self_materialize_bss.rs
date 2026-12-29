@@ -22,7 +22,7 @@
 
 use super::EvaluatedOverlayV1;
 use crate::{
-    banks::{boot_tail::cfg_blocks_decode_cleanly, RecognizedIpl3},
+    banks::boot_tail::cfg_blocks_decode_cleanly,
     cfg::BlockTerminator,
     facts::{Fact, FactDb, MaterializationEvaluatorV1, MaterializedImageSourceV1, ProofState, RomAddressSpace},
     hardware_address::direct_mapped_physical_span,
@@ -241,12 +241,8 @@ fn read_rdram_bytes(mem: &Rdram<'_>, start: u32, len: u32) -> Vec<u8> {
 }
 
 fn boot_entry_and_slice(rom: &NormalizedRom) -> Result<(u32, &[u8]), String> {
-    let load_delta = RecognizedIpl3::from_build(fn64_runtime::Ipl3Build::identify(&rom.bytes))
-        .map_or(0, RecognizedIpl3::load_delta);
-    let boot_va_start = rom
-        .header
-        .entry_point
-        .checked_sub(load_delta)
+    let boot_va_start = fn64_runtime::Ipl3Build::identify(&rom.bytes)
+        .checked_effective_boot_entry(rom.header.entry_point)
         .ok_or_else(|| "boot entry load_delta underflow".to_owned())?;
     let boot_rom_end = (BOOT_ROM_START + BOOT_ROM_MAX_BYTES).min(rom.bytes.len());
     let boot_bytes = rom
