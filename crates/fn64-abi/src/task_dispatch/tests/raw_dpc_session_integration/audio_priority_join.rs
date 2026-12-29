@@ -2301,3 +2301,62 @@ fn memory_rules_overlapping_gpu_predecessor_target_publishes_cleanly_at_deadline
 
 #[cfg(feature = "recomp-rs")]
 mod trace_tests;
+
+#[test]
+fn raw_rsp_live_dpc_end_poll_sees_the_previous_batch_drain() {
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend(rdram.len());
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    let first = start_gated_batch(&mut rdram, &gate, 1);
+    crate::advance_virtual_time(first.sp_done_at);
+    gate.release.send(()).unwrap();
+    wait_for_batch_body(&gate);
+    assert!(async_lle_render_pending());
+    with_host(|host| {
+        assert_ne!(
+            host.device_fabric.snapshot().dpc_status & fn64_runtime::DPC_STATUS_END_VALID,
+            0
+        );
+        // Both before and after the outstanding END drains, CURRENT
+        // must identify the last fetch, even with the first token live.
+        write_imem_program(
+            host.device_fabric.rsp_memory_mut(),
+            &[
+                0x4004_5000,
+                0xac04_0004,
+                0x4002_5800,
+                0x3043_0200,
+                0x1460_fffe,
+                0x4002_5800,
+                0x4004_5000,
+                0xac04_0000,
+                0x0000_000d,
+            ],
+        );
+    });
+    crate::pi::set_live_sp_pc(0);
+    assert!(crate::pi::write_live_device_mmio(0xa404_0010, 1));
+    crate::advance_virtual_time(first.deadline + 1_000_000);
+    assert_eq!(
+        crate::pi::live_sp_halt_wait(),
+        fn64_runtime::SpHaltWait::Halted
+    );
+    with_host(|host| {
+        let fabric = &host.device_fabric;
+        let end = 0x200 + words_to_be_bytes(&one_load_block_then_full_sync_words()).len() as u32;
+        for address in [0, 4] {
+            assert_eq!(
+                fabric
+                    .rsp_memory()
+                    .read_word(fn64_runtime::RspMemAddr::from_register(address))
+                    .unwrap(),
+                end
+            );
+        }
+    });
+    teardown_gated();
+}

@@ -2809,3 +2809,56 @@ fn interior_cause_accounts_for_turns_and_stalls_once() {
     });
     assert_eq!(crate::take_mmio_stall_cycles(), 6);
 }
+
+#[test]
+fn merge_word_bus_reads_and_sp_writes_use_one_aligned_transaction() {
+    MMIO_READ_ADDRESSES.with(|reads| reads.borrow_mut().clear());
+    MMIO_WRITES.with(|writes| writes.borrow_mut().clear());
+    let old = super::set_mmio_hooks(Some(read_recorded_pattern_mmio), Some(consume_mmio));
+    let mut bytes = [0u8; 4];
+    let mut mem = Rdram::new(&mut bytes);
+    let ctx = RecompContext::new();
+    for address in [
+        0xffff_ffff_a400_0000,
+        0xffff_ffff_a400_1ffc,
+        0xffff_ffff_b000_0400,
+    ] {
+        for offset in 0..4 {
+            let at = address + offset;
+            let left = 0x81a2_c3e4u32 << (8 * offset);
+            let right = (0x81a2_c3e4u32 >> (24 - 8 * offset)) as i32 as i64 as u64;
+            assert_eq!(mem.try_load_wl_translated(&ctx, 0, at), Ok(left as i32));
+            assert_eq!(mem.try_load_wr_translated(&ctx, 0, at), Ok(right));
+            assert_eq!(MMIO_READ_ADDRESSES.with(|r| r.take()), [address; 2]);
+        }
+    }
+    for address in [0xffff_ffff_a400_0000, 0xffff_ffff_a400_1ffc] {
+        let rt = 0x1122_3344_5566_7788;
+        for offset in 0..4 {
+            let at = address + offset;
+            let left = (rt >> (8 * offset)) as u32;
+            let right = (rt as u32) << (24 - 8 * offset);
+            assert_eq!(mem.try_store_wl_translated(&ctx, at, rt), Ok(()));
+            assert_eq!(mem.try_store_wr_translated(&ctx, at, rt as u32), Ok(()));
+            mem.store_wl_reg(at, rt);
+            mem.store_wr(at, rt as u32);
+            assert_eq!(
+                MMIO_WRITES.with(|w| w.take()),
+                [(address, left), (address, right)].repeat(2)
+            );
+            assert!(MMIO_READ_ADDRESSES.with(|r| r.take()).is_empty());
+        }
+    }
+    assert_eq!(mem.try_store_wl(0x8400_2001, 0x1122_3344), Ok(()));
+    assert_eq!(mem.try_store_wr(0x8400_3002, 0x1122_3344), Ok(()));
+    assert_eq!(
+        MMIO_WRITES.with(|w| w.take()),
+        [(0xa400_0000, 0x8111_2233), (0xa400_1000, 0x2233_44e4)]
+    );
+    assert_eq!(
+        MMIO_READ_ADDRESSES.with(|r| r.take()),
+        [0xa400_0000, 0xa400_1000]
+    );
+    super::set_mmio_hooks(old.0, old.1);
+    assert_eq!(mem.try_store_wl(0xa400_0000, 42), Err(0xa400_0000));
+}

@@ -2967,3 +2967,52 @@ mod sig2_order {
         halted_itself_then_continues(fn64_runtime::SP_STATUS_YIELD | SIG2, halt_at.get(), 0x18);
     }
 }
+
+#[test]
+fn raw_rsp_queue_tests_live_signals_before_break() {
+    const STATUS: u64 = 0xffff_ffff_a404_0010;
+    const KICK: u32 = (1 << 14) | 5;
+    let mut rdram = [0; 4096];
+    for notify in [false, true] {
+        with_executor(|e| *e = fn64_runtime::Executor::new());
+        // Consume SIG2, count a unit of work, and sample SIG2 again before BREAK.
+        let program = [
+            0x2402_2000,
+            0x4082_2000,
+            0x2463_0001,
+            0xac03_0000,
+            0x2404_0040,
+            0x2484_ffff,
+            0x1480_fffe,
+            0,
+            0x4005_2000,
+            0x30a5_0200,
+            0x14a0_fff5,
+            0,
+            0x0000_000d,
+        ];
+        kick_with_status(&mut rdram, &program, KICK);
+        crate::advance_virtual_time(100);
+        if notify {
+            assert!(crate::pi::write_live_device_mmio(STATUS, KICK));
+            assert!(crate::pi::write_live_device_mmio(STATUS, KICK));
+        }
+        crate::advance_virtual_time(3000);
+        assert_eq!(
+            crate::pi::live_sp_halt_wait(),
+            fn64_runtime::SpHaltWait::Halted
+        );
+        with_host(|host| {
+            let fabric = &host.device_fabric;
+            assert_eq!(
+                fabric
+                    .rsp_memory()
+                    .read_word(fn64_runtime::RspMemAddr::from_register(0))
+                    .unwrap(),
+                if notify { 2 } else { 1 }
+            );
+            assert_eq!(fabric.sp_status() & (0x200 | 3), 3);
+            assert_eq!(fabric.sp_pc(), 52);
+        });
+    }
+}

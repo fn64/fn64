@@ -54,6 +54,7 @@ impl fn64_audio::rsp::runtime::RspRdramCoherenceHook for GpuResidentRspCoherence
     }
 }
 
+mod checkpoints;
 mod polling;
 use fn64_audio::rsp::{interpreter::RspSliceWait, rsp_cycles_to_master};
 use polling::{CountedWait, PollingTask, RspWait};
@@ -244,6 +245,7 @@ unsafe fn run_segment(
         }
     };
     let first_slice = matches!(segment, Segment::Start(_));
+    let resumed_paced = matches!(&segment, Segment::Resume(task) if task.wait == RspWait::Paced);
     let loader_cycles = match &segment {
         Segment::Start(cycles) => *cycles,
         _ => 0,
@@ -321,6 +323,7 @@ unsafe fn run_segment(
     } else {
         begin_rsp_interpreter_phase(owner, &mut machine);
     }
+    let rendering = raw_kick && async_lle_render_pending();
     if raw_kick {
         machine.capture_signal_writes();
     }
@@ -336,6 +339,12 @@ unsafe fn run_segment(
     trace_rsp_dmem_words(&machine.dmem_logical(), overlays, pc);
     let (mut cached_program, mut pending_rebuilt_words) = cached_imem_program(&imem);
     let mut wait = None;
+    let checkpoints_for = |program: &_, imem: &_| {
+        (raw_kick && !paced)
+            .then(|| checkpoints::Checkpoints::cached(program, imem))
+            .flatten()
+    };
+    let mut checkpoints = checkpoints_for(&cached_program, &imem);
     let mut stop = RspStop::Break;
     loop {
         let chunk = if debug_dir.is_some() {
@@ -367,6 +376,11 @@ unsafe fn run_segment(
             );
             let spent = total_steps - prior_steps + result.steps >= PACED_SLICE_STEPS;
             (result, spent.then_some(RspWait::Paced))
+        } else if let Some(points) = &checkpoints {
+            let ran = total_steps - prior_steps;
+            let slice = chunk.min(POLL_RETRY_STEPS.saturating_sub(ran).max(1));
+            let result = points.run(&cached_program, pc, &mut machine, slice, ran);
+            (result, Some(RspWait::Paced))
         } else if raw_kick {
             let ran = total_steps - prior_steps;
             let slice = chunk.min(POLL_RETRY_STEPS);
@@ -378,6 +392,10 @@ unsafe fn run_segment(
                     RspWait::Counted(CountedWait { wait, at: slice_origin.saturating_add(ran) })
                 }
             });
+            // A live renderer can clear END_VALID or advance CURRENT only
+            // after we give the device clock a turn. Keep the same SP owner
+            // and cumulative step bound, even for an endless busy loop.
+            let wait = wait.or_else(|| rendering.then_some(RspWait::Paced));
             (result, wait)
         } else if pollable {
             let (result, poll) =
@@ -443,6 +461,7 @@ unsafe fn run_segment(
                 machine.complete_imem_dma(&mut imem);
                 let (next_program, rebuilt_words) = cached_imem_program(&imem);
                 cached_program = next_program;
+                checkpoints = checkpoints_for(&cached_program, &imem);
                 pending_rebuilt_words = pending_rebuilt_words.saturating_add(rebuilt_words);
                 overlays = overlays
                     .checked_add(1)
@@ -500,7 +519,7 @@ unsafe fn run_segment(
     let signals_queued = match wait {
         Some(RspWait::Poll(_)) => false,
         Some(RspWait::Paced | RspWait::Counted(_)) => true,
-        None => paced || counted || (first_slice && raw_kick),
+        None => resumed_paced || counted || (first_slice && raw_kick),
     };
     let signal_writes = if signals_queued {
         machine.take_signal_writes()

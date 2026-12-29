@@ -269,6 +269,13 @@ int main(int argc, char** argv) {
             UINT32_C(0x000001A8)) {
         return 8;
     }
+    const gpr banks[] = {UINT64_C(0xFFFFFFFFA4000000), UINT64_C(0xFFFFFFFFA4001000)};
+    for (const gpr bank : banks) {
+        do_swl(rdram, 0xffc, bank, UINT32_C(0x11223344));
+        if (do_lwr(rdram, 0, 0xfff, bank) != UINT32_C(0x11223344)) return 44;
+        do_swr(rdram, 0xfff, bank, UINT32_C(0x55667788));
+        if (do_lwl(rdram, 0, 0xffc, bank) != UINT32_C(0x55667788)) return 45;
+    }
 
     const gpr mi = UINT64_C(0xFFFFFFFFA4300000);
     const gpr dps = UINT64_C(0xFFFFFFFFA4200000);

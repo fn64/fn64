@@ -1951,17 +1951,25 @@ impl<'a> Rdram<'a> {
     }
 
     #[inline]
-    fn write_rdram_bus_wl(vaddr: u64, val: u64) -> bool {
-        let word_addr = vaddr & !0x3;
-        Self::is_non_ram_rdram_bus(word_addr)
-            && Self::write_mmio_word(word_addr, (val >> (((vaddr & 0x3) as u32) * 8)) as u32)
+    fn write_bus_wl(vaddr: u64, val: u64) -> bool {
+        let address = vaddr & !3;
+        let shift = (vaddr & 3) * 8;
+        let word = (val >> shift) as u32;
+        if Self::sp_memory_alias(address).is_some() {
+            return Self::write_bus_lanes(address, word, u32::MAX >> shift);
+        }
+        Self::is_non_ram_rdram_bus(address) && Self::write_mmio_word(address, word)
     }
 
     #[inline]
-    fn write_rdram_bus_wr(vaddr: u64, val: u32) -> bool {
-        let word_addr = vaddr & !0x3;
-        Self::is_non_ram_rdram_bus(word_addr)
-            && Self::write_mmio_word(word_addr, val << (24 - ((vaddr & 0x3) as u32) * 8))
+    fn write_bus_wr(vaddr: u64, val: u32) -> bool {
+        let address = vaddr & !3;
+        let shift = 24 - (vaddr & 3) * 8;
+        let word = val << shift;
+        if Self::sp_memory_alias(address).is_some() {
+            return Self::write_bus_lanes(address, word, u32::MAX << shift);
+        }
+        Self::is_non_ram_rdram_bus(address) && Self::write_mmio_word(address, word)
     }
 
     #[inline]
@@ -2087,17 +2095,22 @@ impl<'a> Rdram<'a> {
     #[inline]
     fn write_mmio_lane(vaddr: u64, width: u32, rt: u32) -> bool {
         let shift = Self::lane_shift(vaddr, width);
-        let word_address = Self::lane_word_address(vaddr);
-        if Self::sp_memory_alias(vaddr)
+        let mask = (if width == 1 { 0xff } else { 0xffff }) << shift;
+        Self::write_bus_lanes(Self::lane_word_address(vaddr), rt << shift, mask)
+    }
+
+    /// SysAD carries a whole shifted word. Only a cached SP line merges the
+    /// selected lanes before writeback (n64-systemtest spmem and MI repeat).
+    fn write_bus_lanes(address: u64, word: u32, mask: u32) -> bool {
+        if mask != u32::MAX && Self::sp_memory_alias(address)
             .is_some_and(|alias| alias.caching == SpMemoryCaching::Cached)
         {
-            let mask = (if width == 1 { 0xff } else { 0xffff }) << shift;
-            let Some(current) = Self::read_mmio_word(word_address) else {
+            let Some(current) = Self::read_mmio_word(address) else {
                 return false;
             };
-            return Self::write_mmio_word(word_address, (current & !mask) | ((rt << shift) & mask));
+            return Self::write_mmio_word(address, (current & !mask) | (word & mask));
         }
-        Self::write_mmio_word(word_address, rt << shift)
+        Self::write_mmio_word(address, word)
     }
 
     /// Effective virtual address of a `off(base)` operand: full-width MIPS III
@@ -2470,14 +2483,14 @@ impl<'a> Rdram<'a> {
     pub fn store_wl_reg(&mut self, vaddr: u64, val: u64) {
         let word_addr = vaddr & !0x3;
         let misalign = (vaddr & 0x3) as u32;
+        if Self::write_bus_wl(vaddr, val) {
+            return;
+        }
         if Self::is_rcp_mmio(word_addr) {
             if misalign != 0 {
                 Self::reject_unsupported_mmio_width(vaddr, 4 - misalign, true);
             }
             self.store_w(word_addr, val as u32);
-            return;
-        }
-        if Self::write_rdram_bus_wl(vaddr, val) {
             return;
         }
         let bus_word = (val >> (misalign * 8)) as u32;
@@ -2501,14 +2514,14 @@ impl<'a> Rdram<'a> {
     pub fn store_wr(&mut self, vaddr: u64, val: u32) {
         let word_addr = vaddr & !0x3;
         let misalign = (vaddr & 0x3) as u32;
+        if Self::write_bus_wr(vaddr, val) {
+            return;
+        }
         if Self::is_rcp_mmio(word_addr) {
             if misalign != 3 {
                 Self::reject_unsupported_mmio_width(vaddr, misalign + 1, true);
             }
             self.store_w(word_addr, val);
-            return;
-        }
-        if Self::write_rdram_bus_wr(vaddr, val) {
             return;
         }
         let shifted = val << (24 - misalign * 8);
@@ -3031,16 +3044,12 @@ impl<'a> Rdram<'a> {
         Ok(value)
     }
 
-    /// Checked LWL (the aligned word it merges from must be backed).
+    /// LWL and LWR issue one aligned bus read, then merge in the CPU (VR4300 ISA).
     #[inline]
     pub fn try_load_wl(&self, initial: u64, vaddr: u64) -> Result<i32, u64> {
-        if self.word_backed(vaddr & !0x3) {
-            Ok(self.load_wl(initial, vaddr))
-        } else {
-            Self::read_rdram_bus_word(vaddr & !0x3)
-                .map(|word| Self::merge_wl(initial, vaddr, word))
-                .ok_or(vaddr)
-        }
+        self.try_load_w(vaddr & !3)
+            .map(|word| Self::merge_wl(initial, vaddr, word as u32))
+            .map_err(|_| vaddr)
     }
 
     pub fn try_load_wl_translated(
@@ -3061,13 +3070,9 @@ impl<'a> Rdram<'a> {
     /// Checked LWR.
     #[inline]
     pub fn try_load_wr(&self, initial: u64, vaddr: u64) -> Result<u64, u64> {
-        if self.word_backed(vaddr & !0x3) {
-            Ok(self.load_wr(initial, vaddr))
-        } else {
-            Self::read_rdram_bus_word(vaddr & !0x3)
-                .map(|word| Self::merge_wr(initial, vaddr, word))
-                .ok_or(vaddr)
-        }
+        self.try_load_w(vaddr & !3)
+            .map(|word| Self::merge_wr(initial, vaddr, word as u32))
+            .map_err(|_| vaddr)
     }
 
     pub fn try_load_wr_translated(
@@ -3249,7 +3254,7 @@ impl<'a> Rdram<'a> {
     /// Checked SWL using the full 64-bit source register.
     #[inline]
     pub fn try_store_wl_reg(&mut self, vaddr: u64, val: u64) -> Result<(), u64> {
-        if Self::write_rdram_bus_wl(vaddr, val) {
+        if Self::write_bus_wl(vaddr, val) {
             return Ok(());
         }
         if self.word_backed(vaddr & !0x3) {
@@ -3282,7 +3287,7 @@ impl<'a> Rdram<'a> {
     /// Checked SWR.
     #[inline]
     pub fn try_store_wr(&mut self, vaddr: u64, val: u32) -> Result<(), u64> {
-        if Self::write_rdram_bus_wr(vaddr, val) {
+        if Self::write_bus_wr(vaddr, val) {
             return Ok(());
         }
         if self.word_backed(vaddr & !0x3) {

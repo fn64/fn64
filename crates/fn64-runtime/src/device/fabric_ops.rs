@@ -28,7 +28,23 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// DMA BUSY/FULL in the SP status are guest-visible values derived from
     /// the fabric's active and queued DMA slots. No DPC transaction token or
     /// renderer payload crosses this architectural-state boundary.
-    pub const fn rsp_execution_state(&self) -> RspExecutionState {
+    pub fn rsp_execution_state(&self) -> RspExecutionState {
+        // The RSP can append another END after SP completion but before
+        // the previous raw batch retires. Activating its first renderer
+        // token temporarily borrows START/END/CURRENT and the source bit.
+        // The pre-activation image already includes every RSP fetch. Use
+        // that cursor with the live busy bits or the next END replays bytes.
+        let mut dpc = self.dpc;
+        if let Some(pending) = self
+            .pending_dpc
+            .filter(|_| self.outstanding_dpc_retirement().is_some())
+        {
+            dpc.start = pending.rollback.start;
+            dpc.end = pending.rollback.end;
+            dpc.current = pending.rollback.current;
+            dpc.status = (dpc.status & !DPC_STATUS_XBUS_DMEM_DMA)
+                | (pending.rollback.status & DPC_STATUS_XBUS_DMEM_DMA);
+        }
         RspExecutionState {
             pc: self.sp_pc,
             sp_status: self.sp_status(),
@@ -36,14 +52,14 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             sp_dma_mem_addr: self.sp_mem_addr,
             sp_dma_dram_addr: self.sp_dram_addr,
             sp_dma_readback: self.sp_dma_readback,
-            dpc_start: self.dpc.start,
-            dpc_end: self.dpc.end,
-            dpc_current: self.dpc.current,
-            dpc_status: self.dpc.status,
-            dpc_clock: self.dpc.clock.get(),
-            dpc_busy: self.dpc.busy.get(),
-            dpc_pipe_busy: self.dpc.pipe_busy.get(),
-            dpc_tmem_busy: self.dpc.tmem_busy.get(),
+            dpc_start: dpc.start,
+            dpc_end: dpc.end,
+            dpc_current: dpc.current,
+            dpc_status: dpc.status,
+            dpc_clock: dpc.clock.get(),
+            dpc_busy: dpc.busy.get(),
+            dpc_pipe_busy: dpc.pipe_busy.get(),
+            dpc_tmem_busy: dpc.tmem_busy.get(),
         }
     }
 
