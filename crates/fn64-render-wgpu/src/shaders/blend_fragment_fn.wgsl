@@ -434,13 +434,10 @@ fn blend_fragment_memory_composite_fn(
         final_alpha = cycle1_result.a;
     }
 
-    var out_rgb: vec3<f32>;
-    for (var channel = 0u; channel < 3u; channel = channel + 1u) {
-        out_rgb[channel] = clamp(
-            running_rgb[channel] * final_alpha + dst_rgb[channel] * (1.0 - final_alpha),
-            0.0, 255.0,
-        );
-    }
+    let out_rgb = clamp(
+        running_rgb * final_alpha + dst_rgb * (1.0 - final_alpha),
+        vec3<f32>(0.0), vec3<f32>(255.0),
+    );
     let out_alpha = clamp(255.0 * final_alpha + dst_alpha * (1.0 - final_alpha), 0.0, 255.0);
     return vec4<f32>(out_rgb / 255.0, out_alpha / 255.0);
 }

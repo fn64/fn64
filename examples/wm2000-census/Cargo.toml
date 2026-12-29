@@ -13,7 +13,7 @@ version = "0.0.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "Headless GBI/RDP opcode-census harness for WM2000 (NWXE) on fn64. Contains zero game content -- see build.rs's module doc for the RECOMPILED_DIR/RECOMP_H_DIR/ROM env-var contract."
+description = "Headless GBI/RDP opcode census for an externally supplied C build. See build.rs for the required inputs."
 
 [[bin]]
 name = "wm2000-census"
@@ -25,7 +25,7 @@ cc = "1"
 [dependencies]
 fn64-runtime = { path = "../../crates/fn64-runtime" }
 fn64-abi = { path = "../../crates/fn64-abi" }
-fn64-boot-harness = { path = "../../crates/fn64-boot-harness" }
+fn64-boot-harness = { path = "../../crates/fn64-boot-harness", features = ["c-bridge"] }
 fn64-render = { path = "../../crates/fn64-render" }
 # Default features only (pure-Rust ReferenceBackend + LLE raw-RDP lane); the
 # `rt64` GPU feature is deliberately NOT enabled -- this harness is headless.

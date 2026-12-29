@@ -711,19 +711,17 @@ Proposals only; none is in this PR.
    rename behind a trait, so six call sites stop carrying their own `cfg`.
 2. Replace the hand-declared libc surface in `write_barrier.rs` with `libc`/`windows-sys`, and make
    a failed `mmap` an error instead of a silent heap fallback.
-3. Gate the Metal-asserting GPU test on `cfg(target_os = "macos")` and add equivalent Vulkan and
-   DX12 qualification tests.
-4. Move the macOS test helpers (`os_thread_count`, `os_virtual_size_bytes`) into shared test support
+3. Move the macOS test helpers (`os_thread_count`, `os_virtual_size_bytes`) into shared test support
    with Linux and Windows backends.
 
 ## Cross-platform gap list, ranked by effort
 
 1. Trivial: separator and absolute-path fixtures in tests; `required-features` on the cpu-runtime
-   test targets; gate the Metal assertion.
-2. Small: Windows verbatim-prefix handling in `private_fs`; the stale `emit.rs` path; MSVC link of
-   the C bridge in the shell.
-3. Medium: `fn64-abi` write barrier on Linux, Windows x64 qualification; DX12 shader compile
-   (`fn64-compute-triangle-hot-color`, issue 285); Server SKUs in the release harness.
+   test targets.
+2. Small: Windows verbatim-prefix handling in `private_fs`, the stale `emit.rs` path and
+   a native MSVC workspace link check for the content-free shell (issue 284).
+3. Medium: `fn64-abi` write barrier on Linux, Windows x64 qualification, FXC compilation on
+   DX12 WARP (`fn64-compute-triangle-hot-color`, issue 285) and Server SKUs in the release harness.
 4. Large: Vulkan and DX12 presentation parity with Metal's worker-thread present; QoS and scheduler
    equivalents; RT64 oracle on Windows; per-target release goldens; Linux packaging and signed Windows distribution.
 

@@ -222,7 +222,16 @@ owner. What is settled here is that it is a CPU-side admission question with no
 GPU content -- and that a lane calling them "pre-existing red" from a default
 run was reading a test that the default run did not contain.
 
-### The one real software-vs-Metal divergence is correct behavior
+### Adapter qualification by platform
+
+The table above records the original macOS runs. Since #286,
+`create_requests_a_native_adapter_and_stores_the_triangle_pipeline`
+requires Metal on macOS, Vulkan on Linux, and DX12 or Vulkan on Windows.
+A Linux software run qualifies Vulkan plumbing. The software flag also
+checks for a CPU adapter. A missing adapter or a failed pipeline still fails
+the test.
+
+### Original macOS software-vs-Metal divergence
 
 `create_requests_a_real_metal_adapter_and_stores_the_triangle_pipeline` passes
 on Metal and fails under Lavapipe with:

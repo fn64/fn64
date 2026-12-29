@@ -501,15 +501,51 @@ fn compute_triangle_coverage_wgsl_parses_and_validates() {
 }
 
 #[test]
-fn compute_triangle_color_composition_parses_and_validates() {
+fn hot_color_hlsl_avoids_dynamic_component_writes_in_the_event_loop() {
+    use naga::back::hlsl;
+
     let source = crate::shader_manifest::compute_triangle_color_wgsl();
     let module = naga::front::wgsl::parse_str(&source).unwrap();
-    naga::valid::Validator::new(
+    let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::empty(),
     )
     .validate(&module)
     .unwrap();
+    // Match wgpu-hal's per-entry-point compaction. The coverage-only probe
+    // writes a local array, but that function never reaches the FXC pipeline.
+    let entry = crate::shader_manifest::COMPUTE_TRIANGLE_HOT_COLOR_ENTRY_POINT;
+    let stage = naga::ShaderStage::Compute;
+    let (module, info) = naga::back::pipeline_constants::process_overrides(
+        &module,
+        &info,
+        Some((stage, entry)),
+        &Default::default(),
+    )
+    .unwrap();
+    let pipeline = hlsl::PipelineOptions {
+        entry_point: Some((stage, entry.into())),
+    };
+    for shader_model in [hlsl::ShaderModel::V5_0, hlsl::ShaderModel::V5_1] {
+        let options = hlsl::Options {
+            shader_model,
+            special_constants_binding: Some(Default::default()),
+            ..Default::default()
+        };
+        let mut code = String::new();
+        let reflection = hlsl::Writer::new(&mut code, &options, &pipeline)
+            .write(&module, &info, None)
+            .unwrap();
+        assert_eq!(reflection.entry_point_names.len(), 1);
+        reflection.entry_point_names[0].as_ref().unwrap();
+        // Naga bounds dynamic component stores as v[min(index, last)] = ...
+        // FXC can try to unroll the entire enclosing event loop (#285).
+        for line in code.lines() {
+            if let Some((lhs, _)) = line.split_once("] = ") {
+                assert!(!lhs.contains("[min("), "{shader_model:?}: {line}");
+            }
+        }
+    }
 }
 
 #[test]

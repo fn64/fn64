@@ -69,7 +69,7 @@ libc = "0.2"
 # only on `fn64-render` and `fn64-runtime`, which this crate already has, so
 # it introduces no cycle and does not enter the production graph.
 fn64-render-reference = { path = "../fn64-render-reference" }
-naga = { version = "=30.0.0", default-features = false, features = ["wgsl-in"] }
+naga = { version = "=30.0.0", default-features = false, features = ["wgsl-in", "hlsl-out"] }
 # Property-based differential testing. Test-only: the incremental-vs-exact
 # raster differential needs a generator over the RDP triangle wire domain,
 # not a handful of hand-picked fixtures.

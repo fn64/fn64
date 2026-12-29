@@ -1015,7 +1015,11 @@ headless boot examples: the clean-room `recomp_overlays.inl` bridge, its
 adapter (`register_linked_sections_with`, plus the `c-bridge`-gated
 `register_linked_sections` and `recomp_entrypoint` externs), and the one RDRAM
 allocation sized for physical RDRAM plus the raw MMIO/non-RDRAM window.
-`fn64-shell` disables the `c-bridge` feature and binds those four `extern "C"`
+Both harness crates leave `c-bridge` off by default. Cargo unifies features
+across workspace members, so a default on either harness puts unresolved C
+references back in the shared archive on MSVC (#284). Standalone C harnesses
+using the convenience wrappers enable `c-bridge` explicitly.
+`fn64-shell` binds those four `extern "C"`
 declarations locally only when `RECOMPILED_DIR` links a C game
 (`cfg(all(fn64_game_linked, not(fn64_cpu_runtime)))`), so content-free builds
 link cleanly on Windows MSVC without a C toolchain while trapping loudly if the

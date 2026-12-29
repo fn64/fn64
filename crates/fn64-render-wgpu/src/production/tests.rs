@@ -1531,21 +1531,10 @@ fn fill_then_triangle_words() -> Vec<u32> {
 mod host_gpu_tests {
     use super::*;
 
-    /// Required host evidence: a real adapter request succeeds and
-    /// `WgpuBackend::create` stores a real `TrianglePipelineRenderer`,
-    /// specifically a Metal adapter (asserted below via
-    /// `adapter_info().backend`, not merely "some adapter, whatever
-    /// it is" -- `host-gpu-tests` is this crate's real-Metal
-    /// qualification gate). `create_inner` (not `create`) is called
-    /// directly so a `NoAdapter` outcome is distinguishable, by type,
-    /// from any other failure -- not to make it non-panicking: a
-    /// `NoAdapter` here is still a loud, named panic (`required host
-    /// GPU evidence unavailable`) for required host-GPU evidence. The typed
-    /// `WgpuCreateError` lets this panic message
-    /// names exactly which failure occurred, instead of an opaque
-    /// `RenderError::Backend` string a caller would have to parse.
+    /// A missing adapter and a pipeline prewarm failure must both fail this
+    /// gate. Keep the typed errors distinct so the failing stage is visible.
     #[test]
-    fn create_requests_a_real_metal_adapter_and_stores_the_triangle_pipeline() {
+    fn create_requests_a_native_adapter_and_stores_the_triangle_pipeline() {
         let (mut backend, _session) = WgpuBackend::try_new().unwrap();
         match backend.create_inner(&test_render_config()) {
             Ok(()) => {
@@ -1553,13 +1542,16 @@ mod host_gpu_tests {
                     .triangle_pipeline
                     .as_ref()
                     .expect("a successful create() must store a real TrianglePipelineRenderer");
-                assert_eq!(
-                    renderer.adapter_info().backend,
-                    wgpu::Backend::Metal,
-                    "this test qualifies real Metal execution specifically, not merely \
-                     some adapter -- got {:?}",
-                    renderer.adapter_info()
+                let info = renderer.adapter_info();
+                #[cfg(target_os = "macos")]
+                assert_eq!(info.backend, wgpu::Backend::Metal, "{info:?}");
+                #[cfg(target_os = "windows")]
+                assert!(
+                    matches!(info.backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan),
+                    "{info:?}"
                 );
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                assert_eq!(info.backend, wgpu::Backend::Vulkan, "{info:?}");
             }
             Err(WgpuCreateError::NoAdapter(no_adapter)) => {
                 panic!(

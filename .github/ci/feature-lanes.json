@@ -25,15 +25,6 @@
               "os": [
                 "ubuntu-latest"
               ],
-              "issue": 286,
-              "tests": [
-                "production::tests::host_gpu_tests::create_requests_a_real_metal_adapter_and_stores_the_triangle_pipeline"
-              ]
-            },
-            {
-              "os": [
-                "ubuntu-latest"
-              ],
               "issue": 287,
               "tests": [
                 "production::tests::execute::task_compute_preserves_published_presentation_geometry"
@@ -403,7 +394,8 @@
             "fn64-boot-harness",
             "-p",
             "fn64-release-harness",
-            "--no-default-features"
+            "--features",
+            "fn64-boot-harness/c-bridge,fn64-release-harness/c-bridge"
           ],
           "tracked": [
             {
@@ -484,9 +476,8 @@
             "fn64-boot-harness",
             "-p",
             "fn64-release-harness",
-            "--no-default-features",
             "--features",
-            "fn64-boot-harness/recomp-rs,fn64-release-harness/recomp-rs"
+            "fn64-boot-harness/recomp-rs,fn64-release-harness/recomp-rs,fn64-boot-harness/c-bridge,fn64-release-harness/c-bridge"
           ],
           "tracked": [
             {

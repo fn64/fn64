@@ -252,7 +252,6 @@ struct CoveredSamples {
 }
 
 fn find_covered_samples(triangle: TriangleEdges, x: u32, y: u32) -> CoveredSamples {
-    let sample_y_offsets = array<i32, 4>(1, 3, 5, 7);
     let high_origin_eighth = (triangle.yh & ~3) * 2;
     let yh_eighth = triangle.yh * 2;
     let yl_eighth = triangle.yl * 2;
@@ -261,7 +260,7 @@ fn find_covered_samples(triangle: TriangleEdges, x: u32, y: u32) -> CoveredSampl
     var first_delta_y_eighth = 0;
     var first_delta_x_q16 = I64(0u, 0);
     for (var row = 0u; row < 4u; row += 1u) {
-        let offset_y = sample_y_offsets[row];
+        let offset_y = 2 * i32(row) + 1;
         let sample_y_eighth = i32(y) * 8 + offset_y;
         if sample_y_eighth < yh_eighth || sample_y_eighth >= yl_eighth {
             continue;
@@ -374,8 +373,10 @@ fn noise_alpha_dither(alpha: f32) -> f32 {
     return f32((truncated << 3u) | (truncated >> 2u)) / 255.0;
 }
 
-fn materialize_f32(value: f32) -> f32 {
-    return bitcast<f32>(bitcast<u32>(value));
+// Keep channel stores out of the data-dependent event loop: FXC tries to
+// unroll the enclosing loop when lowering dynamic component writes (#285).
+fn materialize_rgb(value: vec3<f32>) -> vec3<f32> {
+    return bitcast<vec3<f32>>(bitcast<vec3<u32>>(value));
 }
 
 // Exact specialization of `(Primitive - Environment) * Texel0 +
@@ -384,19 +385,10 @@ fn materialize_f32(value: f32) -> f32 {
 // oracle's two operations and preventing a contracted GPU FMA from crossing
 // the later RGBA16 quantization threshold.
 fn combine_full_coverage_program(inputs: CombinerInputs) -> vec4<f32> {
-    var output: vec4<f32>;
-    for (var channel = 0u; channel < 3u; channel += 1u) {
-        output[channel] = clamp(
-            materialize_f32(
-                (inputs.prim_color[channel] - inputs.env_color[channel])
-                    * inputs.tex_val0[channel]
-            ) + inputs.env_color[channel],
-            0.0,
-            1.0,
-        );
-    }
-    output.a = clamp(materialize_f32(inputs.tex_val0.a * inputs.prim_color.a), 0.0, 1.0);
-    return quantize_rgba8(output);
+    let rgb = materialize_rgb(
+        (inputs.prim_color.rgb - inputs.env_color.rgb) * inputs.tex_val0.rgb
+    ) + inputs.env_color.rgb;
+    return quantize_rgba8(vec4<f32>(rgb, inputs.tex_val0.a * inputs.prim_color.a));
 }
 
 // Exact specialization of the admitted fog program's two-cycle combiner.
@@ -407,24 +399,9 @@ fn combine_full_coverage_program(inputs: CombinerInputs) -> vec4<f32> {
 // GPU contraction cannot cross an RGBA8/RGBA16 quantization threshold that
 // the CPU oracle's separate f32 operations do not cross.
 fn combine_fog_program(inputs: CombinerInputs) -> vec4<f32> {
-    var first: vec4<f32>;
-    for (var channel = 0u; channel < 3u; channel += 1u) {
-        first[channel] = materialize_f32(inputs.tex_val0[channel] * inputs.shade_color.a);
-    }
-    first.a = materialize_f32(inputs.tex_val0.a * inputs.prim_color.a);
-
-    var output = first;
-    for (var channel = 0u; channel < 3u; channel += 1u) {
-        output[channel] = clamp(
-            materialize_f32(
-                (inputs.env_color[channel] - first[channel]) * inputs.prim_color[channel]
-            ) + first[channel],
-            0.0,
-            1.0,
-        );
-    }
-    output.a = clamp(first.a, 0.0, 1.0);
-    return quantize_rgba8(output);
+    let first = materialize_rgb(inputs.tex_val0.rgb * inputs.shade_color.a);
+    let rgb = materialize_rgb((inputs.env_color.rgb - first) * inputs.prim_color.rgb) + first;
+    return quantize_rgba8(vec4<f32>(rgb, inputs.tex_val0.a * inputs.prim_color.a));
 }
 
 fn blend_framebuffer_alpha_program(src_bytes: vec4<u32>, dst: vec4<f32>) -> vec4<f32> {
@@ -433,22 +410,10 @@ fn blend_framebuffer_alpha_program(src_bytes: vec4<u32>, dst: vec4<f32>) -> vec4
     // the blender reads CombinedAlpha.
     let dst_bytes = round(clamp(dst, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0);
     let alpha = f32(src_bytes.a) / 255.0;
-    var output: vec4<f32>;
-    for (var channel = 0u; channel < 3u; channel += 1u) {
-        output[channel] = round(clamp(
-            materialize_f32(f32(src_bytes[channel]) * alpha)
-                + materialize_f32(dst_bytes[channel] * (1.0 - alpha)),
-            0.0,
-            255.0,
-        ));
-    }
-    output.a = round(clamp(
-        materialize_f32(255.0 * alpha)
-            + materialize_f32(dst_bytes.a * (1.0 - alpha)),
-        0.0,
-        255.0,
-    ));
-    return output / 255.0;
+    let src = vec4<f32>(vec3<f32>(src_bytes.rgb), 255.0);
+    let source = bitcast<vec4<f32>>(bitcast<vec4<u32>>(src * alpha));
+    let memory = bitcast<vec4<f32>>(bitcast<vec4<u32>>(dst_bytes * (1.0 - alpha)));
+    return round(clamp(source + memory, vec4<f32>(0.0), vec4<f32>(255.0))) / 255.0;
 }
 
 fn blend_full_coverage_program(src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
@@ -468,19 +433,10 @@ fn blend_fog_program(src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
     let src_bytes = vec4<u32>(round(clamp(src, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
     let dst_bytes = round(clamp(dst, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0);
     let alpha = f32(src_bytes.a) / 255.0;
-    let inv = 1.0 - alpha;
-    var output: vec4<f32>;
-    for (var channel = 0u; channel < 3u; channel += 1u) {
-        let c0 = materialize_f32(f32(src_bytes[channel]) * alpha)
-            + materialize_f32(dst_bytes[channel] * inv);
-        output[channel] = round(clamp(
-            materialize_f32(c0 * alpha) + materialize_f32(dst_bytes[channel] * inv),
-            0.0,
-            255.0,
-        ));
-    }
-    output.a = 255.0;
-    return output / 255.0;
+    let memory = materialize_rgb(dst_bytes.rgb * (1.0 - alpha));
+    let c0 = materialize_rgb(vec3<f32>(src_bytes.rgb) * alpha) + memory;
+    let rgb = materialize_rgb(c0 * alpha) + memory;
+    return vec4<f32>(round(clamp(rgb, vec3<f32>(0.0), vec3<f32>(255.0))) / 255.0, 1.0);
 }
 
 fn perspective_coordinate(numerator: i32, denominator: i32) -> i32 {
@@ -521,135 +477,122 @@ struct ColorPixelResult {
 
 fn execute_hot_color_pixel(
     pixel_index: u32,
-    initial_rgba16: u32,
-    first_triangle_index: u32,
-    work_triangle_count: u32,
+    current: u32,
+    triangle: TriangleEdges,
 ) -> ColorPixelResult {
     let x = pixel_index % params.width;
     let y = pixel_index / params.width;
-    var current = initial_rgba16;
-    var status = 0u;
-    for (var work_index = 0u; work_index < work_triangle_count; work_index += 1u) {
-        var triangle_index = first_triangle_index + work_index;
-        if params.dispatch_words_per_row != 0xffffffffu {
-            triangle_index = color_work_triangle_indices[triangle_index];
-        }
-        let triangle = triangles[triangle_index];
-        let covered = find_covered_samples(triangle, x, y);
-        let full_coverage_program = triangle.program_id == 1u;
-        let fog_program = triangle.program_id == 2u;
-        // Only programs 1 and 2 disable AA and require sample zero.
-        if covered.count == 0u || ((full_coverage_program || fog_program) && covered.first_bit != 0u) {
-            continue;
-        }
-        let span = color_span(triangle, x, y);
-        let w = span_value(span, triangle.planes[6]);
-        let raw_s = perspective_coordinate(span_value(span, triangle.planes[4]), w);
-        let raw_t = perspective_coordinate(span_value(span, triangle.planes[5]), w);
-        tmem_state_index = triangle.tmem_state_index;
-        let texel = sample_committed_rgba16_point_bound(raw_s, raw_t);
-        if texel.status != TMEM_SAMPLE_STATUS_OK {
-            if status == TMEM_SAMPLE_STATUS_OK {
-                status = (triangle.tmem_state_index << 8u) | texel.status;
-            }
-            continue;
-        }
-        var inputs: CombinerInputs;
-        inputs.tex_val0 = texel.color;
-        inputs.tex_val1 = texel.color;
-        inputs.prim_color = packed_rgba8(triangle.prim_rgba8);
-        inputs.shade_color = vec4<f32>(
-            shade_channel(span, triangle.planes[0], covered.first_bit),
-            shade_channel(span, triangle.planes[1], covered.first_bit),
-            shade_channel(span, triangle.planes[2], covered.first_bit),
-            shade_channel(span, triangle.planes[3], covered.first_bit),
-        );
-        inputs.env_color = packed_rgba8(triangle.env_rgba8);
-        inputs.key_center = vec3<f32>(0.0);
-        inputs.key_scale = vec3<f32>(0.0);
-        inputs.lod_fraction = 0.0;
-        inputs.prim_lod_frac = 0.0;
-        inputs.noise = 0.0;
-        inputs.k4 = 0.0;
-        inputs.k5 = 0.0;
-        // The CPU executor closes the combiner stage to RGBA8 before the
-        // blender reads it (`combine_one_texel` -> `blend_fragment`). Keep
-        // that representation boundary here: carrying the combiner's f32
-        // result directly into the blender changes values at RGBA16's 5-bit
-        // packing thresholds for measured operands.
-        var combined: vec4<f32>;
-        if triangle.program_id == 1u {
-            combined = combine_full_coverage_program(inputs);
-        } else if triangle.program_id == 2u {
-            combined = combine_fog_program(inputs);
-            combined.a = fog_alpha_dither(combined.a, x, y);
-        } else if triangle.program_id == 3u {
-            combined = combine_fog_program(inputs);
-            // ac8f selects alpha Pattern, but the CPU orders that stage after
-            // coverage-times-alpha/alpha-coverage-select. This program's
-            // blender ignores alpha, so dithering here would incorrectly
-            // perturb the coverage input; the selected dither is downstream-
-            // dead for this exact key.
-        } else {
-            combined = quantize_rgba8(
-                run_one_cycle(CombineParams(0xfc5196a3u, 0x112cfe7fu), inputs).combiner_color
-            );
-            combined.a = noise_alpha_dither(combined.a);
-        }
-        let shade_alpha = round(clamp(inputs.shade_color.a, 0.0, 1.0) * 255.0) / 255.0;
-        let memory_count = select(1u, 8u, (current & 1u) != 0u);
-        // Program 1's exact other-mode uses CVG_DST_FULL with AA disabled;
-        // program 0 uses CVG_DST_WRAP with AA enabled. The destination count
-        // reaches the packed RGBA16 coverage bit, so this is part of program
-        // identity rather than a dead render-state distinction.
-        let coverage_fog_program = triangle.program_id == 3u;
-        var coverage = coverage_fragment_fn(
-            8u, memory_count, 1u, 1u,
-            select(1u, 0u, full_coverage_program),
-            select(1u, 2u, full_coverage_program),
-            0u, 0u, 0u,
-        );
-        if fog_program {
-            coverage = coverage_fragment_fn(8u, memory_count, 1u, 1u, 0u, 2u, 0u, 0u, 0u);
-        }
-        if coverage_fog_program {
-            let combined_alpha = u32(round(clamp(combined.a, 0.0, 1.0) * 255.0));
-            coverage = coverage_fragment_fn(
-                8u, memory_count, 0u, 1u, 1u, 0u, 1u, 1u, combined_alpha,
-            );
-            combined.a = f32(coverage.adjusted_alpha) / 255.0;
-        }
-        if select(
-            coverage.wraps == 0u,
-            coverage.adjusted_coverage_count == 0u,
-            coverage_fog_program,
-        ) {
-            continue;
-        }
-        let destination = rgba16_color(current);
-        var blended: vec4<f32>;
-        if full_coverage_program {
-            blended = blend_full_coverage_program(combined, destination);
-        } else if fog_program {
-            blended = blend_fog_program(combined, destination);
-        } else if coverage_fog_program {
-            blended = vec4<f32>(combined.rgb, 1.0);
-        } else {
-            blended = blend_fragment_memory_composite_fn(
-                1u,
-                0u, 0u, 1u, 0u,
-                0u, 0u, 0u, 0u,
-                combined,
-                shade_alpha,
-                vec4<f32>(0.0),
-                vec4<f32>(0.0),
-                coverage.blend_enabled,
-                destination,
-            );
-        }
-        current = pack_rgba16(blended, (coverage.destination_count - 1u) >> 2u);
+    let covered = find_covered_samples(triangle, x, y);
+    let full_coverage_program = triangle.program_id == 1u;
+    let fog_program = triangle.program_id == 2u;
+    // Only programs 1 and 2 disable AA and require sample zero.
+    if covered.count == 0u || ((full_coverage_program || fog_program) && covered.first_bit != 0u) {
+        return ColorPixelResult(current, TMEM_SAMPLE_STATUS_OK);
     }
-    return ColorPixelResult(current, status);
+    let span = color_span(triangle, x, y);
+    let w = span_value(span, triangle.planes[6]);
+    let raw_s = perspective_coordinate(span_value(span, triangle.planes[4]), w);
+    let raw_t = perspective_coordinate(span_value(span, triangle.planes[5]), w);
+    tmem_state_index = triangle.tmem_state_index;
+    let texel = sample_committed_rgba16_point_bound(raw_s, raw_t);
+    if texel.status != TMEM_SAMPLE_STATUS_OK {
+        return ColorPixelResult(current, (triangle.tmem_state_index << 8u) | texel.status);
+    }
+    var inputs: CombinerInputs;
+    inputs.tex_val0 = texel.color;
+    inputs.tex_val1 = texel.color;
+    inputs.prim_color = packed_rgba8(triangle.prim_rgba8);
+    inputs.shade_color = vec4<f32>(
+        shade_channel(span, triangle.planes[0], covered.first_bit),
+        shade_channel(span, triangle.planes[1], covered.first_bit),
+        shade_channel(span, triangle.planes[2], covered.first_bit),
+        shade_channel(span, triangle.planes[3], covered.first_bit),
+    );
+    inputs.env_color = packed_rgba8(triangle.env_rgba8);
+    inputs.key_center = vec3<f32>(0.0);
+    inputs.key_scale = vec3<f32>(0.0);
+    inputs.lod_fraction = 0.0;
+    inputs.prim_lod_frac = 0.0;
+    inputs.noise = 0.0;
+    inputs.k4 = 0.0;
+    inputs.k5 = 0.0;
+    // The CPU executor closes the combiner stage to RGBA8 before the
+    // blender reads it (`combine_one_texel` -> `blend_fragment`). Keep
+    // that representation boundary here: carrying the combiner's f32
+    // result directly into the blender changes values at RGBA16's 5-bit
+    // packing thresholds for measured operands.
+    var combined: vec4<f32>;
+    if triangle.program_id == 1u {
+        combined = combine_full_coverage_program(inputs);
+    } else if triangle.program_id == 2u {
+        combined = combine_fog_program(inputs);
+        combined.a = fog_alpha_dither(combined.a, x, y);
+    } else if triangle.program_id == 3u {
+        combined = combine_fog_program(inputs);
+        // ac8f selects alpha Pattern, but the CPU orders that stage after
+        // coverage-times-alpha/alpha-coverage-select. This program's
+        // blender ignores alpha, so dithering here would incorrectly
+        // perturb the coverage input; the selected dither is downstream-
+        // dead for this exact key.
+    } else {
+        combined = quantize_rgba8(
+            run_one_cycle(CombineParams(0xfc5196a3u, 0x112cfe7fu), inputs).combiner_color
+        );
+        combined.a = noise_alpha_dither(combined.a);
+    }
+    let shade_alpha = round(clamp(inputs.shade_color.a, 0.0, 1.0) * 255.0) / 255.0;
+    let memory_count = select(1u, 8u, (current & 1u) != 0u);
+    // Program 1's exact other-mode uses CVG_DST_FULL with AA disabled;
+    // program 0 uses CVG_DST_WRAP with AA enabled. The destination count
+    // reaches the packed RGBA16 coverage bit, so this is part of program
+    // identity rather than a dead render-state distinction.
+    let coverage_fog_program = triangle.program_id == 3u;
+    var coverage = coverage_fragment_fn(
+        8u, memory_count, 1u, 1u,
+        select(1u, 0u, full_coverage_program),
+        select(1u, 2u, full_coverage_program),
+        0u, 0u, 0u,
+    );
+    if fog_program {
+        coverage = coverage_fragment_fn(8u, memory_count, 1u, 1u, 0u, 2u, 0u, 0u, 0u);
+    }
+    if coverage_fog_program {
+        let combined_alpha = u32(round(clamp(combined.a, 0.0, 1.0) * 255.0));
+        coverage = coverage_fragment_fn(
+            8u, memory_count, 0u, 1u, 1u, 0u, 1u, 1u, combined_alpha,
+        );
+        combined.a = f32(coverage.adjusted_alpha) / 255.0;
+    }
+    if select(
+        coverage.wraps == 0u,
+        coverage.adjusted_coverage_count == 0u,
+        coverage_fog_program,
+    ) {
+        return ColorPixelResult(current, TMEM_SAMPLE_STATUS_OK);
+    }
+    let destination = rgba16_color(current);
+    var blended: vec4<f32>;
+    if full_coverage_program {
+        blended = blend_full_coverage_program(combined, destination);
+    } else if fog_program {
+        blended = blend_fog_program(combined, destination);
+    } else if coverage_fog_program {
+        blended = vec4<f32>(combined.rgb, 1.0);
+    } else {
+        blended = blend_fragment_memory_composite_fn(
+            1u,
+            0u, 0u, 1u, 0u,
+            0u, 0u, 0u, 0u,
+            combined,
+            shade_alpha,
+            vec4<f32>(0.0),
+            vec4<f32>(0.0),
+            coverage.blend_enabled,
+            destination,
+        );
+    }
+    let rgba16 = pack_rgba16(blended, (coverage.destination_count - 1u) >> 2u);
+    return ColorPixelResult(rgba16, TMEM_SAMPLE_STATUS_OK);
 }
 
 // One invocation owns both halfwords of a storage word. This closes the
@@ -684,7 +627,8 @@ fn compute_triangle_hot_color(@builtin(global_invocation_id) id: vec3<u32>) {
         second_current = ((second_device & 0xffu) << 8u) | (second_device >> 8u);
     }
     for (var event_offset = 0u; event_offset < work_item.triangle_count; event_offset += 1u) {
-        let event = color_work_triangle_indices[work_item.first_triangle_index + event_offset];
+        let event_index = work_item.first_triangle_index + event_offset;
+        let event = color_work_triangle_indices[event_index];
         if (event & 0x80000000u) != 0u {
             var checkpoint_word = ((first_current & 0xffu) << 8u) | (first_current >> 8u);
             if second_pixel < params.pixels_per_triangle {
@@ -696,14 +640,15 @@ fn compute_triangle_hot_color(@builtin(global_invocation_id) id: vec3<u32>) {
             color_status[params.first_word + (event & 0x7fffffffu)] = checkpoint_word;
             continue;
         }
-        let event_index = work_item.first_triangle_index + event_offset;
-        let first = execute_hot_color_pixel(first_pixel, first_current, event_index, 1u);
+        let triangle_index = select(event, event_index, params.dispatch_words_per_row == 0xffffffffu);
+        let triangle = triangles[triangle_index];
+        let first = execute_hot_color_pixel(first_pixel, first_current, triangle);
         first_current = first.rgba16;
         if first_result_status == 0u {
             first_result_status = first.status;
         }
         if second_pixel < params.pixels_per_triangle {
-            let second = execute_hot_color_pixel(second_pixel, second_current, event_index, 1u);
+            let second = execute_hot_color_pixel(second_pixel, second_current, triangle);
             second_current = second.rgba16;
             if second_result_status == 0u {
                 second_result_status = second.status;

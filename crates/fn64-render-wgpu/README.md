@@ -10,6 +10,13 @@ Host-GPU tests run under `--features host-gpu-tests` (for example via
 where `NoAdapter` is unsupported-host evidence rather than a skipped or passing
 GPU claim.
 
+Device creation prewarms `compute_triangle_hot_color` even when task compute
+is off. Its event loop visits triangles and checkpoints in order for both
+pixels of a packed word. Each triangle calls the pixel helper once per valid
+halfword. Vector operations keep dynamic channel writes out of this loop
+(#285). The Naga test checks the generated HLSL for shader models 5.0 and
+5.1. Only a Windows run with FXC can qualify that compiler.
+
 ## Crate interface
 
 The shell and other hosts drive rendering through `WgpuBackend`, `WgpuKnobs`,
