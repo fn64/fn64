@@ -11,7 +11,7 @@
 //! Security & hygiene invariants:
 //! - Non-blocking `O_NONBLOCK` regular-file check on Unix (rejects FIFOs,
 //!   devices, sockets, and directories before reading).
-//! - Hard 64 MiB decompressed byte ceiling ([`MAX_ROM_BYTES`]) enforced during
+//! - Hard 128 MiB decompressed byte ceiling ([`MAX_ROM_BYTES`]) enforced during
 //!   streaming decompression so zip/gzip bombs fail immediately.
 //! - Canonical cached copies live at `<roms_dir>/<sha256>.z64`, installed
 //!   atomically via temp-file + `sync_all` + rename + directory fsync.
@@ -50,8 +50,8 @@ pub use stack::{
     DEFAULT_MAX_STACK_PATCHES, DEFAULT_MAX_STACK_PATCH_BYTES,
 };
 
-/// Hard decompressed ceiling: 64 MiB (largest commercial N64 cartridge).
-pub const MAX_ROM_BYTES: usize = 64 * 1024 * 1024;
+/// Hard decompressed ceiling: 128 MiB including expanded cartridges.
+pub const MAX_ROM_BYTES: usize = 128 * 1024 * 1024;
 
 const MAGIC_Z64: [u8; 4] = [0x80, 0x37, 0x12, 0x40];
 const MAGIC_V64: [u8; 4] = [0x37, 0x80, 0x40, 0x12];
@@ -189,7 +189,8 @@ impl fmt::Debug for RomIntakeError {
 
 /// Normalize raw N64 ROM bytes (`.z64`, `.v64`, or `.n64`) to canonical
 /// big-endian `.z64`, compute SHA-256, and decode the Shift-JIS + NFKC header
-/// title.
+/// title. A partial final big-endian word is zero-filled before hashing.
+/// Swapped input must already consist of complete words.
 pub fn normalize_rom_bytes(mut raw: Vec<u8>) -> Result<NormalizedRomImage, RomIntakeError> {
     if raw.len() < 0x40 {
         return Err(RomIntakeError::TooSmall { len: raw.len() });
@@ -200,12 +201,15 @@ pub fn normalize_rom_bytes(mut raw: Vec<u8>) -> Result<NormalizedRomImage, RomIn
             context: "ROM image".into(),
         });
     }
-    if !raw.len().is_multiple_of(4) {
-        return Err(RomIntakeError::NotWordAligned { len: raw.len() });
-    }
     let magic = [raw[0], raw[1], raw[2], raw[3]];
     let source_order = match magic {
-        MAGIC_Z64 => RomByteOrder::Z64,
+        MAGIC_Z64 => {
+            raw.resize(raw.len().next_multiple_of(4), 0);
+            RomByteOrder::Z64
+        }
+        MAGIC_V64 | MAGIC_N64 if !raw.len().is_multiple_of(4) => {
+            return Err(RomIntakeError::NotWordAligned { len: raw.len() });
+        }
         MAGIC_V64 => {
             for pair in raw.as_chunks_mut::<2>().0 {
                 pair.swap(0, 1);
@@ -231,7 +235,7 @@ pub fn normalize_rom_bytes(mut raw: Vec<u8>) -> Result<NormalizedRomImage, RomIn
 }
 
 /// Ingest a ROM file from disk (raw `.z64`/`.v64`/`.n64`/`.rom`, `.zip`, or
-/// `.gz`) using non-blocking regular-file verification and a hard 64 MiB
+/// `.gz`) using non-blocking regular-file verification and a hard 128 MiB
 /// ceiling.
 pub fn ingest_rom_file(path: &Path) -> Result<NormalizedRomImage, RomIntakeError> {
     ingest_rom_payload(read_rom_file(path)?)
@@ -240,9 +244,9 @@ pub fn ingest_rom_file(path: &Path) -> Result<NormalizedRomImage, RomIntakeError
 /// Read bounded file bytes before normalization, for raw file provenance.
 pub fn read_rom_file(path: &Path) -> Result<Vec<u8>, RomIntakeError> {
     let file = archive::open_regular_file_nonblocking(path)?;
-    // Raw container cap: a Stored ZIP of a 64 MiB ROM adds at most a few KiB of
-    // headers; allow 65 MiB on the outer container while strictly enforcing
-    // 64 MiB on the extracted ROM image.
+    // Raw container cap: a Stored ZIP of a 128 MiB ROM adds at most a few KiB of
+    // headers; allow 129 MiB on the outer container while strictly enforcing
+    // 128 MiB on the extracted ROM image.
     let container_cap = MAX_ROM_BYTES + 1024 * 1024;
     archive::read_file_bounded(file, path, container_cap)
 }
@@ -380,6 +384,12 @@ pub fn find_verified_cached_rom(
     // Cached ROMs must be raw canonical `.z64` bytes (never archives).
     let file = archive::open_regular_file_nonblocking(&path)?;
     let raw = archive::read_file_bounded(file, &path, MAX_ROM_BYTES)?;
+    if !raw.len().is_multiple_of(4) {
+        return Err(RomIntakeError::CachedRomCorrupt {
+            path,
+            reason: "canonical image has a partial final word".into(),
+        });
+    }
     let image = normalize_rom_bytes(raw).map_err(|err| RomIntakeError::CachedRomCorrupt {
         path: path.clone(),
         reason: err.to_string(),
@@ -488,19 +498,36 @@ mod tests {
     }
 
     #[test]
-    fn rejects_zip_bomb_and_gzip_bomb_above_64_mib_ceiling() {
+    fn unaligned_archive_uses_magic_before_padding_and_hashing() {
+        let mut rom = make_synthetic_z64(b"PARTIAL WORD", 0);
+        rom.push(0xab);
+        let zip = archive::build_test_zip(&[("image.rom", &rom, 8)]).unwrap();
+        let image = ingest_rom_payload(zip).unwrap();
+        rom.extend_from_slice(&[0; 3]);
+        assert_eq!(image.bytes, rom);
+        assert_eq!(image.sha256, sha256_hex(&rom));
+        rom.pop();
+        rom[..4].fill(0);
+        assert!(matches!(
+            normalize_rom_bytes(rom),
+            Err(RomIntakeError::UnknownMagic { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_zip_bomb_and_gzip_bomb_above_the_rom_ceiling() {
         use flate2::write::GzEncoder;
         use flate2::Compression;
 
-        // Highly compressible 65 MiB zero stream -> tiny gzip bomb.
+        // Highly compressible 129 MiB zero stream -> tiny gzip bomb.
         let mut gz = GzEncoder::new(Vec::new(), Compression::best());
         let block = vec![0u8; 1024 * 1024];
-        for _ in 0..65 {
+        for _ in 0..=MAX_ROM_BYTES / block.len() {
             gz.write_all(&block).unwrap();
         }
         let gz_bomb = gz.finish().unwrap();
         assert!(
-            gz_bomb.len() < 128 * 1024,
+            gz_bomb.len() < 256 * 1024,
             "bomb should be tiny compressed ({} bytes)",
             gz_bomb.len()
         );
@@ -510,9 +537,9 @@ mod tests {
             "expected ExceedsSizeLimit, got {err:?}"
         );
 
-        // 65 MiB Deflated ZIP bomb with FORGED declared size (4 KiB in headers)
+        // Over-limit Deflated ZIP bomb with FORGED declared size (4 KiB in headers)
         // so the streaming `read_stream_bounded` ceiling itself is proven!
-        let big = vec![0u8; 65 * 1024 * 1024];
+        let big = vec![0u8; MAX_ROM_BYTES + 1];
         let forged_zip_bomb =
             archive::build_test_zip_with_options(&[("bomb.z64", &big, 8)], false, Some(4096))
                 .unwrap();
@@ -608,7 +635,8 @@ mod tests {
     fn ingest_for_manifest_caches_canonical_z64_and_rejects_mismatch() {
         let tmp = tempfile::tempdir().unwrap();
         let roms_dir = tmp.path().join("roms");
-        let z64 = make_synthetic_z64(&[0xCA, 0xDF, 0xB0, 0xCC, 0xAA, 0xB8, 0xC4], 0x77);
+        let mut z64 = make_synthetic_z64(&[0xCA, 0xDF, 0xB0, 0xCC, 0xAA, 0xB8, 0xC4], 0x77);
+        *z64.last_mut().unwrap() = 0;
         let v64 = to_v64(&z64);
         let v64_path = tmp.path().join("user_drop.v64");
         fs::write(&v64_path, &v64).unwrap();
@@ -651,6 +679,13 @@ mod tests {
         assert!(matches!(
             ingest_rom_for_manifest(&wrong_path, &roms_dir, &manifest),
             Err(RomIntakeError::ManifestRejected(_))
+        ));
+
+        // Intake could reconstruct this byte, but a canonical cache may not.
+        fs::write(&linked.cached_path, &z64[..z64.len() - 1]).unwrap();
+        assert!(matches!(
+            find_verified_cached_rom(&roms_dir, &manifest),
+            Err(RomIntakeError::CachedRomCorrupt { .. })
         ));
 
         // Corrupted cache file is caught loudly.

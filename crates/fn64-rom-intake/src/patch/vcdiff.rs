@@ -27,9 +27,10 @@
 use std::fmt;
 
 use crate::patch::{PatchError, MAX_PATCH_BYTES};
+#[cfg(test)]
 use crate::MAX_ROM_BYTES;
 
-pub const MAX_VCDIFF_SOURCE_BYTES: usize = MAX_ROM_BYTES;
+pub const MAX_VCDIFF_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_VCDIFF_PATCH_BYTES: usize = MAX_PATCH_BYTES;
 pub const MAX_VCDIFF_APP_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_VCDIFF_WINDOWS: usize = 4_096;

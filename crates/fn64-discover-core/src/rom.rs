@@ -108,7 +108,7 @@ impl NormalizedRom {
     /// discovery pipeline routinely probe speculative offsets, and an
     /// out-of-range probe is an ordinary "no evidence here," not a bug.
     pub fn read_u32(&self, offset: usize) -> Option<u32> {
-        let bytes = self.bytes.get(offset..offset + 4)?;
+        let bytes = self.bytes.get(offset..offset.checked_add(4)?)?;
         Some(u32::from_be_bytes(bytes.try_into().ok()?))
     }
 }
@@ -126,7 +126,11 @@ fn detect_byte_order(first_word: u32) -> Option<RomByteOrder> {
 /// given the byte order that was detected from the header magic.
 fn to_big_endian(input: &[u8], order: RomByteOrder) -> Vec<u8> {
     match order {
-        RomByteOrder::Z64 => input.to_vec(),
+        RomByteOrder::Z64 => {
+            let mut bytes = vec![0; input.len().next_multiple_of(4)];
+            bytes[..input.len()].copy_from_slice(input);
+            bytes
+        }
         RomByteOrder::N64 => {
             let mut out = Vec::with_capacity(input.len());
             for word in input.chunks_exact(4) {
@@ -172,13 +176,13 @@ pub fn normalize(input: &[u8]) -> Result<NormalizedRom, RomRejectReason> {
     if input.len() < HEADER_LEN {
         return Err(RomRejectReason::TooSmall { len: input.len() });
     }
-    if !input.len().is_multiple_of(4) {
-        return Err(RomRejectReason::NotWordAligned { len: input.len() });
-    }
     let first_word = u32::from_be_bytes(input[0..4].try_into().unwrap());
     let order =
         detect_byte_order(first_word).ok_or(RomRejectReason::UnknownMagic { first_word })?;
 
+    if order != RomByteOrder::Z64 && !input.len().is_multiple_of(4) {
+        return Err(RomRejectReason::NotWordAligned { len: input.len() });
+    }
     let bytes = to_big_endian(input, order);
     let header = parse_header(&bytes[..HEADER_LEN]);
 
@@ -247,6 +251,9 @@ mod tests {
         assert_eq!(rom.header.name, "TEST GAME");
         assert_eq!(rom.header.cartridge_id, *b"CTSE");
         assert_eq!(rom.bytes, raw);
+        assert_eq!(rom.read_u32(raw.len() - 4), Some(0));
+        assert_eq!(rom.read_u32(raw.len() - 3), None);
+        assert_eq!(rom.read_u32(usize::MAX), None);
     }
 
     #[test]
@@ -284,8 +291,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unaligned_length() {
+    fn rejects_unaligned_swapped_length() {
         let mut raw = make_z64_header(0x8000_0400, "X", *b"CTSE");
+        raw[..4].copy_from_slice(&MAGIC_N64.to_be_bytes());
         raw.push(0);
         let err = normalize(&raw).unwrap_err();
         assert!(matches!(err, RomRejectReason::NotWordAligned { .. }));

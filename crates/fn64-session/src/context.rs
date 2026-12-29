@@ -47,12 +47,16 @@ pub(crate) fn derive_cic_boot_context(
         Sha256::digest(&rom[fn64_runtime::IPL3_ROM_START..fn64_runtime::IPL3_ROM_END]).into();
     let build = fn64_runtime::Ipl3Build::identify(rom);
     let cic_seed: u64 = match build {
-        fn64_runtime::Ipl3Build::Cic6103Or7103 => 0x78,
+        fn64_runtime::Ipl3Build::Cic6103Or7103 | fn64_runtime::Ipl3Build::Alternate6103 => 0x78,
         fn64_runtime::Ipl3Build::Cic6105Or7105 => 0x91,
         fn64_runtime::Ipl3Build::Cic6106Or7106 => 0x85,
         fn64_runtime::Ipl3Build::Cic6101
         | fn64_runtime::Ipl3Build::Cic6102Or7101
         | fn64_runtime::Ipl3Build::Cic7102
+        | fn64_runtime::Ipl3Build::FlatHeader
+        | fn64_runtime::Ipl3Build::Alternate6102
+        | fn64_runtime::Ipl3Build::PiStub
+        | fn64_runtime::Ipl3Build::PiStubAlt
         | fn64_runtime::Ipl3Build::Unrecognized => 0x3f,
     };
     let destination_code = rom[0x3e];

@@ -1316,7 +1316,7 @@ that path.
   optional BSS. Only initialized bytes can hold the entry. The bootstrap
   receipt binds the original cartridge range to the decoded RDRAM range
   and its digest. PI still reads the original cartridge. The session caps
-  the ROM at 64 MiB and budgets 8 MiB across loadable images.
+  the ROM at 128 MiB and budgets 8 MiB across loadable images.
 - **Alternatives.** Run the real IPL3. That needs RDRAM calibration, the PIF
   handshake and execution of the supplied decompressor. The format carries
   no codec identifier. fn64 only accepts level-1 block syntax and never

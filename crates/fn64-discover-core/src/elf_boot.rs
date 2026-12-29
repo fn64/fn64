@@ -28,7 +28,7 @@ pub use lz4::Lz4RomBlock;
 
 const SCAN_START: usize = 0x1000;
 const SCAN_STEP: usize = 0x100;
-pub const MAX_ROM_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_ROM_BYTES: usize = 128 * 1024 * 1024;
 const PT_LOAD: u32 = 1;
 const PT_N64_DECOMP: u32 = 0x64e3_6341;
 const PF_X: u32 = 1;
@@ -44,7 +44,7 @@ const ENTROPY: u32 = 0x9e37_79b9;
 /// Why an ELF executable found in the ROM cannot be booted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ElfBootError {
-    #[error("cartridge exceeds the ELF loader's 64 MiB limit")]
+    #[error("cartridge exceeds the ELF loader's 128 MiB limit")]
     RomTooLarge,
     #[error("initialized ELF loads overlap in RDRAM")]
     OverlappingLoads,
@@ -253,7 +253,7 @@ impl ElfBoot {
             executable,
             entry_index,
             segments,
-            rom_offset: u32::try_from(at).expect("the scan ends at 64 MiB"),
+            rom_offset: u32::try_from(at).expect("the scan ends at 128 MiB"),
         })
     }
 

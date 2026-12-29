@@ -619,7 +619,7 @@
     }
 
     #[test]
-    fn only_exact_standard_ipl3_builds_have_relocation_behavior() {
+    fn only_exact_ipl3_builds_have_relocation_behavior() {
         let recognized: Vec<_> = Ipl3Build::RECOGNIZED
             .into_iter()
             .map(|build| RecognizedIpl3::from_build(build).expect("measured build"))
@@ -633,6 +633,11 @@
                 RecognizedIpl3::Cic6106Or7106,
                 RecognizedIpl3::Cic7102,
                 RecognizedIpl3::Cic6101,
+                RecognizedIpl3::FlatHeader,
+                RecognizedIpl3::Alternate6102,
+                RecognizedIpl3::Alternate6103,
+                RecognizedIpl3::PiStub,
+                RecognizedIpl3::PiStubAlt,
             ]
         );
         assert_eq!(RecognizedIpl3::from_build(Ipl3Build::Unrecognized), None);
@@ -843,4 +848,72 @@
             ProofState::Rejected
         );
         assert!(db_bad.proven_rom_mappings().is_empty());
+    }
+
+    #[test]
+    fn measured_flat_boot_copies_bound_their_source_and_destination() {
+        let check = |build, entry, payload, requested| {
+            let mut rom = make_test_rom(entry, payload);
+            rom.header.crc1 = requested;
+            let mut db = FactDb::new();
+            let outcome = publish_boot_bank(
+                &rom,
+                &mut db,
+                RecognizedIpl3::from_build(build).unwrap(),
+                ipl3_digest_hex(build),
+            );
+            let mapping = db.facts().iter().find_map(|fact| match fact {
+                Fact::RomMapping {
+                    rom_start,
+                    rom_end,
+                    va_start,
+                    va_end,
+                    ..
+                } => {
+                    assert_eq!(*rom_start, BOOT_COPY_ROM_START);
+                    assert_eq!(rom_end - rom_start, va_end - va_start);
+                    assert!(*rom_end as usize <= rom.len());
+                    Some((*va_start, va_end - va_start))
+                }
+                _ => None,
+            });
+            assert_eq!(
+                mapping.is_some(),
+                matches!(outcome, BootBankDiscovery::Proven { .. })
+            );
+            mapping
+        };
+        let full = BOOT_COPY_SIZE as usize;
+        let entry = 0x8002_0000;
+        assert_eq!(
+            check(Ipl3Build::Alternate6103, entry + BOOT_COPY_SIZE, full, 0),
+            Some((entry, BOOT_COPY_SIZE))
+        );
+        assert_eq!(check(Ipl3Build::Alternate6103, entry, 32, 0), None);
+        for stub in [Ipl3Build::PiStub, Ipl3Build::PiStubAlt] {
+            assert_eq!(
+                check(stub, entry, full, 32),
+                Some((0x8000_0400, BOOT_COPY_SIZE))
+            );
+            assert_eq!(check(stub, entry, 32, 32), None);
+        }
+        assert_eq!(
+            check(Ipl3Build::FlatHeader, entry, 64, 32),
+            Some((entry, 32))
+        );
+        for requested in [0, u32::MAX] {
+            assert_eq!(
+                check(Ipl3Build::FlatHeader, entry, full, requested),
+                Some((entry, BOOT_COPY_SIZE))
+            );
+        }
+        assert_eq!(
+            check(Ipl3Build::Alternate6102, entry, 32, 0),
+            Some((entry, 32))
+        );
+        for bad in [0x807f_0000, 0x8000_0401, 0x0400_0000, 0xffff_fffc] {
+            assert_eq!(check(Ipl3Build::Alternate6102, bad, 32, 0), None);
+        }
+        assert_eq!(check(Ipl3Build::Alternate6102, entry, 0, 0), None);
+        assert_eq!(check(Ipl3Build::Cic6102Or7101, entry, 32, 0), None);
     }

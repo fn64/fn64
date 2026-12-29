@@ -32,10 +32,12 @@ impl BootWork {
         ) = match build {
             Cic6101 => (437_102, 5_136, 15_386, 42, 37, 5_902_803),
             Cic6102Or7101 => (437_174, 5_132, 15_382, 42, 33, 5_902_803),
-            Cic6103Or7103 => (440_356, 5_130, 15_380, 46, 17, 5_903_925),
+            Cic6103Or7103 | Alternate6103 => (440_356, 5_130, 15_380, 46, 17, 5_903_925),
             Cic6105Or7105 => (437_373, 5_164, 15_414, 46, 21, 7_213_741),
             Cic6106Or7106 => (441_266, 5_134, 15_914, 47, 17, 5_903_474),
-            Cic7102 | Unrecognized => return None,
+            FlatHeader | Alternate6102 | PiStub | PiStubAlt | Cic7102 | Unrecognized => {
+                return None
+            }
         };
         Some(Self {
             sp_fetches,
@@ -66,7 +68,9 @@ impl BootWork {
             dram_addr: RdramAddr::from_offset(0), // DRAM address does not affect PI page phase.
             device: PiDeviceAddress::RomOffset(0x1000),
             len: match build {
-                Ipl3Build::Cic6103Or7103 | Ipl3Build::Cic6106Or7106 => PAYLOAD + 4,
+                Ipl3Build::Cic6103Or7103 | Ipl3Build::Alternate6103 | Ipl3Build::Cic6106Or7106 => {
+                    PAYLOAD + 4
+                }
                 _ => PAYLOAD,
             },
         };
@@ -105,6 +109,7 @@ mod tests {
             (Cic6101, 22_600_869),
             (Cic6102Or7101, 22_602_297),
             (Cic6103Or7103, 22_666_653),
+            (Alternate6103, 22_666_653),
             (Cic6105Or7105, 28_370_606),
             (Cic6106Or7106, 22_684_907),
         ] {
@@ -116,7 +121,14 @@ mod tests {
     fn diagnostic_zero_and_unmeasured_builds_stay_distinct() {
         assert_eq!(entry_count(Cic6101, RETAIL, Some(0)), 0);
         assert_eq!(entry_count(Unrecognized, RETAIL, Some(7)), 7);
-        for build in [Unrecognized, Cic7102] {
+        for build in [
+            Unrecognized,
+            Cic7102,
+            Alternate6102,
+            FlatHeader,
+            PiStub,
+            PiStubAlt,
+        ] {
             assert_eq!(entry_count(build, RETAIL, None), 0);
         }
     }

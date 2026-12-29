@@ -9,7 +9,7 @@
 //! - Opens files with `O_NONBLOCK | O_NOCTTY` on Unix and checks `fstat`
 //!   `is_file()` BEFORE reading, so pointing intake at a FIFO/pipe/device never
 //!   blocks the UI thread.
-//! - Enforces a strict decompressed byte ceiling (`max_bytes`, 64 MiB for N64)
+//! - Enforces a strict decompressed byte ceiling (`max_bytes`, 128 MiB for N64)
 //!   while streaming decompression so zip/gzip bombs fail immediately without
 //!   unbounded allocation.
 //! - Ignores macOS archive metadata (`__MACOSX/` and `._*` AppleDouble entries).
@@ -194,7 +194,7 @@ pub(crate) fn extract_zip_rom(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, R
     let cd_offset = read_u32_le(raw, eocd_off + 16).unwrap();
     if entry_count == u16::MAX || cd_size == u32::MAX || cd_offset == u32::MAX {
         return Err(RomIntakeError::ArchiveCorrupt(
-            "ZIP64 archives are not supported for N64 ROMs (64 MiB ceiling)".into(),
+            "ZIP64 archives are not supported for N64 ROMs (128 MiB ceiling)".into(),
         ));
     }
     let cd_start = cd_offset as usize;

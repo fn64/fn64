@@ -38,7 +38,7 @@ use crate::{
 
 /// Hard file-read ceiling for soft-patch files (65 MiB: accommodates any
 /// full-replacement patch for a 64 MiB N64 cartridge plus framing/metadata).
-pub const MAX_PATCH_BYTES: usize = MAX_ROM_BYTES + 1024 * 1024;
+pub const MAX_PATCH_BYTES: usize = 65 * 1024 * 1024;
 
 const MAGIC_BPS1: &[u8; 4] = b"BPS1";
 const MAGIC_IPS: &[u8; 5] = b"PATCH";
@@ -757,6 +757,14 @@ pub(crate) fn apply_soft_patch_to_image_with_cap(
         });
     }
 
+    // Patch lengths and checksums describe the exact output, including its tail.
+    if !derived_raw.len().is_multiple_of(4) {
+        return Err(PatchError::InvalidDerivedRom {
+            source: RomIntakeError::NotWordAligned {
+                len: derived_raw.len(),
+            },
+        });
+    }
     let derived = normalize_rom_bytes(derived_raw)
         .map_err(|source| PatchError::InvalidDerivedRom { source })?;
 

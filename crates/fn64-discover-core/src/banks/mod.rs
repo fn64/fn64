@@ -31,12 +31,9 @@ use crate::rom::NormalizedRom;
 use fn64_runtime::{Ipl3Build, IPL3_ROM_END, IPL3_ROM_START};
 use serde::{Deserialize, Serialize};
 
-/// IPL3's fixed boot-copy size on real N64 hardware: the first 0x100000
-/// ROM bytes (after the 0x1000-byte header+IPL3 region) are DMA'd to RDRAM
-/// starting at the destination selected by the exact IPL3 build. The source
-/// extent is a hardware constant, not a discovered value -- see public N64
-/// IPL3/PI boot documentation.
+/// Payload offset following the header and complete IPL3.
 pub const BOOT_COPY_ROM_START: u32 = 0x1000;
+/// Standard IPL3 boot-copy extent. Flat loaders can specify their own.
 pub const BOOT_COPY_SIZE: u32 = 0x0010_0000;
 
 /// Name reserved for the always-resident boot/init bank.
@@ -81,7 +78,16 @@ pub const BOOT_BANK: &str = "boot";
 /// the same CC0 table. N64brew CIC-NUS specifies the header entry as its
 /// load address. See docs/DISCOVER-DESIGN.md for the measurements.
 ///
-/// Exact standard IPL3 identity whose boot-copy relocation is known.
+/// Measured nonstandard loaders in the permitted homebrew sweep:
+/// - FlatHeader reads entry and optional size at 0xb2c..0xb60, starts PI at
+///   0xb64..0xb88 and jumps through the entry register at 0xaf8.
+/// - Alternate6102 copies 0x4c0..0x774 to low memory, programs PI from the
+///   header at 0x4c0..0x510 and jumps to the same address at 0x764..0x770.
+/// - Both 64-byte stubs at 0x40 program a 1 MiB copy from cartridge offset
+///   0x1000 to physical 0x400 and jump to its cached alias at 0x7c.
+/// - Alternate6103 differs from 6103 only at 0x63c and 0x648. Both words
+///   are NOPs in place of branches past the successful checksum path.
+/// All five require the digest of the complete IPL3 including padding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecognizedIpl3 {
     Cic6102Or7101,
@@ -90,6 +96,11 @@ pub enum RecognizedIpl3 {
     Cic6106Or7106,
     Cic7102,
     Cic6101,
+    FlatHeader,
+    Alternate6102,
+    Alternate6103,
+    PiStub,
+    PiStubAlt,
 }
 
 impl RecognizedIpl3 {
@@ -101,6 +112,11 @@ impl RecognizedIpl3 {
             Ipl3Build::Cic6106Or7106 => Some(Self::Cic6106Or7106),
             Ipl3Build::Cic6101 => Some(Self::Cic6101),
             Ipl3Build::Cic7102 => Some(Self::Cic7102),
+            Ipl3Build::FlatHeader => Some(Self::FlatHeader),
+            Ipl3Build::Alternate6102 => Some(Self::Alternate6102),
+            Ipl3Build::Alternate6103 => Some(Self::Alternate6103),
+            Ipl3Build::PiStub => Some(Self::PiStub),
+            Ipl3Build::PiStubAlt => Some(Self::PiStubAlt),
             Ipl3Build::Unrecognized => None,
         }
     }
@@ -112,6 +128,11 @@ impl RecognizedIpl3 {
             Self::Cic6105Or7105 => Ipl3Build::Cic6105Or7105,
             Self::Cic6106Or7106 => Ipl3Build::Cic6106Or7106,
             Self::Cic6101 => Ipl3Build::Cic6101,
+            Self::FlatHeader => Ipl3Build::FlatHeader,
+            Self::Alternate6102 => Ipl3Build::Alternate6102,
+            Self::Alternate6103 => Ipl3Build::Alternate6103,
+            Self::PiStub => Ipl3Build::PiStub,
+            Self::PiStubAlt => Ipl3Build::PiStubAlt,
             Self::Cic7102 => Ipl3Build::Cic7102,
         }
     }
@@ -126,8 +147,15 @@ impl RecognizedIpl3 {
 
     pub fn load_delta(self) -> u32 {
         match self {
-            Self::Cic6102Or7101 | Self::Cic6105Or7105 | Self::Cic7102 | Self::Cic6101 => 0,
-            Self::Cic6103Or7103 => 0x10_0000,
+            Self::FlatHeader
+            | Self::Alternate6102
+            | Self::PiStub
+            | Self::PiStubAlt
+            | Self::Cic6102Or7101
+            | Self::Cic6105Or7105
+            | Self::Cic7102
+            | Self::Cic6101 => 0,
+            Self::Cic6103Or7103 | Self::Alternate6103 => 0x10_0000,
             Self::Cic6106Or7106 => 0x20_0000,
         }
     }
@@ -138,6 +166,10 @@ impl RecognizedIpl3 {
             Self::Cic6103Or7103 => "CIC-6103/7103 IPL3 (loads at entry - 0x100000)",
             Self::Cic6105Or7105 => "CIC-6105/7105 IPL3 (loads at header entry)",
             Self::Cic6106Or7106 => "CIC-6106/7106 IPL3 (loads at entry - 0x200000)",
+            Self::Alternate6103 => "alternate IPL3 (loads at entry - 0x100000)",
+            Self::FlatHeader => "flat IPL3 (header entry and bounded transfer length)",
+            Self::Alternate6102 => "alternate IPL3 (header entry, cartridge-backed prefix)",
+            Self::PiStub | Self::PiStubAlt => "PI copy stub (fixed load/entry 0x80000400)",
             Self::Cic6101 => "CIC-6101 IPL3 (loads at header entry)",
             Self::Cic7102 => "CIC-7102 IPL3 (hardcoded load/entry 0x80000480)",
         }
@@ -248,7 +280,29 @@ fn publish_boot_bank(
         );
     };
     let rom_start = BOOT_COPY_ROM_START;
-    let rom_end = rom_start + BOOT_COPY_SIZE;
+    let available = rom.len().saturating_sub(rom_start as usize) as u32;
+    // Measured PI programming at IPL3 0xb2c..0xb88. The loader reserves
+    // the last 32 KiB of RDRAM and defaults to 1 MiB for an unusable length.
+    let transfer = match ipl3 {
+        RecognizedIpl3::FlatHeader => {
+            let requested = rom.header.crc1;
+            let physical = va_start & 0x1fff_ffff;
+            if requested != 0 && requested <= 0x007f_8000u32.saturating_sub(physical) {
+                requested
+            } else {
+                BOOT_COPY_SIZE
+            }
+        }
+        _ => BOOT_COPY_SIZE,
+    };
+    // Only ROM-backed words have physical provenance. The alternate stage
+    // also transfers open bus beyond a short cart, never executable ROM.
+    let length = if ipl3 == RecognizedIpl3::Alternate6102 {
+        transfer.min(available).max(4)
+    } else {
+        transfer
+    };
+    let rom_end = rom_start + length;
     if rom.len() < rom_end as usize {
         return record_boot_open(
             rom,
@@ -256,12 +310,19 @@ fn publish_boot_bank(
             BootBankOpenReason::TruncatedBootCopy {
                 ipl3,
                 ipl3_sha256,
-                available_bytes: rom.len().saturating_sub(rom_start as usize) as u32,
-                required_bytes: BOOT_COPY_SIZE,
+                available_bytes: available,
+                required_bytes: length,
             },
         );
     }
-    let Some(va_end) = va_start.checked_add(BOOT_COPY_SIZE) else {
+    let Some(va_end) = va_start.checked_add(length).filter(|_| {
+        va_start.is_multiple_of(4)
+            && length >= 4
+            && length.is_multiple_of(4)
+            && (0x8000_0000..0xc000_0000).contains(&va_start)
+            && (va_start & 0x1fff_ffff)
+                <= (fn64_runtime::rdram::DEFAULT_RDRAM_SIZE as u32).saturating_sub(transfer)
+    }) else {
         return record_boot_open(
             rom,
             db,
@@ -269,7 +330,7 @@ fn publish_boot_bank(
                 ipl3,
                 ipl3_sha256,
                 va_start,
-                byte_length: BOOT_COPY_SIZE,
+                byte_length: length,
             },
         );
     };
@@ -286,7 +347,6 @@ fn publish_boot_bank(
         subject: crate::facts::BankAddr::new(BOOT_BANK, va_start),
         note: format!(
             "IPL3 boot copy: ROM [0x{rom_start:x}, 0x{rom_end:x}) -> VA [0x{va_start:x}, 0x{va_end:x}); \
-             entry point read directly from normalized header, size fixed by N64 hardware boot behavior; \
              {} (SHA-256 {ipl3_sha256})",
             ipl3.note()
         ),

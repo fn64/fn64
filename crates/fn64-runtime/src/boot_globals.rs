@@ -92,6 +92,15 @@ pub enum Ipl3Build {
     Cic7102,
     /// Distinct NTSC IPL3. Its low-memory stores remain unmeasured.
     Cic6101,
+    /// Flat loader with an optional transfer length at header offset 0x10.
+    FlatHeader,
+    /// Header-entry boot with an alternate checksum loop.
+    Alternate6102,
+    /// Same relocation and handoff as 6103, with two comparison branches removed.
+    Alternate6103,
+    /// Two register allocations of the same fixed-address PI copy stub.
+    PiStub,
+    PiStubAlt,
     /// Missing, truncated, or an IPL3 image with no measured digest.
     Unrecognized,
 }
@@ -103,13 +112,18 @@ impl Ipl3Build {
     pub const CIC_7102_BOOT_ENTRY: u32 = 0x8000_0480;
 
     /// Every build with a measured digest.
-    pub const RECOGNIZED: [Self; 6] = [
+    pub const RECOGNIZED: [Self; 11] = [
         Self::Cic6102Or7101,
         Self::Cic6103Or7103,
         Self::Cic6105Or7105,
         Self::Cic6106Or7106,
         Self::Cic7102,
         Self::Cic6101,
+        Self::FlatHeader,
+        Self::Alternate6102,
+        Self::Alternate6103,
+        Self::PiStub,
+        Self::PiStubAlt,
     ];
 
     pub fn identify(rom: &[u8]) -> Self {
@@ -134,25 +148,45 @@ impl Ipl3Build {
             Self::Cic6106Or7106 => Some(IPL3_SHA256_CIC_6106_7106),
             Self::Cic6101 => Some(IPL3_SHA256_CIC_6101),
             Self::Cic7102 => Some(IPL3_SHA256_CIC_7102),
+            Self::FlatHeader => Some(hex32(
+                "f716a90b1d36ec4253d096790791256d3543455e54473a755ff8c3d1199b15d5",
+            )),
+            Self::Alternate6102 => Some(hex32(
+                "0527b1fe88c2328e96fe4403d954ffb0c167c1e3e95eb8a84b5edde77186b78b",
+            )),
+            Self::Alternate6103 => Some(hex32(
+                "c7a854ac2e99da2c6141c8c5a57ae03af2b2edf07cf709a25f4dc69d81f9580d",
+            )),
+            Self::PiStub => Some(hex32(
+                "659065e4cebc127e0828e645f60dea956922acb58273544cec770891721a702a",
+            )),
+            Self::PiStubAlt => Some(hex32(
+                "d0cca473fb75b613d4b13f61c9d582007be7e316bdbeefef9ec96f7ac9441999",
+            )),
             Self::Unrecognized => None,
         }
     }
 
     /// Effective KSEG0/KSEG1 virtual address where this IPL3 build places the
-    /// 1 MiB boot copy (`rom[0x1000..0x10_1000]`) and jumps on exit.
+    /// boot copy and jumps on exit.
     ///
+    /// - Both PI stubs jump to their fixed DMA destination at `0x8000_0400`.
     /// - `Cic7102`: ignores `header_entry` and hardcodes `0x8000_0480`.
     /// - `Cic6103Or7103`: subtracts `0x10_0000` (wrapping).
     /// - `Cic6106Or7106`: subtracts `0x20_0000` (wrapping).
     /// - All other builds: `header_entry` unchanged.
     pub const fn effective_boot_entry(self, header_entry: u32) -> u32 {
         match self {
+            Self::PiStub | Self::PiStubAlt => 0x8000_0400,
             Self::Cic7102 => Self::CIC_7102_BOOT_ENTRY,
-            Self::Cic6103Or7103 => header_entry.wrapping_sub(0x10_0000),
+            Self::Cic6103Or7103 | Self::Alternate6103 => header_entry.wrapping_sub(0x10_0000),
             Self::Cic6106Or7106 => header_entry.wrapping_sub(0x20_0000),
-            Self::Cic6101 | Self::Cic6102Or7101 | Self::Cic6105Or7105 | Self::Unrecognized => {
-                header_entry
-            }
+            Self::FlatHeader
+            | Self::Alternate6102
+            | Self::Cic6101
+            | Self::Cic6102Or7101
+            | Self::Cic6105Or7105
+            | Self::Unrecognized => header_entry,
         }
     }
 
@@ -160,12 +194,16 @@ impl Ipl3Build {
     /// subtracting the CIC-6103/6106 relocation delta underflows `u32`.
     pub const fn checked_effective_boot_entry(self, header_entry: u32) -> Option<u32> {
         match self {
+            Self::PiStub | Self::PiStubAlt => Some(0x8000_0400),
             Self::Cic7102 => Some(Self::CIC_7102_BOOT_ENTRY),
-            Self::Cic6103Or7103 => header_entry.checked_sub(0x10_0000),
+            Self::Cic6103Or7103 | Self::Alternate6103 => header_entry.checked_sub(0x10_0000),
             Self::Cic6106Or7106 => header_entry.checked_sub(0x20_0000),
-            Self::Cic6101 | Self::Cic6102Or7101 | Self::Cic6105Or7105 | Self::Unrecognized => {
-                Some(header_entry)
-            }
+            Self::FlatHeader
+            | Self::Alternate6102
+            | Self::Cic6101
+            | Self::Cic6102Or7101
+            | Self::Cic6105Or7105
+            | Self::Unrecognized => Some(header_entry),
         }
     }
 
@@ -173,9 +211,14 @@ impl Ipl3Build {
     /// never write the word, so it keeps its cold zero fill.
     pub const fn os_cic_id(self) -> CicIdStore {
         match self {
-            Self::Cic6103Or7103 => CicIdStore::Writes(6103),
+            Self::Cic6103Or7103 | Self::Alternate6103 => CicIdStore::Writes(6103),
             Self::Cic6105Or7105 => CicIdStore::Writes(6105),
-            Self::Cic6102Or7101 | Self::Cic7102 => CicIdStore::NotWritten,
+            Self::FlatHeader
+            | Self::Alternate6102
+            | Self::PiStub
+            | Self::PiStubAlt
+            | Self::Cic6102Or7101
+            | Self::Cic7102 => CicIdStore::NotWritten,
             Self::Cic6106Or7106 => CicIdStore::Writes(CIC_6106_STAGE2_OS_CIC_ID),
             Self::Cic6101 | Self::Unrecognized => CicIdStore::Unmeasured,
         }
@@ -193,12 +236,12 @@ impl Ipl3Build {
     pub const fn stage2(self) -> Option<Ipl3Stage2> {
         let (rom_start, rom_end, ram_offset, key) = match self {
             Self::Cic6101 => (0x4b4, 0x778, 0, None),
-            Self::Cic6102Or7101 => (0x4c0, 0x774, 0, None),
-            Self::Cic6103Or7103 => (0x4c0, 0x768, 0, None),
+            Self::Alternate6102 | Self::Cic6102Or7101 => (0x4c0, 0x774, 0, None),
+            Self::Cic6103Or7103 | Self::Alternate6103 => (0x4c0, 0x768, 0, None),
             Self::Cic6105Or7105 => (0x554, 0x888, 4, None),
             Self::Cic6106Or7106 => (0x4f0, 0x7ac, 0, Some(CIC_6106_SEED)),
             Self::Cic7102 => (0x4c0, 0x750, 0, None),
-            Self::Unrecognized => return None,
+            Self::FlatHeader | Self::PiStub | Self::PiStubAlt | Self::Unrecognized => return None,
         };
         Some(Ipl3Stage2 {
             rom_start,
@@ -216,11 +259,13 @@ impl Ipl3Build {
     /// builds.
     pub const fn sp_exit(self) -> Option<Ipl3SpExit> {
         match self {
-            Self::Cic6101 | Self::Cic6102Or7101 | Self::Cic7102 => Some(Ipl3SpExit {
-                fill: 0,
-                imem_word0: None,
-            }),
-            Self::Cic6103Or7103 => Some(Ipl3SpExit {
+            Self::Alternate6102 | Self::Cic6101 | Self::Cic6102Or7101 | Self::Cic7102 => {
+                Some(Ipl3SpExit {
+                    fill: 0,
+                    imem_word0: None,
+                })
+            }
+            Self::Cic6103Or7103 | Self::Alternate6103 => Some(Ipl3SpExit {
                 fill: u32::MAX,
                 imem_word0: Some(6103),
             }),
@@ -228,7 +273,11 @@ impl Ipl3Build {
                 fill: u32::MAX,
                 imem_word0: Some(CIC_6106_STAGE2_OS_CIC_ID),
             }),
-            Self::Cic6105Or7105 | Self::Unrecognized => None,
+            Self::FlatHeader
+            | Self::PiStub
+            | Self::PiStubAlt
+            | Self::Cic6105Or7105
+            | Self::Unrecognized => None,
         }
     }
 }
@@ -287,6 +336,22 @@ fn install_stage2_for_build(
 ) -> Option<usize> {
     let stage2 = build.stage2()?;
     let image = stage2.image(rom)?;
+    // The alternate 6102 stage requests a full MiB even on short carts.
+    // Bootstrap publishes only the ROM-backed prefix as executable code.
+    let tail = if build == Ipl3Build::Alternate6102 && rom.len() < 0x10_1000 {
+        let entry = u32::from_be_bytes(rom.get(8..12)?.try_into().ok()?);
+        let base = (entry & 0x1fff_ffff) as usize;
+        let end = base.checked_add(0x10_0000)?;
+        if !(0x8000_0000..0xc000_0000).contains(&entry)
+            || !entry.is_multiple_of(4)
+            || end > storage.len().min(DEFAULT_RDRAM_SIZE)
+        {
+            return None;
+        }
+        Some(base + rom.len().checked_sub(IPL3_ROM_END)?..end)
+    } else {
+        None
+    };
     let stage2_end = usize::try_from(stage2.ram_offset)
         .expect("stage 2 ram_offset fits usize")
         .checked_add(image.len())
@@ -310,6 +375,11 @@ fn install_stage2_for_build(
     // which fn64 leaves zero; clear it after stage 2 so CIC-6105/7105's
     // 0x4..0x338 copy does not leave stage-2 code in `osVersion`.
     view.write_u32(OS_VERSION_ADDR, 0);
+    if let Some(range) = tail {
+        let mut data = vec![0; range.len()];
+        crate::rom::fill_open_bus_dma(0x1000_0000 + rom.len() as u32, &mut data);
+        view.dma_write_bytes(range.start, &data);
+    }
     Some(image.len())
 }
 
@@ -435,15 +505,44 @@ mod tests {
     use super::*;
     use crate::RdramView;
 
-    const ALL_BUILDS: [Ipl3Build; 7] = [
+    const ALL_BUILDS: [Ipl3Build; 12] = [
         Ipl3Build::Cic6102Or7101,
         Ipl3Build::Cic6103Or7103,
         Ipl3Build::Cic6105Or7105,
         Ipl3Build::Cic6106Or7106,
         Ipl3Build::Cic7102,
         Ipl3Build::Cic6101,
+        Ipl3Build::FlatHeader,
+        Ipl3Build::Alternate6102,
+        Ipl3Build::Alternate6103,
+        Ipl3Build::PiStub,
+        Ipl3Build::PiStubAlt,
         Ipl3Build::Unrecognized,
     ];
+
+    #[test]
+    fn alternate_stage2_leaves_rom_prefix_for_publication_and_fills_open_bus_tail() {
+        let mut rom = vec![0u8; 0x10_0ffc];
+        rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        let mut storage = vec![0xa5; 0x10_0404];
+        assert_eq!(
+            install_stage2_for_build(Ipl3Build::Alternate6102, &rom, TvType::Ntsc, &mut storage),
+            Some(0x774 - 0x4c0)
+        );
+        let view = RdramView::from_storage(&storage);
+        assert_eq!(
+            view.read_u32(RdramAddr::from_offset(0x10_03f8)),
+            0xa5a5_a5a5
+        );
+        assert_eq!(
+            view.read_u32(RdramAddr::from_offset(0x10_03fc)),
+            0x0ffc_0ffe
+        );
+        assert_eq!(
+            view.read_u32(RdramAddr::from_offset(0x10_0400)),
+            0xa5a5_a5a5
+        );
+    }
 
     #[test]
     fn stage2_key_stream_matches_the_copy_loop() {

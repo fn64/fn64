@@ -2666,7 +2666,7 @@ mod tests {
     fn auto_discovery_rejected_inputs_and_limit_hits_match_sequential_and_parallel() {
         for bad in [vec![0u8; 4], vec![0x11u8; 0x2000], {
             let mut odd = vec![0u8; 0x2001];
-            put_u32(&mut odd, 0, 0x8037_1240);
+            put_u32(&mut odd, 0, 0x3780_4012);
             odd
         }] {
             for concurrency in [1, MAX_AUTO_DISCOVERY_CANDIDATE_CONCURRENCY] {

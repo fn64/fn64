@@ -137,8 +137,11 @@ proven pack + unresolved frontier
 
 Mechanically:
 
-1. Detect `.z64`, `.v64`, or `.n64` byte order.
-2. Convert to canonical big-endian bytes.
+1. Detect `.z64`, `.v64`, or `.n64` byte order from magic. Intake and
+   session accept cartridges up to and including 128 MiB.
+2. Convert to canonical big-endian bytes. Only magic `0x80371240` permits
+   zero-filling the last partial word. Both swapped formats require complete
+   words. Raw file provenance still hashes the unpadded input.
 3. Record SHA-256, SHA-1, and MD5 identities.
 4. Parse the ROM header, entrypoint, and boot region.
 5. Identify the complete IPL3 by exact digest where possible. The current
@@ -182,6 +185,24 @@ Mechanically:
    `crates/fn64-runtime/src/boot_globals.rs` holds and tests the digests and
    `Ipl3Build::effective_boot_entry`; `crates/fn64-discover-core/src/banks/tests.rs`
    asserts every effective entry above.
+
+   The local homebrew and expanded-cartridge sweeps also established five
+   distinct loader identities. Each requires a full SHA-256 match on
+   `[0x40, 0x1000)`, including padding. These observations identify behavior
+   without assigning an SDK version or authenticating a retail build.
+
+   - The flat loader reads the entry and optional byte count at offsets
+     `0x08` and `0x10` (instructions at `0xb2c..0xb88`). Zero or a count
+     exceeding the space below physical `0x7f8000` selects 1 MiB.
+   - The alternate 6102 stage programs PI at `0x4c0..0x510` and jumps to
+     the header entry at `0x764..0x770`. On a short cart, discovery maps
+     only the backed prefix. Session boot fills the remaining transfer
+     using the PI open-bus model.
+   - Two register allocations of a 64-byte PI stub at `0x40` copy 1 MiB
+     to physical `0x400` and jump to `0x80000400`.
+   - The alternate 6103 differs from the standard image at just two words,
+     `0x63c` and `0x648`. The successful path has the same relocation,
+     stage-2 extent and handoff.
 6. Reject malformed or unexpected inputs before analysis.
 
 All downstream artifacts and cache keys must bind to the normalized ROM
@@ -763,10 +784,11 @@ corridor must bind that transition to one typed commit.
 
 The boot bank's effective entry is a typed, authoritative
 `HardwareEntrypoint` / `RomHeaderEntrypoint` claim only when an exact admitted
-IPL3 identity establishes the relocation delta and the complete one-megabyte
-copy source exists. CIC-6102/7101 and 6105/7105 use zero delta;
-CIC-6103/7103 uses `0x100000`. Unknown/truncated IPL3, a truncated copy source,
-or invalid header arithmetic records `bank:boot` as `Open` and emits neither a
+IPL3 identity establishes the load address and the mapped bytes exist.
+Standard builds require the complete 1 MiB source. Every destination must
+fit RDRAM and every mapping must contain whole words. Unknown or truncated
+IPL3, insufficient source, or invalid arithmetic records `bank:boot` as
+`Open` and emits neither a
 mapping nor an entry claim. In contrast, an exhaustive link-free `jr`
 target is traversed as an intra-owner successor and is not inserted into the
 callable-root set. On the real NWXE bank this distinction removes the false

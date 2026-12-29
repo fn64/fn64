@@ -7,7 +7,7 @@
 //! - per-step patch payload SHA-256 and magic vs declared format,
 //! - no duplicate patch digests across the stack,
 //! - per-step canonical `.z64` output validation (non-swapped magic, 4-byte
-//!   alignment, <= 64 MiB),
+//!   alignment, <= 128 MiB),
 //! - no per-step no-op and no return to any earlier image digest,
 //! - cumulative patch-byte and decoded-output-byte ceilings before expansion,
 //! - final output SHA-256 agreement (including `source == output` when empty).

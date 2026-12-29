@@ -244,3 +244,65 @@ fn compressed_elf_caps_input_before_normalization_and_expansion() {
     assert_eq!(parse(&rom), Err(ElfBootError::SegmentOutsideRom(1)));
     assert!(Lz4RomBlock::decode(&[0x10, 1], crate::GUEST_RDRAM_LEN + 1).is_none());
 }
+
+#[test]
+fn canonical_tail_matches_intake_discovery_and_session() {
+    use sha2::Digest;
+    for trailing in 1..=3 {
+        let mut raw = elf_rom(false, ENTRY, &segments());
+        raw.extend_from_slice(&[0x51, 0x62, 0x73][..trailing]);
+        let mut padded = raw.clone();
+        padded.resize(raw.len().next_multiple_of(4), 0);
+        let intake = fn64_rom_intake::normalize_rom_bytes(raw.clone()).unwrap();
+        let discovery = fn64_discover_core::rom::normalize(&raw).unwrap();
+        let session = PreparedRom::discover(&raw, DiscoverOptions::default()).unwrap();
+        assert_eq!(intake.bytes, padded);
+        assert_eq!(discovery.bytes, padded);
+        assert_eq!(session.rom, padded);
+        assert_eq!(intake.sha256, discovery.sha256);
+        assert_eq!(session.sha256, sha2::Sha256::digest(&padded).as_slice());
+        for magic in [0x3780_4012u32, 0x4012_3780] {
+            raw[..4].copy_from_slice(&magic.to_be_bytes());
+            assert!(matches!(
+                fn64_rom_intake::normalize_rom_bytes(raw.clone()),
+                Err(fn64_rom_intake::RomIntakeError::NotWordAligned { .. })
+            ));
+            assert!(matches!(
+                PreparedRom::discover(&raw, DiscoverOptions::default()),
+                Err(SessionError::Rom(
+                    fn64_discover_core::rom::RomRejectReason::NotWordAligned { .. }
+                ))
+            ));
+        }
+    }
+}
+
+#[test]
+fn expanded_cart_limit_is_inclusive() {
+    let limit = 128 * 1024 * 1024;
+    let mut raw = elf_rom(false, ENTRY, &segments());
+    raw.resize(limit, 0);
+    raw[limit - 1] = 0xa5;
+    let image = fn64_rom_intake::normalize_rom_bytes(raw).unwrap();
+    let prepared = PreparedRom::discover(&image.bytes, DiscoverOptions::default()).unwrap();
+    assert_eq!(prepared.rom[limit - 1], 0xa5);
+    let mut dma = fn64_runtime::PiDma::new(fn64_runtime::InMemoryRom::new(prepared.rom));
+    let mut rdram = fn64_runtime::Rdram::new(64);
+    dma.start_dma(
+        &mut rdram,
+        fn64_runtime::DmaDirection::ToRdram,
+        fn64_runtime::RdramAddr::from_offset(0),
+        fn64_runtime::PiDeviceAddress::RomOffset(limit as u32 - 4),
+        8,
+    );
+    assert_eq!(rdram.dma_read_bytes_flat(0, 8), [0, 0, 0, 0xa5, 0, 0, 0, 2]);
+    let mut oversized = image.bytes;
+    oversized.push(0);
+    assert!(
+        matches!(PreparedRom::discover(&oversized, DiscoverOptions::default()), Err(SessionError::RomTooLarge(n)) if n == limit)
+    );
+    assert!(matches!(
+        fn64_rom_intake::normalize_rom_bytes(oversized),
+        Err(fn64_rom_intake::RomIntakeError::ExceedsSizeLimit { .. })
+    ));
+}
