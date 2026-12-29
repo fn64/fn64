@@ -1512,6 +1512,7 @@ pub struct DiagnosticKnobs {
     /// The key the headless input-seam self-test presses, if any.
     pub input_probe: Option<String>,
     /// Offscreen field capture is only available with a linked game.
+    #[cfg(any(fn64_game_linked, test))]
     pub linked_capture_dir: Option<PathBuf>,
     /// Raw values for the five trace/census sinks, which own their own
     /// validation (an absolute-path rule, a "this requires that" rule, a
@@ -1522,6 +1523,19 @@ pub struct DiagnosticKnobs {
     /// decides WHERE the value comes from; the sink still decides whether it
     /// is legal.
     pub sinks: SinkKnobs,
+}
+
+impl DiagnosticKnobs {
+    fn linked_capture_requested(&self) -> bool {
+        #[cfg(any(fn64_game_linked, test))]
+        {
+            self.linked_capture_dir.is_some()
+        }
+        #[cfg(not(any(fn64_game_linked, test)))]
+        {
+            false
+        }
+    }
 }
 
 /// Raw, unvalidated inputs for the diagnostic sinks. Every field is the string
@@ -1650,6 +1664,7 @@ impl Default for Knobs {
                 demo_frames: None,
                 demo_zoom_fill: false,
                 input_probe: None,
+                #[cfg(any(fn64_game_linked, test))]
                 linked_capture_dir: None,
                 sinks: SinkKnobs::default(),
             },
@@ -2041,8 +2056,6 @@ impl Knobs {
                     .map(PathBuf::from)
             })
             .or(default.diagnostics.linked_capture_dir);
-        #[cfg(not(any(fn64_game_linked, test)))]
-        let linked_capture_dir = None;
 
         // The trace/census sinks. No flags and no `fn64.toml` keys: these are
         // set by gate harnesses and capture scripts that already spell them as
@@ -2303,6 +2316,7 @@ impl Knobs {
                 demo_frames,
                 demo_zoom_fill,
                 input_probe,
+                #[cfg(any(fn64_game_linked, test))]
                 linked_capture_dir,
                 sinks,
             },
@@ -2613,7 +2627,7 @@ impl Knobs {
             || self.debug.record_flight.is_some()
             || self.debug.replay_flight.is_some()
             || self.diagnostics.input_probe.is_some()
-            || self.diagnostics.linked_capture_dir.is_some()
+            || self.diagnostics.linked_capture_requested()
             || self.diagnostics.frame_dump.is_some()
             || self.diagnostics.sinks.av_sync_frame_dump.is_some()
     }
@@ -2743,7 +2757,7 @@ impl Knobs {
     /// flag, `fn64.toml` and environment.
     pub fn check_launch_mode(&self) -> Result<(), LaunchConflict> {
         let capture = (
-            self.diagnostics.linked_capture_dir.is_some(),
+            self.diagnostics.linked_capture_requested(),
             #[cfg(any(fn64_game_linked, test))]
             "--wm2000-capture-dir",
             #[cfg(not(any(fn64_game_linked, test)))]
@@ -2892,7 +2906,7 @@ impl Knobs {
                 }
             }
         }
-        if self.diagnostics.linked_capture_dir.is_none() {
+        if !capture.0 {
             return Ok(());
         }
         if self.demo {
